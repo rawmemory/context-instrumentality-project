@@ -2,6 +2,43 @@ import AppKit
 import SwiftUI
 import WebKit
 
+/// Transparent native AppKit drag strip occupying the hidden-titlebar top band (right of macOS traffic lights).
+/// Guarantees native window dragging, Sequoia window tiling, and double-click zoom even while WebView loads or is offline.
+private final class TitlebarDragNSView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let win = window else { return }
+        win.isMovable = true
+        win.isMovableByWindowBackground = true
+        win.titlebarAppearsTransparent = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let win = window else {
+            super.mouseDown(with: event)
+            return
+        }
+        if event.clickCount == 2 {
+            win.performZoom(nil)
+        } else {
+            win.performDrag(with: event)
+        }
+    }
+}
+
+private struct NativeTitlebarDragStrip: NSViewRepresentable {
+    func makeNSView(context: Context) -> TitlebarDragNSView {
+        let view = TitlebarDragNSView(frame: .zero)
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.clear.cgColor
+        return view
+    }
+
+    func updateNSView(_ nsView: TitlebarDragNSView, context: Context) {}
+}
+
 struct WorkbenchWebViewRepresentable: NSViewRepresentable {
     let url: URL
     let reloadToken: Int
@@ -13,9 +50,11 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        cfg.userContentController.add(context.coordinator, name: "windowDrag")
         let webView = WKWebView(frame: .zero, configuration: cfg)
         webView.uiDelegate = context.coordinator
         webView.navigationDelegate = context.coordinator
+        context.coordinator.webView = webView
         context.coordinator.lastReloadToken = reloadToken
         webView.load(URLRequest(url: url))
         return webView
@@ -28,8 +67,29 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, WKUIDelegate, WKNavigationDelegate {
+    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "windowDrag")
+    }
+
+    final class Coordinator: NSObject, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
+        weak var webView: WKWebView?
         var lastReloadToken: Int = 0
+
+        @MainActor
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) {
+            guard message.name == "windowDrag", let win = webView?.window else { return }
+            let action = (message.body as? String) ?? "drag"
+            if action == "zoom" {
+                win.performZoom(nil)
+                return
+            }
+            if let event = NSApp.currentEvent {
+                win.performDrag(with: event)
+            }
+        }
 
         func webView(
             _ webView: WKWebView,
@@ -84,7 +144,7 @@ struct WorkbenchWindowView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
+        ZStack(alignment: .top) {
             if state.engineOnline {
                 WorkbenchWebViewRepresentable(url: nativeURL, reloadToken: reloadToken)
                     .ignoresSafeArea()
@@ -106,19 +166,16 @@ struct WorkbenchWindowView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            if !state.permissions.screenRecording || !state.permissions.accessibility {
-                Button {
-                    openWindow(id: "permissions")
-                } label: {
-                    Label("待授权权限", systemImage: "exclamationmark.shield")
-                        .font(.system(size: 11.5, weight: .medium))
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-                .controlSize(.small)
-                .padding(.top, 12)
-                .padding(.trailing, 16)
+            // Always-draggable native AppKit top titlebar strip (leaves left 76pt clear for traffic lights)
+            HStack(spacing: 0) {
+                Color.clear
+                    .frame(width: 76, height: 26)
+                    .allowsHitTesting(false)
+                NativeTitlebarDragStrip()
+                    .frame(maxWidth: .infinity, maxHeight: 26)
             }
+            .frame(height: 26)
+            .ignoresSafeArea(edges: .top)
         }
         .frame(minWidth: 960, minHeight: 640)
         .onAppear {

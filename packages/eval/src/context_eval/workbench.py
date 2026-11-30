@@ -980,6 +980,9 @@ _WORKBENCH_HTML = r"""<!doctype html>
     flex: none;
   }
   body.native-macos .sb-head { padding-top: 38px; }
+  body.native-macos .mid-head { padding-top: 28px; }
+  body.native-macos .detail-head { padding-top: 28px; }
+  body.native-macos .canvas-pad { padding-top: 30px; }
   .sb-cmdk {
     margin: 0 10px 10px;
     height: 30px;
@@ -1540,6 +1543,19 @@ _WORKBENCH_HTML = r"""<!doctype html>
 <script>
 if (new URLSearchParams(location.search).get("native") === "1") {
   document.body.classList.add("native-macos");
+  const _dragHandler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.windowDrag;
+  if (_dragHandler) {
+    document.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
+      const t = ev.target;
+      if (!(t instanceof Element)) return;
+      if (t.closest("button, a, input, textarea, select, label, summary, [role='button'], [role='switch'], [onclick]")) return;
+      const inHeader = ev.clientY <= 34 || Boolean(t.closest(".sb-head, .mid-head, .detail-head, .tl-head"));
+      if (!inHeader) return;
+      ev.preventDefault();
+      _dragHandler.postMessage(ev.detail >= 2 ? "zoom" : "drag");
+    });
+  }
 }
 
 const STATE = {
