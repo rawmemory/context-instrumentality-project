@@ -5,52 +5,116 @@
     <title>Read for Agent · Raw Memory</title>
     <style>
       body {
-        width: 300px;
+        width: 330px;
         margin: 0;
         padding: 14px;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-        background: #fbf7f0;
-        color: #1f1a17;
+        background: #faf9f6;
+        color: #18181b;
         font-size: 13px;
       }
-      h1 { font-size: 15px; margin: 0 0 8px; }
-      .pill { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; margin-bottom: 8px; }
+      .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+      h1 { font-size: 14px; margin: 0; font-weight: 700; letter-spacing: -0.01em; }
+      .pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; }
       .ok { background: #dcfce7; color: #166534; }
       .warn { background: #fef3c7; color: #92400e; }
-      .meta { color: #574c42; font-size: 12px; margin-bottom: 10px; }
-      label { display: flex; align-items: center; gap: 6px; margin: 6px 0; }
-      input[type="text"] { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid #d6cbb9; border-radius: 6px; margin-top: 4px; }
-      .row { display: flex; gap: 6px; margin-top: 10px; }
+      .card {
+        background: #fff;
+        border: 1px solid #e4e4e7;
+        border-radius: 10px;
+        padding: 10px 12px;
+        margin-bottom: 10px;
+      }
+      .meta { color: #52525b; font-size: 12px; line-height: 1.45; }
+      .domain-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+      .domain { font-weight: 600; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      label { display: flex; align-items: center; gap: 6px; margin: 6px 0; font-size: 12.5px; }
+      input[type="text"], input[type="password"], select {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 6px 8px;
+        border: 1px solid #d4d4d8;
+        border-radius: 6px;
+        margin-top: 4px;
+        font-size: 12px;
+        background: #fff;
+      }
+      .row { display: flex; gap: 6px; margin-top: 8px; }
+      .presets { display: flex; gap: 5px; margin-top: 5px; }
+      .chip-btn {
+        flex: 0 0 auto;
+        padding: 3px 8px;
+        font-size: 11px;
+        border-radius: 999px;
+        border: 1px solid #d4d4d8;
+        background: #f4f4f5;
+        color: #3f3f46;
+        cursor: pointer;
+      }
       button {
         flex: 1;
-        padding: 7px 8px;
-        border-radius: 6px;
-        border: 1px solid #d6cbb9;
+        padding: 7px 9px;
+        border-radius: 7px;
+        border: 1px solid #d4d4d8;
         background: #fff;
+        color: #18181b;
         cursor: pointer;
         font-size: 12px;
         font-weight: 600;
       }
-      button.primary { background: #b45309; color: #fff; border-color: #b45309; }
+      button.primary { background: #18181b; color: #fff; border-color: #18181b; }
+      button.danger { color: #b91c1c; border-color: #fecaca; background: #fef2f2; }
+      .hint { font-size: 11px; color: #71717a; margin-top: 6px; min-height: 14px; }
     </style>
   </head>
   <body>
-    <h1>Read for Agent · 浏览器阅读采集</h1>
-    <div id="status" class="pill warn">检查中…</div>
-    <div id="spool" class="meta">离线待补传队列：0 条</div>
-    <label><input id="enabled" type="checkbox" checked /> 启用三层停留与划词采集</label>
-    <label><input id="sidebar" type="checkbox" checked /> 显示 Promnesia 上下文关联侧边栏</label>
-    <div style="margin-top:8px;">
-      <div style="font-size:12px;color:#574c42;">本地 Hub 地址</div>
-      <input id="hubUrl" type="text" value="http://127.0.0.1:8741" />
+    <div class="top">
+      <h1>Read for Agent</h1>
+      <span id="status" class="pill warn">检查中…</span>
     </div>
-    <div class="row">
-      <button id="captureBtn" class="primary">立即抓取本页</button>
-      <button id="saveBtn">保存设置</button>
+
+    <div class="card">
+      <div class="domain-row">
+        <span id="curDomain" class="domain">当前页面</span>
+        <button id="blockDomainBtn" class="chip-btn" title="屏蔽或恢复当前域名">屏蔽域名</button>
+      </div>
+      <div id="pageMeta" class="meta" style="margin-top:4px;">停留 0s · 滚动 0% · 划词 0 条</div>
+      <input id="pinNote" type="text" placeholder="可选：给本页加一句批注再收藏 (Pin)…" />
+      <div class="row">
+        <button id="captureBtn" class="primary">立即收藏本页 (Pin)</button>
+        <button id="openBtn">打开工作台 ↗</button>
+      </div>
+      <div id="feedback" class="hint"></div>
     </div>
-    <div class="row">
-      <button id="flushBtn">补传队列</button>
-      <button id="openBtn">打开工作台 ↗</button>
+
+    <div class="card">
+      <div id="spool" class="meta">离线待补传队列：0 条</div>
+      <label><input id="enabled" type="checkbox" checked /> 启用三层有效停留与划词采集</label>
+      <label><input id="sidebar" type="checkbox" checked /> 显示 Promnesia 跨渠道侧边栏</label>
+      <div style="margin-top:6px;">
+        <div style="font-size:11.5px;color:#52525b;">最短有效停留门槛</div>
+        <select id="minDwell">
+          <option value="15000">15 秒（快速浏览也入库）</option>
+          <option value="30000" selected>30 秒（推荐 · 过滤扫一眼）</option>
+          <option value="60000">60 秒（仅精读长文）</option>
+        </select>
+      </div>
+      <div style="margin-top:8px;">
+        <div style="font-size:11.5px;color:#52525b;">本地 Raw Memory 地址</div>
+        <input id="hubUrl" type="text" value="http://127.0.0.1:8741" />
+        <div class="presets">
+          <button id="preset8741" class="chip-btn" type="button">Hub :8741</button>
+          <button id="preset8765" class="chip-btn" type="button">Workbench :8765</button>
+        </div>
+      </div>
+      <div style="margin-top:8px;">
+        <div style="font-size:11.5px;color:#52525b;">Owner Token（可选，本机回环默认免填）</div>
+        <input id="ownerToken" type="password" placeholder="留空即可（localhost 自动鉴权）" />
+      </div>
+      <div class="row">
+        <button id="saveBtn">保存设置</button>
+        <button id="flushBtn">补传队列</button>
+      </div>
     </div>
     <script type="module" src="popup.js"></script>
   </body>

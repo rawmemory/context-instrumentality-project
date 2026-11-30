@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "name": "Example Community Connectors Registry",
+  "description": "社区独立维护的 Raw Memory 连接器目录模板。任何个人或组织均可托管类似 JSON 并供用户在「连接器 → 社区插件目录」中按需订阅。",
+  "homepage": "https://github.com/example-community/rawmemory-connectors-registry",
+  "updated_at": "2026-11-30T00:00:00Z",
+  "plugins": [
+    {
+      "id": "rawmemory-connector-example",
+      "name": "Example Community Connector",
+      "version": "0.1.0",
+      "author": "Community Contributor",
+      "description": "示例社区连接器条目：通过开放本地 HTTP 总线写入个人上下文（默认 local_only）。",
+      "disclaimer": "社区独立维护的非官方连接器，与原平台及 Raw Memory 主项目无官方关联。",
+      "source_namespace": "im.example",
+      "icon": "plug",
+      "default_privacy": "local_only",
+      "ui_views": ["im_threads"],
+      "platforms": ["darwin", "linux", "win32"],
+      "repository": "https://github.com/example-community/rawmemory-connector-example",
+      "download_url": "https://github.com/example-community/rawmemory-connector-example/releases/download/v0.1.0/rawmemory-connector-example-v0.1.0.rmplugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ]
+}

@@ -1,13 +1,15 @@
 /**
  * MV3 Service Worker:
  * - Coordinates window focus (`chrome.windows.onFocusChanged`) and user activity (`chrome.idle`)
- *   to power the 3-layer effective dwell gate in content scripts.
- * - Accepts captured BrowserRawEvents, pushes to Context Hub v2 `/api/v2/events/batch`, and
- *   spools offline events reliably in `chrome.storage.local` with alarm-based retry.
- * - Proxies `/api/v2/related?url=...` queries for the Promnesia-style Contextual Sidebar.
+ *   to power the 3-layer effective dwell gate in content scripts, recovering live state across SW restarts.
+ * - Enforces an unconditional Incognito firewall (`sender.tab?.incognito === true` is always dropped).
+ * - Accepts captured BrowserRawEvents, pushes to Raw Memory Hub (`:8741`) or Workbench (`:8765`)
+ *   `/api/v2/events/batch`, and spools offline events reliably in `chrome.storage.local` with alarm retry.
+ * - Proxies `/api/v2/related?url=...` queries for the Promnesia-style Contextual Sidebar and updates
+ *   the toolbar badge with match counts.
  */
 
-import { canonicalizeUrl, isDomainBlocked } from './sanitizer';
+import { canonicalizeUrl, extractDomain, isDomainBlocked } from './sanitizer';
 import { chromeLocalStorageAdapter, EventSpool } from './spool';
 import {
   DEFAULT_SETTINGS,
@@ -18,10 +20,35 @@ import {
 
 const SETTINGS_KEY = 'context_hub_settings_v1';
 const FLUSH_ALARM = 'context_hub_spool_flush';
+const FALLBACK_URLS = ['http://127.0.0.1:8741', 'http://127.0.0.1:8765'];
 const spool = new EventSpool(chromeLocalStorageAdapter());
 
 let windowFocused = true;
 let userActive = true;
+
+async function ensureAlarm(): Promise<void> {
+  const existing = await chrome.alarms.get(FLUSH_ALARM).catch(() => null);
+  if (!existing) {
+    chrome.alarms.create(FLUSH_ALARM, { periodInMinutes: 1 });
+  }
+  chrome.idle.setDetectionInterval(60);
+}
+
+async function queryLiveSignalState(): Promise<{ windowFocused: boolean; userActive: boolean }> {
+  try {
+    const [win, idleState] = await Promise.all([
+      chrome.windows.getLastFocused().catch(() => null),
+      chrome.idle.queryState(60).catch(() => 'active' as chrome.idle.IdleState),
+    ]);
+    if (win) {
+      windowFocused = Boolean(win.focused);
+    }
+    userActive = idleState === 'active';
+  } catch {
+    // Keep last known booleans
+  }
+  return { windowFocused, userActive };
+}
 
 async function loadSettings(): Promise<ExtensionSettings> {
   const res = await chrome.storage.local.get(SETTINGS_KEY);
@@ -42,30 +69,9 @@ function authHeaders(settings: ExtensionSettings): Record<string, string> {
   return headers;
 }
 
-async function postBatchToHub(
-  settings: ExtensionSettings,
-  events: BrowserRawEvent[],
-): Promise<boolean> {
+async function checkEndpointHealth(baseUrl: string): Promise<boolean> {
   try {
-    const resp = await fetch(`${settings.hubUrl.replace(/\/$/, '')}/api/v2/events/batch`, {
-      method: 'POST',
-      headers: authHeaders(settings),
-      body: JSON.stringify({ events }),
-    });
-    return resp.ok;
-  } catch {
-    return false;
-  }
-}
-
-async function flushSpool(): Promise<{ sent: number; remaining: number }> {
-  const settings = await loadSettings();
-  return spool.flush((batch) => postBatchToHub(settings, batch));
-}
-
-async function checkHubHealth(settings: ExtensionSettings): Promise<boolean> {
-  try {
-    const resp = await fetch(`${settings.hubUrl.replace(/\/$/, '')}/api/v2/health`, {
+    const resp = await fetch(`${baseUrl.replace(/\/$/, '')}/api/v2/health`, {
       method: 'GET',
     });
     return resp.ok;
@@ -74,20 +80,76 @@ async function checkHubHealth(settings: ExtensionSettings): Promise<boolean> {
   }
 }
 
-async function fetchRelated(url: string): Promise<RelatedResponse> {
+async function resolveActiveHubUrl(settings: ExtensionSettings): Promise<string | null> {
+  const primary = settings.hubUrl.replace(/\/$/, '');
+  if (await checkEndpointHealth(primary)) {
+    return primary;
+  }
+  for (const fallback of FALLBACK_URLS) {
+    if (fallback !== primary && (await checkEndpointHealth(fallback))) {
+      return fallback;
+    }
+  }
+  return null;
+}
+
+async function postBatchToHub(
+  settings: ExtensionSettings,
+  events: BrowserRawEvent[],
+): Promise<boolean> {
+  const endpoints = Array.from(
+    new Set([settings.hubUrl.replace(/\/$/, ''), ...FALLBACK_URLS]),
+  );
+  for (const base of endpoints) {
+    try {
+      const resp = await fetch(`${base}/api/v2/events/batch`, {
+        method: 'POST',
+        headers: authHeaders(settings),
+        body: JSON.stringify({ events }),
+      });
+      if (resp.ok) {
+        return true;
+      }
+    } catch {
+      // Try next local endpoint
+    }
+  }
+  return false;
+}
+
+async function flushSpool(): Promise<{ sent: number; remaining: number }> {
+  const settings = await loadSettings();
+  const res = await spool.flush((batch) => postBatchToHub(settings, batch));
+  return res;
+}
+
+async function fetchRelated(url: string, tabId?: number): Promise<RelatedResponse> {
   const settings = await loadSettings();
   if (isDomainBlocked(url, settings.blockedDomains)) {
     return { items: [], hubOnline: true };
   }
+  const activeUrl = await resolveActiveHubUrl(settings);
+  if (!activeUrl) {
+    return { items: [], hubOnline: false };
+  }
   try {
     const norm = canonicalizeUrl(url);
-    const endpoint = `${settings.hubUrl.replace(/\/$/, '')}/api/v2/related?url=${encodeURIComponent(norm)}&limit=10`;
+    const endpoint = `${activeUrl}/api/v2/related?url=${encodeURIComponent(norm)}&limit=10`;
     const resp = await fetch(endpoint, { headers: authHeaders(settings) });
     if (!resp.ok) {
       return { items: [], hubOnline: false };
     }
     const data = (await resp.json()) as { items?: RelatedResponse['items'] };
-    return { items: data.items || [], hubOnline: true };
+    const items = data.items || [];
+    if (tabId !== undefined) {
+      void chrome.action
+        .setBadgeText({ tabId, text: items.length > 0 ? String(Math.min(items.length, 99)) : '' })
+        .catch(() => {});
+      void chrome.action
+        .setBadgeBackgroundColor({ tabId, color: '#2563eb' })
+        .catch(() => {});
+    }
+    return { items, hubOnline: true };
   } catch {
     return { items: [], hubOnline: false };
   }
@@ -96,7 +158,7 @@ async function fetchRelated(url: string): Promise<RelatedResponse> {
 async function broadcastSignalState(): Promise<void> {
   const tabs = await chrome.tabs.query({ active: true });
   for (const tab of tabs) {
-    if (tab.id !== undefined) {
+    if (tab.id !== undefined && !tab.incognito) {
       chrome.tabs
         .sendMessage(tab.id, {
           type: 'SIGNAL_STATE',
@@ -109,8 +171,11 @@ async function broadcastSignalState(): Promise<void> {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.alarms.create(FLUSH_ALARM, { periodInMinutes: 1 });
-  chrome.idle.setDetectionInterval(60);
+  void ensureAlarm();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  void ensureAlarm();
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
@@ -129,12 +194,20 @@ chrome.idle.onStateChanged.addListener((state) => {
   void broadcastSignalState();
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   void (async () => {
+    void ensureAlarm();
+    const isIncognito = Boolean(sender.tab?.incognito);
+
     switch (msg?.type) {
       case 'GET_CONFIG': {
-        const settings = await loadSettings();
-        sendResponse({ settings, windowFocused, userActive });
+        const [settings, sig] = await Promise.all([loadSettings(), queryLiveSignalState()]);
+        sendResponse({
+          settings,
+          windowFocused: sig.windowFocused,
+          userActive: sig.userActive,
+          incognito: isIncognito,
+        });
         return;
       }
       case 'SAVE_CONFIG': {
@@ -142,7 +215,28 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({ settings });
         return;
       }
+      case 'BLOCK_DOMAIN': {
+        const domain = extractDomain(String(msg.url || msg.domain || '')) || String(msg.domain || '').trim().toLowerCase();
+        if (!domain) {
+          sendResponse({ ok: false });
+          return;
+        }
+        const cur = await loadSettings();
+        const set = new Set(cur.blockedDomains.map((d) => d.trim().toLowerCase()));
+        if (msg.unblock) {
+          set.delete(domain);
+        } else {
+          set.add(domain);
+        }
+        const settings = await saveSettings({ blockedDomains: Array.from(set).sort() });
+        sendResponse({ ok: true, domain, settings });
+        return;
+      }
       case 'INGEST_EVENT': {
+        if (isIncognito) {
+          sendResponse({ ok: false, reason: 'incognito_blocked' });
+          return;
+        }
         const settings = await loadSettings();
         if (!settings.enabled) {
           sendResponse({ ok: false, reason: 'disabled' });
@@ -164,15 +258,23 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
       case 'GET_RELATED': {
-        const related = await fetchRelated(String(msg.url || ''));
+        if (isIncognito) {
+          sendResponse({ items: [], hubOnline: true });
+          return;
+        }
+        const related = await fetchRelated(String(msg.url || ''), sender.tab?.id);
         sendResponse(related);
         return;
       }
       case 'GET_STATUS': {
         const settings = await loadSettings();
-        const [online, queued] = await Promise.all([checkHubHealth(settings), spool.list()]);
+        const [activeHubUrl, queued] = await Promise.all([
+          resolveActiveHubUrl(settings),
+          spool.list(),
+        ]);
         sendResponse({
-          online,
+          online: activeHubUrl !== null,
+          activeHubUrl: activeHubUrl || settings.hubUrl,
           queuedCount: queued.length,
           settings,
         });

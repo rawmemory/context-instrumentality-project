@@ -10,7 +10,9 @@ venv/
 *.egg-info/
 node_modules/
 dist/
+dist-release/
 build/
+.build/
 *.profraw
 
 # Local private context, databases, vaults & credentials - NEVER commit

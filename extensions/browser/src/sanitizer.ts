@@ -1,7 +1,8 @@
 /**
  * URL privacy sanitizer & sensitive-domain blocklist.
- * Mirrors Context Hub v2 `anchors.py` + `privacy.py` rules so tracking parameters,
- * auth tokens, and banking/password-manager sites are never captured.
+ * Mirrors Context Hub v2 `anchors.py` + `privacy.py` rules EXACTLY so tracking parameters,
+ * auth tokens, `www.` prefixes, scheme differences, and banking/password-manager sites
+ * normalize identically between Browser MV3 extension and Raw Memory Hub.
  */
 
 const STRIP_PARAM_EXACT = new Set([
@@ -13,8 +14,11 @@ const STRIP_PARAM_EXACT = new Set([
   'mc_eid',
   'yclid',
   'spm',
+  'spm_id_from',
+  'vd_source',
   'from',
   'isappinstalled',
+  'share_source',
   'ref',
   'ref_src',
   'ref_url',
@@ -34,6 +38,7 @@ const STRIP_PARAM_EXACT = new Set([
   'apikey',
   'secret',
   'password',
+  'passwd',
   'pwd',
 ]);
 
@@ -64,27 +69,42 @@ const DEFAULT_BLOCKED_DOMAINS = [
 ];
 
 const SECRET_RE =
-  /(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{25,}|gho_[A-Za-z0-9]{25,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g;
+  /(?:sk-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g;
+
+export function extractDomain(rawUrl: string): string {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host.startsWith('www.') ? host.slice(4) : host;
+  } catch {
+    return '';
+  }
+}
 
 export function canonicalizeUrl(rawUrl: string): string {
-  const parsed = new URL(rawUrl);
-  const host = parsed.hostname.toLowerCase();
+  const parsed = new URL(rawUrl.trim());
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return rawUrl.trim();
+  }
+  let host = parsed.hostname.toLowerCase();
+  if (host.startsWith('www.')) {
+    host = host.slice(4);
+  }
   const kept: Array<[string, string]> = [];
   for (const [k, v] of parsed.searchParams.entries()) {
     const kl = k.toLowerCase();
-    if (kl.startsWith('utm_') || STRIP_PARAM_EXACT.has(kl)) {
+    if (!v || kl.startsWith('utm_') || STRIP_PARAM_EXACT.has(kl)) {
       continue;
     }
     kept.push([k, v]);
   }
   kept.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
   const search = new URLSearchParams(kept).toString();
-  let pathname = parsed.pathname || '/';
+  let pathname = (parsed.pathname || '/').replace(/\/{2,}/g, '/');
   if (pathname.length > 1 && pathname.endsWith('/')) {
     pathname = pathname.slice(0, -1);
   }
-  const port = parsed.port ? `:${parsed.port}` : '';
-  return `${parsed.protocol}//${host}${port}${pathname}${search ? `?${search}` : ''}`;
+  const port = parsed.port && parsed.port !== '80' && parsed.port !== '443' ? `:${parsed.port}` : '';
+  return `https://${host}${port}${pathname}${search ? `?${search}` : ''}`;
 }
 
 export function isDomainBlocked(rawUrl: string, userBlocked: string[] = []): boolean {
@@ -116,4 +136,16 @@ export function isDomainBlocked(rawUrl: string, userBlocked: string[] = []): boo
 
 export function redactInlineSecrets(text: string): string {
   return text.replace(SECRET_RE, '[REDACTED_SECRET]');
+}
+
+export function stableShortHash(input: string): string {
+  // Deterministic 64-bit FNV-1a hex digest (browser-safe without subtleCrypto async overhead)
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193);
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }

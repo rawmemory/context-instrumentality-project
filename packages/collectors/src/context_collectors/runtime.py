@@ -619,6 +619,8 @@ def watch_collectors(
     interval_seconds: float = 30.0,
     max_ticks: int | None = None,
     on_tick: Any = None,
+    fast_tick_fn: Any = None,
+    fast_interval_seconds: float = 3.0,
 ) -> list[list[SyncReport]]:
     """Run collectors in a resilient daemon loop with clean SIGINT/SIGTERM handling."""
     stop = False
@@ -638,6 +640,7 @@ def watch_collectors(
 
     history: list[list[SyncReport]] = []
     ticks = 0
+    fast_step = max(1.0, fast_interval_seconds)
     try:
         while not stop:
             tick_reports = [run_collector(col, sink, checkpoints) for col in collectors]
@@ -647,8 +650,15 @@ def watch_collectors(
                 on_tick(tick_reports)
             if max_ticks is not None and ticks >= max_ticks:
                 break
-            deadline = time.monotonic() + max(0.5, interval_seconds)
+            now_mono = time.monotonic()
+            deadline = now_mono + max(0.5, interval_seconds)
+            next_fast = now_mono + fast_step
             while not stop and time.monotonic() < deadline:
+                cur_mono = time.monotonic()
+                if fast_tick_fn is not None and cur_mono >= next_fast:
+                    with suppress(Exception):
+                        fast_tick_fn()
+                    next_fast = time.monotonic() + fast_step
                 time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
     finally:
         if old_int is not None:

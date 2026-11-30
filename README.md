@@ -4,7 +4,7 @@
 
 # Raw Memory · Personal Raw Data & Evidence-Gated Memory Engine
 
-**Local-first 个人原始数据与证据门控记忆引擎（[`rawmemory.app`](https://rawmemory.app) · [`github.com/rawmemory`](https://github.com/rawmemory)）**：把你在 **AI 会话、剪贴板（`Clip for Agent`）、录音（`Record for Agent`）、浏览器（`Read for Agent`）、聊天（`Chat for Agent`）、窗口焦点（`Focus for Agent`）与加密私密库（`Vault for Agent`）** 中散落的真实数字生活沉淀为不可变 `L0` 原档、`L1` 毫秒级混合 BM25 索引与跨源链接、`L2` 人机共读 Markdown 档案、`Project Profiles` 项目静态档案与 `L3` 双时序决策台账。
+**Local-first 个人原始数据与证据门控记忆引擎（[`rawmemory.app`](https://rawmemory.app) · [`github.com/rawmemory`](https://github.com/rawmemory)）**：把你在 **AI 会话、剪贴板（`Clip for Agent`）、录音（`Record for Agent`）、浏览器（`Read for Agent`）、窗口焦点（`Focus for Agent`）、加密私密库（`Vault for Agent`）以及社区连接器插件（Connector Plugins）** 中散落的真实数字生活沉淀为不可变 `L0` 原档、`L1` 毫秒级混合 BM25 索引与跨源链接、`L2` 人机共读 Markdown 档案、`Project Profiles` 项目静态档案与 `L3` 双时序决策台账。
 
 通过 **Agent-as-Curator** 整理闭环、**公开 Benchmark（LongMemEval / LoCoMo）**、**Reflexive Meta Benchmark（RFC-0003）** 与 **Human-in-the-Loop 本地调试台（`raw-memory-eval workbench`）**，确保**原始数据真实可靠、记忆产出零脑补抗噪音、全程可观测可回溯**。
 
@@ -20,11 +20,11 @@
 详细设计见 **[RFC-0002：Raw Memory & Agent-as-Curator](docs/rfc/0002-hub-v2-agent-curator.md)** 与 **[RFC-0003：Reflexive Meta Memory Benchmark](docs/rfc/0003-meta-memory-benchmark.md)**。
 
 ```text
-X for Agent 采集矩阵
+X for Agent 基础采集矩阵 + 开放社区连接器总线
   ├─ AI Sessions (11 端, No-Echo 防回环)     ├─ Record for Agent (iOS/Watch + SenseVoice 本地转写)
   ├─ Clip for Agent (macOS 剪贴板, PNG 无损)  ├─ Read for Agent (Chrome/Arc/Safari + MV3 扩展)
-  ├─ Focus for Agent (macOS 焦点 / AW 桥接)   ├─ Chat for Agent (WeFlow / WeChat / Telegram 合规导入)
-  └─ Vault for Agent (AES-256-GCM 隔离加密库 → 仅同步脱敏指针回执)
+  ├─ Focus for Agent (macOS 焦点 / AW 桥接)   ├─ Vault for Agent (AES-256-GCM 隔离加密库 → 脱敏回执)
+  └─ Community Connectors (.rmplugin 独立插件进程 → 开放总线 POST /api/v2/events/batch)
                        │
                        ▼
 Raw Memory 引擎: L0 raw/ (不可变原档) + L0.5 blobs/
@@ -42,13 +42,14 @@ Raw Memory 引擎: L0 raw/ (不可变原档) + L0.5 blobs/
 | 渠道 / 模块 | 产品名 | 形态 / 路径 | 状态 | 核心能力 |
 | :--- | :--- | :--- | :---: | :--- |
 | 🧠 后端引擎 | **`Raw Memory`** | [`packages/hub/`](packages/hub/README.md) · `raw-memory` | ✅ 运行中 | L0–L4 存储、混合 BM25+RRF 检索、`Project Profiles`、一问一答证据窗、双时序决策、MCP Server |
+| 🍏 桌面端 | **`Raw Memory.app`** | [`native/RawMemoryApp/`](native/RawMemoryApp/README.md) | ✅ 已落地 | 轻量原生 macOS 菜单栏客户端（中立核心壳 + 0ms 事件驱动焦点停留 + 内嵌 WKWebView 工作台 + `.dmg` 签名打包） |
 | 📊 评测与调试 | **`Raw Memory Eval`** | [`packages/eval/`](benchmarks/README.md) · `raw-memory-eval` | ✅ 运行中 | **LoCoMo / LongMemEval-S / Oracle** 公开基准 + RFC-0003 反身性基准 + Claim 忠实度/Anti-Noise 门禁 + **本地人工裁决调试台** |
 | 🤖 AI 会话 | **`ai_chat` Collector** | [`packages/collectors/.../ai_chat/`](packages/collectors/src/context_collectors/ai_chat/) | ✅ 已落地 | 11 端增量断点续传（Antigravity / Codex / Claude / Cursor / OpenCode 等）+ No-Echo 剥离 + 信号预标注 |
 | 🎙️ 录音 | **[`Record for Agent`](https://github.com/rawmemory/record-for-agent)** | iOS / watchOS + [`audio/`](packages/collectors/src/context_collectors/audio/) | ✅ 已落地 | Watch/iPhone 录音 + 本地 `SenseVoice-Small` / `Silero-VAD` 离线转写 + [`record-for-agent-skill`](https://github.com/rawmemory/record-for-agent-skill) |
 | 📋 剪贴板 | **[`Clip for Agent`](https://github.com/rawmemory/ClipContext)** | macOS App + [`clipcontext.py`](packages/collectors/src/context_collectors/clipcontext.py) | ✅ 已落地 | 无损 PNG 压缩防 TIFF 膨胀 + 正式开发签名 + `org.chromium.source-url` 锚点 + 撤销同步 |
-| 🌐 浏览器 | **`Read for Agent`** | [`browser.py`](packages/collectors/src/context_collectors/browser.py) + [`extensions/browser/`](extensions/browser/README.md) | ✅ 已落地 | Chrome/Arc/Brave/Edge/Safari 无锁增量历史采集 + 敏感域隐私隔离 + MV3 三层停留/Defuddle 扩展 |
-| 🖥️ 窗口焦点 | **`Focus for Agent`** | [`window.py`](packages/collectors/src/context_collectors/window.py) | ✅ 已落地 | 原生 macOS 零依赖前台窗口采集 + ActivityWatch 桥接 + 停留聚类 + 密码管理器/无痕窗口拦截 |
-| 💬 聊天 | **`Chat for Agent`** | [`chat.py`](packages/collectors/src/context_collectors/chat.py) | ✅ 核心已落地 | WeFlow / WeChat / Telegram / CSV 合规导入 + **默认 `local_only` 隐私隔离** + 白名单项目群放行 |
+| 🌐 浏览器 | **`Read for Agent`** | [`browser.py`](packages/collectors/src/context_collectors/browser.py) + [`extensions/browser/`](extensions/browser/README.md) | ✅ 已落地 | Chrome/Arc/Ego Lite/Brave/Edge/Safari/Firefox WAL 无锁增量历史 + 搜索意图 + 书签 + MV3 v0.4.0 Defuddle 扩展 |
+| 🖥️ 窗口焦点 | **`Focus for Agent`** | [`window.py`](packages/collectors/src/context_collectors/window.py) | ✅ 已落地 | 原生 macOS 零依赖前台窗口采集（含长会话定时切片）+ ActivityWatch 桥接 + 密码管理器/无痕窗口拦截 |
+| 🔌 社区连接器 | **`Connector Plugins`** | [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md) · `plugin_manager.py` | ✅ 已落地 | 类似 Magpie 的开放插件协议（`.rmplugin` / URL / 社区目录订阅 + 独立进程与独立权限 + 打包/校验/上传工具链） |
 | 🔐 私密库 | **`Vault for Agent`** | [`packages/vault/`](packages/vault/README.md) · `raw-vault` | ✅ 核心已落地 | 逐条 **AES-256-GCM** 加密 SQLite 孤岛 + `raw-vault run` 零暴露环境变量注入与输出脱敏 + 脱敏回执同步 |
 
 ---
@@ -85,8 +86,13 @@ uv run raw-memory-eval audit-raw
 uv run raw-memory-eval audit-memory
 uv run raw-memory-eval inspect-fidelity
 
-# 5. 启动 Human-in-the-Loop 本地调试台（压缩人工裁决 + 项目档案 + 实时检索调试 + 错题本）
+# 5. 启动 Human-in-the-Loop 本地调试台，或一键安装 macOS 后台常驻服务（Workbench :8765 + 多通道增量同步）
 uv run raw-memory-eval workbench --port 8765
+uv run raw-collectors service install
+uv run raw-collectors readiness
+
+# 6. 构建可交付核心产物（Python Wheel + MV3 扩展包 + Raw Memory.app / DMG + SHA-256 清单）
+uv run python scripts/build_deliverables.py
 
 # 6. 运行公开 Benchmark（LoCoMo / LongMemEval-S）
 uv run raw-memory-eval bench download --suite all
@@ -102,7 +108,7 @@ uv run raw-vault sync-receipts
 
 ## 导航索引
 
-- **架构与协议**：[RFC-0002 (Raw Memory & Agent-as-Curator)](docs/rfc/0002-hub-v2-agent-curator.md) · [RFC-0003 (Reflexive Meta Memory Benchmark)](docs/rfc/0003-meta-memory-benchmark.md) · [RFC-0001](docs/rfc/0001-context-integration.md) · [事件 Schema](schema/context-event.schema.json) · [Roadmap](ROADMAP.md)
+- **架构与协议**：[RFC-0002 (Raw Memory & Agent-as-Curator)](docs/rfc/0002-hub-v2-agent-curator.md) · [RFC-0003 (Reflexive Meta Memory Benchmark)](docs/rfc/0003-meta-memory-benchmark.md) · [RFC-0001](docs/rfc/0001-context-integration.md) · [事件 Schema](schema/context-event.schema.json) · [社区连接器插件 SDK 与发布指南](docs/PLUGIN_SDK.md) · [Roadmap](ROADMAP.md)
 - **评测与基准**：[Benchmark 总览与复现](benchmarks/README.md) · [Curator v2.1 整理规范](skills/context-curator/SKILL.md)
 - **子包与扩展**：[Raw Memory Hub](packages/hub/README.md) · [Vault for Agent](packages/vault/README.md) · [Read for Agent MV3 扩展](extensions/browser/README.md) · [Agent 插件包](plugins/context-hub/README.md) · [通道目录](channels/README.md)
 - **研究工作台**：[研究总索引](docs/research/README.md) · [开源项目精读 (28)](docs/research/projects-digest.md) · [论文与博客精读 (22)](docs/research/papers-blogs-digest.md)

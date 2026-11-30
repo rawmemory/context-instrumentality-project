@@ -1,14 +1,24 @@
-"""Read for Agent — Local Browser History Collector (Chrome / Arc / Brave / Edge / Safari).
+"""Read for Agent — Local Multi-Browser History, Search & Bookmarks Collector.
 
-Safely reads local Chromium (`History`) and Safari (`History.db`) databases via temporary
-snapshot copies (never locking a running browser), filters out auth/OAuth/redirect noise,
-applies privacy tiers to sensitive domains, canonicalizes URLs for cross-channel anchor
-linking with Clip for Agent and AI Chat, and syncs incrementally via per-profile watermarks.
+Safely reads local Chromium-family (`History` + `Bookmarks`), Safari (`History.db`), and
+Firefox/Zen (`places.sqlite`) databases via temporary snapshot copies (never locking a
+running browser):
+  - Multi-browser discovery: Chrome, Arc, Ego Lite / Ego, Brave, Edge, Dia, Comet, Vivaldi,
+    Opera, Chromium, Safari, Firefox, and Zen (plus custom `CONTEXT_BROWSER_PATHS`).
+  - WAL-aware incremental checkpoints: tracks both main SQLite file and `-wal` sidecar so
+    fresh visits written while the browser stays open are captured immediately.
+  - Paged catch-up: drains backlog without getting stuck on `max_events_per_source` limits.
+  - High-intent extraction: filters auth/OAuth/subframe noise, extracts normalized search
+    queries (`kind="search_query"`) from `keyword_search_terms` & search URLs, syncs
+    Chromium bookmarks (`kind="bookmark"`), coalesces rapid duplicate visits, and applies
+    built-in + user-configured domain privacy & blocklist policies.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -17,7 +27,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from context_hub.anchors import canonicalize_url
 from context_hub.models import RawEventIn
@@ -26,6 +36,8 @@ from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
 
 _CHROMIUM_EPOCH_OFFSET_MS = 11_644_473_600_000
 _SAFARI_EPOCH_OFFSET_SEC = 978_307_200.0
+_CHROMIUM_TRANSITION_CORE_MASK = 0xFF
+_CHROMIUM_SUBFRAME_TRANSITIONS = frozenset({3, 4})  # AUTO_SUBFRAME, MANUAL_SUBFRAME
 
 _NOISE_HOST_PREFIXES = (
     "accounts.",
@@ -41,6 +53,7 @@ _NOISE_HOSTS = frozenset(
         "localhost",
         "127.0.0.1",
         "0.0.0.0",
+        "::1",
         "newtab",
         "extensions",
     }
@@ -69,51 +82,196 @@ _SENSITIVE_DOMAIN_SUBSTRINGS = (
     "bankofamerica.com",
     "cmbchina.com",
     "icbc.com.cn",
+    "ccb.com",
+    "abchina.com",
+    "boc.cn",
     "mychart.",
 )
+
+# Search-engine patterns: (host_suffixes, path_prefixes, query_param_names, engine_label)
+_SEARCH_ENGINES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], str], ...] = (
+    (("google.com", "google.com.hk", "google.co.jp"), ("/search",), ("q",), "google"),
+    (("bing.com",), ("/search",), ("q",), "bing"),
+    (("duckduckgo.com",), ("/",), ("q",), "duckduckgo"),
+    (("baidu.com",), ("/s",), ("wd", "word"), "baidu"),
+    (("perplexity.ai",), ("/search",), ("q",), "perplexity"),
+    (("github.com",), ("/search",), ("q",), "github"),
+    (("arxiv.org",), ("/search",), ("query",), "arxiv"),
+    (("youtube.com",), ("/results",), ("search_query",), "youtube"),
+    (("zhihu.com",), ("/search",), ("q",), "zhihu"),
+)
+
+_DEFAULT_BROWSER_CONFIG: dict[str, Any] = {
+    "blocked_domains": [],
+    "local_only_domains": [],
+    "disabled_browsers": [],
+    "sync_bookmarks": True,
+    "sync_search_queries": True,
+    "min_dwell_ms": 5_000,
+}
+
+
+def default_browser_config_path(data_dir: Path | None = None) -> Path:
+    root = Path(data_dir) if data_dir else (Path.home() / ".local" / "share" / "context-hub-v2")
+    return root.expanduser() / "browser_config.json"
+
+
+def load_browser_config(path: Path | None) -> dict[str, Any]:
+    cfg = {
+        "blocked_domains": [],
+        "local_only_domains": [],
+        "disabled_browsers": [],
+        "sync_bookmarks": True,
+        "sync_search_queries": True,
+        "min_dwell_ms": 5_000,
+    }
+    if not path or not path.is_file():
+        return cfg
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            cfg["blocked_domains"] = sorted(
+                {str(x).strip().casefold() for x in (raw.get("blocked_domains") or []) if str(x).strip()}
+            )
+            cfg["local_only_domains"] = sorted(
+                {str(x).strip().casefold() for x in (raw.get("local_only_domains") or []) if str(x).strip()}
+            )
+            cfg["disabled_browsers"] = sorted(
+                {str(x).strip().casefold() for x in (raw.get("disabled_browsers") or []) if str(x).strip()}
+            )
+            if "sync_bookmarks" in raw:
+                cfg["sync_bookmarks"] = bool(raw["sync_bookmarks"])
+            if "sync_search_queries" in raw:
+                cfg["sync_search_queries"] = bool(raw["sync_search_queries"])
+            if "min_dwell_ms" in raw:
+                cfg["min_dwell_ms"] = max(0, int(raw["min_dwell_ms"]))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_browser_config(path: Path, config: dict[str, Any]) -> dict[str, Any]:
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    normalized = {
+        "blocked_domains": sorted(
+            {str(x).strip().casefold() for x in (config.get("blocked_domains") or []) if str(x).strip()}
+        ),
+        "local_only_domains": sorted(
+            {str(x).strip().casefold() for x in (config.get("local_only_domains") or []) if str(x).strip()}
+        ),
+        "disabled_browsers": sorted(
+            {str(x).strip().casefold() for x in (config.get("disabled_browsers") or []) if str(x).strip()}
+        ),
+        "sync_bookmarks": bool(config.get("sync_bookmarks", True)),
+        "sync_search_queries": bool(config.get("sync_search_queries", True)),
+        "min_dwell_ms": max(0, int(config.get("min_dwell_ms", 5_000))),
+    }
+    target.write_text(json.dumps(normalized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return normalized
 
 
 @dataclass(slots=True)
 class BrowserProfileSource:
-    browser: str  # "chrome" | "arc" | "brave" | "edge" | "safari"
-    engine: str  # "chromium" | "safari"
+    browser: str  # "chrome" | "arc" | "ego-lite" | "brave" | "edge" | "dia" | "comet" | "vivaldi" | "opera" | "safari" | "firefox" | "zen"
+    engine: str  # "chromium" | "safari" | "firefox"
     profile: str
     db_path: Path
+    bookmarks_path: Path | None = None
 
     @property
     def source_key(self) -> str:
         return f"browser:{self.browser}:{self.profile}:{self.db_path}"
 
 
-def discover_browser_sources(home: Path | None = None) -> list[BrowserProfileSource]:
-    """Discover readable local Chromium & Safari History SQLite databases."""
-    root = Path(home or Path.home()).expanduser()
-    candidates: list[tuple[str, str, Path]] = [
-        ("chrome", "chromium", root / "Library/Application Support/Google/Chrome"),
-        ("arc", "chromium", root / "Library/Application Support/Arc/User Data"),
-        ("brave", "chromium", root / "Library/Application Support/BraveSoftware/Brave-Browser"),
-        ("edge", "chromium", root / "Library/Application Support/Microsoft Edge"),
-        # Linux paths for cross-platform support
-        ("chrome", "chromium", root / ".config/google-chrome"),
-        ("brave", "chromium", root / ".config/BraveSoftware/Brave-Browser"),
-    ]
-    found: list[BrowserProfileSource] = []
+def _discover_chromium_profiles(base: Path) -> list[Path]:
+    """Return profile directories inside a Chromium user-data root (Default, Profile *, Guest excluded)."""
+    if not base.is_dir():
+        return []
+    dirs: list[Path] = []
+    if (base / "History").is_file():
+        dirs.append(base)
+    default_dir = base / "Default"
+    if default_dir.is_dir():
+        dirs.append(default_dir)
+    for child in sorted(base.glob("Profile *")):
+        if child.is_dir():
+            dirs.append(child)
+    # Deduplicate preserving order
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for d in dirs:
+        try:
+            rp = d.resolve()
+        except OSError:
+            rp = d
+        if rp not in seen:
+            seen.add(rp)
+            unique.append(d)
+    return unique
 
-    for browser, engine, base in candidates:
-        if not base.is_dir():
-            continue
-        profile_dirs = [base / "Default"] + sorted(base.glob("Profile *"))
-        for pdir in profile_dirs:
+
+def discover_browser_sources(
+    home: Path | None = None,
+    extra_paths: list[Path] | None = None,
+) -> list[BrowserProfileSource]:
+    """Discover readable local Chromium-family, Safari, and Firefox/Zen SQLite databases."""
+    root = Path(home or Path.home()).expanduser()
+    chromium_candidates: list[tuple[str, Path]] = [
+        ("chrome", root / "Library/Application Support/Google/Chrome"),
+        ("arc", root / "Library/Application Support/Arc/User Data"),
+        ("ego-lite", root / "Library/Application Support/Citro Labs/ego lite"),
+        ("ego", root / "Library/Application Support/Citro Labs/ego"),
+        ("brave", root / "Library/Application Support/BraveSoftware/Brave-Browser"),
+        ("edge", root / "Library/Application Support/Microsoft Edge"),
+        ("dia", root / "Library/Application Support/Dia/User Data"),
+        ("comet", root / "Library/Application Support/Comet/User Data"),
+        ("vivaldi", root / "Library/Application Support/Vivaldi"),
+        ("opera", root / "Library/Application Support/com.operasoftware.Opera"),
+        ("chromium", root / "Library/Application Support/Chromium"),
+        # Linux paths for cross-platform support
+        ("chrome", root / ".config/google-chrome"),
+        ("brave", root / ".config/BraveSoftware/Brave-Browser"),
+        ("edge", root / ".config/microsoft-edge"),
+        ("vivaldi", root / ".config/vivaldi"),
+        ("chromium", root / ".config/chromium"),
+    ]
+
+    # Optional user-specified Chromium/Firefox/Safari paths via env or arg
+    env_paths = os.environ.get("CONTEXT_BROWSER_PATHS", "").strip()
+    custom_roots: list[Path] = list(extra_paths or [])
+    if env_paths:
+        for raw in env_paths.split(os.pathsep):
+            if raw.strip():
+                custom_roots.append(Path(raw.strip()).expanduser())
+    for cpath in custom_roots:
+        chromium_candidates.append((cpath.name.lower().replace(" ", "-") or "custom", cpath))
+
+    found: list[BrowserProfileSource] = []
+    seen_dbs: set[Path] = set()
+
+    for browser, base in chromium_candidates:
+        for pdir in _discover_chromium_profiles(base):
             db = pdir / "History"
-            if db.is_file():
-                found.append(
-                    BrowserProfileSource(
-                        browser=browser,
-                        engine=engine,
-                        profile=pdir.name,
-                        db_path=db,
-                    )
+            if not db.is_file():
+                continue
+            try:
+                resolved = db.resolve()
+            except OSError:
+                resolved = db
+            if resolved in seen_dbs:
+                continue
+            seen_dbs.add(resolved)
+            bm = pdir / "Bookmarks"
+            found.append(
+                BrowserProfileSource(
+                    browser=browser,
+                    engine="chromium",
+                    profile=pdir.name if pdir != base else "Default",
+                    db_path=db,
+                    bookmarks_path=bm if bm.is_file() else None,
                 )
+            )
 
     safari_db = root / "Library/Safari/History.db"
     if safari_db.is_file():
@@ -125,6 +283,36 @@ def discover_browser_sources(home: Path | None = None) -> list[BrowserProfileSou
                 db_path=safari_db,
             )
         )
+
+    firefox_roots: list[tuple[str, Path]] = [
+        ("firefox", root / "Library/Application Support/Firefox/Profiles"),
+        ("zen", root / "Library/Application Support/zen/Profiles"),
+        ("firefox", root / ".mozilla/firefox"),
+    ]
+    for browser, fbase in firefox_roots:
+        if not fbase.is_dir():
+            continue
+        for pdir in sorted(fbase.iterdir()):
+            if not pdir.is_dir():
+                continue
+            places = pdir / "places.sqlite"
+            if places.is_file():
+                try:
+                    resolved = places.resolve()
+                except OSError:
+                    resolved = places
+                if resolved in seen_dbs:
+                    continue
+                seen_dbs.add(resolved)
+                found.append(
+                    BrowserProfileSource(
+                        browser=browser,
+                        engine="firefox",
+                        profile=pdir.name,
+                        db_path=places,
+                    )
+                )
+
     return found
 
 
@@ -140,20 +328,65 @@ def _safari_sec_to_unix_ms(mac_sec: float) -> int:
     return int((mac_sec + _SAFARI_EPOCH_OFFSET_SEC) * 1000)
 
 
-def _is_noise_url(url: str, title: str) -> bool:
-    parsed = urlparse(url)
+def _firefox_us_to_unix_ms(unix_us: int) -> int:
+    if unix_us <= 0:
+        return 0
+    return unix_us // 1000
+
+
+def _host_matches_rule(host: str, rule: str) -> bool:
+    clean = rule.strip().casefold()
+    if not clean:
+        return False
+    return host == clean or host.endswith("." + clean)
+
+
+def extract_search_query(url: str) -> tuple[str, str] | None:
+    """If `url` is a search-engine results page, return `(engine, query_text)`."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"}:
+        return None
+    host = (parsed.hostname or "").casefold()
+    if host.startswith("www."):
+        host = host[4:]
+    path = (parsed.path or "/").casefold()
+    params = parse_qs(parsed.query)
+    for host_suffixes, paths, keys, engine in _SEARCH_ENGINES:
+        if not any(host == h or host.endswith("." + h) for h in host_suffixes):
+            continue
+        if paths and not any(path == p or path.startswith(p + "/") for p in paths):
+            continue
+        for k in keys:
+            vals = params.get(k)
+            if vals:
+                q = " ".join(vals[0].split()).strip()
+                if len(q) >= 2:
+                    return engine, q[:240]
+    return None
+
+
+def _is_noise_url(url: str, title: str, *, blocked_domains: list[str] | None = None) -> bool:
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return True
     if parsed.scheme not in {"http", "https"}:
         return True
     host = (parsed.hostname or "").casefold()
-    if not host or host in _NOISE_HOSTS:
+    if not host or host in _NOISE_HOSTS or host.endswith(".local"):
         return True
     if any(host.startswith(pref) for pref in _NOISE_HOST_PREFIXES):
+        return True
+    if blocked_domains and any(_host_matches_rule(host, rule) for rule in blocked_domains):
         return True
     path_low = (parsed.path or "").casefold()
     if any(marker in path_low for marker in _NOISE_PATH_MARKERS):
         return True
-    # Drop search-engine SERP bounce clutter unless it has a substantial title
-    if host in {"www.google.com", "google.com", "www.bing.com", "www.baidu.com"} and path_low in {
+    # Drop raw SERP pages from regular page_visit stream (captured separately as search_query)
+    if host in {"www.google.com", "google.com", "www.bing.com", "bing.com", "www.baidu.com", "baidu.com"} and path_low in {
         "/search",
         "/s",
         "/url",
@@ -162,19 +395,39 @@ def _is_noise_url(url: str, title: str) -> bool:
     return not title.strip()
 
 
-def _privacy_for_url(url: str) -> dict[str, Any]:
+def _privacy_for_url(url: str, *, local_only_domains: list[str] | None = None) -> dict[str, Any]:
     low = url.casefold()
     if any(sub in low for sub in _SENSITIVE_DOMAIN_SUBSTRINGS):
         return {"tier": "local_only", "pii_tags": ["sensitive_domain"]}
+    if local_only_domains:
+        host = (urlparse(url).hostname or "").casefold()
+        if host and any(_host_matches_rule(host, rule) for rule in local_only_domains):
+            return {"tier": "local_only", "pii_tags": ["user_local_only_domain"]}
     return {"tier": "shareable", "pii_tags": []}
 
 
-def _snapshot_sqlite_query(
-    db_path: Path,
-    sql: str,
-    params: tuple[Any, ...],
-) -> list[sqlite3.Row]:
-    """Copy SQLite DB (+ WAL/SHM if present) into temp dir and query read-only without locking."""
+def _db_freshness_signature(db_path: Path) -> dict[str, int]:
+    """Combine main DB + WAL sidecar stats so active browser writes are never missed."""
+    st = db_path.stat()
+    wal = Path(f"{db_path}-wal")
+    wal_size = 0
+    wal_mtime = 0
+    if wal.is_file():
+        with suppress(OSError):
+            wst = wal.stat()
+            wal_size = wst.st_size
+            wal_mtime = wst.st_mtime_ns
+    return {
+        "inode": st.st_ino,
+        "file_size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "wal_size": wal_size,
+        "wal_mtime_ns": wal_mtime,
+    }
+
+
+def _snapshot_sqlite_run(db_path: Path, fn: Any) -> Any:
+    """Copy SQLite DB (+ WAL/SHM if present) into temp dir and run callback `fn(conn)` read-only."""
     with tempfile.TemporaryDirectory(prefix="raw-mem-browser-") as td:
         tmp_db = Path(td) / db_path.name
         shutil.copy2(db_path, tmp_db)
@@ -186,13 +439,108 @@ def _snapshot_sqlite_query(
         conn = sqlite3.connect(f"file:{tmp_db}?mode=ro", uri=True, timeout=5)
         conn.row_factory = sqlite3.Row
         try:
-            return conn.execute(sql, params).fetchall()
+            return fn(conn)
         finally:
             conn.close()
 
 
+def _snapshot_sqlite_query(
+    db_path: Path,
+    sql: str,
+    params: tuple[Any, ...],
+) -> list[sqlite3.Row]:
+    return _snapshot_sqlite_run(db_path, lambda conn: conn.execute(sql, params).fetchall())
+
+
+def _parse_chromium_bookmarks(
+    bookmarks_path: Path,
+    *,
+    browser: str,
+    profile: str,
+    device_id: str,
+    blocked_domains: list[str],
+    local_only_domains: list[str],
+    max_bookmarks: int = 500,
+) -> list[RawEventIn]:
+    """Parse Chromium `Bookmarks` JSON into high-intent `kind='bookmark'` RawEventIn records."""
+    raw = json.loads(bookmarks_path.read_text(encoding="utf-8"))
+    roots = raw.get("roots") if isinstance(raw, dict) else None
+    if not isinstance(roots, dict):
+        return []
+
+    items: list[tuple[int, str, str, str, str]] = []  # (t_ms, bm_id, title, url, folder)
+
+    def _walk(node: Any, folder_parts: list[str]) -> None:
+        if not isinstance(node, dict):
+            return
+        ntype = node.get("type")
+        if ntype == "url":
+            url = str(node.get("url") or "").strip()
+            title = str(node.get("name") or "").strip()
+            if not url or _is_noise_url(url, title, blocked_domains=blocked_domains):
+                return
+            try:
+                added_us = int(node.get("date_added") or 0)
+            except (TypeError, ValueError):
+                added_us = 0
+            t_ms = _chromium_us_to_unix_ms(added_us)
+            if t_ms <= 0:
+                t_ms = int(bookmarks_path.stat().st_mtime * 1000)
+            bm_id = str(node.get("guid") or node.get("id") or "")
+            items.append((t_ms, bm_id, title, url, " / ".join(folder_parts)))
+        elif ntype == "folder" or isinstance(node.get("children"), list):
+            name = str(node.get("name") or "").strip()
+            next_parts = [*folder_parts, name] if name else folder_parts
+            for child in node.get("children") or []:
+                _walk(child, next_parts)
+
+    for root_name, root_node in roots.items():
+        if isinstance(root_node, dict):
+            _walk(root_node, [str(root_node.get("name") or root_name)])
+
+    # Keep most recently added bookmarks up to cap
+    items.sort(key=lambda x: x[0], reverse=True)
+    events: list[RawEventIn] = []
+    for t_ms, bm_id, title, url, folder in items[:max_bookmarks]:
+        url_norm = canonicalize_url(url)
+        host = (urlparse(url_norm).hostname or "").casefold()
+        sid = hashlib.sha256(f"bm:{browser}:{profile}:{bm_id or url_norm}:{url_norm}".encode()).hexdigest()[:24]
+        events.append(
+            RawEventIn(
+                source="browser",
+                kind="bookmark",
+                t_start=t_ms,
+                t_end=t_ms,
+                actor="self",
+                device_id=device_id,
+                attention=0.85,
+                content={
+                    "title": title[:240],
+                    "url": url,
+                    "url_norm": url_norm,
+                    "text": f"[Bookmark · {folder}] {title}\n{url_norm}" if folder else f"[Bookmark] {title}\n{url_norm}",
+                    "summary": f"收藏书签：{title} ({host})" + (f" · {folder}" if folder else ""),
+                },
+                context={
+                    "browser": browser,
+                    "profile": profile,
+                    "domain": host,
+                    "folder": folder,
+                    "curation_tier": "auto_curated",
+                },
+                provenance={
+                    "connector": f"read-for-agent/{browser}-bookmarks",
+                    "source_id": sid,
+                    "locator": url_norm,
+                },
+                privacy=_privacy_for_url(url_norm, local_only_domains=local_only_domains),
+            )
+        )
+    return events
+
+
 class BrowserHistoryCollector:
-    """Read for Agent local Chromium/Safari history collector implementing `Collector`."""
+    """Read for Agent local Chromium/Safari/Firefox collector implementing `Collector`."""
 
     name = "browser"
     source = "browser"
@@ -203,19 +551,40 @@ class BrowserHistoryCollector:
         sources: list[BrowserProfileSource] | None = None,
         home: Path | None = None,
         since_days: float = 14.0,
-        min_dwell_ms: int = 5_000,
-        max_events_per_source: int = 500,
+        min_dwell_ms: int | None = None,
+        max_events_per_source: int = 2000,
+        data_dir: Path | None = None,
+        include_bookmarks: bool | None = None,
+        include_searches: bool | None = None,
     ):
         self._explicit_sources = sources
         self._home = home
+        self._data_dir = data_dir
+        self._config_path = default_browser_config_path(data_dir)
+        cfg = load_browser_config(self._config_path)
         self.since_days = since_days
-        self.min_dwell_ms = max(0, min_dwell_ms)
+        self.min_dwell_ms = max(0, min_dwell_ms if min_dwell_ms is not None else int(cfg["min_dwell_ms"]))
         self.max_events_per_source = max(1, max_events_per_source)
+        self.include_bookmarks = (
+            bool(include_bookmarks) if include_bookmarks is not None else bool(cfg["sync_bookmarks"])
+        )
+        self.include_searches = (
+            bool(include_searches) if include_searches is not None else bool(cfg["sync_search_queries"])
+        )
+
+    def _load_policy(self) -> dict[str, Any]:
+        return load_browser_config(self._config_path)
 
     def _sources(self) -> list[BrowserProfileSource]:
         if self._explicit_sources is not None:
             return list(self._explicit_sources)
-        return discover_browser_sources(self._home)
+        cfg = self._load_policy()
+        disabled = set(cfg.get("disabled_browsers") or [])
+        return [
+            src
+            for src in discover_browser_sources(self._home)
+            if src.browser.casefold() not in disabled
+        ]
 
     def doctor(self) -> dict[str, Any]:
         srcs = self._sources()
@@ -224,7 +593,14 @@ class BrowserHistoryCollector:
         for src in srcs:
             ok = False
             err = None
+            mtime_ms = 0
             try:
+                st = src.db_path.stat()
+                mtime_ms = st.st_mtime_ns // 1_000_000
+                wal = Path(f"{src.db_path}-wal")
+                if wal.is_file():
+                    with suppress(OSError):
+                        mtime_ms = max(mtime_ms, wal.stat().st_mtime_ns // 1_000_000)
                 with src.db_path.open("rb") as fh:
                     fh.read(16)
                 ok = True
@@ -237,107 +613,243 @@ class BrowserHistoryCollector:
                     "engine": src.engine,
                     "profile": src.profile,
                     "path": str(src.db_path),
+                    "bookmarks_available": bool(src.bookmarks_path and src.bookmarks_path.is_file()),
+                    "last_modified_ms": mtime_ms,
                     "readable": ok,
                     "error": err,
                 }
             )
+        details.sort(key=lambda d: (not d["readable"], -d["last_modified_ms"]))
+        cfg = self._load_policy()
         return {
             "collector": self.name,
             "source": self.source,
             "available": readable > 0,
             "readable_profiles": readable,
             "profiles": details,
+            "config": cfg,
         }
 
     def _read_chromium(
         self,
         src: BrowserProfileSource,
         since_ms: int,
-    ) -> tuple[list[RawEventIn], int]:
+        *,
+        policy: dict[str, Any],
+    ) -> tuple[list[RawEventIn], int, bool]:
         since_us = max(0, (since_ms + _CHROMIUM_EPOCH_OFFSET_MS) * 1000)
-        sql = """
-            SELECT v.id AS visit_id,
-                   u.url AS url,
-                   u.title AS title,
-                   u.visit_count AS visit_count,
-                   v.visit_time AS visit_time,
-                   COALESCE(v.visit_duration, 0) AS visit_duration_us
-            FROM visits v
-            JOIN urls u ON u.id = v.url
-            WHERE v.visit_time > ?
-            ORDER BY v.visit_time ASC
-            LIMIT ?
-        """
-        rows = _snapshot_sqlite_query(src.db_path, sql, (since_us, self.max_events_per_source * 3))
+        blocked_domains = list(policy.get("blocked_domains") or [])
+        local_only_domains = list(policy.get("local_only_domains") or [])
+
+        def _query(conn: sqlite3.Connection) -> tuple[list[sqlite3.Row], dict[int, str], bool]:
+            visit_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(visits)").fetchall()
+            }
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            has_transition = "transition" in visit_cols
+            has_content_ann = "content_annotations" in tables
+            trans_expr = "COALESCE(v.transition, 0) AS transition" if has_transition else "0 AS transition"
+            if has_content_ann:
+                ann_cols = {
+                    r[1] for r in conn.execute("PRAGMA table_info(content_annotations)").fetchall()
+                }
+                search_expr = (
+                    "COALESCE(ca.search_terms, '') AS ann_search_terms"
+                    if "search_terms" in ann_cols
+                    else "'' AS ann_search_terms"
+                )
+                ann_join = "LEFT JOIN content_annotations ca ON ca.visit_id = v.id"
+            else:
+                search_expr = "'' AS ann_search_terms"
+                ann_join = ""
+
+            sql = f"""
+                SELECT v.id AS visit_id,
+                       u.id AS url_id,
+                       u.url AS url,
+                       u.title AS title,
+                       u.visit_count AS visit_count,
+                       v.visit_time AS visit_time,
+                       COALESCE(v.visit_duration, 0) AS visit_duration_us,
+                       {trans_expr},
+                       {search_expr}
+                FROM visits v
+                JOIN urls u ON u.id = v.url
+                {ann_join}
+                WHERE v.visit_time > ?
+                ORDER BY v.visit_time ASC
+                LIMIT ?
+            """
+            # Fetch in a generous window so filtered bounces/subframes don't starve real visits
+            fetch_limit = max(self.max_events_per_source * 4, 2000) + 1
+            rows = conn.execute(sql, (since_us, fetch_limit)).fetchall()
+            has_more_rows = len(rows) > fetch_limit - 1
+            if has_more_rows:
+                rows = rows[:-1]
+
+            kw_map: dict[int, str] = {}
+            if self.include_searches and "keyword_search_terms" in tables and rows:
+                url_ids = list({int(r["url_id"]) for r in rows})
+                for idx in range(0, len(url_ids), 400):
+                    chunk = url_ids[idx : idx + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    for kr in conn.execute(
+                        f"SELECT url_id, term FROM keyword_search_terms WHERE url_id IN ({ph})",
+                        chunk,
+                    ).fetchall():
+                        term = str(kr["term"] or "").strip()
+                        if term:
+                            kw_map[int(kr["url_id"])] = term
+            return rows, kw_map, has_more_rows
+
+        rows, kw_map, has_more_rows = _snapshot_sqlite_run(src.db_path, _query)
         events: list[RawEventIn] = []
         max_ms = since_ms
         device_id = default_device_id()
+        truncated = False
+
+        # Coalesce rapid repeated visits to identical canonical URL within 2 minutes
+        last_visit_by_url: dict[str, tuple[int, int]] = {}  # url_norm -> (t_start, events_idx)
+        seen_search_keys: set[str] = set()
 
         for r in rows:
             t_start = _chromium_us_to_unix_ms(int(r["visit_time"]))
             if t_start <= 0:
                 continue
             max_ms = max(max_ms, t_start)
+
+            trans_core = int(r["transition"] or 0) & _CHROMIUM_TRANSITION_CORE_MASK
+            if trans_core in _CHROMIUM_SUBFRAME_TRANSITIONS:
+                continue
+
             url = str(r["url"] or "").strip()
             title = str(r["title"] or "").strip()
             dwell_ms = int(r["visit_duration_us"] or 0) // 1000
             visit_count = int(r["visit_count"] or 1)
-            if _is_noise_url(url, title):
+
+            # 1) High-intent search query extraction (before SERP bounce filter drops it)
+            if self.include_searches:
+                parsed_search = extract_search_query(url)
+                kw_term = kw_map.get(int(r["url_id"])) or str(r["ann_search_terms"] or "").strip()
+                query_text = (parsed_search[1] if parsed_search else "") or kw_term
+                engine = parsed_search[0] if parsed_search else (urlparse(url).hostname or "search")
+                if query_text and len(query_text) >= 2:
+                    day_bucket = t_start // 86_400_000
+                    skey = f"{engine}:{query_text.casefold()}:{day_bucket}"
+                    if skey not in seen_search_keys:
+                        seen_search_keys.add(skey)
+                        url_norm = canonicalize_url(url)
+                        sid = hashlib.sha256(
+                            f"search:{src.browser}:{src.profile}:{skey}".encode()
+                        ).hexdigest()[:24]
+                        events.append(
+                            RawEventIn(
+                                source="browser",
+                                kind="search_query",
+                                t_start=t_start,
+                                t_end=t_start + max(0, min(dwell_ms, 600_000)),
+                                actor="self",
+                                device_id=device_id,
+                                attention=0.65,
+                                content={
+                                    "title": f"搜索：{query_text}"[:240],
+                                    "url": url,
+                                    "url_norm": url_norm,
+                                    "text": f"[{engine}] {query_text}",
+                                    "summary": f"在 {engine} 搜索：{query_text}",
+                                },
+                                context={
+                                    "browser": src.browser,
+                                    "profile": src.profile,
+                                    "search_engine": engine,
+                                    "search_query": query_text,
+                                    "curation_tier": "auto_curated",
+                                },
+                                provenance={
+                                    "connector": f"read-for-agent/{src.browser}-search",
+                                    "source_id": sid,
+                                    "locator": url_norm,
+                                },
+                                privacy=_privacy_for_url(url_norm, local_only_domains=local_only_domains),
+                            )
+                        )
+
+            if _is_noise_url(url, title, blocked_domains=blocked_domains):
                 continue
             # Filter sub-threshold bounce hops unless revisited repeatedly
             if dwell_ms > 0 and dwell_ms < self.min_dwell_ms and visit_count < 3:
                 continue
 
             url_norm = canonicalize_url(url)
+            prev = last_visit_by_url.get(url_norm)
+            if prev is not None and (t_start - prev[0]) <= 120_000:
+                prev_ev = events[prev[1]]
+                merged_dwell = int(prev_ev.context.get("dwell_ms") or 0) + max(0, dwell_ms)
+                prev_ev.t_end = max(prev_ev.t_end or prev_ev.t_start, t_start + max(0, min(dwell_ms, 3_600_000)))
+                prev_ev.context["dwell_ms"] = merged_dwell
+                if merged_dwell >= 30_000:
+                    prev_ev.context["curation_tier"] = "auto_curated"
+                continue
+
             host = (urlparse(url_norm).hostname or "").casefold()
             attention = min(1.0, round(0.35 + min(dwell_ms, 180_000) / 300_000 + min(visit_count, 5) * 0.05, 3))
             source_id = hashlib.sha256(
                 f"{src.browser}:{src.profile}:{r['visit_id']}:{url_norm}".encode()
             ).hexdigest()[:24]
             summary = f"{title} ({host})" + (f" · dwell {dwell_ms // 1000}s" if dwell_ms >= 1000 else "")
-            events.append(
-                RawEventIn(
-                    source="browser",
-                    kind="page_visit",
-                    t_start=t_start,
-                    t_end=t_start + max(0, min(dwell_ms, 3_600_000)),
-                    actor="self",
-                    device_id=device_id,
-                    attention=attention,
-                    content={
-                        "title": title[:240],
-                        "url": url,
-                        "url_norm": url_norm,
-                        "text": f"{title}\n{url_norm}",
-                        "summary": summary,
-                    },
-                    context={
-                        "browser": src.browser,
-                        "profile": src.profile,
-                        "domain": host,
-                        "dwell_ms": dwell_ms,
-                        "visit_count": visit_count,
-                        "curation_tier": "auto_curated" if dwell_ms >= 30_000 else "raw_history",
-                    },
-                    provenance={
-                        "connector": f"read-for-agent/{src.browser}",
-                        "source_id": source_id,
-                        "locator": url_norm,
-                    },
-                    privacy=_privacy_for_url(url_norm),
-                )
+            ev = RawEventIn(
+                source="browser",
+                kind="page_visit",
+                t_start=t_start,
+                t_end=t_start + max(0, min(dwell_ms, 3_600_000)),
+                actor="self",
+                device_id=device_id,
+                attention=attention,
+                content={
+                    "title": title[:240],
+                    "url": url,
+                    "url_norm": url_norm,
+                    "text": f"{title}\n{url_norm}",
+                    "summary": summary,
+                },
+                context={
+                    "browser": src.browser,
+                    "profile": src.profile,
+                    "domain": host,
+                    "dwell_ms": dwell_ms,
+                    "visit_count": visit_count,
+                    "curation_tier": "auto_curated" if dwell_ms >= 30_000 else "raw_history",
+                },
+                provenance={
+                    "connector": f"read-for-agent/{src.browser}",
+                    "source_id": source_id,
+                    "locator": url_norm,
+                },
+                privacy=_privacy_for_url(url_norm, local_only_domains=local_only_domains),
             )
+            last_visit_by_url[url_norm] = (t_start, len(events))
+            events.append(ev)
             if len(events) >= self.max_events_per_source:
+                truncated = True
                 break
 
-        return events, max_ms
+        return events, max_ms, (truncated or has_more_rows)
 
     def _read_safari(
         self,
         src: BrowserProfileSource,
         since_ms: int,
-    ) -> tuple[list[RawEventIn], int]:
+        *,
+        policy: dict[str, Any],
+    ) -> tuple[list[RawEventIn], int, bool]:
         since_mac_sec = max(0.0, (since_ms / 1000.0) - _SAFARI_EPOCH_OFFSET_SEC)
+        blocked_domains = list(policy.get("blocked_domains") or [])
+        local_only_domains = list(policy.get("local_only_domains") or [])
         sql = """
             SELECT v.id AS visit_id,
                    i.url AS url,
@@ -350,12 +862,16 @@ class BrowserHistoryCollector:
             ORDER BY v.visit_time ASC
             LIMIT ?
         """
-        rows = _snapshot_sqlite_query(
-            src.db_path, sql, (since_mac_sec, self.max_events_per_source * 3)
-        )
+        fetch_limit = self.max_events_per_source * 3 + 1
+        rows = _snapshot_sqlite_query(src.db_path, sql, (since_mac_sec, fetch_limit))
+        has_more_rows = len(rows) > fetch_limit - 1
+        if has_more_rows:
+            rows = rows[:-1]
+
         events: list[RawEventIn] = []
         max_ms = since_ms
         device_id = default_device_id()
+        truncated = False
 
         for r in rows:
             t_start = _safari_sec_to_unix_ms(float(r["visit_time"] or 0.0))
@@ -365,7 +881,7 @@ class BrowserHistoryCollector:
             url = str(r["url"] or "").strip()
             title = str(r["title"] or "").strip()
             visit_count = int(r["visit_count"] or 1)
-            if _is_noise_url(url, title):
+            if _is_noise_url(url, title, blocked_domains=blocked_domains):
                 continue
 
             url_norm = canonicalize_url(url)
@@ -401,69 +917,255 @@ class BrowserHistoryCollector:
                         "source_id": source_id,
                         "locator": url_norm,
                     },
-                    privacy=_privacy_for_url(url_norm),
+                    privacy=_privacy_for_url(url_norm, local_only_domains=local_only_domains),
                 )
             )
             if len(events) >= self.max_events_per_source:
+                truncated = True
                 break
 
-        return events, max_ms
+        return events, max_ms, (truncated or has_more_rows)
+
+    def _read_firefox(
+        self,
+        src: BrowserProfileSource,
+        since_ms: int,
+        *,
+        policy: dict[str, Any],
+    ) -> tuple[list[RawEventIn], int, bool]:
+        since_us = max(0, since_ms * 1000)
+        blocked_domains = list(policy.get("blocked_domains") or [])
+        local_only_domains = list(policy.get("local_only_domains") or [])
+        sql = """
+            SELECT v.id AS visit_id,
+                   p.url AS url,
+                   COALESCE(p.title, '') AS title,
+                   COALESCE(p.visit_count, 1) AS visit_count,
+                   v.visit_date AS visit_date
+            FROM moz_historyvisits v
+            JOIN moz_places p ON p.id = v.place_id
+            WHERE v.visit_date > ?
+            ORDER BY v.visit_date ASC
+            LIMIT ?
+        """
+        fetch_limit = self.max_events_per_source * 3 + 1
+        rows = _snapshot_sqlite_query(src.db_path, sql, (since_us, fetch_limit))
+        has_more_rows = len(rows) > fetch_limit - 1
+        if has_more_rows:
+            rows = rows[:-1]
+
+        events: list[RawEventIn] = []
+        max_ms = since_ms
+        device_id = default_device_id()
+        truncated = False
+
+        for r in rows:
+            t_start = _firefox_us_to_unix_ms(int(r["visit_date"] or 0))
+            if t_start <= 0:
+                continue
+            max_ms = max(max_ms, t_start)
+            url = str(r["url"] or "").strip()
+            title = str(r["title"] or "").strip()
+            visit_count = int(r["visit_count"] or 1)
+            if _is_noise_url(url, title, blocked_domains=blocked_domains):
+                continue
+
+            url_norm = canonicalize_url(url)
+            host = (urlparse(url_norm).hostname or "").casefold()
+            source_id = hashlib.sha256(
+                f"{src.browser}:{src.profile}:{r['visit_id']}:{url_norm}".encode()
+            ).hexdigest()[:24]
+            events.append(
+                RawEventIn(
+                    source="browser",
+                    kind="page_visit",
+                    t_start=t_start,
+                    t_end=t_start,
+                    actor="self",
+                    device_id=device_id,
+                    attention=min(1.0, round(0.4 + min(visit_count, 5) * 0.06, 3)),
+                    content={
+                        "title": title[:240],
+                        "url": url,
+                        "url_norm": url_norm,
+                        "text": f"{title}\n{url_norm}",
+                        "summary": f"{title} ({host})",
+                    },
+                    context={
+                        "browser": src.browser,
+                        "profile": src.profile,
+                        "domain": host,
+                        "visit_count": visit_count,
+                        "curation_tier": "raw_history",
+                    },
+                    provenance={
+                        "connector": f"read-for-agent/{src.browser}",
+                        "source_id": source_id,
+                        "locator": url_norm,
+                    },
+                    privacy=_privacy_for_url(url_norm, local_only_domains=local_only_domains),
+                )
+            )
+            if len(events) >= self.max_events_per_source:
+                truncated = True
+                break
+
+        return events, max_ms, (truncated or has_more_rows)
+
+    def _sync_bookmarks(
+        self,
+        src: BrowserProfileSource,
+        sink: HubSink,
+        checkpoints: CheckpointBackend,
+        report: SyncReport,
+        *,
+        policy: dict[str, Any],
+    ) -> None:
+        if not self.include_bookmarks or not src.bookmarks_path or not src.bookmarks_path.is_file():
+            return
+        try:
+            bst = src.bookmarks_path.stat()
+        except OSError:
+            return
+        bm_key = f"browser_bookmarks:{src.browser}:{src.profile}:{src.bookmarks_path}"
+        cp = checkpoints.get(self.name, bm_key)
+        if (
+            cp
+            and cp.get("inode") == bst.st_ino
+            and cp.get("file_size") == bst.st_size
+            and cp.get("mtime_ns") == bst.st_mtime_ns
+        ):
+            return
+        try:
+            bm_events = _parse_chromium_bookmarks(
+                src.bookmarks_path,
+                browser=src.browser,
+                profile=src.profile,
+                device_id=default_device_id(),
+                blocked_domains=list(policy.get("blocked_domains") or []),
+                local_only_domains=list(policy.get("local_only_domains") or []),
+            )
+        except (OSError, ValueError) as exc:
+            report.skipped_errors += 1
+            report.errors.append(f"{src.browser}:{src.profile}:bookmarks: {exc}")
+            return
+        if bm_events:
+            res = sink.emit_batch(self.name, bm_events)
+            report.events_emitted += len(bm_events)
+            report.created += res.get("created", 0)
+            report.existing += res.get("existing", 0)
+            report.spooled += res.get("spooled", 0)
+        checkpoints.put(
+            self.name,
+            bm_key,
+            inode=bst.st_ino,
+            file_size=bst.st_size,
+            mtime_ns=bst.st_mtime_ns,
+            cursor={"bookmarks": len(bm_events)},
+        )
 
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport:
         report = SyncReport(collector=self.name, source=self.source)
         default_since_ms = int((time.time() - self.since_days * 86_400.0) * 1000)
         latest_watermark_ms = 0
+        policy = self._load_policy()
+        config_sig = hashlib.sha1(
+            json.dumps(policy, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:12]
 
         for src in self._sources():
             report.sources_scanned += 1
             try:
-                st = src.db_path.stat()
+                sig = _db_freshness_signature(src.db_path)
             except OSError as exc:
                 report.skipped_errors += 1
                 report.errors.append(f"{src.browser}:{src.profile}: {exc}")
                 continue
 
             cp = checkpoints.get(self.name, src.source_key)
-            if cp and cp.get("inode") == st.st_ino and cp.get("file_size") == st.st_size and cp.get("mtime_ns") == st.st_mtime_ns:
-                report.sources_unchanged += 1
-                continue
-
             cursor = (cp or {}).get("cursor") or {}
-            since_ms = int(cursor.get("last_visit_ms") or default_since_ms)
-            try:
-                if src.engine == "chromium":
-                    events, max_ms = self._read_chromium(src, since_ms)
-                else:
-                    events, max_ms = self._read_safari(src, since_ms)
-            except (OSError, sqlite3.Error) as exc:
-                # e.g. macOS Full Disk Access not granted for Safari/History.db
-                report.skipped_errors += 1
-                report.errors.append(f"{src.browser}:{src.profile}: {exc}")
+            has_backlog = bool(cursor.get("has_more"))
+            unchanged = (
+                cp is not None
+                and not has_backlog
+                and cp.get("inode") == sig["inode"]
+                and cp.get("file_size") == sig["file_size"]
+                and cp.get("mtime_ns") == sig["mtime_ns"]
+                and int(cursor.get("wal_size") or 0) == sig["wal_size"]
+                and int(cursor.get("wal_mtime_ns") or 0) == sig["wal_mtime_ns"]
+                and str(cursor.get("config_sig") or config_sig) == config_sig
+            )
+            if unchanged:
+                report.sources_unchanged += 1
+                self._sync_bookmarks(src, sink, checkpoints, report, policy=policy)
                 continue
 
-            if events:
-                res = sink.emit_batch(self.name, events)
-                report.events_emitted += len(events)
-                report.created += res.get("created", 0)
-                report.existing += res.get("existing", 0)
-                report.spooled += res.get("spooled", 0)
+            since_ms = int(cursor.get("last_visit_ms") or default_since_ms)
+            # Drain up to 4 pages in one sync pass so large histories catch up cleanly
+            pages_run = 0
+            has_more = True
+            cur_since = since_ms
+            profile_failed = False
 
-            latest_watermark_ms = max(latest_watermark_ms, max_ms)
+            while has_more and pages_run < 4:
+                pages_run += 1
+                try:
+                    if src.engine == "chromium":
+                        events, max_ms, has_more = self._read_chromium(src, cur_since, policy=policy)
+                    elif src.engine == "firefox":
+                        events, max_ms, has_more = self._read_firefox(src, cur_since, policy=policy)
+                    else:
+                        events, max_ms, has_more = self._read_safari(src, cur_since, policy=policy)
+                except (OSError, sqlite3.Error) as exc:
+                    # e.g. macOS Full Disk Access not granted for Safari/History.db
+                    report.skipped_errors += 1
+                    report.errors.append(f"{src.browser}:{src.profile}: {exc}")
+                    profile_failed = True
+                    break
+
+                if events:
+                    res = sink.emit_batch(self.name, events)
+                    report.events_emitted += len(events)
+                    report.created += res.get("created", 0)
+                    report.existing += res.get("existing", 0)
+                    report.spooled += res.get("spooled", 0)
+
+                if max_ms <= cur_since:
+                    has_more = False
+                    break
+                cur_since = max_ms
+
+            if profile_failed:
+                continue
+
+            latest_watermark_ms = max(latest_watermark_ms, cur_since)
             checkpoints.put(
                 self.name,
                 src.source_key,
-                inode=st.st_ino,
-                file_size=st.st_size,
-                mtime_ns=st.st_mtime_ns,
-                cursor={"last_visit_ms": max_ms},
+                inode=sig["inode"],
+                file_size=sig["file_size"],
+                mtime_ns=sig["mtime_ns"],
+                cursor={
+                    "last_visit_ms": cur_since,
+                    "wal_size": sig["wal_size"],
+                    "wal_mtime_ns": sig["wal_mtime_ns"],
+                    "has_more": has_more,
+                    "config_sig": config_sig,
+                },
             )
+            self._sync_bookmarks(src, sink, checkpoints, report, policy=policy)
 
         if latest_watermark_ms > 0:
             report.watermark = str(latest_watermark_ms)
         if report.sources_scanned == 0:
             report.status = "unconfigured"
-            report.message = "No Chromium or Safari History DB found"
-        elif report.skipped_errors > 0 and report.created == 0 and report.existing == 0 and report.sources_unchanged == 0:
+            report.message = "No Chromium, Safari, or Firefox History DB found"
+        elif (
+            report.skipped_errors > 0
+            and report.created == 0
+            and report.existing == 0
+            and report.sources_unchanged == 0
+        ):
             report.status = "degraded"
             report.message = "; ".join(report.errors[:3])
         return report

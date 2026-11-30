@@ -1,4 +1,4 @@
-"""CLI for Context Hub v2 Channel Collectors (`doctor`, `sync`, `watch`, `import-chat`)."""
+"""CLI for Context Hub v2 Channel Collectors (`doctor`, `sync`, `watch`, `import-chat`, `import-im`, `service`, `readiness`)."""
 
 from __future__ import annotations
 
@@ -22,9 +22,14 @@ from .audio import (
     probe_cloud_endpoints,
 )
 from .browser import BrowserHistoryCollector
-from .chat import ChatInboxCollector, load_chat_allowlist, parse_chat_export_file
+from .chat import (
+    ChatInboxCollector,
+    default_chat_inbox_dir,
+    load_chat_allowlist,
+    parse_chat_export_file,
+    parse_pasted_chat_text,
+)
 from .clipcontext import ClipContextCollector
-from .lark_im import LarkIMCollector
 from .registry import list_channel_specs
 from .runtime import (
     CheckpointBackend,
@@ -37,18 +42,40 @@ from .runtime import (
     run_collector,
     watch_collectors,
 )
+from .service import (
+    DEFAULT_WATCH_COLLECTORS,
+    build_readiness_report,
+    install_macos_services,
+    macos_services_status,
+    uninstall_macos_services,
+)
 from .window import WindowFocusCollector
 
-ALL_COLLECTOR_CHOICES = (
-    "all",
+SINGLE_COLLECTOR_NAMES = (
     "ai_chat",
     "clipcontext",
     "audio",
     "browser",
     "window",
     "chat",
-    "lark_im",
 )
+ALL_COLLECTOR_CHOICES = ("all", *SINGLE_COLLECTOR_NAMES)
+
+
+def _parse_collector_selection(selected: str) -> list[str]:
+    """Parse `'all'`, a single collector name, or a comma-separated list like `'browser,clipcontext,window'`."""
+    raw = [tok.strip() for tok in str(selected or "all").split(",") if tok.strip()]
+    if not raw or "all" in raw:
+        return list(SINGLE_COLLECTOR_NAMES)
+    out: list[str] = []
+    for tok in raw:
+        if tok not in SINGLE_COLLECTOR_NAMES:
+            raise ValueError(
+                f"Unknown collector: {tok!r} (valid: {', '.join(ALL_COLLECTOR_CHOICES)})"
+            )
+        if tok not in out:
+            out.append(tok)
+    return out
 
 
 def _build_collectors(
@@ -59,6 +86,7 @@ def _build_collectors(
     max_files_per_provider: int | None = None,
     data_dir: Path | None = None,
 ) -> list[Collector]:
+    names = _parse_collector_selection(selected)
     mapping: dict[str, Collector] = {
         "ai_chat": AIChatCollector(
             max_files_per_provider=max_files_per_provider,
@@ -66,16 +94,14 @@ def _build_collectors(
         ),
         "clipcontext": ClipContextCollector(),
         "audio": AudioCollector(asr_mode=asr_mode),
-        "browser": BrowserHistoryCollector(since_days=since_days if since_days is not None else 14.0),
+        "browser": BrowserHistoryCollector(
+            since_days=since_days if since_days is not None else 14.0,
+            data_dir=data_dir,
+        ),
         "window": WindowFocusCollector(),
         "chat": ChatInboxCollector(data_dir=data_dir),
-        "lark_im": LarkIMCollector(data_dir=data_dir),
     }
-    if selected == "all":
-        return list(mapping.values())
-    if selected not in mapping:
-        raise ValueError(f"Unknown collector: {selected}")
-    return [mapping[selected]]
+    return [mapping[name] for name in names]
 
 
 def _build_sink_and_checkpoints(args: argparse.Namespace) -> tuple[HubSink, CheckpointBackend]:
@@ -102,7 +128,7 @@ def _build_sink_and_checkpoints(args: argparse.Namespace) -> tuple[HubSink, Chec
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="context-collectors",
-        description="Context Hub v2 resilient multi-channel collectors",
+        description="Context Hub v2 resilient multi-channel core collectors",
     )
     parser.add_argument(
         "--data-dir",
@@ -116,10 +142,14 @@ def main(argv: list[str] | None = None) -> int:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("channels", help="List all active, ready, and reserved Raw Memory channel slots")
+    sub.add_parser("channels", help="List all built-in Raw Memory core channel slots")
 
-    doc_p = sub.add_parser("doctor", help="Inspect local channel availability & health without mutating state")
-    doc_p.add_argument("--collector", default="all", choices=ALL_COLLECTOR_CHOICES)
+    doc_p = sub.add_parser("doctor", help="Inspect local core channel availability & health without mutating state")
+    doc_p.add_argument(
+        "--collector",
+        default="all",
+        help="Collector name, comma-separated list (e.g. browser,clipcontext,window), or 'all'",
+    )
     doc_p.add_argument(
         "--since-days",
         type=float,
@@ -134,7 +164,11 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     sync_p = sub.add_parser("sync", help="Run one incremental checkpointed sync pass")
-    sync_p.add_argument("--collector", default="all", choices=ALL_COLLECTOR_CHOICES)
+    sync_p.add_argument(
+        "--collector",
+        default="all",
+        help="Collector name, comma-separated list (e.g. browser,clipcontext,window), or 'all'",
+    )
     sync_p.add_argument("--asr-mode", default="auto", choices=("auto", "sensevoice", "existing_only"))
     sync_p.add_argument(
         "--since-days",
@@ -150,7 +184,11 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     watch_p = sub.add_parser("watch", help="Run resilient continuous background collector loop")
-    watch_p.add_argument("--collector", default="all", choices=ALL_COLLECTOR_CHOICES)
+    watch_p.add_argument(
+        "--collector",
+        default="all",
+        help="Collector name, comma-separated list (e.g. browser,clipcontext,window), or 'all'",
+    )
     watch_p.add_argument("--asr-mode", default="auto", choices=("auto", "sensevoice", "existing_only"))
     watch_p.add_argument("--interval", type=float, default=30.0, help="Polling interval in seconds")
     watch_p.add_argument("--max-ticks", type=int, default=None, help="Optional tick limit for testing")
@@ -186,9 +224,9 @@ def main(argv: list[str] | None = None) -> int:
 
     wd_p = sub.add_parser(
         "pull-webdav",
-        help="Incrementally pull .ctxaudio.zip packets from WebDAV (e.g. Nutstore/坚果云 or NAS) into inbox/audio",
+        help="Incrementally pull .ctxaudio.zip packets from WebDAV (e.g. Nutstore or NAS) into inbox/audio",
     )
-    wd_p.add_argument("--url", required=True, help="WebDAV folder URL (e.g. https://dav.jianguoyun.com/dav/RecordForAgent/)")
+    wd_p.add_argument("--url", required=True, help="WebDAV folder URL")
     wd_p.add_argument("--username", required=True)
     wd_p.add_argument("--password", required=True)
     wd_p.add_argument("--use-proxy", action="store_true")
@@ -200,7 +238,10 @@ def main(argv: list[str] | None = None) -> int:
     gd_p.add_argument("--folder-id", required=True, help="Google Drive folder ID")
     gd_p.add_argument("--access-token", required=True, help="Google OAuth access token")
 
-    imp_p = sub.add_parser("import-chat", help="Import exported AI chat files (ChatGPT, Claude Web, Gemini, Codex, Claude, DeepSeek, Antigravity)")
+    imp_p = sub.add_parser(
+        "import-chat",
+        help="Import exported AI chat files (ChatGPT, Claude Web, Gemini, Codex, Claude, DeepSeek, Antigravity)",
+    )
     imp_p.add_argument(
         "--source",
         required=True,
@@ -211,21 +252,70 @@ def main(argv: list[str] | None = None) -> int:
 
     im_p = sub.add_parser(
         "import-im",
-        help="Import WeFlow / WeChat / Telegram / CSV IM exports (privacy defaults to local_only unless allowlisted)",
+        help="Import local chat export archives (JSON/JSONL/CSV/TXT/HTML/ZIP; defaults to local_only)",
     )
-    im_p.add_argument(
-        "--platform",
-        default="auto",
-        choices=("auto", "wechat", "telegram", "slack", "lark"),
-    )
+    im_p.add_argument("--platform", default="auto", help="Optional platform namespace hint (default: auto)")
     im_p.add_argument("--allowlist", type=Path, default=None, help="Optional chat_allowlist.json path")
     im_p.add_argument("--project", default=None, help="Optional explicit project slug")
     im_p.add_argument("files", nargs="+", type=Path)
 
+    paste_p = sub.add_parser(
+        "paste-chat",
+        help="Import a copied chat thread from --text, --file, or stdin (defaults to local_only)",
+    )
+    paste_p.add_argument("--session-name", default=None, help="Optional chat/group title override")
+    paste_p.add_argument("--project", default=None, help="Optional project slug")
+    paste_p.add_argument("--allowlist", type=Path, default=None, help="Optional chat_allowlist.json path")
+    paste_p.add_argument("--text", default=None, help="Direct pasted chat text (otherwise reads --file or stdin)")
+    paste_p.add_argument("--file", type=Path, default=None, help="Optional UTF-8 text file containing copied messages")
+
+    svc_p = sub.add_parser(
+        "service",
+        help="Manage macOS LaunchAgents for always-on Workbench (:8765) and core background collectors",
+    )
+    svc_p.add_argument("action", choices=("install", "uninstall", "status"))
+    svc_p.add_argument(
+        "--collectors",
+        default=DEFAULT_WATCH_COLLECTORS,
+        help=f"Comma-separated core collectors for background watch (default: {DEFAULT_WATCH_COLLECTORS})",
+    )
+    svc_p.add_argument("--interval", type=float, default=60.0, help="Watch polling interval in seconds")
+    svc_p.add_argument("--port", type=int, default=8765, help="Local Workbench HTTP port")
+    svc_p.add_argument("--no-load", action="store_true", help="Write/remove plist files without calling launchctl")
+
+    ready_p = sub.add_parser(
+        "readiness",
+        help="Emit full core channel, installed connector plugin, Hub inventory, and service readiness report",
+    )
+    ready_p.add_argument("--port", type=int, default=8765, help="Local Workbench HTTP port to probe")
+
     args = parser.parse_args(argv)
+    resolved_data_dir = Path(args.data_dir).expanduser() if args.data_dir else default_data_dir()
 
     if args.command == "channels":
         print(json.dumps({"channels": list_channel_specs()}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "service":
+        if args.action == "install":
+            _parse_collector_selection(args.collectors)
+            out = install_macos_services(
+                data_dir=resolved_data_dir,
+                collectors=args.collectors,
+                interval=args.interval,
+                workbench_port=args.port,
+                load=not args.no_load,
+            )
+        elif args.action == "uninstall":
+            out = uninstall_macos_services(unload=not args.no_load)
+        else:
+            out = macos_services_status(workbench_port=args.port)
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "readiness":
+        rep = build_readiness_report(data_dir=resolved_data_dir, workbench_port=args.port)
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "download-asr-models":
@@ -250,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
             args.collector,
             since_days=args.since_days,
             max_files_per_provider=args.max_files,
-            data_dir=Path(args.data_dir) if args.data_dir else None,
+            data_dir=resolved_data_dir,
         )
         out = {"collectors": [c.doctor() for c in cols]}
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -285,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
             asr_mode=args.asr_mode,
             since_days=args.since_days,
             max_files_per_provider=args.max_files,
-            data_dir=Path(args.data_dir) if args.data_dir else None,
+            data_dir=resolved_data_dir,
         )
         reports = [run_collector(c, sink, checkpoints).to_dict() for c in cols]
         print(json.dumps({"reports": reports}, ensure_ascii=False, indent=2))
@@ -297,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
             asr_mode=args.asr_mode,
             since_days=args.since_days,
             max_files_per_provider=args.max_files,
-            data_dir=Path(args.data_dir) if args.data_dir else None,
+            data_dir=resolved_data_dir,
         )
 
         def _on_tick(tick_reports: list[Any]) -> None:
@@ -335,7 +425,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if totals["errors"] else 0
 
     if args.command == "import-im":
-        allowlist = load_chat_allowlist(args.allowlist)
+        al_path = args.allowlist or (default_chat_inbox_dir(resolved_data_dir) / "chat_allowlist.json")
+        allowlist = load_chat_allowlist(al_path)
         totals = {"files": 0, "events": 0, "created": 0, "existing": 0, "spooled": 0, "errors": 0}
         for path in args.files:
             try:
@@ -356,6 +447,37 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[import-im] skipped {path}: {exc}", file=sys.stderr)
         print(json.dumps(totals, ensure_ascii=False, indent=2))
         return 1 if totals["errors"] else 0
+
+    if args.command == "paste-chat":
+        al_path = args.allowlist or (default_chat_inbox_dir(resolved_data_dir) / "chat_allowlist.json")
+        allowlist = load_chat_allowlist(al_path)
+        if args.text is not None:
+            raw_text = args.text
+        elif args.file is not None:
+            raw_text = args.file.read_text(encoding="utf-8-sig")
+        else:
+            raw_text = sys.stdin.read()
+        events = parse_pasted_chat_text(
+            raw_text,
+            session_name=args.session_name,
+            allowlist=allowlist,
+            project=args.project,
+        )
+        res = sink.emit_batch("paste-chat", events) if events else {"created": 0, "existing": 0, "spooled": 0}
+        print(
+            json.dumps(
+                {
+                    "parsed": len(events),
+                    "created": res.get("created", 0),
+                    "existing": res.get("existing", 0),
+                    "spooled": res.get("spooled", 0),
+                    "privacy_default": "local_only",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
 
     return 0
 

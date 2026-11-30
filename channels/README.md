@@ -1,13 +1,22 @@
-# Channels · `X for Agent` 采集通道总览
+# Channels · `X for Agent` 基础采集通道与社区连接器
+
+Raw Memory 将数据源严格划分为两层：
+
+## 1. 核心内置基础通道（完全平台中立）
 
 | 渠道 | 产品名 | 核心实现 | 状态 |
 | :--- | :--- | :--- | :---: |
 | 🤖 AI 对话历史 | `ai_chat` Collector | [`packages/collectors/src/context_collectors/ai_chat/`](../packages/collectors/src/context_collectors/ai_chat/) | ✅ 已落地（11 端 + No-Echo） |
 | 🎙️ 语音录音 | **[`Record for Agent`](https://github.com/rawmemory/record-for-agent)** | [`packages/collectors/src/context_collectors/audio/`](../packages/collectors/src/context_collectors/audio/) | ✅ 已落地（本地 SenseVoice ASR） |
 | 📋 剪贴板 | **[`Clip for Agent`](https://github.com/rawmemory/ClipContext)** | [`packages/collectors/src/context_collectors/clipcontext.py`](../packages/collectors/src/context_collectors/clipcontext.py) | ✅ 已落地（PNG 压缩 + 来源 URL） |
-| 🌐 浏览器阅读 | **`Read for Agent`** | [`browser.py`](../packages/collectors/src/context_collectors/browser.py) · [`extensions/browser/`](../extensions/browser/) | ✅ 已落地（无锁历史 + MV3 扩展） |
-| 🖥️ 窗口焦点 | **`Focus for Agent`** | [`window.py`](../packages/collectors/src/context_collectors/window.py) | ✅ 已落地（macOS 原生 + AW 桥接） |
-| 💬 聊天记录 | **`Chat for Agent`** | [`chat.py`](../packages/collectors/src/context_collectors/chat.py) | ✅ 核心已落地（WeFlow/IM 合规导入） |
+| 🌐 浏览器阅读 | **`Read for Agent`** | [`browser.py`](../packages/collectors/src/context_collectors/browser.py) · [`extensions/browser/`](../extensions/browser/) | ✅ 已落地（多浏览器 WAL/书签/搜索 + MV3 v0.4.0） |
+| 🖥️ 窗口焦点 | **`Focus for Agent`** | [`window.py`](../packages/collectors/src/context_collectors/window.py) | ✅ 已落地（macOS 原生定时切片 + AW 桥接） |
 | 🔐 加密私密库 | **`Vault for Agent`** | [`packages/vault/`](../packages/vault/README.md) | ✅ 核心已落地（AES-256-GCM + 零暴露注入） |
 
-每个渠道最终输出 [统一事件 Schema](../schema/context-event.schema.json)，通过 `uv run raw-collectors doctor|sync|watch` 统一体检与增量同步。
+## 2. 社区连接器插件（Connector Plugin Protocol v1）
+
+所有第三方 IM、社交或垂直应用的数据接入均与主产品解耦，作为独立仓库由社区或用户自行开发、签名、发布并在本地按需安装（`.rmplugin` / URL / 社区目录订阅）：
+
+- 完整插件使用、开发、打包、校验与社区上传指南见 **[`docs/PLUGIN_SDK.md`](../docs/PLUGIN_SDK.md)**。
+- 通用本地归档导入与隐私门控引擎见 [`channels/chat/README.md`](chat/README.md)。
+- 每个通道与社区连接器最终输出 [统一事件 Schema](../schema/context-event.schema.json)，并写入本地总线 `POST http://127.0.0.1:8765/api/v2/events/batch`。

@@ -15,7 +15,15 @@ EpisodeStatus = Literal["pending_curation", "curated", "manual"]
 DecisionStatus = Literal["active", "superseded", "retracted"]
 DecisionAuthority = Literal["user_confirmed", "assistant_suggested", "observed"]
 MemoryOrigin = Literal["curated", "manual"]
-MemoryKind = Literal["episode_note", "preference", "fact", "commitment", "manual"]
+MemoryKind = Literal[
+    "episode_note",
+    "preference",
+    "fact",
+    "commitment",
+    "workflow",
+    "person",
+    "manual",
+]
 MemoryScope = Literal["global", "project", "ephemeral"]
 TrustLevel = Literal["user_direct", "curated_verified", "untrusted_external"]
 RuleScope = Literal["source", "connector", "project", "domain"]

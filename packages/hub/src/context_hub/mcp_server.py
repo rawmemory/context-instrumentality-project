@@ -33,7 +33,7 @@ MCP_INSTRUCTIONS = (
 
 
 def default_workbench_url() -> str:
-    return os.environ.get("CONTEXT_HUB_WORKBENCH_URL", "http://127.0.0.1:8741").rstrip("/")
+    return os.environ.get("CONTEXT_HUB_WORKBENCH_URL", "http://127.0.0.1:8765").rstrip("/")
 
 
 def default_data_dir() -> Path:

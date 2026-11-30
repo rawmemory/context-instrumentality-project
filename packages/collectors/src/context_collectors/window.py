@@ -50,15 +50,11 @@ _BLOCKED_TITLE_TOKENS = (
 _LOCAL_ONLY_APPS = (
     "mail",
     "outlook",
-    "wechat",
-    "微信",
-    "telegram",
     "messages",
-    "whatsapp",
-    "slack",
-    "lark",
-    "feishu",
-    "飞书",
+    "messenger",
+    "chat",
+    "bank",
+    "wallet",
 )
 _IDE_APPS = frozenset(
     {
@@ -362,12 +358,14 @@ class WindowFocusCollector:
         *,
         activitywatch_url: str = "http://127.0.0.1:5600",
         min_dwell_ms: int = 10_000,
+        max_open_session_ms: int = 300_000,
         max_idle_seconds: float = 120.0,
         native_sampler: Any | None = None,
         sample_log_path: Path | None = None,
     ):
         self.activitywatch_url = activitywatch_url.rstrip("/")
         self.min_dwell_ms = max(0, min_dwell_ms)
+        self.max_open_session_ms = max(self.min_dwell_ms, max_open_session_ms)
         self.max_idle_seconds = max_idle_seconds
         self._native_sampler = native_sampler or sample_macos_active_window
         self._sample_log_path = sample_log_path
@@ -456,6 +454,24 @@ class WindowFocusCollector:
                     and cur.t_start - int(prev.get("t_end") or 0) <= 90_000
                 ):
                     prev["t_end"] = cur.t_end
+                    if int(prev["t_end"]) - int(prev.get("t_start") or 0) >= self.max_open_session_ms:
+                        samples.append(
+                            WindowSample(
+                                app_name=str(prev["app_name"]),
+                                app_bundle=str(prev.get("app_bundle") or ""),
+                                window_title=str(prev.get("window_title") or ""),
+                                t_start=int(prev["t_start"]),
+                                t_end=int(prev["t_end"]),
+                                source_kind="macos_native",
+                            )
+                        )
+                        prev = {
+                            "app_name": cur.app_name,
+                            "app_bundle": cur.app_bundle,
+                            "window_title": cur.window_title,
+                            "t_start": cur.t_end,
+                            "t_end": cur.t_end,
+                        }
                     checkpoints.put(self.name, "macos_native:active", cursor={"open_session": prev})
                 else:
                     if isinstance(prev, dict):

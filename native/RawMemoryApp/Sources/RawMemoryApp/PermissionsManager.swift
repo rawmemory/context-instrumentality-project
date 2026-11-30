@@ -1,0 +1,60 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+struct PermissionStatus: Equatable {
+    var screenRecording: Bool = false
+    var accessibility: Bool = false
+    var fullDiskAccess: Bool = false
+}
+
+enum PermissionsManager {
+    static let screenCaptureURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
+    static let accessibilityURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+    static let fullDiskAccessURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+
+    static func checkAll() -> PermissionStatus {
+        let screenOK = CGPreflightScreenCaptureAccess()
+        let axOK = AXIsProcessTrusted()
+        let fdaOK = checkFullDiskAccess()
+        return PermissionStatus(
+            screenRecording: screenOK,
+            accessibility: axOK,
+            fullDiskAccess: fdaOK
+        )
+    }
+
+    /// Non-invasive read-only probe of TCC-protected user databases (Safari History / usernoted).
+    static func checkFullDiskAccess() -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let probes = [
+            "\(home)/Library/Safari/History.db",
+            "\(home)/Library/Group Containers/group.com.apple.usernoted/db2/db",
+        ]
+        for path in probes {
+            if FileManager.default.fileExists(atPath: path) {
+                if let fh = FileHandle(forReadingAtPath: path) {
+                    try? fh.close()
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    static func requestScreenRecording() {
+        _ = CGRequestScreenCaptureAccess()
+        NSWorkspace.shared.open(screenCaptureURL)
+    }
+
+    static func requestAccessibility() {
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+        NSWorkspace.shared.open(accessibilityURL)
+    }
+
+    static func openFullDiskAccessSettings() {
+        NSWorkspace.shared.open(fullDiskAccessURL)
+    }
+}

@@ -1,30 +1,44 @@
-"""Chat for Agent — Compliant WeFlow / WeChat / Telegram / IM Export Collector (Issue #7).
+"""Chat for Agent — Compliant WeChat / WeFlow / ChatLab / Telegram / IM Collector (Issue #7).
 
-Implements strict privacy-by-default ingestion of user-exported IM chat archives:
+Implements strict privacy-by-default ingestion of user-owned IM chat exports & threads
+(100% compliant — NEVER decrypts local WeChat databases or hooks process memory):
   - Supported formats:
-      1. WeFlow native JSON (`{"session": {"accountId", "name", "isGroup"}, "messages": [...]}`)
-      2. Telegram Desktop JSON (`{"name", "type", "id", "messages": [...]}`)
-      3. Generic chat JSON / JSONL arrays & CSV exports
+      1. WeFlow native JSON (`session.accountId`, `serverId`/`localId`, quotes, voice transcripts,
+         shared links/articles, file references)
+      2. ChatLab standard JSON / JSONL (`chatlab`, `meta`, `members`, typed `messages`)
+      3. WeChat Desktop copy-paste & merged-forward text (`.txt` / `.md` / direct paste)
+      4. WeChat HTML exports (`.html` / `.htm`)
+      5. ZIP archive bundles (`.zip`) containing multiple chat exports (zip-slip safe)
+      6. Telegram Desktop JSON (`{"name", "type", "id", "messages": [...]}`)
+      7. Generic chat JSON / JSONL arrays & CSV exports
+      8. Opt-in Clip-for-Agent -> WeChat structured thread promotion bridge
+  - Overlap-Safe Deterministic Deduplication (Issue #7):
+      Uses platform/server message IDs when present; falls back to deterministic
+      `(session, timestamp, sender, content, occurrence)` fingerprints when only batch-local
+      sequential `localId` (1..N) exists, preventing collisions across overlapping exports while
+      preserving `import_batch_sha256` and `record_index` provenance.
   - Privacy-by-Default Boundary:
       Every imported conversation defaults to `privacy.tier = "local_only"` unless its
       session ID or group name appears explicitly in `chat_allowlist.json` (e.g. an opted-in
       project group), protecting personal DMs from ever leaking into Agent context packs.
-  - Conversational Provenance:
-      Preserves `actor="self"` vs peer name, reply/quote linkage, and deterministic day+session
-      Episode grouping so multi-person decisions keep full Q&A context.
 """
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import datetime
 import hashlib
+import io
 import json
+import os
 import re
+import zipfile
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from context_hub.models import PrivacyTier, RawEventIn
+from context_hub.models import EventLinkInput, PrivacyTier, RawEventIn
 
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
 
@@ -37,11 +51,52 @@ _NOISE_MESSAGE_EXACT = frozenset(
         "[视频]",
         "[Sticker]",
         "[Photo]",
+        "[Image]",
+        "[Emoji]",
     }
 )
 _SYSTEM_NOISE_RE = re.compile(
-    r"^(?:.*撤回了一条消息|你已添加了.*|以上是打招呼的内容|.*加入了群聊|.*拍了拍.*)$"
+    r"^(?:.*撤回了一条消息|你已添加了.*|以上是打招呼的内容|.*加入了群聊|.*邀请.*加入了群聊|.*拍了拍.*|以下为新消息)$"
 )
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"'`()\[\]{}\u4e00-\u9fff]+", re.I)
+
+# WeChat copy-paste / merged-forward patterns
+_MERGED_GROUP_HDR_RE = re.compile(
+    r"^(?:群聊)?[「\"“'](.+?)[」\"”'](?:的聊天记录|聊天记录)$"
+)
+_MERGED_DM_HDR_RE = re.compile(r"^(.+?)(?:和|与)(.+?)的聊天记录$")
+_DATE_DIVIDER_RE = re.compile(
+    r"^[—\-=\s]*(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})日?[—\-=\s]*$"
+)
+# Pattern 1: "张三 2026/11/25 14:30" or "张三 2026-11-25 14:30:12" or "张三 11-25 14:30" or "张三 14:30"
+_WX_HEADER_SENDER_FIRST_RE = re.compile(
+    r"^(?P<sender>[^\n:：]{1,64}?)\s+"
+    r"(?:(?P<date>(?:20\d{2}[-/])?\d{1,2}[-/]\d{1,2})\s+)?"
+    r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\s*[:：]?$"
+)
+# Pattern 2: "[2026-11-25 14:30:12] 张三: 内容" or "[2026-11-25 14:30:12] 张三:\n内容" or "2026/11/25 14:30 张三：内容"
+_WX_INLINE_TS_FIRST_RE = re.compile(
+    r"^\[?(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\]?\s+"
+    r"(?P<sender>[^:：\n]{1,64}?)\s*[:：]\s*(?P<body>.*)$"
+)
+# Pattern 2b (WeFlow TxtFormatter): "2026-11-25 14:30:00 '发送者'"
+_WX_WEFLOW_TXT_HDR_RE = re.compile(
+    r"^(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\s+'(?P<sender>[^']{1,64})'\s*$"
+)
+# Pattern 3: "张三 2026/11/25 14:30: 内容"
+_WX_INLINE_SENDER_FIRST_RE = re.compile(
+    r"^(?P<sender>[^:：\n]{1,64}?)\s+(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+"
+    r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\s*[:：]\s*(?P<body>.+)$"
+)
+# WeChat quote divider inside message body
+_WX_QUOTE_BLOCK_RE = re.compile(
+    r"^[「\"](?P<quote>[^」\"]+?)[」\"]\s*\n[-—\s]{6,}\n(?P<reply>.*)$",
+    re.S,
+)
+
+_MAX_ZIP_FILES = 100
+_MAX_ZIP_MEMBER_BYTES = 20 * 1024 * 1024
+_SUPPORTED_CHAT_SUFFIXES = frozenset({".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm", ".zip"})
 
 
 def default_chat_inbox_dir(data_dir: Path | None = None) -> Path:
@@ -51,33 +106,135 @@ def default_chat_inbox_dir(data_dir: Path | None = None) -> Path:
 
 def load_chat_allowlist(path: Path | None) -> dict[str, Any]:
     """Load optional `chat_allowlist.json` controlling which IM sessions may leave `local_only`."""
+    default: dict[str, Any] = {
+        "allow_sessions": [],
+        "default_allowed_tier": "shareable",
+        "session_tiers": {},
+        "project_map": {},
+        "self_names": [],
+        "watch_dirs": [],
+        "enable_clipboard_bridge": False,
+        "ambient_ocr_enabled": False,
+        "ocr_capture_all_local_only": False,
+        "ambient_notif_enabled": False,
+        "ambient_watch_titles": [],
+        "ambient_exclude_titles": [],
+        "notif_capture_all_local_only": False,
+        "capture_moments_enabled": True,
+        "capture_articles_enabled": True,
+        "articles_default_shareable": True,
+        "capture_favorites_enabled": True,
+        "capture_channels_enabled": False,
+        "capture_miniprogram_enabled": False,
+        "session_aliases": {},
+        "session_display_names": {},
+    }
     if not path or not path.is_file():
-        return {"allow_sessions": [], "default_allowed_tier": "shareable", "project_map": {}}
+        return default
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             return {
-                "allow_sessions": [str(x) for x in (data.get("allow_sessions") or [])],
+                "allow_sessions": [str(x) for x in (data.get("allow_sessions") or []) if str(x).strip()],
                 "default_allowed_tier": str(data.get("default_allowed_tier") or "shareable"),
+                "session_tiers": {
+                    str(k): str(v)
+                    for k, v in (data.get("session_tiers") or {}).items()
+                    if str(k).strip() and str(v) in {"local_only", "redacted", "shareable"}
+                },
                 "project_map": {
-                    str(k): str(v) for k, v in (data.get("project_map") or {}).items()
+                    str(k): str(v)
+                    for k, v in (data.get("project_map") or {}).items()
+                    if str(k).strip() and str(v).strip()
+                },
+                "self_names": [str(x).strip() for x in (data.get("self_names") or []) if str(x).strip()],
+                "watch_dirs": [str(x).strip() for x in (data.get("watch_dirs") or []) if str(x).strip()],
+                "enable_clipboard_bridge": bool(data.get("enable_clipboard_bridge", False)),
+                "ambient_ocr_enabled": bool(data.get("ambient_ocr_enabled", False)),
+                "ocr_capture_all_local_only": bool(data.get("ocr_capture_all_local_only", False)),
+                "ambient_notif_enabled": bool(data.get("ambient_notif_enabled", False)),
+                "ambient_watch_titles": [
+                    str(x).strip() for x in (data.get("ambient_watch_titles") or []) if str(x).strip()
+                ],
+                "ambient_exclude_titles": [
+                    str(x).strip() for x in (data.get("ambient_exclude_titles") or []) if str(x).strip()
+                ],
+                "notif_capture_all_local_only": bool(data.get("notif_capture_all_local_only", False)),
+                "capture_moments_enabled": bool(data.get("capture_moments_enabled", True)),
+                "capture_articles_enabled": bool(data.get("capture_articles_enabled", True)),
+                "articles_default_shareable": bool(data.get("articles_default_shareable", True)),
+                "capture_favorites_enabled": bool(data.get("capture_favorites_enabled", True)),
+                "capture_channels_enabled": bool(data.get("capture_channels_enabled", False)),
+                "capture_miniprogram_enabled": bool(data.get("capture_miniprogram_enabled", False)),
+                "session_aliases": {
+                    str(k).strip(): str(v).strip()
+                    for k, v in (data.get("session_aliases") or {}).items()
+                    if str(k).strip() and str(v).strip()
+                },
+                "session_display_names": {
+                    str(k).strip(): str(v).strip()
+                    for k, v in (data.get("session_display_names") or {}).items()
+                    if str(k).strip() and str(v).strip()
                 },
             }
     except (OSError, ValueError):
         pass
-    return {"allow_sessions": [], "default_allowed_tier": "shareable", "project_map": {}}
+    return default
 
 
 def save_chat_allowlist(path: Path, allowlist: dict[str, Any]) -> dict[str, Any]:
     """Persist `chat_allowlist.json` safely with normalized structure."""
     target = Path(path).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    default_tier = str(allowlist.get("default_allowed_tier") or "shareable")
+    if default_tier not in {"shareable", "redacted"}:
+        default_tier = "shareable"
     normalized = {
-        "allow_sessions": sorted({str(x).strip() for x in (allowlist.get("allow_sessions") or []) if str(x).strip()}),
-        "default_allowed_tier": str(allowlist.get("default_allowed_tier") or "shareable"),
+        "allow_sessions": sorted(
+            {str(x).strip() for x in (allowlist.get("allow_sessions") or []) if str(x).strip()}
+        ),
+        "default_allowed_tier": default_tier,
+        "session_tiers": {
+            str(k).strip(): str(v).strip()
+            for k, v in (allowlist.get("session_tiers") or {}).items()
+            if str(k).strip() and str(v).strip() in {"local_only", "redacted", "shareable"}
+        },
         "project_map": {
             str(k).strip(): str(v).strip()
             for k, v in (allowlist.get("project_map") or {}).items()
+            if str(k).strip() and str(v).strip()
+        },
+        "self_names": sorted(
+            {str(x).strip() for x in (allowlist.get("self_names") or []) if str(x).strip()}
+        ),
+        "watch_dirs": sorted(
+            {str(x).strip() for x in (allowlist.get("watch_dirs") or []) if str(x).strip()}
+        ),
+        "enable_clipboard_bridge": bool(allowlist.get("enable_clipboard_bridge", False)),
+        "ambient_ocr_enabled": bool(allowlist.get("ambient_ocr_enabled", False)),
+        "ocr_capture_all_local_only": bool(allowlist.get("ocr_capture_all_local_only", False)),
+        "ambient_notif_enabled": bool(allowlist.get("ambient_notif_enabled", False)),
+        "ambient_watch_titles": sorted(
+            {str(x).strip() for x in (allowlist.get("ambient_watch_titles") or []) if str(x).strip()}
+        ),
+        "ambient_exclude_titles": sorted(
+            {str(x).strip() for x in (allowlist.get("ambient_exclude_titles") or []) if str(x).strip()}
+        ),
+        "notif_capture_all_local_only": bool(allowlist.get("notif_capture_all_local_only", False)),
+        "capture_moments_enabled": bool(allowlist.get("capture_moments_enabled", True)),
+        "capture_articles_enabled": bool(allowlist.get("capture_articles_enabled", True)),
+        "articles_default_shareable": bool(allowlist.get("articles_default_shareable", True)),
+        "capture_favorites_enabled": bool(allowlist.get("capture_favorites_enabled", True)),
+        "capture_channels_enabled": bool(allowlist.get("capture_channels_enabled", False)),
+        "capture_miniprogram_enabled": bool(allowlist.get("capture_miniprogram_enabled", False)),
+        "session_aliases": {
+            str(k).strip(): str(v).strip()
+            for k, v in (allowlist.get("session_aliases") or {}).items()
+            if str(k).strip() and str(v).strip()
+        },
+        "session_display_names": {
+            str(k).strip(): str(v).strip()
+            for k, v in (allowlist.get("session_display_names") or {}).items()
             if str(k).strip() and str(v).strip()
         },
     }
@@ -90,6 +247,8 @@ def _parse_ts_ms(raw: Any) -> int:
         return 0
     if isinstance(raw, (int, float)):
         val = int(raw)
+        if val <= 0:
+            return 0
         if val > 10_000_000_000_000:
             return val // 1000
         if val > 10_000_000_000:
@@ -99,6 +258,15 @@ def _parse_ts_ms(raw: Any) -> int:
     if s.isdigit():
         return _parse_ts_ms(int(s))
     cleaned = s.replace("Z", "+00:00").replace("/", "-")
+    # Handle single-digit month/day like "2026-11-5 9:05"
+    m = re.match(
+        r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?(.*)$",
+        cleaned,
+    )
+    if m:
+        yr, mo, dy, hh, mm, ss, rest = m.groups()
+        iso = f"{int(yr):04d}-{int(mo):02d}-{int(dy):02d}T{int(hh or 0):02d}:{int(mm or 0):02d}:{int(ss or 0):02d}{rest.strip()}"
+        cleaned = iso
     try:
         dt = datetime.datetime.fromisoformat(cleaned)
         if dt.tzinfo is None:
@@ -141,7 +309,17 @@ def _resolve_session_policy(
     allowed_set = {x.casefold() for x in (allowlist.get("allow_sessions") or [])}
     keys = {session_id.casefold(), session_name.casefold()}
     tier: PrivacyTier = "local_only"
-    if keys & allowed_set:
+
+    session_tiers = allowlist.get("session_tiers") or {}
+    explicit_tier: str | None = None
+    for k, v in session_tiers.items():
+        if k.casefold() in keys and v in {"local_only", "redacted", "shareable"}:
+            explicit_tier = str(v)
+            break
+
+    if explicit_tier is not None:
+        tier = explicit_tier  # type: ignore[assignment]
+    elif keys & allowed_set:
         cand = str(allowlist.get("default_allowed_tier") or "shareable")
         tier = cand if cand in {"local_only", "redacted", "shareable"} else "shareable"  # type: ignore[assignment]
 
@@ -155,135 +333,426 @@ def _resolve_session_policy(
     return tier, project
 
 
-def parse_chat_export_file(
-    path: Path,
+def _extract_rich_weflow_message(msg: dict[str, Any]) -> tuple[str, str | None, str | None, str]:
+    """Extract `(text, shared_url, quote_text, msg_kind)` from a WeFlow or rich WeChat message dict."""
+    msg_type = str(msg.get("type") or msg.get("msgType") or "text").strip().casefold()
+    base_text = str(msg.get("content") or msg.get("text") or "").strip()
+
+    # 1. Voice message transcription
+    transcript = str(
+        msg.get("transcript") or msg.get("voiceText") or msg.get("asrText") or msg.get("transcription") or ""
+    ).strip()
+    if transcript and (not base_text or base_text in {"[语音]", "[Voice]"}):
+        base_text = f"[语音转写] {transcript}"
+
+    # 2. Shared link / WeChat Official Account article / AppMsg card
+    shared_url = str(msg.get("url") or msg.get("linkUrl") or msg.get("link") or "").strip() or None
+    link_title = str(msg.get("title") or msg.get("linkTitle") or "").strip()
+    link_desc = str(msg.get("description") or msg.get("des") or "").strip()
+    if isinstance(msg.get("linkCard"), dict):
+        lc = msg["linkCard"]
+        shared_url = shared_url or (str(lc.get("url") or "").strip() or None)
+        link_title = link_title or str(lc.get("title") or "").strip()
+        link_desc = link_desc or str(lc.get("description") or "").strip()
+    if shared_url and (not base_text or base_text in {"[链接]", "[卡片]"}):
+        parts = [f"[分享链接] {link_title}" if link_title else "[分享链接]", link_desc, shared_url]
+        base_text = "\n".join(p for p in parts if p)
+    elif shared_url and shared_url not in base_text:
+        base_text = f"{base_text}\n{shared_url}".strip()
+
+    # 3. File / Attachment reference
+    file_name = str(msg.get("fileName") or msg.get("filename") or "").strip()
+    if file_name and (not base_text or base_text in {"[文件]", "[File]"}):
+        base_text = f"[文件] {file_name}"
+
+    # 4. Quote / Reply context (`referMsg`, `quoteContent`, `quotedContent`, `quotedSender`, `quotedMessage`)
+    quote_text: str | None = None
+    refer = msg.get("referMsg") or msg.get("quotedMessage") or msg.get("quote")
+    if isinstance(refer, dict):
+        q_sender = str(refer.get("senderName") or refer.get("sender") or refer.get("displayName") or "").strip()
+        q_body = str(refer.get("content") or refer.get("text") or "").strip()
+        if q_body:
+            quote_text = f"{q_sender}: {q_body}" if q_sender else q_body
+    elif isinstance(refer, str) and refer.strip():
+        quote_text = refer.strip()
+    if not quote_text:
+        qc = str(msg.get("quotedContent") or msg.get("quoteContent") or msg.get("quotedText") or "").strip()
+        qs = str(msg.get("quotedSender") or "").strip()
+        if qc:
+            quote_text = f"{qs}: {qc}" if qs else qc
+
+    # 5. Location message fields (WeFlow localType=48)
+    loc_poi = str(msg.get("locationPoiname") or msg.get("locationLabel") or "").strip()
+    if loc_poi and (not base_text or base_text in {"[位置]", "[Location]"}):
+        base_text = f"[位置] {loc_poi}"
+
+    if quote_text and base_text and quote_text not in base_text:
+        base_text = f"[回复「{quote_text[:180]}」] {base_text}"
+
+    # Extract embedded URL if no explicit shared_url
+    if not shared_url and base_text:
+        m = _URL_IN_TEXT_RE.search(base_text)
+        if m:
+            shared_url = m.group(0).rstrip(".,;:!?)'\"`")
+
+    return base_text, shared_url, quote_text, msg_type or "text"
+
+
+def _extract_chatlab_records(
+    payload: dict[str, Any],
     *,
-    platform_hint: str = "auto",
+    default_sid: str,
+    default_name: str,
+) -> tuple[str, str, str, bool, list[dict[str, Any]]]:
+    """Parse ChatLab standard JSON (`chatlab`, `meta`, `members`, `messages`)."""
+    meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+    platform = str(meta.get("platform") or "wechat").strip().casefold() or "wechat"
+    session_id = str(
+        meta.get("groupId") or meta.get("sessionId") or meta.get("id") or meta.get("name") or default_sid
+    ).strip()
+    session_name = str(meta.get("name") or session_id or default_name).strip()
+    is_group = str(meta.get("type") or "").casefold() == "group" or "@chatroom" in session_id
+
+    members_by_id: dict[str, dict[str, Any]] = {}
+    for mem in payload.get("members") or []:
+        if not isinstance(mem, dict):
+            continue
+        pid = str(mem.get("platformId") or mem.get("id") or "").strip()
+        if not pid:
+            continue
+        dname = str(
+            mem.get("groupNickname") or mem.get("remark") or mem.get("accountName") or pid
+        ).strip()
+        members_by_id[pid] = {
+            "name": dname,
+            "is_self": bool(mem.get("isSelf") or mem.get("isMe")),
+        }
+
+    records: list[dict[str, Any]] = []
+    for idx, msg in enumerate(payload.get("messages") or [], 1):
+        if not isinstance(msg, dict):
+            continue
+        mtype = msg.get("type")
+        # ChatLab type codes: 5=emoji, 80=system, 99=recalled
+        if mtype in {5, 80, 99, "system", "recall", "sticker"}:
+            continue
+        sender_key = str(msg.get("sender") or msg.get("senderId") or "").strip()
+        minfo = members_by_id.get(sender_key) or {}
+        sender_name = str(msg.get("accountName") or msg.get("senderName") or minfo.get("name") or sender_key or "unknown")
+        is_self = bool(msg.get("isSelf") or minfo.get("is_self"))
+        text, shared_url, quote_text, kind_tag = _extract_rich_weflow_message(msg)
+        if mtype == 1 and not text:
+            continue
+        if mtype == 4 and not text and msg.get("fileName"):
+            text = f"[文件] {msg['fileName']}"
+
+        platform_id = str(
+            msg.get("serverId") or msg.get("msgSvrId") or msg.get("platformMessageId") or msg.get("id") or ""
+        ).strip()
+        local_id = str(msg.get("localId") or "").strip() or None
+        records.append(
+            {
+                "platform_id": platform_id or None,
+                "local_id": local_id,
+                "record_index": idx,
+                "ts": msg.get("timestamp") or msg.get("createTime") or msg.get("time"),
+                "sender": sender_name,
+                "is_self": is_self,
+                "text": text,
+                "url": shared_url,
+                "quote_text": quote_text,
+                "msg_type": kind_tag,
+                "session_id": session_id,
+                "session_name": session_name,
+                "is_group": is_group,
+                "reply_to": str(msg.get("replyTo") or msg.get("quoteId") or ""),
+            }
+        )
+    return platform, session_id, session_name, is_group, records
+
+
+def looks_like_wechat_thread(text: str) -> bool:
+    """Return True if `text` looks like a multi-message WeChat copy-paste or merged-forward thread."""
+    if not text or len(text) < 20:
+        return False
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return False
+    if _MERGED_GROUP_HDR_RE.match(lines[0]) or _MERGED_DM_HDR_RE.match(lines[0]):
+        return True
+    header_hits = 0
+    for ln in lines[:40]:
+        if (
+            _WX_HEADER_SENDER_FIRST_RE.match(ln)
+            or _WX_INLINE_TS_FIRST_RE.match(ln)
+            or _WX_WEFLOW_TXT_HDR_RE.match(ln)
+            or _WX_INLINE_SENDER_FIRST_RE.match(ln)
+        ):
+            header_hits += 1
+            if header_hits >= 2:
+                return True
+    return False
+
+
+def parse_wechat_pasted_text(
+    raw_text: str,
+    *,
+    session_name: str | None = None,
+    session_id: str | None = None,
+    is_group: bool | None = None,
     allowlist: dict[str, Any] | None = None,
     project: str | None = None,
     self_names: set[str] | None = None,
+    reference_date: datetime.date | None = None,
+    connector: str = "chat-for-agent/wechat-paste",
+    import_filename: str = "pasted_wechat.txt",
 ) -> list[RawEventIn]:
-    """Parse a WeFlow JSON, Telegram Desktop JSON, JSONL, or CSV chat archive into `RawEventIn`."""
-    policy = allowlist or {"allow_sessions": [], "default_allowed_tier": "shareable", "project_map": {}}
-    self_low = {s.casefold() for s in (self_names or {"self", "me", "我"})}
-    suffix = path.suffix.casefold()
-    device_id = default_device_id()
+    """Parse macOS/iOS WeChat copy-paste or merged-forward plain text into `RawEventIn`."""
+    policy = allowlist or load_chat_allowlist(None)
+    merged_self = {s.casefold() for s in (self_names or {"self", "me", "我"})}
+    merged_self.update(s.casefold() for s in (policy.get("self_names") or []))
 
-    raw_records: list[dict[str, Any]] = []
-    session_id = path.stem
-    session_name = path.stem
-    is_group = False
-    detected_platform = platform_hint if platform_hint != "auto" else "wechat"
+    lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    detected_name = (session_name or "").strip()
+    detected_group = is_group
+    cur_date = reference_date or datetime.datetime.now(datetime.UTC).date()
 
-    if suffix == ".csv":
-        with path.open("r", encoding="utf-8-sig", newline="") as fh:
-            for idx, row in enumerate(csv.DictReader(fh), 1):
-                raw_records.append(
-                    {
-                        "id": row.get("id") or f"row_{idx}",
-                        "ts": row.get("timestamp") or row.get("time") or row.get("date"),
-                        "sender": row.get("sender") or row.get("from") or "unknown",
-                        "is_self": str(row.get("is_self") or "").casefold() in {"1", "true", "yes"},
-                        "text": row.get("content") or row.get("text") or row.get("message") or "",
-                        "session_id": row.get("session_id") or row.get("session") or session_id,
-                        "session_name": row.get("session_name") or row.get("session") or session_name,
-                        "reply_to": row.get("reply_to") or "",
-                    }
-                )
-    elif suffix == ".jsonl":
-        for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            line = line.strip()
-            if not line:
+    parsed_msgs: list[dict[str, Any]] = []
+    active: dict[str, Any] | None = None
+
+    def _flush_active() -> None:
+        nonlocal active
+        if active is None:
+            return
+        body = "\n".join(active["body_lines"]).strip()
+        if body:
+            quote_text = None
+            qm = _WX_QUOTE_BLOCK_RE.match(body)
+            if qm:
+                quote_text = qm.group("quote").strip()
+                reply_body = qm.group("reply").strip()
+                body = f"[回复「{quote_text[:180]}」] {reply_body}" if reply_body else body
+            active["text"] = body
+            active["quote_text"] = quote_text
+            parsed_msgs.append(active)
+        active = None
+
+    def _resolve_ts(date_str: str | None, time_str: str) -> int:
+        nonlocal cur_date
+        if date_str:
+            parts = [int(p) for p in re.split(r"[-/]", date_str)]
+            if len(parts) == 3:
+                cur_date = datetime.date(parts[0], parts[1], parts[2])
+            elif len(parts) == 2:
+                cur_date = datetime.date(cur_date.year, parts[0], parts[1])
+        tparts = [int(p) for p in time_str.split(":")]
+        hh = tparts[0]
+        mm = tparts[1]
+        ss = tparts[2] if len(tparts) > 2 else 0
+        dt = datetime.datetime(
+            cur_date.year, cur_date.month, cur_date.day, hh, mm, ss, tzinfo=datetime.UTC
+        )
+        return int(dt.timestamp() * 1000)
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            if active is not None and active["body_lines"]:
+                active["body_lines"].append("")
+            continue
+
+        # Check merged-forward title on initial lines before first message
+        if not parsed_msgs and active is None:
+            gm = _MERGED_GROUP_HDR_RE.match(stripped)
+            if gm:
+                if not detected_name:
+                    detected_name = gm.group(1).strip()
+                if detected_group is None:
+                    detected_group = True
                 continue
-            obj = json.loads(line)
-            if isinstance(obj, dict):
-                raw_records.append(
-                    {
-                        "id": obj.get("id") or f"line_{idx}",
-                        "ts": obj.get("createTime") or obj.get("timestamp") or obj.get("t_start"),
-                        "sender": obj.get("sender") or obj.get("senderName") or obj.get("from") or "unknown",
-                        "is_self": bool(obj.get("isSelf") or obj.get("is_self")),
-                        "text": obj.get("content") or obj.get("text") or "",
-                        "session_id": obj.get("sessionId") or obj.get("session_id") or session_id,
-                        "session_name": obj.get("sessionName") or obj.get("session_name") or session_name,
-                        "reply_to": obj.get("replyTo") or obj.get("reply_to") or "",
-                    }
-                )
-    else:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
-            # 1) WeFlow native export (`session.accountId`)
-            if isinstance(payload.get("session"), dict):
-                detected_platform = "wechat"
-                sess = payload["session"]
-                session_id = str(sess.get("accountId") or sess.get("id") or path.stem)
-                session_name = str(sess.get("name") or sess.get("remark") or session_id)
-                is_group = bool(sess.get("isGroup") or "@chatroom" in session_id)
-                for idx, msg in enumerate(payload["messages"], 1):
-                    if not isinstance(msg, dict):
-                        continue
-                    raw_records.append(
-                        {
-                            "id": msg.get("id") or msg.get("msgId") or f"wf_{idx}",
-                            "ts": msg.get("createTime") or msg.get("timestamp") or msg.get("time"),
-                            "sender": msg.get("senderName") or msg.get("sender") or "unknown",
-                            "is_self": bool(msg.get("isSelf") or msg.get("isSend") == 1),
-                            "text": msg.get("content") or msg.get("text") or "",
-                            "session_id": session_id,
-                            "session_name": session_name,
-                            "reply_to": msg.get("replyTo") or msg.get("quoteId") or "",
-                        }
-                    )
-            else:
-                # 2) Telegram Desktop JSON export
-                detected_platform = "telegram" if platform_hint == "auto" else platform_hint
-                session_id = str(payload.get("id") or path.stem)
-                session_name = str(payload.get("name") or session_id)
-                is_group = "group" in str(payload.get("type") or "").casefold()
-                for idx, msg in enumerate(payload["messages"], 1):
-                    if not isinstance(msg, dict) or msg.get("type") == "service":
-                        continue
-                    raw_records.append(
-                        {
-                            "id": msg.get("id") or f"tg_{idx}",
-                            "ts": msg.get("date_unixtime") or msg.get("date"),
-                            "sender": msg.get("from") or msg.get("actor") or "unknown",
-                            "is_self": bool(msg.get("is_self")),
-                            "text": _flatten_telegram_text(msg.get("text")),
-                            "session_id": session_id,
-                            "session_name": session_name,
-                            "reply_to": msg.get("reply_to_message_id") or "",
-                        }
-                    )
-        elif isinstance(payload, list):
-            for idx, msg in enumerate(payload, 1):
-                if not isinstance(msg, dict):
-                    continue
-                raw_records.append(
-                    {
-                        "id": msg.get("id") or f"item_{idx}",
-                        "ts": msg.get("createTime") or msg.get("timestamp") or msg.get("date"),
-                        "sender": msg.get("senderName") or msg.get("sender") or msg.get("from") or "unknown",
-                        "is_self": bool(msg.get("isSelf") or msg.get("is_self")),
-                        "text": msg.get("content") or msg.get("text") or "",
-                        "session_id": msg.get("sessionId") or msg.get("session_id") or session_id,
-                        "session_name": msg.get("sessionName") or msg.get("session_name") or session_name,
-                        "reply_to": msg.get("replyTo") or msg.get("reply_to") or "",
-                    }
-                )
+            dm = _MERGED_DM_HDR_RE.match(stripped)
+            if dm:
+                if not detected_name:
+                    detected_name = f"{dm.group(1).strip()} · {dm.group(2).strip()}"
+                if detected_group is None:
+                    detected_group = False
+                continue
 
+        ddm = _DATE_DIVIDER_RE.match(stripped)
+        if ddm:
+            _flush_active()
+            cur_date = datetime.date(int(ddm.group(1)), int(ddm.group(2)), int(ddm.group(3)))
+            continue
+
+        m_wf_txt = _WX_WEFLOW_TXT_HDR_RE.match(stripped)
+        if m_wf_txt:
+            _flush_active()
+            ts_ms = _resolve_ts(m_wf_txt.group("date"), m_wf_txt.group("time"))
+            active = {
+                "sender": m_wf_txt.group("sender").strip(),
+                "ts": ts_ms,
+                "body_lines": [],
+            }
+            continue
+
+        m_inline_ts = _WX_INLINE_TS_FIRST_RE.match(stripped)
+        if m_inline_ts:
+            _flush_active()
+            ts_ms = _resolve_ts(m_inline_ts.group("date"), m_inline_ts.group("time"))
+            active = {
+                "sender": m_inline_ts.group("sender").strip(),
+                "ts": ts_ms,
+                "body_lines": [m_inline_ts.group("body").strip()] if m_inline_ts.group("body").strip() else [],
+            }
+            continue
+
+        m_inline_sender = _WX_INLINE_SENDER_FIRST_RE.match(stripped)
+        if m_inline_sender:
+            _flush_active()
+            ts_ms = _resolve_ts(m_inline_sender.group("date"), m_inline_sender.group("time"))
+            active = {
+                "sender": m_inline_sender.group("sender").strip(),
+                "ts": ts_ms,
+                "body_lines": [m_inline_sender.group("body").strip()],
+            }
+            continue
+
+        m_hdr = _WX_HEADER_SENDER_FIRST_RE.match(stripped)
+        if m_hdr:
+            _flush_active()
+            ts_ms = _resolve_ts(m_hdr.group("date"), m_hdr.group("time"))
+            active = {
+                "sender": m_hdr.group("sender").strip(),
+                "ts": ts_ms,
+                "body_lines": [],
+            }
+            continue
+
+        if active is not None:
+            active["body_lines"].append(raw_line.rstrip())
+
+    _flush_active()
+
+    if not parsed_msgs:
+        return []
+
+    final_name = detected_name or Path(import_filename).stem or "微信会话"
+    if detected_group is None:
+        distinct_senders = {m["sender"].casefold() for m in parsed_msgs}
+        detected_group = len(distinct_senders) >= 3
+    if session_id and session_id.strip():
+        final_sid = session_id.strip()
+    else:
+        sid_hash = hashlib.sha1(final_name.encode("utf-8")).hexdigest()[:12]
+        final_sid = f"wx_paste_{sid_hash}"
+
+    batch_sha = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:16]
+    records: list[dict[str, Any]] = []
+    for idx, msg in enumerate(parsed_msgs, 1):
+        text = msg["text"]
+        shared_url = None
+        um = _URL_IN_TEXT_RE.search(text)
+        if um:
+            shared_url = um.group(0).rstrip(".,;:!?)'\"`")
+        records.append(
+            {
+                "platform_id": None,
+                "local_id": str(idx),
+                "record_index": idx,
+                "ts": msg["ts"],
+                "sender": msg["sender"],
+                "is_self": msg["sender"].casefold() in merged_self,
+                "text": text,
+                "url": shared_url,
+                "quote_text": msg.get("quote_text"),
+                "msg_type": "text",
+                "session_id": final_sid,
+                "session_name": final_name,
+                "is_group": bool(detected_group),
+                "reply_to": "",
+            }
+        )
+
+    return _records_to_raw_events(
+        records,
+        detected_platform="wechat",
+        default_session_id=final_sid,
+        default_session_name=final_name,
+        default_is_group=bool(detected_group),
+        policy=policy,
+        explicit_project=project,
+        self_low=merged_self,
+        batch_sha256=batch_sha,
+        import_filename=import_filename,
+        connector_override=connector,
+    )
+
+
+class _WeChatHTMLMessageParser(HTMLParser):
+    """Lightweight stdlib HTML parser for WeChatExporter / WeFlow HTML exports."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.title = ""
+        self._in_title = False
+        self._text_chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "title":
+            self._in_title = True
+        elif t in {"br", "p", "div", "li", "tr", "h1", "h2", "h3"}:
+            self._text_chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "title":
+            self._in_title = False
+        elif tag.lower() in {"p", "div", "li", "tr"}:
+            self._text_chunks.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title += data
+        else:
+            self._text_chunks.append(data)
+
+    def extracted_text(self) -> str:
+        raw = "".join(self._text_chunks)
+        lines = [ln.strip() for ln in raw.splitlines()]
+        return "\n".join(ln for ln in lines if ln)
+
+
+def _records_to_raw_events(
+    raw_records: list[dict[str, Any]],
+    *,
+    detected_platform: str,
+    default_session_id: str,
+    default_session_name: str,
+    default_is_group: bool,
+    policy: dict[str, Any],
+    explicit_project: str | None,
+    self_low: set[str],
+    batch_sha256: str,
+    import_filename: str,
+    connector_override: str | None = None,
+) -> list[RawEventIn]:
     events: list[RawEventIn] = []
     source_name = "wechat" if detected_platform == "wechat" else f"im.{detected_platform}"
+    connector = connector_override or f"chat-for-agent/{detected_platform}"
+    device_id = default_device_id()
+    occurrence_counter: dict[tuple[str, int, str, str], int] = {}
 
-    for rec in raw_records:
+    for fallback_idx, rec in enumerate(raw_records, 1):
         text = str(rec.get("text") or "").strip()
         if _is_chat_noise(text):
             continue
         t_start = _parse_ts_ms(rec.get("ts"))
         if t_start <= 0:
             continue
-        sid = str(rec.get("session_id") or session_id)
-        sname = str(rec.get("session_name") or session_name)
+
+        sid = str(rec.get("session_id") or default_session_id)
+        sname = str(rec.get("session_name") or default_session_name)
+        is_grp = bool(rec.get("is_group")) if "is_group" in rec else default_is_group
         sender = str(rec.get("sender") or "unknown").strip()
         is_self = bool(rec.get("is_self")) or sender.casefold() in self_low
         actor = "self" if is_self else sender
@@ -291,11 +760,58 @@ def parse_chat_export_file(
             session_id=sid,
             session_name=sname,
             allowlist=policy,
-            explicit_project=project,
+            explicit_project=explicit_project,
         )
+
+        # Overlap-safe deterministic ID strategy (Issue #7):
+        # 1) Genuine platform/server ID -> stable across overlapping exports.
+        # 2) Missing platform ID (or only batch-local 1..N `localId`) -> deterministic content+ts+sender+occ fingerprint.
+        platform_id = str(rec.get("platform_id") or "").strip()
+        local_id = str(rec.get("local_id") or "").strip() or None
+        record_index = int(rec.get("record_index") or fallback_idx)
+        if platform_id:
+            source_id = f"{detected_platform}:{sid}:{platform_id}"
+            id_kind = "platform_id"
+            locator_anchor = platform_id
+        else:
+            norm_text = " ".join(text.split())
+            occ_key = (sid, t_start, sender.casefold(), norm_text)
+            occ = occurrence_counter.get(occ_key, 0) + 1
+            occurrence_counter[occ_key] = occ
+            fp = hashlib.sha256(
+                f"{detected_platform}|{sid}|{t_start}|{sender.casefold()}|{norm_text}|{occ}".encode()
+            ).hexdigest()[:20]
+            source_id = f"{detected_platform}:{sid}:fp:{fp}"
+            id_kind = "content_fingerprint"
+            locator_anchor = f"fp-{fp}"
+
         day_str = datetime.datetime.fromtimestamp(t_start / 1000.0, tz=datetime.UTC).strftime("%Y%m%d")
         ep_hash = hashlib.sha1(f"{detected_platform}:{sid}:{day_str}".encode()).hexdigest()[:14]
-        source_id = f"{detected_platform}:{sid}:{rec['id']}"
+
+        content: dict[str, Any] = {
+            "title": f"{sname} · {actor}",
+            "text": text,
+        }
+        if rec.get("url"):
+            content["url"] = str(rec["url"])
+
+        context: dict[str, Any] = {
+            "platform": detected_platform,
+            "session_id": sid,
+            "session_name": sname,
+            "is_group": is_grp,
+            "reply_to": str(rec.get("reply_to") or "") or None,
+            "id_kind": id_kind,
+            "import_batch_sha256": batch_sha256,
+            "import_filename": import_filename,
+            "record_index": record_index,
+        }
+        if local_id:
+            context["local_id"] = local_id
+        if rec.get("quote_text"):
+            context["quote_text"] = str(rec["quote_text"])[:400]
+        if rec.get("msg_type") and rec["msg_type"] != "text":
+            context["msg_type"] = str(rec["msg_type"])
 
         events.append(
             RawEventIn(
@@ -307,21 +823,18 @@ def parse_chat_export_file(
                 device_id=device_id,
                 project=resolved_proj,
                 episode_id=f"ep_chat_{ep_hash}",
-                content={
-                    "title": f"{sname} · {actor}",
-                    "text": text,
-                },
-                context={
-                    "platform": detected_platform,
-                    "session_id": sid,
-                    "session_name": sname,
-                    "is_group": is_group,
-                    "reply_to": str(rec.get("reply_to") or "") or None,
-                },
+                content=content,
+                context=context,
                 provenance={
-                    "connector": f"chat-for-agent/{detected_platform}",
+                    "connector": connector,
                     "source_id": source_id,
-                    "locator": f"{detected_platform}://{sid}#{rec['id']}",
+                    "source_hash": batch_sha256,
+                    "locator": f"{detected_platform}://{sid}#{locator_anchor}",
+                    "extra": {
+                        "batch_sha256": batch_sha256,
+                        "record_index": record_index,
+                        "id_kind": id_kind,
+                    },
                 },
                 privacy={
                     "tier": tier,
@@ -332,8 +845,516 @@ def parse_chat_export_file(
     return events
 
 
+def _parse_chat_bytes(
+    raw_bytes: bytes,
+    *,
+    filename: str,
+    platform_hint: str = "auto",
+    allowlist: dict[str, Any] | None = None,
+    project: str | None = None,
+    self_names: set[str] | None = None,
+) -> list[RawEventIn]:
+    policy = allowlist or load_chat_allowlist(None)
+    self_low = {s.casefold() for s in (self_names or {"self", "me", "我"})}
+    self_low.update(s.casefold() for s in (policy.get("self_names") or []))
+    suffix = Path(filename).suffix.casefold()
+    stem = Path(filename).stem
+    batch_sha = hashlib.sha256(raw_bytes).hexdigest()[:16]
+
+    # ZIP archive bundle containing multiple exports
+    if suffix == ".zip":
+        all_events: list[RawEventIn] = []
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            count = 0
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                inner_name = info.filename
+                if inner_name.startswith(("/", "\\")) or ".." in Path(inner_name).parts:
+                    continue
+                if Path(inner_name).name.startswith(".") or "__MACOSX" in Path(inner_name).parts:
+                    continue
+                inner_suffix = Path(inner_name).suffix.casefold()
+                if inner_suffix not in _SUPPORTED_CHAT_SUFFIXES - {".zip"}:
+                    continue
+                if info.file_size > _MAX_ZIP_MEMBER_BYTES:
+                    continue
+                count += 1
+                if count > _MAX_ZIP_FILES:
+                    break
+                member_bytes = zf.read(info)
+                try:
+                    all_events.extend(
+                        _parse_chat_bytes(
+                            member_bytes,
+                            filename=Path(inner_name).name,
+                            platform_hint=platform_hint,
+                            allowlist=policy,
+                            project=project,
+                            self_names=self_names,
+                        )
+                    )
+                except (ValueError, KeyError, UnicodeDecodeError):
+                    continue
+        return all_events
+
+    text_content = raw_bytes.decode("utf-8-sig", errors="replace")
+
+    if suffix in {".txt", ".md"}:
+        return parse_wechat_pasted_text(
+            text_content,
+            session_name=stem,
+            allowlist=policy,
+            project=project,
+            self_names=self_names,
+            connector="chat-for-agent/wechat-text",
+            import_filename=filename,
+        )
+
+    if suffix in {".html", ".htm"}:
+        hp = _WeChatHTMLMessageParser()
+        hp.feed(text_content)
+        return parse_wechat_pasted_text(
+            hp.extracted_text(),
+            session_name=hp.title.strip() or stem,
+            allowlist=policy,
+            project=project,
+            self_names=self_names,
+            connector="chat-for-agent/wechat-html",
+            import_filename=filename,
+        )
+
+    raw_records: list[dict[str, Any]] = []
+    session_id = stem
+    session_name = stem
+    is_group = False
+    detected_platform = platform_hint if platform_hint != "auto" else "wechat"
+
+    if suffix == ".csv":
+        for idx, row in enumerate(csv.DictReader(io.StringIO(text_content)), 1):
+            pid = str(
+                row.get("serverId")
+                or row.get("server_id")
+                or row.get("msgSvrId")
+                or row.get("id")
+                or ""
+            ).strip()
+            msg_text = str(
+                row.get("content")
+                or row.get("text")
+                or row.get("message")
+                or row.get("内容")
+                or row.get("消息内容")
+                or ""
+            )
+            um = _URL_IN_TEXT_RE.search(msg_text)
+            raw_records.append(
+                {
+                    "platform_id": pid or None,
+                    "local_id": row.get("localId") or row.get("local_id") or f"row_{idx}",
+                    "record_index": idx,
+                    "ts": (
+                        row.get("timestamp")
+                        or row.get("time")
+                        or row.get("date")
+                        or row.get("时间")
+                        or row.get("发送时间")
+                    ),
+                    "sender": (
+                        row.get("sender")
+                        or row.get("speaker")
+                        or row.get("from")
+                        or row.get("发送者")
+                        or row.get("发言人")
+                        or "unknown"
+                    ),
+                    "is_self": str(row.get("is_self") or row.get("isSend") or "").casefold() in {"1", "true", "yes"},
+                    "text": msg_text,
+                    "url": row.get("url") or (um.group(0) if um else None),
+                    "session_id": row.get("session_id") or row.get("session") or row.get("会话ID") or session_id,
+                    "session_name": row.get("session_name") or row.get("session") or row.get("会话") or session_name,
+                    "reply_to": row.get("reply_to") or "",
+                }
+            )
+    elif suffix == ".jsonl":
+        chatlab_meta: dict[str, Any] | None = None
+        chatlab_members: list[dict[str, Any]] = []
+        chatlab_msgs: list[dict[str, Any]] = []
+        for idx, line in enumerate(text_content.splitlines(), 1):
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            if not isinstance(obj, dict):
+                continue
+            if obj.get("_type") == "header" and isinstance(obj.get("meta"), dict):
+                chatlab_meta = obj["meta"]
+                continue
+            if obj.get("_type") == "member":
+                chatlab_members.append(obj)
+                continue
+            if obj.get("_type") == "message" and chatlab_meta is not None:
+                chatlab_msgs.append(obj)
+                continue
+            # Support `wechat-archive-delta/v1` segment records (`op="upsert"`, `uid`, `payload`)
+            if obj.get("schema") == "wechat-archive-delta/v1":
+                if obj.get("op") != "upsert" or not isinstance(obj.get("payload"), dict):
+                    continue
+                pl = obj["payload"]
+                raw_mc = pl.get("message_content")
+                if isinstance(raw_mc, dict):
+                    if raw_mc.get("encoding") == "utf-8":
+                        mc_text = str(raw_mc.get("value") or "")
+                    else:
+                        continue
+                else:
+                    mc_text = str(raw_mc or "")
+                # Skip binary/non-text system records in wechat-message/v1 unless text
+                ltype = int(pl.get("local_type") or 1) & 0xFFFFFFFF
+                if ltype in {3, 43, 47, 10000, 10002}:
+                    continue
+                sess_u = str(pl.get("session_username") or session_id)
+                send_u = str(pl.get("sender_username") or "unknown")
+                pid = str(pl.get("server_id") or obj.get("uid") or "").strip()
+                um = _URL_IN_TEXT_RE.search(mc_text)
+                raw_records.append(
+                    {
+                        "platform_id": pid or None,
+                        "local_id": str(pl.get("local_id") or f"wa_{idx}"),
+                        "record_index": idx,
+                        "ts": pl.get("create_time"),
+                        "sender": send_u,
+                        "is_self": send_u.casefold() in self_low,
+                        "text": mc_text,
+                        "url": um.group(0) if um else None,
+                        "session_id": sess_u,
+                        "session_name": sess_u,
+                        "is_group": "@chatroom" in sess_u,
+                        "reply_to": "",
+                    }
+                )
+                continue
+
+            pid = str(
+                obj.get("serverId")
+                or obj.get("server_id")
+                or obj.get("msgSvrId")
+                or obj.get("platformMessageId")
+                or obj.get("id")
+                or ""
+            ).strip()
+            text_val, shared_url, quote_text, kind_tag = _extract_rich_weflow_message(obj)
+            raw_records.append(
+                {
+                    "platform_id": pid or None,
+                    "local_id": obj.get("localId") or obj.get("local_id") or f"line_{idx}",
+                    "record_index": idx,
+                    "ts": obj.get("createTime") or obj.get("create_time") or obj.get("timestamp") or obj.get("time") or obj.get("t_start"),
+                    "sender": (
+                        obj.get("senderDisplayName")
+                        or obj.get("senderName")
+                        or obj.get("speaker")
+                        or obj.get("sender")
+                        or obj.get("from")
+                        or "unknown"
+                    ),
+                    "is_self": bool(obj.get("isSelf") or obj.get("is_self") or obj.get("isSend") == 1),
+                    "text": text_val,
+                    "url": shared_url,
+                    "quote_text": quote_text,
+                    "msg_type": kind_tag,
+                    "session_id": obj.get("sessionId") or obj.get("session_id") or session_id,
+                    "session_name": obj.get("sessionName") or obj.get("session_name") or session_name,
+                    "reply_to": obj.get("replyToMessageId") or obj.get("replyTo") or obj.get("reply_to") or "",
+                }
+            )
+        if chatlab_meta is not None and chatlab_msgs:
+            detected_platform, session_id, session_name, is_group, cl_recs = _extract_chatlab_records(
+                {"meta": chatlab_meta, "members": chatlab_members, "messages": chatlab_msgs},
+                default_sid=session_id,
+                default_name=session_name,
+            )
+            raw_records.extend(cl_recs)
+    else:
+        payload = json.loads(text_content)
+        if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
+            # 1) ChatLab standard JSON (`chatlab` or `meta`+`members`)
+            if isinstance(payload.get("chatlab"), dict) or (
+                isinstance(payload.get("meta"), dict) and isinstance(payload.get("members"), list)
+            ):
+                detected_platform, session_id, session_name, is_group, raw_records = _extract_chatlab_records(
+                    payload,
+                    default_sid=session_id,
+                    default_name=session_name,
+                )
+            # 2) WeFlow native JSON & Arkme-JSON export (`session.accountId`, `displayName`, `senderDisplayName`, `senders[]`)
+            elif isinstance(payload.get("session"), dict):
+                detected_platform = "wechat"
+                sess = payload["session"]
+                session_id = str(sess.get("accountId") or sess.get("wxid") or sess.get("id") or stem)
+                session_name = str(
+                    sess.get("displayName")
+                    or sess.get("name")
+                    or sess.get("remark")
+                    or sess.get("nickname")
+                    or session_id
+                )
+                is_group = bool(
+                    sess.get("isGroup")
+                    or str(sess.get("type") or "") in {"群聊", "group"}
+                    or "@chatroom" in session_id
+                )
+                account = payload.get("account") if isinstance(payload.get("account"), dict) else {}
+                owner_wxid = str(account.get("wxid") or account.get("accountId") or "").strip().casefold()
+                arkme_senders: dict[int, dict[str, Any]] = {}
+                for s_item in payload.get("senders") or []:
+                    if isinstance(s_item, dict) and s_item.get("senderID") is not None:
+                        with contextlib.suppress(TypeError, ValueError):
+                            arkme_senders[int(s_item["senderID"])] = s_item
+
+                for idx, msg in enumerate(payload["messages"], 1):
+                    if not isinstance(msg, dict):
+                        continue
+                    text_val, shared_url, quote_text, kind_tag = _extract_rich_weflow_message(msg)
+                    platform_id = str(
+                        msg.get("platformMessageId")
+                        or msg.get("serverId")
+                        or msg.get("server_id")
+                        or msg.get("msgSvrId")
+                        or msg.get("svrId")
+                        or msg.get("msgId")
+                        or msg.get("id")
+                        or ""
+                    ).strip()
+                    local_id = str(msg.get("localId") or msg.get("local_id") or "").strip() or None
+                    ark_sender = None
+                    if msg.get("senderID") is not None:
+                        try:
+                            ark_sender = arkme_senders.get(int(msg["senderID"]))
+                        except (TypeError, ValueError):
+                            ark_sender = None
+                    sender_id = str(
+                        msg.get("senderUsername")
+                        or msg.get("senderId")
+                        or msg.get("senderWxid")
+                        or (ark_sender or {}).get("accountId")
+                        or ""
+                    ).strip().casefold()
+                    sender_name = str(
+                        msg.get("senderDisplayName")
+                        or msg.get("senderName")
+                        or (ark_sender or {}).get("displayName")
+                        or msg.get("sender")
+                        or msg.get("senderUsername")
+                        or "unknown"
+                    )
+                    is_self_msg = bool(
+                        msg.get("isSelf")
+                        or msg.get("isSend") == 1
+                        or (owner_wxid and sender_id == owner_wxid)
+                    )
+                    raw_records.append(
+                        {
+                            "platform_id": platform_id or None,
+                            "local_id": local_id,
+                            "record_index": idx,
+                            "ts": msg.get("createTime") or msg.get("timestamp") or msg.get("time"),
+                            "sender": sender_name,
+                            "is_self": is_self_msg,
+                            "text": text_val,
+                            "url": shared_url,
+                            "quote_text": quote_text,
+                            "msg_type": kind_tag,
+                            "session_id": session_id,
+                            "session_name": session_name,
+                            "is_group": is_group,
+                            "reply_to": msg.get("replyToMessageId") or msg.get("replyTo") or msg.get("quoteId") or "",
+                        }
+                    )
+            else:
+                # 3) Telegram Desktop JSON export
+                detected_platform = "telegram" if platform_hint == "auto" else platform_hint
+                session_id = str(payload.get("id") or stem)
+                session_name = str(payload.get("name") or session_id)
+                is_group = "group" in str(payload.get("type") or "").casefold()
+                for idx, msg in enumerate(payload["messages"], 1):
+                    if not isinstance(msg, dict) or msg.get("type") == "service":
+                        continue
+                    text_val = _flatten_telegram_text(msg.get("text"))
+                    um = _URL_IN_TEXT_RE.search(text_val)
+                    pid = str(msg.get("id") or "").strip()
+                    raw_records.append(
+                        {
+                            "platform_id": pid or None,
+                            "local_id": f"tg_{idx}",
+                            "record_index": idx,
+                            "ts": msg.get("date_unixtime") or msg.get("date"),
+                            "sender": msg.get("from") or msg.get("actor") or "unknown",
+                            "is_self": bool(msg.get("is_self")),
+                            "text": text_val,
+                            "url": um.group(0) if um else None,
+                            "session_id": session_id,
+                            "session_name": session_name,
+                            "is_group": is_group,
+                            "reply_to": msg.get("reply_to_message_id") or "",
+                        }
+                    )
+        elif isinstance(payload, list):
+            for idx, msg in enumerate(payload, 1):
+                if not isinstance(msg, dict):
+                    continue
+                text_val, shared_url, quote_text, kind_tag = _extract_rich_weflow_message(msg)
+                pid = str(
+                    msg.get("serverId") or msg.get("msgSvrId") or msg.get("id") or ""
+                ).strip()
+                raw_records.append(
+                    {
+                        "platform_id": pid or None,
+                        "local_id": msg.get("localId") or f"item_{idx}",
+                        "record_index": idx,
+                        "ts": msg.get("createTime") or msg.get("timestamp") or msg.get("date"),
+                        "sender": msg.get("senderName") or msg.get("sender") or msg.get("from") or "unknown",
+                        "is_self": bool(msg.get("isSelf") or msg.get("is_self")),
+                        "text": text_val,
+                        "url": shared_url,
+                        "quote_text": quote_text,
+                        "msg_type": kind_tag,
+                        "session_id": msg.get("sessionId") or msg.get("session_id") or session_id,
+                        "session_name": msg.get("sessionName") or msg.get("session_name") or session_name,
+                        "reply_to": msg.get("replyTo") or msg.get("reply_to") or "",
+                    }
+                )
+
+    return _records_to_raw_events(
+        raw_records,
+        detected_platform=detected_platform,
+        default_session_id=session_id,
+        default_session_name=session_name,
+        default_is_group=is_group,
+        policy=policy,
+        explicit_project=project,
+        self_low=self_low,
+        batch_sha256=batch_sha,
+        import_filename=filename,
+    )
+
+
+def parse_chat_export_file(
+    path: Path,
+    *,
+    platform_hint: str = "auto",
+    allowlist: dict[str, Any] | None = None,
+    project: str | None = None,
+    self_names: set[str] | None = None,
+) -> list[RawEventIn]:
+    """Parse a WeFlow JSON, ChatLab JSON/JSONL, WeChat TXT/HTML/ZIP, Telegram JSON, JSONL, or CSV archive."""
+    return _parse_chat_bytes(
+        path.read_bytes(),
+        filename=path.name,
+        platform_hint=platform_hint,
+        allowlist=allowlist,
+        project=project,
+        self_names=self_names,
+    )
+
+
+def promote_wechat_clipboard_threads(
+    store: Any,
+    *,
+    allowlist: dict[str, Any] | None = None,
+    limit: int = 500,
+) -> dict[str, int]:
+    """Opt-in bridge: parse structured multi-message WeChat copies already in Clip for Agent into `source='wechat'`.
+
+    All promoted messages strictly obey Privacy-by-Default (`local_only` unless session allowlisted)
+    and link back to the originating clipboard event via `relation='derived_from'`.
+    """
+    policy = allowlist or load_chat_allowlist(None)
+    clips = store.list_raw(sources=["clipboard"], limit=limit, agent=False)
+    scanned = 0
+    matched = 0
+    created = 0
+    existing = 0
+
+    for clip in clips:
+        ctx = clip.get("context") or {}
+        bundle = str(ctx.get("app_bundle") or "").casefold()
+        if "wechat" not in bundle and "xinwechat" not in bundle:
+            continue
+        scanned += 1
+        text = str((clip.get("content") or {}).get("text") or "")
+        if not looks_like_wechat_thread(text):
+            continue
+        ref_dt = datetime.datetime.fromtimestamp(
+            int(clip.get("t_start") or 0) / 1000.0, tz=datetime.UTC
+        ).date()
+        events = parse_wechat_pasted_text(
+            text,
+            allowlist=policy,
+            reference_date=ref_dt,
+            connector="chat-for-agent/wechat-clipboard",
+            import_filename=f"clip_{clip['id']}.txt",
+        )
+        if not events:
+            continue
+        matched += 1
+        for ev in events:
+            ev.links.append(
+                EventLinkInput(
+                    target_id=clip["id"],
+                    relation="derived_from",
+                    confidence=1.0,
+                    evidence="structured WeChat thread copied via Clip for Agent",
+                )
+            )
+        res = store.ingest_batch(events)
+        created += int(res.get("created", 0))
+        existing += int(res.get("existing", 0))
+
+    return {
+        "clipboard_wechat_scanned": scanned,
+        "threads_matched": matched,
+        "created": created,
+        "existing": existing,
+    }
+
+
+_FORMAT_PRIORITY: dict[str, int] = {
+    ".json": 0,
+    ".jsonl": 1,
+    ".csv": 2,
+    ".txt": 3,
+    ".md": 4,
+    ".html": 5,
+    ".htm": 6,
+    ".zip": 7,
+}
+_SKIP_SCAN_DIRS = frozenset(
+    {
+        "media",
+        "images",
+        "image",
+        "files",
+        "video",
+        "videos",
+        "voice",
+        "audio",
+        "emoji",
+        "sticker",
+        "stickers",
+        "avatars",
+        "avatar",
+        "assets",
+        "static",
+        ".git",
+        "node_modules",
+    }
+)
+_SKIP_META_FILENAMES = frozenset({"chat_allowlist.json", "browser_config.json", "config.json", "manifest.json"})
+
+
 class ChatInboxCollector:
-    """Chat for Agent dropbox collector syncing exported WeFlow/WeChat/IM archives."""
+    """Chat for Agent dropbox collector syncing exported WeFlow/ChatLab/WeChat/IM archives."""
 
     name = "chat"
     source = "wechat"
@@ -352,39 +1373,95 @@ class ChatInboxCollector:
             else (self.inbox_dir / "chat_allowlist.json")
         )
 
-    def _discover_files(self) -> list[Path]:
-        if not self.inbox_dir.is_dir():
-            return []
-        files: list[Path] = []
-        for p in sorted(self.inbox_dir.rglob("*")):
-            if not p.is_file() or p.name == "chat_allowlist.json":
+    def _scan_roots(self, allowlist: dict[str, Any]) -> list[Path]:
+        roots = [self.inbox_dir]
+        for raw in allowlist.get("watch_dirs") or []:
+            p = Path(raw).expanduser()
+            if p.is_dir() and p not in roots:
+                roots.append(p)
+        return roots
+
+    def _discover_files(self, allowlist: dict[str, Any] | None = None) -> list[Path]:
+        """Discover chat export files while pruning media folders and deduplicating sibling formats.
+
+        When a directory contains sibling exports of the exact same conversation in multiple
+        formats (e.g. `chat.jsonl`, `chat.csv`, `chat.txt`), keep only the highest-fidelity
+        structured format per `(directory, stem)` to prevent duplicate ingestion.
+        """
+        policy = allowlist if allowlist is not None else load_chat_allowlist(self.allowlist_path)
+        candidates: list[Path] = []
+        seen: set[Path] = set()
+        for root in self._scan_roots(policy):
+            if not root.is_dir():
                 continue
-            if p.suffix.casefold() in {".json", ".jsonl", ".csv"}:
-                files.append(p)
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(
+                    d for d in dirnames if not d.startswith(".") and d.casefold() not in _SKIP_SCAN_DIRS
+                )
+                dpath = Path(dirpath)
+                for fname in sorted(filenames):
+                    if fname.startswith(".") or fname.casefold() in _SKIP_META_FILENAMES:
+                        continue
+                    p = dpath / fname
+                    if p.suffix.casefold() not in _SUPPORTED_CHAT_SUFFIXES:
+                        continue
+                    try:
+                        rp = p.resolve()
+                    except OSError:
+                        continue
+                    if rp not in seen:
+                        seen.add(rp)
+                        candidates.append(p)
+
+        # Deduplicate sibling files with identical `(parent, stem)` keeping highest-fidelity format
+        best_by_stem: dict[tuple[Path, str], Path] = {}
+        dirs_with_structured: set[Path] = set()
+        for p in candidates:
+            parent = p.parent.resolve()
+            sfx = p.suffix.casefold()
+            if sfx in {".json", ".jsonl", ".csv", ".txt", ".md"}:
+                dirs_with_structured.add(parent)
+            key = (parent, p.stem.casefold())
+            prev = best_by_stem.get(key)
+            if prev is None or _FORMAT_PRIORITY.get(sfx, 99) < _FORMAT_PRIORITY.get(prev.suffix.casefold(), 99):
+                best_by_stem[key] = p
+
+        # Skip viewer-shell `index.html` when structured exports already exist in the same folder
+        files = [
+            p
+            for p in best_by_stem.values()
+            if not (
+                p.name.casefold() in {"index.html", "index.htm"}
+                and p.parent.resolve() in dirs_with_structured
+            )
+        ]
+        files.sort(key=lambda p: str(p))
         return files
 
     def doctor(self) -> dict[str, Any]:
-        files = self._discover_files()
         allowlist = load_chat_allowlist(self.allowlist_path)
+        files = self._discover_files(allowlist)
         return {
             "collector": self.name,
             "source": self.source,
-            "available": self.inbox_dir.is_dir(),
+            "available": self.inbox_dir.is_dir() or bool(files),
             "inbox_dir": str(self.inbox_dir),
+            "watch_dirs": list(allowlist.get("watch_dirs") or []),
             "export_files_found": len(files),
             "allowlisted_sessions": len(allowlist.get("allow_sessions") or []),
+            "supported_formats": sorted(_SUPPORTED_CHAT_SUFFIXES),
             "privacy_default": "local_only",
         }
 
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport:
         report = SyncReport(collector=self.name, source=self.source)
-        files = self._discover_files()
+        allowlist = load_chat_allowlist(self.allowlist_path)
+        files = self._discover_files(allowlist)
         if not files:
             report.status = "unconfigured" if not self.inbox_dir.is_dir() else "ok"
             report.message = f"No chat export archives in {self.inbox_dir}"
             return report
 
-        allowlist = load_chat_allowlist(self.allowlist_path)
         for path in files:
             report.sources_scanned += 1
             try:
@@ -405,16 +1482,18 @@ class ChatInboxCollector:
                 continue
             try:
                 events = parse_chat_export_file(path, allowlist=allowlist)
-            except (OSError, ValueError, KeyError) as exc:
+            except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
                 report.skipped_errors += 1
                 report.errors.append(f"{path.name}: {exc}")
                 continue
             if events:
-                res = sink.emit_batch(self.name, events)
-                report.events_emitted += len(events)
-                report.created += res.get("created", 0)
-                report.existing += res.get("existing", 0)
-                report.spooled += res.get("spooled", 0)
+                for idx in range(0, len(events), 500):
+                    chunk = events[idx : idx + 500]
+                    res = sink.emit_batch(self.name, chunk)
+                    report.events_emitted += len(chunk)
+                    report.created += res.get("created", 0)
+                    report.existing += res.get("existing", 0)
+                    report.spooled += res.get("spooled", 0)
             checkpoints.put(
                 self.name,
                 source_key,
@@ -425,3 +1504,7 @@ class ChatInboxCollector:
             )
             report.watermark = str(st.st_mtime_ns)
         return report
+
+
+# Platform-neutral alias used by the core Workbench paste importer
+parse_pasted_chat_text = parse_wechat_pasted_text

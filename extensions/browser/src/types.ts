@@ -1,13 +1,13 @@
 export interface Excerpt {
   text: string;
-  kind: 'selection' | 'copy';
+  kind: 'selection' | 'copy' | 'note';
   captured_at: number;
   context?: string;
 }
 
 export interface BrowserRawEvent {
   source: 'browser';
-  kind: 'page_read' | 'excerpt';
+  kind: 'page_read' | 'excerpt' | 'page_pin';
   t_start: number;
   t_end: number;
   device_id?: string;
@@ -21,14 +21,21 @@ export interface BrowserRawEvent {
     summary?: string;
     author?: string;
     site?: string;
+    note?: string;
     excerpts?: Excerpt[];
   };
   context: {
     dwell_ms: number;
     scroll_depth: number;
-    curation_tier: 'raw' | 'auto_curated';
+    curation_tier: 'raw' | 'auto_curated' | 'pinned';
     extractor: 'defuddle' | 'readability' | 'dom_fallback';
     word_count: number;
+    parent_source_id?: string;
+    interactions?: {
+      selection_count: number;
+      copy_count: number;
+      highlight_count: number;
+    };
   };
   provenance: {
     connector: 'browser-mv3';
@@ -62,7 +69,7 @@ export interface RelatedItem {
   title?: string;
   snippet?: string;
   project?: string;
-  relation?: string;
+  relation?: string | { reason?: string; anchor?: string };
   t_start?: number;
   episode_id?: string;
 }
@@ -70,4 +77,15 @@ export interface RelatedItem {
 export interface RelatedResponse {
   items: RelatedItem[];
   hubOnline: boolean;
+}
+
+export interface PageLiveStatus {
+  url: string;
+  domain: string;
+  dwellMs: number;
+  scrollDepth: number;
+  captured: boolean;
+  excerptCount: number;
+  blocked: boolean;
+  relatedCount: number;
 }

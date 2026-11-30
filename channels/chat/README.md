@@ -1,9 +1,23 @@
-# Chat for Agent · 合规聊天记录通道
+# Chat Archive Importer & Community Connector Bridge
 
-实现位于 [`packages/collectors/src/context_collectors/chat.py`](../../packages/collectors/src/context_collectors/chat.py)（对应 [Issue #7](https://github.com/rawmemory/context-instrumentality-project/issues/7)）：
+主仓库仅保留 **平台中立的本地归档导入能力**（[`packages/collectors/src/context_collectors/chat.py`](../../packages/collectors/src/context_collectors/chat.py)）以及通用聊天隐私边界控制器（所有导入消息默认 `privacy.tier = "local_only"`，需用户按会话显式放行后才对 Agent MCP 可见）。
 
-- **支持导出格式**：WeFlow 原生微信 JSON（含 `session.accountId` / `isGroup` / `replyTo`）、Telegram Desktop JSON、通用 JSONL 与 CSV。
-- **默认最严隐私边界（Privacy-by-Default）**：所有导入会话默认标记为 `local_only`，绝不对 Agent 暴露私聊；仅当会话 ID 或群名显式加入 `~/.local/share/context-hub-v2/inbox/chat/chat_allowlist.json` 时，才按配置提升为 `shareable` / `redacted` 并自动归属对应项目。
-- **命令**：
-  - 投放导出文件至 `~/.local/share/context-hub-v2/inbox/chat/` 后执行：`uv run raw-collectors sync --collector chat`
-  - 或单次手动导入：`uv run raw-collectors import-im --allowlist chat_allowlist.json export.json`
+> **第三方 IM 实时采集与生态隔离**：
+> 所有针对特定第三方 IM / 社交客户端的实时采集能力均**已完全剥离出 Raw Memory 主产品**，通过 **Connector Plugin Protocol v1** 以独立社区连接器插件（`.rmplugin`）形式按需安装与独立进程运行。
+> 详见 **[`docs/PLUGIN_SDK.md`](../../docs/PLUGIN_SDK.md)**。
+
+## 核心支持的通用本地导出格式（离线文件导入）
+
+- 标准 JSON / JSONL（含 ChatLab、增量归档 JSONL 等通用结构）
+- UTF-8 CSV / 多行 TXT / HTML / ZIP 离线备份包
+- Workbench 通用剪贴板文本粘贴导入（`POST /api/channels/chat/paste` 或 `uv run raw-collectors paste-chat`）
+
+## 常用 CLI
+
+```bash
+# 导入本地离线聊天备份文件（默认 local_only）
+uv run raw-collectors import-im export.jsonl
+
+# 导入粘贴的对话文本（默认 local_only）
+uv run raw-collectors paste-chat --session-name "项目讨论" --file thread.txt
+```

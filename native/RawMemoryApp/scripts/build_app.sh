@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_SRC_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${APP_SRC_DIR}/../.." && pwd)"
+
+APP_NAME="Raw Memory"
+EXECUTABLE_NAME="RawMemoryApp"
+BUNDLE_ID="${RAW_MEMORY_BUNDLE_ID:-app.rawmemory.desktop}"
+VERSION="${RAW_MEMORY_APP_VERSION:-0.4.0}"
+BUILD_NUM="${RAW_MEMORY_BUILD_NUM:-1}"
+OUT_DIR="${RAW_MEMORY_APP_OUT_DIR:-${REPO_ROOT}/dist/deliverables/macos-app}"
+MAKE_DMG=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --dmg) MAKE_DMG=1 ;;
+    --out-dir=*) OUT_DIR="${arg#*=}" ;;
+  esac
+done
+
+echo "[RawMemoryApp] Building Swift release binary..."
+(cd "${APP_SRC_DIR}" && swift build -c release)
+BIN_DIR="$(cd "${APP_SRC_DIR}" && swift build -c release --show-bin-path)"
+BIN_PATH="${BIN_DIR}/${EXECUTABLE_NAME}"
+if [[ ! -x "${BIN_PATH}" ]]; then
+  echo "[RawMemoryApp] ERROR: Built executable not found at ${BIN_PATH}" >&2
+  exit 1
+fi
+
+APP_BUNDLE="${OUT_DIR}/${APP_NAME}.app"
+CONTENTS="${APP_BUNDLE}/Contents"
+MACOS_DIR="${CONTENTS}/MacOS"
+RES_DIR="${CONTENTS}/Resources"
+
+rm -rf "${APP_BUNDLE}"
+mkdir -p "${MACOS_DIR}" "${RES_DIR}"
+cp "${BIN_PATH}" "${MACOS_DIR}/${EXECUTABLE_NAME}"
+chmod 755 "${MACOS_DIR}/${EXECUTABLE_NAME}"
+
+# Generate macOS AppIcon.icns from official brand icon if present
+BRAND_DIR="${REPO_ROOT}/assets/brand"
+ICON_SRC="${BRAND_DIR}/raw-memory-macos-1024.png"
+if [[ -f "${ICON_SRC}" ]]; then
+  ICONSET_TMP="$(mktemp -d)/AppIcon.iconset"
+  mkdir -p "${ICONSET_TMP}"
+  for sz in 16 32 128 256 512; do
+    sips -z "${sz}" "${sz}" "${ICON_SRC}" --out "${ICONSET_TMP}/icon_${sz}x${sz}.png" >/dev/null
+    sz2=$((sz * 2))
+    sips -z "${sz2}" "${sz2}" "${ICON_SRC}" --out "${ICONSET_TMP}/icon_${sz}x${sz}@2x.png" >/dev/null
+  done
+  iconutil -c icns "${ICONSET_TMP}" -o "${RES_DIR}/AppIcon.icns"
+  rm -rf "$(dirname "${ICONSET_TMP}")"
+fi
+
+# Copy menu bar template icons
+if [[ -f "${BRAND_DIR}/raw-memory-menubar-22.png" ]]; then
+  cp "${BRAND_DIR}/raw-memory-menubar-22.png" "${RES_DIR}/menubar.png"
+fi
+if [[ -f "${BRAND_DIR}/raw-memory-menubar-44.png" ]]; then
+  cp "${BRAND_DIR}/raw-memory-menubar-44.png" "${RES_DIR}/menubar@2x.png"
+fi
+
+cat > "${CONTENTS}/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>${APP_NAME}</string>
+  <key>CFBundleExecutable</key>
+  <string>${EXECUTABLE_NAME}</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>${BUNDLE_ID}</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>${APP_NAME}</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${BUILD_NUM}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Raw Memory 需要访问本机 127.0.0.1:8765 工作台与上下文引擎。</string>
+</dict>
+</plist>
+EOF
+
+# Code signing: prefer explicit SIGN_IDENTITY, else first valid Apple Development cert, else ad-hoc "-"
+IDENTITY="${SIGN_IDENTITY:-}"
+if [[ -z "${IDENTITY}" ]]; then
+  IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ {print $2; exit}' || true)"
+fi
+if [[ -n "${IDENTITY}" && "${IDENTITY}" != "-" ]]; then
+  echo "[RawMemoryApp] Signing with identity: ${IDENTITY}"
+  codesign --force --deep --options runtime --sign "${IDENTITY}" "${APP_BUNDLE}"
+else
+  echo "[RawMemoryApp] Signing ad-hoc (-)"
+  codesign --force --deep --sign - "${APP_BUNDLE}"
+fi
+
+codesign --verify --deep --strict "${APP_BUNDLE}"
+echo "[RawMemoryApp] Built & verified: ${APP_BUNDLE}"
+
+if [[ "${MAKE_DMG}" -eq 1 ]]; then
+  ARCH="$(uname -m)"
+  DMG_NAME="RawMemory-v${VERSION}-darwin-${ARCH}.dmg"
+  DMG_PATH="${OUT_DIR}/${DMG_NAME}"
+  STAGE_DIR="$(mktemp -d)"
+  cp -R "${APP_BUNDLE}" "${STAGE_DIR}/"
+  ln -s /Applications "${STAGE_DIR}/Applications"
+  rm -f "${DMG_PATH}"
+  hdiutil create -volname "${APP_NAME}" -srcfolder "${STAGE_DIR}" -ov -format UDZO "${DMG_PATH}" >/dev/null
+  rm -rf "${STAGE_DIR}"
+  shasum -a 256 "${DMG_PATH}" | awk '{print $1 "  '"${DMG_NAME}"'"}' > "${DMG_PATH}.sha256"
+  echo "[RawMemoryApp] Packaged DMG: ${DMG_PATH}"
+fi

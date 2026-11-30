@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import { buildExcerptEvent } from '../src/content';
 import { EffectiveDwellTracker } from '../src/dwell';
 import { extractPageArticle } from '../src/extractor';
-import { canonicalizeUrl, isDomainBlocked, redactInlineSecrets } from '../src/sanitizer';
+import {
+  canonicalizeUrl,
+  extractDomain,
+  isDomainBlocked,
+  redactInlineSecrets,
+  stableShortHash,
+} from '../src/sanitizer';
 import { EventSpool, type KeyValueStorage } from '../src/spool';
 import type { BrowserRawEvent } from '../src/types';
 
@@ -17,12 +24,13 @@ function memoryStorage(): KeyValueStorage {
   };
 }
 
-describe('URL sanitizer & domain firewall', () => {
-  it('strips tracking and auth tokens while normalizing path and param order', () => {
+describe('URL sanitizer & domain firewall (Python anchors.py parity)', () => {
+  it('strips www., normalizes http->https, strips tracking/auth tokens, and sorts params', () => {
     const norm = canonicalizeUrl(
-      'https://GitHub.com/kepano/defuddle/?utm_source=x&b=2&token=secret123&a=1&fbclid=999',
+      'http://www.GitHub.com/kepano//defuddle/?utm_source=x&b=2&token=secret123&a=1&fbclid=999&spm_id_from=333',
     );
     expect(norm).toBe('https://github.com/kepano/defuddle?a=1&b=2');
+    expect(extractDomain('https://www.docs.python.org/3/')).toBe('docs.python.org');
   });
 
   it('blocks banking, SSO, password managers, localhost, and user-blocked domains', () => {
@@ -37,9 +45,9 @@ describe('URL sanitizer & domain firewall', () => {
   });
 
   it('redacts inline API keys and private keys', () => {
-    const cleaned = redactInlineSecrets('Use token sk-abcdefghijklmnopqrstuvwxyz123456 safely');
+    const cleaned = redactInlineSecrets('Use token sk-proj-abcdefghijklmnopqrstuvwxyz123456 safely');
     expect(cleaned).toContain('[REDACTED_SECRET]');
-    expect(cleaned).not.toContain('sk-abcdefghijklmnopqrstuvwxyz');
+    expect(cleaned).not.toContain('sk-proj-abcdefghijklmnopqrstuvwxyz');
   });
 });
 
@@ -49,20 +57,54 @@ describe('3-layer effective dwell tracker', () => {
       { pageVisible: true, windowFocused: true, userActive: true },
       1000,
     );
-    // Active for 10s
     expect(tracker.update({ windowFocused: false }, 11_000)).toBe(10_000);
-    // Window unfocused for 40s -> must NOT add dwell
     expect(tracker.update({ windowFocused: true }, 51_000)).toBe(10_000);
-    // Active 5s then user goes idle
     expect(tracker.update({ userActive: false }, 56_000)).toBe(15_000);
-    // Idle 60s -> must NOT add dwell
     expect(tracker.update({ userActive: true }, 116_000)).toBe(15_000);
-    // Tab hidden after 20s active
     expect(tracker.update({ pageVisible: false }, 136_000)).toBe(35_000);
     expect(tracker.getDwellMs(200_000)).toBe(35_000);
 
     tracker.recordScrollDepth(0.8);
     expect(tracker.computeAttention(200_000, true)).toBeGreaterThan(0.5);
+  });
+});
+
+describe('Append-only excerpt events (L0 immutability safe)', () => {
+  it('emits unique deterministic excerpt source_ids linked to parent page_read', () => {
+    const ev1 = buildExcerptEvent({
+      url: 'http://www.example.com/guide/?utm_source=test',
+      title: 'Guide',
+      sessionKey: 'sess-1',
+      excerpt: {
+        text: 'Raw Memory keeps L0 append-only logs immutable.',
+        kind: 'selection',
+        captured_at: 1764200000000,
+        context: 'Full paragraph context around immutable L0 logs.',
+      },
+      dwellMs: 42_000,
+      scrollDepth: 0.65,
+      attention: 0.72,
+    });
+    const ev2 = buildExcerptEvent({
+      url: 'https://example.com/guide',
+      title: 'Guide',
+      sessionKey: 'sess-1',
+      excerpt: {
+        text: 'Second highlight copied later in the same session.',
+        kind: 'copy',
+        captured_at: 1764200050000,
+      },
+      dwellMs: 90_000,
+      scrollDepth: 0.9,
+      attention: 0.85,
+    });
+    expect(ev1.kind).toBe('excerpt');
+    expect(ev1.content.url_norm).toBe('https://example.com/guide');
+    expect(ev1.context.parent_source_id).toBe('https://example.com/guide#sess-1');
+    expect(ev1.provenance.source_id).not.toBe(ev1.context.parent_source_id);
+    expect(ev1.provenance.source_id).not.toBe(ev2.provenance.source_id);
+    expect(ev1.context.curation_tier).toBe('auto_curated');
+    expect(stableShortHash('abc')).toBe(stableShortHash('abc'));
   });
 });
 
@@ -96,19 +138,17 @@ describe('Offline event spool', () => {
   it('deduplicates by source_id, caps capacity, and retries flush on recovery', async () => {
     const spool = new EventSpool(memoryStorage(), 3);
     await spool.enqueue(sampleEvent('a'));
-    await spool.enqueue(sampleEvent('a')); // deduped
+    await spool.enqueue(sampleEvent('a'));
     await spool.enqueue(sampleEvent('b'));
     await spool.enqueue(sampleEvent('c'));
-    await spool.enqueue(sampleEvent('d')); // evicts oldest ('a')
+    await spool.enqueue(sampleEvent('d'));
 
     const queued = await spool.list();
     expect(queued.map((e) => e.provenance.source_id)).toEqual(['src-b', 'src-c', 'src-d']);
 
-    // Simulate Hub offline
     const failed = await spool.flush(async () => false);
     expect(failed).toEqual({ sent: 0, remaining: 3 });
 
-    // Simulate Hub back online
     const received: string[] = [];
     const ok = await spool.flush(async (batch) => {
       received.push(...batch.map((b) => b.provenance.source_id));

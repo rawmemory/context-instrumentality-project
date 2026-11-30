@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { build } from 'esbuild';
 
@@ -32,4 +32,16 @@ await Promise.all([
 
 copyFileSync(resolve(root, 'manifest.json'), resolve(dist, 'manifest.json'));
 copyFileSync(resolve(root, 'popup.html'), resolve(dist, 'popup.html'));
-console.log('Built Context Hub MV3 extension into dist/');
+
+const iconsSrc = resolve(root, 'icons');
+if (existsSync(iconsSrc)) {
+  const iconsDist = resolve(dist, 'icons');
+  mkdirSync(iconsDist, { recursive: true });
+  for (const name of readdirSync(iconsSrc)) {
+    if (name.endsWith('.png')) {
+      copyFileSync(resolve(iconsSrc, name), resolve(iconsDist, name));
+    }
+  }
+}
+
+console.log('Built Read for Agent MV3 extension into dist/');

@@ -1,0 +1,532 @@
+"""macOS LaunchAgent service management, isolated runtime deployment & channel readiness."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import platform
+import plistlib
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from context_hub.mcp_server import default_data_dir
+
+WORKBENCH_LABEL = "app.rawmemory.workbench"
+COLLECTORS_LABEL = "app.rawmemory.collectors"
+DEFAULT_WATCH_COLLECTORS = "browser,clipcontext,window"
+_MACOS_TCC_DIRS = ("Downloads", "Desktop", "Documents")
+
+
+def default_launch_agents_dir() -> Path:
+    return Path.home() / "Library" / "LaunchAgents"
+
+
+def _is_under_macos_tcc_dir(path: Path) -> bool:
+    if platform.system() != "Darwin":
+        return False
+    home = Path.home().resolve()
+    expanded = path.expanduser()
+    # Check both lexical path (preserves .venv symlink inside ~/Downloads!) and resolved parent dir
+    for cand in (expanded, expanded.parent.resolve()):
+        try:
+            rel = cand.relative_to(home)
+        except ValueError:
+            continue
+        if rel.parts and rel.parts[0] in _MACOS_TCC_DIRS:
+            return True
+    return False
+
+
+def _find_repo_root() -> Path | None:
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "pyproject.toml").is_file() and (parent / "packages").is_dir():
+            return parent
+    return None
+
+
+def _resolve_script_argv(
+    script_name: str,
+    fallback_module: str,
+    extra_args: list[str],
+    *,
+    runtime_bin_dir: Path | None = None,
+) -> list[str]:
+    """Resolve the absolute console-script executable inside the target runtime (or active venv)."""
+    bin_dir = runtime_bin_dir or (Path(sys.prefix) / "bin")
+    candidate = bin_dir / script_name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return [str(candidate), *extra_args]
+    if runtime_bin_dir is None:
+        found = shutil.which(script_name)
+        if found:
+            return [found, *extra_args]
+    py_exe = (bin_dir / "python3") if (bin_dir / "python3").is_file() else Path(sys.executable)
+    return [str(py_exe), "-m", fallback_module, *extra_args]
+
+
+def _service_path_env(runtime_bin_dir: Path | None = None) -> str:
+    entries = [
+        str(runtime_bin_dir) if runtime_bin_dir else str(Path(sys.prefix) / "bin"),
+        str(Path.home() / ".local" / "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ]
+    seen: list[str] = []
+    for item in entries:
+        if item and item not in seen:
+            seen.append(item)
+    return ":".join(seen)
+
+
+def install_isolated_runtime(
+    *,
+    data_dir: Path,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Deploy a TCC-safe self-contained runtime venv under `<data_dir>/runtime`.
+
+    macOS LaunchAgents cannot execute scripts located inside `~/Downloads`, `~/Desktop`, or
+    `~/Documents` (TCC returns `Operation not permitted`, exit 126). Installing the built wheel
+    into `~/.local/share/context-hub-v2/runtime` gives LaunchAgents a fast, clean, space-free,
+    TCC-exempt executable path.
+    """
+    runtime_dir = data_dir / "runtime"
+    runtime_py = runtime_dir / "bin" / "python"
+    uv_bin = shutil.which("uv")
+    root = repo_root or _find_repo_root()
+
+    if not uv_bin:
+        raise RuntimeError("`uv` is required to provision the isolated LaunchAgent runtime")
+    if root is None:
+        raise RuntimeError("Could not locate project pyproject.toml to install isolated runtime")
+
+    # Prefer freshly built wheel if available; otherwise install from repo root cleanly
+    wheel_dir = root / "dist" / "deliverables" / "python"
+    wheels = sorted(wheel_dir.glob("context_instrumentality-*.whl")) if wheel_dir.is_dir() else []
+    install_target = str(wheels[-1]) if wheels else str(root)
+
+    if not runtime_py.is_file():
+        subprocess.run(
+            [uv_bin, "venv", "--python", sys.executable, str(runtime_dir)],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+        )
+
+    subprocess.run(
+        [
+            uv_bin,
+            "pip",
+            "install",
+            "--python",
+            str(runtime_py),
+            "--reinstall-package",
+            "context-instrumentality",
+            install_target,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120.0,
+    )
+
+    # Also stage built MV3 browser extension dist/ outside TCC folders so Workbench can serve its path
+    staged_ext_dist: str | None = None
+    src_ext_dist = root / "extensions" / "browser" / "dist"
+    if src_ext_dist.is_dir():
+        dst_ext_dist = data_dir / "extensions" / "browser" / "dist"
+        if dst_ext_dist.exists():
+            shutil.rmtree(dst_ext_dist)
+        dst_ext_dist.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src_ext_dist, dst_ext_dist)
+        staged_ext_dist = str(dst_ext_dist)
+
+    return {
+        "runtime_dir": str(runtime_dir),
+        "bin_dir": str(runtime_dir / "bin"),
+        "install_target": install_target,
+        "staged_ext_dist": staged_ext_dist,
+    }
+
+
+def build_launchagent_plist(
+    *,
+    label: str,
+    program_arguments: list[str],
+    log_dir: Path,
+    log_stem: str,
+    data_dir: Path,
+    working_directory: Path | None = None,
+    runtime_bin_dir: Path | None = None,
+    ext_dist_dir: str | None = None,
+) -> dict[str, Any]:
+    """Construct a macOS LaunchAgent plist dictionary."""
+    env: dict[str, str] = {
+        "PATH": _service_path_env(runtime_bin_dir),
+        "PYTHONUNBUFFERED": "1",
+        "CONTEXT_HUB_DATA_DIR": str(data_dir),
+    }
+    if ext_dist_dir:
+        env["CONTEXT_BROWSER_EXT_DIST"] = ext_dist_dir
+    return {
+        "Label": label,
+        "ProgramArguments": program_arguments,
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": 15,
+        "ProcessType": "Background",
+        "WorkingDirectory": str(working_directory or data_dir),
+        "StandardOutPath": str(log_dir / f"{log_stem}.out.log"),
+        "StandardErrorPath": str(log_dir / f"{log_stem}.err.log"),
+        "EnvironmentVariables": env,
+    }
+
+
+def _launchctl_domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def _run_launchctl(args: list[str]) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            ["launchctl", *args],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "", str(exc)
+
+
+def _probe_workbench_health(port: int) -> dict[str, Any]:
+    url = f"http://127.0.0.1:{port}/api/v2/health"
+    try:
+        with urllib.request.urlopen(url, timeout=1.5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            return {"reachable": True, "url": url, "status": resp.status, "payload": payload}
+    except (OSError, urllib.error.URLError, ValueError) as exc:
+        return {"reachable": False, "url": url, "error": str(exc)}
+
+
+def install_macos_services(
+    *,
+    data_dir: Path | None = None,
+    agents_dir: Path | None = None,
+    collectors: str = DEFAULT_WATCH_COLLECTORS,
+    interval: float = 60.0,
+    workbench_port: int = 8765,
+    load: bool = True,
+    use_isolated_runtime: bool | None = None,
+) -> dict[str, Any]:
+    """Install (and optionally launchctl-bootstrap) Raw Memory Workbench & Collector LaunchAgents."""
+    resolved_data = Path(data_dir).expanduser() if data_dir else default_data_dir()
+    resolved_agents = Path(agents_dir).expanduser() if agents_dir else default_launch_agents_dir()
+    log_dir = resolved_data / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    resolved_agents.mkdir(parents=True, exist_ok=True)
+
+    # Auto-provision TCC-safe isolated runtime when installing live from ~/Downloads, ~/Desktop, or ~/Documents
+    should_isolate = (
+        use_isolated_runtime
+        if use_isolated_runtime is not None
+        else (load and (_is_under_macos_tcc_dir(Path(sys.prefix)) or _is_under_macos_tcc_dir(Path(sys.executable))))
+    )
+    runtime_info: dict[str, Any] | None = None
+    runtime_bin_dir: Path | None = None
+    ext_dist_dir: str | None = None
+    if should_isolate:
+        runtime_info = install_isolated_runtime(data_dir=resolved_data)
+        runtime_bin_dir = Path(runtime_info["bin_dir"])
+        ext_dist_dir = runtime_info.get("staged_ext_dist")
+
+    wb_argv = _resolve_script_argv(
+        "raw-memory-eval",
+        "context_eval.cli",
+        ["workbench", "--data-dir", str(resolved_data), "--host", "127.0.0.1", "--port", str(workbench_port)],
+        runtime_bin_dir=runtime_bin_dir,
+    )
+    col_argv = _resolve_script_argv(
+        "raw-collectors",
+        "context_collectors.cli",
+        [
+            "--data-dir",
+            str(resolved_data),
+            "watch",
+            "--collector",
+            collectors,
+            "--interval",
+            str(int(max(10, interval))),
+        ],
+        runtime_bin_dir=runtime_bin_dir,
+    )
+
+    specs = [
+        (
+            WORKBENCH_LABEL,
+            "workbench",
+            build_launchagent_plist(
+                label=WORKBENCH_LABEL,
+                program_arguments=wb_argv,
+                log_dir=log_dir,
+                log_stem="workbench",
+                data_dir=resolved_data,
+                runtime_bin_dir=runtime_bin_dir,
+                ext_dist_dir=ext_dist_dir,
+            ),
+        ),
+        (
+            COLLECTORS_LABEL,
+            "collectors",
+            build_launchagent_plist(
+                label=COLLECTORS_LABEL,
+                program_arguments=col_argv,
+                log_dir=log_dir,
+                log_stem="collectors",
+                data_dir=resolved_data,
+                runtime_bin_dir=runtime_bin_dir,
+                ext_dist_dir=ext_dist_dir,
+            ),
+        ),
+    ]
+
+    installed: list[dict[str, Any]] = []
+    domain = _launchctl_domain()
+    is_macos = platform.system() == "Darwin"
+
+    for label, stem, plist_obj in specs:
+        plist_path = resolved_agents / f"{label}.plist"
+        with plist_path.open("wb") as fh:
+            plistlib.dump(plist_obj, fh, fmt=plistlib.FMT_XML)
+        entry: dict[str, Any] = {
+            "label": label,
+            "plist": str(plist_path),
+            "program_arguments": plist_obj["ProgramArguments"],
+            "logs": {
+                "stdout": str(log_dir / f"{stem}.out.log"),
+                "stderr": str(log_dir / f"{stem}.err.log"),
+            },
+            "loaded": False,
+        }
+        if load and is_macos:
+            _run_launchctl(["bootout", f"{domain}/{label}"])
+            # `launchctl bootout` tears down running jobs asynchronously; wait briefly before bootstrap
+            for _ in range(15):
+                prc, _, _ = _run_launchctl(["print", f"{domain}/{label}"])
+                if prc != 0:
+                    break
+                time.sleep(0.25)
+            rc, _out, err = _run_launchctl(["bootstrap", domain, str(plist_path)])
+            if rc != 0:
+                time.sleep(0.6)
+                rc, _out, err = _run_launchctl(["bootstrap", domain, str(plist_path)])
+            if rc == 0:
+                _run_launchctl(["kickstart", "-k", f"{domain}/{label}"])
+                entry["loaded"] = True
+            else:
+                entry["load_error"] = err
+        installed.append(entry)
+
+    return {
+        "platform": platform.system(),
+        "data_dir": str(resolved_data),
+        "agents_dir": str(resolved_agents),
+        "isolated_runtime": runtime_info,
+        "services": installed,
+    }
+
+
+def uninstall_macos_services(
+    *,
+    agents_dir: Path | None = None,
+    unload: bool = True,
+) -> dict[str, Any]:
+    """Unload and remove Raw Memory LaunchAgent plist files."""
+    resolved_agents = Path(agents_dir).expanduser() if agents_dir else default_launch_agents_dir()
+    domain = _launchctl_domain()
+    is_macos = platform.system() == "Darwin"
+    removed: list[dict[str, Any]] = []
+    for label in (WORKBENCH_LABEL, COLLECTORS_LABEL):
+        plist_path = resolved_agents / f"{label}.plist"
+        unloaded = False
+        if unload and is_macos:
+            rc, _, _ = _run_launchctl(["bootout", f"{domain}/{label}"])
+            unloaded = rc == 0
+        existed = plist_path.is_file()
+        plist_path.unlink(missing_ok=True)
+        removed.append({"label": label, "plist": str(plist_path), "existed": existed, "unloaded": unloaded})
+    return {"agents_dir": str(resolved_agents), "removed": removed}
+
+
+def macos_services_status(
+    *,
+    agents_dir: Path | None = None,
+    workbench_port: int = 8765,
+) -> dict[str, Any]:
+    """Inspect installed LaunchAgents, live launchd state, and Workbench HTTP health."""
+    resolved_agents = Path(agents_dir).expanduser() if agents_dir else default_launch_agents_dir()
+    domain = _launchctl_domain()
+    is_macos = platform.system() == "Darwin"
+    services: list[dict[str, Any]] = []
+    for label in (WORKBENCH_LABEL, COLLECTORS_LABEL):
+        plist_path = resolved_agents / f"{label}.plist"
+        info: dict[str, Any] = {
+            "label": label,
+            "installed": plist_path.is_file(),
+            "plist": str(plist_path),
+            "running": False,
+            "pid": None,
+        }
+        if is_macos:
+            rc, out, _ = _run_launchctl(["print", f"{domain}/{label}"])
+            if rc == 0:
+                info["loaded"] = True
+                for line in out.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("pid = ") and info["pid"] is None:
+                        with contextlib.suppress(ValueError):
+                            info["pid"] = int(stripped.split("=", 1)[1].strip())
+                            info["running"] = info["pid"] > 0
+                    elif stripped.startswith("state = ") and "state" not in info:
+                        info["state"] = stripped.split("=", 1)[1].strip()
+                    elif stripped.startswith("last exit code = ") and "last_exit_code" not in info:
+                        info["last_exit_code"] = stripped.split("=", 1)[1].strip()
+            else:
+                info["loaded"] = False
+        services.append(info)
+    return {
+        "platform": platform.system(),
+        "services": services,
+        "workbench_health": _probe_workbench_health(workbench_port),
+    }
+
+
+def _hub_inventory(data_dir: Path) -> dict[str, Any]:
+    db_path = data_dir / "hub.sqlite3"
+    if not db_path.is_file():
+        return {"db_exists": False, "by_source": {}, "episodes": 0}
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    by_source: dict[str, dict[str, Any]] = {}
+    episodes = 0
+    try:
+        for row in conn.execute(
+            """SELECT source, kind, privacy_tier, COUNT(*) AS cnt
+               FROM raw_events WHERE deleted = 0
+               GROUP BY source, kind, privacy_tier
+               ORDER BY source, kind"""
+        ).fetchall():
+            src = str(row["source"])
+            entry = by_source.setdefault(
+                src, {"total": 0, "shareable": 0, "local_only": 0, "redacted": 0, "kinds": {}}
+            )
+            cnt = int(row["cnt"])
+            entry["total"] += cnt
+            tier = str(row["privacy_tier"])
+            if tier in ("shareable", "local_only", "redacted"):
+                entry[tier] += cnt
+            k = str(row["kind"])
+            entry["kinds"][k] = entry["kinds"].get(k, 0) + cnt
+        ep_row = conn.execute("SELECT COUNT(*) AS cnt FROM episodes").fetchone()
+        episodes = int(ep_row["cnt"]) if ep_row else 0
+    finally:
+        conn.close()
+    return {"db_exists": True, "db_path": str(db_path), "by_source": by_source, "episodes": episodes}
+
+
+def _discover_extension_artifacts(data_dir: Path | None = None) -> dict[str, Any]:
+    here = Path(__file__).resolve()
+    ext_root: Path | None = None
+    for parent in here.parents:
+        cand = parent / "extensions" / "browser"
+        if cand.is_dir():
+            ext_root = cand
+            break
+    if ext_root is None and data_dir is not None:
+        staged = data_dir / "extensions" / "browser"
+        if staged.is_dir():
+            ext_root = staged
+    if ext_root is None:
+        return {"found": False}
+    dist_dir = ext_root / "dist"
+    manifest_path = dist_dir / "manifest.json"
+    version = None
+    if manifest_path.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            version = json.loads(manifest_path.read_text(encoding="utf-8")).get("version")
+    rel_dir = ext_root / "dist-release"
+    zips = sorted(str(p) for p in rel_dir.glob("*.zip")) if rel_dir.is_dir() else []
+    return {
+        "found": True,
+        "dist_dir": str(dist_dir),
+        "built": manifest_path.is_file() and (dist_dir / "background.js").is_file(),
+        "version": version,
+        "release_zips": zips,
+    }
+
+
+def _discover_installed_plugins(data_dir: Path) -> list[dict[str, Any]]:
+    plugins_dir = data_dir / "plugins"
+    if not plugins_dir.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for child in sorted(plugins_dir.iterdir()):
+        manifest = child / "manifest.json"
+        if not child.is_dir() or not manifest.is_file():
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            raw = json.loads(manifest.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                out.append(
+                    {
+                        "id": str(raw.get("id") or child.name),
+                        "name": str(raw.get("name") or child.name),
+                        "version": str(raw.get("version") or "0.0.0"),
+                        "source_namespace": str(raw.get("source_namespace") or ""),
+                    }
+                )
+    return out
+
+
+def build_readiness_report(
+    *,
+    data_dir: Path | None = None,
+    workbench_port: int = 8765,
+) -> dict[str, Any]:
+    """Build a complete engineering readiness snapshot across core channels, community plugins, and services."""
+    from .browser import BrowserHistoryCollector
+    from .chat import ChatInboxCollector
+    from .clipcontext import ClipContextCollector
+    from .window import WindowFocusCollector
+
+    resolved_data = Path(data_dir).expanduser() if data_dir else default_data_dir()
+    return {
+        "data_dir": str(resolved_data),
+        "hub": _hub_inventory(resolved_data),
+        "channels": {
+            "browser": BrowserHistoryCollector(data_dir=resolved_data).doctor(),
+            "chat": ChatInboxCollector(data_dir=resolved_data).doctor(),
+            "window": WindowFocusCollector().doctor(),
+            "clipcontext": ClipContextCollector().doctor(),
+        },
+        "plugins": _discover_installed_plugins(resolved_data),
+        "deliverables": {
+            "browser_mv3_extension": _discover_extension_artifacts(resolved_data),
+        },
+        "services": macos_services_status(workbench_port=workbench_port),
+    }

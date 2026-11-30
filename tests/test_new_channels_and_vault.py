@@ -342,7 +342,9 @@ def test_antigravity_user_settings_change_envelope_stripped() -> None:
 def test_channel_registry_and_lark_im_privacy_gating() -> None:
     specs = list_channel_specs()
     sources = {s["source"] for s in specs}
-    assert {"ai_chat", "clipboard", "voice", "browser", "wechat", "im.lark", "vault", "window", "notes.obsidian"} <= sources
+    assert {"ai_chat", "clipboard", "voice", "browser", "vault", "window", "notes.obsidian"} <= sources
+    # Third-party IM platforms must be decoupled into community connector plugins, never hardcoded in core
+    assert {"wechat", "im.lark", "im.telegram"}.isdisjoint(sources)
 
     msgs = [
         {"message_id": "om_1", "create_time": "1764200000000", "sender": {"id": "ou_self", "name": "Me"}, "content": '{"text": "确认本周接入飞书通道"}'},
@@ -479,10 +481,10 @@ def test_workbench_channels_and_vault_endpoints(tmp_path: Path) -> None:
     app = create_workbench_app(hub_dir)
     client = TestClient(app)
 
-    # Channels status exposes all 13 reserved/active channels
+    # Channels status exposes core platform-neutral active & reserved channels (third-party IMs live in plugins)
     r_ch = client.get("/api/channels/status")
     assert r_ch.status_code == 200
-    assert len(r_ch.json()["channels"]) >= 12
+    assert len(r_ch.json()["channels"]) >= 10
 
     # Upload a WeFlow chat export -> defaults to local_only -> toggle allowlist -> promoted to shareable!
     weflow = json.dumps(

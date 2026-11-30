@@ -1,8 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Read for Agent · Raw Memory Browser Extension",
-  "version": "0.3.0",
-  "description": "Local-first 3-layer dwell reader, Defuddle Markdown extractor, implicit highlight capture, and Promnesia contextual sidebar for Raw Memory.",
+  "version": "0.4.0",
+  "description": "Local-first 3-layer dwell reader, Defuddle Markdown extractor, append-only highlight capture, incognito firewall, and Promnesia contextual sidebar for Raw Memory.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "permissions": [
     "tabs",
     "storage",
@@ -11,7 +16,9 @@
   ],
   "host_permissions": [
     "http://127.0.0.1:8741/*",
-    "http://localhost:8741/*"
+    "http://localhost:8741/*",
+    "http://127.0.0.1:8765/*",
+    "http://localhost:8765/*"
   ],
   "background": {
     "service_worker": "background.js",
@@ -19,7 +26,12 @@
   },
   "action": {
     "default_title": "Read for Agent (Raw Memory)",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
   },
   "content_scripts": [
     {

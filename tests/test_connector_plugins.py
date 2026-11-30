@@ -1,0 +1,355 @@
+"""End-to-end tests for Raw Memory Connector Plugin Protocol v1, packaging, publishing, and UI DOM smoke."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from context_eval.workbench import create_workbench_app
+from context_hub.models import RawEventIn
+from context_hub.store import HubStore
+
+
+def test_connector_plugin_protocol_lifecycle_pack_upload_and_registry(tmp_path: Path) -> None:
+    """Verify core neutrality + scaffold -> validate -> pack -> Zip-Slip guard -> upload -> daemon/action -> registry -> uninstall."""
+    hub_dir = tmp_path / "hub_plugins"
+    HubStore(hub_dir)
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # 1. Core Workbench MUST NOT hardcode third-party IM platforms in default channel list
+    st0 = client.get("/api/channels/status").json()
+    core_sources = {c["source"] for c in st0["channels"]}
+    assert "browser" in core_sources
+    assert "window" in core_sources
+    assert "wechat" not in core_sources
+    assert "im.lark" not in core_sources
+
+    # 2. Scaffold a brand-new community connector plugin via API
+    src_plugin_dir = tmp_path / "dev_plugins" / "rawmemory-connector-demo"
+    r_scaf = client.post(
+        "/api/plugins/scaffold",
+        json={
+            "target_dir": str(src_plugin_dir),
+            "plugin_id": "rawmemory-connector-demo",
+            "name": "Demo Community IM",
+            "source_namespace": "im.demo",
+            "author": "Test Community",
+        },
+    )
+    assert r_scaf.status_code == 200
+    assert (src_plugin_dir / "manifest.json").is_file()
+    assert (src_plugin_dir / "scripts" / "sync.py").is_file()
+
+    # Add a safe mock daemon + custom echo action + multi-surface views to manifest.json
+    manifest_path = src_plugin_dir / "manifest.json"
+    manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_obj["ui_views"] = ["im_threads", "social_feed", "article_reader"]
+    manifest_obj["daemon"] = {
+        "command": [sys.executable, "-c", "import time; print('DAEMON_READY', flush=True); time.sleep(60)"],
+        "args": [],
+        "permissions_hint": "No special OS permissions required for demo daemon.",
+        "auto_start": False,
+    }
+    manifest_obj["actions"] = [
+        {
+            "id": "ping_demo",
+            "label": "Run Ping Action",
+            "description": "Verify action execution and placeholder interpolation",
+            "command": [sys.executable, "-c", "import sys; print('ACTION_OK:' + '|'.join(sys.argv[1:]))"],
+            "args": ["{workbench_url}", "{data_dir}"],
+        }
+    ]
+    manifest_path.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # 3. Validate plugin directory -> 0 errors
+    r_val = client.post("/api/plugins/validate", json={"dir_path": str(src_plugin_dir)})
+    assert r_val.status_code == 200
+    assert r_val.json()["ok"] is True
+    assert r_val.json()["errors"] == []
+
+    # 4. Pack plugin directory -> .rmplugin + SHA-256 + registry-entry.json
+    r_pack = client.post("/api/plugins/pack", json={"dir_path": str(src_plugin_dir)})
+    assert r_pack.status_code == 200
+    pack_data = r_pack.json()
+    assert pack_data["ok"] is True
+    pkg_path = Path(pack_data["package_path"])
+    assert pkg_path.is_file()
+    assert pkg_path.name == "rawmemory-connector-demo-v0.1.0.rmplugin"
+    assert len(pack_data["sha256"]) == 64
+    assert (src_plugin_dir / "dist" / "registry-entry.json").is_file()
+    assert pack_data["registry_entry"]["sha256"] == pack_data["sha256"]
+
+    # 5. Zip-Slip security guard MUST reject malicious archive paths
+    evil_buf = io.BytesIO()
+    with zipfile.ZipFile(evil_buf, "w") as zf:
+        zf.writestr("../escape.txt", "should never be extracted")
+        zf.writestr("manifest.json", manifest_path.read_text(encoding="utf-8"))
+    r_evil = client.post(
+        "/api/plugins/install/upload",
+        json={
+            "filename": "evil.rmplugin",
+            "content_b64": base64.b64encode(evil_buf.getvalue()).decode("ascii"),
+        },
+    )
+    assert r_evil.status_code == 400
+    assert not (hub_dir / "plugins" / "escape.txt").exists()
+
+    # 6. Upload & install valid .rmplugin package
+    r_up = client.post(
+        "/api/plugins/install/upload",
+        json={
+            "filename": pkg_path.name,
+            "content_b64": base64.b64encode(pkg_path.read_bytes()).decode("ascii"),
+        },
+    )
+    assert r_up.status_code == 200
+    installed = r_up.json()["plugin"]
+    assert installed["id"] == "rawmemory-connector-demo"
+    assert installed["source_namespace"] == "im.demo"
+    assert installed["enabled"] is True
+
+    # 7. Enabled plugin dynamically injects into GET /api/channels/status
+    st1 = client.get("/api/channels/status").json()
+    plugin_ch = next((c for c in st1["channels"] if c["source"] == "im.demo"), None)
+    assert plugin_ch is not None
+    assert plugin_ch["is_plugin"] is True
+    assert plugin_ch["plugin_id"] == "rawmemory-connector-demo"
+    assert "im_threads" in plugin_ch["ui_views"]
+
+    # 8. Dynamic settings_schema config read/write
+    r_cfg_set = client.post(
+        "/api/plugins/rawmemory-connector-demo/config",
+        json={"config": {"enabled_auto_sync": False, "custom_tag": "lab"}},
+    )
+    assert r_cfg_set.status_code == 200
+    r_cfg_get = client.get("/api/plugins/rawmemory-connector-demo/config")
+    assert r_cfg_get.status_code == 200
+    assert r_cfg_get.json()["config"]["enabled_auto_sync"] is False
+    assert r_cfg_get.json()["config"]["custom_tag"] == "lab"
+
+    # 9. Independent plugin daemon start -> running -> stop
+    r_start = client.post("/api/plugins/rawmemory-connector-demo/daemon/start")
+    assert r_start.status_code == 200
+    assert r_start.json()["running"] is True
+    assert int(r_start.json()["pid"]) > 0
+    try:
+        r_pl = client.get("/api/plugins").json()
+        pl_entry = next(p for p in r_pl["plugins"] if p["id"] == "rawmemory-connector-demo")
+        assert pl_entry["daemon_status"]["running"] is True
+    finally:
+        r_stop = client.post("/api/plugins/rawmemory-connector-demo/daemon/stop")
+        assert r_stop.status_code == 200
+        assert r_stop.json()["running"] is False
+
+    # 10. Custom plugin action execution with placeholder interpolation
+    r_act = client.post("/api/plugins/rawmemory-connector-demo/action/ping_demo")
+    assert r_act.status_code == 200
+    act_body = r_act.json()
+    assert act_body["ok"] is True
+    assert "ACTION_OK:http://127.0.0.1:8765|" in act_body["stdout"]
+    assert str(hub_dir) in act_body["stdout"]
+
+    # 11. Community Registry subscription -> catalog fetch -> unsubscribe
+    reg_file = tmp_path / "community_registry.json"
+    reg_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "name": "Test Community Registry",
+                "description": "Local fixture registry",
+                "plugins": [pack_data["registry_entry"]],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    r_reg_add = client.post("/api/plugins/registries", json={"url": str(reg_file), "name": "Test Registry"})
+    assert r_reg_add.status_code == 200
+    assert r_reg_add.json()["registry"]["plugin_count"] == 1
+
+    r_cat = client.get("/api/plugins/registries/catalog", params={"url": str(reg_file)})
+    assert r_cat.status_code == 200
+    assert len(r_cat.json()["plugins"]) == 1
+    assert r_cat.json()["plugins"][0]["id"] == "rawmemory-connector-demo"
+
+    r_reg_del = client.delete("/api/plugins/registries", params={"url": str(reg_file)})
+    assert r_reg_del.status_code == 200
+    assert r_reg_del.json()["registries"] == []
+
+    # 12. Disable hides plugin from active channels; uninstall removes it cleanly
+    r_dis = client.post("/api/plugins/rawmemory-connector-demo/enable", json={"enabled": False})
+    assert r_dis.status_code == 200
+    st2 = client.get("/api/channels/status").json()
+    assert all(c["source"] != "im.demo" for c in st2["channels"])
+
+    r_uninst = client.delete("/api/plugins/rawmemory-connector-demo")
+    assert r_uninst.status_code == 200
+    assert r_uninst.json()["uninstalled"] == "rawmemory-connector-demo"
+    assert client.get("/api/plugins").json()["plugins"] == []
+
+
+def test_workbench_session_merge_and_dom_smoke(tmp_path: Path) -> None:
+    """Verify generic session merging, Workbench UI purity, and full JSDOM rendering across all studio views."""
+    hub_dir = tmp_path / "hub_dom"
+    store = HubStore(hub_dir)
+    now = int(time.time() * 1000)
+
+    # Seed two sessions under a generic connector namespace `im.demo` and merge them
+    store.ingest_event(
+        RawEventIn(
+            source="im.demo",
+            kind="message",
+            t_start=now - 20_000,
+            actor="FriendOld",
+            content={"title": "hist", "text": "历史导出消息"},
+            context={"session_id": "hist_person_a", "session_name": "历史导入A", "is_group": False},
+            provenance={"connector": "rawmemory-connector-demo", "source_id": "hist-1"},
+            privacy={"tier": "shareable"},
+        )
+    )
+    store.ingest_event(
+        RawEventIn(
+            source="im.demo",
+            kind="visible_message",
+            t_start=now - 10_000,
+            actor="FriendNew",
+            content={"title": "live", "text": "实时新消息"},
+            context={"session_id": "live_alias_0001", "session_name": "新备注名abc", "is_group": False},
+            provenance={"connector": "rawmemory-connector-demo", "source_id": "live-1"},
+            privacy={"tier": "local_only"},
+        )
+    )
+
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # Install a demo plugin for `im.demo` so JSDOM exercises both core views AND generic plugin workspace!
+    src_plugin_dir = tmp_path / "dom_plugin"
+    client.post(
+        "/api/plugins/scaffold",
+        json={
+            "target_dir": str(src_plugin_dir),
+            "plugin_id": "rawmemory-connector-demo",
+            "name": "Demo Community IM",
+            "source_namespace": "im.demo",
+            "author": "Test Community",
+        },
+    )
+    r_inst = client.post("/api/plugins/install/url", json={"url": str(src_plugin_dir)})
+    assert r_inst.status_code == 200
+
+    # Merge the two sessions cleanly
+    r_merge = client.post(
+        "/api/channels/chat/merge",
+        json={
+            "source_session_id": "live_alias_0001",
+            "target_session_id": "hist_person_a",
+            "display_name": "统一联系人名",
+        },
+    )
+    assert r_merge.status_code == 200
+    mb = r_merge.json()
+    assert mb["ok"] is True
+    assert mb["moved_messages"] == 1
+    assert mb["allowlist"]["session_aliases"]["live_alias_0001"] == "hist_person_a"
+    assert mb["allowlist"]["session_display_names"]["hist_person_a"] == "统一联系人名"
+
+    st_after = client.get("/api/channels/status").json()
+    assert len(st_after["im_sessions"]) == 1
+    assert st_after["im_sessions"][0]["session_id"] == "hist_person_a"
+    assert st_after["im_sessions"][0]["session_name"] == "统一联系人名"
+    assert st_after["im_sessions"][0]["message_count"] == 2
+
+    # Core HTML shell MUST be 100% platform-neutral (zero hardcoded WeChat / Lark brand strings)
+    wb_html = client.get("/").text
+    lower_html = wb_html.casefold()
+    assert "wechat" not in lower_html
+    assert "微信" not in wb_html
+    assert "renderPlugins" in wb_html
+    assert "renderAgents" in wb_html
+
+    # Full Node JSDOM smoke test across Today, Agents, Connectors (all 3 tabs), Installed Plugin workspace, and Cmd+K
+    ext_dir = Path(__file__).resolve().parent.parent / "extensions" / "browser"
+    if shutil.which("node") and (ext_dir / "node_modules" / "jsdom").is_dir():
+        wb_timeline = client.get("/api/timeline/memory?range=all").json()
+        wb_cmd = client.get("/api/command/search?q=").json()
+        wb_overview = client.get("/api/debug/overview").json()
+        wb_bench = client.get("/api/debug/benchmarks").json()
+        wb_vault = client.get("/api/vault/status").json()
+        wb_agents = client.get("/api/agents/status").json()
+        wb_plugins = client.get("/api/plugins").json()
+        wb_feeds = client.get("/api/channels/chat/feeds?source=im.demo").json()
+        wb_pconfig = client.get("/api/plugins/rawmemory-connector-demo/config").json()
+
+        dom_script = (
+            "const { JSDOM } = require('jsdom');\n"
+            "const fs = require('fs');\n"
+            "const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));\n"
+            "(async () => {\n"
+            "  const errs = [];\n"
+            "  const dom = new JSDOM(data.html, {\n"
+            "    url: 'http://127.0.0.1:8765/',\n"
+            "    runScripts: 'dangerously',\n"
+            "    beforeParse(win) {\n"
+            "      win.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {} });\n"
+            "      win.fetch = async (u) => ({ ok: true, json: async () => data.api[String(u).split('?')[0]] || { items: [] } });\n"
+            "      win.addEventListener('error', (e) => errs.push(String(e.error || e.message)));\n"
+            "      win.addEventListener('unhandledrejection', (e) => errs.push(String(e.reason)));\n"
+            "    }\n"
+            "  });\n"
+            "  await new Promise(r => setTimeout(r, 150));\n"
+            "  const todayLen = (dom.window.document.getElementById('tab-today')?.innerHTML || '').length;\n"
+            "  dom.window.eval('switchTab(\"agents\");');\n"
+            "  await new Promise(r => setTimeout(r, 60));\n"
+            "  const agLen = (dom.window.document.getElementById('tab-agents')?.innerHTML || '').length;\n"
+            "  dom.window.eval('switchTab(\"plugins\"); STATE.pluginsSub=\"installed\"; renderPlugins(); STATE.pluginsSub=\"install\"; renderPlugins(); STATE.pluginsSub=\"author\"; renderPlugins();');\n"
+            "  await new Promise(r => setTimeout(r, 60));\n"
+            "  const plLen = (dom.window.document.getElementById('tab-plugins')?.innerHTML || '').length;\n"
+            "  dom.window.eval('switchTab(\"channels\", \"im.demo\");');\n"
+            "  await new Promise(r => setTimeout(r, 80));\n"
+            "  dom.window.eval('STATE.showChatConfig = true; renderChannels(); openCmdK();');\n"
+            "  const chLen = (dom.window.document.getElementById('tab-channels')?.innerHTML || '').length;\n"
+            "  const sbLen = (dom.window.document.getElementById('sidebarNav')?.innerHTML || '').length;\n"
+            "  if (errs.length || todayLen < 400 || agLen < 600 || plLen < 600 || chLen < 800 || sbLen < 300) {\n"
+            "    console.error({ errs, todayLen, agLen, plLen, chLen, sbLen });\n"
+            "    process.exit(1);\n"
+            "  }\n"
+            "})();\n"
+        )
+        payload_path = tmp_path / "wb_dom_payload.json"
+        payload_path.write_text(
+            json.dumps(
+                {
+                    "html": wb_html,
+                    "api": {
+                        "/api/timeline/memory": wb_timeline,
+                        "/api/command/search": wb_cmd,
+                        "/api/channels/status": st_after,
+                        "/api/debug/overview": wb_overview,
+                        "/api/debug/benchmarks": wb_bench,
+                        "/api/vault/status": wb_vault,
+                        "/api/agents/status": wb_agents,
+                        "/api/plugins": wb_plugins,
+                        "/api/channels/chat/feeds": wb_feeds,
+                        "/api/plugins/rawmemory-connector-demo/config": wb_pconfig,
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["node", "-e", dom_script, str(payload_path)],
+            cwd=str(ext_dir),
+            check=True,
+            timeout=15.0,
+        )

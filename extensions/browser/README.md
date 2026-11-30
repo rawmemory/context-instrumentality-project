@@ -1,21 +1,21 @@
 # Read for Agent · Browser MV3 Extension (`extensions/browser`)
 
-Local-first Manifest V3 extension for Chrome / Arc / Edge (part of the **`X for Agent`** family powering **[Raw Memory](../../README.md)**):
+Local-first Manifest V3 extension (`v0.4.0`) for Chrome / Arc / Ego Lite / Edge / Brave (part of the **`X for Agent`** family powering **[Raw Memory](../../README.md)**):
 
-> Tip: Even before loading this extension, you can pull local Chrome / Arc / Brave / Edge / Safari reading history via `uv run context-collectors sync --collector browser`. Loading this MV3 extension adds full-page Defuddle Markdown extraction, 3-layer active dwell gating, implicit highlight capture, and the Promnesia contextual sidebar.
+> Tip: Even before loading this extension, you can pull local Chrome / Arc / Ego Lite / Brave / Edge / Safari / Firefox reading history, search queries, and bookmarks via `uv run raw-collectors sync --collector browser`. Loading this MV3 extension adds full-page Defuddle Markdown extraction, 3-layer active dwell gating, append-only highlight capture, 1-click Pin with notes, and the Promnesia contextual sidebar.
 
-- **3-Layer Effective Dwell Gate** (`visibilityState` ∩ `chrome.windows.onFocusChanged` ∩ `chrome.idle` 60s): only captures genuinely read pages (default ≥ 30s active dwell).
+- **3-Layer Effective Dwell Gate + Incognito Firewall** (`visibilityState` ∩ `chrome.windows.onFocusChanged` ∩ `chrome.idle` 60s): recovers live focus/idle state across MV3 Service Worker restarts and unconditionally blocks Incognito tabs.
 - **Defuddle + Readability Markdown Extraction**: preserves headings, lists, links, and code fences while stripping chrome/nav clutter and redacting inline secrets.
-- **Zero-Friction Implicit Highlights**: lingering text selections (`> 1.2s`) and `copy` events automatically attach excerpts and elevate `curation_tier` to `auto_curated`.
-- **Offline Durable Spool**: queues unsent events in `chrome.storage.local` (capped at 500 with LRU eviction) and automatically flushes when `http://127.0.0.1:8741` comes back online.
-- **Promnesia-Style Contextual Sidebar**: queries `/api/v2/related?url=...` and surfaces a subtle Shadow-DOM pill linking back to past chats, clipboard copies, voice notes, and decisions in Context Workbench.
+- **Append-Only Highlights & Pins (L0-Safe)**: after initial `page_read` capture, subsequent lingering selections (`> 1.2s`) and `copy` events emit dedicated `kind="excerpt"` events (and manual Pins emit `kind="page_pin"` with optional user notes), never dropped by Hub deduplication.
+- **Dual-Port Local Auto-Discovery & Offline Spool**: works out of the box with both `http://127.0.0.1:8741` (`raw-memory serve`) and `http://127.0.0.1:8765` (`raw-memory-eval workbench`), with durable `chrome.storage.local` spooling (up to 500 events) and alarm retry.
+- **SPA-Aware Promnesia Contextual Sidebar**: hooks `history.pushState`/`replaceState`/`popstate`, uses exact `anchors.py`-parity URL canonicalization, updates the toolbar badge with cross-channel match counts, and links straight back to Workbench.
 
-## Build & Load Unpacked
+## Build, Package & Load Unpacked
 
 ```bash
 npm --prefix extensions/browser install
 npm --prefix extensions/browser test
-npm --prefix extensions/browser run build
+npm --prefix extensions/browser run package   # builds dist/ + dist-release/read-for-agent-mv3-v0.4.0.zip
 ```
 
-Then open `chrome://extensions` → enable **Developer Mode** → **Load unpacked** → select `extensions/browser/dist/`.
+Then open `chrome://extensions` → enable **Developer Mode** → **Load unpacked** → select `extensions/browser/dist/` (or distribute `extensions/browser/dist-release/read-for-agent-mv3-v0.4.0.zip`).
