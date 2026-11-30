@@ -121,6 +121,46 @@ class ChatMergeIn(BaseModel):
     display_name: str | None = None
 
 
+class ChatBatchAllowIn(BaseModel):
+    session_ids: list[str] = Field(..., min_length=1, max_length=250)
+    allow: bool = True
+    tier: Literal["shareable", "redacted", "local_only"] = "shareable"
+    project: str | None = Field(default=None, max_length=160)
+
+
+class ChatDedupeIn(BaseModel):
+    source: str | None = None
+    session_id: str | None = None
+    window_minutes: int = Field(default=60, ge=1, le=1440)
+    dry_run: bool = False
+
+
+class ChatDistillItemIn(BaseModel):
+    target_type: Literal[
+        "decision",
+        "preference",
+        "fact",
+        "commitment",
+        "workflow",
+        "person",
+        "episode_note",
+        "manual",
+    ] = "fact"
+    title: str = Field(..., min_length=1, max_length=240)
+    body: str = Field(..., min_length=1, max_length=32000)
+    evidence_ids: list[str] = Field(..., min_length=1, max_length=32)
+    scope: Literal["global", "project", "ephemeral"] = "project"
+    project: str | None = Field(default=None, max_length=160)
+    privacy_tier: Literal["local_only", "redacted", "shareable"] = "shareable"
+    tags: list[str] = Field(default_factory=list)
+    expires_in_days: int | None = Field(default=None, ge=0, le=3650)
+
+
+class ChatDistillIn(BaseModel):
+    items: list[ChatDistillItemIn] = Field(..., min_length=1, max_length=50)
+    mark_episodes_curated: bool = True
+
+
 class FeedPrivacyIn(BaseModel):
     target_id: str = Field(..., min_length=1, max_length=256)
     surface: Literal["moments", "articles", "favorites", "channels", "miniprogram"] = "moments"
@@ -180,6 +220,96 @@ def _canonical_session_key(raw: str) -> str:
     s = unicodedata.normalize("NFKC", str(raw or "")).strip()
     s = re.sub(r"\s*[（(]\d+[）)]$", "", s)
     return re.sub(r"\s+", "", s).lower()
+
+
+_CHAT_DEDUP_PREFIX_RE = re.compile(r"^(?:\[(?:\d+条|有人@我|草稿)\]\s*)+")
+_CHAT_DEDUP_TRAIL_RE = re.compile(r"(?:\.\.\.|…)+$")
+_CHAT_WS_RE = re.compile(r"\s+")
+_CHAT_NOISE_ONLY_RE = re.compile(
+    r"^(?:\[?(?:图片|语音|视频|表情|动画表情|文件|链接|通话|位置|红包|转账|撤回了一条消息|拍了拍|收到|好的|好哒|嗯嗯|谢谢|感谢|辛苦了|哈哈+|ok|okay|thx|thanks|noted|roger)\]?[\s!！。.~～?？]*)+$",
+    re.IGNORECASE,
+)
+_CHAT_SIGNAL_DECISION_RE = re.compile(
+    r"(?:就定|最终方案|最终决定|拍板|确认用|同意按|先按这个|决定用|切换到|改为用|统一用|确定走|定下来|结论是|consensus|decided\s+to|let'?s\s+go\s+with|final\s+decision)",
+    re.IGNORECASE,
+)
+_CHAT_SIGNAL_WORKFLOW_RE = re.compile(
+    r"(?:以后统一|标准流程|操作步骤|上线前必须|工作流|规范是|每次都要|记住以后|\bSOP\b|\bchecklist\b|\bworkflow\b|\brunbook\b)",
+    re.IGNORECASE,
+)
+_CHAT_SIGNAL_COMMITMENT_RE = re.compile(
+    r"(?:(?:明天|后天|下周|本周|周[一二三四五六日天]|今晚|今天下午|今天上午|月底前?|\d{1,2}号|\d{1,2}点|DDL|截止).{0,24}(?:发|同步|评审|上线|确认|安排|拉会|交付|完成|搞定|推进|沟通|会议|发布|提交|demo|review|ship|deliver)|(?:记得|别忘了|排期|待办|\bTODO\b|action\s+item|follow\s+up|deadline|by\s+(?:Mon|Tue|Wed|Thu|Fri|Monday|Tuesday|Wednesday|Thursday|Friday)))",
+    re.IGNORECASE,
+)
+_CHAT_SIGNAL_PREFERENCE_RE = re.compile(
+    r"(?:我更喜欢|我偏好|不要用|别给我|习惯用|尽量用|不喜欢|以后别|风格要|\bprefer\b|don'?t\s+use)",
+    re.IGNORECASE,
+)
+_CHAT_SIGNAL_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_CHAT_SIGNAL_FACT_RE = re.compile(
+    r"(?:仓库|文档|链接|地址是|端口|接口|版本|方案|报价|预算|合同|架构|\bAPI\b|\bSDK\b|\bschema\b|\bendpoint\b)",
+    re.IGNORECASE,
+)
+_CHAT_KIND_LABELS: dict[str, str] = {
+    "decision": "决策",
+    "preference": "偏好",
+    "fact": "事实",
+    "commitment": "承诺 / 待办",
+    "workflow": "工作流",
+    "person": "人物关系",
+    "episode_note": "情景摘要",
+    "manual": "手动笔记",
+}
+
+
+def _normalize_chat_body(text: str) -> str:
+    s = unicodedata.normalize("NFKC", str(text or "")).strip()
+    s = _CHAT_DEDUP_PREFIX_RE.sub("", s)
+    s = _CHAT_WS_RE.sub(" ", s).strip()
+    s = _CHAT_DEDUP_TRAIL_RE.sub("", s).strip()
+    return s.lower()
+
+
+def _strip_actor_prefix(norm_text: str, actor_norm: str) -> str:
+    if not actor_norm or len(actor_norm) < 1:
+        return norm_text
+    for sep in (": ", ":", "： ", "："):
+        pref = f"{actor_norm}{sep}"
+        if norm_text.startswith(pref) and len(norm_text) > len(pref) + 1:
+            return norm_text[len(pref) :].strip()
+    return norm_text
+
+
+def _classify_chat_signal(clean_text: str) -> tuple[str, str, int] | None:
+    txt = _CHAT_DEDUP_PREFIX_RE.sub("", str(clean_text or "").strip()).strip()
+    if len(txt) < 10 or _CHAT_NOISE_ONLY_RE.match(txt):
+        return None
+    if _CHAT_SIGNAL_DECISION_RE.search(txt):
+        return ("decision", "命中决策信号", 95)
+    if _CHAT_SIGNAL_WORKFLOW_RE.search(txt):
+        return ("workflow", "命中流程/规范信号", 88)
+    if _CHAT_SIGNAL_COMMITMENT_RE.search(txt):
+        return ("commitment", "命中时间/待办承诺信号", 84)
+    if _CHAT_SIGNAL_PREFERENCE_RE.search(txt):
+        return ("preference", "命中个人偏好/约束信号", 80)
+    if _CHAT_SIGNAL_URL_RE.search(txt):
+        return ("fact", "包含外部链接/参考资料", 78)
+    if len(txt) >= 16 and _CHAT_SIGNAL_FACT_RE.search(txt):
+        return ("fact", "包含关键事实/规格信息", 74)
+    return None
+
+
+def _make_candidate_title(clean_text: str, session_name: str, target_type: str) -> str:
+    txt = _CHAT_DEDUP_PREFIX_RE.sub("", str(clean_text or "").strip())
+    txt = _CHAT_WS_RE.sub(" ", txt).strip()
+    first_clause = re.split(r"[。\n！？!?]", txt, maxsplit=1)[0].strip() or txt
+    if len(first_clause) > 42:
+        first_clause = first_clause[:41].rstrip() + "…"
+    if session_name and len(session_name) <= 16 and session_name not in first_clause:
+        prefix = f"{session_name} · "
+        if len(prefix) + len(first_clause) <= 56:
+            return f"{prefix}{first_clause}"
+    return first_clause or f"{_CHAT_KIND_LABELS.get(target_type, '记忆')}记录"
 
 
 class BatchIngestV2In(BaseModel):
@@ -950,6 +1080,555 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             body.session_id, new_tier, pmap.get(body.session_id)
         )
         return {"allowlist": saved, "updated_messages": updated}
+
+    @router.get("/api/channels/chat/sessions/known")
+    def chat_known_sessions(source: str | None = None) -> dict[str, Any]:
+        """Fast (<10ms) known IM session list for connector daemons (skips slow collector doctor probes)."""
+        chat_al = load_chat_allowlist(allowlist_path)
+        sessions = _list_im_sessions(root / "hub.sqlite3", allowlist=chat_al, source_filter=source)
+        return {"sessions": sessions, "count": len(sessions)}
+
+    @router.post("/api/channels/chat/batch-allow")
+    def chat_batch_allow(body: ChatBatchAllowIn) -> dict[str, Any]:
+        """Batch update Agent privacy policy and optional project binding across multiple connector sessions."""
+        clean_ids = list(dict.fromkeys(s.strip() for s in body.session_ids if s and s.strip()))
+        if not clean_ids:
+            raise HTTPException(status_code=400, detail="At least one non-empty session_id is required")
+        cur = load_chat_allowlist(allowlist_path)
+        allowed = set(cur.get("allow_sessions") or [])
+        pmap = dict(cur.get("project_map") or {})
+        stiers = dict(cur.get("session_tiers") or {})
+        eff_tier = "local_only" if (not body.allow or body.tier == "local_only") else body.tier
+        eff_allow = eff_tier != "local_only"
+        clean_proj = (body.project or "").strip() or None
+
+        for sid in clean_ids:
+            if eff_allow:
+                allowed.add(sid)
+                stiers[sid] = eff_tier
+            else:
+                allowed.discard(sid)
+                stiers.pop(sid, None)
+            if clean_proj is not None:
+                pmap[sid] = clean_proj
+
+        saved = save_chat_allowlist(
+            allowlist_path,
+            {
+                **cur,
+                "allow_sessions": sorted(allowed),
+                "session_tiers": stiers,
+                "project_map": pmap,
+            },
+        )
+        total_updated = 0
+        for sid in clean_ids:
+            total_updated += _apply_session_policy_to_store(sid, eff_tier, pmap.get(sid))
+        doctors_cache["ts"] = 0.0
+        return {
+            "ok": True,
+            "updated_sessions": len(clean_ids),
+            "updated_messages": total_updated,
+            "tier": eff_tier,
+            "allow": eff_allow,
+            "project": clean_proj,
+            "allowlist": saved,
+        }
+
+    @router.post("/api/channels/chat/dedupe")
+    def chat_dedupe_messages(body: ChatDedupeIn) -> dict[str, Any]:
+        """Collapse cross-channel (OCR vs notification) and repeated banner duplicate messages cleanly."""
+        db_path = root / "hub.sqlite3"
+        if not db_path.is_file():
+            return {
+                "ok": True,
+                "scanned": 0,
+                "duplicates_found": 0,
+                "deleted": 0,
+                "by_kind_deleted": {},
+                "sessions_cleaned": 0,
+                "dry_run": body.dry_run,
+            }
+
+        window_ms = int(body.window_minutes) * 60_000
+        kind_ranks = {"message": 3, "visible_message": 2, "notification_message": 1}
+
+        with store._tx(False) as conn:
+            cited_ids: set[str] = {
+                str(r[0])
+                for r in conn.execute(
+                    """SELECT raw_id FROM memory_evidence
+                       UNION
+                       SELECT raw_id FROM decision_evidence"""
+                ).fetchall()
+            }
+            clauses = [
+                "deleted = 0",
+                "kind IN ('message', 'visible_message', 'notification_message')",
+                "json_extract(event_json, '$.context.session_id') IS NOT NULL",
+                "json_extract(event_json, '$.context.session_id') != ''",
+            ]
+            params: list[Any] = []
+            if body.source:
+                clauses.append("source = ?")
+                params.append(body.source)
+            else:
+                clauses.append(
+                    "source NOT IN ('browser', 'clipboard', 'window', 'voice', 'vault', 'ai_chat', 'notes.manual')"
+                )
+            if body.session_id:
+                clauses.append("json_extract(event_json, '$.context.session_id') = ?")
+                params.append(body.session_id)
+
+            rows = conn.execute(
+                f"""SELECT id, source, kind, t_start, actor, body_text,
+                           json_extract(event_json, '$.context.session_id') AS sid
+                    FROM raw_events
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY source ASC, sid ASC, t_start ASC, id ASC""",
+                params,
+            ).fetchall()
+
+        to_delete: list[tuple[str, str, str]] = []
+        active_by_group: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
+        for r in rows:
+            rid = str(r["id"])
+            src = str(r["source"] or "")
+            sid = str(r["sid"] or "")
+            kind = str(r["kind"] or "")
+            t_start = int(r["t_start"] or 0)
+            actor_norm = _CHAT_WS_RE.sub(" ", unicodedata.normalize("NFKC", str(r["actor"] or "")).strip()).lower()
+            raw_text = str(r["body_text"] or "").strip()
+            norm = _normalize_chat_body(raw_text)
+            if len(norm) < 2:
+                continue
+            stripped = _strip_actor_prefix(norm, actor_norm)
+            if len(stripped) < 2:
+                stripped = norm
+            entry = {
+                "id": rid,
+                "sid": sid,
+                "kind": kind,
+                "kind_rank": kind_ranks.get(kind, 0),
+                "actor_norm": actor_norm,
+                "stripped": stripped,
+                "raw_len": len(raw_text),
+                "t_start": t_start,
+                "is_cited": rid in cited_ids,
+                "has_ellipsis": raw_text.endswith("...") or raw_text.endswith("…"),
+            }
+            entry["score"] = (1 if entry["is_cited"] else 0, entry["kind_rank"], entry["raw_len"], -t_start)
+
+            group_key = (src, sid)
+            kept = active_by_group.setdefault(group_key, [])
+            cutoff = t_start - window_ms
+            if kept and kept[0]["t_start"] < cutoff:
+                kept[:] = [k for k in kept if k["t_start"] >= cutoff]
+
+            matched_idx: int | None = None
+            for idx in range(len(kept) - 1, -1, -1):
+                prev = kept[idx]
+                dt = abs(t_start - prev["t_start"])
+                is_cross = kind != prev["kind"]
+                both_notif = kind == "notification_message" and prev["kind"] == "notification_message"
+                max_len = max(len(stripped), len(prev["stripped"]))
+                min_len = min(len(stripped), len(prev["stripped"]))
+                if is_cross or both_notif:
+                    max_dt = window_ms
+                elif max_len >= 12:
+                    max_dt = min(window_ms, 10 * 60_000)
+                else:
+                    max_dt = 90_000
+                if dt > max_dt:
+                    continue
+
+                is_match = False
+                if stripped == prev["stripped"]:
+                    if (
+                        is_cross
+                        or both_notif
+                        or max_len >= 12
+                        or actor_norm == prev["actor_norm"]
+                        or not actor_norm
+                        or not prev["actor_norm"]
+                    ):
+                        is_match = True
+                elif (
+                    (
+                        kind == "notification_message"
+                        or prev["kind"] == "notification_message"
+                        or entry["has_ellipsis"]
+                        or prev["has_ellipsis"]
+                    )
+                    and min_len >= 8
+                    and (stripped.startswith(prev["stripped"]) or prev["stripped"].startswith(stripped))
+                ):
+                    is_match = True
+
+                if is_match:
+                    matched_idx = idx
+                    break
+
+            if matched_idx is None:
+                kept.append(entry)
+                continue
+
+            prev = kept[matched_idx]
+            if entry["score"] > prev["score"]:
+                if not prev["is_cited"]:
+                    to_delete.append((prev["id"], prev["kind"], prev["sid"]))
+                    kept[matched_idx] = entry
+                else:
+                    kept.append(entry)
+            else:
+                if not entry["is_cited"]:
+                    to_delete.append((entry["id"], entry["kind"], entry["sid"]))
+
+        by_kind: dict[str, int] = {}
+        touched_sessions: set[str] = set()
+        for _, kind, sid in to_delete:
+            by_kind[kind] = by_kind.get(kind, 0) + 1
+            touched_sessions.add(sid)
+
+        deleted_count = 0
+        if to_delete and not body.dry_run:
+            now = now_ms()
+            ids = [rid for rid, _, _ in to_delete]
+            with store._tx(True) as conn:
+                for i in range(0, len(ids), 400):
+                    chunk = ids[i : i + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"UPDATE raw_events SET deleted = 1, updated_at = ? WHERE id IN ({ph})",
+                        [now, *chunk],
+                    )
+                    conn.execute(f"DELETE FROM raw_fts WHERE raw_id IN ({ph})", chunk)
+                    deleted_count += len(chunk)
+            doctors_cache["ts"] = 0.0
+
+        return {
+            "ok": True,
+            "scanned": len(rows),
+            "duplicates_found": len(to_delete),
+            "deleted": deleted_count,
+            "by_kind_deleted": by_kind,
+            "sessions_cleaned": len(touched_sessions),
+            "dry_run": body.dry_run,
+        }
+
+    @router.get("/api/channels/chat/candidates")
+    def chat_distill_candidates(
+        source: str | None = None,
+        session_id: str | None = None,
+        days: int = 14,
+        limit: int = 35,
+    ) -> dict[str, Any]:
+        """Zero-LLM deterministic high-signal candidate extractor for evidence-gated chat distillation."""
+        db_path = root / "hub.sqlite3"
+        capped_days = max(1, min(int(days), 90))
+        capped_limit = max(1, min(int(limit), 80))
+        if not db_path.is_file():
+            return {
+                "source": source,
+                "session_id": session_id,
+                "days": capped_days,
+                "scanned_messages": 0,
+                "pending_episodes": 0,
+                "by_kind": {},
+                "items": [],
+            }
+
+        since_ms = now_ms() - capped_days * 86_400_000
+        chat_al = load_chat_allowlist(allowlist_path)
+        display_map = chat_al.get("session_display_names") or {}
+        pmap = chat_al.get("project_map") or {}
+
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            cited_ids: set[str] = {
+                str(r[0])
+                for r in conn.execute(
+                    """SELECT raw_id FROM memory_evidence
+                       UNION
+                       SELECT raw_id FROM decision_evidence"""
+                ).fetchall()
+            }
+            clauses = [
+                "deleted = 0",
+                "t_start >= ?",
+                "kind IN ('message', 'visible_message', 'notification_message')",
+                "json_extract(event_json, '$.context.session_id') IS NOT NULL",
+                "json_extract(event_json, '$.context.session_id') != ''",
+            ]
+            params: list[Any] = [since_ms]
+            if source:
+                clauses.append("source = ?")
+                params.append(source)
+            else:
+                clauses.append(
+                    "source NOT IN ('browser', 'clipboard', 'window', 'voice', 'vault', 'ai_chat', 'notes.manual')"
+                )
+            if session_id:
+                clauses.append("json_extract(event_json, '$.context.session_id') = ?")
+                params.append(session_id)
+
+            rows = conn.execute(
+                f"""SELECT id, source, kind, t_start, actor, project, privacy_tier, body_text, event_json
+                    FROM raw_events
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY t_start DESC
+                    LIMIT 2500""",
+                params,
+            ).fetchall()
+
+            if source:
+                pending_ep = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM episodes WHERE primary_source = ? AND status != 'curated'",
+                        (source,),
+                    ).fetchone()[0]
+                )
+            else:
+                pending_ep = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM episodes WHERE status != 'curated' AND primary_source != 'notes.manual'"
+                    ).fetchone()[0]
+                )
+        finally:
+            conn.close()
+
+        seen_norm: set[str] = set()
+        candidates: list[dict[str, Any]] = []
+        by_kind: dict[str, int] = {}
+
+        for r in rows:
+            rid = str(r["id"])
+            if rid in cited_ids:
+                continue
+            raw_text = str(r["body_text"] or "").strip()
+            classified = _classify_chat_signal(raw_text)
+            if classified is None:
+                continue
+            target_type, reason, base_score = classified
+            norm = _normalize_chat_body(raw_text)
+            if norm in seen_norm:
+                continue
+            seen_norm.add(norm)
+
+            ev_obj = json.loads(r["event_json"] or "{}")
+            ctx = ev_obj.get("context") if isinstance(ev_obj, dict) else {}
+            ctx = ctx if isinstance(ctx, dict) else {}
+            sid = str(ctx.get("session_id") or "")
+            sname = str(display_map.get(sid) or ctx.get("session_name") or sid)
+            actor = str(r["actor"] or "对方")
+            actor_disp = "我" if actor.lower() == "self" else actor
+            proj = str(pmap.get(sid) or r["project"] or "").strip() or None
+            tier = str(r["privacy_tier"] or "local_only")
+            is_group = bool(ctx.get("is_group"))
+
+            clean_body_text = _CHAT_DEDUP_PREFIX_RE.sub("", raw_text).strip()
+            title = _make_candidate_title(clean_body_text, sname, target_type)
+            body_suggestion = f"[{sname} · {actor_disp}] {clean_body_text}"
+            score = base_score + (4 if r["kind"] == "visible_message" else 0) + (3 if tier == "shareable" else 0)
+            by_kind[target_type] = by_kind.get(target_type, 0) + 1
+            candidates.append(
+                {
+                    "raw_id": rid,
+                    "evidence_ids": [rid],
+                    "target_type": target_type,
+                    "kind_label": _CHAT_KIND_LABELS.get(target_type, target_type),
+                    "signal_reason": reason,
+                    "score": score,
+                    "title": title,
+                    "body": body_suggestion,
+                    "raw_text": clean_body_text,
+                    "actor": actor_disp,
+                    "session_id": sid,
+                    "session_name": sname,
+                    "is_group": is_group,
+                    "project": proj,
+                    "privacy_tier": tier,
+                    "scope": "project" if proj else "global",
+                    "t_start": int(r["t_start"] or 0),
+                }
+            )
+
+        candidates.sort(key=lambda c: (int(c["score"]), int(c["t_start"])), reverse=True)
+        return {
+            "source": source,
+            "session_id": session_id,
+            "days": capped_days,
+            "scanned_messages": len(rows),
+            "pending_episodes": pending_ep,
+            "by_kind": by_kind,
+            "items": candidates[:capped_limit],
+        }
+
+    @router.post("/api/channels/chat/distill")
+    def chat_distill_commit(body: ChatDistillIn) -> dict[str, Any]:
+        """Commit owner-reviewed chat candidates into evidence-grounded L3 Memories & Decisions."""
+        now = now_ms()
+        created: list[dict[str, Any]] = []
+        all_ev_ids: set[str] = set()
+        touched_projects: set[str | None] = set()
+
+        # Pre-validate that every item references at least one real non-deleted raw event
+        validated_items: list[tuple[ChatDistillItemIn, list[str]]] = []
+        with store._tx(False) as conn:
+            for item in body.items:
+                req_ids = list(dict.fromkeys(e.strip() for e in item.evidence_ids if e and e.strip()))
+                if not req_ids:
+                    raise HTTPException(status_code=400, detail="Every distilled item must cite at least one raw evidence_id")
+                ph = ",".join("?" for _ in req_ids)
+                found = [
+                    str(r[0])
+                    for r in conn.execute(
+                        f"SELECT id FROM raw_events WHERE deleted = 0 AND id IN ({ph})",
+                        req_ids,
+                    ).fetchall()
+                ]
+                if not found:
+                    raise HTTPException(status_code=400, detail=f"No active raw evidence found for item: {item.title}")
+                validated_items.append((item, found))
+
+        for item, ev_ids in validated_items:
+            title = item.title.strip()
+            body_text = item.body.strip()
+            if not title or not body_text:
+                continue
+            proj = (item.project or "").strip() or None
+            if proj == "unassigned":
+                proj = None
+            eff_scope = item.scope
+            if eff_scope == "global":
+                proj = None
+            elif eff_scope == "project" and not proj:
+                eff_scope = "global"
+
+            clean_tags = list(dict.fromkeys(t.strip().lstrip("#") for t in item.tags if t and t.strip()))
+            expires_at = (
+                now + item.expires_in_days * 86_400_000
+                if item.expires_in_days and item.expires_in_days > 0
+                else (now + 7 * 86_400_000 if eff_scope == "ephemeral" else None)
+            )
+
+            if item.target_type == "decision":
+                dec_proj = proj or "unassigned"
+                batch = CurationBatchIn(
+                    curator_agent="owner",
+                    decisions=[
+                        DecisionCurationIn(
+                            project=dec_proj,
+                            topic=title,
+                            statement=body_text,
+                            authority="user_confirmed",
+                            confidence=1.0,
+                            evidence_ids=ev_ids,
+                        )
+                    ],
+                    notes="Distilled from connector chat",
+                )
+                committed = store.commit_curation_batch(batch, allow_local_only=True)
+                created_id = str(committed["committed"]["decisions"][0])
+                with store._tx(True) as conn:
+                    conn.execute(
+                        """UPDATE decisions
+                           SET privacy_tier=?, trust_level='user_direct', curated_by='owner', updated_at=?
+                           WHERE id=?""",
+                        (item.privacy_tier, now, created_id),
+                    )
+                    conn.execute("DELETE FROM decisions_fts WHERE decision_id=?", (created_id,))
+                    conn.execute(
+                        "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
+                        (created_id, index_tokens(f"{dec_proj}\n{title}\n{body_text}")),
+                    )
+                artifact_type = "decision"
+            else:
+                mem = store.save_manual_memory(
+                    MemoryCurationIn(
+                        title=title,
+                        body=body_text,
+                        kind=item.target_type,
+                        project=proj,
+                        scope=eff_scope,
+                        expires_at=expires_at,
+                        trust_level="user_direct",
+                        tags=clean_tags,
+                        evidence_ids=ev_ids,
+                    ),
+                    author="owner",
+                    allow_local_only=True,
+                )
+                created_id = str(mem["id"])
+                with store._tx(True) as conn:
+                    conn.execute(
+                        """UPDATE memories
+                           SET privacy_tier=?, trust_level='user_direct', needs_review=0, updated_at=?
+                           WHERE id=?""",
+                        (item.privacy_tier, now, created_id),
+                    )
+                    conn.execute("DELETE FROM memories_fts WHERE memory_id=?", (created_id,))
+                    conn.execute(
+                        "INSERT INTO memories_fts(memory_id, tokens) VALUES (?, ?)",
+                        (created_id, index_tokens(f"{title}\n{body_text}\n{proj or ''}\n{' '.join(clean_tags)}")),
+                    )
+                artifact_type = "memory"
+
+            _append_timeline_adjudication(
+                target_kind=artifact_type,
+                target_id=created_id,
+                verdict="accurate",
+                note="由连接器对话高信号提炼沉淀",
+                project=proj,
+                snapshot_summary=f"{title}: {body_text}",
+            )
+            created.append(
+                {
+                    "id": created_id,
+                    "artifact_type": artifact_type,
+                    "memory_kind": item.target_type,
+                    "title": title,
+                    "privacy_tier": item.privacy_tier,
+                    "evidence_ids": ev_ids,
+                }
+            )
+            all_ev_ids.update(ev_ids)
+            touched_projects.add(proj)
+
+        curated_ep_count = 0
+        if body.mark_episodes_curated and all_ev_ids:
+            ev_list = sorted(all_ev_ids)
+            ph = ",".join("?" for _ in ev_list)
+            with store._tx(True) as conn:
+                ep_rows = conn.execute(
+                    f"""SELECT DISTINCT ep_id FROM (
+                            SELECT episode_id AS ep_id FROM episode_events WHERE raw_id IN ({ph})
+                            UNION
+                            SELECT episode_id AS ep_id FROM raw_events WHERE id IN ({ph}) AND episode_id IS NOT NULL
+                        )
+                        WHERE ep_id IN (SELECT id FROM episodes WHERE status != 'curated')""",
+                    [*ev_list, *ev_list],
+                ).fetchall()
+                for er in ep_rows:
+                    conn.execute(
+                        "UPDATE episodes SET status='curated', curated_by='owner', updated_at=? WHERE id=?",
+                        (now, str(er["ep_id"])),
+                    )
+                    curated_ep_count += 1
+
+        for p in touched_projects:
+            _safe_sync_markdown(p)
+        if not touched_projects:
+            _safe_sync_markdown(None)
+
+        return {
+            "ok": True,
+            "created_count": len(created),
+            "created": created,
+            "curated_episodes": curated_ep_count,
+        }
 
     # ---------------- Vault for Agent (Encrypted Entities, Docs & Form-Fill) ----------------
     @router.get("/api/vault/status")

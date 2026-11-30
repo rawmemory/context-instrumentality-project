@@ -1578,6 +1578,15 @@ const STATE = {
   previewMessages: [],
   previewLoading: false,
   mergeSessionId: null,
+  batchMode: false,
+  batchSelectedIds: {},
+  batchProject: "",
+  showChatDistill: false,
+  distillScope: "session",
+  distillDays: 14,
+  distillLoading: false,
+  distillData: null,
+  distillChecked: {},
   showVaultForm: false,
   timeline: null,
   timelineRange: "today",
@@ -1700,6 +1709,9 @@ function switchTab(name, channelSource) {
     STATE.showChatImportMenu = false;
     STATE.showChatConfig = false;
     STATE.showChatPaste = false;
+    STATE.showChatDistill = false;
+    STATE.batchMode = false;
+    STATE.batchSelectedIds = {};
   }
   ["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
     const el = document.getElementById("tab-" + t);
@@ -3696,6 +3708,7 @@ async function openPluginSession(sessionId) {
   STATE.previewSessionId = sessionId;
   STATE.showChatConfig = false;
   STATE.showChatPaste = false;
+  STATE.showChatDistill = false;
   if (STATE.mergeSessionId && STATE.mergeSessionId !== sessionId) STATE.mergeSessionId = null;
   STATE.previewLoading = true;
   renderChannels();
@@ -3808,11 +3821,18 @@ function buildConnectorMidListHtml(data, sourceFilter) {
 
   return filtered.map(s => {
     const allowed = allowSet.has(s.session_id) || s.privacy_tier !== "local_only";
-    const isSel = STATE.previewSessionId === s.session_id && !STATE.showChatConfig && !STATE.showChatPaste;
+    const isSel = STATE.batchMode
+      ? Boolean((STATE.batchSelectedIds || {})[s.session_id])
+      : (STATE.previewSessionId === s.session_id && !STATE.showChatConfig && !STATE.showChatPaste && !STATE.showChatDistill);
     const projVal = pmap[s.session_id] || s.project || "";
+    const clickAttr = STATE.batchMode
+      ? `toggleBatchSession('${esc(s.session_id)}')`
+      : `openPluginSession('${esc(s.session_id)}')`;
     return `
-      <button class="mid-item ${isSel ? "on" : ""}" onclick="openPluginSession('${esc(s.session_id)}')">
-        <div class="sess-av ${allowed ? "ok" : "amber"}" style="width:32px;height:32px;border-radius:9px;font-size:12px;">${sessionAvatarLabel(s)}</div>
+      <button class="mid-item ${isSel ? "on" : ""}" onclick="${clickAttr}">
+        ${STATE.batchMode
+          ? `<input type="checkbox" ${isSel ? "checked" : ""} onclick="event.stopPropagation(); toggleBatchSession('${esc(s.session_id)}');" style="width:15px;height:15px;flex:none;cursor:pointer;" />`
+          : `<div class="sess-av ${allowed ? "ok" : "amber"}" style="width:32px;height:32px;border-radius:9px;font-size:12px;">${sessionAvatarLabel(s)}</div>`}
         <div class="row-who">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
             <span style="font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.session_name)}</span>
@@ -3827,6 +3847,112 @@ function buildConnectorMidListHtml(data, sourceFilter) {
         </div>
       </button>`;
   }).join("");
+}
+
+function renderConnectorDistillDrawer(pluginCh, curSession) {
+  const data = STATE.distillData || { items: [], scanned_messages: 0, pending_episodes: 0, by_kind: {} };
+  const items = data.items || [];
+  const checkedMap = STATE.distillChecked || {};
+  const selectedCount = items.filter(it => Boolean(checkedMap[it.raw_id])).length;
+  const scopeIsAll = STATE.distillScope === "all" || !curSession;
+  const scopeTitle = scopeIsAll ? `${pluginCh.product_name} · 全部会话` : curSession.session_name;
+  const kindOpts = [
+    ["decision", "决策"],
+    ["commitment", "承诺 / 待办"],
+    ["workflow", "工作流"],
+    ["preference", "偏好"],
+    ["fact", "事实"],
+    ["person", "人物关系"],
+    ["episode_note", "情景摘要"],
+  ];
+
+  const cardsHtml = STATE.distillLoading
+    ? `<div class="empty">正在本地扫描高信号对话…</div>`
+    : (items.length
+        ? `<div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:12px;">
+            ${items.map((it, idx) => {
+              const isCk = Boolean(checkedMap[it.raw_id]);
+              const cid = `dst_${idx}`;
+              const tone = it.target_type === "decision" ? "accent" : (it.target_type === "commitment" ? "amber" : (it.target_type === "workflow" ? "violet" : "sky"));
+              return `
+                <div class="list" style="${isCk ? "border-color:var(--accent);box-shadow:0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent);" : ""}">
+                  <div class="list-pad" style="display:flex;flex-direction:column;gap:8px;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                      <label style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:12px;font-weight:600;">
+                        <input type="checkbox" ${isCk ? "checked" : ""} onchange="toggleDistillItem('${esc(it.raw_id)}')" />
+                        <span class="kind-pill ${tone}">${esc(it.signal_reason || it.kind_label)}</span>
+                        <span style="color:var(--fg-2);">${esc(it.session_name || "")}</span>
+                        <span style="color:var(--muted);font-weight:400;">· ${esc(it.actor || "")} · ${esc(fmtTimeShort(it.t_start))}</span>
+                      </label>
+                      <select id="${cid}_kind" style="height:26px;font-size:11.5px;">
+                        ${kindOpts.map(([k, lbl]) => `<option value="${k}" ${it.target_type === k ? "selected" : ""}>${lbl}</option>`).join("")}
+                      </select>
+                    </div>
+                    <input id="${cid}_title" type="text" style="width:100%;font-size:13px;font-weight:600;" value="${esc(it.title)}" placeholder="记忆标题…" />
+                    <textarea id="${cid}_body" rows="2" style="width:100%;font-size:12.5px;line-height:1.5;">${esc(it.body)}</textarea>
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <input id="${cid}_proj" type="text" style="width:140px;height:26px;font-size:11.5px;" value="${esc(it.project || "")}" placeholder="归属项目（可选）" />
+                      <select id="${cid}_scope" style="height:26px;font-size:11.5px;">
+                        <option value="project" ${it.scope === "project" ? "selected" : ""}>项目内生效</option>
+                        <option value="global" ${it.scope === "global" ? "selected" : ""}>全局生效</option>
+                        <option value="ephemeral" ${it.scope === "ephemeral" ? "selected" : ""}>短期 7 天</option>
+                      </select>
+                      <select id="${cid}_priv" style="height:26px;font-size:11.5px;">
+                        <option value="shareable" selected>Agent 可见（放行）</option>
+                        <option value="local_only">仅本机私密</option>
+                      </select>
+                      <span class="mono" style="font-size:10.5px;color:var(--faint);margin-left:auto;" title="严格绑定原始消息证据 ID">证据 ${esc(it.raw_id)}</span>
+                    </div>
+                  </div>
+                </div>`;
+            }).join("")}
+          </div>`
+        : `<div class="empty" style="max-width:520px;margin:28px auto;">
+            <strong>近 ${STATE.distillDays || 14} 天暂无待沉淀的高信号候选</strong>
+            已沉淀过的消息会自动跳过。你可以扩大扫描范围，或一键复制对话交给 Claude / Cursor 做深度总结。
+            <div style="margin-top:12px;display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">
+              ${!scopeIsAll ? `<button class="pill sm outline" onclick="openConnectorDistill('${esc(pluginCh.source)}', 'all', 30)">扫描全部会话（近 30 天）</button>` : ""}
+              <button class="pill sm primary" onclick="copyDistillPromptForAgent('${esc(pluginCh.product_name)}', '${esc(curSession ? curSession.session_name : "")}')">复制给 Agent 深度整理</button>
+            </div>
+          </div>`);
+
+  return `
+    <div class="detail-head">
+      <div style="min-width:0;">
+        <div style="font-size:15px;font-weight:650;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+          <span>✦ 高信号记忆提炼</span>
+          <span class="chip accent">${esc(scopeTitle)}</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">
+          零外部大模型 · 已扫描 ${fmtNum(data.scanned_messages || 0)} 条消息，筛出 ${fmtNum(items.length)} 条候选（待沉淀情景 ${fmtNum(data.pending_episodes || 0)} 个）
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+        <button class="pill sm outline" onclick="STATE.showChatDistill=false; renderChannels();">← 返回对话</button>
+        <button class="pill sm outline" onclick="copyDistillPromptForAgent('${esc(pluginCh.product_name)}', '${esc(curSession ? curSession.session_name : "")}')">复制给 Agent</button>
+        <button class="pill sm primary" ${selectedCount ? "" : "disabled"} onclick="commitDistilledMemories('${esc(pluginCh.source)}')">确认沉淀 (${selectedCount})</button>
+      </div>
+    </div>
+    <div style="padding:9px 22px;background:var(--card-2);border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;flex:none;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div class="sub-seg">
+          ${curSession ? `<button class="${!scopeIsAll ? "on" : ""}" onclick="openConnectorDistill('${esc(pluginCh.source)}', 'session', ${STATE.distillDays || 14})">当前会话</button>` : ""}
+          <button class="${scopeIsAll ? "on" : ""}" onclick="openConnectorDistill('${esc(pluginCh.source)}', 'all', ${STATE.distillDays || 14})">全部会话</button>
+        </div>
+        <div class="sub-seg">
+          <button class="${(STATE.distillDays || 14) === 7 ? "on" : ""}" onclick="openConnectorDistill('${esc(pluginCh.source)}', '${scopeIsAll ? "all" : "session"}', 7)">近 7 天</button>
+          <button class="${(STATE.distillDays || 14) === 14 ? "on" : ""}" onclick="openConnectorDistill('${esc(pluginCh.source)}', '${scopeIsAll ? "all" : "session"}', 14)">近 14 天</button>
+          <button class="${(STATE.distillDays || 14) === 30 ? "on" : ""}" onclick="openConnectorDistill('${esc(pluginCh.source)}', '${scopeIsAll ? "all" : "session"}', 30)">近 30 天</button>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <button class="pill sm outline" onclick="distillSelectAll(true)">全选</button>
+        <button class="pill sm outline" onclick="distillSelectAll(false)">清空</button>
+        <button class="pill sm outline" onclick="loadConnectorDistillCandidates('${esc(pluginCh.source)}')">重新扫描</button>
+      </div>
+    </div>
+    <div class="detail-scroll">${cardsHtml}</div>
+  `;
 }
 
 function renderPluginSettingsDrawer(pluginCh) {
@@ -3971,7 +4097,9 @@ function renderChannels() {
     const importMenuHtml = STATE.showChatImportMenu ? `
       <div class="pop-menu">
         ${acts.map(a => `<button class="pop-item" onclick="STATE.showChatImportMenu=false; runPluginAction('${esc(activeCh.plugin_id)}', '${esc(a.id)}', '${esc(a.label)}');"><span>${esc(a.label)}</span><span class="pop-item-sub">插件</span></button>`).join("")}
-        ${caps.has("paste_import") ? `<button class="pop-item" onclick="STATE.showChatImportMenu=false; STATE.showChatPaste=true; STATE.showChatConfig=false; renderChannels();"><span>粘贴聊天文本</span><span class="pop-item-sub">文本</span></button>` : ""}
+        <button class="pop-item" onclick="STATE.showChatImportMenu=false; openConnectorDistill('${esc(activeCh.source)}', 'all', 14);"><span>✦ 提炼全部会话高信号记忆</span><span class="pop-item-sub">沉淀</span></button>
+        <button class="pop-item" onclick="STATE.showChatImportMenu=false; runConnectorDedupe('${esc(activeCh.source)}');"><span>去重清理（折叠重复回声）</span><span class="pop-item-sub">维护</span></button>
+        ${caps.has("paste_import") ? `<button class="pop-item" onclick="STATE.showChatImportMenu=false; STATE.showChatPaste=true; STATE.showChatConfig=false; STATE.showChatDistill=false; renderChannels();"><span>粘贴聊天文本</span><span class="pop-item-sub">文本</span></button>` : ""}
         ${caps.has("archive_import") ? `<button class="pop-item" onclick="STATE.showChatImportMenu=false; document.getElementById('chatFileInput')?.click();"><span>导入导出文件 / ZIP</span><span class="pop-item-sub">JSON · CSV</span></button>` : ""}
         <div class="pop-sep"></div>
         <button class="pop-item" onclick="STATE.showChatImportMenu=false; switchTab('plugins');"><span>管理社区插件</span><span class="pop-item-sub">连接器</span></button>
@@ -3980,6 +4108,8 @@ function renderChannels() {
     let rightHtml = "";
     if (STATE.showChatConfig) {
       rightHtml = renderPluginSettingsDrawer(activeCh);
+    } else if (STATE.showChatDistill) {
+      rightHtml = renderConnectorDistillDrawer(activeCh, cur);
     } else if (STATE.showChatPaste) {
       rightHtml = `
         <div class="detail-head">
@@ -4021,6 +4151,7 @@ function renderChannels() {
             <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">共 ${fmtNum(cur.message_count)} 条本机消息 · ${curAllowed ? "已对 Agent 生效" : "仅本机私密隔离"}</div>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <button class="pill sm outline" onclick="openConnectorDistill('${esc(activeCh.source)}', 'session', 14)">✦ 提炼记忆</button>
             ${others.length ? `<button class="pill sm outline ${isMerging ? "selected" : ""}" onclick="toggleMergeChatSession('${esc(cur.session_id)}')">${isMerging ? "取消合并" : "合并会话"}</button>` : ""}
             <div style="display:inline-flex;align-items:center;gap:8px;padding:3px 6px 3px 10px;border-radius:999px;background:var(--pill);border:1px solid var(--line);">
               <span style="font-size:11.5px;font-weight:500;">${curAllowed ? "已放行 Agent" : "仅本机私密"}</span>
@@ -4092,7 +4223,7 @@ function renderChannels() {
       const selFeed = filteredFeeds.find(x => x.id === STATE.wxSelectedFeedId) || filteredFeeds[0] || null;
       if (selFeed && STATE.wxSelectedFeedId !== selFeed.id) STATE.wxSelectedFeedId = selFeed.id;
 
-      if (!STATE.showChatConfig && !STATE.showChatPaste) {
+      if (!STATE.showChatConfig && !STATE.showChatPaste && !STATE.showChatDistill) {
         if (selFeed) {
           const isAllow = selFeed.privacy_tier !== "local_only";
           const nextTier = isAllow ? "local_only" : "shareable";
@@ -4141,7 +4272,7 @@ function renderChannels() {
                 <span class="dot ${ds.running ? "ok" : "amber"}" title="${ds.running ? "插件进程运行中" : "插件进程未启动"}"></span>
               </div>
               <div style="display:flex;align-items:center;gap:5px;flex:none;">
-                <button class="pill sm outline ${STATE.showChatConfig ? "selected" : ""}" onclick="STATE.showChatConfig=!STATE.showChatConfig; STATE.showChatPaste=false; STATE.showChatImportMenu=false; renderChannels();">设置</button>
+                <button class="pill sm outline ${STATE.showChatConfig ? "selected" : ""}" onclick="STATE.showChatConfig=!STATE.showChatConfig; STATE.showChatPaste=false; STATE.showChatDistill=false; STATE.showChatImportMenu=false; renderChannels();">设置</button>
                 <div class="pop-wrap">
                   <button class="pill sm primary" onclick="STATE.showChatImportMenu=!STATE.showChatImportMenu; renderChannels();">+ 操作 ▾</button>
                   ${importMenuHtml}
@@ -4163,6 +4294,32 @@ function renderChannels() {
               <button class="${STATE.sessionFilter === "local_only" ? "on" : ""}" onclick="setSessionFilter('local_only')">仅本机${surf === "chat" ? ` ${localCount}` : ""}</button>
               <button class="${STATE.sessionFilter === "shareable" ? "on" : ""}" onclick="setSessionFilter('shareable')">已放行${surf === "chat" ? ` ${allowedCount}` : ""}</button>
             </div>
+            ${surf === "chat" ? `
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:5px;">
+                <button class="pill sm outline ${STATE.batchMode ? "selected" : ""}" style="flex:1;" onclick="toggleBatchMode()">${STATE.batchMode ? "退出批量" : "批量管理"}</button>
+                <button class="pill sm outline" style="flex:1;" onclick="runConnectorDedupe('${esc(activeCh.source)}')">去重清理</button>
+                <button class="pill sm outline ${STATE.showChatDistill ? "selected" : ""}" style="flex:1;" onclick="openConnectorDistill('${esc(activeCh.source)}', 'all', 14)">✦ 提炼</button>
+              </div>
+              ${STATE.batchMode ? (() => {
+                const selCount = Object.values(STATE.batchSelectedIds || {}).filter(Boolean).length;
+                return `
+                  <div style="padding:8px 9px;border-radius:10px;background:var(--card-2);border:1px solid var(--line);display:flex;flex-direction:column;gap:6px;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:11px;color:var(--muted);">
+                      <span>已选 <strong>${selCount}</strong> 个会话</span>
+                      <div style="display:flex;gap:6px;">
+                        <button style="font-size:11px;color:var(--accent);" onclick="batchSelectPreset('${esc(activeCh.source)}', 'visible')">全选当前</button>
+                        <button style="font-size:11px;color:var(--accent);" onclick="batchSelectPreset('${esc(activeCh.source)}', 'groups')">仅选群聊</button>
+                        <button style="font-size:11px;color:var(--muted);" onclick="batchSelectPreset('${esc(activeCh.source)}', 'none')">清空</button>
+                      </div>
+                    </div>
+                    <input id="batchProjectInput" type="text" style="width:100%;height:26px;font-size:11.5px;" value="${esc(STATE.batchProject || "")}" oninput="STATE.batchProject=this.value" placeholder="批量绑定项目（可选，留空保持不变）" />
+                    <div style="display:flex;gap:5px;">
+                      <button class="pill sm primary" style="flex:1;" ${selCount ? "" : "disabled"} onclick="applyBatchChatAllow(true)">放行给 Agent</button>
+                      <button class="pill sm outline" style="flex:1;" ${selCount ? "" : "disabled"} onclick="applyBatchChatAllow(false)">锁回仅本机</button>
+                    </div>
+                  </div>`;
+              })() : ""}
+            ` : ""}
           </div>
           <div class="mid-scroll" id="wxMidList">${midListHtml}</div>
         </div>
@@ -4534,6 +4691,180 @@ async function toggleChatAllow(sessionId, allow, projInputId) {
   });
   await loadChannels();
   showToast(allow ? "已放行该会话给 Agent（同步刷新 Episode 权限）" : "已切回仅本机私密");
+}
+
+function toggleBatchMode() {
+  STATE.batchMode = !STATE.batchMode;
+  if (!STATE.batchMode) STATE.batchSelectedIds = {};
+  renderChannels();
+}
+
+function toggleBatchSession(sessionId) {
+  if (!STATE.batchSelectedIds) STATE.batchSelectedIds = {};
+  STATE.batchSelectedIds[sessionId] = !STATE.batchSelectedIds[sessionId];
+  renderChannels();
+}
+
+function batchSelectPreset(source, preset) {
+  const data = STATE.channels || {};
+  const alCfg = data.chat_allowlist || {};
+  const allowSet = new Set((alCfg.allow_sessions || []).map(x => String(x)));
+  const pmap = alCfg.project_map || {};
+  const q = (STATE.sessionQuery || "").trim().toLowerCase();
+  const list = (data.im_sessions || []).filter(s => (!source || s.source === source)).filter(s => {
+    const allowed = allowSet.has(s.session_id) || s.privacy_tier !== "local_only";
+    if (STATE.sessionFilter === "local_only" && allowed) return false;
+    if (STATE.sessionFilter === "shareable" && !allowed) return false;
+    if (q) {
+      const hay = `${s.session_name || ""} ${pmap[s.session_id] || s.project || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  const next = {};
+  if (preset === "visible") {
+    list.forEach(s => { next[s.session_id] = true; });
+  } else if (preset === "groups") {
+    list.filter(s => s.is_group).forEach(s => { next[s.session_id] = true; });
+  }
+  STATE.batchSelectedIds = next;
+  renderChannels();
+}
+
+async function applyBatchChatAllow(allow) {
+  const ids = Object.entries(STATE.batchSelectedIds || {}).filter(([, v]) => Boolean(v)).map(([k]) => k);
+  if (!ids.length) { showToast("请先勾选至少一个会话"); return; }
+  const proj = String(document.getElementById("batchProjectInput")?.value ?? STATE.batchProject ?? "").trim() || null;
+  const r = await fetch("/api/channels/chat/batch-allow", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      session_ids: ids,
+      allow,
+      tier: allow ? "shareable" : "local_only",
+      project: proj,
+    }),
+  });
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok) { showToast(res.detail || "批量更新失败"); return; }
+  STATE.batchSelectedIds = {};
+  STATE.batchMode = false;
+  await loadChannels();
+  showToast(`${allow ? "已批量放行" : "已批量锁回本机"} ${res.updated_sessions || ids.length} 个会话（同步更新 ${fmtNum(res.updated_messages || 0)} 条消息）`);
+}
+
+async function runConnectorDedupe(source) {
+  showToast("正在扫描并折叠跨通道重复消息…");
+  const r = await fetch("/api/channels/chat/dedupe", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ source: source || null, window_minutes: 60, dry_run: false }),
+  });
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok) { showToast(res.detail || "去重清理失败"); return; }
+  await loadChannels();
+  if (STATE.previewSessionId) openPluginSession(STATE.previewSessionId);
+  if ((res.deleted || 0) > 0) {
+    showToast(`去重完成 · 折叠 ${fmtNum(res.deleted)} 条重复消息（涉及 ${res.sessions_cleaned || 0} 个会话）`);
+  } else {
+    showToast(`已扫描 ${fmtNum(res.scanned || 0)} 条消息，未发现重复回声`);
+  }
+}
+
+async function openConnectorDistill(source, scope, days) {
+  STATE.showChatDistill = true;
+  STATE.showChatConfig = false;
+  STATE.showChatPaste = false;
+  STATE.distillScope = scope || "session";
+  STATE.distillDays = Number(days || 14);
+  renderChannels();
+  await loadConnectorDistillCandidates(source);
+}
+
+async function loadConnectorDistillCandidates(source) {
+  STATE.distillLoading = true;
+  renderChannels();
+  try {
+    const params = new URLSearchParams({ days: String(STATE.distillDays || 14), limit: "35" });
+    if (source) params.set("source", source);
+    if (STATE.distillScope !== "all" && STATE.previewSessionId) {
+      params.set("session_id", STATE.previewSessionId);
+    }
+    const res = await fetch("/api/channels/chat/candidates?" + params.toString()).then(r => r.json());
+    STATE.distillData = res;
+    const checked = {};
+    (res.items || []).slice(0, 6).forEach(it => { checked[it.raw_id] = true; });
+    STATE.distillChecked = checked;
+  } catch (e) {
+    showToast(`扫描高信号候选失败: ${e}`);
+  } finally {
+    STATE.distillLoading = false;
+    renderChannels();
+  }
+}
+
+function toggleDistillItem(rawId) {
+  if (!STATE.distillChecked) STATE.distillChecked = {};
+  STATE.distillChecked[rawId] = !STATE.distillChecked[rawId];
+  renderChannels();
+}
+
+function distillSelectAll(on) {
+  const next = {};
+  if (on) {
+    ((STATE.distillData || {}).items || []).forEach(it => { next[it.raw_id] = true; });
+  }
+  STATE.distillChecked = next;
+  renderChannels();
+}
+
+async function commitDistilledMemories(source) {
+  const items = (STATE.distillData || {}).items || [];
+  const checked = STATE.distillChecked || {};
+  const payloadItems = [];
+  items.forEach((it, idx) => {
+    if (!checked[it.raw_id]) return;
+    const cid = `dst_${idx}`;
+    const title = (document.getElementById(`${cid}_title`)?.value || it.title || "").trim();
+    const body = (document.getElementById(`${cid}_body`)?.value || it.body || "").trim();
+    const target_type = document.getElementById(`${cid}_kind`)?.value || it.target_type || "fact";
+    const project = (document.getElementById(`${cid}_proj`)?.value || "").trim() || null;
+    const scope = document.getElementById(`${cid}_scope`)?.value || (project ? "project" : "global");
+    const privacy_tier = document.getElementById(`${cid}_priv`)?.value || "shareable";
+    if (!title || !body) return;
+    payloadItems.push({
+      target_type,
+      title,
+      body,
+      evidence_ids: it.evidence_ids || [it.raw_id],
+      scope,
+      project,
+      privacy_tier,
+      tags: ["chat-distilled"],
+    });
+  });
+  if (!payloadItems.length) { showToast("请先勾选至少一条候选记忆"); return; }
+  const r = await fetch("/api/channels/chat/distill", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ items: payloadItems, mark_episodes_curated: true }),
+  });
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok) { showToast(res.detail || "沉淀失败"); return; }
+  showToast(`已沉淀 ${res.created_count || 0} 条记忆并归档 ${res.curated_episodes || 0} 个情景（已同步至今天时间流与 MCP）`);
+  await loadTimeline();
+  await loadConnectorDistillCandidates(source);
+}
+
+function copyDistillPromptForAgent(productName, sessionName) {
+  const items = (STATE.distillData || {}).items || [];
+  const msgs = STATE.previewMessages || [];
+  const lines = items.length
+    ? items.slice(0, 20).map(it => `- [${it.kind_label}] (${it.session_name} · ${it.actor} · evidence_id=${it.raw_id}) ${it.raw_text}`)
+    : msgs.slice(-25).map(m => `- (${m.actor === "self" ? "我" : (m.actor || "对方")} · evidence_id=${m.id}) ${m.text}`);
+  if (!lines.length) { showToast("当前暂无可整理的对话内容"); return; }
+  const header = `请帮我整理以下来自「${sessionName || productName}」的本地对话线索，提炼出真正长期有效的决策（decision）、待办承诺（commitment）、工作流（workflow）与关键事实（fact），并通过 Raw Memory MCP 写入记忆库（务必保留对应 evidence_id）：\n\n`;
+  copyTextVal(header + lines.join("\n"), "已复制深度整理提示词与原始证据清单到剪贴板");
 }
 
 // ==================== View 2: Vault (Magpie Masking + Providers aesthetic) ====================

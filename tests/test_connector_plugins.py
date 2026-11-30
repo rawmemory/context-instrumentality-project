@@ -289,6 +289,7 @@ def test_workbench_session_merge_and_dom_smoke(tmp_path: Path) -> None:
         wb_plugins = client.get("/api/plugins").json()
         wb_feeds = client.get("/api/channels/chat/feeds?source=im.demo").json()
         wb_pconfig = client.get("/api/plugins/rawmemory-connector-demo/config").json()
+        wb_candidates = client.get("/api/channels/chat/candidates?source=im.demo").json()
 
         dom_script = (
             "const { JSDOM } = require('jsdom');\n"
@@ -317,6 +318,8 @@ def test_workbench_session_merge_and_dom_smoke(tmp_path: Path) -> None:
             "  dom.window.eval('switchTab(\"channels\", \"im.demo\");');\n"
             "  await new Promise(r => setTimeout(r, 80));\n"
             "  dom.window.eval('STATE.showChatConfig = true; renderChannels(); openCmdK();');\n"
+            "  dom.window.eval('STATE.showChatConfig = false; toggleBatchMode(); batchSelectPreset(\"im.demo\", \"visible\"); toggleBatchMode();');\n"
+            "  dom.window.eval('STATE.showChatDistill = true; STATE.distillData = {items:[], scanned_messages:2, pending_episodes:0}; STATE.distillChecked = {}; renderChannels();');\n"
             "  const chLen = (dom.window.document.getElementById('tab-channels')?.innerHTML || '').length;\n"
             "  const sbLen = (dom.window.document.getElementById('sidebarNav')?.innerHTML || '').length;\n"
             "  if (errs.length || todayLen < 400 || agLen < 600 || plLen < 600 || chLen < 800 || sbLen < 300) {\n"
@@ -341,6 +344,7 @@ def test_workbench_session_merge_and_dom_smoke(tmp_path: Path) -> None:
                         "/api/plugins": wb_plugins,
                         "/api/channels/chat/feeds": wb_feeds,
                         "/api/plugins/rawmemory-connector-demo/config": wb_pconfig,
+                        "/api/channels/chat/candidates": wb_candidates,
                     },
                 },
                 ensure_ascii=False,
@@ -353,3 +357,231 @@ def test_workbench_session_merge_and_dom_smoke(tmp_path: Path) -> None:
             check=True,
             timeout=15.0,
         )
+
+
+def test_chat_known_sessions_batch_allow_dedupe_and_distill(tmp_path: Path) -> None:
+    """Verify fast known-sessions API, batch allow/project binding, cross-channel dedupe, and evidence-gated distillation."""
+    hub_dir = tmp_path / "hub_chat_upgrades"
+    store = HubStore(hub_dir)
+    now = int(time.time() * 1000)
+
+    def _add(
+        *,
+        kind: str,
+        sid: str,
+        sname: str,
+        actor: str,
+        text: str,
+        t_offset_ms: int,
+        source_id: str,
+        is_group: bool = True,
+    ) -> str:
+        res = store.ingest_event(
+            RawEventIn(
+                source="im.demo",
+                kind=kind,
+                t_start=now - t_offset_ms,
+                actor=actor,
+                content={"title": sname, "text": text},
+                context={"session_id": sid, "session_name": sname, "is_group": is_group},
+                provenance={"connector": "rawmemory-connector-demo", "source_id": source_id},
+                privacy={"tier": "local_only"},
+            )
+        )
+        return str(res["event"]["id"])
+
+    # Session 1: cross-channel OCR vs Notification + truncated banner + repeated banner + legitimate short replies
+    id_vis_dec = _add(
+        kind="visible_message",
+        sid="sess_alpha",
+        sname="项目核心群",
+        actor="Alice",
+        text="我们最终方案拍板：全部迁移到独立连接器插件协议 v1，主引擎零硬编码。",
+        t_offset_ms=500_000,
+        source_id="vis-dec-1",
+    )
+    _add(
+        kind="notification_message",
+        sid="sess_alpha",
+        sname="项目核心群",
+        actor="Alice",
+        text="我们最终方案拍板：全部迁移到独立连接器插件协议 v1，主引擎零硬编码。",
+        t_offset_ms=495_000,
+        source_id="notif-dec-dup",
+    )
+    _add(
+        kind="notification_message",
+        sid="sess_alpha",
+        sname="项目核心群",
+        actor="Alice",
+        text="我们最终方案拍板：全部迁移到独立连接器插件...",
+        t_offset_ms=480_000,
+        source_id="notif-dec-trunc",
+    )
+    id_vis_comm = _add(
+        kind="visible_message",
+        sid="sess_alpha",
+        sname="项目核心群",
+        actor="Bob",
+        text="明天下午三点拉会评审 v0.4.1 发布清单并确认上线排期",
+        t_offset_ms=400_000,
+        source_id="vis-comm-1",
+    )
+    _add(
+        kind="notification_message",
+        sid="sess_alpha",
+        sname="项目核心群",
+        actor="Bob",
+        text="[2条] Bob: 明天下午三点拉会评审 v0.4.1 发布清单并确认上线排期",
+        t_offset_ms=395_000,
+        source_id="notif-comm-dup",
+    )
+    # Legitimate short reply repeated > 3 minutes later should NOT be deleted
+    _add(
+        kind="visible_message",
+        sid="sess_alpha",
+        sname="项目核心群",
+        actor="self",
+        text="好的",
+        t_offset_ms=300_000,
+        source_id="ok-1",
+    )
+    _add(
+        kind="visible_message",
+        sid="sess_alpha",
+        sname="项目核心群",
+        actor="self",
+        text="好的",
+        t_offset_ms=60_000,
+        source_id="ok-2",
+    )
+
+    # Session 2: workflow + shared link fact
+    _add(
+        kind="visible_message",
+        sid="sess_beta",
+        sname="研发文档同步",
+        actor="Carol",
+        text="上线前必须按标准流程检查：先跑 ruff 和 pytest，再构建独立插件包。",
+        t_offset_ms=250_000,
+        source_id="vis-wf-1",
+        is_group=False,
+    )
+    _add(
+        kind="visible_message",
+        sid="sess_beta",
+        sname="研发文档同步",
+        actor="Carol",
+        text="新的接口规范文档地址在这里 https://example.com/plugin-protocol-v1",
+        t_offset_ms=200_000,
+        source_id="vis-url-1",
+        is_group=False,
+    )
+
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # 1. Fast known-sessions endpoint
+    r_known = client.get("/api/channels/chat/sessions/known", params={"source": "im.demo"})
+    assert r_known.status_code == 200
+    known = r_known.json()
+    assert known["count"] == 2
+    assert {s["session_id"] for s in known["sessions"]} == {"sess_alpha", "sess_beta"}
+
+    # 2. Dry-run dedupe detects exact 3 duplicates (exact notif + truncated notif + actor-prefixed notif)
+    r_dry = client.post("/api/channels/chat/dedupe", json={"source": "im.demo", "window_minutes": 60, "dry_run": True})
+    assert r_dry.status_code == 200
+    dry = r_dry.json()
+    assert dry["duplicates_found"] == 3
+    assert dry["deleted"] == 0
+
+    # Real dedupe deletes those 3 notification echoes while preserving both visible_message records and both short "好的" replies
+    r_dedupe = client.post("/api/channels/chat/dedupe", json={"source": "im.demo", "window_minutes": 60, "dry_run": False})
+    assert r_dedupe.status_code == 200
+    dd = r_dedupe.json()
+    assert dd["deleted"] == 3
+    assert dd["by_kind_deleted"].get("notification_message") == 3
+    assert dd["sessions_cleaned"] == 1
+
+    msgs_alpha = client.get("/api/channels/chat/session/sess_alpha/messages?limit=30").json()["items"]
+    assert len(msgs_alpha) == 4  # vis_dec + vis_comm + two "好的"
+    alpha_ids = {m["id"] for m in msgs_alpha}
+    assert id_vis_dec in alpha_ids
+    assert id_vis_comm in alpha_ids
+
+    # 3. Batch allow + project binding
+    r_batch = client.post(
+        "/api/channels/chat/batch-allow",
+        json={
+            "session_ids": ["sess_alpha", "sess_beta"],
+            "allow": True,
+            "tier": "shareable",
+            "project": "raw-memory",
+        },
+    )
+    assert r_batch.status_code == 200
+    bb = r_batch.json()
+    assert bb["ok"] is True
+    assert bb["updated_sessions"] == 2
+    assert bb["updated_messages"] == 6
+    known_after = client.get("/api/channels/chat/sessions/known", params={"source": "im.demo"}).json()["sessions"]
+    assert all(s["privacy_tier"] == "shareable" and s["project"] == "raw-memory" for s in known_after)
+
+    # 4. Zero-LLM high-signal candidate extraction
+    r_cand = client.get("/api/channels/chat/candidates", params={"source": "im.demo", "days": 14})
+    assert r_cand.status_code == 200
+    cands = r_cand.json()
+    found_kinds = {c["target_type"] for c in cands["items"]}
+    assert {"decision", "commitment", "workflow", "fact"}.issubset(found_kinds)
+    dec_cand = next(c for c in cands["items"] if c["raw_id"] == id_vis_dec)
+    comm_cand = next(c for c in cands["items"] if c["raw_id"] == id_vis_comm)
+    assert dec_cand["target_type"] == "decision"
+    assert comm_cand["target_type"] == "commitment"
+
+    # 5. Evidence-gated distillation into L3 Decision + Memory
+    r_distill = client.post(
+        "/api/channels/chat/distill",
+        json={
+            "mark_episodes_curated": True,
+            "items": [
+                {
+                    "target_type": "decision",
+                    "title": dec_cand["title"],
+                    "body": dec_cand["body"],
+                    "evidence_ids": dec_cand["evidence_ids"],
+                    "scope": "project",
+                    "project": "raw-memory",
+                    "privacy_tier": "shareable",
+                    "tags": ["chat-distilled"],
+                },
+                {
+                    "target_type": "commitment",
+                    "title": comm_cand["title"],
+                    "body": comm_cand["body"],
+                    "evidence_ids": comm_cand["evidence_ids"],
+                    "scope": "project",
+                    "project": "raw-memory",
+                    "privacy_tier": "shareable",
+                    "tags": ["chat-distilled"],
+                },
+            ],
+        },
+    )
+    assert r_distill.status_code == 200
+    dres = r_distill.json()
+    assert dres["ok"] is True
+    assert dres["created_count"] == 2
+    assert {c["artifact_type"] for c in dres["created"]} == {"decision", "memory"}
+
+    # Already-curated raw_ids MUST NOT appear again on the next candidate scan!
+    r_cand2 = client.get("/api/channels/chat/candidates", params={"source": "im.demo", "days": 14}).json()
+    remaining_ids = {c["raw_id"] for c in r_cand2["items"]}
+    assert id_vis_dec not in remaining_ids
+    assert id_vis_comm not in remaining_ids
+
+    # Distilled decision & commitment MUST appear in /api/timeline/memory with real evidence provenance!
+    tl = client.get("/api/timeline/memory?range=all").json()
+    tl_ids = {it["id"] for it in tl["items"]}
+    for c in dres["created"]:
+        assert c["id"] in tl_ids
+    assert tl["summary"]["decisions_active"] >= 1
+    assert tl["summary"]["memories_active"] >= 1
