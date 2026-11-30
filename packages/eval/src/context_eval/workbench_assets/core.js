@@ -57,6 +57,13 @@ const STATE = {
   distillLoading: false,
   distillData: null,
   distillChecked: {},
+  rawStreamSource: null,
+  rawStreamData: null,
+  rawStreamSelectedId: null,
+  rawStreamKind: "all",
+  rawStreamQuery: "",
+  rawStreamPrivacy: "all",
+  rawStreamLoading: false,
   showVaultForm: false,
   timeline: null,
   timelineRange: "today",
@@ -132,6 +139,11 @@ function channelIconSvg(source) {
     chat: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 10c0-3.3-3.1-6-7-6S3 6.7 3 10c0 1.8.9 3.4 2.4 4.5L4.5 17l2.9-1.2c.8.2 1.7.2 2.6.2"/><path d="M21 15c0-2.5-2.5-4.5-5.5-4.5S10 12.5 10 15s2.5 4.5 5.5 4.5c.7 0 1.4-.1 2-.3L20 20l-.7-2c1-.8 1.7-1.8 1.7-3z"/></svg>`,
     rss: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/></svg>`,
     globe: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/></svg>`,
+    mail: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M22 7l-10 6L2 7"/></svg>`,
+    calendar: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`,
+    doc: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>`,
+    tasks: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>`,
+    code: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>`,
     plug: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/></svg>`,
     window: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/></svg>`,
     vault: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
@@ -198,8 +210,13 @@ function switchTab(name, channelSource) {
     }
     const selCh = ((STATE.channels || {}).channels || []).find(c => c.source === STATE.selectedChannel);
     if (selCh && selCh.is_plugin) {
-      autoSelectFirstPluginSession(selCh.source);
-      loadConnectorFeeds(selCh.source);
+      const views = selCh.ui_views || ["raw_stream"];
+      if (views.includes("im_threads")) {
+        autoSelectFirstPluginSession(selCh.source);
+        loadConnectorFeeds(selCh.source);
+      } else {
+        loadSourceRawStream(selCh.source);
+      }
     }
   }
   if (STATE.tab === "vault") loadVault();

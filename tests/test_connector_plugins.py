@@ -585,3 +585,150 @@ def test_chat_known_sessions_batch_allow_dedupe_and_distill(tmp_path: Path) -> N
         assert c["id"] in tl_ids
     assert tl["summary"]["decisions_active"] >= 1
     assert tl["summary"]["memories_active"] >= 1
+
+
+def test_raw_stream_plugin_reserved_slot_override_and_conformance_harness(tmp_path: Path) -> None:
+    """Verify non-IM raw_stream plugins override reserved core slots, support privacy/promote/delete, and pass conformance."""
+    hub_dir = tmp_path / "hub_raw_stream"
+    HubStore(hub_dir)
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # Build a clean idempotent raw_stream plugin claiming reserved slot `notes.obsidian`
+    pdir = tmp_path / "rawmemory-connector-notes-demo"
+    (pdir / "scripts").mkdir(parents=True)
+    (pdir / "fixtures").mkdir(parents=True)
+    (pdir / "fixtures" / "sample.md").write_text("# Design Note\n\nAlways verify plugins in a sandbox.\n", encoding="utf-8")
+    (pdir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "rawmemory-connector-notes-demo",
+                "name": "Notes Demo Connector",
+                "version": "0.1.0",
+                "author": "Community",
+                "description": "Demo raw_stream notes connector",
+                "disclaimer": "Community connector",
+                "source_namespace": "notes.obsidian",
+                "icon": "doc",
+                "default_privacy": "shareable",
+                "ui_views": ["raw_stream"],
+                "actions": [
+                    {
+                        "id": "sync",
+                        "label": "Sync Notes",
+                        "command": ["python3", "{plugin_dir}/scripts/sync.py"],
+                        "args": [],
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (pdir / "scripts" / "sync.py").write_text(
+        """import json, os, time, urllib.request
+from pathlib import Path
+
+wb = os.environ["RAW_MEMORY_WORKBENCH_URL"].rstrip("/")
+fdir = Path(os.environ.get("RAW_MEMORY_FIXTURE_DIR") or (Path(__file__).resolve().parent.parent / "fixtures"))
+events = []
+for md in sorted(fdir.glob("*.md")):
+    text = md.read_text(encoding="utf-8")
+    events.append({
+        "source": "notes.obsidian",
+        "kind": "note",
+        "t_start": int(md.stat().st_mtime * 1000),
+        "actor": "owner",
+        "project": "demo-notes",
+        "content": {"title": md.stem, "text": text, "tags": ["fixture"]},
+        "context": {"path": md.name},
+        "provenance": {"connector": "rawmemory-connector-notes-demo", "source_id": f"note:{md.name}"},
+        "privacy": {"tier": "shareable"},
+    })
+req = urllib.request.Request(
+    f"{wb}/api/v2/events/batch",
+    data=json.dumps({"events": events}).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=10) as r:
+    print(r.read().decode("utf-8"))
+""",
+        encoding="utf-8",
+    )
+
+    # 1. Conformance harness MUST pass static + sandbox pass1 + 2-pass idempotency
+    r_ver = client.post("/api/plugins/verify", json={"dir_path": str(pdir)})
+    assert r_ver.status_code == 200
+    ver = r_ver.json()
+    assert ver["ok"] is True, ver
+    assert ver["metrics"]["pass1_created"] == 1
+    assert ver["metrics"]["pass2_created"] == 0
+
+    # 2. Installing the plugin MUST promote/replace the core reserved `notes.obsidian` slot
+    r_inst = client.post("/api/plugins/install/url", json={"url": str(pdir)})
+    assert r_inst.status_code == 200
+    st = client.get("/api/channels/status").json()
+    note_channels = [c for c in st["channels"] if c["source"] == "notes.obsidian"]
+    assert len(note_channels) == 1
+    assert note_channels[0]["is_plugin"] is True
+    assert note_channels[0]["plugin_id"] == "rawmemory-connector-notes-demo"
+
+    # 3. Ingest an event and test raw_stream listing, privacy toggle, promote to L3 memory, and delete
+    ev_resp = client.post(
+        "/api/v2/events/batch",
+        json={
+            "events": [
+                {
+                    "source": "notes.obsidian",
+                    "kind": "note",
+                    "t_start": int(time.time() * 1000),
+                    "actor": "owner",
+                    "project": "demo-notes",
+                    "content": {"title": "Architecture Note", "text": "Use open plugin protocol for all connectors.", "tags": ["arch"]},
+                    "provenance": {"connector": "rawmemory-connector-notes-demo", "source_id": "note:arch"},
+                    "privacy": {"tier": "local_only"},
+                }
+            ]
+        },
+    )
+    assert ev_resp.status_code == 201
+
+    stream = client.get("/api/channels/source/notes.obsidian/events").json()
+    assert stream["total"] == 1
+    assert stream["by_kind"]["note"] == 1
+    ev_id = stream["items"][0]["id"]
+
+    # Toggle privacy to shareable
+    assert client.post("/api/channels/source/event/privacy", json={"event_id": ev_id, "tier": "shareable"}).status_code == 200
+    assert client.get("/api/channels/source/notes.obsidian/events").json()["shareable"] == 1
+
+    # Promote to L3 memory
+    r_prom = client.post(
+        "/api/channels/source/event/promote",
+        json={
+            "event_id": ev_id,
+            "target_type": "fact",
+            "title": "Architecture Note",
+            "body": "Use open plugin protocol for all connectors.",
+            "scope": "project",
+            "project": "demo-notes",
+            "privacy_tier": "shareable",
+            "tags": ["arch"],
+        },
+    )
+    assert r_prom.status_code == 200
+    assert r_prom.json()["ok"] is True
+
+    # Delete raw event cleanly
+    assert client.delete(f"/api/channels/source/event/{ev_id}").status_code == 200
+    assert client.get("/api/channels/source/notes.obsidian/events").json()["total"] == 0
+
+    # 4. Conformance harness MUST reject a plugin leaking a secret or personal home path
+    bad_dir = tmp_path / "bad_plugin"
+    shutil.copytree(pdir, bad_dir)
+    (bad_dir / "scripts" / "leak.py").write_text('TOKEN = "ghp_1234567890abcdefghijklmnop"\n', encoding="utf-8")
+    r_bad = client.post("/api/plugins/verify", json={"dir_path": str(bad_dir)})
+    assert r_bad.status_code == 200
+    assert r_bad.json()["ok"] is False
+    assert any("secret" in e for e in r_bad.json()["errors"])

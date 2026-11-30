@@ -56,6 +56,7 @@ from .agent_connect import (
     test_mcp_stdio_handshake,
     uninstall_agent_mcp,
 )
+from .plugin_conformance import verify_plugin_conformance
 from .plugin_manager import PluginManager
 
 _UPLOAD_ALLOWED_SUFFIXES = (".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm", ".zip")
@@ -165,6 +166,31 @@ class FeedPrivacyIn(BaseModel):
     target_id: str = Field(..., min_length=1, max_length=256)
     surface: Literal["moments", "articles", "favorites", "channels", "miniprogram"] = "moments"
     tier: Literal["local_only", "redacted", "shareable"] = "shareable"
+
+
+class SourceEventPrivacyIn(BaseModel):
+    event_id: str = Field(..., min_length=1, max_length=256)
+    tier: Literal["local_only", "redacted", "shareable"] = "shareable"
+
+
+class SourceEventPromoteIn(BaseModel):
+    event_id: str = Field(..., min_length=1, max_length=256)
+    target_type: Literal[
+        "decision",
+        "preference",
+        "fact",
+        "commitment",
+        "workflow",
+        "person",
+        "episode_note",
+        "manual",
+    ] = "fact"
+    title: str = Field(..., min_length=1, max_length=240)
+    body: str = Field(..., min_length=1, max_length=32000)
+    scope: Literal["global", "project", "ephemeral"] = "global"
+    project: str | None = Field(default=None, max_length=160)
+    privacy_tier: Literal["local_only", "redacted", "shareable"] = "shareable"
+    tags: list[str] = Field(default_factory=list)
 
 
 class AgentClientActionIn(BaseModel):
@@ -654,11 +680,22 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             seen_sources.add(sp["source"])
 
         installed_plugins = plugin_mgr.list_plugins()
+        active_core_sources = {
+            sp["source"] for sp in specs if sp.get("category") not in {"reserved", "planned"}
+        }
         for pl in installed_plugins:
             if not pl.get("enabled"):
                 continue
             src = str(pl["source_namespace"])
-            if src in seen_sources:
+            if src in active_core_sources:
+                continue
+            # If an installed plugin fulfills a reserved/planned core slot (e.g. notes.obsidian, calendar.local),
+            # replace that placeholder slot with the live plugin entry.
+            enriched = [
+                c for c in enriched
+                if not (c["source"] == src and c.get("category") in {"reserved", "planned"})
+            ]
+            if any(c["source"] == src for c in enriched):
                 continue
             counts = inv.get(src, {"total": 0, "shareable": 0, "local_only": 0, "last_t_start": 0})
             enriched.append(
@@ -3207,6 +3244,210 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     @router.post("/api/plugins/validate")
     def plugins_validate(body: PluginDirIn) -> dict[str, Any]:
         return plugin_mgr.validate_plugin_dir(Path(body.dir_path))
+
+    @router.post("/api/plugins/verify")
+    def plugins_verify(body: PluginDirIn) -> dict[str, Any]:
+        """Run full static + sandboxed 2-pass idempotency conformance suite against a plugin directory."""
+        return verify_plugin_conformance(Path(body.dir_path))
+
+    # ---------------- Universal Non-IM Connector Raw-Stream Reader APIs ----------------
+    @router.post("/api/channels/source/event/privacy")
+    def source_event_privacy(body: SourceEventPrivacyIn) -> dict[str, Any]:
+        updated = store.update_raw_privacy(body.event_id, body.tier)
+        if not updated:
+            raise HTTPException(status_code=404, detail="Event not found")
+        return {"ok": True, "event_id": body.event_id, "tier": body.tier}
+
+    @router.post("/api/channels/source/event/promote")
+    def source_event_promote(body: SourceEventPromoteIn) -> dict[str, Any]:
+        """Promote any raw connector event (note, calendar meeting, task, PR, email) into L3 Memory/Decision."""
+        now = now_ms()
+        with store._tx(False) as conn:
+            row = conn.execute(
+                "SELECT id, project FROM raw_events WHERE id = ? AND deleted = 0",
+                (body.event_id,),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Raw event not found")
+        title = body.title.strip()
+        text = body.body.strip()
+        if not title or not text:
+            raise HTTPException(status_code=400, detail="Title and body are required")
+        proj = (body.project or "").strip() or (str(row["project"]).strip() if row["project"] else None)
+        if proj == "unassigned":
+            proj = None
+        eff_scope = body.scope
+        if eff_scope == "global":
+            proj = None
+        elif eff_scope == "project" and not proj:
+            eff_scope = "global"
+        clean_tags = list(dict.fromkeys(t.strip().lstrip("#") for t in body.tags if t and t.strip()))
+        ev_ids = [body.event_id]
+
+        if body.target_type == "decision":
+            dec_proj = proj or "unassigned"
+            batch = CurationBatchIn(
+                curator_agent="owner",
+                decisions=[
+                    DecisionCurationIn(
+                        project=dec_proj,
+                        topic=title,
+                        statement=text,
+                        authority="user_confirmed",
+                        confidence=1.0,
+                        evidence_ids=ev_ids,
+                    )
+                ],
+                notes="Promoted from connector raw_stream",
+            )
+            committed = store.commit_curation_batch(batch, allow_local_only=True)
+            created_id = str(committed["committed"]["decisions"][0])
+            with store._tx(True) as conn:
+                conn.execute(
+                    "UPDATE decisions SET privacy_tier=?, trust_level='user_direct', curated_by='owner', updated_at=? WHERE id=?",
+                    (body.privacy_tier, now, created_id),
+                )
+                conn.execute("DELETE FROM decisions_fts WHERE decision_id=?", (created_id,))
+                conn.execute(
+                    "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
+                    (created_id, index_tokens(f"{dec_proj}\n{title}\n{text}")),
+                )
+            artifact_type = "decision"
+        else:
+            mem = store.save_manual_memory(
+                MemoryCurationIn(
+                    title=title,
+                    body=text,
+                    kind=body.target_type,
+                    project=proj,
+                    scope=eff_scope,
+                    expires_at=(now + 7 * 86_400_000) if eff_scope == "ephemeral" else None,
+                    trust_level="user_direct",
+                    tags=clean_tags,
+                    evidence_ids=ev_ids,
+                ),
+                author="owner",
+                allow_local_only=True,
+            )
+            created_id = str(mem["id"])
+            with store._tx(True) as conn:
+                conn.execute(
+                    "UPDATE memories SET privacy_tier=?, trust_level='user_direct', needs_review=0, updated_at=? WHERE id=?",
+                    (body.privacy_tier, now, created_id),
+                )
+                conn.execute("DELETE FROM memories_fts WHERE memory_id=?", (created_id,))
+                conn.execute(
+                    "INSERT INTO memories_fts(memory_id, tokens) VALUES (?, ?)",
+                    (created_id, index_tokens(f"{title}\n{text}\n{proj or ''}\n{' '.join(clean_tags)}")),
+                )
+            artifact_type = "memory"
+
+        _append_timeline_adjudication(
+            target_kind=artifact_type,
+            target_id=created_id,
+            verdict="accurate",
+            note="由连接器记录一键沉淀",
+            project=proj,
+            snapshot_summary=f"{title}: {text}",
+        )
+        _safe_sync_markdown(proj)
+        return {"ok": True, "id": created_id, "artifact_type": artifact_type, "memory_kind": body.target_type}
+
+    @router.delete("/api/channels/source/event/{event_id}")
+    def source_event_delete(event_id: str) -> dict[str, Any]:
+        store.delete_raw(event_id)
+        return {"ok": True, "deleted_id": event_id}
+
+    @router.get("/api/channels/source/{source}/events")
+    def source_raw_events(
+        source: str,
+        kind: str | None = None,
+        q: str = "",
+        privacy: str = "all",
+        limit: int = 80,
+    ) -> dict[str, Any]:
+        """Generic event stream listing for non-IM connector plugins (notes, calendar, tasks, code, mail)."""
+        db_path = root / "hub.sqlite3"
+        capped = max(1, min(int(limit), 200))
+        if not db_path.is_file():
+            return {"source": source, "total": 0, "shareable": 0, "local_only": 0, "by_kind": {}, "items": []}
+
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            tot_row = conn.execute(
+                """SELECT COUNT(*) AS total,
+                          SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
+                          SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only
+                   FROM raw_events WHERE deleted = 0 AND source = ?""",
+                (source,),
+            ).fetchone()
+            by_kind = {
+                str(r["kind"]): int(r["cnt"])
+                for r in conn.execute(
+                    "SELECT kind, COUNT(*) AS cnt FROM raw_events WHERE deleted = 0 AND source = ? GROUP BY kind ORDER BY cnt DESC",
+                    (source,),
+                ).fetchall()
+            }
+            clauses = ["deleted = 0", "source = ?"]
+            params: list[Any] = [source]
+            if kind and kind != "all":
+                clauses.append("kind = ?")
+                params.append(kind)
+            if privacy == "shareable":
+                clauses.append("privacy_tier != 'local_only'")
+            elif privacy == "local_only":
+                clauses.append("privacy_tier = 'local_only'")
+            clean_q = q.strip()
+            if clean_q:
+                like = f"%{clean_q}%"
+                clauses.append("(title LIKE ? OR body_text LIKE ? OR actor LIKE ? OR COALESCE(project, '') LIKE ?)")
+                params.extend([like, like, like, like])
+            params.append(capped)
+            rows = conn.execute(
+                f"""SELECT id, source, kind, connector, actor, project, privacy_tier, t_start, title, body_text, event_json
+                    FROM raw_events
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY t_start DESC
+                    LIMIT ?""",
+                params,
+            ).fetchall()
+        finally:
+            conn.close()
+
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                ev = json.loads(r["event_json"] or "{}")
+            except json.JSONDecodeError:
+                ev = {}
+            content = ev.get("content") if isinstance(ev, dict) and isinstance(ev.get("content"), dict) else {}
+            ctx = ev.get("context") if isinstance(ev, dict) and isinstance(ev.get("context"), dict) else {}
+            items.append(
+                {
+                    "id": str(r["id"]),
+                    "source": str(r["source"]),
+                    "kind": str(r["kind"]),
+                    "connector": str(r["connector"] or ""),
+                    "title": str(r["title"] or content.get("title") or "").strip() or str(r["body_text"] or "")[:64],
+                    "body_text": str(content.get("text") or r["body_text"] or "").strip(),
+                    "actor": str(r["actor"] or ""),
+                    "project": r["project"],
+                    "privacy_tier": str(r["privacy_tier"] or "local_only"),
+                    "t_start": int(r["t_start"] or 0),
+                    "url": str(content.get("url") or ctx.get("url") or "").strip(),
+                    "tags": content.get("tags") if isinstance(content.get("tags"), list) else [],
+                    "context": ctx,
+                }
+            )
+        return {
+            "source": source,
+            "total": int((tot_row["total"] if tot_row else 0) or 0),
+            "shareable": int((tot_row["shareable"] if tot_row else 0) or 0),
+            "local_only": int((tot_row["local_only"] if tot_row else 0) or 0),
+            "by_kind": by_kind,
+            "items": items,
+        }
 
     @router.post("/api/plugins/pack")
     def plugins_pack(body: PluginPackIn) -> dict[str, Any]:

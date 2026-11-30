@@ -425,6 +425,11 @@ function renderChannels() {
 
   // Generic Manifest-Driven Workspace for ANY installed Community Connector Plugin!
   if (activeCh && activeCh.is_plugin) {
+    const views = activeCh.ui_views || ["raw_stream"];
+    if (!views.includes("im_threads")) {
+      el.innerHTML = renderRawStreamPluginWorkspace(activeCh);
+      return;
+    }
     const sessions = (data.im_sessions || []).filter(s => s.source === activeCh.source);
     const allowedCount = sessions.filter(s => allowSet.has(s.session_id) || s.privacy_tier !== "local_only").length;
     const localCount = sessions.length - allowedCount;
@@ -437,7 +442,6 @@ function renderChannels() {
     const others = cur ? sessions.filter(o => o.session_id !== cur.session_id) : [];
 
     const caps = new Set(activeCh.capabilities || []);
-    const views = activeCh.ui_views || ["im_threads"];
     const lbls = activeCh.surface_labels || {};
     const acts = activeCh.actions || [];
     const ds = activeCh.daemon_status || {};
@@ -1213,5 +1217,265 @@ function copyDistillPromptForAgent(productName, sessionName) {
   if (!lines.length) { showToast("当前暂无可整理的对话内容"); return; }
   const header = `请帮我整理以下来自「${sessionName || productName}」的本地对话线索，提炼出真正长期有效的决策（decision）、待办承诺（commitment）、工作流（workflow）与关键事实（fact），并通过 Raw Memory MCP 写入记忆库（务必保留对应 evidence_id）：\n\n`;
   copyTextVal(header + lines.join("\n"), "已复制深度整理提示词与原始证据清单到剪贴板");
+}
+
+// ==================== Universal Non-IM Plugin Reader (raw_stream) ====================
+const _RAW_KIND_LABELS = {
+  note: "笔记",
+  document: "文档",
+  doc: "文档",
+  calendar_event: "日程",
+  reminder: "提醒",
+  task: "待办",
+  pull_request: "PR",
+  issue: "Issue",
+  commit: "提交",
+  star: "Star",
+  email: "邮件",
+  email_thread: "邮件",
+  bookmark: "书签",
+  item: "条目",
+};
+
+function _rawKindLabel(k) {
+  return _RAW_KIND_LABELS[String(k || "")] || String(k || "记录");
+}
+
+async function loadSourceRawStream(source) {
+  if (!source) return;
+  if (STATE.rawStreamSource !== source) {
+    STATE.rawStreamSource = source;
+    STATE.rawStreamSelectedId = null;
+    STATE.rawStreamKind = "all";
+    STATE.rawStreamPrivacy = "all";
+    STATE.rawStreamQuery = "";
+  }
+  STATE.rawStreamLoading = true;
+  renderChannels();
+  try {
+    const params = new URLSearchParams({ limit: "100" });
+    if (STATE.rawStreamKind && STATE.rawStreamKind !== "all") params.set("kind", STATE.rawStreamKind);
+    if (STATE.rawStreamPrivacy && STATE.rawStreamPrivacy !== "all") params.set("privacy", STATE.rawStreamPrivacy);
+    if (STATE.rawStreamQuery && STATE.rawStreamQuery.trim()) params.set("q", STATE.rawStreamQuery.trim());
+    const res = await fetch(`/api/channels/source/${encodeURIComponent(source)}/events?` + params.toString()).then(r => r.json());
+    if (STATE.rawStreamSource === source) {
+      STATE.rawStreamData = res;
+      const items = res.items || [];
+      if (!STATE.rawStreamSelectedId || !items.some(x => x.id === STATE.rawStreamSelectedId)) {
+        STATE.rawStreamSelectedId = items.length ? items[0].id : null;
+      }
+    }
+  } finally {
+    if (STATE.rawStreamSource === source) {
+      STATE.rawStreamLoading = false;
+      renderChannels();
+    }
+  }
+}
+
+function setRawStreamPrivacy(source, p) {
+  STATE.rawStreamPrivacy = p;
+  loadSourceRawStream(source);
+}
+
+function setRawStreamKind(source, k) {
+  STATE.rawStreamKind = k;
+  loadSourceRawStream(source);
+}
+
+let _rawQTimer = null;
+function setRawStreamQuery(source, val) {
+  STATE.rawStreamQuery = String(val || "");
+  clearTimeout(_rawQTimer);
+  _rawQTimer = setTimeout(() => loadSourceRawStream(source), 180);
+}
+
+async function triggerRawPluginSync(pluginId, actionId, actionLabel, source) {
+  await runPluginAction(pluginId, actionId, actionLabel);
+  await loadChannels();
+  await loadSourceRawStream(source);
+}
+
+async function toggleRawEventPrivacy(eventId, nextTier, source) {
+  const r = await fetch("/api/channels/source/event/privacy", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ event_id: eventId, tier: nextTier }),
+  });
+  if (!r.ok) { showToast("切换可见边界失败"); return; }
+  showToast(nextTier === "local_only" ? "已切回仅本机私密" : "已放行该条记录给 Agent");
+  await loadChannels();
+  await loadSourceRawStream(source);
+}
+
+async function deleteRawStreamEvent(eventId, source) {
+  if (!confirm("确定从本地索引移除这条记录？")) return;
+  const r = await fetch(`/api/channels/source/event/${encodeURIComponent(eventId)}`, { method: "DELETE" });
+  if (!r.ok) { showToast("删除失败"); return; }
+  showToast("已移除该记录");
+  await loadChannels();
+  await loadSourceRawStream(source);
+}
+
+async function promoteRawStreamEvent(eventId, source) {
+  const items = ((STATE.rawStreamData || {}).items || []);
+  const it = items.find(x => x.id === eventId);
+  if (!it) return;
+  const targetType = (it.kind === "task" || it.kind === "reminder" || it.kind === "calendar_event") ? "commitment" : "fact";
+  const r = await fetch("/api/channels/source/event/promote", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      event_id: it.id,
+      target_type: targetType,
+      title: String(it.title || "").slice(0, 120) || "记忆记录",
+      body: String(it.body_text || it.title || "").slice(0, 4000),
+      scope: it.project ? "project" : "global",
+      project: it.project || null,
+      privacy_tier: "shareable",
+      tags: Array.isArray(it.tags) ? it.tags.slice(0, 6) : [],
+    }),
+  });
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok) { showToast(res.detail || "沉淀失败"); return; }
+  showToast("已绑定原始证据沉淀为 L3 记忆（同步至今天时间流与 MCP）");
+  await loadTimeline();
+}
+
+function copyRawStreamEventForAgent(eventId) {
+  const items = ((STATE.rawStreamData || {}).items || []);
+  const it = items.find(x => x.id === eventId);
+  if (!it) return;
+  const parts = [
+    `[${_rawKindLabel(it.kind)}] ${it.title}`,
+    it.actor ? `作者/来源: ${it.actor}` : "",
+    it.project ? `项目: ${it.project}` : "",
+    it.url ? `链接: ${it.url}` : "",
+    `evidence_id: ${it.id}`,
+    "",
+    it.body_text || "",
+  ].filter(Boolean);
+  copyTextVal(parts.join("\n"), "已复制该条上下文与证据 ID 到剪贴板");
+}
+
+function renderRawStreamPluginWorkspace(pluginCh) {
+  const acts = pluginCh.actions || [];
+  const ds = pluginCh.daemon_status || {};
+  const primaryAct = acts.find(a => a.id === "sync" || a.id === "sync_now") || acts[0] || null;
+  const sameSource = STATE.rawStreamSource === pluginCh.source;
+  const data = sameSource && STATE.rawStreamData ? STATE.rawStreamData : { total: (pluginCh.counts || {}).total || 0, shareable: (pluginCh.counts || {}).shareable || 0, local_only: (pluginCh.counts || {}).local_only || 0, by_kind: {}, items: [] };
+  const items = data.items || [];
+  const byKind = data.by_kind || {};
+  const kindKeys = Object.keys(byKind);
+  const cur = items.find(x => x.id === STATE.rawStreamSelectedId) || items[0] || null;
+
+  let rightHtml = "";
+  if (STATE.showChatConfig) {
+    rightHtml = renderPluginSettingsDrawer(pluginCh);
+  } else if (cur) {
+    const isAllow = cur.privacy_tier !== "local_only";
+    const nextTier = isAllow ? "local_only" : "shareable";
+    const tags = Array.isArray(cur.tags) ? cur.tags : [];
+    rightHtml = `
+      <div class="detail-head">
+        <div style="min-width:0;">
+          <div style="font-size:15px;font-weight:650;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+            <span class="kind-pill sky">${esc(_rawKindLabel(cur.kind))}</span>
+            <span>${esc(cur.title)}</span>
+            ${cur.project ? `<span class="chip accent">${esc(cur.project)}</span>` : ""}
+          </div>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:3px;">
+            ${cur.actor ? `${esc(cur.actor)} · ` : ""}${cur.t_start ? `${esc(fmtTimeShort(cur.t_start))} · ` : ""}${isAllow ? "已对 Agent 生效" : "仅本机私密隔离"}
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button class="pill sm outline" onclick="promoteRawStreamEvent('${esc(cur.id)}', '${esc(pluginCh.source)}')">✦ 沉淀为记忆</button>
+          <div style="display:inline-flex;align-items:center;gap:8px;padding:3px 6px 3px 10px;border-radius:999px;background:var(--pill);border:1px solid var(--line);">
+            <span style="font-size:11.5px;font-weight:500;">${isAllow ? "已放行 Agent" : "仅本机私密"}</span>
+            <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" onclick="toggleRawEventPrivacy('${esc(cur.id)}', '${nextTier}', '${esc(pluginCh.source)}')"></button>
+          </div>
+          <button class="pill sm danger" onclick="deleteRawStreamEvent('${esc(cur.id)}', '${esc(pluginCh.source)}')">删除</button>
+        </div>
+      </div>
+      <div class="detail-scroll">
+        <div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:12px;">
+          ${tags.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;">${tags.map(t => `<span class="chip">#${esc(t)}</span>`).join("")}</div>` : ""}
+          <div class="wx-article-body">${esc(cur.body_text || "（暂无正文内容）")}</div>
+          ${cur.url ? `<div style="font-size:12px;word-break:break-all;"><a href="${esc(cur.url)}" target="_blank" rel="noopener">${esc(cur.url)}</a></div>` : ""}
+        </div>
+      </div>
+      <div class="detail-foot">
+        <span class="mono" style="font-size:10.5px;color:var(--faint);">evidence_id: ${esc(cur.id)} · source: ${esc(cur.source)}</span>
+        <button class="pill sm outline" onclick="copyRawStreamEventForAgent('${esc(cur.id)}')">复制给 Agent</button>
+      </div>
+    `;
+  } else {
+    rightHtml = `
+      <div class="detail-scroll">
+        <div class="empty" style="max-width:520px;margin:32px auto;">
+          <strong>${esc(pluginCh.product_name)} 已就绪</strong>
+          ${esc(pluginCh.description || "点击下方按钮立即拉取本地数据，或点击左上角「设置」自定义采集范围。")}
+          <div style="margin-top:14px;display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">
+            ${primaryAct ? `<button class="pill sm primary" onclick="triggerRawPluginSync('${esc(pluginCh.plugin_id)}', '${esc(primaryAct.id)}', '${esc(primaryAct.label)}', '${esc(pluginCh.source)}')">${esc(primaryAct.label)}</button>` : ""}
+            <button class="pill sm outline" onclick="STATE.showChatConfig=true; renderChannels();">打开插件设置</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  const listHtml = STATE.rawStreamLoading && !items.length
+    ? `<div class="empty" style="padding:36px 16px;">加载记录中…</div>`
+    : (items.length
+        ? items.map(it => {
+            const on = cur && cur.id === it.id && !STATE.showChatConfig;
+            const isAllow = it.privacy_tier !== "local_only";
+            return `
+              <button class="mid-item ${on ? "on" : ""}" style="flex-direction:column;align-items:flex-start;gap:4px;" onclick="STATE.rawStreamSelectedId='${esc(it.id)}'; STATE.showChatConfig=false; renderChannels();">
+                <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                  <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.title)}</span>
+                  <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
+                </div>
+                <div style="font-size:11.5px;color:var(--fg-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc((it.body_text || "").slice(0, 120))}</div>
+                <div style="font-size:10.5px;color:var(--muted);width:100%;display:flex;justify-content:space-between;gap:6px;">
+                  <span>${esc(_rawKindLabel(it.kind))}${it.project ? ` · ${esc(it.project)}` : (it.actor ? ` · ${esc(it.actor)}` : "")}</span>
+                  <span class="mono">${esc(fmtTimeShort(it.t_start))}</span>
+                </div>
+              </button>`;
+          }).join("")
+        : `<div class="empty" style="padding:36px 16px;"><strong>暂无匹配记录</strong>点击上方「同步」拉取或切换筛选条件。</div>`);
+
+  return `
+    <div class="split-pane">
+      <div class="mid-col">
+        <div class="mid-head">
+          <div class="mid-head-top">
+            <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+              <span class="mid-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(pluginCh.product_name)}</span>
+              ${ds.configured ? `<span class="dot ${ds.running ? "ok" : "amber"}" title="${ds.running ? "守护进程运行中" : "守护进程未启动"}"></span>` : ""}
+            </div>
+            <div style="display:flex;align-items:center;gap:5px;flex:none;">
+              <button class="pill sm outline ${STATE.showChatConfig ? "selected" : ""}" onclick="STATE.showChatConfig=!STATE.showChatConfig; renderChannels();">设置</button>
+              ${primaryAct ? `<button class="pill sm primary" onclick="triggerRawPluginSync('${esc(pluginCh.plugin_id)}', '${esc(primaryAct.id)}', '${esc(primaryAct.label)}', '${esc(pluginCh.source)}')">同步</button>` : ""}
+            </div>
+          </div>
+          <input type="text" style="width:100%;height:29px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" oninput="setRawStreamQuery('${esc(pluginCh.source)}', this.value)" placeholder="搜索标题、正文、项目或作者…" />
+          <div class="sub-seg" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
+            <button class="${STATE.rawStreamPrivacy === "all" ? "on" : ""}" onclick="setRawStreamPrivacy('${esc(pluginCh.source)}', 'all')">全部 ${fmtNum(data.total || 0)}</button>
+            <button class="${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" onclick="setRawStreamPrivacy('${esc(pluginCh.source)}', 'local_only')">仅本机 ${fmtNum(data.local_only || 0)}</button>
+            <button class="${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" onclick="setRawStreamPrivacy('${esc(pluginCh.source)}', 'shareable')">已放行 ${fmtNum(data.shareable || 0)}</button>
+          </div>
+          ${kindKeys.length > 1 ? `
+            <div style="display:flex;gap:5px;flex-wrap:wrap;">
+              <button class="chip ${STATE.rawStreamKind === "all" ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamKind('${esc(pluginCh.source)}', 'all')">全类型</button>
+              ${kindKeys.map(k => `<button class="chip ${STATE.rawStreamKind === k ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamKind('${esc(pluginCh.source)}', '${esc(k)}')">${esc(_rawKindLabel(k))} ${fmtNum(byKind[k])}</button>`).join("")}
+            </div>
+          ` : ""}
+        </div>
+        <div class="mid-scroll">${listHtml}</div>
+      </div>
+      <div class="detail-col">${rightHtml}</div>
+    </div>
+  `;
 }
 

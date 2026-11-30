@@ -141,15 +141,15 @@ rawmemory-connector-example/
 
 - `id`：全小写字母/数字/`.`/`-`/`_`，2–64 字符，全球唯一。
 - `source_namespace`：写入 `raw_events.source` 的命名空间（如 `im.example`、`notes.notion`、`rss.feed`），匹配 `^[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$`。
-- `icon`：可选 `chat` | `rss` | `globe` | `mail` | `calendar` | `doc` | `plug`。
+- `icon`：可选 `chat` | `rss` | `globe` | `mail` | `calendar` | `doc` | `tasks` | `code` | `plug`。
 - `ui_views`：控制通用插件工作区自动渲染哪些视图标签，支持任意组合：
   - `im_threads`：左右双栏会话列表 + 气泡流 + 单会话隐私放行开关（读取 `context.session_id` / `context.session_name`）
   - `social_feed`：动态流卡片视图（匹配 `kind == "social_post"`）
   - `article_reader`：长文阅读视图（匹配 `kind == "article"`）
-  - `other_feeds`：其他子面视图（收藏、小程序、视频号等非会话非文章内容）
-  - `raw_stream`：通用时间流卡片
+  - `other_feeds`：其他子面视图（收藏、轻应用等非会话非文章内容）
+  - `raw_stream`：通用非聊天三栏阅读器（笔记 / 日程 / 待办 / 代码 / 邮件），支持全文搜索、按 `kind` 筛选、单条隐私开关、一键「✦ 沉淀为记忆」与复制给 Agent
 - `settings_schema` 支持字段类型：`boolean` | `string` | `text` | `string_list` | `select`。
-- `daemon.args` 与 `actions[].args` 支持 4 个运行时变量插值（同时也会作为环境变量 `RAWMEMORY_PLUGIN_DIR`、`RAWMEMORY_DATA_DIR`、`RAWMEMORY_CONFIG_PATH`、`RAWMEMORY_WORKBENCH_URL` 注入进程）：
+- `daemon.args` 与 `actions[].args` 支持 4 个运行时变量插值（同时作为环境变量 `RAW_MEMORY_PLUGIN_DIR`、`RAW_MEMORY_DATA_DIR`、`RAW_MEMORY_PLUGIN_CONFIG`、`RAW_MEMORY_WORKBENCH_URL` 注入进程）：
   - `{plugin_dir}`：当前插件安装目录绝对路径
   - `{data_dir}`：Raw Memory 数据目录（默认 `~/.local/share/context-hub-v2`）
   - `{config_path}`：该插件的配置文件绝对路径
@@ -238,6 +238,39 @@ rawmemory-connector-example/
 | `/api/plugins/{id}/action/{action_id}` | `POST` | 执行插件声明的自定义动作（如权限引导、手动同步） |
 | `/api/plugins/scaffold` | `POST` | 生成标准插件项目脚手架 |
 | `/api/plugins/validate` | `POST` | 校验插件目录与 `manifest.json` 规范 |
+| `/api/plugins/verify` | `POST` | 运行完整合规检验：静态安全/语法扫描 + 隔离沙箱双轮同步幂等校验 |
 | `/api/plugins/pack` | `POST` | 打包 `.rmplugin`、计算 SHA-256 并生成 `registry-entry.json` |
 | `/api/plugins/registries` | `GET` / `POST` / `DELETE` | 查询、订阅或取消订阅社区 `registry.json` 目录 |
 | `/api/plugins/registries/catalog` | `GET` | 拉取指定社区目录的在线插件清单 |
+| `/api/channels/source/{source}/events` | `GET` | 通用 `raw_stream` 插件内容流查询（支持 `kind`、`privacy`、`q` 过滤） |
+| `/api/channels/source/event/privacy` | `POST` | 切换单条插件事件的隐私边界（`local_only` / `redacted` / `shareable`） |
+| `/api/channels/source/event/promote` | `POST` | 将任意插件事件绑定真实 `evidence_id` 一键沉淀为 L3 `Memory` / `Decision` |
+
+---
+
+## 四、插件工程规范、检验标准与开发者沙箱环境
+
+所有提交至社区目录（Registry）的插件必须遵守以下 6 条硬性规则，并通过 `raw-memory-eval plugin verify` 自动化校验：
+
+### 1. 六条开发硬规则
+1. **零外部运行时依赖优先**：脚本类插件优先使用 Python 3 标准库（或单文件原生二进制），严禁要求用户在全局环境 `pip install` 第三方包。
+2. **命名空间隔离**：只能写入 `manifest.json` 中声明的 `source_namespace`；严禁抢占内置活跃通道（`browser`、`clipboard`、`window`、`ai_chat`、`voice`、`vault`、`notes.manual`）。可接管预留槽位（如 `notes.obsidian`、`calendar.local`、`email.local`、`location`）或使用规范二级命名空间（`im.*`、`dev.*`、`tasks.*`、`feed.*`）。
+3. **严格幂等去重**：每条事件必须提供稳定确定性的 `provenance.source_id`（基于源平台主键或规范路径 + 内容指纹），连续执行两次同步时第二次必须 `created == 0`。
+4. **隐私 Fail-Closed**：涉及私密通讯、邮件或本地敏感个人记录的插件，`default_privacy` 必须为 `local_only`，且默认同步严禁输出 `shareable` 事件。
+5. **零硬编码凭据与个人路径**：源码与夹具（`fixtures/`）中严禁出现任何 API Key / Token / 私钥、个人本机路径（`/Users/<name>/`）或真实个人数据；仅使用合成测试夹具。
+6. **内置离线 Fixture 测试模式**：每个插件根目录提供 `fixtures/` 合成样例，并在同步脚本支持环境变量 `RAW_MEMORY_CONFORMANCE_FIXTURE=1` 与 `RAW_MEMORY_FIXTURE_DIR`，确保在无账号/无本地 App 的 GitHub Actions CI 中也能 100% 跑通全链路沙箱校验。
+
+### 2. 本地开发者 CLI 工具链
+```bash
+# 1. 生成标准插件脚手架
+raw-memory-eval plugin scaffold ./rawmemory-connector-demo \
+  --id rawmemory-connector-demo \
+  --name "Demo Connector" \
+  --source notes.demo
+
+# 2. 运行全量合规与沙箱幂等检验（自动起隔离临时 HubStore，跑 2 轮同步校验 Schema/隐私/幂等性）
+raw-memory-eval plugin verify ./rawmemory-connector-demo
+
+# 3. 打包成 .rmplugin + 计算 SHA-256 + 生成 registry-entry.json
+raw-memory-eval plugin pack ./rawmemory-connector-demo --out-dir ./dist
+```

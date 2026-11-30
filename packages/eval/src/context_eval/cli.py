@@ -29,6 +29,8 @@ from .frozen_bench import (
 )
 from .memory_judge import audit_curated_memory, render_memory_audit_markdown
 from .miner import default_eval_dir, mine_candidates
+from .plugin_conformance import verify_plugin_conformance
+from .plugin_manager import PluginManager
 from .raw_audit import audit_raw_data, render_raw_audit_markdown
 from .runner import default_dataset_path, evaluate_dataset, load_dataset, render_markdown_report
 from .schema import ALL_BASELINES, BaselineName
@@ -320,6 +322,33 @@ def main(argv: list[str] | None = None) -> int:
     )
     adj_cmd.add_argument("--data-dir", type=Path, default=default_data_dir())
 
+    plugin_cmd = sub.add_parser(
+        "plugin",
+        help="Connector Plugin SDK developer CLI (scaffold / validate / verify / pack)",
+    )
+    plugin_sub = plugin_cmd.add_subparsers(dest="plugin_action", required=True)
+
+    p_scaf = plugin_sub.add_parser("scaffold", help="Generate a new connector plugin starter directory")
+    p_scaf.add_argument("target_dir", type=Path)
+    p_scaf.add_argument("--id", dest="plugin_id", type=str, required=True)
+    p_scaf.add_argument("--name", type=str, required=True)
+    p_scaf.add_argument("--source", dest="source_namespace", type=str, required=True)
+    p_scaf.add_argument("--author", type=str, default="Community Author")
+
+    p_val = plugin_sub.add_parser("validate", help="Static schema check of a connector plugin directory")
+    p_val.add_argument("plugin_dir", type=Path)
+
+    p_ver = plugin_sub.add_parser(
+        "verify",
+        help="Run full static security, syntax, sandboxed ingestion & 2-pass idempotency conformance suite",
+    )
+    p_ver.add_argument("plugin_dir", type=Path)
+    p_ver.add_argument("--no-sandbox", action="store_true", help="Skip live sandboxed fixture sync test")
+
+    p_pack = plugin_sub.add_parser("pack", help="Package a validated connector plugin into a .rmplugin archive + SHA-256")
+    p_pack.add_argument("plugin_dir", type=Path)
+    p_pack.add_argument("--out-dir", type=Path, default=None)
+
     args = parser.parse_args(argv)
 
     if args.command == "run":
@@ -606,6 +635,30 @@ def main(argv: list[str] | None = None) -> int:
         summary = summarize_adjudications(args.data_dir)
         sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
         return 0
+
+    if args.command == "plugin":
+        if args.plugin_action == "scaffold":
+            res = PluginManager.scaffold_plugin(
+                args.target_dir,
+                plugin_id=args.plugin_id,
+                name=args.name,
+                source_namespace=args.source_namespace,
+                author=args.author,
+            )
+            sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        if args.plugin_action == "validate":
+            res = PluginManager.validate_plugin_dir(args.plugin_dir)
+            sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0 if res.get("ok") else 1
+        if args.plugin_action == "verify":
+            res = verify_plugin_conformance(args.plugin_dir, run_fixture_sync=not args.no_sandbox)
+            sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0 if res.get("ok") else 1
+        if args.plugin_action == "pack":
+            res = PluginManager.pack_plugin_dir(args.plugin_dir, args.out_dir)
+            sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0
 
     return 1
 

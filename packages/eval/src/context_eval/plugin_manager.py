@@ -76,7 +76,7 @@ class ConnectorManifest(BaseModel):
     description: str = Field(default="", max_length=600)
     disclaimer: str = Field(default="", max_length=800)
     source_namespace: str = Field(..., min_length=2, max_length=100)
-    icon: Literal["chat", "rss", "globe", "mail", "calendar", "doc", "plug"] = "plug"
+    icon: Literal["chat", "rss", "globe", "mail", "calendar", "doc", "tasks", "code", "plug"] = "plug"
     default_privacy: Literal["local_only", "redacted", "shareable"] = "local_only"
     ui_views: list[
         Literal["im_threads", "social_feed", "article_reader", "other_feeds", "raw_stream"]
