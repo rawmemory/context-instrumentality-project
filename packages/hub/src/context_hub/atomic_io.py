@@ -1,0 +1,83 @@
+"""Atomic file persistence & fail-closed JSON helpers shared across Raw Memory packages.
+
+Follows the fail-closed rule:
+  - A failed read or JSON parse NEVER silently means "empty" and NEVER blindly overwrites
+    the user's original file without first copying it aside as `<name>.corrupt-<epoch>`.
+  - Writes go to a sibling temporary file, flush + fsync, chmod, and `os.replace` so
+    concurrent background readers (Swift daemons, collectors, MCP servers) never observe
+    half-written JSON.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+
+def atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> None:
+    """Atomically write UTF-8 text via sibling temp file + fsync + os.replace."""
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_json(path: Path, data: Any, *, mode: int | None = 0o600) -> None:
+    """Atomically serialize JSON with trailing newline via temp file + fsync + os.replace."""
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    atomic_write_text(path, payload, mode=mode)
+
+
+def backup_corrupt_file(path: Path) -> Path | None:
+    """Copy a malformed file aside before any writer can clobber it."""
+    target = Path(path).expanduser()
+    if not target.is_file():
+        return None
+    stamp = int(time.time())
+    backup = target.with_name(f"{target.name}.corrupt-{stamp}")
+    if backup.exists():
+        return backup
+    try:
+        shutil.copy2(target, backup)
+        return backup
+    except OSError:
+        return None
+
+
+def read_json_dict_safe(path: Path | None) -> tuple[dict[str, Any] | None, bool]:
+    """Read a JSON object safely.
+
+    Returns `(data, is_corrupt)`:
+      - File absent -> `(None, False)`
+      - Valid JSON object -> `(dict, False)`
+      - Unreadable or malformed JSON -> copies file aside via `backup_corrupt_file` and returns `(None, True)`
+    """
+    if path is None:
+        return None, False
+    target = Path(path).expanduser()
+    if not target.is_file():
+        return None, False
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw, False
+    except (OSError, ValueError):
+        pass
+    backup_corrupt_file(target)
+    return None, True

@@ -30,6 +30,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from context_hub.anchors import canonicalize_url
+from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.models import RawEventIn
 
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
@@ -127,26 +128,23 @@ def load_browser_config(path: Path | None) -> dict[str, Any]:
     }
     if not path or not path.is_file():
         return cfg
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            cfg["blocked_domains"] = sorted(
-                {str(x).strip().casefold() for x in (raw.get("blocked_domains") or []) if str(x).strip()}
-            )
-            cfg["local_only_domains"] = sorted(
-                {str(x).strip().casefold() for x in (raw.get("local_only_domains") or []) if str(x).strip()}
-            )
-            cfg["disabled_browsers"] = sorted(
-                {str(x).strip().casefold() for x in (raw.get("disabled_browsers") or []) if str(x).strip()}
-            )
-            if "sync_bookmarks" in raw:
-                cfg["sync_bookmarks"] = bool(raw["sync_bookmarks"])
-            if "sync_search_queries" in raw:
-                cfg["sync_search_queries"] = bool(raw["sync_search_queries"])
-            if "min_dwell_ms" in raw:
-                cfg["min_dwell_ms"] = max(0, int(raw["min_dwell_ms"]))
-    except (OSError, ValueError):
-        pass
+    raw, _ = read_json_dict_safe(path)
+    if isinstance(raw, dict):
+        cfg["blocked_domains"] = sorted(
+            {str(x).strip().casefold() for x in (raw.get("blocked_domains") or []) if str(x).strip()}
+        )
+        cfg["local_only_domains"] = sorted(
+            {str(x).strip().casefold() for x in (raw.get("local_only_domains") or []) if str(x).strip()}
+        )
+        cfg["disabled_browsers"] = sorted(
+            {str(x).strip().casefold() for x in (raw.get("disabled_browsers") or []) if str(x).strip()}
+        )
+        if "sync_bookmarks" in raw:
+            cfg["sync_bookmarks"] = bool(raw["sync_bookmarks"])
+        if "sync_search_queries" in raw:
+            cfg["sync_search_queries"] = bool(raw["sync_search_queries"])
+        if "min_dwell_ms" in raw:
+            cfg["min_dwell_ms"] = max(0, int(raw["min_dwell_ms"]))
     return cfg
 
 
@@ -167,7 +165,7 @@ def save_browser_config(path: Path, config: dict[str, Any]) -> dict[str, Any]:
         "sync_search_queries": bool(config.get("sync_search_queries", True)),
         "min_dwell_ms": max(0, int(config.get("min_dwell_ms", 5_000))),
     }
-    target.write_text(json.dumps(normalized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(target, normalized, mode=0o600)
     return normalized
 
 

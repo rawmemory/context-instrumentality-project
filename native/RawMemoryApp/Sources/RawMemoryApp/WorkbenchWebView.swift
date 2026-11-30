@@ -178,6 +178,9 @@ struct WorkbenchWindowView: View {
             .ignoresSafeArea(edges: .top)
         }
         .frame(minWidth: 960, minHeight: 640)
+        .onReceive(NotificationCenter.default.publisher(for: .rawMemoryReloadWorkbench)) { _ in
+            reloadToken += 1
+        }
         .onAppear {
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)

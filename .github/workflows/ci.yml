@@ -7,19 +7,49 @@ on:
     branches: [main]
 
 jobs:
-  python:
+  python-and-guards:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Set up Python
         run: uv python install 3.12
-      - name: Install dependencies
+      - name: Install Python dependencies
         run: uv sync --extra dev
+      - name: Install browser extension deps for JSDOM UI smoke
+        working-directory: extensions/browser
+        run: npm ci
       - name: Lint with ruff
         run: uv run ruff check .
-      - name: Run tests
+      - name: Syntax-check modular Workbench JS assets
+        run: |
+          for f in packages/eval/src/context_eval/workbench_assets/*.js; do
+            node --check "$f"
+          done
+      - name: Run full pytest suite (incl. security, neutrality & JSDOM guards)
         run: uv run pytest -q
+      - name: Verify Python wheel build includes workbench_assets
+        run: |
+          uv build --wheel --out-dir dist/ci-wheel
+          python3 -c '
+          import zipfile, glob
+          whl = glob.glob("dist/ci-wheel/*.whl")[0]
+          with zipfile.ZipFile(whl) as zf:
+              names = set(zf.namelist())
+          assert "context_eval/workbench_assets/index.html" in names
+          assert "context_eval/workbench_assets/channels.js" in names
+          print("Wheel verified:", whl)
+          '
+
+  macos-app:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & verify neutral Raw Memory.app (ad-hoc signed)
+        run: SIGN_IDENTITY="-" bash native/RawMemoryApp/scripts/build_app.sh
 
   web:
     runs-on: ubuntu-latest

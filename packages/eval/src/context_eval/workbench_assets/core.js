@@ -1,0 +1,448 @@
+if (new URLSearchParams(location.search).get("native") === "1") {
+  document.body.classList.add("native-macos");
+  const _dragHandler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.windowDrag;
+  if (_dragHandler) {
+    document.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
+      const t = ev.target;
+      if (!(t instanceof Element)) return;
+      if (t.closest("button, a, input, textarea, select, label, summary, [role='button'], [role='switch'], [onclick]")) return;
+      const inHeader = ev.clientY <= 34 || Boolean(t.closest(".sb-head, .mid-head, .detail-head, .tl-head"));
+      if (!inHeader) return;
+      ev.preventDefault();
+      _dragHandler.postMessage(ev.detail >= 2 ? "zoom" : "drag");
+    });
+  }
+}
+
+const STATE = {
+  tab: "today",
+  debugSub: "query",
+  memSub: "fidelity",
+  project: "",
+  selectedChannel: "browser",
+  showPlannedChannels: false,
+  showBrowserPanel: false,
+  showChatPaste: false,
+  showChatConfig: false,
+  showChatImportMenu: false,
+  sessionFilter: "all",
+  sessionQuery: "",
+  wxSurface: "chat",
+  wxFeeds: null,
+  wxSelectedFeedId: null,
+  plugins: null,
+  pluginsSub: "installed",
+  pluginRegistryCatalogs: {},
+  pluginValResult: null,
+  pluginPackResult: null,
+  pluginScaffoldResult: null,
+  agents: null,
+  agentsTest: null,
+  agentsTesting: false,
+  agentsSnippetTab: "json",
+  agentsPreviewQuery: "",
+  browserRecent: [],
+  selectedBrowserId: null,
+  previewSessionId: null,
+  previewMessages: [],
+  previewLoading: false,
+  mergeSessionId: null,
+  batchMode: false,
+  batchSelectedIds: {},
+  batchProject: "",
+  showChatDistill: false,
+  distillScope: "session",
+  distillDays: 14,
+  distillLoading: false,
+  distillData: null,
+  distillChecked: {},
+  showVaultForm: false,
+  timeline: null,
+  timelineRange: "today",
+  timelineKind: "all",
+  timelinePrivacy: "all",
+  timelineIncludeDismissed: false,
+  expandedTimelineIds: {},
+  timelineCardPanel: {},
+  timelineFeedbackChoice: {},
+  showQuickMemoryForm: false,
+  quickMemoryType: "preference",
+  cmdkOpen: false,
+  cmdkQuery: "",
+  cmdkItems: [],
+  cmdkSelectedIdx: 0,
+  overview: null,
+  benchmarks: null,
+  channels: null,
+  vault: null,
+  vaultSubject: "self",
+  vaultMasked: true,
+  lastQuery: null,
+  queryDraft: "",
+  theme: localStorage.getItem("rm_theme") || "system",
+};
+
+function applyTheme() {
+  const root = document.documentElement;
+  if (STATE.theme === "light" || STATE.theme === "dark") {
+    root.setAttribute("data-theme", STATE.theme);
+  } else {
+    root.removeAttribute("data-theme");
+  }
+  const btn = document.getElementById("themeBtn");
+  if (!btn) return;
+  const isDark = STATE.theme === "dark" || (STATE.theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  btn.title = `主题: ${STATE.theme}（点击切换）`;
+  btn.innerHTML = isDark
+    ? `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`
+    : `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
+}
+
+function cycleTheme() {
+  const isDark = STATE.theme === "dark" || (STATE.theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  STATE.theme = isDark ? "light" : "dark";
+  localStorage.setItem("rm_theme", STATE.theme);
+  applyTheme();
+  showToast(STATE.theme === "dark" ? "已切换深色模式" : "已切换浅色模式");
+}
+
+let _toastTimer = null;
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+function pct(v) { return (Number(v || 0) * 100).toFixed(1) + "%"; }
+function fmtNum(n) { return Number(n || 0).toLocaleString("en-US"); }
+
+function channelIconSvg(source) {
+  const map = {
+    ai_chat: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
+    clipboard: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>`,
+    voice: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>`,
+    browser: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`,
+    chat: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 10c0-3.3-3.1-6-7-6S3 6.7 3 10c0 1.8.9 3.4 2.4 4.5L4.5 17l2.9-1.2c.8.2 1.7.2 2.6.2"/><path d="M21 15c0-2.5-2.5-4.5-5.5-4.5S10 12.5 10 15s2.5 4.5 5.5 4.5c.7 0 1.4-.1 2-.3L20 20l-.7-2c1-.8 1.7-1.8 1.7-3z"/></svg>`,
+    rss: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/></svg>`,
+    globe: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/></svg>`,
+    plug: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/></svg>`,
+    window: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/></svg>`,
+    vault: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
+    "email.local": `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M22 7l-10 6L2 7"/></svg>`,
+    "calendar.local": `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`,
+    "notes.obsidian": `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`,
+    location: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>`,
+  };
+  return map[source] || `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8"/></svg>`;
+}
+
+function privacyLabel(tier) {
+  if (tier === "shareable") return "Agent 可见";
+  if (tier === "redacted") return "脱敏指针";
+  return "仅本机私密";
+}
+
+function fmtTimeShort(tsMs) {
+  if (!tsMs) return "";
+  const d = new Date(Number(tsMs));
+  if (isNaN(d.getTime())) return "";
+  const now = new Date();
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  if (sameDay) return `${hh}:${mm}`;
+  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+}
+
+function fmtTodayDateBanner() {
+  const d = new Date();
+  const weekdays = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+  return `${d.getFullYear()} 年 ${d.getMonth() + 1} 月 ${d.getDate()} 日 · ${weekdays[d.getDay()]}`;
+}
+
+function switchTab(name, channelSource) {
+  if (name === "query" || name === "benchmarks") {
+    STATE.tab = "debug";
+    STATE.debugSub = name;
+  } else {
+    STATE.tab = name;
+  }
+  if (channelSource) {
+    STATE.selectedChannel = channelSource;
+    STATE.showChatImportMenu = false;
+    STATE.showChatConfig = false;
+    STATE.showChatPaste = false;
+    STATE.showChatDistill = false;
+    STATE.batchMode = false;
+    STATE.batchSelectedIds = {};
+  }
+  ["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
+    const el = document.getElementById("tab-" + t);
+    if (el) el.classList.toggle("hidden", t !== STATE.tab);
+  });
+  renderSidebar();
+  if (STATE.tab === "today") loadTimeline();
+  if (STATE.tab === "agents") loadAgents();
+  if (STATE.tab === "plugins") loadPlugins();
+  if (STATE.tab === "channels") {
+    renderChannels();
+    if (STATE.selectedChannel === "browser" && (!STATE.browserRecent || !STATE.browserRecent.length)) {
+      loadBrowserRecent();
+    }
+    const selCh = ((STATE.channels || {}).channels || []).find(c => c.source === STATE.selectedChannel);
+    if (selCh && selCh.is_plugin) {
+      autoSelectFirstPluginSession(selCh.source);
+      loadConnectorFeeds(selCh.source);
+    }
+  }
+  if (STATE.tab === "vault") loadVault();
+  if (STATE.tab === "debug") setDebugSub(STATE.debugSub || "query");
+}
+
+function setDebugSub(sub) {
+  STATE.debugSub = sub;
+  document.querySelectorAll("#debugSubNav button").forEach(b => b.classList.toggle("on", b.dataset.dsub === sub));
+  const qEl = document.getElementById("tab-query");
+  const bEl = document.getElementById("tab-benchmarks");
+  const fEl = document.getElementById("tab-debug-fidelity");
+  if (qEl) qEl.classList.toggle("hidden", sub !== "query");
+  if (bEl) bEl.classList.toggle("hidden", sub !== "benchmarks");
+  if (fEl) fEl.classList.toggle("hidden", sub !== "memory");
+  if (sub === "query") renderQuery();
+  if (sub === "benchmarks") renderBenchmarks();
+  if (sub === "memory" && fEl) {
+    renderMemory();
+    const memEl = document.getElementById("tab-memory");
+    if (memEl) fEl.innerHTML = memEl.innerHTML;
+  }
+}
+
+function setProjectScope(proj) {
+  STATE.project = proj;
+  reloadAll(false);
+}
+
+async function loadTimeline() {
+  try {
+    const params = new URLSearchParams({
+      range: STATE.timelineRange || "today",
+      kind: STATE.timelineKind || "all",
+      limit: "80",
+    });
+    if (STATE.project) params.set("project", STATE.project);
+    if (STATE.timelineIncludeDismissed) params.set("include_dismissed", "true");
+    STATE.timeline = await fetch("/api/timeline/memory?" + params.toString()).then(r => r.json());
+    renderToday();
+    renderSidebar();
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+async function refreshTimelineAndOverview() {
+  await loadTimeline();
+  try {
+    const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
+    const ov = await fetch("/api/debug/overview" + qs).then(r => r.json());
+    STATE.overview = ov;
+    renderMemory();
+    renderSidebar();
+  } catch (_) {}
+}
+
+async function reloadAll(announce) {
+  const btn = document.getElementById("refreshBtn");
+  if (btn) btn.classList.add("spin");
+  const safeRender = (fn, fallbackId) => {
+    try { fn(); } catch (err) {
+      console.error(err);
+      const box = fallbackId ? document.getElementById(fallbackId) : null;
+      if (box) box.innerHTML = `<div class="list"><div class="empty"><strong>界面渲染异常</strong>${esc(String(err))}</div></div>`;
+    }
+  };
+  safeRender(renderSidebar);
+  if (!STATE.timeline) safeRender(renderToday, "tab-today");
+  try {
+    const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
+    const chUrl = announce ? "/api/channels/status?refresh=true" : "/api/channels/status";
+    const pTl = loadTimeline();
+    const pAg = fetch("/api/agents/status").then(r => r.json()).then(ag => {
+      STATE.agents = ag;
+      safeRender(renderAgents, "tab-agents");
+      safeRender(renderSidebar);
+    });
+    const pPl = fetch("/api/plugins").then(r => r.json()).then(pl => {
+      STATE.plugins = pl;
+      safeRender(renderPlugins, "tab-plugins");
+      safeRender(renderSidebar);
+    });
+    const pWf = fetch("/api/channels/chat/feeds?surface=all&limit=100").then(r => r.json()).then(wf => {
+      STATE.wxFeeds = wf;
+      if (STATE.tab === "channels") safeRender(renderChannels, "tab-channels");
+    });
+    const pCh = fetch(chUrl).then(r => r.json()).then(ch => {
+      STATE.channels = ch;
+      safeRender(renderSidebar);
+      safeRender(renderChannels, "tab-channels");
+      const selCh = (ch.channels || []).find(c => c.source === STATE.selectedChannel);
+      if (STATE.tab === "channels" && selCh && selCh.is_plugin) autoSelectFirstPluginSession(selCh.source);
+    });
+    const pVt = fetch("/api/vault/status").then(r => r.json()).then(vt => {
+      STATE.vault = vt;
+      safeRender(renderVault, "tab-vault");
+      safeRender(renderSidebar);
+      if (vt && vt.unlocked) loadAutofillPreview();
+    });
+    const pBm = fetch("/api/debug/benchmarks").then(r => r.json()).then(bm => {
+      STATE.benchmarks = bm;
+      safeRender(renderBenchmarks, "tab-benchmarks");
+    });
+    const pOv = fetch("/api/debug/overview" + qs).then(r => r.json()).then(ov => {
+      STATE.overview = ov;
+      safeRender(renderMemory, "tab-memory");
+      safeRender(renderProfiles, "tab-profiles");
+      safeRender(renderQuery, "tab-query");
+      safeRender(renderSidebar);
+    });
+    await Promise.allSettled([pTl, pAg, pPl, pWf, pCh, pVt, pBm, pOv]);
+    if (announce) showToast("已刷新本地状态");
+  } finally {
+    if (btn) btn.classList.remove("spin");
+  }
+}
+
+function renderScopeBar() {
+  renderSidebar();
+}
+
+function renderSidebar() {
+  const navEl = document.getElementById("sidebarNav");
+  const footEl = document.getElementById("sidebarFoot");
+  if (!navEl || !footEl) return;
+
+  const chData = STATE.channels || {};
+  const all = chData.channels || [];
+  const browserDoc = (chData.doctors || {}).browser || {};
+  const isReserved = c => c.category === "reserved" || c.category === "planned";
+
+  const coreSources = all
+    .filter(c => c.source !== "vault" && !c.is_plugin && !isReserved(c))
+    .sort((a, b) => {
+      const ia = CHANNEL_ORDER.indexOf(a.source);
+      const ib = CHANNEL_ORDER.indexOf(b.source);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+  const pluginSources = all.filter(c => c.is_plugin);
+  const moreSources = all.filter(c => c.source !== "vault" && !c.is_plugin && isReserved(c));
+
+  const tlSum = (STATE.timeline || {}).summary || {};
+  const todayBadge = tlSum.returned != null ? fmtNum(tlSum.returned) : "";
+  const memBadge = (tlSum.decisions_active || 0) + (tlSum.memories_active || 0);
+  const vaultCount = ((all.find(c => c.source === "vault") || {}).counts || {}).total || 0;
+  const agConnected = (STATE.agents || {}).connected_count || 0;
+  const agInstalled = (STATE.agents || {}).installed_count || 0;
+  const agBadge = agConnected > 0 ? `${agConnected}/${agInstalled || agConnected}` : (agInstalled > 0 ? "未连" : "");
+  const pluginCount = ((STATE.plugins || {}).plugins || []).length;
+
+  const workItems = [
+    {
+      tab: "today", label: "今天", badge: todayBadge,
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`,
+    },
+    {
+      tab: "agents", label: "接入 Agent", badge: agBadge,
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
+    },
+    {
+      tab: "plugins", label: "连接器", badge: pluginCount ? fmtNum(pluginCount) : "市场",
+      ic: channelIconSvg("plug"),
+    },
+    {
+      tab: "memory", label: "记忆与决策", badge: memBadge ? fmtNum(memBadge) : "",
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 0-7 7c0 2.5 1.3 4.7 3.3 6L9 19h6l.7-4c2-1.3 3.3-3.5 3.3-6a7 7 0 0 0-7-7z"/><line x1="9" y1="22" x2="15" y2="22"/></svg>`,
+    },
+    {
+      tab: "profiles", label: "项目档案", badge: "",
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
+    },
+    {
+      tab: "vault", label: "加密资料库", badge: vaultCount ? fmtNum(vaultCount) : "",
+      ic: channelIconSvg("vault"),
+    },
+  ];
+
+  const renderSourceNav = (c) => {
+    const cnt = (c.counts || {}).total || 0;
+    const isOn = STATE.tab === "channels" && STATE.selectedChannel === c.source;
+    const isLive = (c.is_plugin && (c.daemon_status || {}).running)
+      || (c.source === "browser" && (browserDoc.readable_profiles || 0) > 0)
+      || (c.source === "window" && cnt > 0);
+    const iconKey = c.is_plugin ? (c.icon || "plug") : c.source;
+    return `<button class="sb-item ${isOn ? "on" : ""}" onclick="switchTab('channels', '${esc(c.source)}')">
+      <span class="sb-ic">${channelIconSvg(iconKey)}</span>
+      <span class="sb-name">${esc(channelDisplayName(c))}</span>
+      ${isLive ? `<span class="sb-dot" title="实时运行中"></span>` : ""}
+      <span class="sb-cnt">${cnt ? fmtNum(cnt) : (isReserved(c) ? "预留" : "—")}</span>
+    </button>`;
+  };
+
+  navEl.innerHTML = `
+    <div class="sb-sec">工作台</div>
+    ${workItems.map(it => `
+      <button class="sb-item ${STATE.tab === it.tab ? "on" : ""}" onclick="switchTab('${it.tab}')">
+        <span class="sb-ic">${it.ic}</span>
+        <span class="sb-name">${it.label}</span>
+        ${it.badge ? `<span class="sb-cnt">${it.badge}</span>` : ""}
+      </button>
+    `).join("")}
+
+    <div class="sb-sec">基础来源</div>
+    ${coreSources.map(renderSourceNav).join("")}
+    ${moreSources.length ? `
+      <button class="sb-item" style="color:var(--muted);font-size:12px;" onclick="STATE.showPlannedChannels=!STATE.showPlannedChannels; renderSidebar();">
+        <span class="sb-ic" style="font-size:11px;">${STATE.showPlannedChannels ? "▾" : "▸"}</span>
+        <span class="sb-name">${STATE.showPlannedChannels ? "收起预留来源" : `更多预留（${moreSources.length}）`}</span>
+      </button>
+      ${STATE.showPlannedChannels ? moreSources.map(renderSourceNav).join("") : ""}
+    ` : ""}
+
+    <div class="sb-sec" style="display:flex;align-items:center;justify-content:space-between;">
+      <span>社区连接器</span>
+      <button onclick="switchTab('plugins'); STATE.pluginsSub='install'; renderPlugins();" style="font-size:11px;color:var(--muted);padding:0 4px;" title="安装或上传社区连接器">+ 添加</button>
+    </div>
+    ${pluginSources.length
+      ? pluginSources.map(renderSourceNav).join("")
+      : `<button class="sb-item" style="color:var(--muted);font-size:12px;" onclick="switchTab('plugins'); STATE.pluginsSub='install'; renderPlugins();">
+           <span class="sb-ic">${channelIconSvg("plug")}</span>
+           <span class="sb-name">安装社区连接器…</span>
+         </button>`}
+  `;
+
+  const ov = STATE.overview || {};
+  const projs = (ov.projects || []).filter(p => p.project && p.project !== "unassigned").slice(0, 12);
+  const totalEvents = all.reduce((s, c) => s + ((c.counts || {}).total || 0), 0);
+
+  footEl.innerHTML = `
+    <select class="sb-scope-sel" onchange="setProjectScope(this.value)" title="全局项目视角过滤">
+      <option value="" ${STATE.project === "" ? "selected" : ""}>全部项目视角</option>
+      ${projs.map(p => `<option value="${esc(p.project)}" ${STATE.project === p.project ? "selected" : ""}>项目 · ${esc(p.project)}</option>`).join("")}
+    </select>
+    <div class="sb-foot-row">
+      <span style="display:inline-flex;align-items:center;gap:6px;">
+        <span class="dot ok"></span>
+        <span class="mono">${fmtNum(totalEvents)}</span>
+      </span>
+      <button class="sb-debug-btn ${STATE.tab === "debug" ? "on" : ""}" onclick="switchTab('debug')" title="开发者检索调试与基准评测">
+        <span>调试 ⚙</span>
+      </button>
+    </div>
+  `;
+}
+

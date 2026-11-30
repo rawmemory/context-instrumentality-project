@@ -1,0 +1,50 @@
+# Lessons from Merged Work (`LESSONS.md`)
+
+> Modeled after `yetone/magpie`'s institutional memory practice: every real bug, regression, or deployment trap encountered in Raw Memory is recorded here as **Rule → Why → Real Evidence**. Read before editing code. Rules seen repeatedly graduate into [docs/code-standards.md](docs/code-standards.md).
+
+---
+
+## L1. `WKWebView` + `.windowStyle(.hiddenTitleBar)` Swallows All Window Drags
+- **Rule**: Any macOS desktop window using `.windowStyle(.hiddenTitleBar)` with a full-bleed `WKWebView` MUST ship **both** a native AppKit `NSView` drag strip (`mouseDownCanMoveWindow = true` + `window.performDrag(with:)`) in the top titlebar band AND a `WKScriptMessageHandler` bridge for empty header space — never rely on CSS `-webkit-app-region: drag` or `isMovableByWindowBackground` alone.
+- **Why**: Unlike Electron, macOS `WKWebView` ignores `-webkit-app-region: drag` and intercepts `mouseDown` across its entire bounds. Without an explicit AppKit drag strip and handler, the window has zero draggable pixels.
+- **Evidence**: `RawMemoryApp` became completely undraggable after full-bleed `.ignoresSafeArea()` layout; fixed in `ebc6dd1` via `TitlebarDragNSView` + `windowDrag` JS bridge + top clearance padding under `body.native-macos`.
+
+## L2. `LSUIElement` Accessory Apps Need an Explicit Standard Edit Menu for `WKWebView`
+- **Rule**: Menu-bar-first macOS apps (`LSUIElement = true`) opening a `WKWebView` window must explicitly ensure standard `Edit` responder menu items (`Undo/Redo/Cut/Copy/Paste/Select All`) and `⌘R` reload exist.
+- **Why**: Accessory apps do not always register the default AppKit Edit menu chain, causing `⌘C`/`⌘V`/`⌘A` inside HTML inputs to silently fail.
+- **Evidence**: Hardened in `native/RawMemoryApp/Sources/RawMemoryApp/App.swift` (`installStandardEditMenuIfNeeded`).
+
+## L3. Never Put Static FastAPI Routes Below Parameterized Routes Sharing a Prefix
+- **Rule**: Register every static path (e.g., `/api/plugins/registries`, `/api/channels/chat/sessions/known`) strictly **above** parameterized routes (`/api/plugins/{plugin_id}`, `/api/channels/chat/session/{session_id:path}`).
+- **Why**: Starlette matches routes in registration order; a parameterized route declared earlier hijacks static paths and produces spurious `404` or `405` errors.
+- **Evidence**: `DELETE /api/plugins/registries` returned `404` because `DELETE /api/plugins/{plugin_id}` had been registered above it.
+
+## L4. Never Perform Disk/Process Probes Inside Per-Row Serialization Loops
+- **Rule**: Hot timeline/list endpoints (`/api/timeline/memory`, `/api/channels/chat/sessions/known`) must never call process status checks (`daemon_status`, `collector.doctor()`) per item or inside a loop. Cache manifest-only metadata (`source_label_map`) and expose fast read-only endpoints for background daemons.
+- **Why**: Per-item plugin listing caused an N+1 disk/process storm that pushed `/api/timeline/memory` to **54 seconds**; calling `/api/channels/status` (5.4s cold) timed out Swift daemon startup refreshes.
+- **Evidence**: Manifest-only 2s TTL cache dropped `/api/timeline/memory` from `54s → 91ms`; dedicated `GET /api/channels/chat/sessions/known` eliminated startup timeout.
+
+## L5. Localhost HTTP Services Must Enforce Server-Side `Host` and `Origin` Guards
+- **Rule**: Never rely on `CORSMiddleware` alone for a localhost API (`127.0.0.1:8765`). Always pair it with server-side `LocalhostSecurityMiddleware` rejecting non-loopback `Host` headers (DNS rebinding) and rejecting `Origin: null` or external origins on `/api/*`. Restrict browser extension origins strictly to capture endpoints (`/api/v2/*`, `/api/channels/browser/*`).
+- **Why**: Browsers allow preflightless cross-site `POST` requests and sandboxed-iframe `Origin: null` calls, and DNS rebinding bypasses SOP completely.
+- **Evidence**: Guarded in `packages/eval/src/context_eval/security.py` + `tests/test_engineering_guards.py`.
+
+## L6. A Failed Config Read Means "Unknown" — Never Silently Overwrite With Empty
+- **Rule**: Every local JSON state/config file (`chat_allowlist.json`, `browser_config.json`, `plugins/state.json`, plugin `config.json`) must use `context_hub.atomic_io` (`atomic_write_json` via temp file + `fsync` + `os.replace`, and `read_json_dict_safe` which copies malformed files to `*.corrupt-<ts>` before returning fail-closed defaults).
+- **Why**: Background Swift daemons and collectors read config files concurrently; non-atomic `write_text` exposes half-written JSON, and silent fallbacks can wipe user privacy allowlists on the next save.
+- **Evidence**: Unified across all sibling config writers in `chat.py`, `browser.py`, and `plugin_manager.py`.
+
+## L7. Always Rebuild the Python Wheel Before `service install`
+- **Rule**: `raw-collectors service install` deploys the isolated runtime at `~/.local/share/context-hub-v2/runtime` from `dist/deliverables/python/*.whl` when present. Always run `uv build --wheel --out-dir dist/deliverables/python` immediately before `service install` (or use `make deploy-local`).
+- **Why**: Running `service install` without rebuilding the wheel silently reinstalls stale code into the live LaunchAgent.
+- **Evidence**: Automated into `Makefile` (`deploy-local` depends on `wheel`).
+
+## L8. Public Release Binaries Must Use Clean Ad-Hoc Signing (`SIGN_IDENTITY="-"`)
+- **Rule**: Never publish GitHub Release `.app`, `.dmg`, or `.rmplugin` binaries signed with a personal Apple Development certificate containing personal email/TeamID. Pass `SIGN_IDENTITY="-"` / `CODESIGN_IDENTITY="-"` and verify `TeamIdentifier=not set` with `codesign -dvv`.
+- **Why**: Personal dev certificates embed personal identity strings directly into the Mach-O signature blob.
+- **Evidence**: Enforced in `native/RawMemoryApp/scripts/build_app.sh` and external connector build scripts.
+
+## L9. Keep Workbench UI in Modular Static Files Checked by `node --check`
+- **Rule**: Never stuff thousands of lines of HTML/CSS/JS back into Python string literals. Keep UI files under `packages/eval/src/context_eval/workbench_assets/` and run `node --check` + JSDOM smoke tests on every change.
+- **Why**: Monolithic inline strings break IDE linting, inflate diffs, and hide JS syntax errors until runtime.
+- **Evidence**: Extracted 5,400+ lines out of `workbench.py` into `workbench_assets/` (`workbench.py` reduced from 5,808 to ~412 lines).

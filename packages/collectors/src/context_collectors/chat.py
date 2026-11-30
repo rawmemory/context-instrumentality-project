@@ -38,6 +38,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
+from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.models import EventLinkInput, PrivacyTier, RawEventIn
 
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
@@ -131,54 +132,51 @@ def load_chat_allowlist(path: Path | None) -> dict[str, Any]:
     }
     if not path or not path.is_file():
         return default
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {
-                "allow_sessions": [str(x) for x in (data.get("allow_sessions") or []) if str(x).strip()],
-                "default_allowed_tier": str(data.get("default_allowed_tier") or "shareable"),
-                "session_tiers": {
-                    str(k): str(v)
-                    for k, v in (data.get("session_tiers") or {}).items()
-                    if str(k).strip() and str(v) in {"local_only", "redacted", "shareable"}
-                },
-                "project_map": {
-                    str(k): str(v)
-                    for k, v in (data.get("project_map") or {}).items()
-                    if str(k).strip() and str(v).strip()
-                },
-                "self_names": [str(x).strip() for x in (data.get("self_names") or []) if str(x).strip()],
-                "watch_dirs": [str(x).strip() for x in (data.get("watch_dirs") or []) if str(x).strip()],
-                "enable_clipboard_bridge": bool(data.get("enable_clipboard_bridge", False)),
-                "ambient_ocr_enabled": bool(data.get("ambient_ocr_enabled", False)),
-                "ocr_capture_all_local_only": bool(data.get("ocr_capture_all_local_only", False)),
-                "ambient_notif_enabled": bool(data.get("ambient_notif_enabled", False)),
-                "ambient_watch_titles": [
-                    str(x).strip() for x in (data.get("ambient_watch_titles") or []) if str(x).strip()
-                ],
-                "ambient_exclude_titles": [
-                    str(x).strip() for x in (data.get("ambient_exclude_titles") or []) if str(x).strip()
-                ],
-                "notif_capture_all_local_only": bool(data.get("notif_capture_all_local_only", False)),
-                "capture_moments_enabled": bool(data.get("capture_moments_enabled", True)),
-                "capture_articles_enabled": bool(data.get("capture_articles_enabled", True)),
-                "articles_default_shareable": bool(data.get("articles_default_shareable", True)),
-                "capture_favorites_enabled": bool(data.get("capture_favorites_enabled", True)),
-                "capture_channels_enabled": bool(data.get("capture_channels_enabled", False)),
-                "capture_miniprogram_enabled": bool(data.get("capture_miniprogram_enabled", False)),
-                "session_aliases": {
-                    str(k).strip(): str(v).strip()
-                    for k, v in (data.get("session_aliases") or {}).items()
-                    if str(k).strip() and str(v).strip()
-                },
-                "session_display_names": {
-                    str(k).strip(): str(v).strip()
-                    for k, v in (data.get("session_display_names") or {}).items()
-                    if str(k).strip() and str(v).strip()
-                },
-            }
-    except (OSError, ValueError):
-        pass
+    data, _ = read_json_dict_safe(path)
+    if isinstance(data, dict):
+        return {
+            "allow_sessions": [str(x) for x in (data.get("allow_sessions") or []) if str(x).strip()],
+            "default_allowed_tier": str(data.get("default_allowed_tier") or "shareable"),
+            "session_tiers": {
+                str(k): str(v)
+                for k, v in (data.get("session_tiers") or {}).items()
+                if str(k).strip() and str(v) in {"local_only", "redacted", "shareable"}
+            },
+            "project_map": {
+                str(k): str(v)
+                for k, v in (data.get("project_map") or {}).items()
+                if str(k).strip() and str(v).strip()
+            },
+            "self_names": [str(x).strip() for x in (data.get("self_names") or []) if str(x).strip()],
+            "watch_dirs": [str(x).strip() for x in (data.get("watch_dirs") or []) if str(x).strip()],
+            "enable_clipboard_bridge": bool(data.get("enable_clipboard_bridge", False)),
+            "ambient_ocr_enabled": bool(data.get("ambient_ocr_enabled", False)),
+            "ocr_capture_all_local_only": bool(data.get("ocr_capture_all_local_only", False)),
+            "ambient_notif_enabled": bool(data.get("ambient_notif_enabled", False)),
+            "ambient_watch_titles": [
+                str(x).strip() for x in (data.get("ambient_watch_titles") or []) if str(x).strip()
+            ],
+            "ambient_exclude_titles": [
+                str(x).strip() for x in (data.get("ambient_exclude_titles") or []) if str(x).strip()
+            ],
+            "notif_capture_all_local_only": bool(data.get("notif_capture_all_local_only", False)),
+            "capture_moments_enabled": bool(data.get("capture_moments_enabled", True)),
+            "capture_articles_enabled": bool(data.get("capture_articles_enabled", True)),
+            "articles_default_shareable": bool(data.get("articles_default_shareable", True)),
+            "capture_favorites_enabled": bool(data.get("capture_favorites_enabled", True)),
+            "capture_channels_enabled": bool(data.get("capture_channels_enabled", False)),
+            "capture_miniprogram_enabled": bool(data.get("capture_miniprogram_enabled", False)),
+            "session_aliases": {
+                str(k).strip(): str(v).strip()
+                for k, v in (data.get("session_aliases") or {}).items()
+                if str(k).strip() and str(v).strip()
+            },
+            "session_display_names": {
+                str(k).strip(): str(v).strip()
+                for k, v in (data.get("session_display_names") or {}).items()
+                if str(k).strip() and str(v).strip()
+            },
+        }
     return default
 
 
@@ -238,7 +236,7 @@ def save_chat_allowlist(path: Path, allowlist: dict[str, Any]) -> dict[str, Any]
             if str(k).strip() and str(v).strip()
         },
     }
-    target.write_text(json.dumps(normalized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(target, normalized, mode=0o600)
     return normalized
 
 

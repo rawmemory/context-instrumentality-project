@@ -31,6 +31,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.models import now_ms
 
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
@@ -167,24 +168,18 @@ class PluginManager:
         }
         if not self.state_path.is_file():
             return default
-        try:
-            obj = json.loads(self.state_path.read_text(encoding="utf-8"))
-            if isinstance(obj, dict):
-                return {
-                    "enabled": dict(obj.get("enabled") or {}),
-                    "meta": dict(obj.get("meta") or {}),
-                    "registries": list(obj.get("registries") or []),
-                }
-        except (OSError, ValueError):
-            pass
+        obj, _ = read_json_dict_safe(self.state_path)
+        if isinstance(obj, dict):
+            return {
+                "enabled": dict(obj.get("enabled") or {}),
+                "meta": dict(obj.get("meta") or {}),
+                "registries": list(obj.get("registries") or []),
+            }
         return default
 
     def _save_state(self, state: dict[str, Any]) -> None:
         self._ensure_dirs()
-        self.state_path.write_text(
-            json.dumps(state, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(self.state_path, state, mode=0o600)
 
     def _plugin_dir(self, plugin_id: str) -> Path:
         if not PLUGIN_ID_RE.match(plugin_id):
@@ -210,12 +205,9 @@ class PluginManager:
         defaults = {f.key: f.default for f in manifest.settings_schema if f.default is not None}
         if not cfg_path.is_file():
             return defaults
-        try:
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                return {**defaults, **raw}
-        except (OSError, ValueError):
-            pass
+        raw, _ = read_json_dict_safe(cfg_path)
+        if isinstance(raw, dict):
+            return {**defaults, **raw}
         return defaults
 
     def save_config(self, plugin_id: str, updates: dict[str, Any]) -> dict[str, Any]:
@@ -224,15 +216,11 @@ class PluginManager:
         cfg_path = self.resolve_config_path(manifest)
         cfg_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         existing: dict[str, Any] = {}
-        if cfg_path.is_file():
-            try:
-                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except (OSError, ValueError):
-                pass
+        loaded, _ = read_json_dict_safe(cfg_path)
+        if isinstance(loaded, dict):
+            existing = loaded
         merged = {**existing, **updates}
-        cfg_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_json(cfg_path, merged, mode=0o600)
         return merged
 
     def _pid_file(self, plugin_id: str) -> Path:
