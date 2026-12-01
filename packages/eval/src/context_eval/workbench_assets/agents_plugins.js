@@ -168,7 +168,7 @@ function renderAgents() {
       </div>
     </div>
 
-    <div class="tl-group-lbl" style="margin-left:0;">已探测到的本机 AI 客户端（已接入 ${ag.connected_count || 0} / ${ag.installed_count || 0}）</div>
+    <div class="tl-group-lbl">已探测到的本机 AI 客户端（已接入 ${ag.connected_count || 0} / ${ag.installed_count || 0}）</div>
     <div class="agent-grid">
       ${clients.map(c => {
         const stPill = c.connected
