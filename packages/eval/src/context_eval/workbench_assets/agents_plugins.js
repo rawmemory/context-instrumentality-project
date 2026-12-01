@@ -522,7 +522,7 @@ function _collectUnifiedConnectors() {
 async function verifyPluginDirUi() {
   const dir_path = (document.getElementById("plugAuthorDir")?.value || "").trim();
   if (!dir_path) { showToast("请输入本地插件目录路径"); return; }
-  showToast("正在沙盒中运行 5 重 Conformance 检验（含 2-Pass 幂等测试）…");
+  showToast("正在运行静态安全扫描与临时本地 Hub 双轮幂等检验…");
   try {
     const res = await fetch("/api/plugins/verify", {
       method: "POST",
@@ -531,7 +531,7 @@ async function verifyPluginDirUi() {
     }).then(r => r.json());
     STATE.pluginVerifyResult = res;
     renderPlugins();
-    showToast(res.ok ? "✓ 5 重 Conformance 检验全部通过" : "检验未通过，请查看下方门禁详情");
+    showToast(res.ok ? "✓ Conformance 检验全部通过" : "检验未通过，请查看下方门禁详情");
   } catch (err) {
     showToast("检验失败：" + String(err.message || err));
   }
@@ -815,8 +815,8 @@ function renderPlugins() {
                   <div class="mono" style="font-size:10.5px;color:var(--muted);word-break:break-all;">${esc(r.url)}</div>
                 </div>
                 <div style="display:flex;gap:6px;">
-                  <button class="pill sm outline" onclick="fetchPluginRegistryCatalog('${esc(r.url)}')">刷新</button>
-                  <button class="pill sm danger" onclick="removePluginRegistry('${esc(r.url)}')">移除</button>
+                  <button class="pill sm outline" data-action="fetch-registry" data-url="${esc(r.url)}">刷新</button>
+                  <button class="pill sm danger" data-action="remove-registry" data-url="${esc(r.url)}">移除</button>
                 </div>
               </div>
             `).join("") : `<div style="font-size:12px;color:var(--muted);">当前还没有订阅社区源。添加后社区连接器会自动合并进上方目录。</div>`}
@@ -855,14 +855,14 @@ function renderPlugins() {
                   <button class="pill sm outline" onclick="switchTab('channels', '${esc(detailItem.source_namespace)}'); STATE.showChatConfig=true; renderChannels();">设置与向导</button>
                   ${detailItem.collector_name ? `<button class="pill sm outline" onclick="triggerFirstPartyChannelSync('${esc(detailItem.collector_name)}', '${esc(detailItem.source_namespace)}', this)">立即同步</button>` : ""}
                 ` : (detailItem.installed ? `
-                  ${detailItem.has_update ? `<button class="pill sm primary" onclick="installPluginFromUrl('${esc(detailItem.download_url || detailItem.repository || "")}')">升级至 v${esc(detailItem.latest_version)} ↑</button>` : ""}
+                  ${detailItem.has_update ? `<button class="pill sm primary" data-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}">升级至 v${esc(detailItem.latest_version)} ↑</button>` : ""}
                   ${detailItem.enabled ? `<button class="pill sm solid" onclick="switchTab('channels', '${esc(detailItem.source_namespace)}')">打开视图 →</button>` : ""}
-                  ${detailItem.enabled && syncAct ? `<button class="pill sm outline" onclick="runPluginAction('${esc(detailItem.id)}', '${esc(syncAct.id)}', '${esc(syncAct.label)}')">同步</button>` : ""}
+                  ${detailItem.enabled && syncAct ? `<button class="pill sm outline" data-action="plugin-action" data-plugin-id="${esc(detailItem.id)}" data-action-id="${esc(syncAct.id)}" data-label="${esc(syncAct.label)}">同步</button>` : ""}
                   ${ds.configured ? (ds.running
                     ? `<button class="pill sm outline" onclick="togglePluginDaemon('${esc(detailItem.id)}', false)">停止进程</button>`
                     : `<button class="pill sm outline" onclick="togglePluginDaemon('${esc(detailItem.id)}', true)">启动进程</button>`) : ""}
-                  <button class="pill sm danger" onclick="uninstallPlugin('${esc(detailItem.id)}', '${esc(detailItem.name)}')">卸载</button>
-                ` : `<button class="pill sm solid" onclick="installPluginFromUrl('${esc(detailItem.download_url || detailItem.repository || "")}')">一键安装 v${esc(detailItem.version)}</button>`)}
+                  <button class="pill sm danger" data-action="uninstall-plugin" data-plugin-id="${esc(detailItem.id)}" data-plugin-name="${esc(detailItem.name)}">卸载</button>
+                ` : `<button class="pill sm solid" data-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}">一键安装 v${esc(detailItem.version)}</button>`)}
               </div>
             </div>
             <div style="display:flex;align-items:flex-start;gap:12px;">
@@ -882,7 +882,7 @@ function renderPlugins() {
               <span class="scope-tag">默认边界: ${privacyLabel(detailItem.default_privacy)}</span>
               ${detailItem.installed ? `<span class="scope-tag">已收录 ${fmtNum(detailItem.counts_total)} 条</span>` : ""}
               ${detailItem.sha256 ? `<span class="scope-tag mono">SHA-256 校验通过</span>` : ""}
-              ${detailItem.repository ? `<a href="${esc(detailItem.repository)}" target="_blank" rel="noopener" class="scope-tag" style="text-decoration:none;color:var(--accent);">查看开源仓库 ↗</a>` : ""}
+              ${safeExternalUrl(detailItem.repository) ? `<a href="${esc(safeExternalUrl(detailItem.repository))}" target="_blank" rel="noopener noreferrer" class="scope-tag" style="text-decoration:none;color:var(--accent);">查看开源仓库 ↗</a>` : ""}
             </div>
             ${detailItem.disclaimer ? `<div class="hint-banner"><div><strong>社区免责与权限说明：</strong>${esc(detailItem.disclaimer)}</div></div>` : ""}
           </div>
@@ -942,10 +942,10 @@ function renderPlugins() {
                         <button class="pill sm outline" onclick="switchTab('channels', '${esc(item.source_namespace)}'); STATE.showChatConfig=true; renderChannels();">设置</button>
                         <button class="pill sm primary" onclick="switchTab('channels', '${esc(item.source_namespace)}')">打开 →</button>
                       ` : (item.installed ? `
-                        ${item.has_update ? `<button class="pill sm primary" onclick="installPluginFromUrl('${esc(item.download_url || item.repository || "")}')">升级 ↑</button>` : ""}
+                        ${item.has_update ? `<button class="pill sm primary" data-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}">升级 ↑</button>` : ""}
                         ${item.enabled ? `<button class="pill sm primary" onclick="switchTab('channels', '${esc(item.source_namespace)}')">打开 →</button>` : `<span class="chip">已停用</span>`}
                       ` : `
-                        <button class="pill sm solid" onclick="installPluginFromUrl('${esc(item.download_url || item.repository || "")}')">一键安装</button>
+                        <button class="pill sm solid" data-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}">一键安装</button>
                       `)}
                     </div>
                   </div>
@@ -977,18 +977,18 @@ function renderPlugins() {
     bodyHtml = `
       <div class="list" style="margin-bottom:14px;">
         <div class="list-pad">
-          <div style="font-size:13.5px;font-weight:650;margin-bottom:8px;">工具一：5 重 Conformance 检验 &amp; 打包 .rmplugin</div>
-          <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">自动验证 manifest 规范、密钥/路径泄漏扫描、语法检查、本地沙盒入库以及 2-Pass 幂等性（<code>pass2_created == 0</code>）。</div>
+          <div style="font-size:13.5px;font-weight:650;margin-bottom:8px;">工具一：Conformance 检验 &amp; 打包 .rmplugin</div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">静态安全扫描（manifest 规范、密钥/路径泄漏、语法检查，任一项失败立即终止）+ 临时本地 Hub 双轮幂等校验（<code>pass2_created == 0</code>，非 OS 级进程隔离）。</div>
           <div style="display:flex;gap:7px;flex-wrap:wrap;">
             <input id="plugAuthorDir" type="text" style="flex:1;min-width:240px;" placeholder="/path/to/rawmemory-connector-xxx" value="${esc(scafRes ? scafRes.plugin_dir : "")}" />
             <button class="pill sm outline" onclick="validatePluginDirUi()">快速 Schema 校验</button>
-            <button class="pill sm primary" onclick="verifyPluginDirUi()">运行 5 重沙盒检验</button>
+            <button class="pill sm primary" onclick="verifyPluginDirUi()">运行 Conformance 检验</button>
             <button class="pill sm solid" onclick="packPluginDirUi()">打包 .rmplugin</button>
           </div>
           ${verRes ? `
             <div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;">
               <div class="mem-fb-note ${verRes.ok ? "ok" : "bad"}" style="margin-top:0;">
-                <strong>${verRes.ok ? "✓ 5 重 Conformance 全部通过" : "✕ Conformance 检验未通过"}</strong>
+                <strong>${verRes.ok ? "✓ Conformance 检验全部通过" : "✕ Conformance 检验未通过"}</strong>
                 ${verRes.metrics ? `<span>· pass1=${verRes.metrics.pass1_created ?? "-"} · pass2=${verRes.metrics.pass2_created ?? "-"}</span>` : ""}
               </div>
               ${(verRes.checks || []).map(ck => `

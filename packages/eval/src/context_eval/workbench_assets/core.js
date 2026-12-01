@@ -6,7 +6,7 @@ if (new URLSearchParams(location.search).get("native") === "1") {
       if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
       const t = ev.target;
       if (!(t instanceof Element)) return;
-      if (t.closest("button, a, input, textarea, select, label, summary, [role='button'], [role='switch'], [onclick]")) return;
+      if (t.closest("button, a, input, textarea, select, label, summary, [role='button'], [role='switch'], [onclick], [data-action]")) return;
       const inHeader = ev.clientY <= 34 || Boolean(t.closest(".sb-head, .mid-head, .detail-head, .tl-head"));
       if (!inHeader) return;
       ev.preventDefault();
@@ -128,14 +128,19 @@ const STATE = {
   rawStreamSelectedId: null,
   rawStreamKind: "all",
   rawStreamSub: "all",
+  rawStreamDomain: "",
   rawStreamQuery: "",
   rawStreamPrivacy: "all",
   rawStreamDays: 7,
   rawStreamLoading: false,
   rawStreamExpandedIds: {},
+  rawFullTextCache: {},
+  rawFullTextLoading: {},
+  voiceShowAllSpans: {},
   aiSessionsData: null,
   aiSelectedSessionId: null,
   aiSessionTurns: [],
+  aiSessionTotalTurns: 0,
   aiSessionLoading: false,
   aiProviderFilter: "all",
   aiPrivacyFilter: "all",
@@ -212,8 +217,137 @@ function showToast(msg) {
 }
 
 function esc(s) {
-  return String(s ?? "").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+function safeExternalUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    return (u.protocol === "http:" || u.protocol === "https:") ? u.href : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+document.addEventListener("click", (ev) => {
+  const el = ev.target && ev.target.closest ? ev.target.closest("[data-action]") : null;
+  if (!el) return;
+  const act = el.dataset.action;
+  if (act === "jump-source") {
+    const src = el.dataset.source || "";
+    const evId = el.dataset.eventId || "";
+    if (!src) return;
+    if (evId) STATE.rawStreamSelectedId = evId;
+    switchTab("channels", src);
+  } else if (act === "plugin-action") {
+    const pid = el.dataset.pluginId || "";
+    const aid = el.dataset.actionId || "";
+    const lbl = el.dataset.label || aid;
+    const src = el.dataset.source || "";
+    STATE.showChatImportMenu = false;
+    if (typeof triggerRawPluginSync === "function" && src) {
+      triggerRawPluginSync(pid, aid, lbl, src);
+    } else if (typeof runPluginAction === "function") {
+      runPluginAction(pid, aid, lbl);
+    }
+  } else if (act === "filter-sub") {
+    const src = el.dataset.source || "";
+    const sub = el.dataset.sub || "all";
+    if (typeof setRawStreamSub === "function" && src) setRawStreamSub(src, sub);
+  } else if (act === "filter-domain") {
+    const dom = el.dataset.domain || "";
+    if (typeof setRawStreamDomain === "function") setRawStreamDomain(dom);
+  } else if (act === "delete-im-session") {
+    const sid = el.dataset.sessionId || "";
+    const sname = el.dataset.sessionName || sid;
+    if (typeof deleteChatSession === "function" && sid) deleteChatSession(sid, sname);
+  } else if (act === "copy-session-ctx") {
+    const sname = el.dataset.sessionName || "";
+    if (typeof copySessionContext === "function") copySessionContext(sname);
+  } else if (act === "copy-distill-prompt") {
+    if (typeof copyDistillPromptForAgent === "function") {
+      copyDistillPromptForAgent(el.dataset.productName || "", el.dataset.sessionName || "");
+    }
+  } else if (act === "copy-ai-turn") {
+    const tid = el.dataset.turnId || "";
+    const t = (STATE.aiSessionTurns || []).find(x => x.id === tid);
+    if (t) {
+      const full = (STATE.rawFullTextCache || {})[tid];
+      copyTextVal(full !== undefined ? full : (t.body_text || ""), "已复制该条发言");
+    }
+  } else if (act === "copy-ai-thread") {
+    if (typeof copyAIChatThreadForAgent === "function") copyAIChatThreadForAgent(el.dataset.title || "");
+  } else if (act === "copy-url") {
+    const u = el.dataset.url || "";
+    if (u) copyTextVal(u, "已复制链接");
+  } else if (act === "uninstall-plugin") {
+    if (typeof uninstallPlugin === "function") uninstallPlugin(el.dataset.pluginId || "", el.dataset.pluginName || "");
+  } else if (act === "install-plugin-url") {
+    if (typeof installPluginFromUrl === "function") installPluginFromUrl(el.dataset.url || "");
+  } else if (act === "fetch-registry") {
+    if (typeof fetchPluginRegistryCatalog === "function") fetchPluginRegistryCatalog(el.dataset.url || "");
+  } else if (act === "remove-registry") {
+    if (typeof removePluginRegistry === "function") removePluginRegistry(el.dataset.url || "");
+  } else if (act === "select-vault-subject") {
+    if (typeof selectVaultSubject === "function") selectVaultSubject(el.dataset.subject || "self");
+  } else if (act === "submit-verdict") {
+    if (typeof submitVerdict === "function") {
+      submitVerdict(
+        el.dataset.itemKind || "",
+        el.dataset.itemId || "",
+        el.dataset.verdict || "",
+        el.dataset.noteId || "",
+        el.dataset.project || "",
+        el.dataset.title || "",
+      );
+    }
+  } else if (act === "run-sample-query") {
+    STATE.queryDraft = el.dataset.query || "";
+    if (typeof renderQuery === "function") renderQuery();
+    if (typeof runDebugQuery === "function") runDebugQuery();
+  } else if (act === "filter-ai-provider") {
+    if (typeof setAIProviderFilter === "function") setAIProviderFilter(el.dataset.provider || "all");
+  } else if (act === "open-ai-session") {
+    if (typeof openAIChatSession === "function") openAIChatSession(el.dataset.sessionId || "", false);
+  } else if (act === "toggle-ai-session-privacy") {
+    if (typeof toggleAIChatSessionPrivacy === "function") {
+      toggleAIChatSessionPrivacy(el.dataset.sessionId || "", el.dataset.tier || "local_only");
+    }
+  } else if (act === "load-full-text") {
+    if (typeof loadRawEventFullText === "function") loadRawEventFullText(el.dataset.eventId || "");
+  } else if (act === "select-raw-item") {
+    const eid = el.dataset.eventId || "";
+    if (eid) {
+      STATE.rawStreamSelectedId = eid;
+      STATE.showChatConfig = false;
+      if (typeof renderChannels === "function") renderChannels();
+    }
+  } else if (act === "copy-raw-body") {
+    ev.stopPropagation();
+    if (typeof copyRawStreamBodyOnly === "function") copyRawStreamBodyOnly(el.dataset.eventId || "");
+  } else if (act === "copy-raw-agent") {
+    if (typeof copyRawStreamEventForAgent === "function") copyRawStreamEventForAgent(el.dataset.eventId || "");
+  } else if (act === "clear-raw-filters") {
+    if (typeof clearRawStreamFilters === "function") clearRawStreamFilters(el.dataset.source || "");
+  } else if (act === "clear-ai-filters") {
+    if (typeof clearAIChatFilters === "function") clearAIChatFilters();
+  } else if (act === "expand-voice-spans") {
+    const eid = el.dataset.eventId || "";
+    if (eid) {
+      STATE.voiceShowAllSpans = { ...(STATE.voiceShowAllSpans || {}), [eid]: true };
+      if (typeof renderChannels === "function") renderChannels();
+    }
+  }
+});
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Enter" && ev.key !== " ") return;
+  const el = ev.target && ev.target.closest ? ev.target.closest("[data-action][role='button']") : null;
+  if (!el || el.tagName === "BUTTON" || el.tagName === "A") return;
+  ev.preventDefault();
+  el.click();
+});
 function pct(v) { return (Number(v || 0) * 100).toFixed(1) + "%"; }
 function fmtNum(n) { return Number(n || 0).toLocaleString("en-US"); }
 function fmtCompact(n) {
@@ -264,7 +398,7 @@ function _mdInline(rawEscaped) {
     codeSpans.push(`<code>${inner}</code>`);
     return `\u0000C${idx}\u0000`;
   });
-  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
   s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
   s = s.replace(/\u0000C(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)] || "");
@@ -484,6 +618,20 @@ function restoreRouteFromHash() {
     });
   } catch (_) {}
 }
+
+window.addEventListener("hashchange", () => {
+  try {
+    const raw = (location.hash || "").replace(/^#/, "").trim();
+    if (!raw) return;
+    const parts = raw.split("/");
+    const tab = decodeURIComponent(parts[0] || "");
+    const valid = new Set(["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
+    if (!valid.has(tab)) return;
+    const chSrc = tab === "channels" && parts[1] ? decodeURIComponent(parts.slice(1).join("/")) : undefined;
+    if (STATE.tab === tab && (!chSrc || STATE.selectedChannel === chSrc)) return;
+    switchTab(tab, chSrc);
+  } catch (_) {}
+});
 
 function switchTab(name, channelSource) {
   if (name === "query" || name === "benchmarks") {

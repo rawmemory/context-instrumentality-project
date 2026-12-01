@@ -6,8 +6,8 @@ Defends against two real-world browser threats against loopback services:
      Starlette/FastAPI `testserver`/`testclient`).
   2. Cross-Origin & Sandboxed-iframe `Origin: null` attacks: rejects `Origin: null` and any
      non-loopback `Origin` on `/api/*`, while allowing browser extension origins
-     (`chrome-extension://`, `moz-extension://`) strictly on the MV3 capture endpoints
-     (`/api/v2/*` and `/api/channels/browser/*`).
+     (`chrome-extension://`, `moz-extension://`) strictly on the minimal MV3 capture endpoints
+     (health, batch ingest, related recall, and read-only browser capture config).
 """
 
 from __future__ import annotations
@@ -22,7 +22,17 @@ from starlette.responses import Response
 
 _ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver", "testclient"})
 _EXTENSION_ORIGIN_RE = re.compile(r"^(?:chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$", re.I)
-_EXTENSION_ALLOWED_PREFIXES = ("/api/v2/", "/api/channels/browser/")
+# Minimal MV3 browser extension capability allowlist: (HTTP method, exact path).
+# Explicitly excludes `/api/channels/browser/recent` (local_only history) and config write endpoints.
+_EXTENSION_ALLOWED_ENDPOINTS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", "/api/v2/health"),
+        ("POST", "/api/v2/events/batch"),
+        ("GET", "/api/v2/related"),
+        ("GET", "/api/channels/browser/config"),
+    }
+)
+_EXTENSION_ALLOWED_PATHS: frozenset[str] = frozenset(p for _, p in _EXTENSION_ALLOWED_ENDPOINTS)
 
 
 def _extract_host_only(raw_host: str) -> str:
@@ -73,11 +83,16 @@ class LocalhostSecurityMiddleware(BaseHTTPMiddleware):
             if _is_loopback_origin(clean_origin):
                 return await call_next(request)
             if _EXTENSION_ORIGIN_RE.match(clean_origin):
-                if request.method == "OPTIONS" or any(path.startswith(p) for p in _EXTENSION_ALLOWED_PREFIXES):
+                method = request.method.upper()
+                if (method == "OPTIONS" and path in _EXTENSION_ALLOWED_PATHS) or (
+                    (method, path) in _EXTENSION_ALLOWED_ENDPOINTS
+                ):
                     return await call_next(request)
                 return JSONResponse(
                     status_code=403,
-                    content={"detail": "Browser extension origin is restricted to /api/v2/* and /api/channels/browser/*"},
+                    content={
+                        "detail": "Browser extension origin is restricted to minimal MV3 capture endpoints"
+                    },
                 )
             return JSONResponse(
                 status_code=403,

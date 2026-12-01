@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import hashlib
 import inspect
 import json
 import os
@@ -10,9 +12,9 @@ import platform
 import re
 import sqlite3
 import subprocess
+import threading
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -124,12 +126,14 @@ class ChatAllowlistUpdateIn(BaseModel):
     allow: bool
     project: str | None = None
     tier: str = "shareable"
+    source: str | None = None
 
 
 class ChatMergeIn(BaseModel):
     source_session_id: str = Field(..., min_length=1)
     target_session_id: str = Field(..., min_length=1)
     display_name: str | None = None
+    source: str | None = None
 
 
 class ChatBatchAllowIn(BaseModel):
@@ -137,6 +141,7 @@ class ChatBatchAllowIn(BaseModel):
     allow: bool = True
     tier: Literal["shareable", "redacted", "local_only"] = "shareable"
     project: str | None = Field(default=None, max_length=160)
+    source: str | None = None
 
 
 class ChatDedupeIn(BaseModel):
@@ -609,49 +614,119 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     browser_cfg_path = default_browser_config_path(root)
     # In-memory-only unlock state; NEVER persisted to disk
     session_state: dict[str, str | None] = {"passphrase": None}
-    doctors_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+    doctors_cache: dict[str, Any] = {
+        "ts": 0.0,
+        "data": None,
+        "lock": threading.Lock(),
+        "inflight": set(),
+        "latest": {},
+    }
 
     def _get_doctors(*, force_refresh: bool = False) -> dict[str, Any]:
+        """Run collector doctor checks with strict non-blocking 2.0s deadline.
+
+        macOS TCC folder prompts can block `os.scandir`/`open` inside the kernel indefinitely when
+        running as a child of an ad-hoc-signed app bundle. Using daemon threads + per-key single-flight
+        tracking guarantees `/api/channels/status` NEVER hangs while still refreshing results as soon as
+        the OS unblocks.
+        """
         now_t = time.monotonic()
         if not force_refresh and doctors_cache["data"] is not None and (now_t - float(doctors_cache["ts"])) < 15.0:
             return doctors_cache["data"]
 
-        def _safe_doc(fn: Any) -> dict[str, Any]:
+        tasks: dict[str, Any] = {
+            "browser": lambda: BrowserHistoryCollector(data_dir=root).doctor(),
+            "window": lambda: WindowFocusCollector().doctor(),
+            "chat": lambda: ChatInboxCollector(data_dir=root).doctor(),
+            "clipcontext": lambda: ClipContextCollector().doctor(),
+            "audio": lambda: AudioCollector().doctor(),
+            "ai_chat": lambda: AIChatCollector().doctor(),
+        }
+        done_events: dict[str, threading.Event] = {}
+
+        def _worker(key: str, fn: Any, ev: threading.Event) -> None:
             try:
                 out = fn()
-                return out if isinstance(out, dict) else {}
+                val = out if isinstance(out, dict) else {}
             except Exception as exc:  # noqa: BLE001
-                return {"error": str(exc)}
+                val = {"error": str(exc)}
+            with doctors_cache["lock"]:
+                doctors_cache["latest"][key] = val
+                doctors_cache["inflight"].discard(key)
+            ev.set()
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            futs = {
-                "browser": pool.submit(_safe_doc, lambda: BrowserHistoryCollector(data_dir=root).doctor()),
-                "window": pool.submit(_safe_doc, lambda: WindowFocusCollector().doctor()),
-                "chat": pool.submit(_safe_doc, lambda: ChatInboxCollector(data_dir=root).doctor()),
-                "clipcontext": pool.submit(_safe_doc, lambda: ClipContextCollector().doctor()),
-                "audio": pool.submit(_safe_doc, lambda: AudioCollector().doctor()),
-                "ai_chat": pool.submit(_safe_doc, lambda: AIChatCollector().doctor()),
-            }
-            res = {k: fut.result() for k, fut in futs.items()}
-        doctors_cache["ts"] = now_t
+        for k, fn in tasks.items():
+            with doctors_cache["lock"]:
+                if k in doctors_cache["inflight"]:
+                    continue
+                doctors_cache["inflight"].add(k)
+            ev = threading.Event()
+            done_events[k] = ev
+            t = threading.Thread(target=_worker, args=(k, fn, ev), name=f"doctor-{k}", daemon=True)
+            t.start()
+
+        deadline = time.monotonic() + 2.0
+        for ev in done_events.values():
+            rem = deadline - time.monotonic()
+            if rem > 0:
+                ev.wait(timeout=rem)
+
+        res: dict[str, Any] = {}
+        with doctors_cache["lock"]:
+            for k in tasks:
+                if k in doctors_cache["latest"]:
+                    res[k] = doctors_cache["latest"][k]
+                else:
+                    res[k] = {
+                        "available": False,
+                        "pending_permission": True,
+                        "note": "诊断等待系统目录授权或超时，已自动跳过阻塞",
+                    }
+        doctors_cache["ts"] = time.monotonic()
         doctors_cache["data"] = res
         return res
 
-    def _require_unlocked() -> str:
-        pw = session_state["passphrase"]
-        if not pw:
-            raise HTTPException(status_code=403, detail="Vault is locked. Unlock with passphrase first.")
-        return pw
+    _VAULT_IDLE_TIMEOUT_SEC = 1800.0
+    _SAFE_PREVIEW_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"})
 
-    def _apply_session_policy_to_store(session_id: str, new_tier: str, project: str | None) -> int:
+    def _is_vault_unlocked() -> bool:
+        pw = session_state.get("passphrase")
+        if not pw:
+            return False
+        last_ts = float(session_state.get("last_active") or 0.0)
+        if last_ts and (time.monotonic() - last_ts) > _VAULT_IDLE_TIMEOUT_SEC:
+            session_state["passphrase"] = None
+            session_state["last_active"] = 0.0
+            return False
+        return True
+
+    def _require_unlocked() -> str:
+        if not _is_vault_unlocked():
+            raise HTTPException(status_code=403, detail="Vault is locked. Unlock with passphrase first.")
+        session_state["last_active"] = time.monotonic()
+        return str(session_state["passphrase"])
+
+    def _apply_session_policy_to_store(
+        session_id: str,
+        new_tier: str,
+        project: str | None,
+        *,
+        source: str | None = None,
+    ) -> int:
         now = now_ms()
         updated = 0
         touched_episodes: set[str] = set()
         with store._tx(True) as conn:
-            rows = conn.execute(
-                "SELECT id, episode_id, event_json FROM raw_events WHERE deleted=0 AND json_extract(event_json, '$.context.session_id') = ?",
-                (session_id,),
-            ).fetchall()
+            if source:
+                rows = conn.execute(
+                    "SELECT id, episode_id, event_json FROM raw_events WHERE deleted=0 AND source=? AND json_extract(event_json, '$.context.session_id') = ?",
+                    (source, session_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, episode_id, event_json FROM raw_events WHERE deleted=0 AND json_extract(event_json, '$.context.session_id') = ?",
+                    (session_id,),
+                ).fetchall()
             for r in rows:
                 payload = json.loads(r["event_json"] or "{}")
                 ctx = payload.get("context") or {}
@@ -843,6 +918,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 raise HTTPException(status_code=400, detail="转写文本内容为空")
             ts = now_ms()
             title = (body.title or Path(safe_name).stem or "语音转写记录").strip()[:200]
+            digest = hashlib.sha256(f"{safe_name}\n{text_val}".encode()).hexdigest()[:24]
             ev = RawEventIn(
                 source="voice",
                 kind="transcript_segment",
@@ -853,7 +929,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 context={"asr_engine": "manual_import", "audio_format": suffix.lstrip("."), "filename": safe_name},
                 provenance=Provenance(
                     connector="record-for-agent/manual-import",
-                    source_id=f"voice-manual:{new_ulid()}",
+                    source_id=f"voice-manual:{digest}",
                     locator=safe_name,
                 ),
                 privacy=Privacy(tier=body.privacy_tier),
@@ -868,8 +944,16 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             raise HTTPException(status_code=413, detail="单个音频文件不能超过 50 MB")
         audio_inbox = discover_audio_paths().inbox_dir or (root / "inbox" / "audio")
         audio_inbox.mkdir(parents=True, exist_ok=True)
-        dest = audio_inbox / safe_name
-        dest.write_bytes(raw_bytes)
+        digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
+        stem = Path(safe_name).stem[:80] or "audio"
+        dest = audio_inbox / f"{stem}_{digest}{suffix}"
+        tmp_dest = audio_inbox / f".{dest.name}.{os.getpid()}.{now_ms()}.tmp"
+        try:
+            tmp_dest.write_bytes(raw_bytes)
+            os.replace(tmp_dest, dest)
+        except Exception:
+            tmp_dest.unlink(missing_ok=True)
+            raise
         rep = run_collector(AudioCollector(), DirectHubSink(store), HubCheckpointStore(store))
         return {
             "ok": True,
@@ -929,18 +1013,28 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 status_code=400,
                 detail="Supported formats: .json, .jsonl, .csv, .txt, .md, .html, .htm, .zip",
             )
-        inbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        dest = inbox_dir / safe_name
         if body.content_b64:
             try:
                 raw_bytes = base64.b64decode(body.content_b64.encode("ascii"))
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid base64 payload: {exc}") from None
-            dest.write_bytes(raw_bytes)
         elif body.content is not None:
-            dest.write_text(body.content, encoding="utf-8")
+            raw_bytes = body.content.encode("utf-8")
         else:
             raise HTTPException(status_code=400, detail="Either content or content_b64 is required")
+
+        inbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
+        suffix = Path(safe_name).suffix
+        stem = Path(safe_name).stem[:80] or "chat"
+        dest = inbox_dir / f"{stem}_{digest}{suffix}"
+        tmp_dest = inbox_dir / f".{dest.name}.{os.getpid()}.{now_ms()}.tmp"
+        try:
+            tmp_dest.write_bytes(raw_bytes)
+            os.replace(tmp_dest, dest)
+        except Exception:
+            tmp_dest.unlink(missing_ok=True)
+            raise
 
         col = ChatInboxCollector(data_dir=root)
         rep = run_collector(col, DirectHubSink(store), HubCheckpointStore(store))
@@ -1025,7 +1119,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         return {"allowlist": saved}
 
     @router.get("/api/channels/chat/session/{session_id:path}/messages")
-    def chat_session_messages(session_id: str, limit: int = 30) -> dict[str, Any]:
+    def chat_session_messages(session_id: str, limit: int = 30, source: str | None = None) -> dict[str, Any]:
         capped = max(1, min(limit, 200))
         db_path = root / "hub.sqlite3"
         if not db_path.is_file():
@@ -1034,19 +1128,30 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         conn.row_factory = sqlite3.Row
         items: list[dict[str, Any]] = []
         try:
-            rows = conn.execute(
-                """SELECT id, source, actor, project, privacy_tier, t_start, title, body_text, event_json
-                   FROM raw_events
-                   WHERE deleted = 0
-                     AND json_extract(event_json, '$.context.session_id') = ?
-                   ORDER BY t_start DESC LIMIT ?""",
-                (session_id, capped),
-            ).fetchall()
+            if source:
+                rows = conn.execute(
+                    """SELECT id, source, actor, project, privacy_tier, t_start, title, body_text, event_json
+                       FROM raw_events
+                       WHERE deleted = 0 AND source = ?
+                         AND json_extract(event_json, '$.context.session_id') = ?
+                       ORDER BY t_start DESC LIMIT ?""",
+                    (source, session_id, capped),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT id, source, actor, project, privacy_tier, t_start, title, body_text, event_json
+                       FROM raw_events
+                       WHERE deleted = 0
+                         AND json_extract(event_json, '$.context.session_id') = ?
+                       ORDER BY t_start DESC LIMIT ?""",
+                    (session_id, capped),
+                ).fetchall()
             for r in rows:
                 ctx = (json.loads(r["event_json"] or "{}")).get("context") or {}
                 items.append(
                     {
                         "id": r["id"],
+                        "source": r["source"],
                         "actor": r["actor"],
                         "t_start": r["t_start"],
                         "privacy_tier": r["privacy_tier"],
@@ -1059,7 +1164,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         finally:
             conn.close()
         items.reverse()
-        return {"session_id": session_id, "items": items}
+        return {"session_id": session_id, "source": source, "items": items}
 
     @router.post("/api/channels/chat/merge")
     def chat_merge_sessions(body: ChatMergeIn) -> dict[str, Any]:
@@ -1077,24 +1182,22 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         deduped = 0
 
         with store._tx(True) as conn:
+            dst_filter = "AND source = ?" if body.source else ""
+            dst_params: tuple[Any, ...] = (dst_sid, body.source) if body.source else (dst_sid,)
             dst_meta = conn.execute(
-                """SELECT MAX(json_extract(event_json, '$.context.session_name')) AS sname,
-                          MAX(CASE WHEN project IS NOT NULL AND project != '' THEN project END) AS project,
-                          CASE
-                              WHEN SUM(CASE WHEN privacy_tier = 'shareable' THEN 1 ELSE 0 END) > 0 THEN 'shareable'
-                              WHEN SUM(CASE WHEN privacy_tier = 'redacted' THEN 1 ELSE 0 END) > 0 THEN 'redacted'
-                              ELSE 'local_only'
-                          END AS privacy_tier,
-                          COUNT(*) AS cnt
-                   FROM raw_events
-                   WHERE deleted = 0
-                     AND json_extract(event_json, '$.context.session_id') = ?""",
-                (dst_sid,),
+                f"""SELECT MAX(source) AS source,
+                           MAX(json_extract(event_json, '$.context.session_name')) AS sname,
+                           MAX(CASE WHEN project IS NOT NULL AND project != '' THEN project END) AS project,
+                           COUNT(*) AS cnt
+                    FROM raw_events
+                    WHERE deleted = 0
+                      AND json_extract(event_json, '$.context.session_id') = ? {dst_filter}""",
+                dst_params,
             ).fetchone()
             if not dst_meta or int(dst_meta["cnt"] or 0) == 0:
                 raise HTTPException(status_code=404, detail=f"Target session not found: {dst_sid}")
 
-            target_tier = str(dst_meta["privacy_tier"] or "local_only")
+            merge_source = body.source or str(dst_meta["source"] or "")
             target_proj = dst_meta["project"]
             target_name = (
                 (body.display_name or "").strip()
@@ -1102,43 +1205,56 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 or str(dst_meta["sname"] or dst_sid)
             )
 
-            # Collect recent bodies in target to avoid creating exact duplicate messages when merging
-            existing_target_keys: set[tuple[str, str]] = {
-                (str(r["actor"] or ""), str(r["body_text"] or "").strip())
-                for r in conn.execute(
-                    """SELECT actor, body_text FROM raw_events
-                       WHERE deleted = 0
-                         AND json_extract(event_json, '$.context.session_id') = ?
-                       ORDER BY t_start DESC LIMIT 5000""",
-                    (dst_sid,),
-                ).fetchall()
-            }
+            # Scope merge strictly within the same source namespace; dedupe only near-simultaneous
+            # identical captures (<=60s) and never tombstone messages referenced as memory/decision evidence.
+            referenced_ids: set[str] = set()
+            for tbl in ("memory_evidence", "decision_evidence"):
+                with contextlib.suppress(sqlite3.Error):
+                    referenced_ids.update(
+                        str(x[0]) for x in conn.execute(f"SELECT raw_id FROM {tbl}").fetchall()
+                    )
+
+            existing_target_times: dict[tuple[str, str], list[int]] = {}
+            for r in conn.execute(
+                """SELECT actor, body_text, t_start FROM raw_events
+                   WHERE deleted = 0 AND source = ?
+                     AND json_extract(event_json, '$.context.session_id') = ?
+                   ORDER BY t_start DESC LIMIT 5000""",
+                (merge_source, dst_sid),
+            ).fetchall():
+                k = (str(r["actor"] or ""), str(r["body_text"] or "").strip())
+                existing_target_times.setdefault(k, []).append(int(r["t_start"] or 0))
 
             src_rows = conn.execute(
-                """SELECT id, actor, body_text, event_json FROM raw_events
-                   WHERE deleted = 0
+                """SELECT id, actor, body_text, t_start, privacy_tier, event_json FROM raw_events
+                   WHERE deleted = 0 AND source = ?
                      AND json_extract(event_json, '$.context.session_id') = ?
                    ORDER BY t_start ASC""",
-                (src_sid,),
+                (merge_source, src_sid),
             ).fetchall()
 
             for r in src_rows:
+                rid = str(r["id"])
                 ev = json.loads(r["event_json"] or "{}")
                 ctx = ev.get("context") or {}
                 old_name = str(ctx.get("session_name") or "").strip()
                 if old_name:
                     src_names.add(old_name)
                 key = (str(r["actor"] or ""), str(r["body_text"] or "").strip())
-                if key in existing_target_keys:
-                    conn.execute("UPDATE raw_events SET deleted = 1, updated_at = ? WHERE id = ?", (now, r["id"]))
+                ts = int(r["t_start"] or 0)
+                ts_list = existing_target_times.get(key) or []
+                is_near_dup = any(abs(ts - existing_ts) <= 60_000 for existing_ts in ts_list)
+                if is_near_dup and rid not in referenced_ids:
+                    conn.execute("UPDATE raw_events SET deleted = 1, updated_at = ? WHERE id = ?", (now, rid))
                     deduped += 1
                     continue
-                existing_target_keys.add(key)
+                existing_target_times.setdefault(key, []).append(ts)
                 ctx["session_id"] = dst_sid
                 ctx["session_name"] = target_name
                 ev["context"] = ctx
+                preserved_tier = str(r["privacy_tier"] or "local_only")
                 priv = ev.get("privacy") or {}
-                priv["tier"] = target_tier
+                priv["tier"] = preserved_tier
                 ev["privacy"] = priv
                 if target_proj:
                     ev["project"] = target_proj
@@ -1146,17 +1262,15 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                     """UPDATE raw_events
                        SET event_json = ?, privacy_tier = ?, project = COALESCE(?, project), updated_at = ?
                        WHERE id = ?""",
-                    (json.dumps(ev, ensure_ascii=False), target_tier, target_proj, now, r["id"]),
+                    (json.dumps(ev, ensure_ascii=False), preserved_tier, target_proj, now, rid),
                 )
                 moved += 1
 
-        # Persist permanent session alias so future OCR / Notification / Import captures auto-merge into target!
         aliases[src_sid] = dst_sid
         for old_n in src_names:
             k = _canonical_session_key(old_n)
             if k:
                 aliases[k] = dst_sid
-        # Rewrite any existing chained aliases pointing to src_sid -> dst_sid
         for ak, av in list(aliases.items()):
             if av == src_sid:
                 aliases[ak] = dst_sid
@@ -1173,6 +1287,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "ok": True,
             "source_session_id": src_sid,
             "target_session_id": dst_sid,
+            "source": merge_source,
             "display_name": target_name,
             "moved_messages": moved,
             "deduped_messages": deduped,
@@ -1180,8 +1295,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         }
 
     @router.delete("/api/channels/chat/session/{session_id:path}")
-    def chat_delete_session(session_id: str) -> dict[str, Any]:
-        # Remove from allowlist & tombstone all raw messages in this session cleanly
+    def chat_delete_session(session_id: str, source: str | None = None) -> dict[str, Any]:
         cur = load_chat_allowlist(allowlist_path)
         allowed = set(cur.get("allow_sessions") or [])
         allowed.discard(session_id)
@@ -1196,10 +1310,16 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
 
         to_delete: list[str] = []
         with store._tx(False) as conn:
-            rows = conn.execute(
-                "SELECT id, event_json FROM raw_events WHERE deleted=0 AND json_extract(event_json, '$.context.session_id') = ?",
-                (session_id,),
-            ).fetchall()
+            if source:
+                rows = conn.execute(
+                    "SELECT id, event_json FROM raw_events WHERE deleted=0 AND source=? AND json_extract(event_json, '$.context.session_id') = ?",
+                    (source, session_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, event_json FROM raw_events WHERE deleted=0 AND json_extract(event_json, '$.context.session_id') = ?",
+                    (session_id,),
+                ).fetchall()
             for r in rows:
                 ctx = (json.loads(r["event_json"] or "{}")).get("context") or {}
                 if str(ctx.get("session_id") or "") == session_id:
@@ -1208,7 +1328,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         for rid in to_delete:
             store.delete_raw(rid)
             deleted += 1
-        return {"session_id": session_id, "deleted_messages": deleted}
+        return {"session_id": session_id, "source": source, "deleted_messages": deleted}
 
     @router.post("/api/channels/chat/allowlist")
     def chat_allowlist_update(body: ChatAllowlistUpdateIn) -> dict[str, Any]:
@@ -1239,7 +1359,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         )
         new_tier = clean_tier if body.allow else "local_only"
         updated = _apply_session_policy_to_store(
-            body.session_id, new_tier, pmap.get(body.session_id)
+            body.session_id, new_tier, pmap.get(body.session_id), source=body.source
         )
         return {"allowlist": saved, "updated_messages": updated}
 
@@ -1285,7 +1405,9 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         )
         total_updated = 0
         for sid in clean_ids:
-            total_updated += _apply_session_policy_to_store(sid, eff_tier, pmap.get(sid))
+            total_updated += _apply_session_policy_to_store(
+                sid, eff_tier, pmap.get(sid), source=body.source
+            )
         doctors_cache["ts"] = 0.0
         return {
             "ok": True,
@@ -1797,7 +1919,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     def vault_status() -> dict[str, Any]:
         return {
             "initialized": vault.is_initialized(),
-            "unlocked": session_state["passphrase"] is not None,
+            "unlocked": _is_vault_unlocked(),
             "vault_path": str(vault.db_path),
             "subjects": vault.list_subjects() if vault.is_initialized() else [],
             "records": vault.list_records() if vault.is_initialized() else [],
@@ -1810,6 +1932,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         except (ValueError, VaultAuthError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         session_state["passphrase"] = body.passphrase
+        session_state["last_active"] = time.monotonic()
         return {**res, "unlocked": True}
 
     @router.post("/api/vault/unlock")
@@ -1819,11 +1942,13 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         except VaultAuthError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from None
         session_state["passphrase"] = body.passphrase
+        session_state["last_active"] = time.monotonic()
         return {"unlocked": True, "subjects": vault.list_subjects(), "records": vault.list_records()}
 
     @router.post("/api/vault/lock")
     def vault_lock() -> dict[str, Any]:
         session_state["passphrase"] = None
+        session_state["last_active"] = 0.0
         return {"unlocked": False}
 
     @router.post("/api/vault/record")
@@ -1878,7 +2003,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
     @router.get("/api/vault/attachment/{att_id}")
-    def vault_download_attachment(att_id: str) -> Response:
+    def vault_download_attachment(att_id: str, preview: bool = False) -> Response:
         pw = _require_unlocked()
         try:
             meta, data = vault.get_attachment_bytes(pw, att_id, actor="workbench_owner")
@@ -1890,15 +2015,18 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         ascii_suffix = re.sub(r"[^A-Za-z0-9.]+", "", suffix)
         fallback = f"{ascii_stem}{ascii_suffix}"
         encoded = quote(raw_name, safe="")
-        return Response(
-            content=data,
-            media_type=meta["mime_type"],
-            headers={
-                "Content-Disposition": f"inline; filename=\"{fallback}\"; filename*=UTF-8''{encoded}",
-                "Cache-Control": "no-store, private",
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        mime = str(meta.get("mime_type") or "application/octet-stream").split(";", 1)[0].strip().lower()
+        can_inline = bool(preview and mime in _SAFE_PREVIEW_MIMES)
+        disposition = "inline" if can_inline else "attachment"
+        media_type = mime if can_inline else "application/octet-stream"
+        headers = {
+            "Content-Disposition": f"{disposition}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}",
+            "Cache-Control": "no-store, private",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if can_inline and mime != "application/pdf":
+            headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; sandbox"
+        return Response(content=data, media_type=media_type, headers=headers)
 
     @router.get("/api/vault/autofill/{subject_id:path}")
     def vault_autofill(subject_id: str, masked: bool = True) -> dict[str, Any]:
@@ -3422,7 +3550,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         now = now_ms()
         with store._tx(False) as conn:
             row = conn.execute(
-                "SELECT id, project FROM raw_events WHERE id = ? AND deleted = 0",
+                "SELECT id, project, privacy_tier FROM raw_events WHERE id = ? AND deleted = 0",
                 (body.event_id,),
             ).fetchone()
         if row is None:
@@ -3431,6 +3559,13 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         text = body.body.strip()
         if not title or not text:
             raise HTTPException(status_code=400, detail="Title and body are required")
+        # Never silently escalate a local_only/redacted raw event into a shareable memory.
+        privacy_rank = {"local_only": 0, "redacted": 1, "shareable": 2}
+        raw_tier = str(row["privacy_tier"] or "local_only")
+        req_tier = str(body.privacy_tier or "local_only")
+        effective_tier = (
+            raw_tier if privacy_rank.get(raw_tier, 0) <= privacy_rank.get(req_tier, 0) else req_tier
+        )
         proj = (body.project or "").strip() or (str(row["project"]).strip() if row["project"] else None)
         if proj == "unassigned":
             proj = None
@@ -3463,7 +3598,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             with store._tx(True) as conn:
                 conn.execute(
                     "UPDATE decisions SET privacy_tier=?, trust_level='user_direct', curated_by='owner', updated_at=? WHERE id=?",
-                    (body.privacy_tier, now, created_id),
+                    (effective_tier, now, created_id),
                 )
                 conn.execute("DELETE FROM decisions_fts WHERE decision_id=?", (created_id,))
                 conn.execute(
@@ -3491,7 +3626,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             with store._tx(True) as conn:
                 conn.execute(
                     "UPDATE memories SET privacy_tier=?, trust_level='user_direct', needs_review=0, updated_at=? WHERE id=?",
-                    (body.privacy_tier, now, created_id),
+                    (effective_tier, now, created_id),
                 )
                 conn.execute("DELETE FROM memories_fts WHERE memory_id=?", (created_id,))
                 conn.execute(
@@ -3509,18 +3644,49 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             snapshot_summary=f"{title}: {text}",
         )
         _safe_sync_markdown(proj)
-        return {"ok": True, "id": created_id, "artifact_type": artifact_type, "memory_kind": body.target_type}
+        return {
+            "ok": True,
+            "id": created_id,
+            "artifact_type": artifact_type,
+            "memory_kind": body.target_type,
+            "privacy_tier": effective_tier,
+        }
 
     @router.delete("/api/channels/source/event/{event_id}")
     def source_event_delete(event_id: str) -> dict[str, Any]:
         store.delete_raw(event_id)
         return {"ok": True, "deleted_id": event_id}
 
+    def _merge_intervals_ms(intervals: list[tuple[int, int]]) -> tuple[int, int]:
+        """Merge overlapping [start, end] ms intervals; returns (merged_total_ms, deep_block_count >= 120s)."""
+        cleaned = sorted((s, e) for s, e in intervals if e > s)
+        if not cleaned:
+            return 0, 0
+        total = 0
+        deep = 0
+        cur_s, cur_e = cleaned[0]
+        for s, e in cleaned[1:]:
+            if s <= cur_e:
+                if e > cur_e:
+                    cur_e = e
+            else:
+                dur = cur_e - cur_s
+                total += dur
+                if dur >= 120_000:
+                    deep += 1
+                cur_s, cur_e = s, e
+        dur = cur_e - cur_s
+        total += dur
+        if dur >= 120_000:
+            deep += 1
+        return total, deep
+
     @router.get("/api/channels/ai_chat/sessions")
     def ai_chat_sessions(
         provider: str | None = None,
         privacy: str = "all",
         q: str = "",
+        project: str | None = None,
         limit: int = 80,
     ) -> dict[str, Any]:
         """Group flat ai_chat turns into readable multi-turn conversation sessions."""
@@ -3532,34 +3698,44 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         sess_expr = "COALESCE(NULLIF(json_extract(event_json, '$.context.session_id'), ''), id)"
         prov_expr = "COALESCE(NULLIF(json_extract(event_json, '$.context.provider'), ''), 'ai')"
         role_expr = "COALESCE(NULLIF(json_extract(event_json, '$.content.role'), ''), COALESCE(json_extract(event_json, '$.context.role'), ''))"
+        clean_project = (project or "").strip()
 
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
+            scope_clauses = ["deleted = 0", "source = 'ai_chat'"]
+            scope_params: list[Any] = []
+            if clean_project:
+                scope_clauses.append("COALESCE(project, '') = ?")
+                scope_params.append(clean_project)
+            scope_sql = " AND ".join(scope_clauses)
+
             by_provider = {
                 str(r["prov"]): int(r["cnt"])
                 for r in conn.execute(
                     f"""SELECT {prov_expr} AS prov, COUNT(DISTINCT {sess_expr}) AS cnt
-                        FROM raw_events WHERE deleted = 0 AND source = 'ai_chat'
-                        GROUP BY prov ORDER BY cnt DESC"""
+                        FROM raw_events WHERE {scope_sql}
+                        GROUP BY prov ORDER BY cnt DESC""",
+                    scope_params,
                 ).fetchall()
                 if str(r["prov"] or "").strip()
             }
             tot_row = conn.execute(
                 f"""SELECT COUNT(*) AS turns, COUNT(DISTINCT {sess_expr}) AS sessions
-                    FROM raw_events WHERE deleted = 0 AND source = 'ai_chat'"""
+                    FROM raw_events WHERE {scope_sql}""",
+                scope_params,
             ).fetchone()
 
-            clauses = ["deleted = 0", "source = 'ai_chat'"]
-            params: list[Any] = []
+            match_clauses = list(scope_clauses)
+            match_params: list[Any] = list(scope_params)
             if provider and provider != "all":
-                clauses.append(f"{prov_expr} = ?")
-                params.append(provider)
+                match_clauses.append(f"{prov_expr} = ?")
+                match_params.append(provider)
             clean_q = q.strip()
             if clean_q:
                 like = f"%{clean_q}%"
-                clauses.append("(title LIKE ? OR body_text LIKE ? OR COALESCE(project, '') LIKE ?)")
-                params.extend([like, like, like])
+                match_clauses.append("(title LIKE ? OR body_text LIKE ? OR COALESCE(project, '') LIKE ?)")
+                match_params.extend([like, like, like])
 
             having_clauses: list[str] = []
             if privacy == "shareable":
@@ -3568,9 +3744,15 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 having_clauses.append("SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) = 0")
             having_sql = f"HAVING {' AND '.join(having_clauses)}" if having_clauses else ""
 
-            params.append(capped)
+            # Aggregate full session stats across ALL turns of matching sessions (so keyword search never skews turn_count or privacy_state)
+            agg_params: list[Any] = [*match_params, *scope_params, capped]
             rows = conn.execute(
-                f"""SELECT {sess_expr} AS session_id,
+                f"""WITH matched_sessions AS (
+                        SELECT DISTINCT {sess_expr} AS sid
+                        FROM raw_events
+                        WHERE {' AND '.join(match_clauses)}
+                    )
+                    SELECT {sess_expr} AS session_id,
                            MAX({prov_expr}) AS provider,
                            MAX(COALESCE(project, '')) AS project,
                            COUNT(*) AS turn_count,
@@ -3580,12 +3762,12 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                            MIN(t_start) AS first_t_start,
                            MAX(t_start) AS last_t_start
                     FROM raw_events
-                    WHERE {' AND '.join(clauses)}
+                    WHERE {scope_sql} AND {sess_expr} IN (SELECT sid FROM matched_sessions)
                     GROUP BY session_id
                     {having_sql}
                     ORDER BY last_t_start DESC
                     LIMIT ?""",
-                params,
+                agg_params,
             ).fetchall()
 
             session_ids = [str(r["session_id"]) for r in rows]
@@ -3618,6 +3800,12 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             title_val, preview_val = title_map.get(sid, ("AI 对话会话", ""))
             sh_cnt = int(r["shareable_count"] or 0)
             lo_cnt = int(r["local_only_count"] or 0)
+            if sh_cnt > 0 and lo_cnt > 0:
+                privacy_state = "mixed"
+            elif sh_cnt > 0:
+                privacy_state = "shareable"
+            else:
+                privacy_state = "local_only"
             sessions.append(
                 {
                     "session_id": sid,
@@ -3629,6 +3817,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                     "user_turns": int(r["user_turns"] or 0),
                     "shareable_count": sh_cnt,
                     "local_only_count": lo_cnt,
+                    "privacy_state": privacy_state,
                     "privacy_tier": "shareable" if sh_cnt > 0 else "local_only",
                     "first_t_start": int(r["first_t_start"] or 0),
                     "last_t_start": int(r["last_t_start"] or 0),
@@ -3647,13 +3836,19 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         db_path = root / "hub.sqlite3"
         capped = max(1, min(int(limit), 300))
         if not db_path.is_file():
-            return {"session_id": session_id, "turns": []}
+            return {"session_id": session_id, "total_turns": 0, "turns": []}
         sess_expr = "COALESCE(NULLIF(json_extract(event_json, '$.context.session_id'), ''), id)"
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
+            tot_r = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM raw_events WHERE deleted = 0 AND source = 'ai_chat' AND {sess_expr} = ?",
+                (session_id,),
+            ).fetchone()
+            total_turns = int((tot_r["cnt"] if tot_r else 0) or 0)
             rows = conn.execute(
-                f"""SELECT id, kind, actor, project, privacy_tier, t_start, title, body_text, event_json
+                f"""SELECT id, kind, actor, project, privacy_tier, t_start, title, body_text,
+                           body_blob_sha256, body_char_len, event_json
                     FROM raw_events
                     WHERE deleted = 0 AND source = 'ai_chat' AND {sess_expr} = ?
                     ORDER BY COALESCE(CAST(json_extract(event_json, '$.context.turn_index') AS INTEGER), 0) ASC,
@@ -3687,20 +3882,53 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                     "privacy_tier": str(r["privacy_tier"] or "local_only"),
                     "title": str(r["title"] or ""),
                     "body_text": text_body,
+                    "body_truncated": bool(r["body_blob_sha256"]),
+                    "body_char_len": int(r["body_char_len"] or len(text_body)),
                 }
             )
-        return {"session_id": session_id, "turns": turns}
+        return {"session_id": session_id, "total_turns": total_turns, "turns": turns}
+
+    @router.get("/api/channels/source/event/{event_id}/full")
+    def source_event_full_text(event_id: str, offset: int = 0, limit: int = 200_000) -> dict[str, Any]:
+        """Return verbatim full body text from L0.5 blob store (or inline body) for long raw events."""
+        capped = max(1000, min(int(limit), 500_000))
+        try:
+            page = store.get_raw_content(event_id, offset=max(0, int(offset)), limit=capped, agent=False)
+            if not page.get("text"):
+                raw = store.get_raw(event_id, agent=False)
+                content = raw.get("content") if isinstance(raw.get("content"), dict) else {}
+                fallback = str(content.get("text") or content.get("transcript") or raw.get("body_text") or "")
+                if fallback:
+                    page["text"] = fallback[max(0, int(offset)) : max(0, int(offset)) + capped]
+                    page["returned_chars"] = len(page["text"])
+                    page["total_chars"] = len(fallback)
+                    page["has_more"] = (max(0, int(offset)) + len(page["text"])) < len(fallback)
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"ok": True, **page}
 
     @router.post("/api/channels/ai_chat/session/privacy")
     def ai_chat_session_privacy(body: AIChatSessionPrivacyIn) -> dict[str, Any]:
-        """Toggle privacy tier for all turns in an ai_chat session."""
+        """Toggle privacy tier for all turns in an ai_chat session via HubStore (cascading to derived memories)."""
         sess_expr = "COALESCE(NULLIF(json_extract(event_json, '$.context.session_id'), ''), id)"
-        with store._conn() as conn:
-            cur = conn.execute(
-                f"UPDATE raw_events SET privacy_tier = ? WHERE deleted = 0 AND source = 'ai_chat' AND {sess_expr} = ?",
-                (body.tier, body.session_id),
-            )
-            updated = int(cur.rowcount or 0)
+        with store._tx(False) as conn:
+            rows = conn.execute(
+                f"SELECT id, project FROM raw_events WHERE deleted = 0 AND source = 'ai_chat' AND {sess_expr} = ?",
+                (body.session_id,),
+            ).fetchall()
+        updated = 0
+        projects: set[str] = set()
+        for r in rows:
+            rid = str(r["id"])
+            try:
+                store.update_raw_privacy(rid, body.tier)
+                updated += 1
+                if r["project"]:
+                    projects.add(str(r["project"]))
+            except Exception:
+                continue
+        for p in projects or {None}:
+            _safe_sync_markdown(p)
         return {"ok": True, "session_id": body.session_id, "tier": body.tier, "updated": updated}
 
     @router.get("/api/channels/source/{source}/events")
@@ -3708,6 +3936,8 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         source: str,
         kind: str | None = None,
         sub: str | None = None,
+        domain: str | None = None,
+        project: str | None = None,
         q: str = "",
         privacy: str = "all",
         days: int | None = None,
@@ -3744,6 +3974,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         cutoff_ms: int | None = None
         if days is not None and int(days) > 0:
             cutoff_ms = now_ms() - int(days) * 86_400_000
+        clean_project = (project or "").strip()
 
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
@@ -3754,6 +3985,9 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             if cutoff_ms is not None:
                 base_where.append("t_start >= ?")
                 base_params.append(cutoff_ms)
+            if clean_project:
+                base_where.append("COALESCE(project, '') = ?")
+                base_params.append(clean_project)
             base_sql = " AND ".join(base_where)
 
             tot_row = conn.execute(
@@ -3783,46 +4017,74 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             # Rich source-specific SQLite aggregations for purpose-built native UIs
             if source == "window":
                 dwell_expr = "COALESCE(CAST(json_extract(event_json, '$.context.dwell_ms') AS INTEGER), MAX(0, COALESCE(t_end, t_start) - t_start))"
-                agg = conn.execute(
-                    f"""SELECT COUNT(*) AS sessions,
-                               SUM({dwell_expr}) AS total_dwell_ms,
-                               SUM(CASE WHEN {dwell_expr} >= 120000 THEN 1 ELSE 0 END) AS deep_sessions,
-                               SUM(CASE WHEN COALESCE(TRIM(json_extract(event_json, '$.context.window_title')), '') != '' THEN 1 ELSE 0 END) AS titled_count,
-                               COUNT(DISTINCT COALESCE(NULLIF(json_extract(event_json, '$.context.app_name'), ''), title)) AS app_count
+                win_rows = conn.execute(
+                    f"""SELECT COALESCE(NULLIF(json_extract(event_json, '$.context.app_name'), ''), title) AS app_name,
+                               t_start,
+                               t_end,
+                               {dwell_expr} AS dwell_ms,
+                               privacy_tier,
+                               CASE WHEN COALESCE(TRIM(json_extract(event_json, '$.context.window_title')), '') != '' THEN 1 ELSE 0 END AS has_title
                         FROM raw_events WHERE {base_sql}""",
                     base_params,
-                ).fetchone()
-                app_rows = conn.execute(
-                    f"""SELECT COALESCE(NULLIF(json_extract(event_json, '$.context.app_name'), ''), title) AS app_name,
-                               SUM({dwell_expr}) AS dwell_ms,
-                               COUNT(*) AS sessions,
-                               SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable_count,
-                               SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only_count,
-                               MAX(t_start) AS last_t_start
-                        FROM raw_events WHERE {base_sql}
-                        GROUP BY app_name
-                        ORDER BY dwell_ms DESC
-                        LIMIT 12""",
-                    base_params,
                 ).fetchall()
-                stats = {
-                    "sessions": int((agg["sessions"] if agg else 0) or 0),
-                    "total_dwell_ms": int((agg["total_dwell_ms"] if agg else 0) or 0),
-                    "deep_sessions": int((agg["deep_sessions"] if agg else 0) or 0),
-                    "titled_count": int((agg["titled_count"] if agg else 0) or 0),
-                    "app_count": int((agg["app_count"] if agg else 0) or 0),
-                    "by_app": [
+                all_intervals: list[tuple[int, int]] = []
+                per_app: dict[str, dict[str, Any]] = {}
+                raw_dwell_sum = 0
+                titled_count = 0
+                for wr in win_rows:
+                    app = str(wr["app_name"] or "Unknown").strip() or "Unknown"
+                    t_s = int(wr["t_start"] or 0)
+                    dwell = max(0, min(int(wr["dwell_ms"] or 0), 43_200_000))
+                    t_e_raw = int(wr["t_end"] or 0)
+                    t_e = t_e_raw if t_e_raw > t_s and (t_e_raw - t_s) <= 43_200_000 else t_s + dwell
+                    raw_dwell_sum += max(0, t_e - t_s)
+                    if int(wr["has_title"] or 0):
+                        titled_count += 1
+                    if t_e > t_s:
+                        all_intervals.append((t_s, t_e))
+                    slot = per_app.setdefault(
+                        app,
                         {
-                            "app_name": str(ar["app_name"] or "Unknown"),
-                            "dwell_ms": int(ar["dwell_ms"] or 0),
-                            "sessions": int(ar["sessions"] or 0),
-                            "shareable_count": int(ar["shareable_count"] or 0),
-                            "local_only_count": int(ar["local_only_count"] or 0),
-                            "last_t_start": int(ar["last_t_start"] or 0),
+                            "intervals": [],
+                            "sessions": 0,
+                            "shareable_count": 0,
+                            "local_only_count": 0,
+                            "last_t_start": 0,
+                        },
+                    )
+                    slot["sessions"] += 1
+                    if str(wr["privacy_tier"] or "local_only") == "local_only":
+                        slot["local_only_count"] += 1
+                    else:
+                        slot["shareable_count"] += 1
+                    if t_s > slot["last_t_start"]:
+                        slot["last_t_start"] = t_s
+                    if t_e > t_s:
+                        slot["intervals"].append((t_s, t_e))
+
+                total_dwell_ms, deep_sessions = _merge_intervals_ms(all_intervals)
+                by_app_list: list[dict[str, Any]] = []
+                for app_name, slot in per_app.items():
+                    app_dwell_ms, _ = _merge_intervals_ms(slot["intervals"])
+                    by_app_list.append(
+                        {
+                            "app_name": app_name,
+                            "dwell_ms": app_dwell_ms,
+                            "sessions": slot["sessions"],
+                            "shareable_count": slot["shareable_count"],
+                            "local_only_count": slot["local_only_count"],
+                            "last_t_start": slot["last_t_start"],
                         }
-                        for ar in app_rows
-                        if str(ar["app_name"] or "").strip()
-                    ],
+                    )
+                by_app_list.sort(key=lambda x: (-x["dwell_ms"], -x["sessions"]))
+                stats = {
+                    "sessions": len(win_rows),
+                    "total_dwell_ms": total_dwell_ms,
+                    "deduped_overlap_ms": max(0, raw_dwell_sum - total_dwell_ms),
+                    "deep_sessions": deep_sessions,
+                    "titled_count": titled_count,
+                    "app_count": len(per_app),
+                    "by_app": by_app_list[:12],
                 }
             elif source == "browser":
                 dom_rows = conn.execute(
@@ -3858,6 +4120,10 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             if sub and sub != "all" and sub_expr:
                 clauses.append(f"{sub_expr} = ?")
                 params.append(sub)
+            clean_domain = (domain or "").strip()
+            if clean_domain:
+                clauses.append("COALESCE(json_extract(event_json, '$.context.domain'), '') = ?")
+                params.append(clean_domain)
             if privacy == "shareable":
                 clauses.append("privacy_tier != 'local_only'")
             elif privacy == "local_only":
@@ -3869,7 +4135,8 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 params.extend([like, like, like, like, like])
             params.append(capped)
             rows = conn.execute(
-                f"""SELECT id, source, kind, connector, actor, project, privacy_tier, t_start, t_end, title, body_text, event_json
+                f"""SELECT id, source, kind, connector, actor, project, privacy_tier, t_start, t_end,
+                           title, body_text, body_blob_sha256, body_char_len, event_json
                     FROM raw_events
                     WHERE {' AND '.join(clauses)}
                     ORDER BY t_start DESC
@@ -3901,6 +4168,8 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                     "connector": str(r["connector"] or ""),
                     "title": title_val,
                     "body_text": text_body,
+                    "body_truncated": bool(r["body_blob_sha256"]),
+                    "body_char_len": int(r["body_char_len"] or len(text_body)),
                     "actor": str(r["actor"] or ""),
                     "project": r["project"],
                     "privacy_tier": str(r["privacy_tier"] or "local_only"),
@@ -4020,6 +4289,8 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     def plugins_daemon_start(plugin_id: str, request: Request) -> dict[str, Any]:
         try:
             return plugin_mgr.start_daemon(plugin_id, workbench_url=_resolve_workbench_url(request))
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -4036,6 +4307,8 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     def plugins_run_action(plugin_id: str, action_id: str, request: Request) -> dict[str, Any]:
         try:
             return plugin_mgr.run_action(plugin_id, action_id, workbench_url=_resolve_workbench_url(request))
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (FileNotFoundError, KeyError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:

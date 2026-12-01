@@ -185,6 +185,10 @@ def verify_plugin_conformance(
         for tok in [*act.command, *act.args]:
             if ".." in Path(tok).parts:
                 sec_issues.append(f"action '{act.id}' contains path traversal token: {tok}")
+    if manifest.daemon is not None:
+        for tok in [*manifest.daemon.command, *manifest.daemon.args]:
+            if ".." in Path(tok).parts:
+                sec_issues.append(f"daemon contains path traversal token: {tok}")
 
     for item in sorted(src.rglob("*")):
         rel = item.relative_to(src)
@@ -216,19 +220,29 @@ def verify_plugin_conformance(
     else:
         _record("security_and_syntax", True, f"0 leaks/traversal issues ({py_checked} .py, {sh_checked} .sh checked)")
 
-    # 3. Sandboxed 2-pass sync conformance & idempotency check
+    # 3. Ephemeral local Hub 2-pass sync conformance & idempotency check
+    #    Fail-fast: NEVER execute dynamic scripts if static security/syntax/namespace gates failed!
     sync_action = next(
         (a for a in manifest.actions if a.id in {"sync", "sync_now", "sync_once"}),
-        manifest.actions[0] if manifest.actions else None,
+        None,
     )
     fixture_dir = src / "fixtures"
-    if run_fixture_sync and sync_action is not None:
+    if run_fixture_sync and errors:
+        checks.append(
+            {
+                "name": "sandbox_sync",
+                "ok": False,
+                "skipped": True,
+                "detail": "已阻止动态执行：请先修复静态安全/语法/命名空间错误",
+            }
+        )
+    elif run_fixture_sync and sync_action is not None:
         with tempfile.TemporaryDirectory(prefix="rm_plugin_conformance_") as tmp_str:
             tmp_hub = Path(tmp_str)
             sandbox = _SandboxIngestServer(tmp_hub)
             sandbox.start()
             try:
-                cfg_path = tmp_hub / "plugins" / manifest.id / "config.json"
+                cfg_path = tmp_hub / "plugin_configs" / f"{manifest.id}.json"
                 cfg_path.parent.mkdir(parents=True, exist_ok=True)
                 cmd = _resolve_action_cmd(
                     src,
@@ -238,14 +252,30 @@ def verify_plugin_conformance(
                     data_dir=tmp_hub,
                     config_path=cfg_path,
                 )
-                env = {
-                    **os.environ,
-                    "RAW_MEMORY_WORKBENCH_URL": sandbox.base_url,
-                    "RAW_MEMORY_DATA_DIR": str(tmp_hub),
-                    "RAW_MEMORY_PLUGIN_DIR": str(src),
-                    "RAW_MEMORY_PLUGIN_CONFIG": str(cfg_path),
-                    "RAW_MEMORY_CONFORMANCE_FIXTURE": "1",
-                }
+                # Minimal sanitized environment — avoid leaking unrelated host API tokens/secrets
+                safe_keys = (
+                    "PATH",
+                    "HOME",
+                    "TMPDIR",
+                    "TEMP",
+                    "TMP",
+                    "LANG",
+                    "LC_ALL",
+                    "LC_CTYPE",
+                    "PYTHONUTF8",
+                    "SYSTEMROOT",
+                    "VIRTUAL_ENV",
+                )
+                env = {k: os.environ[k] for k in safe_keys if k in os.environ}
+                env.update(
+                    {
+                        "RAW_MEMORY_WORKBENCH_URL": sandbox.base_url,
+                        "RAW_MEMORY_DATA_DIR": str(tmp_hub),
+                        "RAW_MEMORY_PLUGIN_DIR": str(src),
+                        "RAW_MEMORY_PLUGIN_CONFIG": str(cfg_path),
+                        "RAW_MEMORY_CONFORMANCE_FIXTURE": "1",
+                    }
+                )
                 if fixture_dir.is_dir():
                     env["RAW_MEMORY_FIXTURE_DIR"] = str(fixture_dir)
 

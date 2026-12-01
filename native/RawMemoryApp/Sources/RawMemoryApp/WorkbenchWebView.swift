@@ -42,6 +42,8 @@ private struct NativeTitlebarDragStrip: NSViewRepresentable {
 struct WorkbenchWebViewRepresentable: NSViewRepresentable {
     let url: URL
     let reloadToken: Int
+    let routeToken: Int
+    let pendingRoute: String?
     let state: AppState
     let onOpenPermissions: () -> Void
 
@@ -59,6 +61,7 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         webView.navigationDelegate = context.coordinator
         context.coordinator.webView = webView
         context.coordinator.lastReloadToken = reloadToken
+        context.coordinator.lastRouteToken = routeToken
         webView.load(URLRequest(url: url))
         return webView
     }
@@ -73,6 +76,10 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                 webView.load(URLRequest(url: url))
             }
         }
+        if context.coordinator.lastRouteToken != routeToken, let route = pendingRoute, !route.isEmpty {
+            context.coordinator.lastRouteToken = routeToken
+            context.coordinator.navigateToTab(route)
+        }
     }
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
@@ -85,10 +92,62 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         let state: AppState
         var onOpenPermissions: () -> Void
         var lastReloadToken: Int = 0
+        var lastRouteToken: Int = 0
 
         init(state: AppState, onOpenPermissions: @escaping () -> Void) {
             self.state = state
             self.onOpenPermissions = onOpenPermissions
+        }
+
+        /// Strictly validate that a URL belongs to the configured local Workbench origin.
+        private func isTrustedWorkbenchURL(_ candidate: URL?) -> Bool {
+            guard let u = candidate,
+                  let scheme = u.scheme?.lowercased(), scheme == "http",
+                  let host = u.host?.lowercased(), (host == "127.0.0.1" || host == "localhost")
+            else { return false }
+            let actualPort = u.port ?? 80
+            return actualPort == state.engine.port
+        }
+
+        private func isSafeExternalURL(_ candidate: URL?) -> Bool {
+            guard let u = candidate, let scheme = u.scheme?.lowercased() else { return false }
+            return scheme == "http" || scheme == "https"
+        }
+
+        @MainActor
+        func navigateToTab(_ tab: String) {
+            guard let webView, isTrustedWorkbenchURL(webView.url),
+                  let data = try? JSONSerialization.data(withJSONObject: [tab]),
+                  let arrJson = String(data: data, encoding: .utf8)
+            else { return }
+            webView.evaluateJavaScript(
+                "window.switchTab && window.switchTab((\(arrJson))[0]);",
+                completionHandler: nil
+            )
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            let targetURL = navigationAction.request.url
+            if navigationAction.targetFrame?.isMainFrame == true {
+                if isTrustedWorkbenchURL(targetURL) {
+                    decisionHandler(.allow)
+                    return
+                }
+                if isSafeExternalURL(targetURL), let u = targetURL {
+                    NSWorkspace.shared.open(u)
+                }
+                decisionHandler(.cancel)
+                return
+            }
+            if isTrustedWorkbenchURL(targetURL) {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
         }
 
         @MainActor
@@ -96,6 +155,12 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
             _ userContentController: WKUserContentController,
             didReceive message: WKScriptMessage
         ) {
+            // Only accept bridge messages from the trusted Workbench main frame
+            guard message.frameInfo.isMainFrame,
+                  isTrustedWorkbenchURL(message.frameInfo.request.url),
+                  isTrustedWorkbenchURL(webView?.url)
+            else { return }
+
             if message.name == "windowDrag" {
                 guard let win = webView?.window else { return }
                 let action = (message.body as? String) ?? "drag"
@@ -133,13 +198,15 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                     ?? Int((body["daysAhead"] as? Double) ?? 14)
                 let includeReminders = (body["includeReminders"] as? Bool) ?? true
                 let promptIfNeeded = (body["promptIfNeeded"] as? Bool) ?? true
+                let defaultTier = (body["defaultPrivacyTier"] as? String) ?? "local_only"
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     let res = await self.state.syncNativeCalendar(
                         daysBack: daysBack,
                         daysAhead: daysAhead,
                         includeReminders: includeReminders,
-                        promptIfNeeded: promptIfNeeded
+                        promptIfNeeded: promptIfNeeded,
+                        defaultPrivacyTier: defaultTier
                     )
                     var payload = res.toDictionary()
                     payload["requestId"] = requestId
@@ -175,6 +242,7 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         @MainActor
         private func deliverNativeResult(_ payload: [String: Any]) {
             guard let webView,
+                  isTrustedWorkbenchURL(webView.url),
                   let data = try? JSONSerialization.data(withJSONObject: payload),
                   let jsonStr = String(data: data, encoding: .utf8)
             else { return }
@@ -190,6 +258,10 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
             initiatedByFrame frame: WKFrameInfo,
             completionHandler: @escaping ([URL]?) -> Void
         ) {
+            guard frame.isMainFrame, isTrustedWorkbenchURL(frame.request.url) else {
+                completionHandler(nil)
+                return
+            }
             let panel = NSOpenPanel()
             panel.canChooseFiles = true
             panel.canChooseDirectories = false
@@ -219,7 +291,7 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
             for navigationAction: WKNavigationAction,
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
-            if let target = navigationAction.request.url {
+            if isSafeExternalURL(navigationAction.request.url), let target = navigationAction.request.url {
                 NSWorkspace.shared.open(target)
             }
             return nil
@@ -231,6 +303,8 @@ struct WorkbenchWindowView: View {
     @ObservedObject var state: AppState
     @Environment(\.openWindow) private var openWindow
     @State private var reloadToken: Int = 0
+    @State private var routeToken: Int = 0
+    @State private var pendingRoute: String? = nil
     @State private var hasMountedWebView: Bool = false
 
     private var nativeURL: URL {
@@ -243,6 +317,8 @@ struct WorkbenchWindowView: View {
                 WorkbenchWebViewRepresentable(
                     url: nativeURL,
                     reloadToken: reloadToken,
+                    routeToken: routeToken,
+                    pendingRoute: pendingRoute,
                     state: state,
                     onOpenPermissions: {
                         openWindow(id: "permissions")
@@ -305,6 +381,12 @@ struct WorkbenchWindowView: View {
         .frame(minWidth: 960, minHeight: 640)
         .onReceive(NotificationCenter.default.publisher(for: .rawMemoryReloadWorkbench)) { _ in
             reloadToken += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .rawMemoryNavigateRoute)) { note in
+            if let tab = note.object as? String, !tab.isEmpty {
+                pendingRoute = tab
+                routeToken += 1
+            }
         }
         .onAppear {
             NSApp.setActivationPolicy(.regular)

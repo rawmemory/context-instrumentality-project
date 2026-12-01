@@ -51,9 +51,14 @@ function autoSelectFirstPluginSession(source) {
   }
 }
 
+let _imPreviewReqSeq = 0;
+
 async function openPluginSession(sessionId) {
   if (!sessionId) return;
+  const reqSeq = ++_imPreviewReqSeq;
+  const switching = STATE.previewSessionId !== sessionId;
   STATE.previewSessionId = sessionId;
+  if (switching) STATE.previewMessages = [];
   STATE.showChatConfig = false;
   STATE.showChatPaste = false;
   STATE.showChatDistill = false;
@@ -61,12 +66,14 @@ async function openPluginSession(sessionId) {
   STATE.previewLoading = true;
   renderChannels();
   try {
-    const res = await fetch(`/api/channels/chat/session/${encodeURIComponent(sessionId)}/messages?limit=40`).then(r => r.json());
-    if (STATE.previewSessionId === sessionId) {
+    const qs = new URLSearchParams({ limit: "40" });
+    if (STATE.selectedChannel) qs.set("source", STATE.selectedChannel);
+    const res = await fetch(`/api/channels/chat/session/${encodeURIComponent(sessionId)}/messages?` + qs.toString()).then(r => r.json());
+    if (reqSeq === _imPreviewReqSeq && STATE.previewSessionId === sessionId) {
       STATE.previewMessages = res.items || [];
     }
   } finally {
-    if (STATE.previewSessionId === sessionId) {
+    if (reqSeq === _imPreviewReqSeq && STATE.previewSessionId === sessionId) {
       STATE.previewLoading = false;
       renderChannels();
     }
@@ -260,7 +267,7 @@ function renderConnectorDistillDrawer(pluginCh, curSession) {
             已沉淀过的消息会自动跳过。你可以扩大扫描范围，或一键复制对话交给 Claude / Cursor 做深度总结。
             <div style="margin-top:12px;display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">
               ${!scopeIsAll ? `<button class="pill sm outline" onclick="openConnectorDistill('${esc(pluginCh.source)}', 'all', 30)">扫描全部会话（近 30 天）</button>` : ""}
-              <button class="pill sm primary" onclick="copyDistillPromptForAgent('${esc(pluginCh.product_name)}', '${esc(curSession ? curSession.session_name : "")}')">复制给 Agent 深度整理</button>
+              <button class="pill sm primary" data-action="copy-distill-prompt" data-product-name="${esc(pluginCh.product_name)}" data-session-name="${esc(curSession ? curSession.session_name : "")}">复制给 Agent 深度整理</button>
             </div>
           </div>`);
 
@@ -277,7 +284,7 @@ function renderConnectorDistillDrawer(pluginCh, curSession) {
       </div>
       <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
         <button class="pill sm outline" onclick="STATE.showChatDistill=false; renderChannels();">← 返回对话</button>
-        <button class="pill sm outline" onclick="copyDistillPromptForAgent('${esc(pluginCh.product_name)}', '${esc(curSession ? curSession.session_name : "")}')">复制给 Agent</button>
+        <button class="pill sm outline" data-action="copy-distill-prompt" data-product-name="${esc(pluginCh.product_name)}" data-session-name="${esc(curSession ? curSession.session_name : "")}">复制给 Agent</button>
         <button class="pill sm primary" ${selectedCount ? "" : "disabled"} onclick="commitDistilledMemories('${esc(pluginCh.source)}')">确认沉淀 (${selectedCount})</button>
       </div>
     </div>
@@ -381,7 +388,7 @@ function renderPluginSettingsDrawer(pluginCh) {
                   </div>
                 </div>
                 <div style="font-size:12px;color:var(--fg-2);line-height:1.55;">
-                  在 Raw Memory 桌面应用中点击「同步」将直接调用 Swift 原生 EventKit 只读采集（系统权限弹窗归属 <strong>Raw Memory</strong>，绝不弹出 python3 申请框，且无 AppleScript 超时）。下方 <code>.ics</code> 目录配置仍可继续作为跨平台导入补充。
+                  在 Raw Memory 桌面应用中点击「同步」将直接调用 Swift 原生 EventKit 只读采集（系统权限弹窗归属 <strong>Raw Memory</strong>，绝不弹出 python3 申请框，且无 AppleScript 超时）。默认按「仅本机私密」入库，可在下方配置或逐条开关按需放行。下方 <code>.ics</code> 目录配置仍可继续作为跨平台导入补充。
                 </div>
                 <div style="display:flex;gap:7px;flex-wrap:wrap;">
                   <button class="pill sm primary" onclick="syncCalendarViaNativeEventKit('${esc(pluginCh.plugin_id)}', true)">原生同步日历与提醒</button>
@@ -420,7 +427,7 @@ function renderPluginSettingsDrawer(pluginCh) {
             <div class="list-pad" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
               <span style="font-size:12.5px;font-weight:600;">连接器快捷操作</span>
               <div style="display:flex;gap:7px;flex-wrap:wrap;">
-                ${acts.map(a => `<button class="pill sm outline" onclick="triggerRawPluginSync('${esc(pluginCh.plugin_id)}', '${esc(a.id)}', '${esc(a.label)}', '${esc(pluginCh.source)}')">${esc(a.label)}</button>`).join("")}
+                ${acts.map(a => `<button class="pill sm outline" data-action="plugin-action" data-plugin-id="${esc(pluginCh.plugin_id)}" data-action-id="${esc(a.id)}" data-label="${esc(a.label)}" data-source="${esc(pluginCh.source)}">${esc(a.label)}</button>`).join("")}
               </div>
             </div>
           </div>
@@ -476,7 +483,7 @@ function renderChannels() {
 
     const importMenuHtml = STATE.showChatImportMenu ? `
       <div class="pop-menu">
-        ${acts.map(a => `<button class="pop-item" onclick="STATE.showChatImportMenu=false; runPluginAction('${esc(activeCh.plugin_id)}', '${esc(a.id)}', '${esc(a.label)}');"><span>${esc(a.label)}</span><span class="pop-item-sub">插件</span></button>`).join("")}
+        ${acts.map(a => `<button class="pop-item" data-action="plugin-action" data-plugin-id="${esc(activeCh.plugin_id)}" data-action-id="${esc(a.id)}" data-label="${esc(a.label)}"><span>${esc(a.label)}</span><span class="pop-item-sub">插件</span></button>`).join("")}
         <button class="pop-item" onclick="STATE.showChatImportMenu=false; openConnectorDistill('${esc(activeCh.source)}', 'all', 14);"><span>✦ 提炼全部会话高信号记忆</span><span class="pop-item-sub">沉淀</span></button>
         <button class="pop-item" onclick="STATE.showChatImportMenu=false; runConnectorDedupe('${esc(activeCh.source)}');"><span>去重清理（折叠重复回声）</span><span class="pop-item-sub">维护</span></button>
         ${caps.has("paste_import") ? `<button class="pop-item" onclick="STATE.showChatImportMenu=false; STATE.showChatPaste=true; STATE.showChatConfig=false; STATE.showChatDistill=false; renderChannels();"><span>粘贴聊天文本</span><span class="pop-item-sub">文本</span></button>` : ""}
@@ -537,7 +544,7 @@ function renderChannels() {
               <span style="font-size:11.5px;font-weight:500;">${curAllowed ? "已放行 Agent" : "仅本机私密"}</span>
               <button class="switch ${curAllowed ? "on" : ""}" role="switch" aria-checked="${curAllowed}" onclick="toggleChatAllow('${esc(cur.session_id)}', ${!curAllowed}, '${curPid}')"></button>
             </div>
-            <button class="pill sm danger" onclick="deleteChatSession('${esc(cur.session_id)}', '${esc(cur.session_name)}')">删除</button>
+            <button class="pill sm danger" data-action="delete-im-session" data-session-id="${esc(cur.session_id)}" data-session-name="${esc(cur.session_name)}">删除</button>
           </div>
         </div>
 
@@ -574,7 +581,7 @@ function renderChannels() {
             <button class="pill sm" onclick="toggleChatAllow('${esc(cur.session_id)}', ${curAllowed}, '${curPid}')">保存</button>
             <span class="mono" style="font-size:10.5px;color:var(--faint);margin-left:6px;">${esc(cur.session_id)}</span>
           </div>
-          <button class="pill sm outline" onclick="copySessionContext('${esc(cur.session_name)}')">复制这段对话给 Agent</button>
+          <button class="pill sm outline" data-action="copy-session-ctx" data-session-name="${esc(cur.session_name)}">复制这段对话给 Agent</button>
         </div>
       `;
     } else {
@@ -633,7 +640,7 @@ function renderChannels() {
             </div>
             <div class="detail-scroll">
               <div class="wx-article-body">${esc(selFeed.text || "（暂无正文文本）")}</div>
-              ${selFeed.url ? `<div style="max-width:720px;margin:10px auto 0;font-size:12px;"><a href="${esc(selFeed.url)}" target="_blank" rel="noopener">${esc(selFeed.url)}</a></div>` : ""}
+              ${safeExternalUrl(selFeed.url) ? `<div style="max-width:720px;margin:10px auto 0;font-size:12px;"><a href="${esc(safeExternalUrl(selFeed.url))}" target="_blank" rel="noopener noreferrer">${esc(selFeed.url)}</a></div>` : (selFeed.url ? `<div style="max-width:720px;margin:10px auto 0;font-size:12px;color:var(--muted);">${esc(selFeed.url)}</div>` : "")}
             </div>
           `;
         } else {
@@ -898,7 +905,9 @@ async function previewChatSession(sessionId) {
   if (STATE.mergeSessionId && STATE.mergeSessionId !== sessionId) {
     STATE.mergeSessionId = null;
   }
-  const res = await fetch(`/api/channels/chat/session/${encodeURIComponent(sessionId)}/messages?limit=25`).then(r => r.json());
+  const qs = new URLSearchParams({ limit: "25" });
+  if (STATE.selectedChannel) qs.set("source", STATE.selectedChannel);
+  const res = await fetch(`/api/channels/chat/session/${encodeURIComponent(sessionId)}/messages?` + qs.toString()).then(r => r.json());
   STATE.previewSessionId = sessionId;
   STATE.previewMessages = res.items || [];
   renderChannels();
@@ -906,7 +915,8 @@ async function previewChatSession(sessionId) {
 
 async function deleteChatSession(sessionId, sessionName) {
   if (!confirm(`确定删除会话「${sessionName}」的所有已导入消息并撤回放行？`)) return;
-  const res = await fetch(`/api/channels/chat/session/${encodeURIComponent(sessionId)}`, { method: "DELETE" }).then(r => r.json());
+  const qs = STATE.selectedChannel ? `?source=${encodeURIComponent(STATE.selectedChannel)}` : "";
+  const res = await fetch(`/api/channels/chat/session/${encodeURIComponent(sessionId)}${qs}`, { method: "DELETE" }).then(r => r.json());
   if (STATE.previewSessionId === sessionId) {
     STATE.previewSessionId = null;
     STATE.previewMessages = [];
@@ -931,6 +941,7 @@ async function confirmMergeChatSession(sourceSessionId, selectId, displayInputId
       source_session_id: sourceSessionId,
       target_session_id: targetSessionId,
       display_name: displayName,
+      source: STATE.selectedChannel || null,
     }),
   }).then(r => r.json());
   STATE.mergeSessionId = null;
@@ -949,7 +960,13 @@ async function toggleChatAllow(sessionId, allow, projInputId) {
   await fetch("/api/channels/chat/allowlist", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ session_id: sessionId, allow, project, tier: "shareable" }),
+    body: JSON.stringify({
+      session_id: sessionId,
+      allow,
+      project,
+      tier: "shareable",
+      source: STATE.selectedChannel || null,
+    }),
   });
   await loadChannels();
   showToast(allow ? "已放行该会话给 Agent（同步刷新 Episode 权限）" : "已切回仅本机私密");
@@ -1005,6 +1022,7 @@ async function applyBatchChatAllow(allow) {
       allow,
       tier: allow ? "shareable" : "local_only",
       project: proj,
+      source: STATE.selectedChannel || null,
     }),
   });
   const res = await r.json().catch(() => ({}));
@@ -1276,7 +1294,12 @@ async function triggerFirstPartyChannelSync(collector, source, btnEl) {
   }
 }
 
+let _aiListReqSeq = 0;
+let _aiTurnReqSeq = 0;
+
 async function loadAIChatSessions() {
+  clearTimeout(_rawQTimer);
+  const reqSeq = ++_aiListReqSeq;
   STATE.aiSessionLoading = true;
   if (!STATE.aiSessionsData) renderChannels();
   try {
@@ -1284,25 +1307,36 @@ async function loadAIChatSessions() {
     if (STATE.aiProviderFilter && STATE.aiProviderFilter !== "all") params.set("provider", STATE.aiProviderFilter);
     if (STATE.aiPrivacyFilter && STATE.aiPrivacyFilter !== "all") params.set("privacy", STATE.aiPrivacyFilter);
     if (STATE.aiQuery && STATE.aiQuery.trim()) params.set("q", STATE.aiQuery.trim());
+    if (STATE.project) params.set("project", STATE.project);
     const res = await fetch("/api/channels/ai_chat/sessions?" + params.toString()).then(r => r.json());
+    if (reqSeq !== _aiListReqSeq) return;
     STATE.aiSessionsData = res;
     const list = res.sessions || [];
     if (!STATE.aiSelectedSessionId || !list.some(s => s.session_id === STATE.aiSelectedSessionId)) {
       STATE.aiSelectedSessionId = list.length ? list[0].session_id : null;
       STATE.aiSessionTurns = [];
+      STATE.aiSessionTotalTurns = 0;
     }
     if (STATE.aiSelectedSessionId) {
       await openAIChatSession(STATE.aiSelectedSessionId, true);
     }
   } finally {
-    STATE.aiSessionLoading = false;
-    renderChannels();
+    if (reqSeq === _aiListReqSeq) {
+      STATE.aiSessionLoading = false;
+      renderChannels();
+    }
   }
 }
 
 async function openAIChatSession(sessionId, silent) {
   if (!sessionId) return;
+  const reqSeq = ++_aiTurnReqSeq;
+  const switching = STATE.aiSelectedSessionId !== sessionId;
   STATE.aiSelectedSessionId = sessionId;
+  if (switching) {
+    STATE.aiSessionTurns = [];
+    STATE.aiSessionTotalTurns = 0;
+  }
   STATE.showChatConfig = false;
   if (!silent) {
     STATE.aiSessionLoading = true;
@@ -1310,11 +1344,12 @@ async function openAIChatSession(sessionId, silent) {
   }
   try {
     const res = await fetch(`/api/channels/ai_chat/session/${encodeURIComponent(sessionId)}/turns?limit=160`).then(r => r.json());
-    if (STATE.aiSelectedSessionId === sessionId) {
+    if (reqSeq === _aiTurnReqSeq && STATE.aiSelectedSessionId === sessionId) {
       STATE.aiSessionTurns = res.turns || [];
+      STATE.aiSessionTotalTurns = Number(res.total_turns || STATE.aiSessionTurns.length);
     }
   } finally {
-    if (STATE.aiSelectedSessionId === sessionId) {
+    if (reqSeq === _aiTurnReqSeq && STATE.aiSelectedSessionId === sessionId) {
       STATE.aiSessionLoading = false;
       if (!silent) renderChannels();
     }
@@ -1328,6 +1363,14 @@ function setAIProviderFilter(prov) {
 
 function setAIPrivacyFilter(priv) {
   STATE.aiPrivacyFilter = priv;
+  loadAIChatSessions();
+}
+
+function clearAIChatFilters() {
+  clearTimeout(_aiQTimer);
+  STATE.aiQuery = "";
+  STATE.aiProviderFilter = "all";
+  STATE.aiPrivacyFilter = "all";
   loadAIChatSessions();
 }
 
@@ -1351,10 +1394,20 @@ async function toggleAIChatSessionPrivacy(sessionId, nextTier) {
 }
 
 function copyAIChatThreadForAgent(title) {
+  if (STATE.aiSessionLoading) { showToast("对话仍在加载中，请稍候"); return; }
   const turns = STATE.aiSessionTurns || [];
   if (!turns.length) { showToast("当前会话暂无内容"); return; }
-  const text = turns.slice(-30).map(t => `### ${t.role === "user" ? "我" : (t.provider || "AI")}\n${t.body_text || ""}`).join("\n\n");
-  copyTextVal(`# AI 对话：${title || "会话"}\n\n${text}`, "已复制整段对话上下文到剪贴板");
+  const totalCount = Math.max(turns.length, Number(STATE.aiSessionTotalTurns || 0));
+  const slice = turns.slice(-30);
+  const cache = STATE.rawFullTextCache || {};
+  const text = slice.map(t => {
+    const body = cache[t.id] !== undefined ? cache[t.id] : (t.body_text || "");
+    return `### ${t.role === "user" ? "我" : (t.provider || "AI")}\n${body}`;
+  }).join("\n\n");
+  const msg = slice.length < totalCount
+    ? `已复制最近 ${slice.length} / 共 ${totalCount} 条对话上下文到剪贴板`
+    : `已复制全部 ${slice.length} 条对话上下文到剪贴板`;
+  copyTextVal(`# AI 对话：${title || "会话"}\n\n${text}`, msg);
 }
 
 async function promoteAIChatTurn(turnId) {
@@ -1371,41 +1424,52 @@ async function promoteAIChatTurn(turnId) {
       body: String(t.body_text || "").slice(0, 4000),
       scope: t.project ? "project" : "global",
       project: t.project || null,
-      privacy_tier: "shareable",
+      privacy_tier: t.privacy_tier === "local_only" ? "local_only" : "shareable",
       tags: ["ai_chat", t.provider].filter(Boolean),
     }),
   });
-  if (!r.ok) { showToast("沉淀失败"); return; }
-  showToast("已绑定原始证据沉淀为正式记忆");
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok) { showToast(res.detail || "沉淀失败"); return; }
+  showToast(res.privacy_tier === "local_only"
+    ? "已沉淀为仅本机私密记忆（继承原文隐私边界）"
+    : "已绑定原始证据沉淀为正式记忆");
   await loadTimeline();
   if (typeof loadMemoryLibrary === "function") await loadMemoryLibrary();
 }
+
+let _rawStreamReqSeq = 0;
 
 async function loadSourceRawStream(source) {
   if (!source) return;
   const switched = STATE.rawStreamSource !== source;
   if (switched) {
+    clearTimeout(_rawQTimer);
+    clearTimeout(_aiQTimer);
     STATE.rawStreamSource = source;
     STATE.rawStreamSelectedId = null;
     STATE.rawStreamKind = "all";
     STATE.rawStreamSub = "all";
+    STATE.rawStreamDomain = "";
     STATE.rawStreamPrivacy = "all";
     STATE.rawStreamQuery = "";
     STATE.rawStreamDays = (source === "window" || source === "browser") ? 7 : 0;
     STATE.rawStreamExpandedIds = {};
     STATE.rawStreamData = null;
   }
+  const reqSeq = ++_rawStreamReqSeq;
   STATE.rawStreamLoading = true;
   if (switched) renderChannels();
   try {
     const params = new URLSearchParams({ limit: (source === "window" || source === "browser" || source === "calendar.local") ? "120" : "100" });
     if (STATE.rawStreamKind && STATE.rawStreamKind !== "all") params.set("kind", STATE.rawStreamKind);
     if (STATE.rawStreamSub && STATE.rawStreamSub !== "all") params.set("sub", STATE.rawStreamSub);
+    if (STATE.rawStreamDomain) params.set("domain", STATE.rawStreamDomain);
     if (STATE.rawStreamPrivacy && STATE.rawStreamPrivacy !== "all") params.set("privacy", STATE.rawStreamPrivacy);
     if (STATE.rawStreamQuery && STATE.rawStreamQuery.trim()) params.set("q", STATE.rawStreamQuery.trim());
     if (STATE.rawStreamDays && Number(STATE.rawStreamDays) > 0) params.set("days", String(STATE.rawStreamDays));
+    if (STATE.project) params.set("project", STATE.project);
     const res = await fetch(`/api/channels/source/${encodeURIComponent(source)}/events?` + params.toString()).then(r => r.json());
-    if (STATE.rawStreamSource === source) {
+    if (reqSeq === _rawStreamReqSeq && STATE.rawStreamSource === source) {
       STATE.rawStreamData = res;
       const items = res.items || [];
       if (!STATE.rawStreamSelectedId || !items.some(x => x.id === STATE.rawStreamSelectedId)) {
@@ -1413,7 +1477,7 @@ async function loadSourceRawStream(source) {
       }
     }
   } finally {
-    if (STATE.rawStreamSource === source) {
+    if (reqSeq === _rawStreamReqSeq && STATE.rawStreamSource === source) {
       STATE.rawStreamLoading = false;
       renderChannels();
     }
@@ -1445,6 +1509,47 @@ function setRawStreamSub(source, s) {
   loadSourceRawStream(source);
 }
 
+function setRawStreamDomain(dom) {
+  STATE.rawStreamDomain = (STATE.rawStreamDomain === dom) ? "" : String(dom || "");
+  loadSourceRawStream("browser");
+}
+
+function clearRawStreamFilters(source) {
+  const src = source || STATE.rawStreamSource || STATE.selectedChannel;
+  clearTimeout(_rawQTimer);
+  STATE.rawStreamKind = "all";
+  STATE.rawStreamSub = "all";
+  STATE.rawStreamDomain = "";
+  STATE.rawStreamPrivacy = "all";
+  STATE.rawStreamQuery = "";
+  if (src === "window" || src === "browser") STATE.rawStreamDays = 0;
+  if (src) loadSourceRawStream(src);
+}
+
+async function loadRawEventFullText(eventId) {
+  if (!eventId) return "";
+  const cache = STATE.rawFullTextCache || {};
+  if (cache[eventId] !== undefined) return cache[eventId];
+  STATE.rawFullTextLoading = { ...(STATE.rawFullTextLoading || {}), [eventId]: true };
+  renderChannels();
+  try {
+    const r = await fetch(`/api/channels/source/event/${encodeURIComponent(eventId)}/full?limit=200000`);
+    const res = await r.json().catch(() => ({}));
+    if (r.ok && typeof res.text === "string") {
+      STATE.rawFullTextCache = { ...(STATE.rawFullTextCache || {}), [eventId]: res.text };
+      showToast(`已加载完整原文（共 ${fmtNum(res.total_chars || res.text.length)} 字）`);
+      return res.text;
+    }
+    showToast(res.detail || "加载完整原文失败");
+    return "";
+  } finally {
+    const nextL = { ...(STATE.rawFullTextLoading || {}) };
+    delete nextL[eventId];
+    STATE.rawFullTextLoading = nextL;
+    renderChannels();
+  }
+}
+
 let _rawQTimer = null;
 function setRawStreamQuery(source, val) {
   STATE.rawStreamQuery = String(val || "");
@@ -1458,11 +1563,13 @@ async function syncCalendarViaNativeEventKit(pluginId, promptIfNeeded = true) {
   const daysBack = Math.max(1, Math.min(365, parseInt(String(cfg.days_back || "30"), 10) || 30));
   const daysAhead = Math.max(1, Math.min(180, parseInt(String(cfg.days_ahead || "14"), 10) || 14));
   const includeReminders = cfg.include_reminders !== undefined ? Boolean(cfg.include_reminders) : true;
+  const defaultPrivacyTier = cfg.default_privacy_tier || ch.default_privacy || "local_only";
   showToast("正在通过 Raw Memory 原生 EventKit 同步日历与提醒…");
   const res = await callNativeAction("syncCalendar", {
     daysBack,
     daysAhead,
     includeReminders,
+    defaultPrivacyTier,
     promptIfNeeded: Boolean(promptIfNeeded),
   });
   if (res && res.permissions) {
@@ -1533,21 +1640,31 @@ async function promoteRawStreamEvent(eventId, source) {
       body: String(it.body_text || it.title || "").slice(0, 4000),
       scope: it.project ? "project" : "global",
       project: it.project || null,
-      privacy_tier: "shareable",
+      privacy_tier: it.privacy_tier === "local_only" ? "local_only" : "shareable",
       tags: Array.isArray(it.tags) ? it.tags.slice(0, 6) : [],
     }),
   });
   const res = await r.json().catch(() => ({}));
   if (!r.ok) { showToast(res.detail || "沉淀失败"); return; }
-  showToast("已绑定原始证据沉淀为正式记忆（同步至记忆与决策及 MCP）");
+  showToast(res.privacy_tier === "local_only"
+    ? "已沉淀为仅本机私密记忆（继承原文隐私边界）"
+    : "已绑定原始证据沉淀为正式记忆（同步至记忆与决策及 MCP）");
   await loadTimeline();
   if (typeof loadMemoryLibrary === "function") await loadMemoryLibrary();
 }
 
-function copyRawStreamEventForAgent(eventId) {
+async function copyRawStreamEventForAgent(eventId) {
   const items = ((STATE.rawStreamData || {}).items || []);
   const it = items.find(x => x.id === eventId);
   if (!it) return;
+  let bodyText = (STATE.rawFullTextCache || {})[eventId];
+  if (bodyText === undefined) {
+    if (it.body_truncated) {
+      bodyText = await loadRawEventFullText(eventId) || it.body_text || "";
+    } else {
+      bodyText = it.body_text || "";
+    }
+  }
   const parts = [
     `[${_rawKindLabel(it.kind)}] ${it.title}`,
     it.actor ? `作者/来源: ${it.actor}` : "",
@@ -1555,16 +1672,24 @@ function copyRawStreamEventForAgent(eventId) {
     it.url ? `链接: ${it.url}` : "",
     `evidence_id: ${it.id}`,
     "",
-    it.body_text || "",
+    bodyText,
   ].filter(Boolean);
-  copyTextVal(parts.join("\n"), "已复制该条上下文与证据 ID 到剪贴板");
+  copyTextVal(parts.join("\n"), "已复制该条完整上下文与证据 ID 到剪贴板");
 }
 
-function copyRawStreamBodyOnly(eventId) {
+async function copyRawStreamBodyOnly(eventId) {
   const items = ((STATE.rawStreamData || {}).items || []);
   const it = items.find(x => x.id === eventId);
   if (!it) return;
-  copyTextVal(it.body_text || it.url || it.title || "", "已复制原文到系统剪贴板");
+  let bodyText = (STATE.rawFullTextCache || {})[eventId];
+  if (bodyText === undefined) {
+    if (it.body_truncated) {
+      bodyText = await loadRawEventFullText(eventId) || it.body_text || "";
+    } else {
+      bodyText = it.body_text || "";
+    }
+  }
+  copyTextVal(bodyText || it.url || it.title || "", "已复制完整原文到系统剪贴板");
 }
 
 function renderFirstPartySettingsDrawer(ch) {
@@ -1873,7 +1998,7 @@ function _buildSyncButtonHtml(ch, labelOverride) {
   if (isPlugin) {
     if (!primaryAct) return "";
     const txt = labelOverride || (useNativeCal ? "原生同步" : "同步");
-    return `<button class="pill sm primary" onclick="triggerRawPluginSync('${esc(ch.plugin_id)}', '${esc(primaryAct.id)}', '${esc(primaryAct.label)}', '${esc(ch.source)}')">${esc(txt)}</button>`;
+    return `<button class="pill sm primary" data-action="plugin-action" data-plugin-id="${esc(ch.plugin_id)}" data-action-id="${esc(primaryAct.id)}" data-label="${esc(primaryAct.label)}" data-source="${esc(ch.source)}">${esc(txt)}</button>`;
   }
   if (!ch.collector_name) return "";
   return `<button class="pill sm primary" onclick="triggerFirstPartyChannelSync('${esc(ch.collector_name)}', '${esc(ch.source)}', this)">${esc(labelOverride || "同步")}</button>`;
@@ -1976,7 +2101,7 @@ function renderWindowFocusWorkspace(ch) {
                     const sharePct = totalDwell > 0 ? Math.round((Number(app.dwell_ms || 0) / totalDwell) * 100) : 0;
                     const mostlyLocal = (app.local_only_count || 0) > (app.shareable_count || 0);
                     return `
-                      <button class="focus-bar-btn ${isOn ? "on" : ""}" onclick="setRawStreamSub('window', ${isOn ? "'all'" : esc(JSON.stringify(app.app_name))})">
+                      <button class="focus-bar-btn ${isOn ? "on" : ""}" data-action="filter-sub" data-source="window" data-sub="${esc(isOn ? "all" : app.app_name)}">
                         <span class="focus-app-lbl">
                           <span class="dot ${mostlyLocal ? "amber" : "ok"}" title="${mostlyLocal ? "该应用默认仅本机私密" : "已放行 Agent"}"></span>
                           <span class="focus-app-name">${esc(app.app_name)}</span>
@@ -2011,7 +2136,7 @@ function renderWindowFocusWorkspace(ch) {
                       return `
                         <div class="feed-day-hdr">
                           <span>${esc(g.label)}</span>
-                          <span class="mono">${g.items.length} 段 · ${esc(fmtDurationHuman(dayMs))}</span>
+                          <span class="mono">当前所列 ${g.items.length} 段 · ${esc(fmtDurationHuman(dayMs))}</span>
                         </div>
                         ${g.items.map(it => {
                           const isAllow = it.privacy_tier !== "local_only";
@@ -2045,7 +2170,7 @@ function renderWindowFocusWorkspace(ch) {
                             </div>`;
                         }).join("")}`;
                     }).join("")
-                  : `<div class="empty"><strong>当前时间窗口暂无焦点记录</strong>切换到「全部」或在电脑上正常使用应用 10 秒以上，Raw Memory 将自动零延迟记录。</div>`)}
+                  : `<div class="empty"><strong>当前筛选暂无焦点记录</strong>切换到「全部」或在电脑上正常使用应用 10 秒以上，Raw Memory 将自动零延迟记录。<div style="margin-top:10px;"><button class="pill sm outline" data-action="clear-raw-filters" data-source="window">清空筛选条件</button></div></div>`)}
           </div>
         </div>
       </div>
@@ -2110,17 +2235,18 @@ function renderBrowserWorkspace(ch) {
             </div>
           </div>
 
-          ${(Object.keys(bySub).length > 1 || topDomains.length > 0) ? `
+          ${(Object.keys(bySub).length > 1 || topDomains.length > 0 || STATE.rawStreamDomain) ? `
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               ${Object.keys(bySub).length > 1 ? `
-                <button class="chip ${STATE.rawStreamSub === "all" ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamSub('browser', 'all')">全部浏览器</button>
-                ${Object.entries(bySub).map(([b, cnt]) => `<button class="chip ${STATE.rawStreamSub === b ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamSub('browser', '${esc(b)}')">${esc(b)} ${fmtCompact(cnt)}</button>`).join("")}
+                <button class="chip ${STATE.rawStreamSub === "all" ? "accent" : ""}" style="cursor:pointer;" data-action="filter-sub" data-source="browser" data-sub="all">全部浏览器</button>
+                ${Object.entries(bySub).map(([b, cnt]) => `<button class="chip ${STATE.rawStreamSub === b ? "accent" : ""}" style="cursor:pointer;" data-action="filter-sub" data-source="browser" data-sub="${esc(b)}">${esc(b)} ${fmtCompact(cnt)}</button>`).join("")}
               ` : ""}
               ${topDomains.length ? `<span style="color:var(--faint);font-size:11px;margin:0 2px;">|</span>` : ""}
               ${topDomains.slice(0, 6).map(d => {
-                const isQ = (STATE.rawStreamQuery || "").trim() === d.domain;
-                return `<button class="chip mono ${isQ ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamQuery('browser', ${isQ ? "''" : esc(JSON.stringify(d.domain))})">${esc(d.domain)} · ${fmtCompact(d.count)}</button>`;
+                const isDom = (STATE.rawStreamDomain || "") === d.domain;
+                return `<button class="chip mono ${isDom ? "accent" : ""}" style="cursor:pointer;" data-action="filter-domain" data-domain="${esc(d.domain)}">${esc(d.domain)} · ${fmtCompact(d.count)}</button>`;
               }).join("")}
+              ${STATE.rawStreamDomain ? `<button class="pill sm selected" data-action="filter-domain" data-domain="${esc(STATE.rawStreamDomain)}">域名：${esc(STATE.rawStreamDomain)} ✕</button>` : ""}
             </div>
           ` : ""}
 
@@ -2146,8 +2272,8 @@ function renderBrowserWorkspace(ch) {
                             <span class="feed-monogram ${it.kind === "bookmark" ? "amber" : (it.kind === "search_query" ? "accent" : "")}">${esc(_monogram(dom || it.title, "W"))}</span>
                             <div class="feed-main">
                               <div class="feed-title">
-                                ${it.url
-                                  ? `<a href="${esc(it.url)}" target="_blank" rel="noopener" title="${esc(it.url)}">${esc(it.title)}</a>`
+                                ${safeExternalUrl(it.url)
+                                  ? `<a href="${esc(safeExternalUrl(it.url))}" target="_blank" rel="noopener noreferrer" title="${esc(it.url)}">${esc(it.title)}</a>`
                                   : `<span class="feed-title-txt">${esc(it.title)}</span>`}
                                 <span class="chip" style="height:18px;font-size:10px;padding:0 6px;">${esc(_rawKindLabel(it.kind))}</span>
                               </div>
@@ -2160,15 +2286,18 @@ function renderBrowserWorkspace(ch) {
                             </div>
                             <div class="feed-acts">
                               ${hasRichBody ? `<button class="pill sm outline ${isExp ? "selected" : ""}" onclick="toggleRawExpanded('${esc(it.id)}')">${isExp ? "收起正文" : "阅读正文"}</button>` : ""}
-                              ${it.url ? `<button class="pill sm outline" title="复制链接" onclick="copyTextVal(${esc(JSON.stringify(it.url))}, '已复制链接')">复制</button>` : ""}
+                              ${it.url ? `<button class="pill sm outline" title="复制链接" data-action="copy-url" data-url="${esc(it.url)}">复制</button>` : ""}
                               <button class="pill sm outline" title="沉淀为记忆" onclick="promoteRawStreamEvent('${esc(it.id)}', 'browser')">✦</button>
                               <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" onclick="toggleRawEventPrivacy('${esc(it.id)}', '${nextTier}', 'browser')"></button>
                               <button class="pill sm danger" title="删除" onclick="deleteRawStreamEvent('${esc(it.id)}', 'browser')">删</button>
                             </div>
                           </div>
-                          ${isExp ? `<div class="feed-expand"><div class="md-prose carded">${renderSafeMarkdown(it.body_text)}</div></div>` : ""}`;
+                          ${isExp ? `<div class="feed-expand">
+                            ${it.body_truncated && (STATE.rawFullTextCache || {})[it.id] === undefined ? `<div style="margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;"><span style="font-size:11.5px;color:var(--muted);">当前展示前段预览（全文共 ${fmtNum(it.body_char_len || 0)} 字）</span><button class="pill sm outline" data-action="load-full-text" data-event-id="${esc(it.id)}">${(STATE.rawFullTextLoading || {})[it.id] ? "加载中…" : "加载完整原文"}</button></div>` : ""}
+                            <div class="md-prose carded">${renderSafeMarkdown((STATE.rawFullTextCache || {})[it.id] !== undefined ? (STATE.rawFullTextCache || {})[it.id] : it.body_text)}</div>
+                          </div>` : ""}`;
                       }).join("")}`).join("")
-                  : `<div class="empty"><strong>暂无匹配浏览器记录</strong>点击右上角「同步」拉取本地浏览历史与书签，或放宽时间范围。</div>`)}
+                  : `<div class="empty"><strong>暂无匹配浏览器记录</strong>点击右上角「同步」拉取本地浏览历史与书签，或清空筛选条件。<div style="margin-top:10px;"><button class="pill sm outline" data-action="clear-raw-filters" data-source="browser">清空筛选条件</button></div></div>`)}
           </div>
         </div>
       </div>
@@ -2187,8 +2316,11 @@ function renderAIChatWorkspace(ch) {
   if (STATE.showChatConfig) {
     rightHtml = renderFirstPartySettingsDrawer(ch);
   } else if (cur) {
+    const isMixed = cur.privacy_state === "mixed" || ((cur.shareable_count || 0) > 0 && (cur.local_only_count || 0) > 0);
     const isAllow = cur.privacy_tier !== "local_only";
     const nextTier = isAllow ? "local_only" : "shareable";
+    const fullCache = STATE.rawFullTextCache || {};
+    const fullLoading = STATE.rawFullTextLoading || {};
     rightHtml = `
       <div class="detail-head">
         <div style="min-width:0;">
@@ -2196,16 +2328,17 @@ function renderAIChatWorkspace(ch) {
             <span class="kind-pill violet">${esc(cur.provider || "AI")}</span>
             <span style="word-break:break-word;">${esc(cur.title)}</span>
             ${cur.project ? `<span class="chip accent">${esc(cur.project)}</span>` : ""}
+            ${isMixed ? `<span class="chip amber">混合边界（已放行 ${fmtNum(cur.shareable_count || 0)} / 仅本机 ${fmtNum(cur.local_only_count || 0)}）</span>` : ""}
           </div>
           <div style="font-size:11.5px;color:var(--muted);margin-top:3px;">
-            共 ${fmtNum(cur.turn_count)} 条消息（${fmtNum(cur.user_turns)} 次提问） · 最近活跃 ${esc(fmtTimeShort(cur.last_t_start))} · ${isAllow ? "已对 Agent 生效" : "仅本机私密隔离"}
+            共 ${fmtNum(cur.turn_count)} 条消息（${fmtNum(cur.user_turns)} 次提问） · 最近活跃 ${esc(fmtTimeShort(cur.last_t_start))} · ${isMixed ? "部分消息已放行给 Agent" : (isAllow ? "已对 Agent 生效" : "仅本机私密隔离")}
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:none;">
-          <button class="pill sm outline" onclick="copyAIChatThreadForAgent(${esc(JSON.stringify(cur.title))})">复制对话给 Agent</button>
+          <button class="pill sm outline" ${STATE.aiSessionLoading ? "disabled" : ""} data-action="copy-ai-thread" data-title="${esc(cur.title)}">${STATE.aiSessionLoading ? "加载中…" : "复制对话给 Agent"}</button>
           <div style="display:inline-flex;align-items:center;gap:8px;padding:3px 6px 3px 10px;border-radius:999px;background:var(--pill);border:1px solid var(--line);">
-            <span style="font-size:11.5px;font-weight:500;">${isAllow ? "整会话放行" : "仅本机"}</span>
-            <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" onclick="toggleAIChatSessionPrivacy('${esc(cur.session_id)}', '${nextTier}')"></button>
+            <span style="font-size:11.5px;font-weight:500;">${isMixed ? "混合（点开关收口）" : (isAllow ? "整会话放行" : "仅本机")}</span>
+            <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-action="toggle-ai-session-privacy" data-session-id="${esc(cur.session_id)}" data-tier="${nextTier}"></button>
           </div>
         </div>
       </div>
@@ -2216,6 +2349,9 @@ function renderAIChatWorkspace(ch) {
               ? `<div class="ai-thread">
                   ${turns.map((t, idx) => {
                     const isUser = t.role === "user";
+                    const tIsLocal = t.privacy_tier === "local_only";
+                    const fullBody = fullCache[t.id] !== undefined ? fullCache[t.id] : (t.body_text || "");
+                    const needsFull = Boolean(t.body_truncated && fullCache[t.id] === undefined);
                     return `
                       <div class="ai-turn ${isUser ? "user" : "assistant"}">
                         <div class="ai-turn-head">
@@ -2223,13 +2359,15 @@ function renderAIChatWorkspace(ch) {
                             <span>${isUser ? "我" : esc(t.provider || cur.provider || "AI")}</span>
                             <span class="mono" style="font-weight:400;color:var(--muted);">#${Number(t.turn_index ?? idx) + 1}</span>
                             <span class="mono" style="font-weight:400;color:var(--muted);">${esc(fmtTimeShort(t.t_start))}</span>
+                            ${isMixed ? `<span class="chip ${tIsLocal ? "amber" : "ok"}" style="height:17px;font-size:10px;padding:0 5px;">${tIsLocal ? "仅本机" : "已放行"}</span>` : ""}
                           </span>
                           <div style="display:flex;align-items:center;gap:5px;">
+                            ${needsFull ? `<button class="pill sm outline" data-action="load-full-text" data-event-id="${esc(t.id)}">${fullLoading[t.id] ? "加载中…" : `完整原文 (${fmtCompact(t.body_char_len || 0)} 字)`}</button>` : ""}
                             <button class="pill sm outline" onclick="promoteAIChatTurn('${esc(t.id)}')">✦ 沉淀</button>
-                            <button class="pill sm outline" onclick="copyTextVal(${esc(JSON.stringify(t.body_text || ""))}, '已复制该条发言')">复制</button>
+                            <button class="pill sm outline" data-action="copy-ai-turn" data-turn-id="${esc(t.id)}">复制</button>
                           </div>
                         </div>
-                        <div class="md-prose">${renderSafeMarkdown(t.body_text)}</div>
+                        <div class="md-prose">${renderSafeMarkdown(fullBody)}</div>
                       </div>`;
                   }).join("")}
                 </div>`
@@ -2237,7 +2375,10 @@ function renderAIChatWorkspace(ch) {
       </div>
     `;
   } else {
-    rightHtml = `<div class="detail-scroll"><div class="empty" style="max-width:520px;margin:36px auto;"><strong>AI 对话历史已就绪</strong>点击「同步」自动扫描本机 Codex、Claude Code、Cursor、Antigravity 等 AI 编码助手对话并按会话分组归档。<div style="margin-top:14px;">${_buildSyncButtonHtml(ch, "立即扫描对话")}</div></div></div>`;
+    const hasAiFilters = Boolean((STATE.aiQuery || "").trim() || (STATE.aiProviderFilter && STATE.aiProviderFilter !== "all") || (STATE.aiPrivacyFilter && STATE.aiPrivacyFilter !== "all"));
+    rightHtml = hasAiFilters
+      ? `<div class="detail-scroll"><div class="empty" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配 AI 会话</strong>尝试放宽关键词、工具或隐私边界条件。<div style="margin-top:14px;"><button class="pill sm outline" data-action="clear-ai-filters">清空筛选条件</button></div></div></div>`
+      : `<div class="detail-scroll"><div class="empty" style="max-width:520px;margin:36px auto;"><strong>AI 对话历史已就绪</strong>点击「同步」自动扫描本机 Codex、Claude Code、Cursor、Antigravity 等 AI 编码助手对话并按会话分组归档。<div style="margin-top:14px;">${_buildSyncButtonHtml(ch, "立即扫描对话")}</div></div></div>`;
   }
 
   return `
@@ -2262,8 +2403,8 @@ function renderAIChatWorkspace(ch) {
           </div>
           ${Object.keys(byProv).length > 1 ? `
             <div style="display:flex;gap:5px;flex-wrap:wrap;">
-              <button class="chip ${STATE.aiProviderFilter === "all" ? "accent" : ""}" style="cursor:pointer;" onclick="setAIProviderFilter('all')">全部工具</button>
-              ${Object.entries(byProv).map(([p, cnt]) => `<button class="chip ${STATE.aiProviderFilter === p ? "accent" : ""}" style="cursor:pointer;" onclick="setAIProviderFilter('${esc(p)}')">${esc(p)} ${fmtCompact(cnt)}</button>`).join("")}
+              <button class="chip ${STATE.aiProviderFilter === "all" ? "accent" : ""}" style="cursor:pointer;" data-action="filter-ai-provider" data-provider="all">全部工具</button>
+              ${Object.entries(byProv).map(([p, cnt]) => `<button class="chip ${STATE.aiProviderFilter === p ? "accent" : ""}" style="cursor:pointer;" data-action="filter-ai-provider" data-provider="${esc(p)}">${esc(p)} ${fmtCompact(cnt)}</button>`).join("")}
             </div>
           ` : ""}
         </div>
@@ -2273,21 +2414,22 @@ function renderAIChatWorkspace(ch) {
             : (sessions.length
                 ? sessions.map(s => {
                     const on = cur && cur.session_id === s.session_id && !STATE.showChatConfig;
+                    const isMixed = s.privacy_state === "mixed" || ((s.shareable_count || 0) > 0 && (s.local_only_count || 0) > 0);
                     const isAllow = s.privacy_tier !== "local_only";
                     return `
-                      <button class="mid-item ${on ? "on" : ""}" style="flex-direction:column;align-items:flex-start;gap:4px;" onclick="openAIChatSession('${esc(s.session_id)}', false)">
+                      <button class="mid-item ${on ? "on" : ""}" style="flex-direction:column;align-items:flex-start;gap:4px;" data-action="open-ai-session" data-session-id="${esc(s.session_id)}">
                         <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
                           <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.title)}</span>
-                          <span class="dot ${isAllow ? "ok" : "amber"}"></span>
+                          <span class="dot ${isMixed ? "amber" : (isAllow ? "ok" : "amber")}" title="${isMixed ? "混合隐私边界" : (isAllow ? "已放行 Agent" : "仅本机私密")}"></span>
                         </div>
                         <div style="font-size:11.5px;color:var(--fg-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(s.preview)}</div>
                         <div style="font-size:10.5px;color:var(--muted);width:100%;display:flex;justify-content:space-between;gap:6px;">
-                          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.provider)}${s.project ? ` · ${esc(s.project)}` : ""} · ${fmtNum(s.turn_count)} 轮</span>
+                          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.provider)}${s.project ? ` · ${esc(s.project)}` : ""} · ${fmtNum(s.turn_count)} 轮${isMixed ? " · 混合" : ""}</span>
                           <span class="mono" style="flex:none;">${esc(fmtTimeShort(s.last_t_start))}</span>
                         </div>
                       </button>`;
                   }).join("")
-                : `<div class="empty" style="padding:36px 16px;"><strong>暂无匹配 AI 会话</strong>试试清空关键词或点击右上角「同步」。</div>`)}
+                : `<div class="empty" style="padding:36px 16px;"><strong>暂无匹配 AI 会话</strong>试试清空关键词或点击右上角「同步」。<div style="margin-top:8px;"><button class="pill sm outline" data-action="clear-ai-filters">清空筛选</button></div></div>`)}
         </div>
       </div>
       <div class="detail-col">${rightHtml}</div>
@@ -2332,100 +2474,112 @@ function renderCalendarWorkspace(ch) {
 
       <div class="conn-scroll">
         <div class="conn-inner">
-          ${items.length ? `
-            <div class="conn-toolbar">
-              <div class="conn-toolbar-left">
-                <input id="rawStreamSearchInput" type="text" style="width:240px;height:30px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" oninput="setRawStreamQuery('calendar.local', this.value)" placeholder="搜索日程标题、地点或备注…" />
-                ${Object.keys(bySub).length > 1 ? `
-                  <button class="chip ${STATE.rawStreamSub === "all" ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamSub('calendar.local', 'all')">全部日历</button>
-                  ${Object.entries(bySub).slice(0, 6).map(([c, cnt]) => `<button class="chip ${STATE.rawStreamSub === c ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamSub('calendar.local', '${esc(c)}')">${esc(c)} ${cnt}</button>`).join("")}
-                ` : ""}
-              </div>
-              <div class="sub-seg">
-                <button class="${STATE.rawStreamPrivacy === "all" ? "on" : ""}" onclick="setRawStreamPrivacy('calendar.local', 'all')">全部</button>
-                <button class="${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" onclick="setRawStreamPrivacy('calendar.local', 'shareable')">已放行 ${fmtCompact(data.shareable || 0)}</button>
-                <button class="${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" onclick="setRawStreamPrivacy('calendar.local', 'local_only')">仅本机 ${fmtCompact(data.local_only || 0)}</button>
-              </div>
-            </div>
-
-            <div class="list" style="margin-bottom:0;">
-              ${grouped.map(g => `
-                <div class="feed-day-hdr">
-                  <span>${esc(g.label)}</span>
-                  <span class="mono">${g.items.length} 项</span>
-                </div>
-                ${g.items.map(it => {
-                  const isAllow = it.privacy_tier !== "local_only";
-                  const nextTier = isAllow ? "local_only" : "shareable";
-                  const ctx = it.context || {};
-                  const isRem = it.kind === "reminder";
-                  const tRange = ctx.all_day
-                    ? "全天"
-                    : (isRem
-                        ? (it.t_start ? fmtClockOnly(it.t_start) : "待办")
-                        : (it.t_end && it.t_end > it.t_start ? `${fmtClockOnly(it.t_start)}–${fmtClockOnly(it.t_end)}` : fmtClockOnly(it.t_start)));
-                  const calName = ctx.calendar || ctx.list || it.project || (isRem ? "提醒事项" : "日历");
-                  const loc = (ctx.location || "").trim();
-                  const hasNotes = Boolean(it.body_text && it.body_text.trim() !== it.title.trim());
-                  const isExp = Boolean(expMap[it.id]);
-                  return `
-                    <div class="feed-row">
-                      <span class="feed-time">${esc(tRange)}</span>
-                      <span class="feed-monogram ${isRem ? "amber" : "accent"}">${isRem ? "✓" : "📅"}</span>
-                      <div class="feed-main">
-                        <div class="feed-title">
-                          <span class="feed-title-txt">${esc(it.title)}</span>
-                          <span class="chip">${esc(calName)}</span>
-                        </div>
-                        <div class="feed-sub">
-                          ${loc ? `<span class="feed-sub-clip">📍 ${esc(loc)}</span>` : `<span class="feed-sub-clip">${isRem ? "Apple 提醒事项" : "Apple 日历日程"}</span>`}
-                        </div>
-                      </div>
-                      <div class="feed-acts">
-                        ${hasNotes ? `<button class="pill sm outline ${isExp ? "selected" : ""}" onclick="toggleRawExpanded('${esc(it.id)}')">${isExp ? "收起" : "备注"}</button>` : ""}
-                        <button class="pill sm outline" onclick="promoteRawStreamEvent('${esc(it.id)}', 'calendar.local')">✦ 沉淀</button>
-                        <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" onclick="toggleRawEventPrivacy('${esc(it.id)}', '${nextTier}', 'calendar.local')"></button>
-                        <button class="pill sm danger" onclick="deleteRawStreamEvent('${esc(it.id)}', 'calendar.local')">删</button>
+          ${(() => {
+            const hasCalFilters = Boolean(
+              (STATE.rawStreamQuery || "").trim()
+              || (STATE.rawStreamKind && STATE.rawStreamKind !== "all")
+              || (STATE.rawStreamSub && STATE.rawStreamSub !== "all")
+              || (STATE.rawStreamPrivacy && STATE.rawStreamPrivacy !== "all")
+            );
+            const showOnboarding = (data.total || 0) === 0 && !items.length && !hasCalFilters;
+            if (showOnboarding) {
+              return `
+                <div class="list" style="max-width:640px;width:100%;margin:28px auto 0;">
+                  <div class="list-pad" style="padding:26px 26px;display:flex;flex-direction:column;gap:14px;">
+                    <div style="display:flex;align-items:center;gap:10px;">
+                      <span class="row-ic accent" style="width:32px;height:32px;border-radius:9px;">${channelIconSvg("calendar.local")}</span>
+                      <div>
+                        <div style="font-size:15.5px;font-weight:660;">连接 Apple 日历与提醒事项（只读本地同步）</div>
+                        <div style="font-size:11.5px;color:var(--muted);margin-top:1px;">日程与待办仅保存在本机 SQLite，默认仅本机私密，绝不修改原日程</div>
                       </div>
                     </div>
-                    ${isExp ? `<div class="feed-expand"><div class="md-prose carded">${renderSafeMarkdown(it.body_text)}</div></div>` : ""}`;
-                }).join("")}`).join("")}
-            </div>
-          ` : `
-            <div class="list" style="max-width:640px;width:100%;margin:28px auto 0;">
-              <div class="list-pad" style="padding:26px 26px;display:flex;flex-direction:column;gap:14px;">
-                <div style="display:flex;align-items:center;gap:10px;">
-                  <span class="row-ic accent" style="width:32px;height:32px;border-radius:9px;">${channelIconSvg("calendar.local")}</span>
-                  <div>
-                    <div style="font-size:15.5px;font-weight:660;">连接 Apple 日历与提醒事项（只读本地同步）</div>
-                    <div style="font-size:11.5px;color:var(--muted);margin-top:1px;">日程与待办仅保存在本机 SQLite，绝不修改原日程</div>
+                    <div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">
+                      ${isNative
+                        ? "Raw Memory.app 已内置 Swift 原生 EventKit 采集引擎：点击下方按钮即可弹出归属 <strong>Raw Memory</strong> 的系统授权框，只读同步近 30 天至未来 14 天的日程与待办提醒（默认仅本机私密，绝不上传云端）。"
+                        : "将标准 .ics 日历文件放入收件箱目录，或在 Raw Memory macOS 桌面应用内一键开启原生 EventKit 日历同步。"}
+                    </div>
+                    ${isNative ? `
+                      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                        <span class="chip ${calOk ? "ok" : "amber"}">日历权限：${calOk ? "已授权" : "待开启"}</span>
+                        <span class="chip ${remOk ? "ok" : ""}">提醒事项：${remOk ? "已授权" : "可选"}</span>
+                      </div>
+                      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+                        <button class="pill primary" onclick="syncCalendarViaNativeEventKit('${esc(ch.plugin_id || "")}', true)">立即授权并原生同步</button>
+                        <button class="pill outline" onclick="openNativeSystemSettings('calendars')">系统日历权限</button>
+                        <button class="pill outline" onclick="openNativeSystemSettings('reminders')">系统提醒权限</button>
+                        <button class="pill outline" onclick="STATE.showChatConfig=true; renderChannels();">配置 .ics 目录</button>
+                      </div>
+                    ` : `
+                      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+                        ${_buildSyncButtonHtml(ch, "立即同步")}
+                        <button class="pill outline" onclick="STATE.showChatConfig=true; renderChannels();">打开设置</button>
+                      </div>
+                    `}
                   </div>
+                </div>`;
+            }
+            return `
+              <div class="conn-toolbar">
+                <div class="conn-toolbar-left">
+                  <input id="rawStreamSearchInput" type="text" style="width:240px;height:30px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" oninput="setRawStreamQuery('calendar.local', this.value)" placeholder="搜索日程标题、地点或备注…" />
+                  ${Object.keys(bySub).length > 1 ? `
+                    <button class="chip ${STATE.rawStreamSub === "all" ? "accent" : ""}" style="cursor:pointer;" data-action="filter-sub" data-source="calendar.local" data-sub="all">全部日历</button>
+                    ${Object.entries(bySub).slice(0, 6).map(([c, cnt]) => `<button class="chip ${STATE.rawStreamSub === c ? "accent" : ""}" style="cursor:pointer;" data-action="filter-sub" data-source="calendar.local" data-sub="${esc(c)}">${esc(c)} ${cnt}</button>`).join("")}
+                  ` : ""}
                 </div>
-                <div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">
-                  ${isNative
-                    ? "Raw Memory.app 已内置 Swift 原生 EventKit 采集引擎：点击下方按钮即可弹出归属 <strong>Raw Memory</strong> 的系统授权框，只读同步近 30 天至未来 14 天的日程与待办提醒（绝不上传云端）。"
-                    : "将标准 .ics 日历文件放入收件箱目录，或在 Raw Memory macOS 桌面应用内一键开启原生 EventKit 日历同步。"}
+                <div class="sub-seg">
+                  <button class="${STATE.rawStreamPrivacy === "all" ? "on" : ""}" onclick="setRawStreamPrivacy('calendar.local', 'all')">全部</button>
+                  <button class="${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" onclick="setRawStreamPrivacy('calendar.local', 'shareable')">已放行 ${fmtCompact(data.shareable || 0)}</button>
+                  <button class="${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" onclick="setRawStreamPrivacy('calendar.local', 'local_only')">仅本机 ${fmtCompact(data.local_only || 0)}</button>
                 </div>
-                ${isNative ? `
-                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                    <span class="chip ${calOk ? "ok" : "amber"}">日历权限：${calOk ? "已授权" : "待开启"}</span>
-                    <span class="chip ${remOk ? "ok" : ""}">提醒事项：${remOk ? "已授权" : "可选"}</span>
-                  </div>
-                  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
-                    <button class="pill primary" onclick="syncCalendarViaNativeEventKit('${esc(ch.plugin_id || "")}', true)">立即授权并原生同步</button>
-                    <button class="pill outline" onclick="openNativeSystemSettings('calendars')">系统日历权限</button>
-                    <button class="pill outline" onclick="openNativeSystemSettings('reminders')">系统提醒权限</button>
-                    <button class="pill outline" onclick="STATE.showChatConfig=true; renderChannels();">配置 .ics 目录</button>
-                  </div>
-                ` : `
-                  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
-                    ${_buildSyncButtonHtml(ch, "立即同步")}
-                    <button class="pill outline" onclick="STATE.showChatConfig=true; renderChannels();">打开设置</button>
-                  </div>
-                `}
               </div>
-            </div>
-          `}
+
+              <div class="list" style="margin-bottom:0;">
+                ${items.length ? grouped.map(g => `
+                  <div class="feed-day-hdr">
+                    <span>${esc(g.label)}</span>
+                    <span class="mono">${g.items.length} 项</span>
+                  </div>
+                  ${g.items.map(it => {
+                    const isAllow = it.privacy_tier !== "local_only";
+                    const nextTier = isAllow ? "local_only" : "shareable";
+                    const ctx = it.context || {};
+                    const isRem = it.kind === "reminder";
+                    const hasDueDate = ctx.has_due_date !== undefined ? Boolean(ctx.has_due_date) : Boolean(it.t_start);
+                    const tRange = ctx.all_day
+                      ? (ctx.start_local_date ? `全天 · ${ctx.start_local_date}` : "全天")
+                      : (isRem
+                          ? (hasDueDate && it.t_start ? fmtClockOnly(it.t_start) : "无截止日")
+                          : (it.t_end && it.t_end > it.t_start ? `${fmtClockOnly(it.t_start)}–${fmtClockOnly(it.t_end)}` : fmtClockOnly(it.t_start)));
+                    const calName = ctx.calendar || ctx.list || it.project || (isRem ? "提醒事项" : "日历");
+                    const loc = (ctx.location || "").trim();
+                    const hasNotes = Boolean(it.body_text && it.body_text.trim() !== it.title.trim());
+                    const isExp = Boolean(expMap[it.id]);
+                    return `
+                      <div class="feed-row">
+                        <span class="feed-time">${esc(tRange)}</span>
+                        <span class="feed-monogram ${isRem ? "amber" : "accent"}">${isRem ? "✓" : "📅"}</span>
+                        <div class="feed-main">
+                          <div class="feed-title">
+                            <span class="feed-title-txt">${esc(it.title)}</span>
+                            <span class="chip">${esc(calName)}</span>
+                          </div>
+                          <div class="feed-sub">
+                            ${loc ? `<span class="feed-sub-clip">📍 ${esc(loc)}</span>` : `<span class="feed-sub-clip">${isRem ? (hasDueDate ? "Apple 提醒事项" : "Apple 提醒事项（无截止日期）") : "Apple 日历日程"}</span>`}
+                          </div>
+                        </div>
+                        <div class="feed-acts">
+                          ${hasNotes ? `<button class="pill sm outline ${isExp ? "selected" : ""}" onclick="toggleRawExpanded('${esc(it.id)}')">${isExp ? "收起" : "备注"}</button>` : ""}
+                          <button class="pill sm outline" onclick="promoteRawStreamEvent('${esc(it.id)}', 'calendar.local')">✦ 沉淀</button>
+                          <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" onclick="toggleRawEventPrivacy('${esc(it.id)}', '${nextTier}', 'calendar.local')"></button>
+                          <button class="pill sm danger" onclick="deleteRawStreamEvent('${esc(it.id)}', 'calendar.local')">删</button>
+                        </div>
+                      </div>
+                      ${isExp ? `<div class="feed-expand"><div class="md-prose carded">${renderSafeMarkdown(it.body_text)}</div></div>` : ""}`;
+                  }).join("")}`).join("")
+                : `<div class="empty"><strong>暂无匹配的日程或提醒</strong>可以尝试清空筛选条件或重新同步。<div style="margin-top:10px;"><button class="pill sm outline" data-action="clear-raw-filters" data-source="calendar.local">清空筛选条件</button></div></div>`}
+              </div>`;
+          })()}
         </div>
       </div>
     </div>
@@ -2507,19 +2661,26 @@ function renderRawStreamPluginWorkspace(ch) {
       : _rawKindLabel(cur.kind);
     const isCodeClip = cur.source === "clipboard" && cur.clip_type === "code";
     const isImageClip = cur.source === "clipboard" && (cur.clip_type === "image_meta" || cur.has_image);
-    const useMarkdown = cur.source === "notes.obsidian" || cur.source === "dev.github" || cur.source === "email.local" || (cur.body_text && /(^|\n)(#{1,3}\s|```|\s*[-*]\s)/m.test(cur.body_text));
+    const fullCache = STATE.rawFullTextCache || {};
+    const fullLoading = STATE.rawFullTextLoading || {};
+    const displayBody = fullCache[cur.id] !== undefined ? fullCache[cur.id] : (cur.body_text || "");
+    const needsFullBody = Boolean(cur.body_truncated && fullCache[cur.id] === undefined);
+    const useMarkdown = cur.source === "notes.obsidian" || cur.source === "dev.github" || cur.source === "email.local" || (displayBody && /(^|\n)(#{1,3}\s|```|\s*[-*]\s)/m.test(displayBody));
     const voiceSpans = cur.source === "voice" && Array.isArray(cur.spans) ? cur.spans : [];
+    const showAllSpans = Boolean((STATE.voiceShowAllSpans || {})[cur.id]);
+    const visibleSpans = showAllSpans ? voiceSpans : voiceSpans.slice(0, 80);
     const kvHtml = _buildStructuredContextCards(cur);
+    const safeUrl = safeExternalUrl(cur.url);
 
     let bodySurfaceHtml = "";
     if (isCodeClip) {
-      bodySurfaceHtml = `<pre class="code-pre" style="max-height:560px;font-size:12px;">${esc(cur.body_text || "（空代码片段）")}</pre>`;
-    } else if (isImageClip && (!cur.body_text || cur.body_text.length < 180)) {
-      bodySurfaceHtml = `<div class="wx-article-body"><div style="font-size:12px;font-weight:650;color:var(--muted);margin-bottom:6px;">剪贴板图片记录（已开启本地无损归档元信息）</div><div>${esc(cur.body_text || cur.title)}</div></div>`;
+      bodySurfaceHtml = `<pre class="code-pre" style="max-height:560px;font-size:12px;">${esc(displayBody || "（空代码片段）")}</pre>`;
+    } else if (isImageClip && (!displayBody || displayBody.length < 180)) {
+      bodySurfaceHtml = `<div class="wx-article-body"><div style="font-size:12px;font-weight:650;color:var(--muted);margin-bottom:6px;">剪贴板图片记录（已开启本地无损归档元信息）</div><div>${esc(displayBody || cur.title)}</div></div>`;
     } else if (useMarkdown) {
-      bodySurfaceHtml = `<div class="md-prose carded">${renderSafeMarkdown(cur.body_text)}</div>`;
+      bodySurfaceHtml = `<div class="md-prose carded">${renderSafeMarkdown(displayBody)}</div>`;
     } else {
-      bodySurfaceHtml = `<div class="wx-article-body">${esc(cur.body_text || "（暂无正文内容）")}</div>`;
+      bodySurfaceHtml = `<div class="wx-article-body">${esc(displayBody || "（暂无正文内容）")}</div>`;
     }
 
     rightHtml = `
@@ -2537,8 +2698,8 @@ function renderRawStreamPluginWorkspace(ch) {
         </div>
         <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:none;">
           <button class="pill sm outline" onclick="promoteRawStreamEvent('${esc(cur.id)}', '${esc(ch.source)}')">✦ 沉淀为记忆</button>
-          ${(cur.source === "clipboard" || cur.source === "voice" || cur.source === "notes.obsidian") ? `<button class="pill sm outline" onclick="copyRawStreamBodyOnly('${esc(cur.id)}')">复制原文</button>` : ""}
-          ${cur.url ? `<a href="${esc(cur.url)}" target="_blank" rel="noopener" class="pill sm outline" style="text-decoration:none;">${cur.source === "dev.github" ? "在 GitHub 打开 ↗" : "打开链接 ↗"}</a>` : ""}
+          ${(cur.source === "clipboard" || cur.source === "voice" || cur.source === "notes.obsidian") ? `<button class="pill sm outline" data-action="copy-raw-body" data-event-id="${esc(cur.id)}">复制原文</button>` : ""}
+          ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="pill sm outline" style="text-decoration:none;">${cur.source === "dev.github" ? "在 GitHub 打开 ↗" : "打开链接 ↗"}</a>` : ""}
           <div style="display:inline-flex;align-items:center;gap:8px;padding:3px 6px 3px 10px;border-radius:999px;background:var(--pill);border:1px solid var(--line);">
             <span style="font-size:11.5px;font-weight:500;">${isAllow ? "已放行" : "仅本机"}</span>
             <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" onclick="toggleRawEventPrivacy('${esc(cur.id)}', '${nextTier}', '${esc(ch.source)}')"></button>
@@ -2553,16 +2714,25 @@ function renderRawStreamPluginWorkspace(ch) {
           ${cur.url ? `
             <div class="url-strip">
               <span class="mono" style="font-size:11.5px;color:var(--fg-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(cur.url)}</span>
-              <button class="pill sm outline" style="flex:none;" onclick="copyTextVal(${esc(JSON.stringify(cur.url))}, '已复制链接')">复制链接</button>
+              <button class="pill sm outline" style="flex:none;" data-action="copy-url" data-url="${esc(cur.url)}">复制链接</button>
+            </div>
+          ` : ""}
+          ${needsFullBody ? `
+            <div class="hint-banner">
+              <span>当前显示前段预览（原文共 ${fmtNum(cur.body_char_len || 0)} 字，已归档于本地 Blob 存储）。</span>
+              <button class="pill sm outline" data-action="load-full-text" data-event-id="${esc(cur.id)}">${fullLoading[cur.id] ? "加载中…" : "加载完整原文"}</button>
             </div>
           ` : ""}
           ${bodySurfaceHtml}
           ${voiceSpans.length > 1 ? `
             <div class="list" style="margin-bottom:0;">
               <div class="list-pad">
-                <div style="font-size:12px;font-weight:650;margin-bottom:8px;color:var(--muted);">逐句时间轴（共 ${voiceSpans.length} 句）</div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+                  <div style="font-size:12px;font-weight:650;color:var(--muted);">逐句时间轴（${showAllSpans ? `全部 ${voiceSpans.length}` : `显示前 ${visibleSpans.length} / 共 ${voiceSpans.length}`} 句）</div>
+                  ${!showAllSpans && voiceSpans.length > 80 ? `<button class="pill sm outline" data-action="expand-voice-spans" data-event-id="${esc(cur.id)}">展开全部 ${voiceSpans.length} 句</button>` : ""}
+                </div>
                 <div style="display:flex;flex-direction:column;gap:6px;">
-                  ${voiceSpans.slice(0, 80).map(sp => `
+                  ${visibleSpans.map(sp => `
                     <div style="display:flex;gap:10px;font-size:12.5px;line-height:1.55;">
                       <span class="mono" style="color:var(--muted);flex:none;font-size:11px;padding-top:2px;">${esc(_fmtSpanTime(sp.start || sp.start_s || 0))}</span>
                       <span>${esc(sp.text || "")}</span>
@@ -2576,11 +2746,19 @@ function renderRawStreamPluginWorkspace(ch) {
       </div>
       <div class="detail-foot">
         <span class="mono" style="font-size:10.5px;color:var(--faint);">evidence_id: ${esc(cur.id)} · source: ${esc(cur.source)}</span>
-        <button class="pill sm outline" onclick="copyRawStreamEventForAgent('${esc(cur.id)}')">复制给 Agent</button>
+        <button class="pill sm outline" data-action="copy-raw-agent" data-event-id="${esc(cur.id)}">复制给 Agent</button>
       </div>
     `;
   } else {
-    rightHtml = `
+    const hasRawFilters = Boolean(
+      (STATE.rawStreamQuery || "").trim()
+      || (STATE.rawStreamKind && STATE.rawStreamKind !== "all")
+      || (STATE.rawStreamSub && STATE.rawStreamSub !== "all")
+      || (STATE.rawStreamPrivacy && STATE.rawStreamPrivacy !== "all")
+    );
+    rightHtml = hasRawFilters
+      ? `<div class="detail-scroll"><div class="empty" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配记录</strong>尝试清空搜索词或切换分类/隐私边界。<div style="margin-top:12px;"><button class="pill sm outline" data-action="clear-raw-filters" data-source="${esc(ch.source)}">清空筛选条件</button></div></div></div>`
+      : `
       <div class="detail-scroll">
         <div class="list" style="max-width:600px;margin:28px auto;">
           <div class="list-pad" style="padding:26px 24px;display:flex;flex-direction:column;gap:12px;">
@@ -2622,11 +2800,11 @@ function renderRawStreamPluginWorkspace(ch) {
             }
 
             return `
-              <div class="mid-item ${on ? "on" : ""}" style="flex-direction:column;align-items:flex-start;gap:4px;" onclick="STATE.rawStreamSelectedId='${esc(it.id)}'; STATE.showChatConfig=false; renderChannels();">
+              <div class="mid-item ${on ? "on" : ""}" role="button" tabindex="0" style="flex-direction:column;align-items:flex-start;gap:4px;" data-action="select-raw-item" data-event-id="${esc(it.id)}">
                 <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
                   <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.title)}</span>
                   <div style="display:flex;align-items:center;gap:5px;flex:none;">
-                    ${it.source === "clipboard" ? `<button class="mid-copy-btn" onclick="event.stopPropagation(); copyRawStreamBodyOnly('${esc(it.id)}')">复制</button>` : ""}
+                    ${it.source === "clipboard" ? `<button class="mid-copy-btn" data-action="copy-raw-body" data-event-id="${esc(it.id)}">复制</button>` : ""}
                     <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
                   </div>
                 </div>
@@ -2637,7 +2815,7 @@ function renderRawStreamPluginWorkspace(ch) {
                 </div>
               </div>`;
           }).join("")
-        : `<div class="empty" style="padding:36px 16px;"><strong>暂无匹配记录</strong>点击上方「同步」拉取或切换筛选条件。</div>`);
+        : `<div class="empty" style="padding:36px 16px;"><strong>暂无匹配记录</strong>点击上方「同步」拉取或清空筛选条件。<div style="margin-top:8px;"><button class="pill sm outline" data-action="clear-raw-filters" data-source="${esc(ch.source)}">清空筛选</button></div></div>`);
 
   const showKindPills = kindKeys.length > 1;
   const showSubPills = !showKindPills && subKeys.length > 1;
@@ -2656,7 +2834,7 @@ function renderRawStreamPluginWorkspace(ch) {
               ${ds.configured ? `<span class="dot ${ds.running ? "ok" : "amber"}" title="${ds.running ? "守护进程运行中" : "守护进程未启动"}"></span>` : ""}
             </div>
             <div style="display:flex;align-items:center;gap:5px;flex:none;">
-              ${ch.source === "voice" ? `<button class="pill sm outline" onclick="document.getElementById('voiceQuickUploadInput')?.click()">+ 导入</button><input id="voiceQuickUploadInput" type="file" accept=".m4a,.mp3,.wav,.ogg,.aac,.flac,.txt,.md,.json,.srt,.vtt" style="display:none;" onchange="uploadVoiceRecording(this)" />` : ""}
+              ${ch.source === "voice" ? `<button class="pill sm outline" onclick="document.getElementById('voiceQuickUploadInput')?.click()">+ 导入</button><input id="voiceQuickUploadInput" type="file" accept=".m4a,.wav,.mp3,.caf,.ogg,.opus,.txt,.md" style="display:none;" onchange="uploadVoiceFile(this)" />` : ""}
               <button class="pill sm outline ${STATE.showChatConfig ? "selected" : ""}" onclick="STATE.showChatConfig=!STATE.showChatConfig; renderChannels();">设置</button>
               ${syncBtnHtml}
             </div>
@@ -2676,8 +2854,8 @@ function renderRawStreamPluginWorkspace(ch) {
           ` : ""}
           ${showSubPills ? `
             <div style="display:flex;gap:5px;flex-wrap:wrap;">
-              <button class="chip ${STATE.rawStreamSub === "all" ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamSub('${esc(ch.source)}', 'all')">全部</button>
-              ${subKeys.slice(0, 8).map(k => `<button class="chip ${STATE.rawStreamSub === k ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamSub('${esc(ch.source)}', '${esc(k)}')">${esc(_subFacetLabel(k))} ${fmtCompact(bySub[k])}</button>`).join("")}
+              <button class="chip ${STATE.rawStreamSub === "all" ? "accent" : ""}" style="cursor:pointer;" data-action="filter-sub" data-source="${esc(ch.source)}" data-sub="all">全部</button>
+              ${subKeys.slice(0, 8).map(k => `<button class="chip ${STATE.rawStreamSub === k ? "accent" : ""}" style="cursor:pointer;" data-action="filter-sub" data-source="${esc(ch.source)}" data-sub="${esc(k)}">${esc(_subFacetLabel(k))} ${fmtCompact(bySub[k])}</button>`).join("")}
             </div>
           ` : ""}
         </div>

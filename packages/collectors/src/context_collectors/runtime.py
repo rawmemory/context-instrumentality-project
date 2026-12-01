@@ -611,6 +611,21 @@ def run_collector(
     return report
 
 
+def is_privacy_paused(data_dir: Path) -> bool:
+    """Return True when Raw Memory privacy pause is currently active via `<data_dir>/privacy_pause.json`."""
+    pause_path = Path(data_dir).expanduser() / "privacy_pause.json"
+    if not pause_path.is_file():
+        return False
+    try:
+        raw = json.loads(pause_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return False
+        until_ms = int(raw.get("paused_until_ms") or 0)
+        return until_ms > now_ms()
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def watch_collectors(
     collectors: list[Collector],
     sink: HubSink,
@@ -621,6 +636,7 @@ def watch_collectors(
     on_tick: Any = None,
     fast_tick_fn: Any = None,
     fast_interval_seconds: float = 3.0,
+    pause_check: Any = None,
 ) -> list[list[SyncReport]]:
     """Run collectors in a resilient daemon loop with clean SIGINT/SIGTERM handling."""
     stop = False
@@ -643,7 +659,22 @@ def watch_collectors(
     fast_step = max(1.0, fast_interval_seconds)
     try:
         while not stop:
-            tick_reports = [run_collector(col, sink, checkpoints) for col in collectors]
+            paused = False
+            if pause_check is not None:
+                with suppress(Exception):
+                    paused = bool(pause_check())
+            if paused:
+                tick_reports = [
+                    SyncReport(
+                        collector=col.name,
+                        source=col.source,
+                        status="skipped",
+                        message="privacy_pause_active",
+                    )
+                    for col in collectors
+                ]
+            else:
+                tick_reports = [run_collector(col, sink, checkpoints) for col in collectors]
             history.append(tick_reports)
             ticks += 1
             if on_tick is not None:
@@ -656,8 +687,13 @@ def watch_collectors(
             while not stop and time.monotonic() < deadline:
                 cur_mono = time.monotonic()
                 if fast_tick_fn is not None and cur_mono >= next_fast:
-                    with suppress(Exception):
-                        fast_tick_fn()
+                    fast_paused = False
+                    if pause_check is not None:
+                        with suppress(Exception):
+                            fast_paused = bool(pause_check())
+                    if not fast_paused:
+                        with suppress(Exception):
+                            fast_tick_fn()
                     next_fast = time.monotonic() + fast_step
                 time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
     finally:

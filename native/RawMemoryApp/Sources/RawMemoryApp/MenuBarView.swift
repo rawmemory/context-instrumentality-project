@@ -53,6 +53,9 @@ struct MenuBarView: View {
                 Button {
                     openWindow(id: "workbench")
                     NSApp.activate(ignoringOtherApps: true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        NotificationCenter.default.post(name: .rawMemoryNavigateRoute, object: "plugins")
+                    }
                 } label: {
                     Label("连接器市场", systemImage: "puzzlepiece.extension")
                         .frame(maxWidth: .infinity)
@@ -277,6 +280,14 @@ struct PermissionsWindowView: View {
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
             state.refreshPermissions()
+        }
+        .onDisappear {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                let hasVisible = NSApp.windows.contains { $0.isVisible && $0.level == .normal && !$0.title.isEmpty }
+                if !hasVisible {
+                    NSApp.setActivationPolicy(.accessory)
+                }
+            }
         }
     }
 }

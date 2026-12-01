@@ -3,6 +3,7 @@ import SwiftUI
 
 extension Notification.Name {
     static let rawMemoryReloadWorkbench = Notification.Name("app.rawmemory.reloadWorkbench")
+    static let rawMemoryNavigateRoute = Notification.Name("app.rawmemory.navigateRoute")
 }
 
 @MainActor

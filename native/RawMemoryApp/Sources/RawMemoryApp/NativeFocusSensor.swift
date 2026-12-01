@@ -3,6 +3,8 @@ import ApplicationServices
 import Foundation
 
 /// 0ms Event-Driven Focus for Agent sensor powered by `NSWorkspace.didActivateApplicationNotification`.
+/// Includes privacy-pause segment truncation and a disk-backed offline spool queue so transient
+/// backend disconnects or app shutdown never drop focus intervals.
 final class NativeFocusSensor {
     private let engine: EngineManager
     private let isPaused: () -> Bool
@@ -14,6 +16,12 @@ final class NativeFocusSensor {
     private var activeBundleID: String = ""
     private var activeWindowTitle: String = ""
     private var sessionStartMs: Int64 = 0
+    private var pendingQueue: [[String: Any]] = []
+    private var isDrainingQueue: Bool = false
+
+    private var spoolFileURL: URL {
+        engine.dataDir.appendingPathComponent("logs/focus_pending_queue.json")
+    }
 
     private static let blockedAppTokens = [
         "1password", "bitwarden", "keychain", "keepass", "passwords",
@@ -34,11 +42,12 @@ final class NativeFocusSensor {
         self.engine = engine
         self.isPaused = isPaused
         self.onEventsIngested = onEventsIngested
+        loadSpoolFromDisk()
     }
 
     func start() {
         stop()
-        if let front = NSWorkspace.shared.frontmostApplication {
+        if !isPaused(), let front = NSWorkspace.shared.frontmostApplication {
             handleActivation(front)
         }
         observer = NSWorkspace.shared.notificationCenter.addObserver(
@@ -53,6 +62,24 @@ final class NativeFocusSensor {
         sliceTimer = Timer.scheduledTimer(withTimeInterval: 300.0, repeats: true) { [weak self] _ in
             self?.flushCurrentSession(keepOpen: true)
         }
+        drainPendingQueueAsync()
+    }
+
+    /// Immediately truncate active tracking when entering privacy pause, and reset start time on resume
+    /// so paused intervals are never folded into post-resume focus time.
+    func onPrivacyPauseChanged(paused: Bool) {
+        if paused {
+            flushCurrentSession(keepOpen: false, allowWhilePaused: true)
+            sessionStartMs = 0
+        } else {
+            if let front = NSWorkspace.shared.frontmostApplication {
+                activeAppName = front.localizedName ?? ""
+                activeBundleID = front.bundleIdentifier ?? ""
+                activeWindowTitle = frontWindowTitle(pid: front.processIdentifier)
+                sessionStartMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            }
+            drainPendingQueueAsync()
+        }
     }
 
     func stop() {
@@ -62,11 +89,19 @@ final class NativeFocusSensor {
         }
         sliceTimer?.invalidate()
         sliceTimer = nil
-        flushCurrentSession(keepOpen: false)
+        if let evt = buildCurrentSessionEvent(keepOpen: false, allowWhilePaused: false) {
+            enqueueEvent(evt)
+        }
+        saveSpoolToDisk()
     }
 
     private func handleActivation(_ app: NSRunningApplication) {
         flushCurrentSession(keepOpen: false)
+
+        if isPaused() {
+            sessionStartMs = 0
+            return
+        }
 
         let name = app.localizedName ?? ""
         let bundle = app.bundleIdentifier ?? ""
@@ -91,19 +126,26 @@ final class NativeFocusSensor {
         return (titleRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    private func flushCurrentSession(keepOpen: Bool) {
-        guard !isPaused(), !activeAppName.isEmpty, sessionStartMs > 0 else { return }
+    private func buildCurrentSessionEvent(keepOpen: Bool, allowWhilePaused: Bool) -> [String: Any]? {
+        if !allowWhilePaused && isPaused() {
+            sessionStartMs = 0
+            return nil
+        }
+        guard !activeAppName.isEmpty, sessionStartMs > 0 else { return nil }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         let dwellMs = nowMs - sessionStartMs
-        guard dwellMs >= 10_000 else { return } // Ignore <10s rapid Cmd-Tab flickers
+        guard dwellMs >= 10_000 else {
+            if !keepOpen { sessionStartMs = 0 }
+            return nil
+        }
 
         let appLow = "\(activeAppName) \(activeBundleID)".lowercased()
         let titleLow = activeWindowTitle.lowercased()
         if Self.blockedAppTokens.contains(where: { appLow.contains($0) })
             || Self.blockedTitleTokens.contains(where: { titleLow.contains($0) })
         {
-            if keepOpen { sessionStartMs = nowMs }
-            return
+            sessionStartMs = keepOpen ? nowMs : 0
+            return nil
         }
 
         let isLocalOnly = Self.localOnlyApps.contains(where: { appLow.contains($0) })
@@ -143,17 +185,76 @@ final class NativeFocusSensor {
             ],
         ]
 
-        if keepOpen {
-            sessionStartMs = nowMs
-        } else {
-            sessionStartMs = 0
-        }
+        sessionStartMs = keepOpen ? nowMs : 0
+        return event
+    }
 
-        Task { [engine, onEventsIngested] in
-            let created = await engine.ingestBatch([event])
-            if created > 0 {
-                await MainActor.run { onEventsIngested(created) }
+    private func flushCurrentSession(keepOpen: Bool, allowWhilePaused: Bool = false) {
+        if let evt = buildCurrentSessionEvent(keepOpen: keepOpen, allowWhilePaused: allowWhilePaused) {
+            enqueueEvent(evt)
+            saveSpoolToDisk()
+            drainPendingQueueAsync()
+        } else if !isPaused() && !pendingQueue.isEmpty {
+            drainPendingQueueAsync()
+        }
+    }
+
+    private func enqueueEvent(_ evt: [String: Any]) {
+        pendingQueue.append(evt)
+        if pendingQueue.count > 200 {
+            pendingQueue.removeFirst(pendingQueue.count - 200)
+        }
+    }
+
+    private func drainPendingQueueAsync() {
+        guard !isDrainingQueue, !pendingQueue.isEmpty else { return }
+        isDrainingQueue = true
+        let batch = pendingQueue
+        let batchCount = batch.count
+        let eng = engine
+        let onIngested = onEventsIngested
+        Task { [weak self] in
+            let stats = await eng.ingestBatchWithStats(batch, chunkSize: 50)
+            await self?.finishDrain(batchCount: batchCount, stats: stats, onIngested: onIngested)
+        }
+    }
+
+    @MainActor
+    private func finishDrain(
+        batchCount: Int,
+        stats: BatchIngestStats,
+        onIngested: @escaping @MainActor (Int) -> Void
+    ) {
+        isDrainingQueue = false
+        if stats.ok {
+            if pendingQueue.count >= batchCount {
+                pendingQueue.removeFirst(batchCount)
+            } else {
+                pendingQueue.removeAll()
+            }
+            saveSpoolToDisk()
+            if stats.created > 0 {
+                onIngested(stats.created)
             }
         }
+    }
+
+    private func loadSpoolFromDisk() {
+        guard FileManager.default.fileExists(atPath: spoolFileURL.path),
+              let data = try? Data(contentsOf: spoolFileURL),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+        else { return }
+        pendingQueue = Array(arr.suffix(200))
+    }
+
+    private func saveSpoolToDisk() {
+        let dir = spoolFileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if pendingQueue.isEmpty {
+            try? FileManager.default.removeItem(at: spoolFileURL)
+            return
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: pendingQueue) else { return }
+        try? data.write(to: spoolFileURL, options: .atomic)
     }
 }

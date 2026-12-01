@@ -16,6 +16,7 @@ struct EngineHealth {
     let ok: Bool
     let hostMode: String
     let pid: Int?
+    let service: String
 }
 
 struct BatchIngestStats {
@@ -27,13 +28,17 @@ struct BatchIngestStats {
 final class EngineManager {
     static let workbenchAgentLabel = "app.rawmemory.workbench"
     static let collectorsAgentLabel = "app.rawmemory.collectors"
-    static let defaultWatchCollectors = "browser,clipcontext,window"
+    /// NativeFocusSensor exclusively captures macOS foreground focus when RawMemoryApp owns collectors,
+    /// avoiding double-counting with the Python window collector.
+    static let defaultWatchCollectors = "browser,clipcontext"
+    private static let maxLogBytes: UInt64 = 5 * 1024 * 1024
 
     let dataDir: URL
     let port: Int
     private var workbenchProcess: Process?
     private var collectorProcess: Process?
     private let session: URLSession
+    private var isBootingEngine: Bool = false
     private(set) var hostMode: String = "unknown"
 
     var baseURL: URL {
@@ -42,6 +47,10 @@ final class EngineManager {
 
     var isAppOwned: Bool {
         (workbenchProcess?.isRunning == true) || hostMode == "app-owned"
+    }
+
+    var isCollectorsRunning: Bool {
+        collectorProcess?.isRunning == true
     }
 
     init(dataDir: URL? = nil, port: Int = 8765) {
@@ -79,16 +88,23 @@ final class EngineManager {
         let url = baseURL.appendingPathComponent("api/v2/health")
         do {
             let (data, resp) = try await session.data(from: url)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
-                return EngineHealth(ok: false, hostMode: "offline", pid: nil)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["status"] as? String) == "ok"
+            else {
+                return EngineHealth(ok: false, hostMode: "offline", pid: nil, service: "")
             }
-            let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            let service = (obj["service"] as? String) ?? ""
+            // Reject unrelated local servers returning 200 on :8765
+            if !service.isEmpty && service != "raw-memory-workbench" {
+                return EngineHealth(ok: false, hostMode: "conflict", pid: nil, service: service)
+            }
             let mode = (obj["engine_host_mode"] as? String) ?? "standalone"
             let pid = obj["pid"] as? Int
             self.hostMode = mode
-            return EngineHealth(ok: true, hostMode: mode, pid: pid)
+            return EngineHealth(ok: true, hostMode: mode, pid: pid, service: service)
         } catch {
-            return EngineHealth(ok: false, hostMode: "offline", pid: nil)
+            return EngineHealth(ok: false, hostMode: "offline", pid: nil, service: "")
         }
     }
 
@@ -99,6 +115,12 @@ final class EngineManager {
     /// Ensure Workbench (:8765) is running and preferably owned by RawMemoryApp so macOS TCC
     /// attributes all child process & plugin permissions to "Raw Memory" rather than "python3.12".
     func ensureRunning(preferAppOwned: Bool = true) async -> Bool {
+        if isBootingEngine {
+            return await waitForHealth()
+        }
+        isBootingEngine = true
+        defer { isBootingEngine = false }
+
         let initial = await fetchHealth()
         if initial.ok {
             if workbenchProcess?.isRunning == true || initial.hostMode == "app-owned" {
@@ -113,7 +135,7 @@ final class EngineManager {
                await isLaunchAgentLoaded(Self.workbenchAgentLabel)
             {
                 await bootoutLaunchAgent(Self.workbenchAgentLabel)
-                let released = await waitUntilPortReleased(maxAttempts: 20)
+                let released = await waitUntilPortReleased(maxAttempts: 24)
                 if !released {
                     hostMode = initial.hostMode
                     return true
@@ -153,9 +175,28 @@ final class EngineManager {
         }
         if await isLaunchAgentLoaded(Self.collectorsAgentLabel) {
             await bootoutLaunchAgent(Self.collectorsAgentLabel)
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            for _ in 0..<10 {
+                if !(await isLaunchAgentLoaded(Self.collectorsAgentLabel)) { break }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
         }
         _ = spawnOwnedCollectors(bin: bin)
+    }
+
+    func isConnectorEnabled(_ sourceNamespace: String) async -> Bool {
+        let url = baseURL.appendingPathComponent("api/plugins")
+        do {
+            let (data, resp) = try await session.data(from: url)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let plugins = obj["plugins"] as? [[String: Any]]
+            else { return false }
+            return plugins.contains {
+                ($0["source_namespace"] as? String) == sourceNamespace && (($0["enabled"] as? Bool) ?? false)
+            }
+        } catch {
+            return false
+        }
     }
 
     /// Restart the app-owned Workbench (e.g. after upgrading the local Python wheel).
@@ -203,6 +244,15 @@ final class EngineManager {
         let logDir = dataDir.appendingPathComponent("logs")
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
         let logURL = logDir.appendingPathComponent(filename)
+        // Rotate logs exceeding 5 MB so disk usage stays bounded
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: logURL.path),
+           let sz = attrs[.size] as? UInt64,
+           sz >= Self.maxLogBytes
+        {
+            let rotated = logDir.appendingPathComponent("\(filename).1")
+            try? FileManager.default.removeItem(at: rotated)
+            try? FileManager.default.moveItem(at: logURL, to: rotated)
+        }
         if !FileManager.default.fileExists(atPath: logURL.path) {
             FileManager.default.createFile(atPath: logURL.path, contents: nil)
         }
@@ -231,7 +281,6 @@ final class EngineManager {
         do {
             try proc.run()
             self.workbenchProcess = proc
-            // Child process inherited the descriptors; close parent copies cleanly.
             try? outFH?.close()
             try? errFH?.close()
             return true
@@ -329,6 +378,10 @@ final class EngineManager {
         }
         if proc.isRunning {
             kill(proc.processIdentifier, SIGKILL)
+            let killDeadline = Date().addingTimeInterval(0.6)
+            while proc.isRunning && Date() < killDeadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
         }
     }
 

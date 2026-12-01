@@ -45,16 +45,17 @@ function renderVault() {
   const recs = v.records || [];
   const showForm = STATE.showVaultForm || recs.length === 0;
 
+  const SAFE_PREVIEW_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"]);
   const recRows = recs.map(r => {
     const atts = (r.attachments || []).map(a => {
-      const url = `/api/vault/attachment/${encodeURIComponent(a.id)}`;
-      const isImg = String(a.mime_type || "").startsWith("image/");
-      const isPdf = String(a.mime_type || "") === "application/pdf";
+      const dlUrl = `/api/vault/attachment/${encodeURIComponent(a.id)}`;
+      const mime = String(a.mime_type || "").split(";")[0].trim().toLowerCase();
       const kb = Math.max(1, Math.round(a.byte_size / 1024));
-      if (isImg || isPdf) {
-        return `<button class="chip accent" style="cursor:pointer;" onclick="openPreviewModal(${esc(JSON.stringify(url))}, ${esc(JSON.stringify(a.filename))}, ${esc(JSON.stringify(a.mime_type))})">${esc(a.filename)} · ${kb}KB</button>`;
+      if (SAFE_PREVIEW_MIMES.has(mime)) {
+        const previewUrl = `${dlUrl}?preview=1`;
+        return `<button class="chip accent" style="cursor:pointer;" onclick="openPreviewModal(${esc(JSON.stringify(previewUrl))}, ${esc(JSON.stringify(a.filename))}, ${esc(JSON.stringify(mime))}, ${esc(JSON.stringify(dlUrl))})">${esc(a.filename)} · ${kb}KB</button>`;
       }
-      return `<a href="${url}" target="_blank" class="chip accent" style="text-decoration:none;">${esc(a.filename)} · ${kb}KB</a>`;
+      return `<a href="${dlUrl}" download="${esc(a.filename)}" class="chip accent" style="text-decoration:none;">⬇ ${esc(a.filename)} · ${kb}KB</a>`;
     }).join("");
     return `<div class="row">
       <div class="row-ic accent">${channelIconSvg("vault")}</div>
@@ -106,7 +107,7 @@ function renderVault() {
 
     <div class="sec-head">
       <div class="sub-seg">
-        ${subjOpts.map(s => `<button class="${s === STATE.vaultSubject ? "on" : ""}" onclick="selectVaultSubject('${esc(s)}')">${esc(s)}</button>`).join("")}
+        ${subjOpts.map(s => `<button class="${s === STATE.vaultSubject ? "on" : ""}" data-action="select-vault-subject" data-subject="${esc(s)}">${esc(s)}</button>`).join("")}
       </div>
       <div style="display:flex;align-items:center;gap:8px;">
         <span style="font-size:12px;color:var(--muted);">明文显示</span>
@@ -241,6 +242,8 @@ async function saveVaultForm() {
 }
 
 let _COPY_BUF = [];
+let _vaultAutofillSeq = 0;
+
 function copyFieldIdx(idx, btn) {
   const val = _COPY_BUF[idx] ?? "";
   navigator.clipboard.writeText(val).then(() => {
@@ -251,14 +254,17 @@ function copyFieldIdx(idx, btn) {
   }).catch(() => showToast("浏览器阻止了剪贴板写入"));
 }
 
-function openPreviewModal(url, filename, mimeType) {
+function openPreviewModal(url, filename, mimeType, downloadUrl) {
   const modal = document.getElementById("previewModal");
   const title = document.getElementById("previewTitle");
   const link = document.getElementById("previewOpenLink");
   const body = document.getElementById("previewBody");
   if (!modal || !body) return;
   title.textContent = filename || "加密附件预览";
-  link.href = url;
+  if (link) {
+    link.href = downloadUrl || url;
+    link.setAttribute("download", filename || "attachment");
+  }
   if (String(mimeType || "").startsWith("image/")) {
     body.innerHTML = `<img src="${esc(url)}" alt="${esc(filename)}" />`;
   } else {
@@ -279,7 +285,13 @@ document.addEventListener("keydown", e => { if (e.key === "Escape") closePreview
 async function loadAutofillPreview() {
   const box = document.getElementById("autofillView");
   if (!box || !STATE.vault?.unlocked) return;
-  const res = await fetch(`/api/vault/autofill/${encodeURIComponent(STATE.vaultSubject)}?masked=${STATE.vaultMasked}`).then(r => r.json());
+  const reqSeq = ++_vaultAutofillSeq;
+  const subj = STATE.vaultSubject;
+  const masked = Boolean(STATE.vaultMasked);
+  const res = await fetch(`/api/vault/autofill/${encodeURIComponent(subj)}?masked=${masked}`).then(r => r.json());
+  if (reqSeq !== _vaultAutofillSeq || !STATE.vault?.unlocked || STATE.vaultSubject !== subj || Boolean(STATE.vaultMasked) !== masked) {
+    return;
+  }
   const fieldLabels = {
     full_name: "姓名",
     legal_name_en: "英文法定名",
@@ -350,9 +362,16 @@ async function vaultAuth(mode) {
 }
 
 async function vaultLock() {
-  await fetch("/api/vault/lock", { method: "POST" });
+  _vaultAutofillSeq += 1;
+  _COPY_BUF = [];
+  STATE.vaultMasked = true;
+  closePreviewModal();
+  const box = document.getElementById("autofillView");
+  if (box) box.innerHTML = "";
+  const r = await fetch("/api/vault/lock", { method: "POST" });
+  if (!r.ok) { showToast("锁定请求失败，请重试"); return; }
   await loadVault();
-  showToast("资料库已锁定");
+  showToast("资料库已锁定并清空本页明文缓存");
 }
 
 async function uploadVaultAtt(recordId, input) {

@@ -39,6 +39,7 @@ from .runtime import (
     HubCheckpointStore,
     HubSink,
     StandaloneCheckpointStore,
+    is_privacy_paused,
     run_collector,
     watch_collectors,
 )
@@ -404,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
             interval_seconds=args.interval,
             max_ticks=args.max_ticks,
             on_tick=_on_tick,
+            pause_check=lambda: is_privacy_paused(resolved_data_dir),
         )
         return 0
 

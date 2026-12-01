@@ -6,10 +6,13 @@ struct CalendarSyncResult {
     let status: String
     let calendarCount: Int
     let reminderCount: Int
+    let calendarTruncated: Int
+    let reminderTruncated: Int
     let created: Int
     let existing: Int
     let calendarAuthorized: Bool
     let remindersAuthorized: Bool
+    let privacyTier: String
     let note: String
 
     func toDictionary() -> [String: Any] {
@@ -18,28 +21,40 @@ struct CalendarSyncResult {
             "status": status,
             "calendarCount": calendarCount,
             "reminderCount": reminderCount,
+            "calendarTruncated": calendarTruncated,
+            "reminderTruncated": reminderTruncated,
             "created": created,
             "existing": existing,
             "calendarAuthorized": calendarAuthorized,
             "remindersAuthorized": remindersAuthorized,
+            "privacyTier": privacyTier,
             "note": note,
         ]
     }
 }
 
 /// Strictly read-only native macOS EventKit collector for Apple Calendar & Reminders (`calendar.local`).
-/// Runs inside `Raw Memory.app` so macOS TCC attributes permission prompts to "Raw Memory" instead of python/osascript,
-/// and avoids AppleScript/JXA timeouts completely.
+/// Defaults to `local_only` so OS read permission never silently grants Agent visibility.
 final class NativeCalendarSensor {
+    private static let maxCalendarEvents = 500
+    private static let maxReminders = 250
+
     private let engine: EngineManager
+    private let isPaused: () -> Bool
     private let store = EKEventStore()
     private let isoFormatter: ISO8601DateFormatter
+    private let localDateFormatter: DateFormatter
 
-    init(engine: EngineManager) {
+    init(engine: EngineManager, isPaused: @escaping () -> Bool = { false }) {
         self.engine = engine
+        self.isPaused = isPaused
         let fmt = ISO8601DateFormatter()
         fmt.formatOptions = [.withInternetDateTime]
         self.isoFormatter = fmt
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        df.timeZone = TimeZone.current
+        self.localDateFormatter = df
     }
 
     func requestCalendarAccess(promptIfNeeded: Bool) async -> Bool {
@@ -84,10 +99,34 @@ final class NativeCalendarSensor {
         daysBack: Int = 30,
         daysAhead: Int = 14,
         includeReminders: Bool = true,
-        promptIfNeeded: Bool = true
+        promptIfNeeded: Bool = true,
+        defaultPrivacyTier: String = "local_only"
     ) async -> CalendarSyncResult {
+        let effectiveTier = (defaultPrivacyTier == "shareable") ? "shareable" : "local_only"
+        let calStatusNow = PermissionsManager.isAuthorized(EKEventStore.authorizationStatus(for: .event))
+        let remStatusNow = PermissionsManager.isAuthorized(EKEventStore.authorizationStatus(for: .reminder))
+
+        if isPaused() {
+            return CalendarSyncResult(
+                ok: false,
+                status: "privacy_paused",
+                calendarCount: 0,
+                reminderCount: 0,
+                calendarTruncated: 0,
+                reminderTruncated: 0,
+                created: 0,
+                existing: 0,
+                calendarAuthorized: calStatusNow,
+                remindersAuthorized: remStatusNow,
+                privacyTier: effectiveTier,
+                note: "当前处于隐私暂停期间，已跳过日历与提醒同步"
+            )
+        }
+
         let calOK = await requestCalendarAccess(promptIfNeeded: promptIfNeeded)
-        let remOK = includeReminders ? await requestRemindersAccess(promptIfNeeded: promptIfNeeded) : PermissionsManager.isAuthorized(EKEventStore.authorizationStatus(for: .reminder))
+        let remOK = includeReminders
+            ? await requestRemindersAccess(promptIfNeeded: promptIfNeeded)
+            : PermissionsManager.isAuthorized(EKEventStore.authorizationStatus(for: .reminder))
 
         if !calOK && !(includeReminders && remOK) {
             let calState = PermissionsManager.authStateLabel(EKEventStore.authorizationStatus(for: .event))
@@ -102,27 +141,38 @@ final class NativeCalendarSensor {
                 status: "permission_denied",
                 calendarCount: 0,
                 reminderCount: 0,
+                calendarTruncated: 0,
+                reminderTruncated: 0,
                 created: 0,
                 existing: 0,
                 calendarAuthorized: calOK,
                 remindersAuthorized: remOK,
+                privacyTier: effectiveTier,
                 note: hint
             )
         }
 
         var rawEvents: [[String: Any]] = []
         var calCount = 0
+        var calTruncated = 0
         var remCount = 0
+        var remTruncated = 0
 
         if calOK {
-            let calPayloads = fetchCalendarEvents(daysBack: daysBack, daysAhead: daysAhead)
+            let (calPayloads, trunc) = fetchCalendarEvents(
+                daysBack: daysBack,
+                daysAhead: daysAhead,
+                privacyTier: effectiveTier
+            )
             calCount = calPayloads.count
+            calTruncated = trunc
             rawEvents.append(contentsOf: calPayloads)
         }
 
         if includeReminders && remOK {
-            let remPayloads = await fetchIncompleteReminders()
+            let (remPayloads, trunc) = await fetchIncompleteReminders(privacyTier: effectiveTier)
             remCount = remPayloads.count
+            remTruncated = trunc
             rawEvents.append(contentsOf: remPayloads)
         }
 
@@ -133,10 +183,13 @@ final class NativeCalendarSensor {
                 status: "ok",
                 calendarCount: calCount,
                 reminderCount: remCount,
+                calendarTruncated: calTruncated,
+                reminderTruncated: remTruncated,
                 created: 0,
                 existing: 0,
                 calendarAuthorized: calOK,
                 remindersAuthorized: remOK,
+                privacyTier: effectiveTier,
                 note: note
             )
         }
@@ -148,29 +201,40 @@ final class NativeCalendarSensor {
                 status: "engine_error",
                 calendarCount: calCount,
                 reminderCount: remCount,
+                calendarTruncated: calTruncated,
+                reminderTruncated: remTruncated,
                 created: ingest.created,
                 existing: ingest.existing,
                 calendarAuthorized: calOK,
                 remindersAuthorized: remOK,
+                privacyTier: effectiveTier,
                 note: "已读取 \(calCount) 条日程 / \(remCount) 条提醒，但写入本地引擎失败（请确认 :\(engine.port) 在线）"
             )
         }
 
-        let note = "原生 EventKit 同步完成 · 读取 \(calCount) 条日程、\(remCount) 条提醒（新增 \(ingest.created) 条，已有 \(ingest.existing) 条）"
+        var truncParts: [String] = []
+        if calTruncated > 0 { truncParts.append("日程超上限略过 \(calTruncated) 条") }
+        if remTruncated > 0 { truncParts.append("提醒超上限略过 \(remTruncated) 条") }
+        let truncSuffix = truncParts.isEmpty ? "" : "（\(truncParts.joined(separator: "，"))）"
+        let tierNote = effectiveTier == "local_only" ? " · 默认仅本机私密" : ""
+        let note = "原生 EventKit 同步完成 · 读取 \(calCount) 条日程、\(remCount) 条提醒（新增 \(ingest.created) 条，已有 \(ingest.existing) 条）\(tierNote)\(truncSuffix)"
         return CalendarSyncResult(
             ok: true,
             status: "ok",
             calendarCount: calCount,
             reminderCount: remCount,
+            calendarTruncated: calTruncated,
+            reminderTruncated: remTruncated,
             created: ingest.created,
             existing: ingest.existing,
             calendarAuthorized: calOK,
             remindersAuthorized: remOK,
+            privacyTier: effectiveTier,
             note: note
         )
     }
 
-    private func fetchCalendarEvents(daysBack: Int, daysAhead: Int) -> [[String: Any]] {
+    private func fetchCalendarEvents(daysBack: Int, daysAhead: Int, privacyTier: String) -> ([[String: Any]], Int) {
         let clampedBack = max(1, min(365, daysBack))
         let clampedAhead = max(1, min(180, daysAhead))
         let now = Date()
@@ -180,11 +244,12 @@ final class NativeCalendarSensor {
             ?? now.addingTimeInterval(TimeInterval(clampedAhead) * 86400.0)
 
         let predicate = store.predicateForEvents(withStart: startDate, end: endDate, calendars: nil)
-        let matched = store.events(matching: predicate)
-            .sorted { $0.startDate > $1.startDate }
-            .prefix(500)
+        let sorted = store.events(matching: predicate).sorted { $0.startDate > $1.startDate }
+        let truncated = max(0, sorted.count - Self.maxCalendarEvents)
+        let matched = sorted.prefix(Self.maxCalendarEvents)
 
         let deviceID = EngineManager.defaultDeviceID()
+        let tzID = TimeZone.current.identifier
         var out: [[String: Any]] = []
         out.reserveCapacity(matched.count)
 
@@ -221,6 +286,19 @@ final class NativeCalendarSensor {
                 prov["locator"] = urlStr
             }
 
+            var ctx: [String: Any] = [
+                "calendar": calName,
+                "location": loc,
+                "all_day": ev.isAllDay,
+                "time_zone": ev.timeZone?.identifier ?? tzID,
+                "status": eventStatusString(ev.status),
+                "backend": "macos_native_eventkit",
+            ]
+            if ev.isAllDay {
+                ctx["start_local_date"] = localDateFormatter.string(from: ev.startDate)
+                ctx["end_local_date"] = localDateFormatter.string(from: ev.endDate)
+            }
+
             let payload: [String: Any] = [
                 "source": "calendar.local",
                 "kind": "calendar_event",
@@ -234,24 +312,18 @@ final class NativeCalendarSensor {
                     "text": lines.joined(separator: "\n\n"),
                     "tags": ["calendar", calName],
                 ],
-                "context": [
-                    "calendar": calName,
-                    "location": loc,
-                    "all_day": ev.isAllDay,
-                    "status": eventStatusString(ev.status),
-                    "backend": "macos_native_eventkit",
-                ],
+                "context": ctx,
                 "provenance": prov,
                 "privacy": [
-                    "tier": "shareable",
+                    "tier": privacyTier,
                 ],
             ]
             out.append(payload)
         }
-        return out
+        return (out, truncated)
     }
 
-    private func fetchIncompleteReminders() async -> [[String: Any]] {
+    private func fetchIncompleteReminders(privacyTier: String) async -> ([[String: Any]], Int) {
         let predicate = store.predicateForIncompleteReminders(
             withDueDateStarting: nil,
             ending: nil,
@@ -262,13 +334,14 @@ final class NativeCalendarSensor {
                 cont.resume(returning: items ?? [])
             }
         }
+        let truncated = max(0, reminders.count - Self.maxReminders)
 
         let deviceID = EngineManager.defaultDeviceID()
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         var out: [[String: Any]] = []
-        out.reserveCapacity(min(reminders.count, 250))
+        out.reserveCapacity(min(reminders.count, Self.maxReminders))
 
-        for rem in reminders.prefix(250) {
+        for rem in reminders.prefix(Self.maxReminders) {
             let name = (rem.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let body = (rem.notes ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if name.isEmpty && body.isEmpty {
@@ -308,6 +381,7 @@ final class NativeCalendarSensor {
                 "context": [
                     "list": listName,
                     "due": dueIso,
+                    "has_due_date": dueDate != nil,
                     "completed": rem.isCompleted,
                     "priority": rem.priority,
                     "backend": "macos_native_eventkit",
@@ -317,12 +391,12 @@ final class NativeCalendarSensor {
                     "source_id": "rem:\(rid)",
                 ],
                 "privacy": [
-                    "tier": "shareable",
+                    "tier": privacyTier,
                 ],
             ]
             out.append(payload)
         }
-        return out
+        return (out, truncated)
     }
 
     private func eventStatusString(_ status: EKEventStatus) -> String {

@@ -24,6 +24,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -138,6 +139,54 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
+def _pid_matches_plugin(
+    pid: int,
+    *,
+    plugin_id: str,
+    plugin_dir: Path,
+    expected_cmd: list[str] | None = None,
+) -> bool:
+    """Verify via OS process table that `pid` actually belongs to this plugin (prevents PID-reuse mis-kills)."""
+    if not _pid_is_alive(pid):
+        return False
+    if platform.system().lower() not in {"darwin", "linux"} or not shutil.which("ps"):
+        return True
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        return False
+    cmdline = (proc.stdout or "").strip()
+    if not cmdline:
+        return False
+    cmdline_low = cmdline.lower()
+    if str(plugin_dir).lower() in cmdline_low or plugin_id.lower() in cmdline_low:
+        return True
+    if expected_cmd:
+        exe_name = Path(expected_cmd[0]).name.lower()
+        exe_stem = Path(expected_cmd[0]).stem.lower()
+        # Check whether an explicit distinctive argument (e.g. script path or marker) AND executable family match
+        non_flag_args = [a for a in expected_cmd[1:] if len(a) >= 4 and not a.startswith("-")]
+        if (
+            non_flag_args
+            and any(a.lower() in cmdline_low for a in non_flag_args)
+            and (not exe_stem or exe_stem in cmdline_low or exe_name in cmdline_low or "python" in cmdline_low)
+        ):
+            return True
+        if (
+            exe_name
+            and exe_name not in {"python", "python3", "sh", "bash", "zsh", "node", "env"}
+            and exe_name in cmdline_low
+        ):
+            return True
+    return False
+
+
 def _platform_key() -> str:
     sys_name = platform.system().lower()
     if sys_name == "darwin":
@@ -165,21 +214,30 @@ class PluginManager:
             "enabled": {},
             "meta": {},
             "registries": [],
+            "_corrupt": False,
         }
         if not self.state_path.is_file():
             return default
-        obj, _ = read_json_dict_safe(self.state_path)
-        if isinstance(obj, dict):
-            return {
-                "enabled": dict(obj.get("enabled") or {}),
-                "meta": dict(obj.get("meta") or {}),
-                "registries": list(obj.get("registries") or []),
-            }
-        return default
+        obj, is_corrupt = read_json_dict_safe(self.state_path)
+        if is_corrupt or not isinstance(obj, dict):
+            return {**default, "_corrupt": True}
+        return {
+            "enabled": dict(obj.get("enabled") or {}),
+            "meta": dict(obj.get("meta") or {}),
+            "registries": list(obj.get("registries") or []),
+            "_corrupt": False,
+        }
+
+    def _is_enabled(self, plugin_id: str, state: dict[str, Any] | None = None) -> bool:
+        st = state if state is not None else self._load_state()
+        if st.get("_corrupt"):
+            return False
+        return bool(st["enabled"].get(plugin_id, False))
 
     def _save_state(self, state: dict[str, Any]) -> None:
         self._ensure_dirs()
-        atomic_write_json(self.state_path, state, mode=0o600)
+        clean = {k: v for k, v in state.items() if not k.startswith("_")}
+        atomic_write_json(self.state_path, clean, mode=0o600)
 
     def _plugin_dir(self, plugin_id: str) -> Path:
         if not PLUGIN_ID_RE.match(plugin_id):
@@ -196,12 +254,25 @@ class PluginManager:
     def resolve_config_path(self, manifest: ConnectorManifest) -> Path:
         if manifest.config_file:
             return self.root / manifest.config_file
-        return self._plugin_dir(manifest.id) / "config.json"
+        return self.root / "plugin_configs" / f"{manifest.id}.json"
+
+    def _migrate_legacy_config_if_needed(self, manifest: ConnectorManifest, pdir: Path | None = None) -> Path:
+        cfg_path = self.resolve_config_path(manifest)
+        if manifest.config_file or cfg_path.is_file():
+            return cfg_path
+        legacy_dir = pdir if pdir is not None else self._plugin_dir(manifest.id)
+        legacy_path = legacy_dir / "config.json"
+        if legacy_path.is_file():
+            raw, is_corrupt = read_json_dict_safe(legacy_path)
+            if not is_corrupt and isinstance(raw, dict):
+                cfg_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                atomic_write_json(cfg_path, raw, mode=0o600)
+        return cfg_path
 
     def get_config(self, plugin_id: str) -> dict[str, Any]:
         pdir = self._plugin_dir(plugin_id)
         manifest = self._load_manifest(pdir)
-        cfg_path = self.resolve_config_path(manifest)
+        cfg_path = self._migrate_legacy_config_if_needed(manifest, pdir)
         defaults = {f.key: f.default for f in manifest.settings_schema if f.default is not None}
         if not cfg_path.is_file():
             return defaults
@@ -213,7 +284,7 @@ class PluginManager:
     def save_config(self, plugin_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         pdir = self._plugin_dir(plugin_id)
         manifest = self._load_manifest(pdir)
-        cfg_path = self.resolve_config_path(manifest)
+        cfg_path = self._migrate_legacy_config_if_needed(manifest, pdir)
         cfg_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         existing: dict[str, Any] = {}
         loaded, _ = read_json_dict_safe(cfg_path)
@@ -226,6 +297,24 @@ class PluginManager:
     def _pid_file(self, plugin_id: str) -> Path:
         return self._plugin_dir(plugin_id) / ".daemon.pid"
 
+    def _read_pid_record(self, plugin_id: str) -> tuple[int | None, list[str] | None]:
+        pid_path = self._pid_file(plugin_id)
+        if not pid_path.is_file():
+            return None, None
+        try:
+            raw = pid_path.read_text(encoding="utf-8").strip()
+            if not raw:
+                return None, None
+            if raw.startswith("{"):
+                rec = json.loads(raw)
+                pid = int(rec.get("pid") or 0)
+                cmd = rec.get("cmd")
+                return (pid if pid > 0 else None), (list(cmd) if isinstance(cmd, list) else None)
+            pid = int(raw)
+            return (pid if pid > 0 else None), None
+        except (OSError, ValueError, TypeError):
+            return None, None
+
     def _log_file(self, plugin_id: str) -> Path:
         return self.logs_dir / f"plugin_{plugin_id}.log"
 
@@ -237,16 +326,18 @@ class PluginManager:
         if manifest.daemon is None:
             return {"configured": False, "running": False, "pid": None}
         pid_path = self._pid_file(plugin_id)
-        pid: int | None = None
+        pid, recorded_cmd = self._read_pid_record(plugin_id)
         running = False
-        if pid_path.is_file():
-            try:
-                pid = int(pid_path.read_text(encoding="utf-8").strip())
-                running = _pid_is_alive(pid)
-                if not running:
-                    pid_path.unlink(missing_ok=True)
-                    pid = None
-            except (OSError, ValueError):
+        if pid is not None:
+            expected_cmd = recorded_cmd or [*manifest.daemon.command, *manifest.daemon.args]
+            running = _pid_matches_plugin(
+                pid,
+                plugin_id=plugin_id,
+                plugin_dir=pdir,
+                expected_cmd=expected_cmd,
+            )
+            if not running:
+                pid_path.unlink(missing_ok=True)
                 pid = None
         return {
             "configured": True,
@@ -288,12 +379,15 @@ class PluginManager:
         self._ensure_dirs()
         pdir = self._plugin_dir(plugin_id)
         manifest = self._load_manifest(pdir)
+        if not self._is_enabled(plugin_id):
+            raise PermissionError(f"Plugin '{plugin_id}' is disabled; enable it before starting its daemon")
         if manifest.daemon is None:
             raise ValueError(f"Plugin '{plugin_id}' does not declare a background daemon")
         st = self.daemon_status(plugin_id)
         if st["running"]:
             return {"ok": True, "already_running": True, **st}
 
+        cfg_path = self._migrate_legacy_config_if_needed(manifest, pdir)
         cmd = self._resolve_command_tokens(
             pdir,
             manifest,
@@ -314,7 +408,7 @@ class PluginManager:
             "RAW_MEMORY_DATA_DIR": str(self.root),
             "RAW_MEMORY_WORKBENCH_URL": workbench_url.rstrip("/"),
             "RAW_MEMORY_PLUGIN_DIR": str(pdir),
-            "RAW_MEMORY_PLUGIN_CONFIG": str(self.resolve_config_path(manifest)),
+            "RAW_MEMORY_PLUGIN_CONFIG": str(cfg_path),
             "PYTHONUNBUFFERED": "1",
         }
         with log_path.open("a", encoding="utf-8") as log_fh:
@@ -327,22 +421,33 @@ class PluginManager:
                 env=env,
                 start_new_session=True,
             )
-        self._pid_file(plugin_id).write_text(str(proc.pid), encoding="utf-8")
+        atomic_write_json(
+            self._pid_file(plugin_id),
+            {"pid": proc.pid, "cmd": cmd, "started_at_ms": now_ms()},
+            mode=0o600,
+        )
         return {"ok": True, "already_running": False, **self.daemon_status(plugin_id)}
 
     def stop_daemon(self, plugin_id: str) -> dict[str, Any]:
+        pdir = self._plugin_dir(plugin_id)
         pid_path = self._pid_file(plugin_id)
         stopped_pid: int | None = None
-        if pid_path.is_file():
-            try:
-                pid = int(pid_path.read_text(encoding="utf-8").strip())
-                if _pid_is_alive(pid):
-                    with contextlib.suppress(OSError):
-                        os.kill(pid, signal.SIGTERM)
-                    stopped_pid = pid
-            except (OSError, ValueError):
-                pass
-            pid_path.unlink(missing_ok=True)
+        pid, recorded_cmd = self._read_pid_record(plugin_id)
+        if pid is not None:
+            expected_cmd = recorded_cmd
+            if expected_cmd is None and pdir.is_dir():
+                with contextlib.suppress(Exception):
+                    manifest = self._load_manifest(pdir)
+                    if manifest.daemon is not None:
+                        expected_cmd = [*manifest.daemon.command, *manifest.daemon.args]
+            if _pid_matches_plugin(pid, plugin_id=plugin_id, plugin_dir=pdir, expected_cmd=expected_cmd):
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGTERM)
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline and _pid_is_alive(pid):
+                    time.sleep(0.05)
+                stopped_pid = pid
+        pid_path.unlink(missing_ok=True)
         return {"ok": True, "stopped_pid": stopped_pid, **self.daemon_status(plugin_id)}
 
     def run_action(
@@ -355,9 +460,12 @@ class PluginManager:
     ) -> dict[str, Any]:
         pdir = self._plugin_dir(plugin_id)
         manifest = self._load_manifest(pdir)
+        if not self._is_enabled(plugin_id):
+            raise PermissionError(f"Plugin '{plugin_id}' is disabled; enable it before running actions")
         act = next((a for a in manifest.actions if a.id == action_id), None)
         if act is None:
             raise KeyError(f"Unknown action '{action_id}' for plugin '{plugin_id}'")
+        cfg_path = self._migrate_legacy_config_if_needed(manifest, pdir)
         cmd = self._resolve_command_tokens(
             pdir,
             manifest,
@@ -369,7 +477,7 @@ class PluginManager:
             "RAW_MEMORY_DATA_DIR": str(self.root),
             "RAW_MEMORY_WORKBENCH_URL": workbench_url.rstrip("/"),
             "RAW_MEMORY_PLUGIN_DIR": str(pdir),
-            "RAW_MEMORY_PLUGIN_CONFIG": str(self.resolve_config_path(manifest)),
+            "RAW_MEMORY_PLUGIN_CONFIG": str(cfg_path),
         }
         proc = subprocess.run(
             cmd,
@@ -420,7 +528,7 @@ class PluginManager:
         state: dict[str, Any],
         counts_map: dict[str, dict[str, int]],
     ) -> dict[str, Any]:
-        enabled = bool(state["enabled"].get(manifest.id, True))
+        enabled = self._is_enabled(manifest.id, state)
         meta = state["meta"].get(manifest.id) or {}
         dstat = self.daemon_status(manifest.id)
         log_tail = ""
@@ -544,6 +652,7 @@ class PluginManager:
             target_dir = self._plugin_dir(manifest.id)
             if target_dir.is_dir():
                 self.stop_daemon(manifest.id)
+                self._migrate_legacy_config_if_needed(manifest, target_dir)
             with tempfile.TemporaryDirectory(prefix="rm_plug_ext_") as tmp:
                 stage = Path(tmp) / manifest.id
                 stage.mkdir(parents=True, exist_ok=True)
@@ -568,10 +677,19 @@ class PluginManager:
                     if unix_mode & 0o111 or (rel.parts and rel.parts[0] == "bin") or rel.suffix == ".sh":
                         dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
 
-                # Atomic swap into plugins/<id>
+                # Safe rollback-protected swap into plugins/<id>
+                backup_dir: Path | None = None
                 if target_dir.exists():
-                    shutil.rmtree(target_dir)
-                shutil.move(str(stage), str(target_dir))
+                    backup_dir = target_dir.with_name(f".{manifest.id}.bak-{now_ms()}")
+                    target_dir.rename(backup_dir)
+                try:
+                    shutil.move(str(stage), str(target_dir))
+                except Exception:
+                    if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+                        backup_dir.rename(target_dir)
+                    raise
+                if backup_dir is not None and backup_dir.exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
 
         state = self._load_state()
         state["enabled"][manifest.id] = True
@@ -591,6 +709,7 @@ class PluginManager:
         self._ensure_dirs()
         target_dir = self._plugin_dir(manifest.id)
         if target_dir.resolve() == src:
+            self._migrate_legacy_config_if_needed(manifest, target_dir)
             state = self._load_state()
             state["enabled"][manifest.id] = True
             state["meta"].setdefault(manifest.id, {"installed_at_ms": now_ms(), "origin": origin or "local"})
@@ -598,14 +717,29 @@ class PluginManager:
             return self.get_plugin(manifest.id)
         if target_dir.is_dir():
             self.stop_daemon(manifest.id)
-            shutil.rmtree(target_dir)
+            self._migrate_legacy_config_if_needed(manifest, target_dir)
 
         ignore = shutil.ignore_patterns(".git", ".build", "__pycache__", "*.pyc", "dist", ".DS_Store")
-        shutil.copytree(src, target_dir, ignore=ignore)
-        # Ensure bin/* and *.sh stay executable
-        for p in target_dir.rglob("*"):
-            if p.is_file() and ((p.parent.name == "bin") or p.suffix == ".sh"):
-                p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
+        with tempfile.TemporaryDirectory(prefix="rm_plug_local_") as tmp:
+            stage = Path(tmp) / manifest.id
+            shutil.copytree(src, stage, ignore=ignore)
+            # Ensure bin/* and *.sh stay executable
+            for p in stage.rglob("*"):
+                if p.is_file() and ((p.parent.name == "bin") or p.suffix == ".sh"):
+                    p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
+
+            backup_dir: Path | None = None
+            if target_dir.exists():
+                backup_dir = target_dir.with_name(f".{manifest.id}.bak-{now_ms()}")
+                target_dir.rename(backup_dir)
+            try:
+                shutil.move(str(stage), str(target_dir))
+            except Exception:
+                if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+                    backup_dir.rename(target_dir)
+                raise
+            if backup_dir is not None and backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
 
         state = self._load_state()
         state["enabled"][manifest.id] = True

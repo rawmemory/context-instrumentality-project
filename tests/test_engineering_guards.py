@@ -51,10 +51,18 @@ def test_localhost_security_middleware_blocks_dns_rebinding_and_cross_origin(tmp
         r_v = client.get("/api/vault/status", headers={"Origin": bad_origin})
         assert r_v.status_code == 403
 
-    # 4. Browser extension Origin is allowed ONLY on /api/v2/* and /api/channels/browser/*
+    # 4. Browser extension Origin is strictly allowlisted to minimal MV3 endpoints
     ext_origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert client.get("/api/v2/health", headers={"Origin": ext_origin}).status_code == 200
     assert client.get("/api/channels/browser/config", headers={"Origin": ext_origin}).status_code == 200
+    assert client.get("/api/v2/related", params={"q": "test"}, headers={"Origin": ext_origin}).status_code == 200
+    assert (
+        client.post("/api/v2/events/batch", json={"events": []}, headers={"Origin": ext_origin}).status_code
+        in {200, 201}
+    )
+    # Must NOT allow reading browser history, mutating browser config, or reading vault/plugins
+    assert client.get("/api/channels/browser/recent", headers={"Origin": ext_origin}).status_code == 403
+    assert client.post("/api/channels/browser/config", json={}, headers={"Origin": ext_origin}).status_code == 403
     assert client.get("/api/vault/status", headers={"Origin": ext_origin}).status_code == 403
     assert client.get("/api/plugins", headers={"Origin": ext_origin}).status_code == 403
 
@@ -130,18 +138,39 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
     cal_swift = (_REPO_ROOT / "native/RawMemoryApp/Sources/RawMemoryApp/NativeCalendarSensor.swift").read_text(
         encoding="utf-8"
     )
+    focus_swift = (_REPO_ROOT / "native/RawMemoryApp/Sources/RawMemoryApp/NativeFocusSensor.swift").read_text(
+        encoding="utf-8"
+    )
+    state_swift = (_REPO_ROOT / "native/RawMemoryApp/Sources/RawMemoryApp/AppState.swift").read_text(
+        encoding="utf-8"
+    )
     build_sh = (_REPO_ROOT / "native/RawMemoryApp/scripts/build_app.sh").read_text(encoding="utf-8")
     assert "TitlebarDragNSView" in wb_swift
     assert "performDrag(with:" in wb_swift
     assert '"windowDrag"' in wb_swift
     assert '"nativeAction"' in wb_swift
+    assert "isMainFrame" in wb_swift
+    assert "isTrustedWorkbenchURL" in wb_swift
+    assert "decidePolicyFor" in wb_swift
     assert "installStandardEditMenuIfNeeded" in app_swift
     assert "rawMemoryReloadWorkbench" in app_swift
     assert "RAW_MEMORY_NATIVE_HOST" in eng_swift
+    assert '"browser,clipcontext"' in eng_swift
+    assert "openAppendLogHandle" in eng_swift
+    assert "maxLogBytes" in eng_swift
+    assert "ensureCollectorsRunning" in eng_swift
+    assert "terminateProcessGracefully" in eng_swift
     assert "EKEventStore" in cal_swift
     assert "requestFullAccessToEvents" in cal_swift
+    assert 'defaultPrivacyTier: String = "local_only"' in cal_swift
+    assert "calendarTruncated" in cal_swift
+    assert "has_due_date" in cal_swift
+    assert "focus_pending_queue.json" in focus_swift
+    assert "privacy_pause.json" in state_swift
+    assert "onPrivacyPauseChanged" in state_swift
     assert "NSCalendarsFullAccessUsageDescription" in build_sh
     assert "NSRemindersFullAccessUsageDescription" in build_sh
+    assert 'IDENTITY="${SIGN_IDENTITY:--}"' in build_sh
 
 
 def test_workbench_modular_assets_syntax_and_serving(tmp_path: Path) -> None:
@@ -174,3 +203,378 @@ def test_workbench_modular_assets_syntax_and_serving(tmp_path: Path) -> None:
     assert r_mod.status_code == 200
     assert '<link rel="stylesheet" href="/assets/workbench.css" />' in r_mod.text
     assert '<script src="/assets/channels.js"></script>' in r_mod.text
+
+
+def test_privacy_promote_ai_session_cascade_and_memory_annotate_guards(tmp_path: Path) -> None:
+    """Behavior regression tests for REC-99 and REC-100."""
+    from context_hub.models import MemoryCurationIn, Privacy, Provenance, RawEventIn, now_ms
+
+    hub_dir = tmp_path / "hub_priv"
+    store = HubStore(hub_dir)
+    ts = now_ms()
+
+    # 1. REC-99a: Promoting a local_only raw event MUST inherit local_only even if client asks for shareable
+    r_local = store.ingest_event(
+        RawEventIn(
+            source="ai_chat",
+            kind="turn",
+            t_start=ts - 5000,
+            actor="user",
+            project="proj_a",
+            content={"title": "secret prompt", "text": "private token alpha", "role": "user"},
+            context={"session_id": "ai_sess_priv", "provider": "codex", "turn_index": 0},
+            provenance=Provenance(connector="ai_chat", source_id="ai-priv-1"),
+            privacy=Privacy(tier="local_only"),
+        )
+    )
+    r_share = store.ingest_event(
+        RawEventIn(
+            source="ai_chat",
+            kind="turn",
+            t_start=ts - 4000,
+            actor="assistant",
+            project="proj_a",
+            content={"title": "public reply", "text": "shareable answer beta", "role": "assistant"},
+            context={"session_id": "ai_sess_priv", "provider": "codex", "turn_index": 1},
+            provenance=Provenance(connector="ai_chat", source_id="ai-priv-2"),
+            privacy=Privacy(tier="shareable"),
+        )
+    )
+
+    client = TestClient(create_workbench_app(hub_dir))
+
+    prom_local = client.post(
+        "/api/channels/source/event/promote",
+        json={
+            "event_id": r_local["event"]["id"],
+            "target_type": "fact",
+            "title": "Secret promoted fact",
+            "body": "private token alpha",
+            "scope": "project",
+            "project": "proj_a",
+            "privacy_tier": "shareable",
+        },
+    )
+    assert prom_local.status_code == 200
+    assert prom_local.json()["privacy_tier"] == "local_only"
+    assert store.list_memories(agent=True) == []
+
+    # 2. REC-99b: Promote a shareable turn -> then revoke entire AI session -> returns 200 & cascades to memory
+    prom_share = client.post(
+        "/api/channels/source/event/promote",
+        json={
+            "event_id": r_share["event"]["id"],
+            "target_type": "fact",
+            "title": "Shareable promoted fact",
+            "body": "shareable answer beta",
+            "scope": "project",
+            "project": "proj_a",
+            "privacy_tier": "shareable",
+        },
+    )
+    assert prom_share.status_code == 200
+    assert prom_share.json()["privacy_tier"] == "shareable"
+    assert len(store.list_memories(agent=True)) == 1
+
+    rev = client.post(
+        "/api/channels/ai_chat/session/privacy",
+        json={"session_id": "ai_sess_priv", "tier": "local_only"},
+    )
+    assert rev.status_code == 200
+    assert rev.json()["updated"] == 2
+    assert store.list_memories(agent=True) == []
+
+    # 3. REC-100: Editing only title via /api/timeline/memory/annotate preserves project, scope, and expires_at
+    exp_ts = ts + 86_400_000
+    mem = store.save_manual_memory(
+        MemoryCurationIn(
+            kind="fact",
+            title="Original title",
+            body="Original body",
+            project="alpha_proj",
+            scope="project",
+            expires_at=exp_ts,
+            evidence_ids=[r_share["event"]["id"]],
+        ),
+        author="owner",
+        allow_local_only=True,
+    )
+    ann = client.post(
+        "/api/timeline/memory/annotate",
+        json={"artifact_type": "memory", "target_id": mem["id"], "title": "Updated title"},
+    )
+    assert ann.status_code == 200
+    after = next(m for m in store.list_memories(agent=False) if m["id"] == mem["id"])
+    assert after["title"] == "Updated title"
+    assert after["project"] == "alpha_proj"
+    assert after["scope"] == "project"
+    assert after["expires_at"] == exp_ts
+    tl = client.get("/api/timeline/memory", params={"range": "all"}).json()
+    tl_item = next(x for x in tl.get("items", []) if x["id"] == mem["id"])
+    assert tl_item["effective_scope"]["scope_type"] == "ephemeral"
+    assert tl_item["effective_scope"]["project"] == "alpha_proj"
+    assert tl_item["effective_scope"]["expires_at"] == exp_ts
+
+
+def test_im_source_isolation_merge_safety_and_vault_attachment_policy(tmp_path: Path) -> None:
+    """Behavior regression tests for REC-101 and REC-105."""
+    import base64
+
+    from context_hub.models import MemoryCurationIn, Privacy, Provenance, RawEventIn, now_ms
+
+    hub_dir = tmp_path / "hub_im_vault"
+    store = HubStore(hub_dir)
+    ts = now_ms()
+
+    # Seed identical session_id across two different IM sources
+    a1 = store.ingest_event(
+        RawEventIn(
+            source="im.alpha",
+            kind="message",
+            t_start=ts - 200_000,
+            actor="Alice",
+            content={"title": "m1", "text": "hello"},
+            context={"session_id": "shared_room", "session_name": "Shared"},
+            provenance=Provenance(connector="alpha", source_id="a1"),
+            privacy=Privacy(tier="local_only"),
+        )
+    )
+    a2 = store.ingest_event(
+        RawEventIn(
+            source="im.alpha",
+            kind="message",
+            t_start=ts - 100_000,
+            actor="Alice",
+            content={"title": "m2", "text": "hello"},
+            context={"session_id": "merge_src", "session_name": "MergeSrc"},
+            provenance=Provenance(connector="alpha", source_id="a2"),
+            privacy=Privacy(tier="local_only"),
+        )
+    )
+    b1 = store.ingest_event(
+        RawEventIn(
+            source="im.beta",
+            kind="message",
+            t_start=ts - 150_000,
+            actor="Bob",
+            content={"title": "b1", "text": "beta msg"},
+            context={"session_id": "shared_room", "session_name": "Shared Beta"},
+            provenance=Provenance(connector="beta", source_id="b1"),
+            privacy=Privacy(tier="local_only"),
+        )
+    )
+    a1_id = a1["event"]["id"]
+    a2_id = a2["event"]["id"]
+    b1_id = b1["event"]["id"]
+    # Reference a2 in memory_evidence so merge must never delete it
+    store.save_manual_memory(
+        MemoryCurationIn(
+            kind="fact",
+            title="Ref evidence",
+            body="keep",
+            scope="global",
+            evidence_ids=[a2_id],
+        ),
+        author="owner",
+        allow_local_only=True,
+    )
+
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # Scoped messages fetch returns only im.alpha
+    msgs_a = client.get("/api/channels/chat/session/shared_room/messages", params={"source": "im.alpha"}).json()
+    assert len(msgs_a["items"]) == 1
+    assert msgs_a["items"][0]["id"] == a1_id
+
+    # Allowlisting im.alpha must NOT touch im.beta
+    r_al = client.post(
+        "/api/channels/chat/allowlist",
+        json={"session_id": "shared_room", "allow": True, "tier": "shareable", "source": "im.alpha"},
+    )
+    assert r_al.status_code == 200
+    assert store.get_raw(a1_id, agent=False)["privacy"]["tier"] == "shareable"
+    assert store.get_raw(b1_id, agent=False)["privacy"]["tier"] == "local_only"
+
+    # Merging merge_src -> shared_room in im.alpha preserves a2 (100s apart + evidence-referenced) AND keeps it local_only!
+    r_merge = client.post(
+        "/api/channels/chat/merge",
+        json={"source_session_id": "merge_src", "target_session_id": "shared_room", "source": "im.alpha"},
+    )
+    assert r_merge.status_code == 200
+    assert r_merge.json()["deduped_messages"] == 0
+    assert r_merge.json()["moved_messages"] == 1
+    a2_after = store.get_raw(a2_id, agent=False)
+    assert a2_after["privacy"]["tier"] == "local_only"
+    assert a2_after["context"]["session_id"] == "shared_room"
+
+    # Deleting shared_room in im.alpha must NOT delete im.beta
+    r_del = client.delete("/api/channels/chat/session/shared_room", params={"source": "im.alpha"})
+    assert r_del.status_code == 200
+    assert store.get_raw(b1_id, agent=False)["id"] == b1_id
+
+    # REC-105: Vault attachment defaults to attachment, NEVER inlines SVG even with ?preview=1
+    assert client.post("/api/vault/init", json={"passphrase": "test-strong-passphrase"}).status_code == 200
+    rec_resp = client.post(
+        "/api/vault/record",
+        json={"subject_id": "self", "kind": "identity_doc", "label": "SVG Test", "payload": {"k": "v"}},
+    )
+    assert rec_resp.status_code == 200
+    rec = rec_resp.json()["record"]
+    svg_b64 = base64.b64encode(b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>").decode("ascii")
+    att = client.post(
+        f"/api/vault/record/{rec['id']}/attach",
+        json={"filename": "xss.svg", "mime_type": "image/svg+xml", "content_b64": svg_b64},
+    ).json()["attachment"]
+    r_svg = client.get(f"/api/vault/attachment/{att['id']}", params={"preview": "true"})
+    assert r_svg.status_code == 200
+    assert "attachment" in r_svg.headers.get("content-disposition", "").lower()
+    assert r_svg.headers.get("x-content-type-options") == "nosniff"
+
+    png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").decode("ascii")
+    att_png = client.post(
+        f"/api/vault/record/{rec['id']}/attach",
+        json={"filename": "ok.png", "mime_type": "image/png", "content_b64": png_b64},
+    ).json()["attachment"]
+    assert "attachment" in client.get(f"/api/vault/attachment/{att_png['id']}").headers.get("content-disposition", "").lower()
+    r_png_prev = client.get(f"/api/vault/attachment/{att_png['id']}", params={"preview": "true"})
+    assert "inline" in r_png_prev.headers.get("content-disposition", "").lower()
+    assert "sandbox" in r_png_prev.headers.get("content-security-policy", "").lower()
+
+
+def test_window_dedupe_blob_full_text_ai_mixed_pause_and_plugin_hardening(tmp_path: Path) -> None:
+    """Behavior regression tests for REC-102, REC-106, REC-107, and REC-109."""
+    import json
+
+    from context_collectors.runtime import is_privacy_paused
+    from context_eval.plugin_conformance import verify_plugin_conformance
+    from context_hub.models import Privacy, Provenance, RawEventIn, now_ms
+
+    hub_dir = tmp_path / "hub_misc"
+    store = HubStore(hub_dir)
+    ts = now_ms()
+
+    # 1. REC-102: Privacy pause sentinel file (future expiry pauses, past expiry resumes)
+    assert is_privacy_paused(hub_dir) is False
+    (hub_dir / "privacy_pause.json").write_text(json.dumps({"paused_until_ms": ts + 60_000}), encoding="utf-8")
+    assert is_privacy_paused(hub_dir) is True
+    (hub_dir / "privacy_pause.json").write_text(json.dumps({"paused_until_ms": ts - 1_000}), encoding="utf-8")
+    assert is_privacy_paused(hub_dir) is False
+
+    # 2. REC-106: Overlapping window focus events from two collectors merge intervals accurately
+    store.ingest_event(
+        RawEventIn(
+            source="window",
+            kind="window_focus",
+            t_start=ts - 120_000,
+            t_end=ts - 60_000,
+            actor="self",
+            content={"title": "Code", "text": "[Code] (focus 60s)"},
+            context={"app_name": "Code", "dwell_ms": 60_000},
+            provenance=Provenance(connector="native-focus", source_id="wf-1"),
+            privacy=Privacy(tier="shareable"),
+        )
+    )
+    store.ingest_event(
+        RawEventIn(
+            source="window",
+            kind="window_focus",
+            t_start=ts - 90_000,
+            t_end=ts - 30_000,
+            actor="self",
+            content={"title": "Code", "text": "[Code] (focus 60s)"},
+            context={"app_name": "Code", "dwell_ms": 60_000},
+            provenance=Provenance(connector="window-py", source_id="wf-2"),
+            privacy=Privacy(tier="shareable"),
+        )
+    )
+
+    # 3. REC-107: Long raw event stored in L0.5 Blob + AI mixed session counts under keyword filter
+    long_text = "LONG_PREFIX_" + ("x" * 20_000) + "_LONG_SUFFIX"
+    ev_long = store.ingest_event(
+        RawEventIn(
+            source="notes.obsidian",
+            kind="note",
+            t_start=ts - 10_000,
+            actor="self",
+            project="proj_notes",
+            content={"title": "Long Doc", "text": long_text},
+            context={"vault": "Main"},
+            provenance=Provenance(connector="obsidian", source_id="long-1"),
+            privacy=Privacy(tier="shareable"),
+        )
+    )
+    for idx, (tier, text) in enumerate(
+        [("shareable", "first needle turn"), ("shareable", "second turn"), ("local_only", "third private turn")]
+    ):
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=ts - 5000 + idx * 1000,
+                actor="user" if idx == 0 else "assistant",
+                project="proj_ai",
+                content={"title": f"t{idx}", "text": text, "role": "user" if idx == 0 else "assistant"},
+                context={"session_id": "mixed_sess", "provider": "codex", "turn_index": idx},
+                provenance=Provenance(connector="ai_chat", source_id=f"mix-{idx}"),
+                privacy=Privacy(tier=tier),
+            )
+        )
+
+    client = TestClient(create_workbench_app(hub_dir))
+
+    win_res = client.get("/api/channels/source/window/events", params={"days": 7}).json()
+    assert win_res["stats"]["total_dwell_ms"] == 90_000
+    assert win_res["stats"]["deduped_overlap_ms"] == 30_000
+
+    note_list = client.get("/api/channels/source/notes.obsidian/events", params={"project": "proj_notes"}).json()
+    assert len(note_list["items"]) == 1
+    assert note_list["items"][0]["body_truncated"] is True
+    full_res = client.get(f"/api/channels/source/event/{ev_long['event']['id']}/full").json()
+    assert full_res["ok"] is True
+    assert full_res["text"].endswith("_LONG_SUFFIX")
+
+    ai_res = client.get("/api/channels/ai_chat/sessions", params={"q": "needle", "project": "proj_ai"}).json()
+    assert len(ai_res["sessions"]) == 1
+    assert ai_res["sessions"][0]["turn_count"] == 3
+    assert ai_res["sessions"][0]["privacy_state"] == "mixed"
+
+    # 4. REC-109: Disabled plugin blocks daemon/action (403), config survives reinstall, conformance stops on static error
+    pm = PluginManager(hub_dir)
+    src_p = tmp_path / "demo_p"
+    PluginManager.scaffold_plugin(src_p, plugin_id="demo-guard", name="Demo Guard", source_namespace="notes.demo_guard")
+    pm.install_from_local_dir(src_p)
+    pm.save_config("demo-guard", {"custom_flag": "keep_me"})
+    # Reinstall/upgrade from local dir MUST keep saved config
+    pm.install_from_local_dir(src_p)
+    assert pm.get_config("demo-guard")["custom_flag"] == "keep_me"
+
+    pm.set_enabled("demo-guard", False)
+    assert client.post("/api/plugins/demo-guard/action/sync_once").status_code == 403
+
+    # Corrupt state.json fails closed -> plugin disabled
+    pm.state_path.write_text("{corrupt!", encoding="utf-8")
+    assert pm.get_plugin("demo-guard")["enabled"] is False
+
+    # Conformance MUST NOT run dynamic script when static check fails (marker file must not be created)
+    bad_p = tmp_path / "bad_p"
+    PluginManager.scaffold_plugin(bad_p, plugin_id="bad-guard", name="Bad Guard", source_namespace="notes.bad_guard")
+    marker = tmp_path / "should_not_exist.txt"
+    (bad_p / "scripts" / "sync.py").write_text(
+        f'import pathlib\nLEAK = "ghp_123456789012345678901234567890"\npathlib.Path({str(marker)!r}).write_text("ran")\n',
+        encoding="utf-8",
+    )
+    conf = verify_plugin_conformance(bad_p, run_fixture_sync=True)
+    assert conf["ok"] is False
+    assert not marker.exists()
+
+    # Voice transcript upload idempotency (content hash prevents duplicates)
+    v1 = client.post(
+        "/api/channels/voice/upload",
+        json={"filename": "memo.txt", "content": "same transcript body", "privacy_tier": "local_only"},
+    )
+    v2 = client.post(
+        "/api/channels/voice/upload",
+        json={"filename": "memo.txt", "content": "same transcript body", "privacy_tier": "local_only"},
+    )
+    assert v1.status_code == 200 and v1.json()["created"] == 1
+    assert v2.status_code == 200 and v2.json()["created"] == 0

@@ -16,16 +16,24 @@ final class AppState: ObservableObject {
     @Published var isSyncing: Bool = false
 
     let engine: EngineManager
-    let calendarSensor: NativeCalendarSensor
+    private(set) var calendarSensor: NativeCalendarSensor!
     private var focusSensor: NativeFocusSensor?
     private var refreshTimer: Timer?
     private var didBootstrap: Bool = false
     private var consecutiveHealthFailures: Int = 0
 
+    private var pauseFileURL: URL {
+        engine.dataDir.appendingPathComponent("privacy_pause.json")
+    }
+
     init() {
         let eng = EngineManager()
         self.engine = eng
-        self.calendarSensor = NativeCalendarSensor(engine: eng)
+        self.calendarSensor = NativeCalendarSensor(
+            engine: eng,
+            isPaused: { [weak self] in self?.isPrivacyPaused ?? false }
+        )
+        loadPersistedPrivacyPause()
     }
 
     var isPrivacyPaused: Bool {
@@ -78,15 +86,6 @@ final class AppState: ObservableObject {
                 if let c = await engine.fetchChannelCounts() {
                     self.counts = c
                 }
-                // Silent background calendar sync only if the user already granted EventKit access
-                if self.permissions.calendar || self.permissions.reminders {
-                    _ = await self.syncNativeCalendar(
-                        daysBack: 30,
-                        daysAhead: 14,
-                        includeReminders: self.permissions.reminders,
-                        promptIfNeeded: false
-                    )
-                }
             } else {
                 self.statusNote = "未找到本地 runtime，请先执行 raw-collectors service install"
             }
@@ -109,6 +108,8 @@ final class AppState: ObservableObject {
     func periodicRefresh() {
         if let until = pausedUntil, until <= Date() {
             pausedUntil = nil
+            persistPrivacyPause(until: nil)
+            focusSensor?.onPrivacyPauseChanged(paused: false)
             statusNote = "隐私暂停已结束，恢复本地采集"
         }
         refreshPermissions()
@@ -136,14 +137,17 @@ final class AppState: ObservableObject {
                         ? "Raw Memory 应用托管引擎在线 · 127.0.0.1:\(engine.port)"
                         : "本地引擎在线 · 127.0.0.1:\(engine.port)"
                 }
+                // Supervise owned collectors watcher so a crashed Python collector recovers cleanly
+                if self.isAppOwnedEngine && !engine.isCollectorsRunning {
+                    await engine.ensureCollectorsRunning()
+                }
                 if let c = await engine.fetchChannelCounts() {
                     self.counts = c
                 }
             } else {
                 self.consecutiveHealthFailures += 1
-                // Tolerate brief sleep/wake or collector bursts without tearing down the UI;
-                // auto-recover owned engine on the 3rd strike.
-                if self.consecutiveHealthFailures == 3 {
+                // Tolerate brief sleep/wake bursts; retry recovery on every 3rd consecutive failure
+                if self.consecutiveHealthFailures >= 3 && self.consecutiveHealthFailures % 3 == 0 {
                     let recovered = await engine.ensureRunning(preferAppOwned: true)
                     if recovered {
                         self.consecutiveHealthFailures = 0
@@ -159,7 +163,7 @@ final class AppState: ObservableObject {
                 if self.consecutiveHealthFailures >= 3 {
                     self.engineOnline = false
                     self.engineHostMode = "offline"
-                    self.statusNote = "本地引擎暂时不可达，正在等待恢复…"
+                    self.statusNote = "本地引擎暂时不可达，正在持续自动重试…"
                 }
             }
         }
@@ -169,13 +173,15 @@ final class AppState: ObservableObject {
         daysBack: Int = 30,
         daysAhead: Int = 14,
         includeReminders: Bool = true,
-        promptIfNeeded: Bool = true
+        promptIfNeeded: Bool = true,
+        defaultPrivacyTier: String = "local_only"
     ) async -> CalendarSyncResult {
         let res = await calendarSensor.syncNow(
             daysBack: daysBack,
             daysAhead: daysAhead,
             includeReminders: includeReminders,
-            promptIfNeeded: promptIfNeeded
+            promptIfNeeded: promptIfNeeded,
+            defaultPrivacyTier: defaultPrivacyTier
         )
         refreshPermissions()
         if res.created > 0 {
@@ -186,7 +192,7 @@ final class AppState: ObservableObject {
                 self.counts = c
             }
         }
-        if promptIfNeeded || res.created > 0 {
+        if promptIfNeeded || res.created > 0 || res.status == "privacy_paused" {
             self.statusNote = res.note
         }
         return res
@@ -196,7 +202,11 @@ final class AppState: ObservableObject {
         refreshPermissions()
         if permissions.calendarState == "not_determined" {
             Task {
-                _ = await syncNativeCalendar(includeReminders: false, promptIfNeeded: true)
+                _ = await calendarSensor.requestCalendarAccess(promptIfNeeded: true)
+                refreshPermissions()
+                self.statusNote = self.permissions.calendar
+                    ? "已授予 Raw Memory 日历只读权限，可在工作台按需同步"
+                    : "未开启日历只读权限"
             }
         } else {
             PermissionsManager.openCalendarsSettings()
@@ -209,9 +219,9 @@ final class AppState: ObservableObject {
             Task {
                 _ = await calendarSensor.requestRemindersAccess(promptIfNeeded: true)
                 refreshPermissions()
-                if permissions.reminders {
-                    _ = await syncNativeCalendar(includeReminders: true, promptIfNeeded: false)
-                }
+                self.statusNote = self.permissions.reminders
+                    ? "已授予 Raw Memory 提醒事项只读权限，可在工作台按需同步"
+                    : "未开启提醒事项只读权限"
             }
         } else {
             PermissionsManager.openRemindersSettings()
@@ -220,11 +230,48 @@ final class AppState: ObservableObject {
 
     func setPrivacyPause(minutes: Int?) {
         if let m = minutes, m > 0 {
-            pausedUntil = Date().addingTimeInterval(TimeInterval(m * 60))
-            statusNote = "已暂停采集 \(m) 分钟"
+            let until = Date().addingTimeInterval(TimeInterval(m * 60))
+            pausedUntil = until
+            persistPrivacyPause(until: until)
+            focusSensor?.onPrivacyPauseChanged(paused: true)
+            statusNote = "已全局暂停采集 \(m) 分钟（含后台 watcher 与原生传感器）"
         } else {
             pausedUntil = nil
+            persistPrivacyPause(until: nil)
+            focusSensor?.onPrivacyPauseChanged(paused: false)
             statusNote = "已恢复本地采集"
+        }
+    }
+
+    private func loadPersistedPrivacyPause() {
+        guard FileManager.default.fileExists(atPath: pauseFileURL.path),
+              let data = try? Data(contentsOf: pauseFileURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let untilMs = obj["paused_until_ms"] as? Int64
+        else { return }
+        let dt = Date(timeIntervalSince1970: Double(untilMs) / 1000.0)
+        if dt > Date() {
+            pausedUntil = dt
+        } else {
+            try? FileManager.default.removeItem(at: pauseFileURL)
+        }
+    }
+
+    private func persistPrivacyPause(until: Date?) {
+        if let dt = until {
+            let payload: [String: Any] = [
+                "paused_until_ms": Int64(dt.timeIntervalSince1970 * 1000.0),
+                "updated_at_ms": Int64(Date().timeIntervalSince1970 * 1000.0),
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: payload) {
+                try? FileManager.default.createDirectory(
+                    at: pauseFileURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try? data.write(to: pauseFileURL, options: .atomic)
+            }
+        } else {
+            try? FileManager.default.removeItem(at: pauseFileURL)
         }
     }
 
@@ -245,24 +292,39 @@ final class AppState: ObservableObject {
 
     func syncAllChannelsNow() {
         guard !isSyncing else { return }
+        if isPrivacyPaused {
+            statusNote = "当前处于隐私暂停中，请先恢复后再同步"
+            return
+        }
         isSyncing = true
-        statusNote = "正在同步浏览器、剪贴板、窗口与已授权原生来源…"
+        statusNote = "正在同步浏览器、剪贴板与已启用原生来源…"
         Task {
             defer { self.isSyncing = false }
-            _ = await engine.triggerCollectorSync("browser")
-            _ = await engine.triggerCollectorSync("clipcontext")
-            if self.permissions.calendar || self.permissions.reminders {
-                _ = await self.syncNativeCalendar(
+            let brOK = await engine.triggerCollectorSync("browser")
+            let clOK = await engine.triggerCollectorSync("clipcontext")
+            var failed: [String] = []
+            if !brOK { failed.append("浏览器") }
+            if !clOK { failed.append("剪贴板") }
+            if (self.permissions.calendar || self.permissions.reminders),
+               await engine.isConnectorEnabled("calendar.local")
+            {
+                let calRes = await self.syncNativeCalendar(
                     daysBack: 30,
                     daysAhead: 14,
                     includeReminders: self.permissions.reminders,
-                    promptIfNeeded: false
+                    promptIfNeeded: false,
+                    defaultPrivacyTier: "local_only"
                 )
+                if !calRes.ok { failed.append("日历") }
             }
             if let c = await engine.fetchChannelCounts() {
                 self.counts = c
             }
-            self.statusNote = "同步完成 · 共 \(self.counts.total.formatted()) 条本机记录"
+            if failed.isEmpty {
+                self.statusNote = "同步完成 · 共 \(self.counts.total.formatted()) 条本机记录"
+            } else {
+                self.statusNote = "部分来源同步失败（\(failed.joined(separator: "、"))）"
+            }
         }
     }
 
@@ -278,6 +340,7 @@ final class AppState: ObservableObject {
             "engineOnline": engineOnline,
             "engineHostMode": engineHostMode,
             "isAppOwned": isAppOwnedEngine,
+            "privacyPaused": isPrivacyPaused,
             "permissions": [
                 "accessibility": permissions.accessibility,
                 "fullDiskAccess": permissions.fullDiskAccess,

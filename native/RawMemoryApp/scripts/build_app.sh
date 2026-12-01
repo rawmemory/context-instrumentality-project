@@ -114,11 +114,8 @@ cat > "${CONTENTS}/Info.plist" <<EOF
 </plist>
 EOF
 
-# Code signing: prefer explicit SIGN_IDENTITY, else first valid Apple Development cert, else ad-hoc "-"
-IDENTITY="${SIGN_IDENTITY:-}"
-if [[ -z "${IDENTITY}" ]]; then
-  IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ {print $2; exit}' || true)"
-fi
+# Code signing: default to ad-hoc "-" unless SIGN_IDENTITY is explicitly set by release tooling
+IDENTITY="${SIGN_IDENTITY:--}"
 if [[ -n "${IDENTITY}" && "${IDENTITY}" != "-" ]]; then
   echo "[RawMemoryApp] Signing with identity: ${IDENTITY}"
   codesign --force --deep --options runtime --sign "${IDENTITY}" "${APP_BUNDLE}"

@@ -1150,10 +1150,10 @@
   }
   .focus-app-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .focus-track {
-    height: 8px; border-radius: 999px; background: var(--pill); overflow: hidden;
+    display: block; height: 8px; border-radius: 999px; background: var(--pill); overflow: hidden;
   }
   .focus-fill {
-    height: 100%; border-radius: 999px; background: var(--accent);
+    display: block; height: 100%; border-radius: 999px; background: var(--accent);
     transition: width .22s var(--ease);
   }
   .focus-bar-meta {
