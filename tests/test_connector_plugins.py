@@ -732,3 +732,71 @@ with urllib.request.urlopen(req, timeout=10) as r:
     assert r_bad.status_code == 200
     assert r_bad.json()["ok"] is False
     assert any("secret" in e for e in r_bad.json()["errors"])
+
+
+def test_first_party_unified_source_stream_facets_and_voice_upload(tmp_path: Path) -> None:
+    """Verify first-party connectors (clipboard, voice) expose rich facets and manual transcript import."""
+    hub_dir = tmp_path / "hub_first_party"
+    HubStore(hub_dir)
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # 1. Seed clipboard code & url events and verify sub-facet breakdown + filtering
+    now = int(time.time() * 1000)
+    r_ing = client.post(
+        "/api/v2/events/batch",
+        json={
+            "events": [
+                {
+                    "source": "clipboard",
+                    "kind": "copy",
+                    "t_start": now,
+                    "actor": "owner",
+                    "content": {"title": "snippet", "text": "def hello(): return 1", "clip_type": "code"},
+                    "context": {"app_bundle": "com.apple.Terminal"},
+                    "provenance": {"connector": "clipcontext", "source_id": "clip:1"},
+                    "privacy": {"tier": "shareable"},
+                },
+                {
+                    "source": "clipboard",
+                    "kind": "copy",
+                    "t_start": now - 1000,
+                    "actor": "owner",
+                    "content": {"title": "docs", "text": "https://example.com", "clip_type": "url", "url": "https://example.com"},
+                    "context": {"app_bundle": "com.google.Chrome"},
+                    "provenance": {"connector": "clipcontext", "source_id": "clip:2"},
+                    "privacy": {"tier": "local_only"},
+                },
+            ]
+        },
+    )
+    assert r_ing.status_code == 201
+    res_all = client.get("/api/channels/source/clipboard/events").json()
+    assert res_all["total"] == 2
+    assert res_all["by_sub"]["code"] == 1
+    assert res_all["by_sub"]["url"] == 1
+
+    res_code = client.get("/api/channels/source/clipboard/events?sub=code").json()
+    assert len(res_code["items"]) == 1
+    assert res_code["items"][0]["clip_type"] == "code"
+    assert res_code["items"][0]["app_bundle"] == "com.apple.Terminal"
+
+    # 2. Voice transcript upload immediately creates a voice/transcript_segment event
+    r_up = client.post(
+        "/api/channels/voice/upload",
+        json={
+            "filename": "standup-notes.md",
+            "content": "Decided to unify first-party and community connectors under one 3-column reader.",
+            "privacy_tier": "shareable",
+        },
+    )
+    assert r_up.status_code == 200
+    assert r_up.json()["mode"] == "transcript"
+    assert r_up.json()["created"] == 1
+
+    res_voice = client.get("/api/channels/source/voice/events").json()
+    assert res_voice["total"] == 1
+    assert res_voice["items"][0]["asr_engine"] == "manual_import"
+
+    # 3. Reveal path MUST reject arbitrary non-allowlisted targets with 422
+    r_bad_path = client.post("/api/channels/reveal-path", json={"target": "/etc/passwd"})
+    assert r_bad_path.status_code == 422

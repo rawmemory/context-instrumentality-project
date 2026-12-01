@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import json
 import os
+import platform
 import re
 import sqlite3
+import subprocess
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +20,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from context_collectors.ai_chat.collector import AIChatCollector
+from context_collectors.audio.collector import AudioCollector, discover_audio_paths
 from context_collectors.browser import (
     BrowserHistoryCollector,
     default_browser_config_path,
@@ -193,14 +197,32 @@ class SourceEventPromoteIn(BaseModel):
     tags: list[str] = Field(default_factory=list)
 
 
+class RevealPathIn(BaseModel):
+    target: Literal["browser_ext", "audio_inbox", "audio_library", "plugins_dir"]
+
+
+class VoiceUploadIn(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=180)
+    content: str | None = None
+    content_b64: str | None = None
+    title: str | None = Field(default=None, max_length=200)
+    project: str | None = Field(default=None, max_length=160)
+    privacy_tier: Literal["local_only", "redacted", "shareable"] = "shareable"
+
+
 class AgentClientActionIn(BaseModel):
     client_id: str = Field(..., min_length=1, max_length=64)
+    profile: str = "compact"
+    install_rule: bool = True
+    install_skills: bool = True
+    install_hook: bool = True
 
 
 class AgentTestIn(BaseModel):
     query: str = ""
     project: str | None = None
     include_pack: bool = True
+    profile: str = "compact"
 
 
 class PluginUploadIn(BaseModel):
@@ -587,15 +609,24 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         now_t = time.monotonic()
         if not force_refresh and doctors_cache["data"] is not None and (now_t - float(doctors_cache["ts"])) < 15.0:
             return doctors_cache["data"]
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            f_br = pool.submit(BrowserHistoryCollector(data_dir=root).doctor)
-            f_win = pool.submit(WindowFocusCollector().doctor)
-            f_chat = pool.submit(ChatInboxCollector(data_dir=root).doctor)
-            res = {
-                "browser": f_br.result(),
-                "window": f_win.result(),
-                "chat": f_chat.result(),
+
+        def _safe_doc(fn: Any) -> dict[str, Any]:
+            try:
+                out = fn()
+                return out if isinstance(out, dict) else {}
+            except Exception as exc:  # noqa: BLE001
+                return {"error": str(exc)}
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = {
+                "browser": pool.submit(_safe_doc, lambda: BrowserHistoryCollector(data_dir=root).doctor()),
+                "window": pool.submit(_safe_doc, lambda: WindowFocusCollector().doctor()),
+                "chat": pool.submit(_safe_doc, lambda: ChatInboxCollector(data_dir=root).doctor()),
+                "clipcontext": pool.submit(_safe_doc, lambda: ClipContextCollector().doctor()),
+                "audio": pool.submit(_safe_doc, lambda: AudioCollector().doctor()),
+                "ai_chat": pool.submit(_safe_doc, lambda: AIChatCollector().doctor()),
             }
+            res = {k: fut.result() for k, fut in futs.items()}
         doctors_cache["ts"] = now_t
         doctors_cache["data"] = res
         return res
@@ -745,6 +776,8 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "browser": BrowserHistoryCollector(since_days=body.since_days, data_dir=root),
             "clipcontext": ClipContextCollector(),
             "window": WindowFocusCollector(),
+            "audio": AudioCollector(),
+            "ai_chat": AIChatCollector(since_days=body.since_days),
             "chat": ChatInboxCollector(data_dir=root),
         }
         col = mapping.get(body.collector)
@@ -752,6 +785,84 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             raise HTTPException(status_code=400, detail=f"Unsupported collector: {body.collector}")
         rep = run_collector(col, sink, cps)
         return {"report": rep.to_dict()}
+
+    @router.post("/api/channels/reveal-path")
+    def channels_reveal_path(body: RevealPathIn) -> dict[str, Any]:
+        """Safely reveal one of 4 allowlisted local resource folders in Finder / file manager."""
+        audio_paths = discover_audio_paths()
+        allowed: dict[str, Path | None] = {
+            "browser_ext": Path(_discover_extension_dist_path(root)) if _discover_extension_dist_path(root) else None,
+            "audio_inbox": audio_paths.inbox_dir,
+            "audio_library": audio_paths.library_dir,
+            "plugins_dir": plugin_mgr.plugins_dir,
+        }
+        target_path = allowed.get(body.target)
+        if target_path is None:
+            raise HTTPException(status_code=404, detail=f"Resource path not available for '{body.target}'")
+        if body.target in {"audio_inbox", "plugins_dir"}:
+            target_path.mkdir(parents=True, exist_ok=True)
+        if not target_path.exists():
+            raise HTTPException(status_code=404, detail=f"Path does not exist yet: {target_path}")
+        if platform.system() == "Darwin":
+            subprocess.Popen(["open", str(target_path)])  # noqa: S603, S607
+        elif platform.system() == "Linux":
+            subprocess.Popen(["xdg-open", str(target_path)])  # noqa: S603, S607
+        return {"ok": True, "target": body.target, "path": str(target_path)}
+
+    @router.post("/api/channels/voice/upload")
+    def voice_upload(body: VoiceUploadIn) -> dict[str, Any]:
+        """Upload a local transcript (.txt/.md) or audio file (.m4a/.wav/.mp3/.caf/.ogg) into Record for Agent."""
+        safe_name = Path(body.filename).name
+        suffix = Path(safe_name).suffix.lower()
+        text_exts = {".txt", ".md"}
+        audio_exts = {".m4a", ".wav", ".mp3", ".caf", ".ogg", ".opus"}
+        if suffix not in (text_exts | audio_exts):
+            raise HTTPException(
+                status_code=400,
+                detail="仅支持转写文本 (.txt/.md) 或本地音频 (.m4a/.wav/.mp3/.caf/.ogg/.opus)",
+            )
+        if suffix in text_exts:
+            text_val = (body.content or "").strip()
+            if not text_val and body.content_b64:
+                text_val = base64.b64decode(body.content_b64).decode("utf-8", errors="ignore").strip()
+            if not text_val:
+                raise HTTPException(status_code=400, detail="转写文本内容为空")
+            ts = now_ms()
+            title = (body.title or Path(safe_name).stem or "语音转写记录").strip()[:200]
+            ev = RawEventIn(
+                source="voice",
+                kind="transcript_segment",
+                t_start=ts,
+                actor="owner",
+                project=(body.project or "").strip() or None,
+                content={"title": title, "text": text_val, "transcript": text_val, "lang": "zh"},
+                context={"asr_engine": "manual_import", "audio_format": suffix.lstrip("."), "filename": safe_name},
+                provenance=Provenance(
+                    connector="record-for-agent/manual-import",
+                    source_id=f"voice-manual:{new_ulid()}",
+                    locator=safe_name,
+                ),
+                privacy=Privacy(tier=body.privacy_tier),
+            )
+            res = store.ingest_batch([ev])
+            return {"ok": True, "mode": "transcript", "created": res.get("created", 0), "title": title}
+
+        if not body.content_b64:
+            raise HTTPException(status_code=400, detail="音频文件缺少内容")
+        raw_bytes = base64.b64decode(body.content_b64)
+        if len(raw_bytes) > 50 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="单个音频文件不能超过 50 MB")
+        audio_inbox = discover_audio_paths().inbox_dir or (root / "inbox" / "audio")
+        audio_inbox.mkdir(parents=True, exist_ok=True)
+        dest = audio_inbox / safe_name
+        dest.write_bytes(raw_bytes)
+        rep = run_collector(AudioCollector(), DirectHubSink(store), HubCheckpointStore(store))
+        return {
+            "ok": True,
+            "mode": "audio_inbox",
+            "saved_path": str(dest),
+            "report": rep.to_dict(),
+        }
 
     # ---------------- Browser Channel Controls ----------------
     @router.get("/api/channels/browser/config")
@@ -3163,7 +3274,9 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
 
     @router.get("/api/agents/status")
     def agents_status(request: Request) -> dict[str, Any]:
-        return get_agents_connect_status(root, workbench_url=_resolve_workbench_url(request))
+        return get_agents_connect_status(
+            root, workbench_url=_resolve_workbench_url(request), store=store
+        )
 
     @router.post("/api/agents/install")
     def agents_install(body: AgentClientActionIn, request: Request) -> dict[str, Any]:
@@ -3172,6 +3285,10 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 body.client_id,
                 data_dir=root,
                 workbench_url=_resolve_workbench_url(request),
+                profile=body.profile,
+                install_rule=body.install_rule,
+                install_skills=body.install_skills,
+                install_hook=body.install_hook,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -3185,6 +3302,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 body.client_id,
                 data_dir=root,
                 workbench_url=_resolve_workbench_url(request),
+                profile=body.profile,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -3194,7 +3312,9 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     @router.post("/api/agents/test")
     def agents_test(body: AgentTestIn, request: Request) -> dict[str, Any]:
         wb_url = _resolve_workbench_url(request)
-        handshake = test_mcp_stdio_handshake(root, workbench_url=wb_url)
+        handshake = test_mcp_stdio_handshake(
+            root, workbench_url=wb_url, profile=body.profile
+        )
         pack_preview = (
             preview_agent_context_pack(
                 store,
@@ -3209,6 +3329,15 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "ok": bool(handshake.get("ok")),
             "handshake": handshake,
             "pack_preview": pack_preview,
+        }
+
+    @router.post("/api/agents/dream/reindex")
+    def agents_dream_reindex() -> dict[str, Any]:
+        written = store.sync_markdown_memory_layer()
+        return {
+            "ok": True,
+            "markdown_synced": written,
+            "dream_status": store.get_dream_status(agent=True),
         }
 
     # ---------------- Community Connector Plugins API (Install / Manage / Author / Pack / Community Registry) ----------------
@@ -3362,15 +3491,33 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     def source_raw_events(
         source: str,
         kind: str | None = None,
+        sub: str | None = None,
         q: str = "",
         privacy: str = "all",
         limit: int = 80,
     ) -> dict[str, Any]:
-        """Generic event stream listing for non-IM connector plugins (notes, calendar, tasks, code, mail)."""
+        """Unified event stream listing for BOTH first-party & community non-IM connectors."""
         db_path = root / "hub.sqlite3"
         capped = max(1, min(int(limit), 200))
         if not db_path.is_file():
-            return {"source": source, "total": 0, "shareable": 0, "local_only": 0, "by_kind": {}, "items": []}
+            return {
+                "source": source,
+                "total": 0,
+                "shareable": 0,
+                "local_only": 0,
+                "by_kind": {},
+                "by_sub": {},
+                "items": [],
+            }
+
+        sub_expr_map = {
+            "clipboard": "COALESCE(json_extract(event_json, '$.content.clip_type'), 'text')",
+            "ai_chat": "COALESCE(json_extract(event_json, '$.context.provider'), '')",
+            "browser": "COALESCE(json_extract(event_json, '$.context.browser'), '')",
+            "window": "COALESCE(json_extract(event_json, '$.context.app_name'), '')",
+            "voice": "COALESCE(json_extract(event_json, '$.context.asr_engine'), '')",
+        }
+        sub_expr = sub_expr_map.get(source)
 
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
@@ -3389,11 +3536,24 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                     (source,),
                 ).fetchall()
             }
+            by_sub: dict[str, int] = {}
+            if sub_expr:
+                for r in conn.execute(
+                    f"SELECT {sub_expr} AS sval, COUNT(*) AS cnt FROM raw_events WHERE deleted = 0 AND source = ? GROUP BY sval ORDER BY cnt DESC LIMIT 12",
+                    (source,),
+                ).fetchall():
+                    sv = str(r["sval"] or "").strip()
+                    if sv:
+                        by_sub[sv] = int(r["cnt"])
+
             clauses = ["deleted = 0", "source = ?"]
             params: list[Any] = [source]
             if kind and kind != "all":
                 clauses.append("kind = ?")
                 params.append(kind)
+            if sub and sub != "all" and sub_expr:
+                clauses.append(f"{sub_expr} = ?")
+                params.append(sub)
             if privacy == "shareable":
                 clauses.append("privacy_tier != 'local_only'")
             elif privacy == "local_only":
@@ -3405,7 +3565,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 params.extend([like, like, like, like])
             params.append(capped)
             rows = conn.execute(
-                f"""SELECT id, source, kind, connector, actor, project, privacy_tier, t_start, title, body_text, event_json
+                f"""SELECT id, source, kind, connector, actor, project, privacy_tier, t_start, t_end, title, body_text, event_json
                     FROM raw_events
                     WHERE {' AND '.join(clauses)}
                     ORDER BY t_start DESC
@@ -3423,19 +3583,39 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 ev = {}
             content = ev.get("content") if isinstance(ev, dict) and isinstance(ev.get("content"), dict) else {}
             ctx = ev.get("context") if isinstance(ev, dict) and isinstance(ev.get("context"), dict) else {}
+            t_start = int(r["t_start"] or 0)
+            t_end = int(r["t_end"] or 0) if r["t_end"] else 0
+            text_body = str(content.get("text") or content.get("transcript") or r["body_text"] or "").strip()
+            title_val = str(r["title"] or content.get("title") or ctx.get("window_title") or "").strip()
+            if not title_val:
+                title_val = text_body.splitlines()[0][:72] if text_body else f"{r['source']} · {r['kind']}"
             items.append(
                 {
                     "id": str(r["id"]),
                     "source": str(r["source"]),
                     "kind": str(r["kind"]),
                     "connector": str(r["connector"] or ""),
-                    "title": str(r["title"] or content.get("title") or "").strip() or str(r["body_text"] or "")[:64],
-                    "body_text": str(content.get("text") or r["body_text"] or "").strip(),
+                    "title": title_val,
+                    "body_text": text_body,
                     "actor": str(r["actor"] or ""),
                     "project": r["project"],
                     "privacy_tier": str(r["privacy_tier"] or "local_only"),
-                    "t_start": int(r["t_start"] or 0),
-                    "url": str(content.get("url") or ctx.get("url") or "").strip(),
+                    "t_start": t_start,
+                    "t_end": t_end,
+                    "url": str(content.get("url_norm") or content.get("url") or ctx.get("url") or "").strip(),
+                    "domain": str(ctx.get("domain") or "").strip(),
+                    "browser": str(ctx.get("browser") or "").strip(),
+                    "clip_type": str(content.get("clip_type") or "").strip(),
+                    "has_image": bool(content.get("has_image")),
+                    "app_name": str(ctx.get("app_name") or "").strip(),
+                    "app_bundle": str(ctx.get("app_bundle") or "").strip(),
+                    "dwell_ms": int(ctx.get("dwell_ms") or 0),
+                    "duration_seconds": float(ctx.get("duration_seconds") or (max(0, t_end - t_start) / 1000.0 if t_end > t_start else 0.0)),
+                    "asr_engine": str(ctx.get("asr_engine") or "").strip(),
+                    "recording_group_id": str(ctx.get("recording_group_id") or "").strip(),
+                    "spans": content.get("spans") if isinstance(content.get("spans"), list) else [],
+                    "provider": str(ctx.get("provider") or "").strip(),
+                    "role": str(content.get("role") or ctx.get("role") or "").strip(),
                     "tags": content.get("tags") if isinstance(content.get("tags"), list) else [],
                     "context": ctx,
                 }
@@ -3446,6 +3626,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "shareable": int((tot_row["shareable"] if tot_row else 0) or 0),
             "local_only": int((tot_row["local_only"] if tot_row else 0) or 0),
             "by_kind": by_kind,
+            "by_sub": by_sub,
             "items": items,
         }
 

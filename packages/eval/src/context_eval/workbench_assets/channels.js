@@ -678,120 +678,7 @@ function renderChannels() {
         <div class="detail-col">${rightHtml}</div>
       </div>
     `;
-  } else if (selSrc === "browser") {
-    const recent = STATE.browserRecent || [];
-    const selItem = recent.find(x => x.id === STATE.selectedBrowserId) || recent[0] || null;
-    const browserProfileRows = profiles.map(p => `
-      <div class="row" style="min-height:48px;">
-        <div class="row-ic ${p.readable ? "ok" : "amber"}">${channelIconSvg("browser")}</div>
-        <div class="row-who">
-          <div class="row-title">${esc(p.browser)} <span class="chip mono">${esc(p.profile)}</span> ${p.bookmarks_available ? `<span class="chip">书签</span>` : ""}</div>
-          <div class="row-sub" title="${esc(p.path)}"><span class="sub-txt">${esc(p.readable ? p.path : (p.error || p.path))}</span></div>
-        </div>
-        <div class="row-right"><span class="chip ${p.readable ? "ok" : "amber"}">${p.readable ? "自动同步中" : "需磁盘权限"}</span></div>
-      </div>`).join("");
-
-    el.innerHTML = `
-      <div class="split-pane">
-        <div class="mid-col">
-          <div class="mid-head">
-            <div class="mid-head-top">
-              <span class="mid-title">浏览器阅读</span>
-              <div style="display:flex;gap:5px;">
-                <button class="pill sm outline" onclick="loadBrowserRecent()">刷新</button>
-                <button class="pill sm primary" onclick="triggerChannelSync('browser', this)">同步</button>
-              </div>
-            </div>
-            <div style="font-size:11.5px;color:var(--muted);">${browserDoc.readable_profiles || 0} 个档案可读 · ${bBreak.mv3_connected ? "MV3 扩展已连入" : "历史无锁同步中"}</div>
-          </div>
-          <div class="mid-scroll">
-            ${recent.length ? recent.map(it => {
-              const on = selItem && selItem.id === it.id;
-              return `<button class="mid-item ${on ? "on" : ""}" style="flex-direction:column;align-items:flex-start;gap:3px;" onclick="STATE.selectedBrowserId='${esc(it.id)}'; renderChannels();">
-                <div style="font-size:12.5px;font-weight:600;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(it.title || it.url)}</div>
-                <div style="font-size:11px;color:var(--muted);width:100%;display:flex;justify-content:space-between;gap:6px;">
-                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.domain || it.browser || it.kind)}</span>
-                  <span class="mono" style="flex:none;">${esc(it.kind)}</span>
-                </div>
-              </button>`;
-            }).join("") : `<div class="empty" style="padding:36px 16px;"><strong>正在加载最近浏览</strong>或点击上方「刷新」查看。</div>`}
-          </div>
-        </div>
-
-        <div class="detail-col">
-          <div class="detail-head">
-            <div>
-              <div style="font-size:15px;font-weight:650;">Read for Agent · 浏览器通道</div>
-              <div style="font-size:12px;color:var(--muted);margin-top:2px;">无锁同步多浏览器历史、书签与搜索意图；加载扩展可追加正文与划词</div>
-            </div>
-            <button class="pill sm outline ${STATE.showBrowserPanel ? "selected" : ""}" onclick="STATE.showBrowserPanel=!STATE.showBrowserPanel; renderChannels();">${STATE.showBrowserPanel ? "收起规则" : "过滤规则"}</button>
-          </div>
-          <div class="detail-scroll">
-            <div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
-              <div class="mini-stats">
-                <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.page_visit || 0)}</div><div class="mini-stat-l">浏览访问</div></div>
-                <div class="mini-stat"><div class="mini-stat-n">${fmtNum((bKinds.page_read || 0) + (bKinds.page_pin || 0) + (bKinds.excerpt || 0))}</div><div class="mini-stat-l">正文与摘录</div></div>
-                <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.bookmark || 0)}</div><div class="mini-stat-l">书签</div></div>
-                <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.search_query || 0)}</div><div class="mini-stat-l">搜索词</div></div>
-              </div>
-
-              ${selItem ? `
-                <div class="list">
-                  <div class="list-pad">
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-                      <span class="chip">${esc(selItem.browser || selItem.kind)} · ${esc(privacyLabel(selItem.privacy_tier))}</span>
-                      ${selItem.url ? `<a href="${esc(selItem.url)}" target="_blank" class="pill sm outline" style="text-decoration:none;">打开原网页 ↗</a>` : ""}
-                    </div>
-                    <div style="font-size:14.5px;font-weight:650;">${esc(selItem.title || selItem.url)}</div>
-                    <div class="mono" style="font-size:11.5px;color:var(--muted);margin-top:3px;word-break:break-all;">${esc(selItem.url || "")}</div>
-                    ${selItem.snippet ? `<div style="margin-top:10px;padding:10px 12px;border-radius:9px;background:var(--card-2);font-size:12.5px;line-height:1.6;color:var(--fg-2);">${esc(selItem.snippet)}</div>` : ""}
-                  </div>
-                </div>` : ""}
-
-              ${STATE.showBrowserPanel ? `
-                <div class="list">
-                  <div class="list-pad">
-                    <div style="font-size:13px;font-weight:600;margin-bottom:10px;">域名隐私与过滤规则</div>
-                    <div class="grid-2" style="margin-bottom:10px;">
-                      <div>
-                        <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">屏蔽域名（永不采集）</div>
-                        <input id="brBlocked" type="text" style="width:100%;" value="${esc((bCfg.blocked_domains || []).join(", "))}" placeholder="example.com, internal.corp" />
-                      </div>
-                      <div>
-                        <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">仅本机域名（local_only）</div>
-                        <input id="brLocalOnly" type="text" style="width:100%;" value="${esc((bCfg.local_only_domains || []).join(", "))}" placeholder="mail.company.com" />
-                      </div>
-                    </div>
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-                      <div style="display:flex;align-items:center;gap:14px;font-size:12.5px;">
-                        <label style="display:flex;align-items:center;gap:5px;"><input id="brSyncBm" type="checkbox" ${bCfg.sync_bookmarks !== false ? "checked" : ""} /> 同步书签</label>
-                        <label style="display:flex;align-items:center;gap:5px;"><input id="brSyncSearch" type="checkbox" ${bCfg.sync_search_queries !== false ? "checked" : ""} /> 抽取搜索词</label>
-                      </div>
-                      <button class="pill sm primary" onclick="saveBrowserConfig()">保存规则</button>
-                    </div>
-                  </div>
-                </div>` : ""}
-
-              ${extPath && !bBreak.mv3_connected ? `
-                <div class="list">
-                  <div class="list-pad" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
-                    <div>
-                      <div style="font-size:13px;font-weight:600;">加载 MV3 扩展以捕获网页正文</div>
-                      <div style="font-size:12px;color:var(--muted);margin-top:2px;">在浏览器打开 <code>chrome://extensions</code> → 开发者模式 → 加载已解压扩展</div>
-                    </div>
-                    <button class="pill sm" onclick="copyTextVal(${esc(JSON.stringify(extPath))}, '已复制扩展目录路径')">复制扩展路径</button>
-                  </div>
-                </div>` : ""}
-
-              <div class="list">${browserProfileRows || `<div class="empty">未发现本地浏览器档案</div>`}</div>
-            </div>
-          </div>
-        </div>
-      </div>
-    `;
-  } else if (activeCh) {
-    const cnt = activeCh.counts || { total: 0, shareable: 0, local_only: 0 };
-    const canSync = activeCh.collector_name && ["clipcontext", "window"].includes(activeCh.collector_name);
+  } else if (activeCh && isReserved(activeCh)) {
     el.innerHTML = `
       <div style="flex:1;overflow-y:auto;">
         <div class="canvas-pad" style="display:flex;flex-direction:column;gap:14px;">
@@ -799,22 +686,22 @@ function renderChannels() {
             <div>
               <div class="hero-title">
                 <span>${esc(channelDisplayName(activeCh))}</span>
-                <span class="chip ${cnt.total > 0 ? "ok" : ""}">${cnt.total > 0 ? "运行中" : (isReserved(activeCh) ? "已预留" : "待接入")}</span>
+                <span class="chip">预留槽位</span>
               </div>
               <div class="hero-desc">${esc(activeCh.description)}</div>
             </div>
             <div class="hero-actions">
-              ${canSync ? `<button class="pill primary" onclick="triggerChannelSync('${esc(activeCh.collector_name)}', this)">立即同步</button>` : `<span class="chip">${isReserved(activeCh) ? "预留通道" : "自动维护"}</span>`}
+              <button class="pill primary" onclick="switchTab('plugins'); STATE.pluginsSub='market'; renderPlugins();">前往社区市场安装 →</button>
             </div>
           </div>
-
-          <div class="mini-stats" style="grid-template-columns:repeat(3,minmax(0,1fr));">
-            <div class="mini-stat"><div class="mini-stat-n">${fmtNum(cnt.total)}</div><div class="mini-stat-l">累计事件</div></div>
-            <div class="mini-stat"><div class="mini-stat-n">${fmtNum(cnt.shareable)}</div><div class="mini-stat-l">已授权 Agent</div></div>
-            <div class="mini-stat"><div class="mini-stat-n">${fmtNum(cnt.local_only)}</div><div class="mini-stat-l">仅本机私密</div></div>
-          </div>
-
           <div class="list">
+            <div class="cfg-row">
+              <div>
+                <div style="font-size:13px;font-weight:560;">预留命名空间</div>
+                <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">安装并启用匹配该命名空间的社区连接器后，本槽位将自动升级为实时数据流</div>
+              </div>
+              <span class="chip mono">${esc(activeCh.source)}</span>
+            </div>
             <div class="cfg-row">
               <div>
                 <div style="font-size:13px;font-weight:560;">默认隐私边界</div>
@@ -822,17 +709,12 @@ function renderChannels() {
               </div>
               <span class="chip ${activeCh.default_privacy === "local_only" ? "amber" : "ok"}">${esc(privacyLabel(activeCh.default_privacy))}</span>
             </div>
-            <div class="cfg-row">
-              <div>
-                <div style="font-size:13px;font-weight:560;">来源标识</div>
-                <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">供命令行与 MCP 检索按 source 精确过滤</div>
-              </div>
-              <span class="chip mono">${esc(activeCh.source)}</span>
-            </div>
           </div>
         </div>
       </div>
     `;
+  } else if (activeCh) {
+    el.innerHTML = renderRawStreamPluginWorkspace(activeCh);
   }
 }
 
@@ -1219,7 +1101,7 @@ function copyDistillPromptForAgent(productName, sessionName) {
   copyTextVal(header + lines.join("\n"), "已复制深度整理提示词与原始证据清单到剪贴板");
 }
 
-// ==================== Universal Non-IM Plugin Reader (raw_stream) ====================
+// ==================== Unified Connector Workspace (First-Party Built-In + Community Non-IM Plugins) ====================
 const _RAW_KIND_LABELS = {
   note: "笔记",
   document: "文档",
@@ -1234,11 +1116,131 @@ const _RAW_KIND_LABELS = {
   email: "邮件",
   email_thread: "邮件",
   bookmark: "书签",
+  page_visit: "浏览历史",
+  page_read: "网页正文",
+  page_pin: "收藏页",
+  excerpt: "划词摘录",
+  search_query: "搜索词",
+  copy: "剪贴板",
+  transcript_segment: "语音转写",
+  window_focus: "窗口焦点",
+  chat_turn: "AI 对话",
   item: "条目",
+};
+
+const _SUB_FACET_LABELS = {
+  text: "文本",
+  url: "链接",
+  code: "代码",
+  image: "图片",
+  file: "文件",
+  rich_text: "富文本",
 };
 
 function _rawKindLabel(k) {
   return _RAW_KIND_LABELS[String(k || "")] || String(k || "记录");
+}
+
+function _subFacetLabel(v) {
+  return _SUB_FACET_LABELS[String(v || "")] || String(v || "");
+}
+
+function _shortBundle(bundle) {
+  const s = String(bundle || "").trim();
+  if (!s) return "";
+  const parts = s.split(".");
+  return parts[parts.length - 1] || s;
+}
+
+function _fmtDurationSec(sec) {
+  const n = Math.max(0, Math.round(Number(sec || 0)));
+  if (!n) return "";
+  const m = Math.floor(n / 60);
+  const s = n % 60;
+  return m > 0 ? `${m}m ${String(s).padStart(2, "0")}s` : `${s}s`;
+}
+
+function _fmtSpanTime(sec) {
+  const n = Math.max(0, Math.floor(Number(sec || 0)));
+  const m = Math.floor(n / 60);
+  const s = n % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+async function revealChannelPath(target) {
+  try {
+    const r = await fetch("/api/channels/reveal-path", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ target }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || "路径暂不可用");
+    showToast(`已在 Finder 中打开：${d.path}`);
+  } catch (err) {
+    showToast("打开目录失败：" + String(err.message || err));
+  }
+}
+
+async function uploadVoiceFile(input) {
+  if (!input || !input.files || !input.files.length) return;
+  const file = input.files[0];
+  showToast(`正在导入 ${file.name}…`);
+  try {
+    const lower = file.name.toLowerCase();
+    let payload = { filename: file.name, privacy_tier: "shareable" };
+    if (lower.endsWith(".txt") || lower.endsWith(".md")) {
+      payload.content = await file.text();
+    } else {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result || ""));
+        fr.onerror = () => reject(fr.error || new Error("读取文件失败"));
+        fr.readAsDataURL(file);
+      });
+      payload.content_b64 = dataUrl.includes(",") ? dataUrl.split(",", 2)[1] : "";
+    }
+    const r = await fetch("/api/channels/voice/upload", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || "导入失败");
+    await loadChannels();
+    await loadSourceRawStream("voice");
+    if (d.mode === "transcript") {
+      showToast(`已导入转写稿「${d.title}」（已进入语音记录流）`);
+    } else {
+      const rep = d.report || {};
+      showToast(`音频已放入收件箱 · 本次转写新增 ${rep.created || 0} 段`);
+    }
+  } catch (err) {
+    showToast("语音导入失败：" + String(err.message || err));
+  } finally {
+    input.value = "";
+  }
+}
+
+async function triggerFirstPartyChannelSync(collector, source, btnEl) {
+  if (btnEl) { btnEl.disabled = true; btnEl.textContent = "同步中…"; }
+  try {
+    const r = await fetch("/api/channels/sync", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ collector, since_days: 14.0 }),
+    });
+    const res = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(res.detail || "同步失败");
+    const rep = res.report || {};
+    await loadChannels();
+    await loadSourceRawStream(source);
+    showToast(`同步完成 · 新增 ${rep.created || 0} 条，已有 ${rep.existing || 0} 条`);
+  } catch (e) {
+    showToast(`同步失败：${String(e.message || e)}`);
+  } finally {
+    if (btnEl) { btnEl.disabled = false; btnEl.textContent = "同步"; }
+  }
 }
 
 async function loadSourceRawStream(source) {
@@ -1247,6 +1249,7 @@ async function loadSourceRawStream(source) {
     STATE.rawStreamSource = source;
     STATE.rawStreamSelectedId = null;
     STATE.rawStreamKind = "all";
+    STATE.rawStreamSub = "all";
     STATE.rawStreamPrivacy = "all";
     STATE.rawStreamQuery = "";
   }
@@ -1255,6 +1258,7 @@ async function loadSourceRawStream(source) {
   try {
     const params = new URLSearchParams({ limit: "100" });
     if (STATE.rawStreamKind && STATE.rawStreamKind !== "all") params.set("kind", STATE.rawStreamKind);
+    if (STATE.rawStreamSub && STATE.rawStreamSub !== "all") params.set("sub", STATE.rawStreamSub);
     if (STATE.rawStreamPrivacy && STATE.rawStreamPrivacy !== "all") params.set("privacy", STATE.rawStreamPrivacy);
     if (STATE.rawStreamQuery && STATE.rawStreamQuery.trim()) params.set("q", STATE.rawStreamQuery.trim());
     const res = await fetch(`/api/channels/source/${encodeURIComponent(source)}/events?` + params.toString()).then(r => r.json());
@@ -1280,6 +1284,11 @@ function setRawStreamPrivacy(source, p) {
 
 function setRawStreamKind(source, k) {
   STATE.rawStreamKind = k;
+  loadSourceRawStream(source);
+}
+
+function setRawStreamSub(source, s) {
+  STATE.rawStreamSub = s;
   loadSourceRawStream(source);
 }
 
@@ -1338,8 +1347,9 @@ async function promoteRawStreamEvent(eventId, source) {
   });
   const res = await r.json().catch(() => ({}));
   if (!r.ok) { showToast(res.detail || "沉淀失败"); return; }
-  showToast("已绑定原始证据沉淀为 L3 记忆（同步至今天时间流与 MCP）");
+  showToast("已绑定原始证据沉淀为正式记忆（同步至记忆与决策及 MCP）");
   await loadTimeline();
+  if (typeof loadMemoryLibrary === "function") await loadMemoryLibrary();
 }
 
 function copyRawStreamEventForAgent(eventId) {
@@ -1358,50 +1368,422 @@ function copyRawStreamEventForAgent(eventId) {
   copyTextVal(parts.join("\n"), "已复制该条上下文与证据 ID 到剪贴板");
 }
 
-function renderRawStreamPluginWorkspace(pluginCh) {
-  const acts = pluginCh.actions || [];
-  const ds = pluginCh.daemon_status || {};
+function copyRawStreamBodyOnly(eventId) {
+  const items = ((STATE.rawStreamData || {}).items || []);
+  const it = items.find(x => x.id === eventId);
+  if (!it) return;
+  copyTextVal(it.body_text || it.url || it.title || "", "已复制原文到系统剪贴板");
+}
+
+function renderFirstPartySettingsDrawer(ch) {
+  const chData = STATE.channels || {};
+  const docs = chData.doctors || {};
+
+  if (ch.source === "browser") {
+    const brDoc = docs.browser || {};
+    const profiles = brDoc.profiles || [];
+    const bCfg = chData.browser_config || {};
+    const bBreak = chData.browser_breakdown || {};
+    const bKinds = bBreak.by_kind || {};
+    const extPath = chData.browser_ext_dist_path || "";
+    const mv3Ok = Boolean(bBreak.mv3_connected);
+    return `
+      <div class="detail-head">
+        <div>
+          <div style="font-size:15px;font-weight:650;">Read for Agent · 浏览器采集与扩展向导</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px;">第一方内置连接器 · 历史书签自动无锁同步 + 可选 MV3 扩展抓取正文</div>
+        </div>
+        <button class="pill sm outline" onclick="STATE.showChatConfig=false; renderChannels();">返回阅读</button>
+      </div>
+      <div class="detail-scroll">
+        <div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
+          <div class="mini-stats">
+            <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.page_visit || 0)}</div><div class="mini-stat-l">浏览历史</div></div>
+            <div class="mini-stat"><div class="mini-stat-n">${fmtNum((bKinds.page_read || 0) + (bKinds.page_pin || 0) + (bKinds.excerpt || 0))}</div><div class="mini-stat-l">扩展正文与划词</div></div>
+            <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.bookmark || 0)}</div><div class="mini-stat-l">书签</div></div>
+            <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.search_query || 0)}</div><div class="mini-stat-l">搜索词</div></div>
+          </div>
+
+          <div class="list">
+            <div class="list-pad">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <strong style="font-size:13.5px;">浏览器 MV3 扩展（捕获网页正文、划词高亮与一键 Pin）</strong>
+                  <span class="chip ${mv3Ok ? "ok" : "amber"}">${mv3Ok ? "✓ 扩展已连入" : "尚未连入（可选升级）"}</span>
+                </div>
+                <button class="pill sm outline" onclick="reloadAll(true)">重新检测连通性</button>
+              </div>
+              <div style="font-size:12px;color:var(--fg-2);line-height:1.65;margin-bottom:12px;">
+                即使不装扩展，Raw Memory 也已自动无锁同步本机浏览器历史、书签与搜索词（共 <strong>${fmtNum((ch.counts || {}).total || 0)}</strong> 条）。安装 MV3 扩展后，你在浏览器阅读长文（停留 &gt;5 秒）、划词高亮或点击扩展 Pin 时，会自动抽取干净的 Markdown 正文直传本机。
+              </div>
+              <div class="setup-steps">
+                <div class="setup-step">
+                  <div class="setup-step-num">1</div>
+                  <div class="setup-step-body">
+                    <div class="setup-step-title">获取本地已构建的扩展目录（<code>dist/</code>）</div>
+                    <div class="setup-step-desc">点击右侧按钮直接在 Finder 打开扩展目录，或复制目录路径。</div>
+                    ${extPath ? `<div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px;word-break:break-all;">${esc(extPath)}</div>` : `<div style="font-size:11.5px;color:var(--amber);margin-top:4px;">未检测到已构建的 dist 目录，请运行 <code>make deploy-local</code>。</div>`}
+                  </div>
+                  <div style="display:flex;gap:6px;flex:none;flex-wrap:wrap;">
+                    ${extPath ? `<button class="pill sm primary" onclick="revealChannelPath('browser_ext')">在 Finder 打开</button>` : ""}
+                    ${extPath ? `<button class="pill sm outline" onclick="copyTextVal(${esc(JSON.stringify(extPath))}, '已复制扩展目录路径')">复制路径</button>` : ""}
+                  </div>
+                </div>
+                <div class="setup-step">
+                  <div class="setup-step-num">2</div>
+                  <div class="setup-step-body">
+                    <div class="setup-step-title">打开浏览器扩展管理页并开启「开发者模式」</div>
+                    <div class="setup-step-desc">在 Chrome / Arc / Ego Lite / Edge / Brave 地址栏粘贴 <code>chrome://extensions</code> 回车，打开右上角「开发者模式」开关。</div>
+                  </div>
+                  <button class="pill sm outline" style="flex:none;" onclick="copyTextVal('chrome://extensions', '已复制 chrome://extensions')">复制地址</button>
+                </div>
+                <div class="setup-step">
+                  <div class="setup-step-num">3</div>
+                  <div class="setup-step-body">
+                    <div class="setup-step-title">加载已解压的扩展程序并测试</div>
+                    <div class="setup-step-desc">点击左上角「加载已解压的扩展程序」，选中第 1 步打开的 <code>dist</code> 文件夹（或直接拖进页面）。随后打开任意网页停留几秒，扩展会自动连上本机 <code>127.0.0.1:8765</code>（隐身窗口永不采集）。</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="list">
+            <div class="list-pad">
+              <div style="font-size:13.5px;font-weight:650;margin-bottom:10px;">域名隐私与过滤规则</div>
+              <div class="grid-2" style="margin-bottom:10px;">
+                <div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">屏蔽域名（永不采集，逗号分隔）</div>
+                  <input id="brBlocked" type="text" style="width:100%;" value="${esc((bCfg.blocked_domains || []).join(", "))}" placeholder="bank.example.com, internal.corp" />
+                </div>
+                <div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">仅本机域名（默认 local_only）</div>
+                  <input id="brLocalOnly" type="text" style="width:100%;" value="${esc((bCfg.local_only_domains || []).join(", "))}" placeholder="mail.company.com" />
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                <div style="display:flex;align-items:center;gap:14px;font-size:12.5px;">
+                  <label style="display:flex;align-items:center;gap:5px;"><input id="brSyncBm" type="checkbox" ${bCfg.sync_bookmarks !== false ? "checked" : ""} /> 同步书签</label>
+                  <label style="display:flex;align-items:center;gap:5px;"><input id="brSyncSearch" type="checkbox" ${bCfg.sync_search_queries !== false ? "checked" : ""} /> 抽取搜索词</label>
+                </div>
+                <button class="pill sm primary" onclick="saveBrowserConfig()">保存规则</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="list">
+            <div class="list-pad" style="padding-bottom:6px;">
+              <div style="font-size:13px;font-weight:650;">自动探测到的本机浏览器历史档案（${profiles.filter(p => p.readable).length}/${profiles.length} 可读）</div>
+            </div>
+            ${profiles.length ? profiles.map(p => `
+              <div class="row" style="min-height:46px;">
+                <div class="row-ic ${p.readable ? "ok" : "amber"}">${channelIconSvg("browser")}</div>
+                <div class="row-who">
+                  <div class="row-title">${esc(p.browser)} <span class="chip mono">${esc(p.profile)}</span> ${p.bookmarks_available ? `<span class="chip">含书签</span>` : ""}</div>
+                  <div class="row-sub" title="${esc(p.path)}"><span class="sub-txt">${esc(p.readable ? p.path : (p.error || p.path))}</span></div>
+                </div>
+                <div class="row-right"><span class="chip ${p.readable ? "ok" : "amber"}">${p.readable ? "自动同步中" : "需磁盘权限"}</span></div>
+              </div>
+            `).join("") : `<div class="empty">未发现本地浏览器档案</div>`}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (ch.source === "voice") {
+    const aDoc = docs.audio || {};
+    const lib = aDoc.library || {};
+    const inbox = aDoc.inbox || {};
+    const asr = aDoc.asr || {};
+    const asrReady = Boolean(asr.sherpa_onnx_installed && asr.sensevoice_ready);
+    return `
+      <div class="detail-head">
+        <div>
+          <div style="font-size:15px;font-weight:650;">Record for Agent · 语音采集与转写配置</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px;">第一方内置连接器 · 同步手表/手机录音库，或直接导入本地音频与转写稿</div>
+        </div>
+        <button class="pill sm outline" onclick="STATE.showChatConfig=false; renderChannels();">返回阅读</button>
+      </div>
+      <div class="detail-scroll">
+        <div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
+          <div class="list">
+            <div class="list-pad">
+              <div style="font-size:13.5px;font-weight:650;margin-bottom:6px;">Record for Agent 是怎么工作的？</div>
+              <div style="font-size:12px;color:var(--fg-2);line-height:1.7;">
+                语音记录支持两条完全本地化的来源通道：<strong>① Apple Watch / iPhone 伴随录音库</strong>（自动拼接连续 60 秒片段并保留绝对时间戳与地理坐标），以及 <strong>② 本地音频/转写稿直传</strong>（支持直接导入会议录音或 <code>.txt/.md</code> 纪要）。所有音频均在本机通过离线 <code>SenseVoice-Small + Silero-VAD</code> 转写，不上云。
+              </div>
+            </div>
+          </div>
+
+          <div class="agent-grid" style="margin-bottom:0;">
+            <div class="agent-card ${lib.available ? "connected" : ""}">
+              <div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                  <strong style="font-size:13.5px;">① RecordForAgent 录音库</strong>
+                  <span class="chip ${lib.available ? "ok" : ""}">${lib.available ? "已发现" : "未安装伴随库"}</span>
+                </div>
+                <div style="font-size:12px;color:var(--fg-2);margin-top:6px;">
+                  ${lib.available ? `库中共有 <strong>${fmtNum(lib.recordings || 0)}</strong> 段录音（含 <strong>${fmtNum(lib.existing_transcripts || 0)}</strong> 条已有转写）。` : "当本机同步了 Apple Watch / iPhone 录音库后会自动发现。"}
+                </div>
+                <div class="mono" style="font-size:10.5px;color:var(--muted);margin-top:6px;word-break:break-all;">${esc(lib.path || "~/Library/Application Support/RecordForAgent/Library")}</div>
+              </div>
+              <div style="display:flex;gap:6px;padding-top:8px;border-top:1px solid var(--line-2);">
+                <button class="pill sm primary" onclick="triggerFirstPartyChannelSync('audio', 'voice', this)">立即扫描同步</button>
+                ${lib.available ? `<button class="pill sm outline" onclick="revealChannelPath('audio_library')">打开目录</button>` : ""}
+              </div>
+            </div>
+
+            <div class="agent-card">
+              <div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                  <strong style="font-size:13.5px;">② 直接导入音频 / 转写文本</strong>
+                  <span class="chip ${asrReady ? "ok" : "amber"}">${asrReady ? "离线 ASR 就绪" : "支持文本 / 待下模型"}</span>
+                </div>
+                <div style="font-size:12px;color:var(--fg-2);margin-top:6px;">
+                  选择本地 <code>.txt / .md</code> 转写稿立即入库，或选择 <code>.m4a / .wav / .mp3 / .caf</code> 音频投放到收件箱（当前收件箱待处理 <strong>${fmtNum(inbox.file_count || 0)}</strong> 个文件）。
+                </div>
+                ${!asrReady ? `<div style="font-size:11px;color:var(--muted);margin-top:6px;">如需本机离线音频转写，终端运行：<code>uv run context-collectors download-asr-models</code></div>` : ""}
+              </div>
+              <div style="display:flex;gap:6px;padding-top:8px;border-top:1px solid var(--line-2);flex-wrap:wrap;">
+                <input id="voiceFileUpload" type="file" accept=".txt,.md,.m4a,.wav,.mp3,.caf,.ogg,.opus" style="display:none;" onchange="uploadVoiceFile(this)" />
+                <button class="pill sm solid" onclick="document.getElementById('voiceFileUpload')?.click()">选择音频或转写稿</button>
+                <button class="pill sm outline" onclick="revealChannelPath('audio_inbox')">打开收件箱</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (ch.source === "clipboard") {
+    const cDoc = docs.clipcontext || {};
+    const snap = cDoc.snapshot || {};
+    const rawM = cDoc.raw_manifest || {};
+    return `
+      <div class="detail-head">
+        <div>
+          <div style="font-size:15px;font-weight:650;">Clip for Agent · 剪贴板采集与隐私防火墙</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px;">第一方内置连接器 · 实时追踪本机剪贴板文本、代码、链接与图片元信息</div>
+        </div>
+        <button class="pill sm outline" onclick="STATE.showChatConfig=false; renderChannels();">返回阅读</button>
+      </div>
+      <div class="detail-scroll">
+        <div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
+          <div class="list">
+            <div class="cfg-row">
+              <div>
+                <div style="font-size:13px;font-weight:600;">ClipContext 实时快照源</div>
+                <div class="mono" style="font-size:11px;color:var(--muted);margin-top:2px;word-break:break-all;">${esc(snap.path || "未配置")}</div>
+              </div>
+              <span class="chip ${snap.available ? "ok" : "amber"}">${snap.available ? `就绪 · rev ${snap.revision || 0} (${fmtNum(snap.item_count || 0)} 条)` : "未检测到快照"}</span>
+            </div>
+            <div class="cfg-row">
+              <div>
+                <div style="font-size:13px;font-weight:600;">分片归档源 (Raw Archive)</div>
+                <div class="mono" style="font-size:11px;color:var(--muted);margin-top:2px;word-break:break-all;">${esc(rawM.path || "未配置")}</div>
+              </div>
+              <span class="chip ${rawM.available ? "ok" : ""}">${rawM.available ? `${fmtNum(rawM.chunk_count || 0)} 个分片` : "可选"}</span>
+            </div>
+            <div class="cfg-row">
+              <div>
+                <div style="font-size:13px;font-weight:600;">敏感剪贴板防火墙</div>
+                <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">自动拦截 1Password / Bitwarden / macOS 钥匙串 / Concealed &amp; Transient UTI 密码字段，永不落盘。</div>
+              </div>
+              <span class="chip ok">已开启</span>
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button class="pill sm primary" onclick="triggerFirstPartyChannelSync('clipcontext', 'clipboard', this)">立即同步最新剪贴板</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  const doc = ch.source === "window" ? (docs.window || {}) : (docs.ai_chat || {});
+  const providers = Array.isArray(doc.providers) ? doc.providers : [];
+  return `
+    <div class="detail-head">
+      <div>
+        <div style="font-size:15px;font-weight:650;">${esc(channelDisplayName(ch))} · 第一方连接器状态与设置</div>
+        <div style="font-size:12px;color:var(--muted);margin-top:2px;">${esc(ch.description || "")}</div>
+      </div>
+      <button class="pill sm outline" onclick="STATE.showChatConfig=false; renderChannels();">返回阅读</button>
+    </div>
+    <div class="detail-scroll">
+      <div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
+        <div class="list">
+          <div class="cfg-row">
+            <div>
+              <div style="font-size:13px;font-weight:600;">连接器类型</div>
+              <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">第一方内置采集器（由本地 LaunchAgent 后台定时增量运行，也可随时手动触发）</div>
+            </div>
+            <span class="chip accent">第一方内置</span>
+          </div>
+          <div class="cfg-row">
+            <div>
+              <div style="font-size:13px;font-weight:600;">默认隐私边界</div>
+              <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">新采集条目默认采用此级别，可在任意单条详情页一键切换</div>
+            </div>
+            <span class="chip ${ch.default_privacy === "local_only" ? "amber" : "ok"}">${esc(privacyLabel(ch.default_privacy))}</span>
+          </div>
+          <div class="cfg-row">
+            <div>
+              <div style="font-size:13px;font-weight:600;">数据源命名空间</div>
+              <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">供 MCP 检索与命令行按 <code>source</code> 精确过滤</div>
+            </div>
+            <span class="chip mono">${esc(ch.source)}</span>
+          </div>
+        </div>
+        ${providers.length ? `
+          <div class="list">
+            <div class="list-pad" style="padding-bottom:6px;"><strong style="font-size:13px;">已探测到的本机 AI 对话客户端</strong></div>
+            ${providers.map(p => `
+              <div class="cfg-row">
+                <div><strong style="font-size:12.5px;">${esc(p.provider || p.name || "")}</strong> <span class="mono" style="font-size:11px;color:var(--muted);">${esc(p.path || "")}</span></div>
+                <span class="chip ${(p.files || p.available) ? "ok" : ""}">${p.files ? `${fmtNum(p.files)} 个会话文件` : (p.available ? "可用" : "未发现")}</span>
+              </div>
+            `).join("")}
+          </div>
+        ` : ""}
+        ${ch.collector_name ? `
+          <div style="display:flex;justify-content:flex-end;">
+            <button class="pill sm primary" onclick="triggerFirstPartyChannelSync('${esc(ch.collector_name)}', '${esc(ch.source)}', this)">立即同步</button>
+          </div>
+        ` : ""}
+      </div>
+    </div>
+  `;
+}
+
+function renderRawStreamPluginWorkspace(ch) {
+  const isPlugin = Boolean(ch.is_plugin);
+  const acts = ch.actions || [];
+  const ds = ch.daemon_status || {};
   const primaryAct = acts.find(a => a.id === "sync" || a.id === "sync_now") || acts[0] || null;
-  const sameSource = STATE.rawStreamSource === pluginCh.source;
-  const data = sameSource && STATE.rawStreamData ? STATE.rawStreamData : { total: (pluginCh.counts || {}).total || 0, shareable: (pluginCh.counts || {}).shareable || 0, local_only: (pluginCh.counts || {}).local_only || 0, by_kind: {}, items: [] };
+  const sameSource = STATE.rawStreamSource === ch.source;
+  const data = sameSource && STATE.rawStreamData
+    ? STATE.rawStreamData
+    : {
+        total: (ch.counts || {}).total || 0,
+        shareable: (ch.counts || {}).shareable || 0,
+        local_only: (ch.counts || {}).local_only || 0,
+        by_kind: {},
+        by_sub: {},
+        items: [],
+      };
   const items = data.items || [];
   const byKind = data.by_kind || {};
+  const bySub = data.by_sub || {};
   const kindKeys = Object.keys(byKind);
+  const subKeys = Object.keys(bySub);
   const cur = items.find(x => x.id === STATE.rawStreamSelectedId) || items[0] || null;
+
+  const chData = STATE.channels || {};
+  const mv3Missing = ch.source === "browser" && !((chData.browser_breakdown || {}).mv3_connected);
+  const syncBtnHtml = isPlugin
+    ? (primaryAct ? `<button class="pill sm primary" onclick="triggerRawPluginSync('${esc(ch.plugin_id)}', '${esc(primaryAct.id)}', '${esc(primaryAct.label)}', '${esc(ch.source)}')">同步</button>` : "")
+    : (ch.collector_name ? `<button class="pill sm primary" onclick="triggerFirstPartyChannelSync('${esc(ch.collector_name)}', '${esc(ch.source)}', this)">同步</button>` : "");
+
+  const settingsBtnLabel = ch.source === "browser"
+    ? (mv3Missing ? "扩展向导" : "设置")
+    : (ch.source === "voice" ? "导入 / 设置" : "设置");
 
   let rightHtml = "";
   if (STATE.showChatConfig) {
-    rightHtml = renderPluginSettingsDrawer(pluginCh);
+    rightHtml = isPlugin ? renderPluginSettingsDrawer(ch) : renderFirstPartySettingsDrawer(ch);
   } else if (cur) {
     const isAllow = cur.privacy_tier !== "local_only";
     const nextTier = isAllow ? "local_only" : "shareable";
     const tags = Array.isArray(cur.tags) ? cur.tags : [];
+    const durLabel = cur.source === "voice"
+      ? _fmtDurationSec(cur.duration_seconds)
+      : (cur.dwell_ms ? _fmtDurationSec(cur.dwell_ms / 1000) : "");
+    const kindTag = cur.source === "clipboard" && cur.clip_type
+      ? `剪贴板 · ${_subFacetLabel(cur.clip_type)}`
+      : (cur.source === "ai_chat" && cur.provider
+          ? `${cur.provider}${cur.role ? ` · ${cur.role === "user" ? "我" : "AI"}` : ""}`
+          : _rawKindLabel(cur.kind));
+
+    const metaPills = [];
+    if (cur.project) metaPills.push(`<span class="chip accent">${esc(cur.project)}</span>`);
+    if (cur.browser) metaPills.push(`<span class="chip">${esc(cur.browser)}</span>`);
+    if (cur.domain) metaPills.push(`<span class="chip mono">${esc(cur.domain)}</span>`);
+    if (cur.app_name) metaPills.push(`<span class="chip">${esc(cur.app_name)}</span>`);
+    else if (cur.app_bundle) metaPills.push(`<span class="chip">${esc(_shortBundle(cur.app_bundle))}</span>`);
+    if (cur.asr_engine) metaPills.push(`<span class="chip">${esc(cur.asr_engine)}</span>`);
+    if (durLabel) metaPills.push(`<span class="chip mono">⏱ ${esc(durLabel)}</span>`);
+    if (cur.has_image) metaPills.push(`<span class="chip amber">含图片</span>`);
+
+    const isCodeClip = cur.source === "clipboard" && cur.clip_type === "code";
+    const voiceSpans = cur.source === "voice" && Array.isArray(cur.spans) ? cur.spans : [];
+
     rightHtml = `
       <div class="detail-head">
         <div style="min-width:0;">
           <div style="font-size:15px;font-weight:650;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
-            <span class="kind-pill sky">${esc(_rawKindLabel(cur.kind))}</span>
-            <span>${esc(cur.title)}</span>
-            ${cur.project ? `<span class="chip accent">${esc(cur.project)}</span>` : ""}
+            <span class="kind-pill sky">${esc(kindTag)}</span>
+            <span style="word-break:break-word;">${esc(cur.title)}</span>
           </div>
-          <div style="font-size:11.5px;color:var(--muted);margin-top:3px;">
-            ${cur.actor ? `${esc(cur.actor)} · ` : ""}${cur.t_start ? `${esc(fmtTimeShort(cur.t_start))} · ` : ""}${isAllow ? "已对 Agent 生效" : "仅本机私密隔离"}
+          <div style="font-size:11.5px;color:var(--muted);margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            ${cur.actor && cur.actor !== "owner" ? `<span>${esc(cur.actor)}</span><span>·</span>` : ""}
+            ${cur.t_start ? `<span class="mono">${esc(fmtTimeShort(cur.t_start))}</span><span>·</span>` : ""}
+            <span>${isAllow ? "已对 Agent 生效" : "仅本机私密隔离"}</span>
           </div>
         </div>
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <button class="pill sm outline" onclick="promoteRawStreamEvent('${esc(cur.id)}', '${esc(pluginCh.source)}')">✦ 沉淀为记忆</button>
+        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:none;">
+          <button class="pill sm outline" onclick="promoteRawStreamEvent('${esc(cur.id)}', '${esc(ch.source)}')">✦ 沉淀为记忆</button>
+          ${cur.source === "clipboard" || cur.source === "voice" ? `<button class="pill sm outline" onclick="copyRawStreamBodyOnly('${esc(cur.id)}')">复制原文</button>` : ""}
+          ${cur.url ? `<a href="${esc(cur.url)}" target="_blank" rel="noopener" class="pill sm outline" style="text-decoration:none;">打开原网页 ↗</a>` : ""}
           <div style="display:inline-flex;align-items:center;gap:8px;padding:3px 6px 3px 10px;border-radius:999px;background:var(--pill);border:1px solid var(--line);">
-            <span style="font-size:11.5px;font-weight:500;">${isAllow ? "已放行 Agent" : "仅本机私密"}</span>
-            <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" onclick="toggleRawEventPrivacy('${esc(cur.id)}', '${nextTier}', '${esc(pluginCh.source)}')"></button>
+            <span style="font-size:11.5px;font-weight:500;">${isAllow ? "已放行" : "仅本机"}</span>
+            <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" onclick="toggleRawEventPrivacy('${esc(cur.id)}', '${nextTier}', '${esc(ch.source)}')"></button>
           </div>
-          <button class="pill sm danger" onclick="deleteRawStreamEvent('${esc(cur.id)}', '${esc(pluginCh.source)}')">删除</button>
+          <button class="pill sm danger" onclick="deleteRawStreamEvent('${esc(cur.id)}', '${esc(ch.source)}')">删除</button>
         </div>
       </div>
       <div class="detail-scroll">
         <div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:12px;">
-          ${tags.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;">${tags.map(t => `<span class="chip">#${esc(t)}</span>`).join("")}</div>` : ""}
-          <div class="wx-article-body">${esc(cur.body_text || "（暂无正文内容）")}</div>
-          ${cur.url ? `<div style="font-size:12px;word-break:break-all;"><a href="${esc(cur.url)}" target="_blank" rel="noopener">${esc(cur.url)}</a></div>` : ""}
+          ${mv3Missing ? `
+            <div class="hint-banner">
+              <div>
+                <strong>历史与书签已自动同步中</strong> · 加载 MV3 浏览器扩展可额外捕获网页正文、划词摘录与一键 Pin。
+              </div>
+              <button class="pill sm primary" onclick="STATE.showChatConfig=true; renderChannels();">3 步安装扩展 →</button>
+            </div>
+          ` : ""}
+          ${metaPills.length || tags.length ? `
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${metaPills.join("")}
+              ${tags.map(t => `<span class="chip">#${esc(t)}</span>`).join("")}
+            </div>
+          ` : ""}
+          ${cur.url ? `
+            <div class="url-strip">
+              <span class="mono" style="font-size:11.5px;color:var(--fg-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(cur.url)}</span>
+              <button class="pill sm outline" style="flex:none;" onclick="copyTextVal(${esc(JSON.stringify(cur.url))}, '已复制链接')">复制链接</button>
+            </div>
+          ` : ""}
+          ${isCodeClip
+            ? `<pre class="code-pre" style="max-height:520px;font-size:12px;">${esc(cur.body_text || "（空代码片段）")}</pre>`
+            : `<div class="wx-article-body">${esc(cur.body_text || (cur.url ? "该条记录为网页访问 / 书签元数据（加载 MV3 扩展后可自动保存网页正文 Markdown）。" : "（暂无正文内容）"))}</div>`}
+          ${voiceSpans.length > 1 ? `
+            <div class="list">
+              <div class="list-pad">
+                <div style="font-size:12px;font-weight:650;margin-bottom:8px;color:var(--muted);">逐句时间轴（共 ${voiceSpans.length} 句）</div>
+                <div style="display:flex;flex-direction:column;gap:6px;">
+                  ${voiceSpans.slice(0, 80).map(sp => `
+                    <div style="display:flex;gap:10px;font-size:12.5px;line-height:1.55;">
+                      <span class="mono" style="color:var(--muted);flex:none;font-size:11px;padding-top:2px;">${esc(_fmtSpanTime(sp.start || sp.start_s || 0))}</span>
+                      <span>${esc(sp.text || "")}</span>
+                    </div>
+                  `).join("")}
+                </div>
+              </div>
+            </div>
+          ` : ""}
         </div>
       </div>
       <div class="detail-foot">
@@ -1413,11 +1795,11 @@ function renderRawStreamPluginWorkspace(pluginCh) {
     rightHtml = `
       <div class="detail-scroll">
         <div class="empty" style="max-width:520px;margin:32px auto;">
-          <strong>${esc(pluginCh.product_name)} 已就绪</strong>
-          ${esc(pluginCh.description || "点击下方按钮立即拉取本地数据，或点击左上角「设置」自定义采集范围。")}
+          <strong>${esc(channelDisplayName(ch))} 已就绪</strong>
+          ${esc(ch.description || "点击下方按钮立即拉取本地数据，或点击「设置」查看接入方式。")}
           <div style="margin-top:14px;display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">
-            ${primaryAct ? `<button class="pill sm primary" onclick="triggerRawPluginSync('${esc(pluginCh.plugin_id)}', '${esc(primaryAct.id)}', '${esc(primaryAct.label)}', '${esc(pluginCh.source)}')">${esc(primaryAct.label)}</button>` : ""}
-            <button class="pill sm outline" onclick="STATE.showChatConfig=true; renderChannels();">打开插件设置</button>
+            ${syncBtnHtml}
+            <button class="pill sm outline" onclick="STATE.showChatConfig=true; renderChannels();">打开${esc(settingsBtnLabel)}</button>
           </div>
         </div>
       </div>
@@ -1430,45 +1812,64 @@ function renderRawStreamPluginWorkspace(pluginCh) {
         ? items.map(it => {
             const on = cur && cur.id === it.id && !STATE.showChatConfig;
             const isAllow = it.privacy_tier !== "local_only";
+            let leftSub = _rawKindLabel(it.kind);
+            if (it.source === "browser") leftSub = `${_rawKindLabel(it.kind)}${it.domain ? ` · ${it.domain}` : (it.browser ? ` · ${it.browser}` : "")}`;
+            else if (it.source === "clipboard") leftSub = `${_subFacetLabel(it.clip_type) || "文本"}${it.app_bundle ? ` · ${_shortBundle(it.app_bundle)}` : ""}`;
+            else if (it.source === "voice") leftSub = `${_fmtDurationSec(it.duration_seconds) || "语音"}${it.asr_engine ? ` · ${it.asr_engine}` : ""}`;
+            else if (it.source === "window") leftSub = `${it.app_name || _shortBundle(it.app_bundle) || "窗口"}${it.dwell_ms ? ` · ${_fmtDurationSec(it.dwell_ms / 1000)}` : ""}`;
+            else if (it.source === "ai_chat") leftSub = `${it.provider || "AI"}${it.role ? ` · ${it.role === "user" ? "我" : "AI"}` : ""}${it.project ? ` · ${it.project}` : ""}`;
+            else if (it.project) leftSub += ` · ${it.project}`;
+            else if (it.actor && it.actor !== "owner") leftSub += ` · ${it.actor}`;
+
             return `
               <button class="mid-item ${on ? "on" : ""}" style="flex-direction:column;align-items:flex-start;gap:4px;" onclick="STATE.rawStreamSelectedId='${esc(it.id)}'; STATE.showChatConfig=false; renderChannels();">
                 <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
                   <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.title)}</span>
                   <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
                 </div>
-                <div style="font-size:11.5px;color:var(--fg-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc((it.body_text || "").slice(0, 120))}</div>
+                <div style="font-size:11.5px;color:var(--fg-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc((it.body_text || it.url || "").slice(0, 120))}</div>
                 <div style="font-size:10.5px;color:var(--muted);width:100%;display:flex;justify-content:space-between;gap:6px;">
-                  <span>${esc(_rawKindLabel(it.kind))}${it.project ? ` · ${esc(it.project)}` : (it.actor ? ` · ${esc(it.actor)}` : "")}</span>
-                  <span class="mono">${esc(fmtTimeShort(it.t_start))}</span>
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(leftSub)}</span>
+                  <span class="mono" style="flex:none;">${esc(fmtTimeShort(it.t_start))}</span>
                 </div>
               </button>`;
           }).join("")
         : `<div class="empty" style="padding:36px 16px;"><strong>暂无匹配记录</strong>点击上方「同步」拉取或切换筛选条件。</div>`);
+
+  const showKindPills = kindKeys.length > 1;
+  const showSubPills = !showKindPills && subKeys.length > 1;
 
   return `
     <div class="split-pane">
       <div class="mid-col">
         <div class="mid-head">
           <div class="mid-head-top">
-            <div style="display:flex;align-items:center;gap:7px;min-width:0;">
-              <span class="mid-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(pluginCh.product_name)}</span>
+            <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+              <span class="mid-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(channelDisplayName(ch))}</span>
+              <span class="origin-badge ${isPlugin ? "community" : "first-party"}">${isPlugin ? "社区" : "内置"}</span>
               ${ds.configured ? `<span class="dot ${ds.running ? "ok" : "amber"}" title="${ds.running ? "守护进程运行中" : "守护进程未启动"}"></span>` : ""}
             </div>
             <div style="display:flex;align-items:center;gap:5px;flex:none;">
-              <button class="pill sm outline ${STATE.showChatConfig ? "selected" : ""}" onclick="STATE.showChatConfig=!STATE.showChatConfig; renderChannels();">设置</button>
-              ${primaryAct ? `<button class="pill sm primary" onclick="triggerRawPluginSync('${esc(pluginCh.plugin_id)}', '${esc(primaryAct.id)}', '${esc(primaryAct.label)}', '${esc(pluginCh.source)}')">同步</button>` : ""}
+              <button class="pill sm outline ${STATE.showChatConfig ? "selected" : ""}" onclick="STATE.showChatConfig=!STATE.showChatConfig; renderChannels();">${esc(settingsBtnLabel)}${mv3Missing ? `<span class="dot amber" style="margin-left:4px;"></span>` : ""}</button>
+              ${syncBtnHtml}
             </div>
           </div>
-          <input type="text" style="width:100%;height:29px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" oninput="setRawStreamQuery('${esc(pluginCh.source)}', this.value)" placeholder="搜索标题、正文、项目或作者…" />
+          <input type="text" style="width:100%;height:29px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" oninput="setRawStreamQuery('${esc(ch.source)}', this.value)" placeholder="搜索标题、正文、项目或来源…" />
           <div class="sub-seg" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
-            <button class="${STATE.rawStreamPrivacy === "all" ? "on" : ""}" onclick="setRawStreamPrivacy('${esc(pluginCh.source)}', 'all')">全部 ${fmtNum(data.total || 0)}</button>
-            <button class="${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" onclick="setRawStreamPrivacy('${esc(pluginCh.source)}', 'local_only')">仅本机 ${fmtNum(data.local_only || 0)}</button>
-            <button class="${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" onclick="setRawStreamPrivacy('${esc(pluginCh.source)}', 'shareable')">已放行 ${fmtNum(data.shareable || 0)}</button>
+            <button class="${STATE.rawStreamPrivacy === "all" ? "on" : ""}" onclick="setRawStreamPrivacy('${esc(ch.source)}', 'all')">全部 ${fmtNum(data.total || 0)}</button>
+            <button class="${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" onclick="setRawStreamPrivacy('${esc(ch.source)}', 'local_only')">仅本机 ${fmtNum(data.local_only || 0)}</button>
+            <button class="${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" onclick="setRawStreamPrivacy('${esc(ch.source)}', 'shareable')">已放行 ${fmtNum(data.shareable || 0)}</button>
           </div>
-          ${kindKeys.length > 1 ? `
+          ${showKindPills ? `
             <div style="display:flex;gap:5px;flex-wrap:wrap;">
-              <button class="chip ${STATE.rawStreamKind === "all" ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamKind('${esc(pluginCh.source)}', 'all')">全类型</button>
-              ${kindKeys.map(k => `<button class="chip ${STATE.rawStreamKind === k ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamKind('${esc(pluginCh.source)}', '${esc(k)}')">${esc(_rawKindLabel(k))} ${fmtNum(byKind[k])}</button>`).join("")}
+              <button class="chip ${STATE.rawStreamKind === "all" ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamKind('${esc(ch.source)}', 'all')">全类型</button>
+              ${kindKeys.map(k => `<button class="chip ${STATE.rawStreamKind === k ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamKind('${esc(ch.source)}', '${esc(k)}')">${esc(_rawKindLabel(k))} ${fmtNum(byKind[k])}</button>`).join("")}
+            </div>
+          ` : ""}
+          ${showSubPills ? `
+            <div style="display:flex;gap:5px;flex-wrap:wrap;">
+              <button class="chip ${STATE.rawStreamSub === "all" ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamSub('${esc(ch.source)}', 'all')">全部</button>
+              ${subKeys.slice(0, 8).map(k => `<button class="chip ${STATE.rawStreamSub === k ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamSub('${esc(ch.source)}', '${esc(k)}')">${esc(_subFacetLabel(k))} ${fmtNum(bySub[k])}</button>`).join("")}
             </div>
           ` : ""}
         </div>

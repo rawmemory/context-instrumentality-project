@@ -32,9 +32,15 @@ const STATE = {
   wxFeeds: null,
   wxSelectedFeedId: null,
   plugins: null,
-  pluginsSub: "installed",
+  pluginsSub: "market",
   pluginRegistryCatalogs: {},
+  pluginCatalogLoading: false,
+  pluginMarketQuery: "",
+  pluginMarketCategory: "all",
+  pluginMarketSelected: null,
+  pluginShowManual: false,
   pluginValResult: null,
+  pluginVerifyResult: null,
   pluginPackResult: null,
   pluginScaffoldResult: null,
   agents: null,
@@ -61,9 +67,20 @@ const STATE = {
   rawStreamData: null,
   rawStreamSelectedId: null,
   rawStreamKind: "all",
+  rawStreamSub: "all",
   rawStreamQuery: "",
   rawStreamPrivacy: "all",
   rawStreamLoading: false,
+  memLibrary: null,
+  memQuery: "",
+  memKind: "all",
+  memPrivacy: "all",
+  memIncludeDismissed: false,
+  memSelectedId: null,
+  memEditingId: null,
+  memShowCompose: false,
+  memComposeType: "preference",
+  memShowFeedback: false,
   showVaultForm: false,
   timeline: null,
   timelineRange: "today",
@@ -201,22 +218,19 @@ function switchTab(name, channelSource) {
   });
   renderSidebar();
   if (STATE.tab === "today") loadTimeline();
+  if (STATE.tab === "memory") loadMemoryLibrary();
   if (STATE.tab === "agents") loadAgents();
   if (STATE.tab === "plugins") loadPlugins();
   if (STATE.tab === "channels") {
     renderChannels();
-    if (STATE.selectedChannel === "browser" && (!STATE.browserRecent || !STATE.browserRecent.length)) {
-      loadBrowserRecent();
-    }
     const selCh = ((STATE.channels || {}).channels || []).find(c => c.source === STATE.selectedChannel);
-    if (selCh && selCh.is_plugin) {
-      const views = selCh.ui_views || ["raw_stream"];
-      if (views.includes("im_threads")) {
-        autoSelectFirstPluginSession(selCh.source);
-        loadConnectorFeeds(selCh.source);
-      } else {
-        loadSourceRawStream(selCh.source);
-      }
+    const isImPlugin = Boolean(selCh && selCh.is_plugin && (selCh.ui_views || []).includes("im_threads"));
+    const isReservedSlot = Boolean(selCh && (selCh.category === "reserved" || selCh.category === "planned"));
+    if (isImPlugin) {
+      autoSelectFirstPluginSession(selCh.source);
+      loadConnectorFeeds(selCh.source);
+    } else if (!isReservedSlot && STATE.selectedChannel) {
+      loadSourceRawStream(STATE.selectedChannel);
     }
   }
   if (STATE.tab === "vault") loadVault();
@@ -235,9 +249,7 @@ function setDebugSub(sub) {
   if (sub === "query") renderQuery();
   if (sub === "benchmarks") renderBenchmarks();
   if (sub === "memory" && fEl) {
-    renderMemory();
-    const memEl = document.getElementById("tab-memory");
-    if (memEl) fEl.innerHTML = memEl.innerHTML;
+    renderFidelityDebug(fEl);
   }
 }
 
@@ -299,7 +311,9 @@ async function reloadAll(announce) {
       STATE.plugins = pl;
       safeRender(renderPlugins, "tab-plugins");
       safeRender(renderSidebar);
+      if (typeof prefetchSubscribedRegistries === "function") prefetchSubscribedRegistries();
     });
+    const pMem = loadMemoryLibrary();
     const pWf = fetch("/api/channels/chat/feeds?surface=all&limit=100").then(r => r.json()).then(wf => {
       STATE.wxFeeds = wf;
       if (STATE.tab === "channels") safeRender(renderChannels, "tab-channels");
@@ -309,7 +323,12 @@ async function reloadAll(announce) {
       safeRender(renderSidebar);
       safeRender(renderChannels, "tab-channels");
       const selCh = (ch.channels || []).find(c => c.source === STATE.selectedChannel);
-      if (STATE.tab === "channels" && selCh && selCh.is_plugin) autoSelectFirstPluginSession(selCh.source);
+      if (STATE.tab === "channels" && selCh) {
+        const isIm = selCh.is_plugin && (selCh.ui_views || []).includes("im_threads");
+        const isRes = selCh.category === "reserved" || selCh.category === "planned";
+        if (isIm) autoSelectFirstPluginSession(selCh.source);
+        else if (!isRes) loadSourceRawStream(selCh.source);
+      }
     });
     const pVt = fetch("/api/vault/status").then(r => r.json()).then(vt => {
       STATE.vault = vt;
@@ -328,7 +347,7 @@ async function reloadAll(announce) {
       safeRender(renderQuery, "tab-query");
       safeRender(renderSidebar);
     });
-    await Promise.allSettled([pTl, pAg, pPl, pWf, pCh, pVt, pBm, pOv]);
+    await Promise.allSettled([pTl, pMem, pAg, pPl, pWf, pCh, pVt, pBm, pOv]);
     if (announce) showToast("已刷新本地状态");
   } finally {
     if (btn) btn.classList.remove("spin");
@@ -420,25 +439,28 @@ function renderSidebar() {
       </button>
     `).join("")}
 
-    <div class="sb-sec">基础来源</div>
+    <div class="sb-sec" style="display:flex;align-items:center;justify-content:space-between;">
+      <span>第一方连接器</span>
+      <span style="font-size:10px;color:var(--faint);font-weight:500;">内置</span>
+    </div>
     ${coreSources.map(renderSourceNav).join("")}
     ${moreSources.length ? `
       <button class="sb-item" style="color:var(--muted);font-size:12px;" onclick="STATE.showPlannedChannels=!STATE.showPlannedChannels; renderSidebar();">
         <span class="sb-ic" style="font-size:11px;">${STATE.showPlannedChannels ? "▾" : "▸"}</span>
-        <span class="sb-name">${STATE.showPlannedChannels ? "收起预留来源" : `更多预留（${moreSources.length}）`}</span>
+        <span class="sb-name">${STATE.showPlannedChannels ? "收起预留槽位" : `更多预留槽位（${moreSources.length}）`}</span>
       </button>
       ${STATE.showPlannedChannels ? moreSources.map(renderSourceNav).join("") : ""}
     ` : ""}
 
     <div class="sb-sec" style="display:flex;align-items:center;justify-content:space-between;">
       <span>社区连接器</span>
-      <button onclick="switchTab('plugins'); STATE.pluginsSub='install'; renderPlugins();" style="font-size:11px;color:var(--muted);padding:0 4px;" title="安装或上传社区连接器">+ 添加</button>
+      <button onclick="switchTab('plugins'); STATE.pluginsSub='market'; renderPlugins();" style="font-size:11px;color:var(--accent);padding:0 4px;font-weight:600;" title="浏览社区连接器市场">+ 市场</button>
     </div>
     ${pluginSources.length
       ? pluginSources.map(renderSourceNav).join("")
-      : `<button class="sb-item" style="color:var(--muted);font-size:12px;" onclick="switchTab('plugins'); STATE.pluginsSub='install'; renderPlugins();">
+      : `<button class="sb-item" style="color:var(--muted);font-size:12px;" onclick="switchTab('plugins'); STATE.pluginsSub='market'; renderPlugins();">
            <span class="sb-ic">${channelIconSvg("plug")}</span>
-           <span class="sb-name">安装社区连接器…</span>
+           <span class="sb-name">浏览社区连接器市场…</span>
          </button>`}
   `;
 

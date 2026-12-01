@@ -1,4 +1,4 @@
-// ==================== Connect Agents Studio (1-Click MCP Setup & Handshake Test) ====================
+// ==================== Connect Agents Studio (4-Layer Setup: Compact MCP + Always-On Rule + Skills + SessionStart Hook) ====================
 async function loadAgents() {
   try {
     STATE.agents = await fetch("/api/agents/status").then(r => r.json());
@@ -14,12 +14,19 @@ async function installAgentClient(clientId, name) {
     const res = await fetch("/api/agents/install", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ client_id: clientId }),
+      body: JSON.stringify({
+        client_id: clientId,
+        profile: "compact",
+        install_rule: true,
+        install_skills: true,
+        install_hook: true,
+      }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "接入失败");
     await loadAgents();
-    showToast(`已写入 ${name} 的 MCP 配置（原文件已自动备份）`);
+    const layers = (data.installed_layers || ["mcp"]).join(" + ");
+    showToast(`已为 ${name} 写入接入层：${layers}（原文件已自动备份）`);
   } catch (err) {
     showToast("接入失败：" + String(err.message || err));
   }
@@ -35,9 +42,22 @@ async function uninstallAgentClient(clientId, name) {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "断开失败");
     await loadAgents();
-    showToast(`已从 ${name} 移除 Raw Memory MCP`);
+    showToast(`已从 ${name} 清理 Raw Memory MCP、规则、Skills 与启动 Hook`);
   } catch (err) {
     showToast("断开失败：" + String(err.message || err));
+  }
+}
+
+async function runAgentDreamReindex() {
+  try {
+    const res = await fetch("/api/agents/dream/reindex", { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "重建失败");
+    await loadAgents();
+    const lines = (data.dream_status && data.dream_status.memory_index_lines) || 0;
+    showToast(`已重建热记忆目录 MEMORY.md（当前 ${lines} / 200 行）`);
+  } catch (err) {
+    showToast("重建失败：" + String(err.message || err));
   }
 }
 
@@ -54,11 +74,12 @@ async function runAgentHandshakeTest() {
         query: STATE.agentsPreviewQuery || "",
         project: STATE.project || null,
         include_pack: true,
+        profile: "compact",
       }),
     });
     STATE.agentsTest = await res.json();
     if (STATE.agentsTest && STATE.agentsTest.ok) {
-      showToast(`MCP 握手成功 · ${STATE.agentsTest.handshake.tool_count || 0} 个工具就绪`);
+      showToast(`MCP 握手成功 · ${STATE.agentsTest.handshake.tool_count || 0} 个精简工具就绪`);
     } else {
       showToast("MCP 握手异常，请查看下方错误详情");
     }
@@ -72,16 +93,57 @@ async function runAgentHandshakeTest() {
 
 async function copyAgentSnippet(kind) {
   const ag = STATE.agents || {};
-  const text = kind === "toml"
-    ? (ag.codex_toml || "")
-    : (kind === "prompt" ? (ag.curator_prompt || "") : (ag.universal_json || ""));
+  const map = {
+    json: ag.universal_json || "",
+    toml: ag.codex_toml || "",
+    rule: ag.always_on_rule || "",
+    dream: ag.dream_prompt || "",
+    prompt: ag.curator_prompt || "",
+  };
+  const labelMap = {
+    json: "已复制精简 MCP JSON 配置",
+    toml: "已复制 Codex TOML 配置",
+    rule: "已复制静态常驻规则（Always-On Rule）",
+    dream: "已复制 AutoDream 4 阶段巩固 Prompt",
+    prompt: "已复制记忆策展 Prompt",
+  };
+  const text = map[kind] || "";
   if (!text) return;
   try {
     await navigator.clipboard.writeText(text);
-    showToast(kind === "prompt" ? "已复制记忆策展提示词" : "已复制 MCP 配置到剪贴板");
+    showToast(labelMap[kind] || "已复制到剪贴板");
   } catch (_) {
-    showToast("浏览器限制剪贴板权限，请手动选中上方配置复制");
+    showToast("浏览器限制剪贴板权限，请手动选中上方内容复制");
   }
+}
+
+function _renderLayerBadges(c) {
+  const layers = c.layers || {};
+  const badges = [];
+  const prof = (layers.mcp && layers.mcp.profile) || c.existing_profile || "";
+  if (c.connected) {
+    badges.push(`<span class="chip ok">MCP${prof ? " · " + esc(prof) : ""}</span>`);
+  }
+  if (layers.rule && layers.rule.supported) {
+    badges.push(layers.rule.installed ? `<span class="chip ok">常驻规则</span>` : `<span class="chip" style="opacity:.6;">待装规则</span>`);
+  }
+  if (layers.skills && layers.skills.supported) {
+    badges.push(layers.skills.installed ? `<span class="chip ok">Skills (2)</span>` : `<span class="chip" style="opacity:.6;">待装 Skills</span>`);
+  }
+  if (layers.hook && layers.hook.supported) {
+    badges.push(layers.hook.installed ? `<span class="chip ok">SessionStart Hook</span>` : `<span class="chip" style="opacity:.6;">待装 Hook</span>`);
+  }
+  return badges.length ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">${badges.join("")}</div>` : "";
+}
+
+function _needsClientUpgrade(c) {
+  if (!c.connected) return false;
+  if (!c.up_to_date) return true;
+  const l = c.layers || {};
+  if (l.rule && l.rule.supported && !l.rule.up_to_date) return true;
+  if (l.skills && l.skills.supported && !l.skills.installed) return true;
+  if (l.hook && l.hook.supported && !l.hook.up_to_date) return true;
+  return false;
 }
 
 function renderAgents() {
@@ -89,34 +151,48 @@ function renderAgents() {
   if (!el) return;
   const ag = STATE.agents;
   if (!ag) {
-    el.innerHTML = `<div class="list"><div class="empty">正在扫描本机 AI Agent 客户端与 MCP 状态…</div></div>`;
+    el.innerHTML = `<div class="list"><div class="empty">正在扫描本机 AI Agent 客户端与四层记忆接入状态…</div></div>`;
     return;
   }
   const vis = ag.visibility || {};
+  const dream = ag.dream_status || {};
   const clients = ag.clients || [];
   const tools = ag.tools || [];
   const readTools = tools.filter(t => t.group === "read");
   const curateTools = tools.filter(t => t.group === "curate");
   const testRes = STATE.agentsTest;
   const hs = (testRes && testRes.handshake) || null;
-  const pack = (testRes && testRes.pack_preview && testRes.pack_preview.pack) || null;
+  const packPrev = (testRes && testRes.pack_preview) || null;
+  const pack = (packPrev && packPrev.pack) || null;
+  const hotPreview = (packPrev && packPrev.hot_index_preview) || "";
 
   const snippetTab = STATE.agentsSnippetTab || "json";
-  const snippetText = snippetTab === "toml"
-    ? (ag.codex_toml || "")
-    : (snippetTab === "prompt" ? (ag.curator_prompt || "") : (ag.universal_json || ""));
+  const snippetMap = {
+    json: ag.universal_json || "",
+    toml: ag.codex_toml || "",
+    rule: ag.always_on_rule || "",
+    dream: ag.dream_prompt || "",
+    prompt: ag.curator_prompt || "",
+  };
+  const snippetText = snippetMap[snippetTab] || "";
+
+  const dreamReasons = dream.reasons || [];
+  const dupCount = (dream.duplicate_memory_candidates || []).length;
+  const relCount = (dream.stale_relative_time_memories || []).length;
+  const mdLines = dream.memory_index_lines || 0;
+  const mdMax = dream.memory_index_max_lines || 200;
 
   const testResultHtml = hs ? `
     <div style="margin-top:12px;display:flex;flex-direction:column;gap:10px;">
       <div class="mem-fb-note ${hs.ok ? "ok" : "bad"}" style="margin-top:0;">
         <strong>${hs.ok ? "✓ MCP 协议握手通过" : "✕ MCP 握手失败"}</strong>
-        <span>· ${esc(hs.server_name || "Raw Memory")}</span>
+        <span>· ${esc(hs.server_name || "Raw Memory")} (${esc(hs.profile || "compact")})</span>
         ${hs.ok ? `<span>· ${fmtNum(hs.tool_count || 0)} 个工具 · ${fmtNum(hs.resource_count || 0)} 个资源 · ${hs.latency_ms} ms</span>` : `<span>· ${esc(hs.error || "")}</span>`}
       </div>
       ${pack ? `
         <div style="border:1px solid var(--line);border-radius:10px;padding:11px 13px;background:var(--card-2);">
           <div style="font-size:12px;font-weight:650;margin-bottom:6px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-            <span>Agent 实时收到的上下文包（严格过滤 local_only）</span>
+            <span>Agent 实时收到的上下文包（≤1000 tokens · 严格过滤 local_only）</span>
             <span class="mono" style="font-size:11px;color:var(--muted);">决策 ${(pack.active_decisions || []).length} · 记忆 ${(pack.memories || []).length} · 情景 ${(pack.episodes || []).length}</span>
           </div>
           ${(pack.active_decisions || []).slice(0, 3).map(d => `
@@ -132,15 +208,24 @@ function renderAgents() {
           ${!(pack.active_decisions || []).length && !(pack.memories || []).length ? `<div style="font-size:12px;color:var(--muted);">当前时间窗口内暂无放行的活跃决策或记忆，可在「今天」时间流点击放行或录入。</div>` : ""}
         </div>
       ` : ""}
+      ${hotPreview ? `
+        <div style="border:1px solid var(--line);border-radius:10px;padding:11px 13px;background:var(--card-2);">
+          <div style="font-size:12px;font-weight:650;margin-bottom:6px;display:flex;justify-content:space-between;gap:8px;">
+            <span>SessionStart 热目录预览（Prompt Cache 零破坏）</span>
+            <span class="mono" style="font-size:11px;color:var(--muted);">${fmtNum(packPrev.hot_index_lines || 0)} / 200 行</span>
+          </div>
+          <pre class="code-pre" style="max-height:180px;overflow:auto;">${esc(hotPreview)}</pre>
+        </div>
+      ` : ""}
     </div>
   ` : "";
 
   el.innerHTML = `
     <div class="tl-head">
       <div>
-        <div class="tl-date">Local MCP Server · 100% 本地 stdio 通信 · 严格遵守隐私边界</div>
+        <div class="tl-date">4-Layer Reliability Stack · SessionStart ≤200 行热目录 + 静态常驻规则 + Skills + 5 工具精简 MCP</div>
         <h1 class="tl-title">接入 Agent</h1>
-        <div class="tl-sub">一键把 Raw Memory 接到你常用的 AI 客户端。接入后 Agent 只能读取 <strong>已放行</strong> 的记忆与上下文，<code>local_only</code> 永远严格隔离在本机。</div>
+        <div class="tl-sub">一键把 Raw Memory 四层记忆协议接到常用 AI 客户端：<strong>不破坏 Prompt Cache</strong>、稳定自然触发召回与实时写入，且 <code>local_only</code> 永远严格隔离在本机。</div>
       </div>
       <div class="tl-head-actions">
         <button class="pill sm solid" ${STATE.agentsTesting ? "disabled" : ""} onclick="runAgentHandshakeTest()">
@@ -168,15 +253,37 @@ function renderAgents() {
       </div>
     </div>
 
+    <div class="list" style="margin-bottom:16px;">
+      <div class="list-pad">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div>
+            <div style="font-size:13.5px;font-weight:650;display:flex;align-items:center;gap:8px;">
+              <span>AutoDream 记忆健康度 & 热目录门控</span>
+              <span class="chip ${dream.due ? "amber" : "ok"}">${dream.due ? "建议执行巩固" : "✓ 健康"}</span>
+            </div>
+            <div style="font-size:11.5px;color:var(--muted);margin-top:3px;">
+              热目录 <code>MEMORY.md</code> <strong>${fmtNum(mdLines)} / ${fmtNum(mdMax)}</strong> 行 · 待整理情景 <strong>${fmtNum(dream.pending_episodes || 0)}</strong> · 疑似重复记忆 <strong>${fmtNum(dupCount)}</strong> · 相对时间告警 <strong>${fmtNum(relCount)}</strong>
+            </div>
+            ${dreamReasons.length ? `<div style="font-size:11.5px;color:var(--amber);margin-top:4px;">${dreamReasons.map(r => esc(r)).join(" · ")}</div>` : ""}
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="pill sm outline" onclick="runAgentDreamReindex()">重建 ≤200 行目录</button>
+            <button class="pill sm primary" onclick="copyAgentSnippet('dream')">复制 AutoDream 巩固 Prompt</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="tl-group-lbl">已探测到的本机 AI 客户端（已接入 ${ag.connected_count || 0} / ${ag.installed_count || 0}）</div>
     <div class="agent-grid">
       ${clients.map(c => {
+        const needsUp = _needsClientUpgrade(c);
         const stPill = c.connected
-          ? (c.up_to_date ? `<span class="chip ok">✓ 已接入</span>` : `<span class="chip amber">需更新路径</span>`)
+          ? (!needsUp ? `<span class="chip ok">✓ 已接入</span>` : `<span class="chip amber">可升级四层接入</span>`)
           : (c.installed ? `<span class="chip">已安装 · 未接入</span>` : `<span class="chip" style="opacity:.6;">未检测到</span>`);
         const btnHtml = c.connected
           ? `
-            ${!c.up_to_date ? `<button class="pill sm primary" onclick="installAgentClient('${esc(c.id)}', '${esc(c.name)}')">更新配置</button>` : ""}
+            ${needsUp ? `<button class="pill sm primary" onclick="installAgentClient('${esc(c.id)}', '${esc(c.name)}')">升级配置</button>` : ""}
             <button class="pill sm danger" onclick="uninstallAgentClient('${esc(c.id)}', '${esc(c.name)}')">断开</button>
           `
           : `<button class="pill sm ${c.installed ? "primary" : "outline"}" onclick="installAgentClient('${esc(c.id)}', '${esc(c.name)}')">一键接入</button>`;
@@ -191,6 +298,7 @@ function renderAgents() {
                 ${stPill}
               </div>
               <div style="font-size:12px;color:var(--fg-2);margin-top:5px;">${esc(c.desc)}</div>
+              ${_renderLayerBadges(c)}
               <div class="mono" style="font-size:10.5px;color:var(--muted);margin-top:6px;word-break:break-all;">${esc(c.config_path)}</div>
               ${c.parse_error ? `<div style="font-size:11px;color:var(--red);margin-top:4px;">配置解析提示：${esc(c.parse_error)}</div>` : ""}
             </div>
@@ -207,8 +315,8 @@ function renderAgents() {
       <div class="list-pad">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
           <div>
-            <div style="font-size:13.5px;font-weight:650;">测试 MCP 连接 & 预览 Agent 视角</div>
-            <div style="font-size:11.5px;color:var(--muted);">真实拉起 <code>${esc(ag.command || "raw-memory")} mcp</code> 执行协议握手，并预览 Agent 实际拿到的上下文包</div>
+            <div style="font-size:13.5px;font-weight:650;">测试精简 MCP 连接 & 预览 Agent 视角</div>
+            <div style="font-size:11.5px;color:var(--muted);">真实拉起 <code>${esc(ag.command || "raw-memory")} mcp --profile compact</code> 执行握手，并预览上下文包与 SessionStart 热目录</div>
           </div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -223,9 +331,11 @@ function renderAgents() {
       <div class="list-pad">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
           <div class="sub-seg">
-            <button class="${snippetTab === "json" ? "on" : ""}" onclick="STATE.agentsSnippetTab='json'; renderAgents();">通用 MCP JSON</button>
+            <button class="${snippetTab === "json" ? "on" : ""}" onclick="STATE.agentsSnippetTab='json'; renderAgents();">精简 MCP JSON</button>
             <button class="${snippetTab === "toml" ? "on" : ""}" onclick="STATE.agentsSnippetTab='toml'; renderAgents();">Codex TOML</button>
-            <button class="${snippetTab === "prompt" ? "on" : ""}" onclick="STATE.agentsSnippetTab='prompt'; renderAgents();">自动策展 Prompt</button>
+            <button class="${snippetTab === "rule" ? "on" : ""}" onclick="STATE.agentsSnippetTab='rule'; renderAgents();">常驻规则 (Rule)</button>
+            <button class="${snippetTab === "dream" ? "on" : ""}" onclick="STATE.agentsSnippetTab='dream'; renderAgents();">AutoDream 巩固</button>
+            <button class="${snippetTab === "prompt" ? "on" : ""}" onclick="STATE.agentsSnippetTab='prompt'; renderAgents();">策展 Prompt</button>
           </div>
           <button class="pill sm outline" onclick="copyAgentSnippet('${snippetTab}')">一键复制</button>
         </div>
@@ -235,12 +345,12 @@ function renderAgents() {
 
     <div class="list">
       <div class="list-pad">
-        <div style="font-size:13.5px;font-weight:650;margin-bottom:10px;">接入后开放给 Agent 的核心工具（共 ${tools.length} 项）</div>
-        <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:6px;">读取与证据下钻（只读，强制隐私过滤）</div>
+        <div style="font-size:13.5px;font-weight:650;margin-bottom:10px;">精简 MCP 开放给 Agent 的核心工具（共 ${tools.length} 项 · Prompt Cache 友好）</div>
+        <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:6px;">Just-in-Time 读取与证据下钻（只读，强制隐私过滤）</div>
         <div class="tool-grid" style="margin-bottom:12px;">
           ${readTools.map(t => `<div class="tool-card"><div class="mono" style="font-size:11.5px;font-weight:600;color:var(--accent);">${esc(t.name)}</div><div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">${esc(t.desc)}</div></div>`).join("")}
         </div>
-        <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:6px;">记忆沉淀与修订（Agent-as-Curator 闭环）</div>
+        <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:6px;">实时写入与 AutoDream 巩固维护</div>
         <div class="tool-grid">
           ${curateTools.map(t => `<div class="tool-card"><div class="mono" style="font-size:11.5px;font-weight:600;color:var(--green);">${esc(t.name)}</div><div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">${esc(t.desc)}</div></div>`).join("")}
         </div>
@@ -249,14 +359,91 @@ function renderAgents() {
   `;
 }
 
-// ==================== Community Connector Plugins Studio (Install / Manage / Author & Upload) ====================
+// ==================== Connector Hub & Community Marketplace (Obsidian / Magpie Style) ====================
 async function loadPlugins() {
   try {
     STATE.plugins = await fetch("/api/plugins").then(r => r.json());
     renderPlugins();
     renderSidebar();
+    await prefetchSubscribedRegistries(false);
   } catch (err) {
     console.error(err);
+  }
+}
+
+async function prefetchSubscribedRegistries(forceRefresh) {
+  const regs = ((STATE.plugins || {}).registries || []);
+  if (!regs.length) return;
+  const targets = regs.filter(r => forceRefresh || !STATE.pluginRegistryCatalogs[r.url]);
+  if (!targets.length) return;
+  STATE.pluginCatalogLoading = true;
+  if (STATE.tab === "plugins") renderPlugins();
+  await Promise.allSettled(
+    targets.map(async r => {
+      try {
+        const res = await fetch("/api/plugins/registries/catalog?url=" + encodeURIComponent(r.url));
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data) STATE.pluginRegistryCatalogs[r.url] = data;
+      } catch (_) {}
+    })
+  );
+  STATE.pluginCatalogLoading = false;
+  if (STATE.tab === "plugins") renderPlugins();
+}
+
+function _cmpSemver(a, b) {
+  const pa = String(a || "0").replace(/^v/, "").split(".").map(x => parseInt(x, 10) || 0);
+  const pb = String(b || "0").replace(/^v/, "").split(".").map(x => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length, 3); i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da > db ? 1 : -1;
+  }
+  return 0;
+}
+
+function _marketCategoryFor(cp) {
+  const ns = String(cp.source_namespace || "").toLowerCase();
+  const ic = String(cp.icon || "").toLowerCase();
+  if (ns.startsWith("notes.") || ic === "doc") return "notes";
+  if (ns.startsWith("dev.") || ns.startsWith("tasks.") || ic === "code" || ic === "tasks") return "dev";
+  if (ns.startsWith("calendar.") || ns.startsWith("email.") || ic === "calendar" || ic === "mail") return "schedule";
+  if (ns.startsWith("im.") || ic === "chat" || (cp.ui_views || []).includes("im_threads")) return "im";
+  return "other";
+}
+
+function _collectMarketplaceItems() {
+  const regs = ((STATE.plugins || {}).registries || []);
+  const byId = {};
+  regs.forEach(r => {
+    const cat = STATE.pluginRegistryCatalogs[r.url];
+    if (!cat || !Array.isArray(cat.plugins)) return;
+    cat.plugins.forEach(cp => {
+      if (!cp || !cp.id) return;
+      const existing = byId[cp.id];
+      if (!existing || _cmpSemver(cp.version, existing.version) > 0) {
+        byId[cp.id] = { ...cp, _registry_name: r.name || cat.name || r.url, _registry_url: r.url };
+      }
+    });
+  });
+  return Object.values(byId);
+}
+
+async function verifyPluginDirUi() {
+  const dir_path = (document.getElementById("plugAuthorDir")?.value || "").trim();
+  if (!dir_path) { showToast("请输入本地插件目录路径"); return; }
+  showToast("正在沙盒中运行 5 重 Conformance 检验（含 2-Pass 幂等测试）…");
+  try {
+    const res = await fetch("/api/plugins/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dir_path }),
+    }).then(r => r.json());
+    STATE.pluginVerifyResult = res;
+    renderPlugins();
+    showToast(res.ok ? "✓ 5 重 Conformance 检验全部通过" : "检验未通过，请查看下方门禁详情");
+  } catch (err) {
+    showToast("检验失败：" + String(err.message || err));
   }
 }
 
@@ -472,157 +659,304 @@ function renderPlugins() {
     return;
   }
   const plugins = data.plugins || [];
+  const installedById = {};
+  plugins.forEach(p => { installedById[p.id] = p; });
   const regs = data.registries || [];
-  const sub = STATE.pluginsSub || "installed";
+  const allChannels = ((STATE.channels || {}).channels || []);
+  const firstPartyChannels = allChannels
+    .filter(c => !c.is_plugin && c.source !== "vault" && c.category !== "reserved" && c.category !== "planned")
+    .sort((a, b) => {
+      const ia = CHANNEL_ORDER.indexOf(a.source);
+      const ib = CHANNEL_ORDER.indexOf(b.source);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+
+  const sub = STATE.pluginsSub || "market";
   const ingestEp = data.ingest_endpoint || "http://127.0.0.1:8765/api/v2/events/batch";
+  const marketItems = _collectMarketplaceItems();
 
   let bodyHtml = "";
   if (sub === "installed") {
-    bodyHtml = plugins.length ? `
+    const firstPartyHtml = `
+      <div class="tl-group-lbl">第一方内置连接器（${firstPartyChannels.length}）· 随主程序提供、开箱即用</div>
       <div class="agent-grid">
-        ${plugins.map(pl => {
-          const ds = pl.daemon_status || {};
-          const enabled = Boolean(pl.enabled);
-          const cnt = (pl.counts || {}).total || 0;
+        ${firstPartyChannels.map(ch => {
+          const cnt = (ch.counts || {}).total || 0;
           return `
-            <div class="agent-card ${enabled ? "connected" : ""}">
+            <div class="agent-card connected">
               <div>
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
                   <div style="display:flex;align-items:center;gap:7px;">
-                    <span class="sb-ic">${channelIconSvg(pl.icon || "plug")}</span>
-                    <strong style="font-size:14px;">${esc(pl.name)}</strong>
-                    <span class="chip mono">v${esc(pl.version)}</span>
+                    <span class="sb-ic">${channelIconSvg(ch.source)}</span>
+                    <strong style="font-size:14px;">${esc(channelDisplayName(ch))}</strong>
+                    <span class="origin-badge first-party">第一方内置</span>
                   </div>
-                  <div style="display:flex;align-items:center;gap:6px;">
-                    ${ds.configured ? `<span class="chip ${ds.running ? "ok" : ""}">${ds.running ? `运行中 · PID ${ds.pid}` : "进程已停"}</span>` : ""}
-                    <button class="switch ${enabled ? "on" : ""}" role="switch" aria-checked="${enabled}" onclick="togglePluginEnabled('${esc(pl.id)}', ${!enabled})" title="启用或停用连接器"></button>
-                  </div>
+                  <span class="chip ${cnt > 0 ? "ok" : ""}">${cnt > 0 ? "运行中" : "就绪"}</span>
                 </div>
-                <div style="font-size:12px;color:var(--fg-2);margin-top:6px;">${esc(pl.description || "")}</div>
-                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:7px;">
-                  <span class="scope-tag mono">${esc(pl.source_namespace)}</span>
-                  <span class="scope-tag">${privacyLabel(pl.default_privacy)}</span>
+                <div style="font-size:12px;color:var(--fg-2);margin-top:6px;">${esc(ch.description || "")}</div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+                  <span class="scope-tag mono">${esc(ch.source)}</span>
+                  <span class="scope-tag">${privacyLabel(ch.default_privacy)}</span>
                   <span class="scope-tag">已收录 ${fmtNum(cnt)} 条</span>
-                  <span class="scope-tag">作者：${esc(pl.author || "Community")}</span>
                 </div>
-                ${pl.disclaimer ? `<div style="font-size:11px;color:var(--muted);margin-top:7px;line-height:1.45;">⚠ ${esc(pl.disclaimer)}</div>` : ""}
               </div>
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid var(--line-2);flex-wrap:wrap;">
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  ${enabled ? `<button class="pill sm primary" onclick="switchTab('channels', '${esc(pl.source_namespace)}')">打开视图 →</button>` : ""}
-                  ${ds.configured ? (ds.running
-                    ? `<button class="pill sm outline" onclick="togglePluginDaemon('${esc(pl.id)}', false)">停止进程</button>`
-                    : `<button class="pill sm outline" onclick="togglePluginDaemon('${esc(pl.id)}', true)">启动进程</button>`) : ""}
+                  <button class="pill sm primary" onclick="switchTab('channels', '${esc(ch.source)}')">打开视图 →</button>
+                  <button class="pill sm outline" onclick="switchTab('channels', '${esc(ch.source)}'); STATE.showChatConfig=true; renderChannels();">设置与指南</button>
                 </div>
-                <button class="pill sm danger" onclick="uninstallPlugin('${esc(pl.id)}', '${esc(pl.name)}')">卸载</button>
+                ${ch.collector_name ? `<button class="pill sm outline" onclick="triggerFirstPartyChannelSync('${esc(ch.collector_name)}', '${esc(ch.source)}', this)">立即同步</button>` : ""}
               </div>
             </div>
           `;
         }).join("")}
       </div>
-    ` : `
-      <div class="list">
-        <div class="empty">
-          <strong>当前还没有安装任何社区连接器</strong>
-          Raw Memory 主程序保持 100% 中立，不包含第三方聊天或社交平台的专用代码。你可以切到「安装插件」导入 <code>.rmplugin</code> 包、粘贴社区 Git 仓库地址，或订阅第三方社区插件市场。
-          <div style="margin-top:12px;">
-            <button class="pill sm solid" onclick="STATE.pluginsSub='install'; renderPlugins();">前往安装连接器 →</button>
-          </div>
-        </div>
-      </div>
     `;
-  } else if (sub === "install") {
-    bodyHtml = `
-      <div class="list" style="margin-bottom:14px;">
-        <div class="list-pad">
-          <div style="font-size:13.5px;font-weight:650;margin-bottom:4px;">插件使用方法（3 步零侵入隔离）</div>
-          <div style="font-size:12px;color:var(--fg-2);line-height:1.7;">
-            <strong>① 安装</strong>：通过下方上传 <code>.rmplugin</code> 压缩包、填写 Git/下载链接，或订阅社区目录一键安装到 <code>${esc(data.plugins_dir || "")}</code>；<br/>
-            <strong>② 启停与独立授权</strong>：如插件自带本地后台采集进程，由用户自行点「启动进程」并单独授权给该插件（主应用不绑定第三方平台权限）；<br/>
-            <strong>③ 隐私放行</strong>：所有社区插件数据默认遵循其隐私边界（IM/社交默认 <code>local_only</code> 仅本机私密），放行后才进入 Agent 记忆。
-          </div>
-        </div>
-      </div>
 
-      <div class="agent-grid">
-        <div class="agent-card">
-          <div>
-            <strong style="font-size:14px;">方式一：上传 .rmplugin / .zip 插件包</strong>
-            <div style="font-size:12px;color:var(--muted);margin-top:4px;">适用于从社区 Release 下载的离线插件包，自动校验 <code>manifest.json</code> 与路径安全。</div>
-          </div>
-          <div style="display:flex;gap:8px;align-items:center;">
-            <input id="pluginZipUpload" type="file" accept=".rmplugin,.zip" style="display:none;" onchange="uploadPluginPackage(this)" />
-            <button class="pill sm solid" onclick="document.getElementById('pluginZipUpload')?.click()">选择 .rmplugin / .zip 包并安装</button>
-          </div>
-        </div>
-
-        <div class="agent-card">
-          <div>
-            <strong style="font-size:14px;">方式二：Git 仓库 / 下载链接 / 本地目录安装</strong>
-            <div style="font-size:12px;color:var(--muted);margin-top:4px;">支持 <code>https://.../xxx.rmplugin</code>、社区 Git 仓库 URL，或本机开发目录路径。</div>
-          </div>
-          <div style="display:flex;gap:7px;">
-            <input id="pluginInstallUrl" type="text" style="flex:1;" placeholder="https://github.com/... 或 /path/to/plugin" />
-            <button class="pill sm primary" onclick="installPluginFromUrl()">安装</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="list">
-        <div class="list-pad">
-          <div style="font-size:13.5px;font-weight:650;margin-bottom:4px;">方式三：订阅第三方社区插件目录（Magpie / Obsidian 模式）</div>
-          <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">主产品不内置任何第三方平台源地址；你可以自由添加社区维护的 <code>registry.json</code> 清单地址，拉取后一键安装。</div>
-          <div style="display:flex;gap:7px;flex-wrap:wrap;margin-bottom:12px;">
-            <input id="pluginRegUrl" type="text" style="flex:2;min-width:220px;" placeholder="社区 registry.json URL 或本地文件路径" />
-            <input id="pluginRegName" type="text" style="flex:1;min-width:130px;" placeholder="源名称（选填）" />
-            <button class="pill sm primary" onclick="addPluginRegistry()">添加社区源</button>
-          </div>
-          ${regs.length ? regs.map(r => {
-            const cat = STATE.pluginRegistryCatalogs[r.url];
+    const communityHtml = `
+      <div class="tl-group-lbl">已安装的社区连接器（${plugins.length}）· 独立仓库维护、物理隔离</div>
+      ${plugins.length ? `
+        <div class="agent-grid">
+          ${plugins.map(pl => {
+            const ds = pl.daemon_status || {};
+            const enabled = Boolean(pl.enabled);
+            const cnt = (pl.counts || {}).total || 0;
+            const syncAct = (pl.actions || []).find(a => a.id === "sync" || a.id === "sync_now") || (pl.actions || [])[0] || null;
             return `
-              <div style="border:1px solid var(--line);border-radius:10px;padding:11px 13px;margin-top:8px;background:var(--card-2);">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                  <div>
-                    <strong style="font-size:13px;">${esc(r.name || r.url)}</strong>
-                    <div class="mono" style="font-size:11px;color:var(--muted);">${esc(r.url)}</div>
+              <div class="agent-card ${enabled ? "connected" : ""}">
+                <div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                    <div style="display:flex;align-items:center;gap:7px;">
+                      <span class="sb-ic">${channelIconSvg(pl.icon || "plug")}</span>
+                      <strong style="font-size:14px;">${esc(pl.name)}</strong>
+                      <span class="origin-badge community">社区插件</span>
+                      <span class="chip mono">v${esc(pl.version)}</span>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;">
+                      ${ds.configured ? `<span class="chip ${ds.running ? "ok" : ""}">${ds.running ? `PID ${ds.pid}` : "进程已停"}</span>` : ""}
+                      <button class="switch ${enabled ? "on" : ""}" role="switch" aria-checked="${enabled}" onclick="togglePluginEnabled('${esc(pl.id)}', ${!enabled})" title="启用或停用连接器"></button>
+                    </div>
                   </div>
-                  <div style="display:flex;gap:6px;">
-                    <button class="pill sm outline" onclick="fetchPluginRegistryCatalog('${esc(r.url)}')">刷新目录</button>
-                    <button class="pill sm danger" onclick="removePluginRegistry('${esc(r.url)}')">移除</button>
+                  <div style="font-size:12px;color:var(--fg-2);margin-top:6px;">${esc(pl.description || "")}</div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+                    <span class="scope-tag mono">${esc(pl.source_namespace)}</span>
+                    <span class="scope-tag">${privacyLabel(pl.default_privacy)}</span>
+                    <span class="scope-tag">已收录 ${fmtNum(cnt)} 条</span>
+                    <span class="scope-tag">${esc(pl.author || "Community")}</span>
                   </div>
                 </div>
-                ${cat && (cat.plugins || []).length ? `
-                  <div style="display:flex;flex-direction:column;gap:7px;margin-top:10px;">
-                    ${cat.plugins.map(cp => `
-                      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:8px;background:var(--card);border:1px solid var(--line-2);">
-                        <div>
-                          <div style="font-size:12.5px;font-weight:600;">${esc(cp.name)} <span class="chip mono">v${esc(cp.version || "0.1.0")}</span> <span class="chip">${esc(cp.source_namespace || "")}</span></div>
-                          <div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">${esc(cp.description || "")}</div>
-                        </div>
-                        <button class="pill sm primary" onclick="installPluginFromUrl('${esc(cp.download_url || cp.repository || "")}')">一键安装</button>
-                      </div>
-                    `).join("")}
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid var(--line-2);flex-wrap:wrap;">
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    ${enabled ? `<button class="pill sm primary" onclick="switchTab('channels', '${esc(pl.source_namespace)}')">打开视图 →</button>` : ""}
+                    ${enabled && syncAct ? `<button class="pill sm outline" onclick="runPluginAction('${esc(pl.id)}', '${esc(syncAct.id)}', '${esc(syncAct.label)}')">同步</button>` : ""}
+                    ${ds.configured ? (ds.running
+                      ? `<button class="pill sm outline" onclick="togglePluginDaemon('${esc(pl.id)}', false)">停止进程</button>`
+                      : `<button class="pill sm outline" onclick="togglePluginDaemon('${esc(pl.id)}', true)">启动进程</button>`) : ""}
                   </div>
-                ` : ""}
+                  <button class="pill sm danger" onclick="uninstallPlugin('${esc(pl.id)}', '${esc(pl.name)}')">卸载</button>
+                </div>
               </div>
             `;
-          }).join("") : `<div style="font-size:12px;color:var(--muted);">尚未订阅社区源。添加后即可在此浏览并一键安装社区连接器。</div>`}
+          }).join("")}
+        </div>
+      ` : `
+        <div class="list">
+          <div class="empty">
+            <strong>尚未安装任何社区连接器</strong>
+            点击上方「社区市场」即可像 Obsidian / Magpie 一样搜索并一键安装社区数据源插件。
+            <div style="margin-top:12px;">
+              <button class="pill sm solid" onclick="STATE.pluginsSub='market'; renderPlugins();">浏览社区市场 →</button>
+            </div>
+          </div>
+        </div>
+      `}
+    `;
+    bodyHtml = firstPartyHtml + communityHtml;
+  } else if (sub === "market") {
+    const mq = (STATE.pluginMarketQuery || "").trim().toLowerCase();
+    const mcat = STATE.pluginMarketCategory || "all";
+    const cats = [
+      { key: "all", label: "全部" },
+      { key: "notes", label: "笔记文档" },
+      { key: "dev", label: "研发与任务" },
+      { key: "schedule", label: "日程与邮件" },
+      { key: "im", label: "即时通讯" },
+    ];
+    const filteredMarket = marketItems.filter(cp => {
+      if (mcat !== "all" && _marketCategoryFor(cp) !== mcat) return false;
+      if (!mq) return true;
+      return `${cp.name || ""} ${cp.id || ""} ${cp.description || ""} ${cp.source_namespace || ""} ${cp.author || ""}`.toLowerCase().includes(mq);
+    });
+    const detailItem = STATE.pluginMarketSelected ? marketItems.find(x => x.id === STATE.pluginMarketSelected) : null;
+
+    const manualDrawerHtml = STATE.pluginShowManual ? `
+      <div class="list" style="margin-bottom:16px;">
+        <div class="list-pad" style="display:flex;flex-direction:column;gap:14px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <strong style="font-size:13.5px;">管理社区目录源与手动安装</strong>
+            <button class="pill sm outline" onclick="STATE.pluginShowManual=false; renderPlugins();">收起</button>
+          </div>
+          <div>
+            <div style="font-size:12px;font-weight:600;margin-bottom:6px;">已订阅的社区目录源（<code>registry.json</code>）</div>
+            <div style="display:flex;gap:7px;flex-wrap:wrap;margin-bottom:8px;">
+              <input id="pluginRegUrl" type="text" style="flex:2;min-width:220px;" placeholder="粘贴社区 registry.json 地址（HTTPS 或本地路径）" />
+              <input id="pluginRegName" type="text" style="flex:1;min-width:130px;" placeholder="目录名称（选填）" />
+              <button class="pill sm primary" onclick="addPluginRegistry()">订阅目录</button>
+            </div>
+            ${regs.length ? regs.map(r => `
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;background:var(--card-2);border:1px solid var(--line-2);margin-top:6px;flex-wrap:wrap;">
+                <div style="min-width:0;">
+                  <strong style="font-size:12px;">${esc(r.name || "社区目录")}</strong>
+                  <div class="mono" style="font-size:10.5px;color:var(--muted);word-break:break-all;">${esc(r.url)}</div>
+                </div>
+                <div style="display:flex;gap:6px;">
+                  <button class="pill sm outline" onclick="fetchPluginRegistryCatalog('${esc(r.url)}')">刷新</button>
+                  <button class="pill sm danger" onclick="removePluginRegistry('${esc(r.url)}')">移除</button>
+                </div>
+              </div>
+            `).join("") : `<div style="font-size:12px;color:var(--muted);">当前还没有订阅社区源。</div>`}
+          </div>
+          <div class="grid-2" style="padding-top:10px;border-top:1px solid var(--line-2);">
+            <div>
+              <div style="font-size:12px;font-weight:600;margin-bottom:5px;">安装离线 <code>.rmplugin</code> / <code>.zip</code> 包</div>
+              <input id="pluginZipUpload" type="file" accept=".rmplugin,.zip" style="display:none;" onchange="uploadPluginPackage(this)" />
+              <button class="pill sm outline" onclick="document.getElementById('pluginZipUpload')?.click()">选择本地插件包…</button>
+            </div>
+            <div>
+              <div style="font-size:12px;font-weight:600;margin-bottom:5px;">从 URL / Git 仓库 / 本地目录直接安装</div>
+              <div style="display:flex;gap:6px;">
+                <input id="pluginInstallUrl" type="text" style="flex:1;" placeholder="https://.../xxx.rmplugin 或 /path/to/dir" />
+                <button class="pill sm primary" onclick="installPluginFromUrl()">安装</button>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
-    `;
+    ` : "";
+
+    if (detailItem) {
+      const inst = installedById[detailItem.id];
+      const hasUpdate = inst && _cmpSemver(detailItem.version, inst.version) > 0;
+      bodyHtml = `
+        ${manualDrawerHtml}
+        <div class="list">
+          <div class="list-pad" style="display:flex;flex-direction:column;gap:14px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+              <button class="pill sm outline" onclick="STATE.pluginMarketSelected=null; renderPlugins();">← 返回市场列表</button>
+              <div style="display:flex;gap:7px;flex-wrap:wrap;">
+                ${inst ? `
+                  ${hasUpdate ? `<button class="pill sm primary" onclick="installPluginFromUrl('${esc(detailItem.download_url || detailItem.repository || "")}')">升级至 v${esc(detailItem.version)} ↑</button>` : `<span class="chip ok">✓ 已安装 v${esc(inst.version)}</span>`}
+                  <button class="pill sm outline" onclick="switchTab('channels', '${esc(inst.source_namespace)}')">打开视图 →</button>
+                  <button class="pill sm danger" onclick="uninstallPlugin('${esc(inst.id)}', '${esc(inst.name)}')">卸载</button>
+                ` : `<button class="pill sm solid" onclick="installPluginFromUrl('${esc(detailItem.download_url || detailItem.repository || "")}')">一键安装 v${esc(detailItem.version || "0.1.0")}</button>`}
+              </div>
+            </div>
+            <div style="display:flex;align-items:flex-start;gap:12px;">
+              <div class="row-ic" style="width:42px;height:42px;border-radius:11px;flex:none;">${channelIconSvg(detailItem.icon || "plug")}</div>
+              <div>
+                <div style="font-size:17px;font-weight:680;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span>${esc(detailItem.name)}</span>
+                  <span class="chip mono">v${esc(detailItem.version || "0.1.0")}</span>
+                  <span class="chip">${esc(detailItem.author || "Community")}</span>
+                </div>
+                <div style="font-size:13px;color:var(--fg-2);margin-top:6px;line-height:1.6;">${esc(detailItem.description || "")}</div>
+              </div>
+            </div>
+            <div style="display:flex;gap:7px;flex-wrap:wrap;">
+              <span class="scope-tag mono">命名空间: ${esc(detailItem.source_namespace || "")}</span>
+              <span class="scope-tag">默认边界: ${privacyLabel(detailItem.default_privacy)}</span>
+              ${detailItem.sha256 ? `<span class="scope-tag mono">SHA-256 已签名校验</span>` : ""}
+              ${detailItem.repository ? `<a href="${esc(detailItem.repository)}" target="_blank" rel="noopener" class="scope-tag" style="text-decoration:none;color:var(--accent);">查看开源仓库 ↗</a>` : ""}
+            </div>
+            ${detailItem.disclaimer ? `<div class="hint-banner"><div><strong>社区免责与权限说明：</strong>${esc(detailItem.disclaimer)}</div></div>` : ""}
+          </div>
+        </div>
+      `;
+    } else {
+      bodyHtml = `
+        <div class="market-toolbar">
+          <input type="text" style="flex:1;min-width:220px;height:34px;" value="${esc(STATE.pluginMarketQuery || "")}" oninput="STATE.pluginMarketQuery=this.value; renderPlugins();" placeholder="搜索社区连接器（如 Obsidian、GitHub、日历、邮件、任务…）" />
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="pill sm outline" onclick="prefetchSubscribedRegistries(true)">${STATE.pluginCatalogLoading ? "同步中…" : "刷新市场"}</button>
+            <button class="pill sm ${STATE.pluginShowManual ? "selected" : "outline"}" onclick="STATE.pluginShowManual=!STATE.pluginShowManual; renderPlugins();">管理源 / 手动安装</button>
+          </div>
+        </div>
+
+        <div class="kind-ribbon" style="margin-bottom:14px;">
+          ${cats.map(c => `
+            <button class="kind-flt ${mcat === c.key ? "on" : ""}" onclick="STATE.pluginMarketCategory='${c.key}'; renderPlugins();">
+              <span>${c.label}</span>
+            </button>
+          `).join("")}
+        </div>
+
+        ${manualDrawerHtml}
+
+        ${regs.length === 0 ? `
+          <div class="list">
+            <div class="empty">
+              <strong>添加社区插件目录，像 Obsidian 一样一键浏览与安装</strong>
+              Raw Memory 核心保持 100% 中立，不硬编码第三方市场地址。点上方「管理源 / 手动安装」粘贴任意社区 <code>registry.json</code> 目录地址后，所有通过 Conformance 检验的插件会直接呈现在这里。
+              <div style="margin-top:12px;">
+                <button class="pill sm solid" onclick="STATE.pluginShowManual=true; renderPlugins();">立即添加社区目录 →</button>
+              </div>
+            </div>
+          </div>
+        ` : (STATE.pluginCatalogLoading && !marketItems.length ? `
+          <div class="list"><div class="empty">正在拉取已订阅的社区插件目录…</div></div>
+        ` : (filteredMarket.length ? `
+          <div class="agent-grid">
+            ${filteredMarket.map(cp => {
+              const inst = installedById[cp.id];
+              const hasUpdate = inst && _cmpSemver(cp.version, inst.version) > 0;
+              const isLocalOnly = cp.default_privacy === "local_only";
+              return `
+                <div class="agent-card market-card ${inst ? "connected" : ""}">
+                  <div style="cursor:pointer;" onclick="STATE.pluginMarketSelected='${esc(cp.id)}'; renderPlugins();">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                      <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                        <span class="sb-ic">${channelIconSvg(cp.icon || "plug")}</span>
+                        <strong style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(cp.name)}</strong>
+                      </div>
+                      <span class="chip mono">v${esc(cp.version || "0.1.0")}</span>
+                    </div>
+                    <div style="font-size:11px;color:var(--muted);margin-top:3px;">by ${esc(cp.author || "Community")} · <span class="mono">${esc(cp.source_namespace || "")}</span></div>
+                    <div style="font-size:12px;color:var(--fg-2);margin-top:7px;line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(cp.description || "")}</div>
+                  </div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid var(--line-2);flex-wrap:wrap;">
+                    <span class="chip ${isLocalOnly ? "amber" : "ok"}">${isLocalOnly ? "🔒 默认仅本机" : "✓ 默认可放行"}</span>
+                    <div style="display:flex;gap:6px;">
+                      ${inst ? `
+                        ${hasUpdate
+                          ? `<button class="pill sm primary" onclick="installPluginFromUrl('${esc(cp.download_url || cp.repository || "")}')">升级 ↑</button>`
+                          : `<span class="chip ok">✓ 已安装</span>`}
+                        <button class="pill sm outline" onclick="switchTab('channels', '${esc(inst.source_namespace)}')">打开 →</button>
+                      ` : `
+                        <button class="pill sm solid" onclick="installPluginFromUrl('${esc(cp.download_url || cp.repository || "")}')">一键安装</button>
+                      `}
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        ` : `<div class="list"><div class="empty">没有找到匹配的社区连接器，试试清空搜索词或切换分类。</div></div>`))}
+      `;
+    }
   } else {
     const valRes = STATE.pluginValResult;
+    const verRes = STATE.pluginVerifyResult;
     const packRes = STATE.pluginPackResult;
     const scafRes = STATE.pluginScaffoldResult;
     const sampleBus = JSON.stringify({
       events: [{
-        source: "im.my_connector",
-        kind: "message",
+        source: "notes.my_connector",
+        kind: "note",
         t_start: Date.now(),
-        actor: "Alice",
-        content: { title: "会话标题", text: "正文内容" },
-        context: { session_id: "room_001", session_name: "项目群", is_group: true },
-        provenance: { connector: "my-connector-id", source_id: "msg-001" },
+        actor: "owner",
+        content: { title: "标题", text: "正文内容", tags: ["demo"] },
+        context: { path: "demo.md" },
+        provenance: { connector: "my-connector-id", source_id: "note:demo.md" },
         privacy: { tier: "local_only" }
       }]
     }, null, 2);
@@ -630,29 +964,33 @@ function renderPlugins() {
     bodyHtml = `
       <div class="list" style="margin-bottom:14px;">
         <div class="list-pad">
-          <div style="font-size:13.5px;font-weight:650;margin-bottom:6px;">插件上传与社区发布流程（4 步完成）</div>
-          <div style="font-size:12px;color:var(--fg-2);line-height:1.75;">
-            <strong>第 1 步 · 独立建仓开发</strong>：用下方「脚手架生成器」创建独立插件目录（含 <code>manifest.json</code> 与事件推送脚本），数据统一推送到本地开放总线 <code>POST ${esc(ingestEp)}</code>；<br/>
-            <strong>第 2 步 · 校验并打包 <code>.rmplugin</code></strong>：点击下方「一键打包」，自动校验协议、产出 <code>&lt;id&gt;-v&lt;ver&gt;.rmplugin</code>、计算 <code>SHA-256</code> 并生成标准 <code>registry-entry.json</code>；<br/>
-            <strong>第 3 步 · 上传 Release 托管</strong>：把插件源码推到你自己的独立 GitHub 仓库（写明社区免责声明），创建 Release 并上传打包好的 <code>.rmplugin</code> 文件；<br/>
-            <strong>第 4 步 · 提交到社区目录（或直接分享）</strong>：把生成的 <code>registry-entry.json</code> 通过 PR 提交到任意社区目录仓库的 <code>registry.json</code>，其他用户在「安装插件」页订阅该目录或直接贴入 Release 链接即可一键安装。
-          </div>
-        </div>
-      </div>
-
-      <div class="list" style="margin-bottom:14px;">
-        <div class="list-pad">
-          <div style="font-size:13.5px;font-weight:650;margin-bottom:8px;">工具一：校验 & 一键打包为可上传的 .rmplugin</div>
+          <div style="font-size:13.5px;font-weight:650;margin-bottom:8px;">工具一：5 重 Conformance 检验 &amp; 打包 .rmplugin</div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">自动验证 manifest 规范、密钥/路径泄漏扫描、语法检查、本地沙盒入库以及 2-Pass 幂等性（<code>pass2_created == 0</code>）。</div>
           <div style="display:flex;gap:7px;flex-wrap:wrap;">
-            <input id="plugAuthorDir" type="text" style="flex:1;min-width:240px;" placeholder="/path/to/my-rawmemory-connector" value="${esc(scafRes ? scafRes.plugin_dir : "")}" />
-            <button class="pill sm outline" onclick="validatePluginDirUi()">校验 manifest.json</button>
-            <button class="pill sm solid" onclick="packPluginDirUi()">一键打包 .rmplugin</button>
+            <input id="plugAuthorDir" type="text" style="flex:1;min-width:240px;" placeholder="/path/to/rawmemory-connector-xxx" value="${esc(scafRes ? scafRes.plugin_dir : "")}" />
+            <button class="pill sm outline" onclick="validatePluginDirUi()">快速 Schema 校验</button>
+            <button class="pill sm primary" onclick="verifyPluginDirUi()">运行 5 重沙盒检验</button>
+            <button class="pill sm solid" onclick="packPluginDirUi()">打包 .rmplugin</button>
           </div>
+          ${verRes ? `
+            <div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;">
+              <div class="mem-fb-note ${verRes.ok ? "ok" : "bad"}" style="margin-top:0;">
+                <strong>${verRes.ok ? "✓ 5 重 Conformance 全部通过" : "✕ Conformance 检验未通过"}</strong>
+                ${verRes.metrics ? `<span>· pass1=${verRes.metrics.pass1_created ?? "-"} · pass2=${verRes.metrics.pass2_created ?? "-"}</span>` : ""}
+              </div>
+              ${(verRes.checks || []).map(ck => `
+                <div style="font-size:12px;display:flex;align-items:center;gap:8px;padding:4px 8px;border-radius:7px;background:var(--card-2);">
+                  <span class="chip ${ck.ok ? "ok" : "bad"}">${ck.ok ? "PASS" : "FAIL"}</span>
+                  <strong class="mono" style="font-size:11.5px;">${esc(ck.name)}</strong>
+                  <span style="color:var(--fg-2);">${esc(ck.detail)}</span>
+                </div>
+              `).join("")}
+            </div>
+          ` : ""}
           ${valRes ? `
             <div class="mem-fb-note ${valRes.ok ? "ok" : "bad"}" style="margin-top:10px;">
               <strong>${valRes.ok ? "✓ 协议校验通过" : "✕ 协议校验失败"}</strong>
               ${(valRes.errors || []).length ? `<span>· ${esc(valRes.errors.join("；"))}</span>` : ""}
-              ${(valRes.warnings || []).length ? `<span>· 提示：${esc(valRes.warnings.join("；"))}</span>` : ""}
             </div>
           ` : ""}
           ${packRes ? `
@@ -663,7 +1001,7 @@ function renderPlugins() {
               </div>
               <div class="mono" style="font-size:11px;color:var(--muted);">产物路径：${esc(packRes.package_path)}</div>
               <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
-                <span style="font-size:12px;font-weight:600;">社区目录 PR 条目（registry-entry.json）</span>
+                <span style="font-size:12px;font-weight:600;">社区目录条目（registry-entry.json）</span>
                 <button class="pill sm outline" onclick="copyTextVal(JSON.stringify(STATE.pluginPackResult.registry_entry, null, 2), '已复制社区目录条目 JSON')">复制条目</button>
               </div>
               <pre class="code-pre">${esc(JSON.stringify(packRes.registry_entry, null, 2))}</pre>
@@ -678,14 +1016,14 @@ function renderPlugins() {
           <div class="edit-grid" style="margin-bottom:10px;">
             <div class="edit-field full"><label>生成目录路径</label><input id="scafDir" type="text" placeholder="~/Downloads/rawmemory-connector-demo" /></div>
             <div class="edit-field"><label>插件 ID（小写字母/数字/连字符）</label><input id="scafId" type="text" placeholder="rawmemory-connector-demo" /></div>
-            <div class="edit-field"><label>显示名称</label><input id="scafName" type="text" placeholder="Demo IM 连接器" /></div>
-            <div class="edit-field"><label>数据命名空间 (source_namespace)</label><input id="scafNs" type="text" placeholder="im.demo" /></div>
+            <div class="edit-field"><label>显示名称</label><input id="scafName" type="text" placeholder="Demo 数据连接器" /></div>
+            <div class="edit-field"><label>数据命名空间 (source_namespace)</label><input id="scafNs" type="text" placeholder="docs.demo" /></div>
             <div class="edit-field"><label>作者</label><input id="scafAuthor" type="text" value="Community Author" /></div>
           </div>
           <div style="display:flex;justify-content:flex-end;">
             <button class="pill sm primary" onclick="scaffoldPluginDirUi()">生成脚手架项目</button>
           </div>
-          ${scafRes ? `<div class="mem-fb-note ok" style="margin-top:10px;"><strong>✓ 已生成脚手架</strong><span>· ${esc(scafRes.plugin_dir)}（可直接点击上方「一键打包」或去「安装插件」加载）</span></div>` : ""}
+          ${scafRes ? `<div class="mem-fb-note ok" style="margin-top:10px;"><strong>✓ 已生成脚手架</strong><span>· ${esc(scafRes.plugin_dir)}</span></div>` : ""}
         </div>
       </div>
 
@@ -707,14 +1045,14 @@ function renderPlugins() {
   el.innerHTML = `
     <div class="tl-head">
       <div>
-        <div class="tl-date">Open Connector Plugin Protocol v1 · 主产品与第三方平台物理隔离</div>
-        <h1 class="tl-title">连接器与社区插件</h1>
-        <div class="tl-sub">主引擎只提供开放数据总线与通用阅读器，所有第三方 IM / 社交 / 笔记接入均以独立社区插件形式按需安装与运行。</div>
+        <div class="tl-date">Open Connector Protocol v1 · 第一方内置与社区插件统一体验</div>
+        <h1 class="tl-title">连接器中心</h1>
+        <div class="tl-sub">像 Obsidian / Magpie 一样按需发现和安装社区数据源；所有连接器共享统一阅读流、隐私边界与一键记忆沉淀。</div>
       </div>
       <div class="sub-seg">
-        <button class="${sub === "installed" ? "on" : ""}" onclick="STATE.pluginsSub='installed'; renderPlugins();">已安装 (${plugins.length})</button>
-        <button class="${sub === "install" ? "on" : ""}" onclick="STATE.pluginsSub='install'; renderPlugins();">安装插件（使用方法）</button>
-        <button class="${sub === "author" ? "on" : ""}" onclick="STATE.pluginsSub='author'; renderPlugins();">开发与上传插件</button>
+        <button class="${sub === "market" ? "on" : ""}" onclick="STATE.pluginsSub='market'; STATE.pluginMarketSelected=null; prefetchSubscribedRegistries(false); renderPlugins();">社区市场${marketItems.length ? ` (${marketItems.length})` : ""}</button>
+        <button class="${sub === "installed" ? "on" : ""}" onclick="STATE.pluginsSub='installed'; renderPlugins();">全部连接器 (${firstPartyChannels.length + plugins.length})</button>
+        <button class="${sub === "author" ? "on" : ""}" onclick="STATE.pluginsSub='author'; renderPlugins();">开发者工具</button>
       </div>
     </div>
     ${bodyHtml}

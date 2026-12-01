@@ -1,4 +1,4 @@
-// ==================== View 3: Memory & Adjudication ====================
+// ==================== View 3: Memory & Decisions Studio (2-Column User Workspace) ====================
 function renderExchangeBlock(q) {
   const win = q.exchange_window || [];
   if (win.length > 1) {
@@ -11,10 +11,411 @@ function renderExchangeBlock(q) {
   return `<div class="exchange"><div class="turn cited"><div class="turn-meta">命中证据 · ${esc(q.raw_id)} · ${esc(q.actor)} (${esc(q.source)})</div>${esc(q.quote)}</div></div>`;
 }
 
+async function loadMemoryLibrary() {
+  try {
+    const params = new URLSearchParams({ range: "all", kind: "all", limit: "200" });
+    if (STATE.project) params.set("project", STATE.project);
+    if (STATE.memIncludeDismissed) params.set("include_dismissed", "true");
+    STATE.memLibrary = await fetch("/api/timeline/memory?" + params.toString()).then(r => r.json());
+    renderMemory();
+    renderSidebar();
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+async function saveMemoryStudioEdit(id, artifactType) {
+  const title = (document.getElementById("ms_ed_title")?.value || "").trim();
+  const body = (document.getElementById("ms_ed_body")?.value || "").trim();
+  const scope = document.getElementById("ms_ed_scope")?.value || "global";
+  const project = (document.getElementById("ms_ed_proj")?.value || "").trim();
+  const privacy_tier = document.getElementById("ms_ed_priv")?.value || "shareable";
+  const kind = document.getElementById("ms_ed_kind")?.value;
+  const tagsRaw = document.getElementById("ms_ed_tags")?.value || "";
+  if (!title || !body) { showToast("标题和正文不能为空"); return; }
+  const payload = {
+    artifact_type: artifactType,
+    target_id: id,
+    title,
+    body,
+    scope,
+    project: scope === "global" ? "" : project,
+    privacy_tier,
+    trust_level: "user_direct",
+    needs_review: false,
+  };
+  if (artifactType === "memory") {
+    if (kind) payload.kind = kind;
+    payload.tags = tagsRaw.split(/[,，\s]+/).map(s => s.replace(/^#/, "").trim()).filter(Boolean);
+  }
+  const r = await fetch("/api/timeline/memory/annotate", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(payload),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { showToast(d.detail || "保存失败"); return; }
+  STATE.memEditingId = null;
+  showToast(d.superseded_from ? "已保存新版决策并保留取代链" : "已保存修改并同步至 Agent 记忆");
+  await loadMemoryLibrary();
+  await loadTimeline();
+}
+
+async function createMemoryStudioItem() {
+  const title = (document.getElementById("ms_new_title")?.value || "").trim();
+  const body = (document.getElementById("ms_new_body")?.value || "").trim();
+  const scope = document.getElementById("ms_new_scope")?.value || "global";
+  const project = (document.getElementById("ms_new_proj")?.value || "").trim();
+  const privacy_tier = document.getElementById("ms_new_priv")?.value || "shareable";
+  const tagsRaw = document.getElementById("ms_new_tags")?.value || "";
+  if (!title || !body) { showToast("请填写标题和详细内容"); return; }
+  const r = await fetch("/api/timeline/memory/create", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      target_type: STATE.memComposeType || "preference",
+      title,
+      body,
+      scope,
+      project: project || null,
+      privacy_tier,
+      tags: tagsRaw.split(/[,，\s]+/).map(s => s.replace(/^#/, "").trim()).filter(Boolean),
+    }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { showToast(d.detail || "创建失败"); return; }
+  STATE.memShowCompose = false;
+  if (d.id) STATE.memSelectedId = d.id;
+  showToast("已写入长期记忆并即时生效");
+  await loadMemoryLibrary();
+  await loadTimeline();
+}
+
+async function toggleMemoryStudioPrivacy(id, artifactType, currentTier) {
+  const nextTier = currentTier === "shareable" ? "local_only" : "shareable";
+  const r = await fetch("/api/timeline/memory/annotate", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ artifact_type: artifactType, target_id: id, privacy_tier: nextTier }),
+  });
+  if (!r.ok) { showToast("切换失败"); return; }
+  showToast(nextTier === "shareable" ? "已放行给 Agent 生效" : "已切为仅本机私密");
+  await loadMemoryLibrary();
+  await loadTimeline();
+}
+
+async function runMemoryStudioFeedback(id, artifactType, verdict) {
+  const note = (document.getElementById("ms_fb_note")?.value || "").trim();
+  const r = await fetch("/api/timeline/memory/feedback", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ artifact_type: artifactType, target_id: id, verdict, note, apply_action: true }),
+  });
+  if (!r.ok) { showToast("提交反馈失败"); return; }
+  const labels = {
+    accurate: "已核验准确 · 标记为本人核验",
+    over_extrapolated: "已标记不准确 · 暂停向 Agent 注入",
+    stale: "已标记过时 · 已退出生效范围",
+    noise: "已归档为噪点",
+  };
+  showToast(labels[verdict] || "已保存反馈");
+  await loadMemoryLibrary();
+  await loadTimeline();
+}
+
+async function restoreMemoryStudioItem(id, artifactType) {
+  const r = await fetch("/api/timeline/memory/restore", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ artifact_type: artifactType, target_id: id }),
+  });
+  if (!r.ok) { showToast("恢复失败"); return; }
+  showToast("已恢复生效");
+  await loadMemoryLibrary();
+  await loadTimeline();
+}
+
 function renderMemory() {
   const el = document.getElementById("tab-memory");
+  if (!el) return;
+  const data = STATE.memLibrary || STATE.timeline;
+  if (!data) {
+    el.innerHTML = `<div style="flex:1;display:flex;align-items:center;justify-content:center;"><div class="empty">正在加载记忆与决策库…</div></div>`;
+    return;
+  }
+
+  const allArtifacts = (data.items || []).filter(x => x.artifact_type === "decision" || x.artifact_type === "memory");
+  const q = (STATE.memQuery || "").trim().toLowerCase();
+  const byKind = {};
+  let cntShareable = 0;
+  let cntLocal = 0;
+  allArtifacts.forEach(it => {
+    if (it.dismissed && !STATE.memIncludeDismissed) return;
+    const k = it.artifact_type === "decision" ? "decision" : (it.memory_kind || "fact");
+    byKind[k] = (byKind[k] || 0) + 1;
+    const tier = (it.effective_scope || {}).privacy_tier || "local_only";
+    if (tier === "local_only") cntLocal += 1;
+    else cntShareable += 1;
+  });
+
+  const filtered = allArtifacts.filter(it => {
+    if (it.dismissed && !STATE.memIncludeDismissed) return false;
+    const k = it.artifact_type === "decision" ? "decision" : (it.memory_kind || "fact");
+    if (STATE.memKind && STATE.memKind !== "all" && k !== STATE.memKind) return false;
+    const tier = (it.effective_scope || {}).privacy_tier || "local_only";
+    if (STATE.memPrivacy === "shareable" && tier === "local_only") return false;
+    if (STATE.memPrivacy === "local_only" && tier !== "local_only") return false;
+    if (q) {
+      const hay = `${it.title || ""} ${it.body || ""} ${it.project || ""} ${(it.tags || []).join(" ")}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (!STATE.memSelectedId || !filtered.some(x => x.id === STATE.memSelectedId)) {
+    STATE.memSelectedId = filtered.length ? filtered[0].id : null;
+  }
+  const cur = filtered.find(x => x.id === STATE.memSelectedId) || null;
+  const typeCatalog = typeof MEMORY_TYPE_CATALOG !== "undefined" ? MEMORY_TYPE_CATALOG : [];
+
+  const listHtml = filtered.length
+    ? filtered.map(it => {
+        const on = !STATE.memShowCompose && cur && cur.id === it.id;
+        const sc = it.effective_scope || {};
+        const isAllow = sc.privacy_tier !== "local_only";
+        const tone = it.kind_tone || (it.artifact_type === "decision" ? "indigo" : "sky");
+        const evCnt = Number(it.evidence_count || (it.evidence_samples || []).length || 0);
+        return `
+          <button class="mid-item ${on ? "on" : ""} ${it.dismissed ? "is-dim" : ""}" style="flex-direction:column;align-items:flex-start;gap:5px;" onclick="STATE.memSelectedId='${esc(it.id)}'; STATE.memShowCompose=false; STATE.memEditingId=null; renderMemory();">
+            <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
+              <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                <span class="kind-pill ${tone}" style="font-size:10px;padding:1px 6px;">${esc(it.kind_label || (it.artifact_type === "decision" ? "决策" : "记忆"))}</span>
+                <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.title)}</span>
+              </div>
+              <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
+            </div>
+            <div style="font-size:11.5px;color:var(--fg-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.45;">${esc((it.body || "").slice(0, 140))}</div>
+            <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:10.5px;color:var(--muted);">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(sc.scope_label || "全局")}${evCnt ? ` · ${evCnt} 条证据` : ""}${it.dismissed ? " · 已撤回" : ""}</span>
+              <span class="mono" style="flex:none;">${esc(fmtTimeShort(it.t_start || it.updated_at))}</span>
+            </div>
+          </button>`;
+      }).join("")
+    : `<div class="empty" style="padding:36px 16px;"><strong>暂无匹配记忆</strong>可点击上方「+ 新建」手工录入，或在任意数据源中点击「✦ 沉淀为记忆」。</div>`;
+
+  let rightHtml = "";
+  if (STATE.memShowCompose) {
+    const activeMeta = typeCatalog.find(t => t.key === STATE.memComposeType) || typeCatalog[1] || { label: "偏好", desc: "" };
+    rightHtml = `
+      <div class="detail-head">
+        <div>
+          <div style="font-size:15px;font-weight:650;">+ 新建长期记忆或决策</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px;">手动记录的条目默认标记为本人核验，即时同步给已接入的 AI Agent</div>
+        </div>
+        <button class="pill sm outline" onclick="STATE.memShowCompose=false; renderMemory();">取消</button>
+      </div>
+      <div class="detail-scroll">
+        <div style="max-width:720px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
+          <div class="list"><div class="list-pad" style="display:flex;flex-direction:column;gap:12px;">
+            <div>
+              <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px;">选择类型</div>
+              <div class="fb-chip-row">
+                ${typeCatalog.map(t => `
+                  <button class="fb-chip ${STATE.memComposeType === t.key ? "on" : ""}" onclick="STATE.memComposeType='${t.key}'; renderMemory();">
+                    <span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${STATE.memComposeType === t.key ? "currentColor" : t.color};margin-right:4px;"></span>${t.label}
+                  </button>
+                `).join("")}
+              </div>
+              <div style="font-size:11.5px;color:var(--muted);margin-top:5px;">${esc(activeMeta.desc)}</div>
+            </div>
+            <div class="edit-grid">
+              <div class="edit-field full"><label>标题</label><input id="ms_new_title" type="text" placeholder="用一句清晰的结论概括这条记忆或决策…" /></div>
+              <div class="edit-field full"><label>详细说明</label><textarea id="ms_new_body" style="min-height:110px;" placeholder="写明约束条件、理由、偏好细节或操作步骤…"></textarea></div>
+              <div class="edit-field"><label>生效范围</label><select id="ms_new_scope"><option value="global">全局生效（所有 Agent 共享）</option><option value="project">仅指定项目生效</option><option value="ephemeral">短期生效（7 天后退出）</option></select></div>
+              <div class="edit-field"><label>归属项目（选指定项目时填写）</label><input id="ms_new_proj" type="text" value="${esc(STATE.project || "")}" placeholder="留空则全局" /></div>
+              <div class="edit-field"><label>可见边界</label><select id="ms_new_priv"><option value="shareable">已对 Agent 生效（放行）</option><option value="local_only">仅本机私密</option></select></div>
+              <div class="edit-field"><label>标签（空格或逗号分隔）</label><input id="ms_new_tags" type="text" placeholder="架构, 偏好, 规范" /></div>
+            </div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;">
+              <button class="pill sm outline" onclick="STATE.memShowCompose=false; renderMemory();">取消</button>
+              <button class="pill sm solid" onclick="createMemoryStudioItem()">保存并生效</button>
+            </div>
+          </div></div>
+        </div>
+      </div>
+    `;
+  } else if (cur) {
+    const sc = cur.effective_scope || {};
+    const isAllow = sc.privacy_tier !== "local_only";
+    const isEditing = STATE.memEditingId === cur.id;
+    const tone = cur.kind_tone || (cur.artifact_type === "decision" ? "indigo" : "sky");
+    const isVerified = sc.trust_level === "user_direct" || (cur.feedback && cur.feedback.verdict === "accurate");
+    const samples = cur.evidence_samples || [];
+    const srcs = cur.sources || [];
+
+    rightHtml = `
+      <div class="detail-head">
+        <div style="min-width:0;">
+          <div style="font-size:15px;font-weight:650;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+            <span class="kind-pill ${tone}">${esc(cur.kind_label || (cur.artifact_type === "decision" ? "决策" : "记忆"))}</span>
+            <span style="word-break:break-word;">${esc(cur.title)}</span>
+            ${isVerified ? `<span class="chip ok">✓ 本人核验</span>` : ""}
+            ${cur.needs_review ? `<span class="chip amber">⚠ 待复核</span>` : ""}
+          </div>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:4px;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+            <span>${esc(sc.scope_label || "全局生效")}</span>
+            <span>·</span>
+            <span>${esc(sc.status_label || "生效中")}</span>
+            ${cur.t_start ? `<span>·</span><span class="mono">${esc(fmtTimeShort(cur.t_start))}</span>` : ""}
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:none;">
+          ${!isVerified && !cur.dismissed ? `<button class="pill sm outline" onclick="runMemoryStudioFeedback('${esc(cur.id)}', '${esc(cur.artifact_type)}', 'accurate')">✓ 确认准确</button>` : ""}
+          <button class="pill sm outline ${isEditing ? "selected" : ""}" onclick="STATE.memEditingId=${isEditing ? "null" : `'${esc(cur.id)}'`}; renderMemory();">${isEditing ? "取消编辑" : "编辑"}</button>
+          <div style="display:inline-flex;align-items:center;gap:8px;padding:3px 6px 3px 10px;border-radius:999px;background:var(--pill);border:1px solid var(--line);">
+            <span style="font-size:11.5px;font-weight:500;">${isAllow ? "已放行" : "仅本机"}</span>
+            <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" onclick="toggleMemoryStudioPrivacy('${esc(cur.id)}', '${esc(cur.artifact_type)}', '${esc(sc.privacy_tier || "local_only")}')"></button>
+          </div>
+          ${cur.dismissed
+            ? `<button class="pill sm primary" onclick="restoreMemoryStudioItem('${esc(cur.id)}', '${esc(cur.artifact_type)}')">恢复</button>`
+            : `<button class="pill sm danger" onclick="runMemoryStudioFeedback('${esc(cur.id)}', '${esc(cur.artifact_type)}', 'noise')">归档</button>`}
+        </div>
+      </div>
+
+      <div class="detail-scroll">
+        <div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
+          ${isEditing ? `
+            <div class="list"><div class="list-pad" style="display:flex;flex-direction:column;gap:12px;">
+              <div style="font-size:13px;font-weight:650;">编辑这条${cur.artifact_type === "decision" ? "决策（保存将自动生成新版本并保留取代链）" : "记忆"}</div>
+              <div class="edit-grid">
+                <div class="edit-field full"><label>标题</label><input id="ms_ed_title" type="text" value="${esc(cur.title || "")}" /></div>
+                <div class="edit-field full"><label>正文</label><textarea id="ms_ed_body" style="min-height:120px;">${esc(cur.body || "")}</textarea></div>
+                ${cur.artifact_type === "memory" ? `
+                  <div class="edit-field"><label>记忆类型</label><select id="ms_ed_kind">${typeCatalog.filter(t => t.key !== "decision").map(t => `<option value="${t.key}" ${(cur.memory_kind || "fact") === t.key ? "selected" : ""}>${t.label}</option>`).join("")}</select></div>
+                  <div class="edit-field"><label>标签</label><input id="ms_ed_tags" type="text" value="${esc((cur.tags || []).join(", "))}" /></div>
+                ` : ""}
+                <div class="edit-field"><label>生效范围</label><select id="ms_ed_scope"><option value="global" ${sc.scope === "global" ? "selected" : ""}>全局生效</option><option value="project" ${sc.scope === "project" ? "selected" : ""}>指定项目</option><option value="ephemeral" ${sc.scope === "ephemeral" ? "selected" : ""}>短期生效</option></select></div>
+                <div class="edit-field"><label>归属项目</label><input id="ms_ed_proj" type="text" value="${esc(cur.project || "")}" placeholder="留空则全局" /></div>
+                <div class="edit-field"><label>可见边界</label><select id="ms_ed_priv"><option value="shareable" ${isAllow ? "selected" : ""}>已放行给 Agent</option><option value="local_only" ${!isAllow ? "selected" : ""}>仅本机私密</option></select></div>
+              </div>
+              <div style="display:flex;justify-content:flex-end;gap:8px;">
+                <button class="pill sm outline" onclick="STATE.memEditingId=null; renderMemory();">取消</button>
+                <button class="pill sm solid" onclick="saveMemoryStudioEdit('${esc(cur.id)}', '${esc(cur.artifact_type)}')">保存修改</button>
+              </div>
+            </div></div>
+          ` : `
+            ${(cur.tags || []).length || srcs.length ? `
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                ${srcs.map(s => `<button class="chip accent" style="cursor:pointer;" onclick="switchTab('channels', '${esc(s)}')" title="跳转到该原始数据源">来源：${esc(CHANNEL_LABELS[s] || s)} ↗</button>`).join("")}
+                ${(cur.tags || []).map(t => `<span class="chip">#${esc(t)}</span>`).join("")}
+              </div>
+            ` : ""}
+            <div class="wx-article-body">${esc(cur.body || "（暂无详细正文）")}</div>
+          `}
+
+          <div class="list">
+            <div class="list-pad">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+                <strong style="font-size:13px;">原始证据溯源（${fmtNum(cur.evidence_count || samples.length)} 条）</strong>
+                <span style="font-size:11.5px;color:var(--muted);">每条记忆均绑定底层原始上下文，防幻觉、可审计</span>
+              </div>
+              ${samples.length ? `
+                <div style="display:flex;flex-direction:column;gap:8px;">
+                  ${samples.map(ev => `
+                    <div class="ev-sample">
+                      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                          <span class="chip">${esc(CHANNEL_LABELS[ev.source] || ev.source || "raw")}</span>
+                          ${ev.title ? `<strong style="font-size:12px;">${esc(ev.title)}</strong>` : ""}
+                        </div>
+                        ${ev.source ? `<button style="font-size:11px;color:var(--accent);" onclick="switchTab('channels', '${esc(ev.source)}')">打开来源 →</button>` : ""}
+                      </div>
+                      <div style="font-size:12px;color:var(--fg-2);line-height:1.55;">${esc(ev.snippet || ev.text || "")}</div>
+                    </div>
+                  `).join("")}
+                </div>
+              ` : `<div style="font-size:12px;color:var(--muted);">该条目由用户手动创建或当前暂无公开原始证据摘录。</div>`}
+            </div>
+          </div>
+
+          <details class="list" style="padding:0;">
+            <summary style="padding:11px 16px;font-size:12.5px;font-weight:600;color:var(--muted);cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;">
+              <span>纠偏反馈与高级核验</span>
+              <span style="font-size:11px;">展开 ▾</span>
+            </summary>
+            <div class="list-pad" style="border-top:1px solid var(--line-2);display:flex;flex-direction:column;gap:9px;">
+              <input id="ms_fb_note" type="text" style="width:100%;" placeholder="写下纠偏说明（如：已经过时、表述越权、应限定项目范围…）" />
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <button class="pill sm outline" onclick="runMemoryStudioFeedback('${esc(cur.id)}', '${esc(cur.artifact_type)}', 'over_extrapolated')">不准确 / 暂停注入</button>
+                  <button class="pill sm outline" onclick="runMemoryStudioFeedback('${esc(cur.id)}', '${esc(cur.artifact_type)}', 'stale')">标记过时</button>
+                </div>
+                <button style="font-size:11.5px;color:var(--muted);" onclick="switchTab('debug'); setDebugSub('memory');">打开开发者忠实度账本 →</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <div class="detail-foot">
+        <span class="mono" style="font-size:10.5px;color:var(--faint);">${esc(cur.artifact_type)} · ${esc(cur.id)}</span>
+        <button class="pill sm outline" onclick="copyTextVal(${esc(JSON.stringify(`[${cur.kind_label || cur.artifact_type}] ${cur.title}\n\n${cur.body || ""}`))}, '已复制记忆内容到剪贴板')">复制给 Agent</button>
+      </div>
+    `;
+  } else {
+    rightHtml = `
+      <div class="detail-scroll">
+        <div class="empty" style="max-width:520px;margin:40px auto;">
+          <strong>这里存放经核验的长期记忆与决策</strong>
+          从左侧各个第一方或社区连接器中点击「✦ 沉淀为记忆」，或直接点击下方新建一条长期规则，所有已放行条目会自动通过 MCP 注入到你的 AI Agent。
+          <div style="margin-top:14px;display:flex;justify-content:center;gap:8px;">
+            <button class="pill sm solid" onclick="STATE.memShowCompose=true; renderMemory();">+ 新建记忆 / 决策</button>
+            <button class="pill sm outline" onclick="switchTab('today')">前往今天时间流 →</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  const activeKinds = typeCatalog.filter(t => byKind[t.key] > 0);
+  el.innerHTML = `
+    <div class="split-pane">
+      <div class="mid-col">
+        <div class="mid-head">
+          <div class="mid-head-top">
+            <span class="mid-title">记忆与决策</span>
+            <button class="pill sm solid" onclick="STATE.memShowCompose=!STATE.memShowCompose; STATE.memEditingId=null; renderMemory();">${STATE.memShowCompose ? "取消" : "+ 新建"}</button>
+          </div>
+          <input type="text" style="width:100%;height:29px;font-size:12px;" value="${esc(STATE.memQuery || "")}" oninput="STATE.memQuery=this.value; renderMemory();" placeholder="搜索标题、正文、项目或标签…" />
+          <div class="sub-seg" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
+            <button class="${STATE.memPrivacy === "all" ? "on" : ""}" onclick="STATE.memPrivacy='all'; renderMemory();">全部 ${cntShareable + cntLocal}</button>
+            <button class="${STATE.memPrivacy === "shareable" ? "on" : ""}" onclick="STATE.memPrivacy='shareable'; renderMemory();">已放行 ${cntShareable}</button>
+            <button class="${STATE.memPrivacy === "local_only" ? "on" : ""}" onclick="STATE.memPrivacy='local_only'; renderMemory();">仅本机 ${cntLocal}</button>
+          </div>
+          ${activeKinds.length ? `
+            <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+              <button class="chip ${STATE.memKind === "all" ? "accent" : ""}" style="cursor:pointer;" onclick="STATE.memKind='all'; renderMemory();">全部类型</button>
+              ${activeKinds.map(t => `<button class="chip ${STATE.memKind === t.key ? "accent" : ""}" style="cursor:pointer;" onclick="STATE.memKind='${t.key}'; renderMemory();">${t.label} ${byKind[t.key]}</button>`).join("")}
+            </div>
+          ` : ""}
+          <label style="display:flex;align-items:center;gap:5px;font-size:11px;color:var(--muted);cursor:pointer;">
+            <input type="checkbox" ${STATE.memIncludeDismissed ? "checked" : ""} onchange="STATE.memIncludeDismissed=this.checked; loadMemoryLibrary();" />
+            <span>包含已撤回 / 已归档条目</span>
+          </label>
+        </div>
+        <div class="mid-scroll">${listHtml}</div>
+      </div>
+      <div class="detail-col">${rightHtml}</div>
+    </div>
+  `;
+}
+
+// Developer-only Fidelity Adjudication Ledger (kept strictly inside Debug -> 忠实度裁决)
+function renderFidelityDebug(containerEl) {
+  const el = containerEl || document.getElementById("tab-debug-fidelity");
+  if (!el) return;
   const ov = STATE.overview;
-  if (!ov) { el.innerHTML = `<div class="list"><div class="empty">加载长期记忆中…</div></div>`; return; }
+  if (!ov) { el.innerHTML = `<div class="list"><div class="empty">加载忠实度评测中…</div></div>`; return; }
   const f = ov.fidelity || {};
   const a = ov.adjudications || {};
   const latest = a.latest_by_key || {};
@@ -47,8 +448,8 @@ function renderMemory() {
   const subBar = `
     <div class="lead">
       <div class="sub-seg">
-        <button class="${STATE.memSub === "fidelity" ? "on" : ""}" onclick="STATE.memSub='fidelity'; renderMemory();">长期记忆与裁决 (${(f.items || []).length})</button>
-        <button class="${STATE.memSub === "omissions" ? "on" : ""}" onclick="STATE.memSub='omissions'; renderMemory();">遗漏原话抽查 (${(f.episode_omissions || []).length})</button>
+        <button class="${STATE.memSub === "fidelity" ? "on" : ""}" onclick="STATE.memSub='fidelity'; renderFidelityDebug();">长期记忆与裁决 (${(f.items || []).length})</button>
+        <button class="${STATE.memSub === "omissions" ? "on" : ""}" onclick="STATE.memSub='omissions'; renderFidelityDebug();">遗漏原话抽查 (${(f.episode_omissions || []).length})</button>
       </div>
       <span style="font-size:12px;color:var(--muted);">每条记忆均附 ±1 轮问答上下文窗口，便于人工复核</span>
     </div>

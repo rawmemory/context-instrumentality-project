@@ -1061,6 +1061,51 @@
     background: var(--bg);
   }
 
+  /* ---- Unified Connector Origin Badges, Setup Stepper & Obsidian/Magpie Marketplace ---- */
+  .origin-badge {
+    display: inline-flex; align-items: center;
+    padding: 1px 6px; border-radius: 999px;
+    font-size: 10px; font-weight: 600; letter-spacing: .01em; flex: none;
+  }
+  .origin-badge.first-party {
+    background: var(--accent-soft); color: var(--accent);
+  }
+  .origin-badge.community {
+    background: var(--pill); color: var(--fg-2); border: 1px solid var(--line);
+  }
+  .hint-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 10px 14px; border-radius: 12px;
+    background: var(--amber-soft); border: 1px solid color-mix(in srgb, var(--amber) 24%, transparent);
+    font-size: 12px; color: var(--fg); line-height: 1.5;
+  }
+  .url-strip {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 12px; border-radius: 10px;
+    background: var(--card); border: 1px solid var(--line);
+  }
+  .setup-steps { display: flex; flex-direction: column; gap: 10px; }
+  .setup-step {
+    display: flex; align-items: flex-start; gap: 11px;
+    padding: 11px 13px; border-radius: 11px;
+    background: var(--card-2); border: 1px solid var(--line-2);
+  }
+  .setup-step-num {
+    width: 22px; height: 22px; border-radius: 50%; flex: none;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 11.5px; font-weight: 700;
+    background: var(--accent); color: var(--accent-fg); margin-top: 1px;
+  }
+  .setup-step-body { flex: 1; min-width: 0; }
+  .setup-step-title { font-size: 12.5px; font-weight: 650; color: var(--fg); }
+  .setup-step-desc { font-size: 11.5px; color: var(--fg-2); margin-top: 3px; line-height: 1.55; }
+  .market-toolbar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px;
+  }
+  .market-card { transition: border-color .14s, transform .14s; }
+  .market-card:hover { border-color: var(--accent); }
+  .mid-item.is-dim { opacity: .62; }
+
   @media (max-width: 860px) {
     body { overflow: auto; height: auto; }
     .app-shell { grid-template-columns: 1fr; height: auto; overflow: visible; }
