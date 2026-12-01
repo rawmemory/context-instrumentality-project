@@ -130,7 +130,16 @@ const STATE = {
   rawStreamSub: "all",
   rawStreamQuery: "",
   rawStreamPrivacy: "all",
+  rawStreamDays: 7,
   rawStreamLoading: false,
+  rawStreamExpandedIds: {},
+  aiSessionsData: null,
+  aiSelectedSessionId: null,
+  aiSessionTurns: [],
+  aiSessionLoading: false,
+  aiProviderFilter: "all",
+  aiPrivacyFilter: "all",
+  aiQuery: "",
   memLibrary: null,
   memQuery: "",
   memKind: "all",
@@ -207,6 +216,150 @@ function esc(s) {
 }
 function pct(v) { return (Number(v || 0) * 100).toFixed(1) + "%"; }
 function fmtNum(n) { return Number(n || 0).toLocaleString("en-US"); }
+function fmtCompact(n) {
+  const v = Number(n || 0);
+  if (v >= 10000) return `${(v / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+  return String(v);
+}
+
+function fmtDurationHuman(ms) {
+  const totalSec = Math.max(0, Math.round(Number(ms || 0) / 1000));
+  if (!totalSec) return "0s";
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  if (m > 0) return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  return `${s}s`;
+}
+
+function fmtDayBucket(tsMs) {
+  if (!tsMs) return "更早";
+  const d = new Date(Number(tsMs));
+  if (isNaN(d.getTime())) return "更早";
+  const now = new Date();
+  const startOf = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diffDays = Math.round((startOf(now) - startOf(d)) / 86400000);
+  if (diffDays === 0) return "今天";
+  if (diffDays === 1) return "昨天";
+  if (diffDays === -1) return "明天";
+  const wd = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][d.getDay()];
+  if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1} 月 ${d.getDate()} 日 · ${wd}`;
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function fmtClockOnly(tsMs) {
+  if (!tsMs) return "";
+  const d = new Date(Number(tsMs));
+  if (isNaN(d.getTime())) return "";
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function _mdInline(rawEscaped) {
+  let s = rawEscaped;
+  const codeSpans = [];
+  s = s.replace(/`([^`\n]+)`/g, (_, inner) => {
+    const idx = codeSpans.length;
+    codeSpans.push(`<code>${inner}</code>`);
+    return `\u0000C${idx}\u0000`;
+  });
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  s = s.replace(/\u0000C(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)] || "");
+  return s;
+}
+
+function renderSafeMarkdown(text) {
+  const src = String(text || "").replace(/\r\n/g, "\n").trim();
+  if (!src) return `<p style="color:var(--muted);">（暂无正文内容）</p>`;
+  const lines = src.split("\n");
+  const out = [];
+  let inCode = false;
+  let codeBuf = [];
+  let listType = null;
+  let paraBuf = [];
+
+  const flushPara = () => {
+    if (!paraBuf.length) return;
+    out.push(`<p>${paraBuf.map(l => _mdInline(esc(l))).join("<br />")}</p>`);
+    paraBuf = [];
+  };
+  const closeList = () => {
+    if (!listType) return;
+    out.push(listType === "ol" ? "</ol>" : "</ul>");
+    listType = null;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (ln.trim().startsWith("```")) {
+      flushPara();
+      closeList();
+      if (inCode) {
+        out.push(`<pre><code>${esc(codeBuf.join("\n"))}</code></pre>`);
+        codeBuf = [];
+        inCode = false;
+      } else {
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) {
+      codeBuf.push(ln);
+      continue;
+    }
+    if (!ln.trim()) {
+      flushPara();
+      closeList();
+      continue;
+    }
+    const hMatch = ln.match(/^(#{1,3})\s+(.+)$/);
+    if (hMatch) {
+      flushPara();
+      closeList();
+      const lvl = hMatch[1].length;
+      out.push(`<h${lvl}>${_mdInline(esc(hMatch[2].trim()))}</h${lvl}>`);
+      continue;
+    }
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(ln.trim())) {
+      flushPara();
+      closeList();
+      out.push("<hr />");
+      continue;
+    }
+    const bqMatch = ln.match(/^>\s?(.*)$/);
+    if (bqMatch) {
+      flushPara();
+      closeList();
+      out.push(`<blockquote>${_mdInline(esc(bqMatch[1]))}</blockquote>`);
+      continue;
+    }
+    const ulMatch = ln.match(/^\s*[-*+]\s+(.+)$/);
+    if (ulMatch) {
+      flushPara();
+      if (listType !== "ul") { closeList(); out.push("<ul>"); listType = "ul"; }
+      out.push(`<li>${_mdInline(esc(ulMatch[1]))}</li>`);
+      continue;
+    }
+    const olMatch = ln.match(/^\s*\d+\.\s+(.+)$/);
+    if (olMatch) {
+      flushPara();
+      if (listType !== "ol") { closeList(); out.push("<ol>"); listType = "ol"; }
+      out.push(`<li>${_mdInline(esc(olMatch[1]))}</li>`);
+      continue;
+    }
+    closeList();
+    paraBuf.push(ln);
+  }
+  if (inCode && codeBuf.length) {
+    out.push(`<pre><code>${esc(codeBuf.join("\n"))}</code></pre>`);
+  }
+  flushPara();
+  closeList();
+  return out.join("");
+}
 
 function channelIconSvg(source) {
   const map = {
@@ -260,7 +413,7 @@ function fmtTodayDateBanner() {
 function patchInnerHtmlPreservingState(el, html) {
   if (!el) return;
   const scrolls = [];
-  const trackSel = [".mid-scroll", ".detail-scroll", ".sb-scroll"];
+  const trackSel = [".mid-scroll", ".detail-scroll", ".sb-scroll", ".conn-scroll"];
   const rootScroll = el.scrollTop || 0;
   trackSel.forEach(sel => {
     const node = el.querySelector(sel);
@@ -366,6 +519,8 @@ function switchTab(name, channelSource) {
     if (isImPlugin) {
       autoSelectFirstPluginSession(selCh.source);
       loadConnectorFeeds(selCh.source);
+    } else if (STATE.selectedChannel === "ai_chat" && typeof loadAIChatSessions === "function") {
+      loadAIChatSessions();
     } else if (!isReservedSlot && STATE.selectedChannel) {
       loadSourceRawStream(STATE.selectedChannel);
     }
@@ -469,6 +624,7 @@ async function reloadAll(announce) {
           const isIm = selCh.is_plugin && (selCh.ui_views || []).includes("im_threads");
           const isRes = selCh.category === "reserved" || selCh.category === "planned";
           if (isIm) autoSelectFirstPluginSession(selCh.source);
+          else if (selCh.source === "ai_chat" && typeof loadAIChatSessions === "function") loadAIChatSessions();
           else if (!isRes) loadSourceRawStream(selCh.source);
         }
       }

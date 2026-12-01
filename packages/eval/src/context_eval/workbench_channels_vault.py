@@ -114,6 +114,11 @@ class ChatConfigIn(BaseModel):
     capture_miniprogram_enabled: bool | None = None
 
 
+class AIChatSessionPrivacyIn(BaseModel):
+    session_id: str = Field(..., min_length=1, max_length=200)
+    tier: Literal["shareable", "local_only"]
+
+
 class ChatAllowlistUpdateIn(BaseModel):
     session_id: str
     allow: bool
@@ -3511,6 +3516,193 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         store.delete_raw(event_id)
         return {"ok": True, "deleted_id": event_id}
 
+    @router.get("/api/channels/ai_chat/sessions")
+    def ai_chat_sessions(
+        provider: str | None = None,
+        privacy: str = "all",
+        q: str = "",
+        limit: int = 80,
+    ) -> dict[str, Any]:
+        """Group flat ai_chat turns into readable multi-turn conversation sessions."""
+        db_path = root / "hub.sqlite3"
+        capped = max(1, min(int(limit), 200))
+        if not db_path.is_file():
+            return {"total_sessions": 0, "total_turns": 0, "by_provider": {}, "sessions": []}
+
+        sess_expr = "COALESCE(NULLIF(json_extract(event_json, '$.context.session_id'), ''), id)"
+        prov_expr = "COALESCE(NULLIF(json_extract(event_json, '$.context.provider'), ''), 'ai')"
+        role_expr = "COALESCE(NULLIF(json_extract(event_json, '$.content.role'), ''), COALESCE(json_extract(event_json, '$.context.role'), ''))"
+
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            by_provider = {
+                str(r["prov"]): int(r["cnt"])
+                for r in conn.execute(
+                    f"""SELECT {prov_expr} AS prov, COUNT(DISTINCT {sess_expr}) AS cnt
+                        FROM raw_events WHERE deleted = 0 AND source = 'ai_chat'
+                        GROUP BY prov ORDER BY cnt DESC"""
+                ).fetchall()
+                if str(r["prov"] or "").strip()
+            }
+            tot_row = conn.execute(
+                f"""SELECT COUNT(*) AS turns, COUNT(DISTINCT {sess_expr}) AS sessions
+                    FROM raw_events WHERE deleted = 0 AND source = 'ai_chat'"""
+            ).fetchone()
+
+            clauses = ["deleted = 0", "source = 'ai_chat'"]
+            params: list[Any] = []
+            if provider and provider != "all":
+                clauses.append(f"{prov_expr} = ?")
+                params.append(provider)
+            clean_q = q.strip()
+            if clean_q:
+                like = f"%{clean_q}%"
+                clauses.append("(title LIKE ? OR body_text LIKE ? OR COALESCE(project, '') LIKE ?)")
+                params.extend([like, like, like])
+
+            having_clauses: list[str] = []
+            if privacy == "shareable":
+                having_clauses.append("SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) > 0")
+            elif privacy == "local_only":
+                having_clauses.append("SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) = 0")
+            having_sql = f"HAVING {' AND '.join(having_clauses)}" if having_clauses else ""
+
+            params.append(capped)
+            rows = conn.execute(
+                f"""SELECT {sess_expr} AS session_id,
+                           MAX({prov_expr}) AS provider,
+                           MAX(COALESCE(project, '')) AS project,
+                           COUNT(*) AS turn_count,
+                           SUM(CASE WHEN {role_expr} = 'user' THEN 1 ELSE 0 END) AS user_turns,
+                           SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable_count,
+                           SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only_count,
+                           MIN(t_start) AS first_t_start,
+                           MAX(t_start) AS last_t_start
+                    FROM raw_events
+                    WHERE {' AND '.join(clauses)}
+                    GROUP BY session_id
+                    {having_sql}
+                    ORDER BY last_t_start DESC
+                    LIMIT ?""",
+                params,
+            ).fetchall()
+
+            session_ids = [str(r["session_id"]) for r in rows]
+            title_map: dict[str, tuple[str, str]] = {}
+            if session_ids:
+                placeholders = ",".join("?" for _ in session_ids)
+                # Prefer the earliest user turn as session title, falling back to earliest turn
+                trows = conn.execute(
+                    f"""SELECT {sess_expr} AS sid, {role_expr} AS role, title, body_text, t_start
+                        FROM raw_events
+                        WHERE deleted = 0 AND source = 'ai_chat' AND {sess_expr} IN ({placeholders})
+                        ORDER BY CASE WHEN {role_expr} = 'user' THEN 0 ELSE 1 END ASC, t_start ASC""",
+                    session_ids,
+                ).fetchall()
+                for tr in trows:
+                    sid = str(tr["sid"])
+                    if sid in title_map:
+                        continue
+                    raw_txt = str(tr["body_text"] or tr["title"] or "").strip()
+                    first_line = next((ln.strip() for ln in raw_txt.splitlines() if ln.strip()), "")
+                    clean_title = re.sub(r"^#+\s*", "", first_line)[:96] or "AI 对话会话"
+                    preview = re.sub(r"\s+", " ", raw_txt)[:140]
+                    title_map[sid] = (clean_title, preview)
+        finally:
+            conn.close()
+
+        sessions: list[dict[str, Any]] = []
+        for r in rows:
+            sid = str(r["session_id"])
+            title_val, preview_val = title_map.get(sid, ("AI 对话会话", ""))
+            sh_cnt = int(r["shareable_count"] or 0)
+            lo_cnt = int(r["local_only_count"] or 0)
+            sessions.append(
+                {
+                    "session_id": sid,
+                    "provider": str(r["provider"] or "ai"),
+                    "project": str(r["project"] or ""),
+                    "title": title_val,
+                    "preview": preview_val,
+                    "turn_count": int(r["turn_count"] or 0),
+                    "user_turns": int(r["user_turns"] or 0),
+                    "shareable_count": sh_cnt,
+                    "local_only_count": lo_cnt,
+                    "privacy_tier": "shareable" if sh_cnt > 0 else "local_only",
+                    "first_t_start": int(r["first_t_start"] or 0),
+                    "last_t_start": int(r["last_t_start"] or 0),
+                }
+            )
+        return {
+            "total_sessions": int((tot_row["sessions"] if tot_row else 0) or 0),
+            "total_turns": int((tot_row["turns"] if tot_row else 0) or 0),
+            "by_provider": by_provider,
+            "sessions": sessions,
+        }
+
+    @router.get("/api/channels/ai_chat/session/{session_id}/turns")
+    def ai_chat_session_turns(session_id: str, limit: int = 160) -> dict[str, Any]:
+        """Fetch ordered conversation turns for a single ai_chat session."""
+        db_path = root / "hub.sqlite3"
+        capped = max(1, min(int(limit), 300))
+        if not db_path.is_file():
+            return {"session_id": session_id, "turns": []}
+        sess_expr = "COALESCE(NULLIF(json_extract(event_json, '$.context.session_id'), ''), id)"
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                f"""SELECT id, kind, actor, project, privacy_tier, t_start, title, body_text, event_json
+                    FROM raw_events
+                    WHERE deleted = 0 AND source = 'ai_chat' AND {sess_expr} = ?
+                    ORDER BY COALESCE(CAST(json_extract(event_json, '$.context.turn_index') AS INTEGER), 0) ASC,
+                             t_start ASC
+                    LIMIT ?""",
+                (session_id, capped),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        turns: list[dict[str, Any]] = []
+        for idx, r in enumerate(rows):
+            try:
+                ev = json.loads(r["event_json"] or "{}")
+            except json.JSONDecodeError:
+                ev = {}
+            content = ev.get("content") if isinstance(ev, dict) and isinstance(ev.get("content"), dict) else {}
+            ctx = ev.get("context") if isinstance(ev, dict) and isinstance(ev.get("context"), dict) else {}
+            role = str(content.get("role") or ctx.get("role") or ("user" if r["actor"] in {"self", "owner", "user"} else "assistant")).strip().lower()
+            text_body = str(content.get("text") or r["body_text"] or "").strip()
+            turns.append(
+                {
+                    "id": str(r["id"]),
+                    "role": "user" if role in {"user", "human", "self", "owner"} else "assistant",
+                    "actor": str(r["actor"] or ""),
+                    "provider": str(ctx.get("provider") or ""),
+                    "project": r["project"] or "",
+                    "cwd": str(ctx.get("cwd") or ""),
+                    "turn_index": ctx.get("turn_index") if ctx.get("turn_index") is not None else idx,
+                    "t_start": int(r["t_start"] or 0),
+                    "privacy_tier": str(r["privacy_tier"] or "local_only"),
+                    "title": str(r["title"] or ""),
+                    "body_text": text_body,
+                }
+            )
+        return {"session_id": session_id, "turns": turns}
+
+    @router.post("/api/channels/ai_chat/session/privacy")
+    def ai_chat_session_privacy(body: AIChatSessionPrivacyIn) -> dict[str, Any]:
+        """Toggle privacy tier for all turns in an ai_chat session."""
+        sess_expr = "COALESCE(NULLIF(json_extract(event_json, '$.context.session_id'), ''), id)"
+        with store._conn() as conn:
+            cur = conn.execute(
+                f"UPDATE raw_events SET privacy_tier = ? WHERE deleted = 0 AND source = 'ai_chat' AND {sess_expr} = ?",
+                (body.tier, body.session_id),
+            )
+            updated = int(cur.rowcount or 0)
+        return {"ok": True, "session_id": body.session_id, "tier": body.tier, "updated": updated}
+
     @router.get("/api/channels/source/{source}/events")
     def source_raw_events(
         source: str,
@@ -3518,9 +3710,10 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         sub: str | None = None,
         q: str = "",
         privacy: str = "all",
+        days: int | None = None,
         limit: int = 80,
     ) -> dict[str, Any]:
-        """Unified event stream listing for BOTH first-party & community non-IM connectors."""
+        """Unified event stream listing & rich aggregations for BOTH first-party & community non-IM connectors."""
         db_path = root / "hub.sqlite3"
         capped = max(1, min(int(limit), 200))
         if not db_path.is_file():
@@ -3531,6 +3724,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 "local_only": 0,
                 "by_kind": {},
                 "by_sub": {},
+                "stats": {},
                 "items": [],
             }
 
@@ -3540,38 +3734,124 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "browser": "COALESCE(json_extract(event_json, '$.context.browser'), '')",
             "window": "COALESCE(json_extract(event_json, '$.context.app_name'), '')",
             "voice": "COALESCE(json_extract(event_json, '$.context.asr_engine'), '')",
+            "notes.obsidian": "COALESCE(json_extract(event_json, '$.context.vault'), '')",
+            "dev.github": "COALESCE(json_extract(event_json, '$.context.repo'), '')",
+            "calendar.local": "COALESCE(NULLIF(json_extract(event_json, '$.context.calendar'), ''), COALESCE(json_extract(event_json, '$.context.list'), ''))",
+            "tasks.things": "COALESCE(json_extract(event_json, '$.context.list'), '')",
+            "email.local": "COALESCE(json_extract(event_json, '$.context.folder'), '')",
         }
         sub_expr = sub_expr_map.get(source)
+        cutoff_ms: int | None = None
+        if days is not None and int(days) > 0:
+            cutoff_ms = now_ms() - int(days) * 86_400_000
 
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
+        stats: dict[str, Any] = {}
         try:
+            base_where = ["deleted = 0", "source = ?"]
+            base_params: list[Any] = [source]
+            if cutoff_ms is not None:
+                base_where.append("t_start >= ?")
+                base_params.append(cutoff_ms)
+            base_sql = " AND ".join(base_where)
+
             tot_row = conn.execute(
-                """SELECT COUNT(*) AS total,
-                          SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
-                          SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only
-                   FROM raw_events WHERE deleted = 0 AND source = ?""",
-                (source,),
+                f"""SELECT COUNT(*) AS total,
+                           SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
+                           SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only
+                    FROM raw_events WHERE {base_sql}""",
+                base_params,
             ).fetchone()
             by_kind = {
                 str(r["kind"]): int(r["cnt"])
                 for r in conn.execute(
-                    "SELECT kind, COUNT(*) AS cnt FROM raw_events WHERE deleted = 0 AND source = ? GROUP BY kind ORDER BY cnt DESC",
-                    (source,),
+                    f"SELECT kind, COUNT(*) AS cnt FROM raw_events WHERE {base_sql} GROUP BY kind ORDER BY cnt DESC",
+                    base_params,
                 ).fetchall()
             }
             by_sub: dict[str, int] = {}
             if sub_expr:
                 for r in conn.execute(
-                    f"SELECT {sub_expr} AS sval, COUNT(*) AS cnt FROM raw_events WHERE deleted = 0 AND source = ? GROUP BY sval ORDER BY cnt DESC LIMIT 12",
-                    (source,),
+                    f"SELECT {sub_expr} AS sval, COUNT(*) AS cnt FROM raw_events WHERE {base_sql} GROUP BY sval ORDER BY cnt DESC LIMIT 12",
+                    base_params,
                 ).fetchall():
                     sv = str(r["sval"] or "").strip()
                     if sv:
                         by_sub[sv] = int(r["cnt"])
 
-            clauses = ["deleted = 0", "source = ?"]
-            params: list[Any] = [source]
+            # Rich source-specific SQLite aggregations for purpose-built native UIs
+            if source == "window":
+                dwell_expr = "COALESCE(CAST(json_extract(event_json, '$.context.dwell_ms') AS INTEGER), MAX(0, COALESCE(t_end, t_start) - t_start))"
+                agg = conn.execute(
+                    f"""SELECT COUNT(*) AS sessions,
+                               SUM({dwell_expr}) AS total_dwell_ms,
+                               SUM(CASE WHEN {dwell_expr} >= 120000 THEN 1 ELSE 0 END) AS deep_sessions,
+                               SUM(CASE WHEN COALESCE(TRIM(json_extract(event_json, '$.context.window_title')), '') != '' THEN 1 ELSE 0 END) AS titled_count,
+                               COUNT(DISTINCT COALESCE(NULLIF(json_extract(event_json, '$.context.app_name'), ''), title)) AS app_count
+                        FROM raw_events WHERE {base_sql}""",
+                    base_params,
+                ).fetchone()
+                app_rows = conn.execute(
+                    f"""SELECT COALESCE(NULLIF(json_extract(event_json, '$.context.app_name'), ''), title) AS app_name,
+                               SUM({dwell_expr}) AS dwell_ms,
+                               COUNT(*) AS sessions,
+                               SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable_count,
+                               SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only_count,
+                               MAX(t_start) AS last_t_start
+                        FROM raw_events WHERE {base_sql}
+                        GROUP BY app_name
+                        ORDER BY dwell_ms DESC
+                        LIMIT 12""",
+                    base_params,
+                ).fetchall()
+                stats = {
+                    "sessions": int((agg["sessions"] if agg else 0) or 0),
+                    "total_dwell_ms": int((agg["total_dwell_ms"] if agg else 0) or 0),
+                    "deep_sessions": int((agg["deep_sessions"] if agg else 0) or 0),
+                    "titled_count": int((agg["titled_count"] if agg else 0) or 0),
+                    "app_count": int((agg["app_count"] if agg else 0) or 0),
+                    "by_app": [
+                        {
+                            "app_name": str(ar["app_name"] or "Unknown"),
+                            "dwell_ms": int(ar["dwell_ms"] or 0),
+                            "sessions": int(ar["sessions"] or 0),
+                            "shareable_count": int(ar["shareable_count"] or 0),
+                            "local_only_count": int(ar["local_only_count"] or 0),
+                            "last_t_start": int(ar["last_t_start"] or 0),
+                        }
+                        for ar in app_rows
+                        if str(ar["app_name"] or "").strip()
+                    ],
+                }
+            elif source == "browser":
+                dom_rows = conn.execute(
+                    f"""SELECT COALESCE(json_extract(event_json, '$.context.domain'), '') AS domain,
+                               COUNT(*) AS cnt
+                        FROM raw_events WHERE {base_sql}
+                        GROUP BY domain
+                        HAVING domain != ''
+                        ORDER BY cnt DESC
+                        LIMIT 10""",
+                    base_params,
+                ).fetchall()
+                stats = {
+                    "top_domains": [{"domain": str(dr["domain"]), "count": int(dr["cnt"])} for dr in dom_rows],
+                }
+            elif source == "voice":
+                dur_row = conn.execute(
+                    f"""SELECT SUM(COALESCE(CAST(json_extract(event_json, '$.context.duration_seconds') AS REAL), 0.0)) AS total_sec,
+                               COUNT(*) AS cnt
+                        FROM raw_events WHERE {base_sql}""",
+                    base_params,
+                ).fetchone()
+                stats = {
+                    "total_duration_seconds": round(float((dur_row["total_sec"] if dur_row else 0.0) or 0.0), 1),
+                    "recording_count": int((dur_row["cnt"] if dur_row else 0) or 0),
+                }
+
+            clauses = list(base_where)
+            params: list[Any] = list(base_params)
             if kind and kind != "all":
                 clauses.append("kind = ?")
                 params.append(kind)
@@ -3585,8 +3865,8 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             clean_q = q.strip()
             if clean_q:
                 like = f"%{clean_q}%"
-                clauses.append("(title LIKE ? OR body_text LIKE ? OR actor LIKE ? OR COALESCE(project, '') LIKE ?)")
-                params.extend([like, like, like, like])
+                clauses.append("(title LIKE ? OR body_text LIKE ? OR actor LIKE ? OR COALESCE(project, '') LIKE ? OR COALESCE(json_extract(event_json, '$.context.domain'), '') LIKE ?)")
+                params.extend([like, like, like, like, like])
             params.append(capped)
             rows = conn.execute(
                 f"""SELECT id, source, kind, connector, actor, project, privacy_tier, t_start, t_end, title, body_text, event_json
@@ -3633,7 +3913,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                     "has_image": bool(content.get("has_image")),
                     "app_name": str(ctx.get("app_name") or "").strip(),
                     "app_bundle": str(ctx.get("app_bundle") or "").strip(),
-                    "dwell_ms": int(ctx.get("dwell_ms") or 0),
+                    "dwell_ms": int(ctx.get("dwell_ms") or (max(0, t_end - t_start) if t_end > t_start else 0)),
                     "duration_seconds": float(ctx.get("duration_seconds") or (max(0, t_end - t_start) / 1000.0 if t_end > t_start else 0.0)),
                     "asr_engine": str(ctx.get("asr_engine") or "").strip(),
                     "recording_group_id": str(ctx.get("recording_group_id") or "").strip(),
@@ -3651,6 +3931,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "local_only": int((tot_row["local_only"] if tot_row else 0) or 0),
             "by_kind": by_kind,
             "by_sub": by_sub,
+            "stats": stats,
             "items": items,
         }
 
