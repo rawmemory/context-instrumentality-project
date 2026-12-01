@@ -405,6 +405,7 @@ function _cmpSemver(a, b) {
 function _marketCategoryFor(cp) {
   const ns = String(cp.source_namespace || "").toLowerCase();
   const ic = String(cp.icon || "").toLowerCase();
+  if (["browser", "clipboard", "window", "voice", "ai_chat"].includes(ns)) return "system";
   if (ns.startsWith("notes.") || ic === "doc") return "notes";
   if (ns.startsWith("dev.") || ns.startsWith("tasks.") || ic === "code" || ic === "tasks") return "dev";
   if (ns.startsWith("calendar.") || ns.startsWith("email.") || ic === "calendar" || ic === "mail") return "schedule";
@@ -427,6 +428,87 @@ function _collectMarketplaceItems() {
     });
   });
   return Object.values(byId);
+}
+
+function _collectUnifiedConnectors() {
+  const allChannels = ((STATE.channels || {}).channels || []);
+  const installedPlugins = ((STATE.plugins || {}).plugins || []);
+  const installedById = {};
+  installedPlugins.forEach(p => { installedById[p.id] = p; });
+  const marketById = {};
+  _collectMarketplaceItems().forEach(cp => { marketById[cp.id] = cp; });
+
+  const out = [];
+
+  // 1. Official built-in first-party connectors
+  allChannels
+    .filter(c => !c.is_plugin && c.source !== "vault" && c.category !== "reserved" && c.category !== "planned")
+    .sort((a, b) => {
+      const ia = CHANNEL_ORDER.indexOf(a.source);
+      const ib = CHANNEL_ORDER.indexOf(b.source);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    })
+    .forEach(ch => {
+      out.push({
+        id: `official:${ch.source}`,
+        origin: "official",
+        name: channelDisplayName(ch),
+        version: "内置",
+        author: "Raw Memory 官方",
+        description: ch.description || "",
+        disclaimer: "",
+        source_namespace: ch.source,
+        icon: ch.source,
+        default_privacy: ch.default_privacy || "shareable",
+        installed: true,
+        enabled: true,
+        counts_total: (ch.counts || {}).total || 0,
+        collector_name: ch.collector_name || null,
+        has_update: false,
+        latest_version: null,
+        download_url: "",
+        repository: "",
+        sha256: "",
+        daemon_status: {},
+        actions: [],
+      });
+    });
+
+  // 2. Community connectors (merged view of installed + subscribed marketplace catalogs)
+  const communityIds = Array.from(new Set([...Object.keys(installedById), ...Object.keys(marketById)]));
+  communityIds.forEach(pid => {
+    const inst = installedById[pid] || null;
+    const mkt = marketById[pid] || null;
+    const base = inst || mkt;
+    if (!base) return;
+    const hasUpdate = Boolean(inst && mkt && _cmpSemver(mkt.version, inst.version) > 0);
+    out.push({
+      id: pid,
+      origin: "community",
+      name: (inst && inst.name) || (mkt && mkt.name) || pid,
+      version: (inst && inst.version) || (mkt && mkt.version) || "0.1.0",
+      latest_version: mkt ? mkt.version : null,
+      author: (inst && inst.author) || (mkt && mkt.author) || "Community",
+      description: (inst && inst.description) || (mkt && mkt.description) || "",
+      disclaimer: (inst && inst.disclaimer) || (mkt && mkt.disclaimer) || "",
+      source_namespace: (inst && inst.source_namespace) || (mkt && mkt.source_namespace) || "",
+      icon: (inst && inst.icon) || (mkt && mkt.icon) || "plug",
+      default_privacy: (inst && inst.default_privacy) || (mkt && mkt.default_privacy) || "local_only",
+      ui_views: (inst && inst.ui_views) || (mkt && mkt.ui_views) || ["raw_stream"],
+      installed: Boolean(inst),
+      enabled: Boolean(inst && inst.enabled),
+      counts_total: inst ? ((inst.counts || {}).total || 0) : 0,
+      collector_name: null,
+      has_update: hasUpdate,
+      download_url: (mkt && mkt.download_url) || "",
+      repository: (mkt && mkt.repository) || (inst && inst.repository) || "",
+      sha256: (mkt && mkt.sha256) || "",
+      daemon_status: (inst && inst.daemon_status) || {},
+      actions: (inst && inst.actions) || [],
+    });
+  });
+
+  return out;
 }
 
 async function verifyPluginDirUi() {
@@ -655,139 +737,47 @@ function renderPlugins() {
   if (!el) return;
   const data = STATE.plugins;
   if (!data) {
-    el.innerHTML = `<div class="list"><div class="empty">正在扫描本地连接器插件目录…</div></div>`;
+    el.innerHTML = `<div class="list"><div class="empty">正在加载连接器目录…</div></div>`;
     return;
   }
-  const plugins = data.plugins || [];
-  const installedById = {};
-  plugins.forEach(p => { installedById[p.id] = p; });
   const regs = data.registries || [];
-  const allChannels = ((STATE.channels || {}).channels || []);
-  const firstPartyChannels = allChannels
-    .filter(c => !c.is_plugin && c.source !== "vault" && c.category !== "reserved" && c.category !== "planned")
-    .sort((a, b) => {
-      const ia = CHANNEL_ORDER.indexOf(a.source);
-      const ib = CHANNEL_ORDER.indexOf(b.source);
-      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-    });
-
-  const sub = STATE.pluginsSub || "market";
+  const sub = STATE.pluginsSub === "author" ? "author" : "market";
   const ingestEp = data.ingest_endpoint || "http://127.0.0.1:8765/api/v2/events/batch";
-  const marketItems = _collectMarketplaceItems();
+  const unified = _collectUnifiedConnectors();
+  const cntAll = unified.length;
+  const cntOfficial = unified.filter(x => x.origin === "official").length;
+  const cntCommunity = unified.filter(x => x.origin === "community").length;
+  const cntEnabled = unified.filter(x => x.enabled).length;
 
   let bodyHtml = "";
-  if (sub === "installed") {
-    const firstPartyHtml = `
-      <div class="tl-group-lbl">第一方内置连接器（${firstPartyChannels.length}）· 随主程序提供、开箱即用</div>
-      <div class="agent-grid">
-        ${firstPartyChannels.map(ch => {
-          const cnt = (ch.counts || {}).total || 0;
-          return `
-            <div class="agent-card connected">
-              <div>
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                  <div style="display:flex;align-items:center;gap:7px;">
-                    <span class="sb-ic">${channelIconSvg(ch.source)}</span>
-                    <strong style="font-size:14px;">${esc(channelDisplayName(ch))}</strong>
-                    <span class="origin-badge first-party">第一方内置</span>
-                  </div>
-                  <span class="chip ${cnt > 0 ? "ok" : ""}">${cnt > 0 ? "运行中" : "就绪"}</span>
-                </div>
-                <div style="font-size:12px;color:var(--fg-2);margin-top:6px;">${esc(ch.description || "")}</div>
-                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
-                  <span class="scope-tag mono">${esc(ch.source)}</span>
-                  <span class="scope-tag">${privacyLabel(ch.default_privacy)}</span>
-                  <span class="scope-tag">已收录 ${fmtNum(cnt)} 条</span>
-                </div>
-              </div>
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid var(--line-2);flex-wrap:wrap;">
-                <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button class="pill sm primary" onclick="switchTab('channels', '${esc(ch.source)}')">打开视图 →</button>
-                  <button class="pill sm outline" onclick="switchTab('channels', '${esc(ch.source)}'); STATE.showChatConfig=true; renderChannels();">设置与指南</button>
-                </div>
-                ${ch.collector_name ? `<button class="pill sm outline" onclick="triggerFirstPartyChannelSync('${esc(ch.collector_name)}', '${esc(ch.source)}', this)">立即同步</button>` : ""}
-              </div>
-            </div>
-          `;
-        }).join("")}
-      </div>
-    `;
-
-    const communityHtml = `
-      <div class="tl-group-lbl">已安装的社区连接器（${plugins.length}）· 独立仓库维护、物理隔离</div>
-      ${plugins.length ? `
-        <div class="agent-grid">
-          ${plugins.map(pl => {
-            const ds = pl.daemon_status || {};
-            const enabled = Boolean(pl.enabled);
-            const cnt = (pl.counts || {}).total || 0;
-            const syncAct = (pl.actions || []).find(a => a.id === "sync" || a.id === "sync_now") || (pl.actions || [])[0] || null;
-            return `
-              <div class="agent-card ${enabled ? "connected" : ""}">
-                <div>
-                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                    <div style="display:flex;align-items:center;gap:7px;">
-                      <span class="sb-ic">${channelIconSvg(pl.icon || "plug")}</span>
-                      <strong style="font-size:14px;">${esc(pl.name)}</strong>
-                      <span class="origin-badge community">社区插件</span>
-                      <span class="chip mono">v${esc(pl.version)}</span>
-                    </div>
-                    <div style="display:flex;align-items:center;gap:6px;">
-                      ${ds.configured ? `<span class="chip ${ds.running ? "ok" : ""}">${ds.running ? `PID ${ds.pid}` : "进程已停"}</span>` : ""}
-                      <button class="switch ${enabled ? "on" : ""}" role="switch" aria-checked="${enabled}" onclick="togglePluginEnabled('${esc(pl.id)}', ${!enabled})" title="启用或停用连接器"></button>
-                    </div>
-                  </div>
-                  <div style="font-size:12px;color:var(--fg-2);margin-top:6px;">${esc(pl.description || "")}</div>
-                  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
-                    <span class="scope-tag mono">${esc(pl.source_namespace)}</span>
-                    <span class="scope-tag">${privacyLabel(pl.default_privacy)}</span>
-                    <span class="scope-tag">已收录 ${fmtNum(cnt)} 条</span>
-                    <span class="scope-tag">${esc(pl.author || "Community")}</span>
-                  </div>
-                </div>
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid var(--line-2);flex-wrap:wrap;">
-                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                    ${enabled ? `<button class="pill sm primary" onclick="switchTab('channels', '${esc(pl.source_namespace)}')">打开视图 →</button>` : ""}
-                    ${enabled && syncAct ? `<button class="pill sm outline" onclick="runPluginAction('${esc(pl.id)}', '${esc(syncAct.id)}', '${esc(syncAct.label)}')">同步</button>` : ""}
-                    ${ds.configured ? (ds.running
-                      ? `<button class="pill sm outline" onclick="togglePluginDaemon('${esc(pl.id)}', false)">停止进程</button>`
-                      : `<button class="pill sm outline" onclick="togglePluginDaemon('${esc(pl.id)}', true)">启动进程</button>`) : ""}
-                  </div>
-                  <button class="pill sm danger" onclick="uninstallPlugin('${esc(pl.id)}', '${esc(pl.name)}')">卸载</button>
-                </div>
-              </div>
-            `;
-          }).join("")}
-        </div>
-      ` : `
-        <div class="list">
-          <div class="empty">
-            <strong>尚未安装任何社区连接器</strong>
-            点击上方「社区市场」即可像 Obsidian / Magpie 一样搜索并一键安装社区数据源插件。
-            <div style="margin-top:12px;">
-              <button class="pill sm solid" onclick="STATE.pluginsSub='market'; renderPlugins();">浏览社区市场 →</button>
-            </div>
-          </div>
-        </div>
-      `}
-    `;
-    bodyHtml = firstPartyHtml + communityHtml;
-  } else if (sub === "market") {
+  if (sub === "market") {
+    const originFlt = STATE.pluginOriginFilter || "all";
     const mq = (STATE.pluginMarketQuery || "").trim().toLowerCase();
     const mcat = STATE.pluginMarketCategory || "all";
+    const originTabs = [
+      { key: "all", label: `全部 (${cntAll})` },
+      { key: "official", label: `官方 (${cntOfficial})` },
+      { key: "community", label: `社区 (${cntCommunity})` },
+      { key: "enabled", label: `已启用 (${cntEnabled})` },
+    ];
     const cats = [
-      { key: "all", label: "全部" },
+      { key: "all", label: "全部分类" },
+      { key: "system", label: "系统与浏览" },
       { key: "notes", label: "笔记文档" },
       { key: "dev", label: "研发与任务" },
       { key: "schedule", label: "日程与邮件" },
       { key: "im", label: "即时通讯" },
     ];
-    const filteredMarket = marketItems.filter(cp => {
-      if (mcat !== "all" && _marketCategoryFor(cp) !== mcat) return false;
+    const filtered = unified.filter(item => {
+      if (originFlt === "official" && item.origin !== "official") return false;
+      if (originFlt === "community" && item.origin !== "community") return false;
+      if (originFlt === "enabled" && !item.enabled) return false;
+      if (mcat !== "all" && _marketCategoryFor(item) !== mcat) return false;
       if (!mq) return true;
-      return `${cp.name || ""} ${cp.id || ""} ${cp.description || ""} ${cp.source_namespace || ""} ${cp.author || ""}`.toLowerCase().includes(mq);
+      return `${item.name || ""} ${item.id || ""} ${item.description || ""} ${item.source_namespace || ""} ${item.author || ""}`.toLowerCase().includes(mq);
     });
-    const detailItem = STATE.pluginMarketSelected ? marketItems.find(x => x.id === STATE.pluginMarketSelected) : null;
+
+    const detailItem = STATE.pluginMarketSelected ? unified.find(x => x.id === STATE.pluginMarketSelected) : null;
 
     const manualDrawerHtml = STATE.pluginShowManual ? `
       <div class="list" style="margin-bottom:16px;">
@@ -814,7 +804,7 @@ function renderPlugins() {
                   <button class="pill sm danger" onclick="removePluginRegistry('${esc(r.url)}')">移除</button>
                 </div>
               </div>
-            `).join("") : `<div style="font-size:12px;color:var(--muted);">当前还没有订阅社区源。</div>`}
+            `).join("") : `<div style="font-size:12px;color:var(--muted);">当前还没有订阅社区源。添加后社区连接器会自动合并进上方目录。</div>`}
           </div>
           <div class="grid-2" style="padding-top:10px;border-top:1px solid var(--line-2);">
             <div>
@@ -835,20 +825,29 @@ function renderPlugins() {
     ` : "";
 
     if (detailItem) {
-      const inst = installedById[detailItem.id];
-      const hasUpdate = inst && _cmpSemver(detailItem.version, inst.version) > 0;
+      const isOff = detailItem.origin === "official";
+      const ds = detailItem.daemon_status || {};
+      const syncAct = (detailItem.actions || []).find(a => a.id === "sync" || a.id === "sync_now") || (detailItem.actions || [])[0] || null;
       bodyHtml = `
         ${manualDrawerHtml}
         <div class="list">
           <div class="list-pad" style="display:flex;flex-direction:column;gap:14px;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-              <button class="pill sm outline" onclick="STATE.pluginMarketSelected=null; renderPlugins();">← 返回市场列表</button>
-              <div style="display:flex;gap:7px;flex-wrap:wrap;">
-                ${inst ? `
-                  ${hasUpdate ? `<button class="pill sm primary" onclick="installPluginFromUrl('${esc(detailItem.download_url || detailItem.repository || "")}')">升级至 v${esc(detailItem.version)} ↑</button>` : `<span class="chip ok">✓ 已安装 v${esc(inst.version)}</span>`}
-                  <button class="pill sm outline" onclick="switchTab('channels', '${esc(inst.source_namespace)}')">打开视图 →</button>
-                  <button class="pill sm danger" onclick="uninstallPlugin('${esc(inst.id)}', '${esc(inst.name)}')">卸载</button>
-                ` : `<button class="pill sm solid" onclick="installPluginFromUrl('${esc(detailItem.download_url || detailItem.repository || "")}')">一键安装 v${esc(detailItem.version || "0.1.0")}</button>`}
+              <button class="pill sm outline" onclick="STATE.pluginMarketSelected=null; renderPlugins();">← 返回连接器列表</button>
+              <div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center;">
+                ${isOff ? `
+                  <button class="pill sm solid" onclick="switchTab('channels', '${esc(detailItem.source_namespace)}')">打开视图 →</button>
+                  <button class="pill sm outline" onclick="switchTab('channels', '${esc(detailItem.source_namespace)}'); STATE.showChatConfig=true; renderChannels();">设置与向导</button>
+                  ${detailItem.collector_name ? `<button class="pill sm outline" onclick="triggerFirstPartyChannelSync('${esc(detailItem.collector_name)}', '${esc(detailItem.source_namespace)}', this)">立即同步</button>` : ""}
+                ` : (detailItem.installed ? `
+                  ${detailItem.has_update ? `<button class="pill sm primary" onclick="installPluginFromUrl('${esc(detailItem.download_url || detailItem.repository || "")}')">升级至 v${esc(detailItem.latest_version)} ↑</button>` : ""}
+                  ${detailItem.enabled ? `<button class="pill sm solid" onclick="switchTab('channels', '${esc(detailItem.source_namespace)}')">打开视图 →</button>` : ""}
+                  ${detailItem.enabled && syncAct ? `<button class="pill sm outline" onclick="runPluginAction('${esc(detailItem.id)}', '${esc(syncAct.id)}', '${esc(syncAct.label)}')">同步</button>` : ""}
+                  ${ds.configured ? (ds.running
+                    ? `<button class="pill sm outline" onclick="togglePluginDaemon('${esc(detailItem.id)}', false)">停止进程</button>`
+                    : `<button class="pill sm outline" onclick="togglePluginDaemon('${esc(detailItem.id)}', true)">启动进程</button>`) : ""}
+                  <button class="pill sm danger" onclick="uninstallPlugin('${esc(detailItem.id)}', '${esc(detailItem.name)}')">卸载</button>
+                ` : `<button class="pill sm solid" onclick="installPluginFromUrl('${esc(detailItem.download_url || detailItem.repository || "")}')">一键安装 v${esc(detailItem.version)}</button>`)}
               </div>
             </div>
             <div style="display:flex;align-items:flex-start;gap:12px;">
@@ -856,16 +855,18 @@ function renderPlugins() {
               <div>
                 <div style="font-size:17px;font-weight:680;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                   <span>${esc(detailItem.name)}</span>
-                  <span class="chip mono">v${esc(detailItem.version || "0.1.0")}</span>
-                  <span class="chip">${esc(detailItem.author || "Community")}</span>
+                  <span class="origin-badge ${isOff ? "first-party" : "community"}">${isOff ? "官方" : "社区"}</span>
+                  <span class="chip mono">${isOff ? "内置" : `v${esc(detailItem.version)}`}</span>
+                  <span class="chip">${esc(detailItem.author)}</span>
                 </div>
                 <div style="font-size:13px;color:var(--fg-2);margin-top:6px;line-height:1.6;">${esc(detailItem.description || "")}</div>
               </div>
             </div>
             <div style="display:flex;gap:7px;flex-wrap:wrap;">
-              <span class="scope-tag mono">命名空间: ${esc(detailItem.source_namespace || "")}</span>
+              <span class="scope-tag mono">命名空间: ${esc(detailItem.source_namespace)}</span>
               <span class="scope-tag">默认边界: ${privacyLabel(detailItem.default_privacy)}</span>
-              ${detailItem.sha256 ? `<span class="scope-tag mono">SHA-256 已签名校验</span>` : ""}
+              ${detailItem.installed ? `<span class="scope-tag">已收录 ${fmtNum(detailItem.counts_total)} 条</span>` : ""}
+              ${detailItem.sha256 ? `<span class="scope-tag mono">SHA-256 校验通过</span>` : ""}
               ${detailItem.repository ? `<a href="${esc(detailItem.repository)}" target="_blank" rel="noopener" class="scope-tag" style="text-decoration:none;color:var(--accent);">查看开源仓库 ↗</a>` : ""}
             </div>
             ${detailItem.disclaimer ? `<div class="hint-banner"><div><strong>社区免责与权限说明：</strong>${esc(detailItem.disclaimer)}</div></div>` : ""}
@@ -875,9 +876,14 @@ function renderPlugins() {
     } else {
       bodyHtml = `
         <div class="market-toolbar">
-          <input type="text" style="flex:1;min-width:220px;height:34px;" value="${esc(STATE.pluginMarketQuery || "")}" oninput="STATE.pluginMarketQuery=this.value; renderPlugins();" placeholder="搜索社区连接器（如 Obsidian、GitHub、日历、邮件、任务…）" />
+          <div class="sub-seg">
+            ${originTabs.map(t => `
+              <button class="${originFlt === t.key ? "on" : ""}" onclick="STATE.pluginOriginFilter='${t.key}'; renderPlugins();">${t.label}</button>
+            `).join("")}
+          </div>
+          <input id="pluginMarketSearchInput" type="text" style="flex:1;min-width:200px;height:32px;" value="${esc(STATE.pluginMarketQuery || "")}" oninput="STATE.pluginMarketQuery=this.value; renderPlugins();" placeholder="搜索连接器名称、命名空间或说明…" />
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            <button class="pill sm outline" onclick="prefetchSubscribedRegistries(true)">${STATE.pluginCatalogLoading ? "同步中…" : "刷新市场"}</button>
+            <button class="pill sm outline" onclick="prefetchSubscribedRegistries(true)">${STATE.pluginCatalogLoading ? "同步中…" : "刷新"}</button>
             <button class="pill sm ${STATE.pluginShowManual ? "selected" : "outline"}" onclick="STATE.pluginShowManual=!STATE.pluginShowManual; renderPlugins();">管理源 / 手动安装</button>
           </div>
         </div>
@@ -892,55 +898,47 @@ function renderPlugins() {
 
         ${manualDrawerHtml}
 
-        ${regs.length === 0 ? `
-          <div class="list">
-            <div class="empty">
-              <strong>添加社区插件目录，像 Obsidian 一样一键浏览与安装</strong>
-              Raw Memory 核心保持 100% 中立，不硬编码第三方市场地址。点上方「管理源 / 手动安装」粘贴任意社区 <code>registry.json</code> 目录地址后，所有通过 Conformance 检验的插件会直接呈现在这里。
-              <div style="margin-top:12px;">
-                <button class="pill sm solid" onclick="STATE.pluginShowManual=true; renderPlugins();">立即添加社区目录 →</button>
-              </div>
-            </div>
-          </div>
-        ` : (STATE.pluginCatalogLoading && !marketItems.length ? `
-          <div class="list"><div class="empty">正在拉取已订阅的社区插件目录…</div></div>
-        ` : (filteredMarket.length ? `
+        ${filtered.length ? `
           <div class="agent-grid">
-            ${filteredMarket.map(cp => {
-              const inst = installedById[cp.id];
-              const hasUpdate = inst && _cmpSemver(cp.version, inst.version) > 0;
-              const isLocalOnly = cp.default_privacy === "local_only";
+            ${filtered.map(item => {
+              const isOff = item.origin === "official";
+              const isLocalOnly = item.default_privacy === "local_only";
+              const ds = item.daemon_status || {};
               return `
-                <div class="agent-card market-card ${inst ? "connected" : ""}">
-                  <div style="cursor:pointer;" onclick="STATE.pluginMarketSelected='${esc(cp.id)}'; renderPlugins();">
+                <div class="agent-card market-card ${item.enabled ? "connected" : ""}">
+                  <div style="cursor:pointer;" onclick="STATE.pluginMarketSelected='${esc(item.id)}'; renderPlugins();">
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                      <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-                        <span class="sb-ic">${channelIconSvg(cp.icon || "plug")}</span>
-                        <strong style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(cp.name)}</strong>
+                      <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+                        <span class="sb-ic">${channelIconSvg(item.icon || "plug")}</span>
+                        <strong style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(item.name)}</strong>
+                        <span class="origin-badge ${isOff ? "first-party" : "community"}">${isOff ? "官方" : "社区"}</span>
                       </div>
-                      <span class="chip mono">v${esc(cp.version || "0.1.0")}</span>
+                      <div style="display:flex;align-items:center;gap:6px;flex:none;">
+                        ${!isOff && item.installed ? `<button class="switch ${item.enabled ? "on" : ""}" role="switch" aria-checked="${item.enabled}" onclick="event.stopPropagation(); togglePluginEnabled('${esc(item.id)}', ${!item.enabled})" title="启用或停用连接器"></button>` : `<span class="chip mono">${isOff ? "内置" : `v${esc(item.version)}`}</span>`}
+                      </div>
                     </div>
-                    <div style="font-size:11px;color:var(--muted);margin-top:3px;">by ${esc(cp.author || "Community")} · <span class="mono">${esc(cp.source_namespace || "")}</span></div>
-                    <div style="font-size:12px;color:var(--fg-2);margin-top:7px;line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(cp.description || "")}</div>
+                    <div style="font-size:11px;color:var(--muted);margin-top:4px;">${esc(item.author)} · <span class="mono">${esc(item.source_namespace)}</span>${item.installed && item.counts_total ? ` · ${fmtNum(item.counts_total)} 条` : ""}${ds.configured ? (ds.running ? ` · 运行中` : ` · 进程已停`) : ""}</div>
+                    <div style="font-size:12px;color:var(--fg-2);margin-top:7px;line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(item.description || "")}</div>
                   </div>
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid var(--line-2);flex-wrap:wrap;">
                     <span class="chip ${isLocalOnly ? "amber" : "ok"}">${isLocalOnly ? "🔒 默认仅本机" : "✓ 默认可放行"}</span>
-                    <div style="display:flex;gap:6px;">
-                      ${inst ? `
-                        ${hasUpdate
-                          ? `<button class="pill sm primary" onclick="installPluginFromUrl('${esc(cp.download_url || cp.repository || "")}')">升级 ↑</button>`
-                          : `<span class="chip ok">✓ 已安装</span>`}
-                        <button class="pill sm outline" onclick="switchTab('channels', '${esc(inst.source_namespace)}')">打开 →</button>
+                    <div style="display:flex;gap:6px;align-items:center;">
+                      ${isOff ? `
+                        <button class="pill sm outline" onclick="switchTab('channels', '${esc(item.source_namespace)}'); STATE.showChatConfig=true; renderChannels();">设置</button>
+                        <button class="pill sm primary" onclick="switchTab('channels', '${esc(item.source_namespace)}')">打开 →</button>
+                      ` : (item.installed ? `
+                        ${item.has_update ? `<button class="pill sm primary" onclick="installPluginFromUrl('${esc(item.download_url || item.repository || "")}')">升级 ↑</button>` : ""}
+                        ${item.enabled ? `<button class="pill sm primary" onclick="switchTab('channels', '${esc(item.source_namespace)}')">打开 →</button>` : `<span class="chip">已停用</span>`}
                       ` : `
-                        <button class="pill sm solid" onclick="installPluginFromUrl('${esc(cp.download_url || cp.repository || "")}')">一键安装</button>
-                      `}
+                        <button class="pill sm solid" onclick="installPluginFromUrl('${esc(item.download_url || item.repository || "")}')">一键安装</button>
+                      `)}
                     </div>
                   </div>
                 </div>
               `;
             }).join("")}
           </div>
-        ` : `<div class="list"><div class="empty">没有找到匹配的社区连接器，试试清空搜索词或切换分类。</div></div>`))}
+        ` : `<div class="list"><div class="empty">没有找到匹配的连接器，试试切换「全部 / 官方 / 社区」筛选或清空关键词。</div></div>`}
       `;
     }
   } else {
@@ -1042,21 +1040,20 @@ function renderPlugins() {
     `;
   }
 
-  el.innerHTML = `
+  patchInnerHtmlPreservingState(el, `
     <div class="tl-head">
       <div>
-        <div class="tl-date">Open Connector Protocol v1 · 第一方内置与社区插件统一体验</div>
-        <h1 class="tl-title">连接器中心</h1>
-        <div class="tl-sub">像 Obsidian / Magpie 一样按需发现和安装社区数据源；所有连接器共享统一阅读流、隐私边界与一键记忆沉淀。</div>
+        <div class="tl-date">Open Connector Protocol v1 · 所有数据源皆为连接器</div>
+        <h1 class="tl-title">连接器市场</h1>
+        <div class="tl-sub">官方与社区连接器在同一目录统一浏览与管理，共享同一套阅读器、隐私边界与一键沉淀记忆体验。</div>
       </div>
       <div class="sub-seg">
-        <button class="${sub === "market" ? "on" : ""}" onclick="STATE.pluginsSub='market'; STATE.pluginMarketSelected=null; prefetchSubscribedRegistries(false); renderPlugins();">社区市场${marketItems.length ? ` (${marketItems.length})` : ""}</button>
-        <button class="${sub === "installed" ? "on" : ""}" onclick="STATE.pluginsSub='installed'; renderPlugins();">全部连接器 (${firstPartyChannels.length + plugins.length})</button>
+        <button class="${sub === "market" ? "on" : ""}" onclick="STATE.pluginsSub='market'; STATE.pluginMarketSelected=null; prefetchSubscribedRegistries(false); renderPlugins();">连接器目录 (${cntAll})</button>
         <button class="${sub === "author" ? "on" : ""}" onclick="STATE.pluginsSub='author'; renderPlugins();">开发者工具</button>
       </div>
     </div>
     ${bodyHtml}
-  `;
+  `);
 }
 
 // ==================== Generic Connector Multi-Surface Feeds (Social Feed / Stitched Articles / Favorites) ====================

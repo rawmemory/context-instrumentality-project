@@ -18,6 +18,7 @@ final class AppState: ObservableObject {
     private var focusSensor: NativeFocusSensor?
     private var refreshTimer: Timer?
     private var didBootstrap: Bool = false
+    private var consecutiveHealthFailures: Int = 0
 
     var isPrivacyPaused: Bool {
         if let until = pausedUntil {
@@ -99,9 +100,22 @@ final class AppState: ObservableObject {
     func refreshCountsAsync() {
         Task {
             let ok = await engine.checkHealth()
-            self.engineOnline = ok
-            if ok, let c = await engine.fetchChannelCounts() {
-                self.counts = c
+            if ok {
+                self.consecutiveHealthFailures = 0
+                if !self.engineOnline {
+                    self.engineOnline = true
+                    self.statusNote = "本地引擎在线 · 127.0.0.1:\(engine.port)"
+                }
+                if let c = await engine.fetchChannelCounts() {
+                    self.counts = c
+                }
+            } else {
+                self.consecutiveHealthFailures += 1
+                // Tolerate brief sleep/wake or collector bursts without tearing down the UI
+                if self.consecutiveHealthFailures >= 3 {
+                    self.engineOnline = false
+                    self.statusNote = "本地引擎暂时不可达，正在等待恢复…"
+                }
             }
         }
     }

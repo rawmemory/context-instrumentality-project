@@ -427,7 +427,7 @@ function renderChannels() {
   if (activeCh && activeCh.is_plugin) {
     const views = activeCh.ui_views || ["raw_stream"];
     if (!views.includes("im_threads")) {
-      el.innerHTML = renderRawStreamPluginWorkspace(activeCh);
+      patchInnerHtmlPreservingState(el, renderRawStreamPluginWorkspace(activeCh));
       return;
     }
     const sessions = (data.im_sessions || []).filter(s => s.source === activeCh.source);
@@ -614,7 +614,7 @@ function renderChannels() {
       }
     }
 
-    el.innerHTML = `
+    patchInnerHtmlPreservingState(el, `
       <div class="split-pane">
         <div class="mid-col">
           <div class="mid-head">
@@ -677,7 +677,7 @@ function renderChannels() {
         </div>
         <div class="detail-col">${rightHtml}</div>
       </div>
-    `;
+    `);
   } else if (activeCh && isReserved(activeCh)) {
     el.innerHTML = `
       <div style="flex:1;overflow-y:auto;">
@@ -714,7 +714,7 @@ function renderChannels() {
       </div>
     `;
   } else if (activeCh) {
-    el.innerHTML = renderRawStreamPluginWorkspace(activeCh);
+    patchInnerHtmlPreservingState(el, renderRawStreamPluginWorkspace(activeCh));
   }
 }
 
@@ -1249,16 +1249,18 @@ async function triggerFirstPartyChannelSync(collector, source, btnEl) {
 
 async function loadSourceRawStream(source) {
   if (!source) return;
-  if (STATE.rawStreamSource !== source) {
+  const switched = STATE.rawStreamSource !== source;
+  if (switched) {
     STATE.rawStreamSource = source;
     STATE.rawStreamSelectedId = null;
     STATE.rawStreamKind = "all";
     STATE.rawStreamSub = "all";
     STATE.rawStreamPrivacy = "all";
     STATE.rawStreamQuery = "";
+    STATE.rawStreamData = null;
   }
   STATE.rawStreamLoading = true;
-  renderChannels();
+  if (switched) renderChannels();
   try {
     const params = new URLSearchParams({ limit: "100" });
     if (STATE.rawStreamKind && STATE.rawStreamKind !== "all") params.set("kind", STATE.rawStreamKind);
@@ -1750,14 +1752,6 @@ function renderRawStreamPluginWorkspace(ch) {
       </div>
       <div class="detail-scroll">
         <div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:12px;">
-          ${mv3Missing ? `
-            <div class="hint-banner">
-              <div>
-                <strong>历史与书签已自动同步中</strong> · 加载 MV3 浏览器扩展可额外捕获网页正文、划词摘录与一键 Pin。
-              </div>
-              <button class="pill sm primary" onclick="STATE.showChatConfig=true; renderChannels();">3 步安装扩展 →</button>
-            </div>
-          ` : ""}
           ${metaPills.length || tags.length ? `
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
               ${metaPills.join("")}
@@ -1850,7 +1844,7 @@ function renderRawStreamPluginWorkspace(ch) {
           <div class="mid-head-top">
             <div style="display:flex;align-items:center;gap:6px;min-width:0;">
               <span class="mid-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(channelDisplayName(ch))}</span>
-              <span class="origin-badge ${isPlugin ? "community" : "first-party"}">${isPlugin ? "社区" : "内置"}</span>
+              <span class="origin-badge ${isPlugin ? "community" : "first-party"}">${isPlugin ? "社区" : "官方"}</span>
               ${ds.configured ? `<span class="dot ${ds.running ? "ok" : "amber"}" title="${ds.running ? "守护进程运行中" : "守护进程未启动"}"></span>` : ""}
             </div>
             <div style="display:flex;align-items:center;gap:5px;flex:none;">
@@ -1858,7 +1852,7 @@ function renderRawStreamPluginWorkspace(ch) {
               ${syncBtnHtml}
             </div>
           </div>
-          <input type="text" style="width:100%;height:29px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" oninput="setRawStreamQuery('${esc(ch.source)}', this.value)" placeholder="搜索标题、正文、项目或来源…" />
+          <input id="rawStreamSearchInput" type="text" style="width:100%;height:29px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" oninput="setRawStreamQuery('${esc(ch.source)}', this.value)" placeholder="搜索标题、正文、项目或来源…" />
           <div class="sub-seg" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
             <button class="${STATE.rawStreamPrivacy === "all" ? "on" : ""}" onclick="setRawStreamPrivacy('${esc(ch.source)}', 'all')">全部 ${fmtNum(data.total || 0)}</button>
             <button class="${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" onclick="setRawStreamPrivacy('${esc(ch.source)}', 'local_only')">仅本机 ${fmtNum(data.local_only || 0)}</button>

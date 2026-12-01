@@ -33,6 +33,7 @@ const STATE = {
   wxSelectedFeedId: null,
   plugins: null,
   pluginsSub: "market",
+  pluginOriginFilter: "all",
   pluginRegistryCatalogs: {},
   pluginCatalogLoading: false,
   pluginMarketQuery: "",
@@ -196,6 +197,81 @@ function fmtTodayDateBanner() {
   return `${d.getFullYear()} 年 ${d.getMonth() + 1} 月 ${d.getDate()} 日 · ${weekdays[d.getDay()]}`;
 }
 
+function patchInnerHtmlPreservingState(el, html) {
+  if (!el) return;
+  const scrolls = [];
+  const trackSel = [".mid-scroll", ".detail-scroll", ".sb-scroll"];
+  const rootScroll = el.scrollTop || 0;
+  trackSel.forEach(sel => {
+    const node = el.querySelector(sel);
+    if (node) scrolls.push([sel, node.scrollTop || 0]);
+  });
+  const active = document.activeElement;
+  let focusSnap = null;
+  if (active && el.contains(active) && active.id && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+    focusSnap = {
+      id: active.id,
+      start: typeof active.selectionStart === "number" ? active.selectionStart : null,
+      end: typeof active.selectionEnd === "number" ? active.selectionEnd : null,
+    };
+  }
+  el.innerHTML = html;
+  if (rootScroll) el.scrollTop = rootScroll;
+  scrolls.forEach(([sel, top]) => {
+    if (!top) return;
+    const node = el.querySelector(sel);
+    if (node) node.scrollTop = top;
+  });
+  if (focusSnap) {
+    const next = document.getElementById(focusSnap.id);
+    if (next && typeof next.focus === "function") {
+      try {
+        next.focus({ preventScroll: true });
+        if (focusSnap.start != null && typeof next.setSelectionRange === "function") {
+          next.setSelectionRange(focusSnap.start, focusSnap.end ?? focusSnap.start);
+        }
+      } catch (_) {}
+    }
+  }
+}
+
+let _sidebarRaf = null;
+function scheduleSidebarRender() {
+  if (_sidebarRaf !== null) return;
+  _sidebarRaf = requestAnimationFrame(() => {
+    _sidebarRaf = null;
+    renderSidebar();
+  });
+}
+
+function _syncRouteHash() {
+  try {
+    const h = STATE.tab === "channels" && STATE.selectedChannel
+      ? `#channels/${encodeURIComponent(STATE.selectedChannel)}`
+      : `#${encodeURIComponent(STATE.tab || "today")}`;
+    if (location.hash !== h) history.replaceState(null, "", h);
+  } catch (_) {}
+}
+
+function restoreRouteFromHash() {
+  try {
+    const raw = (location.hash || "").replace(/^#/, "").trim();
+    if (!raw) return;
+    const parts = raw.split("/");
+    const tab = decodeURIComponent(parts[0] || "");
+    const valid = new Set(["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
+    if (!valid.has(tab)) return;
+    STATE.tab = tab;
+    if (tab === "channels" && parts[1]) {
+      STATE.selectedChannel = decodeURIComponent(parts.slice(1).join("/"));
+    }
+    ["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
+      const el = document.getElementById("tab-" + t);
+      if (el) el.classList.toggle("hidden", t !== STATE.tab);
+    });
+  } catch (_) {}
+}
+
 function switchTab(name, channelSource) {
   if (name === "query" || name === "benchmarks") {
     STATE.tab = "debug";
@@ -212,6 +288,7 @@ function switchTab(name, channelSource) {
     STATE.batchMode = false;
     STATE.batchSelectedIds = {};
   }
+  _syncRouteHash();
   ["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
     const el = document.getElementById("tab-" + t);
     if (el) el.classList.toggle("hidden", t !== STATE.tab);
@@ -304,48 +381,52 @@ async function reloadAll(announce) {
     const pTl = loadTimeline();
     const pAg = fetch("/api/agents/status").then(r => r.json()).then(ag => {
       STATE.agents = ag;
-      safeRender(renderAgents, "tab-agents");
-      safeRender(renderSidebar);
+      if (STATE.tab === "agents") safeRender(renderAgents, "tab-agents");
+      scheduleSidebarRender();
     });
     const pPl = fetch("/api/plugins").then(r => r.json()).then(pl => {
       STATE.plugins = pl;
-      safeRender(renderPlugins, "tab-plugins");
-      safeRender(renderSidebar);
-      if (typeof prefetchSubscribedRegistries === "function") prefetchSubscribedRegistries();
+      if (STATE.tab === "plugins") safeRender(renderPlugins, "tab-plugins");
+      scheduleSidebarRender();
+      if (typeof prefetchSubscribedRegistries === "function") prefetchSubscribedRegistries(false);
     });
     const pMem = loadMemoryLibrary();
     const pWf = fetch("/api/channels/chat/feeds?surface=all&limit=100").then(r => r.json()).then(wf => {
       STATE.wxFeeds = wf;
-      if (STATE.tab === "channels") safeRender(renderChannels, "tab-channels");
+      const selCh = ((STATE.channels || {}).channels || []).find(c => c.source === STATE.selectedChannel);
+      const isIm = Boolean(selCh && selCh.is_plugin && (selCh.ui_views || []).includes("im_threads"));
+      if (STATE.tab === "channels" && isIm) safeRender(renderChannels, "tab-channels");
     });
     const pCh = fetch(chUrl).then(r => r.json()).then(ch => {
       STATE.channels = ch;
-      safeRender(renderSidebar);
-      safeRender(renderChannels, "tab-channels");
-      const selCh = (ch.channels || []).find(c => c.source === STATE.selectedChannel);
-      if (STATE.tab === "channels" && selCh) {
-        const isIm = selCh.is_plugin && (selCh.ui_views || []).includes("im_threads");
-        const isRes = selCh.category === "reserved" || selCh.category === "planned";
-        if (isIm) autoSelectFirstPluginSession(selCh.source);
-        else if (!isRes) loadSourceRawStream(selCh.source);
+      scheduleSidebarRender();
+      if (STATE.tab === "plugins") safeRender(renderPlugins, "tab-plugins");
+      if (STATE.tab === "channels") {
+        safeRender(renderChannels, "tab-channels");
+        const selCh = (ch.channels || []).find(c => c.source === STATE.selectedChannel);
+        if (selCh) {
+          const isIm = selCh.is_plugin && (selCh.ui_views || []).includes("im_threads");
+          const isRes = selCh.category === "reserved" || selCh.category === "planned";
+          if (isIm) autoSelectFirstPluginSession(selCh.source);
+          else if (!isRes) loadSourceRawStream(selCh.source);
+        }
       }
     });
     const pVt = fetch("/api/vault/status").then(r => r.json()).then(vt => {
       STATE.vault = vt;
-      safeRender(renderVault, "tab-vault");
-      safeRender(renderSidebar);
+      if (STATE.tab === "vault") safeRender(renderVault, "tab-vault");
+      scheduleSidebarRender();
       if (vt && vt.unlocked) loadAutofillPreview();
     });
     const pBm = fetch("/api/debug/benchmarks").then(r => r.json()).then(bm => {
       STATE.benchmarks = bm;
-      safeRender(renderBenchmarks, "tab-benchmarks");
+      if (STATE.tab === "debug") safeRender(renderBenchmarks, "tab-benchmarks");
     });
     const pOv = fetch("/api/debug/overview" + qs).then(r => r.json()).then(ov => {
       STATE.overview = ov;
-      safeRender(renderMemory, "tab-memory");
-      safeRender(renderProfiles, "tab-profiles");
-      safeRender(renderQuery, "tab-query");
-      safeRender(renderSidebar);
+      if (STATE.tab === "profiles") safeRender(renderProfiles, "tab-profiles");
+      if (STATE.tab === "debug") safeRender(renderQuery, "tab-query");
+      scheduleSidebarRender();
     });
     await Promise.allSettled([pTl, pMem, pAg, pPl, pWf, pCh, pVt, pBm, pOv]);
     if (announce) showToast("已刷新本地状态");
@@ -387,6 +468,9 @@ function renderSidebar() {
   const agBadge = agConnected > 0 ? `${agConnected}/${agInstalled || agConnected}` : (agInstalled > 0 ? "未连" : "");
   const pluginCount = ((STATE.plugins || {}).plugins || []).length;
 
+  const unifiedConnectors = [...coreSources, ...pluginSources];
+  const totalConnectors = unifiedConnectors.length;
+
   const workItems = [
     {
       tab: "today", label: "今天", badge: todayBadge,
@@ -397,7 +481,7 @@ function renderSidebar() {
       ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
     },
     {
-      tab: "plugins", label: "连接器", badge: pluginCount ? fmtNum(pluginCount) : "市场",
+      tab: "plugins", label: "连接器市场", badge: totalConnectors ? fmtNum(totalConnectors) : "发现",
       ic: channelIconSvg("plug"),
     },
     {
@@ -425,10 +509,11 @@ function renderSidebar() {
       <span class="sb-ic">${channelIconSvg(iconKey)}</span>
       <span class="sb-name">${esc(channelDisplayName(c))}</span>
       ${isLive ? `<span class="sb-dot" title="实时运行中"></span>` : ""}
-      <span class="sb-cnt">${cnt ? fmtNum(cnt) : (isReserved(c) ? "预留" : "—")}</span>
+      <span class="sb-cnt">${cnt ? fmtNum(cnt) : "—"}</span>
     </button>`;
   };
 
+  const prevNavScroll = navEl.scrollTop || 0;
   navEl.innerHTML = `
     <div class="sb-sec">工作台</div>
     ${workItems.map(it => `
@@ -440,29 +525,17 @@ function renderSidebar() {
     `).join("")}
 
     <div class="sb-sec" style="display:flex;align-items:center;justify-content:space-between;">
-      <span>第一方连接器</span>
-      <span style="font-size:10px;color:var(--faint);font-weight:500;">内置</span>
+      <span>连接器</span>
+      <button onclick="switchTab('plugins'); STATE.pluginsSub='market'; STATE.pluginOriginFilter='all'; renderPlugins();" style="font-size:11px;color:var(--accent);padding:0 4px;font-weight:600;" title="浏览官方与社区连接器">+ 全部</button>
     </div>
-    ${coreSources.map(renderSourceNav).join("")}
-    ${moreSources.length ? `
-      <button class="sb-item" style="color:var(--muted);font-size:12px;" onclick="STATE.showPlannedChannels=!STATE.showPlannedChannels; renderSidebar();">
-        <span class="sb-ic" style="font-size:11px;">${STATE.showPlannedChannels ? "▾" : "▸"}</span>
-        <span class="sb-name">${STATE.showPlannedChannels ? "收起预留槽位" : `更多预留槽位（${moreSources.length}）`}</span>
-      </button>
-      ${STATE.showPlannedChannels ? moreSources.map(renderSourceNav).join("") : ""}
-    ` : ""}
-
-    <div class="sb-sec" style="display:flex;align-items:center;justify-content:space-between;">
-      <span>社区连接器</span>
-      <button onclick="switchTab('plugins'); STATE.pluginsSub='market'; renderPlugins();" style="font-size:11px;color:var(--accent);padding:0 4px;font-weight:600;" title="浏览社区连接器市场">+ 市场</button>
-    </div>
-    ${pluginSources.length
-      ? pluginSources.map(renderSourceNav).join("")
+    ${unifiedConnectors.length
+      ? unifiedConnectors.map(renderSourceNav).join("")
       : `<button class="sb-item" style="color:var(--muted);font-size:12px;" onclick="switchTab('plugins'); STATE.pluginsSub='market'; renderPlugins();">
            <span class="sb-ic">${channelIconSvg("plug")}</span>
-           <span class="sb-name">浏览社区连接器市场…</span>
+           <span class="sb-name">发现与管理连接器…</span>
          </button>`}
   `;
+  if (prevNavScroll) navEl.scrollTop = prevNavScroll;
 
   const ov = STATE.overview || {};
   const projs = (ov.projects || []).filter(p => p.project && p.project !== "unassigned").slice(0, 12);

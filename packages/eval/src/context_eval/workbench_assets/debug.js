@@ -378,7 +378,7 @@ function renderMemory() {
   }
 
   const activeKinds = typeCatalog.filter(t => byKind[t.key] > 0);
-  el.innerHTML = `
+  patchInnerHtmlPreservingState(el, `
     <div class="split-pane">
       <div class="mid-col">
         <div class="mid-head">
@@ -386,7 +386,7 @@ function renderMemory() {
             <span class="mid-title">记忆与决策</span>
             <button class="pill sm solid" onclick="STATE.memShowCompose=!STATE.memShowCompose; STATE.memEditingId=null; renderMemory();">${STATE.memShowCompose ? "取消" : "+ 新建"}</button>
           </div>
-          <input type="text" style="width:100%;height:29px;font-size:12px;" value="${esc(STATE.memQuery || "")}" oninput="STATE.memQuery=this.value; renderMemory();" placeholder="搜索标题、正文、项目或标签…" />
+          <input id="memSearchInput" type="text" style="width:100%;height:29px;font-size:12px;" value="${esc(STATE.memQuery || "")}" oninput="STATE.memQuery=this.value; renderMemory();" placeholder="搜索标题、正文、项目或标签…" />
           <div class="sub-seg" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
             <button class="${STATE.memPrivacy === "all" ? "on" : ""}" onclick="STATE.memPrivacy='all'; renderMemory();">全部 ${cntShareable + cntLocal}</button>
             <button class="${STATE.memPrivacy === "shareable" ? "on" : ""}" onclick="STATE.memPrivacy='shareable'; renderMemory();">已放行 ${cntShareable}</button>
@@ -407,7 +407,7 @@ function renderMemory() {
       </div>
       <div class="detail-col">${rightHtml}</div>
     </div>
-  `;
+  `);
 }
 
 // Developer-only Fidelity Adjudication Ledger (kept strictly inside Debug -> 忠实度裁决)
@@ -924,4 +924,5 @@ function renderBenchmarks() {
 }
 
 applyTheme();
+restoreRouteFromHash();
 reloadAll(false);

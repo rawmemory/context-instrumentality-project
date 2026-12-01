@@ -63,7 +63,11 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
     func updateNSView(_ webView: WKWebView, context: Context) {
         if context.coordinator.lastReloadToken != reloadToken {
             context.coordinator.lastReloadToken = reloadToken
-            webView.load(URLRequest(url: url))
+            if webView.url != nil {
+                webView.reload()
+            } else {
+                webView.load(URLRequest(url: url))
+            }
         }
     }
 
@@ -138,6 +142,7 @@ struct WorkbenchWindowView: View {
     @ObservedObject var state: AppState
     @Environment(\.openWindow) private var openWindow
     @State private var reloadToken: Int = 0
+    @State private var hasMountedWebView: Bool = false
 
     private var nativeURL: URL {
         URL(string: "http://127.0.0.1:\(state.engine.port)/?native=1") ?? state.engine.baseURL
@@ -145,10 +150,13 @@ struct WorkbenchWindowView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            if state.engineOnline {
+            if state.engineOnline || hasMountedWebView {
                 WorkbenchWebViewRepresentable(url: nativeURL, reloadToken: reloadToken)
                     .ignoresSafeArea()
-            } else {
+                    .onAppear { hasMountedWebView = true }
+            }
+
+            if !state.engineOnline && !hasMountedWebView {
                 VStack(spacing: 12) {
                     ProgressView()
                     Text(state.statusNote)
@@ -164,6 +172,24 @@ struct WorkbenchWindowView: View {
                     .buttonStyle(.borderedProminent)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !state.engineOnline && hasMountedWebView {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("本地引擎重连中…")
+                        .font(.system(size: 12, weight: .medium))
+                    Button("立即重连") {
+                        Task {
+                            let ok = await state.engine.ensureRunning()
+                            state.engineOnline = ok
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+                .padding(.top, 30)
             }
 
             // Always-draggable native AppKit top titlebar strip (leaves left 76pt clear for traffic lights)
