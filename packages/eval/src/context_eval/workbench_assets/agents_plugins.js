@@ -629,6 +629,13 @@ async function togglePluginDaemon(pluginId, start) {
 }
 
 async function runPluginAction(pluginId, actionId, label) {
+  if ((actionId === "sync" || actionId === "sync_now") && typeof hasNativeActionBridge === "function" && hasNativeActionBridge() && typeof syncCalendarViaNativeEventKit === "function") {
+    const matchedPl = ((STATE.plugins || {}).plugins || []).find(p => p.id === pluginId);
+    if (matchedPl && matchedPl.source_namespace === "calendar.local") {
+      await syncCalendarViaNativeEventKit(pluginId, true);
+      return;
+    }
+  }
   showToast(`正在执行：${label || actionId}…`);
   try {
     const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/action/${encodeURIComponent(actionId)}`, { method: "POST" });

@@ -31,8 +31,10 @@ app:
 	SIGN_IDENTITY="$(SIGN_IDENTITY)" bash native/RawMemoryApp/scripts/build_app.sh
 
 app-install: app
-	osascript -e 'quit app "Raw Memory"' 2>/dev/null || killall RawMemoryApp 2>/dev/null || true
-	sleep 0.5
+	osascript -e 'quit app "Raw Memory"' 2>/dev/null || true
+	sleep 1.2
+	killall RawMemoryApp 2>/dev/null || true
+	sleep 0.4
 	rm -rf "/Applications/Raw Memory.app"
 	cp -R "dist/deliverables/macos-app/Raw Memory.app" "/Applications/Raw Memory.app"
 	touch "/Applications/Raw Memory.app"

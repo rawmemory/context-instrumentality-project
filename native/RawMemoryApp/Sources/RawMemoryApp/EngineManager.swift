@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 struct ChannelCountsSummary {
@@ -11,15 +12,36 @@ struct ChannelCountsSummary {
     var plugins: Int = 0
 }
 
+struct EngineHealth {
+    let ok: Bool
+    let hostMode: String
+    let pid: Int?
+}
+
+struct BatchIngestStats {
+    let ok: Bool
+    let created: Int
+    let existing: Int
+}
+
 final class EngineManager {
+    static let workbenchAgentLabel = "app.rawmemory.workbench"
+    static let collectorsAgentLabel = "app.rawmemory.collectors"
+    static let defaultWatchCollectors = "browser,clipcontext,window"
+
     let dataDir: URL
     let port: Int
     private var workbenchProcess: Process?
     private var collectorProcess: Process?
     private let session: URLSession
+    private(set) var hostMode: String = "unknown"
 
     var baseURL: URL {
         URL(string: "http://127.0.0.1:\(port)")!
+    }
+
+    var isAppOwned: Bool {
+        (workbenchProcess?.isRunning == true) || hostMode == "app-owned"
     }
 
     init(dataDir: URL? = nil, port: Int = 8765) {
@@ -34,7 +56,7 @@ final class EngineManager {
         self.port = port
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 4.0
-        cfg.timeoutIntervalForResource = 8.0
+        cfg.timeoutIntervalForResource = 10.0
         self.session = URLSession(configuration: cfg)
     }
 
@@ -53,71 +75,271 @@ final class EngineManager {
         return nil
     }
 
-    func checkHealth() async -> Bool {
+    func fetchHealth() async -> EngineHealth {
         let url = baseURL.appendingPathComponent("api/v2/health")
         do {
-            let (_, resp) = try await session.data(from: url)
-            return (resp as? HTTPURLResponse)?.statusCode == 200
+            let (data, resp) = try await session.data(from: url)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                return EngineHealth(ok: false, hostMode: "offline", pid: nil)
+            }
+            let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            let mode = (obj["engine_host_mode"] as? String) ?? "standalone"
+            let pid = obj["pid"] as? Int
+            self.hostMode = mode
+            return EngineHealth(ok: true, hostMode: mode, pid: pid)
         } catch {
-            return false
+            return EngineHealth(ok: false, hostMode: "offline", pid: nil)
         }
     }
 
-    /// Ensure Workbench (:8765) is running; attaches seamlessly if LaunchAgent already serves it.
-    func ensureRunning() async -> Bool {
-        if await checkHealth() {
-            return true
+    func checkHealth() async -> Bool {
+        await fetchHealth().ok
+    }
+
+    /// Ensure Workbench (:8765) is running and preferably owned by RawMemoryApp so macOS TCC
+    /// attributes all child process & plugin permissions to "Raw Memory" rather than "python3.12".
+    func ensureRunning(preferAppOwned: Bool = true) async -> Bool {
+        let initial = await fetchHealth()
+        if initial.ok {
+            if workbenchProcess?.isRunning == true || initial.hostMode == "app-owned" {
+                hostMode = "app-owned"
+                await ensureCollectorsRunning()
+                return true
+            }
+            // If the standalone LaunchAgent holds :8765, hand off cleanly to app-owned mode.
+            // If a developer started workbench manually in a terminal (not launchd), leave it untouched.
+            if preferAppOwned,
+               runtimeBin("raw-memory-eval") != nil,
+               await isLaunchAgentLoaded(Self.workbenchAgentLabel)
+            {
+                await bootoutLaunchAgent(Self.workbenchAgentLabel)
+                let released = await waitUntilPortReleased(maxAttempts: 20)
+                if !released {
+                    hostMode = initial.hostMode
+                    return true
+                }
+            } else {
+                hostMode = initial.hostMode
+                return true
+            }
         }
-        guard workbenchProcess == nil || workbenchProcess?.isRunning == false else {
+
+        if workbenchProcess?.isRunning == true {
             return await waitForHealth()
         }
+
         guard let bin = runtimeBin("raw-memory-eval") else {
-            return false
+            return await checkHealth()
         }
+
+        let started = spawnOwnedWorkbench(bin: bin)
+        guard started else { return false }
+        let ok = await waitForHealth()
+        if ok {
+            hostMode = "app-owned"
+            await ensureCollectorsRunning()
+        }
+        return ok
+    }
+
+    /// Ensure background core collectors run as a child of RawMemoryApp so macOS TCC permissions
+    /// granted to Raw Memory (Full Disk Access, etc.) automatically cover Safari & local collectors.
+    func ensureCollectorsRunning() async {
+        if collectorProcess?.isRunning == true {
+            return
+        }
+        guard let bin = runtimeBin("raw-collectors") else {
+            return
+        }
+        if await isLaunchAgentLoaded(Self.collectorsAgentLabel) {
+            await bootoutLaunchAgent(Self.collectorsAgentLabel)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        _ = spawnOwnedCollectors(bin: bin)
+    }
+
+    /// Restart the app-owned Workbench (e.g. after upgrading the local Python wheel).
+    func restartOwnedWorkbench() async -> Bool {
+        if let p = workbenchProcess, p.isRunning {
+            terminateProcessGracefully(p)
+            workbenchProcess = nil
+            _ = await waitUntilPortReleased(maxAttempts: 16)
+        }
+        return await ensureRunning(preferAppOwned: true)
+    }
+
+    private func buildChildEnvironment() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let runtimeBinDir = dataDir.appendingPathComponent("runtime/bin").path
+        let requiredPaths = [
+            runtimeBinDir,
+            "\(home)/.local/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]
+        let existing = (env["PATH"] ?? "").split(separator: ":").map(String.init)
+        var merged: [String] = []
+        for entry in requiredPaths + existing where !entry.isEmpty && !merged.contains(entry) {
+            merged.append(entry)
+        }
+        env["PATH"] = merged.joined(separator: ":")
+        env["CONTEXT_HUB_DATA_DIR"] = dataDir.path
+        env["PYTHONUNBUFFERED"] = "1"
+        env["RAW_MEMORY_NATIVE_HOST"] = "1"
+
+        let stagedExt = dataDir.appendingPathComponent("extensions/browser/dist")
+        if FileManager.default.fileExists(atPath: stagedExt.path) {
+            env["CONTEXT_BROWSER_EXT_DIST"] = stagedExt.path
+        }
+        return env
+    }
+
+    private func openAppendLogHandle(_ filename: String) -> FileHandle? {
         let logDir = dataDir.appendingPathComponent("logs")
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent(filename)
+        if !FileManager.default.fileExists(atPath: logURL.path) {
+            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        }
+        guard let fh = try? FileHandle(forWritingTo: logURL) else { return nil }
+        _ = try? fh.seekToEnd()
+        return fh
+    }
 
+    private func spawnOwnedWorkbench(bin: URL) -> Bool {
         let proc = Process()
         proc.executableURL = bin
+        proc.currentDirectoryURL = dataDir
         proc.arguments = [
             "workbench",
             "--data-dir", dataDir.path,
             "--host", "127.0.0.1",
             "--port", String(port),
         ]
-        var env = ProcessInfo.processInfo.environment
-        env["CONTEXT_HUB_DATA_DIR"] = dataDir.path
-        env["PYTHONUNBUFFERED"] = "1"
-        let stagedExt = dataDir.appendingPathComponent("extensions/browser/dist")
-        if FileManager.default.fileExists(atPath: stagedExt.path) {
-            env["CONTEXT_BROWSER_EXT_DIST"] = stagedExt.path
-        }
-        proc.environment = env
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
+        proc.environment = buildChildEnvironment()
+
+        let outFH = openAppendLogHandle("workbench.out.log")
+        let errFH = openAppendLogHandle("workbench.err.log")
+        proc.standardOutput = outFH ?? FileHandle.nullDevice
+        proc.standardError = errFH ?? FileHandle.nullDevice
+
         do {
             try proc.run()
             self.workbenchProcess = proc
-            return await waitForHealth()
+            // Child process inherited the descriptors; close parent copies cleanly.
+            try? outFH?.close()
+            try? errFH?.close()
+            return true
         } catch {
+            try? outFH?.close()
+            try? errFH?.close()
             return false
         }
     }
 
+    private func spawnOwnedCollectors(bin: URL) -> Bool {
+        let proc = Process()
+        proc.executableURL = bin
+        proc.currentDirectoryURL = dataDir
+        proc.arguments = [
+            "--data-dir", dataDir.path,
+            "watch",
+            "--collector", Self.defaultWatchCollectors,
+            "--interval", "60",
+        ]
+        proc.environment = buildChildEnvironment()
+
+        let outFH = openAppendLogHandle("collectors.out.log")
+        let errFH = openAppendLogHandle("collectors.err.log")
+        proc.standardOutput = outFH ?? FileHandle.nullDevice
+        proc.standardError = errFH ?? FileHandle.nullDevice
+
+        do {
+            try proc.run()
+            self.collectorProcess = proc
+            try? outFH?.close()
+            try? errFH?.close()
+            return true
+        } catch {
+            try? outFH?.close()
+            try? errFH?.close()
+            return false
+        }
+    }
+
+    private func launchctlDomain() -> String {
+        "gui/\(getuid())"
+    }
+
+    private func runLaunchctl(_ args: [String]) async -> Int32 {
+        await Task.detached(priority: .utility) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            proc.arguments = args
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                return proc.terminationStatus
+            } catch {
+                return 1
+            }
+        }.value
+    }
+
+    private func isLaunchAgentLoaded(_ label: String) async -> Bool {
+        let rc = await runLaunchctl(["print", "\(launchctlDomain())/\(label)"])
+        return rc == 0
+    }
+
+    private func bootoutLaunchAgent(_ label: String) async {
+        _ = await runLaunchctl(["bootout", "\(launchctlDomain())/\(label)"])
+    }
+
+    private func waitUntilPortReleased(maxAttempts: Int) async -> Bool {
+        for _ in 0..<maxAttempts {
+            if !(await checkHealth()) {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        return false
+    }
+
     private func waitForHealth() async -> Bool {
-        for _ in 0..<24 {
+        for _ in 0..<32 {
             if await checkHealth() { return true }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
         return false
     }
 
-    func stopOwnedProcesses() {
-        if let p = workbenchProcess, p.isRunning {
-            p.terminate()
+    private func terminateProcessGracefully(_ proc: Process) {
+        guard proc.isRunning else { return }
+        proc.terminate()
+        let deadline = Date().addingTimeInterval(1.5)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
         }
-        if let p = collectorProcess, p.isRunning {
-            p.terminate()
+        if proc.isRunning {
+            kill(proc.processIdentifier, SIGKILL)
+        }
+    }
+
+    func stopOwnedProcesses() {
+        if let p = collectorProcess {
+            terminateProcessGracefully(p)
+            collectorProcess = nil
+        }
+        if let p = workbenchProcess {
+            terminateProcessGracefully(p)
+            workbenchProcess = nil
         }
     }
 
@@ -171,26 +393,51 @@ final class EngineManager {
         }
     }
 
-    /// Push native sensor RawEvents directly to local `:8765/api/v2/events/batch`.
+    /// Push native sensor RawEvents directly to local `:8765/api/v2/events/batch` in safe chunks.
+    func ingestBatchWithStats(_ events: [[String: Any]], chunkSize: Int = 100) async -> BatchIngestStats {
+        guard !events.isEmpty else {
+            return BatchIngestStats(ok: true, created: 0, existing: 0)
+        }
+        let url = baseURL.appendingPathComponent("api/v2/events/batch")
+        var totalCreated = 0
+        var totalExisting = 0
+        var allOK = true
+
+        var idx = 0
+        while idx < events.count {
+            let end = min(idx + max(1, chunkSize), events.count)
+            let slice = Array(events[idx..<end])
+            idx = end
+
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let payload: [String: Any] = ["events": slice]
+            guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+                allOK = false
+                continue
+            }
+            req.httpBody = body
+            do {
+                let (data, resp) = try await session.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else {
+                    allOK = false
+                    continue
+                }
+                totalCreated += obj["created"] as? Int ?? 0
+                totalExisting += obj["existing"] as? Int ?? 0
+            } catch {
+                allOK = false
+            }
+        }
+        return BatchIngestStats(ok: allOK, created: totalCreated, existing: totalExisting)
+    }
+
     @discardableResult
     func ingestBatch(_ events: [[String: Any]]) async -> Int {
-        guard !events.isEmpty else { return 0 }
-        let url = baseURL.appendingPathComponent("api/v2/events/batch")
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let payload: [String: Any] = ["events": events]
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return 0 }
-        req.httpBody = body
-        do {
-            let (data, resp) = try await session.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else { return 0 }
-            return obj["created"] as? Int ?? 0
-        } catch {
-            return 0
-        }
+        await ingestBatchWithStats(events).created
     }
 
     static func sha256Prefix(_ text: String, length: Int = 20) -> String {

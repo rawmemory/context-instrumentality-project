@@ -683,7 +683,15 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     # ---------------- MV3 Browser Extension Direct v2 Bridge (works on :8765 Workbench too!) ----------------
     @router.get("/api/v2/health")
     def v2_health() -> dict[str, Any]:
-        return {"status": "ok", "version": "0.4.0", "service": "raw-memory-workbench", "data_dir": str(root)}
+        host_mode = "app-owned" if os.environ.get("RAW_MEMORY_NATIVE_HOST") == "1" else "standalone"
+        return {
+            "status": "ok",
+            "version": "0.4.0",
+            "service": "raw-memory-workbench",
+            "data_dir": str(root),
+            "engine_host_mode": host_mode,
+            "pid": os.getpid(),
+        }
 
     @router.post("/api/v2/events/batch", status_code=201)
     def v2_ingest_batch(body: BatchIngestV2In) -> dict[str, Any]:

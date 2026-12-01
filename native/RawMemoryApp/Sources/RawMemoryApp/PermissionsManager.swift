@@ -1,28 +1,56 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import EventKit
 import Foundation
 
 struct PermissionStatus: Equatable {
     var screenRecording: Bool = false
     var accessibility: Bool = false
     var fullDiskAccess: Bool = false
+    var calendar: Bool = false
+    var reminders: Bool = false
+    var calendarState: String = "not_determined"
+    var remindersState: String = "not_determined"
 }
 
 enum PermissionsManager {
     static let screenCaptureURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
     static let accessibilityURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
     static let fullDiskAccessURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+    static let calendarsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars")!
+    static let remindersURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Reminders")!
 
     static func checkAll() -> PermissionStatus {
         let screenOK = CGPreflightScreenCaptureAccess()
         let axOK = AXIsProcessTrusted()
         let fdaOK = checkFullDiskAccess()
+        let calStatus = EKEventStore.authorizationStatus(for: .event)
+        let remStatus = EKEventStore.authorizationStatus(for: .reminder)
         return PermissionStatus(
             screenRecording: screenOK,
             accessibility: axOK,
-            fullDiskAccess: fdaOK
+            fullDiskAccess: fdaOK,
+            calendar: isAuthorized(calStatus),
+            reminders: isAuthorized(remStatus),
+            calendarState: authStateLabel(calStatus),
+            remindersState: authStateLabel(remStatus)
         )
+    }
+
+    static func isAuthorized(_ status: EKAuthorizationStatus) -> Bool {
+        status == .fullAccess
+    }
+
+    static func authStateLabel(_ status: EKAuthorizationStatus) -> String {
+        switch status {
+        case .fullAccess: return "authorized"
+        case .writeOnly: return "write_only"
+        case .denied: return "denied"
+        case .restricted: return "restricted"
+        case .notDetermined: return "not_determined"
+        @unknown default: return "unknown"
+        }
     }
 
     /// Non-invasive read-only probe of TCC-protected user databases (Safari History / usernoted).
@@ -56,5 +84,13 @@ enum PermissionsManager {
 
     static func openFullDiskAccessSettings() {
         NSWorkspace.shared.open(fullDiskAccessURL)
+    }
+
+    static func openCalendarsSettings() {
+        NSWorkspace.shared.open(calendarsURL)
+    }
+
+    static func openRemindersSettings() {
+        NSWorkspace.shared.open(remindersURL)
     }
 }

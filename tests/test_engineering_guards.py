@@ -38,10 +38,11 @@ def test_localhost_security_middleware_blocks_dns_rebinding_and_cross_origin(tmp
         r = client.get("/api/v2/health", headers={"Host": bad_host})
         assert r.status_code == 403, f"Expected 403 for Host={bad_host}, got {r.status_code}"
 
-    # 2. Loopback Host headers MUST pass
+    # 2. Loopback Host headers MUST pass and expose engine_host_mode
     for ok_host in ("127.0.0.1:8765", "localhost:8765", "[::1]:8765"):
         r = client.get("/api/v2/health", headers={"Host": ok_host})
         assert r.status_code == 200, f"Expected 200 for Host={ok_host}, got {r.status_code}"
+        assert r.json().get("engine_host_mode") in {"standalone", "app-owned"}
 
     # 3. Origin: null (sandboxed iframe / file://) & external Origin MUST be rejected on /api/*
     for bad_origin in ("null", "https://evil.com", "http://sub.localhost:8765"):
@@ -118,16 +119,29 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
         m = forbidden.search(text)
         assert m is None, f"Core neutrality violation in {path.relative_to(_REPO_ROOT)}: matched {m.group(0)!r}"
 
-    # macOS Desktop AppKit drag & Edit menu regression guard
+    # macOS Desktop AppKit drag, Edit menu, app-owned TCC lifecycle & native EventKit regression guards
     wb_swift = (_REPO_ROOT / "native/RawMemoryApp/Sources/RawMemoryApp/WorkbenchWebView.swift").read_text(
         encoding="utf-8"
     )
     app_swift = (_REPO_ROOT / "native/RawMemoryApp/Sources/RawMemoryApp/App.swift").read_text(encoding="utf-8")
+    eng_swift = (_REPO_ROOT / "native/RawMemoryApp/Sources/RawMemoryApp/EngineManager.swift").read_text(
+        encoding="utf-8"
+    )
+    cal_swift = (_REPO_ROOT / "native/RawMemoryApp/Sources/RawMemoryApp/NativeCalendarSensor.swift").read_text(
+        encoding="utf-8"
+    )
+    build_sh = (_REPO_ROOT / "native/RawMemoryApp/scripts/build_app.sh").read_text(encoding="utf-8")
     assert "TitlebarDragNSView" in wb_swift
     assert "performDrag(with:" in wb_swift
     assert '"windowDrag"' in wb_swift
+    assert '"nativeAction"' in wb_swift
     assert "installStandardEditMenuIfNeeded" in app_swift
     assert "rawMemoryReloadWorkbench" in app_swift
+    assert "RAW_MEMORY_NATIVE_HOST" in eng_swift
+    assert "EKEventStore" in cal_swift
+    assert "requestFullAccessToEvents" in cal_swift
+    assert "NSCalendarsFullAccessUsageDescription" in build_sh
+    assert "NSRemindersFullAccessUsageDescription" in build_sh
 
 
 def test_workbench_modular_assets_syntax_and_serving(tmp_path: Path) -> None:

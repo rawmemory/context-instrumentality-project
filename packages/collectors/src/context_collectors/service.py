@@ -308,6 +308,11 @@ def install_macos_services(
     installed: list[dict[str, Any]] = []
     domain = _launchctl_domain()
     is_macos = platform.system() == "Darwin"
+    app_owned_live = False
+    if load and is_macos:
+        live_health = _probe_workbench_health(workbench_port)
+        live_payload = live_health.get("payload") if isinstance(live_health.get("payload"), dict) else {}
+        app_owned_live = bool(live_health.get("reachable") and live_payload.get("engine_host_mode") == "app-owned")
 
     for label, stem, plist_obj in specs:
         plist_path = resolved_agents / f"{label}.plist"
@@ -325,6 +330,12 @@ def install_macos_services(
         }
         if load and is_macos:
             _run_launchctl(["bootout", f"{domain}/{label}"])
+            if app_owned_live:
+                # Raw Memory.app currently owns Workbench & Collectors as direct children for macOS TCC attribution.
+                # Keep plist updated for headless fallback, but do not bootstrap a conflicting LaunchAgent.
+                entry["managed_by"] = "RawMemoryApp"
+                installed.append(entry)
+                continue
             # `launchctl bootout` tears down running jobs asynchronously; wait briefly before bootstrap
             for _ in range(15):
                 prc, _, _ = _run_launchctl(["print", f"{domain}/{label}"])

@@ -364,6 +364,34 @@ function renderPluginSettingsDrawer(pluginCh) {
     </div>
     <div class="detail-scroll" id="pluginDynCfgForm">
       <div style="max-width:680px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
+        ${pluginCh.source === "calendar.local" && typeof hasNativeActionBridge === "function" && hasNativeActionBridge() ? (() => {
+          const perms = (STATE.nativeStatus && STATE.nativeStatus.permissions) || {};
+          const calOk = Boolean(perms.calendar);
+          const remOk = Boolean(perms.reminders);
+          const calState = perms.calendarState || "not_determined";
+          const remState = perms.remindersState || "not_determined";
+          return `
+            <div class="list" style="border-color:color-mix(in srgb, var(--accent) 42%, var(--line));">
+              <div class="list-pad" style="display:flex;flex-direction:column;gap:10px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                    <strong style="font-size:13.5px;">macOS 原生 EventKit 同步（Raw Memory 直连）</strong>
+                    <span class="chip ${calOk ? "ok" : "amber"}">日历：${calOk ? "已授权" : (calState === "write_only" ? "需完全访问" : "待授权")}</span>
+                    <span class="chip ${remOk ? "ok" : ""}">提醒事项：${remOk ? "已授权" : (remState === "denied" ? "已拒绝" : "可选")}</span>
+                  </div>
+                </div>
+                <div style="font-size:12px;color:var(--fg-2);line-height:1.55;">
+                  在 Raw Memory 桌面应用中点击「同步」将直接调用 Swift 原生 EventKit 只读采集（系统权限弹窗归属 <strong>Raw Memory</strong>，绝不弹出 python3 申请框，且无 AppleScript 超时）。下方 <code>.ics</code> 目录配置仍可继续作为跨平台导入补充。
+                </div>
+                <div style="display:flex;gap:7px;flex-wrap:wrap;">
+                  <button class="pill sm primary" onclick="syncCalendarViaNativeEventKit('${esc(pluginCh.plugin_id)}', true)">原生同步日历与提醒</button>
+                  <button class="pill sm outline" onclick="openNativeSystemSettings('calendars')">系统日历权限</button>
+                  <button class="pill sm outline" onclick="openNativeSystemSettings('reminders')">系统提醒权限</button>
+                  <button class="pill sm outline" onclick="refreshNativeHostStatus()">刷新权限状态</button>
+                </div>
+              </div>
+            </div>`;
+        })() : ""}
         ${pluginCh.disclaimer ? `<div class="mem-fb-note warn" style="margin-top:0;"><strong>社区连接器免责声明</strong><span>· ${esc(pluginCh.disclaimer)}</span></div>` : ""}
         ${ds.configured ? `
           <div class="list">
@@ -392,7 +420,7 @@ function renderPluginSettingsDrawer(pluginCh) {
             <div class="list-pad" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
               <span style="font-size:12.5px;font-weight:600;">连接器快捷操作</span>
               <div style="display:flex;gap:7px;flex-wrap:wrap;">
-                ${acts.map(a => `<button class="pill sm outline" onclick="runPluginAction('${esc(pluginCh.plugin_id)}', '${esc(a.id)}', '${esc(a.label)}')">${esc(a.label)}</button>`).join("")}
+                ${acts.map(a => `<button class="pill sm outline" onclick="triggerRawPluginSync('${esc(pluginCh.plugin_id)}', '${esc(a.id)}', '${esc(a.label)}', '${esc(pluginCh.source)}')">${esc(a.label)}</button>`).join("")}
               </div>
             </div>
           </div>
@@ -1305,7 +1333,46 @@ function setRawStreamQuery(source, val) {
   _rawQTimer = setTimeout(() => loadSourceRawStream(source), 180);
 }
 
+async function syncCalendarViaNativeEventKit(pluginId, promptIfNeeded = true) {
+  const ch = ((STATE.channels || {}).channels || []).find(c => c.source === "calendar.local" || c.plugin_id === pluginId) || {};
+  const cfg = ch.config || {};
+  const daysBack = Math.max(1, Math.min(365, parseInt(String(cfg.days_back || "30"), 10) || 30));
+  const daysAhead = Math.max(1, Math.min(180, parseInt(String(cfg.days_ahead || "14"), 10) || 14));
+  const includeReminders = cfg.include_reminders !== undefined ? Boolean(cfg.include_reminders) : true;
+  showToast("正在通过 Raw Memory 原生 EventKit 同步日历与提醒…");
+  const res = await callNativeAction("syncCalendar", {
+    daysBack,
+    daysAhead,
+    includeReminders,
+    promptIfNeeded: Boolean(promptIfNeeded),
+  });
+  if (res && res.permissions) {
+    STATE.nativeStatus = { ...(STATE.nativeStatus || { ok: true }), permissions: res.permissions };
+  }
+  if (!res || !res.ok) {
+    showToast((res && res.note) || "原生 EventKit 日历同步未完成");
+    if (res && res.status === "permission_denied") {
+      STATE.showChatConfig = true;
+      renderChannels();
+    }
+    return res;
+  }
+  showToast(res.note || `原生同步完成 · 新增 ${res.created || 0} 条`);
+  await loadChannels();
+  await loadSourceRawStream("calendar.local");
+  return res;
+}
+
 async function triggerRawPluginSync(pluginId, actionId, actionLabel, source) {
+  if (
+    source === "calendar.local"
+    && (actionId === "sync" || actionId === "sync_now")
+    && typeof hasNativeActionBridge === "function"
+    && hasNativeActionBridge()
+  ) {
+    await syncCalendarViaNativeEventKit(pluginId, true);
+    return;
+  }
   await runPluginAction(pluginId, actionId, actionLabel);
   await loadChannels();
   await loadSourceRawStream(source);
@@ -1689,8 +1756,9 @@ function renderRawStreamPluginWorkspace(ch) {
 
   const chData = STATE.channels || {};
   const mv3Missing = ch.source === "browser" && !((chData.browser_breakdown || {}).mv3_connected);
+  const useNativeCal = ch.source === "calendar.local" && typeof hasNativeActionBridge === "function" && hasNativeActionBridge();
   const syncBtnHtml = isPlugin
-    ? (primaryAct ? `<button class="pill sm primary" onclick="triggerRawPluginSync('${esc(ch.plugin_id)}', '${esc(primaryAct.id)}', '${esc(primaryAct.label)}', '${esc(ch.source)}')">同步</button>` : "")
+    ? (primaryAct ? `<button class="pill sm primary" onclick="triggerRawPluginSync('${esc(ch.plugin_id)}', '${esc(primaryAct.id)}', '${esc(primaryAct.label)}', '${esc(ch.source)}')">${useNativeCal ? "原生同步" : "同步"}</button>` : "")
     : (ch.collector_name ? `<button class="pill sm primary" onclick="triggerFirstPartyChannelSync('${esc(ch.collector_name)}', '${esc(ch.source)}', this)">同步</button>` : "");
 
   const settingsBtnLabel = ch.source === "browser"

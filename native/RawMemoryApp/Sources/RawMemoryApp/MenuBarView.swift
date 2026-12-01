@@ -66,7 +66,7 @@ struct MenuBarView: View {
             // Core macOS Permissions Row
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("macOS 基础权限（第三方插件独立授权）")
+                    Text("macOS 原生权限（统一归属 Raw Memory）")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -83,6 +83,9 @@ struct MenuBarView: View {
                     }
                     PermissionPill(title: "全盘访问", granted: state.permissions.fullDiskAccess) {
                         PermissionsManager.openFullDiskAccessSettings()
+                    }
+                    PermissionPill(title: "日历", granted: state.permissions.calendar) {
+                        state.requestOrOpenCalendarPermission()
                     }
                 }
             }
@@ -138,7 +141,7 @@ struct MenuBarView: View {
             }
         }
         .padding(14)
-        .frame(width: 340)
+        .frame(width: 348)
         .onAppear {
             state.periodicRefresh()
         }
@@ -200,14 +203,42 @@ struct PermissionsWindowView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Raw Memory · macOS 基础权限向导")
-                    .font(.system(size: 17, weight: .semibold))
-                Text("主应用仅请求窗口焦点与本地浏览器历史所需的基础权限；第三方社区连接器均以独立进程运行并单独授权。")
+                HStack(spacing: 8) {
+                    Text("Raw Memory · macOS 原生权限向导")
+                        .font(.system(size: 17, weight: .semibold))
+                    Text(state.isAppOwnedEngine ? "应用托管模式" : "独立服务模式")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background((state.isAppOwnedEngine ? Color.green : Color.secondary).opacity(0.14), in: Capsule())
+                        .foregroundStyle(state.isAppOwnedEngine ? .green : .secondary)
+                }
+                Text("本地工作台与采集器均作为 Raw Memory.app 子进程运行，系统权限授权统一归属 Raw Memory（零 python 弹窗）。")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }
 
             VStack(spacing: 10) {
+                PermissionCard(
+                    icon: "calendar",
+                    title: "日历（Calendar · 只读）",
+                    subtitle: "通过原生 EventKit 只读同步近期与未来日程至本地 calendar.local（绝不修改日程、零 osascript 超时）。",
+                    granted: state.permissions.calendar,
+                    buttonTitle: state.permissions.calendarState == "not_determined" ? "立即授权" : "打开设置"
+                ) {
+                    state.requestOrOpenCalendarPermission()
+                }
+
+                PermissionCard(
+                    icon: "checklist",
+                    title: "提醒事项（Reminders · 只读）",
+                    subtitle: "通过原生 EventKit 只读归档未完成待办提醒至本地上下文。",
+                    granted: state.permissions.reminders,
+                    buttonTitle: state.permissions.remindersState == "not_determined" ? "立即授权" : "打开设置"
+                ) {
+                    state.requestOrOpenRemindersPermission()
+                }
+
                 PermissionCard(
                     icon: "macwindow",
                     title: "辅助功能（Accessibility · 可选）",
@@ -241,7 +272,7 @@ struct PermissionsWindowView: View {
             }
         }
         .padding(20)
-        .frame(width: 520)
+        .frame(width: 540)
         .onAppear {
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)

@@ -42,15 +42,18 @@ private struct NativeTitlebarDragStrip: NSViewRepresentable {
 struct WorkbenchWebViewRepresentable: NSViewRepresentable {
     let url: URL
     let reloadToken: Int
+    let state: AppState
+    let onOpenPermissions: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(state: state, onOpenPermissions: onOpenPermissions)
     }
 
     func makeNSView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
         cfg.userContentController.add(context.coordinator, name: "windowDrag")
+        cfg.userContentController.add(context.coordinator, name: "nativeAction")
         let webView = WKWebView(frame: .zero, configuration: cfg)
         webView.uiDelegate = context.coordinator
         webView.navigationDelegate = context.coordinator
@@ -61,6 +64,7 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
+        context.coordinator.onOpenPermissions = onOpenPermissions
         if context.coordinator.lastReloadToken != reloadToken {
             context.coordinator.lastReloadToken = reloadToken
             if webView.url != nil {
@@ -73,26 +77,111 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "windowDrag")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "nativeAction")
     }
 
     final class Coordinator: NSObject, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
         weak var webView: WKWebView?
+        let state: AppState
+        var onOpenPermissions: () -> Void
         var lastReloadToken: Int = 0
+
+        init(state: AppState, onOpenPermissions: @escaping () -> Void) {
+            self.state = state
+            self.onOpenPermissions = onOpenPermissions
+        }
 
         @MainActor
         func userContentController(
             _ userContentController: WKUserContentController,
             didReceive message: WKScriptMessage
         ) {
-            guard message.name == "windowDrag", let win = webView?.window else { return }
-            let action = (message.body as? String) ?? "drag"
-            if action == "zoom" {
-                win.performZoom(nil)
+            if message.name == "windowDrag" {
+                guard let win = webView?.window else { return }
+                let action = (message.body as? String) ?? "drag"
+                if action == "zoom" {
+                    win.performZoom(nil)
+                    return
+                }
+                if let event = NSApp.currentEvent {
+                    win.performDrag(with: event)
+                }
                 return
             }
-            if let event = NSApp.currentEvent {
-                win.performDrag(with: event)
+
+            if message.name == "nativeAction" {
+                guard let body = message.body as? [String: Any],
+                      let action = body["action"] as? String
+                else { return }
+                let requestId = (body["requestId"] as? String) ?? ""
+                handleNativeAction(action: action, requestId: requestId, body: body)
             }
+        }
+
+        @MainActor
+        private func handleNativeAction(action: String, requestId: String, body: [String: Any]) {
+            switch action {
+            case "getStatus":
+                var payload = state.nativeStatusPayload()
+                payload["requestId"] = requestId
+                deliverNativeResult(payload)
+
+            case "syncCalendar":
+                let daysBack = (body["daysBack"] as? Int)
+                    ?? Int((body["daysBack"] as? Double) ?? 30)
+                let daysAhead = (body["daysAhead"] as? Int)
+                    ?? Int((body["daysAhead"] as? Double) ?? 14)
+                let includeReminders = (body["includeReminders"] as? Bool) ?? true
+                let promptIfNeeded = (body["promptIfNeeded"] as? Bool) ?? true
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let res = await self.state.syncNativeCalendar(
+                        daysBack: daysBack,
+                        daysAhead: daysAhead,
+                        includeReminders: includeReminders,
+                        promptIfNeeded: promptIfNeeded
+                    )
+                    var payload = res.toDictionary()
+                    payload["requestId"] = requestId
+                    payload["permissions"] = self.state.nativeStatusPayload()["permissions"]
+                    self.deliverNativeResult(payload)
+                }
+
+            case "openSystemSettings":
+                let pane = (body["pane"] as? String) ?? "calendars"
+                switch pane {
+                case "calendars":
+                    PermissionsManager.openCalendarsSettings()
+                case "reminders":
+                    PermissionsManager.openRemindersSettings()
+                case "accessibility":
+                    PermissionsManager.requestAccessibility()
+                case "fullDiskAccess":
+                    PermissionsManager.openFullDiskAccessSettings()
+                default:
+                    PermissionsManager.openCalendarsSettings()
+                }
+                deliverNativeResult(["requestId": requestId, "ok": true, "pane": pane])
+
+            case "openPermissionsWindow":
+                onOpenPermissions()
+                deliverNativeResult(["requestId": requestId, "ok": true])
+
+            default:
+                deliverNativeResult(["requestId": requestId, "ok": false, "status": "unknown_action"])
+            }
+        }
+
+        @MainActor
+        private func deliverNativeResult(_ payload: [String: Any]) {
+            guard let webView,
+                  let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let jsonStr = String(data: data, encoding: .utf8)
+            else { return }
+            webView.evaluateJavaScript(
+                "window.__onNativeActionResult && window.__onNativeActionResult(\(jsonStr));",
+                completionHandler: nil
+            )
         }
 
         func webView(
@@ -151,9 +240,17 @@ struct WorkbenchWindowView: View {
     var body: some View {
         ZStack(alignment: .top) {
             if state.engineOnline || hasMountedWebView {
-                WorkbenchWebViewRepresentable(url: nativeURL, reloadToken: reloadToken)
-                    .ignoresSafeArea()
-                    .onAppear { hasMountedWebView = true }
+                WorkbenchWebViewRepresentable(
+                    url: nativeURL,
+                    reloadToken: reloadToken,
+                    state: state,
+                    onOpenPermissions: {
+                        openWindow(id: "permissions")
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                )
+                .ignoresSafeArea()
+                .onAppear { hasMountedWebView = true }
             }
 
             if !state.engineOnline && !hasMountedWebView {
@@ -164,8 +261,9 @@ struct WorkbenchWindowView: View {
                         .foregroundStyle(.secondary)
                     Button("重试连接本地引擎") {
                         Task {
-                            let ok = await state.engine.ensureRunning()
+                            let ok = await state.engine.ensureRunning(preferAppOwned: true)
                             state.engineOnline = ok
+                            state.engineHostMode = state.engine.hostMode
                             if ok { reloadToken += 1 }
                         }
                     }
@@ -179,8 +277,9 @@ struct WorkbenchWindowView: View {
                         .font(.system(size: 12, weight: .medium))
                     Button("立即重连") {
                         Task {
-                            let ok = await state.engine.ensureRunning()
+                            let ok = await state.engine.ensureRunning(preferAppOwned: true)
                             state.engineOnline = ok
+                            state.engineHostMode = state.engine.hostMode
                         }
                     }
                     .buttonStyle(.bordered)

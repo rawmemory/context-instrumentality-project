@@ -15,6 +15,65 @@ if (new URLSearchParams(location.search).get("native") === "1") {
   }
 }
 
+const _nativeActionPending = new Map();
+let _nativeActionSeq = 1;
+
+function hasNativeActionBridge() {
+  return Boolean(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeAction);
+}
+
+window.__onNativeActionResult = function(payload) {
+  if (!payload || !payload.requestId) return;
+  const entry = _nativeActionPending.get(String(payload.requestId));
+  if (!entry) return;
+  _nativeActionPending.delete(String(payload.requestId));
+  clearTimeout(entry.timer);
+  entry.resolve(payload);
+};
+
+function callNativeAction(action, params = {}, timeoutMs = 45000) {
+  if (!hasNativeActionBridge()) {
+    return Promise.resolve({ ok: false, status: "unavailable" });
+  }
+  const requestId = `nat_${Date.now()}_${_nativeActionSeq++}`;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      _nativeActionPending.delete(requestId);
+      resolve({ ok: false, status: "timeout", note: "等待 macOS 系统授权超时，请在系统弹窗确认后重试" });
+    }, timeoutMs);
+    _nativeActionPending.set(requestId, { resolve, timer });
+    try {
+      window.webkit.messageHandlers.nativeAction.postMessage({ requestId, action, ...params });
+    } catch (err) {
+      clearTimeout(timer);
+      _nativeActionPending.delete(requestId);
+      resolve({ ok: false, status: "error", note: String(err) });
+    }
+  });
+}
+
+async function refreshNativeHostStatus() {
+  if (!hasNativeActionBridge()) return null;
+  const res = await callNativeAction("getStatus", {}, 6000);
+  if (res && res.ok) {
+    STATE.nativeStatus = res;
+    if (STATE.tab === "channels" && STATE.selectedChannel === "calendar.local" && typeof renderChannels === "function") {
+      renderChannels();
+    }
+  }
+  return res;
+}
+
+async function openNativeSystemSettings(pane) {
+  if (!hasNativeActionBridge()) return;
+  await callNativeAction("openSystemSettings", { pane: pane || "calendars" }, 4000);
+}
+
+async function openNativePermissionsWindow() {
+  if (!hasNativeActionBridge()) return;
+  await callNativeAction("openPermissionsWindow", {}, 4000);
+}
+
 const STATE = {
   tab: "today",
   debugSub: "query",
@@ -105,6 +164,7 @@ const STATE = {
   vaultMasked: true,
   lastQuery: null,
   queryDraft: "",
+  nativeStatus: null,
   theme: localStorage.getItem("rm_theme") || "system",
 };
 
@@ -379,6 +439,7 @@ async function reloadAll(announce) {
     const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
     const chUrl = announce ? "/api/channels/status?refresh=true" : "/api/channels/status";
     const pTl = loadTimeline();
+    if (hasNativeActionBridge()) refreshNativeHostStatus();
     const pAg = fetch("/api/agents/status").then(r => r.json()).then(ag => {
       STATE.agents = ag;
       if (STATE.tab === "agents") safeRender(renderAgents, "tab-agents");
