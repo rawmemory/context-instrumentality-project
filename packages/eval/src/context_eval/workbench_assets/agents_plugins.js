@@ -430,6 +430,14 @@ function _collectMarketplaceItems() {
   return Object.values(byId);
 }
 
+const _OFFICIAL_DESC_ZH = {
+  browser: "无锁同步多浏览器历史、书签与搜索词（Chrome / Arc / Ego Lite / Edge / Safari / Firefox），配合 MV3 扩展可捕获网页正文与划词摘录。",
+  ai_chat: "增量采集本机多款 AI 编程与对话客户端历史会话（Antigravity / Codex / Claude / Cursor 等），自动过滤回声噪点。",
+  clipboard: "实时同步本机剪贴板文本、代码片段、链接与图片元信息，内置密码管理器与敏感剪贴板防火墙。",
+  window: "原生 macOS 前台窗口焦点与停留时长感知，自动合并连续聚焦片段并屏蔽密码框与无痕窗口。",
+  voice: "同步 Apple Watch / iPhone 伴随录音库与本地音频收件箱，支持 SenseVoice-Small 离线转写与逐句时间轴。",
+};
+
 function _collectUnifiedConnectors() {
   const allChannels = ((STATE.channels || {}).channels || []);
   const installedPlugins = ((STATE.plugins || {}).plugins || []);
@@ -455,7 +463,7 @@ function _collectUnifiedConnectors() {
         name: channelDisplayName(ch),
         version: "内置",
         author: "Raw Memory 官方",
-        description: ch.description || "",
+        description: _OFFICIAL_DESC_ZH[ch.source] || ch.description || "",
         disclaimer: "",
         source_namespace: ch.source,
         icon: ch.source,
