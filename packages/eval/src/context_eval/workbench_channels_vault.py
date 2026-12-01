@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import os
 import platform
@@ -3272,16 +3273,25 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             return "http://127.0.0.1:8765"
         return base or "http://127.0.0.1:8765"
 
+    def _call_compat(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        params = inspect.signature(fn).parameters
+        filtered = {k: v for k, v in kwargs.items() if k in params}
+        return fn(*args, **filtered)
+
     @router.get("/api/agents/status")
     def agents_status(request: Request) -> dict[str, Any]:
-        return get_agents_connect_status(
-            root, workbench_url=_resolve_workbench_url(request), store=store
+        return _call_compat(
+            get_agents_connect_status,
+            root,
+            workbench_url=_resolve_workbench_url(request),
+            store=store,
         )
 
     @router.post("/api/agents/install")
     def agents_install(body: AgentClientActionIn, request: Request) -> dict[str, Any]:
         try:
-            return install_agent_mcp(
+            return _call_compat(
+                install_agent_mcp,
                 body.client_id,
                 data_dir=root,
                 workbench_url=_resolve_workbench_url(request),
@@ -3298,7 +3308,8 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     @router.post("/api/agents/uninstall")
     def agents_uninstall(body: AgentClientActionIn, request: Request) -> dict[str, Any]:
         try:
-            return uninstall_agent_mcp(
+            return _call_compat(
+                uninstall_agent_mcp,
                 body.client_id,
                 data_dir=root,
                 workbench_url=_resolve_workbench_url(request),
@@ -3312,11 +3323,15 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     @router.post("/api/agents/test")
     def agents_test(body: AgentTestIn, request: Request) -> dict[str, Any]:
         wb_url = _resolve_workbench_url(request)
-        handshake = test_mcp_stdio_handshake(
-            root, workbench_url=wb_url, profile=body.profile
+        handshake = _call_compat(
+            test_mcp_stdio_handshake,
+            root,
+            workbench_url=wb_url,
+            profile=body.profile,
         )
         pack_preview = (
-            preview_agent_context_pack(
+            _call_compat(
+                preview_agent_context_pack,
                 store,
                 query=body.query,
                 project=body.project,
@@ -3334,10 +3349,11 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     @router.post("/api/agents/dream/reindex")
     def agents_dream_reindex() -> dict[str, Any]:
         written = store.sync_markdown_memory_layer()
+        dream_status = store.get_dream_status(agent=True) if hasattr(store, "get_dream_status") else {}
         return {
             "ok": True,
             "markdown_synced": written,
-            "dream_status": store.get_dream_status(agent=True),
+            "dream_status": dream_status,
         }
 
     # ---------------- Community Connector Plugins API (Install / Manage / Author / Pack / Community Registry) ----------------

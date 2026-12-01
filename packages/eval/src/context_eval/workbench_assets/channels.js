@@ -1133,8 +1133,12 @@ const _SUB_FACET_LABELS = {
   url: "链接",
   code: "代码",
   image: "图片",
+  image_meta: "图片",
   file: "文件",
   rich_text: "富文本",
+  "apple-speech-transcriber": "Apple 语音",
+  "sensevoice-small": "SenseVoice 离线",
+  manual_import: "手工导入",
 };
 
 function _rawKindLabel(k) {
