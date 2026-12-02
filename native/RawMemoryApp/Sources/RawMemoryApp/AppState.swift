@@ -17,6 +17,8 @@ final class AppState: ObservableObject {
     @Published var sessionCapturedCount: Int = 0
     @Published var isSyncing: Bool = false
     @Published var isRestartingEngine: Bool = false
+    @Published var isTestingMCP: Bool = false
+    @Published var lastMCPTest: AgentHandshakeResult? = nil
 
     let engine: EngineManager
     private(set) var calendarSensor: NativeCalendarSensor!
@@ -204,6 +206,17 @@ final class AppState: ObservableObject {
             if ok {
                 await self.applyPulseRefresh()
             }
+        }
+    }
+
+    func runAgentHandshakeTest() {
+        guard !isTestingMCP else { return }
+        isTestingMCP = true
+        Task {
+            defer { self.isTestingMCP = false }
+            let res = await engine.testAgentMCPHandshake()
+            self.lastMCPTest = res
+            await self.applyPulseRefresh()
         }
     }
 

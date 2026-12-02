@@ -59,6 +59,32 @@ struct PulseRecentItem: Identifiable, Sendable {
     var isLocalOnly: Bool { privacyTier == "local_only" }
 }
 
+struct PulseAgentClient: Identifiable, Sendable {
+    let id: String
+    let name: String
+    let connected: Bool
+    let live: Bool
+    let sessions: Int
+}
+
+struct PulseAgentsHealth: Sendable {
+    var binaryReady: Bool = true
+    var connectedCount: Int = 0
+    var installedCount: Int = 0
+    var liveSessionCount: Int = 0
+    var clients: [PulseAgentClient] = []
+    var shareableMemories: Int = 0
+    var shareableDecisions: Int = 0
+}
+
+struct AgentHandshakeResult: Sendable {
+    let ok: Bool
+    let toolCount: Int
+    let latencyMs: Int
+    let error: String
+    let checkedAt: Date
+}
+
 struct MenuBarPulse: Sendable {
     var todayTotal: Int = 0
     var totalEvents: Int = 0
@@ -69,6 +95,7 @@ struct MenuBarPulse: Sendable {
     var pluginTotal: Int = 0
     var pluginLastTStart: Int64 = 0
     var pluginDaemons: [PulseDaemonItem] = []
+    var agents: PulseAgentsHealth = PulseAgentsHealth()
     var recent: [PulseRecentItem] = []
     var loaded: Bool = false
 }
@@ -530,6 +557,29 @@ final class EngineManager {
                 }
             }
 
+            if let ag = obj["agents"] as? [String: Any] {
+                var ah = PulseAgentsHealth()
+                ah.binaryReady = ag["binary_ready"] as? Bool ?? true
+                ah.connectedCount = ag["connected_count"] as? Int ?? 0
+                ah.installedCount = ag["installed_count"] as? Int ?? 0
+                ah.liveSessionCount = ag["live_session_count"] as? Int ?? 0
+                ah.shareableMemories = ag["shareable_memories"] as? Int ?? 0
+                ah.shareableDecisions = ag["shareable_decisions"] as? Int ?? 0
+                if let cArr = ag["clients"] as? [[String: Any]] {
+                    ah.clients = cArr.compactMap { row in
+                        guard let cid = row["id"] as? String else { return nil }
+                        return PulseAgentClient(
+                            id: cid,
+                            name: row["name"] as? String ?? cid,
+                            connected: row["connected"] as? Bool ?? false,
+                            live: row["live"] as? Bool ?? false,
+                            sessions: row["sessions"] as? Int ?? 0
+                        )
+                    }
+                }
+                out.agents = ah
+            }
+
             if let rArr = obj["recent"] as? [[String: Any]] {
                 out.recent = rArr.compactMap { row in
                     guard let rid = row["id"] as? String else { return nil }
@@ -575,6 +625,37 @@ final class EngineManager {
             return (resp as? HTTPURLResponse)?.statusCode == 200
         } catch {
             return false
+        }
+    }
+
+    func testAgentMCPHandshake() async -> AgentHandshakeResult {
+        let url = baseURL.appendingPathComponent("api/agents/test")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 12.0
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["include_pack": false])
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
+                return AgentHandshakeResult(ok: false, toolCount: 0, latencyMs: 0, error: "服务响应异常", checkedAt: Date())
+            }
+            let h = obj["handshake"] as? [String: Any] ?? [:]
+            let ok = (obj["ok"] as? Bool) ?? (h["ok"] as? Bool) ?? false
+            let tools = h["tool_count"] as? Int ?? 0
+            let lat = Int((h["latency_ms"] as? Double ?? 0).rounded())
+            let err = h["error"] as? String ?? ""
+            return AgentHandshakeResult(ok: ok, toolCount: tools, latencyMs: lat, error: err, checkedAt: Date())
+        } catch {
+            return AgentHandshakeResult(
+                ok: false,
+                toolCount: 0,
+                latencyMs: 0,
+                error: error.localizedDescription,
+                checkedAt: Date()
+            )
         }
     }
 

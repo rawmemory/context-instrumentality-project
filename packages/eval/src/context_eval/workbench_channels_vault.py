@@ -928,6 +928,128 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             },
         ]
 
+        def _detect_live_mcp_sessions() -> tuple[int, dict[str, int]]:
+            """Detect currently running local `raw-memory mcp` stdio sessions and attribute parent client."""
+            if platform.system().lower() not in {"darwin", "linux"}:
+                return 0, {}
+            try:
+                proc = subprocess.run(
+                    ["ps", "-eo", "pid=,ppid=,command="],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+            except Exception:
+                return 0, {}
+            if proc.returncode != 0:
+                return 0, {}
+            pid_to_cmd: dict[int, str] = {}
+            pid_to_ppid: dict[int, int] = {}
+            mcp_pids: list[int] = []
+            for raw_ln in (proc.stdout or "").splitlines():
+                parts = raw_ln.strip().split(None, 2)
+                if len(parts) < 3:
+                    continue
+                try:
+                    p = int(parts[0])
+                    pp = int(parts[1])
+                except ValueError:
+                    continue
+                cmd_s = parts[2]
+                pid_to_cmd[p] = cmd_s
+                pid_to_ppid[p] = pp
+                low = cmd_s.lower()
+                if ("raw-memory" in low or "context-hub" in low or "context_hub.cli" in low) and " mcp" in low:
+                    mcp_pids.append(p)
+
+            by_client: dict[str, int] = {}
+            for mp in mcp_pids:
+                # Walk up to 3 ancestor levels to identify the hosting AI client
+                cur = pid_to_ppid.get(mp, 0)
+                matched = "other"
+                for _ in range(3):
+                    pcmd = (pid_to_cmd.get(cur) or "").lower()
+                    if not pcmd:
+                        break
+                    if "codex" in pcmd:
+                        matched = "codex"
+                        break
+                    if "antigravity" in pcmd:
+                        matched = "antigravity"
+                        break
+                    if "cursor" in pcmd:
+                        matched = "cursor"
+                        break
+                    if "windsurf" in pcmd:
+                        matched = "windsurf"
+                        break
+                    if "claude.app" in pcmd:
+                        matched = "claude_desktop"
+                        break
+                    if "claude" in pcmd:
+                        matched = "claude_code"
+                        break
+                    cur = pid_to_ppid.get(cur, 0)
+                by_client[matched] = by_client.get(matched, 0) + 1
+            return len(mcp_pids), by_client
+
+        # Lightweight Agent MCP health summary (configured clients + live stdio sessions + binary readiness)
+        agents_summary: dict[str, Any] = {
+            "binary_ready": False,
+            "connected_count": 0,
+            "installed_count": 0,
+            "live_session_count": 0,
+            "clients": [],
+            "shareable_memories": 0,
+            "shareable_decisions": 0,
+        }
+        try:
+            ag_st = _call_compat(get_agents_connect_status, root, store=store)
+            live_total, live_by_client = _detect_live_mcp_sessions()
+            vis = ag_st.get("visibility") if isinstance(ag_st.get("visibility"), dict) else {}
+            ag_clients: list[dict[str, Any]] = []
+            seen_live: set[str] = set()
+            for cl in ag_st.get("clients") or []:
+                cid = str(cl.get("id") or "")
+                is_conn = bool(cl.get("connected"))
+                sess_cnt = int(live_by_client.get(cid, 0))
+                if sess_cnt > 0:
+                    seen_live.add(cid)
+                if is_conn or sess_cnt > 0:
+                    ag_clients.append(
+                        {
+                            "id": cid,
+                            "name": str(cl.get("name") or cid),
+                            "connected": is_conn,
+                            "live": sess_cnt > 0,
+                            "sessions": sess_cnt,
+                        }
+                    )
+            extra_live = sum(cnt for cid, cnt in live_by_client.items() if cid not in seen_live)
+            if extra_live > 0:
+                ag_clients.append(
+                    {
+                        "id": "other",
+                        "name": "其他 MCP 客户端",
+                        "connected": True,
+                        "live": True,
+                        "sessions": extra_live,
+                    }
+                )
+            ag_clients.sort(key=lambda c: (not c["live"], c["name"]))
+            agents_summary = {
+                "binary_ready": bool(ag_st.get("binary_ready", True)),
+                "connected_count": int(ag_st.get("connected_count") or 0),
+                "installed_count": int(ag_st.get("installed_count") or 0),
+                "live_session_count": live_total,
+                "clients": ag_clients,
+                "shareable_memories": int(vis.get("memories_shareable") or 0),
+                "shareable_decisions": int(vis.get("decisions_shareable") or 0),
+            }
+        except Exception:
+            pass
+
         return {
             "ok": True,
             "now_ms": now,
@@ -942,6 +1064,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 "last_t_start": plugin_last,
                 "daemons": plugin_daemons,
             },
+            "agents": agents_summary,
             "recent": recent_items,
         }
 

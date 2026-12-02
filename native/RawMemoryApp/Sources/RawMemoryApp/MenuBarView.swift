@@ -109,10 +109,22 @@ struct MenuBarView: View {
     private var overallStatusColor: Color {
         if !state.engineOnline { return palette.danger }
         if state.isPrivacyPaused { return palette.amber }
-        if stoppedDaemonsCount > 0 || (state.isAppOwnedEngine && !state.collectorProcessRunning) {
+        if (state.pulse.loaded && !state.pulse.agents.binaryReady)
+            || stoppedDaemonsCount > 0
+            || (state.isAppOwnedEngine && !state.collectorProcessRunning)
+        {
             return palette.amber
         }
         return palette.emerald
+    }
+
+    private var agentSummaryBadge: (text: String, color: Color) {
+        let ag = state.pulse.agents
+        if !state.engineOnline { return ("离线", palette.danger) }
+        if state.pulse.loaded && !ag.binaryReady { return ("二进制异常", palette.danger) }
+        if ag.liveSessionCount > 0 { return ("\(ag.liveSessionCount) 会话在线", palette.emerald) }
+        if ag.connectedCount > 0 { return ("\(ag.connectedCount) 已接入", palette.emerald) }
+        return ("未接入", palette.inkMuted)
     }
 
     private var headerSubtitle: String {
@@ -353,7 +365,125 @@ struct MenuBarView: View {
             )
             .shadow(color: Color.black.opacity(palette.isDark ? 0 : 0.035), radius: 2, y: 1)
 
-            // 4. Live Proof-of-Life Tape (Recent 3 Captured Items + 1-Click Privacy Lock)
+            // 4. Agent MCP Connection Health Card
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Text("Agent 连接")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(palette.inkSecondary)
+                    Text("MCP")
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.inkMuted)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(palette.surfaceSubtle, in: Capsule())
+
+                    Spacer()
+
+                    let agBadge = agentSummaryBadge
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(agBadge.color)
+                            .frame(width: 5, height: 5)
+                        Text(agBadge.text)
+                            .font(.system(size: 10, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(agBadge.color)
+                    }
+
+                    Button {
+                        state.runAgentHandshakeTest()
+                    } label: {
+                        Text(state.isTestingMCP ? "探测中…" : "测握手")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(palette.accent.opacity(0.11), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(state.isTestingMCP || !state.engineOnline)
+                    .opacity(!state.engineOnline ? 0.45 : 1.0)
+                }
+                .padding(.horizontal, 11)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
+
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(height: 0.5)
+
+                let ag = state.pulse.agents
+                if state.pulse.loaded && !ag.binaryReady {
+                    AgentEmptyStatusRow(
+                        dotColor: palette.danger,
+                        text: "MCP 二进制未就绪，请检查本地 runtime",
+                        cta: "修复",
+                        palette: palette
+                    ) {
+                        openWorkbench(route: "agents")
+                    }
+                } else if ag.clients.isEmpty {
+                    AgentEmptyStatusRow(
+                        dotColor: palette.inkMuted,
+                        text: ag.installedCount > 0
+                            ? "发现 \(ag.installedCount) 个本机 AI 客户端可一键接入"
+                            : "暂未检测到已接入的 AI 客户端",
+                        cta: "去接入",
+                        palette: palette
+                    ) {
+                        openWorkbench(route: "agents")
+                    }
+                } else {
+                    ForEach(Array(ag.clients.prefix(4).enumerated()), id: \.element.id) { idx, cl in
+                        AgentClientHealthRow(client: cl, palette: palette) {
+                            openWorkbench(route: "agents")
+                        }
+                        if idx < min(ag.clients.count, 4) - 1 {
+                            Rectangle()
+                                .fill(palette.hairline)
+                                .frame(height: 0.5)
+                                .padding(.leading, 26)
+                        }
+                    }
+                }
+
+                if let testRes = state.lastMCPTest {
+                    Rectangle()
+                        .fill(palette.hairline)
+                        .frame(height: 0.5)
+                    HStack(spacing: 6) {
+                        Image(systemName: testRes.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(testRes.ok ? palette.emerald : palette.danger)
+                        Text(
+                            testRes.ok
+                                ? "MCP 握手通过 · \(testRes.toolCount) 工具 · \(testRes.latencyMs)ms"
+                                : "MCP 握手失败：\(testRes.error.isEmpty ? "请查看工作台" : testRes.error)"
+                        )
+                        .font(.system(size: 10))
+                        .monospacedDigit()
+                        .foregroundStyle(testRes.ok ? palette.emerald : palette.danger)
+                        .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5.5)
+                    .background((testRes.ok ? palette.emerald : palette.danger).opacity(0.07))
+                }
+            }
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(
+                        (state.pulse.loaded && !state.pulse.agents.binaryReady)
+                            ? palette.danger.opacity(0.4)
+                            : palette.hairline,
+                        lineWidth: 0.75
+                    )
+            )
+
+            // 5. Live Proof-of-Life Tape (Recent Captured Items + 1-Click Privacy Lock)
             if !state.pulse.recent.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack {
@@ -430,6 +560,7 @@ struct MenuBarView: View {
                         set: { state.toggleLaunchAtLogin($0) }
                     ))
                     Divider()
+                    Button("接入 Agent (MCP)") { openWorkbench(route: "agents") }
                     Button("连接器市场") { openWorkbench(route: "plugins") }
                     Button("系统权限向导") {
                         openWindow(id: "permissions")
@@ -701,6 +832,87 @@ private struct PluginDaemonHealthRow: View {
         .padding(.horizontal, 11)
         .padding(.vertical, 6.5)
         .background(hovered ? palette.hover : Color.clear)
+        .onHover { hovered = $0 }
+    }
+}
+
+private struct AgentClientHealthRow: View {
+    let client: PulseAgentClient
+    let palette: MenuBarPalette
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(client.live ? palette.emerald : palette.emerald.opacity(0.45))
+                    .frame(width: 6, height: 6)
+
+                Text(client.name)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if client.live {
+                    Text(client.sessions > 1 ? "实时已连 · \(client.sessions) 会话" : "实时已连")
+                        .font(.system(size: 10, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.emerald)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(palette.emerald.opacity(0.12), in: Capsule())
+                } else {
+                    Text("已配置 · 待命")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.inkSecondary)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(hovered ? palette.hover : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+    }
+}
+
+private struct AgentEmptyStatusRow: View {
+    let dotColor: Color
+    let text: String
+    let cta: String
+    let palette: MenuBarPalette
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+                Text(text)
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.inkSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                HStack(spacing: 2) {
+                    Text(cta)
+                        .font(.system(size: 10.5, weight: .medium))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8.5, weight: .semibold))
+                }
+                .foregroundStyle(palette.accent)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(hovered ? palette.hover : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
         .onHover { hovered = $0 }
     }
 }
