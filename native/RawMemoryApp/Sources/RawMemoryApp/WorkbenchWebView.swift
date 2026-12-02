@@ -115,13 +115,15 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         }
 
         @MainActor
-        func navigateToTab(_ tab: String) {
-            guard let webView, isTrustedWorkbenchURL(webView.url),
-                  let data = try? JSONSerialization.data(withJSONObject: [tab]),
+        func navigateToTab(_ route: String) {
+            guard let webView, isTrustedWorkbenchURL(webView.url) else { return }
+            let parts = route.split(separator: "/", maxSplits: 1).map(String.init)
+            let args: [String] = parts.count == 2 ? [parts[0], parts[1]] : [route]
+            guard let data = try? JSONSerialization.data(withJSONObject: args),
                   let arrJson = String(data: data, encoding: .utf8)
             else { return }
             webView.evaluateJavaScript(
-                "window.switchTab && window.switchTab((\(arrJson))[0]);",
+                "window.switchTab && window.switchTab.apply(null, \(arrJson));",
                 completionHandler: nil
             )
         }
