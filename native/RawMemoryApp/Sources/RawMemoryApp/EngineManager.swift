@@ -148,6 +148,9 @@ final class EngineManager {
     let port: Int
     private var workbenchProcess: Process?
     private var collectorProcess: Process?
+    private var collectorIntervalSec: Int = 60
+    private let collectorsLock = NSLock()
+    private var collectorsStartTask: Task<Void, Never>?
     private let session: URLSession
     private var isBootingEngine: Bool = false
     private(set) var hostMode: String = "unknown"
@@ -277,21 +280,61 @@ final class EngineManager {
 
     /// Ensure background core collectors run as a child of RawMemoryApp so macOS TCC permissions
     /// granted to Raw Memory (Full Disk Access, etc.) automatically cover Safari & local collectors.
+    /// Serialized single-flight so concurrent refresh/bootstrap callers can never spawn duplicates.
     func ensureCollectorsRunning() async {
-        if collectorProcess?.isRunning == true {
+        guard let task = acquireOrCreateCollectorsStartTask() else {
             return
         }
-        guard let bin = runtimeBin("raw-collectors") else {
-            return
-        }
-        if await isLaunchAgentLoaded(Self.collectorsAgentLabel) {
-            await bootoutLaunchAgent(Self.collectorsAgentLabel)
-            for _ in 0..<10 {
-                if !(await isLaunchAgentLoaded(Self.collectorsAgentLabel)) { break }
-                try? await Task.sleep(nanoseconds: 150_000_000)
+        await task.value
+    }
+
+    private func acquireOrCreateCollectorsStartTask() -> Task<Void, Never>? {
+        collectorsLock.withLock {
+            if let existing = collectorsStartTask {
+                return existing
             }
+            if collectorProcess?.isRunning == true {
+                return nil
+            }
+            let task = Task { [weak self] in
+                guard let self else { return }
+                defer { self.clearCollectorsStartTask() }
+                guard self.collectorProcess?.isRunning != true,
+                      let bin = self.runtimeBin("raw-collectors")
+                else { return }
+                if await self.isLaunchAgentLoaded(Self.collectorsAgentLabel) {
+                    await self.bootoutLaunchAgent(Self.collectorsAgentLabel)
+                    for _ in 0..<10 {
+                        if !(await self.isLaunchAgentLoaded(Self.collectorsAgentLabel)) { break }
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                    }
+                }
+                if self.collectorProcess?.isRunning != true {
+                    _ = self.spawnOwnedCollectors(bin: bin)
+                }
+            }
+            collectorsStartTask = task
+            return task
         }
-        _ = spawnOwnedCollectors(bin: bin)
+    }
+
+    private func clearCollectorsStartTask() {
+        collectorsLock.withLock {
+            collectorsStartTask = nil
+        }
+    }
+
+    /// Re-apply collector polling interval when macOS Low Power Mode changes.
+    func syncCollectorsPowerMode(lowPowerMode: Bool) async {
+        let targetInterval = lowPowerMode ? 180 : 60
+        guard isAppOwned,
+              let proc = collectorProcess,
+              proc.isRunning,
+              collectorIntervalSec != targetInterval
+        else { return }
+        terminateProcessGracefully(proc)
+        collectorProcess = nil
+        await ensureCollectorsRunning()
     }
 
     func isConnectorEnabled(_ sourceNamespace: String) async -> Bool {
@@ -406,7 +449,8 @@ final class EngineManager {
         let proc = Process()
         proc.executableURL = bin
         proc.currentDirectoryURL = dataDir
-        let intervalSec = ProcessInfo.processInfo.isLowPowerModeEnabled ? "180" : "60"
+        let intervalInt = ProcessInfo.processInfo.isLowPowerModeEnabled ? 180 : 60
+        let intervalSec = String(intervalInt)
         proc.arguments = [
             "--data-dir", dataDir.path,
             "watch",
@@ -423,6 +467,7 @@ final class EngineManager {
         do {
             try proc.run()
             self.collectorProcess = proc
+            self.collectorIntervalSec = intervalInt
             try? outFH?.close()
             try? errFH?.close()
             return true
@@ -713,8 +758,14 @@ final class EngineManager {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         do {
-            let (_, resp) = try await session.data(for: req)
-            return (resp as? HTTPURLResponse)?.statusCode == 200
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return false }
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ok = obj["ok"] as? Bool
+            {
+                return ok
+            }
+            return true
         } catch {
             return false
         }

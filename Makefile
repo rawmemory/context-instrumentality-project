@@ -5,6 +5,7 @@
 
 WORKBENCH_JS := $(wildcard packages/eval/src/context_eval/workbench_assets/*.js)
 SIGN_IDENTITY ?= -
+LOCAL_SIGN_IDENTITY ?= auto
 
 lint:
 	uv run ruff check .
@@ -31,8 +32,13 @@ app:
 	SIGN_IDENTITY="$(SIGN_IDENTITY)" bash native/RawMemoryApp/scripts/build_app.sh
 
 app-install:
-	@SIGN_ID="$(SIGN_IDENTITY)"; \
-	if [ "$$SIGN_ID" = "-" ] || [ -z "$$SIGN_ID" ]; then \
+	@EXPLICIT_ORIGIN="$(origin SIGN_IDENTITY)"; \
+	if [ "$$EXPLICIT_ORIGIN" = "command line" ] || [ "$$EXPLICIT_ORIGIN" = "environment" ] || [ "$$EXPLICIT_ORIGIN" = "environment override" ]; then \
+	  SIGN_ID="$(SIGN_IDENTITY)"; \
+	else \
+	  SIGN_ID="$(LOCAL_SIGN_IDENTITY)"; \
+	fi; \
+	if [ "$$SIGN_ID" = "auto" ]; then \
 	  DEV_ID="$$(security find-identity -v -p codesigning 2>/dev/null | awk '/Developer ID Application:/ {print $$2; exit}')"; \
 	  if [ -z "$$DEV_ID" ]; then \
 	    DEV_ID="$$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:/ {print $$2; exit}')"; \
@@ -40,6 +46,8 @@ app-install:
 	  if [ -n "$$DEV_ID" ]; then \
 	    echo "[app-install] Auto-selected stable signing identity: $$DEV_ID"; \
 	    SIGN_ID="$$DEV_ID"; \
+	  else \
+	    SIGN_ID="-"; \
 	  fi; \
 	fi; \
 	SIGN_IDENTITY="$$SIGN_ID" bash native/RawMemoryApp/scripts/build_app.sh

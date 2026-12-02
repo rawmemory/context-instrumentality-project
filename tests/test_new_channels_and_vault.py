@@ -537,10 +537,16 @@ def test_workbench_channels_and_vault_endpoints(tmp_path: Path) -> None:
     r_dl = client.get(f"/api/vault/attachment/{att_id}")
     assert r_dl.status_code == 200
     assert r_dl.content == b"\xff\xd8\xff\xe0ENCRYPTED_JPEG_TEST_BYTES"
-    assert r_dl.headers["content-type"] == "image/jpeg"
+    assert r_dl.headers["content-type"] == "application/octet-stream"
+    assert "attachment" in r_dl.headers["content-disposition"].lower()
     assert "no-store" in r_dl.headers["cache-control"]
     assert "filename*=UTF-8''" in r_dl.headers["content-disposition"]
     r_dl.headers["content-disposition"].encode("latin-1")
+
+    r_prev = client.get(f"/api/vault/attachment/{att_id}", params={"preview": "true"})
+    assert r_prev.status_code == 200
+    assert r_prev.headers["content-type"] == "image/jpeg"
+    assert "inline" in r_prev.headers["content-disposition"].lower()
 
     # Company record with bank accounts & custom fields + Chinese business license image
     r_co = client.post(

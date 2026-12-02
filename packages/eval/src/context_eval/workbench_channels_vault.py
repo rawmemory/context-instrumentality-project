@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import ctypes
+import errno
 import hashlib
 import inspect
 import json
@@ -704,15 +705,28 @@ class _DarwinLibProcSampler:
             if pid not in self._prev:
                 self._prev[pid] = (t, cpu_ns, max(0.0, float(initial_cpu_pct)))
 
-    def sample(self, pid: int, fallback_cpu_pct: float = 0.0) -> tuple[float, float] | None:
-        """Return (cpu_pct, rss_mb) for `pid`, or None if process is gone/inaccessible."""
+    def sample_status(self, pid: int, fallback_cpu_pct: float = 0.0) -> tuple[str, float, float]:
+        """Return (status, cpu_pct, rss_mb) where status is 'ok', 'inaccessible', or 'dead'."""
         raw = self._raw_read(pid)
         if raw is None:
+            # Distinguish genuinely dead process (ESRCH) from live inaccessible process (EPERM).
+            if pid > 0:
+                try:
+                    os.kill(int(pid), 0)
+                    return "inaccessible", 0.0, 0.0
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    return "inaccessible", 0.0, 0.0
+                except OSError as exc:
+                    if exc.errno == errno.EPERM:
+                        return "inaccessible", 0.0, 0.0
             with self._lock:
                 self._prev.pop(pid, None)
-            return None
+            return "dead", 0.0, 0.0
         cpu_ns, rss_mb = raw
         now_t = time.monotonic()
+        max_cpu_pct = float(max(os.cpu_count() or 8, 8) * 100)
         with self._lock:
             prev = self._prev.get(pid)
             if prev is None:
@@ -722,7 +736,7 @@ class _DarwinLibProcSampler:
                 prev_t, prev_ns, prev_pct = prev
                 dt = now_t - prev_t
                 if dt >= 0.4 and cpu_ns >= prev_ns:
-                    pct = max(0.0, min(800.0, ((cpu_ns - prev_ns) / (dt * 1e9)) * 100.0))
+                    pct = max(0.0, min(max_cpu_pct, ((cpu_ns - prev_ns) / (dt * 1e9)) * 100.0))
                     self._prev[pid] = (now_t, cpu_ns, pct)
                 elif cpu_ns < prev_ns:
                     # PID reused by OS
@@ -734,6 +748,13 @@ class _DarwinLibProcSampler:
                 cutoff = now_t - 300.0
                 for k in [k for k, v in self._prev.items() if v[0] < cutoff]:
                     self._prev.pop(k, None)
+        return "ok", pct, rss_mb
+
+    def sample(self, pid: int, fallback_cpu_pct: float = 0.0) -> tuple[float, float] | None:
+        """Return (cpu_pct, rss_mb) for `pid`, or None if process is gone/inaccessible."""
+        status, pct, rss_mb = self.sample_status(pid, fallback_cpu_pct=fallback_cpu_pct)
+        if status != "ok":
+            return None
         return pct, rss_mb
 
 
@@ -759,30 +780,35 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     # In-memory-only unlock state; NEVER persisted to disk
     session_state: dict[str, str | None] = {"passphrase": None}
     doctors_cache: dict[str, Any] = {
-        "ts": 0.0,
         "data": None,
         "lock": threading.Lock(),
         "inflight": set(),
         "latest": {},
+        "key_ts": {},
+        "key_gen": {},
     }
     disk_cache: dict[str, Any] = {
         "ts": 0.0,
-        "data": None,
+        "non_db": None,  # (core_non_db_b, models_b, inbox_b, other_b)
         "lock": threading.Lock(),
         "scanning": False,
     }
-    ro_db: dict[str, Any] = {
+    # Separate persistent read-only SQLite pools so slow /api/channels/status NEVER blocks /api/menubar/pulse
+    pulse_ro_db: dict[str, Any] = {
         "lock": threading.Lock(),
         "conn": None,
         "inode": None,
+        "cache_key": None,
+        "cache_data": None,
     }
-    pulse_db_cache: dict[str, Any] = {
-        "key": None,
-        "data": None,
-    }
-    channels_db_cache: dict[str, Any] = {
-        "key": None,
-        "data": None,
+    channels_ro_db: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "state_lock": threading.Lock(),
+        "conn": None,
+        "inode": None,
+        "cache_key": None,
+        "cache_data": None,
+        "recomputing": False,
     }
     plugin_meta_cache: dict[str, Any] = {
         "lock": threading.Lock(),
@@ -794,11 +820,15 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     agents_status_cache: dict[str, Any] = {
         "lock": threading.Lock(),
         "ts": 0.0,
+        "gen": 0,
+        "refreshing": False,
         "data": None,
     }
     proc_topo_cache: dict[str, Any] = {
         "lock": threading.Lock(),
         "ts": 0.0,
+        "gen": 0,
+        "refreshing": False,
         "core_pids": set(),
         "mcp_by_client": {},  # client_id -> list[int]
         "plugin_pids": {},  # plugin_id -> set[int]
@@ -809,32 +839,51 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     def _invalidate_agents_cache() -> None:
         with agents_status_cache["lock"]:
             agents_status_cache["ts"] = 0.0
+            agents_status_cache["gen"] = int(agents_status_cache["gen"]) + 1
+
+    def _invalidate_proc_topo_cache() -> None:
+        with proc_topo_cache["lock"]:
+            proc_topo_cache["ts"] = 0.0
+            proc_topo_cache["gen"] = int(proc_topo_cache["gen"]) + 1
 
     def _invalidate_plugin_caches(*, invalidate_procs: bool = False) -> None:
         with plugin_meta_cache["lock"]:
             plugin_meta_cache["key"] = None
         if invalidate_procs:
-            with proc_topo_cache["lock"]:
-                proc_topo_cache["ts"] = 0.0
+            _invalidate_proc_topo_cache()
 
-    def _get_ro_conn_locked(db_path: Path) -> tuple[sqlite3.Connection | None, tuple[int, int, int] | None]:
-        """Return (persistent read-only connection, (dev, ino, data_version)). Caller MUST hold ro_db['lock']."""
+    def _invalidate_doctors(*keys: str) -> None:
+        with doctors_cache["lock"]:
+            targets = list(keys) if keys else ["browser", "window", "chat", "clipcontext", "audio", "ai_chat"]
+            for k in targets:
+                doctors_cache["key_ts"][k] = 0.0
+                doctors_cache["key_gen"][k] = int(doctors_cache["key_gen"].get(k, 0)) + 1
+
+    def _get_ro_conn_locked(
+        ro_slot: dict[str, Any],
+        db_path: Path,
+    ) -> tuple[sqlite3.Connection | None, tuple[int, int, int] | None]:
+        """Return (persistent read-only connection, (dev, ino, data_version)). Caller MUST hold ro_slot['lock']."""
         try:
             st = db_path.stat()
             inode = (int(st.st_dev), int(st.st_ino))
         except OSError:
-            if ro_db["conn"] is not None:
+            if ro_slot["conn"] is not None:
                 with contextlib.suppress(Exception):
-                    ro_db["conn"].close()
-                ro_db["conn"] = None
-                ro_db["inode"] = None
+                    ro_slot["conn"].close()
+                ro_slot["conn"] = None
+                ro_slot["inode"] = None
+                ro_slot["cache_key"] = None
+                ro_slot["cache_data"] = None
             return None, None
 
-        conn: sqlite3.Connection | None = ro_db["conn"]
-        if conn is None or ro_db["inode"] != inode:
+        conn: sqlite3.Connection | None = ro_slot["conn"]
+        if conn is None or ro_slot["inode"] != inode:
             if conn is not None:
                 with contextlib.suppress(Exception):
                     conn.close()
+            ro_slot["cache_key"] = None
+            ro_slot["cache_data"] = None
             try:
                 conn = sqlite3.connect(
                     f"file:{db_path}?mode=ro",
@@ -846,11 +895,11 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA query_only = ON")
                 conn.execute("PRAGMA busy_timeout = 2000")
-                ro_db["conn"] = conn
-                ro_db["inode"] = inode
+                ro_slot["conn"] = conn
+                ro_slot["inode"] = inode
             except sqlite3.Error:
-                ro_db["conn"] = None
-                ro_db["inode"] = None
+                ro_slot["conn"] = None
+                ro_slot["inode"] = None
                 return None, None
 
         try:
@@ -860,14 +909,16 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         except sqlite3.Error:
             with contextlib.suppress(Exception):
                 conn.close()
-            ro_db["conn"] = None
-            ro_db["inode"] = None
+            ro_slot["conn"] = None
+            ro_slot["inode"] = None
+            ro_slot["cache_key"] = None
+            ro_slot["cache_data"] = None
             return None, None
 
     def _get_plugin_meta_cached() -> tuple[dict[str, str], int, list[dict[str, str]]]:
-        """Return (source_label_map, enabled_count, daemon_specs) cached by plugins dir + state mtime."""
+        """Return (source_label_map, enabled_count, daemon_specs) cached by plugins dir, state_path, and manifest mtimes."""
         pdir = plugin_mgr.plugins_dir
-        state_file = root / "plugins_state.json"
+        state_file = plugin_mgr.state_path
         try:
             dir_sig = pdir.stat().st_mtime_ns if pdir.is_dir() else 0
         except OSError:
@@ -876,7 +927,17 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             st_sig = state_file.stat().st_mtime_ns if state_file.is_file() else 0
         except OSError:
             st_sig = 0
-        key = (dir_sig, st_sig)
+        manifest_sigs: list[tuple[str, int]] = []
+        if pdir.is_dir():
+            with contextlib.suppress(OSError):
+                for entry in sorted(pdir.iterdir()):
+                    if not entry.is_dir():
+                        continue
+                    mp = entry / "manifest.json"
+                    with contextlib.suppress(OSError):
+                        if mp.is_file():
+                            manifest_sigs.append((entry.name, int(mp.stat().st_mtime_ns)))
+        key = (dir_sig, st_sig, tuple(manifest_sigs))
         with plugin_meta_cache["lock"]:
             if plugin_meta_cache["key"] == key:
                 return (
@@ -916,22 +977,55 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             plugin_meta_cache["daemon_specs"] = daemon_specs
         return dict(labels), enabled_cnt, list(daemon_specs)
 
-    def _get_agents_status_cached(*, allow_stale: bool = False) -> dict[str, Any] | None:
-        now_t = time.monotonic()
-        with agents_status_cache["lock"]:
-            cached = agents_status_cache["data"]
-            age = now_t - float(agents_status_cache["ts"])
-            if cached is not None and (age < 30.0 or (allow_stale and age < 300.0)):
-                return cached
+    def _refresh_agents_status_bg(start_gen: int) -> None:
         try:
             fresh = _call_compat(get_agents_connect_status, root, store=store)
             if isinstance(fresh, dict):
                 with agents_status_cache["lock"]:
-                    agents_status_cache["data"] = fresh
-                    agents_status_cache["ts"] = time.monotonic()
-                return fresh
+                    if int(agents_status_cache["gen"]) == start_gen:
+                        agents_status_cache["data"] = fresh
+                        agents_status_cache["ts"] = time.monotonic()
         except Exception:
             pass
+        finally:
+            with agents_status_cache["lock"]:
+                agents_status_cache["refreshing"] = False
+
+    def _get_agents_status_cached(*, non_blocking: bool = False) -> dict[str, Any] | None:
+        now_t = time.monotonic()
+        with agents_status_cache["lock"]:
+            cached = agents_status_cache["data"]
+            age = now_t - float(agents_status_cache["ts"])
+            if cached is not None and age < 30.0:
+                return cached
+            start_gen = int(agents_status_cache["gen"])
+            if non_blocking:
+                if not agents_status_cache["refreshing"]:
+                    agents_status_cache["refreshing"] = True
+                    threading.Thread(
+                        target=_refresh_agents_status_bg,
+                        args=(start_gen,),
+                        name="agents-status-refresh",
+                        daemon=True,
+                    ).start()
+                return cached
+            if agents_status_cache["refreshing"] and cached is not None:
+                return cached
+            agents_status_cache["refreshing"] = True
+
+        try:
+            fresh = _call_compat(get_agents_connect_status, root, store=store)
+            if isinstance(fresh, dict):
+                with agents_status_cache["lock"]:
+                    if int(agents_status_cache["gen"]) == start_gen:
+                        agents_status_cache["data"] = fresh
+                        agents_status_cache["ts"] = time.monotonic()
+                    return fresh
+        except Exception:
+            pass
+        finally:
+            with agents_status_cache["lock"]:
+                agents_status_cache["refreshing"] = False
         return cached
 
     def _dir_bytes(path: Path) -> int:
@@ -962,22 +1056,47 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         return total
 
     def _get_disk_usage(*, allow_scan: bool = True) -> dict[str, float]:
-        """Return live SQLite size (<0.1ms) + 5-minute cached directory breakdown without blocking."""
+        """Return consistent live SQLite size (<0.1ms) + 5-minute cached non-DB directory breakdown."""
         db_bytes = 0
         for fname in ("hub.sqlite3", "hub.sqlite3-wal", "hub.sqlite3-shm"):
             p = root / fname
             with contextlib.suppress(OSError):
                 if p.is_file():
                     db_bytes += int(p.stat().st_size)
-        db_mb = round(db_bytes / (1024 * 1024), 1)
 
-        def _compute_breakdown() -> dict[str, float]:
-            core_b = db_bytes + sum(
+        def _format_usage(non_db: tuple[int, int, int, int]) -> dict[str, float]:
+            core_non_db_b, models_b, inbox_b, other_b = non_db
+            core_b = db_bytes + core_non_db_b
+            tot_b = core_b + models_b + inbox_b + other_b
+            return {
+                "db_mb": round(db_bytes / (1024 * 1024), 1),
+                "core_mb": round(core_b / (1024 * 1024), 1),
+                "models_mb": round(models_b / (1024 * 1024), 1),
+                "inbox_mb": round(inbox_b / (1024 * 1024), 1),
+                "other_mb": round(other_b / (1024 * 1024), 1),
+                "total_mb": round(tot_b / (1024 * 1024), 1),
+            }
+
+        def _compute_non_db_bytes() -> tuple[int, int, int, int]:
+            core_non_db_b = sum(
                 _dir_bytes(root / d) for d in ("blobs", "raw", "vault", "runtime", "logs", "plugins", "plugin_configs")
             )
             models_b = _dir_bytes(root / "models")
             inbox_b = _dir_bytes(root / "inbox")
-            known = {"hub.sqlite3", "hub.sqlite3-wal", "hub.sqlite3-shm", "blobs", "raw", "vault", "runtime", "logs", "plugins", "plugin_configs", "models", "inbox"}
+            known = {
+                "hub.sqlite3",
+                "hub.sqlite3-wal",
+                "hub.sqlite3-shm",
+                "blobs",
+                "raw",
+                "vault",
+                "runtime",
+                "logs",
+                "plugins",
+                "plugin_configs",
+                "models",
+                "inbox",
+            }
             other_b = 0
             try:
                 with os.scandir(root) as it:
@@ -987,34 +1106,26 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                         other_b += _dir_bytes(Path(entry.path))
             except OSError:
                 pass
-            tot_b = core_b + models_b + inbox_b + other_b
-            return {
-                "db_mb": db_mb,
-                "core_mb": round(core_b / (1024 * 1024), 1),
-                "models_mb": round(models_b / (1024 * 1024), 1),
-                "inbox_mb": round(inbox_b / (1024 * 1024), 1),
-                "other_mb": round(other_b / (1024 * 1024), 1),
-                "total_mb": round(tot_b / (1024 * 1024), 1),
-            }
+            return core_non_db_b, models_b, inbox_b, other_b
 
         now_t = time.monotonic()
         wait_ev: threading.Event | None = None
         with disk_cache["lock"]:
-            cached = disk_cache["data"]
-            fresh = cached is not None and (now_t - float(disk_cache["ts"])) < 300.0
-            if fresh or (not allow_scan and cached is not None):
-                return {**cached, "db_mb": db_mb}
+            cached_non_db = disk_cache["non_db"]
+            fresh = cached_non_db is not None and (now_t - float(disk_cache["ts"])) < 300.0
+            if fresh or (not allow_scan and cached_non_db is not None):
+                return _format_usage(cached_non_db)
             if allow_scan and not disk_cache["scanning"]:
                 disk_cache["scanning"] = True
                 ev = threading.Event()
-                if cached is None:
+                if cached_non_db is None:
                     wait_ev = ev
 
                 def _bg_scan(done_ev: threading.Event = ev) -> None:
                     try:
-                        res = _compute_breakdown()
+                        res = _compute_non_db_bytes()
                         with disk_cache["lock"]:
-                            disk_cache["data"] = res
+                            disk_cache["non_db"] = res
                             disk_cache["ts"] = time.monotonic()
                     finally:
                         with disk_cache["lock"]:
@@ -1026,33 +1137,19 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         if wait_ev is not None:
             wait_ev.wait(timeout=0.35)
             with disk_cache["lock"]:
-                if disk_cache["data"] is not None:
-                    return {**disk_cache["data"], "db_mb": db_mb}
+                if disk_cache["non_db"] is not None:
+                    return _format_usage(disk_cache["non_db"])
 
-        if cached is not None:
-            return {**cached, "db_mb": db_mb}
-        return {
-            "db_mb": db_mb,
-            "core_mb": db_mb,
-            "models_mb": 0.0,
-            "inbox_mb": 0.0,
-            "other_mb": 0.0,
-            "total_mb": db_mb,
-        }
+        if cached_non_db is not None:
+            return _format_usage(cached_non_db)
+        return _format_usage((0, 0, 0, 0))
 
     def _get_doctors(*, force_refresh: bool = False) -> dict[str, Any]:
-        """Run collector doctor checks with 60s TTL + stale-while-revalidate and strict 2.0s deadline.
+        """Run collector doctor checks with per-key 60s TTL, incremental publish, and strict 2.0s deadline.
 
-        macOS TCC folder prompts can block `os.scandir`/`open` inside the kernel indefinitely when
-        running as a child of an ad-hoc-signed app bundle. Using daemon threads + per-key single-flight
-        tracking guarantees `/api/channels/status` NEVER hangs while still refreshing results as soon as
-        the OS unblocks.
+        Each collector publishes independently upon completion so a single TCC-blocked collector
+        NEVER freezes the other 5 collectors or forces repeated re-runs of already-fresh checks.
         """
-        now_t = time.monotonic()
-        cached_data = doctors_cache["data"]
-        if not force_refresh and cached_data is not None and (now_t - float(doctors_cache["ts"])) < 60.0:
-            return cached_data
-
         tasks: dict[str, Any] = {
             "browser": lambda: BrowserHistoryCollector(data_dir=root).doctor(),
             "window": lambda: WindowFocusCollector().doctor(),
@@ -1061,45 +1158,62 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "audio": lambda: AudioCollector().doctor(),
             "ai_chat": lambda: AIChatCollector().doctor(),
         }
+
+        def _build_snapshot_locked() -> dict[str, Any]:
+            return {
+                tk: doctors_cache["latest"].get(
+                    tk,
+                    {
+                        "available": False,
+                        "pending_permission": True,
+                        "note": "诊断等待系统目录授权或超时，已自动跳过阻塞",
+                    },
+                )
+                for tk in tasks
+            }
+
+        now_t = time.monotonic()
+        with doctors_cache["lock"]:
+            cached_data = doctors_cache["data"]
+            stale_keys = [
+                k
+                for k in tasks
+                if force_refresh or (now_t - float(doctors_cache["key_ts"].get(k, 0.0))) >= 60.0
+            ]
+            if not stale_keys and cached_data is not None:
+                return dict(cached_data)
+
         done_events: dict[str, threading.Event] = {}
 
-        def _worker(key: str, fn: Any, ev: threading.Event) -> None:
+        def _worker(key: str, fn: Any, start_gen: int, ev: threading.Event) -> None:
             try:
                 out = fn()
                 val = out if isinstance(out, dict) else {}
             except Exception as exc:  # noqa: BLE001
                 val = {"error": str(exc)}
             with doctors_cache["lock"]:
-                doctors_cache["latest"][key] = val
                 doctors_cache["inflight"].discard(key)
-                if not doctors_cache["inflight"]:
-                    doctors_cache["data"] = {
-                        tk: doctors_cache["latest"].get(
-                            tk,
-                            {
-                                "available": False,
-                                "pending_permission": True,
-                                "note": "诊断等待系统目录授权或超时，已自动跳过阻塞",
-                            },
-                        )
-                        for tk in tasks
-                    }
-                    doctors_cache["ts"] = time.monotonic()
+                if int(doctors_cache["key_gen"].get(key, 0)) == start_gen:
+                    doctors_cache["latest"][key] = val
+                    doctors_cache["key_ts"][key] = time.monotonic()
+                    doctors_cache["data"] = _build_snapshot_locked()
             ev.set()
 
-        for k, fn in tasks.items():
+        for k in stale_keys:
+            fn = tasks[k]
             with doctors_cache["lock"]:
                 if k in doctors_cache["inflight"]:
                     continue
                 doctors_cache["inflight"].add(k)
+                start_gen = int(doctors_cache["key_gen"].get(k, 0))
             ev = threading.Event()
             done_events[k] = ev
-            t = threading.Thread(target=_worker, args=(k, fn, ev), name=f"doctor-{k}", daemon=True)
+            t = threading.Thread(target=_worker, args=(k, fn, start_gen, ev), name=f"doctor-{k}", daemon=True)
             t.start()
 
-        # Stale-while-revalidate: return cached snapshot in 0ms while refresh finishes in background.
+        # Stale-while-revalidate: return cached snapshot immediately while stale keys refresh in background.
         if not force_refresh and cached_data is not None:
-            return cached_data
+            return dict(cached_data)
 
         deadline = time.monotonic() + 2.0
         for ev in done_events.values():
@@ -1107,20 +1221,10 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             if rem > 0:
                 ev.wait(timeout=rem)
 
-        res: dict[str, Any] = {}
         with doctors_cache["lock"]:
-            for k in tasks:
-                if k in doctors_cache["latest"]:
-                    res[k] = doctors_cache["latest"][k]
-                else:
-                    res[k] = {
-                        "available": False,
-                        "pending_permission": True,
-                        "note": "诊断等待系统目录授权或超时，已自动跳过阻塞",
-                    }
-        doctors_cache["ts"] = time.monotonic()
-        doctors_cache["data"] = res
-        return res
+            res = _build_snapshot_locked()
+            doctors_cache["data"] = res
+            return dict(res)
 
     _VAULT_IDLE_TIMEOUT_SEC = 1800.0
     _SAFE_PREVIEW_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"})
@@ -1246,11 +1350,11 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         mv3_connected = False
         recent_items: list[dict[str, Any]] = []
 
-        with ro_db["lock"]:
-            conn, db_sig = _get_ro_conn_locked(db_path)
+        with pulse_ro_db["lock"]:
+            conn, db_sig = _get_ro_conn_locked(pulse_ro_db, db_path)
             if conn is not None and db_sig is not None:
                 cache_key = (db_sig, day_key)
-                cached_db = pulse_db_cache["data"] if pulse_db_cache["key"] == cache_key else None
+                cached_db = pulse_ro_db["cache_data"] if pulse_ro_db["cache_key"] == cache_key else None
                 if cached_db is not None and (is_lite or cached_db.get("recent_loaded")):
                     today_by_src = cached_db["today_by_src"]
                     last_by_src = cached_db["last_by_src"]
@@ -1258,57 +1362,71 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                     mv3_connected = bool(cached_db["mv3_connected"])
                     raw_rec_rows = cached_db.get("recent_raw") or []
                 else:
-                    if cached_db is not None:
-                        today_by_src = cached_db["today_by_src"]
-                        last_by_src = cached_db["last_by_src"]
-                        total_by_src = cached_db["total_by_src"]
-                        mv3_connected = bool(cached_db["mv3_connected"])
-                    else:
-                        for r in conn.execute(
-                            """SELECT source, COUNT(*) AS cnt, MAX(t_start) AS last_ts
-                               FROM raw_events WHERE deleted = 0
-                               GROUP BY source"""
-                        ).fetchall():
-                            src = str(r["source"] or "")
-                            total_by_src[src] = int(r["cnt"] or 0)
-                            last_by_src[src] = int(r["last_ts"] or 0)
+                    # Short read transaction guarantees all SELECTs observe one atomic SQLite snapshot.
+                    snap_sig = db_sig
+                    in_tx = False
+                    try:
+                        conn.execute("BEGIN")
+                        in_tx = True
+                        dv_snap_row = conn.execute("PRAGMA data_version").fetchone()
+                        if dv_snap_row:
+                            snap_sig = (db_sig[0], db_sig[1], int(dv_snap_row[0]))
 
-                        for r in conn.execute(
-                            """SELECT source, COUNT(*) AS cnt
-                               FROM raw_events WHERE deleted = 0 AND t_start >= ?
-                               GROUP BY source""",
-                            (start_of_today_ms,),
-                        ).fetchall():
-                            today_by_src[str(r["source"] or "")] = int(r["cnt"] or 0)
-
-                        mv3_row = conn.execute(
-                            "SELECT 1 FROM raw_events WHERE deleted = 0 AND source = 'browser' AND connector = 'browser-mv3' LIMIT 1"
-                        ).fetchone()
-                        mv3_connected = mv3_row is not None
-
-                    raw_rec_rows = []
-                    recent_loaded = False
-                    if not is_lite:
-                        raw_rec_rows = [
-                            (
-                                str(rr["id"]),
-                                str(rr["source"] or ""),
-                                str(rr["kind"] or ""),
-                                str(rr["title"] or "").strip(),
-                                str(rr["privacy_tier"] or "local_only"),
-                                int(rr["t_start"] or 0),
-                            )
-                            for rr in conn.execute(
-                                """SELECT id, source, kind, title, privacy_tier, t_start
+                        if cached_db is not None and snap_sig == db_sig:
+                            today_by_src = cached_db["today_by_src"]
+                            last_by_src = cached_db["last_by_src"]
+                            total_by_src = cached_db["total_by_src"]
+                            mv3_connected = bool(cached_db["mv3_connected"])
+                        else:
+                            for r in conn.execute(
+                                """SELECT source, COUNT(*) AS cnt, MAX(t_start) AS last_ts
                                    FROM raw_events WHERE deleted = 0
-                                   ORDER BY t_start DESC
-                                   LIMIT 8"""
-                            ).fetchall()
-                        ]
-                        recent_loaded = True
+                                   GROUP BY source"""
+                            ).fetchall():
+                                src = str(r["source"] or "")
+                                total_by_src[src] = int(r["cnt"] or 0)
+                                last_by_src[src] = int(r["last_ts"] or 0)
 
-                    pulse_db_cache["key"] = cache_key
-                    pulse_db_cache["data"] = {
+                            for r in conn.execute(
+                                """SELECT source, COUNT(*) AS cnt
+                                   FROM raw_events WHERE deleted = 0 AND t_start >= ?
+                                   GROUP BY source""",
+                                (start_of_today_ms,),
+                            ).fetchall():
+                                today_by_src[str(r["source"] or "")] = int(r["cnt"] or 0)
+
+                            mv3_row = conn.execute(
+                                "SELECT 1 FROM raw_events WHERE deleted = 0 AND source = 'browser' AND connector = 'browser-mv3' LIMIT 1"
+                            ).fetchone()
+                            mv3_connected = mv3_row is not None
+
+                        raw_rec_rows = []
+                        recent_loaded = False
+                        if not is_lite:
+                            raw_rec_rows = [
+                                (
+                                    str(rr["id"]),
+                                    str(rr["source"] or ""),
+                                    str(rr["kind"] or ""),
+                                    str(rr["title"] or "").strip(),
+                                    str(rr["privacy_tier"] or "local_only"),
+                                    int(rr["t_start"] or 0),
+                                )
+                                for rr in conn.execute(
+                                    """SELECT id, source, kind, title, privacy_tier, t_start
+                                       FROM raw_events WHERE deleted = 0
+                                       ORDER BY t_start DESC
+                                       LIMIT 8"""
+                                ).fetchall()
+                            ]
+                            recent_loaded = True
+                    finally:
+                        if in_tx:
+                            with contextlib.suppress(sqlite3.Error):
+                                conn.execute("COMMIT")
+
+                    pulse_ro_db["cache_key"] = (snap_sig, day_key)
+                    pulse_ro_db["cache_data"] = {
                         "today_by_src": today_by_src,
                         "last_by_src": last_by_src,
                         "total_by_src": total_by_src,
@@ -1340,17 +1458,17 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                             }
                         )
 
-        # Lightweight plugin daemon status check (manifests cached by mtime; only pidfile + os.kill(pid, 0))
+        # Side-effect-free, zero-fork daemon liveness probe (never runs `ps` or unlinks PID files)
         plugin_daemons: list[dict[str, Any]] = []
         for spec in daemon_specs:
-            ds = plugin_mgr.daemon_status(spec["id"])
+            dpid, dalive = plugin_mgr.read_daemon_pid_fast(spec["id"])
             plugin_daemons.append(
                 {
                     "id": spec["id"],
                     "name": spec["name"],
                     "source": spec["source"],
-                    "running": bool(ds.get("running")),
-                    "pid": ds.get("pid"),
+                    "running": dalive,
+                    "pid": dpid,
                     "today": today_by_src.get(spec["source"], 0),
                     "last_t_start": last_by_src.get(spec["source"], 0),
                 }
@@ -1417,8 +1535,10 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             pid_to_ppid: dict[int, int] = {}
             mcp_pids: list[int] = []
             self_pid = os.getpid()
-            plugins_dir_low = str(plugin_mgr.plugins_dir).lower()
-            root_low = str(root).lower()
+            parent_pid = os.getppid()
+            plugins_dir_low = str(plugin_mgr.plugins_dir).lower().rstrip("/")
+            root_low = str(root).lower().rstrip("/")
+            is_native_host = os.environ.get("RAW_MEMORY_NATIVE_HOST") == "1"
 
             for raw_ln in (proc.stdout or "").splitlines():
                 parts = raw_ln.strip().split(None, 4)
@@ -1441,10 +1561,12 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                     core_pids.add(p)
                 elif (
                     p == self_pid
-                    or "rawmemoryapp" in low
-                    or ("raw-memory-eval" in low and "workbench" in low)
-                    or ("raw-collectors" in low and "watch" in low)
-                    or ("context-collectors" in low and "watch" in low)
+                    or (is_native_host and p == parent_pid and "rawmemoryapp" in low)
+                    or (
+                        ("raw-collectors" in low or "context-collectors" in low)
+                        and "watch" in low
+                        and (root_low in low or (is_native_host and pp == parent_pid))
+                    )
                 ):
                     core_pids.add(p)
 
@@ -1476,19 +1598,23 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                     cur = pid_to_ppid.get(cur, 0)
                 mcp_by_client.setdefault(matched, []).append(mp)
 
+            # Mutually exclusive plugin PID attribution with strict path-boundary matching
+            claimed_plugin_pids: set[int] = set()
             for d in plugin_daemons:
                 did = str(d.get("id") or "")
+                did_low = did.lower()
                 dpid = d.get("pid")
                 matched_pids: set[int] = set()
-                if isinstance(dpid, int) and dpid in pid_to_stats:
+                if isinstance(dpid, int) and dpid in pid_to_stats and dpid not in core_pids and dpid not in claimed_plugin_pids:
                     matched_pids.add(dpid)
-                p_marker = f"{plugins_dir_low}/{did.lower()}"
+                p_prefix = f"{plugins_dir_low}/{did_low}/"
                 for p, cmd_s in pid_to_cmd.items():
-                    if p in core_pids:
+                    if p in core_pids or p in claimed_plugin_pids:
                         continue
                     low = cmd_s.lower()
-                    if p_marker in low or (root_low in low and did.lower() in low):
+                    if p_prefix in low:
                         matched_pids.add(p)
+                claimed_plugin_pids.update(matched_pids)
                 plugin_pids[did] = matched_pids
 
             if libproc_sampler.available:
@@ -1503,7 +1629,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             return core_pids, mcp_by_client, plugin_pids, pid_to_stats
 
         def _sample_processes() -> tuple[int, dict[str, int], dict[str, Any]]:
-            """Zero-fork Darwin libproc sampling over cached PID topology (rare `ps` discovery pass)."""
+            """Zero-fork Darwin libproc sampling over cached PID topology (single-flight rare `ps` discovery)."""
             empty_res: dict[str, Any] = {
                 "level": "normal",
                 "warning": "",
@@ -1520,21 +1646,32 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
 
             now_t = time.monotonic()
             topo_ttl = (120.0 if is_lite else 15.0) if libproc_sampler.available else (30.0 if is_lite else 5.0)
+            do_topo = False
+            start_gen = 0
             with proc_topo_cache["lock"]:
-                need_topo = proc_topo_cache["ts"] == 0.0 or (now_t - float(proc_topo_cache["ts"])) >= topo_ttl
+                expired = proc_topo_cache["ts"] == 0.0 or (now_t - float(proc_topo_cache["ts"])) >= topo_ttl
+                if expired and not proc_topo_cache["refreshing"]:
+                    proc_topo_cache["refreshing"] = True
+                    do_topo = True
+                    start_gen = int(proc_topo_cache["gen"])
                 core_pids = set(proc_topo_cache["core_pids"])
                 mcp_by_client = {k: list(v) for k, v in proc_topo_cache["mcp_by_client"].items()}
                 plugin_pids = {k: set(v) for k, v in proc_topo_cache["plugin_pids"].items()}
                 ps_fallback = dict(proc_topo_cache["ps_fallback"])
 
-            if need_topo:
-                core_pids, mcp_by_client, plugin_pids, ps_fallback = _discover_topology_ps()
-                with proc_topo_cache["lock"]:
-                    proc_topo_cache["ts"] = time.monotonic()
-                    proc_topo_cache["core_pids"] = set(core_pids)
-                    proc_topo_cache["mcp_by_client"] = {k: list(v) for k, v in mcp_by_client.items()}
-                    proc_topo_cache["plugin_pids"] = {k: set(v) for k, v in plugin_pids.items()}
-                    proc_topo_cache["ps_fallback"] = dict(ps_fallback)
+            if do_topo:
+                try:
+                    core_pids, mcp_by_client, plugin_pids, ps_fallback = _discover_topology_ps()
+                    with proc_topo_cache["lock"]:
+                        if int(proc_topo_cache["gen"]) == start_gen:
+                            proc_topo_cache["ts"] = time.monotonic()
+                            proc_topo_cache["core_pids"] = set(core_pids)
+                            proc_topo_cache["mcp_by_client"] = {k: list(v) for k, v in mcp_by_client.items()}
+                            proc_topo_cache["plugin_pids"] = {k: set(v) for k, v in plugin_pids.items()}
+                            proc_topo_cache["ps_fallback"] = dict(ps_fallback)
+                finally:
+                    with proc_topo_cache["lock"]:
+                        proc_topo_cache["refreshing"] = False
 
             # Always include self and any live pidfile daemon PID even before next topology scan
             core_pids.add(os.getpid())
@@ -1554,11 +1691,12 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                     all_pids.update(pset)
                 for p in all_pids:
                     fb_cpu = ps_fallback.get(p, (0.0, 0.0))[0]
-                    st_val = libproc_sampler.sample(p, fallback_cpu_pct=fb_cpu)
-                    if st_val is None:
+                    status, cpu_val, rss_val = libproc_sampler.sample_status(p, fallback_cpu_pct=fb_cpu)
+                    if status == "ok":
+                        pid_to_stats[p] = (cpu_val, rss_val)
+                    elif status == "dead":
                         dead_pids.add(p)
-                    else:
-                        pid_to_stats[p] = st_val
+                    # status == "inaccessible": process is alive (EPERM); keep in topology without dropping MCP liveness
                 if dead_pids:
                     core_pids -= dead_pids
                     for cid in list(mcp_by_client.keys()):
@@ -1661,7 +1799,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         live_total, live_by_client, res_summary = _sample_processes()
         res_summary["disk"] = _get_disk_usage(allow_scan=not is_lite)
 
-        # Cached Agent MCP health summary (30s TTL in full mode; stale cache reused in lite mode)
+        # Cached Agent MCP health summary (30s TTL in full mode; non-blocking in lite mode)
         agents_summary: dict[str, Any] = {
             "binary_ready": True,
             "connected_count": 0,
@@ -1671,7 +1809,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "shareable_memories": 0,
             "shareable_decisions": 0,
         }
-        ag_st = _get_agents_status_cached(allow_stale=is_lite)
+        ag_st = _get_agents_status_cached(non_blocking=is_lite)
         if isinstance(ag_st, dict):
             vis = ag_st.get("visibility") if isinstance(ag_st.get("visibility"), dict) else {}
             ag_clients: list[dict[str, Any]] = []
@@ -1754,33 +1892,67 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     def channels_status(refresh: bool = False) -> dict[str, Any]:
         db_path = root / "hub.sqlite3"
         chat_al = load_chat_allowlist(allowlist_path)
-        try:
-            al_sig = allowlist_path.stat().st_mtime_ns if allowlist_path.is_file() else 0
-        except OSError:
-            al_sig = 0
+        display_map = chat_al.get("session_display_names") or {}
 
         inv: dict[str, dict[str, Any]] = {}
         browser_bk: dict[str, Any] = {"by_kind": {}, "by_connector": {}, "mv3_connected": False}
-        im_sessions: list[dict[str, Any]] = []
-        with ro_db["lock"]:
-            conn, db_sig = _get_ro_conn_locked(db_path)
-            if conn is not None and db_sig is not None:
-                ch_key = (db_sig, al_sig)
-                if not refresh and channels_db_cache["key"] == ch_key and channels_db_cache["data"] is not None:
-                    cached_ch = channels_db_cache["data"]
-                    inv = cached_ch["inv"]
-                    browser_bk = cached_ch["browser_bk"]
-                    im_sessions = cached_ch["im_sessions"]
-                else:
-                    inv = _inventory_by_source(db_path, conn=conn)
-                    browser_bk = _browser_breakdown(db_path, conn=conn)
-                    im_sessions = _list_im_sessions(db_path, allowlist=chat_al, conn=conn)
-                    channels_db_cache["key"] = ch_key
-                    channels_db_cache["data"] = {
-                        "inv": inv,
-                        "browser_bk": browser_bk,
-                        "im_sessions": im_sessions,
-                    }
+        raw_im_sessions: list[dict[str, Any]] = []
+
+        # Single-flight non-blocking fallback when another thread is recomputing heavy IM session aggregation
+        serve_stale_snapshot: dict[str, Any] | None = None
+        if not refresh:
+            with channels_ro_db["state_lock"]:
+                if channels_ro_db["recomputing"] and channels_ro_db["cache_data"] is not None:
+                    serve_stale_snapshot = channels_ro_db["cache_data"]
+
+        if serve_stale_snapshot is not None:
+            inv = serve_stale_snapshot["inv"]
+            browser_bk = serve_stale_snapshot["browser_bk"]
+            raw_im_sessions = serve_stale_snapshot["raw_im_sessions"]
+        else:
+            with channels_ro_db["lock"]:
+                conn, db_sig = _get_ro_conn_locked(channels_ro_db, db_path)
+                if conn is not None and db_sig is not None:
+                    if not refresh and channels_ro_db["cache_key"] == db_sig and channels_ro_db["cache_data"] is not None:
+                        cached_ch = channels_ro_db["cache_data"]
+                        inv = cached_ch["inv"]
+                        browser_bk = cached_ch["browser_bk"]
+                        raw_im_sessions = cached_ch["raw_im_sessions"]
+                    else:
+                        with channels_ro_db["state_lock"]:
+                            channels_ro_db["recomputing"] = True
+                        snap_sig = db_sig
+                        in_tx = False
+                        try:
+                            conn.execute("BEGIN")
+                            in_tx = True
+                            dv_snap_row = conn.execute("PRAGMA data_version").fetchone()
+                            if dv_snap_row:
+                                snap_sig = (db_sig[0], db_sig[1], int(dv_snap_row[0]))
+                            inv = _inventory_by_source(db_path, conn=conn)
+                            browser_bk = _browser_breakdown(db_path, conn=conn)
+                            raw_im_sessions = _list_im_sessions(db_path, allowlist=None, conn=conn)
+                        finally:
+                            if in_tx:
+                                with contextlib.suppress(sqlite3.Error):
+                                    conn.execute("COMMIT")
+                            with channels_ro_db["state_lock"]:
+                                channels_ro_db["recomputing"] = False
+                        channels_ro_db["cache_key"] = snap_sig
+                        channels_ro_db["cache_data"] = {
+                            "inv": inv,
+                            "browser_bk": browser_bk,
+                            "raw_im_sessions": raw_im_sessions,
+                        }
+
+        # Apply live display-name overlay in memory (zero DB re-query on chat rename & zero read/stat race)
+        im_sessions = [
+            {
+                **row,
+                "session_name": str(display_map.get(row["session_id"]) or row["session_name"]),
+            }
+            for row in raw_im_sessions
+        ]
 
         specs = list_channel_specs()
         enriched: list[dict[str, Any]] = []
@@ -1964,6 +2136,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     @router.post("/api/channels/browser/config")
     def browser_save_config(body: BrowserConfigIn) -> dict[str, Any]:
         saved = save_browser_config(browser_cfg_path, body.model_dump())
+        _invalidate_doctors("browser")
         return {"config": saved}
 
     @router.get("/api/channels/browser/recent")
@@ -2105,7 +2278,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         if body.capture_miniprogram_enabled is not None:
             updated_cfg["capture_miniprogram_enabled"] = body.capture_miniprogram_enabled
         saved = save_chat_allowlist(allowlist_path, updated_cfg)
-        doctors_cache["ts"] = 0.0
+        _invalidate_doctors()
         return {"allowlist": saved}
 
     @router.get("/api/channels/chat/session/{session_id:path}/messages")
@@ -2351,6 +2524,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         updated = _apply_session_policy_to_store(
             body.session_id, new_tier, pmap.get(body.session_id), source=body.source
         )
+        _invalidate_doctors("chat")
         return {"allowlist": saved, "updated_messages": updated}
 
     @router.get("/api/channels/chat/sessions/known")
@@ -2398,7 +2572,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             total_updated += _apply_session_policy_to_store(
                 sid, eff_tier, pmap.get(sid), source=body.source
             )
-        doctors_cache["ts"] = 0.0
+        _invalidate_doctors()
         return {
             "ok": True,
             "updated_sessions": len(clean_ids),
@@ -2579,7 +2753,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                     )
                     conn.execute(f"DELETE FROM raw_fts WHERE raw_id IN ({ph})", chunk)
                     deleted_count += len(chunk)
-            doctors_cache["ts"] = 0.0
+            _invalidate_doctors()
 
         return {
             "ok": True,
@@ -4465,8 +4639,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             profile=body.profile,
         )
         _invalidate_agents_cache()
-        with proc_topo_cache["lock"]:
-            proc_topo_cache["ts"] = 0.0
+        _invalidate_proc_topo_cache()
         pack_preview = (
             _call_compat(
                 preview_agent_context_pack,
@@ -4511,7 +4684,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         try:
             raw = base64.b64decode(body.content_b64.encode("ascii"))
             installed = plugin_mgr.install_from_zip_bytes(raw, origin=f"upload:{body.filename}")
-            doctors_cache["ts"] = 0.0
+            _invalidate_doctors()
             _invalidate_plugin_caches(invalidate_procs=True)
             return {"ok": True, "plugin": installed}
         except Exception as exc:
@@ -4521,7 +4694,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     def plugins_install_url(body: PluginUrlInstallIn) -> dict[str, Any]:
         try:
             installed = plugin_mgr.install_from_url(body.url)
-            doctors_cache["ts"] = 0.0
+            _invalidate_doctors()
             _invalidate_plugin_caches(invalidate_procs=True)
             return {"ok": True, "plugin": installed}
         except Exception as exc:

@@ -1273,10 +1273,45 @@ private struct FooterGhostButton: View {
 struct PermissionsWindowView: View {
     @ObservedObject var state: AppState
     @Environment(\.colorScheme) private var colorScheme
-    private let hasStableSigning = PermissionsManager.hasStableSigningIdentity()
+    private let signingStatus = PermissionsManager.signingStatus()
 
     private var palette: MenuBarPalette {
         MenuBarPalette(isDark: colorScheme == .dark)
+    }
+
+    private var signingBadgeText: String {
+        switch signingStatus {
+        case .teamSigned: return "证书签名"
+        case .adHoc: return "临时签名"
+        case .unknown: return "签名未知"
+        }
+    }
+
+    private var signingBadgeColor: Color {
+        switch signingStatus {
+        case .teamSigned: return palette.emerald
+        case .adHoc: return palette.amber
+        case .unknown: return palette.inkSecondary
+        }
+    }
+
+    private var signingBadgeHelp: String {
+        switch signingStatus {
+        case .teamSigned: return "已使用开发证书签名，后续使用同一签名身份重编时可保留系统权限"
+        case .adHoc: return "当前为临时签名（ad-hoc），每次重新编译后 macOS 会要求重新授权"
+        case .unknown: return "暂无法读取当前应用签名信息，若更新后权限失效请在系统设置中重新勾选"
+        }
+    }
+
+    private var signingHintText: String {
+        switch signingStatus {
+        case .teamSigned:
+            return "若系统设置中已开启但此处仍显示未开启，说明系统缓存了旧签名的授权条目：请在系统设置里选中 Raw Memory，点左下角「-」移除后重新勾选一次；此后使用同一证书重编将保留授权。"
+        case .adHoc:
+            return "当前为临时签名构建，每次重编后旧授权都会失效。建议使用同一开发证书重新安装（make app-install），或在系统设置中移除旧条目后重新勾选。"
+        case .unknown:
+            return "若系统设置中已开启但此处仍显示未开启，请在系统设置里选中 Raw Memory 点左下角「-」移除后重新勾选一次。"
+        }
     }
 
     var body: some View {
@@ -1295,20 +1330,13 @@ struct PermissionsWindowView: View {
                             in: Capsule()
                         )
                         .foregroundStyle(state.isAppOwnedEngine ? palette.emerald : palette.inkSecondary)
-                    Text(hasStableSigning ? "证书签名" : "临时签名")
+                    Text(signingBadgeText)
                         .font(.system(size: 10.5, weight: .medium))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(
-                            (hasStableSigning ? palette.emerald : palette.amber).opacity(0.13),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(hasStableSigning ? palette.emerald : palette.amber)
-                        .help(
-                            hasStableSigning
-                                ? "已使用开发证书签名，系统权限在后续版本更新后将持久保留"
-                                : "当前为临时签名（ad-hoc），每次重新编译后 macOS 会要求重新授权"
-                        )
+                        .background(signingBadgeColor.opacity(0.13), in: Capsule())
+                        .foregroundStyle(signingBadgeColor)
+                        .help(signingBadgeHelp)
                 }
                 Text("本地工作台与采集器均作为 Raw Memory 子进程运行，系统权限授权统一归属 Raw Memory。")
                     .font(.system(size: 12))
@@ -1368,14 +1396,10 @@ struct PermissionsWindowView: View {
                         .font(.system(size: 11.5))
                         .foregroundStyle(palette.inkMuted)
                         .padding(.top, 1)
-                    Text(
-                        hasStableSigning
-                            ? "若系统设置中已开启但此处仍显示未开启，说明系统缓存了旧签名的授权条目：请在系统设置里选中 Raw Memory，点左下角「-」移除后重新勾选一次，此后重编将永久保留授权。"
-                            : "当前为临时签名构建，每次重编后旧授权都会失效。建议使用开发证书重新安装（make app-install），或在系统设置中移除旧条目后重新勾选。"
-                    )
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.inkSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    Text(signingHintText)
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 11)
                 .padding(.vertical, 8.5)

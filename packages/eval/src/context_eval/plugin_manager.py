@@ -139,14 +139,20 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
-def _pid_matches_plugin(
+def _verify_pid_matches_plugin(
     pid: int,
     *,
     plugin_id: str,
     plugin_dir: Path,
     expected_cmd: list[str] | None = None,
-) -> bool:
-    """Verify via OS process table that `pid` actually belongs to this plugin (prevents PID-reuse mis-kills)."""
+) -> bool | None:
+    """Verify via OS process table that `pid` actually belongs to this plugin (prevents PID-reuse mis-kills).
+
+    Returns:
+      - True: process is alive and confirmed to belong to this plugin.
+      - False: process is dead OR confirmed to be an unrelated process.
+      - None: process is alive, but OS inspection failed/timed out (indeterminate; callers MUST NOT unlink PID file).
+    """
     if not _pid_is_alive(pid):
         return False
     if platform.system().lower() not in {"darwin", "linux"} or not shutil.which("ps"):
@@ -160,10 +166,12 @@ def _pid_matches_plugin(
             check=False,
         )
     except Exception:
-        return False
+        return None if _pid_is_alive(pid) else False
+    if proc.returncode != 0:
+        return None if _pid_is_alive(pid) else False
     cmdline = (proc.stdout or "").strip()
     if not cmdline:
-        return False
+        return None if _pid_is_alive(pid) else False
     cmdline_low = cmdline.lower()
     if str(plugin_dir).lower() in cmdline_low or plugin_id.lower() in cmdline_low:
         return True
@@ -185,6 +193,22 @@ def _pid_matches_plugin(
         ):
             return True
     return False
+
+
+def _pid_matches_plugin(
+    pid: int,
+    *,
+    plugin_id: str,
+    plugin_dir: Path,
+    expected_cmd: list[str] | None = None,
+) -> bool:
+    """Boolean wrapper around `_verify_pid_matches_plugin` (returns True only when positively verified)."""
+    return _verify_pid_matches_plugin(
+        pid,
+        plugin_id=plugin_id,
+        plugin_dir=plugin_dir,
+        expected_cmd=expected_cmd,
+    ) is True
 
 
 def _platform_key() -> str:
@@ -318,7 +342,15 @@ class PluginManager:
     def _log_file(self, plugin_id: str) -> Path:
         return self.logs_dir / f"plugin_{plugin_id}.log"
 
-    def daemon_status(self, plugin_id: str) -> dict[str, Any]:
+    def read_daemon_pid_fast(self, plugin_id: str) -> tuple[int | None, bool]:
+        """Side-effect-free, zero-fork liveness probe for monitoring endpoints (never unlinks PID files)."""
+        pid, _ = self._read_pid_record(plugin_id)
+        if pid is None:
+            return None, False
+        alive = _pid_is_alive(pid)
+        return (pid if alive else None), alive
+
+    def daemon_status(self, plugin_id: str, *, cleanup_stale: bool = True) -> dict[str, Any]:
         pdir = self._plugin_dir(plugin_id)
         if not pdir.is_dir():
             return {"configured": False, "running": False, "pid": None}
@@ -330,14 +362,20 @@ class PluginManager:
         running = False
         if pid is not None:
             expected_cmd = recorded_cmd or [*manifest.daemon.command, *manifest.daemon.args]
-            running = _pid_matches_plugin(
+            verdict = _verify_pid_matches_plugin(
                 pid,
                 plugin_id=plugin_id,
                 plugin_dir=pdir,
                 expected_cmd=expected_cmd,
             )
-            if not running:
-                pid_path.unlink(missing_ok=True)
+            if verdict is True or verdict is None:
+                # True = verified alive; None = process alive but `ps` timed out -> never delete live PID file
+                running = True
+            else:
+                if cleanup_stale:
+                    cur_pid, _ = self._read_pid_record(plugin_id)
+                    if cur_pid == pid:
+                        pid_path.unlink(missing_ok=True)
                 pid = None
         return {
             "configured": True,
@@ -432,6 +470,7 @@ class PluginManager:
         pdir = self._plugin_dir(plugin_id)
         pid_path = self._pid_file(plugin_id)
         stopped_pid: int | None = None
+        still_alive = False
         pid, recorded_cmd = self._read_pid_record(plugin_id)
         if pid is not None:
             expected_cmd = recorded_cmd
@@ -440,15 +479,35 @@ class PluginManager:
                     manifest = self._load_manifest(pdir)
                     if manifest.daemon is not None:
                         expected_cmd = [*manifest.daemon.command, *manifest.daemon.args]
-            if _pid_matches_plugin(pid, plugin_id=plugin_id, plugin_dir=pdir, expected_cmd=expected_cmd):
+            verdict = _verify_pid_matches_plugin(
+                pid,
+                plugin_id=plugin_id,
+                plugin_dir=pdir,
+                expected_cmd=expected_cmd,
+            )
+            if verdict is True:
                 with contextlib.suppress(OSError):
                     os.kill(pid, signal.SIGTERM)
-                deadline = time.monotonic() + 1.5
+                deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and _pid_is_alive(pid):
                     time.sleep(0.05)
-                stopped_pid = pid
-        pid_path.unlink(missing_ok=True)
-        return {"ok": True, "stopped_pid": stopped_pid, **self.daemon_status(plugin_id)}
+                if _pid_is_alive(pid):
+                    still_alive = True
+                else:
+                    stopped_pid = pid
+            elif verdict is None:
+                still_alive = True
+        if still_alive:
+            return {
+                "ok": False,
+                "error": "Timed out waiting for plugin daemon to exit",
+                "stopped_pid": None,
+                **self.daemon_status(plugin_id, cleanup_stale=False),
+            }
+        cur_pid, _ = self._read_pid_record(plugin_id)
+        if cur_pid == pid or pid is None:
+            pid_path.unlink(missing_ok=True)
+        return {"ok": True, "stopped_pid": stopped_pid, **self.daemon_status(plugin_id, cleanup_stale=False)}
 
     def run_action(
         self,
@@ -530,7 +589,7 @@ class PluginManager:
     ) -> dict[str, Any]:
         enabled = self._is_enabled(manifest.id, state)
         meta = state["meta"].get(manifest.id) or {}
-        dstat = self.daemon_status(manifest.id)
+        dstat = self.daemon_status(manifest.id, cleanup_stale=False)
         log_tail = ""
         lpath = self._log_file(manifest.id)
         if lpath.is_file():

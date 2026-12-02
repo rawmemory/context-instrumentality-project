@@ -5,6 +5,12 @@ import EventKit
 import Foundation
 import Security
 
+enum SigningStatus: Equatable {
+    case teamSigned
+    case adHoc
+    case unknown
+}
+
 struct PermissionStatus: Equatable {
     var screenRecording: Bool = false
     var accessibility: Bool = false
@@ -72,28 +78,37 @@ enum PermissionsManager {
         return false
     }
 
-    /// Returns true when the running app bundle is signed with a Team-backed certificate
-    /// (Apple Development / Developer ID), so macOS TCC permissions persist across rebuilds.
-    static func hasStableSigningIdentity() -> Bool {
+    /// Inspects the running app bundle's code signature to distinguish Team-backed certificate
+    /// signing, ad-hoc signing, and unreadable/unknown signature state.
+    static func signingStatus() -> SigningStatus {
         var code: SecCode?
         guard SecCodeCopySelf([], &code) == errSecSuccess, let selfCode = code else {
-            return false
+            return .unknown
         }
         var staticCode: SecStaticCode?
         guard SecCodeCopyStaticCode(selfCode, [], &staticCode) == errSecSuccess, let sCode = staticCode else {
-            return false
+            return .unknown
         }
         var infoCF: CFDictionary?
         let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
         guard SecCodeCopySigningInformation(sCode, flags, &infoCF) == errSecSuccess,
               let info = infoCF as? [String: Any]
         else {
-            return false
+            return .unknown
         }
         if let team = info[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty {
-            return true
+            return .teamSigned
         }
-        return false
+        if let rawFlags = info[kSecCodeInfoFlags as String] as? UInt32,
+           (rawFlags & SecCodeSignatureFlags.adhoc.rawValue) != 0
+        {
+            return .adHoc
+        }
+        return .unknown
+    }
+
+    static func hasStableSigningIdentity() -> Bool {
+        signingStatus() == .teamSigned
     }
 
     static func requestScreenRecording() {

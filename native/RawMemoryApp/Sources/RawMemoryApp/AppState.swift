@@ -30,7 +30,12 @@ final class AppState: ObservableObject {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isPopoverVisible: Bool = false
     private var isScreenAsleep: Bool = false
-    private var isRefreshInFlight: Bool = false
+    private var isSystemAsleep: Bool = false
+    private var pendingWakeTask: Task<Void, Never>?
+    private var activeRefreshTask: Task<Void, Never>?
+    private var pendingFullRefresh: Bool = false
+    private var refreshEpoch: Int = 0
+    private var isPermissionCheckInFlight: Bool = false
     private var didBootstrap: Bool = false
     private var consecutiveHealthFailures: Int = 0
 
@@ -115,49 +120,73 @@ final class AppState: ObservableObject {
                     if self.lowPowerMode != lp {
                         self.lowPowerMode = lp
                         self.scheduleRefreshTimer()
+                        await self.engine.syncCollectorsPowerMode(lowPowerMode: lp)
+                        self.collectorProcessRunning = self.engine.isCollectorsRunning
                     }
                 }
             }
         }
         if workspaceObservers.isEmpty {
             let wsCenter = NSWorkspace.shared.notificationCenter
-            let sleepNames: [Notification.Name] = [
-                NSWorkspace.screensDidSleepNotification,
-                NSWorkspace.willSleepNotification,
-            ]
-            let wakeNames: [Notification.Name] = [
-                NSWorkspace.screensDidWakeNotification,
-                NSWorkspace.didWakeNotification,
-            ]
-            for name in sleepNames {
-                workspaceObservers.append(
-                    wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                        Task { @MainActor in
-                            guard let self else { return }
-                            if !self.isScreenAsleep {
-                                self.isScreenAsleep = true
-                                self.scheduleRefreshTimer()
-                            }
-                        }
+            workspaceObservers.append(
+                wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.handleSleepChange(screenAsleep: true, systemAsleep: nil)
                     }
-                )
+                }
+            )
+            workspaceObservers.append(
+                wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.handleSleepChange(screenAsleep: nil, systemAsleep: true)
+                    }
+                }
+            )
+            workspaceObservers.append(
+                wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.handleSleepChange(screenAsleep: false, systemAsleep: nil)
+                    }
+                }
+            )
+            workspaceObservers.append(
+                wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.handleSleepChange(screenAsleep: nil, systemAsleep: false)
+                    }
+                }
+            )
+        }
+    }
+
+    private var isAnySleepActive: Bool {
+        isScreenAsleep || isSystemAsleep
+    }
+
+    private func handleSleepChange(screenAsleep: Bool?, systemAsleep: Bool?) {
+        let wasAsleep = isAnySleepActive
+        if let s = screenAsleep { isScreenAsleep = s }
+        if let s = systemAsleep { isSystemAsleep = s }
+        let nowAsleep = isAnySleepActive
+
+        if nowAsleep {
+            pendingWakeTask?.cancel()
+            pendingWakeTask = nil
+            if !wasAsleep {
+                scheduleRefreshTimer()
             }
-            for name in wakeNames {
-                workspaceObservers.append(
-                    wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                        Task { @MainActor in
-                            guard let self else { return }
-                            if self.isScreenAsleep {
-                                self.isScreenAsleep = false
-                                self.scheduleRefreshTimer()
-                                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                                self.periodicRefresh(
-                                    mode: self.isPopoverVisible ? "full" : "lite",
-                                    checkSystemState: self.isPopoverVisible
-                                )
-                            }
-                        }
-                    }
+            return
+        }
+
+        if wasAsleep && !nowAsleep {
+            scheduleRefreshTimer()
+            pendingWakeTask?.cancel()
+            pendingWakeTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled, let self, !self.isAnySleepActive else { return }
+                self.periodicRefresh(
+                    mode: self.isPopoverVisible ? "full" : "lite",
+                    checkSystemState: false
                 )
             }
         }
@@ -170,7 +199,14 @@ final class AppState: ObservableObject {
             scheduleRefreshTimer()
         }
         if visible {
+            // Re-validate recent titles strictly from a fresh full response; never display stale pre-close plaintext.
+            refreshEpoch += 1
+            pulse.recent = []
             periodicRefresh(mode: "full", checkSystemState: true)
+        } else {
+            // Clear cached recent titles on close so items locked to local_only while closed can never flash on reopen.
+            refreshEpoch += 1
+            pulse.recent = []
         }
     }
 
@@ -178,7 +214,7 @@ final class AppState: ObservableObject {
         refreshTimer?.invalidate()
         refreshTimer = nil
         // Suspend polling completely while the display or system is asleep (0 wakeups/min).
-        if isScreenAsleep {
+        if isAnySleepActive {
             return
         }
         // Two-tier adaptive cadence: responsive while popover is visible, quiet in background.
@@ -190,10 +226,11 @@ final class AppState: ObservableObject {
         }
         let timer = Timer.scheduledTimer(withTimeInterval: cadence, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !self.isAnySleepActive else { return }
+                // Avoid repeating synchronous permission probes on every open-popover tick (refreshed on open & permissions window).
                 self.periodicRefresh(
                     mode: self.isPopoverVisible ? "full" : "lite",
-                    checkSystemState: self.isPopoverVisible
+                    checkSystemState: false
                 )
             }
         }
@@ -205,6 +242,10 @@ final class AppState: ObservableObject {
     func shutdown() {
         refreshTimer?.invalidate()
         refreshTimer = nil
+        pendingWakeTask?.cancel()
+        pendingWakeTask = nil
+        activeRefreshTask?.cancel()
+        activeRefreshTask = nil
         if let obs = powerModeObserver {
             NotificationCenter.default.removeObserver(obs)
             powerModeObserver = nil
@@ -221,6 +262,9 @@ final class AppState: ObservableObject {
     }
 
     func periodicRefresh(mode: String = "full", checkSystemState: Bool = true) {
+        if isAnySleepActive && !isPopoverVisible {
+            return
+        }
         if let until = pausedUntil, until <= Date() {
             pausedUntil = nil
             persistPrivacyPause(until: nil)
@@ -235,24 +279,33 @@ final class AppState: ObservableObject {
     }
 
     func refreshPermissions() {
-        permissions = PermissionsManager.checkAll()
+        guard !isPermissionCheckInFlight else { return }
+        isPermissionCheckInFlight = true
+        Task {
+            let status = await Task.detached(priority: .utility) {
+                PermissionsManager.checkAll()
+            }.value
+            self.permissions = status
+            self.isPermissionCheckInFlight = false
+        }
     }
 
     func refreshLoginState() {
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
-    private func applyPulsePayload(_ p: MenuBarPulse, mode: String) {
-        var merged = p
-        // Preserve previously fetched recent items during background lite ticks to avoid popover flicker.
-        if mode == "lite" && merged.recent.isEmpty && !self.pulse.recent.isEmpty {
-            merged.recent = self.pulse.recent
+    private func applyPulsePayload(_ p: MenuBarPulse, mode: String, epoch: Int) {
+        // Drop responses initiated before a privacy mutation or popover close/reopen boundary.
+        guard epoch == refreshEpoch else { return }
+        var next = p
+        if mode == "lite" || !isPopoverVisible {
+            next.recent = []
         }
-        self.pulse = merged
+        self.pulse = next
         var c = ChannelCountsSummary()
-        c.total = merged.totalEvents
-        c.plugins = merged.pluginTotal
-        for ch in merged.channels {
+        c.total = next.totalEvents
+        c.plugins = next.pluginTotal
+        for ch in next.channels {
             switch ch.source {
             case "browser": c.browser = ch.total
             case "clipboard": c.clipboard = ch.total
@@ -266,76 +319,99 @@ final class AppState: ObservableObject {
 
     private func applyPulseRefresh(mode: String = "full") async {
         self.collectorProcessRunning = engine.isCollectorsRunning
+        let epoch = refreshEpoch
         let limit = mode == "lite" ? 0 : 2
         if let p = await engine.fetchMenuBarPulse(recentLimit: limit, mode: mode) {
-            applyPulsePayload(p, mode: mode)
+            applyPulsePayload(p, mode: mode, epoch: epoch)
         }
     }
 
     func refreshCountsAsync(mode: String = "full") {
-        // Coalesce overlapping refreshes except when upgrading a background tick to an explicit full open.
-        if isRefreshInFlight && mode == "lite" {
+        // Single-in-flight serialized refresh coordinator: coalesce concurrent ticks, queueing at most one full follow-up.
+        if activeRefreshTask != nil {
+            if mode == "full" {
+                pendingFullRefresh = true
+            }
             return
         }
-        isRefreshInFlight = true
-        Task {
-            defer { self.isRefreshInFlight = false }
-            let limit = mode == "lite" ? 0 : 2
-            if let p = await engine.fetchMenuBarPulse(recentLimit: limit, mode: mode) {
-                self.consecutiveHealthFailures = 0
-                if !p.engineHostMode.isEmpty {
-                    self.engineHostMode = p.engineHostMode
+        activeRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var currentMode = mode
+            while !Task.isCancelled {
+                self.pendingFullRefresh = false
+                await self.performSingleRefreshStep(mode: currentMode)
+                if self.pendingFullRefresh && !Task.isCancelled {
+                    currentMode = "full"
+                    continue
                 }
-                if !self.engineOnline {
-                    self.engineOnline = true
-                    self.statusNote = self.isAppOwnedEngine
-                        ? "Raw Memory 应用托管引擎在线 · 127.0.0.1:\(engine.port)"
-                        : "本地引擎在线 · 127.0.0.1:\(engine.port)"
-                }
+                break
+            }
+            self.activeRefreshTask = nil
+        }
+    }
+
+    private func performSingleRefreshStep(mode: String) async {
+        let epoch = refreshEpoch
+        let limit = mode == "lite" ? 0 : 2
+        if let p = await engine.fetchMenuBarPulse(recentLimit: limit, mode: mode) {
+            self.consecutiveHealthFailures = 0
+            if !p.engineHostMode.isEmpty {
+                self.engineHostMode = p.engineHostMode
+            }
+            if !self.engineOnline {
+                self.engineOnline = true
+                self.statusNote = self.isAppOwnedEngine
+                    ? "Raw Memory 应用托管引擎在线 · 127.0.0.1:\(engine.port)"
+                    : "本地引擎在线 · 127.0.0.1:\(engine.port)"
+            }
+            self.collectorProcessRunning = engine.isCollectorsRunning
+            if self.isAppOwnedEngine && !engine.isCollectorsRunning {
+                await engine.ensureCollectorsRunning()
                 self.collectorProcessRunning = engine.isCollectorsRunning
-                if self.isAppOwnedEngine && !engine.isCollectorsRunning {
-                    await engine.ensureCollectorsRunning()
-                    self.collectorProcessRunning = engine.isCollectorsRunning
-                }
-                self.applyPulsePayload(p, mode: mode)
-            } else {
-                let health = await engine.fetchHealth()
-                if health.ok {
+            }
+            self.applyPulsePayload(p, mode: mode, epoch: epoch)
+        } else {
+            let health = await engine.fetchHealth()
+            if health.ok {
+                self.consecutiveHealthFailures = 0
+                self.engineHostMode = health.hostMode
+                self.engineOnline = true
+                self.collectorProcessRunning = engine.isCollectorsRunning
+                return
+            }
+            self.consecutiveHealthFailures += 1
+            self.collectorProcessRunning = engine.isCollectorsRunning
+            // Tolerate brief sleep/wake bursts; retry recovery on every 3rd consecutive failure
+            if self.consecutiveHealthFailures >= 3 && self.consecutiveHealthFailures % 3 == 0 {
+                let recovered = await engine.ensureRunning(preferAppOwned: true)
+                if recovered {
                     self.consecutiveHealthFailures = 0
-                    self.engineHostMode = health.hostMode
                     self.engineOnline = true
-                    self.collectorProcessRunning = engine.isCollectorsRunning
+                    self.engineHostMode = engine.hostMode
+                    self.statusNote = "已自动恢复本地引擎 · 127.0.0.1:\(engine.port)"
+                    await self.applyPulseRefresh(mode: mode)
                     return
                 }
-                self.consecutiveHealthFailures += 1
-                self.collectorProcessRunning = engine.isCollectorsRunning
-                // Tolerate brief sleep/wake bursts; retry recovery on every 3rd consecutive failure
-                if self.consecutiveHealthFailures >= 3 && self.consecutiveHealthFailures % 3 == 0 {
-                    let recovered = await engine.ensureRunning(preferAppOwned: true)
-                    if recovered {
-                        self.consecutiveHealthFailures = 0
-                        self.engineOnline = true
-                        self.engineHostMode = engine.hostMode
-                        self.statusNote = "已自动恢复本地引擎 · 127.0.0.1:\(engine.port)"
-                        await self.applyPulseRefresh(mode: mode)
-                        return
-                    }
-                }
-                if self.consecutiveHealthFailures >= 3 {
-                    self.engineOnline = false
-                    self.engineHostMode = "offline"
-                    self.statusNote = "本地引擎暂时不可达，正在持续自动重试…"
-                }
+            }
+            if self.consecutiveHealthFailures >= 3 {
+                self.engineOnline = false
+                self.engineHostMode = "offline"
+                self.statusNote = "本地引擎暂时不可达，正在持续自动重试…"
             }
         }
     }
 
     func toggleRecentEventPrivacy(_ item: PulseRecentItem) {
         let nextTier = item.isLocalOnly ? "shareable" : "local_only"
+        // Advance epoch immediately so any pre-mutation in-flight response cannot restore old plaintext.
+        refreshEpoch += 1
+        if nextTier == "local_only" {
+            pulse.recent.removeAll { $0.id == item.id }
+        }
         Task {
             let ok = await engine.setEventPrivacy(eventId: item.id, tier: nextTier)
             if ok {
-                await self.applyPulseRefresh()
+                await self.applyPulseRefresh(mode: "full")
             }
         }
     }
@@ -348,7 +424,7 @@ final class AppState: ObservableObject {
             let ok = await engine.startPluginDaemon(pluginId: pluginId)
             if ok {
                 try? await Task.sleep(nanoseconds: 350_000_000)
-                await self.applyPulseRefresh()
+                await self.applyPulseRefresh(mode: "full")
             }
         }
     }
@@ -361,7 +437,7 @@ final class AppState: ObservableObject {
             let ok = await engine.stopPluginDaemon(pluginId: pluginId)
             if ok {
                 try? await Task.sleep(nanoseconds: 350_000_000)
-                await self.applyPulseRefresh()
+                await self.applyPulseRefresh(mode: "full")
             }
         }
     }
@@ -371,11 +447,16 @@ final class AppState: ObservableObject {
         busyPluginIds.insert(pluginId)
         Task {
             defer { self.busyPluginIds.remove(pluginId) }
-            _ = await engine.stopPluginDaemon(pluginId: pluginId)
-            try? await Task.sleep(nanoseconds: 450_000_000)
+            let stopped = await engine.stopPluginDaemon(pluginId: pluginId)
+            guard stopped else {
+                self.statusNote = "停止插件超时，已中止重启以防重复拉起"
+                await self.applyPulseRefresh(mode: "full")
+                return
+            }
+            try? await Task.sleep(nanoseconds: 350_000_000)
             _ = await engine.startPluginDaemon(pluginId: pluginId)
             try? await Task.sleep(nanoseconds: 450_000_000)
-            await self.applyPulseRefresh()
+            await self.applyPulseRefresh(mode: "full")
         }
     }
 
