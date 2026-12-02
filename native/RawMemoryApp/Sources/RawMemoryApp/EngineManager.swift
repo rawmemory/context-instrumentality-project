@@ -120,6 +120,7 @@ struct PulseResourcesHealth: Sendable {
 }
 
 struct MenuBarPulse: Sendable {
+    var engineHostMode: String = ""
     var todayTotal: Int = 0
     var totalEvents: Int = 0
     var mv3Connected: Bool = false
@@ -542,9 +543,12 @@ final class EngineManager {
         }
     }
 
-    func fetchMenuBarPulse(recentLimit: Int = 3) async -> MenuBarPulse? {
+    func fetchMenuBarPulse(recentLimit: Int = 3, mode: String = "full") async -> MenuBarPulse? {
         var comps = URLComponents(url: baseURL.appendingPathComponent("api/menubar/pulse"), resolvingAgainstBaseURL: false)
-        comps?.queryItems = [URLQueryItem(name: "recent_limit", value: String(recentLimit))]
+        comps?.queryItems = [
+            URLQueryItem(name: "recent_limit", value: String(recentLimit)),
+            URLQueryItem(name: "mode", value: mode),
+        ]
         guard let url = comps?.url else { return nil }
         do {
             let (data, resp) = try await session.data(from: url)
@@ -554,6 +558,7 @@ final class EngineManager {
 
             var out = MenuBarPulse()
             out.loaded = true
+            out.engineHostMode = obj["engine_host_mode"] as? String ?? ""
             out.todayTotal = obj["today_total"] as? Int ?? 0
             out.totalEvents = obj["total_events"] as? Int ?? 0
             out.mv3Connected = obj["mv3_connected"] as? Bool ?? false

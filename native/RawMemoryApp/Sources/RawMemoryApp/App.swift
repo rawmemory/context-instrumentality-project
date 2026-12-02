@@ -80,22 +80,22 @@ struct RawMemoryDesktopApp: App {
 private struct MenuBarIconView: View {
     @ObservedObject var state: AppState
 
-    var body: some View {
-        if let nsImg = loadMenuBarTemplateImage() {
-            Image(nsImage: nsImg)
-                .renderingMode(.template)
-                .opacity(state.isPrivacyPaused ? 0.45 : 1.0)
-        } else {
-            Image(systemName: state.isPrivacyPaused ? "pause.circle" : "brain.head.profile")
-        }
-    }
-
-    private func loadMenuBarTemplateImage() -> NSImage? {
+    private static let cachedTemplateImage: NSImage? = {
         guard let url = Bundle.main.url(forResource: "menubar", withExtension: "png"),
               let img = NSImage(contentsOf: url)
         else { return nil }
         img.size = NSSize(width: 18, height: 18)
         img.isTemplate = true
         return img
+    }()
+
+    var body: some View {
+        if let nsImg = Self.cachedTemplateImage {
+            Image(nsImage: nsImg)
+                .renderingMode(.template)
+                .opacity(state.isPrivacyPaused ? 0.45 : 1.0)
+        } else {
+            Image(systemName: state.isPrivacyPaused ? "pause.circle" : "brain.head.profile")
+        }
     }
 }

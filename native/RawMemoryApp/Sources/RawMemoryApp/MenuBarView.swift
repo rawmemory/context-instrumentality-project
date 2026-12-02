@@ -766,7 +766,10 @@ struct MenuBarView: View {
         .frame(width: 320)
         .background(palette.canvas)
         .onAppear {
-            state.periodicRefresh()
+            state.setPopoverVisible(true)
+        }
+        .onDisappear {
+            state.setPopoverVisible(false)
         }
     }
 

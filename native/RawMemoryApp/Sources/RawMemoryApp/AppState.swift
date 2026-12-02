@@ -27,6 +27,10 @@ final class AppState: ObservableObject {
     private var focusSensor: NativeFocusSensor?
     private var refreshTimer: Timer?
     private var powerModeObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var isPopoverVisible: Bool = false
+    private var isScreenAsleep: Bool = false
+    private var isRefreshInFlight: Bool = false
     private var didBootstrap: Bool = false
     private var consecutiveHealthFailures: Int = 0
 
@@ -115,38 +119,119 @@ final class AppState: ObservableObject {
                 }
             }
         }
-    }
-
-    private func scheduleRefreshTimer() {
-        refreshTimer?.invalidate()
-        let cadence: TimeInterval = lowPowerMode ? 45.0 : 15.0
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: cadence, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.periodicRefresh()
+        if workspaceObservers.isEmpty {
+            let wsCenter = NSWorkspace.shared.notificationCenter
+            let sleepNames: [Notification.Name] = [
+                NSWorkspace.screensDidSleepNotification,
+                NSWorkspace.willSleepNotification,
+            ]
+            let wakeNames: [Notification.Name] = [
+                NSWorkspace.screensDidWakeNotification,
+                NSWorkspace.didWakeNotification,
+            ]
+            for name in sleepNames {
+                workspaceObservers.append(
+                    wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                        Task { @MainActor in
+                            guard let self else { return }
+                            if !self.isScreenAsleep {
+                                self.isScreenAsleep = true
+                                self.scheduleRefreshTimer()
+                            }
+                        }
+                    }
+                )
+            }
+            for name in wakeNames {
+                workspaceObservers.append(
+                    wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                        Task { @MainActor in
+                            guard let self else { return }
+                            if self.isScreenAsleep {
+                                self.isScreenAsleep = false
+                                self.scheduleRefreshTimer()
+                                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                self.periodicRefresh(
+                                    mode: self.isPopoverVisible ? "full" : "lite",
+                                    checkSystemState: self.isPopoverVisible
+                                )
+                            }
+                        }
+                    }
+                )
             }
         }
     }
 
+    func setPopoverVisible(_ visible: Bool) {
+        let changed = isPopoverVisible != visible
+        isPopoverVisible = visible
+        if changed {
+            scheduleRefreshTimer()
+        }
+        if visible {
+            periodicRefresh(mode: "full", checkSystemState: true)
+        }
+    }
+
+    private func scheduleRefreshTimer() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        // Suspend polling completely while the display or system is asleep (0 wakeups/min).
+        if isScreenAsleep {
+            return
+        }
+        // Two-tier adaptive cadence: responsive while popover is visible, quiet in background.
+        let cadence: TimeInterval
+        if isPopoverVisible {
+            cadence = lowPowerMode ? 20.0 : 8.0
+        } else {
+            cadence = lowPowerMode ? 180.0 : 60.0
+        }
+        let timer = Timer.scheduledTimer(withTimeInterval: cadence, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.periodicRefresh(
+                    mode: self.isPopoverVisible ? "full" : "lite",
+                    checkSystemState: self.isPopoverVisible
+                )
+            }
+        }
+        // Allow macOS timer coalescing to batch wakeups for better energy efficiency.
+        timer.tolerance = isPopoverVisible ? 1.0 : 5.0
+        refreshTimer = timer
+    }
+
     func shutdown() {
         refreshTimer?.invalidate()
+        refreshTimer = nil
         if let obs = powerModeObserver {
             NotificationCenter.default.removeObserver(obs)
             powerModeObserver = nil
+        }
+        if !workspaceObservers.isEmpty {
+            let wsCenter = NSWorkspace.shared.notificationCenter
+            for obs in workspaceObservers {
+                wsCenter.removeObserver(obs)
+            }
+            workspaceObservers.removeAll()
         }
         focusSensor?.stop()
         engine.stopOwnedProcesses()
     }
 
-    func periodicRefresh() {
+    func periodicRefresh(mode: String = "full", checkSystemState: Bool = true) {
         if let until = pausedUntil, until <= Date() {
             pausedUntil = nil
             persistPrivacyPause(until: nil)
             focusSensor?.onPrivacyPauseChanged(paused: false)
             statusNote = "隐私暂停已结束，恢复本地采集"
         }
-        refreshPermissions()
-        refreshLoginState()
-        refreshCountsAsync()
+        if checkSystemState {
+            refreshPermissions()
+            refreshLoginState()
+        }
+        refreshCountsAsync(mode: mode)
     }
 
     func refreshPermissions() {
@@ -157,44 +242,71 @@ final class AppState: ObservableObject {
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
-    private func applyPulseRefresh() async {
-        self.collectorProcessRunning = engine.isCollectorsRunning
-        if let p = await engine.fetchMenuBarPulse(recentLimit: 2) {
-            self.pulse = p
-            var c = ChannelCountsSummary()
-            c.total = p.totalEvents
-            c.plugins = p.pluginTotal
-            for ch in p.channels {
-                switch ch.source {
-                case "browser": c.browser = ch.total
-                case "clipboard": c.clipboard = ch.total
-                case "ai_chat": c.aiChat = ch.total
-                case "window": c.window = ch.total
-                default: break
-                }
+    private func applyPulsePayload(_ p: MenuBarPulse, mode: String) {
+        var merged = p
+        // Preserve previously fetched recent items during background lite ticks to avoid popover flicker.
+        if mode == "lite" && merged.recent.isEmpty && !self.pulse.recent.isEmpty {
+            merged.recent = self.pulse.recent
+        }
+        self.pulse = merged
+        var c = ChannelCountsSummary()
+        c.total = merged.totalEvents
+        c.plugins = merged.pluginTotal
+        for ch in merged.channels {
+            switch ch.source {
+            case "browser": c.browser = ch.total
+            case "clipboard": c.clipboard = ch.total
+            case "ai_chat": c.aiChat = ch.total
+            case "window": c.window = ch.total
+            default: break
             }
-            self.counts = c
+        }
+        self.counts = c
+    }
+
+    private func applyPulseRefresh(mode: String = "full") async {
+        self.collectorProcessRunning = engine.isCollectorsRunning
+        let limit = mode == "lite" ? 0 : 2
+        if let p = await engine.fetchMenuBarPulse(recentLimit: limit, mode: mode) {
+            applyPulsePayload(p, mode: mode)
         }
     }
 
-    func refreshCountsAsync() {
+    func refreshCountsAsync(mode: String = "full") {
+        // Coalesce overlapping refreshes except when upgrading a background tick to an explicit full open.
+        if isRefreshInFlight && mode == "lite" {
+            return
+        }
+        isRefreshInFlight = true
         Task {
-            let health = await engine.fetchHealth()
-            if health.ok {
+            defer { self.isRefreshInFlight = false }
+            let limit = mode == "lite" ? 0 : 2
+            if let p = await engine.fetchMenuBarPulse(recentLimit: limit, mode: mode) {
                 self.consecutiveHealthFailures = 0
-                self.engineHostMode = health.hostMode
+                if !p.engineHostMode.isEmpty {
+                    self.engineHostMode = p.engineHostMode
+                }
                 if !self.engineOnline {
                     self.engineOnline = true
                     self.statusNote = self.isAppOwnedEngine
                         ? "Raw Memory 应用托管引擎在线 · 127.0.0.1:\(engine.port)"
                         : "本地引擎在线 · 127.0.0.1:\(engine.port)"
                 }
-                // Supervise owned collectors watcher so a crashed Python collector recovers cleanly
+                self.collectorProcessRunning = engine.isCollectorsRunning
                 if self.isAppOwnedEngine && !engine.isCollectorsRunning {
                     await engine.ensureCollectorsRunning()
+                    self.collectorProcessRunning = engine.isCollectorsRunning
                 }
-                await self.applyPulseRefresh()
+                self.applyPulsePayload(p, mode: mode)
             } else {
+                let health = await engine.fetchHealth()
+                if health.ok {
+                    self.consecutiveHealthFailures = 0
+                    self.engineHostMode = health.hostMode
+                    self.engineOnline = true
+                    self.collectorProcessRunning = engine.isCollectorsRunning
+                    return
+                }
                 self.consecutiveHealthFailures += 1
                 self.collectorProcessRunning = engine.isCollectorsRunning
                 // Tolerate brief sleep/wake bursts; retry recovery on every 3rd consecutive failure
@@ -205,7 +317,7 @@ final class AppState: ObservableObject {
                         self.engineOnline = true
                         self.engineHostMode = engine.hostMode
                         self.statusNote = "已自动恢复本地引擎 · 127.0.0.1:\(engine.port)"
-                        await self.applyPulseRefresh()
+                        await self.applyPulseRefresh(mode: mode)
                         return
                     }
                 }

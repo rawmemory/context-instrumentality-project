@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import ctypes
 import hashlib
 import inspect
 import json
@@ -483,14 +484,17 @@ def _discover_extension_dist_path(root: Path | None = None) -> str | None:
     return None
 
 
-def _inventory_by_source(db_path: Path) -> dict[str, dict[str, Any]]:
+def _inventory_by_source(db_path: Path, *, conn: sqlite3.Connection | None = None) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
-    if not db_path.is_file():
+    if conn is None and not db_path.is_file():
         return out
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+    owned_conn = conn is None
+    active_conn = conn
+    if active_conn is None:
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn.row_factory = sqlite3.Row
     try:
-        rows = conn.execute(
+        rows = active_conn.execute(
             """SELECT source,
                       COUNT(*) AS total,
                       SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
@@ -507,24 +511,28 @@ def _inventory_by_source(db_path: Path) -> dict[str, dict[str, Any]]:
                 "last_t_start": int(r["last_t_start"] or 0),
             }
     finally:
-        conn.close()
+        if owned_conn:
+            active_conn.close()
     return out
 
 
-def _browser_breakdown(db_path: Path) -> dict[str, Any]:
+def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {"by_kind": {}, "by_connector": {}, "mv3_connected": False}
-    if not db_path.is_file():
+    if conn is None and not db_path.is_file():
         return out
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+    owned_conn = conn is None
+    active_conn = conn
+    if active_conn is None:
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn.row_factory = sqlite3.Row
     try:
-        for r in conn.execute(
+        for r in active_conn.execute(
             """SELECT kind, COUNT(*) AS cnt
                FROM raw_events WHERE deleted = 0 AND source = 'browser'
                GROUP BY kind"""
         ).fetchall():
             out["by_kind"][str(r["kind"])] = int(r["cnt"])
-        for r in conn.execute(
+        for r in active_conn.execute(
             """SELECT connector, COUNT(*) AS cnt, MAX(t_start) AS last_ts
                FROM raw_events WHERE deleted = 0 AND source = 'browser'
                GROUP BY connector ORDER BY cnt DESC"""
@@ -537,7 +545,8 @@ def _browser_breakdown(db_path: Path) -> dict[str, Any]:
             if conn_name == "browser-mv3":
                 out["mv3_connected"] = True
     finally:
-        conn.close()
+        if owned_conn:
+            active_conn.close()
     return out
 
 
@@ -546,16 +555,20 @@ def _list_im_sessions(
     *,
     allowlist: dict[str, Any] | None = None,
     source_filter: str | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> list[dict[str, Any]]:
-    if not db_path.is_file():
+    if conn is None and not db_path.is_file():
         return []
     display_map = (allowlist or {}).get("session_display_names") or {}
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+    owned_conn = conn is None
+    active_conn = conn
+    if active_conn is None:
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn.row_factory = sqlite3.Row
     try:
         where_src = "AND source = ?" if source_filter else "AND source NOT IN ('browser', 'clipboard', 'window', 'voice', 'vault', 'ai_chat', 'notes.manual')"
         params: list[Any] = [source_filter] if source_filter else []
-        rows = conn.execute(
+        rows = active_conn.execute(
             f"""SELECT json_extract(event_json, '$.context.session_id') AS sid,
                       source,
                       COALESCE(
@@ -601,8 +614,127 @@ def _list_im_sessions(
             for r in rows
         ]
     finally:
-        conn.close()
+        if owned_conn:
+            active_conn.close()
     return out
+
+
+class _ProcTaskInfo(ctypes.Structure):
+    """macOS <sys/proc_info.h> struct proc_taskinfo (96 bytes on arm64/x86_64)."""
+
+    _fields_ = [
+        ("pti_virtual_size", ctypes.c_uint64),
+        ("pti_resident_size", ctypes.c_uint64),
+        ("pti_total_user", ctypes.c_uint64),
+        ("pti_total_system", ctypes.c_uint64),
+        ("pti_threads_user", ctypes.c_uint64),
+        ("pti_threads_system", ctypes.c_uint64),
+        ("pti_policy", ctypes.c_int32),
+        ("pti_faults", ctypes.c_int32),
+        ("pti_pageins", ctypes.c_int32),
+        ("pti_cow_faults", ctypes.c_int32),
+        ("pti_messages_sent", ctypes.c_int32),
+        ("pti_messages_received", ctypes.c_int32),
+        ("pti_syscalls_mach", ctypes.c_int32),
+        ("pti_syscalls_unix", ctypes.c_int32),
+        ("pti_csw", ctypes.c_int32),
+        ("pti_threadnum", ctypes.c_int32),
+        ("pti_numrunning", ctypes.c_int32),
+        ("pti_priority", ctypes.c_int32),
+    ]
+
+
+class _MachTimebaseInfo(ctypes.Structure):
+    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+
+class _DarwinLibProcSampler:
+    """Zero-fork macOS per-PID CPU% & RSS sampler via libSystem proc_pidinfo (~0.01ms/PID)."""
+
+    _PROC_PIDTASKINFO = 4
+
+    def __init__(self) -> None:
+        self.available = False
+        self._lib: Any = None
+        self._numer = 1
+        self._denom = 1
+        self._lock = threading.Lock()
+        # pid -> (monotonic_ts, cpu_ns, last_cpu_pct)
+        self._prev: dict[int, tuple[float, int, float]] = {}
+        if platform.system().lower() != "darwin":
+            return
+        try:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+            lib.proc_pidinfo.restype = ctypes.c_int
+            lib.mach_timebase_info.argtypes = [ctypes.POINTER(_MachTimebaseInfo)]
+            lib.mach_timebase_info.restype = ctypes.c_int
+            tb = _MachTimebaseInfo()
+            if lib.mach_timebase_info(ctypes.byref(tb)) == 0 and tb.denom > 0:
+                self._numer = int(tb.numer)
+                self._denom = int(tb.denom)
+            self._lib = lib
+            self.available = True
+        except Exception:
+            self.available = False
+
+    def _raw_read(self, pid: int) -> tuple[int, float] | None:
+        if not self.available or pid <= 0:
+            return None
+        info = _ProcTaskInfo()
+        size = ctypes.sizeof(info)
+        try:
+            ret = self._lib.proc_pidinfo(int(pid), self._PROC_PIDTASKINFO, 0, ctypes.byref(info), size)
+        except Exception:
+            return None
+        if ret != size:
+            return None
+        cpu_ns = int((int(info.pti_total_user) + int(info.pti_total_system)) * self._numer // self._denom)
+        rss_mb = float(info.pti_resident_size) / (1024.0 * 1024.0)
+        return cpu_ns, rss_mb
+
+    def seed(self, pid: int, initial_cpu_pct: float, now_t: float | None = None) -> None:
+        """Seed baseline CPU counter after a `ps` discovery pass without losing first-sample CPU%."""
+        raw = self._raw_read(pid)
+        if raw is None:
+            return
+        cpu_ns, _ = raw
+        t = time.monotonic() if now_t is None else now_t
+        with self._lock:
+            if pid not in self._prev:
+                self._prev[pid] = (t, cpu_ns, max(0.0, float(initial_cpu_pct)))
+
+    def sample(self, pid: int, fallback_cpu_pct: float = 0.0) -> tuple[float, float] | None:
+        """Return (cpu_pct, rss_mb) for `pid`, or None if process is gone/inaccessible."""
+        raw = self._raw_read(pid)
+        if raw is None:
+            with self._lock:
+                self._prev.pop(pid, None)
+            return None
+        cpu_ns, rss_mb = raw
+        now_t = time.monotonic()
+        with self._lock:
+            prev = self._prev.get(pid)
+            if prev is None:
+                pct = max(0.0, float(fallback_cpu_pct))
+                self._prev[pid] = (now_t, cpu_ns, pct)
+            else:
+                prev_t, prev_ns, prev_pct = prev
+                dt = now_t - prev_t
+                if dt >= 0.4 and cpu_ns >= prev_ns:
+                    pct = max(0.0, min(800.0, ((cpu_ns - prev_ns) / (dt * 1e9)) * 100.0))
+                    self._prev[pid] = (now_t, cpu_ns, pct)
+                elif cpu_ns < prev_ns:
+                    # PID reused by OS
+                    pct = max(0.0, float(fallback_cpu_pct))
+                    self._prev[pid] = (now_t, cpu_ns, pct)
+                else:
+                    pct = prev_pct
+            if len(self._prev) > 128:
+                cutoff = now_t - 300.0
+                for k in [k for k, v in self._prev.items() if v[0] < cutoff]:
+                    self._prev.pop(k, None)
+        return pct, rss_mb
 
 
 def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
@@ -613,6 +745,17 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     inbox_dir = default_chat_inbox_dir(root)
     allowlist_path = inbox_dir / "chat_allowlist.json"
     browser_cfg_path = default_browser_config_path(root)
+    # Ensure covering partial indexes exist so pulse / channel inventory queries never full-scan table pages.
+    with contextlib.suppress(Exception), store._tx(True) as idx_conn:
+        idx_conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_active_source_time_privacy "
+            "ON raw_events(source, t_start, privacy_tier) WHERE deleted = 0"
+        )
+        idx_conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_active_time_source "
+            "ON raw_events(t_start, source) WHERE deleted = 0"
+        )
+
     # In-memory-only unlock state; NEVER persisted to disk
     session_state: dict[str, str | None] = {"passphrase": None}
     doctors_cache: dict[str, Any] = {
@@ -628,6 +771,168 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         "lock": threading.Lock(),
         "scanning": False,
     }
+    ro_db: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "conn": None,
+        "inode": None,
+    }
+    pulse_db_cache: dict[str, Any] = {
+        "key": None,
+        "data": None,
+    }
+    channels_db_cache: dict[str, Any] = {
+        "key": None,
+        "data": None,
+    }
+    plugin_meta_cache: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "key": None,
+        "labels": {},
+        "enabled_count": 0,
+        "daemon_specs": [],
+    }
+    agents_status_cache: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "ts": 0.0,
+        "data": None,
+    }
+    proc_topo_cache: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "ts": 0.0,
+        "core_pids": set(),
+        "mcp_by_client": {},  # client_id -> list[int]
+        "plugin_pids": {},  # plugin_id -> set[int]
+        "ps_fallback": {},  # pid -> (cpu_pct, rss_mb)
+    }
+    libproc_sampler = _DarwinLibProcSampler()
+
+    def _invalidate_agents_cache() -> None:
+        with agents_status_cache["lock"]:
+            agents_status_cache["ts"] = 0.0
+
+    def _invalidate_plugin_caches(*, invalidate_procs: bool = False) -> None:
+        with plugin_meta_cache["lock"]:
+            plugin_meta_cache["key"] = None
+        if invalidate_procs:
+            with proc_topo_cache["lock"]:
+                proc_topo_cache["ts"] = 0.0
+
+    def _get_ro_conn_locked(db_path: Path) -> tuple[sqlite3.Connection | None, tuple[int, int, int] | None]:
+        """Return (persistent read-only connection, (dev, ino, data_version)). Caller MUST hold ro_db['lock']."""
+        try:
+            st = db_path.stat()
+            inode = (int(st.st_dev), int(st.st_ino))
+        except OSError:
+            if ro_db["conn"] is not None:
+                with contextlib.suppress(Exception):
+                    ro_db["conn"].close()
+                ro_db["conn"] = None
+                ro_db["inode"] = None
+            return None, None
+
+        conn: sqlite3.Connection | None = ro_db["conn"]
+        if conn is None or ro_db["inode"] != inode:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+            try:
+                conn = sqlite3.connect(
+                    f"file:{db_path}?mode=ro",
+                    uri=True,
+                    check_same_thread=False,
+                    isolation_level=None,
+                    timeout=2.0,
+                )
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("PRAGMA busy_timeout = 2000")
+                ro_db["conn"] = conn
+                ro_db["inode"] = inode
+            except sqlite3.Error:
+                ro_db["conn"] = None
+                ro_db["inode"] = None
+                return None, None
+
+        try:
+            dv_row = conn.execute("PRAGMA data_version").fetchone()
+            dv = int(dv_row[0]) if dv_row else 0
+            return conn, (inode[0], inode[1], dv)
+        except sqlite3.Error:
+            with contextlib.suppress(Exception):
+                conn.close()
+            ro_db["conn"] = None
+            ro_db["inode"] = None
+            return None, None
+
+    def _get_plugin_meta_cached() -> tuple[dict[str, str], int, list[dict[str, str]]]:
+        """Return (source_label_map, enabled_count, daemon_specs) cached by plugins dir + state mtime."""
+        pdir = plugin_mgr.plugins_dir
+        state_file = root / "plugins_state.json"
+        try:
+            dir_sig = pdir.stat().st_mtime_ns if pdir.is_dir() else 0
+        except OSError:
+            dir_sig = 0
+        try:
+            st_sig = state_file.stat().st_mtime_ns if state_file.is_file() else 0
+        except OSError:
+            st_sig = 0
+        key = (dir_sig, st_sig)
+        with plugin_meta_cache["lock"]:
+            if plugin_meta_cache["key"] == key:
+                return (
+                    dict(plugin_meta_cache["labels"]),
+                    int(plugin_meta_cache["enabled_count"]),
+                    list(plugin_meta_cache["daemon_specs"]),
+                )
+
+        labels: dict[str, str] = {}
+        enabled_cnt = 0
+        daemon_specs: list[dict[str, str]] = []
+        if pdir.is_dir():
+            st = plugin_mgr._load_state()
+            for entry in sorted(pdir.iterdir()):
+                if not entry.is_dir() or not (entry / "manifest.json").is_file():
+                    continue
+                try:
+                    manifest = plugin_mgr._load_manifest(entry)
+                except Exception:
+                    continue
+                labels[manifest.source_namespace] = manifest.name
+                if not plugin_mgr._is_enabled(manifest.id, st):
+                    continue
+                enabled_cnt += 1
+                if manifest.daemon is not None:
+                    daemon_specs.append(
+                        {
+                            "id": manifest.id,
+                            "name": manifest.name,
+                            "source": manifest.source_namespace,
+                        }
+                    )
+        with plugin_meta_cache["lock"]:
+            plugin_meta_cache["key"] = key
+            plugin_meta_cache["labels"] = labels
+            plugin_meta_cache["enabled_count"] = enabled_cnt
+            plugin_meta_cache["daemon_specs"] = daemon_specs
+        return dict(labels), enabled_cnt, list(daemon_specs)
+
+    def _get_agents_status_cached(*, allow_stale: bool = False) -> dict[str, Any] | None:
+        now_t = time.monotonic()
+        with agents_status_cache["lock"]:
+            cached = agents_status_cache["data"]
+            age = now_t - float(agents_status_cache["ts"])
+            if cached is not None and (age < 30.0 or (allow_stale and age < 300.0)):
+                return cached
+        try:
+            fresh = _call_compat(get_agents_connect_status, root, store=store)
+            if isinstance(fresh, dict):
+                with agents_status_cache["lock"]:
+                    agents_status_cache["data"] = fresh
+                    agents_status_cache["ts"] = time.monotonic()
+                return fresh
+        except Exception:
+            pass
+        return cached
 
     def _dir_bytes(path: Path) -> int:
         if not path.exists():
@@ -656,7 +961,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 continue
         return total
 
-    def _get_disk_usage() -> dict[str, float]:
+    def _get_disk_usage(*, allow_scan: bool = True) -> dict[str, float]:
         """Return live SQLite size (<0.1ms) + 5-minute cached directory breakdown without blocking."""
         db_bytes = 0
         for fname in ("hub.sqlite3", "hub.sqlite3-wal", "hub.sqlite3-shm"):
@@ -697,9 +1002,9 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         with disk_cache["lock"]:
             cached = disk_cache["data"]
             fresh = cached is not None and (now_t - float(disk_cache["ts"])) < 300.0
-            if fresh:
+            if fresh or (not allow_scan and cached is not None):
                 return {**cached, "db_mb": db_mb}
-            if not disk_cache["scanning"]:
+            if allow_scan and not disk_cache["scanning"]:
                 disk_cache["scanning"] = True
                 ev = threading.Event()
                 if cached is None:
@@ -736,7 +1041,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         }
 
     def _get_doctors(*, force_refresh: bool = False) -> dict[str, Any]:
-        """Run collector doctor checks with strict non-blocking 2.0s deadline.
+        """Run collector doctor checks with 60s TTL + stale-while-revalidate and strict 2.0s deadline.
 
         macOS TCC folder prompts can block `os.scandir`/`open` inside the kernel indefinitely when
         running as a child of an ad-hoc-signed app bundle. Using daemon threads + per-key single-flight
@@ -744,8 +1049,9 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         the OS unblocks.
         """
         now_t = time.monotonic()
-        if not force_refresh and doctors_cache["data"] is not None and (now_t - float(doctors_cache["ts"])) < 15.0:
-            return doctors_cache["data"]
+        cached_data = doctors_cache["data"]
+        if not force_refresh and cached_data is not None and (now_t - float(doctors_cache["ts"])) < 60.0:
+            return cached_data
 
         tasks: dict[str, Any] = {
             "browser": lambda: BrowserHistoryCollector(data_dir=root).doctor(),
@@ -766,6 +1072,19 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             with doctors_cache["lock"]:
                 doctors_cache["latest"][key] = val
                 doctors_cache["inflight"].discard(key)
+                if not doctors_cache["inflight"]:
+                    doctors_cache["data"] = {
+                        tk: doctors_cache["latest"].get(
+                            tk,
+                            {
+                                "available": False,
+                                "pending_permission": True,
+                                "note": "诊断等待系统目录授权或超时，已自动跳过阻塞",
+                            },
+                        )
+                        for tk in tasks
+                    }
+                    doctors_cache["ts"] = time.monotonic()
             ev.set()
 
         for k, fn in tasks.items():
@@ -777,6 +1096,10 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             done_events[k] = ev
             t = threading.Thread(target=_worker, args=(k, fn, ev), name=f"doctor-{k}", daemon=True)
             t.start()
+
+        # Stale-while-revalidate: return cached snapshot in 0ms while refresh finishes in background.
+        if not force_refresh and cached_data is not None:
+            return cached_data
 
         deadline = time.monotonic() + 2.0
         for ev in done_events.values():
@@ -887,13 +1210,24 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         }
 
     @router.get("/api/menubar/pulse")
-    def menubar_pulse(recent_limit: int = 3) -> dict[str, Any]:
-        """Ultra-fast live health pulse for the macOS Menu Bar guardian (zero TCC/doctor scans)."""
+    def menubar_pulse(
+        recent_limit: int = 3,
+        mode: Literal["full", "lite"] = "full",
+    ) -> dict[str, Any]:
+        """Ultra-fast live health pulse for the macOS Menu Bar guardian (zero TCC/doctor scans).
+
+        Uses persistent read-only SQLite + PRAGMA data_version caching, zero-fork Darwin libproc
+        process sampling, and `mode=lite` for low-power background heartbeats while the popover is closed.
+        """
         db_path = root / "hub.sqlite3"
         now = now_ms()
-        local_midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        now_dt = datetime.now()
+        local_midnight = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
         start_of_today_ms = int(local_midnight.timestamp() * 1000)
-        cap_recent = max(1, min(int(recent_limit), 8))
+        day_key = now_dt.strftime("%Y-%m-%d")
+        is_lite = mode == "lite"
+        cap_recent = 0 if is_lite else max(0, min(int(recent_limit), 8))
+        host_mode = "app-owned" if os.environ.get("RAW_MEMORY_NATIVE_HOST") == "1" else "standalone"
 
         core_sources = {"window", "clipboard", "browser", "ai_chat", "voice"}
         core_labels = {
@@ -904,7 +1238,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "voice": "语音记录",
             "vault": "加密资料库",
         }
-        plugin_labels = plugin_mgr.source_label_map()
+        plugin_labels, enabled_plugins, daemon_specs = _get_plugin_meta_cached()
 
         today_by_src: dict[str, int] = {}
         last_by_src: dict[str, int] = {}
@@ -912,94 +1246,115 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         mv3_connected = False
         recent_items: list[dict[str, Any]] = []
 
-        if db_path.is_file():
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            conn.row_factory = sqlite3.Row
-            try:
-                for r in conn.execute(
-                    """SELECT source, COUNT(*) AS cnt, MAX(t_start) AS last_ts
-                       FROM raw_events WHERE deleted = 0
-                       GROUP BY source"""
-                ).fetchall():
-                    src = str(r["source"] or "")
-                    total_by_src[src] = int(r["cnt"] or 0)
-                    last_by_src[src] = int(r["last_ts"] or 0)
+        with ro_db["lock"]:
+            conn, db_sig = _get_ro_conn_locked(db_path)
+            if conn is not None and db_sig is not None:
+                cache_key = (db_sig, day_key)
+                cached_db = pulse_db_cache["data"] if pulse_db_cache["key"] == cache_key else None
+                if cached_db is not None and (is_lite or cached_db.get("recent_loaded")):
+                    today_by_src = cached_db["today_by_src"]
+                    last_by_src = cached_db["last_by_src"]
+                    total_by_src = cached_db["total_by_src"]
+                    mv3_connected = bool(cached_db["mv3_connected"])
+                    raw_rec_rows = cached_db.get("recent_raw") or []
+                else:
+                    if cached_db is not None:
+                        today_by_src = cached_db["today_by_src"]
+                        last_by_src = cached_db["last_by_src"]
+                        total_by_src = cached_db["total_by_src"]
+                        mv3_connected = bool(cached_db["mv3_connected"])
+                    else:
+                        for r in conn.execute(
+                            """SELECT source, COUNT(*) AS cnt, MAX(t_start) AS last_ts
+                               FROM raw_events WHERE deleted = 0
+                               GROUP BY source"""
+                        ).fetchall():
+                            src = str(r["source"] or "")
+                            total_by_src[src] = int(r["cnt"] or 0)
+                            last_by_src[src] = int(r["last_ts"] or 0)
 
-                for r in conn.execute(
-                    """SELECT source, COUNT(*) AS cnt
-                       FROM raw_events WHERE deleted = 0 AND t_start >= ?
-                       GROUP BY source""",
-                    (start_of_today_ms,),
-                ).fetchall():
-                    today_by_src[str(r["source"] or "")] = int(r["cnt"] or 0)
+                        for r in conn.execute(
+                            """SELECT source, COUNT(*) AS cnt
+                               FROM raw_events WHERE deleted = 0 AND t_start >= ?
+                               GROUP BY source""",
+                            (start_of_today_ms,),
+                        ).fetchall():
+                            today_by_src[str(r["source"] or "")] = int(r["cnt"] or 0)
 
-                mv3_row = conn.execute(
-                    "SELECT 1 FROM raw_events WHERE deleted = 0 AND source = 'browser' AND connector = 'browser-mv3' LIMIT 1"
-                ).fetchone()
-                mv3_connected = mv3_row is not None
+                        mv3_row = conn.execute(
+                            "SELECT 1 FROM raw_events WHERE deleted = 0 AND source = 'browser' AND connector = 'browser-mv3' LIMIT 1"
+                        ).fetchone()
+                        mv3_connected = mv3_row is not None
 
-                rec_rows = conn.execute(
-                    """SELECT id, source, kind, title, privacy_tier, t_start
-                       FROM raw_events WHERE deleted = 0
-                       ORDER BY t_start DESC
-                       LIMIT ?""",
-                    (cap_recent,),
-                ).fetchall()
-                for rr in rec_rows:
-                    src = str(rr["source"] or "")
-                    tier = str(rr["privacy_tier"] or "local_only")
-                    is_local = tier == "local_only"
-                    src_label = core_labels.get(src) or plugin_labels.get(src) or src
-                    raw_title = str(rr["title"] or "").strip()
-                    safe_title = (
-                        "私密记录（已本机隔离）"
-                        if is_local
-                        else (raw_title[:56] if raw_title else f"{src_label} 记录")
-                    )
-                    recent_items.append(
-                        {
-                            "id": str(rr["id"]),
-                            "source": src,
-                            "source_label": src_label,
-                            "kind": str(rr["kind"] or ""),
-                            "title": safe_title,
-                            "masked": is_local,
-                            "privacy_tier": tier,
-                            "t_start": int(rr["t_start"] or 0),
-                            "route": f"channels/{src}",
-                        }
-                    )
-            finally:
-                conn.close()
+                    raw_rec_rows = []
+                    recent_loaded = False
+                    if not is_lite:
+                        raw_rec_rows = [
+                            (
+                                str(rr["id"]),
+                                str(rr["source"] or ""),
+                                str(rr["kind"] or ""),
+                                str(rr["title"] or "").strip(),
+                                str(rr["privacy_tier"] or "local_only"),
+                                int(rr["t_start"] or 0),
+                            )
+                            for rr in conn.execute(
+                                """SELECT id, source, kind, title, privacy_tier, t_start
+                                   FROM raw_events WHERE deleted = 0
+                                   ORDER BY t_start DESC
+                                   LIMIT 8"""
+                            ).fetchall()
+                        ]
+                        recent_loaded = True
 
-        # Lightweight plugin daemon status check (no SQLite re-scan)
-        enabled_plugins = 0
+                    pulse_db_cache["key"] = cache_key
+                    pulse_db_cache["data"] = {
+                        "today_by_src": today_by_src,
+                        "last_by_src": last_by_src,
+                        "total_by_src": total_by_src,
+                        "mv3_connected": mv3_connected,
+                        "recent_raw": raw_rec_rows,
+                        "recent_loaded": recent_loaded,
+                    }
+
+                if cap_recent > 0:
+                    for rid, src, kind, raw_title, tier, t_start in raw_rec_rows[:cap_recent]:
+                        is_local = tier == "local_only"
+                        src_label = core_labels.get(src) or plugin_labels.get(src) or src
+                        safe_title = (
+                            "私密记录（已本机隔离）"
+                            if is_local
+                            else (raw_title[:56] if raw_title else f"{src_label} 记录")
+                        )
+                        recent_items.append(
+                            {
+                                "id": rid,
+                                "source": src,
+                                "source_label": src_label,
+                                "kind": kind,
+                                "title": safe_title,
+                                "masked": is_local,
+                                "privacy_tier": tier,
+                                "t_start": t_start,
+                                "route": f"channels/{src}",
+                            }
+                        )
+
+        # Lightweight plugin daemon status check (manifests cached by mtime; only pidfile + os.kill(pid, 0))
         plugin_daemons: list[dict[str, Any]] = []
-        if plugin_mgr.plugins_dir.is_dir():
-            st = plugin_mgr._load_state()
-            for entry in sorted(plugin_mgr.plugins_dir.iterdir()):
-                if not entry.is_dir() or not (entry / "manifest.json").is_file():
-                    continue
-                try:
-                    manifest = plugin_mgr._load_manifest(entry)
-                except Exception:
-                    continue
-                if not plugin_mgr._is_enabled(manifest.id, st):
-                    continue
-                enabled_plugins += 1
-                if manifest.daemon is not None:
-                    ds = plugin_mgr.daemon_status(manifest.id)
-                    plugin_daemons.append(
-                        {
-                            "id": manifest.id,
-                            "name": manifest.name,
-                            "source": manifest.source_namespace,
-                            "running": bool(ds.get("running")),
-                            "pid": ds.get("pid"),
-                            "today": today_by_src.get(manifest.source_namespace, 0),
-                            "last_t_start": last_by_src.get(manifest.source_namespace, 0),
-                        }
-                    )
+        for spec in daemon_specs:
+            ds = plugin_mgr.daemon_status(spec["id"])
+            plugin_daemons.append(
+                {
+                    "id": spec["id"],
+                    "name": spec["name"],
+                    "source": spec["source"],
+                    "running": bool(ds.get("running")),
+                    "pid": ds.get("pid"),
+                    "today": today_by_src.get(spec["source"], 0),
+                    "last_t_start": last_by_src.get(spec["source"], 0),
+                }
+            )
 
         plugin_today = sum(v for k, v in today_by_src.items() if k not in core_sources and k != "vault")
         plugin_total = sum(v for k, v in total_by_src.items() if k not in core_sources and k != "vault")
@@ -1040,21 +1395,11 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             },
         ]
 
-        def _sample_processes() -> tuple[int, dict[str, int], dict[str, Any]]:
-            """Single-pass `ps` sample for live MCP sessions AND per-component CPU/RAM footprint."""
-            empty_res: dict[str, Any] = {
-                "level": "normal",
-                "warning": "",
-                "total_cpu_pct": 0.0,
-                "total_rss_mb": 0.0,
-                "core_cpu_pct": 0.0,
-                "core_rss_mb": 0.0,
-                "plugin_cpu_pct": 0.0,
-                "plugin_rss_mb": 0.0,
-                "processes": [],
-            }
-            if platform.system().lower() not in {"darwin", "linux"}:
-                return 0, {}, empty_res
+        def _discover_topology_ps() -> tuple[set[int], dict[str, list[int]], dict[str, set[int]], dict[int, tuple[float, float]]]:
+            core_pids: set[int] = {os.getpid()}
+            mcp_by_client: dict[str, list[int]] = {}
+            plugin_pids: dict[str, set[int]] = {}
+            pid_to_stats: dict[int, tuple[float, float]] = {}
             try:
                 proc = subprocess.run(
                     ["ps", "-eo", "pid=,ppid=,%cpu=,rss=,command="],
@@ -1064,15 +1409,13 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                     check=False,
                 )
             except Exception:
-                return 0, {}, empty_res
+                return core_pids, mcp_by_client, plugin_pids, pid_to_stats
             if proc.returncode != 0:
-                return 0, {}, empty_res
+                return core_pids, mcp_by_client, plugin_pids, pid_to_stats
 
             pid_to_cmd: dict[int, str] = {}
             pid_to_ppid: dict[int, int] = {}
-            pid_to_stats: dict[int, tuple[float, float]] = {}  # pid -> (cpu_pct, rss_mb)
             mcp_pids: list[int] = []
-            core_pids: set[int] = set()
             self_pid = os.getpid()
             plugins_dir_low = str(plugin_mgr.plugins_dir).lower()
             root_low = str(root).lower()
@@ -1105,7 +1448,6 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 ):
                     core_pids.add(p)
 
-            by_client: dict[str, int] = {}
             for mp in mcp_pids:
                 cur = pid_to_ppid.get(mp, 0)
                 matched = "other"
@@ -1132,13 +1474,120 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                         matched = "claude_code"
                         break
                     cur = pid_to_ppid.get(cur, 0)
-                by_client[matched] = by_client.get(matched, 0) + 1
+                mcp_by_client.setdefault(matched, []).append(mp)
 
-            # Attribute CPU/RAM to each plugin daemon
+            for d in plugin_daemons:
+                did = str(d.get("id") or "")
+                dpid = d.get("pid")
+                matched_pids: set[int] = set()
+                if isinstance(dpid, int) and dpid in pid_to_stats:
+                    matched_pids.add(dpid)
+                p_marker = f"{plugins_dir_low}/{did.lower()}"
+                for p, cmd_s in pid_to_cmd.items():
+                    if p in core_pids:
+                        continue
+                    low = cmd_s.lower()
+                    if p_marker in low or (root_low in low and did.lower() in low):
+                        matched_pids.add(p)
+                plugin_pids[did] = matched_pids
+
+            if libproc_sampler.available:
+                now_seed = time.monotonic()
+                all_tracked = set(core_pids)
+                for pset in plugin_pids.values():
+                    all_tracked.update(pset)
+                for p in all_tracked:
+                    init_cpu = pid_to_stats.get(p, (0.0, 0.0))[0]
+                    libproc_sampler.seed(p, init_cpu, now_t=now_seed)
+
+            return core_pids, mcp_by_client, plugin_pids, pid_to_stats
+
+        def _sample_processes() -> tuple[int, dict[str, int], dict[str, Any]]:
+            """Zero-fork Darwin libproc sampling over cached PID topology (rare `ps` discovery pass)."""
+            empty_res: dict[str, Any] = {
+                "level": "normal",
+                "warning": "",
+                "total_cpu_pct": 0.0,
+                "total_rss_mb": 0.0,
+                "core_cpu_pct": 0.0,
+                "core_rss_mb": 0.0,
+                "plugin_cpu_pct": 0.0,
+                "plugin_rss_mb": 0.0,
+                "processes": [],
+            }
+            if platform.system().lower() not in {"darwin", "linux"}:
+                return 0, {}, empty_res
+
+            now_t = time.monotonic()
+            topo_ttl = (120.0 if is_lite else 15.0) if libproc_sampler.available else (30.0 if is_lite else 5.0)
+            with proc_topo_cache["lock"]:
+                need_topo = proc_topo_cache["ts"] == 0.0 or (now_t - float(proc_topo_cache["ts"])) >= topo_ttl
+                core_pids = set(proc_topo_cache["core_pids"])
+                mcp_by_client = {k: list(v) for k, v in proc_topo_cache["mcp_by_client"].items()}
+                plugin_pids = {k: set(v) for k, v in proc_topo_cache["plugin_pids"].items()}
+                ps_fallback = dict(proc_topo_cache["ps_fallback"])
+
+            if need_topo:
+                core_pids, mcp_by_client, plugin_pids, ps_fallback = _discover_topology_ps()
+                with proc_topo_cache["lock"]:
+                    proc_topo_cache["ts"] = time.monotonic()
+                    proc_topo_cache["core_pids"] = set(core_pids)
+                    proc_topo_cache["mcp_by_client"] = {k: list(v) for k, v in mcp_by_client.items()}
+                    proc_topo_cache["plugin_pids"] = {k: set(v) for k, v in plugin_pids.items()}
+                    proc_topo_cache["ps_fallback"] = dict(ps_fallback)
+
+            # Always include self and any live pidfile daemon PID even before next topology scan
+            core_pids.add(os.getpid())
+            for d in plugin_daemons:
+                did = str(d.get("id") or "")
+                dpid = d.get("pid")
+                if d.get("running") and isinstance(dpid, int) and dpid > 0:
+                    plugin_pids.setdefault(did, set()).add(dpid)
+                elif not d.get("running"):
+                    plugin_pids[did] = set()
+
+            pid_to_stats: dict[int, tuple[float, float]] = {}
+            dead_pids: set[int] = set()
+            if libproc_sampler.available:
+                all_pids = set(core_pids)
+                for pset in plugin_pids.values():
+                    all_pids.update(pset)
+                for p in all_pids:
+                    fb_cpu = ps_fallback.get(p, (0.0, 0.0))[0]
+                    st_val = libproc_sampler.sample(p, fallback_cpu_pct=fb_cpu)
+                    if st_val is None:
+                        dead_pids.add(p)
+                    else:
+                        pid_to_stats[p] = st_val
+                if dead_pids:
+                    core_pids -= dead_pids
+                    for cid in list(mcp_by_client.keys()):
+                        alive_list = [p for p in mcp_by_client[cid] if p not in dead_pids]
+                        if alive_list:
+                            mcp_by_client[cid] = alive_list
+                        else:
+                            mcp_by_client.pop(cid, None)
+                    for did in list(plugin_pids.keys()):
+                        plugin_pids[did] -= dead_pids
+                    with proc_topo_cache["lock"]:
+                        proc_topo_cache["core_pids"] -= dead_pids
+                        for cid in list(proc_topo_cache["mcp_by_client"].keys()):
+                            al = [p for p in proc_topo_cache["mcp_by_client"][cid] if p not in dead_pids]
+                            if al:
+                                proc_topo_cache["mcp_by_client"][cid] = al
+                            else:
+                                proc_topo_cache["mcp_by_client"].pop(cid, None)
+                        for did in list(proc_topo_cache["plugin_pids"].keys()):
+                            proc_topo_cache["plugin_pids"][did] -= dead_pids
+            else:
+                pid_to_stats = ps_fallback
+
+            by_client: dict[str, int] = {cid: len(pids) for cid, pids in mcp_by_client.items() if pids}
+            live_mcp_total = sum(by_client.values())
+
             plugin_cpu_total = 0.0
             plugin_rss_total = 0.0
             proc_rows: list[dict[str, Any]] = []
-            counted_plugin_pids: set[int] = set()
             max_single_rss = 0.0
             top_plugin_warn = ""
 
@@ -1156,38 +1605,28 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                     "kind": "core",
                     "cpu_pct": round(core_cpu_total, 1),
                     "rss_mb": round(core_rss_total, 1),
-                    "count": len(core_pids),
+                    "count": sum(1 for p in core_pids if p in pid_to_stats),
                 }
             )
 
             for d in plugin_daemons:
-                dpid = d.get("pid")
-                matched_pids: set[int] = set()
-                if isinstance(dpid, int) and dpid in pid_to_stats:
-                    matched_pids.add(dpid)
-                p_marker = f"{plugins_dir_low}/{str(d.get('id') or '').lower()}"
-                for p, cmd_s in pid_to_cmd.items():
-                    if p in core_pids:
-                        continue
-                    low = cmd_s.lower()
-                    if p_marker in low or (root_low in low and str(d.get("id") or "").lower() in low):
-                        matched_pids.add(p)
-                d_cpu = sum(pid_to_stats[p][0] for p in matched_pids if p in pid_to_stats)
-                d_rss = sum(pid_to_stats[p][1] for p in matched_pids if p in pid_to_stats)
+                did = str(d.get("id") or "")
+                matched_pids = {p for p in plugin_pids.get(did, set()) if p in pid_to_stats}
+                d_cpu = sum(pid_to_stats[p][0] for p in matched_pids)
+                d_rss = sum(pid_to_stats[p][1] for p in matched_pids)
                 d["cpu_pct"] = round(d_cpu, 1)
                 d["rss_mb"] = round(d_rss, 1)
                 if matched_pids:
-                    counted_plugin_pids.update(matched_pids)
                     plugin_cpu_total += d_cpu
                     plugin_rss_total += d_rss
                     max_single_rss = max(max_single_rss, d_rss)
                     if (d_cpu >= 15.0 or d_rss >= 380.0) and not top_plugin_warn:
-                        top_plugin_warn = f"{d.get('name') or d.get('id')} 占用偏高（{round(d_cpu, 1)}% CPU · {round(d_rss)} MB）"
+                        top_plugin_warn = f"{d.get('name') or did} 占用偏高（{round(d_cpu, 1)}% CPU · {round(d_rss)} MB）"
                     proc_rows.append(
                         {
-                            "id": f"plugin:{d.get('id')}",
-                            "plugin_id": str(d.get("id") or ""),
-                            "label": str(d.get("name") or d.get("id") or "连接器"),
+                            "id": f"plugin:{did}",
+                            "plugin_id": did,
+                            "label": str(d.get("name") or did or "连接器"),
                             "kind": "plugin",
                             "cpu_pct": round(d_cpu, 1),
                             "rss_mb": round(d_rss, 1),
@@ -1217,14 +1656,14 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 "plugin_rss_mb": round(plugin_rss_total, 1),
                 "processes": proc_rows,
             }
-            return len(mcp_pids), by_client, res_summary
+            return live_mcp_total, by_client, res_summary
 
         live_total, live_by_client, res_summary = _sample_processes()
-        res_summary["disk"] = _get_disk_usage()
+        res_summary["disk"] = _get_disk_usage(allow_scan=not is_lite)
 
-        # Lightweight Agent MCP health summary (configured clients + live stdio sessions + binary readiness)
+        # Cached Agent MCP health summary (30s TTL in full mode; stale cache reused in lite mode)
         agents_summary: dict[str, Any] = {
-            "binary_ready": False,
+            "binary_ready": True,
             "connected_count": 0,
             "installed_count": 0,
             "live_session_count": live_total,
@@ -1232,8 +1671,8 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "shareable_memories": 0,
             "shareable_decisions": 0,
         }
-        try:
-            ag_st = _call_compat(get_agents_connect_status, root, store=store)
+        ag_st = _get_agents_status_cached(allow_stale=is_lite)
+        if isinstance(ag_st, dict):
             vis = ag_st.get("visibility") if isinstance(ag_st.get("visibility"), dict) else {}
             ag_clients: list[dict[str, Any]] = []
             seen_live: set[str] = set()
@@ -1274,12 +1713,13 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 "shareable_memories": int(vis.get("memories_shareable") or 0),
                 "shareable_decisions": int(vis.get("decisions_shareable") or 0),
             }
-        except Exception:
-            pass
 
         return {
             "ok": True,
             "now_ms": now,
+            "engine_host_mode": host_mode,
+            "pid": os.getpid(),
+            "mode": mode,
             "today_total": sum(today_by_src.values()),
             "total_events": sum(total_by_src.values()),
             "mv3_connected": mv3_connected,
@@ -1313,7 +1753,35 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     @router.get("/api/channels/status")
     def channels_status(refresh: bool = False) -> dict[str, Any]:
         db_path = root / "hub.sqlite3"
-        inv = _inventory_by_source(db_path)
+        chat_al = load_chat_allowlist(allowlist_path)
+        try:
+            al_sig = allowlist_path.stat().st_mtime_ns if allowlist_path.is_file() else 0
+        except OSError:
+            al_sig = 0
+
+        inv: dict[str, dict[str, Any]] = {}
+        browser_bk: dict[str, Any] = {"by_kind": {}, "by_connector": {}, "mv3_connected": False}
+        im_sessions: list[dict[str, Any]] = []
+        with ro_db["lock"]:
+            conn, db_sig = _get_ro_conn_locked(db_path)
+            if conn is not None and db_sig is not None:
+                ch_key = (db_sig, al_sig)
+                if not refresh and channels_db_cache["key"] == ch_key and channels_db_cache["data"] is not None:
+                    cached_ch = channels_db_cache["data"]
+                    inv = cached_ch["inv"]
+                    browser_bk = cached_ch["browser_bk"]
+                    im_sessions = cached_ch["im_sessions"]
+                else:
+                    inv = _inventory_by_source(db_path, conn=conn)
+                    browser_bk = _browser_breakdown(db_path, conn=conn)
+                    im_sessions = _list_im_sessions(db_path, allowlist=chat_al, conn=conn)
+                    channels_db_cache["key"] = ch_key
+                    channels_db_cache["data"] = {
+                        "inv": inv,
+                        "browser_bk": browser_bk,
+                        "im_sessions": im_sessions,
+                    }
+
         specs = list_channel_specs()
         enriched: list[dict[str, Any]] = []
         seen_sources: set[str] = set()
@@ -1367,17 +1835,16 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             seen_sources.add(src)
 
         doctors = _get_doctors(force_refresh=refresh)
-        chat_al = load_chat_allowlist(allowlist_path)
         return {
             "channels": enriched,
             "plugins": installed_plugins,
             "doctors": doctors,
             "browser_config": load_browser_config(browser_cfg_path),
-            "browser_breakdown": _browser_breakdown(db_path),
+            "browser_breakdown": browser_bk,
             "browser_ext_dist_path": _discover_extension_dist_path(root),
             "chat_inbox_dir": str(inbox_dir),
             "chat_allowlist": chat_al,
-            "im_sessions": _list_im_sessions(db_path, allowlist=chat_al),
+            "im_sessions": im_sessions,
         }
 
     @router.post("/api/channels/sync")
@@ -3954,7 +4421,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     @router.post("/api/agents/install")
     def agents_install(body: AgentClientActionIn, request: Request) -> dict[str, Any]:
         try:
-            return _call_compat(
+            res = _call_compat(
                 install_agent_mcp,
                 body.client_id,
                 data_dir=root,
@@ -3964,6 +4431,8 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 install_skills=body.install_skills,
                 install_hook=body.install_hook,
             )
+            _invalidate_agents_cache()
+            return res
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -3972,13 +4441,15 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     @router.post("/api/agents/uninstall")
     def agents_uninstall(body: AgentClientActionIn, request: Request) -> dict[str, Any]:
         try:
-            return _call_compat(
+            res = _call_compat(
                 uninstall_agent_mcp,
                 body.client_id,
                 data_dir=root,
                 workbench_url=_resolve_workbench_url(request),
                 profile=body.profile,
             )
+            _invalidate_agents_cache()
+            return res
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -3993,6 +4464,9 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             workbench_url=wb_url,
             profile=body.profile,
         )
+        _invalidate_agents_cache()
+        with proc_topo_cache["lock"]:
+            proc_topo_cache["ts"] = 0.0
         pack_preview = (
             _call_compat(
                 preview_agent_context_pack,
@@ -4013,6 +4487,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     @router.post("/api/agents/dream/reindex")
     def agents_dream_reindex() -> dict[str, Any]:
         written = store.sync_markdown_memory_layer()
+        _invalidate_agents_cache()
         dream_status = store.get_dream_status(agent=True) if hasattr(store, "get_dream_status") else {}
         return {
             "ok": True,
@@ -4037,6 +4512,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             raw = base64.b64decode(body.content_b64.encode("ascii"))
             installed = plugin_mgr.install_from_zip_bytes(raw, origin=f"upload:{body.filename}")
             doctors_cache["ts"] = 0.0
+            _invalidate_plugin_caches(invalidate_procs=True)
             return {"ok": True, "plugin": installed}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -4046,6 +4522,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         try:
             installed = plugin_mgr.install_from_url(body.url)
             doctors_cache["ts"] = 0.0
+            _invalidate_plugin_caches(invalidate_procs=True)
             return {"ok": True, "plugin": installed}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -4776,6 +5253,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     def plugins_set_enabled(plugin_id: str, body: PluginEnableIn) -> dict[str, Any]:
         try:
             pl = plugin_mgr.set_enabled(plugin_id, body.enabled)
+            _invalidate_plugin_caches(invalidate_procs=True)
             return {"ok": True, "plugin": pl}
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -4785,7 +5263,9 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     @router.delete("/api/plugins/{plugin_id}")
     def plugins_uninstall(plugin_id: str) -> dict[str, Any]:
         try:
-            return plugin_mgr.uninstall_plugin(plugin_id)
+            res = plugin_mgr.uninstall_plugin(plugin_id)
+            _invalidate_plugin_caches(invalidate_procs=True)
+            return res
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -4802,6 +5282,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     def plugins_save_config(plugin_id: str, body: PluginConfigIn) -> dict[str, Any]:
         try:
             saved = plugin_mgr.save_config(plugin_id, body.config)
+            _invalidate_plugin_caches()
             return {"ok": True, "plugin_id": plugin_id, "config": saved}
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -4811,7 +5292,9 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     @router.post("/api/plugins/{plugin_id}/daemon/start")
     def plugins_daemon_start(plugin_id: str, request: Request) -> dict[str, Any]:
         try:
-            return plugin_mgr.start_daemon(plugin_id, workbench_url=_resolve_workbench_url(request))
+            res = plugin_mgr.start_daemon(plugin_id, workbench_url=_resolve_workbench_url(request))
+            _invalidate_plugin_caches(invalidate_procs=True)
+            return res
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -4822,7 +5305,9 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     @router.post("/api/plugins/{plugin_id}/daemon/stop")
     def plugins_daemon_stop(plugin_id: str) -> dict[str, Any]:
         try:
-            return plugin_mgr.stop_daemon(plugin_id)
+            res = plugin_mgr.stop_daemon(plugin_id)
+            _invalidate_plugin_caches(invalidate_procs=True)
+            return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
