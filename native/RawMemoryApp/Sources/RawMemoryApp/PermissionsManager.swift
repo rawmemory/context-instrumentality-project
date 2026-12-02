@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import EventKit
 import Foundation
+import Security
 
 struct PermissionStatus: Equatable {
     var screenRecording: Bool = false
@@ -53,20 +54,44 @@ enum PermissionsManager {
         }
     }
 
-    /// Non-invasive read-only probe of TCC-protected user databases (Safari History / usernoted).
+    /// Non-invasive read-only probe of TCC-protected user databases.
     static func checkFullDiskAccess() -> Bool {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let probes = [
+            "\(home)/Library/Application Support/com.apple.TCC/TCC.db",
             "\(home)/Library/Safari/History.db",
+            "\(home)/Library/Safari/Bookmarks.plist",
             "\(home)/Library/Group Containers/group.com.apple.usernoted/db2/db",
         ]
         for path in probes {
-            if FileManager.default.fileExists(atPath: path) {
-                if let fh = FileHandle(forReadingAtPath: path) {
-                    try? fh.close()
-                    return true
-                }
+            if let fh = FileHandle(forReadingAtPath: path) {
+                try? fh.close()
+                return true
             }
+        }
+        return false
+    }
+
+    /// Returns true when the running app bundle is signed with a Team-backed certificate
+    /// (Apple Development / Developer ID), so macOS TCC permissions persist across rebuilds.
+    static func hasStableSigningIdentity() -> Bool {
+        var code: SecCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let selfCode = code else {
+            return false
+        }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(selfCode, [], &staticCode) == errSecSuccess, let sCode = staticCode else {
+            return false
+        }
+        var infoCF: CFDictionary?
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
+        guard SecCodeCopySigningInformation(sCode, flags, &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any]
+        else {
+            return false
+        }
+        if let team = info[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty {
+            return true
         }
         return false
     }

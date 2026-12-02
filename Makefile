@@ -30,7 +30,19 @@ wheel:
 app:
 	SIGN_IDENTITY="$(SIGN_IDENTITY)" bash native/RawMemoryApp/scripts/build_app.sh
 
-app-install: app
+app-install:
+	@SIGN_ID="$(SIGN_IDENTITY)"; \
+	if [ "$$SIGN_ID" = "-" ] || [ -z "$$SIGN_ID" ]; then \
+	  DEV_ID="$$(security find-identity -v -p codesigning 2>/dev/null | awk '/Developer ID Application:/ {print $$2; exit}')"; \
+	  if [ -z "$$DEV_ID" ]; then \
+	    DEV_ID="$$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:/ {print $$2; exit}')"; \
+	  fi; \
+	  if [ -n "$$DEV_ID" ]; then \
+	    echo "[app-install] Auto-selected stable signing identity: $$DEV_ID"; \
+	    SIGN_ID="$$DEV_ID"; \
+	  fi; \
+	fi; \
+	SIGN_IDENTITY="$$SIGN_ID" bash native/RawMemoryApp/scripts/build_app.sh
 	osascript -e 'quit app "Raw Memory"' 2>/dev/null || true
 	sleep 1.2
 	killall RawMemoryApp 2>/dev/null || true
