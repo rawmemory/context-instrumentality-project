@@ -91,6 +91,7 @@ struct MenuBarView: View {
     @ObservedObject var state: AppState
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
+    @State private var showResourceDetails: Bool = false
 
     private var palette: MenuBarPalette {
         MenuBarPalette(isDark: colorScheme == .dark)
@@ -106,10 +107,20 @@ struct MenuBarView: View {
             .count
     }
 
+    private var resourceColor: Color {
+        switch state.pulse.resources.level {
+        case "high": return palette.danger
+        case "elevated": return palette.amber
+        default: return palette.emerald
+        }
+    }
+
     private var overallStatusColor: Color {
         if !state.engineOnline { return palette.danger }
         if state.isPrivacyPaused { return palette.amber }
+        if state.pulse.resources.level == "high" { return palette.danger }
         if (state.pulse.loaded && !state.pulse.agents.binaryReady)
+            || state.pulse.resources.level == "elevated"
             || stoppedDaemonsCount > 0
             || (state.isAppOwnedEngine && !state.collectorProcessRunning)
         {
@@ -483,7 +494,162 @@ struct MenuBarView: View {
                     )
             )
 
-            // 5. Live Proof-of-Life Tape (Recent Captured Items + 1-Click Privacy Lock)
+            // 5. Collapsible Resource Consumption Guard Card (1 line collapsed, expandable breakdown)
+            if state.engineOnline && state.pulse.loaded {
+                let res = state.pulse.resources
+                let isAlert = res.level != "normal"
+                VStack(alignment: .leading, spacing: 0) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showResourceDetails.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(resourceColor)
+                                .frame(width: 6, height: 6)
+                            Text("资源")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(palette.ink)
+                            if state.lowPowerMode {
+                                Text("省电降频")
+                                    .font(.system(size: 9, weight: .medium))
+                                    .foregroundStyle(palette.emerald)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(palette.emerald.opacity(0.12), in: Capsule())
+                            }
+                            Spacer(minLength: 4)
+                            Text(
+                                "CPU \(String(format: "%.1f%%", res.totalCpuPct)) · \(formatMB(res.totalRssMb)) · 库 \(formatMB(res.disk.dbMb))"
+                            )
+                            .font(.system(size: 10.5))
+                            .monospacedDigit()
+                            .foregroundStyle(isAlert ? resourceColor : palette.inkSecondary)
+                            .lineLimit(1)
+                            Image(systemName: showResourceDetails ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(palette.inkMuted)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7.5)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if isAlert && !res.warning.isEmpty && !showResourceDetails {
+                        Rectangle()
+                            .fill(palette.hairline)
+                            .frame(height: 0.5)
+                        HStack(spacing: 6) {
+                            Text(res.warning)
+                                .font(.system(size: 10))
+                                .foregroundStyle(resourceColor)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                            Text("展开排查")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(palette.accent)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(resourceColor.opacity(0.07))
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                showResourceDetails = true
+                            }
+                        }
+                    }
+
+                    if showResourceDetails {
+                        Rectangle()
+                            .fill(palette.hairline)
+                            .frame(height: 0.5)
+
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(res.processes.enumerated()), id: \.element.id) { idx, proc in
+                                let heavy = proc.cpuPct >= 15.0 || proc.rssMb >= 350.0
+                                let busy = !proc.pluginId.isEmpty && state.busyPluginIds.contains(proc.pluginId)
+                                HStack(spacing: 6) {
+                                    Text(proc.label)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(palette.ink)
+                                        .lineLimit(1)
+                                    if proc.kind == "core" && proc.count > 1 {
+                                        Text("\(proc.count) 进程")
+                                            .font(.system(size: 9))
+                                            .foregroundStyle(palette.inkMuted)
+                                    }
+                                    Spacer(minLength: 4)
+                                    Text("\(String(format: "%.1f%%", proc.cpuPct)) · \(formatMB(proc.rssMb))")
+                                        .font(.system(size: 10))
+                                        .monospacedDigit()
+                                        .foregroundStyle(heavy ? palette.amber : palette.inkSecondary)
+
+                                    if proc.kind == "plugin" && !proc.pluginId.isEmpty {
+                                        Button(busy ? "…" : "重启") {
+                                            state.restartPluginDaemon(proc.pluginId)
+                                        }
+                                        .font(.system(size: 9.5, weight: .medium))
+                                        .foregroundStyle(palette.accent)
+                                        .padding(.horizontal, 5.5)
+                                        .padding(.vertical, 1.5)
+                                        .background(palette.accent.opacity(0.11), in: Capsule())
+                                        .buttonStyle(.plain)
+                                        .disabled(busy)
+
+                                        Button("停") {
+                                            state.stopPluginDaemon(proc.pluginId)
+                                        }
+                                        .font(.system(size: 9.5, weight: .medium))
+                                        .foregroundStyle(palette.danger)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(palette.danger.opacity(0.10), in: Capsule())
+                                        .buttonStyle(.plain)
+                                        .disabled(busy)
+                                    }
+                                }
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5.5)
+
+                                if idx < res.processes.count - 1 {
+                                    Rectangle()
+                                        .fill(palette.hairline)
+                                        .frame(height: 0.5)
+                                        .padding(.leading, 11)
+                                }
+                            }
+
+                            Rectangle()
+                                .fill(palette.hairline)
+                                .frame(height: 0.5)
+
+                            HStack(spacing: 6) {
+                                Text("磁盘")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(palette.inkSecondary)
+                                Spacer(minLength: 4)
+                                Text(diskBreakdownText(res.disk))
+                                    .font(.system(size: 9.5))
+                                    .monospacedDigit()
+                                    .foregroundStyle(palette.inkMuted)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(palette.surfaceSubtle.opacity(0.6))
+                        }
+                    }
+                }
+                .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(isAlert ? resourceColor.opacity(0.45) : palette.hairline, lineWidth: 0.75)
+                )
+            }
+
+            // 6. Live Proof-of-Life Tape (Recent Captured Items + 1-Click Privacy Lock)
             if !state.pulse.recent.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack {
@@ -618,6 +784,24 @@ struct MenuBarView: View {
         if deltaSec < 3600 { return "\(deltaSec / 60)m前" }
         if deltaSec < 86_400 { return "\(deltaSec / 3600)h前" }
         return "\(deltaSec / 86_400)d前"
+    }
+
+    private func formatMB(_ mb: Double) -> String {
+        if mb >= 1024.0 {
+            return String(format: "%.1f GB", mb / 1024.0)
+        }
+        if mb >= 10.0 {
+            return "\(Int(mb.rounded())) MB"
+        }
+        return String(format: "%.1f MB", max(0, mb))
+    }
+
+    private func diskBreakdownText(_ d: PulseDiskUsage) -> String {
+        var parts: [String] = ["核心 \(formatMB(d.coreMb))"]
+        if d.modelsMb >= 10 { parts.append("模型 \(formatMB(d.modelsMb))") }
+        if d.inboxMb >= 10 { parts.append("导入 \(formatMB(d.inboxMb))") }
+        parts.append("总 \(formatMB(d.totalMb))")
+        return parts.joined(separator: " · ")
     }
 }
 

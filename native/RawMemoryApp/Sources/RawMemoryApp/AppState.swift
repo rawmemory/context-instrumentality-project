@@ -19,11 +19,14 @@ final class AppState: ObservableObject {
     @Published var isRestartingEngine: Bool = false
     @Published var isTestingMCP: Bool = false
     @Published var lastMCPTest: AgentHandshakeResult? = nil
+    @Published var lowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @Published var busyPluginIds: Set<String> = []
 
     let engine: EngineManager
     private(set) var calendarSensor: NativeCalendarSensor!
     private var focusSensor: NativeFocusSensor?
     private var refreshTimer: Timer?
+    private var powerModeObserver: NSObjectProtocol?
     private var didBootstrap: Bool = false
     private var consecutiveHealthFailures: Int = 0
 
@@ -95,8 +98,29 @@ final class AppState: ObservableObject {
             }
         }
 
+        scheduleRefreshTimer()
+        if powerModeObserver == nil {
+            powerModeObserver = NotificationCenter.default.addObserver(
+                forName: .NSProcessInfoPowerStateDidChange,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    let lp = ProcessInfo.processInfo.isLowPowerModeEnabled
+                    if self.lowPowerMode != lp {
+                        self.lowPowerMode = lp
+                        self.scheduleRefreshTimer()
+                    }
+                }
+            }
+        }
+    }
+
+    private func scheduleRefreshTimer() {
         refreshTimer?.invalidate()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+        let cadence: TimeInterval = lowPowerMode ? 45.0 : 15.0
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: cadence, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.periodicRefresh()
             }
@@ -105,6 +129,10 @@ final class AppState: ObservableObject {
 
     func shutdown() {
         refreshTimer?.invalidate()
+        if let obs = powerModeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            powerModeObserver = nil
+        }
         focusSensor?.stop()
         engine.stopOwnedProcesses()
     }
@@ -131,7 +159,7 @@ final class AppState: ObservableObject {
 
     private func applyPulseRefresh() async {
         self.collectorProcessRunning = engine.isCollectorsRunning
-        if let p = await engine.fetchMenuBarPulse(recentLimit: 3) {
+        if let p = await engine.fetchMenuBarPulse(recentLimit: 2) {
             self.pulse = p
             var c = ChannelCountsSummary()
             c.total = p.totalEvents
@@ -201,11 +229,41 @@ final class AppState: ObservableObject {
     }
 
     func startPluginDaemon(_ pluginId: String) {
+        guard !busyPluginIds.contains(pluginId) else { return }
+        busyPluginIds.insert(pluginId)
         Task {
+            defer { self.busyPluginIds.remove(pluginId) }
             let ok = await engine.startPluginDaemon(pluginId: pluginId)
             if ok {
+                try? await Task.sleep(nanoseconds: 350_000_000)
                 await self.applyPulseRefresh()
             }
+        }
+    }
+
+    func stopPluginDaemon(_ pluginId: String) {
+        guard !busyPluginIds.contains(pluginId) else { return }
+        busyPluginIds.insert(pluginId)
+        Task {
+            defer { self.busyPluginIds.remove(pluginId) }
+            let ok = await engine.stopPluginDaemon(pluginId: pluginId)
+            if ok {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                await self.applyPulseRefresh()
+            }
+        }
+    }
+
+    func restartPluginDaemon(_ pluginId: String) {
+        guard !busyPluginIds.contains(pluginId) else { return }
+        busyPluginIds.insert(pluginId)
+        Task {
+            defer { self.busyPluginIds.remove(pluginId) }
+            _ = await engine.stopPluginDaemon(pluginId: pluginId)
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            _ = await engine.startPluginDaemon(pluginId: pluginId)
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            await self.applyPulseRefresh()
         }
     }
 

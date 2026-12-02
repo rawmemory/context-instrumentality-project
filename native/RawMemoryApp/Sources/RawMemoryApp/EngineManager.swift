@@ -43,6 +43,8 @@ struct PulseDaemonItem: Identifiable, Sendable {
     let pid: Int?
     let today: Int
     let lastTStart: Int64
+    let cpuPct: Double
+    let rssMb: Double
 }
 
 struct PulseRecentItem: Identifiable, Sendable {
@@ -85,6 +87,38 @@ struct AgentHandshakeResult: Sendable {
     let checkedAt: Date
 }
 
+struct PulseProcessUsage: Identifiable, Sendable {
+    let id: String
+    let pluginId: String
+    let label: String
+    let kind: String
+    let cpuPct: Double
+    let rssMb: Double
+    let count: Int
+}
+
+struct PulseDiskUsage: Sendable {
+    var dbMb: Double = 0
+    var coreMb: Double = 0
+    var modelsMb: Double = 0
+    var inboxMb: Double = 0
+    var otherMb: Double = 0
+    var totalMb: Double = 0
+}
+
+struct PulseResourcesHealth: Sendable {
+    var level: String = "normal"
+    var warning: String = ""
+    var totalCpuPct: Double = 0
+    var totalRssMb: Double = 0
+    var coreCpuPct: Double = 0
+    var coreRssMb: Double = 0
+    var pluginCpuPct: Double = 0
+    var pluginRssMb: Double = 0
+    var processes: [PulseProcessUsage] = []
+    var disk: PulseDiskUsage = PulseDiskUsage()
+}
+
 struct MenuBarPulse: Sendable {
     var todayTotal: Int = 0
     var totalEvents: Int = 0
@@ -96,6 +130,7 @@ struct MenuBarPulse: Sendable {
     var pluginLastTStart: Int64 = 0
     var pluginDaemons: [PulseDaemonItem] = []
     var agents: PulseAgentsHealth = PulseAgentsHealth()
+    var resources: PulseResourcesHealth = PulseResourcesHealth()
     var recent: [PulseRecentItem] = []
     var loaded: Bool = false
 }
@@ -370,11 +405,12 @@ final class EngineManager {
         let proc = Process()
         proc.executableURL = bin
         proc.currentDirectoryURL = dataDir
+        let intervalSec = ProcessInfo.processInfo.isLowPowerModeEnabled ? "180" : "60"
         proc.arguments = [
             "--data-dir", dataDir.path,
             "watch",
             "--collector", Self.defaultWatchCollectors,
-            "--interval", "60",
+            "--interval", intervalSec,
         ]
         proc.environment = buildChildEnvironment()
 
@@ -551,7 +587,9 @@ final class EngineManager {
                             running: row["running"] as? Bool ?? false,
                             pid: row["pid"] as? Int,
                             today: row["today"] as? Int ?? 0,
-                            lastTStart: (row["last_t_start"] as? NSNumber)?.int64Value ?? 0
+                            lastTStart: (row["last_t_start"] as? NSNumber)?.int64Value ?? 0,
+                            cpuPct: (row["cpu_pct"] as? NSNumber)?.doubleValue ?? 0,
+                            rssMb: (row["rss_mb"] as? NSNumber)?.doubleValue ?? 0
                         )
                     }
                 }
@@ -578,6 +616,43 @@ final class EngineManager {
                     }
                 }
                 out.agents = ah
+            }
+
+            if let rs = obj["resources"] as? [String: Any] {
+                var rh = PulseResourcesHealth()
+                rh.level = rs["level"] as? String ?? "normal"
+                rh.warning = rs["warning"] as? String ?? ""
+                rh.totalCpuPct = (rs["total_cpu_pct"] as? NSNumber)?.doubleValue ?? 0
+                rh.totalRssMb = (rs["total_rss_mb"] as? NSNumber)?.doubleValue ?? 0
+                rh.coreCpuPct = (rs["core_cpu_pct"] as? NSNumber)?.doubleValue ?? 0
+                rh.coreRssMb = (rs["core_rss_mb"] as? NSNumber)?.doubleValue ?? 0
+                rh.pluginCpuPct = (rs["plugin_cpu_pct"] as? NSNumber)?.doubleValue ?? 0
+                rh.pluginRssMb = (rs["plugin_rss_mb"] as? NSNumber)?.doubleValue ?? 0
+                if let pArr = rs["processes"] as? [[String: Any]] {
+                    rh.processes = pArr.compactMap { row in
+                        guard let rid = row["id"] as? String else { return nil }
+                        return PulseProcessUsage(
+                            id: rid,
+                            pluginId: row["plugin_id"] as? String ?? "",
+                            label: row["label"] as? String ?? rid,
+                            kind: row["kind"] as? String ?? "core",
+                            cpuPct: (row["cpu_pct"] as? NSNumber)?.doubleValue ?? 0,
+                            rssMb: (row["rss_mb"] as? NSNumber)?.doubleValue ?? 0,
+                            count: row["count"] as? Int ?? 1
+                        )
+                    }
+                }
+                if let dk = rs["disk"] as? [String: Any] {
+                    rh.disk = PulseDiskUsage(
+                        dbMb: (dk["db_mb"] as? NSNumber)?.doubleValue ?? 0,
+                        coreMb: (dk["core_mb"] as? NSNumber)?.doubleValue ?? 0,
+                        modelsMb: (dk["models_mb"] as? NSNumber)?.doubleValue ?? 0,
+                        inboxMb: (dk["inbox_mb"] as? NSNumber)?.doubleValue ?? 0,
+                        otherMb: (dk["other_mb"] as? NSNumber)?.doubleValue ?? 0,
+                        totalMb: (dk["total_mb"] as? NSNumber)?.doubleValue ?? 0
+                    )
+                }
+                out.resources = rh
             }
 
             if let rArr = obj["recent"] as? [[String: Any]] {
@@ -618,6 +693,18 @@ final class EngineManager {
 
     func startPluginDaemon(pluginId: String) async -> Bool {
         let url = baseURL.appendingPathComponent("api/plugins/\(pluginId)/daemon/start")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        do {
+            let (_, resp) = try await session.data(for: req)
+            return (resp as? HTTPURLResponse)?.statusCode == 200
+        } catch {
+            return false
+        }
+    }
+
+    func stopPluginDaemon(pluginId: String) async -> Bool {
+        let url = baseURL.appendingPathComponent("api/plugins/\(pluginId)/daemon/stop")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         do {

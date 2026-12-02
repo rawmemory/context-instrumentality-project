@@ -579,12 +579,16 @@ def test_window_dedupe_blob_full_text_ai_mixed_pause_and_plugin_hardening(tmp_pa
     assert v1.status_code == 200 and v1.json()["created"] == 1
     assert v2.status_code == 200 and v2.json()["created"] == 0
 
-    # Lightweight menu bar pulse masks local_only titles (shoulder-surfing protection) & returns agent MCP health
+    # Lightweight menu bar pulse masks local_only titles (shoulder-surfing protection) & returns agent + resource health
     pulse = client.get("/api/menubar/pulse", params={"recent_limit": 5}).json()
     assert pulse["ok"] is True
     assert pulse["today_total"] >= 1
     assert isinstance(pulse.get("agents"), dict)
     assert "binary_ready" in pulse["agents"]
     assert "live_session_count" in pulse["agents"]
+    assert isinstance(pulse.get("resources"), dict)
+    assert pulse["resources"]["level"] in {"normal", "elevated", "high"}
+    assert "total_rss_mb" in pulse["resources"]
+    assert "db_mb" in pulse["resources"]["disk"]
     masked_recent = [r for r in pulse["recent"] if r["privacy_tier"] == "local_only"]
     assert masked_recent and all(r["masked"] is True and "memo" not in r["title"] for r in masked_recent)

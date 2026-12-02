@@ -622,6 +622,118 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         "inflight": set(),
         "latest": {},
     }
+    disk_cache: dict[str, Any] = {
+        "ts": 0.0,
+        "data": None,
+        "lock": threading.Lock(),
+        "scanning": False,
+    }
+
+    def _dir_bytes(path: Path) -> int:
+        if not path.exists():
+            return 0
+        if path.is_file():
+            with contextlib.suppress(OSError):
+                return int(path.stat().st_size)
+            return 0
+        total = 0
+        stack = [path]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(Path(entry.path))
+                            else:
+                                total += int(entry.stat(follow_symlinks=False).st_size)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return total
+
+    def _get_disk_usage() -> dict[str, float]:
+        """Return live SQLite size (<0.1ms) + 5-minute cached directory breakdown without blocking."""
+        db_bytes = 0
+        for fname in ("hub.sqlite3", "hub.sqlite3-wal", "hub.sqlite3-shm"):
+            p = root / fname
+            with contextlib.suppress(OSError):
+                if p.is_file():
+                    db_bytes += int(p.stat().st_size)
+        db_mb = round(db_bytes / (1024 * 1024), 1)
+
+        def _compute_breakdown() -> dict[str, float]:
+            core_b = db_bytes + sum(
+                _dir_bytes(root / d) for d in ("blobs", "raw", "vault", "runtime", "logs", "plugins", "plugin_configs")
+            )
+            models_b = _dir_bytes(root / "models")
+            inbox_b = _dir_bytes(root / "inbox")
+            known = {"hub.sqlite3", "hub.sqlite3-wal", "hub.sqlite3-shm", "blobs", "raw", "vault", "runtime", "logs", "plugins", "plugin_configs", "models", "inbox"}
+            other_b = 0
+            try:
+                with os.scandir(root) as it:
+                    for entry in it:
+                        if entry.name in known or entry.is_symlink():
+                            continue
+                        other_b += _dir_bytes(Path(entry.path))
+            except OSError:
+                pass
+            tot_b = core_b + models_b + inbox_b + other_b
+            return {
+                "db_mb": db_mb,
+                "core_mb": round(core_b / (1024 * 1024), 1),
+                "models_mb": round(models_b / (1024 * 1024), 1),
+                "inbox_mb": round(inbox_b / (1024 * 1024), 1),
+                "other_mb": round(other_b / (1024 * 1024), 1),
+                "total_mb": round(tot_b / (1024 * 1024), 1),
+            }
+
+        now_t = time.monotonic()
+        wait_ev: threading.Event | None = None
+        with disk_cache["lock"]:
+            cached = disk_cache["data"]
+            fresh = cached is not None and (now_t - float(disk_cache["ts"])) < 300.0
+            if fresh:
+                return {**cached, "db_mb": db_mb}
+            if not disk_cache["scanning"]:
+                disk_cache["scanning"] = True
+                ev = threading.Event()
+                if cached is None:
+                    wait_ev = ev
+
+                def _bg_scan(done_ev: threading.Event = ev) -> None:
+                    try:
+                        res = _compute_breakdown()
+                        with disk_cache["lock"]:
+                            disk_cache["data"] = res
+                            disk_cache["ts"] = time.monotonic()
+                    finally:
+                        with disk_cache["lock"]:
+                            disk_cache["scanning"] = False
+                        done_ev.set()
+
+                threading.Thread(target=_bg_scan, name="disk-usage-scan", daemon=True).start()
+
+        if wait_ev is not None:
+            wait_ev.wait(timeout=0.35)
+            with disk_cache["lock"]:
+                if disk_cache["data"] is not None:
+                    return {**disk_cache["data"], "db_mb": db_mb}
+
+        if cached is not None:
+            return {**cached, "db_mb": db_mb}
+        return {
+            "db_mb": db_mb,
+            "core_mb": db_mb,
+            "models_mb": 0.0,
+            "inbox_mb": 0.0,
+            "other_mb": 0.0,
+            "total_mb": db_mb,
+        }
 
     def _get_doctors(*, force_refresh: bool = False) -> dict[str, Any]:
         """Run collector doctor checks with strict non-blocking 2.0s deadline.
@@ -928,44 +1040,73 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             },
         ]
 
-        def _detect_live_mcp_sessions() -> tuple[int, dict[str, int]]:
-            """Detect currently running local `raw-memory mcp` stdio sessions and attribute parent client."""
+        def _sample_processes() -> tuple[int, dict[str, int], dict[str, Any]]:
+            """Single-pass `ps` sample for live MCP sessions AND per-component CPU/RAM footprint."""
+            empty_res: dict[str, Any] = {
+                "level": "normal",
+                "warning": "",
+                "total_cpu_pct": 0.0,
+                "total_rss_mb": 0.0,
+                "core_cpu_pct": 0.0,
+                "core_rss_mb": 0.0,
+                "plugin_cpu_pct": 0.0,
+                "plugin_rss_mb": 0.0,
+                "processes": [],
+            }
             if platform.system().lower() not in {"darwin", "linux"}:
-                return 0, {}
+                return 0, {}, empty_res
             try:
                 proc = subprocess.run(
-                    ["ps", "-eo", "pid=,ppid=,command="],
+                    ["ps", "-eo", "pid=,ppid=,%cpu=,rss=,command="],
                     capture_output=True,
                     text=True,
                     timeout=1.5,
                     check=False,
                 )
             except Exception:
-                return 0, {}
+                return 0, {}, empty_res
             if proc.returncode != 0:
-                return 0, {}
+                return 0, {}, empty_res
+
             pid_to_cmd: dict[int, str] = {}
             pid_to_ppid: dict[int, int] = {}
+            pid_to_stats: dict[int, tuple[float, float]] = {}  # pid -> (cpu_pct, rss_mb)
             mcp_pids: list[int] = []
+            core_pids: set[int] = set()
+            self_pid = os.getpid()
+            plugins_dir_low = str(plugin_mgr.plugins_dir).lower()
+            root_low = str(root).lower()
+
             for raw_ln in (proc.stdout or "").splitlines():
-                parts = raw_ln.strip().split(None, 2)
-                if len(parts) < 3:
+                parts = raw_ln.strip().split(None, 4)
+                if len(parts) < 5:
                     continue
                 try:
                     p = int(parts[0])
                     pp = int(parts[1])
+                    cpu_val = float(parts[2])
+                    rss_mb = float(parts[3]) / 1024.0
                 except ValueError:
                     continue
-                cmd_s = parts[2]
+                cmd_s = parts[4]
                 pid_to_cmd[p] = cmd_s
                 pid_to_ppid[p] = pp
+                pid_to_stats[p] = (cpu_val, rss_mb)
                 low = cmd_s.lower()
                 if ("raw-memory" in low or "context-hub" in low or "context_hub.cli" in low) and " mcp" in low:
                     mcp_pids.append(p)
+                    core_pids.add(p)
+                elif (
+                    p == self_pid
+                    or "rawmemoryapp" in low
+                    or ("raw-memory-eval" in low and "workbench" in low)
+                    or ("raw-collectors" in low and "watch" in low)
+                    or ("context-collectors" in low and "watch" in low)
+                ):
+                    core_pids.add(p)
 
             by_client: dict[str, int] = {}
             for mp in mcp_pids:
-                # Walk up to 3 ancestor levels to identify the hosting AI client
                 cur = pid_to_ppid.get(mp, 0)
                 matched = "other"
                 for _ in range(3):
@@ -992,21 +1133,107 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                         break
                     cur = pid_to_ppid.get(cur, 0)
                 by_client[matched] = by_client.get(matched, 0) + 1
-            return len(mcp_pids), by_client
+
+            # Attribute CPU/RAM to each plugin daemon
+            plugin_cpu_total = 0.0
+            plugin_rss_total = 0.0
+            proc_rows: list[dict[str, Any]] = []
+            counted_plugin_pids: set[int] = set()
+            max_single_rss = 0.0
+            top_plugin_warn = ""
+
+            core_cpu_total = sum(pid_to_stats[p][0] for p in core_pids if p in pid_to_stats)
+            core_rss_total = sum(pid_to_stats[p][1] for p in core_pids if p in pid_to_stats)
+            for p in core_pids:
+                if p in pid_to_stats:
+                    max_single_rss = max(max_single_rss, pid_to_stats[p][1])
+
+            proc_rows.append(
+                {
+                    "id": "core",
+                    "plugin_id": "",
+                    "label": "核心引擎",
+                    "kind": "core",
+                    "cpu_pct": round(core_cpu_total, 1),
+                    "rss_mb": round(core_rss_total, 1),
+                    "count": len(core_pids),
+                }
+            )
+
+            for d in plugin_daemons:
+                dpid = d.get("pid")
+                matched_pids: set[int] = set()
+                if isinstance(dpid, int) and dpid in pid_to_stats:
+                    matched_pids.add(dpid)
+                p_marker = f"{plugins_dir_low}/{str(d.get('id') or '').lower()}"
+                for p, cmd_s in pid_to_cmd.items():
+                    if p in core_pids:
+                        continue
+                    low = cmd_s.lower()
+                    if p_marker in low or (root_low in low and str(d.get("id") or "").lower() in low):
+                        matched_pids.add(p)
+                d_cpu = sum(pid_to_stats[p][0] for p in matched_pids if p in pid_to_stats)
+                d_rss = sum(pid_to_stats[p][1] for p in matched_pids if p in pid_to_stats)
+                d["cpu_pct"] = round(d_cpu, 1)
+                d["rss_mb"] = round(d_rss, 1)
+                if matched_pids:
+                    counted_plugin_pids.update(matched_pids)
+                    plugin_cpu_total += d_cpu
+                    plugin_rss_total += d_rss
+                    max_single_rss = max(max_single_rss, d_rss)
+                    if (d_cpu >= 15.0 or d_rss >= 380.0) and not top_plugin_warn:
+                        top_plugin_warn = f"{d.get('name') or d.get('id')} 占用偏高（{round(d_cpu, 1)}% CPU · {round(d_rss)} MB）"
+                    proc_rows.append(
+                        {
+                            "id": f"plugin:{d.get('id')}",
+                            "plugin_id": str(d.get("id") or ""),
+                            "label": str(d.get("name") or d.get("id") or "连接器"),
+                            "kind": "plugin",
+                            "cpu_pct": round(d_cpu, 1),
+                            "rss_mb": round(d_rss, 1),
+                            "count": len(matched_pids),
+                        }
+                    )
+
+            tot_cpu = round(core_cpu_total + plugin_cpu_total, 1)
+            tot_rss = round(core_rss_total + plugin_rss_total, 1)
+            level = "normal"
+            warning = ""
+            if tot_cpu >= 35.0 or max_single_rss >= 750.0 or tot_rss >= 1024.0:
+                level = "high"
+                warning = top_plugin_warn or f"后台资源占用过高（{tot_cpu}% CPU · {round(tot_rss)} MB）"
+            elif tot_cpu >= 15.0 or max_single_rss >= 380.0 or tot_rss >= 600.0:
+                level = "elevated"
+                warning = top_plugin_warn or f"资源占用偏高（{tot_cpu}% CPU · {round(tot_rss)} MB）"
+
+            res_summary = {
+                "level": level,
+                "warning": warning,
+                "total_cpu_pct": tot_cpu,
+                "total_rss_mb": tot_rss,
+                "core_cpu_pct": round(core_cpu_total, 1),
+                "core_rss_mb": round(core_rss_total, 1),
+                "plugin_cpu_pct": round(plugin_cpu_total, 1),
+                "plugin_rss_mb": round(plugin_rss_total, 1),
+                "processes": proc_rows,
+            }
+            return len(mcp_pids), by_client, res_summary
+
+        live_total, live_by_client, res_summary = _sample_processes()
+        res_summary["disk"] = _get_disk_usage()
 
         # Lightweight Agent MCP health summary (configured clients + live stdio sessions + binary readiness)
         agents_summary: dict[str, Any] = {
             "binary_ready": False,
             "connected_count": 0,
             "installed_count": 0,
-            "live_session_count": 0,
+            "live_session_count": live_total,
             "clients": [],
             "shareable_memories": 0,
             "shareable_decisions": 0,
         }
         try:
             ag_st = _call_compat(get_agents_connect_status, root, store=store)
-            live_total, live_by_client = _detect_live_mcp_sessions()
             vis = ag_st.get("visibility") if isinstance(ag_st.get("visibility"), dict) else {}
             ag_clients: list[dict[str, Any]] = []
             seen_live: set[str] = set()
@@ -1065,6 +1292,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 "daemons": plugin_daemons,
             },
             "agents": agents_summary,
+            "resources": res_summary,
             "recent": recent_items,
         }
 
