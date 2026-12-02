@@ -9,11 +9,14 @@ final class AppState: ObservableObject {
     @Published var engineHostMode: String = "unknown"
     @Published var permissions: PermissionStatus = PermissionStatus()
     @Published var counts: ChannelCountsSummary = ChannelCountsSummary()
+    @Published var pulse: MenuBarPulse = MenuBarPulse()
+    @Published var collectorProcessRunning: Bool = false
     @Published var launchAtLogin: Bool = false
     @Published var pausedUntil: Date? = nil
     @Published var statusNote: String = "正在连接本地 Raw Memory 引擎…"
     @Published var sessionCapturedCount: Int = 0
     @Published var isSyncing: Bool = false
+    @Published var isRestartingEngine: Bool = false
 
     let engine: EngineManager
     private(set) var calendarSensor: NativeCalendarSensor!
@@ -79,13 +82,12 @@ final class AppState: ObservableObject {
             let ok = await engine.ensureRunning(preferAppOwned: true)
             self.engineOnline = ok
             self.engineHostMode = engine.hostMode
+            self.collectorProcessRunning = engine.isCollectorsRunning
             if ok {
                 self.statusNote = engine.isAppOwned
                     ? "Raw Memory 应用托管引擎在线 · 127.0.0.1:\(engine.port)"
                     : "本地引擎在线 · 127.0.0.1:\(engine.port)"
-                if let c = await engine.fetchChannelCounts() {
-                    self.counts = c
-                }
+                await self.applyPulseRefresh()
             } else {
                 self.statusNote = "未找到本地 runtime，请先执行 raw-collectors service install"
             }
@@ -125,6 +127,26 @@ final class AppState: ObservableObject {
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
+    private func applyPulseRefresh() async {
+        self.collectorProcessRunning = engine.isCollectorsRunning
+        if let p = await engine.fetchMenuBarPulse(recentLimit: 3) {
+            self.pulse = p
+            var c = ChannelCountsSummary()
+            c.total = p.totalEvents
+            c.plugins = p.pluginTotal
+            for ch in p.channels {
+                switch ch.source {
+                case "browser": c.browser = ch.total
+                case "clipboard": c.clipboard = ch.total
+                case "ai_chat": c.aiChat = ch.total
+                case "window": c.window = ch.total
+                default: break
+                }
+            }
+            self.counts = c
+        }
+    }
+
     func refreshCountsAsync() {
         Task {
             let health = await engine.fetchHealth()
@@ -141,11 +163,10 @@ final class AppState: ObservableObject {
                 if self.isAppOwnedEngine && !engine.isCollectorsRunning {
                     await engine.ensureCollectorsRunning()
                 }
-                if let c = await engine.fetchChannelCounts() {
-                    self.counts = c
-                }
+                await self.applyPulseRefresh()
             } else {
                 self.consecutiveHealthFailures += 1
+                self.collectorProcessRunning = engine.isCollectorsRunning
                 // Tolerate brief sleep/wake bursts; retry recovery on every 3rd consecutive failure
                 if self.consecutiveHealthFailures >= 3 && self.consecutiveHealthFailures % 3 == 0 {
                     let recovered = await engine.ensureRunning(preferAppOwned: true)
@@ -154,9 +175,7 @@ final class AppState: ObservableObject {
                         self.engineOnline = true
                         self.engineHostMode = engine.hostMode
                         self.statusNote = "已自动恢复本地引擎 · 127.0.0.1:\(engine.port)"
-                        if let c = await engine.fetchChannelCounts() {
-                            self.counts = c
-                        }
+                        await self.applyPulseRefresh()
                         return
                     }
                 }
@@ -165,6 +184,44 @@ final class AppState: ObservableObject {
                     self.engineHostMode = "offline"
                     self.statusNote = "本地引擎暂时不可达，正在持续自动重试…"
                 }
+            }
+        }
+    }
+
+    func toggleRecentEventPrivacy(_ item: PulseRecentItem) {
+        let nextTier = item.isLocalOnly ? "shareable" : "local_only"
+        Task {
+            let ok = await engine.setEventPrivacy(eventId: item.id, tier: nextTier)
+            if ok {
+                await self.applyPulseRefresh()
+            }
+        }
+    }
+
+    func startPluginDaemon(_ pluginId: String) {
+        Task {
+            let ok = await engine.startPluginDaemon(pluginId: pluginId)
+            if ok {
+                await self.applyPulseRefresh()
+            }
+        }
+    }
+
+    func restartEngineNow() {
+        guard !isRestartingEngine else { return }
+        isRestartingEngine = true
+        statusNote = "正在重启本地引擎与采集器…"
+        Task {
+            defer { self.isRestartingEngine = false }
+            let ok = await engine.restartOwnedWorkbench()
+            self.engineOnline = ok
+            self.engineHostMode = engine.hostMode
+            self.collectorProcessRunning = engine.isCollectorsRunning
+            if ok {
+                self.statusNote = "本地引擎已重启并恢复在线"
+                await self.applyPulseRefresh()
+            } else {
+                self.statusNote = "重启未成功，请检查 runtime 日志"
             }
         }
     }
@@ -317,11 +374,9 @@ final class AppState: ObservableObject {
                 )
                 if !calRes.ok { failed.append("日历") }
             }
-            if let c = await engine.fetchChannelCounts() {
-                self.counts = c
-            }
+            await self.applyPulseRefresh()
             if failed.isEmpty {
-                self.statusNote = "同步完成 · 共 \(self.counts.total.formatted()) 条本机记录"
+                self.statusNote = "同步完成 · 今日 +\(self.pulse.todayTotal.formatted()) 条"
             } else {
                 self.statusNote = "部分来源同步失败（\(failed.joined(separator: "、"))）"
             }

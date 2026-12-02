@@ -25,6 +25,54 @@ struct BatchIngestStats {
     let existing: Int
 }
 
+struct PulseChannelItem: Identifiable, Sendable {
+    var id: String { source }
+    let source: String
+    let label: String
+    let today: Int
+    let total: Int
+    let lastTStart: Int64
+    let route: String
+}
+
+struct PulseDaemonItem: Identifiable, Sendable {
+    let id: String
+    let name: String
+    let source: String
+    let running: Bool
+    let pid: Int?
+    let today: Int
+    let lastTStart: Int64
+}
+
+struct PulseRecentItem: Identifiable, Sendable {
+    let id: String
+    let source: String
+    let sourceLabel: String
+    let kind: String
+    let title: String
+    let masked: Bool
+    let privacyTier: String
+    let tStart: Int64
+    let route: String
+
+    var isLocalOnly: Bool { privacyTier == "local_only" }
+}
+
+struct MenuBarPulse: Sendable {
+    var todayTotal: Int = 0
+    var totalEvents: Int = 0
+    var mv3Connected: Bool = false
+    var channels: [PulseChannelItem] = []
+    var enabledPluginCount: Int = 0
+    var pluginToday: Int = 0
+    var pluginTotal: Int = 0
+    var pluginLastTStart: Int64 = 0
+    var pluginDaemons: [PulseDaemonItem] = []
+    var recent: [PulseRecentItem] = []
+    var loaded: Bool = false
+}
+
 final class EngineManager {
     static let workbenchAgentLabel = "app.rawmemory.workbench"
     static let collectorsAgentLabel = "app.rawmemory.collectors"
@@ -428,6 +476,105 @@ final class EngineManager {
             return out
         } catch {
             return nil
+        }
+    }
+
+    func fetchMenuBarPulse(recentLimit: Int = 3) async -> MenuBarPulse? {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("api/menubar/pulse"), resolvingAgainstBaseURL: false)
+        comps?.queryItems = [URLQueryItem(name: "recent_limit", value: String(recentLimit))]
+        guard let url = comps?.url else { return nil }
+        do {
+            let (data, resp) = try await session.data(from: url)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return nil }
+
+            var out = MenuBarPulse()
+            out.loaded = true
+            out.todayTotal = obj["today_total"] as? Int ?? 0
+            out.totalEvents = obj["total_events"] as? Int ?? 0
+            out.mv3Connected = obj["mv3_connected"] as? Bool ?? false
+
+            if let chArr = obj["channels"] as? [[String: Any]] {
+                out.channels = chArr.compactMap { row in
+                    guard let src = row["source"] as? String else { return nil }
+                    return PulseChannelItem(
+                        source: src,
+                        label: row["label"] as? String ?? src,
+                        today: row["today"] as? Int ?? 0,
+                        total: row["total"] as? Int ?? 0,
+                        lastTStart: (row["last_t_start"] as? NSNumber)?.int64Value ?? 0,
+                        route: row["route"] as? String ?? "channels/\(src)"
+                    )
+                }
+            }
+
+            if let pl = obj["plugins"] as? [String: Any] {
+                out.enabledPluginCount = pl["enabled_count"] as? Int ?? 0
+                out.pluginToday = pl["today"] as? Int ?? 0
+                out.pluginTotal = pl["total"] as? Int ?? 0
+                out.pluginLastTStart = (pl["last_t_start"] as? NSNumber)?.int64Value ?? 0
+                if let dArr = pl["daemons"] as? [[String: Any]] {
+                    out.pluginDaemons = dArr.compactMap { row in
+                        guard let pidStr = row["id"] as? String else { return nil }
+                        return PulseDaemonItem(
+                            id: pidStr,
+                            name: row["name"] as? String ?? pidStr,
+                            source: row["source"] as? String ?? "",
+                            running: row["running"] as? Bool ?? false,
+                            pid: row["pid"] as? Int,
+                            today: row["today"] as? Int ?? 0,
+                            lastTStart: (row["last_t_start"] as? NSNumber)?.int64Value ?? 0
+                        )
+                    }
+                }
+            }
+
+            if let rArr = obj["recent"] as? [[String: Any]] {
+                out.recent = rArr.compactMap { row in
+                    guard let rid = row["id"] as? String else { return nil }
+                    return PulseRecentItem(
+                        id: rid,
+                        source: row["source"] as? String ?? "",
+                        sourceLabel: row["source_label"] as? String ?? "",
+                        kind: row["kind"] as? String ?? "",
+                        title: row["title"] as? String ?? "",
+                        masked: row["masked"] as? Bool ?? false,
+                        privacyTier: row["privacy_tier"] as? String ?? "local_only",
+                        tStart: (row["t_start"] as? NSNumber)?.int64Value ?? 0,
+                        route: row["route"] as? String ?? "today"
+                    )
+                }
+            }
+            return out
+        } catch {
+            return nil
+        }
+    }
+
+    func setEventPrivacy(eventId: String, tier: String) async -> Bool {
+        let url = baseURL.appendingPathComponent("api/channels/source/event/privacy")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["event_id": eventId, "tier": tier])
+        do {
+            let (_, resp) = try await session.data(for: req)
+            return (resp as? HTTPURLResponse)?.statusCode == 200
+        } catch {
+            return false
+        }
+    }
+
+    func startPluginDaemon(pluginId: String) async -> Bool {
+        let url = baseURL.appendingPathComponent("api/plugins/\(pluginId)/daemon/start")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        do {
+            let (_, resp) = try await session.data(for: req)
+            return (resp as? HTTPURLResponse)?.statusCode == 200
+        } catch {
+            return false
         }
     }
 

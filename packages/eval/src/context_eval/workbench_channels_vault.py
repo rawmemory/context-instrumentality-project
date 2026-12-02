@@ -15,6 +15,7 @@ import subprocess
 import threading
 import time
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -771,6 +772,177 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "data_dir": str(root),
             "engine_host_mode": host_mode,
             "pid": os.getpid(),
+        }
+
+    @router.get("/api/menubar/pulse")
+    def menubar_pulse(recent_limit: int = 3) -> dict[str, Any]:
+        """Ultra-fast live health pulse for the macOS Menu Bar guardian (zero TCC/doctor scans)."""
+        db_path = root / "hub.sqlite3"
+        now = now_ms()
+        local_midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        start_of_today_ms = int(local_midnight.timestamp() * 1000)
+        cap_recent = max(1, min(int(recent_limit), 8))
+
+        core_sources = {"window", "clipboard", "browser", "ai_chat", "voice"}
+        core_labels = {
+            "window": "窗口焦点",
+            "clipboard": "剪贴板",
+            "browser": "浏览器",
+            "ai_chat": "AI 对话",
+            "voice": "语音记录",
+            "vault": "加密资料库",
+        }
+        plugin_labels = plugin_mgr.source_label_map()
+
+        today_by_src: dict[str, int] = {}
+        last_by_src: dict[str, int] = {}
+        total_by_src: dict[str, int] = {}
+        mv3_connected = False
+        recent_items: list[dict[str, Any]] = []
+
+        if db_path.is_file():
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
+            try:
+                for r in conn.execute(
+                    """SELECT source, COUNT(*) AS cnt, MAX(t_start) AS last_ts
+                       FROM raw_events WHERE deleted = 0
+                       GROUP BY source"""
+                ).fetchall():
+                    src = str(r["source"] or "")
+                    total_by_src[src] = int(r["cnt"] or 0)
+                    last_by_src[src] = int(r["last_ts"] or 0)
+
+                for r in conn.execute(
+                    """SELECT source, COUNT(*) AS cnt
+                       FROM raw_events WHERE deleted = 0 AND t_start >= ?
+                       GROUP BY source""",
+                    (start_of_today_ms,),
+                ).fetchall():
+                    today_by_src[str(r["source"] or "")] = int(r["cnt"] or 0)
+
+                mv3_row = conn.execute(
+                    "SELECT 1 FROM raw_events WHERE deleted = 0 AND source = 'browser' AND connector = 'browser-mv3' LIMIT 1"
+                ).fetchone()
+                mv3_connected = mv3_row is not None
+
+                rec_rows = conn.execute(
+                    """SELECT id, source, kind, title, privacy_tier, t_start
+                       FROM raw_events WHERE deleted = 0
+                       ORDER BY t_start DESC
+                       LIMIT ?""",
+                    (cap_recent,),
+                ).fetchall()
+                for rr in rec_rows:
+                    src = str(rr["source"] or "")
+                    tier = str(rr["privacy_tier"] or "local_only")
+                    is_local = tier == "local_only"
+                    src_label = core_labels.get(src) or plugin_labels.get(src) or src
+                    raw_title = str(rr["title"] or "").strip()
+                    safe_title = (
+                        "私密记录（已本机隔离）"
+                        if is_local
+                        else (raw_title[:56] if raw_title else f"{src_label} 记录")
+                    )
+                    recent_items.append(
+                        {
+                            "id": str(rr["id"]),
+                            "source": src,
+                            "source_label": src_label,
+                            "kind": str(rr["kind"] or ""),
+                            "title": safe_title,
+                            "masked": is_local,
+                            "privacy_tier": tier,
+                            "t_start": int(rr["t_start"] or 0),
+                            "route": f"channels/{src}",
+                        }
+                    )
+            finally:
+                conn.close()
+
+        # Lightweight plugin daemon status check (no SQLite re-scan)
+        enabled_plugins = 0
+        plugin_daemons: list[dict[str, Any]] = []
+        if plugin_mgr.plugins_dir.is_dir():
+            st = plugin_mgr._load_state()
+            for entry in sorted(plugin_mgr.plugins_dir.iterdir()):
+                if not entry.is_dir() or not (entry / "manifest.json").is_file():
+                    continue
+                try:
+                    manifest = plugin_mgr._load_manifest(entry)
+                except Exception:
+                    continue
+                if not plugin_mgr._is_enabled(manifest.id, st):
+                    continue
+                enabled_plugins += 1
+                if manifest.daemon is not None:
+                    ds = plugin_mgr.daemon_status(manifest.id)
+                    plugin_daemons.append(
+                        {
+                            "id": manifest.id,
+                            "name": manifest.name,
+                            "source": manifest.source_namespace,
+                            "running": bool(ds.get("running")),
+                            "pid": ds.get("pid"),
+                            "today": today_by_src.get(manifest.source_namespace, 0),
+                            "last_t_start": last_by_src.get(manifest.source_namespace, 0),
+                        }
+                    )
+
+        plugin_today = sum(v for k, v in today_by_src.items() if k not in core_sources and k != "vault")
+        plugin_total = sum(v for k, v in total_by_src.items() if k not in core_sources and k != "vault")
+        plugin_last = max((v for k, v in last_by_src.items() if k not in core_sources and k != "vault"), default=0)
+
+        channels = [
+            {
+                "source": "window",
+                "label": "窗口焦点",
+                "today": today_by_src.get("window", 0),
+                "total": total_by_src.get("window", 0),
+                "last_t_start": last_by_src.get("window", 0),
+                "route": "channels/window",
+            },
+            {
+                "source": "clipboard",
+                "label": "剪贴板",
+                "today": today_by_src.get("clipboard", 0),
+                "total": total_by_src.get("clipboard", 0),
+                "last_t_start": last_by_src.get("clipboard", 0),
+                "route": "channels/clipboard",
+            },
+            {
+                "source": "browser",
+                "label": "浏览器",
+                "today": today_by_src.get("browser", 0),
+                "total": total_by_src.get("browser", 0),
+                "last_t_start": last_by_src.get("browser", 0),
+                "route": "channels/browser",
+            },
+            {
+                "source": "ai_chat",
+                "label": "AI / 语音",
+                "today": today_by_src.get("ai_chat", 0) + today_by_src.get("voice", 0),
+                "total": total_by_src.get("ai_chat", 0) + total_by_src.get("voice", 0),
+                "last_t_start": max(last_by_src.get("ai_chat", 0), last_by_src.get("voice", 0)),
+                "route": "channels/ai_chat",
+            },
+        ]
+
+        return {
+            "ok": True,
+            "now_ms": now,
+            "today_total": sum(today_by_src.values()),
+            "total_events": sum(total_by_src.values()),
+            "mv3_connected": mv3_connected,
+            "channels": channels,
+            "plugins": {
+                "enabled_count": enabled_plugins,
+                "today": plugin_today,
+                "total": plugin_total,
+                "last_t_start": plugin_last,
+                "daemons": plugin_daemons,
+            },
+            "recent": recent_items,
         }
 
     @router.post("/api/v2/events/batch", status_code=201)

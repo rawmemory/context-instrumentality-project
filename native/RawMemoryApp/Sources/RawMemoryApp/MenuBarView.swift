@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Adaptive Quiet-macOS Palette (matches Workbench design tokens, avoids muddy vibrancy)
+// MARK: - Adaptive Quiet-macOS Palette (crisp surface over any desktop/window background)
 
 private struct MenuBarPalette {
     let isDark: Bool
@@ -23,11 +23,11 @@ private struct MenuBarPalette {
     }
 
     var hover: Color {
-        isDark ? Color.white.opacity(0.095) : Color.black.opacity(0.065)
+        isDark ? Color.white.opacity(0.085) : Color.black.opacity(0.055)
     }
 
     var hairline: Color {
-        isDark ? Color.white.opacity(0.085) : Color.black.opacity(0.08)
+        isDark ? Color.white.opacity(0.085) : Color.black.opacity(0.075)
     }
 
     var ink: Color {
@@ -45,7 +45,7 @@ private struct MenuBarPalette {
     var inkMuted: Color {
         isDark
             ? Color(red: 0.470, green: 0.470, blue: 0.520)
-            : Color(red: 0.580, green: 0.580, blue: 0.624)
+            : Color(red: 0.570, green: 0.570, blue: 0.615)
     }
 
     var ctaFill: Color {
@@ -85,7 +85,7 @@ private struct MenuBarPalette {
     }
 }
 
-// MARK: - Menu Bar Popover
+// MARK: - Direction A: Ambient Health Guardian Menu Bar Popover
 
 struct MenuBarView: View {
     @ObservedObject var state: AppState
@@ -96,26 +96,50 @@ struct MenuBarView: View {
         MenuBarPalette(isDark: colorScheme == .dark)
     }
 
-    private var statusColor: Color {
+    private var stoppedDaemonsCount: Int {
+        state.pulse.pluginDaemons.filter { !$0.running }.count
+    }
+
+    private var missingPermissionCount: Int {
+        [state.permissions.accessibility, state.permissions.fullDiskAccess, state.permissions.calendar]
+            .filter { !$0 }
+            .count
+    }
+
+    private var overallStatusColor: Color {
+        if !state.engineOnline { return palette.danger }
         if state.isPrivacyPaused { return palette.amber }
-        return state.engineOnline ? palette.emerald : palette.danger
+        if stoppedDaemonsCount > 0 || (state.isAppOwnedEngine && !state.collectorProcessRunning) {
+            return palette.amber
+        }
+        return palette.emerald
     }
 
     private var headerSubtitle: String {
+        if !state.engineOnline {
+            return state.isRestartingEngine ? "正在恢复本地引擎…" : "本地引擎离线"
+        }
         if state.isPrivacyPaused {
             let mins = max(1, Int(ceil((state.pausedUntil?.timeIntervalSinceNow ?? 0) / 60.0)))
-            return "隐私暂停中 · 剩余 \(mins) 分钟"
+            return "采集已暂停 · 剩余 \(mins) 分钟"
         }
-        if !state.engineOnline {
-            return "本地引擎未就绪"
+        if state.isSyncing {
+            return "正在同步基础来源…"
         }
-        return "\(state.counts.total.formatted()) 条上下文 · 本地运行中"
+        if state.pulse.loaded {
+            return state.pulse.todayTotal > 0
+                ? "运行健康 · 今日 +\(state.pulse.todayTotal.formatted()) 条"
+                : "运行健康 · 后台静默守护中"
+        }
+        return "运行健康 · 正在读取脉搏…"
     }
 
-    private var grantedPermCount: Int {
-        [state.permissions.accessibility, state.permissions.fullDiskAccess, state.permissions.calendar]
-            .filter { $0 }
-            .count
+    private var channelSummaryBadge: (text: String, color: Color) {
+        if !state.engineOnline { return ("离线", palette.danger) }
+        if state.isPrivacyPaused { return ("已暂停", palette.amber) }
+        if stoppedDaemonsCount > 0 { return ("\(stoppedDaemonsCount) 守护已停", palette.amber) }
+        if state.isAppOwnedEngine && !state.collectorProcessRunning { return ("采集器恢复中", palette.amber) }
+        return ("全部正常", palette.emerald)
     }
 
     private func openWorkbench(route: String? = nil) {
@@ -128,19 +152,36 @@ struct MenuBarView: View {
         }
     }
 
+    private func channelHealthMeta(for ch: PulseChannelItem) -> (tag: String, dot: Color) {
+        if !state.engineOnline { return ("离线", palette.danger) }
+        if state.isPrivacyPaused { return ("已暂停", palette.amber) }
+        switch ch.source {
+        case "window":
+            return ("原生守护", palette.emerald)
+        case "clipboard":
+            let alive = !state.isAppOwnedEngine || state.collectorProcessRunning
+            return (alive ? "实时监听" : "恢复中", alive ? palette.emerald : palette.amber)
+        case "browser":
+            let alive = !state.isAppOwnedEngine || state.collectorProcessRunning
+            let tag = state.pulse.mv3Connected ? "MV3 已连" : (alive ? "历史同步" : "恢复中")
+            return (tag, alive ? palette.emerald : palette.amber)
+        case "ai_chat":
+            return ("自动归档", ch.lastTStart > 0 ? palette.emerald : palette.inkMuted)
+        default:
+            return ("在线", palette.emerald)
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // 1. Header: Brand Icon + Live Status + Primary Pill CTA
+            // 1. Hero Health Header
             HStack(spacing: 10) {
                 ZStack(alignment: .bottomTrailing) {
                     AppBrandBadge(palette: palette)
                     Circle()
-                        .fill(statusColor)
+                        .fill(overallStatusColor)
                         .frame(width: 8, height: 8)
-                        .overlay(
-                            Circle()
-                                .stroke(palette.canvas, lineWidth: 1.8)
-                        )
+                        .overlay(Circle().stroke(palette.canvas, lineWidth: 1.8))
                         .offset(x: 2, y: 2)
                 }
 
@@ -151,109 +192,40 @@ struct MenuBarView: View {
                     Text(headerSubtitle)
                         .font(.system(size: 11))
                         .monospacedDigit()
-                        .foregroundStyle(state.isPrivacyPaused ? palette.amber : palette.inkSecondary)
+                        .foregroundStyle(
+                            !state.engineOnline
+                                ? palette.danger
+                                : (state.isPrivacyPaused ? palette.amber : palette.inkSecondary)
+                        )
                         .lineLimit(1)
                 }
 
                 Spacer(minLength: 4)
 
-                PrimaryPillButton(title: "打开工作台", palette: palette) {
-                    openWorkbench()
-                }
-            }
-            .padding(.bottom, 2)
-
-            // 2. Quiet Monochrome Telemetry Strip (clickable jump to channel)
-            HStack(spacing: 0) {
-                TelemetryCell(label: "浏览器", value: state.counts.browser, palette: palette) {
-                    openWorkbench(route: "channels/browser")
-                }
-                VerticalHairline(color: palette.hairline)
-                TelemetryCell(label: "剪贴板", value: state.counts.clipboard, palette: palette) {
-                    openWorkbench(route: "channels/clipboard")
-                }
-                VerticalHairline(color: palette.hairline)
-                TelemetryCell(label: "AI/语音", value: state.counts.aiChat + state.counts.voice, palette: palette) {
-                    openWorkbench(route: "channels/ai_chat")
-                }
-                VerticalHairline(color: palette.hairline)
-                TelemetryCell(label: "连接器", value: state.counts.plugins, palette: palette) {
-                    openWorkbench(route: "plugins")
-                }
-            }
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(palette.hairline, lineWidth: 0.75)
-            )
-            .shadow(color: Color.black.opacity(palette.isDark ? 0 : 0.04), radius: 2, y: 1)
-
-            // 3. Quick Actions (2 sleek surface tiles)
-            HStack(spacing: 8) {
-                ActionTileButton(
+                IconCircleButton(
                     icon: "arrow.triangle.2.circlepath",
-                    title: state.isSyncing ? "正在同步…" : "同步基础来源",
-                    isSpinning: state.isSyncing,
-                    disabled: state.isSyncing,
+                    spinning: state.isSyncing,
+                    disabled: state.isSyncing || !state.engineOnline || state.isPrivacyPaused,
+                    tooltip: "立即同步基础来源",
                     palette: palette
                 ) {
                     state.syncAllChannelsNow()
                 }
 
-                ActionTileButton(
-                    icon: "puzzlepiece.extension",
-                    title: "连接器市场",
-                    isSpinning: false,
-                    disabled: false,
+                PrimaryPillButton(
+                    title: state.engineOnline ? "工作台" : "重启",
                     palette: palette
                 ) {
-                    openWorkbench(route: "plugins")
-                }
-            }
-
-            // 4. Compact Permissions Group Card
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .center) {
-                    HStack(spacing: 5) {
-                        Text("系统权限")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(palette.inkSecondary)
-                        Text("\(grantedPermCount)/3")
-                            .font(.system(size: 10, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(grantedPermCount == 3 ? palette.emerald : palette.inkMuted)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(palette.surfaceSubtle, in: Capsule())
-                    }
-                    Spacer()
-                    GhostTextButton(title: "向导", trailingChevron: true, tint: palette.accent, palette: palette) {
-                        openWindow(id: "permissions")
-                        NSApp.activate(ignoringOtherApps: true)
-                    }
-                }
-
-                HStack(spacing: 6) {
-                    PermissionChip(title: "辅助功能", granted: state.permissions.accessibility, palette: palette) {
-                        PermissionsManager.requestAccessibility()
-                    }
-                    PermissionChip(title: "全盘访问", granted: state.permissions.fullDiskAccess, palette: palette) {
-                        PermissionsManager.openFullDiskAccessSettings()
-                    }
-                    PermissionChip(title: "日历", granted: state.permissions.calendar, palette: palette) {
-                        state.requestOrOpenCalendarPermission()
+                    if state.engineOnline {
+                        openWorkbench()
+                    } else {
+                        state.restartEngineNow()
                     }
                 }
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(palette.hairline, lineWidth: 0.75)
-            )
+            .padding(.bottom, 1)
 
-            // 5. Privacy Pause Segmented Bar
+            // 2. Privacy Kill Switch (Instant Control)
             HStack(spacing: 8) {
                 HStack(spacing: 5) {
                     Image(systemName: state.isPrivacyPaused ? "eye.slash.fill" : "eye.slash")
@@ -293,53 +265,198 @@ struct MenuBarView: View {
             .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(state.isPrivacyPaused ? palette.amber.opacity(0.35) : palette.hairline, lineWidth: 0.75)
+                    .stroke(state.isPrivacyPaused ? palette.amber.opacity(0.4) : palette.hairline, lineWidth: 0.75)
             )
 
-            // 6. Conditional Error / Sync Banner (only shown when attention is needed)
-            if !state.engineOnline || state.isSyncing {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(state.engineOnline ? palette.accent : palette.danger)
-                        .frame(width: 6, height: 6)
-                    Text(state.statusNote)
-                        .font(.system(size: 10.5))
+            // 3. Live Collector & Daemon Health Card
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("采集健康状态")
+                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(palette.inkSecondary)
-                        .lineLimit(2)
-                    Spacer(minLength: 0)
+                    Spacer()
+                    let badge = channelSummaryBadge
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(badge.color)
+                            .frame(width: 5, height: 5)
+                        Text(badge.text)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(badge.color)
+                    }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    (state.engineOnline ? palette.accent : palette.danger).opacity(0.08),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .padding(.horizontal, 11)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
+
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(height: 0.5)
+
+                let channels = state.pulse.channels.isEmpty ? Self.fallbackChannels : state.pulse.channels
+                ForEach(Array(channels.enumerated()), id: \.element.id) { idx, ch in
+                    let meta = channelHealthMeta(for: ch)
+                    ChannelHealthRow(
+                        label: ch.label,
+                        tag: meta.tag,
+                        dotColor: meta.dot,
+                        todayCount: ch.today,
+                        freshness: relativeTimeLabel(ch.lastTStart),
+                        palette: palette
+                    ) {
+                        openWorkbench(route: ch.route)
+                    }
+                    if idx < channels.count - 1 || !state.pulse.pluginDaemons.isEmpty || state.pulse.enabledPluginCount > 0 {
+                        Rectangle()
+                            .fill(palette.hairline)
+                            .frame(height: 0.5)
+                            .padding(.leading, 26)
+                    }
+                }
+
+                // Community plugin daemons (show explicit live/stopped status + 1-click Start if stopped)
+                ForEach(Array(state.pulse.pluginDaemons.enumerated()), id: \.element.id) { idx, d in
+                    PluginDaemonHealthRow(
+                        daemon: d,
+                        paused: state.isPrivacyPaused,
+                        freshness: relativeTimeLabel(d.lastTStart),
+                        palette: palette,
+                        onOpen: { openWorkbench(route: "channels/\(d.source)") },
+                        onStart: { state.startPluginDaemon(d.id) }
+                    )
+                    if idx < state.pulse.pluginDaemons.count - 1 {
+                        Rectangle()
+                            .fill(palette.hairline)
+                            .frame(height: 0.5)
+                            .padding(.leading, 26)
+                    }
+                }
+
+                // If enabled plugins exist but none declare a daemon, show one quiet summary row
+                if state.pulse.pluginDaemons.isEmpty && state.pulse.enabledPluginCount > 0 {
+                    ChannelHealthRow(
+                        label: "社区连接器",
+                        tag: "\(state.pulse.enabledPluginCount) 已启用",
+                        dotColor: state.isPrivacyPaused ? palette.amber : palette.emerald,
+                        todayCount: state.pulse.pluginToday,
+                        freshness: relativeTimeLabel(state.pulse.pluginLastTStart),
+                        palette: palette
+                    ) {
+                        openWorkbench(route: "plugins")
+                    }
+                }
+            }
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(palette.hairline, lineWidth: 0.75)
+            )
+            .shadow(color: Color.black.opacity(palette.isDark ? 0 : 0.035), radius: 2, y: 1)
+
+            // 4. Live Proof-of-Life Tape (Recent 3 Captured Items + 1-Click Privacy Lock)
+            if !state.pulse.recent.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Text("最近捕获")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(palette.inkSecondary)
+                        Spacer()
+                        Text("点锁即时切换私密")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(palette.inkMuted)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+
+                    Rectangle()
+                        .fill(palette.hairline)
+                        .frame(height: 0.5)
+
+                    ForEach(Array(state.pulse.recent.enumerated()), id: \.element.id) { idx, item in
+                        RecentCaptureRow(
+                            item: item,
+                            freshness: relativeTimeLabel(item.tStart),
+                            palette: palette,
+                            onOpen: { openWorkbench(route: item.route) },
+                            onTogglePrivacy: { state.toggleRecentEventPrivacy(item) }
+                        )
+                        if idx < state.pulse.recent.count - 1 {
+                            Rectangle()
+                                .fill(palette.hairline)
+                                .frame(height: 0.5)
+                                .padding(.leading, 30)
+                        }
+                    }
+                }
+                .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(palette.hairline, lineWidth: 0.75)
                 )
             }
 
-            // 7. Quiet Unified Footer
+            // 5. Conditional Attention Notice (disappears completely when healthy & granted)
+            if !state.engineOnline {
+                NoticeBannerRow(
+                    dotColor: palette.danger,
+                    message: state.statusNote,
+                    actionLabel: state.isRestartingEngine ? "重启中" : "重启",
+                    palette: palette
+                ) {
+                    state.restartEngineNow()
+                }
+            } else if missingPermissionCount > 0 {
+                NoticeBannerRow(
+                    dotColor: palette.amber,
+                    message: "\(missingPermissionCount) 项系统权限未开启（辅助功能 / 全盘 / 日历）",
+                    actionLabel: "配置",
+                    palette: palette
+                ) {
+                    openWindow(id: "permissions")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+            }
+
+            // 6. Quiet Minimal Footer (1-time settings tucked inside native Menu)
             Rectangle()
                 .fill(palette.hairline)
-                .frame(height: 0.75)
-                .padding(.top, 1)
+                .frame(height: 0.5)
 
             HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Toggle("", isOn: Binding(
+                Menu {
+                    Toggle("登录时自动启动", isOn: Binding(
                         get: { state.launchAtLogin },
                         set: { state.toggleLaunchAtLogin($0) }
                     ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    Text("开机自启")
-                        .font(.system(size: 11))
-                        .foregroundStyle(palette.inkSecondary)
+                    Divider()
+                    Button("连接器市场") { openWorkbench(route: "plugins") }
+                    Button("系统权限向导") {
+                        openWindow(id: "permissions")
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                    Button("在浏览器中打开") { state.openInDefaultBrowser() }
+                    Divider()
+                    Button("重启本地引擎") { state.restartEngineNow() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text("更多")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(palette.inkSecondary)
                 }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
 
                 Spacer()
 
-                FooterGhostButton(icon: "arrow.up.right.square", title: "浏览器", destructive: false, palette: palette) {
-                    state.openInDefaultBrowser()
+                if state.pulse.totalEvents > 0 {
+                    Text("总库 \(state.pulse.totalEvents.formatted())")
+                        .font(.system(size: 10))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.inkMuted)
                 }
 
                 FooterGhostButton(icon: "power", title: "退出", destructive: true, palette: palette) {
@@ -348,16 +465,32 @@ struct MenuBarView: View {
                 }
             }
         }
-        .padding(14)
-        .frame(width: 318)
+        .padding(13)
+        .frame(width: 320)
         .background(palette.canvas)
         .onAppear {
             state.periodicRefresh()
         }
     }
+
+    private static let fallbackChannels: [PulseChannelItem] = [
+        PulseChannelItem(source: "window", label: "窗口焦点", today: 0, total: 0, lastTStart: 0, route: "channels/window"),
+        PulseChannelItem(source: "clipboard", label: "剪贴板", today: 0, total: 0, lastTStart: 0, route: "channels/clipboard"),
+        PulseChannelItem(source: "browser", label: "浏览器", today: 0, total: 0, lastTStart: 0, route: "channels/browser"),
+        PulseChannelItem(source: "ai_chat", label: "AI / 语音", today: 0, total: 0, lastTStart: 0, route: "channels/ai_chat"),
+    ]
+
+    private func relativeTimeLabel(_ tsMs: Int64) -> String {
+        guard tsMs > 0 else { return "暂无" }
+        let deltaSec = max(0, Int(Date().timeIntervalSince1970) - Int(tsMs / 1000))
+        if deltaSec < 90 { return "刚刚" }
+        if deltaSec < 3600 { return "\(deltaSec / 60)m前" }
+        if deltaSec < 86_400 { return "\(deltaSec / 3600)h前" }
+        return "\(deltaSec / 86_400)d前"
+    }
 }
 
-// MARK: - Refined Micro-Components
+// MARK: - Micro-Components
 
 private struct AppBrandBadge: View {
     let palette: MenuBarPalette
@@ -384,6 +517,39 @@ private struct AppBrandBadge: View {
     }
 }
 
+private struct IconCircleButton: View {
+    let icon: String
+    let spinning: Bool
+    let disabled: Bool
+    let tooltip: String
+    let palette: MenuBarPalette
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(hovered && !disabled ? palette.ink : palette.inkSecondary)
+                .rotationEffect(.degrees(spinning ? 360 : 0))
+                .animation(
+                    spinning ? .linear(duration: 1.0).repeatForever(autoreverses: false) : .default,
+                    value: spinning
+                )
+                .frame(width: 26, height: 26)
+                .background(
+                    hovered && !disabled ? palette.hover : palette.surfaceSubtle,
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+                .opacity(disabled ? 0.45 : 1.0)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .onHover { hovered = $0 }
+        .help(tooltip)
+    }
+}
+
 private struct PrimaryPillButton: View {
     let title: String
     let palette: MenuBarPalette
@@ -398,7 +564,7 @@ private struct PrimaryPillButton: View {
                 .padding(.horizontal, 11)
                 .padding(.vertical, 5.5)
                 .background(
-                    palette.ctaFill.opacity(hovered ? 0.86 : 1.0),
+                    palette.ctaFill.opacity(hovered ? 0.85 : 1.0),
                     in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
                 )
         }
@@ -407,124 +573,246 @@ private struct PrimaryPillButton: View {
     }
 }
 
-private struct VerticalHairline: View {
-    let color: Color
-    var body: some View {
-        Rectangle()
-            .fill(color)
-            .frame(width: 0.75)
-            .padding(.vertical, 9)
-    }
-}
-
-private struct TelemetryCell: View {
+private struct ChannelHealthRow: View {
     let label: String
-    let value: Int
+    let tag: String
+    let dotColor: Color
+    let todayCount: Int
+    let freshness: String
     let palette: MenuBarPalette
     let action: () -> Void
     @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 2) {
-                Text(compact(value))
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(palette.ink)
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+
                 Text(label)
-                    .font(.system(size: 10))
-                    .foregroundStyle(palette.inkSecondary)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.ink)
+
+                Text(tag)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(palette.inkMuted)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(palette.surfaceSubtle, in: Capsule())
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 4) {
+                    if todayCount > 0 {
+                        Text("+\(todayCount)")
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.ink)
+                        Text("·")
+                            .font(.system(size: 10))
+                            .foregroundStyle(palette.inkMuted)
+                    }
+                    Text(freshness)
+                        .font(.system(size: 10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.inkSecondary)
+                }
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 9)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6.5)
             .background(hovered ? palette.hover : Color.clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
     }
+}
 
-    private func compact(_ n: Int) -> String {
-        if n >= 10_000 {
-            return String(format: "%.1fw", Double(n) / 10_000.0)
+private struct PluginDaemonHealthRow: View {
+    let daemon: PulseDaemonItem
+    let paused: Bool
+    let freshness: String
+    let palette: MenuBarPalette
+    let onOpen: () -> Void
+    let onStart: () -> Void
+    @State private var hovered = false
+
+    private var dotColor: Color {
+        if paused { return palette.amber }
+        return daemon.running ? palette.emerald : palette.amber
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: onOpen) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 6, height: 6)
+
+                    Text(daemon.name)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+
+                    Text(daemon.running ? "守护中" : "已停止")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(daemon.running ? palette.inkMuted : palette.amber)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            daemon.running ? palette.surfaceSubtle : palette.amber.opacity(0.13),
+                            in: Capsule()
+                        )
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if daemon.running {
+                HStack(spacing: 4) {
+                    if daemon.today > 0 {
+                        Text("+\(daemon.today)")
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.ink)
+                        Text("·")
+                            .font(.system(size: 10))
+                            .foregroundStyle(palette.inkMuted)
+                    }
+                    Text(freshness)
+                        .font(.system(size: 10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.inkSecondary)
+                }
+            } else {
+                Button("启动", action: onStart)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2.5)
+                    .background(palette.accent.opacity(0.12), in: Capsule())
+                    .buttonStyle(.plain)
+            }
         }
-        return n.formatted()
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6.5)
+        .background(hovered ? palette.hover : Color.clear)
+        .onHover { hovered = $0 }
     }
 }
 
-private struct ActionTileButton: View {
-    let icon: String
-    let title: String
-    let isSpinning: Bool
-    let disabled: Bool
+private struct RecentCaptureRow: View {
+    let item: PulseRecentItem
+    let freshness: String
+    let palette: MenuBarPalette
+    let onOpen: () -> Void
+    let onTogglePrivacy: () -> Void
+    @State private var hovered = false
+
+    private var sourceIcon: String {
+        switch item.source {
+        case "browser": return "globe"
+        case "clipboard": return "doc.on.clipboard"
+        case "window": return "macwindow"
+        case "ai_chat": return "sparkles"
+        case "voice": return "waveform"
+        case "calendar.local": return "calendar"
+        default: return "puzzlepiece.extension"
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: onOpen) {
+                HStack(spacing: 8) {
+                    Image(systemName: sourceIcon)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(palette.inkMuted)
+                        .frame(width: 14)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.title)
+                            .font(.system(size: 11, weight: item.masked ? .regular : .medium))
+                            .foregroundStyle(item.masked ? palette.inkSecondary : palette.ink)
+                            .lineLimit(1)
+                        Text("\(item.sourceLabel) · \(freshness)")
+                            .font(.system(size: 9.5))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.inkMuted)
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onTogglePrivacy) {
+                Image(systemName: item.isLocalOnly ? "lock.fill" : "lock.open")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(item.isLocalOnly ? palette.amber : palette.inkMuted)
+                    .frame(width: 22, height: 22)
+                    .background(
+                        item.isLocalOnly
+                            ? palette.amber.opacity(0.13)
+                            : (hovered ? palette.surfaceSubtle : Color.clear),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help(item.isLocalOnly ? "仅本机私密（点击放行给 Agent）" : "已放行 Agent（点击立刻锁回仅本机）")
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .background(hovered ? palette.hover : Color.clear)
+        .onHover { hovered = $0 }
+    }
+}
+
+private struct NoticeBannerRow: View {
+    let dotColor: Color
+    let message: String
+    let actionLabel: String
     let palette: MenuBarPalette
     let action: () -> Void
     @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 11.5, weight: .medium))
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+                Text(message)
+                    .font(.system(size: 10.5))
                     .foregroundStyle(palette.inkSecondary)
-                    .rotationEffect(.degrees(isSpinning ? 360 : 0))
-                    .animation(
-                        isSpinning ? .linear(duration: 1.0).repeatForever(autoreverses: false) : .default,
-                        value: isSpinning
-                    )
-                Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(palette.ink)
                     .lineLimit(1)
+                Spacer(minLength: 4)
+                HStack(spacing: 2) {
+                    Text(actionLabel)
+                        .font(.system(size: 10.5, weight: .medium))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8.5, weight: .semibold))
+                }
+                .foregroundStyle(palette.accent)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 7.5)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
             .background(
-                hovered && !disabled ? palette.hover : palette.surface,
+                hovered ? dotColor.opacity(0.12) : dotColor.opacity(0.07),
                 in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                    .stroke(palette.hairline, lineWidth: 0.75)
-            )
-            .opacity(disabled ? 0.55 : 1.0)
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .onHover { hovered = $0 }
-    }
-}
-
-private struct PermissionChip: View {
-    let title: String
-    let granted: Bool
-    let palette: MenuBarPalette
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(granted ? palette.emerald : palette.amber.opacity(0.85))
-                    .frame(width: 5.5, height: 5.5)
-                Text(title)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(granted ? palette.ink : palette.inkSecondary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 5.5)
-            .padding(.horizontal, 6)
-            .background(
-                hovered ? palette.hover : palette.surfaceSubtle,
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(dotColor.opacity(0.2), lineWidth: 0.5)
             )
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .help(granted ? "\(title)已授权" : "点击前往系统设置开启\(title)权限")
     }
 }
 
@@ -552,31 +840,6 @@ private struct PauseSegmentButton: View {
     }
 }
 
-private struct GhostTextButton: View {
-    let title: String
-    let trailingChevron: Bool
-    let tint: Color
-    let palette: MenuBarPalette
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 2) {
-                Text(title)
-                    .font(.system(size: 11, weight: .medium))
-                if trailingChevron {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 8.5, weight: .semibold))
-                }
-            }
-            .foregroundStyle(tint.opacity(hovered ? 0.72 : 1.0))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-    }
-}
-
 private struct FooterGhostButton: View {
     let icon: String
     let title: String
@@ -589,13 +852,13 @@ private struct FooterGhostButton: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: 10, weight: .medium))
                 Text(title)
                     .font(.system(size: 11, weight: .medium))
             }
             .foregroundStyle(hovered ? (destructive ? palette.danger : palette.ink) : palette.inkSecondary)
             .padding(.horizontal, 7)
-            .padding(.vertical, 4)
+            .padding(.vertical, 3.5)
             .background(
                 hovered ? (destructive ? palette.danger.opacity(0.10) : palette.hover) : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
