@@ -7,6 +7,7 @@ name = "context-instrumentality"
 version = "0.5.0b1"
 description = "Raw Memory — Local-first personal raw data & evidence-gated AI agent memory engine (L0-L4, MCP, Agent-as-Curator, multi-channel collectors, Vault for Agent, and Meta Benchmarks)"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115,<1",
@@ -33,6 +34,12 @@ semantic = [
     "numpy>=1.26,<3",
     "socksio>=1,<2",
 ]
+
+[project.urls]
+Homepage = "https://rawmemory.app"
+Repository = "https://github.com/rawmemory/context-instrumentality-project"
+Issues = "https://github.com/rawmemory/context-instrumentality-project/issues"
+Documentation = "https://github.com/rawmemory/context-instrumentality-project#readme"
 
 [project.scripts]
 raw-memory = "context_hub.cli:main"

@@ -1,0 +1,114 @@
+<p align="center">
+  <img src="assets/eva-context-banner.png" alt="Raw Memory · Context 补全计划" width="100%" />
+</p>
+
+<h1 align="center">Raw Memory · 本地优先个人原始数据与记忆引擎</h1>
+
+<p align="center">
+  <a href="https://github.com/rawmemory/context-instrumentality-project/actions/workflows/ci.yml"><img src="https://github.com/rawmemory/context-instrumentality-project/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-brightgreen.svg" alt="MIT License" /></a>
+  <a href="https://github.com/rawmemory/context-instrumentality-project/releases"><img src="https://img.shields.io/github/v/release/rawmemory/context-instrumentality-project?include_prereleases&label=release" alt="Release" /></a>
+  <a href="https://rawmemory.app"><img src="https://img.shields.io/badge/website-rawmemory.app-111111.svg" alt="Website" /></a>
+  <a href="benchmarks/README.md"><img src="https://img.shields.io/badge/LongMemEval--S-96.6%25%20@%201.93ms-blue.svg" alt="LongMemEval-S" /></a>
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://rawmemory.app/beta">核心内测页</a> · <a href="benchmarks/README.md">公开评测</a> · <a href="docs/PLUGIN_SDK.md">插件 SDK</a>
+</p>
+
+---
+
+**Local-first 个人原始数据与证据门控记忆引擎（[`rawmemory.app`](https://rawmemory.app) · [`github.com/rawmemory`](https://github.com/rawmemory)）**：把你在 **AI 会话、剪贴板（`Clip for Agent`）、录音（`Record for Agent`）、浏览器（`Read for Agent`）、窗口焦点（`Focus for Agent`）、加密私密库（`Vault for Agent`）以及开放社区连接器插件（`.rmplugin`）** 中散落的真实数字生活沉淀为不可变 `L0` 原档、`L1` 毫秒级混合 BM25 索引与跨源链接、`L2` 人机共读 Markdown / Wiki v6 档案、`Project Profiles` 项目静态档案与 `L3` 双时序决策台账。
+
+> **核心原则**：
+> 1. **零内置云端密钥**：引擎不捆绑付费模型 API，通过 **7 工具 Compact MCP（5 核心记忆 + 2 分级 Vault）+ 4 层可靠性机制** 复用你已有的 Agent 算力（Claude Code / Cursor / Codex / Antigravity / Windsurf / Claude Desktop）执行召回与离线整理。
+> 2. **存“真相指针”，不存“瞬时外部状态”**：项目静态身份、仓库与实时状态查询入口归入 `Project Profile`，瞬时 Build/PR 快照绝不污染长期个人记忆。
+> 3. **一问一答强溯源**：每条决策与记忆都绑定真实 `evidence_ids`，Agent 对话证据自动带出 `±1` 轮问答上下文窗口，并经过 Claim-to-Evidence 忠实度与 Anti-Noise 门禁校验。
+> 4. **分级加密私密库（Vault for Agent）**：独立逐条 **AES-256-GCM** 加密存储；T1 基础资料免密直读、T2 敏感字段触发原生 macOS Touch ID 审批、T3 凭据明文永不进入 AI 对话，仅限域名绑定单次 Blind Fill 或脱敏盲执行。
+
+---
+
+## 一行命令快速安装（macOS 14+ Apple Silicon · 2 分钟开箱）
+
+```bash
+curl -fsSL https://rawmemory.app/install-beta.sh | bash
+```
+
+- 自动部署 TCC 安全的隔离 Python 3.12 运行时（`~/.local/share/context-hub-v2/runtime`）、`Raw Memory.app`、`Read for Agent` MV3 扩展、配套组件与一键脱敏诊断工具 `rawmemory-diagnostics`（绝不改动已有记忆库）。
+- 完整 6 步核心试用清单、手动下载包与反馈入口见 **[`rawmemory.app/beta`](https://rawmemory.app/beta)**。
+
+---
+
+## 架构一览
+
+详细设计见 **[RFC-0002：Raw Memory & Agent-as-Curator](docs/rfc/0002-hub-v2-agent-curator.md)** 与 **[RFC-0003：Reflexive Meta Memory Benchmark](docs/rfc/0003-meta-memory-benchmark.md)**。
+
+```text
+X for Agent 基础采集矩阵 + 开放社区连接器总线
+  ├─ AI Sessions (11 端, No-Echo 防回环)     ├─ Record for Agent (iOS/Watch + 本地 SenseVoice Skill)
+  ├─ Clip for Agent (macOS 剪贴板, PNG 无损)  ├─ Read for Agent (Chrome/Arc/Safari + MV3 Defuddle + Blind Fill)
+  ├─ Focus for Agent (0ms macOS 焦点停留)     ├─ Vault for Agent (AES-256-GCM T1/T2/T3 + Touch ID 审批)
+  └─ Community Connectors (.rmplugin 独立插件进程 → 开放总线 POST /api/v2/events/batch)
+                       │
+                       ▼
+Raw Memory 引擎: L0 raw/ (不可变原档) + L0.5 blobs/
+              ──► L1 hub.sqlite3 (SQLite WAL + CJK/EN Hybrid BM25 + Episode↔Turn RRF + 跨源链接)
+              ──► Project Profiles (项目静态档案 & Live Status Pointers)
+              ──► L2 Episodes + Wiki v6 + Feed Diffs + markdown/ (≤200 行 MEMORY.md / projects / daily)
+              ──► L3 Bi-Temporal Decisions & Personal Memories (支持 supersede / retract / ±1 问答证据窗)
+              ──► L4 7-Tool Compact MCP (`raw-memory mcp --profile compact`) + Debug Workbench (:8765)
+```
+
+---
+
+## 产品模块状态
+
+| 渠道 / 模块 | 产品名 | 形态 / 路径 | 状态 | 核心能力 |
+| :--- | :--- | :--- | :---: | :--- |
+| 🧠 后端引擎 | **`Raw Memory`** | [`packages/hub/`](packages/hub/README.md) · `raw-memory` | ✅ 运行中 | L0–L4 存储、混合 BM25+RRF、Wiki v6、`Project Profiles`、双时序决策、7 工具 Compact MCP |
+| 🍏 桌面端 | **`Raw Memory.app`** | [`native/RawMemoryApp/`](native/RawMemoryApp/README.md) | ✅ 已落地 | 原生 macOS 菜单栏健康守护、应用托管引擎（TCC 归属）、EventKit 日历/提醒、Touch ID Vault 审批、资源与低电量降频 |
+| 📊 评测与调试 | **`Raw Memory Eval`** | [`packages/eval/`](benchmarks/README.md) · `raw-memory-eval` | ✅ 运行中 | 本地调试工作台（`:8765`）、接入 Agent Studio、Feed Diffs、LoCoMo / LongMemEval / RFC-0003 反身性基准 |
+| 🔐 私密库 | **`Vault for Agent`** | [`packages/vault/`](packages/vault/README.md) · `raw-vault` | ✅ 已落地 | 逐条 AES-256-GCM 加密孤岛、T1/T2/T3 分级 Broker、Touch ID 审批、域名绑定 Blind Fill 与脱敏盲执行 |
+| 🌐 浏览器 | **`Read for Agent`** | [`extensions/browser/`](extensions/browser/README.md) + `browser.py` | ✅ 已落地 | WAL 无锁浏览历史 + MV3 v0.5.0 Defuddle 正文提纯、3 层有效停留、隐私防火墙与 Vault Blind Fill |
+| 🤖 AI 会话 & 焦点 | **`ai_chat` & `Focus`** | [`packages/collectors/`](packages/collectors/src/context_collectors/) | ✅ 已落地 | 11 端 AI 会话断点续传（No-Echo）+ 0ms 原生前台窗口焦点采集 + 剪贴板/音频采集器 |
+| 🔌 社区连接器 | **`Connector Plugins`** | [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md) | ✅ 已落地 | 类似 Magpie 的开放 `.rmplugin` 协议、Zip-Slip 校验、社区 `registry.json` 目录订阅与脚手架工具链 |
+| 🎙️ 语音配套 | **[`Record for Agent`](https://apps.apple.com/us/app/record-for-agent/id6831018336)** | iOS/watchOS + [`record-for-agent-skill`](https://github.com/rawmemory/record-for-agent-skill) | ✅ 已上线 | Watch/iPhone 随手录音 + 开源零 API SenseVoice-Small / 3D-Speaker 离线声纹分轨 Skill |
+
+---
+
+## 公开 Memory Benchmark 实测（纯本地 SQLite FTS5，零 Embedding API、零 GPU）
+
+详细方法论、按维度拆解与复现命令见 **[`benchmarks/README.md`](benchmarks/README.md)**：
+
+| Benchmark 套件 | 规模 | `v0.2.0` 旧引擎 | **`v0.3.0+` Hybrid BM25 + RRF** | p50 延迟 |
+| :--- | :--- | ---: | ---: | ---: |
+| **[LongMemEval-S](benchmarks/results/longmemeval_s.md)** (ICLR 2025) | 500 题 × ~48 会话 (246,750 轮) | Sess R@5 `3.2%` / Turn R@5 `0.0%` | **Sess R@5 `96.6%` · R@10 `98.5%` · Turn R@5 `77.0%`** | `1.93 ms` |
+| **[LongMemEval-Oracle](benchmarks/results/longmemeval_oracle.md)** (ICLR 2025) | 500 题（证据会话精确定位） | Sess R@5 `3.2%` / Turn R@5 `0.0%` | **Sess R@1 `100.0%` · Turn R@5 `84.3%` · R@10 `93.0%`** | `0.64 ms` |
+| **[LoCoMo Curated](benchmarks/results/locomo10_curated.md)** (ACL 2024) | 10 场长对话 (1,986 QA) | R@5 `0.1%` / R@10 `0.1%` | **R@5 `61.3%` · R@10 `72.5%` · All-R@10 `61.5%`** | `2.04 ms` |
+| **[Reflexive Meta](benchmarks/results/reflexive_meta.md)** (RFC-0003) | 18 因果隔离案例 + 5 代防回声 | — | **Recall `100.0%` · Stale `0.0%` · 5-Gen Anti-Echo PASS** | `3.45 ms` |
+
+---
+
+## 源码开发快速开始
+
+```bash
+# 1. 安装依赖（Python 3.12 + uv）
+uv sync --extra dev
+
+# 2. 检查本机采集通道可用性（只读，不修改数据）
+uv run raw-collectors doctor --collector all --since-days 7
+
+# 3. 启动本地调试台（Workbench :8765）
+uv run raw-memory-eval workbench --port 8765
+
+# 4. 运行全量 lint、JS 检查、安全/中立性守卫与单测
+make check-all
+```
+
+---
+
+## 导航与开源治理
+
+- **架构与协议**：[RFC-0002](docs/rfc/0002-hub-v2-agent-curator.md) · [RFC-0003](docs/rfc/0003-meta-memory-benchmark.md) · [事件 Schema](schema/context-event.schema.json) · [插件 SDK](docs/PLUGIN_SDK.md) · [Roadmap](ROADMAP.md)
+- **开源社区**：[贡献指南 (CONTRIBUTING)](CONTRIBUTING.md) · [安全策略 (SECURITY)](SECURITY.md) · [行为准则 (CODE_OF_CONDUCT)](CODE_OF_CONDUCT.md) · [GitHub Discussions](https://github.com/rawmemory/context-instrumentality-project/discussions)
+- **开源协议**：本项目基于 **[MIT License](LICENSE)** 开源。

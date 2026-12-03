@@ -1,115 +1,156 @@
 <p align="center">
-  <img src="assets/eva-context-banner.png" alt="Raw Memory · Context 补全计划" width="100%" />
+  <img src="assets/eva-context-banner.png" alt="Raw Memory · Local-First Personal Memory Engine" width="100%" />
 </p>
 
-# Raw Memory · Personal Raw Data & Evidence-Gated Memory Engine
+<h1 align="center">Raw Memory</h1>
 
-**Local-first 个人原始数据与证据门控记忆引擎（[`rawmemory.app`](https://rawmemory.app) · [`github.com/rawmemory`](https://github.com/rawmemory)）**：把你在 **AI 会话、剪贴板（`Clip for Agent`）、录音（`Record for Agent`）、浏览器（`Read for Agent`）、窗口焦点（`Focus for Agent`）、加密私密库（`Vault for Agent`）以及社区连接器插件（Connector Plugins）** 中散落的真实数字生活沉淀为不可变 `L0` 原档、`L1` 毫秒级混合 BM25 索引与跨源链接、`L2` 人机共读 Markdown 档案、`Project Profiles` 项目静态档案与 `L3` 双时序决策台账。
+<p align="center">
+  <strong>Local-first personal raw data &amp; evidence-gated memory engine for any AI Agent.</strong><br />
+  Keep your raw digital life on your own drive — connect Claude, Cursor, Codex, Antigravity &amp; ChatGPT via local MCP in 1.93 ms with zero cloud upload.
+</p>
 
-通过 **Agent-as-Curator** 整理闭环、**公开 Benchmark（LongMemEval / LoCoMo）**、**Reflexive Meta Benchmark（RFC-0003）** 与 **Human-in-the-Loop 本地调试台（`raw-memory-eval workbench`）**，确保**原始数据真实可靠、记忆产出零脑补抗噪音、全程可观测可回溯**。
+<p align="center">
+  <a href="https://github.com/rawmemory/context-instrumentality-project/actions/workflows/ci.yml"><img src="https://github.com/rawmemory/context-instrumentality-project/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-brightgreen.svg" alt="MIT License" /></a>
+  <a href="https://github.com/rawmemory/context-instrumentality-project/releases"><img src="https://img.shields.io/github/v/release/rawmemory/context-instrumentality-project?include_prereleases&label=release" alt="Release" /></a>
+  <a href="https://rawmemory.app"><img src="https://img.shields.io/badge/website-rawmemory.app-111111.svg" alt="Website" /></a>
+  <a href="benchmarks/README.md"><img src="https://img.shields.io/badge/LongMemEval--S-96.6%25%20@%201.93ms-blue.svg" alt="LongMemEval-S" /></a>
+</p>
 
-> **核心原则**：
-> 1. **零内置云端密钥**：引擎不捆绑付费模型 API，通过 MCP + Skill 复用你已有的 Agent 算力（Antigravity / Codex / Claude Code / WorkBuddy）执行离线整理。
-> 2. **存“真相指针”，不存“瞬时外部状态”**：项目静态身份、仓库与实时状态查询入口归入 `Project Profile`，瞬时 Build/PR 快照绝不污染长期个人记忆。
-> 3. **一问一答强溯源**：每条决策与记忆都绑定真实 `evidence_ids`，Agent 对话证据自动带出 `±1` 轮问答上下文窗口，并经过 Claim-to-Evidence 忠实度与 Anti-Noise 门禁校验。
-
----
-
-## 架构一览
-
-详细设计见 **[RFC-0002：Raw Memory & Agent-as-Curator](docs/rfc/0002-hub-v2-agent-curator.md)** 与 **[RFC-0003：Reflexive Meta Memory Benchmark](docs/rfc/0003-meta-memory-benchmark.md)**。
-
-```text
-X for Agent 基础采集矩阵 + 开放社区连接器总线
-  ├─ AI Sessions (11 端, No-Echo 防回环)     ├─ Record for Agent (iOS/Watch + SenseVoice 本地转写)
-  ├─ Clip for Agent (macOS 剪贴板, PNG 无损)  ├─ Read for Agent (Chrome/Arc/Safari + MV3 扩展)
-  ├─ Focus for Agent (macOS 焦点 / AW 桥接)   ├─ Vault for Agent (AES-256-GCM 隔离加密库 → 脱敏回执)
-  └─ Community Connectors (.rmplugin 独立插件进程 → 开放总线 POST /api/v2/events/batch)
-                       │
-                       ▼
-Raw Memory 引擎: L0 raw/ (不可变原档) + L0.5 blobs/
-              ──► L1 hub.sqlite3 (SQLite WAL + CJK/EN Hybrid BM25 + Episode↔Turn RRF + 跨源链接)
-              ──► Project Profiles (项目静态档案 & Live Status Pointers)
-              ──► L2 Episodes + markdown/ (MEMORY.md / projects / daily)
-              ──► L3 Bi-Temporal Decisions & Personal Memories (支持 supersede / retract / Q&A 证据窗)
-              ──► L4 MCP Server (`raw-memory mcp`) + Meta Eval & Debug Workbench (`raw-memory-eval`)
-```
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://rawmemory.app/beta">Beta Trial Portal</a> · <a href="benchmarks/README.md">Benchmarks</a> · <a href="docs/PLUGIN_SDK.md">Plugin SDK</a>
+</p>
 
 ---
 
-## `X for Agent` 产品家族与模块状态
+## Why Raw Memory?
 
-| 渠道 / 模块 | 产品名 | 形态 / 路径 | 状态 | 核心能力 |
-| :--- | :--- | :--- | :---: | :--- |
-| 🧠 后端引擎 | **`Raw Memory`** | [`packages/hub/`](packages/hub/README.md) · `raw-memory` | ✅ 运行中 | L0–L4 存储、混合 BM25+RRF 检索、`Project Profiles`、一问一答证据窗、双时序决策、MCP Server |
-| 🍏 桌面端 | **`Raw Memory.app`** | [`native/RawMemoryApp/`](native/RawMemoryApp/README.md) | ✅ 已落地 | 轻量原生 macOS 菜单栏客户端（中立核心壳 + 0ms 事件驱动焦点停留 + 内嵌 WKWebView 工作台 + `.dmg` 签名打包） |
-| 📊 评测与调试 | **`Raw Memory Eval`** | [`packages/eval/`](benchmarks/README.md) · `raw-memory-eval` | ✅ 运行中 | **LoCoMo / LongMemEval-S / Oracle** 公开基准 + RFC-0003 反身性基准 + Claim 忠实度/Anti-Noise 门禁 + **本地人工裁决调试台** |
-| 🤖 AI 会话 | **`ai_chat` Collector** | [`packages/collectors/.../ai_chat/`](packages/collectors/src/context_collectors/ai_chat/) | ✅ 已落地 | 11 端增量断点续传（Antigravity / Codex / Claude / Cursor / OpenCode 等）+ No-Echo 剥离 + 信号预标注 |
-| 🎙️ 录音 | **[`Record for Agent`](https://github.com/rawmemory/record-for-agent)** | iOS / watchOS + [`audio/`](packages/collectors/src/context_collectors/audio/) | ✅ 已落地 | Watch/iPhone 录音 + 本地 `SenseVoice-Small` / `Silero-VAD` 离线转写 + [`record-for-agent-skill`](https://github.com/rawmemory/record-for-agent-skill) |
-| 📋 剪贴板 | **[`Clip for Agent`](https://github.com/rawmemory/ClipContext)** | macOS App + [`clipcontext.py`](packages/collectors/src/context_collectors/clipcontext.py) | ✅ 已落地 | 无损 PNG 压缩防 TIFF 膨胀 + 正式开发签名 + `org.chromium.source-url` 锚点 + 撤销同步 |
-| 🌐 浏览器 | **`Read for Agent`** | [`browser.py`](packages/collectors/src/context_collectors/browser.py) + [`extensions/browser/`](extensions/browser/README.md) | ✅ 已落地 | Chrome/Arc/Ego Lite/Brave/Edge/Safari/Firefox WAL 无锁增量历史 + 搜索意图 + 书签 + MV3 v0.4.0 Defuddle 扩展 |
-| 🖥️ 窗口焦点 | **`Focus for Agent`** | [`window.py`](packages/collectors/src/context_collectors/window.py) | ✅ 已落地 | 原生 macOS 零依赖前台窗口采集（含长会话定时切片）+ ActivityWatch 桥接 + 密码管理器/无痕窗口拦截 |
-| 🔌 社区连接器 | **`Connector Plugins`** | [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md) · `plugin_manager.py` | ✅ 已落地 | 类似 Magpie 的开放插件协议（`.rmplugin` / URL / 社区目录订阅 + 独立进程与独立权限 + 打包/校验/上传工具链） |
-| 🔐 私密库 | **`Vault for Agent`** | [`packages/vault/`](packages/vault/README.md) · `raw-vault` | ✅ 核心已落地 | 逐条 **AES-256-GCM** 加密 SQLite 孤岛 + `raw-vault run` 零暴露环境变量注入与输出脱敏 + 脱敏回执同步 |
+Most AI memory tools upload your life into an opaque cloud vector database and flatten it into lossy, hallucination-prone summaries. **Raw Memory flips the architecture**:
+
+1. **Raw Files First (`L0` → `L4`), 100% Local-First**: Original audio transcripts, lossless clipboard entries, browser reads, window focus, and 11-client AI coding sessions stay on your own disk as immutable `L0` raw records, `L1` pure SQLite FTS5 Hybrid BM25+RRF index (`1.93 ms` p50, zero GPU, zero embedding API bills), `L2` human-readable Markdown (`MEMORY.md`, projects, daily wiki), and `L3` bi-temporal decisions.
+2. **Evidence-Gated, Zero Hallucination**: Every memory and decision binds to real `evidence_ids` with automatic `±1` Q&A exchange windows, claim-to-evidence fidelity audits, anti-noise gates, and `0.0%` stale decision leakage via explicit supersession chains.
+3. **Zero Built-in Cloud LLM Keys**: Raw Memory never bundles paid LLM APIs. Through **7-tool Compact MCP + 4-layer reliability** (MCP + Prompt-Cache-safe Always-On rules + Skills + `<=200`-line `SessionStart` Hook), your existing Agent (Claude Code, Cursor, Codex, Antigravity, Windsurf, Claude Desktop) curates and recalls memory directly.
+4. **Tiered Local Vault + Touch ID + Browser Blind Fill**: Sensitive personal data lives in an isolated per-record **AES-256-GCM** local Vault (`vault.sqlite3`): **T1** non-sensitive profile fields are directly readable, **T2** fields require native macOS Touch ID / Workbench approval, and **T3** credentials (cards, passwords, API keys) **never enter AI chat plaintext** — delivered strictly via single-use, origin-bound Blind Fill or redacted subprocess execution.
+5. **Platform-Neutral Core + Open Connector Ecosystem**: Inspired by Magpie/Obsidian, third-party sources run out-of-process as isolated `.rmplugin` community connectors pushing to the local open bus (`POST /api/v2/events/batch`).
 
 ---
 
-## 公开 Memory Benchmark 实测（纯本地 SQLite FTS5，零 Embedding API、零 GPU）
+## Quick Install (macOS 14+ Apple Silicon · 2 Minutes)
 
-详细方法论、按维度拆解与复现命令见 **[`benchmarks/README.md`](benchmarks/README.md)**：
-
-| Benchmark 套件 | 规模 | `v0.2.0` 旧引擎 | **`v0.3.0` Hybrid BM25 + RRF** | p50 延迟 |
-| :--- | :--- | ---: | ---: | ---: |
-| **[LongMemEval-S](benchmarks/results/longmemeval_s.md)** (ICLR 2025) | 500 题 × ~48 会话 (246,750 轮) | Sess R@5 `3.2%` / Turn R@5 `0.0%` | **Sess R@5 `96.6%` · R@10 `98.5%` · Turn R@5 `77.0%`** | `1.93 ms` |
-| **[LongMemEval-Oracle](benchmarks/results/longmemeval_oracle.md)** (ICLR 2025) | 500 题（证据会话精确定位） | Sess R@5 `3.2%` / Turn R@5 `0.0%` | **Sess R@1 `100.0%` · Turn R@5 `84.3%` · R@10 `93.0%`** | `0.64 ms` |
-| **[LoCoMo Curated](benchmarks/results/locomo10_curated.md)** (ACL 2024) | 10 场长对话 (1,986 QA) | R@5 `0.1%` / R@10 `0.1%` | **R@5 `61.3%` · R@10 `72.5%` · All-R@10 `61.5%`** | `2.04 ms` |
-| **[Reflexive Meta](benchmarks/results/reflexive_meta.md)** (RFC-0003) | 18 因果隔离案例 + 5 代防回声 | — | **Recall `100.0%` · Stale `0.0%` · 5-Gen Anti-Echo PASS** | `3.45 ms` |
-
----
-
-## 快速开始（Quickstart）
+Install the isolated Python 3.12 runtime, `Raw Memory.app`, `Read for Agent` MV3 browser extension, companion tools, and privacy-scrubbed diagnostics in one command:
 
 ```bash
-# 1. 安装依赖（Python 3.12 + uv）
+curl -fsSL https://rawmemory.app/install-beta.sh | bash
+```
+
+> - **Zero side effects on existing data**: installs cleanly into `~/.local/share/context-hub-v2/runtime` and `/Applications`.
+> - **Interactive 6-step trial checklist & manual downloads**: **[rawmemory.app/beta](https://rawmemory.app/beta)**
+> - **Diagnostics exporter** (strictly privacy-scrubbed, zero chat/clipboard/Vault plaintext): `rawmemory-diagnostics`
+
+### From Source (macOS / Linux / Contributors)
+
+```bash
+# 1. Install Python 3.12 + dev dependencies via uv
 uv sync --extra dev
 
-# 2. 检查本机 6 大采集通道可用性（只读，不修改任何数据）
+# 2. Check available local collectors (read-only)
 uv run raw-collectors doctor --collector all --since-days 7
 
-# 3. 增量同步指定通道（例如 AI 对话 / 剪贴板 / 浏览器 / 窗口焦点）
+# 3. Run incremental sync (AI sessions / clipboard / browser / window)
 uv run raw-collectors sync --collector ai_chat --since-days 30
-uv run raw-collectors sync --collector clipcontext
 uv run raw-collectors sync --collector browser --since-days 7
 
-# 4. 校验 Raw Data 就绪度、Memory 质量与压缩忠实度
-uv run raw-memory-eval audit-raw
-uv run raw-memory-eval audit-memory
-uv run raw-memory-eval inspect-fidelity
-
-# 5. 启动 Human-in-the-Loop 本地调试台，或一键安装 macOS 后台常驻服务（Workbench :8765 + 多通道增量同步）
+# 4. Launch the local Human-in-the-Loop Workbench & Connect Agents Studio
 uv run raw-memory-eval workbench --port 8765
-uv run raw-collectors service install
-uv run raw-collectors readiness
 
-# 6. 构建可交付核心产物（Python Wheel + MV3 扩展包 + Raw Memory.app / DMG + SHA-256 清单）
-uv run python scripts/build_deliverables.py
-
-# 6. 运行公开 Benchmark（LoCoMo / LongMemEval-S）
-uv run raw-memory-eval bench download --suite all
-uv run raw-memory-eval bench run --suite longmemeval-s
-
-# 7. 初始化 Vault for Agent 加密私密库并安全注入密钥执行命令
-uv run raw-vault init
-uv run raw-vault set --kind api_key --label "Example Key" --allow-cmd curl
-uv run raw-vault sync-receipts
+# 5. Run all lints, JS syntax checks, security/neutrality guards & tests
+make check-all
 ```
 
 ---
 
-## 导航索引
+## Architecture Overview
 
-- **架构与协议**：[RFC-0002 (Raw Memory & Agent-as-Curator)](docs/rfc/0002-hub-v2-agent-curator.md) · [RFC-0003 (Reflexive Meta Memory Benchmark)](docs/rfc/0003-meta-memory-benchmark.md) · [RFC-0001](docs/rfc/0001-context-integration.md) · [事件 Schema](schema/context-event.schema.json) · [社区连接器插件 SDK 与发布指南](docs/PLUGIN_SDK.md) · [Roadmap](ROADMAP.md)
-- **评测与基准**：[Benchmark 总览与复现](benchmarks/README.md) · [Curator v2.1 整理规范](skills/context-curator/SKILL.md)
-- **子包与扩展**：[Raw Memory Hub](packages/hub/README.md) · [Vault for Agent](packages/vault/README.md) · [Read for Agent MV3 扩展](extensions/browser/README.md) · [Agent 插件包](plugins/context-hub/README.md) · [通道目录](channels/README.md)
-- **研究工作台**：[研究总索引](docs/research/README.md) · [开源项目精读 (28)](docs/research/projects-digest.md) · [论文与博客精读 (22)](docs/research/papers-blogs-digest.md)
-- **协作与归档**：[AGENTS.md](AGENTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
+See **[RFC-0002: Raw Memory & Agent-as-Curator](docs/rfc/0002-hub-v2-agent-curator.md)** and **[RFC-0003: Reflexive Meta Memory Benchmark](docs/rfc/0003-meta-memory-benchmark.md)** for full design specs.
+
+```text
+Multi-Channel Capture Matrix + Open Community Connector Bus (.rmplugin)
+  ├─ AI Sessions (11 clients, No-Echo)       ├─ Record for Agent (iOS/Watch + local SenseVoice skill)
+  ├─ Clip for Agent (macOS lossless PNG)     ├─ Read for Agent (Chrome/Arc/Safari + MV3 Defuddle + Blind Fill)
+  ├─ Focus for Agent (0ms macOS focus dwell) ├─ Vault for Agent (AES-256-GCM T1/T2/T3 + Touch ID Broker)
+  └─ Community Connectors (.rmplugin isolated daemons -> local bus POST /api/v2/events/batch)
+                       │
+                       ▼
+Raw Memory Engine:
+  L0 raw/ (immutable archive) + L0.5 blobs/
+  ──► L1 hub.sqlite3 (SQLite WAL + CJK/EN Hybrid BM25 + Episode↔Turn RRF + Cross-Channel Links)
+  ──► Project Profiles (static project identity & live status pointers)
+  ──► L2 Episodes + Wiki v6 + Feed Diffs + markdown/ (MEMORY.md <= 200 lines / projects / daily)
+  ──► L3 Bi-Temporal Decisions & Typed Personal Memories (supersede / retract / ±1 Q&A windows)
+  ──► L4 7-Tool Compact MCP (`raw-memory mcp --profile compact`) + Eval & Debug Workbench (:8765)
+```
+
+---
+
+## Core Modules & Product Family
+
+| Layer / Module | Path / Entry | Status | Core Capabilities |
+| :--- | :--- | :---: | :--- |
+| **Raw Memory Hub** | [`packages/hub/`](packages/hub/README.md) · `raw-memory` | ✅ Active | L0–L4 storage, Hybrid BM25+RRF, Project Profiles, Wiki v6, bi-temporal decisions, 7-tool Compact MCP |
+| **Raw Memory.app** | [`native/RawMemoryApp/`](native/RawMemoryApp/README.md) | ✅ Active | Lightweight native macOS menu bar guardian, app-owned engine lifecycle (TCC attribution), EventKit Calendar/Reminders, Touch ID Vault approvals, CPU/RSS/Low Power Mode monitor |
+| **Eval & Workbench** | [`packages/eval/`](benchmarks/README.md) · `raw-memory-eval` | ✅ Active | Local HITL Workbench (`:8765`), Connect Agents Studio, Today Timeline, Feed Diffs, LoCoMo / LongMemEval / RFC-0003 Meta Benchmarks |
+| **Vault for Agent** | [`packages/vault/`](packages/vault/README.md) · `raw-vault` | ✅ Active | Isolated per-record AES-256-GCM SQLite vault, T1/T2/T3 broker, native Touch ID approval, origin-bound Blind Fill & redacted `raw-vault run` |
+| **Read for Agent** | [`extensions/browser/`](extensions/browser/README.md) + `browser.py` | ✅ Active | WAL lock-free browser history + MV3 v0.5.0 Defuddle reader, 3-layer dwell tracker, banking/incognito firewall & origin-bound Blind Fill |
+| **AI Sessions & Focus** | [`packages/collectors/`](packages/collectors/src/context_collectors/) | ✅ Active | 11-client incremental AI chat collector (No-Echo) + native macOS 0ms foreground focus sensor + Clip & Audio collectors |
+| **Connector Plugins** | [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md) | ✅ Active | Open `.rmplugin` protocol, Zip-Slip hardened installer, optional community `registry.json` catalogs, `scaffold`/`validate`/`pack` CLI |
+| **Companion Apps** | [`Record for Agent`](https://apps.apple.com/us/app/record-for-agent/id6831018336) · [`record-for-agent-skill`](https://github.com/rawmemory/record-for-agent-skill) | ✅ Live | Apple Watch/iPhone voice capture + open-source zero-API SenseVoice-Small & 3D-Speaker diarization skill |
+
+---
+
+## Public Memory Benchmarks (Pure Local SQLite FTS5 — Zero GPU, Zero Embedding API)
+
+Full methodology, per-category breakdowns, and one-command reproduction in **[`benchmarks/README.md`](benchmarks/README.md)**:
+
+| Benchmark Suite | Scale | `v0.2.0` Baseline | **`v0.3.0+` Hybrid BM25 + RRF** | p50 Latency |
+| :--- | :--- | ---: | ---: | ---: |
+| **[LongMemEval-S](benchmarks/results/longmemeval_s.md)** (ICLR 2025) | 500 QAs × ~48 sessions (246,750 turns) | Sess R@5 `3.2%` / Turn R@5 `0.0%` | **Sess R@5 `96.6%` · R@10 `98.5%` · Turn R@5 `77.0%`** | `1.93 ms` |
+| **[LongMemEval-Oracle](benchmarks/results/longmemeval_oracle.md)** (ICLR 2025) | 500 QAs (oracle evidence session) | Sess R@5 `3.2%` / Turn R@5 `0.0%` | **Sess R@1 `100.0%` · Turn R@5 `84.3%` · R@10 `93.0%`** | `0.64 ms` |
+| **[LoCoMo Curated](benchmarks/results/locomo10_curated.md)** (ACL 2024) | 10 long dialogues (1,986 QAs) | R@5 `0.1%` / R@10 `0.1%` | **R@5 `61.3%` · R@10 `72.5%` · All-R@10 `61.5%`** | `2.04 ms` |
+| **[Reflexive Meta](benchmarks/results/reflexive_meta.md)** (RFC-0003) | 18 causal isolation + 5-gen anti-echo | — | **Recall `100.0%` · Stale `0.0%` · 5-Gen Anti-Echo PASS** | `3.45 ms` |
+
+```bash
+uv run raw-memory-eval bench download --suite all
+uv run raw-memory-eval bench run --suite longmemeval-s
+```
+
+---
+
+## Connect Your AI Agent (1-Click Studio or Standard MCP)
+
+Open **Workbench → Connect Agents (`http://127.0.0.1:8765/`)** to atomically configure **Antigravity, Claude Code, Cursor, Codex, Windsurf, or Claude Desktop** with backup protection and live stdio handshake verification, or paste the standard stdio config directly:
+
+```json
+{
+  "mcpServers": {
+    "raw-memory": {
+      "command": "~/.local/share/context-hub-v2/runtime/bin/raw-memory",
+      "args": ["mcp", "--profile", "compact"]
+    }
+  }
+}
+```
+
+Compact profile exposes **7 high-signal tools** designed to prevent context rot:
+`recall_memory` · `remember` · `expand_evidence` · `find_related` · `consolidate_memory` · `vault_read` · `vault_request`
+
+---
+
+## Documentation, Community & Security
+
+- **RFCs & Specs**: [RFC-0002 (Hub & Agent-as-Curator)](docs/rfc/0002-hub-v2-agent-curator.md) · [RFC-0003 (Reflexive Meta Benchmark)](docs/rfc/0003-meta-memory-benchmark.md) · [Event Schema](schema/context-event.schema.json) · [Connector Plugin SDK](docs/PLUGIN_SDK.md) · [Roadmap](ROADMAP.md)
+- **Research Library**: [Research Index](docs/research/README.md) · [28 Open-Source Projects Digest](docs/research/projects-digest.md) · [22 Papers & Blogs Digest](docs/research/papers-blogs-digest.md)
+- **Community & Governance**: [Contributing Guide](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [GitHub Discussions](https://github.com/rawmemory/context-instrumentality-project/discussions)
+
+## License
+
+Released under the **[MIT License](LICENSE)**. Copyright © 2026 Raw Memory Contributors (Shenzhen Shuxing Technology Co., Ltd.).

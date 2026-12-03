@@ -288,8 +288,14 @@ def test_workbench_approval_broker_anti_self_approval_and_origin_bound_blind_gra
     assert bg_delivery["bound_origin"] == "https://vercel.com"
     grant_token = bg_delivery["grant_token"]
     assert grant_token.startswith("vgr_")
+    assert "fields" not in bg_delivery
     assert "4242424242429876" not in json.dumps(bg_delivery)
-    assert "731" not in json.dumps(bg_delivery)
+    bg_non_ephemeral = {
+        k: v
+        for k, v in bg_delivery.items()
+        if k not in {"expires_at", "created_at", "grant_token", "grant_id", "content_id"}
+    }
+    assert "731" not in json.dumps(bg_non_ephemeral)
 
     # Owner-only concealed peek works with passphrase (rejected without owner auth)
     assert agent_client.post(f"/api/vault/grants/{grant_id}/owner-peek", json={}).status_code == 403
