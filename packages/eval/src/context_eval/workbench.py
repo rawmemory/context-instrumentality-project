@@ -42,6 +42,7 @@ from .frozen_bench import (
 )
 from .security import LocalhostSecurityMiddleware
 from .workbench_channels_vault import build_channels_and_vault_router
+from .workbench_feed_diffs import build_feed_diffs_router
 
 VerdictType = Literal[
     "accurate",
@@ -234,6 +235,7 @@ def create_workbench_app(
         allow_headers=["*"],
     )
     app.include_router(build_channels_and_vault_router(root, store))
+    app.include_router(build_feed_diffs_router(store))
 
     @app.get("/", response_class=HTMLResponse)
     def index(modular: bool = False) -> HTMLResponse:

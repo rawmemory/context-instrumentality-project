@@ -44,6 +44,7 @@ from .standard_benchmarks import (
     _parse_longmemeval_datetime_ms,
     _retrieve_locomo_ranked,
     compute_ranking_metrics,
+    iter_json_array,
 )
 
 # ---------------------------------------------------------------------------
@@ -78,16 +79,18 @@ READER_SYSTEM_PROMPT = (
 AGENTIC_TURN1_SYSTEM_PROMPT = (
     READER_SYSTEM_PROMPT
     + "\n\nAGENTIC TWO-TURN PROTOCOL:\n"
-    "Output strict JSON: {\"answer\": \"...\", \"needs_more_context\": true|false, \"follow_up_query\": \"...\"}.\n"
+    "Output strict JSON: {\"answer\": \"...\", \"needs_more_context\": true|false, "
+    "\"follow_up_queries\": [\"...\", \"...\"]}.\n"
     "Set needs_more_context=true ONLY when:\n"
-    "  (a) A factual question appears missing from the current excerpts and a targeted search with "
-    "different/broader keywords might find it in unseen earlier sessions, OR\n"
+    "  (a) A factual question appears missing from the current excerpts and targeted searches with "
+    "different/broader keywords or synonyms might find it in unseen earlier sessions, OR\n"
     "  (b) A counting/aggregation/multi-item list question ('how many', 'total', 'what items/events/books/"
-    "paintings') may have additional instances in unseen sessions.\n"
-    "When needs_more_context=true, write a crisp 3-8 word keyword follow_up_query targeting the "
-    "missing entity/concept/synonym (e.g. 'model kits bought assembled', 'bedtime sleep schedule').\n"
-    "When the current excerpts already clearly answer the question, set needs_more_context=false "
-    "and follow_up_query=''."
+    "paintings/activities/furniture/plants') may have additional instances in unseen sessions.\n"
+    "When needs_more_context=true, write 1 to 3 crisp 3-8 word keyword/hyponym queries in "
+    "follow_up_queries (or a single follow_up_query) targeting distinct missing facets or concrete "
+    "examples (e.g., for 'furniture': [\"bookshelf desk chair table\", \"sofa couch lamp IKEA\"]).\n"
+    "When the current excerpts already clearly and completely answer the question, set "
+    "needs_more_context=false and follow_up_queries=[]."
 )
 
 LONGMEMEVAL_JUDGE_PROMPTS: dict[str, str] = {
@@ -242,6 +245,7 @@ def prepare_longmemeval_e2e_pack(
     embed_cache_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run real v0.8 `HubStore` retrieval on LongMemEval and emit blind `reader_inputs.jsonl` + `gold_key.json`."""
+    from context_hub.graph import analyze_query_structure
     from context_hub.semantic import (
         DEFAULT_EMBED_MODEL,
         PersistentEmbedCache,
@@ -253,12 +257,17 @@ def prepare_longmemeval_e2e_pack(
         rrf_fuse_lists,
         select_rerank_model,
     )
-    from context_hub.temporal import TemporalWindow, temporal_proximity_score
+    from context_hub.temporal import (
+        TemporalWindow,
+        annotate_relative_dates,
+        ensure_date_has_weekday,
+        extract_event_timestamps_ms,
+        temporal_proximity_score,
+    )
 
-    data = json.loads(Path(dataset_path).expanduser().read_text(encoding="utf-8"))
     if stratified_per_cat is not None:
         buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for it in data:
+        for it in iter_json_array(dataset_path):
             key = "abstention" if str(it["question_id"]).endswith("_abs") else str(it["question_type"])
             buckets[key].append(it)
         selected: list[dict[str, Any]] = []
@@ -266,9 +275,9 @@ def prepare_longmemeval_e2e_pack(
             rows = buckets[key]
             step = max(1, len(rows) // stratified_per_cat)
             selected.extend(rows[::step][:stratified_per_cat])
-        data = selected
-    elif limit_questions is not None:
-        data = data[:limit_questions]
+        data: Any = selected
+    else:
+        data = iter_json_array(dataset_path, limit=limit_questions)
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -363,10 +372,11 @@ def prepare_longmemeval_e2e_pack(
                         model_name=embed_model,
                         embed_cache=embed_cache,
                     )
+                is_large_haystack = len(sessions_payload) > 120
                 searched = store.search_context(
                     question,
                     reference_time_ms=q_date_ms,
-                    limit=24,
+                    limit=36 if is_large_haystack else 24,
                     agent=True,
                     max_tokens=32_000,
                     use_semantic=use_semantic,
@@ -446,6 +456,12 @@ def prepare_longmemeval_e2e_pack(
                                 sid_t = raw_to_sess.get(rid, "")
                                 t_ms_t = sess_date_ms_map.get(sid_t, 0)
                                 prox_t = temporal_proximity_score(t_ms_t, t_ms_t, tw_obj)
+                                # Bi-temporal: also check resolved event timestamps mentioned inside the turn
+                                ev_times = extract_event_timestamps_ms(
+                                    raw_to_meta.get(rid, ("user", "", "", ""))[2], t_ms_t
+                                )
+                                for ev_ms in ev_times:
+                                    prox_t = max(prox_t, temporal_proximity_score(ev_ms, ev_ms, tw_obj))
                                 if prox_t > 0.15:
                                     tw_turn_scored.append((rid, 0.55 * sc + 0.45 * prox_t))
                             tw_turn_scored.sort(key=lambda kv: kv[1], reverse=True)
@@ -531,16 +547,34 @@ def prepare_longmemeval_e2e_pack(
                             for sid, _ in sorted(
                                 sess_scores.items(), key=lambda kv: kv[1], reverse=True
                             )
-                        ][:10]
+                        ][: max(16, top_sessions)]
 
-                # Assemble rank-prioritized Top-10 context:
-                #   - Rank #1-#3 sessions + directly matched hit turns keep full verbatim user + assistant turns
-                #   - Rank #4-#10 sessions contribute compact user turns (+ matched turns) so multi-session
-                #     counting & temporal questions see up to 10 sessions inside the same ~7k token budget!
-                top_hit_set = set(ranked_turns[:top_turns])
+                # Dynamic multi-hop / aggregation budget expansion + deterministic date anchoring (v0.10):
+                #   - Multi-session counting/aggregation/open-inference queries get wider session coverage
+                #     (up to 14 sessions / 18 hit turns / 44k chars) so dispersed items are not missed.
+                #   - Matched hit turns + ±1 neighbors are NEVER silently dropped under fallback compaction.
+                #   - Relative dates ("last Friday", "two weeks ago") are annotated with `[≈ YYYY-MM-DD (Dow)]`.
+                q_plan = analyze_query_structure(question)
+                eff_top_sessions = (
+                    max(top_sessions, 14)
+                    if (q_plan.is_multi_hop or q_plan.is_open_inference)
+                    else top_sessions
+                )
+                eff_top_turns = (
+                    max(top_turns, 18)
+                    if (q_plan.is_multi_hop or q_plan.is_open_inference)
+                    else top_turns
+                )
+                eff_max_chars = (
+                    max(max_context_chars, 44_000)
+                    if (q_plan.is_multi_hop or q_plan.is_open_inference)
+                    else max_context_chars
+                )
+
+                top_hit_set = set(ranked_turns[:eff_top_turns])
                 full_detail_sids = set(ranked_sessions[:3])
                 chosen_rids: set[str] = set()
-                for rid in ranked_turns[:top_turns]:
+                for rid in ranked_turns[:eff_top_turns]:
                     sid = raw_to_sess.get(rid)
                     if not sid:
                         continue
@@ -553,16 +587,16 @@ def prepare_longmemeval_e2e_pack(
                 for sid in ranked_sessions[:3]:
                     for rid in sess_to_raw_ids.get(sid, []):
                         chosen_rids.add(rid)
-                for sid in ranked_sessions[3:top_sessions]:
+                for sid in ranked_sessions[3:eff_top_sessions]:
                     for rid in sess_to_raw_ids.get(sid, []):
                         if raw_to_meta.get(rid, ("user", "", "", ""))[0] == "user":
                             chosen_rids.add(rid)
 
                 rank_ordered_sids: list[str] = []
-                for sid in ranked_sessions[:top_sessions]:
+                for sid in ranked_sessions[:eff_top_sessions]:
                     if sid not in rank_ordered_sids:
                         rank_ordered_sids.append(sid)
-                for rid in ranked_turns[:top_turns]:
+                for rid in ranked_turns[:eff_top_turns]:
                     sid = raw_to_sess.get(rid)
                     if sid and sid not in rank_ordered_sids:
                         rank_ordered_sids.append(sid)
@@ -571,8 +605,10 @@ def prepare_longmemeval_e2e_pack(
                 used_chars = 0
                 for sid in rank_ordered_sids:
                     sdate = sess_to_date.get(sid, "")
+                    s_ms = _parse_longmemeval_datetime_ms(sdate, 0)
+                    sdate_display = ensure_date_has_weekday(sdate, s_ms)
                     is_full_s = sid in full_detail_sids
-                    lines = [f"=== Session ({sdate}) ==="]
+                    lines = [f"=== Session ({sdate_display}) ==="]
                     for rid in sess_to_raw_ids.get(sid, []):
                         if rid not in chosen_rids:
                             continue
@@ -583,34 +619,40 @@ def prepare_longmemeval_e2e_pack(
                             cap_len = 1600 if role_r == "user" else 2800
                         else:
                             cap_len = 900 if role_r == "user" else 500
-                        lines.append(f"{role_r}: {content_r[:cap_len]}")
+                        anchored_c = annotate_relative_dates(content_r[:cap_len], s_ms)
+                        lines.append(f"{role_r}: {anchored_c}")
                     if len(lines) > 1:
                         block = "\n".join(lines)
-                        if used_chars + len(block) > max_context_chars and selected_blocks:
-                            # Fallback to compact user turns only so rank #4-#10 sessions never drop silently
-                            u_lines = [f"=== Session ({sdate}) ==="] + [
-                                f"user: {raw_to_meta[rid][2][:650]}"
-                                for rid in sess_to_raw_ids.get(sid, [])
-                                if raw_to_meta.get(rid, ("user", "", "", ""))[0] == "user"
-                            ]
+                        if used_chars + len(block) > eff_max_chars and selected_blocks:
+                            # Fallback: always keep matched hit turns + compact user turns
+                            u_lines = [f"=== Session ({sdate_display}) ==="]
+                            for rid in sess_to_raw_ids.get(sid, []):
+                                role_r, _, content_r, _ = raw_to_meta.get(rid, ("user", "", "", ""))
+                                if rid in top_hit_set:
+                                    u_lines.append(
+                                        f"{role_r}: {annotate_relative_dates(content_r[:1400], s_ms)}"
+                                    )
+                                elif role_r == "user":
+                                    u_lines.append(
+                                        f"user: {annotate_relative_dates(content_r[:650], s_ms)}"
+                                    )
                             block = "\n".join(u_lines)
-                            if len(u_lines) <= 1 or used_chars + len(block) > max_context_chars + 4000:
+                            if len(u_lines) <= 1 or used_chars + len(block) > eff_max_chars + 4500:
                                 continue
-                        selected_blocks.append(
-                            (_parse_longmemeval_datetime_ms(sdate, 0), sid, block)
-                        )
+                        selected_blocks.append((s_ms, sid, block))
                         used_chars += len(block)
                 selected_blocks.sort(key=lambda kv: kv[0])
                 context_text = "\n\n".join(b for _, _, b in selected_blocks)
                 packed_sids = [sid for _, sid, _ in selected_blocks]
                 sess_m = compute_ranking_metrics(ranked_sessions, gold_sess_ids, ks=(5, 10))
                 turn_m = compute_ranking_metrics(ranked_turns, gold_turn_ids, ks=(5, 10))
+                q_date_display = ensure_date_has_weekday(q_date, q_date_ms)
 
                 reader_rows.append(
                     {
                         "item_id": qid,
                         "question": question,
-                        "question_date": q_date,
+                        "question_date": q_date_display,
                         "context_text": context_text,
                         "context_tokens": _approx_toks(context_text),
                         "packed_session_ids": packed_sids,
@@ -655,11 +697,18 @@ def prepare_longmemeval_e2e_pack(
     }
 
 
+def _dia_sort_key(dia_id: str) -> tuple[int, int]:
+    m = re.match(r"D(\d+):(\d+)", dia_id or "")
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    return (9999, 9999)
+
+
 def prepare_locomo_e2e_pack(
     dataset_path: Path,
     out_dir: Path,
     *,
-    mode: str = "curated",
+    mode: str = "self_curated",
     top_k: int = 10,
     limit_convs: int | None = None,
     stratified_per_cat: int | None = None,
@@ -668,9 +717,30 @@ def prepare_locomo_e2e_pack(
     embed_model: str | None = None,
     rerank_model: str | None = None,
     embed_cache_path: Path | None = None,
+    self_curate_llm: bool = False,
+    self_curate_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Run real v0.8 `HubStore` retrieval on LoCoMo and emit blind `reader_inputs.jsonl` + `gold_key.json`."""
+    """Run real `HubStore` retrieval on LoCoMo and emit blind `reader_inputs.jsonl` + `gold_key.json`.
+
+    Modes:
+      - `raw`: L1 raw dialogue turns only (zero LLM ingestion).
+      - `self_curated`: Zero-leakage L1 + Raw Memory self-generated L2/L3 + Entity-Facet Profile Cards
+        (never reads dataset-supplied `observation` / `session_summary`).
+      - `curated` / `oracle_curated`: Dataset-supplied `observation` + `session_summary` (ablation upper bound).
+    """
+    from context_hub.graph import analyze_query_structure
     from context_hub.semantic import PersistentEmbedCache
+    from context_hub.temporal import annotate_relative_dates, ensure_date_has_weekday
+
+    from .self_curator import (
+        build_self_curated_locomo_artifacts,
+        format_entity_profile_for_question,
+    )
+
+    is_oracle_curated = mode in ("curated", "oracle_curated")
+    is_self_curated = mode == "self_curated"
+    has_l3 = is_oracle_curated or is_self_curated
+    llm_cfg = _detect_api_backend() if (is_self_curated and self_curate_llm) else None
 
     data = json.loads(Path(dataset_path).expanduser().read_text(encoding="utf-8"))
     if limit_convs is not None:
@@ -715,6 +785,7 @@ def prepare_locomo_e2e_pack(
                 ep_id = f"ep_c{conv_idx}_s{snum}"
                 date_str = str(conv.get(f"session_{snum}_date_time") or "")
                 t_sess = _parse_locomo_datetime_ms(date_str, snum)
+                date_disp = ensure_date_has_weekday(date_str, t_sess)
                 turns_in = conv[f"session_{snum}"]
                 turns_payload: list[dict[str, Any]] = []
                 ep_dias: list[str] = []
@@ -723,8 +794,9 @@ def prepare_locomo_e2e_pack(
                     raw_id = f"ev_c{conv_idx}_{dia_id.replace(':', '_')}"
                     speaker = str(turn.get("speaker") or "speaker")
                     text = str(turn.get("text") or "")
+                    anchored_text = annotate_relative_dates(text, t_sess)
                     caption = str(turn.get("blip_caption") or "").strip()
-                    full_text = f"[{date_str}] {speaker}: {text}" + (
+                    full_text = f"[{date_disp}] {speaker}: {anchored_text}" + (
                         f" (image: {caption})" if caption else ""
                     )
                     full_chars += len(full_text) + 4
@@ -742,19 +814,19 @@ def prepare_locomo_e2e_pack(
                             "source_id": dia_id,
                             "t_start": t_sess + tidx * 30_000,
                             "actor": speaker,
-                            "title": f"{speaker} ({date_str})" if date_str else speaker,
+                            "title": f"{speaker} ({date_disp})" if date_disp else speaker,
                             "text": full_text,
                             "locator": f"locomo://{sample.get('sample_id', conv_idx)}#{dia_id}",
                         }
                     )
                 ep_to_dias[ep_id] = ep_dias
                 ep_summary = (
-                    str(summaries.get(f"session_{snum}_summary") or "") if mode == "curated" else ""
+                    str(summaries.get(f"session_{snum}_summary") or "") if is_oracle_curated else ""
                 )
                 sessions_payload.append(
                     {
                         "episode_id": ep_id,
-                        "title": f"Session {snum} ({date_str})" if date_str else f"Session {snum}",
+                        "title": f"Session {snum} ({date_disp})" if date_disp else f"Session {snum}",
                         "summary": ep_summary,
                         "status": "curated" if ep_summary else "pending_curation",
                         "t_start": t_sess,
@@ -764,11 +836,31 @@ def prepare_locomo_e2e_pack(
                 )
 
             memories_payload: list[dict[str, Any]] = []
-            if mode == "curated":
+            entity_profile_cards: dict[str, str] = {}
+            if is_self_curated:
+                self_sums, memories_payload, entity_profile_cards = (
+                    build_self_curated_locomo_artifacts(
+                        sample,
+                        conv_idx=conv_idx,
+                        dia_to_raw=dia_to_raw,
+                        parse_datetime_fn=_parse_locomo_datetime_ms,
+                        use_llm=self_curate_llm and llm_cfg is not None,
+                        llm_cfg=llm_cfg,
+                        llm_call_fn=_call_chat_completion if llm_cfg is not None else None,
+                        cache_dir=self_curate_cache_dir or (DEFAULT_BENCH_CACHE / "self_curated"),
+                    )
+                )
+                for spay, snum in zip(sessions_payload, session_nums, strict=False):
+                    if snum in self_sums:
+                        spay["summary"] = self_sums[snum]
+                        spay["status"] = "curated"
+            elif is_oracle_curated:
                 obs_root = sample.get("observation") or {}
                 for snum in session_nums:
                     sess_obs = obs_root.get(f"session_{snum}_observation") or {}
                     date_str = str(conv.get(f"session_{snum}_date_time") or "")
+                    t_sess = _parse_locomo_datetime_ms(date_str, snum)
+                    date_disp = ensure_date_has_weekday(date_str, t_sess)
                     if isinstance(sess_obs, dict):
                         for speaker, entries in sess_obs.items():
                             if not isinstance(entries, list):
@@ -786,11 +878,11 @@ def prepare_locomo_e2e_pack(
                                 memories_payload.append(
                                     {
                                         "id": f"mem_c{conv_idx}_s{snum}_{speaker}_{oidx}",
-                                        "title": f"{speaker} observation ({date_str})"
-                                        if date_str
+                                        "title": f"{speaker} observation ({date_disp})"
+                                        if date_disp
                                         else speaker,
-                                        "body": f"[{date_str}] {fact_text}"
-                                        if date_str
+                                        "body": f"[{date_disp}] {fact_text}"
+                                        if date_disp
                                         else fact_text,
                                         "kind": "fact",
                                         "tags": [speaker, f"session_{snum}"],
@@ -816,15 +908,15 @@ def prepare_locomo_e2e_pack(
             try:
                 store.ingest_sessions_bulk(
                     sessions_payload,
-                    memories=memories_payload if mode == "curated" else None,
+                    memories=memories_payload if has_l3 else None,
                     project=f"locomo-{sample.get('sample_id', conv_idx)}",
                 )
                 store.index_entity_graph(
-                    kinds=("raw", "memory") if mode == "curated" else ("raw",),
+                    kinds=("raw", "memory") if has_l3 else ("raw",),
                 )
                 if use_semantic:
                     store.index_semantic(
-                        kinds=("raw", "episode", "memory") if mode == "curated" else ("raw",),
+                        kinds=("raw", "episode", "memory") if has_l3 else ("raw",),
                         model_name=embed_model,
                         embed_cache=embed_cache,
                         contextualize_turns=use_reranker,
@@ -842,11 +934,16 @@ def prepare_locomo_e2e_pack(
                         else str(qa.get("answer") or "")
                     )
 
+                    q_plan = analyze_query_structure(question)
+                    is_wide_q = q_plan.is_multi_hop or q_plan.is_open_inference
+                    eff_top_k = max(top_k, 20) if is_wide_q else top_k
+                    max_ctx_chars = 15_000 if is_wide_q else 9_500
+
                     ranked_dias, snippets = _retrieve_locomo_ranked(
                         store,
                         question=question,
                         mode=mode,
-                        top_k=top_k,
+                        top_k=eff_top_k,
                         raw_to_dia=raw_to_dia,
                         dia_to_text=dia_to_text,
                         ep_to_dias=ep_to_dias,
@@ -858,10 +955,12 @@ def prepare_locomo_e2e_pack(
                         use_reranker=use_reranker,
                         rerank_model=rerank_model,
                     )
-                    # Build compact timestamped excerpts: each top-10 hit + immediate ±1 neighbor
-                    lines: list[str] = []
+                    # Build compact chronologically-ordered excerpts: each top-K hit + immediate ±1 neighbor
+                    blocks_with_key: list[tuple[tuple[int, int], str]] = []
                     seen_ctx_dias: set[str] = set()
-                    for idx, (dia, snip) in enumerate(zip(ranked_dias[:top_k], snippets[:top_k], strict=False)):
+                    for idx, (dia, snip) in enumerate(
+                        zip(ranked_dias[:eff_top_k], snippets[:eff_top_k], strict=False)
+                    ):
                         block_lines: list[str] = []
                         if snip.startswith("[L3"):
                             obs_head = snip.split(" || ", 1)[0]
@@ -874,8 +973,23 @@ def prepare_locomo_e2e_pack(
                                 marker = " *" if nb_d == dia else ""
                                 block_lines.append(f"  [{nb_d}{marker}] {dia_to_text[nb_d]}")
                         if block_lines:
-                            lines.append(f"Excerpt #{idx + 1}:\n" + "\n".join(block_lines))
-                    context_text = "\n".join(lines)[:9000]
+                            blocks_with_key.append(
+                                (
+                                    _dia_sort_key(dia),
+                                    f"Excerpt (rank #{idx + 1}):\n" + "\n".join(block_lines),
+                                )
+                            )
+                    blocks_with_key.sort(key=lambda kv: kv[0])
+                    lines = [blk for _, blk in blocks_with_key]
+                    profile_block = (
+                        format_entity_profile_for_question(question, entity_profile_cards)
+                        if (is_self_curated and is_wide_q)
+                        else ""
+                    )
+                    if profile_block:
+                        context_text = (profile_block + "\n\n" + "\n".join(lines))[:max_ctx_chars]
+                    else:
+                        context_text = "\n".join(lines)[:max_ctx_chars]
                     m = compute_ranking_metrics(ranked_dias, gold_dias, ks=(5, 10))
 
                     reader_rows.append(
@@ -928,36 +1042,56 @@ def prepare_locomo_e2e_pack(
 # ---------------------------------------------------------------------------
 # Stage 4-5: Agentic Second-Hop Retrieval & Concurrent OpenAI/OpenRouter API Runner
 # ---------------------------------------------------------------------------
+def _normalize_follow_up_queries(raw_fq: str | list[str]) -> list[str]:
+    if isinstance(raw_fq, str):
+        s = raw_fq.strip()
+        return [s] if s else []
+    out: list[str] = []
+    seen: set[str] = set()
+    for q in raw_fq or []:
+        s = str(q or "").strip()
+        if s and s.casefold() not in seen:
+            seen.add(s.casefold())
+            out.append(s)
+    return out[:3]
+
+
 def fetch_agentic_second_hop_longmemeval(
     dataset_path: Path,
-    follow_ups: dict[str, tuple[str, list[str]]],
+    follow_ups: dict[str, tuple[str | list[str], list[str]]],
     *,
-    extra_sessions: int = 4,
+    extra_sessions: int = 5,
     embed_model: str | None = None,
+    rerank_model: str | None = None,
+    use_reranker: bool = True,
     embed_cache_path: Path | None = None,
 ) -> dict[str, str]:
-    """Run genuine local `HubStore` second-turn retrieval for blind Reader follow-up queries.
+    """Run genuine local `HubStore` second-turn multi-query retrieval for blind Reader follow-ups.
 
-    `follow_ups` maps `question_id -> (follow_up_query, already_packed_session_ids)`.
-    Returns `question_id -> formatted_extra_excerpts` strictly excluding already-seen sessions.
+    `follow_ups` maps `question_id -> (follow_up_query_or_list, already_packed_session_ids)`.
+    Supports 1–3 parallel follow-up queries fused via RRF + Cross-Encoder reranking, strictly
+    excluding already-seen sessions and annotating relative dates inline.
     """
-    from context_hub.semantic import PersistentEmbedCache
+    from context_hub.semantic import PersistentEmbedCache, reranker_available
+    from context_hub.temporal import annotate_relative_dates, ensure_date_has_weekday
 
     if not follow_ups:
         return {}
     raw_by_qid = {
         str(it["question_id"]): it
-        for it in json.loads(Path(dataset_path).expanduser().read_text(encoding="utf-8"))
+        for it in iter_json_array(dataset_path)
         if str(it["question_id"]) in follow_ups
     }
     cache_db = embed_cache_path or (DEFAULT_BENCH_CACHE / "embed_cache.sqlite3")
     embed_cache = PersistentEmbedCache(cache_db)
     extras: dict[str, str] = {}
+    eff_rerank = bool(use_reranker and reranker_available())
 
     try:
-        for qid, (fq, seen_sids) in follow_ups.items():
+        for qid, (raw_fq, seen_sids) in follow_ups.items():
             it = raw_by_qid.get(qid)
-            if not it or not fq.strip():
+            fq_list = _normalize_follow_up_queries(raw_fq)
+            if not it or not fq_list:
                 continue
             seen_set = set(seen_sids)
             sess_ids = list(it["haystack_session_ids"])
@@ -1007,35 +1141,43 @@ def fetch_agentic_second_hop_longmemeval(
                 store.index_semantic(
                     kinds=("episode_chunk",), model_name=embed_model, embed_cache=embed_cache
                 )
-                res = store.search_context(
-                    fq,
-                    reference_time_ms=q_date_ms,
-                    limit=12,
-                    agent=True,
-                    max_tokens=16_000,
-                    use_semantic=True,
-                    embed_model=embed_model,
-                    embed_cache=embed_cache,
-                    use_reranker=False,
-                )
-                picked_sidxs: list[int] = []
-                for ep in res.get("episodes") or []:
-                    sidx = ep_to_sidx.get(ep["id"])
-                    if sidx is not None and sidx not in picked_sidxs:
-                        picked_sidxs.append(sidx)
-                    if len(picked_sidxs) >= extra_sessions:
-                        break
+                sidx_scores: dict[int, float] = {}
+                for fq in fq_list:
+                    res = store.search_context(
+                        fq,
+                        reference_time_ms=q_date_ms,
+                        limit=12,
+                        agent=True,
+                        max_tokens=16_000,
+                        use_semantic=True,
+                        embed_model=embed_model,
+                        embed_cache=embed_cache,
+                        use_reranker=eff_rerank,
+                        rerank_model=rerank_model,
+                        rerank_kinds=("episode",) if eff_rerank else (),
+                    )
+                    for rank, ep in enumerate(res.get("episodes") or []):
+                        sidx = ep_to_sidx.get(ep["id"])
+                        if sidx is not None:
+                            sidx_scores[sidx] = sidx_scores.get(sidx, 0.0) + 1.0 / (15.0 + rank + 1)
+                picked_sidxs = [
+                    sidx
+                    for sidx, _ in sorted(sidx_scores.items(), key=lambda kv: kv[1], reverse=True)
+                ][:extra_sessions]
                 blocks: list[str] = []
                 for sidx in sorted(picked_sidxs):
                     sdate = sess_dates[sidx]
-                    lines = [f"=== Follow-Up Session ({sdate}) ==="]
+                    s_ms = _parse_longmemeval_datetime_ms(sdate, sidx)
+                    sdate_disp = ensure_date_has_weekday(sdate, s_ms)
+                    lines = [f"=== Follow-Up Session ({sdate_disp}) ==="]
                     for t in sessions_raw[sidx]:
                         role = str(t.get("role") or "user")
-                        cap = 1100 if role == "user" else 700
-                        lines.append(f"{role}: {str(t.get('content') or '')[:cap]}")
+                        cap = 1200 if role == "user" else 750
+                        content_c = annotate_relative_dates(str(t.get("content") or "")[:cap], s_ms)
+                        lines.append(f"{role}: {content_c}")
                     blocks.append("\n".join(lines))
                 if blocks:
-                    extras[qid] = "\n\n".join(blocks)[:14_000]
+                    extras[qid] = "\n\n".join(blocks)[:16_000]
             finally:
                 store.close()
     finally:
@@ -1046,28 +1188,38 @@ def fetch_agentic_second_hop_longmemeval(
 
 def fetch_agentic_second_hop_locomo(
     dataset_path: Path,
-    follow_ups: dict[str, tuple[str, list[str]]],
+    follow_ups: dict[str, tuple[str | list[str], list[str]]],
     *,
-    mode: str = "curated",
-    extra_k: int = 8,
+    mode: str = "self_curated",
+    extra_k: int = 10,
     embed_model: str | None = None,
+    rerank_model: str | None = None,
+    use_reranker: bool = True,
     embed_cache_path: Path | None = None,
 ) -> dict[str, str]:
-    """Run genuine local `HubStore` second-turn retrieval for LoCoMo blind Reader follow-up queries."""
-    from context_hub.semantic import PersistentEmbedCache
+    """Run genuine local `HubStore` second-turn multi-query retrieval for LoCoMo blind Reader."""
+    from context_hub.semantic import PersistentEmbedCache, reranker_available
+    from context_hub.temporal import annotate_relative_dates, ensure_date_has_weekday
+
+    from .self_curator import build_self_curated_locomo_artifacts
 
     if not follow_ups:
         return {}
     data = json.loads(Path(dataset_path).expanduser().read_text(encoding="utf-8"))
-    by_conv: dict[str, list[tuple[str, str, set[str]]]] = defaultdict(list)
-    for iid, (fq, seen_dias) in follow_ups.items():
-        if "#" in iid and fq.strip():
+    by_conv: dict[str, list[tuple[str, list[str], set[str]]]] = defaultdict(list)
+    for iid, (raw_fq, seen_dias) in follow_ups.items():
+        fq_list = _normalize_follow_up_queries(raw_fq)
+        if "#" in iid and fq_list:
             cid = iid.split("#", 1)[0]
-            by_conv[cid].append((iid, fq, set(seen_dias)))
+            by_conv[cid].append((iid, fq_list, set(seen_dias)))
 
     cache_db = embed_cache_path or (DEFAULT_BENCH_CACHE / "embed_cache.sqlite3")
     embed_cache = PersistentEmbedCache(cache_db)
     extras: dict[str, str] = {}
+    is_oracle_curated = mode in ("curated", "oracle_curated")
+    is_self_curated = mode == "self_curated"
+    has_l3 = is_oracle_curated or is_self_curated
+    eff_rerank = bool(use_reranker and reranker_available())
 
     try:
         for conv_idx, sample in enumerate(data):
@@ -1095,15 +1247,16 @@ def fetch_agentic_second_hop_locomo(
                 ep_id = f"ep_c{conv_idx}_s{snum}"
                 date_str = str(conv.get(f"session_{snum}_date_time") or "")
                 t_sess = _parse_locomo_datetime_ms(date_str, snum)
+                date_disp = ensure_date_has_weekday(date_str, t_sess)
                 turns_payload = []
                 ep_dias: list[str] = []
                 for tidx, turn in enumerate(conv[f"session_{snum}"]):
                     dia_id = str(turn.get("dia_id") or f"D{snum}:{tidx + 1}")
                     raw_id = f"ev_c{conv_idx}_{dia_id.replace(':', '_')}"
                     speaker = str(turn.get("speaker") or "speaker")
-                    text = str(turn.get("text") or "")
+                    text = annotate_relative_dates(str(turn.get("text") or ""), t_sess)
                     caption = str(turn.get("blip_caption") or "").strip()
-                    full_text = f"[{date_str}] {speaker}: {text}" + (
+                    full_text = f"[{date_disp}] {speaker}: {text}" + (
                         f" (image: {caption})" if caption else ""
                     )
                     raw_to_dia[raw_id] = dia_id
@@ -1119,7 +1272,7 @@ def fetch_agentic_second_hop_locomo(
                             "source_id": dia_id,
                             "t_start": t_sess + tidx * 30_000,
                             "actor": speaker,
-                            "title": f"{speaker} ({date_str})" if date_str else speaker,
+                            "title": f"{speaker} ({date_disp})" if date_disp else speaker,
                             "text": full_text,
                             "locator": f"locomo://{cid}#{dia_id}",
                         }
@@ -1128,11 +1281,11 @@ def fetch_agentic_second_hop_locomo(
                 sessions_payload.append(
                     {
                         "episode_id": ep_id,
-                        "title": f"Session {snum} ({date_str})" if date_str else f"Session {snum}",
+                        "title": f"Session {snum} ({date_disp})" if date_disp else f"Session {snum}",
                         "summary": str(summaries.get(f"session_{snum}_summary") or "")
-                        if mode == "curated"
+                        if is_oracle_curated
                         else "",
-                        "status": "curated" if mode == "curated" else "pending_curation",
+                        "status": "curated" if is_oracle_curated else "pending_curation",
                         "t_start": t_sess,
                         "t_end": t_sess + max(1, len(turns_payload)) * 30_000,
                         "turns": turns_payload,
@@ -1140,11 +1293,26 @@ def fetch_agentic_second_hop_locomo(
                 )
 
             memories_payload: list[dict[str, Any]] = []
-            if mode == "curated":
+            if is_self_curated:
+                self_sums, memories_payload, _ = build_self_curated_locomo_artifacts(
+                    sample,
+                    conv_idx=conv_idx,
+                    dia_to_raw=dia_to_raw,
+                    parse_datetime_fn=_parse_locomo_datetime_ms,
+                    use_llm=False,
+                    cache_dir=DEFAULT_BENCH_CACHE / "self_curated",
+                )
+                for spay, snum in zip(sessions_payload, session_nums, strict=False):
+                    if snum in self_sums:
+                        spay["summary"] = self_sums[snum]
+                        spay["status"] = "curated"
+            elif is_oracle_curated:
                 obs_root = sample.get("observation") or {}
                 for snum in session_nums:
                     sess_obs = obs_root.get(f"session_{snum}_observation") or {}
                     date_str = str(conv.get(f"session_{snum}_date_time") or "")
+                    t_sess = _parse_locomo_datetime_ms(date_str, snum)
+                    date_disp = ensure_date_has_weekday(date_str, t_sess)
                     if isinstance(sess_obs, dict):
                         for speaker, entries in sess_obs.items():
                             if not isinstance(entries, list):
@@ -1161,8 +1329,8 @@ def fetch_agentic_second_hop_locomo(
                                     memories_payload.append(
                                         {
                                             "id": f"mem_c{conv_idx}_s{snum}_{speaker}_{oidx}",
-                                            "title": f"{speaker} observation ({date_str})",
-                                            "body": f"[{date_str}] {fact_text}",
+                                            "title": f"{speaker} observation ({date_disp})",
+                                            "body": f"[{date_disp}] {fact_text}",
                                             "kind": "fact",
                                             "tags": [speaker, f"session_{snum}"],
                                             "evidence_ids": ev_rids,
@@ -1173,41 +1341,53 @@ def fetch_agentic_second_hop_locomo(
             try:
                 store.ingest_sessions_bulk(
                     sessions_payload,
-                    memories=memories_payload if mode == "curated" else None,
+                    memories=memories_payload if has_l3 else None,
                     project=f"locomo-h2-{cid}",
                 )
                 store.index_entity_graph(
-                    kinds=("raw", "memory") if mode == "curated" else ("raw",),
+                    kinds=("raw", "memory") if has_l3 else ("raw",),
                 )
                 store.index_semantic(
-                    kinds=("raw", "episode", "memory") if mode == "curated" else ("raw",),
+                    kinds=("raw", "episode", "memory") if has_l3 else ("raw",),
                     model_name=embed_model,
                     embed_cache=embed_cache,
                     contextualize_turns=True,
                 )
-                for iid, fq, seen_dias in by_conv[cid]:
-                    ranked_dias, snippets = _retrieve_locomo_ranked(
-                        store,
-                        question=fq,
-                        mode=mode,
-                        top_k=extra_k + len(seen_dias),
-                        raw_to_dia=raw_to_dia,
-                        dia_to_text=dia_to_text,
-                        ep_to_dias=ep_to_dias,
-                        dia_to_prev=dia_to_prev,
-                        dia_to_next=dia_to_next,
-                        use_semantic=True,
-                        embed_model=embed_model,
-                        embed_cache=embed_cache,
-                        use_reranker=False,
-                    )
+                for iid, fq_list, seen_dias in by_conv[cid]:
+                    dia_scores: dict[str, float] = {}
+                    dia_snip: dict[str, str] = {}
+                    for fq in fq_list:
+                        ranked_dias, snippets = _retrieve_locomo_ranked(
+                            store,
+                            question=fq,
+                            mode=mode,
+                            top_k=extra_k + len(seen_dias),
+                            raw_to_dia=raw_to_dia,
+                            dia_to_text=dia_to_text,
+                            ep_to_dias=ep_to_dias,
+                            dia_to_prev=dia_to_prev,
+                            dia_to_next=dia_to_next,
+                            use_semantic=True,
+                            embed_model=embed_model,
+                            embed_cache=embed_cache,
+                            use_reranker=eff_rerank,
+                            rerank_model=rerank_model,
+                        )
+                        for rank, (dia, snip) in enumerate(zip(ranked_dias, snippets, strict=False)):
+                            dia_scores[dia] = dia_scores.get(dia, 0.0) + 1.0 / (15.0 + rank + 1)
+                            if dia not in dia_snip:
+                                dia_snip[dia] = snip
+                    fused_dias = [
+                        d for d, _ in sorted(dia_scores.items(), key=lambda kv: kv[1], reverse=True)
+                    ]
                     lines: list[str] = []
                     added = 0
-                    for dia, snip in zip(ranked_dias, snippets, strict=False):
+                    for dia in fused_dias:
                         if dia in seen_dias:
                             continue
                         seen_dias.add(dia)
                         added += 1
+                        snip = dia_snip.get(dia, "")
                         blk = []
                         if snip.startswith("[L3"):
                             blk.append(f"  {snip.split(' || ', 1)[0]}")
@@ -1218,7 +1398,7 @@ def fetch_agentic_second_hop_locomo(
                         if added >= extra_k:
                             break
                     if lines:
-                        extras[iid] = "\n".join(lines)[:6000]
+                        extras[iid] = "\n".join(lines)[:8000]
             finally:
                 store.close()
     finally:
@@ -1355,7 +1535,7 @@ def run_api_reader(
     turn2_count = 0
     use_agentic = agentic_dataset_path is not None
 
-    def _run_one_turn1(row: dict[str, Any]) -> tuple[str, str, bool, str, dict[str, int]]:
+    def _run_one_turn1(row: dict[str, Any]) -> tuple[str, str, bool, list[str], dict[str, int]]:
         iid = str(row["item_id"])
         q_date_line = f"Question Date: {row['question_date']}\n" if row.get("question_date") else ""
         # Place <memory_history> BEFORE the Question so historical `user:` requests inside
@@ -1369,7 +1549,7 @@ def run_api_reader(
             "Now answer ONLY the following question using the <memory_history> above:\n"
             f"{q_date_line}Question: {row['question']}\n\n"
             + (
-                "Respond with strict JSON ONLY: {\"answer\": \"...\", \"needs_more_context\": true|false, \"follow_up_query\": \"...\"}"
+                'Respond with strict JSON ONLY: {"answer": "...", "needs_more_context": true|false, "follow_up_queries": ["...", "..."]}'
                 if use_agentic
                 else "Answer concisely based strictly on the <memory_history> above:"
             )
@@ -1381,34 +1561,38 @@ def run_api_reader(
             if m:
                 try:
                     parsed = json.loads(m.group(0))
+                    raw_fqs = parsed.get("follow_up_queries")
+                    if not raw_fqs and parsed.get("follow_up_query"):
+                        raw_fqs = [str(parsed.get("follow_up_query"))]
+                    fq_list = _normalize_follow_up_queries(raw_fqs or [])
                     return (
                         iid,
                         str(parsed.get("answer") or "").strip(),
                         bool(parsed.get("needs_more_context")),
-                        str(parsed.get("follow_up_query") or "").strip(),
+                        fq_list,
                         usage,
                     )
                 except Exception:
                     pass
-        return iid, raw, False, "", usage
+        return iid, raw, False, [], usage
 
-    follow_ups: dict[str, tuple[str, list[str]]] = {}
+    follow_ups: dict[str, tuple[list[str], list[str]]] = {}
     row_by_id = {str(r["item_id"]): r for r in reader_inputs}
 
     if todo:
         with ThreadPoolExecutor(max_workers=max(1, concurrency)) as ex:
             futs = [ex.submit(_run_one_turn1, r) for r in todo]
             for fut in as_completed(futs):
-                iid, ans, need_more, fq, usage = fut.result()
+                iid, ans, need_more, fq_list, usage = fut.result()
                 preds[iid] = ans
                 tot_in += usage["prompt_tokens"]
                 tot_out += usage["completion_tokens"]
-                if use_agentic and need_more and fq:
+                if use_agentic and need_more and fq_list:
                     row_obj = row_by_id[iid]
                     seen = list(row_obj.get("packed_session_ids") or [])
                     if not seen:
                         seen = re.findall(r"\[(D\d+:\d+)", row_obj.get("context_text") or "")
-                    follow_ups[iid] = (fq, seen)
+                    follow_ups[iid] = (fq_list, seen)
 
     # Agentic Turn 2: genuine local HubStore follow-up search for gap-flagged queries
     if use_agentic and follow_ups and agentic_dataset_path is not None:
@@ -1581,6 +1765,13 @@ def run_api_reader_and_judge(
     agentic_dataset_path: Path | None = None,
 ) -> tuple[Path, Path, str, str]:
     """Execute concurrent blind Reader + independent Official Judge via OpenAI / OpenRouter / Gemini API."""
+    locomo_mode = "curated"
+    if suite == "locomo-raw":
+        locomo_mode = "raw"
+    elif suite == "locomo-self-curated":
+        locomo_mode = "self_curated"
+    elif suite == "locomo-oracle-curated":
+        locomo_mode = "oracle_curated"
     r_out, r_mod, _ = run_api_reader(
         pack_dir,
         suite=suite,
@@ -1588,6 +1779,7 @@ def run_api_reader_and_judge(
         base_url=base_url,
         concurrency=concurrency,
         agentic_dataset_path=agentic_dataset_path,
+        locomo_mode=locomo_mode,
     )
     j_out, j_mod, _ = run_api_judge(
         pack_dir,

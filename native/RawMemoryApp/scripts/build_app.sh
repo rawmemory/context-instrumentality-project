@@ -8,8 +8,9 @@ REPO_ROOT="$(cd "${APP_SRC_DIR}/../.." && pwd)"
 APP_NAME="Raw Memory"
 EXECUTABLE_NAME="RawMemoryApp"
 BUNDLE_ID="${RAW_MEMORY_BUNDLE_ID:-app.rawmemory.desktop}"
-VERSION="${RAW_MEMORY_APP_VERSION:-0.4.0}"
-BUILD_NUM="${RAW_MEMORY_BUILD_NUM:-1}"
+VERSION="${RAW_MEMORY_APP_VERSION:-0.5.0}"
+DMG_VERSION="${RAW_MEMORY_DMG_VERSION:-0.5.0-beta.1}"
+BUILD_NUM="${RAW_MEMORY_BUILD_NUM:-5001}"
 OUT_DIR="${RAW_MEMORY_APP_OUT_DIR:-${REPO_ROOT}/dist/deliverables/macos-app}"
 MAKE_DMG=0
 
@@ -129,7 +130,7 @@ echo "[RawMemoryApp] Built & verified: ${APP_BUNDLE}"
 
 if [[ "${MAKE_DMG}" -eq 1 ]]; then
   ARCH="$(uname -m)"
-  DMG_NAME="RawMemory-v${VERSION}-darwin-${ARCH}.dmg"
+  DMG_NAME="RawMemory-v${DMG_VERSION}-darwin-${ARCH}.dmg"
   DMG_PATH="${OUT_DIR}/${DMG_NAME}"
   STAGE_DIR="$(mktemp -d)"
   cp -R "${APP_BUNDLE}" "${STAGE_DIR}/"

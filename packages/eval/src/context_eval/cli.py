@@ -190,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
     bench_dl = bench_sub.add_parser("download", help="Download public benchmark datasets to local cache")
     bench_dl.add_argument(
         "--suite",
-        choices=("all", "locomo", "longmemeval-oracle", "longmemeval-s"),
+        choices=("all", "locomo", "longmemeval-oracle", "longmemeval-s", "longmemeval-m"),
         default="all",
     )
     bench_dl.add_argument("--cache-dir", type=Path, default=DEFAULT_BENCH_CACHE)
@@ -199,14 +199,14 @@ def main(argv: list[str] | None = None) -> int:
     bench_run = bench_sub.add_parser("run", help="Run Raw Memory on a standard public benchmark suite")
     bench_run.add_argument(
         "--suite",
-        choices=("locomo", "longmemeval-oracle", "longmemeval-s", "convomem-smoke"),
+        choices=("locomo", "longmemeval-oracle", "longmemeval-s", "longmemeval-m", "convomem-smoke"),
         required=True,
     )
     bench_run.add_argument(
         "--mode",
-        choices=("raw", "curated"),
+        choices=("raw", "self_curated", "curated", "oracle_curated"),
         default="raw",
-        help="For LoCoMo: 'raw' (L1 turns only) or 'curated' (L1 + L2 summaries + L3 observations)",
+        help="For LoCoMo: 'raw' (L1 turns only), 'self_curated' (zero-leakage L1+L2+L3+Entity Profiles), or 'curated'/'oracle_curated' (dataset-supplied summaries/observations)",
     )
     bench_run.add_argument("--dataset", type=Path, default=None, help="Optional explicit dataset JSON path")
     bench_run.add_argument("--cache-dir", type=Path, default=DEFAULT_BENCH_CACHE)
@@ -265,10 +265,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     acad_prep.add_argument(
         "--suite",
-        choices=("longmemeval-s", "longmemeval-oracle", "locomo"),
+        choices=("longmemeval-s", "longmemeval-m", "longmemeval-oracle", "locomo"),
         required=True,
     )
-    acad_prep.add_argument("--mode", choices=("raw", "curated"), default="curated")
+    acad_prep.add_argument(
+        "--mode",
+        choices=("raw", "self_curated", "curated", "oracle_curated"),
+        default="self_curated",
+    )
+    acad_prep.add_argument(
+        "--self-curate-llm",
+        action="store_true",
+        help="When --mode self_curated, use LLM Curator (cached) instead of local deterministic extractor",
+    )
     acad_prep.add_argument("--dataset", type=Path, default=None)
     acad_prep.add_argument("--cache-dir", type=Path, default=DEFAULT_BENCH_CACHE)
     acad_prep.add_argument("--out-dir", type=Path, required=True)
@@ -283,7 +292,15 @@ def main(argv: list[str] | None = None) -> int:
     acad_run.add_argument("--pack-dir", type=Path, required=True)
     acad_run.add_argument(
         "--suite",
-        choices=("longmemeval-s", "longmemeval-oracle", "locomo-curated", "locomo-raw"),
+        choices=(
+            "longmemeval-s",
+            "longmemeval-m",
+            "longmemeval-oracle",
+            "locomo-self-curated",
+            "locomo-curated",
+            "locomo-oracle-curated",
+            "locomo-raw",
+        ),
         required=True,
     )
     acad_run.add_argument("--engine-label", type=str, default="raw-memory-v0.8.0")
@@ -561,6 +578,7 @@ def main(argv: list[str] | None = None) -> int:
                     stratified_per_cat=args.stratified_per_cat,
                     use_semantic=True,
                     use_reranker=not args.no_rerank,
+                    self_curate_llm=bool(args.self_curate_llm),
                 )
             else:
                 meta = prepare_longmemeval_e2e_pack(

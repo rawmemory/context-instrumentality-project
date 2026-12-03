@@ -120,20 +120,31 @@ def main() -> int:
     if legacy_ocr.exists():
         shutil.rmtree(legacy_ocr)
 
+    py_artifacts = build_python_packages()
+    mv3_artifacts = build_browser_mv3()
+    macos_artifacts = build_macos_desktop_app()
+    dmg_rel = (
+        macos_artifacts[0]["path"]
+        if macos_artifacts
+        else "macos-app/RawMemory-v0.5.0-beta.1-darwin-arm64.dmg"
+    )
+
     manifest: dict[str, Any] = {
+        "release_version": "0.5.0-beta.1",
         "platform": platform.system(),
         "arch": platform.machine(),
         "python": platform.python_version(),
         "artifacts": [
-            *build_python_packages(),
-            *build_browser_mv3(),
-            *build_macos_desktop_app(),
+            *py_artifacts,
+            *mv3_artifacts,
+            *macos_artifacts,
         ],
         "quickstart": {
-            "install_macos_app": "Open dist/deliverables/macos-app/RawMemory-v0.4.0-darwin-arm64.dmg and drag Raw Memory.app to /Applications",
+            "one_line_install": "curl -fsSL https://rawmemory.app/install-beta.sh | bash",
+            "install_macos_app": f"Open dist/deliverables/{dmg_rel} and drag Raw Memory.app to /Applications",
             "install_services": "uv run raw-collectors service install",
             "check_readiness": "uv run raw-collectors readiness",
-            "load_mv3_extension": "Open chrome://extensions -> Developer mode -> Load unpacked -> extensions/browser/dist",
+            "load_mv3_extension": "Open chrome://extensions -> Developer mode -> Load unpacked -> ~/.local/share/context-hub-v2/extensions/browser/dist",
             "install_plugins": "Open Raw Memory -> Connectors -> Install .rmplugin or community registry URL",
         },
     }

@@ -167,10 +167,19 @@ def parse_temporal_window(query: str, reference_time_ms: int) -> TemporalWindow 
         delta = (ref_dt.weekday() - target_wd) % 7
         if delta == 0:
             delta = 7
-        elif delta < 3 and "last" in m_wd.group(0):
-            # e.g. asking "last Tuesday" on Wednesday often means 1 or 8 days ago; keep window generous
-            pass
         center = day_start - datetime.timedelta(days=delta) + datetime.timedelta(hours=12)
+        if delta < 4 and "last" in m_wd.group(0):
+            # Ambiguous English usage: asking "last Tuesday" on Wed/Thu/Fri often refers to
+            # either `delta` days ago (this week) OR `delta + 7` days ago (previous week).
+            # Cover both candidate weekdays so semantic + CE selects the true event session.
+            prev_week_center = day_start - datetime.timedelta(days=delta + 7) + datetime.timedelta(hours=12)
+            return TemporalWindow(
+                start_ms=_dt_to_ms(prev_week_center - datetime.timedelta(days=1, hours=12)),
+                end_ms=_dt_to_ms(center + datetime.timedelta(days=1, hours=12)),
+                center_ms=_dt_to_ms(prev_week_center),
+                specificity="range",
+                matched_phrase=m_wd.group(0),
+            )
         return TemporalWindow(
             start_ms=_dt_to_ms(center - datetime.timedelta(days=2, hours=12)),
             end_ms=_dt_to_ms(center + datetime.timedelta(days=2, hours=12)),
@@ -390,13 +399,250 @@ def temporal_proximity_score(t_start_ms: int, t_end_ms: int, window: TemporalWin
     if t_end_ms >= window.start_ms and t_start_ms <= window.end_ms:
         if window.specificity == "range":
             return 1.0
-        # Sharp Gaussian peak around center_ms (sigma ~= 1.75 days) so exact-day matches
-        # stand out clearly over nearby distractor sessions inside the margin window.
+        # Flat plateau within ±12h of center (any hour of the same calendar day = 1.0),
+        # then sharp Gaussian decay (sigma ~= 1.75 days) for neighboring days.
         sigma = max(1.25 * DAY_MS, min(2.25 * DAY_MS, (window.end_ms - window.start_ms) / 4.0))
-        dist = abs(mid - window.center_ms)
+        dist = max(0, abs(mid - window.center_ms) - DAY_MS // 2)
         return round(0.25 + 0.75 * math.exp(-0.5 * (dist / sigma) ** 2), 4)
     # Soft tail outside the window so near-boundary timestamps don't cliff-drop to 0
     edge_dist = (window.start_ms - t_end_ms) if t_end_ms < window.start_ms else (t_start_ms - window.end_ms)
     tail_scale = max(3 * DAY_MS, (window.end_ms - window.start_ms) * 0.5)
     score = 0.5 * math.exp(-edge_dist / tail_scale)
     return round(score, 4) if score >= 0.05 else 0.0
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Absolute Date Anchoring & Weekday Tagging (v0.10)
+# ---------------------------------------------------------------------------
+_WEEKDAY_ABBR = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_HAS_WEEKDAY_RE = re.compile(r"\((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\)", re.I)
+
+
+def format_iso_date_with_weekday(ts_ms: int) -> str:
+    """Format epoch milliseconds as `YYYY-MM-DD (Dow)` in UTC."""
+    dt = datetime.datetime.fromtimestamp(ts_ms / 1000.0, tz=datetime.UTC)
+    return f"{dt.strftime('%Y-%m-%d')} ({_WEEKDAY_ABBR[dt.weekday()]})"
+
+
+def ensure_date_has_weekday(date_str: str, ts_ms: int) -> str:
+    """Append ` (Dow)` to a session/question date string when weekday is not already present."""
+    cleaned = (date_str or "").strip()
+    if not cleaned or ts_ms <= 0:
+        return cleaned
+    if _HAS_WEEKDAY_RE.search(cleaned):
+        return cleaned
+    dt = datetime.datetime.fromtimestamp(ts_ms / 1000.0, tz=datetime.UTC)
+    return f"{cleaned} ({_WEEKDAY_ABBR[dt.weekday()]})"
+
+
+def _add_months(dt: datetime.datetime, months: int) -> datetime.datetime:
+    total = dt.year * 12 + (dt.month - 1) + months
+    year, rem = divmod(total, 12)
+    month = rem + 1
+    day = min(dt.day, calendar.monthrange(year, month)[1])
+    return dt.replace(year=year, month=month, day=day)
+
+
+_REL_EXPR_RE = re.compile(
+    r"(?:"
+    r"\bthe\s+day\s+before\s+yesterday\b"
+    r"|\bthe\s+day\s+after\s+tomorrow\b"
+    r"|\byesterday\b"
+    r"|\btomorrow\b"
+    r"|\b(?:last|this\s+past|previous|the\s+previous)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b"
+    r"|\b(?:next|this\s+coming)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b"
+    r"|\b(?:a\s+)?(?:couple|few)\s+(?:of\s+)?(?:days?|weeks?|months?)\s+ago\b"
+    r"|\b(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:day|days|week|weeks|month|months|year|years)\s+ago\b"
+    r"|\bin\s+(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:day|days|week|weeks|month|months)\b"
+    r"|\blast\s+(?:week|month|year)\b"
+    r"|\bnext\s+(?:week|month|year)\b"
+    r"|前天|昨天|明天|后天"
+    r"|上(?:个)?(?:周|星期)[一二三四五六日天]"
+    r"|下(?:个)?(?:周|星期)[一二三四五六日天]"
+    r"|(?:\d+|[一两二三几四五六七八九十]+)\s*(?:个)?(?:天|周|星期|月|年)前"
+    r"|上个月|去年"
+    r")",
+    re.I,
+)
+
+
+def _resolve_relative_match(phrase: str, ref_dt: datetime.datetime) -> tuple[str, int] | None:
+    """Resolve a single relative temporal phrase against `ref_dt` into `(label, event_ms)`."""
+    p = phrase.strip()
+    low = re.sub(r"\s+", " ", p.lower())
+
+    def _fmt_day(dt: datetime.datetime) -> tuple[str, int]:
+        return (
+            f"{dt.strftime('%Y-%m-%d')} ({_WEEKDAY_ABBR[dt.weekday()]})",
+            _dt_to_ms(dt.replace(hour=12, minute=0, second=0, microsecond=0)),
+        )
+
+    if low == "the day before yesterday" or p == "前天":
+        return _fmt_day(ref_dt - datetime.timedelta(days=2))
+    if low == "yesterday" or p == "昨天":
+        return _fmt_day(ref_dt - datetime.timedelta(days=1))
+    if low == "tomorrow" or p == "明天":
+        return _fmt_day(ref_dt + datetime.timedelta(days=1))
+    if low == "the day after tomorrow" or p == "后天":
+        return _fmt_day(ref_dt + datetime.timedelta(days=2))
+
+    # Past / next English weekday
+    m_pw = re.match(
+        r"^(?:last|this past|previous|the previous)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)$",
+        low,
+    )
+    if m_pw:
+        target_wd = _WEEKDAYS_EN[m_pw.group(1)]
+        delta = (ref_dt.weekday() - target_wd) % 7
+        if delta == 0:
+            delta = 7
+        return _fmt_day(ref_dt - datetime.timedelta(days=delta))
+
+    m_nw = re.match(
+        r"^(?:next|this coming)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)$",
+        low,
+    )
+    if m_nw:
+        target_wd = _WEEKDAYS_EN[m_nw.group(1)]
+        delta = (target_wd - ref_dt.weekday()) % 7
+        if delta == 0:
+            delta = 7
+        return _fmt_day(ref_dt + datetime.timedelta(days=delta))
+
+    # Chinese past / next weekday
+    m_zh_pw = re.match(r"^上(?:个)?(?:周|星期)([一二三四五六日天])$", p)
+    if m_zh_pw:
+        target_wd = _WEEKDAYS_ZH[m_zh_pw.group(1)]
+        start_of_week = ref_dt - datetime.timedelta(days=ref_dt.weekday())
+        return _fmt_day(start_of_week - datetime.timedelta(days=7 - target_wd))
+
+    m_zh_nw = re.match(r"^下(?:个)?(?:周|星期)([一二三四五六日天])$", p)
+    if m_zh_nw:
+        target_wd = _WEEKDAYS_ZH[m_zh_nw.group(1)]
+        start_of_week = ref_dt - datetime.timedelta(days=ref_dt.weekday())
+        return _fmt_day(start_of_week + datetime.timedelta(days=7 + target_wd))
+
+    # "a couple/few days/weeks/months ago"
+    m_cf = re.match(r"^(?:a )?(couple|few) (?:of )?(days?|weeks?|months?) ago$", low)
+    if m_cf:
+        n = 2 if m_cf.group(1) == "couple" else 3
+        unit = m_cf.group(2)
+        if unit.startswith("day"):
+            return _fmt_day(ref_dt - datetime.timedelta(days=n))
+        if unit.startswith("week"):
+            return _fmt_day(ref_dt - datetime.timedelta(weeks=n))
+        dt = _subtract_months(ref_dt, n)
+        return (dt.strftime("%Y-%m"), _dt_to_ms(dt))
+
+    # "N days/weeks/months/years ago"
+    m_ago = re.match(
+        r"^(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(day|days|week|weeks|month|months|year|years)\s+ago$",
+        low,
+    )
+    if m_ago:
+        n = _parse_num(m_ago.group(1))
+        unit = m_ago.group(2)
+        if n and n > 0:
+            if unit.startswith("day"):
+                return _fmt_day(ref_dt - datetime.timedelta(days=n))
+            if unit.startswith("week"):
+                return _fmt_day(ref_dt - datetime.timedelta(weeks=n))
+            if unit.startswith("month"):
+                dt = _subtract_months(ref_dt, n)
+                return (dt.strftime("%Y-%m"), _dt_to_ms(dt))
+            dt = _subtract_months(ref_dt, n * 12)
+            return (str(dt.year), _dt_to_ms(dt))
+
+    # "in N days/weeks/months"
+    m_in = re.match(
+        r"^in\s+(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(day|days|week|weeks|month|months)$",
+        low,
+    )
+    if m_in:
+        n = _parse_num(m_in.group(1))
+        unit = m_in.group(2)
+        if n and n > 0:
+            if unit.startswith("day"):
+                return _fmt_day(ref_dt + datetime.timedelta(days=n))
+            if unit.startswith("week"):
+                return _fmt_day(ref_dt + datetime.timedelta(weeks=n))
+            dt = _add_months(ref_dt, n)
+            return (dt.strftime("%Y-%m"), _dt_to_ms(dt))
+
+    # Chinese "N天/周/月/年前"
+    m_zh_ago = re.match(r"^(\d+|[一两二三几四五六七八九十]+)\s*(?:个)?(天|周|星期|月|年)前$", p)
+    if m_zh_ago:
+        n = _parse_num(m_zh_ago.group(1))
+        unit = m_zh_ago.group(2)
+        if n and n > 0:
+            if unit == "天":
+                return _fmt_day(ref_dt - datetime.timedelta(days=n))
+            if unit in ("周", "星期"):
+                return _fmt_day(ref_dt - datetime.timedelta(weeks=n))
+            if unit == "月":
+                dt = _subtract_months(ref_dt, n)
+                return (dt.strftime("%Y-%m"), _dt_to_ms(dt))
+            dt = _subtract_months(ref_dt, n * 12)
+            return (str(dt.year), _dt_to_ms(dt))
+
+    # Coarse relative spans
+    if low == "last week":
+        return _fmt_day(ref_dt - datetime.timedelta(days=7))
+    if low == "next week":
+        return _fmt_day(ref_dt + datetime.timedelta(days=7))
+    if low == "last month" or p == "上个月":
+        dt = _subtract_months(ref_dt, 1)
+        return (dt.strftime("%Y-%m"), _dt_to_ms(dt))
+    if low == "next month":
+        dt = _add_months(ref_dt, 1)
+        return (dt.strftime("%Y-%m"), _dt_to_ms(dt))
+    if low == "last year" or p == "去年":
+        dt = _subtract_months(ref_dt, 12)
+        return (str(dt.year), _dt_to_ms(dt))
+    if low == "next year":
+        dt = _add_months(ref_dt, 12)
+        return (str(dt.year), _dt_to_ms(dt))
+
+    return None
+
+
+def annotate_relative_dates(text: str, reference_time_ms: int) -> str:
+    """Deterministically annotate relative temporal expressions with `[≈ YYYY-MM-DD (Dow)]`.
+
+    Zero-LLM-cost grounding that prevents calendar/weekday arithmetic hallucinations in Reader
+    LLMs (e.g., turning *"last Friday"* in a Mon 2023-08-14 session into
+    *"last Friday [≈ 2023-08-11 (Fri)]"*). Idempotent: skips already-annotated spans.
+    """
+    if not text or reference_time_ms <= 0:
+        return text
+    ref_dt = datetime.datetime.fromtimestamp(reference_time_ms / 1000.0, tz=datetime.UTC)
+
+    def _repl(m: re.Match[str]) -> str:
+        end_pos = m.end()
+        if text[end_pos : end_pos + 4].lstrip().startswith("[≈"):
+            return m.group(0)
+        resolved = _resolve_relative_match(m.group(0), ref_dt)
+        if not resolved:
+            return m.group(0)
+        label, _ = resolved
+        return f"{m.group(0)} [≈ {label}]"
+
+    return _REL_EXPR_RE.sub(_repl, text)
+
+
+def extract_event_timestamps_ms(text: str, reference_time_ms: int) -> list[int]:
+    """Extract resolved event timestamps (ms) referenced inside `text` relative to `reference_time_ms`."""
+    if not text or reference_time_ms <= 0:
+        return []
+    ref_dt = datetime.datetime.fromtimestamp(reference_time_ms / 1000.0, tz=datetime.UTC)
+    found: list[int] = []
+    seen: set[int] = set()
+    for m in _REL_EXPR_RE.finditer(text):
+        resolved = _resolve_relative_match(m.group(0), ref_dt)
+        if resolved:
+            _, ev_ms = resolved
+            if ev_ms not in seen:
+                seen.add(ev_ms)
+                found.append(ev_ms)
+    return found
+

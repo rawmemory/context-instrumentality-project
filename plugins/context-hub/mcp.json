@@ -7,10 +7,12 @@
         "<PATH_TO_CONTEXT_INSTRUMENTALITY_REPO>",
         "run",
         "raw-memory",
-        "mcp"
+        "mcp",
+        "--profile",
+        "compact"
       ],
       "env": {
-        "CONTEXT_HUB_WORKBENCH_URL": "http://127.0.0.1:8741"
+        "CONTEXT_HUB_WORKBENCH_URL": "http://127.0.0.1:8765"
       }
     }
   }

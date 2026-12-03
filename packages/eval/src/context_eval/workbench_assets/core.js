@@ -858,7 +858,11 @@ function renderSidebar() {
       ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
     },
     {
-      tab: "vault", label: "加密资料库", badge: vaultCount ? fmtNum(vaultCount) : "",
+      tab: "vault",
+      label: "加密资料库",
+      badge: (STATE.vault && STATE.vault.pending_requests_count > 0)
+        ? `待审 ${STATE.vault.pending_requests_count}`
+        : (vaultCount ? fmtNum(vaultCount) : ""),
       ic: channelIconSvg("vault"),
     },
   ];

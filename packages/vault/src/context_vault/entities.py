@@ -1,9 +1,14 @@
-"""Structured Identity, Partner, Company, Business License & Form-Fill Schemas for Vault for Agent.
+"""Structured Identity, Company, Payment Card, Credential, Tiered Access & Autofill Schemas for Vault for Agent.
 
 Supports:
   - Multiple subjects (`self`, `partner:<slug>`, `company:<slug>`, `family:<slug>`).
-  - Multi-valued contact fields (multiple phone numbers, emails, addresses, bank accounts per person/company).
-  - Automatic field extraction from linked documents (e.g., 身份证 / 护照 / 营业执照 -> unified Form-Fill bundle).
+  - Multi-valued contact fields (phones, emails, addresses, bank accounts) plus payment cards & login credentials.
+  - Three explicit local consumption tiers per field/record:
+      1. `agent_readable` (T1): Low-sensitivity profile/address/company metadata projected locally for instant Agent use.
+      2. `approval_required` (T2): Medium-sensitivity PII (phones, ID numbers, bank accounts) released only per owner approval.
+      3. `blind_only` (T3): High-sensitivity secrets (payment cards, passwords, API keys, attachments) that NEVER reveal
+         plaintext to LLMs — consumed strictly via owner-approved blind execution or origin-bound blind grants.
+  - Automatic field extraction from linked documents (e.g. ID cards / business licenses -> unified Form-Fill bundle).
   - Deterministic masking (`mask_value`) so Raw Memory & Agents only see structural pointers until authorized.
 """
 
@@ -11,10 +16,154 @@ from __future__ import annotations
 
 import re
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
 SubjectType = Literal["self", "partner", "company", "family", "other"]
+AccessTier = Literal["agent_readable", "approval_required", "blind_only"]
+
+VALID_ACCESS_TIERS: frozenset[str] = frozenset({"agent_readable", "approval_required", "blind_only"})
+
+# Records whose secret payloads are strictly blind-only by default
+STRICT_BLIND_ONLY_KINDS: frozenset[str] = frozenset({"payment_card", "credential", "api_key"})
+
+# Specific field keys that are permanently ineligible for `agent_readable` plaintext projection.
+# They remain AES-256-GCM encrypted only and can NEVER be exposed via `vault_read` or `scoped_fields`.
+HARD_BLIND_ONLY_FIELDS: frozenset[str] = frozenset(
+    {
+        "card_number",
+        "cvv",
+        "cvc",
+        "security_code",
+        "pin",
+        "password",
+        "passcode",
+        "totp_secret",
+        "secret",
+        "value",
+        "api_key",
+        "token",
+        "private_key",
+        "recovery_codes",
+    }
+)
+
+# Default per-field consumption tiers (owner can override any non-hard-blind field globally or per record).
+# Default philosophy: all standard personal & public company profile info is directly usable by Agents;
+# only privacy/financial identifiers (ID numbers, bank accounts, tax/credit codes) and high-sensitivity
+# secrets (payment cards, passwords, API keys) require owner confirmation by default.
+DEFAULT_FIELD_TIERS: dict[str, AccessTier] = {
+    # Direct-use by default (personal profile, contacts, addresses & basic company identity)
+    "full_name": "agent_readable",
+    "legal_name_en": "agent_readable",
+    "nickname": "agent_readable",
+    "role_relation": "agent_readable",
+    "birth_date": "agent_readable",
+    "nationality": "agent_readable",
+    "gender": "agent_readable",
+    "phones": "agent_readable",
+    "emails": "agent_readable",
+    "addresses": "agent_readable",
+    "full_address": "agent_readable",
+    "address": "agent_readable",
+    "country": "agent_readable",
+    "province": "agent_readable",
+    "city": "agent_readable",
+    "postal_code": "agent_readable",
+    "holder_name": "agent_readable",
+    "holder_name_en": "agent_readable",
+    "custom_fields": "agent_readable",
+    "notes": "agent_readable",
+    "company_name": "agent_readable",
+    "company_name_en": "agent_readable",
+    "company_type": "agent_readable",
+    "legal_representative": "agent_readable",
+    "registered_capital": "agent_readable",
+    "established_date": "agent_readable",
+    "registered_address": "agent_readable",
+    "operating_address": "agent_readable",
+    "business_scope": "agent_readable",
+    "valid_until": "agent_readable",
+    "registration_authority": "agent_readable",
+    # Privacy & financial identifiers: require owner confirmation by default
+    "tax_id": "approval_required",
+    "unified_social_credit_code": "approval_required",
+    "doc_type": "approval_required",
+    "doc_number": "approval_required",
+    "issue_date": "approval_required",
+    "expiry_date": "approval_required",
+    "issuing_authority": "approval_required",
+    "bank_accounts": "approval_required",
+    "cardholder_name": "approval_required",
+    "billing_address": "approval_required",
+    "service_name": "approval_required",
+    "login_url": "approval_required",
+    "username": "approval_required",
+    # High-sensitivity secrets: encrypted blind-only (never exposed in plaintext to Agents)
+    "card_number": "blind_only",
+    "expiry_month": "blind_only",
+    "expiry_year": "blind_only",
+    "cvv": "blind_only",
+    "password": "blind_only",
+    "totp_secret": "blind_only",
+    "value": "blind_only",
+}
+
+FIELD_DISPLAY_LABELS: dict[str, str] = {
+    "full_name": "姓名",
+    "legal_name_en": "英文法定名",
+    "nickname": "常用称呼",
+    "role_relation": "身份 / 关系",
+    "birth_date": "出生日期",
+    "gender": "性别",
+    "nationality": "国籍 / 民族",
+    "phones": "电话号码",
+    "emails": "电子邮箱",
+    "addresses": "常用地址与邮编",
+    "full_address": "详细地址",
+    "country": "国家",
+    "province": "省 / 州",
+    "city": "城市",
+    "postal_code": "邮编",
+    "bank_accounts": "银行收款账户",
+    "company_name": "企业全称",
+    "company_name_en": "英文企业名",
+    "unified_social_credit_code": "统一社会信用代码",
+    "company_type": "企业类型",
+    "legal_representative": "法定代表人",
+    "registered_capital": "注册资本",
+    "established_date": "成立日期",
+    "registered_address": "注册地址",
+    "operating_address": "办公地址",
+    "business_scope": "经营范围",
+    "tax_id": "纳税人识别号",
+    "doc_type": "证件类型",
+    "holder_name": "持证人姓名",
+    "holder_name_en": "持证人英文名",
+    "doc_number": "证件号码",
+    "address": "证件住址",
+    "issue_date": "签发日期",
+    "expiry_date": "有效期至",
+    "valid_until": "营业期限",
+    "issuing_authority": "签发机关",
+    "registration_authority": "登记机关",
+    "custom_fields": "自定义字段",
+    "notes": "备注",
+    "cardholder_name": "持卡人姓名",
+    "card_number": "信用卡号",
+    "expiry_month": "有效期（月）",
+    "expiry_year": "有效期（年）",
+    "cvv": "安全码 (CVV)",
+    "brand": "卡组织",
+    "billing_address": "账单地址",
+    "service_name": "服务 / 网站名",
+    "login_url": "登录网址",
+    "username": "登录账号 / 用户名",
+    "password": "登录密码",
+    "totp_secret": "双重验证密钥 (TOTP)",
+    "value": "密钥 / 凭据值",
+}
 
 
 class PhoneEntry(BaseModel):
@@ -113,6 +262,26 @@ class BusinessLicensePayload(BaseModel):
     notes: str = ""
 
 
+class PaymentCardPayload(BaseModel):
+    brand: str = ""  # Visa / Mastercard / Amex / UnionPay
+    cardholder_name: str = ""
+    card_number: str = ""
+    expiry_month: str = ""
+    expiry_year: str = ""
+    cvv: str = ""
+    billing_address: str = ""
+    notes: str = ""
+
+
+class CredentialPayload(BaseModel):
+    service_name: str = ""
+    login_url: str = ""
+    username: str = ""
+    password: str = ""
+    totp_secret: str = ""
+    notes: str = ""
+
+
 _CN_ID_RE = re.compile(r"^[1-9]\d{5}((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{2}(\d)[0-9Xx]$")
 
 
@@ -127,6 +296,179 @@ def extract_cn_id_metadata(id_number: str) -> dict[str, str]:
         "birth_date": f"{year}-{month}-{day}",
         "gender": "男" if int(seq_digit) % 2 == 1 else "女",
     }
+
+
+def canonicalize_origin(raw: str | None) -> str:
+    """Normalize a URL or origin into strict `scheme://host[:port]` for origin-bound blind grants."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if "://" not in s:
+        s = "https://" + s
+    try:
+        parsed = urlparse(s)
+    except ValueError:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in {"http", "https"} or not host:
+        return ""
+    port = parsed.port
+    default_port = 443 if scheme == "https" else 80
+    if port and port != default_port:
+        return f"{scheme}://{host}:{port}"
+    return f"{scheme}://{host}"
+
+
+def is_hard_blind_field(record_kind: str, field_key: str) -> bool:
+    """Return True if a field is permanently prohibited from plaintext `agent_readable` projection."""
+    fk = (field_key or "").strip().lower()
+    if fk in HARD_BLIND_ONLY_FIELDS:
+        return True
+    if record_kind == "api_key":
+        return True
+    if record_kind == "payment_card" and fk in {"card_number", "cvv", "cvc", "expiry_month", "expiry_year", "pin"}:
+        return True
+    return bool(record_kind == "credential" and fk in {"password", "totp_secret", "recovery_codes"})
+
+
+def resolve_field_tier(
+    record_kind: str,
+    field_key: str,
+    *,
+    record_default_tier: str | None = None,
+    record_field_tiers: dict[str, str] | None = None,
+    global_field_tiers: dict[str, str] | None = None,
+) -> AccessTier:
+    """Resolve the effective consumption tier for `(record_kind, field_key)` with fail-closed invariants.
+
+    Precedence:
+      1. Hard blind-only invariant (`card_number`, `cvv`, `password`, `api_key`, etc.) -> always `blind_only`
+      2. Explicit per-record field override (`record_field_tiers[field_key]`)
+      3. Explicit per-record default tier (`record_default_tier`)
+      4. Explicit global owner policy override (`global_field_tiers[field_key]`)
+      5. Built-in default (`DEFAULT_FIELD_TIERS`, or `blind_only` for secret kinds, else `approval_required`)
+    """
+    fk = (field_key or "").strip()
+    if is_hard_blind_field(record_kind, fk):
+        return "blind_only"
+
+    for cand in (
+        (record_field_tiers or {}).get(fk),
+        record_default_tier,
+        (global_field_tiers or {}).get(fk),
+    ):
+        if cand in VALID_ACCESS_TIERS:
+            if (
+                cand == "agent_readable"
+                and record_kind in STRICT_BLIND_ONLY_KINDS
+                and fk not in {"brand", "service_name", "login_url", "cardholder_name"}
+            ):
+                # Secret record types never auto-project plaintext unless explicitly non-secret metadata
+                return "blind_only"
+            return cand  # type: ignore[return-value]
+
+    if record_kind in STRICT_BLIND_ONLY_KINDS:
+        if fk in {"brand", "service_name", "login_url"}:
+            return "approval_required"
+        return "blind_only"
+
+    return DEFAULT_FIELD_TIERS.get(fk, "approval_required")
+
+
+def field_display_label(field_key: str) -> str:
+    return FIELD_DISPLAY_LABELS.get(field_key, field_key)
+
+
+def _is_non_empty(val: Any) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, (list, dict)):
+        return len(val) > 0
+    return True
+
+
+def build_safe_field_hint(record_kind: str, field_key: str, value: Any, tier: AccessTier) -> str:
+    """Produce a strictly non-secret structural hint for the Agent catalog (never exposes T2/T3 plaintext)."""
+    if tier == "agent_readable":
+        return "Agent 可直读"
+    fk = (field_key or "").strip().lower()
+    if fk == "card_number":
+        digits = re.sub(r"\D+", "", str(value or ""))
+        last4 = digits[-4:] if len(digits) >= 4 else "****"
+        return f"尾号 •••• {last4}（仅盲用）"
+    if fk in {"cvv", "cvc", "password", "totp_secret", "value"}:
+        return "已加密保护（仅盲用，永不向 AI 暴露明文）"
+    if fk in {"expiry_month", "expiry_year"}:
+        return "已加密有效期（仅盲用）"
+    if isinstance(value, list):
+        labels = [
+            str(x.get("label") or "").strip()
+            for x in value
+            if isinstance(x, dict) and str(x.get("label") or "").strip()
+        ]
+        suffix = f"（{', '.join(labels[:3])}）" if labels else ""
+        return f"{len(value)} 项{suffix}"
+    if isinstance(value, dict):
+        keys = [str(k) for k in list(value.keys())[:4]]
+        return f"{len(value)} 项（{', '.join(keys)}）" if keys else "已加密"
+    if fk == "doc_number":
+        return mask_value("generic", str(value or ""))
+    if fk in {"username", "email"}:
+        return mask_value("email", str(value or ""))
+    if fk == "login_url":
+        orig = canonicalize_origin(str(value or ""))
+        return orig or "已记录网址"
+    if fk in {"brand", "service_name", "doc_type"}:
+        return str(value or "")[:40]
+    return "需审批后放行" if tier == "approval_required" else "仅盲用"
+
+
+def extract_record_fields_with_tiers(
+    record_kind: str,
+    payload: dict[str, Any],
+    *,
+    record_default_tier: str | None = None,
+    record_field_tiers: dict[str, str] | None = None,
+    global_field_tiers: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Flatten a decrypted record payload into typed field entries with effective tiers and safe hints."""
+    entries: list[dict[str, Any]] = []
+    if not isinstance(payload, dict):
+        return entries
+
+    # For Chinese ID cards, synthesize deterministic birth_date/gender if missing
+    effective_payload = dict(payload)
+    if record_kind == "identity_doc" and str(payload.get("doc_type") or "") == "cn_id_card":
+        auto_cn = extract_cn_id_metadata(str(payload.get("doc_number") or ""))
+        for k, v in auto_cn.items():
+            if not str(effective_payload.get(k) or "").strip() and v:
+                effective_payload[k] = v
+
+    for raw_key, raw_val in effective_payload.items():
+        fk = str(raw_key).strip()
+        if not fk or not _is_non_empty(raw_val):
+            continue
+        tier = resolve_field_tier(
+            record_kind,
+            fk,
+            record_default_tier=record_default_tier,
+            record_field_tiers=record_field_tiers,
+            global_field_tiers=global_field_tiers,
+        )
+        entries.append(
+            {
+                "field_key": fk,
+                "field_label": field_display_label(fk),
+                "tier": tier,
+                "hard_blind": is_hard_blind_field(record_kind, fk),
+                "hint": build_safe_field_hint(record_kind, fk, raw_val, tier),
+                "value": raw_val,
+            }
+        )
+    return entries
 
 
 def mask_value(kind: str, value: str) -> str:
@@ -151,6 +493,11 @@ def mask_value(kind: str, value: str) -> str:
         return "***"
     if kind == "address":
         return f"{s[:6]}***" if len(s) > 8 else "***"
+    if kind == "card":
+        digits = re.sub(r"\D+", "", s)
+        if len(digits) < 4:
+            return "••••"
+        return f"•••• •••• •••• {digits[-4:]}"
     # doc_number / credit_code / bank_account / generic secret
     if len(s) <= 6:
         return "***"
@@ -163,10 +510,10 @@ def merge_autofill_bundle(
     *,
     masked: bool = False,
 ) -> dict[str, Any]:
-    """Aggregate base profile + extracted document fields for one subject into a unified Form-Fill sheet.
+    """Aggregate base profile + extracted document/card/credential fields for one subject into a unified Form-Fill sheet.
 
-    Supports multi-valued phones, emails, addresses, bank accounts, and linked documents
-    (`cn_id_card`, `passport`, `business_license`, etc.).
+    Supports multi-valued phones, emails, addresses, bank accounts, payment cards, credentials,
+    and linked documents (`cn_id_card`, `passport`, `business_license`, etc.).
     """
     is_company = subject_id.startswith("company:") or any(
         r.get("kind") in {"company_entity", "business_license"} for r in decrypted_records
@@ -185,6 +532,9 @@ def merge_autofill_bundle(
         "addresses": [],
         "bank_accounts": [],
         "documents": [],
+        "payment_cards": [],
+        "credentials": [],
+        "api_keys": [],
         "custom_fields": {},
         "record_count": len(decrypted_records),
     }
@@ -290,6 +640,19 @@ def merge_autofill_bundle(
             for ck, cv in (sec.get("custom_fields") or {}).items():
                 base["custom_fields"][str(ck)] = _m("generic", str(cv))
 
+        elif kind == "address":
+            _add_addr(
+                {
+                    "label": str(sec.get("label") or rec.get("label") or "地址"),
+                    "full_address": str(sec.get("full_address") or sec.get("address") or sec.get("value") or ""),
+                    "country": str(sec.get("country") or ""),
+                    "province": str(sec.get("province") or ""),
+                    "city": str(sec.get("city") or ""),
+                    "postal_code": str(sec.get("postal_code") or ""),
+                    "primary": bool(sec.get("primary")),
+                }
+            )
+
         elif kind == "company_entity":
             _set_basic("company_name", str(sec.get("company_name") or ""), "plain", overwrite=True)
             _set_basic("company_name_en", str(sec.get("company_name_en") or ""), "plain", overwrite=True)
@@ -326,7 +689,7 @@ def merge_autofill_bundle(
             for ck, cv in (sec.get("custom_fields") or {}).items():
                 base["custom_fields"][str(ck)] = _m("generic", str(cv))
 
-    # Pass 2: Extract & backfill missing autofill fields from linked Identity Docs & Business Licenses!
+    # Pass 2: Extract & backfill missing autofill fields from linked Identity Docs, Licenses, Cards & Credentials
     for rec in decrypted_records:
         kind = rec.get("kind")
         sec = rec.get("secret") or {}
@@ -381,6 +744,50 @@ def merge_autofill_bundle(
                     "expiry_date": str(sec.get("valid_until") or ""),
                     "issuing_authority": str(sec.get("registration_authority") or ""),
                     "attachments": rec.get("attachments") or [],
+                }
+            )
+        elif kind == "payment_card":
+            raw_num = str(sec.get("card_number") or "")
+            digits = re.sub(r"\D+", "", raw_num)
+            exp_m = str(sec.get("expiry_month") or "").strip()
+            exp_y = str(sec.get("expiry_year") or "").strip()
+            expiry = f"{exp_m}/{exp_y}" if (exp_m or exp_y) else ""
+            base["payment_cards"].append(
+                {
+                    "record_id": rec["id"],
+                    "label": rec["label"],
+                    "auto_blind": bool(rec.get("auto_blind")),
+                    "brand": str(sec.get("brand") or ""),
+                    "cardholder_name": _m("name", str(sec.get("cardholder_name") or "")),
+                    "card_number": _m("card", raw_num),
+                    "last4": digits[-4:] if len(digits) >= 4 else "",
+                    "expiry": "••/••" if masked and expiry else expiry,
+                    "cvv": "•••" if masked and sec.get("cvv") else str(sec.get("cvv") or ""),
+                    "billing_address": _m("address", str(sec.get("billing_address") or "")),
+                }
+            )
+        elif kind == "credential":
+            base["credentials"].append(
+                {
+                    "record_id": rec["id"],
+                    "label": rec["label"],
+                    "auto_blind": bool(rec.get("auto_blind")),
+                    "service_name": str(sec.get("service_name") or rec["label"]),
+                    "login_url": str(sec.get("login_url") or ""),
+                    "username": _m("email", str(sec.get("username") or "")),
+                    "password": "••••••••" if masked and sec.get("password") else str(sec.get("password") or ""),
+                    "has_totp": bool(str(sec.get("totp_secret") or "").strip()),
+                }
+            )
+        elif kind == "api_key":
+            raw_val = str(sec.get("value") or "")
+            base["api_keys"].append(
+                {
+                    "record_id": rec["id"],
+                    "label": rec["label"],
+                    "auto_blind": bool(rec.get("auto_blind")),
+                    "value": _m("generic", raw_val) if raw_val else "••••••••",
+                    "allowed_commands": rec.get("allowed_commands") or [],
                 }
             )
 

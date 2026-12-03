@@ -89,6 +89,8 @@ def test_mcp_dual_loop_tools_resources_and_prompt(tmp_path: Path) -> None:
             "commit_curation_batch",
             "record_memory",
             "correct_decision",
+            "vault_read",
+            "vault_request",
         }
         assert expected == tool_names
 
@@ -99,6 +101,7 @@ def test_mcp_dual_loop_tools_resources_and_prompt(tmp_path: Path) -> None:
             "context://curation-rules",
             "context://projects",
             "context://memory-index",
+            "context://vault-profile",
         } <= res_uris
 
         prompts = await mcp.list_prompts()

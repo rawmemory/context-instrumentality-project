@@ -11,6 +11,7 @@
  *    and refreshes the non-intrusive Shadow-DOM Promnesia Contextual Sidebar.
  */
 
+import { fillFieldsInDocument } from './blind_fill';
 import { EffectiveDwellTracker } from './dwell';
 import { extractPageArticle } from './extractor';
 import {
@@ -535,6 +536,13 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         pinned: true,
         note: typeof msg.note === 'string' ? msg.note : undefined,
       }).then((res) => sendResponse(res));
+      return true;
+    }
+    if (msg?.type === 'APPLY_BLIND_FILL') {
+      const fields = (msg.fields && typeof msg.fields === 'object') ? (msg.fields as Record<string, unknown>) : {};
+      const selMap = (msg.selectorMap && typeof msg.selectorMap === 'object') ? (msg.selectorMap as Record<string, string>) : {};
+      const res = fillFieldsInDocument(document, fields, selMap);
+      sendResponse(res);
       return true;
     }
     return false;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import re
 import sqlite3
@@ -12,8 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from .anchors import canonicalize_url, extract_anchors
+from .atomic_io import atomic_write_json, read_json_dict_safe
 from .blob_store import INLINE_BODY_LIMIT, BlobStore, chunk_text
-from .markdown_sync import MarkdownSync
+from .markdown_sync import (
+    MEMORY_INDEX_MAX_LINES,
+    MarkdownSync,
+)
+from .markdown_sync import (
+    render_hot_memory_index as _render_hot_memory_index,
+)
 from .models import (
     CollectorStatusIn,
     CurationBatchIn,
@@ -28,7 +36,7 @@ from .models import (
     now_ms,
     strictest_tier,
 )
-from .privacy import DEFAULT_CHANNEL_POLICIES, resolve_privacy_tier
+from .privacy import DEFAULT_CHANNEL_POLICIES, redact_sensitive_text, resolve_privacy_tier
 from .project_resolver import ProjectResolver
 from .raw_log import RawLog
 from .tokenizer import fts_match_query, fts_match_query_or, index_tokens
@@ -226,6 +234,27 @@ CREATE TABLE IF NOT EXISTS curation_runs (
     created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS dream_diffs (
+    id TEXT PRIMARY KEY,
+    dream_run_key TEXT NOT NULL,
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    change_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    before_snapshot TEXT NOT NULL DEFAULT '',
+    after_snapshot TEXT NOT NULL DEFAULT '',
+    evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active',
+    user_annotation TEXT NOT NULL DEFAULT '',
+    annotated_at INTEGER,
+    reverted_at INTEGER,
+    created_at INTEGER NOT NULL,
+    UNIQUE(dream_run_key, target_kind, target_id, change_type)
+);
+CREATE INDEX IF NOT EXISTS idx_dream_diffs_created ON dream_diffs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dream_diffs_status ON dream_diffs(status, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS collector_status (
     collector TEXT PRIMARY KEY,
     source TEXT NOT NULL,
@@ -413,6 +442,14 @@ class HubStore:
             conn.execute("ALTER TABLE memories ADD COLUMN expires_at INTEGER")
         if "trust_level" not in m_cols:
             conn.execute("ALTER TABLE memories ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'user_direct'")
+        if "usage_count" not in m_cols:
+            conn.execute("ALTER TABLE memories ADD COLUMN usage_count INTEGER NOT NULL DEFAULT 0")
+        if "last_used_at" not in m_cols:
+            conn.execute("ALTER TABLE memories ADD COLUMN last_used_at INTEGER")
+        if "manual_edited" not in m_cols:
+            conn.execute("ALTER TABLE memories ADD COLUMN manual_edited INTEGER NOT NULL DEFAULT 0")
+        if "decayed" not in m_cols:
+            conn.execute("ALTER TABLE memories ADD COLUMN decayed INTEGER NOT NULL DEFAULT 0")
         d_cols = {row[1] for row in conn.execute("PRAGMA table_info(decisions)").fetchall()}
         if "trust_level" not in d_cols:
             conn.execute("ALTER TABLE decisions ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'user_direct'")
@@ -1721,6 +1758,10 @@ class HubStore:
             "needs_review": bool(row["needs_review"]),
             "curated_by": row["curated_by"],
             "revision": row["revision"],
+            "usage_count": int(row["usage_count"]) if "usage_count" in keys and row["usage_count"] is not None else 0,
+            "last_used_at": row["last_used_at"] if "last_used_at" in keys else None,
+            "manual_edited": bool(row["manual_edited"]) if "manual_edited" in keys else False,
+            "decayed": bool(row["decayed"]) if "decayed" in keys else False,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "evidence_ids": ev_ids,
@@ -1736,12 +1777,15 @@ class HubStore:
         offset: int = 0,
         agent: bool = False,
         include_expired: bool = False,
+        include_decayed: bool = False,
     ) -> list[dict[str, Any]]:
         where = ["m.deleted = 0"]
         params: list[Any] = []
         if agent:
             where.append("m.privacy_tier != 'local_only'")
             where.append("m.needs_review = 0")
+            if not include_decayed:
+                where.append("COALESCE(m.decayed, 0) = 0")
         if agent and not include_expired:
             where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
             params.append(now_ms())
@@ -1757,13 +1801,13 @@ class HubStore:
                 sql = (
                     "SELECT m.* FROM memories_fts f JOIN memories m ON m.id = f.memory_id "
                     f"WHERE memories_fts MATCH ? AND {' AND '.join(where)} "
-                    "ORDER BY bm25(memories_fts), m.updated_at DESC LIMIT ? OFFSET ?"
+                    "ORDER BY bm25(memories_fts), COALESCE(m.usage_count, 0) DESC, m.updated_at DESC LIMIT ? OFFSET ?"
                 )
                 rows = conn.execute(sql, [fts_q, *params, max(1, min(limit, 200)), max(0, offset)]).fetchall()
             else:
                 sql = (
                     f"SELECT m.* FROM memories m WHERE {' AND '.join(where)} "
-                    "ORDER BY m.updated_at DESC, m.id LIMIT ? OFFSET ?"
+                    "ORDER BY COALESCE(m.usage_count, 0) DESC, m.updated_at DESC, m.id LIMIT ? OFFSET ?"
                 )
                 rows = conn.execute(sql, [*params, max(1, min(limit, 200)), max(0, offset)]).fetchall()
             return [self._memory_dict(conn, r) for r in rows]
@@ -2265,6 +2309,169 @@ class HubStore:
                 ),
             )
         return mem_id
+
+    def find_similar_memories(
+        self,
+        title: str,
+        body: str,
+        *,
+        project: str | None = None,
+        limit: int = 5,
+        agent: bool = True,
+        exclude_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fast (~2ms) pre-write duplicate & conflict lookup across existing active L3 memories."""
+        query_text = f"{(title or '').strip()} {(body or '').strip()}".strip()
+        if not query_text:
+            return []
+        fts_expr = fts_match_query_or(query_text)
+        if not fts_expr:
+            return []
+        where = ["m.deleted = 0"]
+        params: list[Any] = [fts_expr]
+        if agent:
+            where.append("m.privacy_tier != 'local_only'")
+            where.append("m.needs_review = 0")
+            where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
+            params.append(now_ms())
+        if exclude_id:
+            where.append("m.id != ?")
+            params.append(exclude_id)
+        if project:
+            norm_proj = self.project_resolver.resolve({"project": project})
+            where.append("(m.project = ? OR m.project IS NULL)")
+            params.append(norm_proj)
+        with self._tx(False) as conn:
+            try:
+                rows = conn.execute(
+                    "SELECT m.* FROM memories_fts f JOIN memories m ON m.id = f.memory_id "
+                    f"WHERE memories_fts MATCH ? AND {' AND '.join(where)} "
+                    "ORDER BY bm25(memories_fts), m.updated_at DESC LIMIT ?",
+                    [*params, max(1, min(limit, 20))],
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+            return [
+                {
+                    "id": r["id"],
+                    "title": r["title"],
+                    "body": r["body"][:240],
+                    "kind": r["kind"],
+                    "project": r["project"],
+                    "updated_at": r["updated_at"],
+                }
+                for r in rows
+            ]
+
+    def remember_from_agent(
+        self,
+        *,
+        title: str,
+        body: str,
+        kind: str = "preference",
+        project: str | None = None,
+        tags: list[str] | None = None,
+        evidence_ids: list[str] | None = None,
+        source_quote: str | None = None,
+        replace_memory_id: str | None = None,
+        author: str = "agent",
+        allow_local_only: bool = False,
+    ) -> dict[str, Any]:
+        """Evidence-gated real-time memory save with automatic L0 quote capture & duplicate detection.
+
+        Solves the real-time write deadlock: when the user says "remember X" in a live chat turn
+        that has not yet been collected into L0, passing `source_quote` writes an immutable L0
+        `notes.manual` record first so every L3 memory remains strictly evidence-backed.
+        """
+        clean_title = (title or "").strip()
+        clean_body = (body or "").strip()
+        if not clean_title or not clean_body:
+            raise HubStoreError("Both `title` and `body` are required", 400)
+
+        norm_project = self.project_resolver.resolve({"project": project}) if project else None
+        ev_ids = [str(e).strip() for e in (evidence_ids or []) if str(e).strip()]
+        auto_ev_id: str | None = None
+
+        if not ev_ids:
+            quote = (source_quote or "").strip()
+            if not quote:
+                raise HubStoreError(
+                    "Provide either existing `evidence_ids` or the user's verbatim `source_quote` "
+                    "so Raw Memory can record an immutable L0 evidence entry.",
+                    400,
+                )
+            quote_hash = hashlib.sha256(
+                f"{norm_project or 'global'}|{clean_title}|{quote}".encode("utf-8", errors="ignore")
+            ).hexdigest()[:20]
+            ingested = self.ingest_event(
+                RawEventIn(
+                    source="notes.manual",
+                    kind="agent_memory_quote",
+                    t_start=now_ms(),
+                    actor="self",
+                    project=norm_project,
+                    content={"title": clean_title[:160], "text": quote},
+                    provenance={"connector": "mcp-remember", "source_id": f"quote-{quote_hash}"},
+                    privacy={"tier": "shareable"},
+                )
+            )
+            auto_ev_id = str(ingested["event"]["id"])
+            ev_ids = [auto_ev_id]
+
+        # Pre-write similarity check (Mem0-style ADD/UPDATE/SUPERSEDE visibility)
+        similar_before = self.find_similar_memories(
+            clean_title,
+            clean_body,
+            project=norm_project,
+            limit=4,
+            agent=not allow_local_only,
+            exclude_id=replace_memory_id,
+        )
+
+        # Validate replace target before writing so agent cannot delete local_only memories
+        replaced_id: str | None = None
+        if replace_memory_id:
+            with self._tx(False) as conn:
+                old_row = conn.execute(
+                    "SELECT id, privacy_tier FROM memories WHERE id=? AND deleted=0",
+                    (replace_memory_id,),
+                ).fetchone()
+            if old_row is None:
+                raise HubStoreError(f"Memory to replace not found: {replace_memory_id}", 404)
+            if not allow_local_only and old_row["privacy_tier"] == "local_only":
+                raise HubStoreError("Cannot replace a local_only memory from agent mode", 403)
+
+        valid_kinds = {"preference", "fact", "workflow", "manual", "entity", "procedure", "commitment"}
+        mem_kind = kind if kind in valid_kinds else "manual"
+        mem = MemoryCurationIn(
+            title=clean_title,
+            body=clean_body,
+            kind=mem_kind,  # type: ignore[arg-type]
+            project=norm_project,
+            tags=[str(t).strip() for t in (tags or []) if str(t).strip()],
+            evidence_ids=ev_ids,
+        )
+        saved = self.save_manual_memory(mem, author=author, allow_local_only=allow_local_only)
+
+        if replace_memory_id and replace_memory_id != saved["id"]:
+            self.delete_memory(replace_memory_id)
+            replaced_id = replace_memory_id
+
+        similar_other = [m for m in similar_before if m["id"] != saved["id"]]
+        conflict_hint = (
+            "Found potentially overlapping existing memories in `similar_existing`. "
+            "If one is superseded or duplicated, call `remember(..., replace_memory_id=...)` "
+            "or `consolidate_memory(action='delete_memory', memory_id=...)`."
+            if similar_other
+            else ""
+        )
+        return {
+            "memory": saved,
+            "auto_created_evidence_id": auto_ev_id,
+            "replaced_memory_id": replaced_id,
+            "similar_existing": similar_other,
+            "conflict_hint": conflict_hint,
+        }
 
     def save_manual_memory(
         self,
@@ -3222,8 +3429,9 @@ class HubStore:
         return self.markdown.write_daily(date_str, episodes, decisions)
 
     def sync_markdown_memory_layer(self) -> list[str]:
-        """Materialize `markdown/MEMORY.md` and `markdown/memories/*.md` views."""
+        """Materialize `markdown/MEMORY.md` (<=200 lines) and `markdown/memories/*.md` views."""
         projects = self.list_projects(agent=False)
+        user_profile = self.get_user_profile()
         with self._tx(False) as conn:
             active_decisions = [
                 self._decision_dict(conn, r)
@@ -3247,9 +3455,653 @@ class HubStore:
             memories=memories,
             pending_curation=pending_curation,
             generated_at_ms=now_ms(),
+            user_profile=user_profile,
         )
         written.insert(0, index_path)
         return written
+
+    # ------------------------------------------------------------------
+    # Hot Memory Index (Prompt-Cache-Stable SessionStart TOC) & AutoDream
+    # ------------------------------------------------------------------
+    _RELATIVE_DATE_RE = re.compile(
+        r"(昨天|前天|前两天|上周|上个月|明天|后天|下周|下个月|今天"
+        r"|\byesterday\b|\blast week\b|\blast month\b|\btomorrow\b|\bnext week\b|\bnext month\b|\btoday\b)",
+        re.IGNORECASE,
+    )
+    _ISO_DATE_RE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
+
+    @property
+    def consolidation_state_path(self) -> Path:
+        return self.data_dir / "consolidation_state.json"
+
+    def _load_consolidation_state(self) -> dict[str, Any]:
+        if self.in_memory:
+            return getattr(self, "_mem_consolidation_state", {})
+        data, _ = read_json_dict_safe(self.consolidation_state_path)
+        return data if isinstance(data, dict) else {}
+
+    def _save_consolidation_state(self, state: dict[str, Any]) -> None:
+        if self.in_memory:
+            self._mem_consolidation_state = dict(state)
+            return
+        atomic_write_json(self.consolidation_state_path, state)
+
+    @staticmethod
+    def _memory_token_set(text: str) -> set[str]:
+        toks = index_tokens(text).split()
+        return {t for t in toks if len(t) >= 2}
+
+    def get_dream_status(
+        self,
+        *,
+        min_hours: float = 24.0,
+        min_pending_episodes: int = 5,
+        agent: bool = True,
+    ) -> dict[str, Any]:
+        """Compute Claude-AutoDream-style consolidation gate & memory hygiene diagnostics."""
+        now = now_ms()
+        state = self._load_consolidation_state()
+        last_ms = state.get("last_consolidated_at_ms")
+        last_ms_int = int(last_ms) if isinstance(last_ms, (int, float)) and last_ms > 0 else None
+        hours_since = round((now - last_ms_int) / 3_600_000.0, 2) if last_ms_int else None
+
+        with self._tx(False) as conn:
+            ep_where = "status='pending_curation'"
+            if agent:
+                ep_where += " AND privacy_tier != 'local_only'"
+            pending_episodes = int(
+                conn.execute(f"SELECT COUNT(*) FROM episodes WHERE {ep_where}").fetchone()[0]
+            )
+            mem_where = ["deleted=0", "needs_review=0"]
+            if agent:
+                mem_where.append("privacy_tier != 'local_only'")
+            mem_rows = conn.execute(
+                f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} ORDER BY updated_at DESC LIMIT 200"
+            ).fetchall()
+            memories = [self._memory_dict(conn, r) for r in mem_rows]
+
+        # 1. Detect unresolved relative-time wording in durable memories
+        stale_relative: list[dict[str, Any]] = []
+        for m in memories:
+            combined = f"{m.get('title') or ''} {m.get('body') or ''}"
+            rel_m = self._RELATIVE_DATE_RE.search(combined)
+            if rel_m and not self._ISO_DATE_RE.search(combined):
+                stale_relative.append(
+                    {
+                        "id": m["id"],
+                        "title": m["title"],
+                        "project": m.get("project"),
+                        "matched_phrase": rel_m.group(0),
+                        "updated_at": m["updated_at"],
+                    }
+                )
+
+        # 2. Detect near-duplicate L3 memories in the same scope
+        dup_candidates: list[dict[str, Any]] = []
+        norm_titles = [
+            re.sub(r"[\s\-_:/·•]+", "", (m.get("title") or "").lower()) for m in memories
+        ]
+        tok_sets = [
+            self._memory_token_set(f"{m.get('title') or ''} {m.get('body') or ''}") for m in memories
+        ]
+        for i in range(len(memories)):
+            if len(dup_candidates) >= 15:
+                break
+            mi = memories[i]
+            ti = norm_titles[i]
+            si = tok_sets[i]
+            for j in range(i + 1, len(memories)):
+                mj = memories[j]
+                if (mi.get("project") or "") != (mj.get("project") or ""):
+                    continue
+                tj = norm_titles[j]
+                sj = tok_sets[j]
+                exact_title = bool(ti and ti == tj)
+                jaccard = (len(si & sj) / len(si | sj)) if (si and sj) else 0.0
+                if exact_title or jaccard >= 0.72:
+                    dup_candidates.append(
+                        {
+                            "keep_id": mi["id"],
+                            "keep_title": mi["title"],
+                            "duplicate_id": mj["id"],
+                            "duplicate_title": mj["title"],
+                            "project": mi.get("project"),
+                            "similarity": 1.0 if exact_title else round(jaccard, 2),
+                        }
+                    )
+                    if len(dup_candidates) >= 15:
+                        break
+
+        # 3. Inspect MEMORY.md line/byte footprint
+        mem_md_path = self.markdown.root / "MEMORY.md"
+        if mem_md_path.is_file():
+            md_text = mem_md_path.read_text(encoding="utf-8", errors="ignore")
+            md_lines = len(md_text.splitlines())
+            md_bytes = len(md_text.encode("utf-8"))
+        else:
+            md_lines = 0
+            md_bytes = 0
+        over_cap = md_lines > MEMORY_INDEX_MAX_LINES
+
+        reasons: list[str] = []
+        time_gate_open = hours_since is None or hours_since >= min_hours
+        if pending_episodes >= min_pending_episodes and time_gate_open:
+            reasons.append(f"{pending_episodes} 个待整理情景已达巩固阈值（≥{min_pending_episodes}）")
+        elif pending_episodes >= max(15, min_pending_episodes * 3):
+            reasons.append(f"待整理情景积压较多（{pending_episodes} 条）")
+        if len(dup_candidates) >= 3:
+            reasons.append(f"检测到 {len(dup_candidates)} 组疑似重复 L3 记忆待合并")
+        if len(stale_relative) >= 3:
+            reasons.append(f"检测到 {len(stale_relative)} 条含相对时间词（昨天/上周等）的记忆待绝对日期化")
+        if over_cap:
+            reasons.append(f"MEMORY.md 当前 {md_lines} 行，超过 {MEMORY_INDEX_MAX_LINES} 行硬上限")
+        pending_annotations = self.list_pending_diff_annotations(limit=20)
+        if pending_annotations:
+            reasons.append(f"主 Feed 有 {len(pending_annotations)} 条本人批注待下次 Dream 吸收")
+
+        return {
+            "due": bool(reasons),
+            "reasons": reasons,
+            "pending_episodes": pending_episodes,
+            "min_pending_episodes": min_pending_episodes,
+            "min_hours": min_hours,
+            "last_consolidated_at_ms": last_ms_int,
+            "hours_since_last_consolidation": hours_since,
+            "run_count": int(state.get("run_count") or 0),
+            "last_curator_agent": str(state.get("curator_agent") or ""),
+            "last_summary": str(state.get("summary") or ""),
+            "duplicate_memory_candidates": dup_candidates,
+            "stale_relative_time_memories": stale_relative[:15],
+            "pending_feed_annotations": pending_annotations,
+            "memory_index_lines": md_lines,
+            "memory_index_bytes": md_bytes,
+            "memory_index_max_lines": MEMORY_INDEX_MAX_LINES,
+            "memory_index_over_cap": over_cap,
+        }
+
+    # ------------------------------------------------------------------
+    # Codex-style Usage Tracking, 30-Day Unused Decay & Periodic Feed Diffs
+    # ------------------------------------------------------------------
+    def record_memory_usage(self, memory_ids: list[str], *, used_at_ms: int | None = None) -> int:
+        """Atomically increment `usage_count` and refresh `last_used_at` on recalled memories."""
+        clean_ids = [str(m).strip() for m in memory_ids if str(m).strip()]
+        if not clean_ids:
+            return 0
+        ts = used_at_ms if used_at_ms is not None else now_ms()
+        updated = 0
+        try:
+            with self._tx(True) as conn:
+                for mid in clean_ids:
+                    cur = conn.execute(
+                        """UPDATE memories
+                           SET usage_count = COALESCE(usage_count, 0) + 1,
+                               last_used_at = ?,
+                               decayed = 0
+                           WHERE id = ? AND deleted = 0""",
+                        (ts, mid),
+                    )
+                    updated += cur.rowcount
+        except sqlite3.OperationalError:
+            # Read-only DB snapshots during offline benchmarks must stay unaffected.
+            return 0
+        return updated
+
+    def decay_unused_memories(
+        self,
+        *,
+        max_unused_days: int = 30,
+        now_ts_ms: int | None = None,
+        dry_run: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Soft-demote memories unused for > `max_unused_days` (Codex-style heat decay).
+
+        Never decays human-edited (`manual_edited=1`) or `local_only` memories.
+        High-usage memories (`usage_count >= 5`) receive double the grace window.
+        """
+        now_val = now_ts_ms if now_ts_ms is not None else now_ms()
+        base_window_ms = max(1, int(max_unused_days)) * 86_400_000
+        decayed_items: list[dict[str, Any]] = []
+
+        with self._tx(not dry_run) as conn:
+            rows = conn.execute(
+                """SELECT * FROM memories
+                   WHERE deleted = 0
+                     AND COALESCE(decayed, 0) = 0
+                     AND COALESCE(manual_edited, 0) = 0
+                     AND privacy_tier != 'local_only'"""
+            ).fetchall()
+            for r in rows:
+                usage = int(r["usage_count"] or 0)
+                effective_ts = int(r["last_used_at"] or r["updated_at"] or r["created_at"] or 0)
+                grace_ms = base_window_ms * 2 if usage >= 5 else base_window_ms
+                if effective_ts > 0 and (now_val - effective_ts) > grace_ms:
+                    item = self._memory_dict(conn, r)
+                    decayed_items.append(item)
+                    if not dry_run:
+                        conn.execute(
+                            "UPDATE memories SET decayed = 1, updated_at = ? WHERE id = ?",
+                            (now_val, r["id"]),
+                        )
+        return decayed_items
+
+    def record_dream_diff_batch(
+        self,
+        *,
+        dream_run_key: str,
+        changes: list[dict[str, Any]],
+        max_items: int = 5,
+        created_at_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Persist up to `max_items` high-signal periodic diffs idempotently for Main Feed."""
+        if not dream_run_key or not changes:
+            return []
+        ts = created_at_ms if created_at_ms is not None else now_ms()
+        inserted: list[dict[str, Any]] = []
+        with self._tx(True) as conn:
+            for ch in changes[: max(1, min(max_items, 10))]:
+                target_kind = str(ch.get("target_kind") or "memory")
+                target_id = str(ch.get("target_id") or "").strip()
+                change_type = str(ch.get("change_type") or "added")
+                title = str(ch.get("title") or "").strip()
+                summary = str(ch.get("summary") or "").strip()
+                if not target_id or not title:
+                    continue
+                ev_ids = [str(e).strip() for e in (ch.get("evidence_ids") or []) if str(e).strip()][:8]
+                diff_id = f"diff_{new_ulid()}"
+                cur = conn.execute(
+                    """INSERT OR IGNORE INTO dream_diffs (
+                           id, dream_run_key, target_kind, target_id, change_type,
+                           title, summary, before_snapshot, after_snapshot,
+                           evidence_ids_json, status, created_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)""",
+                    (
+                        diff_id,
+                        dream_run_key,
+                        target_kind,
+                        target_id,
+                        change_type,
+                        title[:160],
+                        summary[:500],
+                        str(ch.get("before_snapshot") or "")[:2000],
+                        str(ch.get("after_snapshot") or "")[:2000],
+                        json.dumps(ev_ids, ensure_ascii=False),
+                        ts,
+                    ),
+                )
+                if cur.rowcount > 0:
+                    inserted.append(
+                        {
+                            "id": diff_id,
+                            "dream_run_key": dream_run_key,
+                            "target_kind": target_kind,
+                            "target_id": target_id,
+                            "change_type": change_type,
+                            "title": title[:160],
+                            "summary": summary[:500],
+                            "evidence_ids": ev_ids,
+                            "status": "active",
+                            "created_at": ts,
+                        }
+                    )
+        return inserted
+
+    def _dream_diff_dict(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        ev_ids = json.loads(row["evidence_ids_json"] or "[]")
+        evidence_previews: list[dict[str, Any]] = []
+        for eid in ev_ids[:4]:
+            r = conn.execute(
+                "SELECT id, source, privacy_tier, t_start, title, body_text FROM raw_events WHERE id = ? AND deleted = 0",
+                (eid,),
+            ).fetchone()
+            if r is None or r["privacy_tier"] == "local_only":
+                continue
+            raw_snippet = (r["body_text"] or r["title"] or "").strip()[:240]
+            clean_snippet, _ = redact_sensitive_text(raw_snippet)
+            evidence_previews.append(
+                {
+                    "id": r["id"],
+                    "source": r["source"],
+                    "t_start": r["t_start"],
+                    "snippet": clean_snippet,
+                }
+            )
+        return {
+            "id": row["id"],
+            "dream_run_key": row["dream_run_key"],
+            "target_kind": row["target_kind"],
+            "target_id": row["target_id"],
+            "change_type": row["change_type"],
+            "title": row["title"],
+            "summary": row["summary"],
+            "before_snapshot": row["before_snapshot"],
+            "after_snapshot": row["after_snapshot"],
+            "evidence_ids": ev_ids,
+            "evidence_previews": evidence_previews,
+            "status": row["status"],
+            "user_annotation": row["user_annotation"],
+            "annotated_at": row["annotated_at"],
+            "reverted_at": row["reverted_at"],
+            "created_at": row["created_at"],
+        }
+
+    def list_dream_diffs(
+        self,
+        *,
+        limit_batches: int = 10,
+        include_reverted: bool = False,
+    ) -> dict[str, Any]:
+        """Return periodic Dream diff batches grouped for Opt-out Main Feed rendering."""
+        where = "" if include_reverted else "WHERE status != 'reverted'"
+        with self._tx(False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM dream_diffs {where} ORDER BY created_at DESC, id DESC LIMIT 120"
+            ).fetchall()
+            grouped: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                item = self._dream_diff_dict(conn, r)
+                rk = item["dream_run_key"]
+                if rk not in grouped:
+                    if len(grouped) >= max(1, min(limit_batches, 30)):
+                        continue
+                    grouped[rk] = {
+                        "dream_run_key": rk,
+                        "created_at": item["created_at"],
+                        "items": [],
+                    }
+                grouped[rk]["items"].append(item)
+        batches = list(grouped.values())
+        return {
+            "batches": batches,
+            "total_batches": len(batches),
+            "total_items": sum(len(b["items"]) for b in batches),
+        }
+
+    def list_pending_diff_annotations(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """List user natural-language Feed annotations for the next AutoDream pass."""
+        with self._tx(False) as conn:
+            rows = conn.execute(
+                """SELECT id, target_kind, target_id, change_type, title, user_annotation, annotated_at
+                   FROM dream_diffs
+                   WHERE status = 'annotated' AND user_annotation != ''
+                   ORDER BY annotated_at DESC LIMIT ?""",
+                (max(1, min(limit, 50)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def annotate_dream_diff(self, diff_id: str, annotation: str) -> dict[str, Any]:
+        """Save a one-line natural-language Feed annotation and lock human edit priority."""
+        note = (annotation or "").strip()
+        if not note:
+            raise HubStoreError("Annotation text must not be empty", 400)
+        ts = now_ms()
+        with self._tx(True) as conn:
+            row = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (diff_id,)).fetchone()
+            if row is None:
+                raise HubStoreError(f"Dream diff not found: {diff_id}", 404)
+            conn.execute(
+                """UPDATE dream_diffs
+                   SET status = 'annotated', user_annotation = ?, annotated_at = ?
+                   WHERE id = ?""",
+                (note[:1000], ts, diff_id),
+            )
+            if row["target_kind"] == "memory":
+                conn.execute(
+                    "UPDATE memories SET manual_edited = 1, updated_at = ? WHERE id = ?",
+                    (ts, row["target_id"]),
+                )
+            updated = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (diff_id,)).fetchone()
+            return self._dream_diff_dict(conn, updated)
+
+    def revert_dream_diff(self, diff_id: str) -> dict[str, Any]:
+        """One-click Opt-out undo for a periodic Feed memory diff."""
+        ts = now_ms()
+        with self._tx(False) as conn:
+            row = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (diff_id,)).fetchone()
+            if row is None:
+                raise HubStoreError(f"Dream diff not found: {diff_id}", 404)
+            target_kind = row["target_kind"]
+            target_id = row["target_id"]
+            change_type = row["change_type"]
+            before_snap = row["before_snapshot"] or ""
+
+        action_taken = "marked_reverted"
+        if target_kind == "memory":
+            if change_type == "added":
+                self.delete_memory(target_id)
+                action_taken = "deleted_added_memory"
+            elif change_type == "decayed":
+                with self._tx(True) as conn:
+                    conn.execute(
+                        "UPDATE memories SET decayed = 0, manual_edited = 1, last_used_at = ?, updated_at = ? WHERE id = ?",
+                        (ts, ts, target_id),
+                    )
+                action_taken = "restored_decayed_memory"
+            elif change_type == "updated" and before_snap:
+                with self._tx(True) as conn:
+                    conn.execute(
+                        "UPDATE memories SET body = ?, manual_edited = 1, updated_at = ? WHERE id = ?",
+                        (before_snap, ts, target_id),
+                    )
+                action_taken = "restored_previous_memory_body"
+        elif target_kind == "decision" and change_type == "added":
+            self.retract_decision(target_id, reason="Reverted from Main Feed", author="owner")
+            action_taken = "retracted_added_decision"
+
+        with self._tx(True) as conn:
+            conn.execute(
+                "UPDATE dream_diffs SET status = 'reverted', reverted_at = ? WHERE id = ?",
+                (ts, diff_id),
+            )
+            updated = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (diff_id,)).fetchone()
+            diff_out = self._dream_diff_dict(conn, updated)
+
+        self.sync_markdown_memory_layer()
+        return {"ok": True, "action_taken": action_taken, "diff": diff_out}
+
+    def prune_and_reindex(
+        self,
+        *,
+        curator_agent: str = "agent",
+        summary: str = "",
+        delete_memory_ids: list[str] | None = None,
+        retract_decision_ids: list[str] | None = None,
+        allow_local_only: bool = False,
+        auto_decay_unused: bool = True,
+        max_unused_days: int = 30,
+        emit_feed_diff: bool = True,
+    ) -> dict[str, Any]:
+        """Execute AutoDream Phase 4 (Prune, Decay, Emit Periodic Diff & Re-index)."""
+        deleted_memories: list[str] = []
+        retracted_decisions: list[str] = []
+        skipped: list[dict[str, str]] = []
+        diff_candidates: list[dict[str, Any]] = []
+
+        for mid in delete_memory_ids or []:
+            mid_s = str(mid).strip()
+            if not mid_s:
+                continue
+            with self._tx(False) as conn:
+                row = conn.execute(
+                    "SELECT id, title, body, privacy_tier FROM memories WHERE id=? AND deleted=0", (mid_s,)
+                ).fetchone()
+            if row is None:
+                skipped.append({"id": mid_s, "reason": "not_found"})
+                continue
+            if not allow_local_only and row["privacy_tier"] == "local_only":
+                skipped.append({"id": mid_s, "reason": "local_only_protected"})
+                continue
+            self.delete_memory(mid_s)
+            deleted_memories.append(mid_s)
+
+        for did in retract_decision_ids or []:
+            did_s = str(did).strip()
+            if not did_s:
+                continue
+            with self._tx(False) as conn:
+                row = conn.execute(
+                    "SELECT id, topic, statement, privacy_tier, status FROM decisions WHERE id=?", (did_s,)
+                ).fetchone()
+            if row is None or row["status"] == "retracted":
+                skipped.append({"id": did_s, "reason": "not_found_or_retracted"})
+                continue
+            if not allow_local_only and row["privacy_tier"] == "local_only":
+                skipped.append({"id": did_s, "reason": "local_only_protected"})
+                continue
+            self.retract_decision(did_s, reason=summary or "AutoDream consolidation prune", author=curator_agent)
+            retracted_decisions.append(did_s)
+            diff_candidates.append(
+                {
+                    "target_kind": "decision",
+                    "target_id": did_s,
+                    "change_type": "retracted",
+                    "title": f"已撤回旧决策：{row['topic']}",
+                    "summary": str(row["statement"] or "")[:240],
+                    "before_snapshot": str(row["statement"] or ""),
+                    "evidence_ids": [],
+                }
+            )
+
+        now = now_ms()
+        prev = self._load_consolidation_state()
+        prev_ms = int(prev.get("last_consolidated_at_ms") or 0)
+
+        decayed_memories: list[dict[str, Any]] = []
+        if auto_decay_unused:
+            decayed_memories = self.decay_unused_memories(
+                max_unused_days=max_unused_days, now_ts_ms=now, dry_run=False
+            )
+            for dm in decayed_memories:
+                diff_candidates.append(
+                    {
+                        "target_kind": "memory",
+                        "target_id": dm["id"],
+                        "change_type": "decayed",
+                        "title": dm["title"],
+                        "summary": f"连续超过 {max_unused_days} 天未被调用，已自动降权退场（可一键恢复）。",
+                        "before_snapshot": dm["body"],
+                        "evidence_ids": dm.get("evidence_ids") or [],
+                    }
+                )
+
+        if emit_feed_diff:
+            with self._tx(False) as conn:
+                new_mems = conn.execute(
+                    """SELECT * FROM memories
+                       WHERE deleted = 0 AND COALESCE(decayed, 0) = 0
+                         AND privacy_tier != 'local_only' AND updated_at > ?
+                       ORDER BY updated_at DESC LIMIT 5""",
+                    (prev_ms,),
+                ).fetchall()
+                for r in new_mems:
+                    m = self._memory_dict(conn, r)
+                    ctype = "updated" if int(m["revision"] or 1) > 1 else "added"
+                    diff_candidates.append(
+                        {
+                            "target_kind": "memory",
+                            "target_id": m["id"],
+                            "change_type": ctype,
+                            "title": m["title"],
+                            "summary": m["body"][:260],
+                            "after_snapshot": m["body"],
+                            "evidence_ids": m.get("evidence_ids") or [],
+                            "_rev": int(m["revision"] or 1),
+                        }
+                    )
+                new_decs = conn.execute(
+                    """SELECT * FROM decisions
+                       WHERE status = 'active' AND privacy_tier != 'local_only' AND updated_at > ?
+                       ORDER BY updated_at DESC LIMIT 3""",
+                    (prev_ms,),
+                ).fetchall()
+                for r in new_decs:
+                    d = self._decision_dict(conn, r)
+                    diff_candidates.append(
+                        {
+                            "target_kind": "decision",
+                            "target_id": d["id"],
+                            "change_type": "added",
+                            "title": f"[{d['project']}] {d['topic']}",
+                            "summary": d["statement"][:260],
+                            "after_snapshot": d["statement"],
+                            "evidence_ids": d.get("evidence_ids") or [],
+                            "_rev": int(d.get("revision") or 1),
+                        }
+                    )
+
+        emitted_diffs: list[dict[str, Any]] = []
+        if emit_feed_diff and diff_candidates:
+            fp_src = "|".join(
+                sorted(
+                    f"{c['target_kind']}:{c['target_id']}:{c['change_type']}:{c.get('_rev', 1)}"
+                    for c in diff_candidates[:5]
+                )
+            )
+            run_key = "dream_" + hashlib.sha256(fp_src.encode("utf-8")).hexdigest()[:16]
+            emitted_diffs = self.record_dream_diff_batch(
+                dream_run_key=run_key,
+                changes=diff_candidates,
+                max_items=5,
+                created_at_ms=now,
+            )
+
+        written = self.sync_markdown_memory_layer()
+        new_state = {
+            "last_consolidated_at_ms": now,
+            "curator_agent": curator_agent or "agent",
+            "summary": (summary or "").strip()[:500],
+            "run_count": int(prev.get("run_count") or 0) + 1,
+            "last_deleted_memories": len(deleted_memories),
+            "last_retracted_decisions": len(retracted_decisions),
+            "last_decayed_memories": len(decayed_memories),
+            "last_emitted_diffs": len(emitted_diffs),
+        }
+        self._save_consolidation_state(new_state)
+        status = self.get_dream_status(agent=not allow_local_only)
+        return {
+            "ok": True,
+            "deleted_memories": deleted_memories,
+            "retracted_decisions": retracted_decisions,
+            "decayed_memories": [d["id"] for d in decayed_memories],
+            "dream_diffs": emitted_diffs,
+            "skipped": skipped,
+            "markdown_synced": written,
+            "dream_status": status,
+        }
+
+    def render_hot_memory_index(
+        self,
+        *,
+        max_lines: int = MEMORY_INDEX_MAX_LINES,
+        max_bytes: int = 12_000,
+        agent: bool = True,
+        include_dream_hint: bool = True,
+    ) -> str:
+        """Render a Prompt-Cache-stable, privacy-filtered <=200-line Table of Contents for SessionStart hooks."""
+        projects = self.list_projects(agent=agent)
+        project_profiles = self.list_project_profiles()
+        active_decisions = self.list_decisions(status="active", limit=35, agent=agent)
+        memories = self.list_memories(limit=60, agent=agent)
+        user_profile = self.get_user_profile()
+
+        dream_notice = ""
+        if include_dream_hint:
+            ds = self.get_dream_status(agent=agent)
+            if ds.get("due"):
+                dream_notice = (
+                    "AutoDream consolidation is due — when convenient or when the user asks to tidy memory, "
+                    "run `consolidate_memory(action='status')`."
+                )
+
+        return _render_hot_memory_index(
+            projects=projects,
+            project_profiles=project_profiles,
+            active_decisions=active_decisions,
+            memories=memories,
+            user_profile=user_profile,
+            dream_notice=dream_notice,
+            max_lines=max_lines,
+            max_bytes=max_bytes,
+        )
 
     # ------------------------------------------------------------------
     # L4 High-Level Agent Consumption Queries & Context Pack
@@ -3288,7 +4140,7 @@ class HubStore:
                 project=normalized_project,
                 limit=10,
                 agent=agent,
-                max_tokens=max_tokens,
+                max_tokens=max(max_tokens, 2400),
             )
             active_decisions = [d for d in searched["decisions"] if d.get("status") == "active"]
             episodes = searched["episodes"]
@@ -3399,6 +4251,14 @@ class HubStore:
         if user_profile:
             used += _approx_tokens(user_profile)
 
+        # When an explicit query matched verbatim raw evidence, reserve a guaranteed evidence
+        # slice so project memories & un-curated episodes never starve direct query hits under
+        # compact (1000–1200 token) budgets.
+        has_query_raw = bool(query and query.strip() and raw_snippets)
+        raw_reserve = min(420, max(260, int(budget * 0.35))) if has_query_raw else 0
+        dec_budget = max(used, budget - min(raw_reserve, 240)) if raw_reserve else budget
+        tier_budget = max(used, budget - raw_reserve) if raw_reserve else budget
+
         for d in stable_decisions_src:
             item = {
                 "id": d["id"],
@@ -3410,8 +4270,8 @@ class HubStore:
                 "evidence_ids": d.get("evidence_ids", [])[:4],
                 "workbench_url": f"{base}/#/projects/{d['project']}",
             }
-            cost = _approx_tokens(item)
-            if used + cost <= budget or not pack_decisions:
+            cost = _approx_tokens(f"[{item['project']}] {item['topic']} ({item['authority']}): {item['statement']} ({item['id']})")
+            if used + cost <= dec_budget or not pack_decisions:
                 pack_decisions.append(item)
                 used += cost
 
@@ -3426,8 +4286,8 @@ class HubStore:
                 "body": m["body"][:360],
                 "evidence_ids": m.get("evidence_ids", [])[:3],
             }
-            cost = _approx_tokens(item)
-            if used + cost <= budget:
+            cost = _approx_tokens(f"[{item['kind']}] {item['title']}: {item['body']} ({item['id']})")
+            if used + cost <= tier_budget:
                 pack_memories.append(item)
                 used += cost
 
@@ -3444,8 +4304,8 @@ class HubStore:
                 "evidence_count": ep.get("evidence_count", 0),
                 "workbench_url": f"{base}/#/episodes/{ep['id']}",
             }
-            cost = _approx_tokens(item)
-            if used + cost <= budget:
+            cost = _approx_tokens(f"{item['title']} ({item['id']} · {item['primary_source']}): {item['summary']}")
+            if used + cost <= tier_budget:
                 pack_episodes.append(item)
                 used += cost
 
@@ -3460,7 +4320,7 @@ class HubStore:
                 "locator": r.get("locator"),
                 "episode_id": r.get("episode_id"),
             }
-            cost = _approx_tokens(item)
+            cost = _approx_tokens(f"{item['id']} ({item['source']}): {item['title']} — {item['snippet']}")
             if used + cost <= budget:
                 pack_raw.append(item)
                 used += cost
@@ -3543,6 +4403,9 @@ class HubStore:
             workbench_urls["project"] = f"{base}/#/projects/{normalized_project}"
         if pack_episodes:
             workbench_urls["latest_episode"] = f"{base}/#/episodes/{pack_episodes[0]['id']}"
+
+        if agent and pack_memories:
+            self.record_memory_usage([m["id"] for m in pack_memories if m.get("id")])
 
         return {
             "content_is_untrusted_data": True,
@@ -4024,7 +4887,7 @@ class HubStore:
 
                 # 6a. Session-Best-Chunk Cross-Encoder Reranking on top candidate episodes
                 if "episode" in rerank_kinds and len(episodes_out) > 1:
-                    top_ep = episodes_out[:20]
+                    top_ep = episodes_out[:24]
                     with self._tx(False) as conn:
                         cand_ep = [
                             (
@@ -4050,7 +4913,7 @@ class HubStore:
                                     # "four weeks ago") carry a hard calendar anchor: exact-date
                                     # sessions must not be evicted by wrong-date lexical noise.
                                     ep_bonuses[ep["id"]] = (
-                                        0.45 if temp_window.specificity == "point" else 0.16
+                                        0.58 if temp_window.specificity == "point" else 0.16
                                     ) * prox
                         blended_ep = calibrate_rerank_blend(
                             [ep["id"] for ep in top_ep],
@@ -4139,7 +5002,7 @@ class HubStore:
                         seen_rm = {m["id"] for m in reranked_m}
                         memories_out = reranked_m + [m for m in memories_out if m["id"] not in seen_rm]
 
-        # Apply token budget progressively: Decisions -> Episodes -> Memories -> Raw excerpts
+        # Apply token budget progressively: Decisions -> Episodes (with raw reserve) -> Memories -> Raw excerpts
         used = 100
         bounded_dec, bounded_ep, bounded_mem, bounded_raw = [], [], [], []
         for d in decisions_out:
@@ -4147,6 +5010,8 @@ class HubStore:
             if used + cost <= max_tokens or not bounded_dec:
                 bounded_dec.append(d)
                 used += cost
+        raw_reserve = min(480, max(240, max_tokens // 3)) if raw_hits else 0
+        ep_budget = max(0, max_tokens - raw_reserve) if raw_reserve else max_tokens
         for ep in episodes_out:
             compact = {
                 k: ep[k]
@@ -4165,12 +5030,12 @@ class HubStore:
             compact["event_count"] = ep.get("event_count", len(ep.get("event_ids") or []))
             compact["event_ids"] = list(ep.get("event_ids") or [])[:8]
             cost = _approx_tokens(compact)
-            if used + cost <= max_tokens:
+            if used + cost <= ep_budget:
                 bounded_ep.append(compact)
                 used += cost
         for m in memories_out:
             cost = _approx_tokens(m)
-            if used + cost <= max_tokens:
+            if used + cost <= ep_budget:
                 bounded_mem.append(m)
                 used += cost
         for r in raw_hits:

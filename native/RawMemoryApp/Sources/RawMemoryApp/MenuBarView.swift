@@ -89,9 +89,15 @@ private struct MenuBarPalette {
 
 struct MenuBarView: View {
     @ObservedObject var state: AppState
+    @ObservedObject var vaultApprovals: VaultApprovalCoordinator
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
     @State private var showResourceDetails: Bool = false
+
+    init(state: AppState) {
+        self.state = state
+        self.vaultApprovals = state.vaultApprovals
+    }
 
     private var palette: MenuBarPalette {
         MenuBarPalette(isDark: colorScheme == .dark)
@@ -248,6 +254,19 @@ struct MenuBarView: View {
             }
             .padding(.bottom, 1)
 
+            // 1.5 Pending Local Vault Approval Alert (appears only when an Agent requests T2/T3 Vault access)
+            let pendingVaultCount = max(vaultApprovals.pendingRequests.count, state.pulse.vault.pendingRequests)
+            if pendingVaultCount > 0 {
+                NoticeBannerRow(
+                    dotColor: palette.danger,
+                    message: "\(pendingVaultCount) 条 Agent 加密资料访问请求待你审批",
+                    actionLabel: "审批",
+                    palette: palette
+                ) {
+                    vaultApprovals.showApprovalPanel()
+                }
+            }
+
             // 2. Privacy Kill Switch (Instant Control)
             HStack(spacing: 8) {
                 HStack(spacing: 5) {
@@ -290,6 +309,91 @@ struct MenuBarView: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .stroke(state.isPrivacyPaused ? palette.amber.opacity(0.4) : palette.hairline, lineWidth: 0.75)
             )
+
+            // 2.5 Local Vault Quick Status & Touch ID Strip (when Vault is initialized)
+            if state.engineOnline && state.pulse.vault.initialized {
+                let isUnlocked = vaultApprovals.vaultUnlocked || state.pulse.vault.unlocked
+                HStack(spacing: 8) {
+                    HStack(spacing: 5) {
+                        Image(systemName: isUnlocked ? "lock.open.fill" : "lock.fill")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(isUnlocked ? palette.emerald : palette.inkSecondary)
+                        Text("Vault")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.ink)
+                        Text(isUnlocked ? "已解锁" : "已锁定")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(isUnlocked ? palette.emerald : palette.inkMuted)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                (isUnlocked ? palette.emerald : palette.inkMuted).opacity(0.12),
+                                in: Capsule()
+                            )
+                    }
+
+                    Spacer()
+
+                    if isUnlocked {
+                        Button {
+                            Task {
+                                _ = await vaultApprovals.lockVault(fullLock: false)
+                                state.periodicRefresh()
+                            }
+                        } label: {
+                            Text("锁定")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(palette.inkSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(palette.surfaceSubtle, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    } else if vaultApprovals.hasKeychainPassphrase {
+                        Button {
+                            Task {
+                                let res = await vaultApprovals.unlockWithTouchID()
+                                state.periodicRefresh()
+                                if res.ok {
+                                    openWorkbench(route: "vault")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "touchid")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(vaultApprovals.isUnlockingVault ? "验证中…" : "Touch ID 解锁")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(palette.accent.opacity(0.13), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vaultApprovals.isUnlockingVault)
+                    }
+
+                    Button {
+                        openWorkbench(route: "vault")
+                    } label: {
+                        Text("管理")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(palette.inkSecondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(palette.surfaceSubtle, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(palette.hairline, lineWidth: 0.75)
+                )
+            }
 
             // 3. Live Collector & Daemon Health Card
             VStack(alignment: .leading, spacing: 0) {
@@ -727,6 +831,7 @@ struct MenuBarView: View {
                     ))
                     Divider()
                     Button("接入 Agent (MCP)") { openWorkbench(route: "agents") }
+                    Button("加密资料库 (Vault)") { openWorkbench(route: "vault") }
                     Button("连接器市场") { openWorkbench(route: "plugins") }
                     Button("系统权限向导") {
                         openWindow(id: "permissions")

@@ -1,36 +1,74 @@
-"""Vault for Agent — Encrypted Entity, Identity Doc, Business License, Autofill & Secret Store."""
+"""Vault for Agent — Encrypted Entity, Identity Doc, Payment Card, Credential, Tiered Access & Blind Broker."""
 
+from .broker import VaultApprovalBroker
 from .crypto import VaultAuthError
 from .entities import (
+    DEFAULT_FIELD_TIERS,
+    HARD_BLIND_ONLY_FIELDS,
+    STRICT_BLIND_ONLY_KINDS,
+    VALID_ACCESS_TIERS,
+    AccessTier,
     AddressEntry,
     BankAccountEntry,
     BusinessLicensePayload,
     CompanyEntityPayload,
+    CredentialPayload,
     EmailEntry,
     IdentityDocPayload,
+    PaymentCardPayload,
     PersonProfilePayload,
     PhoneEntry,
+    canonicalize_origin,
     extract_cn_id_metadata,
+    extract_record_fields_with_tiers,
+    field_display_label,
+    is_hard_blind_field,
     mask_value,
     merge_autofill_bundle,
+    resolve_field_tier,
+)
+from .mcp_server import (
+    VAULT_MCP_INSTRUCTIONS,
+    build_vault_mcp_server,
+    execute_vault_read,
+    execute_vault_request,
+    run_vault_stdio_mcp,
 )
 from .store import VaultStore, default_vault_dir, redact_secrets
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 __all__ = [
+    "AccessTier",
     "AddressEntry",
     "BankAccountEntry",
     "BusinessLicensePayload",
     "CompanyEntityPayload",
+    "CredentialPayload",
+    "DEFAULT_FIELD_TIERS",
     "EmailEntry",
+    "HARD_BLIND_ONLY_FIELDS",
     "IdentityDocPayload",
+    "PaymentCardPayload",
     "PersonProfilePayload",
     "PhoneEntry",
+    "STRICT_BLIND_ONLY_KINDS",
+    "VALID_ACCESS_TIERS",
+    "VAULT_MCP_INSTRUCTIONS",
+    "VaultApprovalBroker",
     "VaultAuthError",
     "VaultStore",
+    "build_vault_mcp_server",
+    "canonicalize_origin",
     "default_vault_dir",
+    "execute_vault_read",
+    "execute_vault_request",
     "extract_cn_id_metadata",
+    "extract_record_fields_with_tiers",
+    "field_display_label",
+    "is_hard_blind_field",
     "mask_value",
     "merge_autofill_bundle",
     "redact_secrets",
+    "resolve_field_tier",
+    "run_vault_stdio_mcp",
 ]

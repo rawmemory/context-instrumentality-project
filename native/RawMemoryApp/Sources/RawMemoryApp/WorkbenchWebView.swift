@@ -236,6 +236,65 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                 onOpenPermissions()
                 deliverNativeResult(["requestId": requestId, "ok": true])
 
+            case "vaultNativeStatus":
+                deliverNativeResult([
+                    "requestId": requestId,
+                    "ok": true,
+                    "hasKeychainPassphrase": state.vaultApprovals.hasKeychainPassphrase,
+                    "blindDelegateKeychain": state.vaultApprovals.blindDelegateEnabledInKeychain,
+                    "blindDelegateArmed": state.vaultApprovals.blindDelegateArmed,
+                ])
+
+            case "vaultTouchIDUnlock":
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let res = await self.state.vaultApprovals.unlockWithTouchID()
+                    self.state.periodicRefresh()
+                    self.deliverNativeResult([
+                        "requestId": requestId,
+                        "ok": res.ok,
+                        "ownerToken": res.ownerToken,
+                        "error": res.error,
+                    ])
+                }
+
+            case "vaultSaveKeychain":
+                let pw = (body["passphrase"] as? String) ?? ""
+                let saved = !pw.isEmpty && state.vaultApprovals.saveMasterPassphraseToKeychain(pw)
+                deliverNativeResult([
+                    "requestId": requestId,
+                    "ok": saved,
+                    "hasKeychainPassphrase": state.vaultApprovals.hasKeychainPassphrase,
+                ])
+
+            case "vaultSetBlindDelegate":
+                let enabled = (body["enabled"] as? Bool) ?? false
+                let pw = body["passphrase"] as? String
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if enabled {
+                        let res = await self.state.vaultApprovals.enableBlindDelegate(passphrase: pw)
+                        self.state.periodicRefresh()
+                        self.deliverNativeResult([
+                            "requestId": requestId,
+                            "ok": res.ok,
+                            "error": res.error,
+                            "blindDelegateArmed": self.state.vaultApprovals.blindDelegateArmed,
+                            "blindDelegateKeychain": self.state.vaultApprovals.blindDelegateEnabledInKeychain,
+                            "hasKeychainPassphrase": self.state.vaultApprovals.hasKeychainPassphrase,
+                        ])
+                    } else {
+                        let ok = await self.state.vaultApprovals.disableBlindDelegate()
+                        self.state.periodicRefresh()
+                        self.deliverNativeResult([
+                            "requestId": requestId,
+                            "ok": ok,
+                            "blindDelegateArmed": self.state.vaultApprovals.blindDelegateArmed,
+                            "blindDelegateKeychain": self.state.vaultApprovals.blindDelegateEnabledInKeychain,
+                        ])
+                    }
+                }
+
             default:
                 deliverNativeResult(["requestId": requestId, "ok": false, "status": "unknown_action"])
             }

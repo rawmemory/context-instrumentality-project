@@ -119,6 +119,14 @@ struct PulseResourcesHealth: Sendable {
     var disk: PulseDiskUsage = PulseDiskUsage()
 }
 
+struct PulseVaultHealth: Sendable {
+    var initialized: Bool = false
+    var unlocked: Bool = false
+    var blindDelegateArmed: Bool = false
+    var blindApprovalMode: String = "touch_id"
+    var pendingRequests: Int = 0
+}
+
 struct MenuBarPulse: Sendable {
     var engineHostMode: String = ""
     var todayTotal: Int = 0
@@ -132,6 +140,7 @@ struct MenuBarPulse: Sendable {
     var pluginDaemons: [PulseDaemonItem] = []
     var agents: PulseAgentsHealth = PulseAgentsHealth()
     var resources: PulseResourcesHealth = PulseResourcesHealth()
+    var vault: PulseVaultHealth = PulseVaultHealth()
     var recent: [PulseRecentItem] = []
     var loaded: Bool = false
 }
@@ -703,6 +712,16 @@ final class EngineManager {
                     )
                 }
                 out.resources = rh
+            }
+
+            if let vt = obj["vault"] as? [String: Any] {
+                out.vault = PulseVaultHealth(
+                    initialized: vt["initialized"] as? Bool ?? false,
+                    unlocked: vt["unlocked"] as? Bool ?? false,
+                    blindDelegateArmed: vt["blind_delegate_armed"] as? Bool ?? false,
+                    blindApprovalMode: vt["blind_approval_mode"] as? String ?? "touch_id",
+                    pendingRequests: vt["pending_requests"] as? Int ?? 0
+                )
             }
 
             if let rArr = obj["recent"] as? [[String: Any]] {

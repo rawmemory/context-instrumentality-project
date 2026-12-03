@@ -285,6 +285,92 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse(result);
         return;
       }
+      case 'VAULT_BLIND_FILL': {
+        const token = String(msg.grantToken || '').trim();
+        if (!token) {
+          sendResponse({ ok: false, error: 'grantToken is required' });
+          return;
+        }
+        const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : sender.tab?.id;
+        if (targetTabId === undefined) {
+          sendResponse({ ok: false, error: 'No active tab to blind-fill' });
+          return;
+        }
+        const tab = await chrome.tabs.get(targetTabId).catch(() => null);
+        if (!tab?.url || tab.incognito) {
+          sendResponse({ ok: false, error: 'Target tab is unavailable or incognito' });
+          return;
+        }
+        let currentOrigin = '';
+        try {
+          const parsed = new URL(tab.url);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            currentOrigin = parsed.origin;
+          }
+        } catch {
+          currentOrigin = '';
+        }
+        if (!currentOrigin) {
+          sendResponse({ ok: false, error: 'Blind fill only supports http/https pages' });
+          return;
+        }
+        const settings = await loadSettings();
+        const endpoints = Array.from(
+          new Set(['http://127.0.0.1:8765', settings.hubUrl.replace(/\/$/, ''), ...FALLBACK_URLS]),
+        );
+        let redeemed: { ok?: boolean; fields?: Record<string, unknown>; bound_origin?: string; detail?: string } | null = null;
+        for (const base of endpoints) {
+          try {
+            const resp = await fetch(`${base}/api/vault/grants/redeem`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                grant_token: token,
+                current_origin: currentOrigin,
+                actor: 'mv3_blind_fill',
+              }),
+            });
+            const data = (await resp.json().catch(() => ({}))) as {
+              ok?: boolean;
+              fields?: Record<string, unknown>;
+              bound_origin?: string;
+              detail?: string;
+            };
+            if (resp.ok && data.ok && data.fields) {
+              redeemed = data;
+              break;
+            }
+            if (resp.status === 403 || resp.status === 404 || resp.status === 400) {
+              sendResponse({ ok: false, error: data.detail || `Vault rejected grant (HTTP ${resp.status})` });
+              return;
+            }
+          } catch {
+            // Try next local endpoint
+          }
+        }
+        if (!redeemed?.fields) {
+          sendResponse({ ok: false, error: 'Local Raw Memory Workbench (:8765) is unreachable' });
+          return;
+        }
+        const fillRes = await chrome.tabs
+          .sendMessage(targetTabId, {
+            type: 'APPLY_BLIND_FILL',
+            fields: redeemed.fields,
+            selectorMap: (msg.selectorMap && typeof msg.selectorMap === 'object') ? msg.selectorMap : {},
+          })
+          .catch(() => null);
+        if (!fillRes) {
+          sendResponse({ ok: false, error: 'Content script unavailable — refresh this page and retry' });
+          return;
+        }
+        sendResponse({
+          ok: true,
+          boundOrigin: redeemed.bound_origin || currentOrigin,
+          filledFields: fillRes.filledFields || [],
+          skippedFields: fillRes.skippedFields || [],
+        });
+        return;
+      }
       default:
         sendResponse({ ok: false, error: 'unknown_message' });
     }

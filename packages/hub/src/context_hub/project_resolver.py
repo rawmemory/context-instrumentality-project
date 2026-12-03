@@ -59,6 +59,10 @@ _GENERIC_DIRS = {
     "homebrew",
     "growth",
     "node_modules",
+    "application",
+    "post",
+    "posts",
+    "reviews",
 }
 
 _IGNORED_PATH_MARKERS = (

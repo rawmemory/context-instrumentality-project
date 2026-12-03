@@ -38,6 +38,10 @@ class DecisionCorrectBody(BaseModel):
     authority: str = "user_confirmed"
 
 
+class FeedDiffAnnotateBody(BaseModel):
+    annotation: str
+
+
 class BatchIngestBody(BaseModel):
     events: list[RawEventIn]
 
@@ -601,6 +605,40 @@ def create_app(
     @app.post("/api/v2/maintenance/rebuild")
     def rebuild(_: str = Depends(require_owner)) -> dict[str, Any]:
         return store.rebuild_from_l0()
+
+    # ---------------- Periodic Main Feed Memory Diffs (Opt-out + One-line Annotate) ----------------
+    @app.get("/api/v1/feed/memory-diffs")
+    def feed_memory_diffs(
+        limit_batches: int = Query(default=10, ge=1, le=30),
+        include_reverted: bool = Query(default=False),
+        _: str = Depends(require_owner),
+    ) -> dict[str, Any]:
+        return store.list_dream_diffs(
+            limit_batches=limit_batches,
+            include_reverted=include_reverted,
+        )
+
+    @app.post("/api/v1/feed/memory-diffs/{diff_id}/annotate")
+    def feed_memory_diff_annotate(
+        diff_id: str,
+        body: FeedDiffAnnotateBody,
+        _: str = Depends(require_owner),
+    ) -> dict[str, Any]:
+        try:
+            diff = store.annotate_dream_diff(diff_id, body.annotation)
+        except HubStoreError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+        return {"ok": True, "diff": diff}
+
+    @app.post("/api/v1/feed/memory-diffs/{diff_id}/revert")
+    def feed_memory_diff_revert(
+        diff_id: str,
+        _: str = Depends(require_owner),
+    ) -> dict[str, Any]:
+        try:
+            return store.revert_dream_diff(diff_id)
+        except HubStoreError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
 
     # ---------------- Embedded Static Workbench ----------------
     if (STATIC_DIR / "assets").is_dir():

@@ -23,13 +23,16 @@ from starlette.responses import Response
 _ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver", "testclient"})
 _EXTENSION_ORIGIN_RE = re.compile(r"^(?:chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$", re.I)
 # Minimal MV3 browser extension capability allowlist: (HTTP method, exact path).
-# Explicitly excludes `/api/channels/browser/recent` (local_only history) and config write endpoints.
+# Explicitly excludes `/api/channels/browser/recent` (local_only history), `/api/vault/status`,
+# `/api/vault/requests`, and config write endpoints. `/api/vault/grants/redeem` requires a
+# server-minted, single-use, origin-bound 256-bit `grant_token` approved by the owner.
 _EXTENSION_ALLOWED_ENDPOINTS: frozenset[tuple[str, str]] = frozenset(
     {
         ("GET", "/api/v2/health"),
         ("POST", "/api/v2/events/batch"),
         ("GET", "/api/v2/related"),
         ("GET", "/api/channels/browser/config"),
+        ("POST", "/api/vault/grants/redeem"),
     }
 )
 _EXTENSION_ALLOWED_PATHS: frozenset[str] = frozenset(p for _, p in _EXTENSION_ALLOWED_ENDPOINTS)

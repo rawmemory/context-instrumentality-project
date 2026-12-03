@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import sqlite3
 import subprocess
 import threading
@@ -57,7 +58,7 @@ from context_hub.models import (
 )
 from context_hub.store import HubStore
 from context_hub.tokenizer import index_tokens
-from context_vault import VaultAuthError, VaultStore, default_vault_dir
+from context_vault import VaultApprovalBroker, VaultAuthError, VaultStore, default_vault_dir
 
 from .agent_connect import (
     get_agents_connect_status,
@@ -390,6 +391,8 @@ class VaultRecordIn(BaseModel):
     project: str | None = None
     tags: list[str] = Field(default_factory=list)
     allowed_commands: list[str] = Field(default_factory=list)
+    default_tier: str | None = None
+    field_tiers: dict[str, str] | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -397,6 +400,71 @@ class VaultAttachmentIn(BaseModel):
     filename: str = Field(..., min_length=1, max_length=180)
     mime_type: str = "application/octet-stream"
     content_b64: str = Field(..., min_length=1)
+
+
+class VaultFieldTierIn(BaseModel):
+    field_key: str = Field(..., min_length=1, max_length=120)
+    tier: Literal["agent_readable", "approval_required", "blind_only"]
+    passphrase: str | None = None
+
+
+class VaultRecordAutoBlindIn(BaseModel):
+    enabled: bool
+    passphrase: str | None = None
+
+
+class VaultRequestCreateIn(BaseModel):
+    mode: Literal["scoped_fields", "blind_exec", "blind_grant"] = "scoped_fields"
+    agent_name: str = Field(default="agent", max_length=80)
+    subject_id: str | None = Field(default=None, max_length=160)
+    record_id: str | None = Field(default=None, max_length=160)
+    fields: list[str] = Field(default_factory=list)
+    purpose: str = Field(..., min_length=1, max_length=400)
+    target_origin: str = Field(default="", max_length=260)
+    env_bindings: dict[str, str] = Field(default_factory=dict)
+    command: list[str] = Field(default_factory=list)
+    ttl_seconds: int = Field(default=300, ge=30, le=900)
+    wait_seconds: int = Field(default=0, ge=0, le=120)
+
+
+class VaultRequestDecideIn(BaseModel):
+    approve: bool
+    passphrase: str | None = None
+    keep_unlocked: bool = False
+    trust_origin: bool = False
+    approved_fields: list[str] | None = None
+    note: str = Field(default="", max_length=300)
+    decider: str = Field(default="owner", max_length=80)
+
+
+class VaultChatConfirmIn(BaseModel):
+    user_confirmation_quote: str = Field(..., min_length=2, max_length=400)
+    trust_origin: bool = False
+
+
+class VaultBlindSettingsIn(BaseModel):
+    blind_approval_mode: Literal["touch_id", "chat_confirm", "auto_trusted_hosts"] | None = None
+    trusted_hosts: list[str] | None = None
+    passphrase: str | None = None
+
+
+class VaultBlindDelegateArmIn(BaseModel):
+    passphrase: str | None = None
+    unlock_ui: bool = False
+
+
+class VaultLockIn(BaseModel):
+    full_lock: bool = False
+
+
+class VaultGrantRedeemIn(BaseModel):
+    grant_token: str = Field(..., min_length=8, max_length=256)
+    current_origin: str = Field(..., min_length=4, max_length=260)
+    actor: str = Field(default="blind_executor", max_length=80)
+
+
+class VaultGrantPeekIn(BaseModel):
+    passphrase: str | None = None
 
 
 class TimelineFeedbackIn(BaseModel):
@@ -762,6 +830,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
     """Build `/api/channels/*`, `/api/plugins/*`, `/api/agents/*`, `/api/vault/*`, and `/api/v2/*` routes."""
     router = APIRouter()
     vault = VaultStore(default_vault_dir(root))
+    broker = VaultApprovalBroker(vault)
     plugin_mgr = PluginManager(root)
     inbox_dir = default_chat_inbox_dir(root)
     allowlist_path = inbox_dir / "chat_allowlist.json"
@@ -777,8 +846,14 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "ON raw_events(t_start, source) WHERE deleted = 0"
         )
 
-    # In-memory-only unlock state; NEVER persisted to disk
-    session_state: dict[str, str | None] = {"passphrase": None}
+    # In-memory-only unlock state; NEVER persisted to disk.
+    # `blind_passphrase` is strictly isolated for non-plaintext T3 blind delegation even while Vault UI stays locked.
+    session_state: dict[str, Any] = {
+        "passphrase": None,
+        "owner_token": None,
+        "blind_passphrase": None,
+        "last_active": 0.0,
+    }
     doctors_cache: dict[str, Any] = {
         "data": None,
         "lock": threading.Lock(),
@@ -1227,6 +1302,7 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             return dict(res)
 
     _VAULT_IDLE_TIMEOUT_SEC = 1800.0
+    _VAULT_OWNER_COOKIE = "rm_vault_owner"
     _SAFE_PREVIEW_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"})
 
     def _is_vault_unlocked() -> bool:
@@ -1236,7 +1312,9 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         last_ts = float(session_state.get("last_active") or 0.0)
         if last_ts and (time.monotonic() - last_ts) > _VAULT_IDLE_TIMEOUT_SEC:
             session_state["passphrase"] = None
+            session_state["owner_token"] = None
             session_state["last_active"] = 0.0
+            broker.revoke_all_ephemeral()
             return False
         return True
 
@@ -1245,6 +1323,86 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             raise HTTPException(status_code=403, detail="Vault is locked. Unlock with passphrase first.")
         session_state["last_active"] = time.monotonic()
         return str(session_state["passphrase"])
+
+    def _issue_owner_session(passphrase: str, response: Response) -> str:
+        token = secrets.token_urlsafe(32)
+        session_state["passphrase"] = passphrase
+        session_state["owner_token"] = token
+        session_state["last_active"] = time.monotonic()
+        response.set_cookie(
+            key=_VAULT_OWNER_COOKIE,
+            value=token,
+            httponly=True,
+            samesite="strict",
+            path="/api/vault",
+        )
+        return token
+
+    def _has_valid_owner_session(request: Request) -> bool:
+        if not _is_vault_unlocked():
+            return False
+        expected = str(session_state.get("owner_token") or "")
+        if not expected:
+            return False
+        hdr = (request.headers.get("x-vault-owner-token") or "").strip()
+        ck = (request.cookies.get(_VAULT_OWNER_COOKIE) or "").strip()
+        if hdr and secrets.compare_digest(hdr, expected):
+            return True
+        return bool(ck and secrets.compare_digest(ck, expected))
+
+    def _resolve_owner_passphrase(
+        request: Request,
+        body_passphrase: str | None,
+        *,
+        keep_unlocked: bool = False,
+        response: Response | None = None,
+    ) -> str:
+        """Verify owner identity via either direct passphrase or active authenticated owner session."""
+        if body_passphrase and body_passphrase.strip():
+            pw = body_passphrase
+            try:
+                vault.unlock_key(pw)
+            except VaultAuthError as exc:
+                raise HTTPException(status_code=401, detail=str(exc)) from None
+            if keep_unlocked:
+                if response is not None:
+                    _issue_owner_session(pw, response)
+                else:
+                    session_state["passphrase"] = pw
+                    session_state["last_active"] = time.monotonic()
+                    if not session_state.get("owner_token"):
+                        session_state["owner_token"] = secrets.token_urlsafe(32)
+            return pw
+        if _has_valid_owner_session(request):
+            session_state["last_active"] = time.monotonic()
+            return str(session_state["passphrase"])
+        raise HTTPException(
+            status_code=403,
+            detail="Owner authentication required (supply valid Vault passphrase / Touch ID unlock, or use an unlocked Workbench owner session).",
+        )
+
+    def _active_blind_delegate_passphrase() -> str | None:
+        """Return RAM-only passphrase usable strictly for non-plaintext T3 blind execution/grants."""
+        if _is_vault_unlocked():
+            return str(session_state["passphrase"])
+        bpw = session_state.get("blind_passphrase")
+        return str(bpw) if bpw else None
+
+    def _is_blind_delegate_armed() -> bool:
+        return _active_blind_delegate_passphrase() is not None
+
+    def _count_pending_vault_requests_fast() -> int:
+        if not vault.db_path.is_file():
+            return 0
+        try:
+            with vault._tx(False) as vconn:
+                row = vconn.execute(
+                    "SELECT COUNT(*) FROM vault_access_requests WHERE status='pending' AND expires_at > ?",
+                    (now_ms(),),
+                ).fetchone()
+                return int(row[0]) if row else 0
+        except Exception:
+            return 0
 
     def _apply_session_policy_to_store(
         session_id: str,
@@ -1871,6 +2029,13 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             },
             "agents": agents_summary,
             "resources": res_summary,
+            "vault": {
+                "initialized": vault.is_initialized(),
+                "unlocked": _is_vault_unlocked(),
+                "blind_delegate_armed": _is_blind_delegate_armed(),
+                "blind_approval_mode": vault.get_blind_settings()["blind_approval_mode"] if vault.is_initialized() else "touch_id",
+                "pending_requests": _count_pending_vault_requests_fast(),
+            },
             "recent": recent_items,
         }
 
@@ -3078,42 +3243,322 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "curated_episodes": curated_ep_count,
         }
 
-    # ---------------- Vault for Agent (Encrypted Entities, Docs & Form-Fill) ----------------
+    # ---------------- Vault for Agent (3-Tier Encrypted Entities, Approval Broker & Blind Grants) ----------------
     @router.get("/api/vault/status")
     def vault_status() -> dict[str, Any]:
+        inited = vault.is_initialized()
+        blind_settings = vault.get_blind_settings() if inited else {"blind_approval_mode": "touch_id", "trusted_hosts": []}
         return {
-            "initialized": vault.is_initialized(),
+            "initialized": inited,
             "unlocked": _is_vault_unlocked(),
+            "blind_delegate_armed": _is_blind_delegate_armed(),
+            "blind_settings": blind_settings,
+            "auto_blind_records": vault.get_auto_blind_record_ids() if inited else [],
             "vault_path": str(vault.db_path),
-            "subjects": vault.list_subjects() if vault.is_initialized() else [],
-            "records": vault.list_records() if vault.is_initialized() else [],
+            "subjects": vault.list_subjects() if inited else [],
+            "records": vault.list_records() if inited else [],
+            "policy": vault.get_tier_policy() if inited else {"overrides": {}, "effective": {}, "fields": []},
+            "pending_requests_count": _count_pending_vault_requests_fast() if inited else 0,
+            "pending_requests": broker.list_requests(status="pending", limit=20) if inited else [],
+            "agent_readable": vault.read_agent_readable(actor="workbench_preview") if inited else {"readable_fields": {}, "by_record": [], "catalog": []},
         }
 
     @router.post("/api/vault/init")
-    def vault_init(body: VaultPassphraseIn) -> dict[str, Any]:
+    def vault_init(body: VaultPassphraseIn, response: Response) -> dict[str, Any]:
         try:
             res = vault.init_vault(body.passphrase)
         except (ValueError, VaultAuthError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        session_state["passphrase"] = body.passphrase
-        session_state["last_active"] = time.monotonic()
-        return {**res, "unlocked": True}
+        owner_token = _issue_owner_session(body.passphrase, response)
+        return {**res, "unlocked": True, "owner_token": owner_token}
 
     @router.post("/api/vault/unlock")
-    def vault_unlock(body: VaultPassphraseIn) -> dict[str, Any]:
+    def vault_unlock(body: VaultPassphraseIn, response: Response) -> dict[str, Any]:
         try:
             vault.unlock_key(body.passphrase)
         except VaultAuthError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from None
-        session_state["passphrase"] = body.passphrase
-        session_state["last_active"] = time.monotonic()
-        return {"unlocked": True, "subjects": vault.list_subjects(), "records": vault.list_records()}
+        owner_token = _issue_owner_session(body.passphrase, response)
+        synced = vault.sync_tier_projections(body.passphrase)
+        if vault.get_auto_blind_record_ids():
+            session_state["blind_passphrase"] = body.passphrase
+        return {
+            "unlocked": True,
+            "owner_token": owner_token,
+            "synced_tiers": synced,
+            "subjects": vault.list_subjects(),
+            "records": vault.list_records(),
+            "policy": vault.get_tier_policy(),
+        }
 
     @router.post("/api/vault/lock")
-    def vault_lock() -> dict[str, Any]:
+    def vault_lock(response: Response, body: VaultLockIn | None = None) -> dict[str, Any]:
         session_state["passphrase"] = None
+        session_state["owner_token"] = None
         session_state["last_active"] = 0.0
-        return {"unlocked": False}
+        if body and body.full_lock:
+            session_state["blind_passphrase"] = None
+        revoked = broker.revoke_all_ephemeral()
+        response.delete_cookie(key=_VAULT_OWNER_COOKIE, path="/api/vault")
+        return {
+            "unlocked": False,
+            "blind_delegate_armed": _is_blind_delegate_armed(),
+            "revoked": revoked,
+        }
+
+    @router.get("/api/vault/blind-settings")
+    def vault_get_blind_settings() -> dict[str, Any]:
+        return {
+            **vault.get_blind_settings(),
+            "blind_delegate_armed": _is_blind_delegate_armed(),
+            "unlocked": _is_vault_unlocked(),
+        }
+
+    @router.post("/api/vault/blind-settings")
+    def vault_update_blind_settings(body: VaultBlindSettingsIn, request: Request) -> dict[str, Any]:
+        _resolve_owner_passphrase(request, body.passphrase)
+        try:
+            updated = vault.update_blind_settings(
+                blind_approval_mode=body.blind_approval_mode,
+                trusted_hosts=body.trusted_hosts,
+                actor="workbench_owner",
+            )
+            return {
+                **updated,
+                "blind_delegate_armed": _is_blind_delegate_armed(),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/vault/blind-delegate/arm")
+    def vault_arm_blind_delegate(
+        body: VaultBlindDelegateArmIn,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        """Arm RAM-only blind-use key delegation WITHOUT unlocking plaintext Vault UI (unless unlock_ui=True)."""
+        pw = _resolve_owner_passphrase(
+            request,
+            body.passphrase,
+            keep_unlocked=body.unlock_ui,
+            response=response if body.unlock_ui else None,
+        )
+        session_state["blind_passphrase"] = pw
+        # Sync T1 projections once when arming so name/address are immediately available
+        synced = vault.sync_tier_projections(pw)
+        return {
+            "ok": True,
+            "blind_delegate_armed": True,
+            "unlocked": _is_vault_unlocked(),
+            "synced_tiers": synced,
+            **vault.get_blind_settings(),
+        }
+
+    @router.post("/api/vault/blind-delegate/disarm")
+    def vault_disarm_blind_delegate() -> dict[str, Any]:
+        session_state["blind_passphrase"] = None
+        revoked = broker.revoke_all_ephemeral()
+        return {
+            "ok": True,
+            "blind_delegate_armed": _is_blind_delegate_armed(),
+            "revoked": revoked,
+        }
+
+    @router.get("/api/vault/readable")
+    def vault_readable(
+        subject: str | None = None,
+        record_id: str | None = None,
+        kind: str | None = None,
+    ) -> dict[str, Any]:
+        return vault.read_agent_readable(
+            subject_id=subject,
+            record_id=record_id,
+            kind=kind,
+            actor="local_api",
+        )
+
+    @router.get("/api/vault/policy")
+    def vault_get_policy() -> dict[str, Any]:
+        return vault.get_tier_policy()
+
+    @router.post("/api/vault/policy/field")
+    def vault_set_global_field_tier(body: VaultFieldTierIn, request: Request) -> dict[str, Any]:
+        pw: str | None = None
+        if body.tier == "agent_readable" or body.passphrase:
+            pw = _resolve_owner_passphrase(request, body.passphrase)
+        elif _is_vault_unlocked():
+            pw = str(session_state["passphrase"])
+        try:
+            return vault.set_global_field_tier(body.field_key, body.tier, passphrase=pw)
+        except VaultAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/vault/sync-tiers")
+    def vault_sync_tiers() -> dict[str, Any]:
+        pw = _require_unlocked()
+        return {"ok": True, "synced": vault.sync_tier_projections(pw)}
+
+    @router.get("/api/vault/audit")
+    def vault_audit(limit: int = 40) -> dict[str, Any]:
+        return {"audit": vault.list_audit_log(limit=max(1, min(limit, 200)))}
+
+    # Static Vault Request & Grant routes strictly ABOVE parameterized routes (Lesson L3)
+    @router.get("/api/vault/requests/wait")
+    def vault_wait_pending_requests(since_seq: int = 0, timeout_seconds: int = 25) -> dict[str, Any]:
+        res = broker.wait_for_pending_change(
+            since_seq=max(0, int(since_seq)),
+            timeout_sec=max(0, min(int(timeout_seconds), 30)),
+        )
+        res["vault_initialized"] = vault.is_initialized()
+        res["vault_unlocked"] = _is_vault_unlocked()
+        res["blind_delegate_armed"] = _is_blind_delegate_armed()
+        return res
+
+    @router.get("/api/vault/requests")
+    def vault_list_requests(status: str = "pending", limit: int = 30) -> dict[str, Any]:
+        return {
+            "requests": broker.list_requests(status=status, limit=limit),
+            "seq": broker.pending_seq(),
+            "vault_unlocked": _is_vault_unlocked(),
+        }
+
+    @router.post("/api/vault/requests")
+    def vault_create_request(body: VaultRequestCreateIn) -> dict[str, Any]:
+        try:
+            req = broker.create_request(
+                mode=body.mode,
+                agent_name=body.agent_name,
+                subject_id=body.subject_id,
+                record_id=body.record_id,
+                fields=body.fields,
+                purpose=body.purpose,
+                target_origin=body.target_origin,
+                env_bindings=body.env_bindings,
+                command=body.command,
+                ttl_seconds=body.ttl_seconds,
+                delegate_passphrase=_active_blind_delegate_passphrase(),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        if req.get("status") == "approved":
+            consumed = broker.consume_request_delivery(req["id"])
+            return {"ok": True, "auto_approved": bool(req.get("auto_approved")), **consumed}
+        if req.get("status") == "awaiting_chat_confirmation":
+            return {
+                "ok": True,
+                "request": req,
+                "delivery": None,
+                "consumed": False,
+                "awaiting_chat_confirmation": True,
+                "confirmation_prompt": req.get("confirmation_prompt", ""),
+            }
+        if body.wait_seconds > 0:
+            waited = broker.wait_for_request(req["id"], timeout_sec=float(body.wait_seconds))
+            return {"ok": True, **waited}
+        return {"ok": True, "request": req, "delivery": None, "consumed": False}
+
+    @router.get("/api/vault/requests/{request_id}")
+    def vault_get_request(request_id: str, wait_seconds: int = 0) -> dict[str, Any]:
+        try:
+            if wait_seconds > 0:
+                res = broker.wait_for_request(
+                    request_id, timeout_sec=float(max(0, min(wait_seconds, 120)))
+                )
+            else:
+                res = broker.consume_request_delivery(request_id)
+            return {"ok": True, **res}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+    @router.post("/api/vault/requests/{request_id}/confirm-chat")
+    def vault_confirm_request_in_chat(
+        request_id: str,
+        body: VaultChatConfirmIn,
+    ) -> dict[str, Any]:
+        try:
+            res = broker.confirm_in_chat(
+                request_id,
+                user_confirmation_quote=body.user_confirmation_quote,
+                delegate_passphrase=_active_blind_delegate_passphrase(),
+                trust_origin=body.trust_origin,
+            )
+            return {"ok": True, **res}
+        except VaultAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from None
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/vault/requests/{request_id}/decide")
+    def vault_decide_request(
+        request_id: str,
+        body: VaultRequestDecideIn,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        pw: str | None = None
+        if body.approve:
+            pw = _resolve_owner_passphrase(
+                request,
+                body.passphrase,
+                keep_unlocked=body.keep_unlocked,
+                response=response,
+            )
+        try:
+            return broker.decide_request(
+                request_id,
+                approve=body.approve,
+                passphrase=pw,
+                approved_fields=body.approved_fields,
+                note=body.note,
+                decider=body.decider,
+                trust_origin=body.trust_origin,
+            )
+        except VaultAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from None
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/vault/grants/redeem")
+    def vault_redeem_blind_grant(body: VaultGrantRedeemIn) -> dict[str, Any]:
+        try:
+            return broker.redeem_blind_grant(
+                body.grant_token,
+                current_origin=body.current_origin,
+                actor=body.actor,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/vault/grants/{grant_id}/owner-peek")
+    def vault_owner_peek_grant(
+        grant_id: str,
+        body: VaultGrantPeekIn,
+        request: Request,
+    ) -> dict[str, Any]:
+        pw = _resolve_owner_passphrase(request, body.passphrase)
+        try:
+            return broker.owner_peek_grant(grant_id, passphrase=pw)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
 
     @router.post("/api/vault/record")
     def vault_save_record(body: VaultRecordIn) -> dict[str, Any]:
@@ -3129,10 +3574,73 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 project=body.project,
                 tags=body.tags,
                 allowed_commands=body.allowed_commands,
+                default_tier=body.default_tier,
+                field_tiers=body.field_tiers,
             )
             return {"record": meta}
         except (ValueError, VaultAuthError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/vault/record/{record_id}/tier")
+    def vault_set_record_field_tier(
+        record_id: str,
+        body: VaultFieldTierIn,
+        request: Request,
+    ) -> dict[str, Any]:
+        pw: str | None = None
+        if body.tier == "agent_readable" or body.passphrase:
+            pw = _resolve_owner_passphrase(request, body.passphrase)
+        elif _is_vault_unlocked():
+            pw = str(session_state["passphrase"])
+        try:
+            return {
+                "record": vault.set_record_field_tier(
+                    record_id, body.field_key, body.tier, passphrase=pw
+                )
+            }
+        except VaultAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/vault/record/{record_id}/auto-blind")
+    def vault_set_record_auto_blind(
+        record_id: str,
+        body: VaultRecordAutoBlindIn,
+        request: Request,
+    ) -> dict[str, Any]:
+        pw: str | None = None
+        if body.enabled or body.passphrase:
+            pw = _resolve_owner_passphrase(request, body.passphrase)
+        try:
+            rec = vault.set_record_auto_blind(
+                record_id,
+                body.enabled,
+                passphrase=pw,
+                actor="workbench_owner",
+            )
+        except VaultAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        if body.enabled and pw:
+            # Automatically arm RAM-only blind delegation so opted-in secret stays usable (non-plaintext) even after lock
+            session_state["blind_passphrase"] = pw
+        elif (
+            not body.enabled
+            and not vault.get_auto_blind_record_ids()
+            and vault.get_blind_settings().get("blind_approval_mode") == "touch_id"
+        ):
+            session_state["blind_passphrase"] = None
+        return {
+            "record": rec,
+            "auto_blind_records": vault.get_auto_blind_record_ids(),
+            "blind_delegate_armed": _is_blind_delegate_armed(),
+        }
 
     @router.get("/api/vault/record/{record_id}")
     def vault_get_record(record_id: str) -> dict[str, Any]:

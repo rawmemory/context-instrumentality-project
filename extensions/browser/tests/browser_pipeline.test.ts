@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { fillFieldsInDocument } from '../src/blind_fill';
 import { buildExcerptEvent } from '../src/content';
 import { EffectiveDwellTracker } from '../src/dwell';
 import { extractPageArticle } from '../src/extractor';
@@ -180,5 +181,35 @@ describe('Article Markdown extractor', () => {
     expect(extracted.markdown).toContain('[REDACTED_SECRET]');
     expect(extracted.markdown).not.toContain('sk-1234567890');
     expect(extracted.wordCount).toBeGreaterThan(20);
+  });
+});
+
+describe('Origin-bound Vault blind fill', () => {
+  it('fills visible card/password controls, ignores hidden traps, and never echoes secret values', () => {
+    document.body.innerHTML = `
+      <form>
+        <input type="hidden" name="card_number" id="trap_hidden" />
+        <input type="text" autocomplete="cc-name" id="cc_name" />
+        <input type="text" autocomplete="cc-number" id="cc_num" />
+        <input type="text" autocomplete="cc-exp" id="cc_exp" />
+        <input type="password" autocomplete="cc-csc" id="cc_cvv" />
+      </form>
+    `;
+    const res = fillFieldsInDocument(document, {
+      cardholder_name: 'Jane Doe',
+      card_number: '4242424242424242',
+      expiry_month: '08',
+      expiry_year: '2029',
+      cvv: '999',
+    });
+    expect(res.filledFields).toContain('card_number');
+    expect(res.filledFields).toContain('cvv');
+    expect(res.filledFields).toContain('expiry');
+    expect((document.getElementById('trap_hidden') as HTMLInputElement).value).toBe('');
+    expect((document.getElementById('cc_num') as HTMLInputElement).value).toBe('4242424242424242');
+    expect((document.getElementById('cc_exp') as HTMLInputElement).value).toBe('08/29');
+    expect((document.getElementById('cc_cvv') as HTMLInputElement).value).toBe('999');
+    expect(JSON.stringify(res)).not.toContain('4242424242424242');
+    expect(JSON.stringify(res)).not.toContain('999');
   });
 });

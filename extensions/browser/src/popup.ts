@@ -141,4 +141,30 @@ document.addEventListener('DOMContentLoaded', () => {
     const target = String(status?.activeHubUrl || (document.getElementById('hubUrl') as HTMLInputElement).value.trim()).replace(/\/$/, '');
     await chrome.tabs.create({ url: target });
   });
+
+  document.getElementById('blindFillBtn')?.addEventListener('click', async () => {
+    const tokenInput = document.getElementById('blindGrantToken') as HTMLInputElement;
+    const grantToken = (tokenInput?.value || '').trim();
+    if (!grantToken) {
+      setFeedback('请先粘贴一次性 Vault 盲填令牌（vgr_...）');
+      return;
+    }
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tab?.id === undefined) {
+      setFeedback('未检测到可填充标签页');
+      return;
+    }
+    const res = await chrome.runtime.sendMessage({
+      type: 'VAULT_BLIND_FILL',
+      grantToken,
+      tabId: tab.id,
+    });
+    if (res?.ok) {
+      tokenInput.value = '';
+      const filled = (res.filledFields || []).join(', ') || '无匹配输入框';
+      setFeedback(`已安全盲填（${res.boundOrigin}）：${filled}`);
+    } else {
+      setFeedback(`盲填被拒绝：${res?.error || '未知错误'}`);
+    }
+  });
 });

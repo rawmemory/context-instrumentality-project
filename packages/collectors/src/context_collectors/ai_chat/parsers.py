@@ -445,6 +445,13 @@ def sanitize_turn_text(role: str, text: str) -> tuple[str, bool]:
                 combined = f"{combined}\n\n{outside}" if combined else outside
             cur = _strip_blocks(combined)
 
+    # Unwrap structured `<send_user_message_question_reply>` JSON envelopes into readable Q&A
+    if role == "user" and "<send_user_message_question_reply>" in cur.lower():
+        unwrapped_qa = unwrap_question_reply_envelope(cur)
+        if unwrapped_qa != cur:
+            filtered = True
+            cur = unwrapped_qa
+
     cur = re.sub(r"\n{3,}", "\n\n", cur).strip()
     if not cur:
         return "", True
@@ -556,8 +563,44 @@ def is_human_visible_turn(role: str, text: str) -> bool:
         "<heartbeat>",
         "<external_codex_apps_open_page>",
         "<task-notification>",
+        "Automation:",
+        "A background task",
     )
     return not stripped.startswith(blocked_prefixes)
+
+
+_QUESTION_REPLY_ENVELOPE_RE = re.compile(
+    r"<send_user_message_question_reply>\s*(.*?)\s*</send_user_message_question_reply>",
+    re.S | re.I,
+)
+
+
+def unwrap_question_reply_envelope(text: str) -> str:
+    """Convert `<send_user_message_question_reply>` JSON payloads into clean human-readable Q&A."""
+    if not text or "<send_user_message_question_reply>" not in text.lower():
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_json = match.group(1).strip()
+        try:
+            items = json.loads(raw_json)
+        except ValueError:
+            return ""
+        if not isinstance(items, list):
+            return ""
+        lines: list[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            q = str(item.get("question") or "").strip()
+            a = str(item.get("answer") or "").strip()
+            if q and a:
+                lines.append(f"Q: {q}\nA: {a}")
+            elif a:
+                lines.append(f"A: {a}")
+        return "\n\n".join(lines)
+
+    return _QUESTION_REPLY_ENVELOPE_RE.sub(_replace, text).strip()
 
 
 def unwrap_workbuddy_user(text: str) -> str:

@@ -1,8 +1,9 @@
-"""Command-line entry point for Context Hub v2."""
+"""Command-line entry point for Raw Memory Hub (MCP, SessionStart Hook, AutoDream & CLI)."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 import webbrowser
@@ -11,9 +12,68 @@ from pathlib import Path
 import uvicorn
 
 from .api import create_app, seed_demo_data
-from .curation_rules import build_curator_prompt
+from .curation_rules import build_curator_prompt, build_dream_prompt
+from .markdown_sync import MEMORY_INDEX_MAX_LINES
 from .mcp_server import default_data_dir, run_stdio_mcp
 from .store import HubStore
+
+
+def _render_hook_context_output(
+    data_dir: Path,
+    *,
+    fmt: str = "plain",
+    max_lines: int = MEMORY_INDEX_MAX_LINES,
+    max_bytes: int = 12_000,
+    include_dream_hint: bool = True,
+) -> str:
+    """Build SessionStart hook output for Claude Code, Antigravity, or plain stdout.
+
+    Never creates an empty database if not initialized and never raises on empty state,
+    ensuring SessionStart hooks are fast (<50ms) and cannot block agent launch.
+    """
+    root = Path(data_dir).expanduser()
+    db_path = root / "hub.sqlite3"
+    hot_md = ""
+    if db_path.is_file():
+        store = HubStore(root)
+        try:
+            hot_md = store.render_hot_memory_index(
+                max_lines=max_lines,
+                max_bytes=max_bytes,
+                agent=True,
+                include_dream_hint=include_dream_hint,
+            )
+        finally:
+            store.close()
+
+    if fmt == "claude":
+        if not hot_md.strip():
+            return "{}"
+        return json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": hot_md,
+                }
+            },
+            ensure_ascii=False,
+        )
+    if fmt == "antigravity":
+        if not hot_md.strip():
+            return "{}"
+        return json.dumps(
+            {
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": hot_md,
+                        }
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+    return hot_md
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -33,15 +93,54 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8741)
 
-    mcp = sub.add_parser("mcp", help="Run the stdio MCP server for Antigravity / Codex / WorkBuddy")
+    mcp = sub.add_parser("mcp", help="Run the stdio MCP server for Antigravity / Claude / Codex / Cursor")
+    mcp.add_argument(
+        "--profile",
+        choices=("compact", "full", "curator"),
+        default="compact",
+        help="Tool exposure profile: compact (5 Cache-friendly JIT tools, default), full (16 legacy tools), or curator (3 curation tools)",
+    )
     mcp.add_argument(
         "--allow-local-only-curation",
         action="store_true",
         help="Permit trusted local Curator Agent to inspect/curate local_only episodes (derived outputs remain local_only)",
     )
 
+    hook_cmd = sub.add_parser(
+        "hook-context",
+        help="Emit a Prompt-Cache-stable <=200-line SessionStart memory index for Claude Code / Antigravity hooks",
+    )
+    hook_cmd.add_argument(
+        "--format",
+        choices=("plain", "claude", "antigravity"),
+        default="plain",
+        help="Output contract for the host Agent's SessionStart hook",
+    )
+    hook_cmd.add_argument("--max-lines", type=int, default=MEMORY_INDEX_MAX_LINES)
+    hook_cmd.add_argument("--max-bytes", type=int, default=12_000)
+    hook_cmd.add_argument(
+        "--no-dream-hint",
+        action="store_true",
+        help="Suppress the static AutoDream consolidation-due notice line",
+    )
+
+    dream_st = sub.add_parser(
+        "dream-status",
+        help="Print AutoDream consolidation gate status, duplicate candidates & stale relative-date warnings",
+    )
+    dream_st.add_argument("--min-hours", type=float, default=24.0)
+    dream_st.add_argument("--min-pending", type=int, default=5)
+
+    dream_pr = sub.add_parser(
+        "dream-prompt",
+        help="Print a ready-to-paste AutoDream 4-phase consolidation & prune prompt",
+    )
+    dream_pr.add_argument("--agent", default="antigravity")
+    dream_pr.add_argument("--project", default=None)
+    dream_pr.add_argument("--limit", type=int, default=5)
+
     open_cmd = sub.add_parser("open", help="Open Context Workbench in your default browser")
-    open_cmd.add_argument("--port", type=int, default=8741)
+    open_cmd.add_argument("--port", type=int, default=8765)
 
     sub.add_parser("status", help="Print JSON summary of local Hub data and curation queue")
     sub.add_parser("seed-demo", help="Load a multi-channel synthetic demo dataset")
@@ -53,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
 
     prompt_cmd = sub.add_parser(
         "curate-prompt",
-        help="Print a ready-to-paste curation prompt for Antigravity, Codex, or WorkBuddy",
+        help="Print a ready-to-paste curation prompt for Antigravity, Claude, Codex, or Cursor",
     )
     prompt_cmd.add_argument("--agent", default="antigravity")
     prompt_cmd.add_argument("--project", default=None)
@@ -67,7 +166,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "mcp":
-        run_stdio_mcp(args.data_dir, allow_local_only_curation=args.allow_local_only_curation)
+        run_stdio_mcp(
+            args.data_dir,
+            profile=args.profile,
+            allow_local_only_curation=args.allow_local_only_curation,
+        )
+        return 0
+
+    if args.command == "hook-context":
+        # Drain stdin if piped by Claude Code / Antigravity hooks without failing on non-JSON
+        if not sys.stdin.isatty():
+            with contextlib.suppress(Exception):
+                sys.stdin.read()
+        out = _render_hook_context_output(
+            args.data_dir,
+            fmt=args.format,
+            max_lines=max(20, min(args.max_lines, 500)),
+            max_bytes=max(512, min(args.max_bytes, 24_000)),
+            include_dream_hint=not args.no_dream_hint,
+        )
+        if out:
+            print(out)
         return 0
 
     if args.command == "open":
@@ -82,8 +201,28 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "dream-prompt":
+        print(
+            build_dream_prompt(
+                curator_agent=args.agent, project=args.project, limit=args.limit
+            )
+        )
+        return 0
+
     store = HubStore(args.data_dir)
-    if args.command == "status":
+    if args.command == "dream-status":
+        print(
+            json.dumps(
+                store.get_dream_status(
+                    min_hours=args.min_hours,
+                    min_pending_episodes=args.min_pending,
+                    agent=True,
+                ),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    elif args.command == "status":
         print(json.dumps(store.stats(), ensure_ascii=False, indent=2))
     elif args.command == "seed-demo":
         print(json.dumps(seed_demo_data(store), ensure_ascii=False, indent=2))

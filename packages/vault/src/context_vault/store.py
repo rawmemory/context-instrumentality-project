@@ -1,4 +1,4 @@
-"""Isolated encrypted SQLite store, encrypted document attachments, autofill engine & receipts."""
+"""Isolated encrypted SQLite store, tiered local projection, encrypted document attachments, autofill engine & receipts."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 from collections import defaultdict
@@ -13,6 +14,7 @@ from collections.abc import Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote as url_quote
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -30,7 +32,19 @@ from .crypto import (
     make_verifier,
     verify_key,
 )
-from .entities import merge_autofill_bundle
+from .entities import (
+    DEFAULT_FIELD_TIERS,
+    VALID_ACCESS_TIERS,
+    AccessTier,
+    canonicalize_origin,
+    extract_record_fields_with_tiers,
+    field_display_label,
+    is_hard_blind_field,
+    merge_autofill_bundle,
+    resolve_field_tier,
+)
+
+VALID_BLIND_APPROVAL_MODES: frozenset[str] = frozenset({"touch_id", "chat_confirm", "auto_trusted_hosts"})
 
 VaultRecordKind = Literal[
     "person_profile",
@@ -59,6 +73,8 @@ CREATE TABLE IF NOT EXISTS vault_records (
     tags_json TEXT NOT NULL DEFAULT '[]',
     allowed_commands_json TEXT NOT NULL DEFAULT '[]',
     allowed_hosts_json TEXT NOT NULL DEFAULT '[]',
+    default_tier TEXT,
+    field_tiers_json TEXT NOT NULL DEFAULT '{}',
     nonce_b64 TEXT NOT NULL,
     ciphertext_b64 TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
@@ -82,6 +98,64 @@ CREATE TABLE IF NOT EXISTS vault_attachments (
 );
 CREATE INDEX IF NOT EXISTS idx_vault_att_rec ON vault_attachments(record_id, deleted);
 
+CREATE TABLE IF NOT EXISTS vault_tier_policy (
+    field_key TEXT PRIMARY KEY,
+    tier TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+-- Materialized T1 (`agent_readable`) fields ONLY. Never stores T2/T3 plaintext!
+CREATE TABLE IF NOT EXISTS vault_agent_readable (
+    record_id TEXT NOT NULL REFERENCES vault_records(id) ON DELETE CASCADE,
+    subject_id TEXT NOT NULL,
+    record_kind TEXT NOT NULL,
+    record_label TEXT NOT NULL,
+    field_key TEXT NOT NULL,
+    field_label TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (record_id, field_key)
+);
+CREATE INDEX IF NOT EXISTS idx_vault_t1_subject ON vault_agent_readable(subject_id, updated_at DESC);
+
+-- Non-secret structural catalog of field keys, tiers & safe masked hints (available while locked).
+CREATE TABLE IF NOT EXISTS vault_field_catalog (
+    record_id TEXT NOT NULL REFERENCES vault_records(id) ON DELETE CASCADE,
+    subject_id TEXT NOT NULL,
+    record_kind TEXT NOT NULL,
+    field_key TEXT NOT NULL,
+    field_label TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    hard_blind INTEGER NOT NULL DEFAULT 0,
+    hint TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (record_id, field_key)
+);
+CREATE INDEX IF NOT EXISTS idx_vault_cat_subject ON vault_field_catalog(subject_id, record_id);
+
+-- Durable audit & state table for Agent access requests (stores metadata ONLY, zero secret values).
+CREATE TABLE IF NOT EXISTS vault_access_requests (
+    id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    agent_name TEXT NOT NULL DEFAULT 'agent',
+    subject_id TEXT,
+    record_id TEXT,
+    requested_fields_json TEXT NOT NULL DEFAULT '[]',
+    approved_fields_json TEXT NOT NULL DEFAULT '[]',
+    purpose TEXT NOT NULL DEFAULT '',
+    target_origin TEXT NOT NULL DEFAULT '',
+    env_bindings_json TEXT NOT NULL DEFAULT '{}',
+    command_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'pending',
+    decision_note TEXT NOT NULL DEFAULT '',
+    decider TEXT NOT NULL DEFAULT '',
+    grant_id TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    decided_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_vault_req_status ON vault_access_requests(status, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS vault_audit (
     id TEXT PRIMARY KEY,
     record_id TEXT,
@@ -99,15 +173,31 @@ def default_vault_dir(data_dir: Path | None = None) -> Path:
 
 
 def redact_secrets(text: str, secrets_values: Sequence[str]) -> str:
-    """Replace any literal occurrence of injected secret values in output streams."""
+    """Replace literal, spaced/dashed card-formatted, and URL-encoded occurrences of injected secrets."""
     out = text
-    for val in sorted({v for v in secrets_values if v and len(v) >= 4}, key=len, reverse=True):
-        out = out.replace(val, "***VAULT_REDACTED***")
+    variants: set[str] = set()
+    for raw in secrets_values:
+        val = str(raw or "")
+        if len(val) < 4:
+            continue
+        variants.add(val)
+        encoded = url_quote(val, safe="")
+        if encoded != val and len(encoded) >= 4:
+            variants.add(encoded)
+        # Also scrub digit-only & 4-digit grouped card number variants (e.g. "4242 4242 4242 9876")
+        digits = re.sub(r"\D+", "", val)
+        if len(digits) >= 12:
+            variants.add(digits)
+            groups = [digits[i : i + 4] for i in range(0, len(digits), 4)]
+            variants.add(" ".join(groups))
+            variants.add("-".join(groups))
+    for v in sorted(variants, key=len, reverse=True):
+        out = out.replace(v, "***VAULT_REDACTED***")
     return out
 
 
 class VaultStore:
-    """Per-record AES-256-GCM encrypted personal & company identity/document/secret vault."""
+    """Per-record AES-256-GCM encrypted personal & company identity/document/secret vault with 3-tier consumption."""
 
     def __init__(self, vault_dir: Path | None = None):
         self.vault_dir = Path(vault_dir or default_vault_dir()).expanduser()
@@ -132,6 +222,10 @@ class VaultStore:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(vault_records)").fetchall()}
         if "subject_id" not in cols:
             conn.execute("ALTER TABLE vault_records ADD COLUMN subject_id TEXT NOT NULL DEFAULT 'self'")
+        if "default_tier" not in cols:
+            conn.execute("ALTER TABLE vault_records ADD COLUMN default_tier TEXT")
+        if "field_tiers_json" not in cols:
+            conn.execute("ALTER TABLE vault_records ADD COLUMN field_tiers_json TEXT NOT NULL DEFAULT '{}'")
 
     @contextmanager
     def _tx(self, write: bool = False):
@@ -204,6 +298,213 @@ class VaultStore:
             (new_ulid("va_"), record_id, action, actor, detail[:500], ts),
         )
 
+    def record_audit(self, record_id: str | None, action: str, actor: str, detail: str) -> None:
+        with self._tx(True) as conn:
+            self._audit(conn, record_id, action, actor, detail, now_ms())
+
+    # ------------------------------------------------------------------
+    # Blind Consumption Mode & Trusted Host Policy (T3 non-plaintext UX)
+    # ------------------------------------------------------------------
+    def get_blind_settings(self) -> dict[str, Any]:
+        """Return local T3 blind-use authorization mode & trusted host allowlist."""
+        mode = "touch_id"
+        trusted_hosts: list[str] = []
+        with self._tx(False) as conn:
+            for key, val in conn.execute(
+                "SELECT key, value FROM vault_meta WHERE key IN ('blind_approval_mode', 'blind_trusted_hosts_json')"
+            ).fetchall():
+                if key == "blind_approval_mode" and str(val) in VALID_BLIND_APPROVAL_MODES:
+                    mode = str(val)
+                elif key == "blind_trusted_hosts_json":
+                    with suppress(Exception):
+                        loaded = json.loads(str(val))
+                        if isinstance(loaded, list):
+                            trusted_hosts = [
+                                o for o in (canonicalize_origin(str(x)) for x in loaded) if o
+                            ]
+        return {
+            "blind_approval_mode": mode,
+            "trusted_hosts": sorted(set(trusted_hosts)),
+        }
+
+    def update_blind_settings(
+        self,
+        *,
+        blind_approval_mode: str | None = None,
+        trusted_hosts: Sequence[str] | None = None,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        """Persist owner-chosen blind consumption mode and/or trusted host allowlist."""
+        now = now_ms()
+        with self._tx(True) as conn:
+            if blind_approval_mode is not None:
+                m = blind_approval_mode.strip().lower()
+                if m not in VALID_BLIND_APPROVAL_MODES:
+                    raise ValueError(
+                        f"Invalid blind_approval_mode {m!r}; expected one of {sorted(VALID_BLIND_APPROVAL_MODES)}"
+                    )
+                conn.execute(
+                    """INSERT INTO vault_meta(key, value) VALUES ('blind_approval_mode', ?)
+                       ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                    (m,),
+                )
+            if trusted_hosts is not None:
+                norm_hosts = sorted({o for o in (canonicalize_origin(str(h)) for h in trusted_hosts) if o})
+                conn.execute(
+                    """INSERT INTO vault_meta(key, value) VALUES ('blind_trusted_hosts_json', ?)
+                       ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                    (json.dumps(norm_hosts, ensure_ascii=False),),
+                )
+            self._audit(
+                conn,
+                None,
+                "blind_settings",
+                actor,
+                f"Updated blind_settings mode={blind_approval_mode} hosts={len(trusted_hosts) if trusted_hosts is not None else 'unchanged'}",
+                now,
+            )
+        return self.get_blind_settings()
+
+    def add_trusted_host(
+        self,
+        origin: str,
+        *,
+        record_id: str | None = None,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        """Add a canonical origin to global blind trusted hosts (and optionally a record's allowed_hosts)."""
+        norm = canonicalize_origin(origin)
+        if not norm:
+            raise ValueError("A valid http/https origin is required")
+        cur = self.get_blind_settings()
+        hosts = sorted({*cur["trusted_hosts"], norm})
+        self.update_blind_settings(trusted_hosts=hosts, actor=actor)
+        if record_id:
+            now = now_ms()
+            with self._tx(True) as conn:
+                row = conn.execute(
+                    "SELECT allowed_hosts_json FROM vault_records WHERE id=? AND deleted=0",
+                    (record_id,),
+                ).fetchone()
+                if row is not None:
+                    existing = json.loads(row["allowed_hosts_json"] or "[]")
+                    merged = sorted({o for o in (canonicalize_origin(str(x)) for x in [*existing, norm]) if o})
+                    conn.execute(
+                        "UPDATE vault_records SET allowed_hosts_json=?, updated_at=? WHERE id=?",
+                        (json.dumps(merged, ensure_ascii=False), now, record_id),
+                    )
+        return self.get_blind_settings()
+
+    def is_origin_trusted(self, origin: str, *, record_id: str | None = None) -> bool:
+        """Return True if `origin` is explicitly allowlisted globally or on `record_id`."""
+        norm = canonicalize_origin(origin)
+        if not norm:
+            return False
+        settings = self.get_blind_settings()
+        if norm in settings["trusted_hosts"]:
+            return True
+        if record_id:
+            with self._tx(False) as conn:
+                row = conn.execute(
+                    "SELECT allowed_hosts_json FROM vault_records WHERE id=? AND deleted=0",
+                    (record_id,),
+                ).fetchone()
+                if row is not None:
+                    hosts = {o for o in (canonicalize_origin(str(x)) for x in json.loads(row["allowed_hosts_json"] or "[]")) if o}
+                    if norm in hosts:
+                        return True
+        return False
+
+    def is_command_allowlisted_for_bindings(self, env_bindings: dict[str, str], command: Sequence[str]) -> bool:
+        """Return True iff every referenced record explicitly allowlists `command[0]`."""
+        if not env_bindings or not command:
+            return False
+        cmd_bin = Path(command[0]).name
+        with self._tx(False) as conn:
+            for spec in env_bindings.values():
+                rid = spec.split(":", 1)[0]
+                row = conn.execute(
+                    "SELECT allowed_commands_json FROM vault_records WHERE id=? AND deleted=0",
+                    (rid,),
+                ).fetchone()
+                if row is None:
+                    return False
+                allowed = json.loads(row["allowed_commands_json"] or "[]")
+                if not allowed or (cmd_bin not in allowed and command[0] not in allowed):
+                    return False
+        return True
+
+    @staticmethod
+    def _load_auto_blind_ids(conn: sqlite3.Connection) -> set[str]:
+        row = conn.execute("SELECT value FROM vault_meta WHERE key='auto_blind_record_ids'").fetchone()
+        if row is None or not row["value"]:
+            return set()
+        try:
+            raw = json.loads(row["value"])
+            if isinstance(raw, list):
+                return {str(x).strip() for x in raw if str(x).strip()}
+        except json.JSONDecodeError:
+            pass
+        return set()
+
+    def get_auto_blind_record_ids(self) -> list[str]:
+        """Return record IDs where owner enabled direct non-plaintext blind use (never plaintext)."""
+        with self._tx(False) as conn:
+            return sorted(self._load_auto_blind_ids(conn))
+
+    def are_records_auto_blind(self, record_ids: Sequence[str]) -> bool:
+        clean = [str(r).strip() for r in record_ids if str(r).strip()]
+        if not clean:
+            return False
+        with self._tx(False) as conn:
+            allowed = self._load_auto_blind_ids(conn)
+        return all(rid in allowed for rid in clean)
+
+    def set_record_auto_blind(
+        self,
+        record_id: str,
+        enabled: bool,
+        *,
+        passphrase: str | None = None,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        """Toggle direct non-plaintext blind use for a single secret record.
+
+        Enabling requires verified owner passphrase; disabling works even while locked.
+        Plaintext is STILL strictly prohibited for hard-blind records regardless of this setting.
+        """
+        rid = (record_id or "").strip()
+        if not rid:
+            raise ValueError("record_id is required")
+        if enabled:
+            if not passphrase:
+                raise VaultAuthError("Unlock vault with passphrase to enable direct blind use")
+            self.unlock_key(passphrase)
+        now = now_ms()
+        with self._tx(True) as conn:
+            row = conn.execute("SELECT * FROM vault_records WHERE id=? AND deleted=0", (rid,)).fetchone()
+            if row is None:
+                raise KeyError(f"Vault record not found: {rid}")
+            ids = self._load_auto_blind_ids(conn)
+            if enabled:
+                ids.add(rid)
+            else:
+                ids.discard(rid)
+            conn.execute(
+                """INSERT INTO vault_meta(key, value) VALUES ('auto_blind_record_ids', ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                (json.dumps(sorted(ids), ensure_ascii=False),),
+            )
+            self._audit(
+                conn,
+                rid,
+                "record_auto_blind",
+                actor,
+                f"Set auto_blind={enabled} on {rid} ({row['kind']})",
+                now,
+            )
+            return self._meta_dict(conn, row)
+
     @staticmethod
     def _att_dict(row: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -216,6 +517,92 @@ class VaultStore:
             "created_at": row["created_at"],
         }
 
+    def _load_global_tier_overrides(self, conn: sqlite3.Connection) -> dict[str, str]:
+        rows = conn.execute("SELECT field_key, tier FROM vault_tier_policy").fetchall()
+        return {
+            str(r["field_key"]): str(r["tier"])
+            for r in rows
+            if str(r["tier"]) in VALID_ACCESS_TIERS
+        }
+
+    def _load_record_catalog(self, conn: sqlite3.Connection, record_id: str) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            """SELECT field_key, field_label, tier, hard_blind, hint
+               FROM vault_field_catalog
+               WHERE record_id=?
+               ORDER BY CASE tier WHEN 'agent_readable' THEN 0 WHEN 'approval_required' THEN 1 ELSE 2 END, field_key ASC""",
+            (record_id,),
+        ).fetchall()
+        return [
+            {
+                "field_key": str(r["field_key"]),
+                "field_label": str(r["field_label"]),
+                "tier": str(r["tier"]),
+                "hard_blind": bool(r["hard_blind"]),
+                "hint": str(r["hint"] or ""),
+            }
+            for r in rows
+        ]
+
+    def _sync_record_projections_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        record_id: str,
+        subject_id: str,
+        record_kind: str,
+        record_label: str,
+        secret_payload: dict[str, Any],
+        default_tier: str | None,
+        field_tiers: dict[str, str],
+        global_tiers: dict[str, str],
+        ts: int,
+    ) -> dict[str, int]:
+        """Atomically rebuild `vault_agent_readable` (T1 only) and `vault_field_catalog` for one record."""
+        conn.execute("DELETE FROM vault_agent_readable WHERE record_id=?", (record_id,))
+        conn.execute("DELETE FROM vault_field_catalog WHERE record_id=?", (record_id,))
+
+        entries = extract_record_fields_with_tiers(
+            record_kind,
+            secret_payload,
+            record_default_tier=default_tier,
+            record_field_tiers=field_tiers,
+            global_field_tiers=global_tiers,
+        )
+        counts = {"agent_readable": 0, "approval_required": 0, "blind_only": 0}
+        for ent in entries:
+            tier = str(ent["tier"])
+            fk = str(ent["field_key"])
+            flabel = str(ent["field_label"])
+            hard_blind = 1 if ent["hard_blind"] else 0
+            hint = str(ent["hint"] or "")
+            counts[tier] = counts.get(tier, 0) + 1
+
+            conn.execute(
+                """INSERT INTO vault_field_catalog
+                   (record_id, subject_id, record_kind, field_key, field_label, tier, hard_blind, hint, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (record_id, subject_id, record_kind, fk, flabel, tier, hard_blind, hint, ts),
+            )
+            # Strict invariant: ONLY T1 `agent_readable` non-hard-blind fields are projected!
+            if tier == "agent_readable" and not hard_blind:
+                conn.execute(
+                    """INSERT INTO vault_agent_readable
+                       (record_id, subject_id, record_kind, record_label, field_key, field_label, value_json, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        record_id,
+                        subject_id,
+                        record_kind,
+                        record_label,
+                        fk,
+                        flabel,
+                        json.dumps(ent["value"], ensure_ascii=False),
+                        ts,
+                    ),
+                )
+        return counts
+
     def _meta_dict(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         atts = [
             self._att_dict(a)
@@ -224,6 +611,13 @@ class VaultStore:
                 (row["id"],),
             ).fetchall()
         ]
+        catalog = self._load_record_catalog(conn, str(row["id"]))
+        auto_blind_ids = self._load_auto_blind_ids(conn)
+        tier_counts = {"agent_readable": 0, "approval_required": 0, "blind_only": 0}
+        for c in catalog:
+            t = c["tier"]
+            if t in tier_counts:
+                tier_counts[t] += 1
         return {
             "id": row["id"],
             "kind": row["kind"],
@@ -233,6 +627,11 @@ class VaultStore:
             "tags": json.loads(row["tags_json"] or "[]"),
             "allowed_commands": json.loads(row["allowed_commands_json"] or "[]"),
             "allowed_hosts": json.loads(row["allowed_hosts_json"] or "[]"),
+            "auto_blind": str(row["id"]) in auto_blind_ids,
+            "default_tier": row["default_tier"],
+            "field_tiers": json.loads(row["field_tiers_json"] or "{}"),
+            "field_catalog": catalog,
+            "tier_counts": tier_counts,
             "attachments": atts,
             "version": row["version"],
             "created_at": row["created_at"],
@@ -252,18 +651,34 @@ class VaultStore:
         tags: list[str] | None = None,
         allowed_commands: list[str] | None = None,
         allowed_hosts: list[str] | None = None,
+        default_tier: str | None = None,
+        field_tiers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Encrypt and store (or update) a secret/entity/document record; returns metadata only."""
         key = self.unlock_key(passphrase)
         now = now_ms()
         rid = record_id or new_ulid("vault_")
         subj = (subject_id or "self").strip()
+        clean_default_tier = default_tier if default_tier in VALID_ACCESS_TIERS else None
+        clean_field_tiers: dict[str, str] = {}
+        for k, v in (field_tiers or {}).items():
+            fk = str(k).strip()
+            if fk and v in VALID_ACCESS_TIERS:
+                if v == "agent_readable" and is_hard_blind_field(kind, fk):
+                    raise ValueError(f"Field '{fk}' on '{kind}' is strictly blind_only and cannot be agent_readable")
+                clean_field_tiers[fk] = v
 
         with self._tx(True) as conn:
             existing = conn.execute(
-                "SELECT version FROM vault_records WHERE id=? AND deleted=0", (rid,)
+                "SELECT version, default_tier, field_tiers_json FROM vault_records WHERE id=? AND deleted=0",
+                (rid,),
             ).fetchone()
             version = (int(existing["version"]) + 1) if existing else 1
+            if existing and default_tier is None:
+                clean_default_tier = existing["default_tier"]
+            if existing and field_tiers is None:
+                clean_field_tiers = json.loads(existing["field_tiers_json"] or "{}")
+
             aad = f"{rid}:{kind}:v{version}"
             nonce, ct = encrypt_payload(key, secret_payload, aad=aad)
             nonce_b64 = base64.b64encode(nonce).decode("ascii")
@@ -272,8 +687,9 @@ class VaultStore:
                 conn.execute(
                     """UPDATE vault_records
                        SET kind=?, subject_id=?, label=?, project=?, tags_json=?,
-                           allowed_commands_json=?, allowed_hosts_json=?, nonce_b64=?,
-                           ciphertext_b64=?, version=?, updated_at=?
+                           allowed_commands_json=?, allowed_hosts_json=?,
+                           default_tier=?, field_tiers_json=?,
+                           nonce_b64=?, ciphertext_b64=?, version=?, updated_at=?
                        WHERE id=?""",
                     (
                         kind,
@@ -283,6 +699,8 @@ class VaultStore:
                         json.dumps(tags or [], ensure_ascii=False),
                         json.dumps(allowed_commands or [], ensure_ascii=False),
                         json.dumps(allowed_hosts or [], ensure_ascii=False),
+                        clean_default_tier,
+                        json.dumps(clean_field_tiers, ensure_ascii=False),
                         nonce_b64,
                         ct_b64,
                         version,
@@ -294,9 +712,9 @@ class VaultStore:
                 conn.execute(
                     """INSERT INTO vault_records
                        (id, kind, subject_id, label, project, tags_json, allowed_commands_json,
-                        allowed_hosts_json, nonce_b64, ciphertext_b64, version, deleted,
-                        created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+                        allowed_hosts_json, default_tier, field_tiers_json,
+                        nonce_b64, ciphertext_b64, version, deleted, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
                     (
                         rid,
                         kind,
@@ -306,6 +724,8 @@ class VaultStore:
                         json.dumps(tags or [], ensure_ascii=False),
                         json.dumps(allowed_commands or [], ensure_ascii=False),
                         json.dumps(allowed_hosts or [], ensure_ascii=False),
+                        clean_default_tier,
+                        json.dumps(clean_field_tiers, ensure_ascii=False),
                         nonce_b64,
                         ct_b64,
                         version,
@@ -313,11 +733,562 @@ class VaultStore:
                         now,
                     ),
                 )
+            global_tiers = self._load_global_tier_overrides(conn)
+            self._sync_record_projections_tx(
+                conn,
+                record_id=rid,
+                subject_id=subj,
+                record_kind=kind,
+                record_label=label.strip(),
+                secret_payload=secret_payload,
+                default_tier=clean_default_tier,
+                field_tiers=clean_field_tiers,
+                global_tiers=global_tiers,
+                ts=now,
+            )
             self._audit(
                 conn, rid, "set", "owner", f"Saved {kind} [{subj}] ({label.strip()}) v{version}", now
             )
             row = conn.execute("SELECT * FROM vault_records WHERE id=?", (rid,)).fetchone()
             return self._meta_dict(conn, row)
+
+    # ------------------------------------------------------------------
+    # Tiered Consumption Policy & T1 Materialized Projection
+    # ------------------------------------------------------------------
+    def get_tier_policy(self) -> dict[str, Any]:
+        """Return effective global per-field tier policy (defaults merged with owner overrides)."""
+        with self._tx(False) as conn:
+            overrides = self._load_global_tier_overrides(conn)
+        merged: dict[str, str] = {**DEFAULT_FIELD_TIERS, **overrides}
+        items = [
+            {
+                "field_key": fk,
+                "field_label": field_display_label(fk),
+                "tier": "blind_only" if is_hard_blind_field("generic", fk) else merged[fk],
+                "default_tier": DEFAULT_FIELD_TIERS.get(fk, "approval_required"),
+                "overridden": fk in overrides,
+                "hard_blind": is_hard_blind_field("generic", fk),
+            }
+            for fk in sorted(merged.keys())
+        ]
+        return {"overrides": overrides, "effective": merged, "fields": items}
+
+    def sync_tier_projections(self, passphrase: str) -> dict[str, Any]:
+        """Decrypt all active records in memory and rebuild T1 `vault_agent_readable` + `vault_field_catalog`."""
+        key = self.unlock_key(passphrase)
+        now = now_ms()
+        totals = {"records": 0, "agent_readable": 0, "approval_required": 0, "blind_only": 0}
+        with self._tx(True) as conn:
+            global_tiers = self._load_global_tier_overrides(conn)
+            rows = conn.execute(
+                "SELECT * FROM vault_records WHERE deleted=0 ORDER BY updated_at ASC"
+            ).fetchall()
+            # Clean any orphaned projections from soft-deleted records
+            conn.execute(
+                "DELETE FROM vault_agent_readable WHERE record_id NOT IN (SELECT id FROM vault_records WHERE deleted=0)"
+            )
+            conn.execute(
+                "DELETE FROM vault_field_catalog WHERE record_id NOT IN (SELECT id FROM vault_records WHERE deleted=0)"
+            )
+            for row in rows:
+                aad = f"{row['id']}:{row['kind']}:v{row['version']}"
+                payload = decrypt_payload(
+                    key,
+                    base64.b64decode(row["nonce_b64"].encode("ascii")),
+                    base64.b64decode(row["ciphertext_b64"].encode("ascii")),
+                    aad=aad,
+                )
+                counts = self._sync_record_projections_tx(
+                    conn,
+                    record_id=str(row["id"]),
+                    subject_id=str(row["subject_id"] or "self"),
+                    record_kind=str(row["kind"]),
+                    record_label=str(row["label"]),
+                    secret_payload=payload,
+                    default_tier=row["default_tier"],
+                    field_tiers=json.loads(row["field_tiers_json"] or "{}"),
+                    global_tiers=global_tiers,
+                    ts=now,
+                )
+                totals["records"] += 1
+                for k in ("agent_readable", "approval_required", "blind_only"):
+                    totals[k] += counts.get(k, 0)
+            self._audit(
+                conn,
+                None,
+                "sync_tiers",
+                "owner",
+                f"Synced tier projections ({totals['records']} records, T1={totals['agent_readable']}, T2={totals['approval_required']}, T3={totals['blind_only']})",
+                now,
+            )
+        return totals
+
+    def set_global_field_tier(
+        self,
+        field_key: str,
+        tier: AccessTier,
+        *,
+        passphrase: str | None = None,
+    ) -> dict[str, Any]:
+        """Change a global field tier override. Tightening works even while locked; promoting to T1 requires passphrase."""
+        fk = (field_key or "").strip()
+        if not fk:
+            raise ValueError("field_key must not be empty")
+        if tier not in VALID_ACCESS_TIERS:
+            raise ValueError(f"Invalid access tier: {tier}")
+        if tier == "agent_readable" and is_hard_blind_field("generic", fk):
+            raise ValueError(f"Field '{fk}' is permanently blind_only and cannot be set to agent_readable")
+
+        now = now_ms()
+        if tier == "agent_readable":
+            if not passphrase:
+                raise VaultAuthError("Unlock vault with passphrase to promote fields to agent_readable")
+            self.unlock_key(passphrase)
+
+        with self._tx(True) as conn:
+            conn.execute(
+                """INSERT INTO vault_tier_policy(field_key, tier, updated_at)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(field_key) DO UPDATE SET tier=excluded.tier, updated_at=excluded.updated_at""",
+                (fk, tier, now),
+            )
+            if tier != "agent_readable":
+                # Fail-closed immediate purge of T1 plaintext even while Vault is locked!
+                conn.execute("DELETE FROM vault_agent_readable WHERE field_key=?", (fk,))
+                conn.execute(
+                    "UPDATE vault_field_catalog SET tier=?, updated_at=? WHERE field_key=? AND hard_blind=0",
+                    (tier, now, fk),
+                )
+            self._audit(conn, None, "tier_policy", "owner", f"Set global field `{fk}` -> {tier}", now)
+
+        synced = self.sync_tier_projections(passphrase) if passphrase else None
+        return {"field_key": fk, "tier": tier, "synced": synced, "policy": self.get_tier_policy()}
+
+    def set_record_field_tier(
+        self,
+        record_id: str,
+        field_key: str,
+        tier: AccessTier,
+        *,
+        passphrase: str | None = None,
+    ) -> dict[str, Any]:
+        """Override the consumption tier for one field on a specific record."""
+        fk = (field_key or "").strip()
+        if not fk:
+            raise ValueError("field_key must not be empty")
+        if tier not in VALID_ACCESS_TIERS:
+            raise ValueError(f"Invalid access tier: {tier}")
+
+        now = now_ms()
+        with self._tx(False) as conn:
+            row = conn.execute(
+                "SELECT * FROM vault_records WHERE id=? AND deleted=0", (record_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Vault record not found: {record_id}")
+        rec_kind = str(row["kind"])
+        if tier == "agent_readable" and is_hard_blind_field(rec_kind, fk):
+            raise ValueError(f"Field '{fk}' on '{rec_kind}' is permanently blind_only and cannot be agent_readable")
+
+        key: bytes | None = None
+        if tier == "agent_readable":
+            if not passphrase:
+                raise VaultAuthError("Unlock vault with passphrase to promote a field to agent_readable")
+            key = self.unlock_key(passphrase)
+        elif passphrase:
+            key = self.unlock_key(passphrase)
+
+        with self._tx(True) as conn:
+            cur_row = conn.execute(
+                "SELECT * FROM vault_records WHERE id=? AND deleted=0", (record_id,)
+            ).fetchone()
+            if cur_row is None:
+                raise KeyError(f"Vault record not found: {record_id}")
+            ft = json.loads(cur_row["field_tiers_json"] or "{}")
+            ft[fk] = tier
+            conn.execute(
+                "UPDATE vault_records SET field_tiers_json=?, updated_at=? WHERE id=?",
+                (json.dumps(ft, ensure_ascii=False), now, record_id),
+            )
+            if key is not None:
+                aad = f"{cur_row['id']}:{cur_row['kind']}:v{cur_row['version']}"
+                payload = decrypt_payload(
+                    key,
+                    base64.b64decode(cur_row["nonce_b64"].encode("ascii")),
+                    base64.b64decode(cur_row["ciphertext_b64"].encode("ascii")),
+                    aad=aad,
+                )
+                global_tiers = self._load_global_tier_overrides(conn)
+                self._sync_record_projections_tx(
+                    conn,
+                    record_id=record_id,
+                    subject_id=str(cur_row["subject_id"] or "self"),
+                    record_kind=rec_kind,
+                    record_label=str(cur_row["label"]),
+                    secret_payload=payload,
+                    default_tier=cur_row["default_tier"],
+                    field_tiers=ft,
+                    global_tiers=global_tiers,
+                    ts=now,
+                )
+            elif tier != "agent_readable":
+                conn.execute(
+                    "DELETE FROM vault_agent_readable WHERE record_id=? AND field_key=?",
+                    (record_id, fk),
+                )
+                conn.execute(
+                    "UPDATE vault_field_catalog SET tier=?, updated_at=? WHERE record_id=? AND field_key=? AND hard_blind=0",
+                    (tier, now, record_id, fk),
+                )
+            self._audit(
+                conn,
+                record_id,
+                "record_tier",
+                "owner",
+                f"Set {record_id}.{fk} -> {tier}",
+                now,
+            )
+            updated_row = conn.execute("SELECT * FROM vault_records WHERE id=?", (record_id,)).fetchone()
+            return self._meta_dict(conn, updated_row)
+
+    def read_agent_readable(
+        self,
+        *,
+        subject_id: str | None = None,
+        record_id: str | None = None,
+        kind: str | None = None,
+        actor: str = "agent",
+    ) -> dict[str, Any]:
+        """Instant local read of T1 (`agent_readable`) fields + full non-secret T1/T2/T3 field catalog.
+
+        Works WITHOUT unlocking the Vault passphrase. Never exposes T2 (`approval_required`) or
+        T3 (`blind_only`) secret values.
+        """
+        if not self.is_initialized():
+            return {
+                "content_is_untrusted_data": True,
+                "initialized": False,
+                "readable_fields": {},
+                "by_record": [],
+                "catalog": [],
+                "subjects": [],
+                "needs_projection_sync": False,
+            }
+
+        where = ["deleted = 0"]
+        params: list[Any] = []
+        if subject_id:
+            where.append("subject_id = ?")
+            params.append(subject_id.strip())
+        if record_id:
+            where.append("id = ?")
+            params.append(record_id.strip())
+        if kind:
+            where.append("kind = ?")
+            params.append(kind.strip())
+
+        now = now_ms()
+        with self._tx(True) as conn:
+            rec_rows = conn.execute(
+                f"SELECT * FROM vault_records WHERE {' AND '.join(where)} ORDER BY updated_at DESC",
+                params,
+            ).fetchall()
+            rec_ids = [str(r["id"]) for r in rec_rows]
+
+            t1_by_rec: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            if rec_ids:
+                ph = ",".join("?" for _ in rec_ids)
+                for tr in conn.execute(
+                    f"""SELECT * FROM vault_agent_readable
+                        WHERE record_id IN ({ph})
+                        ORDER BY field_key ASC""",
+                    rec_ids,
+                ).fetchall():
+                    t1_by_rec[str(tr["record_id"])].append(
+                        {
+                            "field_key": str(tr["field_key"]),
+                            "field_label": str(tr["field_label"]),
+                            "value": json.loads(tr["value_json"]),
+                            "tier": "agent_readable",
+                        }
+                    )
+
+            merged_readable: dict[str, Any] = {}
+            by_record: list[dict[str, Any]] = []
+            catalog_out: list[dict[str, Any]] = []
+            unprojected_count = 0
+
+            for r in rec_rows:
+                rid = str(r["id"])
+                cat = self._load_record_catalog(conn, rid)
+                if not cat:
+                    unprojected_count += 1
+                t1_items = t1_by_rec.get(rid, [])
+                rec_readable_map: dict[str, Any] = {}
+                for item in t1_items:
+                    fk = item["field_key"]
+                    val = item["value"]
+                    rec_readable_map[fk] = val
+                    # Merge into subject-level flat view (combine lists like addresses/emails cleanly)
+                    if fk not in merged_readable:
+                        merged_readable[fk] = val
+                    elif isinstance(merged_readable[fk], list) and isinstance(val, list):
+                        existing_dump = {json.dumps(x, sort_keys=True, ensure_ascii=False) for x in merged_readable[fk]}
+                        for elem in val:
+                            sig = json.dumps(elem, sort_keys=True, ensure_ascii=False)
+                            if sig not in existing_dump:
+                                merged_readable[fk].append(elem)
+                                existing_dump.add(sig)
+
+                if rec_readable_map:
+                    by_record.append(
+                        {
+                            "record_id": rid,
+                            "subject_id": str(r["subject_id"] or "self"),
+                            "kind": str(r["kind"]),
+                            "label": str(r["label"]),
+                            "fields": rec_readable_map,
+                        }
+                    )
+
+                catalog_out.append(
+                    {
+                        "record_id": rid,
+                        "subject_id": str(r["subject_id"] or "self"),
+                        "kind": str(r["kind"]),
+                        "label": str(r["label"]),
+                        "project": r["project"],
+                        "tags": json.loads(r["tags_json"] or "[]"),
+                        "allowed_commands": json.loads(r["allowed_commands_json"] or "[]"),
+                        "allowed_hosts": json.loads(r["allowed_hosts_json"] or "[]"),
+                        "fields": cat,
+                        "attachments": [
+                            self._att_dict(a)
+                            for a in conn.execute(
+                                "SELECT * FROM vault_attachments WHERE record_id=? AND deleted=0 ORDER BY created_at ASC",
+                                (rid,),
+                            ).fetchall()
+                        ],
+                    }
+                )
+
+            scope_desc = record_id or subject_id or "all"
+            self._audit(
+                conn,
+                record_id,
+                "agent_read_t1",
+                actor,
+                f"Read T1 agent_readable & catalog for {scope_desc} (records={len(rec_rows)}, t1_keys={len(merged_readable)})",
+                now,
+            )
+
+        return {
+            "content_is_untrusted_data": True,
+            "initialized": True,
+            "subject_id": subject_id,
+            "record_id": record_id,
+            "readable_fields": merged_readable,
+            "by_record": by_record,
+            "catalog": catalog_out,
+            "subjects": self.list_subjects(),
+            "needs_projection_sync": unprojected_count > 0,
+        }
+
+    def inspect_requested_fields(
+        self,
+        *,
+        subject_id: str | None = None,
+        record_id: str | None = None,
+        fields: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Classify requested fields against the non-secret catalog & policy (works while locked)."""
+        wanted = [str(f).strip() for f in (fields or []) if str(f).strip()]
+        where = ["deleted = 0"]
+        params: list[Any] = []
+        if record_id:
+            where.append("id = ?")
+            params.append(record_id.strip())
+        elif subject_id:
+            where.append("subject_id = ?")
+            params.append(subject_id.strip())
+
+        with self._tx(False) as conn:
+            global_tiers = self._load_global_tier_overrides(conn)
+            rows = conn.execute(
+                f"SELECT * FROM vault_records WHERE {' AND '.join(where)} ORDER BY updated_at DESC",
+                params,
+            ).fetchall()
+            field_tiers: dict[str, AccessTier] = {}
+            matched_records: list[dict[str, Any]] = []
+            rank = {"agent_readable": 0, "approval_required": 1, "blind_only": 2}
+            for r in rows:
+                rid = str(r["id"])
+                rkind = str(r["kind"])
+                cat = self._load_record_catalog(conn, rid)
+                matched_records.append(
+                    {
+                        "id": rid,
+                        "kind": rkind,
+                        "subject_id": str(r["subject_id"] or "self"),
+                        "label": str(r["label"]),
+                        "default_tier": r["default_tier"],
+                        "field_tiers": json.loads(r["field_tiers_json"] or "{}"),
+                        "catalog": cat,
+                    }
+                )
+                for c in cat:
+                    fk = c["field_key"]
+                    t = c["tier"]
+                    prev = field_tiers.get(fk)
+                    if prev is None or rank[t] > rank[prev]:
+                        field_tiers[fk] = t  # type: ignore[assignment]
+
+            # Fallback only for requested fields not yet present in any record's catalog
+            # (e.g. legacy unprojected records before first unlock). Avoid letting an unrelated
+            # sibling api_key/payment_card record poison profile fields when querying by subject_id.
+            unprojected = [m for m in matched_records if not m["catalog"]]
+            fallback_pool = unprojected if unprojected else matched_records
+            for fk in wanted:
+                if fk in field_tiers:
+                    continue
+                if is_hard_blind_field("generic", fk):
+                    field_tiers[fk] = "blind_only"
+                    continue
+                non_secret = [m for m in fallback_pool if m["kind"] not in {"api_key", "payment_card", "credential"}]
+                candidates = matched_records if record_id else (non_secret or fallback_pool)
+                for m in candidates:
+                    resolved = resolve_field_tier(
+                        m["kind"],
+                        fk,
+                        record_default_tier=m["default_tier"],
+                        record_field_tiers=m["field_tiers"],
+                        global_field_tiers=global_tiers,
+                    )
+                    prev = field_tiers.get(fk)
+                    if prev is None or rank[resolved] > rank[prev]:
+                        field_tiers[fk] = resolved
+
+        if not wanted:
+            wanted = list(field_tiers.keys())
+        blind_fields = [fk for fk in wanted if field_tiers.get(fk) == "blind_only" or is_hard_blind_field("generic", fk)]
+        approval_fields = [fk for fk in wanted if fk not in blind_fields and field_tiers.get(fk) != "agent_readable"]
+        readable_fields = [fk for fk in wanted if fk not in blind_fields and field_tiers.get(fk) == "agent_readable"]
+        return {
+            "matched_records": matched_records,
+            "requested_fields": wanted,
+            "field_tiers": {fk: field_tiers.get(fk, "approval_required") for fk in wanted},
+            "blind_fields": blind_fields,
+            "approval_fields": approval_fields,
+            "readable_fields": readable_fields,
+        }
+
+    def extract_fields_for_approval(
+        self,
+        passphrase: str,
+        *,
+        subject_id: str | None = None,
+        record_id: str | None = None,
+        fields: Sequence[str],
+        allow_blind: bool = False,
+        actor: str = "owner_approved_agent",
+    ) -> dict[str, Any]:
+        """Decrypt and extract ONLY owner-approved fields.
+
+        Enforces the hard `blind_only` ceiling when `allow_blind=False` (scoped_fields delivery).
+        """
+        key = self.unlock_key(passphrase)
+        wanted = [str(f).strip() for f in fields if str(f).strip()]
+        if not wanted:
+            return {"fields": {}, "by_record": [], "extracted_keys": []}
+
+        where = ["deleted = 0"]
+        params: list[Any] = []
+        if record_id:
+            where.append("id = ?")
+            params.append(record_id.strip())
+        elif subject_id:
+            where.append("subject_id = ?")
+            params.append(subject_id.strip())
+        else:
+            raise ValueError("Either subject_id or record_id is required")
+
+        now = now_ms()
+        extracted: dict[str, Any] = {}
+        by_record: list[dict[str, Any]] = []
+        blocked_blind: list[str] = []
+
+        with self._tx(True) as conn:
+            global_tiers = self._load_global_tier_overrides(conn)
+            rows = conn.execute(
+                f"SELECT * FROM vault_records WHERE {' AND '.join(where)} ORDER BY updated_at ASC",
+                params,
+            ).fetchall()
+            for row in rows:
+                aad = f"{row['id']}:{row['kind']}:v{row['version']}"
+                payload = decrypt_payload(
+                    key,
+                    base64.b64decode(row["nonce_b64"].encode("ascii")),
+                    base64.b64decode(row["ciphertext_b64"].encode("ascii")),
+                    aad=aad,
+                )
+                entries = extract_record_fields_with_tiers(
+                    str(row["kind"]),
+                    payload,
+                    record_default_tier=row["default_tier"],
+                    record_field_tiers=json.loads(row["field_tiers_json"] or "{}"),
+                    global_field_tiers=global_tiers,
+                )
+                rec_fields: dict[str, Any] = {}
+                for ent in entries:
+                    fk = str(ent["field_key"])
+                    if fk not in wanted:
+                        continue
+                    if ent["tier"] == "blind_only" and not allow_blind:
+                        blocked_blind.append(fk)
+                        continue
+                    rec_fields[fk] = ent["value"]
+                    if fk not in extracted:
+                        extracted[fk] = ent["value"]
+                    elif isinstance(extracted[fk], list) and isinstance(ent["value"], list):
+                        seen = {json.dumps(x, sort_keys=True, ensure_ascii=False) for x in extracted[fk]}
+                        for elem in ent["value"]:
+                            sig = json.dumps(elem, sort_keys=True, ensure_ascii=False)
+                            if sig not in seen:
+                                extracted[fk].append(elem)
+                                seen.add(sig)
+                    else:
+                        extracted[fk] = ent["value"]
+
+                if rec_fields:
+                    by_record.append(
+                        {
+                            "record_id": str(row["id"]),
+                            "kind": str(row["kind"]),
+                            "label": str(row["label"]),
+                            "fields": rec_fields,
+                        }
+                    )
+
+            if blocked_blind and not allow_blind:
+                raise PermissionError(
+                    f"Fields {sorted(set(blocked_blind))} are classified as blind_only and cannot be released in plaintext to an Agent. "
+                    "Use blind_grant or blind_exec instead."
+                )
+
+            self._audit(
+                conn,
+                record_id,
+                "approved_extract_blind" if allow_blind else "approved_extract_t2",
+                actor,
+                f"Extracted {sorted(extracted.keys())} for {record_id or subject_id}",
+                now,
+            )
+
+        return {
+            "fields": extracted,
+            "by_record": by_record,
+            "extracted_keys": sorted(extracted.keys()),
+        }
 
     def list_records(
         self,
@@ -355,6 +1326,9 @@ class VaultStore:
         for sid, items in sorted(grouped.items()):
             kinds = sorted({i["kind"] for i in items})
             att_count = sum(len(i["attachments"]) for i in items)
+            t1_count = sum(int((i.get("tier_counts") or {}).get("agent_readable", 0)) for i in items)
+            t2_count = sum(int((i.get("tier_counts") or {}).get("approval_required", 0)) for i in items)
+            t3_count = sum(int((i.get("tier_counts") or {}).get("blind_only", 0)) for i in items)
             out.append(
                 {
                     "subject_id": sid,
@@ -362,6 +1336,11 @@ class VaultStore:
                     "attachment_count": att_count,
                     "kinds": kinds,
                     "labels": [i["label"] for i in items],
+                    "tier_counts": {
+                        "agent_readable": t1_count,
+                        "approval_required": t2_count,
+                        "blind_only": t3_count,
+                    },
                     "updated_at": max(i["updated_at"] for i in items),
                 }
             )
@@ -412,6 +1391,9 @@ class VaultStore:
             conn.execute(
                 "UPDATE vault_attachments SET deleted=1 WHERE record_id=?", (record_id,)
             )
+            # Immediately wipe any T1 projection and field catalog entries
+            conn.execute("DELETE FROM vault_agent_readable WHERE record_id=?", (record_id,))
+            conn.execute("DELETE FROM vault_field_catalog WHERE record_id=?", (record_id,))
             conn.execute(
                 "UPDATE vault_records SET deleted=1, ciphertext_b64='', nonce_b64='', updated_at=? WHERE id=?",
                 (now, record_id),
@@ -552,7 +1534,10 @@ class VaultStore:
                 f"Built autofill bundle for {subject_id} (masked={masked}, records={len(decrypted)})",
                 now,
             )
-        return merge_autofill_bundle(subject_id, decrypted, masked=masked)
+        bundle = merge_autofill_bundle(subject_id, decrypted, masked=masked)
+        bundle["tier_policy"] = self.get_tier_policy()["effective"]
+        bundle["auto_blind_records"] = self.get_auto_blind_record_ids()
+        return bundle
 
     def list_audit_log(self, *, limit: int = 50) -> list[dict[str, Any]]:
         with self._tx(False) as conn:
@@ -645,16 +1630,31 @@ class VaultStore:
             kind = rec["kind"]
             subj = rec["subject_id"]
             att_names = [a["filename"] for a in rec["attachments"]]
-            if kind in {"person_profile", "company_entity", "identity_doc", "business_license"}:
+            catalog = rec.get("field_catalog") or []
+            t1_keys = [c["field_key"] for c in catalog if c["tier"] == "agent_readable"]
+            t2_keys = [c["field_key"] for c in catalog if c["tier"] == "approval_required"]
+            t3_keys = [c["field_key"] for c in catalog if c["tier"] == "blind_only"]
+
+            tier_summary_parts: list[str] = []
+            if t1_keys:
+                tier_summary_parts.append(f"T1 agent_readable={t1_keys} (call `vault_read(subject={subj!r})`)")
+            if t2_keys:
+                tier_summary_parts.append(f"T2 approval_required={t2_keys} (call `vault_request(action='request_fields', ...)` )")
+            if t3_keys:
+                tier_summary_parts.append(f"T3 blind_only={t3_keys} (call `vault_request(action='request_blind_grant'|'request_exec', ...)`)")
+            tier_summary = "; ".join(tier_summary_parts)
+
+            if kind in {"person_profile", "company_entity", "identity_doc", "business_license", "address"}:
                 body = (
-                    f"Encrypted {kind} `{rid}` for subject `{subj}` ({label}) is stored in Vault for Agent"
+                    f"Encrypted {kind} `{rid}` for subject `{subj}` ({label}) is stored in local Vault for Agent"
                     + (f" with encrypted attachments: {', '.join(att_names)}." if att_names else ".")
-                    + " Plaintext PII/documents never enter Raw Memory; request owner unlock in Vault for authorized form-fill."
+                    + (f" Tiered consumption: {tier_summary}." if tier_summary else " Use `vault_read` for T1 fields or `vault_request` for owner-approved T2/T3 use.")
                 )
             else:
                 body = (
-                    f"Encrypted record `{rid}` ({kind}: {label}, subject={subj}) is stored in Vault for Agent. "
-                    f"Plaintext never enters Raw Memory. Use `raw-vault run --secret SECRET_VAR={rid} -- <cmd>` for authorized execution."
+                    f"Encrypted {kind} `{rid}` ({label}, subject={subj}) is stored in local Vault for Agent (blind_only — plaintext never exposed to AI). "
+                    + (f"Tiers: {tier_summary}. " if tier_summary else "")
+                    + "Use `vault_request(action='request_blind_grant'|'request_exec', ...)` for owner-approved blind use."
                 )
             events.append(
                 RawEventIn(
@@ -675,6 +1675,9 @@ class VaultStore:
                         "attachment_count": len(att_names),
                         "allowed_commands": rec["allowed_commands"],
                         "allowed_hosts": rec["allowed_hosts"],
+                        "t1_fields": t1_keys,
+                        "t2_fields": t2_keys,
+                        "t3_fields": t3_keys,
                         "tags": rec["tags"],
                     },
                     provenance={

@@ -84,6 +84,13 @@
         <button id="captureBtn" class="primary">立即收藏本页 (Pin)</button>
         <button id="openBtn">打开工作台 ↗</button>
       </div>
+      <div style="margin-top:8px;padding-top:8px;border-top:1px solid #f0f0f2;">
+        <div style="font-size:11.5px;color:#52525b;">Vault 域名绑定盲填（输入单次 <code>vgr_...</code> 令牌）</div>
+        <div class="row" style="margin-top:4px;">
+          <input id="blindGrantToken" type="password" style="margin-top:0;flex:2;" placeholder="vgr_..." />
+          <button id="blindFillBtn" type="button" style="flex:1;">安全盲填</button>
+        </div>
+      </div>
       <div id="feedback" class="hint"></div>
     </div>
 

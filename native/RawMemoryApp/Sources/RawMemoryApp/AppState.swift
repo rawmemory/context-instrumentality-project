@@ -23,6 +23,7 @@ final class AppState: ObservableObject {
     @Published var busyPluginIds: Set<String> = []
 
     let engine: EngineManager
+    let vaultApprovals: VaultApprovalCoordinator
     private(set) var calendarSensor: NativeCalendarSensor!
     private var focusSensor: NativeFocusSensor?
     private var refreshTimer: Timer?
@@ -46,6 +47,7 @@ final class AppState: ObservableObject {
     init() {
         let eng = EngineManager()
         self.engine = eng
+        self.vaultApprovals = VaultApprovalCoordinator(engine: eng)
         self.calendarSensor = NativeCalendarSensor(
             engine: eng,
             isPaused: { [weak self] in self?.isPrivacyPaused ?? false }
@@ -102,8 +104,9 @@ final class AppState: ObservableObject {
                     ? "Raw Memory 应用托管引擎在线 · 127.0.0.1:\(engine.port)"
                     : "本地引擎在线 · 127.0.0.1:\(engine.port)"
                 await self.applyPulseRefresh()
+                self.vaultApprovals.start()
             } else {
-                self.statusNote = "未找到本地 runtime，请先执行 raw-collectors service install"
+                self.statusNote = "未找到本地 runtime，请前往 rawmemory.app/beta 运行一键安装命令"
             }
         }
 
@@ -172,6 +175,7 @@ final class AppState: ObservableObject {
         if nowAsleep {
             pendingWakeTask?.cancel()
             pendingWakeTask = nil
+            vaultApprovals.setSleeping(true)
             if !wasAsleep {
                 scheduleRefreshTimer()
             }
@@ -179,6 +183,7 @@ final class AppState: ObservableObject {
         }
 
         if wasAsleep && !nowAsleep {
+            vaultApprovals.setSleeping(false)
             scheduleRefreshTimer()
             pendingWakeTask?.cancel()
             pendingWakeTask = Task { @MainActor [weak self] in
@@ -257,6 +262,7 @@ final class AppState: ObservableObject {
             }
             workspaceObservers.removeAll()
         }
+        vaultApprovals.stop()
         focusSensor?.stop()
         engine.stopOwnedProcesses()
     }

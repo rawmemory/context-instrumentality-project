@@ -19,6 +19,29 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("bearer_jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b")),
 ]
 
+# Broader structural detectors for outbound evidence redaction & Wiki-First lint hygiene.
+# Strictly generic structural patterns — zero personal literals.
+OUTBOUND_SENSITIVE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    *SECRET_PATTERNS,
+    ("bce_key", re.compile(r"\bbce-v3/[A-Za-z0-9/_-]{12,}")),
+    (
+        "labeled_api_key",
+        re.compile(
+            r"(?:(?:api[\s_-]?key|secret|access_token)\s*[:=：]\s*[A-Za-z0-9+/=_-]{20,}|"
+            r"[A-Za-z0-9+/=_-]{28,}\s*(?:这是我的|是我的).{0,20}(?:api[\s_-]?key|token|secret))",
+            re.I,
+        ),
+    ),
+    ("unlock_passcode", re.compile(r"解锁口令\s*[:：]\s*`?[A-Za-z0-9_-]{6,}", re.I)),
+    ("cn_uscc", re.compile(r"\b9[1239][0-9A-HJ-NPQRTUWXY]{16}\b")),
+    (
+        "private_ip",
+        re.compile(r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b"),
+    ),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("cn_mobile", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")),
+]
+
 SENSITIVE_DOMAINS: tuple[str, ...] = (
     "mail.google.com",
     "outlook.live.com",
@@ -139,6 +162,34 @@ def detect_secrets(text: str) -> list[str]:
         if pattern.search(text):
             found.append(tag)
     return found
+
+
+def detect_outbound_sensitive(text: str) -> list[str]:
+    """Detect broader sensitive patterns (keys, private IPs, emails, phones, USCC, passcodes)."""
+    if not text:
+        return []
+    found: list[str] = []
+    for tag, pattern in OUTBOUND_SENSITIVE_PATTERNS:
+        if pattern.search(text):
+            found.append(tag)
+    return found
+
+
+def redact_sensitive_text(text: str) -> tuple[str, list[str]]:
+    """Redact structural secrets & PII spans in outbound evidence text.
+
+    Returns `(redacted_text, matched_tags)` while preserving surrounding semantic context.
+    """
+    if not text:
+        return text, []
+    out = text
+    matched: list[str] = []
+    for tag, pattern in OUTBOUND_SENSITIVE_PATTERNS:
+        new_out, count = pattern.subn(f"[REDACTED:{tag}]", out)
+        if count:
+            matched.append(tag)
+            out = new_out
+    return out, matched
 
 
 def extract_domain(event: dict[str, Any]) -> str | None:

@@ -1,3 +1,166 @@
+// ==================== Main Feed Periodic Memory Diff Card (Opt-out · REC-117) ====================
+const FEED_DIFF_STATE = {
+  loaded: false,
+  loading: false,
+  batches: [],
+  expandedEvidence: {},
+  collapsedBatches: {},
+};
+
+async function loadFeedMemoryDiffs(force) {
+  if (FEED_DIFF_STATE.loading) return;
+  if (FEED_DIFF_STATE.loaded && !force) return;
+  FEED_DIFF_STATE.loading = true;
+  try {
+    const res = await fetch("/api/v1/feed/memory-diffs?limit_batches=5&include_reverted=false");
+    if (!res.ok) return;
+    const data = await res.json();
+    FEED_DIFF_STATE.batches = Array.isArray(data.batches) ? data.batches : [];
+    FEED_DIFF_STATE.loaded = true;
+    renderFeedDiffSlot();
+  } catch (_) {
+    // Non-blocking: main feed stays usable even if periodic diff list is unavailable.
+  } finally {
+    FEED_DIFF_STATE.loading = false;
+  }
+}
+
+async function submitFeedDiffAnnotation(diffId) {
+  const domKey = safeDomId(diffId);
+  const input = document.getElementById("fd_note_" + domKey);
+  const note = input ? input.value.trim() : "";
+  if (!note) {
+    showToast("请输入一句自然语言批注");
+    return;
+  }
+  try {
+    const res = await fetch(`/api/v1/feed/memory-diffs/${encodeURIComponent(diffId)}/annotate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ annotation: note }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "批注保存失败");
+    showToast("已保存批注 · 下次 AutoDream 将自动吸收调整");
+    await loadFeedMemoryDiffs(true);
+  } catch (err) {
+    showToast("批注失败：" + String(err.message || err));
+  }
+}
+
+async function revertFeedDiff(diffId) {
+  try {
+    const res = await fetch(`/api/v1/feed/memory-diffs/${encodeURIComponent(diffId)}/revert`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "撤销失败");
+    showToast(data.action_taken === "restored_decayed_memory" ? "已一键恢复该记忆" : "已一键撤销该变更");
+    await Promise.all([loadFeedMemoryDiffs(true), refreshTimelineAndOverview()]);
+  } catch (err) {
+    showToast("撤销失败：" + String(err.message || err));
+  }
+}
+
+function renderFeedMemoryDiffsHtml() {
+  const batches = FEED_DIFF_STATE.batches || [];
+  if (!batches.length) return "";
+
+  const typeMeta = {
+    added: { label: "新增", cls: "fd-tag-add" },
+    updated: { label: "更新", cls: "fd-tag-upd" },
+    decayed: { label: "30天未用已降权", cls: "fd-tag-dec" },
+    retracted: { label: "已撤回", cls: "fd-tag-ret" },
+  };
+
+  return batches.slice(0, 3).map((batch) => {
+    const rk = String(batch.dream_run_key || "");
+    const collapsed = !!FEED_DIFF_STATE.collapsedBatches[rk];
+    const tsLabel = batch.created_at ? new Date(batch.created_at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+    const rowsHtml = (batch.items || []).map((it) => {
+      const domKey = safeDomId(it.id);
+      const tm = typeMeta[it.change_type] || { label: it.change_type || "变更", cls: "fd-tag-upd" };
+      const showEv = !!FEED_DIFF_STATE.expandedEvidence[it.id];
+      const previews = Array.isArray(it.evidence_previews) ? it.evidence_previews : [];
+      const revertLabel = it.change_type === "decayed" ? "恢复生效" : "撤销";
+      const annotatedBanner = it.user_annotation
+        ? `<div class="fd-annotated">你的批注：${esc(it.user_annotation)}</div>`
+        : "";
+      const evHtml = showEv && previews.length
+        ? `<div class="fd-ev-box">${previews.map((p) => `<div class="fd-ev-row"><span class="fd-ev-src">${esc(p.source || "")}</span><span>${esc(p.snippet || "")}</span></div>`).join("")}</div>`
+        : "";
+      return `
+        <div class="fd-item" data-diff-id="${esc(it.id)}">
+          <div class="fd-item-top">
+            <span class="fd-tag ${tm.cls}">${tm.label}</span>
+            <strong class="fd-item-title">${esc(it.title || "")}</strong>
+            ${previews.length ? `<button type="button" class="fd-link-btn" data-fd-action="toggle-ev" data-diff-id="${esc(it.id)}">${showEv ? "收起证据" : `查看证据 (${previews.length})`}</button>` : ""}
+          </div>
+          ${it.summary ? `<div class="fd-item-sum">${esc(it.summary)}</div>` : ""}
+          ${annotatedBanner}
+          ${evHtml}
+          <div class="fd-act-row">
+            <input id="fd_note_${domKey}" class="fd-note-input" type="text" data-fd-input="${esc(it.id)}" value="${esc(it.user_annotation || "")}" placeholder="顺手留一句批注（如：这是单项目需求 / 改一下口径…），划过即默认生效" />
+            <button type="button" class="fd-btn" data-fd-action="annotate" data-diff-id="${esc(it.id)}">保存批注</button>
+            <button type="button" class="fd-btn fd-btn-ghost" data-fd-action="revert" data-diff-id="${esc(it.id)}">${revertLabel}</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    return `
+      <section class="feed-diff-card">
+        <div class="fd-head">
+          <div>
+            <div class="fd-title">周期记忆更新 · ${(batch.items || []).length} 条变化${tsLabel ? ` <span class="fd-ts">${esc(tsLabel)}</span>` : ""}</div>
+            <div class="fd-sub">已自动生效（划过即可，无需审批）；若某条写歪了，直接留一句大白话批注或一键撤销。</div>
+          </div>
+          <button type="button" class="fd-link-btn" data-fd-action="toggle-batch" data-batch-key="${esc(rk)}">${collapsed ? "展开" : "收起"}</button>
+        </div>
+        ${collapsed ? "" : `<div class="fd-list">${rowsHtml}</div>`}
+      </section>
+    `;
+  }).join("");
+}
+
+function bindFeedDiffEvents(host) {
+  if (!host || host.dataset.fdBound === "1") return;
+  host.dataset.fdBound = "1";
+  host.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-fd-action]");
+    if (!btn) return;
+    const action = btn.getAttribute("data-fd-action");
+    const diffId = btn.getAttribute("data-diff-id") || "";
+    if (action === "annotate" && diffId) {
+      submitFeedDiffAnnotation(diffId);
+    } else if (action === "revert" && diffId) {
+      revertFeedDiff(diffId);
+    } else if (action === "toggle-ev" && diffId) {
+      FEED_DIFF_STATE.expandedEvidence[diffId] = !FEED_DIFF_STATE.expandedEvidence[diffId];
+      renderFeedDiffSlot();
+    } else if (action === "toggle-batch") {
+      const rk = btn.getAttribute("data-batch-key") || "";
+      FEED_DIFF_STATE.collapsedBatches[rk] = !FEED_DIFF_STATE.collapsedBatches[rk];
+      renderFeedDiffSlot();
+    }
+  });
+  host.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target && e.target.hasAttribute("data-fd-input")) {
+      e.preventDefault();
+      submitFeedDiffAnnotation(e.target.getAttribute("data-fd-input") || "");
+    }
+  });
+}
+
+function renderFeedDiffSlot() {
+  const host = document.getElementById("feed-diff-host");
+  if (!host) return;
+  host.innerHTML = renderFeedMemoryDiffsHtml();
+  bindFeedDiffEvents(host);
+}
+
 // ==================== Default View: Today Memory Artifact Timeline ====================
 const MEMORY_TYPE_CATALOG = [
   { key: "decision", label: "决策", tone: "indigo", color: "var(--accent)", desc: "带取代链与明确结论的拍板" },
@@ -724,6 +887,8 @@ function renderToday() {
 
     ${quickComposeHtml}
 
+    <div id="feed-diff-host">${renderFeedMemoryDiffsHtml()}</div>
+
     <div class="kind-ribbon">
       ${typeFilters.map(f => `
         <button class="kind-flt ${STATE.timelineKind === f.key ? "on" : ""}" onclick="setTimelineKind('${f.key}')">
@@ -755,5 +920,10 @@ function renderToday() {
       <div class="list"><div class="empty"><strong>当前筛选条件下暂无该类型 Memory</strong>你可以点击右上角「+ 记一条记忆」或切换到其他类型 / 时间范围查看。</div></div>
     `}
   `;
+  const fdHost = document.getElementById("feed-diff-host");
+  bindFeedDiffEvents(fdHost);
+  if (!FEED_DIFF_STATE.loaded) {
+    loadFeedMemoryDiffs(false);
+  }
 }
 

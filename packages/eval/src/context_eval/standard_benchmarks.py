@@ -58,6 +58,80 @@ def default_manifest_path() -> Path:
     return Path("benchmarks/manifest.json")
 
 
+def iter_json_array(path: Path, *, limit: int | None = None):
+    """Stream top-level objects from a JSON array file without loading gigabytes into RAM.
+
+    Essential for `longmemeval_m_cleaned.json` (~2.7 GB): yields one question dict at a time
+    using <32 MB buffer memory instead of allocating 10+ GB via `json.loads(read_text())`.
+    """
+    p = Path(path).expanduser()
+    # Fast path for small files (< 64 MB)
+    if p.stat().st_size < 64 * 1024 * 1024:
+        items = json.loads(p.read_text(encoding="utf-8"))
+        if limit is not None:
+            items = items[:limit]
+        yield from items
+        return
+
+    decoder = json.JSONDecoder()
+    buf = ""
+    pos = 0
+    yielded = 0
+    started = False
+    chunk_size = 8 * 1024 * 1024
+
+    with p.open("r", encoding="utf-8") as fh:
+        eof = False
+        while True:
+            if limit is not None and yielded >= limit:
+                return
+            if not eof and len(buf) - pos < chunk_size // 2:
+                if pos > 0:
+                    buf = buf[pos:]
+                    pos = 0
+                chunk = fh.read(chunk_size)
+                if chunk:
+                    buf += chunk
+                else:
+                    eof = True
+            n = len(buf)
+            while pos < n and buf[pos] in " \t\r\n":
+                pos += 1
+            if not started:
+                if pos < n and buf[pos] == "[":
+                    started = True
+                    pos += 1
+                    continue
+                if eof:
+                    return
+                continue
+            while pos < n and buf[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= n:
+                if eof:
+                    return
+                continue
+            if buf[pos] == "]":
+                return
+            try:
+                obj, next_pos = decoder.raw_decode(buf, pos)
+            except json.JSONDecodeError:
+                if eof:
+                    raise
+                if pos > 0:
+                    buf = buf[pos:]
+                    pos = 0
+                more = fh.read(chunk_size)
+                if not more:
+                    eof = True
+                else:
+                    buf += more
+                continue
+            pos = next_pos
+            yielded += 1
+            yield obj
+
+
 def load_manifest(manifest_path: Path | None = None) -> dict[str, Any]:
     path = manifest_path or default_manifest_path()
     return json.loads(path.read_text(encoding="utf-8"))
@@ -330,13 +404,14 @@ def _retrieve_locomo_ranked(
     best_snippet: dict[str, str] = {}
     rrf_order: list[str] = []
 
-    from context_hub.graph import analyze_query_structure
+    from context_hub.graph import analyze_query_structure, diversify_by_group
 
     q_plan = analyze_query_structure(question)
     mem_ev_map: dict[str, list[str]] = {}
     mem_body_map: dict[str, str] = {}
+    is_curated_mode = mode in ("curated", "oracle_curated", "self_curated")
 
-    if mode == "curated":
+    if is_curated_mode:
         res = store.search_context(
             question,
             limit=cand_limit,
@@ -354,6 +429,8 @@ def _retrieve_locomo_ranked(
         scores: dict[str, float] = {}
         obs_by_dia: dict[str, str] = {}
         rrf_k = 15.0
+        l3_w = (1.05 if use_reranker else 0.95) if mode == "self_curated" else (1.45 if use_reranker else 1.25)
+        l1_w = 1.20 if mode == "self_curated" else 1.0
 
         for rank, mem in enumerate(res.get("memories") or []):
             mid = str(mem["id"])
@@ -363,7 +440,7 @@ def _retrieve_locomo_ranked(
             for eid in ev_ids:
                 dia = raw_to_dia.get(eid)
                 if dia:
-                    scores[dia] = scores.get(dia, 0.0) + (1.45 if use_reranker else 1.25) / (
+                    scores[dia] = scores.get(dia, 0.0) + l3_w / (
                         rrf_k + rank + 1
                     )
                     if dia not in best_snippet:
@@ -374,7 +451,7 @@ def _retrieve_locomo_ranked(
         for rank, hit in enumerate(res.get("raw_matches") or []):
             dia = raw_to_dia.get(hit["id"])
             if dia:
-                scores[dia] = scores.get(dia, 0.0) + 1.0 / (rrf_k + rank + 1)
+                scores[dia] = scores.get(dia, 0.0) + l1_w / (rrf_k + rank + 1)
                 if dia not in best_snippet:
                     best_snippet[dia] = hit.get("snippet") or dia_to_text.get(dia, "")
 
@@ -549,7 +626,27 @@ def _retrieve_locomo_ranked(
                     high_ce_weight=0.80,
                     low_ce_weight=0.45,
                 )
+                if q_plan.is_multi_hop or q_plan.is_open_inference:
+                    group_of = {d: d.split(":", 1)[0] for d, _ in blended}
+                    blended = diversify_by_group(
+                        blended,
+                        group_of,
+                        decay_second=0.84,
+                        decay_rest=0.66,
+                        top_k=max(top_k, 24),
+                    )
                 rrf_order = [d for d, _ in blended]
+    elif (q_plan.is_multi_hop or q_plan.is_open_inference) and len(rrf_order) > 2:
+        scored_fallback = [(d, 1.0 / (15.0 + idx + 1)) for idx, d in enumerate(rrf_order[:36])]
+        group_of = {d: d.split(":", 1)[0] for d, _ in scored_fallback}
+        div = diversify_by_group(
+            scored_fallback,
+            group_of,
+            decay_second=0.84,
+            decay_rest=0.66,
+            top_k=max(top_k, 24),
+        )
+        rrf_order = [d for d, _ in div]
 
     for dia in rrf_order[:top_k]:
         _push_dia(dia, best_snippet.get(dia))
@@ -661,7 +758,25 @@ def evaluate_locomo(
             )
 
         memories_payload: list[dict[str, Any]] = []
-        if mode == "curated":
+        is_oracle_curated = mode in ("curated", "oracle_curated")
+        is_self_curated = mode == "self_curated"
+        has_l3 = is_oracle_curated or is_self_curated
+        if is_self_curated:
+            from .self_curator import build_self_curated_locomo_artifacts
+
+            self_sums, memories_payload, _ = build_self_curated_locomo_artifacts(
+                sample,
+                conv_idx=conv_idx,
+                dia_to_raw=dia_to_raw,
+                parse_datetime_fn=_parse_locomo_datetime_ms,
+                use_llm=False,
+                cache_dir=DEFAULT_BENCH_CACHE / "self_curated",
+            )
+            for spay, snum in zip(sessions_payload, session_nums, strict=False):
+                if snum in self_sums:
+                    spay["summary"] = self_sums[snum]
+                    spay["status"] = "curated"
+        elif is_oracle_curated:
             obs_root = sample.get("observation") or {}
             for snum in session_nums:
                 sess_obs = obs_root.get(f"session_{snum}_observation") or {}
@@ -695,15 +810,15 @@ def evaluate_locomo(
         try:
             store.ingest_sessions_bulk(
                 sessions_payload,
-                memories=memories_payload if mode == "curated" else None,
+                memories=memories_payload if has_l3 else None,
                 project=f"locomo-{sample.get('sample_id', conv_idx)}",
             )
             store.index_entity_graph(
-                kinds=("raw", "memory") if mode == "curated" else ("raw",),
+                kinds=("raw", "memory") if has_l3 else ("raw",),
             )
             if use_semantic:
                 store.index_semantic(
-                    kinds=("raw", "episode", "memory") if mode == "curated" else ("raw",),
+                    kinds=("raw", "episode", "memory") if has_l3 else ("raw",),
                     model_name=embed_model,
                     embed_cache=embed_cache,
                     contextualize_turns=use_reranker,
@@ -885,9 +1000,7 @@ def evaluate_longmemeval(
       - Separate abstention (`_abs`) tracking so positive-evidence scores stay clean.
     """
     t_wall0 = time.perf_counter()
-    data = json.loads(Path(dataset_path).expanduser().read_text(encoding="utf-8"))
-    if limit_questions is not None:
-        data = data[:limit_questions]
+    data = iter_json_array(dataset_path, limit=limit_questions)
 
     embed_cache = None
     if use_semantic:
@@ -903,9 +1016,11 @@ def evaluate_longmemeval(
     failures: list[BenchmarkFailureSample] = []
     e2e_reader_rows: list[dict[str, Any]] = []
     e2e_gold_map: dict[str, dict[str, Any]] = {}
+    total_q = 0
 
     try:
       for item in data:
+        total_q += 1
         qid = str(item["question_id"])
         qtype = str(item["question_type"])
         is_abs = qid.endswith("_abs")
@@ -982,10 +1097,11 @@ def evaluate_longmemeval(
                 )
 
             t0 = time.perf_counter()
+            is_large_haystack = len(sessions_payload) > 120
             searched = store.search_context(
                 question,
                 reference_time_ms=q_date_ms,
-                limit=max(top_k * 2, 24),
+                limit=max(top_k * 2, 36 if is_large_haystack else 24),
                 agent=True,
                 max_tokens=32_000,
                 use_semantic=use_semantic,
@@ -1040,7 +1156,11 @@ def evaluate_longmemeval(
                 )
 
                 active_model = embed_model or DEFAULT_EMBED_MODEL
-                from context_hub.temporal import TemporalWindow, temporal_proximity_score
+                from context_hub.temporal import (
+                    TemporalWindow,
+                    extract_event_timestamps_ms,
+                    temporal_proximity_score,
+                )
 
                 tw_obj = (
                     TemporalWindow(
@@ -1057,7 +1177,7 @@ def evaluate_longmemeval(
                     sid: _parse_longmemeval_datetime_ms(sdate, idx)
                     for idx, (sid, sdate) in enumerate(zip(sess_ids, sess_dates, strict=False))
                 }
-                cand_sess_n = 10 if use_reranker else 8
+                cand_sess_n = (14 if is_large_haystack else 10) if use_reranker else 8
                 cand_rids: list[str] = []
                 seen_r: set[str] = set()
                 cand_sids_list = list(ranked_sessions[:cand_sess_n])
@@ -1097,6 +1217,12 @@ def evaluate_longmemeval(
                             sid_t = raw_to_sess.get(rid, "")
                             t_ms_t = sess_date_ms_map.get(sid_t, 0)
                             prox_t = temporal_proximity_score(t_ms_t, t_ms_t, tw_obj)
+                            # Bi-temporal: check resolved event timestamps mentioned inside the turn
+                            ev_times = extract_event_timestamps_ms(
+                                raw_to_meta.get(rid, ("user", "", "", ""))[2], t_ms_t
+                            )
+                            for ev_ms in ev_times:
+                                prox_t = max(prox_t, temporal_proximity_score(ev_ms, ev_ms, tw_obj))
                             if prox_t > 0.15:
                                 tw_turn_scored.append((rid, 0.55 * sc + 0.45 * prox_t))
                         tw_turn_scored.sort(key=lambda kv: kv[1], reverse=True)
@@ -1352,7 +1478,7 @@ def evaluate_longmemeval(
         engine_label=engine_label,
         dataset_path=str(dataset_path),
         evaluated_at_ms=now_ms(),
-        total_questions=len(data),
+        total_questions=total_q,
         scored_questions=len(pos_rows),
         abstention_questions=len(abs_rows),
         overall=_mean_metrics(pos_rows),
