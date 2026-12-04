@@ -242,10 +242,10 @@ fetch_asset() {
   fi
 
   log "Downloading ${filename}..."
-  if ! curl --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 180 -o "$dst" "${BASE_URL}/${filename}"; then
+  if ! curl --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 2048 --max-time 120 -o "$dst" "${BASE_URL}/${filename}"; then
     if [ -n "${FALLBACK_BASE_URL:-}" ] && [ "$FALLBACK_BASE_URL" != "$BASE_URL" ]; then
       warn "Primary download failed for ${filename}; retrying via GitHub Release mirror..."
-      if ! curl --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 180 -o "$dst" "${FALLBACK_BASE_URL}/${filename}"; then
+      if ! curl --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 2048 --max-time 120 -o "$dst" "${FALLBACK_BASE_URL}/${filename}"; then
         if [ "$required" -eq 1 ]; then
           fail "Failed to download required asset: ${filename}"
         fi
@@ -258,8 +258,8 @@ fetch_asset() {
       return 1
     fi
   fi
-  if curl --http1.1 -fsL --retry 2 --connect-timeout 10 -o "$sha_dst" "${BASE_URL}/${filename}.sha256" 2>/dev/null \
-    || curl --http1.1 -fsL --retry 2 --connect-timeout 10 -o "$sha_dst" "${FALLBACK_BASE_URL}/${filename}.sha256" 2>/dev/null; then
+  if curl --http1.1 -fsL --retry 2 --connect-timeout 10 --max-time 20 -o "$sha_dst" "${BASE_URL}/${filename}.sha256" 2>/dev/null \
+    || curl --http1.1 -fsL --retry 2 --connect-timeout 10 --max-time 20 -o "$sha_dst" "${FALLBACK_BASE_URL}/${filename}.sha256" 2>/dev/null; then
     verify_sha256_if_available "$dst" "$sha_dst"
   fi
   printf '%s\n' "$dst"
