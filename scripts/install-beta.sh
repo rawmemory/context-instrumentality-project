@@ -9,8 +9,8 @@
 set -euo pipefail
 
 RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-v0.5.0-beta.1}"
-BASE_URL="${RAWMEMORY_BASE_URL:-https://rawmemory.app/install-assets}"
-FALLBACK_BASE_URL="${RAWMEMORY_FALLBACK_BASE_URL:-https://github.com/rawmemory/context-instrumentality-project/releases/download/${RELEASE_TAG}}"
+BASE_URL="${RAWMEMORY_BASE_URL:-https://github.com/rawmemory/context-instrumentality-project/releases/download/${RELEASE_TAG}}"
+FALLBACK_BASE_URL="${RAWMEMORY_FALLBACK_BASE_URL:-https://rawmemory.app/install-assets}"
 LOCAL_DIR=""
 DATA_DIR="${CONTEXT_HUB_DATA_DIR:-$HOME/.local/share/context-hub-v2}"
 APPS_DIR="${RAWMEMORY_APPS_DIR:-/Applications}"
@@ -242,10 +242,10 @@ fetch_asset() {
   fi
 
   log "Downloading ${filename}..."
-  if ! curl --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 2048 --max-time 120 -o "$dst" "${BASE_URL}/${filename}"; then
+  if ! curl --http1.1 -fL --retry 2 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "${BASE_URL}/${filename}"; then
     if [ -n "${FALLBACK_BASE_URL:-}" ] && [ "$FALLBACK_BASE_URL" != "$BASE_URL" ]; then
-      warn "Primary download failed for ${filename}; retrying via GitHub Release mirror..."
-      if ! curl --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 2048 --max-time 120 -o "$dst" "${FALLBACK_BASE_URL}/${filename}"; then
+      warn "Primary download failed for ${filename}; retrying via rawmemory.app edge mirror..."
+      if ! curl --http1.1 -fL --retry 2 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "${FALLBACK_BASE_URL}/${filename}"; then
         if [ "$required" -eq 1 ]; then
           fail "Failed to download required asset: ${filename}"
         fi
