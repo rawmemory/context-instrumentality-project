@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Raw Memory · All-in-One Core Beta Installer (macOS)
 # Usage:
-#   curl -fsSL https://github.com/rawmemory/context-instrumentality-project/releases/download/v0.5.0-beta.1/install-beta.sh | bash
+#   curl -fsSL https://rawmemory.app/install | bash
 #   bash install-beta.sh --local-dir ./release-staging/v0.5.0-beta.1/assets
 #
 # Compatible with macOS default Bash 3.2+. Never touches or deletes existing user memory data.
@@ -9,7 +9,8 @@
 set -euo pipefail
 
 RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-v0.5.0-beta.1}"
-BASE_URL="${RAWMEMORY_BASE_URL:-https://github.com/rawmemory/context-instrumentality-project/releases/download/${RELEASE_TAG}}"
+BASE_URL="${RAWMEMORY_BASE_URL:-https://rawmemory.app/install-assets}"
+FALLBACK_BASE_URL="${RAWMEMORY_FALLBACK_BASE_URL:-https://github.com/rawmemory/context-instrumentality-project/releases/download/${RELEASE_TAG}}"
 LOCAL_DIR=""
 DATA_DIR="${CONTEXT_HUB_DATA_DIR:-$HOME/.local/share/context-hub-v2}"
 APPS_DIR="${RAWMEMORY_APPS_DIR:-/Applications}"
@@ -185,9 +186,9 @@ ensure_uv() {
   fi
   log "Installing uv (manages isolated Python 3.12 runtime cleanly without Homebrew)..."
   # Prefer GitHub Releases directly to avoid Cloudflare 403 on shared VPN/proxy IPs; fall back to astral.sh or Homebrew.
-  if curl -fsSL --retry 2 --connect-timeout 15 "https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh" | sh >/dev/null 2>&1; then
+  if curl --http1.1 -fsSL --retry 2 --connect-timeout 15 "https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh" | sh >/dev/null 2>&1; then
     :
-  elif curl -fsSL --retry 2 --connect-timeout 15 "https://astral.sh/uv/install.sh" | sh >/dev/null 2>&1; then
+  elif curl --http1.1 -fsSL --retry 2 --connect-timeout 15 "https://astral.sh/uv/install.sh" | sh >/dev/null 2>&1; then
     :
   elif command -v brew >/dev/null 2>&1; then
     log "Installer download blocked; installing uv via Homebrew..."
@@ -241,13 +242,24 @@ fetch_asset() {
   fi
 
   log "Downloading ${filename}..."
-  if ! curl -fL --retry 3 --connect-timeout 15 -o "$dst" "${BASE_URL}/${filename}"; then
-    if [ "$required" -eq 1 ]; then
-      fail "Failed to download required asset: ${BASE_URL}/${filename}"
+  if ! curl --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 180 -o "$dst" "${BASE_URL}/${filename}"; then
+    if [ -n "${FALLBACK_BASE_URL:-}" ] && [ "$FALLBACK_BASE_URL" != "$BASE_URL" ]; then
+      warn "Primary download failed for ${filename}; retrying via GitHub Release mirror..."
+      if ! curl --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 180 -o "$dst" "${FALLBACK_BASE_URL}/${filename}"; then
+        if [ "$required" -eq 1 ]; then
+          fail "Failed to download required asset: ${filename}"
+        fi
+        return 1
+      fi
+    else
+      if [ "$required" -eq 1 ]; then
+        fail "Failed to download required asset: ${BASE_URL}/${filename}"
+      fi
+      return 1
     fi
-    return 1
   fi
-  if curl -fsL --connect-timeout 10 -o "$sha_dst" "${BASE_URL}/${filename}.sha256" 2>/dev/null; then
+  if curl --http1.1 -fsL --retry 2 --connect-timeout 10 -o "$sha_dst" "${BASE_URL}/${filename}.sha256" 2>/dev/null \
+    || curl --http1.1 -fsL --retry 2 --connect-timeout 10 -o "$sha_dst" "${FALLBACK_BASE_URL}/${filename}.sha256" 2>/dev/null; then
     verify_sha256_if_available "$dst" "$sha_dst"
   fi
   printf '%s\n' "$dst"
@@ -281,9 +293,11 @@ log "Installing Raw Memory engine wheel into isolated runtime..."
 PIP_INDEX_ARGS=""
 if [ -z "${UV_DEFAULT_INDEX:-}" ] && [ -z "${UV_INDEX_URL:-}" ]; then
   # Fast mirror detection for users on direct China networks (auto-falls back to official PyPI on any error)
-  PYPI_MS="$(curl -sS -o /dev/null -w '%{time_total}' --max-time 2 https://pypi.org/simple/ 2>/dev/null || echo 9)"
-  TUNA_MS="$(curl -sS -o /dev/null -w '%{time_total}' --max-time 2 https://pypi.tuna.tsinghua.edu.cn/simple/ 2>/dev/null || echo 9)"
-  if awk "BEGIN{exit !($TUNA_MS < $PYPI_MS && $PYPI_MS > 0.6)}"; then
+  PYPI_MS="$(LC_ALL=C curl -fsSI -o /dev/null -w '%{time_total}' --max-time 3 https://pypi.org/simple/pip/ 2>/dev/null)" || PYPI_MS="9.0"
+  TUNA_MS="$(LC_ALL=C curl -fsSI -o /dev/null -w '%{time_total}' --max-time 3 https://pypi.tuna.tsinghua.edu.cn/simple/pip/ 2>/dev/null)" || TUNA_MS="9.0"
+  [ -n "$PYPI_MS" ] || PYPI_MS="9.0"
+  [ -n "$TUNA_MS" ] || TUNA_MS="9.0"
+  if LC_ALL=C awk -v t="$TUNA_MS" -v p="$PYPI_MS" 'BEGIN{exit !((t + 0) < (p + 0) && (p + 0) > 0.6 && (t + 0) < 3.0)}' 2>/dev/null; then
     log "Detected faster regional PyPI mirror (Tsinghua); accelerating dependency install..."
     PIP_INDEX_ARGS="--default-index https://pypi.tuna.tsinghua.edu.cn/simple"
   fi
@@ -402,6 +416,7 @@ WORKBENCH_LIVE=0
 if [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" = "arm64" ] && [ -d "$APPS_DIR/Raw Memory.app" ]; then
   log "Launching Raw Memory.app (first-time cold start may take 10-15s)..."
   open -a "$APPS_DIR/Raw Memory.app" || true
+  sleep 1
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
     if curl -fsS --max-time 1 "http://127.0.0.1:8765/api/v2/health" >/dev/null 2>&1; then
       WORKBENCH_LIVE=1
