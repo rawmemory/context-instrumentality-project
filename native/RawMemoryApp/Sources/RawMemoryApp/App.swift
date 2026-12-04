@@ -11,9 +11,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let appState = AppState()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        let shouldAutoOpen = appState.shouldAutoOpenWorkbenchOnLaunch()
+        NSApp.setActivationPolicy(shouldAutoOpen ? .regular : .accessory)
         installStandardEditMenuIfNeeded()
         appState.bootstrap()
+        if shouldAutoOpen {
+            appState.requestOpenWorkbench()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            appState.requestOpenWorkbench()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -79,6 +92,8 @@ struct RawMemoryDesktopApp: App {
 
 private struct MenuBarIconView: View {
     @ObservedObject var state: AppState
+    @Environment(\.openWindow) private var openWindow
+    @State private var handledOpenRequest: Int = 0
 
     private static let cachedTemplateImage: NSImage? = {
         guard let url = Bundle.main.url(forResource: "menubar", withExtension: "png"),
@@ -89,13 +104,34 @@ private struct MenuBarIconView: View {
         return img
     }()
 
+    private func consumeOpenWorkbenchRequestIfNeeded() {
+        guard state.openWorkbenchRequestCount > handledOpenRequest else { return }
+        handledOpenRequest = state.openWorkbenchRequestCount
+        openWindow(id: "workbench")
+        NSApp.setActivationPolicy(.regular)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     var body: some View {
-        if let nsImg = Self.cachedTemplateImage {
-            Image(nsImage: nsImg)
-                .renderingMode(.template)
-                .opacity(state.isPrivacyPaused ? 0.45 : 1.0)
-        } else {
-            Image(systemName: state.isPrivacyPaused ? "pause.circle" : "brain.head.profile")
+        Group {
+            if let nsImg = Self.cachedTemplateImage {
+                Image(nsImage: nsImg)
+                    .renderingMode(.template)
+                    .opacity(state.isPrivacyPaused ? 0.45 : 1.0)
+            } else {
+                Image(systemName: state.isPrivacyPaused ? "pause.circle" : "brain.head.profile")
+            }
+        }
+        .onAppear {
+            consumeOpenWorkbenchRequestIfNeeded()
+        }
+        .task {
+            consumeOpenWorkbenchRequestIfNeeded()
+        }
+        .onChange(of: state.openWorkbenchRequestCount) { _, _ in
+            consumeOpenWorkbenchRequestIfNeeded()
         }
     }
 }

@@ -108,6 +108,8 @@ const STATE = {
   agentsTesting: false,
   agentsSnippetTab: "json",
   agentsPreviewQuery: "",
+  quickStartJustConnected: false,
+  quickStartBusyId: null,
   browserRecent: [],
   selectedBrowserId: null,
   previewSessionId: null,
@@ -602,7 +604,7 @@ function _syncRouteHash() {
 
 function restoreRouteFromHash() {
   try {
-    const raw = (location.hash || "").replace(/^#/, "").trim();
+    const raw = (location.hash || "").replace(/^#\/?/, "").trim();
     if (!raw) return;
     const parts = raw.split("/");
     const tab = decodeURIComponent(parts[0] || "");
@@ -621,7 +623,7 @@ function restoreRouteFromHash() {
 
 window.addEventListener("hashchange", () => {
   try {
-    const raw = (location.hash || "").replace(/^#/, "").trim();
+    const raw = (location.hash || "").replace(/^#\/?/, "").trim();
     if (!raw) return;
     const parts = raw.split("/");
     const tab = decodeURIComponent(parts[0] || "");
@@ -746,6 +748,7 @@ async function reloadAll(announce) {
     const pAg = fetch("/api/agents/status").then(r => r.json()).then(ag => {
       STATE.agents = ag;
       if (STATE.tab === "agents") safeRender(renderAgents, "tab-agents");
+      if (STATE.tab === "today") safeRender(renderToday, "tab-today");
       scheduleSidebarRender();
     });
     const pPl = fetch("/api/plugins").then(r => r.json()).then(pl => {

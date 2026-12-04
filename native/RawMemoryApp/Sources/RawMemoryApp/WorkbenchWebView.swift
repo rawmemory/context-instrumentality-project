@@ -391,11 +391,17 @@ struct WorkbenchWindowView: View {
             }
 
             if !state.engineOnline && !hasMountedWebView {
-                VStack(spacing: 12) {
+                VStack(spacing: 14) {
                     ProgressView()
+                        .controlSize(.regular)
+                    Text("Raw Memory")
+                        .font(.system(size: 16, weight: .semibold))
                     Text(state.statusNote)
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
+                    Text("首次启动约需 5–10 秒，就绪后自动进入新手引导（数据全部保存在本机）")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.tertiary)
                     Button("重试连接本地引擎") {
                         Task {
                             let ok = await state.engine.ensureRunning(preferAppOwned: true)
@@ -405,7 +411,9 @@ struct WorkbenchWindowView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    .padding(.top, 4)
                 }
+                .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !state.engineOnline && hasMountedWebView {
                 HStack(spacing: 8) {

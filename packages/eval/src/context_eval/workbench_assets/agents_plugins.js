@@ -3,6 +3,7 @@ async function loadAgents() {
   try {
     STATE.agents = await fetch("/api/agents/status").then(r => r.json());
     renderAgents();
+    if (STATE.tab === "today" && typeof renderToday === "function") renderToday();
     renderSidebar();
   } catch (err) {
     console.error(err);
@@ -88,6 +89,7 @@ async function runAgentHandshakeTest() {
   } finally {
     STATE.agentsTesting = false;
     renderAgents();
+    if (STATE.tab === "today" && typeof renderToday === "function") renderToday();
   }
 }
 

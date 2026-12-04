@@ -21,6 +21,9 @@ final class AppState: ObservableObject {
     @Published var lastMCPTest: AgentHandshakeResult? = nil
     @Published var lowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
     @Published var busyPluginIds: Set<String> = []
+    @Published var openWorkbenchRequestCount: Int = 0
+
+    private static let didAutoOpenFirstRunKey = "rawmemory.didAutoOpenFirstRunWorkbench"
 
     let engine: EngineManager
     let vaultApprovals: VaultApprovalCoordinator
@@ -64,6 +67,27 @@ final class AppState: ObservableObject {
 
     var isAppOwnedEngine: Bool {
         engineHostMode == "app-owned" || engine.isAppOwned
+    }
+
+    func requestOpenWorkbench() {
+        openWorkbenchRequestCount += 1
+    }
+
+    func shouldAutoOpenWorkbenchOnLaunch() -> Bool {
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("--silent") {
+            return false
+        }
+        let defaults = UserDefaults.standard
+        if args.contains("--open-workbench") {
+            defaults.set(true, forKey: Self.didAutoOpenFirstRunKey)
+            return true
+        }
+        if !defaults.bool(forKey: Self.didAutoOpenFirstRunKey) {
+            defaults.set(true, forKey: Self.didAutoOpenFirstRunKey)
+            return true
+        }
+        return false
     }
 
     var menuBarSubtitle: String {

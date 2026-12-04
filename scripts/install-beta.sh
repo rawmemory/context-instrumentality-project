@@ -8,7 +8,7 @@
 
 set -euo pipefail
 
-RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-v0.5.0-beta.1}"
+RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-v0.5.0-beta.2}"
 BASE_URL="${RAWMEMORY_BASE_URL:-https://github.com/rawmemory/context-instrumentality-project/releases/download/${RELEASE_TAG}}"
 FALLBACK_BASE_URL="${RAWMEMORY_FALLBACK_BASE_URL:-https://rawmemory.app/install-assets}"
 LOCAL_DIR=""
@@ -21,9 +21,9 @@ SKIP_SKILL=0
 NO_LAUNCH=0
 DRY_RUN=0
 
-WHEEL_FILE="context_instrumentality-0.5.0b1-py3-none-any.whl"
+WHEEL_FILE="context_instrumentality-0.5.0b2-py3-none-any.whl"
 MV3_FILE="read-for-agent-mv3-v0.5.0.zip"
-DMG_FILE="RawMemory-v0.5.0-beta.1-darwin-arm64.dmg"
+DMG_FILE="RawMemory-v0.5.0-beta.2-darwin-arm64.dmg"
 CLIP_FILE="Clip-for-Agent-v0.1.5-darwin-arm64.zip"
 SKILL_FILE="record-for-agent-skill-v0.2.1-beta.1.zip"
 DIAG_FILE="diagnostics.sh"
@@ -31,10 +31,10 @@ COMMUNITY_REGISTRY_URL="https://raw.githubusercontent.com/BENZEMA216/rawmemory-c
 
 usage() {
   cat <<'EOF'
-Raw Memory Core Beta Installer (v0.5.0-beta.1)
+Raw Memory Core Beta Installer (v0.5.0-beta.2)
 
 Options:
-  --tag <tag>           Release tag to fetch (default: v0.5.0-beta.1)
+  --tag <tag>           Release tag to fetch (default: v0.5.0-beta.2)
   --base-url <url>      Custom download base URL
   --local-dir <dir>     Install from local staged assets directory (offline-friendly)
   --data-dir <dir>      Data & isolated runtime dir (default: ~/.local/share/context-hub-v2)
@@ -418,11 +418,14 @@ fi
 "$RUNTIME_DIR/bin/raw-collectors" --help >/dev/null
 ok "Verified isolated CLI binaries (raw-memory / raw-collectors / raw-vault)"
 
-# 9. Launch Raw Memory.app, wait up to 20s for cold-start Workbench, and auto-open Workbench
+# 9. Launch Raw Memory.app (auto-opens native Workbench window), wait up to 20s for cold-start Workbench
 WORKBENCH_LIVE=0
+APP_LAUNCHED=0
 if [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" = "arm64" ] && [ -d "$APPS_DIR/Raw Memory.app" ]; then
-  log "Launching Raw Memory.app (first-time cold start may take 10-15s)..."
-  open -a "$APPS_DIR/Raw Memory.app" || true
+  log "Launching Raw Memory.app (first-time cold start may take 5-15s)..."
+  if open -a "$APPS_DIR/Raw Memory.app" --args --open-workbench 2>/dev/null; then
+    APP_LAUNCHED=1
+  fi
   sleep 1
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
     if curl -fsS --max-time 1 "http://127.0.0.1:8765/api/v2/health" >/dev/null 2>&1; then
@@ -432,45 +435,43 @@ if [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" = "arm64" ] && [ -d "$APPS_DIR/Raw Memory
     sleep 0.5
   done
   if [ "$WORKBENCH_LIVE" -eq 1 ]; then
-    ok "Local Raw Memory Workbench is LIVE at http://127.0.0.1:8765/"
-    open "http://127.0.0.1:8765/" 2>/dev/null || true
+    ok "Raw Memory Workbench is LIVE at http://127.0.0.1:8765/"
+    if [ "$APP_LAUNCHED" -eq 0 ]; then
+      open "http://127.0.0.1:8765/#agents" 2>/dev/null || true
+    fi
   else
-    warn "Raw Memory.app launched, still initializing Workbench (:8765). Click the Raw Memory icon in the top-right menu bar -> Open Workbench (or allow any macOS prompt)."
+    warn "Raw Memory.app is still starting (:8765). If no window appeared, click the Raw Memory icon in the top-right menu bar -> Open Workbench."
   fi
 fi
 
 echo ""
 echo "============================================================"
-echo "  Installation Complete! Next Steps (2-Minute Setup)"
+echo "  ✅ Raw Memory 安装完成！ (${RELEASE_TAG})"
 echo "============================================================"
-if [ "$WORKBENCH_LIVE" -eq 1 ]; then
-echo "  1. Raw Memory Workbench has been opened at http://127.0.0.1:8765/"
-echo "     (You can also click the Raw Memory icon in the top-right macOS menu bar anytime)"
+echo ""
+echo "  👉 只需要做 1 步即可开始使用："
+if [ "$WORKBENCH_LIVE" -eq 1 ] && [ "$APP_LAUNCHED" -eq 1 ]; then
+echo "     在刚刚弹出的 Raw Memory 窗口里（或浏览器访问 http://127.0.0.1:8765/），"
 else
-echo "  1. Click the Raw Memory icon in the top-right macOS menu bar -> Open Workbench (http://127.0.0.1:8765/)"
+echo "     浏览器打开 http://127.0.0.1:8765/#agents （或点右上角菜单栏 Raw Memory 图标），"
 fi
-echo "  2. Load Read for Agent browser extension:"
-echo "     Chrome / Arc / Edge -> chrome://extensions -> Developer mode -> Load unpacked:"
-echo "     ${EXT_DST}"
+echo "     找到你常用的 AI（Claude Code / Cursor / Codex 等），点一下「一键接入」即可！"
+echo ""
+echo "  💡 以后随时可从 Mac 右上角菜单栏的 Raw Memory 图标打开工作台。"
+echo ""
+echo "  ── 以下均为可选增强，用顺手后再按需开启（现在完全不用管）──"
+echo "  · 浏览器阅读插件目录：${EXT_DST}"
 if [ "$SKIP_CLIP" -eq 0 ] && [ -d "$APPS_DIR/Clip for Agent.app" ]; then
-echo "  3. Launch Clip for Agent (⌘⇧C) and enable 'Local Long-Term Archive' in Settings -> Agent"
+echo "  · 剪贴板伴侣：已安装 Clip for Agent（快捷键 ⌘⇧C）"
 fi
-echo "  4. Connect your AI Agent (Claude Code / Cursor / Codex / Antigravity):"
-echo "     Open Workbench -> 接入 Agent (Connect Agents) -> 1-click setup + Handshake Test"
-echo "  5. Optional Community Connectors Registry URL (WeChat / Obsidian / Lark / GitHub / Calendar / Mail / Things):"
-echo "     ${COMMUNITY_REGISTRY_URL}"
-echo "  6. Record for Agent (iOS & Apple Watch):"
-echo "     https://apps.apple.com/us/app/record-for-agent/id6831018336"
-echo "     Local transcription skill staged at: ${DATA_DIR}/skills/record-for-agent"
-echo "  7. Share feedback or export privacy-scrubbed diagnostics anytime:"
-echo "     ${BIN_DIR}/rawmemory-diagnostics"
-echo "     https://rawmemory.app/beta#feedback"
+echo "  · 更多连接器 / 完整文档 / 问题反馈：https://rawmemory.app/beta"
+echo "  · 隐私脱敏诊断导出：${BIN_DIR}/rawmemory-diagnostics"
 echo "============================================================"
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *)
     echo ""
-    echo "Tip: Add ${BIN_DIR} to your PATH to run 'raw-memory' & 'rawmemory-diagnostics' anywhere:"
+    echo "提示：如需在终端直接运行 raw-memory 命令，可将以下一行加入 ~/.zshrc："
     echo "  export PATH=\"${BIN_DIR}:\$PATH\""
     ;;
 esac

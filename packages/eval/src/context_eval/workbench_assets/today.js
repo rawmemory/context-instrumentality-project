@@ -1,3 +1,161 @@
+// ==================== First-Run 2-Step Quick Start Card ====================
+const QUICKSTART_DISMISS_KEY = "rawmemory_quickstart_dismissed_v1";
+const QUICKSTART_SAMPLE_PROMPT = "请帮我记住：以后回复尽量简洁直接，优先使用我当前项目已有的技术栈。";
+
+function isQuickStartDismissed() {
+  try {
+    return localStorage.getItem(QUICKSTART_DISMISS_KEY) === "1";
+  } catch (_) {
+    return false;
+  }
+}
+
+function dismissQuickStart() {
+  try {
+    localStorage.setItem(QUICKSTART_DISMISS_KEY, "1");
+  } catch (_) {}
+  STATE.quickStartJustConnected = false;
+  renderToday();
+}
+
+async function quickStartInstallAgent(clientId, name) {
+  if (STATE.quickStartBusyId) return;
+  STATE.quickStartBusyId = clientId;
+  renderToday();
+  try {
+    await installAgentClient(clientId, name);
+    STATE.quickStartJustConnected = true;
+  } finally {
+    STATE.quickStartBusyId = null;
+    renderToday();
+  }
+}
+
+async function copyQuickStartPrompt() {
+  try {
+    await navigator.clipboard.writeText(QUICKSTART_SAMPLE_PROMPT);
+    showToast("已复制测试句 · 直接粘贴到你的 AI 对话里试试看");
+  } catch (_) {
+    showToast("请手动选中下方测试句复制");
+  }
+}
+
+function renderQuickStartCard() {
+  if (isQuickStartDismissed()) return "";
+  const ag = STATE.agents;
+  const connectedCount = (ag && ag.connected_count) || 0;
+  const justConnected = Boolean(STATE.quickStartJustConnected && connectedCount > 0);
+  if (ag && connectedCount > 0 && !justConnected) return "";
+
+  const allClients = (ag && Array.isArray(ag.clients)) ? ag.clients : [];
+  const installedClients = allClients.filter(c => c.installed || c.connected);
+  const displayClients = (installedClients.length ? installedClients : allClients.slice(0, 4)).slice(0, 6);
+  const hs = (STATE.agentsTest && STATE.agentsTest.handshake) || null;
+
+  const clientsHtml = !ag
+    ? `<div style="font-size:12px;color:var(--muted);">正在扫描本机已安装的 AI 客户端…</div>`
+    : (displayClients.length
+      ? `<div class="qs-clients">
+          ${displayClients.map(c => {
+            const busy = STATE.quickStartBusyId === c.id;
+            const metaText = c.connected
+              ? "已接入 · 重启客户端即可使用"
+              : (c.installed ? "本机已检测到" : "支持一键写入配置");
+            const actionBtn = c.connected
+              ? `<span class="chip ok">✓ 已接入</span>`
+              : `<button class="pill sm primary" ${busy ? "disabled" : ""} onclick="quickStartInstallAgent('${esc(c.id)}', '${esc(c.name)}')">${busy ? "接入中…" : "一键接入"}</button>`;
+            return `
+              <div class="qs-client-row ${c.connected ? "connected" : ""}">
+                <div>
+                  <div class="qs-client-name">${esc(c.name || c.id)}</div>
+                  <div class="qs-client-meta">${metaText}</div>
+                </div>
+                ${actionBtn}
+              </div>
+            `;
+          }).join("")}
+        </div>`
+      : `<div style="font-size:12px;color:var(--muted);">未自动扫描到常用客户端，可点击下方查看通用 MCP JSON 配置。</div>`);
+
+  const handshakeBanner = hs
+    ? `<div class="mem-fb-note ${hs.ok ? "ok" : "bad"}" style="margin-top:0;">
+         <strong>${hs.ok ? "✓ MCP 握手通过" : "✕ MCP 握手异常"}</strong>
+         ${hs.ok ? `<span>· ${fmtNum(hs.tool_count || 0)} 个工具就绪 · ${hs.latency_ms} ms</span>` : `<span>· ${esc(hs.error || "")}</span>`}
+       </div>`
+    : "";
+
+  const promptBoxHtml = connectedCount > 0
+    ? `<div class="qs-prompt-box">
+         <span><strong>试试看：</strong>在刚接入的 AI 里发送「<code>${esc(QUICKSTART_SAMPLE_PROMPT)}</code>」</span>
+         <div style="display:flex;gap:6px;flex-wrap:wrap;">
+           <button class="pill sm outline" onclick="copyQuickStartPrompt()">复制测试句</button>
+           <button class="pill sm solid" ${STATE.agentsTesting ? "disabled" : ""} onclick="runAgentHandshakeTest()">${STATE.agentsTesting ? "测试中…" : "⚡ 测试握手"}</button>
+         </div>
+       </div>`
+    : "";
+
+  return `
+    <section class="qs-card ${connectedCount > 0 ? "qs-done" : ""}" id="quickStartCard">
+      <div class="qs-head">
+        <div>
+          <div class="qs-eyebrow">
+            <span class="dot ok"></span>
+            <span>本地引擎运行中 · 所有数据仅保存在你的电脑</span>
+          </div>
+          <div class="qs-title">${connectedCount > 0 ? "🎉 已连上你的 AI！现在已经可以开始用了" : "欢迎使用 Raw Memory · 只需要做 1 步即可生效"}</div>
+          <div class="qs-sub">${connectedCount > 0
+            ? "之后正常和 AI 对话即可自动调用本地记忆；下面的扩展数据源都是选配，随时按需开启。"
+            : "你已经安装成功了，不需要配置复杂参数。点一下你常用的 AI 客户端完成「一键接入」，其余扩展全部是可选的。"}</div>
+        </div>
+        <button class="pill sm outline" onclick="dismissQuickStart()">${connectedCount > 0 ? "完成，进入工作台" : "稍后再说"}</button>
+      </div>
+
+      <div class="qs-step qs-step-primary">
+        <div class="qs-step-head">
+          <span class="qs-num ${connectedCount > 0 ? "ok" : ""}">${connectedCount > 0 ? "✓" : "1"}</span>
+          <span class="qs-step-title">连上你常用的 AI 客户端</span>
+          <span class="qs-badge-req">${connectedCount > 0 ? `已连 ${connectedCount} 个` : "唯一必做 · 10 秒"}</span>
+          <button class="fd-link-btn" onclick="switchTab('agents')">手动配置 / 查看详情 →</button>
+        </div>
+        ${clientsHtml}
+        ${promptBoxHtml}
+        ${handshakeBanner}
+      </div>
+
+      <div class="qs-step qs-step-opt">
+        <div class="qs-step-head">
+          <span class="qs-num muted">2</span>
+          <span class="qs-step-title">按需开启更多本地上下文来源</span>
+          <span class="qs-badge-opt">全部选配 · 现在可跳过</span>
+        </div>
+        <div class="qs-opt-grid">
+          <button class="qs-opt-item" onclick="switchTab('channels', 'browser')">
+            <div>
+              <div class="qs-opt-title">浏览器阅读插件</div>
+              <div class="qs-opt-desc">自动沉淀读过的网页重点</div>
+            </div>
+            <span style="color:var(--muted);font-size:12px;">→</span>
+          </button>
+          <button class="qs-opt-item" onclick="switchTab('channels', 'clipboard')">
+            <div>
+              <div class="qs-opt-title">剪贴板伴侣 (⌘⇧C)</div>
+              <div class="qs-opt-desc">Clip for Agent 本地归档</div>
+            </div>
+            <span style="color:var(--muted);font-size:12px;">→</span>
+          </button>
+          <button class="qs-opt-item" onclick="switchTab('plugins'); STATE.pluginsSub='market'; renderPlugins();">
+            <div>
+              <div class="qs-opt-title">连接器市场</div>
+              <div class="qs-opt-desc">笔记 / 日历 / 代码 / 社区插件</div>
+            </div>
+            <span style="color:var(--muted);font-size:12px;">→</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  `;
+}
+
 // ==================== Main Feed Periodic Memory Diff Card (Opt-out · REC-117) ====================
 const FEED_DIFF_STATE = {
   loaded: false,
@@ -885,6 +1043,8 @@ function renderToday() {
       </div>
     </div>
 
+    ${renderQuickStartCard()}
+
     ${quickComposeHtml}
 
     <div id="feed-diff-host">${renderFeedMemoryDiffsHtml()}</div>
@@ -917,7 +1077,7 @@ function renderToday() {
         ${dismissedItems.length ? `<div class="tl-group-lbl">已撤回 / 已跳过（${dismissedItems.length}）</div>${dismissedItems.map(renderCard).join("")}` : ""}
       </div>
     ` : `
-      <div class="list"><div class="empty"><strong>当前筛选条件下暂无该类型 Memory</strong>你可以点击右上角「+ 记一条记忆」或切换到其他类型 / 时间范围查看。</div></div>
+      <div class="list"><div class="empty"><strong>${STATE.timelineKind === "all" && STATE.timelinePrivacy === "all" ? "本地记忆库已就绪，正在等待第一批上下文" : "当前筛选条件下暂无该类型记忆"}</strong>${STATE.timelineKind === "all" && STATE.timelinePrivacy === "all" ? "连上上面的 AI 客户端后，你的对话和日常上下文会自动沉淀在这里；也可以点右上角「+ 记一条记忆」先存一条个人偏好。" : "你可以点击右上角「+ 记一条记忆」或切换到其他类型 / 时间范围查看。"}</div></div>
     `}
   `;
   const fdHost = document.getElementById("feed-diff-host");
