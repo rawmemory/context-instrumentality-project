@@ -838,6 +838,7 @@ struct MenuBarView: View {
                         NSApp.activate(ignoringOtherApps: true)
                     }
                     Button("在浏览器中打开") { state.openInDefaultBrowser() }
+                    Button("反馈问题或建议…") { openWorkbench(route: "feedback") }
                     Divider()
                     Button("重启本地引擎") { state.restartEngineNow() }
                 } label: {
@@ -859,6 +860,10 @@ struct MenuBarView: View {
                         .font(.system(size: 10))
                         .monospacedDigit()
                         .foregroundStyle(palette.inkMuted)
+                }
+
+                FooterGhostButton(icon: "bubble.left", title: "反馈", destructive: false, palette: palette) {
+                    openWorkbench(route: "feedback")
                 }
 
                 FooterGhostButton(icon: "power", title: "退出", destructive: true, palette: palette) {

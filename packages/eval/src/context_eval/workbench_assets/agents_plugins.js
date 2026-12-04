@@ -189,7 +189,9 @@ function renderAgents() {
       <div class="mem-fb-note ${hs.ok ? "ok" : "bad"}" style="margin-top:0;">
         <strong>${hs.ok ? "✓ MCP 协议握手通过" : "✕ MCP 握手失败"}</strong>
         <span>· ${esc(hs.server_name || "Raw Memory")} (${esc(hs.profile || "compact")})</span>
-        ${hs.ok ? `<span>· ${fmtNum(hs.tool_count || 0)} 个工具 · ${fmtNum(hs.resource_count || 0)} 个资源 · ${hs.latency_ms} ms</span>` : `<span>· ${esc(hs.error || "")}</span>`}
+        ${hs.ok
+          ? `<span>· ${fmtNum(hs.tool_count || 0)} 个工具 · ${fmtNum(hs.resource_count || 0)} 个资源 · ${hs.latency_ms} ms</span>`
+          : `<span>· ${esc(hs.error || "")}</span> <button type="button" class="pill sm outline" style="margin-left:auto;" onclick="openFeedbackModal({category:'bug', prefill:'MCP 握手测试失败：' + ((STATE.agentsTest && STATE.agentsTest.handshake && STATE.agentsTest.handshake.error) || '未知错误')})">一键上报此错误</button>`}
       </div>
       ${pack ? `
         <div style="border:1px solid var(--line);border-radius:10px;padding:11px 13px;background:var(--card-2);">

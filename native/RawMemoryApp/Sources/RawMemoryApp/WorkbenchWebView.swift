@@ -62,6 +62,9 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         context.coordinator.webView = webView
         context.coordinator.lastReloadToken = reloadToken
         context.coordinator.lastRouteToken = routeToken
+        if let route = pendingRoute, !route.isEmpty {
+            context.coordinator.queuedRoute = route
+        }
         webView.load(URLRequest(url: url))
         return webView
     }
@@ -93,6 +96,7 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         var onOpenPermissions: () -> Void
         var lastReloadToken: Int = 0
         var lastRouteToken: Int = 0
+        var queuedRoute: String? = nil
 
         init(state: AppState, onOpenPermissions: @escaping () -> Void) {
             self.state = state
@@ -116,7 +120,15 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
 
         @MainActor
         func navigateToTab(_ route: String) {
-            guard let webView, isTrustedWorkbenchURL(webView.url) else { return }
+            guard let webView else {
+                queuedRoute = route
+                return
+            }
+            if webView.isLoading || !isTrustedWorkbenchURL(webView.url) {
+                queuedRoute = route
+                return
+            }
+            queuedRoute = nil
             let parts = route.split(separator: "/", maxSplits: 1).map(String.init)
             let args: [String] = parts.count == 2 ? [parts[0], parts[1]] : [route]
             guard let data = try? JSONSerialization.data(withJSONObject: args),
@@ -126,6 +138,16 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                 "window.switchTab && window.switchTab.apply(null, \(arrJson));",
                 completionHandler: nil
             )
+        }
+
+        @MainActor
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            if let route = queuedRoute, !route.isEmpty, isTrustedWorkbenchURL(webView.url) {
+                queuedRoute = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    self?.navigateToTab(route)
+                }
+            }
         }
 
         func webView(

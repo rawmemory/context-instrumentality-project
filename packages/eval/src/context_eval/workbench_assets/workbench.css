@@ -1517,6 +1517,46 @@
     margin-top: 1px;
   }
 
+  /* ==================== In-App Feedback Modal ==================== */
+  .fb-modal-box { max-width: 560px; width: 92vw; }
+  .fb-form { display: flex; flex-direction: column; gap: 12px; padding: 4px 2px; }
+  .fb-cat-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .fb-cat-btn {
+    padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--line); background: var(--card-2); color: var(--fg-2);
+    transition: all .14s var(--ease);
+  }
+  .fb-cat-btn:hover { border-color: var(--fg); color: var(--fg); }
+  .fb-cat-btn.on { background: var(--fg); color: var(--card); border-color: var(--fg); }
+  .fb-textarea {
+    width: 100%; min-height: 108px; padding: 10px 12px; border-radius: 10px; resize: vertical;
+    border: 1px solid var(--line); background: var(--card-2); color: var(--fg); font-size: 13px; line-height: 1.5;
+  }
+  .fb-input {
+    width: 100%; height: 34px; padding: 0 11px; border-radius: 9px;
+    border: 1px solid var(--line); background: var(--card-2); color: var(--fg); font-size: 12.5px;
+  }
+  .fb-diag-box {
+    border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--card-2);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .fb-diag-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .fb-diag-chk { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; color: var(--fg); cursor: pointer; }
+  .fb-diag-note { font-size: 11px; color: var(--muted); line-height: 1.45; }
+  .fb-diag-pre {
+    max-height: 180px; overflow: auto; padding: 9px 10px; border-radius: 8px;
+    background: var(--card); border: 1px solid var(--line-2); font-family: var(--code);
+    font-size: 11px; line-height: 1.45; color: var(--fg-2); white-space: pre-wrap; word-break: break-all;
+  }
+  .fb-result {
+    padding: 12px 14px; border-radius: 10px; font-size: 12.5px; line-height: 1.55;
+    border: 1px solid var(--line); background: var(--card-2);
+  }
+  .fb-result.ok { border-color: color-mix(in srgb, var(--green) 42%, var(--line)); background: var(--green-soft); color: var(--fg); }
+  .fb-result.err { border-color: color-mix(in srgb, var(--red) 42%, var(--line)); background: var(--red-soft); color: var(--fg); }
+  .fb-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
+  .sb-foot-btns { display: inline-flex; align-items: center; gap: 6px; }
+
   @media (max-width: 860px) {
     .focus-bar-btn { grid-template-columns: 116px minmax(0, 1fr) 88px; gap: 8px; }
   }

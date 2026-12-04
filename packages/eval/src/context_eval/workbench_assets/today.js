@@ -80,7 +80,9 @@ function renderQuickStartCard() {
   const handshakeBanner = hs
     ? `<div class="mem-fb-note ${hs.ok ? "ok" : "bad"}" style="margin-top:0;">
          <strong>${hs.ok ? "✓ MCP 握手通过" : "✕ MCP 握手异常"}</strong>
-         ${hs.ok ? `<span>· ${fmtNum(hs.tool_count || 0)} 个工具就绪 · ${hs.latency_ms} ms</span>` : `<span>· ${esc(hs.error || "")}</span>`}
+         ${hs.ok
+           ? `<span>· ${fmtNum(hs.tool_count || 0)} 个工具就绪 · ${hs.latency_ms} ms</span>`
+           : `<span>· ${esc(hs.error || "")}</span> <button type="button" class="pill sm outline" style="margin-left:auto;" onclick="openFeedbackModal({category:'bug', prefill:'新手引导 MCP 握手异常：' + ((STATE.agentsTest && STATE.agentsTest.handshake && STATE.agentsTest.handshake.error) || '未知错误')})">一键上报</button>`}
        </div>`
     : "";
 

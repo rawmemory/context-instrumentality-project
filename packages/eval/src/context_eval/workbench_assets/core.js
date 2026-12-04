@@ -608,6 +608,10 @@ function restoreRouteFromHash() {
     if (!raw) return;
     const parts = raw.split("/");
     const tab = decodeURIComponent(parts[0] || "");
+    if (tab === "feedback") {
+      setTimeout(() => openFeedbackModal(), 120);
+      return;
+    }
     const valid = new Set(["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
     if (!valid.has(tab)) return;
     STATE.tab = tab;
@@ -627,6 +631,10 @@ window.addEventListener("hashchange", () => {
     if (!raw) return;
     const parts = raw.split("/");
     const tab = decodeURIComponent(parts[0] || "");
+    if (tab === "feedback") {
+      openFeedbackModal();
+      return;
+    }
     const valid = new Set(["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
     if (!valid.has(tab)) return;
     const chSrc = tab === "channels" && parts[1] ? decodeURIComponent(parts.slice(1).join("/")) : undefined;
@@ -636,6 +644,10 @@ window.addEventListener("hashchange", () => {
 });
 
 function switchTab(name, channelSource) {
+  if (name === "feedback") {
+    openFeedbackModal();
+    return;
+  }
   if (name === "query" || name === "benchmarks") {
     STATE.tab = "debug";
     STATE.debugSub = name;
@@ -925,10 +937,262 @@ function renderSidebar() {
         <span class="dot ok"></span>
         <span class="mono">${fmtNum(totalEvents)}</span>
       </span>
-      <button class="sb-debug-btn ${STATE.tab === "debug" ? "on" : ""}" onclick="switchTab('debug')" title="开发者检索调试与基准评测">
-        <span>调试 ⚙</span>
-      </button>
+      <div class="sb-foot-btns">
+        <button class="sb-debug-btn" onclick="openFeedbackModal()" title="遇到问题或有建议？10 秒直接反馈给团队">
+          <span>反馈</span>
+        </button>
+        <button class="sb-debug-btn ${STATE.tab === "debug" ? "on" : ""}" onclick="switchTab('debug')" title="开发者检索调试与基准评测">
+          <span>调试 ⚙</span>
+        </button>
+      </div>
     </div>
   `;
 }
+
+// ==================== In-App Instant Feedback Modal ====================
+const FEEDBACK_ENDPOINT = "https://rawmemory.app/api/beta-feedback";
+const FEEDBACK_CONTACT_KEY = "rawmemory_feedback_contact_v1";
+const FEEDBACK_UI = {
+  open: false,
+  category: "bug",
+  message: "",
+  contact: "",
+  includeDiag: true,
+  showDiagPreview: false,
+  diagLoading: false,
+  diagText: "",
+  diagVersion: "",
+  diagAgents: [],
+  submitting: false,
+  result: null,
+};
+
+function _readSavedFeedbackContact() {
+  try {
+    return localStorage.getItem(FEEDBACK_CONTACT_KEY) || "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function _saveFeedbackContact(val) {
+  try {
+    localStorage.setItem(FEEDBACK_CONTACT_KEY, String(val || "").trim());
+  } catch (_) {}
+}
+
+async function openFeedbackModal(opts = {}) {
+  const modal = document.getElementById("feedbackModal");
+  if (!modal) return;
+  FEEDBACK_UI.open = true;
+  FEEDBACK_UI.category = opts.category || "bug";
+  if (typeof opts.prefill === "string") {
+    FEEDBACK_UI.message = opts.prefill;
+  } else if (FEEDBACK_UI.result && FEEDBACK_UI.result.ok) {
+    FEEDBACK_UI.message = "";
+  }
+  if (!FEEDBACK_UI.contact) {
+    FEEDBACK_UI.contact = _readSavedFeedbackContact();
+  }
+  FEEDBACK_UI.result = null;
+  FEEDBACK_UI.showDiagPreview = false;
+  modal.classList.remove("hidden");
+  renderFeedbackModal();
+
+  FEEDBACK_UI.diagLoading = true;
+  renderFeedbackModal();
+  try {
+    const res = await fetch("/api/feedback/diagnostics");
+    if (res.ok) {
+      const data = await res.json();
+      FEEDBACK_UI.diagText = data.text || "";
+      FEEDBACK_UI.diagVersion = data.package_version || "";
+      FEEDBACK_UI.diagAgents = Array.isArray(data.connected_agents) ? data.connected_agents : [];
+    }
+  } catch (_) {
+    FEEDBACK_UI.diagText = "";
+  } finally {
+    FEEDBACK_UI.diagLoading = false;
+    if (FEEDBACK_UI.open) renderFeedbackModal();
+  }
+}
+
+function closeFeedbackModal() {
+  FEEDBACK_UI.open = false;
+  const modal = document.getElementById("feedbackModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+function setFeedbackCategory(cat) {
+  FEEDBACK_UI.category = cat;
+  renderFeedbackModal();
+}
+
+function toggleFeedbackDiag(checked) {
+  FEEDBACK_UI.includeDiag = Boolean(checked);
+  renderFeedbackModal();
+}
+
+function toggleFeedbackDiagPreview() {
+  FEEDBACK_UI.showDiagPreview = !FEEDBACK_UI.showDiagPreview;
+  renderFeedbackModal();
+}
+
+async function copyFeedbackFallback() {
+  const text = [
+    `[Category] ${FEEDBACK_UI.category}`,
+    `[Message]\n${FEEDBACK_UI.message || "(empty)"}`,
+    FEEDBACK_UI.includeDiag && FEEDBACK_UI.diagText ? `\n[Scrubbed Diagnostics]\n${FEEDBACK_UI.diagText}` : "",
+  ].filter(Boolean).join("\n");
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast("已复制脱敏反馈内容，可直接粘贴到 GitHub Issue");
+  } catch (_) {
+    showToast("复制失败，请手动展开脱敏摘要复制");
+  }
+}
+
+async function submitInAppFeedback() {
+  const msgEl = document.getElementById("fbMessageInput");
+  const contactEl = document.getElementById("fbContactInput");
+  if (msgEl) FEEDBACK_UI.message = msgEl.value;
+  if (contactEl) FEEDBACK_UI.contact = contactEl.value;
+
+  const msg = (FEEDBACK_UI.message || "").trim();
+  if (!msg) {
+    showToast("请先写一句你遇到的问题或建议");
+    if (msgEl) msgEl.focus();
+    return;
+  }
+
+  _saveFeedbackContact(FEEDBACK_UI.contact);
+  FEEDBACK_UI.submitting = true;
+  FEEDBACK_UI.result = null;
+  renderFeedbackModal();
+
+  const catLabel = FEEDBACK_UI.category === "bug"
+    ? "bug"
+    : (FEEDBACK_UI.category === "ux" ? "ux" : "feature");
+  const payload = {
+    source: "in-app",
+    category: catLabel,
+    releaseTag: FEEDBACK_UI.diagVersion ? `v${FEEDBACK_UI.diagVersion}` : "v0.5.0-beta.3",
+    lang: "zh",
+    currentTab: STATE.tab || "today",
+    contact: (FEEDBACK_UI.contact || "").trim(),
+    agents: FEEDBACK_UI.diagAgents || [],
+    blocker: catLabel === "feature" ? "" : msg,
+    suggestions: catLabel === "feature" ? msg : "",
+    diagnostics: FEEDBACK_UI.includeDiag ? (FEEDBACK_UI.diagText || "") : "",
+  };
+
+  try {
+    const res = await fetch(FEEDBACK_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    FEEDBACK_UI.result = {
+      ok: true,
+      id: data.id || "",
+      githubIssueUrl: data.githubIssueUrl || "",
+      linearIssueId: data.linearIssueId || "",
+    };
+    showToast("反馈已直达开发团队，感谢！");
+  } catch (err) {
+    FEEDBACK_UI.result = {
+      ok: false,
+      error: String(err.message || err),
+    };
+  } finally {
+    FEEDBACK_UI.submitting = false;
+    if (FEEDBACK_UI.open) renderFeedbackModal();
+  }
+}
+
+function renderFeedbackModal() {
+  const body = document.getElementById("feedbackModalBody");
+  if (!body) return;
+  const cats = [
+    { key: "bug", label: "🐛 遇到 Bug / 报错" },
+    { key: "ux", label: "😕 没看懂 / 体验卡顿" },
+    { key: "feature", label: "💡 功能建议" },
+  ];
+  const res = FEEDBACK_UI.result;
+  const resultHtml = res
+    ? (res.ok
+      ? `<div class="fb-result ok">
+           <div><strong>✓ 已收到反馈（编号 <code>${esc(res.id)}</code>）</strong></div>
+           <div style="margin-top:4px;">已实时同步给开发团队，我们会尽快跟进。</div>
+           ${res.githubIssueUrl ? `<div style="margin-top:6px;"><a href="${esc(res.githubIssueUrl)}" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600;">查看公开 GitHub Issue 追踪进度 ↗</a></div>` : ""}
+         </div>`
+      : `<div class="fb-result err">
+           <div><strong>暂时无法连接反馈服务器</strong>（${esc(res.error || "网络波动")}）</div>
+           <div style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap;">
+             <button class="pill sm outline" onclick="copyFeedbackFallback()">复制脱敏报告</button>
+             <a class="pill sm solid" href="https://github.com/rawmemory/context-instrumentality-project/issues/new" target="_blank" rel="noopener" style="text-decoration:none;">前往 GitHub 提 Issue ↗</a>
+           </div>
+         </div>`)
+    : "";
+
+  body.innerHTML = `
+    <div class="fb-form">
+      <div class="fb-cat-row">
+        ${cats.map(c => `<button type="button" class="fb-cat-btn ${FEEDBACK_UI.category === c.key ? "on" : ""}" onclick="setFeedbackCategory('${c.key}')">${c.label}</button>`).join("")}
+      </div>
+
+      <textarea
+        id="fbMessageInput"
+        class="fb-textarea"
+        placeholder="一句话告诉我们发生了什么（例如：点一键接入没反应、哪一步看晕了、想要什么功能…）"
+        oninput="FEEDBACK_UI.message=this.value"
+      >${esc(FEEDBACK_UI.message)}</textarea>
+
+      <input
+        id="fbContactInput"
+        class="fb-input"
+        type="text"
+        value="${esc(FEEDBACK_UI.contact)}"
+        placeholder="联系方式（选填，如邮箱 / GitHub 账号，仅用于回复你，绝不会公开展示）"
+        oninput="FEEDBACK_UI.contact=this.value"
+      />
+
+      <div class="fb-diag-box">
+        <div class="fb-diag-top">
+          <label class="fb-diag-chk">
+            <input type="checkbox" ${FEEDBACK_UI.includeDiag ? "checked" : ""} onchange="toggleFeedbackDiag(this.checked)" />
+            <span>附带本机脱敏环境摘要（强烈推荐，定位快 10 倍）</span>
+          </label>
+          <button type="button" class="fd-link-btn" onclick="toggleFeedbackDiagPreview()">
+            ${FEEDBACK_UI.showDiagPreview ? "收起预览" : (FEEDBACK_UI.diagLoading ? "采集中…" : "预览脱敏全文")}
+          </button>
+        </div>
+        <div class="fb-diag-note">仅含版本号、系统架构、引擎状态与脱敏错误日志；绝不包含任何记忆、对话、剪贴板、浏览 URL 或加密资料。</div>
+        ${FEEDBACK_UI.showDiagPreview ? `<pre class="fb-diag-pre">${esc(FEEDBACK_UI.diagText || (FEEDBACK_UI.diagLoading ? "正在采集脱敏摘要…" : "(暂无日志)"))}</pre>` : ""}
+      </div>
+
+      ${resultHtml}
+
+      <div class="fb-actions">
+        <a href="https://rawmemory.app/beta#feedback" target="_blank" rel="noopener" style="font-size:11.5px;color:var(--muted);text-decoration:none;">或在网页端填写详细问卷 ↗</a>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="pill sm outline" onclick="closeFeedbackModal()">取消</button>
+          <button type="button" class="pill sm solid" ${FEEDBACK_UI.submitting ? "disabled" : ""} onclick="submitInAppFeedback()">
+            ${FEEDBACK_UI.submitting ? "发送中…" : "立即发送反馈"}
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && FEEDBACK_UI.open) {
+    closeFeedbackModal();
+  }
+});
 

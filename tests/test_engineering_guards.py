@@ -65,10 +65,23 @@ def test_localhost_security_middleware_blocks_dns_rebinding_and_cross_origin(tmp
     assert client.post("/api/channels/browser/config", json={}, headers={"Origin": ext_origin}).status_code == 403
     assert client.get("/api/vault/status", headers={"Origin": ext_origin}).status_code == 403
     assert client.get("/api/plugins", headers={"Origin": ext_origin}).status_code == 403
+    assert client.get("/api/feedback/diagnostics", headers={"Origin": ext_origin}).status_code == 403
 
     # 5. Loopback Origin works everywhere
     assert client.get("/api/plugins", headers={"Origin": "http://127.0.0.1:8765"}).status_code == 200
     assert client.get("/api/vault/status", headers={"Origin": "http://localhost:8765"}).status_code == 200
+    (hub_dir / "workbench.err.log").write_text(
+        "ERROR reading /Users/alice/secret.db email=alice@example.com token=ghp_1234567890abcdefghij ip=192.168.1.9\n",
+        encoding="utf-8",
+    )
+    fb_diag = client.get("/api/feedback/diagnostics", headers={"Origin": "http://127.0.0.1:8765"})
+    assert fb_diag.status_code == 200
+    fb_text = fb_diag.json()["text"]
+    assert "/Users/alice" not in fb_text
+    assert "alice@example.com" not in fb_text
+    assert "ghp_1234567890abcdefghij" not in fb_text
+    assert "192.168.1.9" not in fb_text
+    assert "<EMAIL>" in fb_text and "<REDACTED_TOKEN>" in fb_text and "<IP>" in fb_text
 
 
 def test_atomic_io_and_corrupt_json_fail_closed_backup(tmp_path: Path) -> None:

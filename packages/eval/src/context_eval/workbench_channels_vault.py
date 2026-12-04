@@ -2039,6 +2039,115 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "recent": recent_items,
         }
 
+    @router.get("/api/feedback/diagnostics")
+    def feedback_diagnostics() -> dict[str, Any]:
+        """Generate a privacy-scrubbed diagnostic snapshot for in-app user feedback.
+
+        Never collects memories, chats, clipboard content, browser URLs, or Vault secrets.
+        Users can preview every single line before deciding to include it.
+        """
+        import getpass
+        import importlib.metadata
+        from datetime import UTC
+
+        try:
+            cur_user = getpass.getuser() or ""
+        except Exception:
+            cur_user = ""
+        home_str = str(Path.home())
+
+        def _scrub(text: str) -> str:
+            s = str(text or "")
+            if home_str and len(home_str) > 3:
+                s = s.replace(home_str, "/Users/<USER>")
+            s = re.sub(r"/Users/[^/\s\"':,;)\]]+", "/Users/<USER>", s)
+            s = re.sub(r"/home/[^/\s\"':,;)\]]+", "/home/<USER>", s)
+            if cur_user and len(cur_user) >= 3:
+                s = re.sub(rf"(?<![A-Za-z0-9]){re.escape(cur_user)}(?![A-Za-z0-9])", "<USER>", s, flags=re.IGNORECASE)
+            s = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "<EMAIL>", s)
+            s = re.sub(
+                r"\b(?:sk|pk|rk|ak|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxr|AIza)[A-Za-z0-9_-]{10,}\b",
+                "<REDACTED_TOKEN>",
+                s,
+            )
+            s = re.sub(r"(authorization\s*[:=]\s*bearer\s+)[^\s\"']+", r"\1<REDACTED_TOKEN>", s, flags=re.IGNORECASE)
+            s = re.sub(
+                r"\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b",
+                "<IP>",
+                s,
+            )
+            return s
+
+        def _tail_scrubbed(log_name: str, max_lines: int = 12) -> list[str]:
+            p = root / log_name
+            if not p.is_file():
+                return []
+            try:
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
+            except Exception:
+                return []
+            return [_scrub(ln)[:240] for ln in lines if ln.strip()]
+
+        try:
+            pkg_ver = importlib.metadata.version("context-instrumentality")
+        except Exception:
+            pkg_ver = "unknown"
+
+        pulse = menubar_pulse(recent_limit=0, mode="lite")
+        ag = pulse.get("agents") or {}
+        res = pulse.get("resources") or {}
+        disk = res.get("disk") or {}
+        plugins = pulse.get("plugins") or {}
+        connected_clients = [
+            str(c.get("name") or c.get("id") or "")
+            for c in (ag.get("clients") or [])
+            if c.get("connected")
+        ]
+
+        payload = {
+            "schema": "rawmemory-inapp-diagnostics/v1",
+            "generated_at_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "system": {
+                "os": platform.system(),
+                "macos_version": platform.mac_ver()[0] if platform.system() == "Darwin" else platform.release(),
+                "arch": platform.machine(),
+                "python": platform.python_version(),
+                "package_version": pkg_ver,
+            },
+            "engine": {
+                "host_mode": pulse.get("engine_host_mode", "unknown"),
+                "total_events": int(pulse.get("total_events") or 0),
+                "today_total": int(pulse.get("today_total") or 0),
+                "mv3_connected": bool(pulse.get("mv3_connected")),
+                "enabled_plugins": int(plugins.get("enabled_count") or 0),
+            },
+            "agents": {
+                "binary_ready": bool(ag.get("binary_ready", True)),
+                "installed_count": int(ag.get("installed_count") or 0),
+                "connected_count": int(ag.get("connected_count") or 0),
+                "connected_clients": connected_clients,
+                "live_sessions": int(ag.get("live_session_count") or 0),
+            },
+            "resources": {
+                "level": res.get("level", "normal"),
+                "cpu_pct": res.get("total_cpu_pct", 0.0),
+                "rss_mb": res.get("total_rss_mb", 0.0),
+                "db_mb": disk.get("db_mb", 0.0),
+            },
+            "error_logs_scrubbed": {
+                "workbench.err.log": _tail_scrubbed("workbench.err.log"),
+                "collectors.err.log": _tail_scrubbed("collectors.err.log"),
+            },
+        }
+        formatted = _scrub(json.dumps(payload, ensure_ascii=False, indent=2))
+        return {
+            "ok": True,
+            "package_version": pkg_ver,
+            "connected_agents": connected_clients,
+            "diagnostics": payload,
+            "text": formatted,
+        }
+
     @router.post("/api/v2/events/batch", status_code=201)
     def v2_ingest_batch(body: BatchIngestV2In) -> dict[str, Any]:
         return store.ingest_batch(body.events)

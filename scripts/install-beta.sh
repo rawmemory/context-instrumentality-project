@@ -8,7 +8,7 @@
 
 set -euo pipefail
 
-RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-v0.5.0-beta.2}"
+RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-v0.5.0-beta.3}"
 BASE_URL="${RAWMEMORY_BASE_URL:-https://github.com/rawmemory/context-instrumentality-project/releases/download/${RELEASE_TAG}}"
 FALLBACK_BASE_URL="${RAWMEMORY_FALLBACK_BASE_URL:-https://rawmemory.app/install-assets}"
 LOCAL_DIR=""
@@ -21,9 +21,9 @@ SKIP_SKILL=0
 NO_LAUNCH=0
 DRY_RUN=0
 
-WHEEL_FILE="context_instrumentality-0.5.0b2-py3-none-any.whl"
+WHEEL_FILE="context_instrumentality-0.5.0b3-py3-none-any.whl"
 MV3_FILE="read-for-agent-mv3-v0.5.0.zip"
-DMG_FILE="RawMemory-v0.5.0-beta.2-darwin-arm64.dmg"
+DMG_FILE="RawMemory-v0.5.0-beta.3-darwin-arm64.dmg"
 CLIP_FILE="Clip-for-Agent-v0.1.5-darwin-arm64.zip"
 SKILL_FILE="record-for-agent-skill-v0.2.1-beta.1.zip"
 DIAG_FILE="diagnostics.sh"
@@ -31,10 +31,10 @@ COMMUNITY_REGISTRY_URL="https://raw.githubusercontent.com/BENZEMA216/rawmemory-c
 
 usage() {
   cat <<'EOF'
-Raw Memory Core Beta Installer (v0.5.0-beta.2)
+Raw Memory Core Beta Installer (v0.5.0-beta.3)
 
 Options:
-  --tag <tag>           Release tag to fetch (default: v0.5.0-beta.2)
+  --tag <tag>           Release tag to fetch (default: v0.5.0-beta.3)
   --base-url <url>      Custom download base URL
   --local-dir <dir>     Install from local staged assets directory (offline-friendly)
   --data-dir <dir>      Data & isolated runtime dir (default: ~/.local/share/context-hub-v2)

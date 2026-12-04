@@ -106,6 +106,17 @@
   </div>
 </div>
 
+<!-- In-App Instant Feedback & Scrubbed Diagnostics Modal -->
+<div class="modal-bg hidden" id="feedbackModal" onclick="if(event.target===this) closeFeedbackModal()">
+  <div class="modal-box fb-modal-box">
+    <div class="modal-head">
+      <strong style="font-size:13.5px;">反馈问题或建议</strong>
+      <button class="pill sm" onclick="closeFeedbackModal()">关闭</button>
+    </div>
+    <div class="modal-body" id="feedbackModalBody"></div>
+  </div>
+</div>
+
 <!--__WORKBENCH_SCRIPTS__-->
 </body>
 </html>
