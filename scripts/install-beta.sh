@@ -294,12 +294,19 @@ PIP_INDEX_ARGS=""
 if [ -z "${UV_DEFAULT_INDEX:-}" ] && [ -z "${UV_INDEX_URL:-}" ]; then
   # Fast mirror detection for users on direct China networks (auto-falls back to official PyPI on any error)
   PYPI_MS="$(LC_ALL=C curl -fsSI -o /dev/null -w '%{time_total}' --max-time 3 https://pypi.org/simple/pip/ 2>/dev/null)" || PYPI_MS="9.0"
-  TUNA_MS="$(LC_ALL=C curl -fsSI -o /dev/null -w '%{time_total}' --max-time 3 https://pypi.tuna.tsinghua.edu.cn/simple/pip/ 2>/dev/null)" || TUNA_MS="9.0"
+  ALIYUN_MS="$(LC_ALL=C curl -fsSI -o /dev/null -w '%{time_total}' --max-time 2 https://mirrors.aliyun.com/pypi/simple/pip/ 2>/dev/null)" || ALIYUN_MS="9.0"
   [ -n "$PYPI_MS" ] || PYPI_MS="9.0"
-  [ -n "$TUNA_MS" ] || TUNA_MS="9.0"
-  if LC_ALL=C awk -v t="$TUNA_MS" -v p="$PYPI_MS" 'BEGIN{exit !((t + 0) < (p + 0) && (p + 0) > 0.6 && (t + 0) < 3.0)}' 2>/dev/null; then
-    log "Detected faster regional PyPI mirror (Tsinghua); accelerating dependency install..."
-    PIP_INDEX_ARGS="--default-index https://pypi.tuna.tsinghua.edu.cn/simple"
+  [ -n "$ALIYUN_MS" ] || ALIYUN_MS="9.0"
+  if LC_ALL=C awk -v a="$ALIYUN_MS" -v p="$PYPI_MS" 'BEGIN{exit !(((a + 0) * 1.5) < (p + 0) && (p + 0) > 0.35 && (a + 0) < 2.0)}' 2>/dev/null; then
+    log "Detected faster regional PyPI mirror (Aliyun); accelerating dependency install..."
+    PIP_INDEX_ARGS="--default-index https://mirrors.aliyun.com/pypi/simple"
+  else
+    TUNA_MS="$(LC_ALL=C curl -fsSI -o /dev/null -w '%{time_total}' --max-time 2 https://pypi.tuna.tsinghua.edu.cn/simple/pip/ 2>/dev/null)" || TUNA_MS="9.0"
+    [ -n "$TUNA_MS" ] || TUNA_MS="9.0"
+    if LC_ALL=C awk -v t="$TUNA_MS" -v p="$PYPI_MS" 'BEGIN{exit !((t + 0) < (p + 0) && (p + 0) > 0.5 && (t + 0) < 2.5)}' 2>/dev/null; then
+      log "Detected faster regional PyPI mirror (Tsinghua); accelerating dependency install..."
+      PIP_INDEX_ARGS="--default-index https://pypi.tuna.tsinghua.edu.cn/simple"
+    fi
   fi
 fi
 if [ -n "$PIP_INDEX_ARGS" ]; then
