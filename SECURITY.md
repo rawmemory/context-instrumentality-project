@@ -49,4 +49,4 @@ Please include:
 
 ## Bug Reports & Scrubbed Diagnostics
 
-For non-security bugs, run `rawmemory-diagnostics` (or `curl -fsSL https://github.com/rawmemory/context-instrumentality-project/releases/download/v0.5.0-beta.1/diagnostics.sh | bash`) to export a **privacy-scrubbed** diagnostic snapshot (zero chat/clipboard/browser/Vault content, with paths, emails, tokens, phone numbers, and public IPs redacted) before posting to GitHub Issues.
+For non-security bugs, run `rawmemory-diagnostics` (or `curl -fsSL https://rawmemory.app/diagnostics | bash`) to export a **privacy-scrubbed** diagnostic snapshot (zero chat/clipboard/browser/Vault content, with paths, emails, tokens, phone numbers, and public IPs redacted) before posting to GitHub Issues.

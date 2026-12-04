@@ -40,7 +40,7 @@ Most AI memory tools upload your life into an opaque cloud vector database and f
 Install the isolated Python 3.12 runtime, `Raw Memory.app`, `Read for Agent` MV3 browser extension, companion tools, and privacy-scrubbed diagnostics in one command:
 
 ```bash
-curl -fsSL https://github.com/rawmemory/context-instrumentality-project/releases/download/v0.5.0-beta.1/install-beta.sh | bash
+curl -fsSL https://rawmemory.app/install | bash
 ```
 
 > - **Zero side effects on existing data**: installs cleanly into `~/.local/share/context-hub-v2/runtime` and `/Applications`.

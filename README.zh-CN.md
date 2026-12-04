@@ -31,7 +31,7 @@
 ## 一行命令快速安装（macOS 14+ Apple Silicon · 2 分钟开箱）
 
 ```bash
-curl -fsSL https://github.com/rawmemory/context-instrumentality-project/releases/download/v0.5.0-beta.1/install-beta.sh | bash
+curl -fsSL https://rawmemory.app/install | bash
 ```
 
 - 自动部署 TCC 安全的隔离 Python 3.12 运行时（`~/.local/share/context-hub-v2/runtime`）、`Raw Memory.app`、`Read for Agent` MV3 扩展、配套组件与一键脱敏诊断工具 `rawmemory-diagnostics`（绝不改动已有记忆库）。
