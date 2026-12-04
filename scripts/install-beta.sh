@@ -278,7 +278,23 @@ fi
 
 WHEEL_PATH="$(fetch_asset "$WHEEL_FILE" 1)"
 log "Installing Raw Memory engine wheel into isolated runtime..."
-"$UV_BIN" pip install --python "$RUNTIME_PY" --reinstall-package context-instrumentality "$WHEEL_PATH"
+PIP_INDEX_ARGS=""
+if [ -z "${UV_DEFAULT_INDEX:-}" ] && [ -z "${UV_INDEX_URL:-}" ]; then
+  # Fast mirror detection for users on direct China networks (auto-falls back to official PyPI on any error)
+  PYPI_MS="$(curl -sS -o /dev/null -w '%{time_total}' --max-time 2 https://pypi.org/simple/ 2>/dev/null || echo 9)"
+  TUNA_MS="$(curl -sS -o /dev/null -w '%{time_total}' --max-time 2 https://pypi.tuna.tsinghua.edu.cn/simple/ 2>/dev/null || echo 9)"
+  if awk "BEGIN{exit !($TUNA_MS < $PYPI_MS && $PYPI_MS > 0.6)}"; then
+    log "Detected faster regional PyPI mirror (Tsinghua); accelerating dependency install..."
+    PIP_INDEX_ARGS="--default-index https://pypi.tuna.tsinghua.edu.cn/simple"
+  fi
+fi
+if [ -n "$PIP_INDEX_ARGS" ]; then
+  # shellcheck disable=SC2086
+  "$UV_BIN" pip install $PIP_INDEX_ARGS --python "$RUNTIME_PY" --reinstall-package context-instrumentality "$WHEEL_PATH" \
+    || "$UV_BIN" pip install --python "$RUNTIME_PY" --reinstall-package context-instrumentality "$WHEEL_PATH"
+else
+  "$UV_BIN" pip install --python "$RUNTIME_PY" --reinstall-package context-instrumentality "$WHEEL_PATH"
+fi
 ok "Installed context-instrumentality into ${RUNTIME_DIR}"
 
 # Symlink CLIs into $BIN_DIR
@@ -381,22 +397,23 @@ fi
 "$RUNTIME_DIR/bin/raw-collectors" --help >/dev/null
 ok "Verified isolated CLI binaries (raw-memory / raw-collectors / raw-vault)"
 
-# 9. Launch Raw Memory.app & verify local Workbench
+# 9. Launch Raw Memory.app, wait up to 20s for cold-start Workbench, and auto-open Workbench
+WORKBENCH_LIVE=0
 if [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" = "arm64" ] && [ -d "$APPS_DIR/Raw Memory.app" ]; then
-  log "Launching Raw Memory.app..."
+  log "Launching Raw Memory.app (first-time cold start may take 10-15s)..."
   open -a "$APPS_DIR/Raw Memory.app" || true
-  READY=0
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
     if curl -fsS --max-time 1 "http://127.0.0.1:8765/api/v2/health" >/dev/null 2>&1; then
-      READY=1
+      WORKBENCH_LIVE=1
       break
     fi
     sleep 0.5
   done
-  if [ "$READY" -eq 1 ]; then
+  if [ "$WORKBENCH_LIVE" -eq 1 ]; then
     ok "Local Raw Memory Workbench is LIVE at http://127.0.0.1:8765/"
+    open "http://127.0.0.1:8765/" 2>/dev/null || true
   else
-    warn "Raw Memory.app launched, waiting for Workbench (:8765). Click the menu bar icon -> Open Workbench."
+    warn "Raw Memory.app launched, still initializing Workbench (:8765). Click the Raw Memory icon in the top-right menu bar -> Open Workbench (or allow any macOS prompt)."
   fi
 fi
 
@@ -404,7 +421,12 @@ echo ""
 echo "============================================================"
 echo "  Installation Complete! Next Steps (2-Minute Setup)"
 echo "============================================================"
-echo "  1. Open Raw Memory from menu bar (or visit http://127.0.0.1:8765/)"
+if [ "$WORKBENCH_LIVE" -eq 1 ]; then
+echo "  1. Raw Memory Workbench has been opened at http://127.0.0.1:8765/"
+echo "     (You can also click the Raw Memory icon in the top-right macOS menu bar anytime)"
+else
+echo "  1. Click the Raw Memory icon in the top-right macOS menu bar -> Open Workbench (http://127.0.0.1:8765/)"
+fi
 echo "  2. Load Read for Agent browser extension:"
 echo "     Chrome / Arc / Edge -> chrome://extensions -> Developer mode -> Load unpacked:"
 echo "     ${EXT_DST}"

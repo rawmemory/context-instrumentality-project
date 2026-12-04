@@ -162,7 +162,12 @@ report = {
         "macos_version": platform.mac_ver()[0],
         "arch": platform.machine(),
         "python": platform.python_version(),
-        "uv_present": bool(shutil.which("uv") or (Path.home() / ".local/bin/uv").is_file()),
+        "uv_present": bool(
+            shutil.which("uv")
+            or (Path.home() / ".local/bin/uv").is_file()
+            or Path("/opt/homebrew/bin/uv").is_file()
+            or Path("/usr/local/bin/uv").is_file()
+        ),
     },
     "install_state": {
         "data_dir_exists": data_dir.is_dir(),
@@ -189,6 +194,8 @@ if mv3_manifest.is_file():
 
 # Live Workbench Health + Strictly Allowlisted Numeric Pulse (recent_limit=0&mode=lite)
 st_h, health = http_json(f"http://127.0.0.1:{port}/api/v2/health")
+if isinstance(health, dict) and "data_dir" in health:
+    health = {**health, "data_dir": scrub(health["data_dir"])}
 report["workbench_health"] = {"http_status": st_h, "payload": health}
 
 if st_h == 200:
