@@ -602,14 +602,28 @@ function _syncRouteHash() {
   } catch (_) {}
 }
 
+function _parseFeedbackHashOpts(rawHash) {
+  const qIdx = rawHash.indexOf("?");
+  if (qIdx < 0) return {};
+  const sp = new URLSearchParams(rawHash.slice(qIdx + 1));
+  const opts = {};
+  const cat = (sp.get("category") || "").trim().toLowerCase();
+  if (cat === "bug" || cat === "ux" || cat === "feature") opts.category = cat;
+  const msg = sp.get("message");
+  if (msg) opts.prefill = msg;
+  return opts;
+}
+
 function restoreRouteFromHash() {
   try {
     const raw = (location.hash || "").replace(/^#\/?/, "").trim();
     if (!raw) return;
-    const parts = raw.split("/");
+    const pathPart = raw.split("?")[0];
+    const parts = pathPart.split("/");
     const tab = decodeURIComponent(parts[0] || "");
     if (tab === "feedback") {
-      setTimeout(() => openFeedbackModal(), 120);
+      const fbOpts = _parseFeedbackHashOpts(raw);
+      setTimeout(() => openFeedbackModal(fbOpts), 120);
       return;
     }
     const valid = new Set(["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
@@ -629,10 +643,11 @@ window.addEventListener("hashchange", () => {
   try {
     const raw = (location.hash || "").replace(/^#\/?/, "").trim();
     if (!raw) return;
-    const parts = raw.split("/");
+    const pathPart = raw.split("?")[0];
+    const parts = pathPart.split("/");
     const tab = decodeURIComponent(parts[0] || "");
     if (tab === "feedback") {
-      openFeedbackModal();
+      openFeedbackModal(_parseFeedbackHashOpts(raw));
       return;
     }
     const valid = new Set(["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
@@ -963,6 +978,7 @@ const FEEDBACK_UI = {
   diagText: "",
   diagVersion: "",
   diagAgents: [],
+  history: [],
   submitting: false,
   result: null,
 };
@@ -1002,12 +1018,19 @@ async function openFeedbackModal(opts = {}) {
   FEEDBACK_UI.diagLoading = true;
   renderFeedbackModal();
   try {
-    const res = await fetch("/api/feedback/diagnostics");
-    if (res.ok) {
-      const data = await res.json();
+    const [diagRes, histRes] = await Promise.allSettled([
+      fetch("/api/feedback/diagnostics"),
+      fetch("/api/feedback/history?limit=5"),
+    ]);
+    if (diagRes.status === "fulfilled" && diagRes.value.ok) {
+      const data = await diagRes.value.json();
       FEEDBACK_UI.diagText = data.text || "";
       FEEDBACK_UI.diagVersion = data.package_version || "";
       FEEDBACK_UI.diagAgents = Array.isArray(data.connected_agents) ? data.connected_agents : [];
+    }
+    if (histRes.status === "fulfilled" && histRes.value.ok) {
+      const hData = await histRes.value.json();
+      FEEDBACK_UI.history = Array.isArray(hData.items) ? hData.items : [];
     }
   } catch (_) {
     FEEDBACK_UI.diagText = "";
@@ -1076,7 +1099,7 @@ async function submitInAppFeedback() {
   const payload = {
     source: "in-app",
     category: catLabel,
-    releaseTag: FEEDBACK_UI.diagVersion ? `v${FEEDBACK_UI.diagVersion}` : "v0.5.0-beta.3",
+    releaseTag: FEEDBACK_UI.diagVersion ? `v${FEEDBACK_UI.diagVersion}` : "v0.5.0-beta.4",
     lang: "zh",
     currentTab: STATE.tab || "today",
     contact: (FEEDBACK_UI.contact || "").trim(),
@@ -1102,6 +1125,26 @@ async function submitInAppFeedback() {
       githubIssueUrl: data.githubIssueUrl || "",
       linearIssueId: data.linearIssueId || "",
     };
+    fetch("/api/feedback/history", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: data.id || `fb_local_${Date.now()}`,
+        category: catLabel,
+        summary: msg.slice(0, 300),
+        github_issue_url: data.githubIssueUrl || "",
+        linear_issue_id: data.linearIssueId || "",
+        source: "in-app",
+      }),
+    })
+      .then(r => (r.ok ? r.json() : null))
+      .then(saved => {
+        if (saved && saved.item) {
+          FEEDBACK_UI.history = [saved.item, ...FEEDBACK_UI.history.filter(x => x.id !== saved.item.id)].slice(0, 5);
+          if (FEEDBACK_UI.open) renderFeedbackModal();
+        }
+      })
+      .catch(() => {});
     showToast("反馈已直达开发团队，感谢！");
   } catch (err) {
     FEEDBACK_UI.result = {
@@ -1176,6 +1219,20 @@ function renderFeedbackModal() {
       </div>
 
       ${resultHtml}
+
+      ${FEEDBACK_UI.history && FEEDBACK_UI.history.length ? `
+        <div class="fb-diag-box" style="gap:5px;">
+          <div style="font-size:11.5px;font-weight:650;color:var(--fg-2);">本机最近提交记录（你的 AI Agent 也可查询）</div>
+          ${FEEDBACK_UI.history.slice(0, 4).map(h => `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--muted);">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                <code>${esc(h.id || "")}</code> · ${esc((h.summary || "").slice(0, 48))}
+              </span>
+              ${h.github_issue_url ? `<a href="${esc(h.github_issue_url)}" target="_blank" rel="noopener" style="color:var(--accent);flex:none;text-decoration:none;">GitHub ↗</a>` : ""}
+            </div>
+          `).join("")}
+        </div>
+      ` : ""}
 
       <div class="fb-actions">
         <a href="https://rawmemory.app/beta#feedback" target="_blank" rel="noopener" style="font-size:11.5px;color:var(--muted);text-decoration:none;">或在网页端填写详细问卷 ↗</a>

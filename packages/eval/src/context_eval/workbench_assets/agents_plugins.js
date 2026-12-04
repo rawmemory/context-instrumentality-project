@@ -130,7 +130,8 @@ function _renderLayerBadges(c) {
     badges.push(layers.rule.installed ? `<span class="chip ok">常驻规则</span>` : `<span class="chip" style="opacity:.6;">待装规则</span>`);
   }
   if (layers.skills && layers.skills.supported) {
-    badges.push(layers.skills.installed ? `<span class="chip ok">Skills (2)</span>` : `<span class="chip" style="opacity:.6;">待装 Skills</span>`);
+    const skCnt = (layers.skills.installed_names || []).length || 3;
+    badges.push(layers.skills.installed ? `<span class="chip ok">Skills (${skCnt})</span>` : `<span class="chip" style="opacity:.6;">待装 Skills</span>`);
   }
   if (layers.hook && layers.hook.supported) {
     badges.push(layers.hook.installed ? `<span class="chip ok">SessionStart Hook</span>` : `<span class="chip" style="opacity:.6;">待装 Hook</span>`);

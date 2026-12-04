@@ -240,6 +240,15 @@ class AgentTestIn(BaseModel):
     profile: str = "compact"
 
 
+class FeedbackReceiptIn(BaseModel):
+    id: str = Field(..., min_length=1, max_length=80)
+    category: str = Field(default="bug", max_length=24)
+    summary: str = Field(default="", max_length=500)
+    github_issue_url: str = Field(default="", max_length=300)
+    linear_issue_id: str = Field(default="", max_length=40)
+    source: str = Field(default="in-app", max_length=32)
+
+
 class PluginUploadIn(BaseModel):
     filename: str = Field(..., min_length=1, max_length=200)
     content_b64: str = Field(..., min_length=1)
@@ -2147,6 +2156,55 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             "diagnostics": payload,
             "text": formatted,
         }
+
+    feedback_history_path = root / "feedback_history.json"
+    feedback_history_lock = threading.Lock()
+
+    @router.get("/api/feedback/history")
+    def list_feedback_history(limit: int = 20) -> dict[str, Any]:
+        """Return locally recorded user feedback receipts (for Workbench & Agent awareness)."""
+        from context_hub.atomic_io import read_json_dict_safe
+
+        cap = max(1, min(50, int(limit)))
+        with feedback_history_lock:
+            data, _ = read_json_dict_safe(feedback_history_path)
+            raw_items = data.get("items") if isinstance(data, dict) else []
+            items = [x for x in raw_items if isinstance(x, dict)] if isinstance(raw_items, list) else []
+        return {"ok": True, "count": len(items[:cap]), "items": items[:cap]}
+
+    @router.post("/api/feedback/history")
+    def record_feedback_history(body: FeedbackReceiptIn) -> dict[str, Any]:
+        """Persist a local receipt after user-confirmed feedback submission."""
+        from datetime import UTC
+
+        from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
+
+        gh_url = body.github_issue_url.strip()
+        if gh_url and not (gh_url.startswith("https://github.com/") or gh_url.startswith("http://")):
+            gh_url = ""
+        cat = body.category.strip().lower()
+        if cat not in {"bug", "ux", "feature", "general"}:
+            cat = "bug"
+        src = body.source.strip().lower()
+        if src not in {"in-app", "agent-skill", "web-portal"}:
+            src = "in-app"
+        entry = {
+            "id": body.id.strip()[:80],
+            "category": cat,
+            "summary": body.summary.strip()[:500],
+            "github_issue_url": gh_url[:300],
+            "linear_issue_id": body.linear_issue_id.strip()[:40],
+            "source": src,
+            "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        with feedback_history_lock:
+            data, _ = read_json_dict_safe(feedback_history_path)
+            raw_items = data.get("items") if isinstance(data, dict) else []
+            items = [x for x in raw_items if isinstance(x, dict) and x.get("id") != entry["id"]] if isinstance(raw_items, list) else []
+            items.insert(0, entry)
+            items = items[:50]
+            atomic_write_json(feedback_history_path, {"items": items})
+        return {"ok": True, "item": entry, "count": len(items)}
 
     @router.post("/api/v2/events/batch", status_code=201)
     def v2_ingest_batch(body: BatchIngestV2In) -> dict[str, Any]:

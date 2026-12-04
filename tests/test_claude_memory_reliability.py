@@ -325,6 +325,7 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     assert "Always write tests." in agy_rule.read_text(encoding="utf-8")
     assert (fake_home / ".gemini" / "config" / "skills" / "raw-memory-recall" / "SKILL.md").is_file()
     assert (fake_home / ".gemini" / "config" / "skills" / "raw-memory-curator" / "SKILL.md").is_file()
+    assert (fake_home / ".gemini" / "config" / "skills" / "raw-memory-feedback" / "SKILL.md").is_file()
     agy_hooks_obj = json.loads(agy_hooks.read_text(encoding="utf-8"))
     assert "my-custom-hook" in agy_hooks_obj
     assert AGY_HOOK_KEY in agy_hooks_obj
@@ -336,6 +337,7 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     assert "Do not drop tables." in claude_rule.read_text(encoding="utf-8")
     assert (fake_home / ".claude" / "skills" / "raw-memory-recall" / "SKILL.md").is_file()
     assert (fake_home / ".claude" / "skills" / "raw-memory-curator" / "SKILL.md").is_file()
+    assert (fake_home / ".claude" / "skills" / "raw-memory-feedback" / "SKILL.md").is_file()
     cc_settings_obj = json.loads(claude_settings.read_text(encoding="utf-8"))
     assert cc_settings_obj["theme"] == "dark"
     assert len(cc_settings_obj["hooks"]["PreToolUse"]) == 1
@@ -387,6 +389,7 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     assert cc_settings_after["hooks"]["SessionStart"][0]["hooks"][0]["command"] == "echo user-init"
     assert "Existing Codex Guidelines" in codex_rule.read_text(encoding="utf-8")
     assert not (fake_home / ".cursor" / "skills" / "raw-memory-recall").exists()
+    assert not (fake_home / ".cursor" / "skills" / "raw-memory-feedback").exists()
 
     # Workbench API `/api/agents/status` & `/api/agents/dream/reindex`
     wb = TestClient(create_workbench_app(hub_dir))

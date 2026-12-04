@@ -66,6 +66,8 @@ def test_localhost_security_middleware_blocks_dns_rebinding_and_cross_origin(tmp
     assert client.get("/api/vault/status", headers={"Origin": ext_origin}).status_code == 403
     assert client.get("/api/plugins", headers={"Origin": ext_origin}).status_code == 403
     assert client.get("/api/feedback/diagnostics", headers={"Origin": ext_origin}).status_code == 403
+    assert client.get("/api/feedback/history", headers={"Origin": ext_origin}).status_code == 403
+    assert client.post("/api/feedback/history", json={"id": "fb_x"}, headers={"Origin": ext_origin}).status_code == 403
 
     # 5. Loopback Origin works everywhere
     assert client.get("/api/plugins", headers={"Origin": "http://127.0.0.1:8765"}).status_code == 200
@@ -82,6 +84,20 @@ def test_localhost_security_middleware_blocks_dns_rebinding_and_cross_origin(tmp
     assert "ghp_1234567890abcdefghij" not in fb_text
     assert "192.168.1.9" not in fb_text
     assert "<EMAIL>" in fb_text and "<REDACTED_TOKEN>" in fb_text and "<IP>" in fb_text
+    r_fb_save = client.post(
+        "/api/feedback/history",
+        json={
+            "id": "fb_test_1",
+            "category": "bug",
+            "summary": "Agent-assisted test receipt",
+            "github_issue_url": "https://github.com/rawmemory/context-instrumentality-project/issues/1",
+            "source": "agent-skill",
+        },
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_fb_save.status_code == 200 and r_fb_save.json()["ok"] is True
+    r_fb_hist = client.get("/api/feedback/history", headers={"Origin": "http://127.0.0.1:8765"})
+    assert r_fb_hist.status_code == 200 and r_fb_hist.json()["items"][0]["id"] == "fb_test_1"
 
 
 def test_atomic_io_and_corrupt_json_fail_closed_backup(tmp_path: Path) -> None:
