@@ -1,0 +1,432 @@
+#!/usr/bin/env bash
+# Raw Memory · All-in-One Core Beta Installer (macOS)
+# Usage:
+#   curl -fsSL https://github.com/rawmemory/context-instrumentality-project/releases/download/v0.5.0-beta.1/install-beta.sh | bash
+#   bash install-beta.sh --local-dir ./release-staging/v0.5.0-beta.1/assets
+#
+# Compatible with macOS default Bash 3.2+. Never touches or deletes existing user memory data.
+
+set -euo pipefail
+
+RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-v0.5.0-beta.1}"
+BASE_URL="${RAWMEMORY_BASE_URL:-https://github.com/rawmemory/context-instrumentality-project/releases/download/${RELEASE_TAG}}"
+LOCAL_DIR=""
+DATA_DIR="${CONTEXT_HUB_DATA_DIR:-$HOME/.local/share/context-hub-v2}"
+APPS_DIR="${RAWMEMORY_APPS_DIR:-/Applications}"
+APPS_DIR_CUSTOM=0
+BIN_DIR="${RAWMEMORY_BIN_DIR:-$HOME/.local/bin}"
+SKIP_CLIP=0
+SKIP_SKILL=0
+NO_LAUNCH=0
+DRY_RUN=0
+
+WHEEL_FILE="context_instrumentality-0.5.0b1-py3-none-any.whl"
+MV3_FILE="read-for-agent-mv3-v0.5.0.zip"
+DMG_FILE="RawMemory-v0.5.0-beta.1-darwin-arm64.dmg"
+CLIP_FILE="Clip-for-Agent-v0.1.5-darwin-arm64.zip"
+SKILL_FILE="record-for-agent-skill-v0.2.1-beta.1.zip"
+DIAG_FILE="diagnostics.sh"
+COMMUNITY_REGISTRY_URL="https://raw.githubusercontent.com/BENZEMA216/rawmemory-connectors-registry/main/registry.json"
+
+usage() {
+  cat <<'EOF'
+Raw Memory Core Beta Installer (v0.5.0-beta.1)
+
+Options:
+  --tag <tag>           Release tag to fetch (default: v0.5.0-beta.1)
+  --base-url <url>      Custom download base URL
+  --local-dir <dir>     Install from local staged assets directory (offline-friendly)
+  --data-dir <dir>      Data & isolated runtime dir (default: ~/.local/share/context-hub-v2)
+  --apps-dir <dir>      Target Applications dir (default: /Applications)
+  --bin-dir <dir>       CLI symlink dir (default: ~/.local/bin)
+  --skip-clip           Do not install Clip for Agent.app
+  --skip-skill          Do not stage record-for-agent local audio skill
+  --no-launch           Do not launch Raw Memory.app after install
+  --dry-run             Print planned installation steps without writing
+  -h, --help            Show this help message
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --tag)
+      RELEASE_TAG="$2"
+      BASE_URL="https://github.com/rawmemory/context-instrumentality-project/releases/download/${RELEASE_TAG}"
+      shift 2
+      ;;
+    --base-url)
+      BASE_URL="${2%/}"
+      shift 2
+      ;;
+    --local-dir)
+      LOCAL_DIR="$2"
+      shift 2
+      ;;
+    --data-dir)
+      DATA_DIR="$2"
+      shift 2
+      ;;
+    --apps-dir)
+      APPS_DIR="$2"
+      APPS_DIR_CUSTOM=1
+      shift 2
+      ;;
+    --bin-dir)
+      BIN_DIR="$2"
+      shift 2
+      ;;
+    --skip-clip)
+      SKIP_CLIP=1
+      shift
+      ;;
+    --skip-skill)
+      SKIP_SKILL=1
+      shift
+      ;;
+    --no-launch)
+      NO_LAUNCH=1
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "[error] Unknown argument: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+log() {
+  printf '\033[1;36m[rawmemory]\033[0m %s\n' "$*" >&2
+}
+
+ok() {
+  printf '\033[1;32m[ok]\033[0m %s\n' "$*" >&2
+}
+
+warn() {
+  printf '\033[1;33m[warn]\033[0m %s\n' "$*" >&2
+}
+
+fail() {
+  printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2
+  exit 1
+}
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+if [ "$OS" != "Darwin" ]; then
+  fail "This installer targets macOS (detected: $OS). For Linux/WSL, install the Python wheel via: uv pip install ${WHEEL_FILE}"
+fi
+
+# Fallback to ~/Applications if /Applications is not writable and caller didn't override
+if [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ ! -w "$APPS_DIR" ]; then
+  warn "/Applications is not writable without sudo; installing apps into $HOME/Applications instead."
+  APPS_DIR="$HOME/Applications"
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  cat <<EOF
+Raw Memory Beta Install Plan (${RELEASE_TAG})
+  Mode:        $([ -n "$LOCAL_DIR" ] && printf 'local (%s)' "$LOCAL_DIR" || printf 'online (%s)' "$BASE_URL")
+  System:      ${OS} ${ARCH}
+  Data Dir:    ${DATA_DIR}
+  Runtime:     ${DATA_DIR}/runtime (isolated Python 3.12 venv via uv)
+  Apps Dir:    ${APPS_DIR}
+  CLI Bin Dir: ${BIN_DIR}
+  Components:
+    - Raw Memory Python Core + Workbench + MCP + Vault (${WHEEL_FILE})
+    - Read for Agent MV3 Extension (${MV3_FILE}) -> ${DATA_DIR}/extensions/browser/dist
+    - Raw Memory.app (${DMG_FILE}) -> ${APPS_DIR}/Raw Memory.app
+    - Clip for Agent.app ($([ "$SKIP_CLIP" -eq 1 ] && echo "SKIP" || echo "${CLIP_FILE}"))
+    - Record for Agent Local Skill ($([ "$SKIP_SKILL" -eq 1 ] && echo "SKIP" || echo "${SKILL_FILE}"))
+    - Scrubbed Diagnostics Tool (${DIAG_FILE}) -> ${BIN_DIR}/rawmemory-diagnostics
+EOF
+  exit 0
+fi
+
+WORK_DIR="$(mktemp -d /tmp/rawmemory-install.XXXXXX)"
+MOUNT_DIR=""
+
+cleanup() {
+  if [ -n "$MOUNT_DIR" ] && [ -d "$MOUNT_DIR" ]; then
+    hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || hdiutil detach "$MOUNT_DIR" -force -quiet 2>/dev/null || true
+  fi
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
+
+find_uv() {
+  if command -v uv >/dev/null 2>&1; then
+    command -v uv
+    return 0
+  fi
+  for cand in "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv" "/opt/homebrew/bin/uv" "/usr/local/bin/uv"; do
+    if [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+ensure_uv() {
+  local found=""
+  if found="$(find_uv)"; then
+    printf '%s\n' "$found"
+    return 0
+  fi
+  log "Installing uv (manages isolated Python 3.12 runtime cleanly without Homebrew)..."
+  # Prefer GitHub Releases directly to avoid Cloudflare 403 on shared VPN/proxy IPs; fall back to astral.sh or Homebrew.
+  if curl -fsSL --retry 2 --connect-timeout 15 "https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh" | sh >/dev/null 2>&1; then
+    :
+  elif curl -fsSL --retry 2 --connect-timeout 15 "https://astral.sh/uv/install.sh" | sh >/dev/null 2>&1; then
+    :
+  elif command -v brew >/dev/null 2>&1; then
+    log "Installer download blocked; installing uv via Homebrew..."
+    brew install uv >/dev/null
+  fi
+  if found="$(find_uv)"; then
+    printf '%s\n' "$found"
+    return 0
+  fi
+  fail "Failed to install uv automatically. Please run 'brew install uv' (or see https://docs.astral.sh/uv/) and re-run this installer."
+}
+
+verify_sha256_if_available() {
+  local file_path="$1"
+  local sha_path="$2"
+  if [ ! -f "$sha_path" ]; then
+    return 0
+  fi
+  local expected actual
+  expected="$(awk '{print $1; exit}' "$sha_path")"
+  if [ -z "$expected" ]; then
+    return 0
+  fi
+  actual="$(shasum -a 256 "$file_path" | awk '{print $1}')"
+  if [ "$expected" != "$actual" ]; then
+    fail "SHA-256 mismatch for $(basename "$file_path")! expected=${expected} actual=${actual}"
+  fi
+  ok "Verified SHA-256: $(basename "$file_path") (${actual:0:12}...)"
+}
+
+fetch_asset() {
+  local filename="$1"
+  local required="${2:-1}"
+  local dst="$WORK_DIR/$filename"
+  local sha_dst="$WORK_DIR/${filename}.sha256"
+
+  if [ -n "$LOCAL_DIR" ]; then
+    if [ -f "$LOCAL_DIR/$filename" ]; then
+      cp "$LOCAL_DIR/$filename" "$dst"
+      if [ -f "$LOCAL_DIR/${filename}.sha256" ]; then
+        cp "$LOCAL_DIR/${filename}.sha256" "$sha_dst"
+        verify_sha256_if_available "$dst" "$sha_dst"
+      fi
+      printf '%s\n' "$dst"
+      return 0
+    fi
+    if [ "$required" -eq 1 ]; then
+      fail "Required local asset missing: $LOCAL_DIR/$filename"
+    fi
+    return 1
+  fi
+
+  log "Downloading ${filename}..."
+  if ! curl -fL --retry 3 --connect-timeout 15 -o "$dst" "${BASE_URL}/${filename}"; then
+    if [ "$required" -eq 1 ]; then
+      fail "Failed to download required asset: ${BASE_URL}/${filename}"
+    fi
+    return 1
+  fi
+  if curl -fsL --connect-timeout 10 -o "$sha_dst" "${BASE_URL}/${filename}.sha256" 2>/dev/null; then
+    verify_sha256_if_available "$dst" "$sha_dst"
+  fi
+  printf '%s\n' "$dst"
+}
+
+echo ""
+echo "============================================================"
+echo "  Raw Memory · Core Beta Installer (${RELEASE_TAG})"
+echo "  Local-first Personal Raw Data & Memory Engine"
+echo "============================================================"
+echo ""
+
+# 1. Ensure uv
+UV_BIN="$(ensure_uv)"
+ok "Using uv: $UV_BIN ($("$UV_BIN" --version))"
+
+# 2. Provision TCC-safe isolated Python 3.12 runtime
+mkdir -p "$DATA_DIR" "$BIN_DIR" "$APPS_DIR"
+chmod 700 "$DATA_DIR" 2>/dev/null || true
+
+RUNTIME_DIR="$DATA_DIR/runtime"
+RUNTIME_PY="$RUNTIME_DIR/bin/python"
+
+if [ ! -x "$RUNTIME_PY" ]; then
+  log "Creating isolated Python 3.12 runtime at ${RUNTIME_DIR}..."
+  "$UV_BIN" venv --python 3.12 "$RUNTIME_DIR"
+fi
+
+WHEEL_PATH="$(fetch_asset "$WHEEL_FILE" 1)"
+log "Installing Raw Memory engine wheel into isolated runtime..."
+"$UV_BIN" pip install --python "$RUNTIME_PY" --reinstall-package context-instrumentality "$WHEEL_PATH"
+ok "Installed context-instrumentality into ${RUNTIME_DIR}"
+
+# Symlink CLIs into $BIN_DIR
+for cli in raw-memory raw-memory-eval raw-collectors raw-vault; do
+  if [ -x "$RUNTIME_DIR/bin/$cli" ]; then
+    ln -sf "$RUNTIME_DIR/bin/$cli" "$BIN_DIR/$cli"
+  fi
+done
+ok "Linked CLIs into ${BIN_DIR} (raw-memory, raw-memory-eval, raw-collectors, raw-vault)"
+
+# 3. Stage Read for Agent MV3 Browser Extension
+MV3_ZIP="$(fetch_asset "$MV3_FILE" 1)"
+EXT_DST="$DATA_DIR/extensions/browser/dist"
+rm -rf "$EXT_DST"
+mkdir -p "$EXT_DST"
+unzip -q -o "$MV3_ZIP" -d "$EXT_DST"
+ok "Staged Read for Agent MV3 extension at ${EXT_DST}"
+
+# 4. Install Raw Memory.app (Apple Silicon)
+if [ "$ARCH" = "arm64" ]; then
+  DMG_PATH="$(fetch_asset "$DMG_FILE" 1)"
+  MOUNT_DIR="$WORK_DIR/mnt-rawmemory"
+  mkdir -p "$MOUNT_DIR"
+  log "Mounting ${DMG_FILE}..."
+  hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MOUNT_DIR" >/dev/null
+  if [ ! -d "$MOUNT_DIR/Raw Memory.app" ]; then
+    fail "Raw Memory.app not found inside DMG"
+  fi
+
+  # Gracefully quit existing app only when updating live system/user Applications
+  if [ "$APPS_DIR_CUSTOM" -eq 0 ]; then
+    osascript -e 'quit app "Raw Memory"' 2>/dev/null || true
+    sleep 1
+    killall RawMemoryApp 2>/dev/null || true
+  fi
+
+  rm -rf "$APPS_DIR/Raw Memory.app"
+  ditto --noextattr --norsrc "$MOUNT_DIR/Raw Memory.app" "$APPS_DIR/Raw Memory.app"
+  hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || true
+  MOUNT_DIR=""
+
+  xattr -cr "$APPS_DIR/Raw Memory.app" 2>/dev/null || true
+  codesign --verify --deep --strict "$APPS_DIR/Raw Memory.app"
+  ok "Installed & verified: $APPS_DIR/Raw Memory.app"
+else
+  warn "Skipping Raw Memory.app DMG install (beta desktop binary is arm64; detected $ARCH). CLI & Workbench remain fully available via: raw-memory-eval workbench"
+fi
+
+# 5. Install Clip for Agent.app (optional companion, enabled by default)
+if [ "$SKIP_CLIP" -eq 0 ] && [ "$ARCH" = "arm64" ]; then
+  if CLIP_ZIP="$(fetch_asset "$CLIP_FILE" 0)"; then
+    CLIP_STAGE="$WORK_DIR/clip-stage"
+    mkdir -p "$CLIP_STAGE"
+    unzip -q -o "$CLIP_ZIP" -d "$CLIP_STAGE"
+    if [ -d "$CLIP_STAGE/Clip for Agent.app" ]; then
+      if [ "$APPS_DIR_CUSTOM" -eq 0 ]; then
+        osascript -e 'quit app "Clip for Agent"' 2>/dev/null || true
+        sleep 0.8
+      fi
+      rm -rf "$APPS_DIR/Clip for Agent.app"
+      ditto --noextattr --norsrc "$CLIP_STAGE/Clip for Agent.app" "$APPS_DIR/Clip for Agent.app"
+      xattr -cr "$APPS_DIR/Clip for Agent.app" 2>/dev/null || true
+      codesign --verify --deep --strict "$APPS_DIR/Clip for Agent.app"
+      ok "Installed & verified: $APPS_DIR/Clip for Agent.app"
+    else
+      warn "Clip for Agent.app not found inside ${CLIP_FILE}; skipping."
+    fi
+  else
+    warn "Optional asset ${CLIP_FILE} unavailable; skipping Clip for Agent."
+  fi
+fi
+
+# 6. Stage Record for Agent local audio skill
+if [ "$SKIP_SKILL" -eq 0 ]; then
+  if SKILL_ZIP="$(fetch_asset "$SKILL_FILE" 0)"; then
+    SKILL_BASE="$DATA_DIR/skills"
+    mkdir -p "$SKILL_BASE"
+    rm -rf "$SKILL_BASE/record-for-agent"
+    unzip -q -o "$SKILL_ZIP" -d "$SKILL_BASE"
+    ok "Staged Record for Agent skill at ${SKILL_BASE}/record-for-agent"
+  else
+    warn "Optional asset ${SKILL_FILE} unavailable; skipping Record for Agent skill."
+  fi
+fi
+
+# 7. Install scrubbed diagnostics helper
+if DIAG_PATH="$(fetch_asset "$DIAG_FILE" 0)"; then
+  cp "$DIAG_PATH" "$BIN_DIR/rawmemory-diagnostics"
+  chmod 755 "$BIN_DIR/rawmemory-diagnostics"
+  ok "Installed diagnostics exporter: ${BIN_DIR}/rawmemory-diagnostics"
+elif [ -n "$LOCAL_DIR" ] && [ -f "$(dirname "$LOCAL_DIR")/diagnostics.sh" ]; then
+  cp "$(dirname "$LOCAL_DIR")/diagnostics.sh" "$BIN_DIR/rawmemory-diagnostics"
+  chmod 755 "$BIN_DIR/rawmemory-diagnostics"
+  ok "Installed diagnostics exporter: ${BIN_DIR}/rawmemory-diagnostics"
+fi
+
+# 8. CLI smoke verification
+"$RUNTIME_DIR/bin/raw-memory" --help >/dev/null
+"$RUNTIME_DIR/bin/raw-vault" --help >/dev/null
+"$RUNTIME_DIR/bin/raw-collectors" --help >/dev/null
+ok "Verified isolated CLI binaries (raw-memory / raw-collectors / raw-vault)"
+
+# 9. Launch Raw Memory.app & verify local Workbench
+if [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" = "arm64" ] && [ -d "$APPS_DIR/Raw Memory.app" ]; then
+  log "Launching Raw Memory.app..."
+  open -a "$APPS_DIR/Raw Memory.app" || true
+  READY=0
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+    if curl -fsS --max-time 1 "http://127.0.0.1:8765/api/v2/health" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$READY" -eq 1 ]; then
+    ok "Local Raw Memory Workbench is LIVE at http://127.0.0.1:8765/"
+  else
+    warn "Raw Memory.app launched, waiting for Workbench (:8765). Click the menu bar icon -> Open Workbench."
+  fi
+fi
+
+echo ""
+echo "============================================================"
+echo "  Installation Complete! Next Steps (2-Minute Setup)"
+echo "============================================================"
+echo "  1. Open Raw Memory from menu bar (or visit http://127.0.0.1:8765/)"
+echo "  2. Load Read for Agent browser extension:"
+echo "     Chrome / Arc / Edge -> chrome://extensions -> Developer mode -> Load unpacked:"
+echo "     ${EXT_DST}"
+if [ "$SKIP_CLIP" -eq 0 ] && [ -d "$APPS_DIR/Clip for Agent.app" ]; then
+echo "  3. Launch Clip for Agent (⌘⇧C) and enable 'Local Long-Term Archive' in Settings -> Agent"
+fi
+echo "  4. Connect your AI Agent (Claude Code / Cursor / Codex / Antigravity):"
+echo "     Open Workbench -> 接入 Agent (Connect Agents) -> 1-click setup + Handshake Test"
+echo "  5. Optional Community Connectors Registry URL (WeChat / Obsidian / Lark / GitHub / Calendar / Mail / Things):"
+echo "     ${COMMUNITY_REGISTRY_URL}"
+echo "  6. Record for Agent (iOS & Apple Watch):"
+echo "     https://apps.apple.com/us/app/record-for-agent/id6831018336"
+echo "     Local transcription skill staged at: ${DATA_DIR}/skills/record-for-agent"
+echo "  7. Share feedback or export privacy-scrubbed diagnostics anytime:"
+echo "     ${BIN_DIR}/rawmemory-diagnostics"
+echo "     https://rawmemory.app/beta#feedback"
+echo "============================================================"
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *)
+    echo ""
+    echo "Tip: Add ${BIN_DIR} to your PATH to run 'raw-memory' & 'rawmemory-diagnostics' anywhere:"
+    echo "  export PATH=\"${BIN_DIR}:\$PATH\""
+    ;;
+esac

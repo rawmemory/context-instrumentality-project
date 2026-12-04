@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+# Raw Memory · Privacy-Scrubbed Beta Diagnostics Exporter
+# Usage:
+#   rawmemory-diagnostics
+#   curl -fsSL https://rawmemory.app/diagnostics.sh | bash
+#
+# Privacy Guarantee:
+#   - NEVER reads hub.sqlite3 contents, messages, clipboard items, transcripts, MEMORY.md, or Vault secrets.
+#   - Queries /api/menubar/pulse strictly with recent_limit=0&mode=lite and allowlists only numeric counts & status flags.
+#   - Redacts usernames/paths, emails, API keys/tokens, non-loopback IPs, and phone/ID patterns from all error log tails.
+
+set -euo pipefail
+
+DATA_DIR="${CONTEXT_HUB_DATA_DIR:-$HOME/.local/share/context-hub-v2}"
+PORT="${RAWMEMORY_PORT:-8765}"
+OUT_PATH="/tmp/rawmemory-diagnostics-$(date +%Y%m%d-%H%M%S).txt"
+NO_COPY=0
+PRINT_STDOUT=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --data-dir) DATA_DIR="$2"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    --out) OUT_PATH="$2"; shift 2 ;;
+    --no-copy) NO_COPY=1; shift ;;
+    --stdout) PRINT_STDOUT=1; shift ;;
+    -h|--help)
+      cat <<'EOF'
+Raw Memory Privacy-Scrubbed Diagnostics Exporter
+
+Options:
+  --data-dir <dir>   Raw Memory data dir (default: ~/.local/share/context-hub-v2)
+  --port <port>      Workbench localhost port (default: 8765)
+  --out <file>       Output file path (default: /tmp/rawmemory-diagnostics-<ts>.txt)
+  --no-copy          Do not copy report to macOS clipboard
+  --stdout           Also print full report to stdout
+EOF
+      exit 0
+      ;;
+    *)
+      echo "[error] Unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+PY_BIN=""
+if [ -x "$DATA_DIR/runtime/bin/python" ]; then
+  PY_BIN="$DATA_DIR/runtime/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  PY_BIN="$(command -v python3)"
+else
+  echo "[error] python3 is required to run privacy-scrubbed diagnostics." >&2
+  exit 1
+fi
+
+"$PY_BIN" - "$DATA_DIR" "$PORT" "$OUT_PATH" <<'PYEOF'
+import importlib.metadata
+import json
+import os
+import platform
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+data_dir = Path(sys.argv[1]).expanduser()
+port = int(sys.argv[2])
+out_path = Path(sys.argv[3])
+home_str = str(Path.home())
+user_name = Path.home().name
+
+REDACT_PATTERNS = [
+    (re.compile(re.escape(home_str)), "/Users/<USER>"),
+    (re.compile(r"/Users/[^/\s\"':]+"), "/Users/<USER>"),
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "<REDACTED_EMAIL>"),
+    (re.compile(r"\b(?:sk|pk|rk|ak|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxr|AIza)[A-Za-z0-9_\-]{10,}\b"), "<REDACTED_TOKEN>"),
+    (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s\"']+"), r"\1<REDACTED_TOKEN>"),
+    (re.compile(r"(?i)((?:api[_-]?key|token|secret|password|passwd|cookie|session[_-]?id)\s*[:=]\s*)[^\s&\"',;]+"), r"\1<REDACTED_SECRET>"),
+    (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "<REDACTED_PHONE>"),
+    (re.compile(r"(?<!\d)(?!127\.0\.0\.1\b)(?!0\.0\.0\.0\b)(?:\d{1,3}\.){3}\d{1,3}(?!\d)"), "<REDACTED_IP>"),
+]
+
+if user_name and len(user_name) >= 3:
+    REDACT_PATTERNS.append((re.compile(r"\b" + re.escape(user_name) + r"\b"), "<USER>"))
+
+
+def scrub(text: str) -> str:
+    s = str(text)
+    for pat, repl in REDACT_PATTERNS:
+        s = pat.sub(repl, s)
+    return s
+
+
+def run_cmd(args, timeout=5.0):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+        return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def http_json(url: str, timeout=2.5):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        return 0, {"error": scrub(str(exc))}
+
+
+def inspect_app(app_name: str):
+    candidates = [Path("/Applications") / app_name, Path.home() / "Applications" / app_name]
+    results = []
+    for p in candidates:
+        if not p.is_dir():
+            continue
+        info_plist = p / "Contents" / "Info.plist"
+        meta = {"location": scrub(str(p)), "installed": True}
+        if info_plist.is_file():
+            try:
+                with info_plist.open("rb") as fh:
+                    pl = plistlib.load(fh)
+                meta["bundle_id"] = pl.get("CFBundleIdentifier", "")
+                meta["version"] = pl.get("CFBundleShortVersionString", "")
+                meta["build"] = pl.get("CFBundleVersion", "")
+            except Exception as exc:
+                meta["plist_error"] = scrub(str(exc))
+        rc, _, err = run_cmd(["codesign", "--verify", "--deep", "--strict", str(p)], timeout=6.0)
+        meta["codesign_ok"] = (rc == 0)
+        if rc != 0:
+            meta["codesign_err"] = scrub(err[:200])
+        rc_q, out_q, _ = run_cmd(["xattr", "-p", "com.apple.quarantine", str(p)], timeout=3.0)
+        meta["has_quarantine_attr"] = (rc_q == 0 and bool(out_q))
+        results.append(meta)
+    return results
+
+
+def tail_scrubbed(path: Path, max_lines: int = 35):
+    if not path.is_file():
+        return ["(log file not present)"]
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return [scrub(line[:240]) for line in lines[-max_lines:]] or ["(empty)"]
+    except Exception as exc:
+        return [f"(unreadable: {scrub(str(exc))})"]
+
+
+report = {
+    "schema": "rawmemory-diagnostics/v1",
+    "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "privacy_guarantee": [
+        "No SQLite content, chat transcripts, clipboard items, browser URLs, MEMORY.md, or Vault secrets collected.",
+        "All paths, usernames, emails, API tokens, phone numbers, and non-loopback IPs are redacted.",
+    ],
+    "system": {
+        "os": platform.system(),
+        "macos_version": platform.mac_ver()[0],
+        "arch": platform.machine(),
+        "python": platform.python_version(),
+        "uv_present": bool(shutil.which("uv") or (Path.home() / ".local/bin/uv").is_file()),
+    },
+    "install_state": {
+        "data_dir_exists": data_dir.is_dir(),
+        "runtime_venv_exists": (data_dir / "runtime/bin/python").is_file(),
+        "mv3_extension_staged": (data_dir / "extensions/browser/dist/manifest.json").is_file(),
+        "rfa_skill_staged": (data_dir / "skills/record-for-agent/SKILL.md").is_file(),
+        "raw_memory_apps": inspect_app("Raw Memory.app"),
+        "clip_for_agent_apps": inspect_app("Clip for Agent.app"),
+    },
+}
+
+try:
+    report["install_state"]["context_instrumentality_version"] = importlib.metadata.version("context-instrumentality")
+except Exception:
+    report["install_state"]["context_instrumentality_version"] = "not-installed-in-current-python"
+
+mv3_manifest = data_dir / "extensions/browser/dist/manifest.json"
+if mv3_manifest.is_file():
+    try:
+        m = json.loads(mv3_manifest.read_text(encoding="utf-8"))
+        report["install_state"]["mv3_version"] = m.get("version_name") or m.get("version")
+    except Exception:
+        pass
+
+# Live Workbench Health + Strictly Allowlisted Numeric Pulse (recent_limit=0&mode=lite)
+st_h, health = http_json(f"http://127.0.0.1:{port}/api/v2/health")
+report["workbench_health"] = {"http_status": st_h, "payload": health}
+
+if st_h == 200:
+    st_p, pulse = http_json(f"http://127.0.0.1:{port}/api/menubar/pulse?recent_limit=0&mode=lite")
+    if st_p == 200 and isinstance(pulse, dict):
+        report["engine_pulse_summary"] = {
+            "engine_host_mode": pulse.get("engine_host_mode"),
+            "today_total": pulse.get("today_total"),
+            "total_events": pulse.get("total_events"),
+            "mv3_connected": pulse.get("mv3_connected"),
+            "channels": [
+                {"source": c.get("source"), "today": c.get("today"), "total": c.get("total")}
+                for c in (pulse.get("channels") or [])
+                if isinstance(c, dict)
+            ],
+            "plugins": {
+                "enabled_count": (pulse.get("plugins") or {}).get("enabled_count", 0),
+                "today": (pulse.get("plugins") or {}).get("today", 0),
+                "total": (pulse.get("plugins") or {}).get("total", 0),
+                "daemons": [
+                    {
+                        "id": d.get("id"),
+                        "source": d.get("source"),
+                        "running": d.get("running"),
+                        "today": d.get("today"),
+                        "cpu_pct": d.get("cpu_pct"),
+                        "rss_mb": d.get("rss_mb"),
+                    }
+                    for d in ((pulse.get("plugins") or {}).get("daemons") or [])
+                    if isinstance(d, dict)
+                ],
+            },
+            "agents": {
+                "binary_ready": (pulse.get("agents") or {}).get("binary_ready"),
+                "connected_count": (pulse.get("agents") or {}).get("connected_count"),
+                "installed_count": (pulse.get("agents") or {}).get("installed_count"),
+                "live_session_count": (pulse.get("agents") or {}).get("live_session_count"),
+                "clients": [
+                    {"id": c.get("id"), "connected": c.get("connected"), "live": c.get("live")}
+                    for c in ((pulse.get("agents") or {}).get("clients") or [])
+                    if isinstance(c, dict)
+                ],
+            },
+            "resources": {
+                "level": (pulse.get("resources") or {}).get("level"),
+                "total_cpu_pct": (pulse.get("resources") or {}).get("total_cpu_pct"),
+                "total_rss_mb": (pulse.get("resources") or {}).get("total_rss_mb"),
+                "disk": (pulse.get("resources") or {}).get("disk"),
+            },
+            "vault": {
+                "initialized": (pulse.get("vault") or {}).get("initialized"),
+                "unlocked": (pulse.get("vault") or {}).get("unlocked"),
+                "blind_delegate_armed": (pulse.get("vault") or {}).get("blind_delegate_armed"),
+                "blind_approval_mode": (pulse.get("vault") or {}).get("blind_approval_mode"),
+            },
+        }
+
+# LaunchAgent presence (names only)
+rc_la, out_la, _ = run_cmd(["launchctl", "list"], timeout=4.0)
+if rc_la == 0:
+    report["launch_agents"] = [
+        scrub(line) for line in out_la.splitlines() if "rawmemory" in line.lower() or "context-hub" in line.lower()
+    ]
+
+# Redacted error log tails
+report["error_logs_scrubbed"] = {
+    "workbench.err.log": tail_scrubbed(data_dir / "logs" / "workbench.err.log", 35),
+    "collectors.err.log": tail_scrubbed(data_dir / "logs" / "collectors.err.log", 35),
+}
+
+text_out = (
+    "=== RAW MEMORY BETA DIAGNOSTICS (PRIVACY-SCRUBBED) ===\n"
+    + json.dumps(report, ensure_ascii=False, indent=2)
+    + "\n=== END DIAGNOSTICS ===\n"
+)
+out_path.write_text(text_out, encoding="utf-8")
+PYEOF
+
+chmod 600 "$OUT_PATH" 2>/dev/null || true
+
+if [ "$NO_COPY" -eq 0 ] && command -v pbcopy >/dev/null 2>&1; then
+  pbcopy < "$OUT_PATH"
+  echo "[ok] Privacy-scrubbed diagnostics saved & COPIED to clipboard:"
+else
+  echo "[ok] Privacy-scrubbed diagnostics saved to:"
+fi
+echo "     $OUT_PATH"
+echo ""
+echo "Privacy check: Zero chat/clipboard/browser/Vault content collected; usernames, emails, tokens & IPs redacted."
+echo "You can inspect every line with: less \"$OUT_PATH\""
+echo "Paste into https://rawmemory.app/beta#feedback or share directly with the team."
+
+if [ "$PRINT_STDOUT" -eq 1 ]; then
+  echo ""
+  cat "$OUT_PATH"
+fi
