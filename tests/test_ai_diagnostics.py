@@ -784,6 +784,255 @@ def test_fidelity_inspector_targeted_fetch_preserves_quotes_and_exchange_window(
     assert roles == ["prev_context", "cited", "next_context"]
 
 
+def test_memory_library_artifacts_kind_never_truncated_by_episodes_and_hides_superseded(
+    tmp_path: Path,
+) -> None:
+    from context_hub.models import (
+        CurationBatchIn,
+        DecisionCurationIn,
+        MemoryCurationIn,
+        RawEventIn,
+        now_ms,
+    )
+
+    hub_dir = tmp_path / "hub_mem_library"
+    store = HubStore(hub_dir)
+    old_t = now_ms() - 86_400_000 * 10
+
+    ev_old = store.ingest_event(
+        RawEventIn(
+            source="notes.markdown",
+            kind="note",
+            t_start=old_t,
+            t_end=old_t,
+            actor="self",
+            project="proj-lib",
+            privacy={"tier": "shareable"},
+            content={"title": "Old Architecture Note", "text": "Use deterministic local indexes."},
+            provenance={"connector": "notes", "source_id": "old-note-1"},
+        )
+    )["event"]["id"]
+
+    # Create an initial decision, then supersede it so 1 superseded + 1 active decision exist
+    b1 = store.commit_curation_batch(
+        CurationBatchIn(
+            curator_agent="test",
+            decisions=[
+                DecisionCurationIn(
+                    project="proj-lib",
+                    topic="cache_engine",
+                    statement="Initial cache engine draft v1.",
+                    evidence_ids=[ev_old],
+                    valid_at=old_t,
+                )
+            ],
+            memories=[
+                MemoryCurationIn(
+                    kind="preference",
+                    scope="global",
+                    title="Older Durable Preference",
+                    body="Always preserve older durable memories regardless of episode count.",
+                    evidence_ids=[ev_old],
+                )
+            ],
+        )
+    )
+    old_dec_id = b1["committed"]["decisions"][0]
+    old_mem_id = b1["committed"]["memories"][0]
+    b2 = store.commit_curation_batch(
+        CurationBatchIn(
+            curator_agent="test",
+            decisions=[
+                DecisionCurationIn(
+                    project="proj-lib",
+                    topic="cache_engine",
+                    statement="Final cache engine v2 superseding v1.",
+                    supersedes_decision_id=old_dec_id,
+                    evidence_ids=[ev_old],
+                    valid_at=old_t + 1000,
+                )
+            ],
+        )
+    )
+    new_dec_id = b2["committed"]["decisions"][0]
+
+    # Backdate old decision/memory timestamps and insert 170 newer pending episodes
+    with store._tx(True) as conn:
+        conn.execute("UPDATE decisions SET created_at=?, updated_at=?", (old_t, old_t))
+        conn.execute("UPDATE memories SET created_at=?, updated_at=?", (old_t, old_t))
+        recent_base = now_ms() - 10_000
+        ep_rows = [
+            (
+                f"ep_flood_{i:03d}",
+                recent_base + i,
+                recent_base + i,
+                "browser",
+                "proj-lib",
+                f"Pending Episode {i}",
+                "",
+                "pending_curation",
+                "shareable",
+                recent_base + i,
+                recent_base + i,
+            )
+            for i in range(170)
+        ]
+        conn.executemany(
+            """INSERT INTO episodes(
+                   id, t_start, t_end, primary_source, project, title, summary,
+                   status, privacy_tier, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ep_rows,
+        )
+
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # 1. kind=artifacts returns 100% active decisions + memories with zero episodes and zero truncation
+    r_art = client.get("/api/timeline/memory?range=all&kind=artifacts&limit=500")
+    assert r_art.status_code == 200
+    art_data = r_art.json()
+    art_items = art_data["items"]
+    assert all(x["artifact_type"] in {"decision", "memory"} for x in art_items)
+    art_ids = {x["id"] for x in art_items}
+    assert new_dec_id in art_ids
+    assert old_mem_id in art_ids
+    assert old_dec_id not in art_ids  # superseded hidden by default
+    assert len(art_items) == (
+        art_data["summary"]["decisions_active"] + art_data["summary"]["memories_active"]
+    )
+
+    # 2. include_dismissed=true reveals superseded decision with clear reason
+    r_inc = client.get(
+        "/api/timeline/memory?range=all&kind=artifacts&limit=500&include_dismissed=true"
+    )
+    assert r_inc.status_code == 200
+    inc_by_id = {x["id"]: x for x in r_inc.json()["items"]}
+    assert old_dec_id in inc_by_id
+    assert inc_by_id[old_dec_id]["dismissed"] is True
+    assert inc_by_id[old_dec_id]["dismiss_reason"] == "已被新决策替代"
+
+    # 3. Even kind=all with 170 newer episodes does not crowd out formal period_distilled items
+    r_all = client.get("/api/timeline/memory?range=all&kind=all&limit=160")
+    assert r_all.status_code == 200
+    all_ids = {x["id"] for x in r_all.json()["items"]}
+    assert new_dec_id in all_ids
+    assert old_mem_id in all_ids
+
+
+def test_connector_feeds_partial_index_used_by_sqlite_planner(tmp_path: Path) -> None:
+    import sqlite3
+
+    from context_eval.workbench_channels_vault import _CONNECTOR_FEED_KINDS_SQL
+
+    hub_dir = tmp_path / "hub_feed_idx"
+    HubStore(hub_dir)
+    create_workbench_app(hub_dir)
+
+    conn = sqlite3.connect(f"file:{hub_dir / 'hub.sqlite3'}?mode=ro", uri=True)
+    try:
+        idx_names = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='raw_events'"
+            ).fetchall()
+        }
+        assert "idx_raw_active_feed_kind_time" in idx_names
+
+        plan = " ".join(
+            str(r[3])
+            for r in conn.execute(
+                f"""EXPLAIN QUERY PLAN
+                    SELECT id, source, kind, t_start
+                    FROM raw_events
+                    WHERE deleted = 0 AND kind IN {_CONNECTOR_FEED_KINDS_SQL}
+                    ORDER BY t_start DESC LIMIT 2000"""
+            ).fetchall()
+        )
+        assert "idx_raw_active_feed_kind_time" in plan
+    finally:
+        conn.close()
+
+
+def test_debug_query_single_search_returns_pack_superseded_and_raw_hits(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from context_hub.models import CurationBatchIn, DecisionCurationIn, RawEventIn, now_ms
+
+    hub_dir = tmp_path / "hub_debug_single"
+    store = HubStore(hub_dir)
+    t0 = now_ms() - 5000
+    ev_id = store.ingest_event(
+        RawEventIn(
+            source="notes.markdown",
+            kind="note",
+            t_start=t0,
+            t_end=t0,
+            actor="self",
+            project="proj-dbg",
+            privacy={"tier": "shareable"},
+            content={
+                "title": "QuartzRouter Deployment Spec",
+                "text": "QuartzRouter uses deterministic single-pass routing v2.",
+            },
+            provenance={"connector": "notes", "source_id": "qr-1"},
+        )
+    )["event"]["id"]
+
+    b1 = store.commit_curation_batch(
+        CurationBatchIn(
+            curator_agent="test",
+            decisions=[
+                DecisionCurationIn(
+                    project="proj-dbg",
+                    topic="quartz_router_mode",
+                    statement="QuartzRouter uses legacy dual-pass routing v1.",
+                    evidence_ids=[ev_id],
+                    valid_at=t0,
+                )
+            ],
+        )
+    )
+    old_dec = b1["committed"]["decisions"][0]
+    store.commit_curation_batch(
+        CurationBatchIn(
+            curator_agent="test",
+            decisions=[
+                DecisionCurationIn(
+                    project="proj-dbg",
+                    topic="quartz_router_mode",
+                    statement="QuartzRouter uses deterministic single-pass routing v2.",
+                    supersedes_decision_id=old_dec,
+                    evidence_ids=[ev_id],
+                    valid_at=t0 + 1000,
+                )
+            ],
+        )
+    )
+
+    call_count = 0
+    orig_impl = HubStore._search_context_impl
+
+    def _counting_impl(self, *args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_impl(self, *args, **kwargs)
+
+    monkeypatch.setattr(HubStore, "_search_context_impl", _counting_impl)
+
+    client = TestClient(create_workbench_app(hub_dir))
+    r = client.post(
+        "/api/debug/query",
+        json={"query": "QuartzRouter single-pass routing", "max_tokens": 1200, "limit": 10},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r.status_code == 200
+    data = r.json()
+    assert call_count == 1
+    assert data["pack"]["active_decisions"]
+    assert any(h["id"] == ev_id for h in data["raw_search_hits"])
+
+
+
 
 
 

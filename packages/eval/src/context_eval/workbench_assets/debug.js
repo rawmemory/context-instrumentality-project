@@ -13,7 +13,7 @@ function renderExchangeBlock(q) {
 
 async function loadMemoryLibrary() {
   try {
-    const params = new URLSearchParams({ range: "all", kind: "all", limit: "200" });
+    const params = new URLSearchParams({ range: "all", kind: "artifacts", limit: "500" });
     if (STATE.project) params.set("project", STATE.project);
     if (STATE.memIncludeDismissed) params.set("include_dismissed", "true");
     STATE.memLibrary = await fetch("/api/timeline/memory?" + params.toString()).then(r => r.json());

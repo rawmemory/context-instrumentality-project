@@ -303,22 +303,18 @@ def create_workbench_app(
     def post_debug_query(body: DebugQueryIn) -> dict[str, Any]:
         q = body.query.strip()
         t0 = time.perf_counter()
+        debug_search: dict[str, Any] = {}
         pack = store.get_context_pack(
             query=q,
             project=body.project or None,
             max_tokens=body.max_tokens,
             agent=True,
-        )
-        raw_search = store.search_context(
-            q,
-            project=body.project or None,
-            limit=body.limit,
-            agent=True,
-            max_tokens=body.max_tokens,
+            _debug_out=debug_search,
+            _search_limit=body.limit,
         )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         superseded = [
-            d for d in (raw_search.get("decisions") or []) if d.get("status") != "active"
+            d for d in (debug_search.get("decisions") or []) if d.get("status") != "active"
         ]
         return {
             "query": q,
@@ -327,7 +323,7 @@ def create_workbench_app(
             "latency_ms": latency_ms,
             "pack": pack,
             "superseded_filtered_out": superseded,
-            "raw_search_hits": raw_search.get("raw_matches") or [],
+            "raw_search_hits": debug_search.get("raw_matches") or [],
         }
 
     @app.post("/api/debug/query-feedback")

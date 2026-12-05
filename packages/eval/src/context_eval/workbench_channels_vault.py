@@ -727,6 +727,54 @@ _CONNECTOR_FEEDS_TTL_SEC = 1800.0
 _CONNECTOR_FEEDS_MAX_DELTA_ROWS = 2000
 _CONNECTOR_FEED_KINDS_SQL = "('moment_post', 'article_read', 'favorite_item', 'channel_video', 'miniprogram_view')"
 
+_WARMUP_LOCK = threading.Lock()
+_WARMUP_STARTED_PATHS: set[str] = set()
+_WARMUP_MIN_DB_BYTES = 1_048_576  # Skip background thread for tiny ephemeral/test DBs (< 1 MB)
+
+
+def _schedule_background_cache_warmup(root: Path, allowlist_path: Path) -> None:
+    """Pre-warm incremental read-only channel caches asynchronously after Workbench boot."""
+    if os.environ.get("RAW_MEMORY_DISABLE_WARMUP") == "1" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    db_path = root / "hub.sqlite3"
+    try:
+        if not db_path.is_file() or db_path.stat().st_size < _WARMUP_MIN_DB_BYTES:
+            return
+        key = str(db_path.resolve())
+    except OSError:
+        return
+    with _WARMUP_LOCK:
+        if key in _WARMUP_STARTED_PATHS:
+            return
+        _WARMUP_STARTED_PATHS.add(key)
+
+    def _run_warmup() -> None:
+        time.sleep(0.8)
+        ro_conn: sqlite3.Connection | None = None
+        try:
+            if not db_path.is_file():
+                return
+            ro_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            ro_conn.row_factory = sqlite3.Row
+            with contextlib.suppress(Exception):
+                _get_connector_feed_rows(db_path, conn=ro_conn)
+            with contextlib.suppress(Exception):
+                _list_im_sessions(
+                    db_path,
+                    allowlist=load_chat_allowlist(allowlist_path),
+                    conn=ro_conn,
+                )
+            with contextlib.suppress(Exception):
+                _get_ai_chat_index(db_path, conn=ro_conn)
+        except Exception:
+            pass
+        finally:
+            if ro_conn is not None:
+                with contextlib.suppress(Exception):
+                    ro_conn.close()
+
+    threading.Thread(target=_run_warmup, name="workbench-cache-warmup", daemon=True).start()
+
 
 def _invalidate_connector_feeds_cache(db_path: Path | None = None) -> None:
     """Clear cached incremental connector feed rows after delete/privacy writes."""
@@ -1615,7 +1663,7 @@ def build_channels_and_vault_router(
     inbox_dir = default_chat_inbox_dir(root)
     allowlist_path = inbox_dir / "chat_allowlist.json"
     browser_cfg_path = default_browser_config_path(root)
-    # Ensure covering partial indexes exist so pulse / channel inventory queries never full-scan table pages.
+    # Ensure covering partial indexes exist so pulse / channel inventory / feed queries never full-scan table pages.
     with contextlib.suppress(Exception), store._tx(True) as idx_conn:
         idx_conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_raw_active_source_time_privacy "
@@ -1625,6 +1673,11 @@ def build_channels_and_vault_router(
             "CREATE INDEX IF NOT EXISTS idx_raw_active_time_source "
             "ON raw_events(t_start, source) WHERE deleted = 0"
         )
+        idx_conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_active_feed_kind_time "
+            f"ON raw_events(t_start DESC, kind) WHERE deleted = 0 AND kind IN {_CONNECTOR_FEED_KINDS_SQL}"
+        )
+    _schedule_background_cache_warmup(root, allowlist_path)
 
     # In-memory-only unlock state; NEVER persisted to disk.
     # `blind_passphrase` is strictly isolated for non-plaintext T3 blind delegation even while Vault UI stays locked.
@@ -5305,7 +5358,8 @@ def build_channels_and_vault_router(
         limit: int = 80,
     ) -> dict[str, Any]:
         db_path = root / "hub.sqlite3"
-        capped = max(1, min(limit, 160))
+        is_artifacts_library = kind == "artifacts"
+        capped = max(1, min(limit, 500 if is_artifacts_library else 160))
         now = now_ms()
         local_tz = datetime.now().astimezone().tzinfo
         now_local = datetime.fromtimestamp(now / 1000.0, tz=local_tz)
@@ -5347,7 +5401,12 @@ def build_channels_and_vault_router(
 
             # Summary counters across all Memory artifacts
             dec_active = int(conn.execute("SELECT COUNT(*) FROM decisions WHERE status = 'active'").fetchone()[0])
-            mem_active = int(conn.execute("SELECT COUNT(*) FROM memories WHERE deleted = 0").fetchone()[0])
+            mem_active = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE deleted = 0 AND (expires_at IS NULL OR expires_at > ?)",
+                    (now,),
+                ).fetchone()[0]
+            )
             ep_curated = int(conn.execute("SELECT COUNT(*) FROM episodes WHERE status = 'curated'").fetchone()[0])
             ep_pending = int(
                 conn.execute("SELECT COUNT(*) FROM episodes WHERE status = 'pending_curation'").fetchone()[0]
@@ -5391,18 +5450,21 @@ def build_channels_and_vault_router(
             available_projects = [str(r[0]) for r in proj_rows if r[0]]
 
             # 1. Decisions
-            want_decisions = kind in {"all", "decision"}
+            want_decisions = kind in {"all", "artifacts", "decision"}
             if want_decisions:
                 dec_sql = "SELECT * FROM decisions WHERE 1=1"
                 dec_params: list[Any] = []
                 if proj_filter:
                     dec_sql += " AND project = ?"
                     dec_params.append(proj_filter)
-                dec_sql += " ORDER BY COALESCE(updated_at, created_at, valid_at, 0) DESC LIMIT 60"
+                dec_limit = 300 if is_artifacts_library else 60
+                dec_sql += f" ORDER BY COALESCE(updated_at, created_at, valid_at, 0) DESC LIMIT {dec_limit}"
                 for d in conn.execute(dec_sql, dec_params).fetchall():
                     st = str(d["status"] or "active")
                     fb = _format_feedback_record(adjs.get(f"decision:{d['id']}"))
-                    is_dismissed = st == "retracted" or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
+                    is_dismissed = st in {"retracted", "superseded"} or bool(
+                        fb and fb["verdict"] in _DISMISS_VERDICTS
+                    )
                     if is_dismissed:
                         dismissed_count += 1
                         if not include_dismissed:
@@ -5439,7 +5501,11 @@ def build_channels_and_vault_router(
                             "dismiss_reason": (
                                 fb["verdict_label"]
                                 if fb and fb["verdict"] in _DISMISS_VERDICTS
-                                else ("已撤回" if st == "retracted" else "")
+                                else (
+                                    "已撤回"
+                                    if st == "retracted"
+                                    else ("已被新决策替代" if st == "superseded" else "")
+                                )
                             ),
                             "feedback": fb,
                             "t_ms": ts,
@@ -5462,7 +5528,7 @@ def build_channels_and_vault_router(
                     )
 
             # 2. Typed Memories (preference, fact, commitment, workflow, person, episode_note, manual)
-            want_memories = kind in {"all", "memory"} or kind in specific_mem_kinds
+            want_memories = kind in {"all", "artifacts", "memory"} or kind in specific_mem_kinds
             if want_memories:
                 mem_sql = "SELECT * FROM memories WHERE 1=1"
                 mem_params: list[Any] = []
@@ -5472,7 +5538,8 @@ def build_channels_and_vault_router(
                 if proj_filter:
                     mem_sql += " AND (project = ? OR scope = 'global')"
                     mem_params.append(proj_filter)
-                mem_sql += " ORDER BY COALESCE(updated_at, created_at, 0) DESC LIMIT 80"
+                mem_limit = 500 if is_artifacts_library else 80
+                mem_sql += f" ORDER BY COALESCE(updated_at, created_at, 0) DESC LIMIT {mem_limit}"
                 for m in conn.execute(mem_sql, mem_params).fetchall():
                     fb = _format_feedback_record(adjs.get(f"memory:{m['id']}"))
                     is_deleted = bool(m["deleted"])
@@ -5639,10 +5706,12 @@ def build_channels_and_vault_router(
         rated_total = accurate_cnt + issue_cnt
         accuracy_rate = round(accurate_cnt / rated_total, 4) if rated_total else None
 
-        # Prioritize current-window artifacts over older evergreen memories before applying limit cap
+        # Prioritize distilled durable artifacts ahead of pending raw episodes so memories/decisions are never crowded out
         items.sort(
             key=lambda x: (
-                0 if x.get("bucket") in {"period_distilled", "pending_signal"} else 1,
+                0
+                if x.get("bucket") == "period_distilled"
+                else (1 if x.get("bucket") == "pending_signal" else 2),
                 -int(x.get("t_end_ms") or x.get("t_ms") or 0),
             )
         )

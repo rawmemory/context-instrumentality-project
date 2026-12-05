@@ -6375,6 +6375,8 @@ class HubStore:
         max_tokens: int = 2500,
         agent: bool = True,
         workbench_base_url: str = "http://127.0.0.1:8741",
+        _debug_out: dict[str, Any] | None = None,
+        _search_limit: int = 10,
     ) -> dict[str, Any]:
         """Build a token-budgeted, progressive-disclosure Memory Context Pack for an Agent.
 
@@ -6396,13 +6398,19 @@ class HubStore:
 
         searched_mem_ids: set[str] = set()
         if query and query.strip():
+            eff_limit = max(10, int(_search_limit or 10))
             searched, search_meta = self._search_context_impl(
                 query.strip(),
                 project=normalized_project,
-                limit=10,
+                limit=eff_limit,
                 agent=agent,
                 max_tokens=max(max_tokens * 2, 4000),
             )
+            if _debug_out is not None:
+                _debug_out["decisions"] = list(searched.get("decisions") or [])
+                _debug_out["raw_matches"] = list(
+                    searched.get("raw_matches") or searched.get("raw") or []
+                )[: max(1, int(_search_limit or 10))]
             active_decisions = [d for d in searched["decisions"] if d.get("status") == "active"]
             episodes = searched["episodes"]
             memories = searched["memories"]
@@ -6449,6 +6457,9 @@ class HubStore:
                     low_signal_raw_ids=search_meta.get("low_signal_raw_ids"),
                     full_text_by_id=search_meta.get("full_text_by_id"),
                 )
+        elif _debug_out is not None:
+            _debug_out["decisions"] = []
+            _debug_out["raw_matches"] = []
 
         if normalized_project:
             state = self.get_project_state(normalized_project, include_history=False, agent=agent)
