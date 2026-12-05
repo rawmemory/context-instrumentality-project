@@ -720,6 +720,156 @@ _AI_CHAT_INDEX_CACHE: dict[str, dict[str, Any]] = {}
 _AI_CHAT_CACHE_TTL_SEC = 1800.0
 _AI_CHAT_MAX_DELTA_ROWS = 2000
 
+_CONNECTOR_FEEDS_LOCK = threading.Lock()
+_CONNECTOR_FEEDS_BUILD_LOCK = threading.Lock()
+_CONNECTOR_FEEDS_CACHE: dict[str, dict[str, Any]] = {}
+_CONNECTOR_FEEDS_TTL_SEC = 1800.0
+_CONNECTOR_FEEDS_MAX_DELTA_ROWS = 2000
+_CONNECTOR_FEED_KINDS_SQL = "('moment_post', 'article_read', 'favorite_item', 'channel_video', 'miniprogram_view')"
+
+
+def _invalidate_connector_feeds_cache(db_path: Path | None = None) -> None:
+    """Clear cached incremental connector feed rows after delete/privacy writes."""
+    with _CONNECTOR_FEEDS_LOCK:
+        if db_path is None:
+            _CONNECTOR_FEEDS_CACHE.clear()
+            return
+        key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+        _CONNECTOR_FEEDS_CACHE.pop(key, None)
+
+
+def _get_connector_feed_rows(
+    db_path: Path,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """Return cached incremental connector feed rows ordered by t_start DESC."""
+    if conn is None and not db_path.is_file():
+        return []
+    try:
+        st = db_path.stat()
+        inode: tuple[int, int] | None = (int(st.st_dev), int(st.st_ino))
+    except OSError:
+        inode = None
+    cache_key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+
+    owned_conn = conn is None
+    active_conn = conn
+    if active_conn is None:
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn.row_factory = sqlite3.Row
+
+    try:
+        cur_active_cnt, cur_del_cnt, cur_max_rid, cur_priv_active = _probe_raw_events_state(active_conn)
+        now_mono = time.monotonic()
+
+        with _CONNECTOR_FEEDS_LOCK:
+            cached = _CONNECTOR_FEEDS_CACHE.get(cache_key)
+            if (
+                cached is not None
+                and inode is not None
+                and cached.get("inode") == inode
+                and (now_mono - float(cached.get("built_at") or 0.0)) < _CONNECTOR_FEEDS_TTL_SEC
+                and int(cached["active_cnt"]) == cur_active_cnt
+                and int(cached["del_cnt"]) == cur_del_cnt
+                and int(cached["max_rid"]) == cur_max_rid
+                and cached["priv_active"] == cur_priv_active
+            ):
+                return list(cached["rows"])
+
+        with _CONNECTOR_FEEDS_BUILD_LOCK:
+            cur_active_cnt, cur_del_cnt, cur_max_rid, cur_priv_active = _probe_raw_events_state(active_conn)
+            now_mono = time.monotonic()
+            delta_base: list[dict[str, Any]] | None = None
+            prev_max_rid = 0
+            built_at = now_mono
+
+            with _CONNECTOR_FEEDS_LOCK:
+                cached = _CONNECTOR_FEEDS_CACHE.get(cache_key)
+                if (
+                    cached is not None
+                    and inode is not None
+                    and cached.get("inode") == inode
+                    and (now_mono - float(cached.get("built_at") or 0.0)) < _CONNECTOR_FEEDS_TTL_SEC
+                ):
+                    prev_active_cnt = int(cached["active_cnt"])
+                    prev_del_cnt = int(cached["del_cnt"])
+                    prev_max_rid_cached = int(cached["max_rid"])
+                    prev_priv_active: dict[str, int] = cached["priv_active"]
+                    if (
+                        prev_active_cnt == cur_active_cnt
+                        and prev_del_cnt == cur_del_cnt
+                        and prev_max_rid_cached == cur_max_rid
+                        and prev_priv_active == cur_priv_active
+                    ):
+                        return list(cached["rows"])
+                    delta_cnt = cur_active_cnt - prev_active_cnt
+                    priv_monotonic = all(
+                        cur_priv_active.get(t, 0) >= n for t, n in prev_priv_active.items()
+                    )
+                    if (
+                        prev_del_cnt == cur_del_cnt
+                        and delta_cnt > 0
+                        and cur_max_rid > prev_max_rid_cached
+                        and priv_monotonic
+                        and delta_cnt <= _CONNECTOR_FEEDS_MAX_DELTA_ROWS
+                    ):
+                        delta_base = list(cached["rows"])
+                        prev_max_rid = prev_max_rid_cached
+                        built_at = float(cached["built_at"])
+
+            if delta_base is not None:
+                new_rows = [
+                    dict(r)
+                    for r in active_conn.execute(
+                        f"""SELECT id, source, kind, t_start, actor, title, body_text, privacy_tier, event_json
+                            FROM raw_events
+                            WHERE deleted = 0
+                              AND rowid > ?
+                              AND kind IN {_CONNECTOR_FEED_KINDS_SQL}""",
+                        (prev_max_rid,),
+                    ).fetchall()
+                ]
+                if new_rows:
+                    by_id = {str(item["id"]): item for item in delta_base}
+                    for item in new_rows:
+                        by_id[str(item["id"])] = item
+                    merged = sorted(
+                        by_id.values(),
+                        key=lambda x: (-int(x["t_start"] or 0), str(x["id"])),
+                    )[:2000]
+                else:
+                    merged = delta_base
+            else:
+                merged = [
+                    dict(r)
+                    for r in active_conn.execute(
+                        f"""SELECT id, source, kind, t_start, actor, title, body_text, privacy_tier, event_json
+                            FROM raw_events
+                            WHERE deleted = 0
+                              AND kind IN {_CONNECTOR_FEED_KINDS_SQL}
+                            ORDER BY t_start DESC
+                            LIMIT 2000"""
+                    ).fetchall()
+                ]
+                built_at = now_mono
+
+            if inode is not None:
+                with _CONNECTOR_FEEDS_LOCK:
+                    _CONNECTOR_FEEDS_CACHE[cache_key] = {
+                        "inode": inode,
+                        "active_cnt": cur_active_cnt,
+                        "del_cnt": cur_del_cnt,
+                        "max_rid": cur_max_rid,
+                        "priv_active": cur_priv_active,
+                        "built_at": built_at,
+                        "rows": merged,
+                    }
+            return list(merged)
+    finally:
+        if owned_conn:
+            active_conn.close()
+
 
 def _invalidate_im_sessions_cache(db_path: Path | None = None) -> None:
     """Clear cached incremental IM session aggregates after delete/merge/privacy writes."""
@@ -1565,6 +1715,7 @@ def build_channels_and_vault_router(
                 doctors_cache["key_gen"][k] = int(doctors_cache["key_gen"].get(k, 0)) + 1
         if not keys or "chat" in keys:
             _invalidate_im_sessions_cache(root / "hub.sqlite3")
+            _invalidate_connector_feeds_cache(root / "hub.sqlite3")
         if not keys or "ai_chat" in keys:
             _invalidate_ai_chat_cache(root / "hub.sqlite3")
 
@@ -6211,18 +6362,8 @@ def build_channels_and_vault_router(
         articles_by_id: dict[str, dict[str, Any]] = {}
         feed_items: list[dict[str, Any]] = []
         try:
-            src_clause = "AND source = ?" if source else ""
-            params: list[Any] = [source] if source else []
-            rows = conn.execute(
-                f"""SELECT id, source, kind, t_start, actor, title, body_text, privacy_tier, event_json
-                    FROM raw_events
-                    WHERE deleted = 0
-                      {src_clause}
-                      AND kind IN ('moment_post', 'article_read', 'favorite_item', 'channel_video', 'miniprogram_view')
-                    ORDER BY t_start DESC
-                    LIMIT 800""",
-                params,
-            ).fetchall()
+            all_rows = _get_connector_feed_rows(db_path, conn=conn)
+            rows = [r for r in all_rows if not source or str(r["source"] or "") == source][:800]
 
             for r in rows:
                 kind = str(r["kind"] or "")
@@ -6359,6 +6500,7 @@ def build_channels_and_vault_router(
             store.update_raw_privacy(rid, body.tier)
             updated += 1
         _invalidate_im_sessions_cache(root / "hub.sqlite3")
+        _invalidate_connector_feeds_cache(root / "hub.sqlite3")
         return {"ok": True, "target_id": body.target_id, "tier": body.tier, "updated": updated}
 
     @router.delete("/api/channels/chat/feed/{target_id}")
@@ -6384,6 +6526,7 @@ def build_channels_and_vault_router(
             conn.execute(f"UPDATE raw_events SET deleted = 1 WHERE id IN ({ph})", ids)
             conn.execute(f"DELETE FROM raw_fts WHERE raw_id IN ({ph})", ids)
         _invalidate_im_sessions_cache(root / "hub.sqlite3")
+        _invalidate_connector_feeds_cache(root / "hub.sqlite3")
         return {"ok": True, "deleted": len(ids), "target_id": target_id, "deleted_at_ms": now}
 
     # ---------------- Connect Agents Studio (1-Click MCP Setup + Handshake Test + Agent Visibility Preview) ----------------
@@ -6532,6 +6675,7 @@ def build_channels_and_vault_router(
             raise HTTPException(status_code=404, detail="Event not found")
         _invalidate_im_sessions_cache(root / "hub.sqlite3")
         _invalidate_ai_chat_cache(root / "hub.sqlite3")
+        _invalidate_connector_feeds_cache(root / "hub.sqlite3")
         return {"ok": True, "event_id": body.event_id, "tier": body.tier}
 
     @router.post("/api/channels/source/event/promote")
@@ -6647,6 +6791,7 @@ def build_channels_and_vault_router(
         store.delete_raw(event_id)
         _invalidate_im_sessions_cache(root / "hub.sqlite3")
         _invalidate_ai_chat_cache(root / "hub.sqlite3")
+        _invalidate_connector_feeds_cache(root / "hub.sqlite3")
         return {"ok": True, "deleted_id": event_id}
 
     def _merge_intervals_ms(intervals: list[tuple[int, int]]) -> tuple[int, int]:

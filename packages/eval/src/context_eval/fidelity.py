@@ -186,31 +186,122 @@ def inspect_compression_fidelity(
     conn.row_factory = sqlite3.Row
 
     try:
-        raw_map: dict[str, dict[str, Any]] = {}
-        ep_ordered_raws: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for r in conn.execute(
-            "SELECT id, source, actor, episode_id, t_start, title, body_text, privacy_tier, event_json "
-            "FROM raw_events WHERE deleted = 0 ORDER BY t_start ASC, id ASC"
-        ):
+        def _hydrate_raw_row(r: sqlite3.Row) -> dict[str, Any]:
             rd = dict(r)
-            ctx = json.loads(rd["event_json"] or "{}").get("context") or {}
+            ctx_raw = rd.pop("ctx_json", None)
+            if ctx_raw:
+                try:
+                    ctx = json.loads(ctx_raw)
+                    if not isinstance(ctx, dict):
+                        ctx = {}
+                except (TypeError, ValueError):
+                    ctx = {}
+            else:
+                ctx = {}
             rd["_session_id"] = ctx.get("session_id")
             rd["_signal_hints"] = ctx.get("signal_hints") or []
-            raw_map[rd["id"]] = rd
-            if rd.get("episode_id") and rd["privacy_tier"] != "local_only":
-                ep_ordered_raws[rd["episode_id"]].append(rd)
+            return rd
+
+        if project:
+            dec_rows = conn.execute(
+                "SELECT * FROM decisions WHERE status != 'retracted' AND project = ? ORDER BY valid_at ASC",
+                (project,),
+            ).fetchall()
+            mem_rows = conn.execute(
+                "SELECT * FROM memories WHERE deleted = 0 AND project = ? ORDER BY created_at ASC",
+                (project,),
+            ).fetchall()
+            ep_rows = conn.execute(
+                "SELECT * FROM episodes WHERE status IN ('curated', 'manual') AND project = ? ORDER BY t_start ASC",
+                (project,),
+            ).fetchall()
+        else:
+            dec_rows = conn.execute(
+                "SELECT * FROM decisions WHERE status != 'retracted' ORDER BY valid_at ASC"
+            ).fetchall()
+            mem_rows = conn.execute(
+                "SELECT * FROM memories WHERE deleted = 0 ORDER BY created_at ASC"
+            ).fetchall()
+            ep_rows = conn.execute(
+                "SELECT * FROM episodes WHERE status IN ('curated', 'manual') ORDER BY t_start ASC"
+            ).fetchall()
 
         dec_ev: dict[str, list[str]] = defaultdict(list)
-        for r in conn.execute("SELECT decision_id, raw_id FROM decision_evidence"):
-            dec_ev[r["decision_id"]].append(r["raw_id"])
+        dec_ids = [str(d["id"]) for d in dec_rows]
+        for start in range(0, len(dec_ids), 400):
+            chunk = dec_ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"SELECT decision_id, raw_id FROM decision_evidence WHERE decision_id IN ({ph})",
+                chunk,
+            ):
+                dec_ev[r["decision_id"]].append(r["raw_id"])
 
         mem_ev: dict[str, list[str]] = defaultdict(list)
-        for r in conn.execute("SELECT memory_id, raw_id FROM memory_evidence"):
-            mem_ev[r["memory_id"]].append(r["raw_id"])
+        mem_ids = [str(m["id"]) for m in mem_rows]
+        for start in range(0, len(mem_ids), 400):
+            chunk = mem_ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"SELECT memory_id, raw_id FROM memory_evidence WHERE memory_id IN ({ph})",
+                chunk,
+            ):
+                mem_ev[r["memory_id"]].append(r["raw_id"])
 
         ep_ev: dict[str, list[str]] = defaultdict(list)
-        for r in conn.execute("SELECT episode_id, raw_id FROM episode_events"):
-            ep_ev[r["episode_id"]].append(r["raw_id"])
+        ep_ids = [str(ep["id"]) for ep in ep_rows]
+        for start in range(0, len(ep_ids), 400):
+            chunk = ep_ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"SELECT episode_id, raw_id FROM episode_events WHERE episode_id IN ({ph})",
+                chunk,
+            ):
+                ep_ev[r["episode_id"]].append(r["raw_id"])
+
+        # Fetch only the exact raw_events referenced by decisions, memories, and curated episodes
+        needed_raw_ids = sorted(
+            {rid for rids in dec_ev.values() for rid in rids}
+            | {rid for rids in mem_ev.values() for rid in rids}
+            | {rid for rids in ep_ev.values() for rid in rids}
+        )
+        raw_map: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(needed_raw_ids), 400):
+            chunk = needed_raw_ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"SELECT id, source, actor, episode_id, t_start, title, body_text, privacy_tier, "
+                f"json_extract(event_json, '$.context') AS ctx_json "
+                f"FROM raw_events WHERE deleted = 0 AND id IN ({ph})",
+                chunk,
+            ):
+                rd = _hydrate_raw_row(r)
+                raw_map[rd["id"]] = rd
+
+        ep_ordered_raws: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        if include_quotes:
+            needed_ep_ids = sorted(
+                {
+                    str(rd["episode_id"])
+                    for rd in raw_map.values()
+                    if rd.get("episode_id")
+                    and rd["source"] == "ai_chat"
+                    and rd["privacy_tier"] != "local_only"
+                }
+            )
+            for start in range(0, len(needed_ep_ids), 200):
+                chunk = needed_ep_ids[start : start + 200]
+                ph = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"SELECT id, source, actor, episode_id, t_start, title, body_text, privacy_tier, "
+                    f"json_extract(event_json, '$.context') AS ctx_json "
+                    f"FROM raw_events "
+                    f"WHERE deleted = 0 AND privacy_tier != 'local_only' AND episode_id IN ({ph}) "
+                    f"ORDER BY t_start ASC, id ASC",
+                    chunk,
+                ):
+                    rd = _hydrate_raw_row(r)
+                    ep_ordered_raws[rd["episode_id"]].append(rd)
 
         # Count project profiles if table exists (backward compatible with older DBs)
         has_profiles = (
@@ -330,9 +421,7 @@ def inspect_compression_fidelity(
                 )
             )
 
-        for d in conn.execute(
-            "SELECT * FROM decisions WHERE status != 'retracted' ORDER BY valid_at ASC"
-        ):
+        for d in dec_rows:
             _audit_entry(
                 item_id=d["id"],
                 item_kind="decision",
@@ -344,7 +433,7 @@ def inspect_compression_fidelity(
                 ev_ids=dec_ev.get(d["id"], []),
             )
 
-        for m in conn.execute("SELECT * FROM memories WHERE deleted = 0 ORDER BY created_at ASC"):
+        for m in mem_rows:
             _audit_entry(
                 item_id=m["id"],
                 item_kind="memory",
@@ -373,9 +462,7 @@ def inspect_compression_fidelity(
             curated_l3_text_by_proj[it.project or ""] += f"\n{it.topic_or_title} {it.statement}"
 
         omissions: list[EpisodeOmissionItem] = []
-        for ep in conn.execute(
-            "SELECT * FROM episodes WHERE status IN ('curated', 'manual') ORDER BY t_start ASC"
-        ):
+        for ep in ep_rows:
             if project and ep["project"] != project:
                 continue
             eids = ep_ev.get(ep["id"], [])

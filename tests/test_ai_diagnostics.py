@@ -642,5 +642,148 @@ console.log(html);
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in out
 
 
+def test_connector_feeds_incremental_cache_handles_append_privacy_and_delete(tmp_path: Path) -> None:
+    from context_eval.workbench_channels_vault import _invalidate_connector_feeds_cache
+    from context_hub.models import RawEventIn, now_ms
+
+    hub_dir = tmp_path / "hub_feeds_cache"
+    store = HubStore(hub_dir)
+    _invalidate_connector_feeds_cache(hub_dir / "hub.sqlite3")
+    base_t = now_ms() - 90_000
+
+    def _add_feed(kind: str, sid: str, text: str, *, tier: str = "local_only", dt: int = 0, art_id: str | None = None) -> str:
+        ctx: dict[str, str] = {"author": "author_a"}
+        if art_id:
+            ctx["article_id"] = art_id
+            ctx["article_title"] = "Architecture Deep Dive"
+        res = store.ingest_event(
+            RawEventIn(
+                source="chat.feed_demo",
+                kind=kind,
+                t_start=base_t + dt,
+                t_end=base_t + dt,
+                actor="author_a",
+                privacy={"tier": tier},
+                content={"title": f"title-{sid}", "text": text},
+                context=ctx,
+                provenance={"connector": "demo-feed", "source_id": sid},
+            )
+        )
+        return str(res["event"]["id"])
+
+    ev_m1 = _add_feed("moment_post", "m1", "First moment post", tier="local_only", dt=1000)
+    _add_feed("article_read", "a1", "Part one paragraph.", tier="local_only", dt=2000, art_id="art_demo_1")
+    # Non-feed row should be ignored
+    _add_feed("message", "msg1", "Regular chat message", tier="local_only", dt=2500)
+
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # 1. Cold + warm cache return identical payload
+    r_cold = client.get("/api/channels/chat/feeds", params={"source": "chat.feed_demo"})
+    r_warm = client.get("/api/channels/chat/feeds", params={"source": "chat.feed_demo"})
+    assert r_cold.status_code == 200 and r_warm.status_code == 200
+    assert r_cold.json() == r_warm.json()
+    d0 = r_warm.json()
+    assert d0["counts"]["moments"] == 1
+    assert d0["counts"]["articles"] == 1
+    assert d0["counts"]["total"] == 2
+    assert d0["articles"][0]["chunk_count"] == 1
+
+    # 2. Append-only delta adds a favorite_item + second article chunk
+    _add_feed("favorite_item", "f1", "Saved reference link", tier="shareable", dt=5000)
+    _add_feed("article_read", "a2", "Part two paragraph.", tier="shareable", dt=6000, art_id="art_demo_1")
+    d1 = client.get("/api/channels/chat/feeds", params={"source": "chat.feed_demo"}).json()
+    assert d1["counts"]["favorites"] == 1
+    assert d1["counts"]["total"] == 3
+    assert d1["articles"][0]["chunk_count"] == 2
+    assert "Part two paragraph." in d1["articles"][0]["text"]
+    assert d1["articles"][0]["privacy_tier"] == "shareable"
+
+    # 3. Privacy flip detected automatically by covering-index probe
+    store.update_raw_privacy(ev_m1, "shareable")
+    d2 = client.get("/api/channels/chat/feeds", params={"source": "chat.feed_demo", "surface": "moments"}).json()
+    assert d2["items"][0]["privacy_tier"] == "shareable"
+
+    # 4. Soft-delete detected automatically by covering-index probe
+    store.delete_raw(ev_m1)
+    d3 = client.get("/api/channels/chat/feeds", params={"source": "chat.feed_demo"}).json()
+    assert d3["counts"]["moments"] == 0
+    assert d3["counts"]["total"] == 2
+
+
+def test_fidelity_inspector_targeted_fetch_preserves_quotes_and_exchange_window(tmp_path: Path) -> None:
+    from context_eval.fidelity import inspect_compression_fidelity
+    from context_hub.models import CurationBatchIn, DecisionCurationIn, RawEventIn, now_ms
+
+    hub_dir = tmp_path / "hub_fidelity_fast"
+    store = HubStore(hub_dir)
+    base_t = now_ms() - 60_000
+
+    # Seed unrelated filler events that must not slow down or pollute fidelity inspection
+    for i in range(25):
+        store.ingest_event(
+            RawEventIn(
+                source="browser",
+                kind="page_visit",
+                t_start=base_t + i * 100,
+                t_end=base_t + i * 100,
+                actor="self",
+                privacy={"tier": "shareable"},
+                content={"title": f"Filler {i}", "text": f"Unrelated browsing page {i}"},
+                provenance={"connector": "browser", "source_id": f"fill-{i}"},
+            )
+        )
+
+    # Seed a 3-turn ai_chat exchange inside the same episode
+    turns = []
+    for idx, (actor, role, txt) in enumerate(
+        [
+            ("self", "user", "Should we enable SQLite WAL mode for local storage v2.4?"),
+            ("codex", "assistant", "Yes, SQLite WAL mode v2.4 improves concurrent reader throughput."),
+            ("self", "user", "Confirmed, keep SQLite WAL mode v2.4 enabled by default."),
+        ]
+    ):
+        ev = store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=base_t + 10_000 + idx * 1000,
+                t_end=base_t + 10_000 + idx * 1000,
+                actor=actor,
+                project="proj-fid",
+                privacy={"tier": "shareable"},
+                content={"title": f"turn-{idx}", "text": txt, "role": role},
+                context={"session_id": "fid_sess_1", "provider": "codex", "role": role, "turn_index": idx},
+                provenance={"connector": "ai_chat", "source_id": f"fid-turn-{idx}"},
+            )
+        )
+        turns.append(ev["event"]["id"])
+
+    ep_id = store.get_raw(turns[1], agent=True)["episode_id"]
+    store.commit_curation_batch(
+        CurationBatchIn(
+            curator_agent="test",
+            episode_ids=[ep_id] if ep_id else [],
+            decisions=[
+                DecisionCurationIn(
+                    project="proj-fid",
+                    topic="storage_wal_mode",
+                    statement="Keep SQLite WAL mode v2.4 enabled by default.",
+                    evidence_ids=[turns[1], turns[2]],
+                )
+            ],
+        )
+    )
+
+    rep = inspect_compression_fidelity(hub_dir, include_quotes=True, project="proj-fid")
+    assert rep.avg_claim_support_rate == 1.0
+    assert len(rep.items) == 1
+    q0 = rep.items[0].evidence_quotes[0]
+    assert q0["raw_id"] == turns[1]
+    roles = [w["role"] for w in q0["exchange_window"]]
+    assert roles == ["prev_context", "cited", "next_context"]
+
+
+
 
 
