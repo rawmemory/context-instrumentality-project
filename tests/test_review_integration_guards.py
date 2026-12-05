@@ -133,14 +133,15 @@ def test_vault_grants_pull_requires_paired_extension(tmp_path: Path) -> None:
         == 403
     )
 
-    # 2. Extension starts pairing; rogue extension cannot approve or claim it
+    # 2. Extension starts pairing; approve_url reflects request host and rogue extension cannot approve or claim it
     r_start = client.post(
         "/api/vault/extension/pair/start",
-        headers={"Origin": good_ext},
+        headers={"Origin": good_ext, "Host": "127.0.0.1:8741"},
         json={"label": "Read for Agent"},
     )
     assert r_start.status_code == 200
     pair_id = r_start.json()["pair_id"]
+    assert r_start.json()["approve_url"].startswith("http://127.0.0.1:8741/#/vault?pair=")
     assert client.post("/api/vault/extension/pair/approve", headers={"Origin": good_ext}, json={"pair_id": pair_id}).status_code == 403
     assert client.post("/api/vault/extension/pair/approve", json={"pair_id": pair_id, "approve": True}).status_code == 200
     assert client.post("/api/vault/extension/pair/claim", headers={"Origin": rogue_ext}, json={"pair_id": pair_id}).status_code == 403

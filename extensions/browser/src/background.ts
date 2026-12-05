@@ -20,7 +20,7 @@ import {
 
 const SETTINGS_KEY = 'context_hub_settings_v1';
 const FLUSH_ALARM = 'context_hub_spool_flush';
-const FALLBACK_URLS = ['http://127.0.0.1:8741', 'http://127.0.0.1:8765'];
+const FALLBACK_URLS = ['http://127.0.0.1:8765', 'http://127.0.0.1:8741'];
 const spool = new EventSpool(chromeLocalStorageAdapter());
 
 let windowFocused = true;
@@ -38,8 +38,9 @@ function vaultExtensionHeaders(settings: ExtensionSettings): Record<string, stri
 }
 
 async function resolveVaultWorkbenchUrls(settings: ExtensionSettings): Promise<string[]> {
+  const configured = (settings.hubUrl || '').trim().replace(/\/$/, '');
   return Array.from(
-    new Set(['http://127.0.0.1:8765', settings.hubUrl.replace(/\/$/, ''), ...FALLBACK_URLS]),
+    new Set([configured, ...FALLBACK_URLS].filter(Boolean)),
   );
 }
 
@@ -500,8 +501,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         for (const base of endpoints) {
           try {
             const resp = await fetch(`${base}/api/vault/extension/pair/status`, {
-              method: 'GET',
+              method: 'POST',
               headers: vaultExtensionHeaders(settings),
+              body: '{}',
             });
             if (resp.ok) {
               pairInfo = (await resp.json().catch(() => ({}))) as PairStatusResp;

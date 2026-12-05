@@ -55,7 +55,7 @@ export interface ExtensionSettings {
 }
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
-  hubUrl: 'http://127.0.0.1:8741',
+  hubUrl: 'http://127.0.0.1:8765',
   ownerToken: '',
   vaultExtensionToken: '',
   enabled: true,

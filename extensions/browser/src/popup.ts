@@ -33,19 +33,19 @@ async function refresh(): Promise<void> {
 
   if (pairBadgeEl && pairBtn) {
     if (pairStatus?.paired) {
-      pairBadgeEl.textContent = '✓ 已授权';
+      pairBadgeEl.textContent = '✓ 已绑定';
       pairBadgeEl.className = 'pill ok';
       pairBtn.style.display = 'none';
     } else if (pairStatus?.pending) {
-      pairBadgeEl.textContent = '等待确认…';
+      pairBadgeEl.textContent = '待确认…';
       pairBadgeEl.className = 'pill warn';
       pairBtn.style.display = '';
-      pairBtn.textContent = '继续去确认授权';
+      pairBtn.textContent = '去确认绑定';
     } else {
       pairBadgeEl.textContent = '未绑定';
       pairBadgeEl.className = 'pill warn';
       pairBtn.style.display = '';
-      pairBtn.textContent = '授权自动填表（一次绑定）';
+      pairBtn.textContent = '绑定自动填表';
     }
   }
 

@@ -38,6 +38,7 @@ _EXTENSION_ALLOWED_ENDPOINTS: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/api/vault/extension/pair/start"),
         ("POST", "/api/vault/extension/pair/claim"),
         ("GET", "/api/vault/extension/pair/status"),
+        ("POST", "/api/vault/extension/pair/status"),
     }
 )
 _EXTENSION_ALLOWED_PATHS: frozenset[str] = frozenset(p for _, p in _EXTENSION_ALLOWED_ENDPOINTS)

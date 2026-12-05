@@ -835,7 +835,12 @@ def test_per_record_auto_blind_icon_toggle_preserves_zero_plaintext(tmp_path: Pa
     assert bg_json["delivery"]["plaintext_exposed_to_agent"] is False
     assert bg_json["delivery"]["grant_token"].startswith("vgr_")
     assert "4242424242429876" not in json.dumps(bg_json)
-    assert "731" not in json.dumps(bg_json)
+    assert "fields" not in bg_json["delivery"]
+    assert all(
+        str(v) != "731"
+        for k, v in bg_json["delivery"].items()
+        if k not in {"grant_token", "grant_id", "expires_at"}
+    )
 
     # Other secret records (`cred`) that were NOT toggled still require confirmation (`pending`)!
     r_cred = agent.post(

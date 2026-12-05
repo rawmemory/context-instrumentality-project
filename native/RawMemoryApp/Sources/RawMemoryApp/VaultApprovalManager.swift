@@ -27,11 +27,11 @@ struct VaultPendingRequest: Identifiable, Equatable, Sendable {
 
     var modeBadgeTitle: String {
         switch mode {
-        case "blind_grant": return "T3 · 高敏盲填令牌（明文永不给 AI）"
-        case "blind_exec": return "T3 · 盲注入执行命令（输出脱敏）"
-        case "blind_copy": return "T3 · 限时安全剪贴板交付（防采集 · 自动清空）"
-        case "blind_http": return "T3 · 受控 HTTP 白名单代理（零密钥暴露）"
-        default: return "T2 · 单次审批放行字段"
+        case "blind_grant": return "高敏凭据自动填表（明文不给 AI）"
+        case "blind_exec": return "本地命令安全注入（输出自动脱敏）"
+        case "blind_copy": return "安全剪贴板交付（防采集 · 自动清空）"
+        case "blind_http": return "受控 API 代理请求（零密钥暴露）"
+        default: return "隐私字段单次确认"
         }
     }
 }
@@ -881,6 +881,12 @@ private struct VaultApprovalPanelView: View {
         }
 
         VStack(alignment: .leading, spacing: 8) {
+            if req.mode == "blind_grant" && !req.targetOrigin.isEmpty {
+                Toggle("以后信任 \(req.targetOrigin)（下次对话声明可直接盲用）", isOn: $trustOrigin)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+
             if coordinator.hasKeychainPassphrase {
                 Button {
                     Task {

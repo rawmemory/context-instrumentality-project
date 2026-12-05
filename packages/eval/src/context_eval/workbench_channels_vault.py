@@ -3582,7 +3582,7 @@ def build_channels_and_vault_router(
 
     # ---------------- Vault for Agent (3-Tier Encrypted Entities, Approval Broker & Blind Grants) ----------------
     @router.get("/api/vault/status")
-    def vault_status() -> dict[str, Any]:
+    def vault_status(request: Request) -> dict[str, Any]:
         inited = vault.is_initialized()
         blind_settings = (
             vault.get_blind_settings()
@@ -3593,6 +3593,7 @@ def build_channels_and_vault_router(
         return {
             "initialized": inited,
             "unlocked": _is_vault_unlocked(),
+            "owner_session_valid": _has_valid_owner_session(request),
             "blind_delegate_armed": _is_blind_delegate_armed(),
             "blind_settings": blind_settings,
             "auto_blind_records": vault.get_auto_blind_record_ids() if inited else [],
@@ -3744,16 +3745,19 @@ def build_channels_and_vault_router(
                 "expires_at": now_val + 300_000,
                 "claim_token": None,
             }
+        req_host = (request.headers.get("host") or "").strip()
+        base_origin = f"{request.url.scheme or 'http'}://{req_host}" if req_host else "http://127.0.0.1:8765"
         return {
             "ok": True,
             "pair_id": pair_id,
             "extension_origin": origin_hdr,
             "label": label,
             "status": "pending",
-            "approve_url": f"http://127.0.0.1:8765/#/vault?pair={quote(pair_id, safe='')}",
+            "approve_url": f"{base_origin}/#/vault?pair={quote(pair_id, safe='')}",
         }
 
     @router.get("/api/vault/extension/pair/status")
+    @router.post("/api/vault/extension/pair/status")
     def vault_extension_pair_status(request: Request) -> dict[str, Any]:
         pairing = _load_extension_pairing()
         origin_hdr = (request.headers.get("origin") or "").strip()
@@ -3781,9 +3785,18 @@ def build_channels_and_vault_router(
         }
 
     @router.post("/api/vault/extension/pair/approve")
-    def vault_extension_pair_approve(body: VaultExtensionPairApproveIn, request: Request) -> dict[str, Any]:
+    def vault_extension_pair_approve(
+        body: VaultExtensionPairApproveIn,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
         if vault.is_initialized():
-            _resolve_owner_passphrase(request, body.passphrase)
+            _resolve_owner_passphrase(
+                request,
+                body.passphrase,
+                keep_unlocked=bool(body.passphrase),
+                response=response if body.passphrase else None,
+            )
         now_val = now_ms()
         with ext_pair_lock:
             _prune_pending_pairs_locked(now_val)

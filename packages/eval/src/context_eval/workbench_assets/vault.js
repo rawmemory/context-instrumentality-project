@@ -120,22 +120,65 @@ function _formatDirectPreviewVal(val) {
   return String(val);
 }
 
+const _VAULT_FIELD_LABELS = {
+  full_name: "姓名",
+  legal_name_en: "英文名",
+  nickname: "常用称呼",
+  role_relation: "身份关系",
+  birth_date: "出生日期",
+  gender: "性别",
+  nationality: "国籍",
+  phones: "电话",
+  emails: "邮箱",
+  addresses: "地址",
+  address: "证件地址",
+  doc_number: "证件号",
+  bank_accounts: "银行账户",
+  company_name: "企业全称",
+  company_name_en: "英文企业名",
+  unified_social_credit_code: "信用代码",
+  company_type: "企业类型",
+  legal_representative: "法定代表人",
+  registered_capital: "注册资本",
+  established_date: "成立日期",
+  registered_address: "注册地址",
+  tax_id: "税号",
+  business_scope: "经营范围",
+};
+
+const _VAULT_KIND_LABELS = {
+  person_profile: "个人资料",
+  identity_doc: "证件",
+  company_entity: "企业档案",
+  business_license: "营业执照",
+  payment_card: "银行卡",
+  credential: "网站账号",
+  api_key: "API Key",
+  address: "地址",
+  note: "备注",
+};
+
+function _hasVaultOwnerSession(v) {
+  return Boolean(v && v.unlocked && (v.owner_session_valid || _VAULT_OWNER_TOKEN));
+}
+
 function _renderPendingRequestsCard(v) {
   const reqs = v.pending_requests || [];
   if (!reqs.length) return "";
   const isNative = typeof hasNativeActionBridge === "function" && hasNativeActionBridge();
+  const hasOwnerSession = _hasVaultOwnerSession(v);
   const cards = reqs.map(req => {
     const isBlind = req.mode === "blind_grant" || req.mode === "blind_exec" || req.mode === "blind_copy" || req.mode === "blind_http";
     const modeLabel = req.mode === "blind_http"
-      ? "受控 HTTP 白名单代理"
+      ? "API 代理请求"
       : (req.mode === "blind_copy"
-        ? "限时安全剪贴板"
-        : (isBlind ? "隐私凭据非明文使用" : "隐私字段单次确认"));
+        ? "安全剪贴板"
+        : (isBlind ? "自动填表确认" : "敏感明文确认"));
     const modeCls = isBlind ? "bad" : "amber";
     const labelsMap = req.requested_field_labels || {};
     const fieldsHtml = (req.requested_fields || []).length
       ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">${(req.requested_fields || []).map(fk => {
-          const disp = labelsMap[fk] || fk;
+          const disp = labelsMap[fk] || _VAULT_FIELD_LABELS[fk] || fk;
           return `<label class="chip ${isBlind ? "bad" : "amber"}" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;">
             <input type="checkbox" class="vreq-field-cb" data-req-id="${esc(req.id)}" value="${esc(fk)}" checked />
             <span>${esc(disp)}</span>
@@ -145,32 +188,36 @@ function _renderPendingRequestsCard(v) {
     const cmdHtml = req.mode === "blind_exec" && (req.command || []).length
       ? `<div style="margin-top:6px;font-size:12px;">命令：<code>${esc((req.command || []).join(" "))}</code></div>`
       : (req.mode === "blind_http" && req.http_url
-        ? `<div style="margin-top:6px;font-size:12px;">HTTP 请求：<code>${esc((req.http_method || "GET") + " " + req.http_url)}</code></div>`
+        ? `<div style="margin-top:6px;font-size:12px;">请求：<code>${esc((req.http_method || "GET") + " " + req.http_url)}</code></div>`
         : (req.mode === "blind_copy"
-          ? `<div style="margin-top:6px;font-size:12px;color:var(--muted);">交付方式：写入 macOS 防采集剪贴板（${esc(String(req.copy_ttl_seconds || 30))} 秒自动清空）</div>`
+          ? `<div style="margin-top:6px;font-size:12px;color:var(--muted);">写入防采集剪贴板（${esc(String(req.copy_ttl_seconds || 30))} 秒自动清空）</div>`
           : ""));
     const originHtml = req.target_origin
       ? `<span class="chip mono accent">${esc(req.target_origin)}</span>`
       : "";
-    const unlockInline = !v.unlocked
+    const trustOriginHtml = req.mode === "blind_grant" && req.target_origin
+      ? `<label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer;margin-right:auto;">
+          <input id="vreqTrust_${esc(req.id)}" type="checkbox" />
+          <span>以后信任此网站</span>
+        </label>`
+      : "";
+    const unlockInline = !hasOwnerSession
       ? `${isNative && _VAULT_NATIVE_CAPS.hasKeychainPassphrase
           ? `<button class="pill sm outline" onclick="vaultTouchIDUnlock()">Touch ID 解锁</button>`
           : ""
-        }<input id="vreqPw_${esc(req.id)}" type="password" style="height:28px;width:180px;font-size:12px;" placeholder="输入 Vault 主口令以确认" />`
+        }<input id="vreqPw_${esc(req.id)}" type="password" style="height:28px;width:168px;font-size:12px;" placeholder="输入主口令以确认" />`
       : "";
     return `<div class="list-pad" style="border-bottom:1px solid var(--line);">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-          <span class="chip ${modeCls}">${esc(modeLabel)}</span>
-          <strong style="font-size:13px;">${esc(req.agent_name || "agent")}</strong>
-          ${originHtml}
-        </div>
-        <span class="chip mono">${esc(req.id)}</span>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        <span class="chip ${modeCls}">${esc(modeLabel)}</span>
+        <strong style="font-size:13px;">${esc(req.agent_name || "agent")}</strong>
+        ${originHtml}
       </div>
-      <div style="margin-top:6px;font-size:12.5px;color:var(--fg);">用途：${esc(req.purpose)}</div>
+      <div style="margin-top:6px;font-size:12.5px;color:var(--fg);">${esc(req.purpose)}</div>
       ${fieldsHtml}
       ${cmdHtml}
       <div style="margin-top:10px;display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
+        ${trustOriginHtml}
         ${unlockInline}
         <button class="pill sm danger" onclick="decideVaultRequest('${esc(req.id)}', false)">拒绝</button>
         <button class="pill sm primary" onclick="decideVaultRequest('${esc(req.id)}', true)">确认放行</button>
@@ -180,8 +227,7 @@ function _renderPendingRequestsCard(v) {
 
   return `
     <div class="sec-head">
-      <span class="sec-title">待你确认的 Agent 请求（${reqs.length}）</span>
-      <span class="chip bad">需确认</span>
+      <span class="sec-title">待确认请求（${reqs.length}）</span>
     </div>
     <div class="list" style="border-color:color-mix(in srgb, var(--amber) 45%, var(--line));">${cards}</div>
   `;
@@ -192,25 +238,27 @@ function _renderExtensionPairingBanner(v) {
   const pending = ep.pending || [];
   if (!pending.length) return "";
   const isNative = typeof hasNativeActionBridge === "function" && hasNativeActionBridge();
-  const needPw = Boolean(v.initialized && !v.unlocked);
+  const hasOwnerSession = _hasVaultOwnerSession(v);
+  const needPw = Boolean(v.initialized && !hasOwnerSession);
+  const crossWindowHint = Boolean(v.initialized && v.unlocked && !hasOwnerSession)
+    ? `<div style="margin-top:4px;font-size:11.5px;color:var(--muted);">如已在 Raw Memory 桌面端解锁，可切回桌面端直接点确认，或在此输入主口令确认。</div>`
+    : "";
   const rows = pending.map(p => {
     const unlockInline = needPw
       ? `${isNative && _VAULT_NATIVE_CAPS.hasKeychainPassphrase
           ? `<button class="pill sm outline" onclick="vaultTouchIDUnlock()">Touch ID 解锁</button>`
           : ""
-        }<input id="vpairPw_${esc(p.pair_id)}" type="password" style="height:28px;width:180px;font-size:12px;" placeholder="输入 Vault 主口令以授权" />`
+        }<input id="vpairPw_${esc(p.pair_id)}" type="password" style="height:28px;width:168px;font-size:12px;" placeholder="输入主口令以绑定" />`
       : "";
     return `<div class="list-pad" style="border-bottom:1px solid var(--line);">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-          <span class="chip accent">浏览器自动填表授权</span>
-          <strong style="font-size:13px;">${esc(p.label || "Read for Agent")}</strong>
-          <span class="chip mono">${esc(p.extension_origin)}</span>
-        </div>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        <span class="chip accent">浏览器自动填表</span>
+        <strong style="font-size:13px;">${esc(p.label || "Read for Agent")}</strong>
       </div>
-      <div style="margin-top:6px;font-size:12.5px;color:var(--muted);">
-        授权后，只有这个 Read for Agent 插件能在你同意时自动把加密凭据填进对应官网，其他陌生浏览器插件将被一律拦截。
+      <div style="margin-top:5px;font-size:12.5px;color:var(--muted);">
+        确认后仅允许此插件自动填表，其他浏览器插件将被拦截。
       </div>
+      ${crossWindowHint}
       <div style="margin-top:10px;display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
         ${unlockInline}
         <button class="pill sm danger" onclick="approveExtensionPairing('${esc(p.pair_id)}', false)">拒绝</button>
@@ -221,7 +269,6 @@ function _renderExtensionPairingBanner(v) {
   return `
     <div class="sec-head">
       <span class="sec-title">浏览器插件配对请求（${pending.length}）</span>
-      <span class="chip accent">一次性绑定</span>
     </div>
     <div class="list" style="border-color:color-mix(in srgb, var(--accent, #2563eb) 45%, var(--line));">${rows}</div>
   `;
@@ -233,18 +280,18 @@ function _renderVaultModeAndPairingCard(v) {
   const isStrict = mode === "touch_id";
   const ep = v.extension_pairing || {};
   const extStatusHtml = ep.paired
-    ? `<span class="chip ok">已授权 · ${esc(ep.label || "Read for Agent")}</span>
-       <button class="pill sm outline" onclick="revokeExtensionPairing()">解除授权</button>`
-    : `<span class="chip">未绑定（在浏览器 Read for Agent 弹窗点「授权自动填表」即可）</span>`;
+    ? `<span class="chip ok">✓ 已绑定</span>
+       <button class="pill sm outline" onclick="revokeExtensionPairing()">解除</button>`
+    : `<span class="chip">未绑定</span>`;
   return `
     <div class="list" style="margin-bottom:14px;">
-      <div class="row" style="align-items:center;padding-top:11px;padding-bottom:11px;gap:12px;">
+      <div class="row" style="align-items:center;padding-top:10px;padding-bottom:10px;gap:12px;">
         <div class="row-who">
-          <div class="row-title" style="font-size:13px;">Agent 使用高敏凭据的方式</div>
+          <div class="row-title" style="font-size:13px;">Agent 使用方式</div>
           <div class="row-sub wrap" style="margin-top:2px;">
             ${isStrict
-              ? "严格锁模式：每次使用密码、银行卡或 API Key 都必须通过桌面确认或 Touch ID（明文永不给 AI）。"
-              : "自然语言优先：你对话里提到且是已绑定官网/工具时直接无感盲用；Agent 自己想用时先在聊天里问你一句；只有陌生新网站或暴露明文才弹桌面确认。"}
+              ? "每次使用密码、卡号或 API Key 都需桌面确认"
+              : "对话提到且已绑定官网直接盲用，陌生新网站才确认"}
           </div>
         </div>
         <div class="row-right" style="gap:6px;flex:none;">
@@ -256,8 +303,10 @@ function _renderVaultModeAndPairingCard(v) {
       </div>
       <div class="row" style="align-items:center;padding-top:10px;padding-bottom:10px;gap:12px;">
         <div class="row-who">
-          <div class="row-title" style="font-size:13px;">浏览器自动填表插件</div>
-          <div class="row-sub wrap" style="margin-top:2px;">仅允许已绑定的 Read for Agent 自动拉取并填充凭据，挡住其他陌生浏览器插件。</div>
+          <div class="row-title" style="font-size:13px;">浏览器自动填表</div>
+          <div class="row-sub wrap" style="margin-top:2px;">
+            ${ep.paired ? "已绑定 Read for Agent，其他浏览器插件一律拦截" : "在 Chrome 的 Read for Agent 弹窗点「绑定自动填表」即可"}
+          </div>
         </div>
         <div class="row-right" style="gap:6px;flex:none;">${extStatusHtml}</div>
       </div>
@@ -271,17 +320,17 @@ function _renderLockedDirectPreview(v) {
   const rows = [];
   for (const rec of byRec) {
     for (const [fk, val] of Object.entries(rec.fields || {})) {
+      const lbl = _VAULT_FIELD_LABELS[fk] || fk;
       const btn = _vaultToggleBtnHtml({
         directUse: true,
         isSecret: false,
-        title: "Agent 可直接使用 · 点击改为使用时需确认",
+        title: "可直接用 · 点击改为需确认",
         onclick: `setVaultRecordFieldTier('${esc(rec.record_id)}', '${esc(fk)}', 'approval_required')`,
       });
       rows.push(`<div class="row" style="min-height:42px;">
-        <div style="width:140px;flex:none;"><span class="chip">${esc(fk)}</span></div>
+        <div style="width:110px;flex:none;"><span class="chip">${esc(lbl)}</span></div>
         <div class="row-who" style="font-size:12.5px;">
           <div style="color:var(--fg);word-break:break-all;">${esc(_formatDirectPreviewVal(val))}</div>
-          <div style="color:var(--muted);font-size:11px;margin-top:1px;">${esc(rec.label)}</div>
         </div>
         <div class="row-right">${btn}</div>
       </div>`);
@@ -290,8 +339,7 @@ function _renderLockedDirectPreview(v) {
   if (!rows.length) return "";
   return `
     <div class="sec-head" style="margin-top:20px;">
-      <span class="sec-title">当前允许 Agent 直接使用的信息（${rows.length}）</span>
-      <span style="font-size:11.5px;color:var(--muted);">点击右侧图标可随时改为需确认</span>
+      <span class="sec-title">Agent 可直接读取（${rows.length}）</span>
     </div>
     <div class="list">${rows.join("")}</div>
   `;
@@ -300,7 +348,7 @@ function _renderLockedDirectPreview(v) {
 function renderVault() {
   const el = document.getElementById("tab-vault");
   const v = STATE.vault;
-  if (!v) { el.innerHTML = `<div class="list"><div class="empty">加载加密资料库中…</div></div>`; return; }
+  if (!v) { el.innerHTML = `<div class="list"><div class="empty">加载资料库中…</div></div>`; return; }
 
   const pendingHtml = _renderPendingRequestsCard(v);
   const pairingBannerHtml = _renderExtensionPairingBanner(v);
@@ -311,36 +359,30 @@ function renderVault() {
     const canTouchID = v.initialized && isNative && _VAULT_NATIVE_CAPS.hasKeychainPassphrase;
 
     el.innerHTML = `
-      <div class="lead">
-        <span>基础资料 Agent 可直接用；密码、银行卡、API Key 默认「自然语言声明即可在已绑定官网无感盲用」（明文永不给 AI），陌生新网站或证件明文才会拦下确认。</span>
-      </div>
       ${pairingBannerHtml}
       ${pendingHtml}
-      <div class="list" style="max-width:480px;margin:20px auto;">
+      <div class="list" style="max-width:440px;margin:28px auto;">
         <div class="list-pad" style="padding:24px 22px;">
-          <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">
+          <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;">
             <div class="row-ic accent">${channelIconSvg("vault")}</div>
             <div>
-              <div class="row-title">${v.initialized ? "解锁本地加密资料库" : "初始化 Vault"}</div>
-              <div class="row-sub">口令仅驻留本机进程内存 · 解锁后可管理资料与每条信息的访问开关</div>
+              <div class="row-title">${v.initialized ? "解锁加密资料库" : "初始化 Vault"}</div>
+              <div class="row-sub">本地加密存储，密码与卡号永不发给 AI</div>
             </div>
-          </div>
-          <div style="font-size:12px;color:var(--muted);margin-bottom:14px;">
-            存储路径：<code>${esc(v.vault_path)}</code>
           </div>
           ${canTouchID ? `
             <button class="pill primary" style="width:100%;height:36px;justify-content:center;margin-bottom:10px;font-weight:600;" onclick="vaultTouchIDUnlock()">
-              使用 Touch ID 一键解锁
+              使用 Touch ID 解锁
             </button>
           ` : ""}
           <div style="display:flex;gap:8px;">
-            <input id="vaultPw" type="password" style="flex:1;height:34px;" placeholder="${canTouchID ? "或输入主口令解锁" : (v.initialized ? "输入主口令解锁" : "设置一个主口令（请妥善牢记）")}" onkeydown="if(event.key==='Enter') vaultAuth('${mode}')" />
+            <input id="vaultPw" type="password" style="flex:1;height:34px;" placeholder="${canTouchID ? "或输入主口令" : (v.initialized ? "输入主口令" : "设置主口令")}" onkeydown="if(event.key==='Enter') vaultAuth('${mode}')" />
             <button class="pill ${canTouchID ? "outline" : "primary"}" style="height:34px;padding:0 14px;" onclick="vaultAuth('${mode}')">${v.initialized ? "解锁" : "初始化"}</button>
           </div>
           ${isNative ? `
             <label style="display:inline-flex;align-items:center;gap:6px;margin-top:10px;font-size:11.5px;color:var(--muted);cursor:pointer;">
               <input id="vaultSaveKeychainCb" type="checkbox" ${!_VAULT_NATIVE_CAPS.hasKeychainPassphrase ? "checked" : ""} />
-              <span>将主口令存入 macOS 钥匙串（下次可直接用 Touch ID 解锁）</span>
+              <span>存入 macOS 钥匙串（支持 Touch ID 解锁）</span>
             </label>
           ` : ""}
           <div id="vaultAuthErr" style="margin-top:8px;font-size:12px;color:var(--red);"></div>
@@ -359,6 +401,7 @@ function renderVault() {
 
   const SAFE_PREVIEW_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"]);
   const SECRET_KINDS = new Set(["payment_card", "credential", "api_key"]);
+  const ATTACHMENT_KINDS = new Set(["identity_doc", "business_license", "company_entity", "person_profile"]);
 
   const recRows = recs.map(r => {
     const atts = (r.attachments || []).map(a => {
@@ -373,22 +416,27 @@ function renderVault() {
     }).join("");
 
     const isSecretRec = SECRET_KINDS.has(r.kind);
-    const hostBadges = (r.allowed_hosts || []).map(h => `<span class="chip mono accent" style="margin-top:6px;">${esc(h)}</span>`).join("");
+    const showAttControls = Boolean((r.attachments || []).length > 0 || ATTACHMENT_KINDS.has(r.kind));
+    const kindLabel = _VAULT_KIND_LABELS[r.kind] || r.kind;
+    const subjChip = r.subject_id && r.subject_id !== "self"
+      ? `<span class="chip mono">${esc(r.subject_id)}</span>`
+      : "";
+    const hostBadges = (r.allowed_hosts || []).map(h => {
+      const shortHost = String(h).replace(/^https?:\/\//, "");
+      return `<span class="chip mono accent" style="margin-top:4px;">${esc(shortHost)}</span>`;
+    }).join("");
+    const statusChip = isSecretRec
+      ? (r.auto_blind
+          ? `<span class="chip ok" style="margin-top:4px;">免问直用</span>`
+          : (r.always_confirm ? `<span class="chip amber" style="margin-top:4px;">每次先问</span>` : ""))
+      : "";
     const catalogChips = isSecretRec
-      ? `<span class="chip ${r.auto_blind ? "ok" : (r.always_confirm ? "amber" : "accent")}" style="margin-top:6px;">${
-          r.auto_blind
-            ? "已绑定官网免问直用（不暴露明文）"
-            : (r.always_confirm
-              ? "每次聊天先问我（不暴露明文）"
-              : "自然语言声明可用 · 明文永不给 AI")
-        }</span>${hostBadges}`
+      ? `${statusChip}${hostBadges}`
       : (r.field_catalog || []).map(fc => {
           const direct = fc.tier === "agent_readable";
           const nextTier = direct ? "approval_required" : "agent_readable";
           const color = direct ? "var(--green, #16a34a)" : "var(--amber, #d97706)";
-          const tip = direct
-            ? `${fc.field_label}：Agent 可直接使用 · 点击改为需确认`
-            : `${fc.field_label}：使用时需确认 · 点击允许 Agent 直接使用`;
+          const tip = direct ? `${fc.field_label}：可直接用 · 点击改为需确认` : `${fc.field_label}：需确认 · 点击允许直接用`;
           return `<button type="button" class="chip ${direct ? "ok" : "amber"}" title="${esc(tip)}" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;margin:2px 4px 2px 0;" onclick="setVaultRecordFieldTier('${esc(r.id)}', '${esc(fc.field_key)}', '${nextTier}')"><span style="display:inline-flex;color:${color};">${_vaultLockIconSvg(direct, 11)}</span><span>${esc(fc.field_label)}</span></button>`;
         }).join("");
 
@@ -396,23 +444,21 @@ function renderVault() {
       ? _vaultToggleBtnHtml({
           directUse: Boolean(r.auto_blind),
           isSecret: true,
-          title: r.auto_blind
-            ? "已允许 Agent 直接非明文使用（明文永不给 AI）· 点击改为使用时需确认"
-            : "使用时需你确认（非明文加密）· 点击切换为直接非明文使用",
+          title: r.auto_blind ? "免问直用 · 点击恢复默认" : "点击设为已绑定官网免问直用",
           onclick: `toggleVaultRecordAutoBlind('${esc(r.id)}', ${!r.auto_blind}, ${esc(JSON.stringify(r.label))})`,
         })
       : "";
 
-    return `<div class="row" style="align-items:flex-start;padding-top:12px;padding-bottom:12px;">
+    return `<div class="row" style="align-items:flex-start;padding-top:10px;padding-bottom:10px;">
       <div class="row-ic accent">${channelIconSvg("vault")}</div>
       <div class="row-who">
-        <div class="row-title">${esc(r.label)} <span class="chip mono">${esc(r.subject_id)}</span> <span class="chip">${esc(r.kind)}</span></div>
-        ${catalogChips ? `<div style="margin-top:6px;display:flex;flex-wrap:wrap;align-items:center;">${catalogChips}</div>` : ""}
-        <div class="row-sub wrap" style="margin-top:5px;">${atts || "暂无加密原件附件（可上传身份证/营业执照扫描件）"}</div>
+        <div class="row-title">${esc(r.label)} <span class="chip">${esc(kindLabel)}</span> ${subjChip}</div>
+        ${catalogChips ? `<div style="margin-top:5px;display:flex;flex-wrap:wrap;align-items:center;gap:4px;">${catalogChips}</div>` : ""}
+        ${atts ? `<div class="row-sub wrap" style="margin-top:5px;">${atts}</div>` : ""}
       </div>
       <div class="row-right" style="gap:6px;">
         ${secretRecToggle}
-        <label class="pill sm" style="cursor:pointer;">+ 上传原件<input type="file" style="display:none;" onchange="uploadVaultAtt('${esc(r.id)}', this)" /></label>
+        ${showAttControls ? `<label class="pill sm" style="cursor:pointer;">+ 原件<input type="file" style="display:none;" onchange="uploadVaultAtt('${esc(r.id)}', this)" /></label>` : ""}
         <button class="pill sm danger" onclick="deleteVaultRec('${esc(r.id)}')">删除</button>
       </div>
     </div>`;
@@ -420,28 +466,27 @@ function renderVault() {
 
   const auditHtml = _VAULT_AUDIT_ROWS
     ? `<div class="sec-head" style="margin-top:14px;">
-         <span class="sec-title">近期访问与审批记录（${_VAULT_AUDIT_ROWS.length}）</span>
+         <span class="sec-title">使用记录（${_VAULT_AUDIT_ROWS.length}）</span>
          <button class="pill sm outline" onclick="_VAULT_AUDIT_ROWS=null; renderVault(); loadAutofillPreview();">收起</button>
        </div>
        <div class="list">${_VAULT_AUDIT_ROWS.map(a => `<div class="row" style="min-height:38px;">
          <div style="width:130px;flex:none;"><span class="chip mono">${esc(a.action)}</span></div>
          <div class="row-who" style="font-size:12px;">${esc(a.detail)} <span style="color:var(--muted);">· ${esc(a.actor)}</span></div>
          <div class="row-right" style="font-size:11px;color:var(--muted);">${esc(new Date(a.created_at).toLocaleString())}</div>
-       </div>`).join("") || `<div class="empty">暂无审计记录</div>`}</div>`
+       </div>`).join("") || `<div class="empty">暂无记录</div>`}</div>`
     : "";
 
   const legendHtml = `<span style="display:inline-flex;align-items:center;gap:10px;font-size:11.5px;color:var(--muted);margin-right:6px;">
-    <span style="display:inline-flex;align-items:center;gap:4px;"><span style="display:inline-flex;color:var(--green, #16a34a);">${_vaultLockIconSvg(true, 12)}</span>可直接用</span>
+    <span style="display:inline-flex;align-items:center;gap:4px;"><span style="display:inline-flex;color:var(--green, #16a34a);">${_vaultLockIconSvg(true, 12)}</span>直接用</span>
     <span style="display:inline-flex;align-items:center;gap:4px;"><span style="display:inline-flex;color:var(--amber, #d97706);">${_vaultLockIconSvg(false, 12)}</span>需确认</span>
   </span>`;
 
   el.innerHTML = `
-    <div class="lead">
-      <span>自然语言优先：你在对话里提到了且是已绑定官网/工具就直接盲用（明文永不给 AI），陌生新网站或证件明文才弹确认。也可随时点右侧图标或直接对 Agent 改规矩。</span>
+    <div class="lead" style="align-items:center;">
+      <strong style="font-size:14px;color:var(--fg);">加密资料库</strong>
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-        <button class="pill sm outline" onclick="loadVaultAudit()">审计日志</button>
-        <button class="pill sm outline" onclick="syncVaultReceipts()">同步脱敏指针</button>
-        <button class="pill sm ${showForm ? "accent" : "primary"}" onclick="toggleVaultForm()">${showForm ? "收起录入面板" : "+ 录入资料"}</button>
+        <button class="pill sm ${showForm ? "accent" : "primary"}" onclick="toggleVaultForm()">${showForm ? "收起" : "+ 添加"}</button>
+        <button class="pill sm outline" onclick="loadVaultAudit()">使用记录</button>
         <button class="pill sm outline" onclick="vaultLock(false)">锁定</button>
       </div>
     </div>
@@ -454,50 +499,51 @@ function renderVault() {
     <div class="list">
       <div class="list-pad">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
-          <strong style="font-size:13px;">新增实体档案 / 证件 / 信用卡 / 密码凭据</strong>
+          <strong style="font-size:13px;">添加资料</strong>
           <select id="vFormKind" class="pill-sel" onchange="renderVaultFormFields()">
-            <option value="person_profile">个人基础资料（默认 Agent 可直接使用）</option>
-            <option value="identity_doc">身份证 / 护照（证件号默认需确认）</option>
-            <option value="company_entity">企业实体档案（基础信息直接用 · 信用代码/银行需确认）</option>
-            <option value="business_license">营业执照（可附加密原件）</option>
-            <option value="payment_card">信用卡 / 支付卡（隐私加密 · 默认需确认 · 明文不给 AI）</option>
-            <option value="credential">网站账号与密码（隐私加密 · 默认需确认 · 明文不给 AI）</option>
-            <option value="api_key">API Key / CLI 密钥（隐私加密 · 默认需确认 · 明文不给 AI）</option>
+            <option value="person_profile">个人资料</option>
+            <option value="credential">网站账号密码</option>
+            <option value="payment_card">银行卡 / 信用卡</option>
+            <option value="api_key">API Key</option>
+            <option value="identity_doc">身份证 / 护照</option>
+            <option value="company_entity">企业档案</option>
+            <option value="business_license">营业执照</option>
           </select>
         </div>
         <div class="grid-2" style="margin-bottom:8px;">
-          <input id="vSubj" type="text" value="${esc(STATE.vaultSubject)}" placeholder="主体 ID：self / partner:name / company:rawmemory" />
-          <input id="vLabel" type="text" placeholder="记录名称（如：本人档案 / Visa 商业卡 / Vercel 登录）" />
+          <input id="vLabel" type="text" placeholder="名称（如：本人档案 / GitHub 账号 / 招商卡）" />
+          <input id="vSubj" type="text" value="${esc(STATE.vaultSubject)}" placeholder="归属（默认 self，可选企业或家人）" />
         </div>
         <div id="vFormFields"></div>
         <div style="margin-top:10px;display:flex;justify-content:flex-end;gap:8px;">
           ${recs.length > 0 ? `<button class="pill outline" onclick="toggleVaultForm()">取消</button>` : ""}
-          <button class="pill primary" onclick="saveVaultForm()">加密保存</button>
+          <button class="pill primary" onclick="saveVaultForm()">保存</button>
         </div>
       </div>
     </div>` : ""}
 
+    ${recs.length > 0 ? `
     <div class="sec-head">
       <div class="sub-seg">
-        ${subjOpts.map(s => `<button class="${s === STATE.vaultSubject ? "on" : ""}" data-action="select-vault-subject" data-subject="${esc(s)}">${esc(s)}</button>`).join("")}
+        ${subjOpts.map(s => `<button class="${s === STATE.vaultSubject ? "on" : ""}" data-action="select-vault-subject" data-subject="${esc(s)}">${esc(s === "self" ? "本人" : s)}</button>`).join("")}
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         ${legendHtml}
-        <span style="font-size:12px;color:var(--muted);">明文显示</span>
+        <span style="font-size:12px;color:var(--muted);">显示明文</span>
         <button class="switch ${!STATE.vaultMasked ? "on" : ""}" role="switch" aria-checked="${!STATE.vaultMasked}" onclick="STATE.vaultMasked=!STATE.vaultMasked; renderVault(); loadAutofillPreview();"></button>
       </div>
     </div>
 
     <div class="list" id="autofillView">
-      <div class="empty">加载资料视图中…</div>
+      <div class="empty">加载中…</div>
     </div>
 
     <div class="sec-head">
-      <span class="sec-title">已加密存储记录（${recs.length}）</span>
+      <span class="sec-title">已保存记录（${recs.length}）</span>
     </div>
     <div class="list">
-      ${recRows || `<div class="empty"><strong>尚未录入任何加密记录</strong>先在上方录入一份本人基础资料、信用卡或营业执照。</div>`}
-    </div>
+      ${recRows}
+    </div>` : ""}
     ${auditHtml}
   `;
   if (showForm) renderVaultFormFields();
@@ -561,12 +607,11 @@ function renderVaultFormFields() {
     `;
   } else if (kind === "payment_card") {
     box.innerHTML = `
-      <div style="margin-bottom:8px;font-size:12px;color:var(--muted);">信用卡信息始终 AES-256-GCM 加密保护，明文永不暴露给 AI；默认使用时需你确认，保存后也可点击右侧图标切换。</div>
       <div class="grid-2">
-        <input id="vf_card_brand" type="text" placeholder="卡组织（Visa / Mastercard / Amex）" />
+        <input id="vf_card_brand" type="text" placeholder="卡组织（Visa / Mastercard）" />
         <input id="vf_card_holder" type="text" placeholder="持卡人英文名" />
-        <input id="vf_card_number" type="password" placeholder="卡号（加密保存）" />
-        <input id="vf_card_cvv" type="password" placeholder="安全码 CVV（加密保存）" />
+        <input id="vf_card_number" type="password" placeholder="卡号" />
+        <input id="vf_card_cvv" type="password" placeholder="安全码 CVV" />
         <input id="vf_card_exp_m" type="text" placeholder="有效期月 MM（如 08）" />
         <input id="vf_card_exp_y" type="text" placeholder="有效期年 YYYY（如 2029）" />
       </div>
@@ -574,19 +619,19 @@ function renderVaultFormFields() {
     `;
   } else if (kind === "credential") {
     box.innerHTML = `
-      <div style="margin-bottom:8px;font-size:12px;color:var(--muted);">密码与 TOTP 始终加密保护，明文永不暴露给 AI；默认使用时需你确认。</div>
+      <div style="margin-bottom:8px;font-size:11.5px;color:var(--muted);">填写登录网址后将自动绑定该官网，对话提到即可直接盲填。</div>
       <div class="grid-2">
-        <input id="vf_cred_service" type="text" placeholder="网站 / 服务名称（如 Vercel / GitHub）" />
-        <input id="vf_cred_url" type="text" placeholder="登录网址（如 https://vercel.com）" />
+        <input id="vf_cred_service" type="text" placeholder="网站名称（如 GitHub / Vercel）" />
+        <input id="vf_cred_url" type="text" placeholder="登录网址（如 https://github.com）" />
         <input id="vf_cred_user" type="text" placeholder="账号 / 邮箱" />
-        <input id="vf_cred_pass" type="password" placeholder="登录密码（加密保存）" />
+        <input id="vf_cred_pass" type="password" placeholder="密码" />
       </div>
       <input id="vf_cred_totp" type="password" style="width:100%;margin-top:8px;" placeholder="TOTP 密钥（选填）" />
     `;
   } else {
     box.innerHTML = `
-      <input id="vf_secret_val" type="password" style="width:100%;" placeholder="输入 API Key 或密钥值（加密保存 · 明文永不给 AI）" />
-      <input id="vf_allowed_hosts" type="text" style="width:100%;margin-top:8px;" placeholder="允许访问的 API 域名（选填，逗号分隔，如 https://api.stripe.com）" />
+      <input id="vf_secret_val" type="password" style="width:100%;" placeholder="API Key 或密钥值" />
+      <input id="vf_allowed_hosts" type="text" style="width:100%;margin-top:8px;" placeholder="允许访问的 API 域名（选填，如 https://api.stripe.com）" />
     `;
   }
 }
@@ -773,6 +818,10 @@ async function toggleVaultRecordAutoBlind(recordId, enabled, label = "") {
 }
 
 async function setVaultBlindApprovalMode(mode) {
+  if (!_hasVaultOwnerSession(STATE.vault)) {
+    showToast("请先在本窗口解锁，或直接在 Raw Memory 桌面端切换");
+    return;
+  }
   const r = await fetch("/api/vault/blind-settings", {
     method: "POST",
     headers: _vaultOwnerHeaders(),
@@ -780,7 +829,7 @@ async function setVaultBlindApprovalMode(mode) {
   });
   if (!r.ok) {
     const j = await r.json().catch(() => ({}));
-    showToast("切换模式失败: " + (j.detail || r.status));
+    showToast("切换失败: " + (j.detail || r.status));
     await loadVault();
     return;
   }
@@ -793,8 +842,8 @@ async function setVaultBlindApprovalMode(mode) {
   }
   await loadVault();
   showToast(mode === "touch_id"
-    ? "已切换为「Touch ID 严格锁」：每次高敏凭据都需桌面确认"
-    : "已切换为「自然语言优先」：对话声明且已绑定官网即可无感盲用");
+    ? "已切为 Touch ID 严格锁"
+    : "已切为自然语言优先");
 }
 
 async function approveExtensionPairing(pairId, approve) {
@@ -813,21 +862,21 @@ async function approveExtensionPairing(pairId, approve) {
     return;
   }
   await loadVault();
-  showToast(approve ? "已授权 Read for Agent 自动填表，其他陌生插件将被拦截" : "已拒绝该浏览器插件配对请求");
+  showToast(approve ? "已绑定 Read for Agent 自动填表" : "已拒绝配对请求");
 }
 
 async function revokeExtensionPairing() {
-  if (!confirm("确定解除当前浏览器插件的自动填表授权？解除后需重新授权才能自动填表。")) return;
+  if (!confirm("确定解除浏览器自动填表绑定？")) return;
   const r = await fetch("/api/vault/extension/pair", {
     method: "DELETE",
     headers: _vaultOwnerHeaders(),
   });
   if (!r.ok) {
-    showToast("解除授权失败");
+    showToast("解除失败");
     return;
   }
   await loadVault();
-  showToast("已解除浏览器自动填表授权");
+  showToast("已解除浏览器自动填表绑定");
 }
 
 async function decideVaultRequest(reqId, approve) {
@@ -835,10 +884,13 @@ async function decideVaultRequest(reqId, approve) {
   const approved_fields = cbs.length ? cbs.filter(c => c.checked).map(c => c.value) : null;
   const pwInput = document.getElementById(`vreqPw_${reqId}`);
   const passphrase = pwInput ? pwInput.value : null;
+  const trustCb = document.getElementById(`vreqTrust_${reqId}`);
+  const trust_origin = Boolean(trustCb && trustCb.checked);
   const body = {
     approve,
     approved_fields,
     keep_unlocked: Boolean(passphrase),
+    trust_origin,
     decider: "workbench_owner",
   };
   if (passphrase) body.passphrase = passphrase;
@@ -854,7 +906,7 @@ async function decideVaultRequest(reqId, approve) {
     return;
   }
   await loadVault();
-  showToast(approve ? "已确认放行本次请求" : "已拒绝该 Agent 请求");
+  showToast(approve ? (trust_origin ? "已放行并信任该网站" : "已确认放行") : "已拒绝请求");
 }
 
 async function loadVaultAudit() {
