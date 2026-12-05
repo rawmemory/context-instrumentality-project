@@ -591,24 +591,17 @@ def analyze_query_structure(query: str) -> QueryPlan:
     )
 
 
-def extract_bridge_terms(
+def extract_bridge_candidate_stats(
     query: str,
     seed_texts: list[str],
-    *,
-    df_map: dict[str, int],
-    total_docs: int,
-    max_terms: int = 5,
-) -> list[str]:
-    """RM3-style Pseudo-Relevance bridge term extraction from Hop-1 retrieved evidence.
-
-    Selects discriminative (mid-IDF) concepts present across Hop-1 hits that are NOT already
-    in the original query, enabling Hop-2 retrieval to bridge zero-overlap conceptual gaps.
-    """
+) -> tuple[Counter[str], Counter[str], dict[str, float]]:
+    """Extract candidate Hop-2 bridge term counts from `seed_texts` excluding query terms."""
     q_norms = {_norm_token(m.group(0)) for m in _EN_WORD_RE.finditer(query or "")}
     q_norms |= set(_ZH_CHUNK_RE.findall(query or ""))
 
     term_tf: Counter[str] = Counter()
     term_seed_df: Counter[str] = Counter()
+    term_weights: dict[str, float] = {}
     for rank, txt in enumerate(seed_texts[:6]):
         weight = 1.0 / (1.0 + 0.35 * rank)
         seen_in_doc: set[str] = set()
@@ -622,8 +615,34 @@ def extract_bridge_terms(
                 seen_in_doc.add(anc)
                 term_seed_df[anc] += 1
                 term_tf[anc] += weight * aw
+                term_weights[anc] = term_tf[anc]
+    return term_tf, term_seed_df, term_weights
 
-    max_df = max(12, int(0.24 * max(1, total_docs)))
+
+def extract_bridge_terms(
+    query: str,
+    seed_texts: list[str],
+    *,
+    df_map: dict[str, int],
+    total_docs: int,
+    max_terms: int = 5,
+    candidate_stats: tuple[Counter[str], Counter[str], dict[str, float]] | None = None,
+) -> list[str]:
+    """RM3-style Pseudo-Relevance bridge term extraction from Hop-1 retrieved evidence.
+
+    Selects discriminative (mid-IDF) concepts present across Hop-1 hits that are NOT already
+    in the original query, enabling Hop-2 retrieval to bridge zero-overlap conceptual gaps.
+    """
+    term_tf, term_seed_df, _ = (
+        candidate_stats
+        if candidate_stats is not None
+        else extract_bridge_candidate_stats(query, seed_texts)
+    )
+
+    if total_docs <= 2000:
+        max_df = max(12, int(0.24 * max(1, total_docs)))
+    else:
+        max_df = max(12, min(1500, int(0.12 * total_docs)))
     scored: list[tuple[str, float]] = []
     for term, tf_w in term_tf.items():
         df = df_map.get(term, 1)
