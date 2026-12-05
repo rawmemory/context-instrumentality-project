@@ -6,11 +6,14 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from context_collectors.ai_chat.parsers import (
     is_human_visible_turn,
     sanitize_turn_text,
     unwrap_question_reply_envelope,
 )
+from context_hub import cli as hub_cli
 from context_hub.mcp_server import _redact_expanded_payload
 from context_hub.privacy import detect_outbound_sensitive, redact_sensitive_text
 from context_hub.project_resolver import project_from_path
@@ -265,3 +268,339 @@ def test_rec115_stage1_prescreen_and_linter_v6(tmp_path: Path) -> None:
     assert res_conflict["written"] is False
     assert res_conflict["conflict_preserved"] is True
     assert "人工补充一行" in card.read_text(encoding="utf-8")
+
+
+def test_rec115_cli_wiki_prescreen_readonly_and_output(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    data_dir = tmp_path / "hub"
+    data_dir.mkdir()
+    db_path = data_dir / "hub.sqlite3"
+    _init_mini_hub_db(db_path)
+
+    # 1. JSON mode via top-level --data-dir
+    rc = hub_cli.main(
+        ["--data-dir", str(data_dir), "wiki-prescreen", "--as-of-date", "2026-12-03", "--json"]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["as_of"] == "2026-12-03"
+    assert payload["total_events_scanned"] == 8
+    assert len(payload["vault_redacted_pointers"]) == 1
+    q_projs = [p["project"] for p in payload["project_membership_gate"]["qualified_projects"]]
+    assert "alpha-app" in q_projs
+    assert "cron-ghost" not in q_projs
+
+    # 2. Concise human summary + atomic --output JSON export (also accepts subcommand --data-dir)
+    out_file = tmp_path / "exports" / "stage1.json"
+    rc_sum = hub_cli.main(
+        [
+            "wiki-prescreen",
+            "--data-dir",
+            str(data_dir),
+            "--as-of-date",
+            "2026-12-03",
+            "--output",
+            str(out_file),
+        ]
+    )
+    assert rc_sum == 0
+    summary = capsys.readouterr().out
+    assert "as_of: 2026-12-03" in summary
+    assert "Events scanned: 8" in summary
+    assert "alpha-app" in summary
+    assert str(out_file) in summary
+    assert out_file.is_file()
+    assert json.loads(out_file.read_text(encoding="utf-8")) == payload
+    assert not list(out_file.parent.glob("*.tmp"))
+
+    # Combining --output and --json writes the file and keeps stdout valid JSON
+    out_file_2 = tmp_path / "exports" / "stage1_json.json"
+    rc_both = hub_cli.main(
+        [
+            "--data-dir",
+            str(data_dir),
+            "wiki-prescreen",
+            "--as-of-date",
+            "2026-12-03",
+            "--output",
+            str(out_file_2),
+            "--json",
+        ]
+    )
+    assert rc_both == 0
+    assert json.loads(capsys.readouterr().out) == payload
+    assert json.loads(out_file_2.read_text(encoding="utf-8")) == payload
+
+    # 3. Strictly read-only: data_dir must NOT get raw/, blobs/, markdown/, or extra DB files
+    assert sorted(p.name for p in data_dir.iterdir()) == ["hub.sqlite3"]
+
+    # 4. Missing database fails closed without creating data_dir or hub.sqlite3
+    missing_dir = tmp_path / "does_not_exist"
+    rc_missing_json = hub_cli.main(
+        ["--data-dir", str(missing_dir), "wiki-prescreen", "--json"]
+    )
+    assert rc_missing_json == 1
+    err_json = json.loads(capsys.readouterr().out)
+    assert err_json["ok"] is False
+    assert "MISSING_DATABASE" in err_json["error"]
+    assert not missing_dir.exists()
+
+    rc_missing_plain = hub_cli.main(["--data-dir", str(missing_dir), "wiki-prescreen"])
+    assert rc_missing_plain == 1
+    captured = capsys.readouterr()
+    assert "MISSING_DATABASE" in captured.err
+    assert not missing_dir.exists()
+
+    # 5. Invalid --as-of-date returns exit code 1 cleanly
+    rc_bad_date = hub_cli.main(
+        ["--data-dir", str(data_dir), "wiki-prescreen", "--as-of-date", "2026-99-99", "--json"]
+    )
+    assert rc_bad_date == 1
+    bad_date_json = json.loads(capsys.readouterr().out)
+    assert bad_date_json["ok"] is False
+    assert "INVALID_AS_OF_DATE" in bad_date_json["error"]
+
+
+def test_rec115_cli_wiki_render_index_and_lint_roundtrip(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    data_dir = tmp_path / "hub"
+    data_dir.mkdir()
+    _init_mini_hub_db(data_dir / "hub.sqlite3")
+
+    wiki = tmp_path / "wiki"
+    wiki.mkdir()
+    (wiki / "user_style.md").write_text(
+        "---\n"
+        "name: 短指令风格\n"
+        "description: 偏好简洁直白的中文短指令\n"
+        "type: user\n"
+        "status: confirmed\n"
+        'as_of: "2026-12-03"\n'
+        "sources:\n"
+        "  - ev_01AAAAAAAAAAAAAAAAAAAAAAAA\n"
+        "---\n\n"
+        "偏好直接清晰的中文短指令。\n\n"
+        "**Why:** 提高协作效率。\n"
+        "**How to apply:** 回复保持简洁。\n",
+        encoding="utf-8",
+    )
+    (wiki / "reference_vault_catalog.md").write_text(
+        "---\n"
+        "name: Vault 安全目录\n"
+        "description: 托管高敏基础资料的安全指针\n"
+        "type: reference\n"
+        "status: confirmed\n"
+        'as_of: "2026-12-03"\n'
+        "decision_refs:\n"
+        "  - dec_01DDDDDDDDDDDDDDDDDDDDDDDD\n"
+        "sources:\n"
+        "  - ev_01AAAAAAAAAAAAAAAAAAAAAAAF\n"
+        "---\n\n"
+        "高敏资料已通过安全指针托管在本地 Vault。\n",
+        encoding="utf-8",
+    )
+
+    # 1. Preview mode renders exact MEMORY.md without writing to disk
+    expected_md = render_memory_md_v6(wiki)
+    rc_prev = hub_cli.main(["wiki-render-index", "--wiki-dir", str(wiki)])
+    assert rc_prev == 0
+    assert capsys.readouterr().out == expected_md
+    assert not (wiki / "MEMORY.md").exists()
+
+    rc_prev_json = hub_cli.main(["wiki-render-index", "--wiki-dir", str(wiki), "--json"])
+    assert rc_prev_json == 0
+    prev_meta = json.loads(capsys.readouterr().out)
+    assert prev_meta["ok"] is True
+    assert prev_meta["written"] is False
+    assert prev_meta["changed"] is True
+    assert prev_meta["content"] == expected_md
+    assert not (wiki / "MEMORY.md").exists()
+
+    # 2. Seed drifted MEMORY.md -> wiki-lint MUST fail with exit code 1 & MEMORY_MD_PROJECTION_DRIFT
+    (wiki / "MEMORY.md").write_text("# Drifted stale index\n", encoding="utf-8")
+    rc_drift = hub_cli.main(
+        ["--data-dir", str(data_dir), "wiki-lint", "--wiki-dir", str(wiki), "--json"]
+    )
+    assert rc_drift == 1
+    drift_res = json.loads(capsys.readouterr().out)
+    assert drift_res["ok"] is False
+    assert "MEMORY_MD_PROJECTION_DRIFT" in drift_res["errors"]
+
+    rc_drift_plain = hub_cli.main(["wiki-lint", "--data-dir", str(data_dir), "--wiki-dir", str(wiki)])
+    assert rc_drift_plain == 1
+    drift_text = capsys.readouterr().out
+    assert "FAIL" in drift_text
+    assert "MEMORY_MD_PROJECTION_DRIFT" in drift_text
+
+    # 3. wiki-render-index --write atomically fixes MEMORY.md and eliminates MEMORY_MD_PROJECTION_DRIFT
+    rc_write = hub_cli.main(["wiki-render-index", "--wiki-dir", str(wiki), "--write", "--json"])
+    assert rc_write == 0
+    write_meta = json.loads(capsys.readouterr().out)
+    assert write_meta["ok"] is True
+    assert write_meta["written"] is True
+    assert write_meta["changed"] is True
+    assert (wiki / "MEMORY.md").read_text(encoding="utf-8") == expected_md
+    assert not list(wiki.glob("*.tmp"))
+
+    # Re-running --write is idempotent and reports unchanged
+    rc_write2 = hub_cli.main(["wiki-render-index", "--wiki-dir", str(wiki), "--write"])
+    assert rc_write2 == 0
+    assert "unchanged" in capsys.readouterr().out
+
+    # 4. wiki-lint now passes with exit code 0
+    rc_ok = hub_cli.main(
+        ["--data-dir", str(data_dir), "wiki-lint", "--wiki-dir", str(wiki), "--json"]
+    )
+    assert rc_ok == 0
+    ok_res = json.loads(capsys.readouterr().out)
+    assert ok_res["ok"] is True
+    assert ok_res["errors"] == []
+    assert ok_res["verified_clean_sources"] == 2
+    assert ok_res["verified_active_decisions"] == 1
+
+    rc_ok_plain = hub_cli.main(["--data-dir", str(data_dir), "wiki-lint", "--wiki-dir", str(wiki)])
+    assert rc_ok_plain == 0
+    ok_text = capsys.readouterr().out
+    assert "PASS" in ok_text
+    assert "Cards: 2" in ok_text
+
+    # 5. Adding a violating card causes wiki-lint to exit 1 even after re-rendering MEMORY.md
+    (wiki / "user_bad.md").write_text(
+        "---\n"
+        "name: 坏样本\n"
+        "description: 触发门禁\n"
+        "type: user\n"
+        "status: confirmed\n"
+        'as_of: "2026-12-03"\n'
+        "sources:\n"
+        "  - ev_01AAAAAAAAAAAAAAAAAAAAAAAG\n"
+        "---\n\n"
+        "- UP-01 违规样例，引用 ev_01AAAAAAAAAAAAAAAAAAAAAAAA，见 [坏链](missing.md)。\n",
+        encoding="utf-8",
+    )
+    assert hub_cli.main(["wiki-render-index", "--wiki-dir", str(wiki), "--write"]) == 0
+    capsys.readouterr()
+
+    rc_bad = hub_cli.main(
+        ["--data-dir", str(data_dir), "wiki-lint", "--wiki-dir", str(wiki), "--json"]
+    )
+    assert rc_bad == 1
+    bad_res = json.loads(capsys.readouterr().out)
+    assert bad_res["ok"] is False
+    joined = " | ".join(bad_res["errors"])
+    assert "MEMORY_MD_PROJECTION_DRIFT" not in joined
+    for expected in (
+        "BUREAUCRATIC_ID_IN_BODY",
+        "RAW_EVIDENCE_ID_IN_BODY",
+        "BROKEN_LINK",
+        "DISALLOWED_PRIVACY_TIER",
+    ):
+        assert expected in joined
+
+    # 6. Missing wiki dir / missing database fail closed with exit code 1 and no side effects
+    missing_wiki = tmp_path / "no_such_wiki"
+    rc_no_wiki_render = hub_cli.main(
+        ["wiki-render-index", "--wiki-dir", str(missing_wiki), "--write", "--json"]
+    )
+    assert rc_no_wiki_render == 1
+    assert "MISSING_WIKI_DIR" in json.loads(capsys.readouterr().out)["error"]
+    assert not missing_wiki.exists()
+
+    rc_no_wiki_lint = hub_cli.main(
+        ["--data-dir", str(data_dir), "wiki-lint", "--wiki-dir", str(missing_wiki), "--json"]
+    )
+    assert rc_no_wiki_lint == 1
+    no_wiki_res = json.loads(capsys.readouterr().out)
+    assert no_wiki_res["ok"] is False
+    assert any("MISSING_WIKI_DIR" in e for e in no_wiki_res["errors"])
+
+    missing_hub = tmp_path / "missing_hub"
+    rc_no_db_lint = hub_cli.main(
+        ["--data-dir", str(missing_hub), "wiki-lint", "--wiki-dir", str(wiki)]
+    )
+    assert rc_no_db_lint == 1
+    assert "MISSING_DATABASE" in capsys.readouterr().out
+    assert not missing_hub.exists()
+    assert sorted(p.name for p in data_dir.iterdir()) == ["hub.sqlite3"]
+
+
+def test_rec115_cli_e2e_with_real_hub_store(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify wiki-prescreen, wiki-render-index, and wiki-lint end-to-end against real HubStore WAL DB."""
+    from context_hub.models import Privacy, Provenance, RawEventIn
+    from context_hub.store import HubStore
+
+    data_dir = tmp_path / "live_hub"
+    store = HubStore(data_dir)
+    try:
+        t1 = 1796090400000
+        t2 = 1796176800000
+        ev_ids: list[str] = []
+        for idx, (ts, text) in enumerate(
+            [
+                (t1, "先把核心命令行闭环接通"),
+                (t2, "补充端到端回归测试"),
+                (t2 + 1000, "保持输出简洁清晰"),
+            ]
+        ):
+            ing = store.ingest_event(
+                RawEventIn(
+                    source="ai_chat",
+                    kind="chat_turn",
+                    t_start=ts,
+                    actor="self",
+                    project="beta-core",
+                    content={"title": f"turn-{idx}", "text": text},
+                    provenance=Provenance(connector="ai_chat", source_id=f"e2e-{idx}"),
+                    privacy=Privacy(tier="shareable"),
+                ),
+                write_l0=False,
+            )
+            ev_ids.append(ing["event"]["id"])
+    finally:
+        store.close()
+
+    rc_pre = hub_cli.main(
+        ["--data-dir", str(data_dir), "wiki-prescreen", "--as-of-date", "2026-12-03", "--json"]
+    )
+    assert rc_pre == 0
+    pre = json.loads(capsys.readouterr().out)
+    assert pre["total_events_scanned"] == 3
+    assert [p["project"] for p in pre["project_membership_gate"]["qualified_projects"]] == [
+        "beta-core"
+    ]
+
+    wiki = tmp_path / "wiki_e2e"
+    wiki.mkdir()
+    (wiki / "project_beta_core.md").write_text(
+        "---\n"
+        "name: beta-core 进展\n"
+        "description: 核心命令行与端到端回归闭环\n"
+        "type: project\n"
+        "status: active\n"
+        'as_of: "2026-12-03"\n'
+        "sources:\n"
+        f"  - {ev_ids[0]}\n"
+        f"  - {ev_ids[1]}\n"
+        "---\n\n"
+        "已完成核心命令行闭环与端到端回归测试。\n",
+        encoding="utf-8",
+    )
+
+    assert hub_cli.main(["wiki-render-index", "--wiki-dir", str(wiki), "--write"]) == 0
+    capsys.readouterr()
+
+    rc_lint = hub_cli.main(
+        ["--data-dir", str(data_dir), "wiki-lint", "--wiki-dir", str(wiki), "--json"]
+    )
+    assert rc_lint == 0
+    lint_res = json.loads(capsys.readouterr().out)
+    assert lint_res["ok"] is True
+    assert lint_res["verified_clean_sources"] == 2
+    assert lint_res["errors"] == []

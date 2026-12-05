@@ -77,3 +77,7 @@ description: Curate pending personal Raw Memory episodes and run 4-phase AutoDre
    - 长期用户特质与工程规约须通过「主语=`self` + 项目清零仍成立 + 反废话取反检验 + 非阶段性资源约束」门禁；受阶段性成本或融资约束驱动的架构选择记作带 `review_trigger` 的条件决策而非永久性格。
 3. **乐观默认生效 + 主 Feed 周期批注**：
    - 通过全量定量硬门槛的新增/改写记忆直接默认生效，不在主界面堆叠阻塞式审批清单；仅将每个周期 3–5 条高信号增量变更聚合推送至主 Feed，允许用户以一句自然语言批注或一键撤销纠偏，且永远保护用户在 Obsidian 中的手工编辑（`base_sha256` 并发冲突保留人工版本）。
+4. **配套 CLI 闭环命令（只读预筛 → 确定性索引投影 → 严格 L0 门禁校验）**：
+   - `raw-memory wiki-prescreen [--as-of-date YYYY-MM-DD] [--output PATH] [--json]`：只读执行 Stage-1 全通道定量预筛，输出摘要或原子导出 JSON 报告；
+   - `raw-memory wiki-render-index --wiki-dir PATH [--write] [--json]`：按卡片 frontmatter 确定性生成 `MEMORY.md` 预览，加 `--write` 原子落盘并消除 `MEMORY_MD_PROJECTION_DRIFT`；
+   - `raw-memory wiki-lint --wiki-dir PATH [--json]`：执行台前纯度与幕后 L0 `sources` / `decision_refs` 门禁检查（通过返回退出码 `0`，存在违规返回 `1`）。

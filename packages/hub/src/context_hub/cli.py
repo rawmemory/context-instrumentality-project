@@ -4,18 +4,93 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import sys
 import webbrowser
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 
 from .api import create_app, seed_demo_data
+from .atomic_io import atomic_write_json, atomic_write_text
 from .curation_rules import build_curator_prompt, build_dream_prompt
 from .markdown_sync import MEMORY_INDEX_MAX_LINES
 from .mcp_server import default_data_dir, run_stdio_mcp
 from .store import HubStore
+from .wiki_v6 import lint_wiki_v6, render_memory_md_v6, run_stage1_prescreen
+
+
+def _format_wiki_prescreen_summary(
+    report: dict[str, Any],
+    *,
+    output_path: Path | None = None,
+) -> str:
+    channels = report.get("channels") or {}
+    comm = report.get("communication_fingerprint") or {}
+    gate = report.get("project_membership_gate") or {}
+    qualified = gate.get("qualified_projects") or []
+    excluded_pseudo = sum((comm.get("excluded_pseudo_self") or {}).values())
+    excluded_ocr = sum((report.get("excluded_ocr_noise") or {}).values())
+
+    lines = [
+        f"Wiki v6 Stage-1 Prescreen (as_of: {report.get('as_of', '')})",
+        (
+            f"  Events scanned: {report.get('total_events_scanned', 0)} across {len(channels)} channels "
+            f"(sensitive_hits={report.get('total_sensitive_in_corpus', 0)}, "
+            f"vault_pointers={len(report.get('vault_redacted_pointers') or [])})"
+        ),
+    ]
+    if channels:
+        chan_str = ", ".join(f"{src}={info.get('total', 0)}" for src, info in channels.items())
+        lines.append(f"  Channels: {chan_str}")
+    lines.append(
+        f"  Human AI turns: {comm.get('pure_human_ai_turns', 0)} "
+        f"(active_days={comm.get('distinct_active_days', 0)}, "
+        f"excluded_pseudo_self={excluded_pseudo}, excluded_ocr_noise={excluded_ocr})"
+    )
+    if qualified:
+        top = ", ".join(
+            f"{p['project']} ({p['work_days']}d, {p['pure_self_ai']} ai, {p['gh_work']} gh)"
+            for p in qualified[:10]
+        )
+        suffix = f", ... (+{len(qualified) - 10} more)" if len(qualified) > 10 else ""
+        lines.append(f"  Qualified projects ({len(qualified)}): {top}{suffix}")
+    else:
+        lines.append("  Qualified projects (0): none")
+    lines.append(
+        f"  Notes topics separated: {gate.get('notes_research_topics_separated', 0)} | "
+        f"Rejected noise slugs: {gate.get('auto_rejected_noise_slugs', 0)}"
+    )
+    if output_path is not None:
+        lines.append(f"  Wrote JSON report: {output_path}")
+    return "\n".join(lines)
+
+
+def _format_wiki_lint_summary(result: dict[str, Any], wiki_dir: Path) -> str:
+    status_label = "PASS" if result.get("ok") else "FAIL"
+    lines = [f"Wiki v6 Lint: {status_label} ({wiki_dir})"]
+    if "total_cards" in result:
+        lines.append(
+            f"  Cards: {result['total_cards']} | Channels: {result['channels_covered']} | "
+            f"Sources: {result['verified_clean_sources']}/{result['total_unique_sources']} clean | "
+            f"Decisions: {result['verified_active_decisions']} active"
+        )
+        lines.append(
+            f"  MEMORY.md: {result['memory_md_lines']} lines / {result['memory_md_bytes']} bytes"
+        )
+    errors = result.get("errors") or []
+    warnings = result.get("warnings") or []
+    if errors:
+        lines.append(f"  Errors ({len(errors)}):")
+        for err in errors:
+            lines.append(f"    - {err}")
+    if warnings:
+        lines.append(f"  Warnings ({len(warnings)}):")
+        for warn in warnings:
+            lines.append(f"    - {warn}")
+    return "\n".join(lines)
 
 
 def _render_hook_context_output(
@@ -211,6 +286,80 @@ def main(argv: list[str] | None = None) -> int:
     prompt_cmd.add_argument("--project", default=None)
     prompt_cmd.add_argument("--limit", type=int, default=5)
 
+    wiki_pre = sub.add_parser(
+        "wiki-prescreen",
+        help="Run read-only Stage-1 multi-channel pre-screener for Wiki-First v6 curation",
+    )
+    wiki_pre.add_argument(
+        "--data-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Local Hub data directory (default: ~/.local/share/context-hub-v2)",
+    )
+    wiki_pre.add_argument(
+        "--as-of-date",
+        type=str,
+        default=None,
+        help="Optional reference date in YYYY-MM-DD format (default: today in UTC+8)",
+    )
+    wiki_pre.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional file path to atomically write the full Stage-1 JSON report",
+    )
+    wiki_pre.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit the full Stage-1 pre-screen report as JSON to stdout",
+    )
+
+    wiki_render = sub.add_parser(
+        "wiki-render-index",
+        help="Deterministically render Wiki-First v6 MEMORY.md index from card frontmatter",
+    )
+    wiki_render.add_argument(
+        "--wiki-dir",
+        type=Path,
+        required=True,
+        help="Directory containing Wiki-First v6 markdown cards",
+    )
+    wiki_render.add_argument(
+        "--write",
+        action="store_true",
+        help="Atomically write rendered index to <wiki-dir>/MEMORY.md (default: preview only)",
+    )
+    wiki_render.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit structured JSON result instead of plain preview/status text",
+    )
+
+    wiki_lint = sub.add_parser(
+        "wiki-lint",
+        help="Run strict Wiki-First v6 front-stage & back-stage L0 linter (exit 0 if ok else 1)",
+    )
+    wiki_lint.add_argument(
+        "--data-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Local Hub data directory (default: ~/.local/share/context-hub-v2)",
+    )
+    wiki_lint.add_argument(
+        "--wiki-dir",
+        type=Path,
+        required=True,
+        help="Directory containing Wiki-First v6 markdown cards and MEMORY.md",
+    )
+    wiki_lint.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit the full linter report as JSON",
+    )
+
     args = parser.parse_args(argv)
 
     if args.command == "serve":
@@ -261,6 +410,90 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0
+
+    if args.command == "wiki-prescreen":
+        db_path = Path(args.data_dir).expanduser() / "hub.sqlite3"
+        if not db_path.is_file():
+            err = f"MISSING_DATABASE: {db_path}"
+            if args.as_json:
+                print(json.dumps({"ok": False, "error": err}, ensure_ascii=False, indent=2))
+            else:
+                print(f"Error: {err}", file=sys.stderr)
+            return 1
+        try:
+            report = run_stage1_prescreen(db_path, as_of_date=args.as_of_date)
+        except ValueError:
+            err = f"INVALID_AS_OF_DATE: {args.as_of_date}"
+            if args.as_json:
+                print(json.dumps({"ok": False, "error": err}, ensure_ascii=False, indent=2))
+            else:
+                print(f"Error: {err} (expected YYYY-MM-DD)", file=sys.stderr)
+            return 1
+
+        out_path: Path | None = None
+        if args.output is not None:
+            out_path = Path(args.output).expanduser()
+            atomic_write_json(out_path, report)
+
+        if args.as_json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(_format_wiki_prescreen_summary(report, output_path=out_path))
+        return 0
+
+    if args.command == "wiki-render-index":
+        wiki_dir = Path(args.wiki_dir).expanduser()
+        if not wiki_dir.is_dir():
+            err = f"MISSING_WIKI_DIR: {wiki_dir}"
+            if args.as_json:
+                print(json.dumps({"ok": False, "error": err}, ensure_ascii=False, indent=2))
+            else:
+                print(f"Error: {err}", file=sys.stderr)
+            return 1
+
+        rendered = render_memory_md_v6(wiki_dir)
+        mem_path = wiki_dir / "MEMORY.md"
+        previous = mem_path.read_text(encoding="utf-8") if mem_path.is_file() else None
+        changed = previous != rendered
+        if args.write:
+            atomic_write_text(mem_path, rendered)
+
+        line_count = len(rendered.splitlines())
+        byte_count = len(rendered.encode("utf-8"))
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "wiki_dir": str(wiki_dir),
+                        "memory_md_path": str(mem_path),
+                        "written": bool(args.write),
+                        "changed": changed,
+                        "lines": line_count,
+                        "bytes": byte_count,
+                        "sha256": hashlib.sha256(rendered.encode("utf-8")).hexdigest(),
+                        "content": rendered,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        elif args.write:
+            status = "updated" if changed else "unchanged"
+            print(f"Wrote {mem_path} ({line_count} lines, {byte_count} bytes, {status})")
+        else:
+            print(rendered, end="")
+        return 0
+
+    if args.command == "wiki-lint":
+        wiki_dir = Path(args.wiki_dir).expanduser()
+        db_path = Path(args.data_dir).expanduser() / "hub.sqlite3"
+        result = lint_wiki_v6(wiki_dir, db_path=db_path)
+        if args.as_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(_format_wiki_lint_summary(result, wiki_dir))
+        return 0 if result.get("ok") else 1
 
     store = HubStore(args.data_dir)
     if args.command == "dream-status":
