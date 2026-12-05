@@ -348,6 +348,32 @@ _ZH_STOP_PHRASES: tuple[str, ...] = (
 )
 _ZH_GRAMMAR_SPLIT_RE = re.compile("[" + "".join(sorted(_ZH_SINGLE_STOPWORDS)) + r"\s]+")
 
+_ZH_PARTICLE_CHARS = frozenset(
+    {
+        "的",
+        "了",
+        "着",
+        "过",
+        "是",
+        "吗",
+        "呢",
+        "啊",
+        "吧",
+        "呀",
+        "么",
+        "们",
+        "它",
+        "她",
+        "他",
+        "我",
+        "你",
+        "这",
+        "那",
+        "什",
+        "里",
+    }
+)
+
 def normalize_text(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold()
 
@@ -480,7 +506,11 @@ def _extract_query_clauses(raw_query: str) -> tuple[list[str], int]:
             run_bigrams: list[str] = []
             for i in range(len(run) - 1):
                 bg = run[i : i + 2]
-                if len(run) >= 4 and bg in _ZH_STOPWORDS:
+                if len(run) >= 4 and (
+                    bg in _ZH_STOPWORDS
+                    or bg[0] in _ZH_PARTICLE_CHARS
+                    or bg[1] in _ZH_PARTICLE_CHARS
+                ):
                     continue
                 run_bigrams.append(bg)
             if not run_bigrams:

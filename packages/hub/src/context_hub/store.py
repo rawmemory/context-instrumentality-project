@@ -1553,6 +1553,30 @@ class HubStore:
 
         inner_where = " AND ".join(where)
         fetch_cap = max(120, (limit + offset) * 12)
+        unfiltered = (
+            sources is None
+            and project is None
+            and episode_id is None
+            and since_ms is None
+            and until_ms is None
+        )
+        sub_cap = max(360, fetch_cap * 3)
+        sub_priv = "r.deleted = 0 AND r.privacy_tier != 'local_only'" if agent else "r.deleted = 0"
+        fts_sub_sql = (
+            "SELECT r.*, f._fts_bm25 FROM ("
+            "SELECT raw_id, bm25(raw_fts) AS _fts_bm25 "
+            "FROM raw_fts WHERE raw_fts MATCH ? ORDER BY bm25(raw_fts) LIMIT ?"
+            ") f JOIN raw_events r ON r.id = f.raw_id "
+            f"WHERE {sub_priv} ORDER BY f._fts_bm25, r.t_start DESC"
+        )
+        chunk_sub_sql = (
+            "SELECT r.*, f._chunk_offset, f._chunk_len, f._chunk_bm25 FROM ("
+            "SELECT raw_id, CAST(chunk_offset AS INTEGER) AS _chunk_offset, "
+            "CAST(chunk_len AS INTEGER) AS _chunk_len, bm25(raw_chunks_fts) AS _chunk_bm25 "
+            "FROM raw_chunks_fts WHERE raw_chunks_fts MATCH ? ORDER BY bm25(raw_chunks_fts) LIMIT ?"
+            ") f JOIN raw_events r ON r.id = f.raw_id "
+            f"WHERE {sub_priv} ORDER BY f._chunk_bm25, r.t_start DESC"
+        )
         fts_sql = (
             "SELECT r.*, bm25(raw_fts) AS _fts_bm25 "
             "FROM raw_fts f JOIN raw_events r ON r.id = f.raw_id "
@@ -1574,14 +1598,24 @@ class HubStore:
 
         # Stage 1: AND query across both `raw_fts` and `raw_chunks_fts`
         and_scores: dict[str, float] = {}
-        for row in conn.execute(fts_sql, [fts_q, *params, fetch_cap]).fetchall():
+        f_and_rows = (
+            conn.execute(fts_sub_sql, [fts_q, sub_cap]).fetchall()
+            if unfiltered
+            else conn.execute(fts_sql, [fts_q, *params, fetch_cap]).fetchall()
+        )
+        for row in f_and_rows:
             rid = str(row["id"])
             row_by_id.setdefault(rid, row)
             sc = float(row["_fts_bm25"] or 0.0)
             if rid not in and_scores or sc < and_scores[rid]:
                 and_scores[rid] = sc
         if has_chunks:
-            for row in conn.execute(chunk_sql, [fts_q, *params, fetch_cap]).fetchall():
+            c_and_rows = (
+                conn.execute(chunk_sub_sql, [fts_q, sub_cap]).fetchall()
+                if unfiltered
+                else conn.execute(chunk_sql, [fts_q, *params, fetch_cap]).fetchall()
+            )
+            for row in c_and_rows:
                 rid = str(row["id"])
                 row_by_id.setdefault(rid, row)
                 best_chunk_by_raw.setdefault(
@@ -1605,7 +1639,12 @@ class HubStore:
         # Stage 2: OR fallback with salience scoring + low-signal demotion
         if fts_or and len(ordered_ids) < offset + limit:
             or_scores: dict[str, float] = {}
-            for row in conn.execute(fts_sql, [fts_or, *params, fetch_cap]).fetchall():
+            f_or_rows = (
+                conn.execute(fts_sub_sql, [fts_or, sub_cap]).fetchall()
+                if unfiltered
+                else conn.execute(fts_sql, [fts_or, *params, fetch_cap]).fetchall()
+            )
+            for row in f_or_rows:
                 rid = str(row["id"])
                 row_by_id.setdefault(rid, row)
                 if rid in and_ids:
@@ -1614,7 +1653,12 @@ class HubStore:
                 if rid not in or_scores or sc < or_scores[rid]:
                     or_scores[rid] = sc
             if has_chunks:
-                for row in conn.execute(chunk_sql, [fts_or, *params, fetch_cap]).fetchall():
+                c_or_rows = (
+                    conn.execute(chunk_sub_sql, [fts_or, sub_cap]).fetchall()
+                    if unfiltered
+                    else conn.execute(chunk_sql, [fts_or, *params, fetch_cap]).fetchall()
+                )
+                for row in c_or_rows:
                     rid = str(row["id"])
                     row_by_id.setdefault(rid, row)
                     best_chunk_by_raw.setdefault(
@@ -3789,6 +3833,20 @@ class HubStore:
                 ).fetchone()
                 if not has_any:
                     total_items = 0
+                elif (
+                    item_kind == "raw"
+                    and conn.execute(
+                        "SELECT 1 FROM entity_edges WHERE item_kind='raw' LIMIT 1 OFFSET 5000"
+                    ).fetchone()
+                    is not None
+                ):
+                    priv_f = "AND privacy_tier != 'local_only'" if agent else ""
+                    total_items = int(
+                        conn.execute(
+                            f"SELECT COUNT(*) FROM raw_events WHERE deleted=0 {priv_f}"
+                        ).fetchone()[0]
+                        or 0
+                    )
                 else:
                     total_items = int(
                         conn.execute(
@@ -4935,17 +4993,19 @@ class HubStore:
         episodes: list[dict[str, Any]] = []
         raw_snippets: list[dict[str, Any]] = []
 
+        searched_mem_ids: set[str] = set()
         if query and query.strip():
             searched, search_meta = self._search_context_impl(
                 query.strip(),
                 project=normalized_project,
                 limit=10,
                 agent=agent,
-                max_tokens=max(max_tokens, 2400),
+                max_tokens=max(max_tokens * 2, 4000),
             )
             active_decisions = [d for d in searched["decisions"] if d.get("status") == "active"]
             episodes = searched["episodes"]
             memories = searched["memories"]
+            searched_mem_ids = {m["id"] for m in memories}
             raw_snippets = list(searched.get("raw_matches") or searched.get("raw") or [])
             # Progressive disclosure: suppress raw evidence that exclusively backs superseded
             # decisions OR is already distilled by an active decision returned for this query
@@ -5011,9 +5071,13 @@ class HubStore:
         # NEVER bleed Project B's memories into Project A!)
         global_mems = self.list_memories(limit=12, agent=agent)
         seen_m = {m["id"] for m in memories}
+        has_q = bool(query and query.strip())
+        global_auto_kinds = {"preference", "workflow", "manual", "commitment"}
         for m in global_mems:
             is_truly_global = m.get("project") is None and m.get("scope") != "project"
             if m["id"] not in seen_m and is_truly_global:
+                if has_q and m.get("kind") not in global_auto_kinds:
+                    continue
                 memories.append(m)
                 seen_m.add(m["id"])
 
@@ -5045,15 +5109,25 @@ class HubStore:
                     project_profiles_out.append(prof)
 
         # Deterministic ordering in the stable zone keeps the Prompt Cache prefix byte-identical
-        # across consecutive queries within the same project scope.
-        stable_decisions_src = sorted(
-            active_decisions,
-            key=lambda d: (str(d.get("project") or ""), str(d.get("topic") or ""), str(d["id"])),
-        )[:12]
-        stable_memories_src = sorted(
-            memories,
-            key=lambda m: (str(m.get("project") or ""), str(m.get("kind") or ""), str(m["id"])),
-        )[:12]
+        # across consecutive queries within the same project scope; for cross-project open
+        # queries (`normalized_project is None`), preserve search relevance rank first.
+        if normalized_project or not has_q:
+            stable_decisions_src = sorted(
+                active_decisions,
+                key=lambda d: (str(d.get("project") or ""), str(d.get("topic") or ""), str(d["id"])),
+            )[:12]
+            stable_memories_src = sorted(
+                memories,
+                key=lambda m: (
+                    0 if normalized_project and m.get("project") == normalized_project else 1,
+                    str(m.get("project") or ""),
+                    str(m.get("kind") or ""),
+                    str(m["id"]),
+                ),
+            )[:12]
+        else:
+            stable_decisions_src = list(active_decisions[:12])
+            stable_memories_src = list(memories[:12])
 
         # Apply strict progressive token budget across tiers
         budget = max(400, min(max_tokens, 16_000))
@@ -5061,14 +5135,31 @@ class HubStore:
         pack_decisions, pack_memories, pack_episodes, pack_raw = [], [], [], []
         if user_profile:
             used += _approx_tokens(user_profile)
+        if project_profiles_out:
+            used += _approx_tokens(project_profiles_out[:2])
 
         # When an explicit query matched verbatim raw evidence, reserve a guaranteed evidence
-        # slice so project memories & un-curated episodes never starve direct query hits under
+        # slice so project memories & episodes never starve direct query hits under
         # compact (1000–1200 token) budgets.
-        has_query_raw = bool(query and query.strip() and raw_snippets)
+        has_query_raw = bool(has_q and raw_snippets)
         raw_reserve = min(420, max(260, int(budget * 0.35))) if has_query_raw else 0
-        dec_budget = max(used, budget - min(raw_reserve, 240)) if raw_reserve else budget
         tier_budget = max(used, budget - raw_reserve) if raw_reserve else budget
+        avail_tier = max(0, tier_budget - used)
+        ep_reserve = (
+            min(155, max(110, int(avail_tier * 0.38)))
+            if (has_q and not normalized_project and episodes and avail_tier >= 140)
+            else 0
+        )
+        zone1_budget = max(used, tier_budget - ep_reserve)
+        dec_budget = (
+            max(used, min(zone1_budget, used + int((zone1_budget - used) * 0.33)))
+            if (has_q and not normalized_project and memories)
+            else (
+                max(used, min(zone1_budget, used + int((zone1_budget - used) * 0.45)))
+                if (has_q and not normalized_project and episodes)
+                else zone1_budget
+            )
+        )
 
         for d in stable_decisions_src:
             item = {
@@ -5098,9 +5189,12 @@ class HubStore:
                 "evidence_ids": m.get("evidence_ids", [])[:3],
             }
             cost = _approx_tokens(f"[{item['kind']}] {item['title']}: {item['body']} ({item['id']})")
-            if used + cost <= tier_budget:
+            if used + cost <= zone1_budget:
                 pack_memories.append(item)
                 used += cost
+            elif has_q and m["id"] in searched_mem_ids:
+                # Preserve relevance order: avoid letting a shorter lower-ranked memory leapfrog Rank #1.
+                break
 
         for ep in episodes[:8]:
             item = {
@@ -5120,6 +5214,11 @@ class HubStore:
                 pack_episodes.append(item)
                 used += cost
 
+        raw_cap = (
+            min(budget, used + min(260, raw_reserve or 260))
+            if (normalized_project and (pack_decisions or pack_memories))
+            else budget
+        )
         for r in raw_snippets[:6]:
             item = {
                 "id": r["id"],
@@ -5136,7 +5235,7 @@ class HubStore:
                 item["body_truncated"] = True
                 item["body_char_len"] = r.get("body_char_len")
             cost = _approx_tokens(f"{item['id']} ({item['source']}): {item['title']} — {item['snippet']}")
-            if used + cost <= budget:
+            if used + cost <= raw_cap:
                 pack_raw.append(item)
                 used += cost
 
@@ -5714,6 +5813,23 @@ class HubStore:
                         )
                         raw_ep_hits_seen[ep_id] = cnt + 1
 
+            # Reward episodes whose title explicitly matches a multi-word proper-noun entity
+            # phrase from the query (e.g., "Agent Tunnels", "Raw Memory") so generic single-word
+            # hits cannot push named-entity episodes out of compact Episode slots.
+            multi_word_entities = [e for e in q_plan.entities if " " in e and len(e) >= 5]
+            if multi_word_entities:
+                for ep in episodes_out:
+                    title_cf = (ep.get("title") or "").casefold()
+                    matched_phrases = sum(
+                        1
+                        for phr in multi_word_entities
+                        if phr in title_cf
+                        or (not phr.endswith("s") and f"{phr}s" in title_cf)
+                    )
+                    if matched_phrases:
+                        eid = ep["id"]
+                        ep_scores[eid] = ep_scores.get(eid, 0.0) + 0.025 * matched_phrases
+
             episodes_out.sort(
                 key=lambda ep: (ep_scores.get(ep["id"], 0.0), int(ep.get("t_end") or 0)),
                 reverse=True,
@@ -5870,16 +5986,27 @@ class HubStore:
                         seen_rm = {m["id"] for m in reranked_m}
                         memories_out = reranked_m + [m for m in memories_out if m["id"] not in seen_rm]
 
-        # Apply token budget progressively: Decisions -> Episodes (with raw reserve) -> Memories -> Raw excerpts
+        # Apply token budget progressively: Decisions -> Memories -> Episodes (with raw reserve) -> Raw excerpts
         used = 100
         bounded_dec, bounded_ep, bounded_mem, bounded_raw = [], [], [], []
-        for d in decisions_out:
-            cost = _approx_tokens(d)
-            if used + cost <= max_tokens or not bounded_dec:
-                bounded_dec.append(d)
-                used += cost
         raw_reserve = min(480, max(240, max_tokens // 3)) if raw_hits else 0
         ep_budget = max(0, max_tokens - raw_reserve) if raw_reserve else max_tokens
+        dec_cap = max(used, ep_budget // 2) if (episodes_out or memories_out) else max_tokens
+        for d in decisions_out:
+            cost = _approx_tokens(d)
+            if used + cost <= dec_cap or not bounded_dec:
+                bounded_dec.append(d)
+                used += cost
+        mem_cap = (
+            max(used, ep_budget - min(1200, ep_budget // 3))
+            if episodes_out
+            else ep_budget
+        )
+        for m in memories_out:
+            cost = _approx_tokens(m)
+            if used + cost <= mem_cap or not bounded_mem:
+                bounded_mem.append(m)
+                used += cost
         for ep in episodes_out:
             compact = {
                 k: ep[k]
@@ -5900,11 +6027,6 @@ class HubStore:
             cost = _approx_tokens(compact)
             if used + cost <= ep_budget:
                 bounded_ep.append(compact)
-                used += cost
-        for m in memories_out:
-            cost = _approx_tokens(m)
-            if used + cost <= ep_budget:
-                bounded_mem.append(m)
                 used += cost
         low_signal_raw_ids: set[str] = set()
         full_text_by_id: dict[str, str] = {}
