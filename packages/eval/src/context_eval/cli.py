@@ -339,6 +339,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     adj_cmd.add_argument("--data-dir", type=Path, default=default_data_dir())
 
+    diag_cmd = sub.add_parser(
+        "diagnostics-tail",
+        help="Print AI-First scrubbed diagnostic incidents & events from logs/ai_diagnostics.jsonl",
+    )
+    diag_cmd.add_argument("--data-dir", type=Path, default=default_data_dir())
+    diag_cmd.add_argument("--minutes", type=int, default=15, help="Lookback window in minutes (default: 15)")
+    diag_cmd.add_argument("--limit", type=int, default=80, help="Maximum recent events to inspect")
+    diag_cmd.add_argument("--severity", type=str, default=None, choices=["debug", "info", "warn", "error"])
+    diag_cmd.add_argument("--component", type=str, default=None)
+    diag_cmd.add_argument("--json", action="store_true", help="Emit full structured JSON summary")
+
     plugin_cmd = sub.add_parser(
         "plugin",
         help="Connector Plugin SDK developer CLI (scaffold / validate / verify / pack)",
@@ -652,6 +663,32 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "debug-summary":
         summary = summarize_adjudications(args.data_dir)
         sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    if args.command == "diagnostics-tail":
+        from context_hub.diagnostics_log import summarize_recent_incidents
+
+        report = summarize_recent_incidents(
+            args.data_dir,
+            since_minutes=args.minutes,
+            limit_events=args.limit,
+            severity=args.severity,
+            component=args.component,
+        )
+        if args.json:
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        else:
+            sc = report["severity_counts"]
+            sys.stdout.write(
+                f"[ai-diagnostics] window={report['window_minutes']}m events={report['total_events']} "
+                f"incidents={report['incident_count']} err={sc.get('error', 0)} warn={sc.get('warn', 0)}\n"
+            )
+            for inc in report["incidents"]:
+                dur = f" max={inc['max_dur_ms']}ms" if inc.get("max_dur_ms") is not None else ""
+                path = f" {inc['path']}" if inc.get("path") else ""
+                sys.stdout.write(
+                    f"  - [{inc['sev']}] x{inc['count']} {inc['comp']}/{inc['ev']}{path}{dur} | {inc['latest_detail']}\n"
+                )
         return 0
 
     if args.command == "plugin":

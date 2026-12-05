@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS raw_events (
 CREATE INDEX IF NOT EXISTS idx_raw_time ON raw_events(t_start DESC, id);
 CREATE INDEX IF NOT EXISTS idx_raw_source_time ON raw_events(source, t_start DESC);
 CREATE INDEX IF NOT EXISTS idx_raw_project_time ON raw_events(project, t_start DESC);
+CREATE INDEX IF NOT EXISTS idx_raw_project_active_priv_time ON raw_events(project, privacy_tier, t_start DESC) WHERE deleted = 0;
 CREATE INDEX IF NOT EXISTS idx_raw_episode_time ON raw_events(episode_id, t_start ASC);
 CREATE INDEX IF NOT EXISTS idx_raw_privacy_time ON raw_events(privacy_tier, deleted, t_start DESC);
 CREATE INDEX IF NOT EXISTS idx_raw_device_interval ON raw_events(device_id, source, t_start, t_end);
@@ -281,6 +282,32 @@ CREATE TABLE IF NOT EXISTS dream_diffs (
 );
 CREATE INDEX IF NOT EXISTS idx_dream_diffs_created ON dream_diffs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_dream_diffs_status ON dream_diffs(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS dream_runs (
+    id TEXT PRIMARY KEY,
+    run_key TEXT NOT NULL,
+    trigger TEXT NOT NULL DEFAULT 'manual',
+    runner_kind TEXT NOT NULL DEFAULT 'manual',
+    status TEXT NOT NULL DEFAULT 'running',
+    window_start_ms INTEGER,
+    window_end_ms INTEGER,
+    episodes_scanned INTEGER NOT NULL DEFAULT 0,
+    episodes_triaged_noise INTEGER NOT NULL DEFAULT 0,
+    episodes_curated INTEGER NOT NULL DEFAULT 0,
+    memories_added INTEGER NOT NULL DEFAULT 0,
+    decisions_added INTEGER NOT NULL DEFAULT 0,
+    diffs_created INTEGER NOT NULL DEFAULT 0,
+    annotations_consumed INTEGER NOT NULL DEFAULT 0,
+    brief_path TEXT NOT NULL DEFAULT '',
+    log_path TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    error_code TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_dream_runs_started ON dream_runs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dream_runs_key_status ON dream_runs(run_key, status);
 
 CREATE TABLE IF NOT EXISTS collector_status (
     collector TEXT PRIMARY KEY,
@@ -489,6 +516,11 @@ class HubStore:
         d_cols = {row[1] for row in conn.execute("PRAGMA table_info(decisions)").fetchall()}
         if "trust_level" not in d_cols:
             conn.execute("ALTER TABLE decisions ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'user_direct'")
+        conn.execute("DROP INDEX IF EXISTS idx_raw_project_del_priv_time")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_project_active_priv_time "
+            "ON raw_events(project, privacy_tier, t_start DESC) WHERE deleted = 0"
+        )
 
     @contextmanager
     def _tx(self, write: bool = False):
@@ -4581,22 +4613,36 @@ class HubStore:
             return self._dream_diff_dict(conn, updated)
 
     def revert_dream_diff(self, diff_id: str) -> dict[str, Any]:
-        """One-click Opt-out undo for a periodic Feed memory diff."""
+        """One-click idempotent Opt-out undo for a periodic Feed memory diff."""
         ts = now_ms()
         with self._tx(False) as conn:
             row = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (diff_id,)).fetchone()
             if row is None:
                 raise HubStoreError(f"Dream diff not found: {diff_id}", 404)
+            if row["status"] == "reverted":
+                return {
+                    "ok": True,
+                    "action_taken": "already_reverted",
+                    "diff": self._dream_diff_dict(conn, row),
+                }
             target_kind = row["target_kind"]
             target_id = row["target_id"]
             change_type = row["change_type"]
             before_snap = row["before_snapshot"] or ""
 
         action_taken = "marked_reverted"
+        already_synced_md = False
         if target_kind == "memory":
             if change_type == "added":
-                self.delete_memory(target_id)
-                action_taken = "deleted_added_memory"
+                try:
+                    self.delete_memory(target_id)
+                    action_taken = "deleted_added_memory"
+                    already_synced_md = True
+                except HubStoreError as exc:
+                    if exc.status == 404:
+                        action_taken = "already_deleted_memory"
+                    else:
+                        raise
             elif change_type == "decayed":
                 with self._tx(True) as conn:
                     conn.execute(
@@ -4612,8 +4658,15 @@ class HubStore:
                     )
                 action_taken = "restored_previous_memory_body"
         elif target_kind == "decision" and change_type == "added":
-            self.retract_decision(target_id, reason="Reverted from Main Feed", author="owner")
-            action_taken = "retracted_added_decision"
+            try:
+                self.retract_decision(target_id, reason="Reverted from Main Feed", author="owner")
+                action_taken = "retracted_added_decision"
+                already_synced_md = True
+            except HubStoreError as exc:
+                if exc.status == 404:
+                    action_taken = "already_retracted_decision"
+                else:
+                    raise
 
         with self._tx(True) as conn:
             conn.execute(
@@ -4623,7 +4676,8 @@ class HubStore:
             updated = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (diff_id,)).fetchone()
             diff_out = self._dream_diff_dict(conn, updated)
 
-        self.sync_markdown_memory_layer()
+        if not already_synced_md:
+            self.sync_markdown_memory_layer()
         return {"ok": True, "action_taken": action_taken, "diff": diff_out}
 
     def prune_and_reindex(
@@ -4795,6 +4849,211 @@ class HubStore:
             "markdown_synced": written,
             "dream_status": status,
         }
+
+    # ------------------------------------------------------------------
+    # Scheduled AutoDream Run Ledger & Low-Signal Episode Auto-Triage
+    # ------------------------------------------------------------------
+    def start_dream_run(
+        self,
+        *,
+        run_key: str,
+        trigger: str = "manual",
+        runner_kind: str = "manual",
+        window_start_ms: int | None = None,
+        window_end_ms: int | None = None,
+    ) -> dict[str, Any]:
+        run_id = new_ulid("drun_")
+        ts = now_ms()
+        with self._tx(True) as conn:
+            conn.execute(
+                """INSERT INTO dream_runs
+                   (id, run_key, trigger, runner_kind, status, window_start_ms, window_end_ms, started_at)
+                   VALUES (?, ?, ?, ?, 'running', ?, ?, ?)""",
+                (run_id, run_key, trigger, runner_kind, window_start_ms, window_end_ms, ts),
+            )
+            row = conn.execute("SELECT * FROM dream_runs WHERE id = ?", (run_id,)).fetchone()
+            return dict(row)
+
+    def finish_dream_run(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        runner_kind: str | None = None,
+        episodes_scanned: int = 0,
+        episodes_triaged_noise: int = 0,
+        episodes_curated: int = 0,
+        memories_added: int = 0,
+        decisions_added: int = 0,
+        diffs_created: int = 0,
+        annotations_consumed: int = 0,
+        brief_path: str = "",
+        log_path: str = "",
+        summary: str = "",
+        error_code: str = "",
+        error_message: str = "",
+    ) -> dict[str, Any]:
+        ts = now_ms()
+        with self._tx(True) as conn:
+            conn.execute(
+                """UPDATE dream_runs
+                   SET status = ?,
+                       runner_kind = COALESCE(?, runner_kind),
+                       episodes_scanned = ?,
+                       episodes_triaged_noise = ?,
+                       episodes_curated = ?,
+                       memories_added = ?,
+                       decisions_added = ?,
+                       diffs_created = ?,
+                       annotations_consumed = ?,
+                       brief_path = ?,
+                       log_path = ?,
+                       summary = ?,
+                       error_code = ?,
+                       error_message = ?,
+                       finished_at = ?
+                   WHERE id = ?""",
+                (
+                    status,
+                    runner_kind,
+                    int(episodes_scanned),
+                    int(episodes_triaged_noise),
+                    int(episodes_curated),
+                    int(memories_added),
+                    int(decisions_added),
+                    int(diffs_created),
+                    int(annotations_consumed),
+                    str(brief_path or ""),
+                    str(log_path or ""),
+                    str(summary or "")[:1000],
+                    str(error_code or "")[:80],
+                    str(error_message or "")[:1000],
+                    ts,
+                    run_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM dream_runs WHERE id = ?", (run_id,)).fetchone()
+            return dict(row) if row is not None else {"id": run_id, "status": status}
+
+    def list_dream_runs(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        capped = max(1, min(int(limit), 100))
+        with self._tx(False) as conn:
+            rows = conn.execute(
+                "SELECT * FROM dream_runs ORDER BY started_at DESC, id DESC LIMIT ?",
+                (capped,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_latest_dream_run(self, *, status: str | None = None) -> dict[str, Any] | None:
+        with self._tx(False) as conn:
+            if status:
+                row = conn.execute(
+                    "SELECT * FROM dream_runs WHERE status = ? ORDER BY started_at DESC, id DESC LIMIT 1",
+                    (status,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM dream_runs ORDER BY started_at DESC, id DESC LIMIT 1"
+                ).fetchone()
+            return dict(row) if row is not None else None
+
+    def has_successful_dream_run(self, run_key: str) -> bool:
+        with self._tx(False) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM dream_runs WHERE run_key = ? AND status IN ('succeeded', 'skipped_empty') LIMIT 1",
+                (run_key,),
+            ).fetchone()
+            return row is not None
+
+    def mark_feed_annotations_applied(self, diff_ids: list[str]) -> int:
+        ids = [str(x).strip() for x in diff_ids if str(x).strip()]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        with self._tx(True) as conn:
+            cur = conn.execute(
+                f"UPDATE dream_diffs SET status = 'applied' WHERE status = 'annotated' AND id IN ({placeholders})",
+                ids,
+            )
+            return int(cur.rowcount or 0)
+
+    def triage_low_signal_episodes(
+        self,
+        *,
+        min_age_minutes: int = 15,
+        since_ms: int | None = None,
+        until_ms: int | None = None,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        """Deterministically triage pure low-signal ambient episodes into `skipped_low_signal`.
+
+        Strictly conservative:
+        - Never touches L0 `raw_events` (immutable source of truth remains searchable via FTS5).
+        - Never touches episodes with ANY human-authored / high-signal source (ai_chat, notes.*,
+          voice, dev.*, vault, clipcontext, im.*, calendar, etc.).
+        - Only triages settled episodes (older than `min_age_minutes`) composed exclusively of
+          trivial window-focus switches or passive browser navigations without clipped content.
+        """
+        now = now_ms()
+        cutoff = now - max(1, int(min_age_minutes)) * 60_000
+        high_signal_browser_kinds = {"page_clip", "highlight", "bookmark", "article_clip", "reading_note"}
+        where = ["status = 'pending_curation'", "COALESCE(t_end, created_at) <= ?"]
+        params: list[Any] = [cutoff]
+        if since_ms is not None:
+            where.append("COALESCE(t_end, created_at) >= ?")
+            params.append(int(since_ms))
+        if until_ms is not None:
+            where.append("COALESCE(t_end, created_at) <= ?")
+            params.append(int(until_ms))
+        params.append(max(1, min(int(limit), 2000)))
+
+        triaged_ids: list[str] = []
+        with self._tx(False) as conn:
+            ep_rows = conn.execute(
+                f"""SELECT id, primary_source, t_start, t_end
+                    FROM episodes
+                    WHERE {' AND '.join(where)}
+                    ORDER BY t_end DESC LIMIT ?""",
+                params,
+            ).fetchall()
+            for ep in ep_rows:
+                evs = conn.execute(
+                    """SELECT r.source, r.kind, r.body_char_len, LENGTH(r.body_text) AS blen
+                       FROM episode_events ee
+                       CROSS JOIN raw_events r ON r.id = ee.raw_id
+                       WHERE ee.episode_id = ? AND r.deleted = 0""",
+                    (ep["id"],),
+                ).fetchall()
+                if not evs:
+                    triaged_ids.append(str(ep["id"]))
+                    continue
+                sources = {str(e["source"] or "") for e in evs}
+                if not sources.issubset({"window", "browser"}):
+                    continue
+                has_substantive = False
+                for e in evs:
+                    src = str(e["source"] or "")
+                    kind = str(e["kind"] or "")
+                    clen = max(int(e["body_char_len"] or 0), int(e["blen"] or 0))
+                    if src == "browser" and (kind in high_signal_browser_kinds or clen >= 220):
+                        has_substantive = True
+                        break
+                    if src == "window" and clen >= 160:
+                        has_substantive = True
+                        break
+                if not has_substantive:
+                    triaged_ids.append(str(ep["id"]))
+
+        if triaged_ids:
+            with self._tx(True) as conn:
+                for i in range(0, len(triaged_ids), 200):
+                    chunk = triaged_ids[i : i + 200]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"UPDATE episodes SET status = 'skipped_low_signal', updated_at = ? WHERE id IN ({ph})",
+                        [now, *chunk],
+                    )
+        return {"triaged_count": len(triaged_ids), "triaged_ids": triaged_ids[:50]}
 
     def render_hot_memory_index(
         self,
@@ -6331,40 +6590,50 @@ class HubStore:
     def list_projects(self, *, agent: bool = False) -> list[dict[str, Any]]:
         priv_clause = "AND privacy_tier != 'local_only'" if agent else ""
         with self._tx(False) as conn:
-            names = {
-                r[0]
-                for r in conn.execute(
-                    f"SELECT DISTINCT project FROM raw_events WHERE project IS NOT NULL AND deleted=0 {priv_clause}"
-                ).fetchall()
-            } | {
-                r[0]
-                for r in conn.execute(
-                    f"SELECT DISTINCT project FROM decisions WHERE project IS NOT NULL {priv_clause}"
-                ).fetchall()
-            }
+            raw_stats: dict[str, tuple[int, int]] = {}
+            for r in conn.execute(
+                f"""SELECT project, COUNT(*), COALESCE(MAX(t_start), 0)
+                    FROM raw_events
+                    WHERE deleted = 0 AND project IS NOT NULL {priv_clause}
+                    GROUP BY project"""
+            ).fetchall():
+                raw_stats[str(r[0])] = (int(r[1] or 0), int(r[2] or 0))
+
+            ep_stats: dict[str, tuple[int, int]] = {}
+            for r in conn.execute(
+                f"""SELECT project, COUNT(*),
+                           SUM(CASE WHEN status='pending_curation' THEN 1 ELSE 0 END)
+                    FROM episodes
+                    WHERE project IS NOT NULL {priv_clause}
+                    GROUP BY project"""
+            ).fetchall():
+                ep_stats[str(r[0])] = (int(r[1] or 0), int(r[2] or 0))
+
+            dec_stats: dict[str, int] = {}
+            dec_projects: set[str] = set()
+            for r in conn.execute(
+                f"""SELECT project,
+                           SUM(CASE WHEN status='active' THEN 1 ELSE 0 END)
+                    FROM decisions
+                    WHERE project IS NOT NULL {priv_clause}
+                    GROUP BY project"""
+            ).fetchall():
+                pname = str(r[0])
+                dec_projects.add(pname)
+                dec_stats[pname] = int(r[1] or 0)
+
+            names = set(raw_stats.keys()) | dec_projects
             out: list[dict[str, Any]] = []
             for name in sorted(names):
-                ev_count, last_ms = conn.execute(
-                    f"SELECT COUNT(*), COALESCE(MAX(t_start), 0) FROM raw_events WHERE project=? AND deleted=0 {priv_clause}",
-                    (name,),
-                ).fetchone()
-                ep_count, pending_count = conn.execute(
-                    f"""SELECT COUNT(*),
-                               SUM(CASE WHEN status='pending_curation' THEN 1 ELSE 0 END)
-                        FROM episodes WHERE project=? {priv_clause}""",
-                    (name,),
-                ).fetchone()
-                active_dec = conn.execute(
-                    f"SELECT COUNT(*) FROM decisions WHERE project=? AND status='active' {priv_clause}",
-                    (name,),
-                ).fetchone()[0]
+                ev_count, last_ms = raw_stats.get(name, (0, 0))
+                ep_count, pending_count = ep_stats.get(name, (0, 0))
                 out.append(
                     {
                         "project": name,
                         "event_count": ev_count,
                         "episode_count": ep_count,
-                        "pending_curation": pending_count or 0,
-                        "active_decisions": active_dec,
+                        "pending_curation": pending_count,
+                        "active_decisions": dec_stats.get(name, 0),
                         "last_activity_ms": last_ms,
                     }
                 )

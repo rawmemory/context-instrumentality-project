@@ -535,6 +535,9 @@ def is_human_visible_turn(role: str, text: str) -> bool:
     """Filter out injected runtime envelopes that carry `role=user` without human authorship."""
     if not text or not text.strip():
         return False
+    # Anti-echo: never ingest headless AutoDream curator turns back into L0 ai_chat
+    if "<raw_memory_headless_dream>" in text:
+        return False
     if role != "user":
         return True
     stripped = text.lstrip()

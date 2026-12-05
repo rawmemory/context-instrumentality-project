@@ -790,6 +790,7 @@ def test_chat_sibling_stem_dedup_focus_periodic_flush_and_launchd_service(tmp_pa
     from context_collectors.cli import _parse_collector_selection
     from context_collectors.service import (
         COLLECTORS_LABEL,
+        DREAM_LABEL,
         WORKBENCH_LABEL,
         build_readiness_report,
         install_macos_services,
@@ -876,15 +877,19 @@ def test_chat_sibling_stem_dedup_focus_periodic_flush_and_launchd_service(tmp_pa
         workbench_port=18765,
         load=False,
     )
-    expected_svc_count = 2
+    expected_svc_count = 3
     assert len(inst["services"]) == expected_svc_count
     wb_plist = plistlib.loads((agents_dir / f"{WORKBENCH_LABEL}.plist").read_bytes())
     col_plist = plistlib.loads((agents_dir / f"{COLLECTORS_LABEL}.plist").read_bytes())
+    dream_plist = plistlib.loads((agents_dir / f"{DREAM_LABEL}.plist").read_bytes())
     assert wb_plist["Label"] == WORKBENCH_LABEL
     assert wb_plist["ProgramArguments"][1] == "workbench"
     assert "--port" in wb_plist["ProgramArguments"] and "18765" in wb_plist["ProgramArguments"]
     assert col_plist["Label"] == COLLECTORS_LABEL
     assert "browser,window,chat" in col_plist["ProgramArguments"]
+    assert dream_plist["Label"] == DREAM_LABEL
+    assert dream_plist["RunAtLoad"] is False
+    assert "StartCalendarInterval" in dream_plist
 
     uninst = uninstall_macos_services(agents_dir=agents_dir, unload=False)
     assert sum(1 for r in uninst["removed"] if r["existed"]) == expected_svc_count

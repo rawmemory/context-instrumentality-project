@@ -1,0 +1,310 @@
+"""Tests for AI-First JSONL Diagnostics, Workbench Error/Slow Telemetry & Collector Watch Deduplication (REC-124)."""
+
+from __future__ import annotations
+
+import io
+import json
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from context_collectors.cli import make_watch_tick_logger
+from context_collectors.runtime import SyncReport
+from context_eval.cli import main as eval_cli_main
+from context_eval.workbench import create_workbench_app
+from context_hub.diagnostics_log import (
+    DiagnosticsLogger,
+    diagnostics_log_path,
+    normalize_api_path,
+    read_recent_diagnostics,
+    scrub_diagnostic_text,
+    summarize_recent_incidents,
+)
+from context_hub.store import HubStore
+
+
+def test_diagnostics_scrubber_and_path_normalizer() -> None:
+    raw = (
+        "Failed opening /Users/alice/Library/Safari/History.db\n"
+        "email=alice@example.com token=ghp_1234567890abcdefghij "
+        "Authorization: Bearer supersecret999 password=my-pass ip=10.20.30.40 loopback=127.0.0.1"
+    )
+    cleaned = scrub_diagnostic_text(raw)
+    assert "\n" not in cleaned
+    assert "/Users/alice" not in cleaned
+    assert "alice@example.com" not in cleaned
+    assert "ghp_1234567890abcdefghij" not in cleaned
+    assert "supersecret999" not in cleaned
+    assert "my-pass" not in cleaned
+    assert "10.20.30.40" not in cleaned
+    assert "127.0.0.1" in cleaned
+    assert "<EMAIL>" in cleaned
+    assert "<REDACTED_TOKEN>" in cleaned
+    assert "<REDACTED>" in cleaned
+    assert "<IP>" in cleaned
+
+    assert normalize_api_path("/api/v1/feed/memory-diffs/diff_01M93EBZR5THAJFKG170MZ9SW1/revert") == (
+        "/api/v1/feed/memory-diffs/{id}/revert"
+    )
+    assert normalize_api_path("/api/memories/mem_01M93EBRA1XX6FM0SMHTFH84R5") == "/api/memories/{id}"
+    assert normalize_api_path("/api/items/12345/status?secret=abc") == "/api/items/{id}/status"
+
+
+def test_diagnostics_logger_rotation_dedup_and_incident_summary(tmp_path: Path) -> None:
+    logger = DiagnosticsLogger(tmp_path, component="collectors", max_bytes=32 * 1024)
+
+    # First occurrence emits immediately; duplicate inside cooldown is suppressed and rolled up later.
+    e1 = logger.emit_deduped(
+        "browser:safari:perm",
+        "collector_warn",
+        cooldown_seconds=0.05,
+        severity="warn",
+        signature="browser|ok|safari_perm",
+        detail="safari:Default: [Errno 1] Operation not permitted: '/Users/bob/Library/Safari/History.db'",
+    )
+    assert e1 is not None
+    assert "/Users/bob" not in e1["detail"]
+    assert logger.emit_deduped(
+        "browser:safari:perm",
+        "collector_warn",
+        cooldown_seconds=0.05,
+        severity="warn",
+        signature="browser|ok|safari_perm",
+        detail="repeat",
+    ) is None
+    assert logger.emit_deduped(
+        "browser:safari:perm",
+        "collector_warn",
+        cooldown_seconds=0.05,
+        severity="warn",
+        signature="browser|ok|safari_perm",
+        detail="repeat",
+    ) is None
+
+    time.sleep(0.06)
+    e2 = logger.emit_deduped(
+        "browser:safari:perm",
+        "collector_warn",
+        cooldown_seconds=0.05,
+        severity="warn",
+        signature="browser|ok|safari_perm",
+        detail="safari:Default: [Errno 1] Operation not permitted",
+    )
+    assert e2 is not None
+    assert e2["suppressed_repeats"] == 2
+
+    summary = summarize_recent_incidents(tmp_path, since_minutes=15)
+    assert summary["incident_count"] == 1
+    assert summary["incidents"][0]["count"] == 4  # 1 initial + 1 rollup + 2 suppressed repeats
+
+    # Trigger log rotation when exceeding max_bytes
+    for i in range(180):
+        logger.emit("bulk_warn", severity="warn", detail=f"payload-{i}-" + ("x" * 200))
+    log_file = diagnostics_log_path(tmp_path)
+    backup_file = log_file.with_name(log_file.name + ".1")
+    assert log_file.is_file()
+    assert backup_file.is_file()
+
+
+def test_workbench_diagnostics_middleware_and_endpoints(tmp_path: Path) -> None:
+    hub_dir = tmp_path / "hub_diag"
+    HubStore(hub_dir)
+    app = create_workbench_app(hub_dir)
+    client = TestClient(app)
+
+    # Fast 200 health call should NOT spam ai_diagnostics.jsonl
+    assert client.get("/api/v2/health").status_code == 200
+    assert read_recent_diagnostics(hub_dir, since_minutes=15) == []
+
+    # 404 on a feed diff revert MUST be logged with normalized path and scrubbed detail
+    r404 = client.post(
+        "/api/v1/feed/memory-diffs/diff_01M93EBZR5THAJFKG170MZ9SW1/revert?token=ghp_1234567890abcdefghij",
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r404.status_code == 404
+    events = read_recent_diagnostics(hub_dir, since_minutes=15, component="workbench")
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["ev"] == "http_4xx"
+    assert ev["status"] == 404
+    assert ev["path"] == "/api/v1/feed/memory-diffs/{id}/revert"
+    assert "ghp_1234567890abcdefghij" not in json.dumps(ev)
+    assert ev["q_keys"] == ["token"]
+    assert "Dream diff not found" in ev["detail"]
+
+    # Client-side error ingestion scrubs PII and surfaces in /api/diagnostics/recent
+    r_ui = client.post(
+        "/api/diagnostics/client-error",
+        json={
+            "kind": "toast_error",
+            "message": "撤销失败：Memory not found for /Users/carol/db email=carol@example.com",
+            "tab": "today",
+            "route": "/api/v1/feed/memory-diffs/diff_01M93EBZR5THAJFKG170MZ9SW1/revert",
+        },
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_ui.status_code == 200
+    assert r_ui.json()["ok"] is True
+
+    r_recent = client.get("/api/diagnostics/recent?minutes=15", headers={"Origin": "http://127.0.0.1:8765"})
+    assert r_recent.status_code == 200
+    rec = r_recent.json()
+    assert rec["total_events"] >= 2
+    dumped = json.dumps(rec, ensure_ascii=False)
+    assert "/Users/carol" not in dumped
+    assert "carol@example.com" not in dumped
+
+    # /api/feedback/diagnostics reads from logs/ directory AND includes ai_diagnostics_summary
+    logs_dir = hub_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (logs_dir / "collectors.err.log").write_text(
+        "2026-12-06T02:00:00Z [watch] browser:ok(+0,err=1) /Users/dave/Library/Safari/History.db\n",
+        encoding="utf-8",
+    )
+    r_fb = client.get("/api/feedback/diagnostics", headers={"Origin": "http://127.0.0.1:8765"})
+    assert r_fb.status_code == 200
+    fb_payload = r_fb.json()["diagnostics"]
+    assert fb_payload["error_logs_scrubbed"]["collectors.err.log"]
+    assert "/Users/dave" not in r_fb.json()["text"]
+    assert fb_payload["error_logs_scrubbed"]["ai_diagnostics.jsonl"]
+    assert fb_payload["ai_diagnostics_summary"]["incidents"]
+
+
+def test_collector_watch_logger_dedupes_persistent_errors_and_emits_detail(tmp_path: Path) -> None:
+    buf = io.StringIO()
+    on_tick = make_watch_tick_logger(tmp_path, stream=buf, heartbeat_seconds=600.0)
+
+    rep_ok = SyncReport(collector="ai_chat", source="ai_chat", status="ok", created=0, duration_ms=12)
+    rep_err = SyncReport(
+        collector="browser",
+        source="browser",
+        status="ok",
+        created=0,
+        skipped_errors=1,
+        duration_ms=9,
+        errors=["safari:Default: [Errno 1] Operation not permitted: '/Users/eve/Library/Safari/History.db'"],
+    )
+
+    # Three identical ticks -> only 1 stderr line and 1 JSONL line (no 30s spam)
+    on_tick([rep_ok, rep_err])
+    on_tick([rep_ok, rep_err])
+    on_tick([rep_ok, rep_err])
+
+    lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+    assert len(lines) == 1
+    assert "Operation not permitted" in lines[0]
+    assert "/Users/eve" not in lines[0]
+
+    events = read_recent_diagnostics(tmp_path, since_minutes=15, component="collectors")
+    assert len(events) == 1
+    assert events[0]["ev"] == "collector_warn"
+    assert events[0]["collector"] == "browser"
+    assert "Operation not permitted" in events[0]["detail"]
+    assert "/Users/eve" not in events[0]["detail"]
+
+    # New activity immediately prints a fresh line with suppressed_idle count
+    rep_new = SyncReport(collector="ai_chat", source="ai_chat", status="ok", created=3, duration_ms=20)
+    on_tick([rep_new, rep_err])
+    lines2 = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+    assert len(lines2) == 2
+    assert "suppressed_idle=2" in lines2[1]
+
+
+def test_eval_cli_diagnostics_tail(tmp_path: Path, capsys) -> None:
+    logger = DiagnosticsLogger(tmp_path, component="workbench")
+    logger.emit(
+        "http_slow",
+        severity="warn",
+        signature="POST|/api/v1/feed/memory-diffs/{id}/revert|200",
+        detail="slow_api>500ms",
+        dur_ms=20120.5,
+        extra={"path": "/api/v1/feed/memory-diffs/{id}/revert", "status": 200},
+    )
+    rc = eval_cli_main(["diagnostics-tail", "--data-dir", str(tmp_path), "--minutes", "15", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["incident_count"] == 1
+    assert out["incidents"][0]["max_dur_ms"] == 20120.5
+
+
+def test_local_verbose_mode_for_owner_while_protecting_secrets_vault_and_exports(tmp_path: Path) -> None:
+    hub_dir = tmp_path / "hub_verbose"
+    HubStore(hub_dir)
+
+    # 1. Malformed diagnostics_config.json fails closed to False with .corrupt-* backup
+    cfg_path = hub_dir / "diagnostics_config.json"
+    cfg_path.write_text("{broken json", encoding="utf-8")
+    from context_hub.diagnostics_log import is_local_verbose_enabled
+
+    assert is_local_verbose_enabled(hub_dir) is False
+    assert list(hub_dir.glob("diagnostics_config.json.corrupt-*"))
+
+    # 2. Explicit owner opt-in enables rich local diagnostics on non-Vault routes
+    cfg_path.write_text(json.dumps({"local_verbose": True}), encoding="utf-8")
+    assert is_local_verbose_enabled(hub_dir) is True
+
+    app = create_workbench_app(hub_dir)
+    client = TestClient(app)
+
+    r404 = client.post(
+        "/api/v1/feed/memory-diffs/diff_01M93EBZR5THAJFKG170MZ9SW1/revert?project=rawmemory&token=ghp_1234567890abcdefghij",
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r404.status_code == 404
+
+    # Vault route MUST still strictly scrub even when local_verbose=True
+    r_vault = client.get(
+        "/api/vault/records/vrec_12345678?secret=topsecret123",
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_vault.status_code >= 400
+
+    # Local client error with local path & email + hard token
+    client.post(
+        "/api/diagnostics/client-error",
+        json={
+            "kind": "toast_error",
+            "message": "Failed opening /Users/owner123/project email=owner@example.com token=ghp_1234567890abcdefghij",
+            "tab": "today",
+            "route": "/api/v1/feed/memory-diffs/diff_01M93EBZR5THAJFKG170MZ9SW1/revert",
+        },
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+
+    events = read_recent_diagnostics(hub_dir, since_minutes=15)
+    by_path = {e.get("path"): e for e in events}
+
+    # Non-Vault route keeps raw_path and non-secret q_params locally, but redacts token!
+    diff_ev = by_path["/api/v1/feed/memory-diffs/{id}/revert"]
+    if diff_ev["comp"] != "workbench":
+        diff_ev = next(e for e in events if e["comp"] == "workbench" and e["path"] == "/api/v1/feed/memory-diffs/{id}/revert")
+    assert diff_ev["mode"] == "local_verbose"
+    assert diff_ev["raw_path"] == "/api/v1/feed/memory-diffs/diff_01M93EBZR5THAJFKG170MZ9SW1/revert"
+    assert diff_ev["q_params"]["project"] == "rawmemory"
+    assert diff_ev["q_params"]["token"] == "<REDACTED>"
+    assert "ghp_1234567890abcdefghij" not in json.dumps(diff_ev)
+
+    # Vault route MUST NOT record mode=local_verbose, raw_path, or q_params
+    vault_ev = next(e for e in events if str(e.get("path") or "").startswith("/api/vault/"))
+    assert "mode" not in vault_ev
+    assert "raw_path" not in vault_ev
+    assert "q_params" not in vault_ev
+    assert "topsecret123" not in json.dumps(vault_ev)
+
+    # UI event keeps local path & email locally, but redacts hard token
+    ui_ev = next(e for e in events if e["comp"] == "workbench_ui")
+    assert "/Users/owner123/project" in ui_ev["detail"]
+    assert "owner@example.com" in ui_ev["detail"]
+    assert "ghp_1234567890abcdefghij" not in ui_ev["detail"]
+
+    # Outbound /api/feedback/diagnostics MUST still force full privacy scrubbing!
+    fb = client.get("/api/feedback/diagnostics", headers={"Origin": "http://127.0.0.1:8765"})
+    assert fb.status_code == 200
+    fb_text = fb.json()["text"]
+    assert "/Users/owner123" not in fb_text
+    assert "owner@example.com" not in fb_text
+    assert "raw_path" not in fb_text
+    assert "q_params" not in fb_text
+    assert "ghp_1234567890abcdefghij" not in fb_text
+

@@ -87,6 +87,15 @@ def test_localhost_security_middleware_blocks_dns_rebinding_and_cross_origin(tmp
     assert client.get("/api/feedback/diagnostics", headers={"Origin": ext_origin}).status_code == 403
     assert client.get("/api/feedback/history", headers={"Origin": ext_origin}).status_code == 403
     assert client.post("/api/feedback/history", json={"id": "fb_x"}, headers={"Origin": ext_origin}).status_code == 403
+    assert client.get("/api/diagnostics/recent", headers={"Origin": ext_origin}).status_code == 403
+    assert (
+        client.post(
+            "/api/diagnostics/client-error",
+            json={"kind": "window_error", "message": "ext probe"},
+            headers={"Origin": ext_origin},
+        ).status_code
+        == 403
+    )
 
     # 5. Loopback Origin works everywhere
     assert client.get("/api/plugins", headers={"Origin": "http://127.0.0.1:8765"}).status_code == 200
@@ -163,6 +172,7 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
     files_to_check: list[Path] = [
         _REPO_ROOT / "packages/eval/src/context_eval/workbench.py",
         _REPO_ROOT / "packages/eval/src/context_eval/workbench_channels_vault.py",
+        _REPO_ROOT / "packages/eval/src/context_eval/workbench_diagnostics.py",
         _REPO_ROOT / "packages/eval/src/context_eval/security.py",
         _REPO_ROOT / "packages/eval/src/context_eval/plugin_manager.py",
         *_ASSETS_DIR.iterdir(),

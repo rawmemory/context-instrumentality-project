@@ -1,0 +1,546 @@
+"""AI-First high-density, privacy-scrubbed JSONL diagnostics logger for Raw Memory.
+
+Design goals:
+- Optimized for AI agents and automated 15-minute patrol loops: compact single-line JSONL
+  with dense forensic context (timestamp, version, component, event, severity, normalized
+  route/signature, latency, top repo stack frames, repeat counts).
+- Privacy-by-construction: every string is scrubbed before hitting disk (home paths, OS
+  usernames, emails, tokens/Bearer secrets, non-loopback IPs, query/body content excluded).
+- Self-bounding & resilient: atomic size rotation (default 2 MiB -> `.1` backup), mode `0o600`,
+  thread-safe writes, fail-silent on I/O errors so diagnostics never crash user workflows.
+- Deduplication / cooldown support so persistent environment errors (e.g. missing macOS
+  Full Disk Access on a browser DB) emit full details once and roll up repeat counts instead
+  of spamming megabytes of blind heartbeat lines.
+"""
+
+from __future__ import annotations
+
+import getpass
+import hashlib
+import importlib.metadata
+import json
+import os
+import re
+import threading
+import time
+import traceback
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from .atomic_io import read_json_dict_safe
+
+DEFAULT_LOG_FILENAME = "ai_diagnostics.jsonl"
+DIAGNOSTICS_CONFIG_FILENAME = "diagnostics_config.json"
+DEFAULT_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB active file + 1 rotated backup
+
+_SECRET_KEY_RE = re.compile(
+    r"(?:password|passphrase|secret|token|api[_-]?key|auth|cookie|cvv|card[_-]?num|id[_-]?num|private[_-]?key)",
+    re.IGNORECASE,
+)
+
+_PACKAGE_VERSION_CACHE: str | None = None
+
+_USERS_PATH_RE = re.compile(r"/Users/[^/\s\"':,;)\]]+")
+_HOME_PATH_RE = re.compile(r"/home/[^/\s\"':,;)\]]+")
+_WIN_PATH_RE = re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"':,;)\]]+")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_TOKEN_RE = re.compile(
+    r"\b(?:sk|pk|rk|ak|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxr|AIza|lin_api)[A-Za-z0-9_-]{10,}\b"
+)
+_BEARER_RE = re.compile(r"(authorization\s*[:=]\s*bearer\s+)[^\s\"']+", re.IGNORECASE)
+_KV_SECRET_RE = re.compile(
+    r"((?:password|passphrase|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|grant[_-]?token|extension[_-]?token|cookie)\s*[:=]\s*)[^\s\"',;&]+",
+    re.IGNORECASE,
+)
+_IPV4_RE = re.compile(
+    r"\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"
+)
+_WS_RE = re.compile(r"[\r\n\t]+")
+
+# Dynamic ID normalizer for API route paths (keeps incident signatures grouped & ID-free)
+_PATH_ID_SEG_RE = re.compile(
+    r"^(?:"
+    r"(?:mem|dec|ep|ev|diff|vrec|vpair|vreq|vgrant|fb|run|dream|sess|job)_[A-Za-z0-9_-]{4,}"
+    r"|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|[0-9a-f]{16,}"
+    r"|\d+"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def package_version() -> str:
+    global _PACKAGE_VERSION_CACHE
+    if _PACKAGE_VERSION_CACHE is None:
+        try:
+            _PACKAGE_VERSION_CACHE = importlib.metadata.version("context-instrumentality")
+        except Exception:
+            _PACKAGE_VERSION_CACHE = "unknown"
+    return _PACKAGE_VERSION_CACHE
+
+
+def scrub_diagnostic_text(text: Any, *, max_len: int = 400) -> str:
+    """Scrub PII, local usernames/paths, tokens, and non-loopback IPs from a diagnostic string."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _WS_RE.sub(" ", s).strip()
+    try:
+        home_str = str(Path.home())
+    except Exception:
+        home_str = ""
+    if home_str and len(home_str) > 3:
+        s = s.replace(home_str, "/Users/<USER>")
+    s = _USERS_PATH_RE.sub("/Users/<USER>", s)
+    s = _HOME_PATH_RE.sub("/home/<USER>", s)
+    s = _WIN_PATH_RE.sub(r"C:\\Users\\<USER>", s)
+    try:
+        cur_user = getpass.getuser() or ""
+    except Exception:
+        cur_user = ""
+    if cur_user and len(cur_user) >= 3:
+        s = re.sub(
+            rf"(?<![A-Za-z0-9]){re.escape(cur_user)}(?![A-Za-z0-9])",
+            "<USER>",
+            s,
+            flags=re.IGNORECASE,
+        )
+    s = _EMAIL_RE.sub("<EMAIL>", s)
+    s = _TOKEN_RE.sub("<REDACTED_TOKEN>", s)
+    s = _BEARER_RE.sub(r"\1<REDACTED_TOKEN>", s)
+    s = _KV_SECRET_RE.sub(r"\1<REDACTED>", s)
+    s = _IPV4_RE.sub("<IP>", s)
+    if max_len > 0 and len(s) > max_len:
+        s = s[: max_len - 1] + "…"
+    return s
+
+
+def scrub_diagnostic_value(val: Any, *, max_str: int = 300, max_items: int = 20, _depth: int = 0) -> Any:
+    """Recursively scrub arbitrary diagnostic metadata payloads."""
+    if _depth >= 4:
+        return scrub_diagnostic_text(val, max_len=max_str)
+    if val is None or isinstance(val, (bool, int, float)):
+        return val
+    if isinstance(val, str):
+        return scrub_diagnostic_text(val, max_len=max_str)
+    if isinstance(val, (list, tuple)):
+        return [
+            scrub_diagnostic_value(item, max_str=max_str, max_items=max_items, _depth=_depth + 1)
+            for item in list(val)[:max_items]
+        ]
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(val.items()):
+            if idx >= max_items:
+                break
+            clean_k = scrub_diagnostic_text(k, max_len=64)
+            out[clean_k] = scrub_diagnostic_value(v, max_str=max_str, max_items=max_items, _depth=_depth + 1)
+        return out
+    return scrub_diagnostic_text(val, max_len=max_str)
+
+
+def normalize_api_path(path: str) -> str:
+    """Normalize dynamic path IDs into `{id}` so incident signatures group cleanly."""
+    clean = str(path or "/").split("?", 1)[0]
+    parts = clean.split("/")
+    norm: list[str] = []
+    for seg in parts:
+        if seg and _PATH_ID_SEG_RE.match(seg):
+            norm.append("{id}")
+        else:
+            norm.append(seg)
+    return "/".join(norm) or "/"
+
+
+def diagnostics_config_path(data_dir: Path) -> Path:
+    return Path(data_dir).expanduser() / DIAGNOSTICS_CONFIG_FILENAME
+
+
+def is_local_verbose_enabled(data_dir: Path) -> bool:
+    """Return True only when the local owner explicitly opted in to verbose local diagnostics.
+
+    Default for all users is False (strict privacy scrubbing). Malformed config files fail
+    closed to False and preserve a `.corrupt-*` backup via `read_json_dict_safe`.
+    """
+    env_raw = os.environ.get("RAWMEMORY_DIAGNOSTICS_FULL", "").strip().lower()
+    if env_raw in {"1", "true", "yes", "on"}:
+        return True
+    if env_raw in {"0", "false", "no", "off"}:
+        return False
+    cfg, corrupt = read_json_dict_safe(diagnostics_config_path(data_dir))
+    if corrupt or not isinstance(cfg, dict):
+        return False
+    return cfg.get("local_verbose") is True
+
+
+def scrub_secrets_only(text: Any, *, max_len: int = 800) -> str:
+    """Redact hard secrets (tokens, Bearer headers, passwords) while preserving local paths/IDs.
+
+    Used strictly inside local-only `ai_diagnostics.jsonl` when `local_verbose=True`.
+    """
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _WS_RE.sub(" ", s).strip()
+    s = _TOKEN_RE.sub("<REDACTED_TOKEN>", s)
+    s = _BEARER_RE.sub(r"\1<REDACTED_TOKEN>", s)
+    s = _KV_SECRET_RE.sub(r"\1<REDACTED>", s)
+    if max_len > 0 and len(s) > max_len:
+        s = s[: max_len - 1] + "…"
+    return s
+
+
+def scrub_secrets_only_value(val: Any, *, max_str: int = 600, max_items: int = 24, _depth: int = 0) -> Any:
+    """Recursively redact only hard secrets & secret-named keys for local-verbose diagnostics."""
+    if _depth >= 4:
+        return scrub_secrets_only(val, max_len=max_str)
+    if val is None or isinstance(val, (bool, int, float)):
+        return val
+    if isinstance(val, str):
+        return scrub_secrets_only(val, max_len=max_str)
+    if isinstance(val, (list, tuple)):
+        return [
+            scrub_secrets_only_value(item, max_str=max_str, max_items=max_items, _depth=_depth + 1)
+            for item in list(val)[:max_items]
+        ]
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(val.items()):
+            if idx >= max_items:
+                break
+            clean_k = scrub_secrets_only(k, max_len=64)
+            if _SECRET_KEY_RE.search(clean_k):
+                out[clean_k] = "<REDACTED>"
+            else:
+                out[clean_k] = scrub_secrets_only_value(
+                    v, max_str=max_str, max_items=max_items, _depth=_depth + 1
+                )
+        return out
+    return scrub_secrets_only(val, max_len=max_str)
+
+
+def compact_traceback_frames(exc: BaseException, *, max_frames: int = 4, scrub: bool = True) -> list[str]:
+    """Return compact `file:line:func` frames prioritizing repo frames."""
+    tb = traceback.extract_tb(exc.__traceback__)
+    if not tb:
+        return []
+    repo_frames = [
+        f for f in tb if any(pkg in f.filename for pkg in ("context_hub", "context_eval", "context_collectors"))
+    ]
+    chosen = (repo_frames[-max_frames:] if repo_frames else tb[-max_frames:])
+    out: list[str] = []
+    for frame in chosen:
+        fname = scrub_diagnostic_text(frame.filename, max_len=160) if scrub else scrub_secrets_only(frame.filename, max_len=240)
+        if scrub:
+            for marker in ("context_hub/", "context_eval/", "context_collectors/"):
+                idx = fname.find(marker)
+                if idx != -1:
+                    fname = fname[idx:]
+                    break
+        out.append(f"{fname}:{frame.lineno}:{frame.name}")
+    return out
+
+
+def make_signature(*parts: Any) -> str:
+    """Create a short stable signature string for incident grouping."""
+    joined = "|".join(scrub_diagnostic_text(p, max_len=120) for p in parts if str(p or "").strip())
+    if not joined:
+        return "unknown"
+    digest = hashlib.sha1(joined.encode("utf-8")).hexdigest()[:8]
+    prefix = joined[:72]
+    return f"{prefix}#{digest}"
+
+
+def diagnostics_log_path(data_dir: Path) -> Path:
+    return Path(data_dir).expanduser() / "logs" / DEFAULT_LOG_FILENAME
+
+
+class DiagnosticsLogger:
+    """Thread-safe, size-rotated, privacy-scrubbed AI-First JSONL logger."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        component: str = "hub",
+        max_bytes: int = DEFAULT_MAX_BYTES,
+    ) -> None:
+        self.data_dir = Path(data_dir).expanduser()
+        self.log_path = diagnostics_log_path(self.data_dir)
+        self.component = scrub_diagnostic_text(component, max_len=32) or "hub"
+        self.max_bytes = max(32 * 1024, int(max_bytes))
+        self._lock = threading.Lock()
+        self._dedup_state: dict[str, dict[str, Any]] = {}
+        self._verbose_cache: tuple[float, bool] | None = None
+
+    def is_verbose(self) -> bool:
+        """Check whether local-only owner verbose diagnostics mode is active (cached 5s)."""
+        now_mono = time.monotonic()
+        cached = self._verbose_cache
+        if cached is not None and (now_mono - cached[0]) < 5.0:
+            return cached[1]
+        enabled = is_local_verbose_enabled(self.data_dir)
+        self._verbose_cache = (now_mono, enabled)
+        return enabled
+
+    def _rotate_if_needed(self) -> None:
+        try:
+            if self.log_path.is_file() and self.log_path.stat().st_size >= self.max_bytes:
+                backup = self.log_path.with_name(self.log_path.name + ".1")
+                os.replace(self.log_path, backup)
+        except OSError:
+            pass
+
+    def emit(
+        self,
+        event: str,
+        *,
+        severity: str = "info",
+        component: str | None = None,
+        signature: str | None = None,
+        detail: str = "",
+        dur_ms: float | None = None,
+        extra: dict[str, Any] | None = None,
+        force_strict_scrub: bool = False,
+    ) -> dict[str, Any] | None:
+        """Append one high-density JSONL record (strictly scrubbed by default). Never raises."""
+        now_s = time.time()
+        ts_ms = int(now_s * 1000)
+        ts_iso = datetime.fromtimestamp(now_s, tz=UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        comp = scrub_diagnostic_text(component or self.component, max_len=32) or self.component
+        ev = scrub_diagnostic_text(event, max_len=48) or "event"
+        sev = severity if severity in {"debug", "info", "warn", "error"} else "info"
+        verbose = False if force_strict_scrub else self.is_verbose()
+
+        record: dict[str, Any] = {
+            "ts": ts_iso,
+            "ts_ms": ts_ms,
+            "ver": package_version(),
+            "comp": comp,
+            "ev": ev,
+            "sev": sev,
+        }
+        if verbose:
+            record["mode"] = "local_verbose"
+        if signature:
+            record["sig"] = scrub_diagnostic_text(signature, max_len=120)
+        if dur_ms is not None:
+            record["dur_ms"] = round(float(dur_ms), 1)
+        if detail:
+            record["detail"] = (
+                scrub_secrets_only(detail, max_len=700)
+                if verbose
+                else scrub_diagnostic_text(detail, max_len=360)
+            )
+        if extra:
+            clean_extra = scrub_secrets_only_value(extra) if verbose else scrub_diagnostic_value(extra)
+            if isinstance(clean_extra, dict):
+                for k, v in clean_extra.items():
+                    if k not in record and v is not None and v != "" and v != [] and v != {}:
+                        record[k] = v
+
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        try:
+            with self._lock:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                self._rotate_if_needed()
+                fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                try:
+                    os.write(fd, line.encode("utf-8"))
+                finally:
+                    os.close(fd)
+        except OSError:
+            return None
+        return record
+
+    def emit_deduped(
+        self,
+        dedup_key: str,
+        event: str,
+        *,
+        cooldown_seconds: float = 900.0,
+        severity: str = "warn",
+        component: str | None = None,
+        signature: str | None = None,
+        detail: str = "",
+        dur_ms: float | None = None,
+        extra: dict[str, Any] | None = None,
+        force_strict_scrub: bool = False,
+    ) -> dict[str, Any] | None:
+        """Emit immediately on first sighting, then roll up repeats until `cooldown_seconds` elapses."""
+        now_mono = time.monotonic()
+        key = f"{component or self.component}:{event}:{dedup_key}"
+        with self._lock:
+            state = self._dedup_state.get(key)
+            if state is not None and (now_mono - state["last_emitted"]) < cooldown_seconds:
+                state["suppressed"] += 1
+                return None
+            suppressed = 0
+            if state is not None:
+                suppressed = int(state["suppressed"])
+            self._dedup_state[key] = {"last_emitted": now_mono, "suppressed": 0}
+            if len(self._dedup_state) > 512:
+                oldest = sorted(self._dedup_state.items(), key=lambda kv: kv[1]["last_emitted"])[:128]
+                for old_k, _ in oldest:
+                    self._dedup_state.pop(old_k, None)
+
+        merged_extra = dict(extra or {})
+        if suppressed > 0:
+            merged_extra["suppressed_repeats"] = suppressed
+        return self.emit(
+            event,
+            severity=severity,
+            component=component,
+            signature=signature,
+            detail=detail,
+            dur_ms=dur_ms,
+            extra=merged_extra,
+            force_strict_scrub=force_strict_scrub,
+        )
+
+
+def read_recent_diagnostics(
+    data_dir: Path,
+    *,
+    since_minutes: int | None = 60,
+    limit: int = 80,
+    severity: str | None = None,
+    component: str | None = None,
+) -> list[dict[str, Any]]:
+    """Read recent scrubbed JSONL diagnostic events (newest first)."""
+    path = diagnostics_log_path(data_dir)
+    if not path.is_file():
+        return []
+    cutoff_ms = (
+        int(time.time() * 1000) - max(1, int(since_minutes)) * 60_000
+        if since_minutes is not None and since_minutes > 0
+        else 0
+    )
+    cap = max(1, min(500, int(limit)))
+    sev_filter = (severity or "").strip().lower()
+    comp_filter = (component or "").strip().lower()
+
+    try:
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for raw in reversed(raw_lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ts_ms = int(obj.get("ts_ms") or 0)
+        if cutoff_ms and ts_ms < cutoff_ms:
+            break
+        if sev_filter and str(obj.get("sev") or "").lower() != sev_filter:
+            continue
+        if comp_filter and str(obj.get("comp") or "").lower() != comp_filter:
+            continue
+        out.append(obj)
+        if len(out) >= cap:
+            break
+    return out
+
+
+def scrub_jsonl_line_for_export(line: str, *, max_len: int = 320) -> str:
+    """Force-scrub a raw JSONL diagnostics line (even if recorded under local_verbose) before export."""
+    raw = str(line or "").strip()
+    if not raw:
+        return ""
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            cleaned = _scrub_event_for_export(obj)
+            return scrub_diagnostic_text(
+                json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")),
+                max_len=max_len,
+            )
+    except json.JSONDecodeError:
+        pass
+    return scrub_diagnostic_text(raw, max_len=max_len)
+
+
+def _scrub_event_for_export(ev: dict[str, Any]) -> dict[str, Any]:
+    """Strip local-verbose-only fields and enforce full privacy scrubbing before export."""
+    cleaned: dict[str, Any] = {}
+    for k, v in ev.items():
+        if k in {"raw_path", "q_params", "mode"}:
+            continue
+        cleaned[k] = scrub_diagnostic_value(v)
+    return cleaned
+
+
+def summarize_recent_incidents(
+    data_dir: Path,
+    *,
+    since_minutes: int = 60,
+    limit_events: int = 120,
+    limit_incidents: int = 25,
+    severity: str | None = None,
+    component: str | None = None,
+    scrub_for_export: bool = False,
+) -> dict[str, Any]:
+    """Aggregate recent warnings/errors/slow operations by signature for Agent patrol loops."""
+    raw_events = read_recent_diagnostics(
+        data_dir,
+        since_minutes=since_minutes,
+        limit=limit_events,
+        severity=severity,
+        component=component,
+    )
+    events = [_scrub_event_for_export(e) for e in raw_events] if scrub_for_export else raw_events
+    grouped: dict[str, dict[str, Any]] = {}
+    sev_counts = {"error": 0, "warn": 0, "info": 0, "debug": 0}
+    for ev in events:
+        sev = str(ev.get("sev") or "info")
+        sev_counts[sev] = sev_counts.get(sev, 0) + 1
+        sig = str(ev.get("sig") or f"{ev.get('comp')}:{ev.get('ev')}:{ev.get('path') or ''}")
+        dur = float(ev["dur_ms"]) if isinstance(ev.get("dur_ms"), (int, float)) else 0.0
+        repeats = 1 + int(ev.get("suppressed_repeats") or 0)
+        bucket = grouped.get(sig)
+        if bucket is None:
+            grouped[sig] = {
+                "sig": sig,
+                "comp": ev.get("comp"),
+                "ev": ev.get("ev"),
+                "sev": sev,
+                "count": repeats,
+                "max_dur_ms": round(dur, 1) if dur else None,
+                "last_ts": ev.get("ts"),
+                "first_ts": ev.get("ts"),
+                "latest_detail": ev.get("detail") or "",
+                "path": ev.get("path"),
+                "status": ev.get("status"),
+            }
+        else:
+            bucket["count"] += repeats
+            if dur and (bucket["max_dur_ms"] is None or dur > bucket["max_dur_ms"]):
+                bucket["max_dur_ms"] = round(dur, 1)
+            bucket["first_ts"] = ev.get("ts")
+            if sev == "error":
+                bucket["sev"] = "error"
+
+    sev_rank = {"error": 0, "warn": 1, "info": 2, "debug": 3}
+    incidents = sorted(
+        grouped.values(),
+        key=lambda item: (sev_rank.get(str(item.get("sev")), 9), -int(item.get("count") or 0)),
+    )[: max(1, min(100, int(limit_incidents)))]
+
+    return {
+        "schema": "rawmemory-ai-diagnostics/v1",
+        "window_minutes": since_minutes,
+        "log_file": scrub_diagnostic_text(str(diagnostics_log_path(data_dir)), max_len=200),
+        "total_events": len(events),
+        "severity_counts": sev_counts,
+        "incident_count": len(incidents),
+        "incidents": incidents,
+        "events": events[:50],
+    }

@@ -177,3 +177,52 @@ def test_rec116_and_rec117_periodic_diff_idempotency_annotate_revert_and_api(tmp
     assert r_rev.json()["action_taken"] == "deleted_added_memory"
     assert m1["id"] not in {m["id"] for m in store.list_memories(agent=False)}
     assert wb_client.get("/api/v1/feed/memory-diffs").json()["total_items"] == 0
+
+    # REC-120: Repeating revert on an already-reverted diff MUST be idempotent (200 OK, zero 404)
+    r_rev2 = wb_client.post(f"/api/v1/feed/memory-diffs/{diff_id}/revert")
+    assert r_rev2.status_code == 200
+    assert r_rev2.json()["action_taken"] == "already_reverted"
+
+
+def test_rec120_revert_tolerates_pre_deleted_target_and_single_pass_list_projects(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = HubStore(tmp_path)
+    ev1 = _seed_raw(store, text="Orphan memory target check", project="proj-alpha")
+    ev2 = _seed_raw(store, text="Second project activity check", project="proj-beta")
+    m1 = store.save_manual_memory(
+        MemoryCurationIn(
+            title="Ephemeral test memory",
+            body="Will be deleted externally before Feed revert.",
+            kind="fact",
+            project="proj-alpha",
+            evidence_ids=[ev1],
+        )
+    )
+    dream = store.prune_and_reindex(curator_agent="test-curator", summary="Batch")
+    diff_id = dream["dream_diffs"][0]["id"]
+
+    # Delete target memory out-of-band (e.g. from Memory Library page)
+    store.delete_memory(m1["id"])
+
+    # Count sync_markdown_memory_layer invocations during revert (must be <= 1, never double-synced)
+    sync_calls = {"n": 0}
+    orig_sync = store.sync_markdown_memory_layer
+
+    def _counted_sync() -> list[str]:
+        sync_calls["n"] += 1
+        return orig_sync()
+
+    monkeypatch.setattr(store, "sync_markdown_memory_layer", _counted_sync)
+
+    res = store.revert_dream_diff(diff_id)
+    assert res["ok"] is True
+    assert res["action_taken"] == "already_deleted_memory"
+    assert res["diff"]["status"] == "reverted"
+    assert sync_calls["n"] == 1
+
+    # Verify GROUP BY list_projects returns exact counts for both projects
+    projs = {p["project"]: p for p in store.list_projects(agent=False)}
+    assert projs["proj-alpha"]["event_count"] == 1
+    assert projs["proj-beta"]["event_count"] == 1
+    assert ev2  # silence unused lint

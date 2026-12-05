@@ -16,6 +16,14 @@ import uvicorn
 from .api import create_app, seed_demo_data
 from .atomic_io import atomic_write_json, atomic_write_text
 from .curation_rules import build_curator_prompt, build_dream_prompt
+from .dream_runner import (
+    compute_next_scheduled_run_ms,
+    detect_dream_runners,
+    load_dream_config,
+    prepare_daily_dream_brief,
+    run_daily_dream,
+    save_dream_config,
+)
 from .markdown_sync import MEMORY_INDEX_MAX_LINES
 from .mcp_server import default_data_dir, run_stdio_mcp
 from .store import HubStore
@@ -213,6 +221,40 @@ def main(argv: list[str] | None = None) -> int:
     dream_pr.add_argument("--agent", default="antigravity")
     dream_pr.add_argument("--project", default=None)
     dream_pr.add_argument("--limit", type=int, default=5)
+
+    dream_cmd = sub.add_parser(
+        "dream",
+        help="Headless daily AutoDream engine: detect runners, prepare Stage-1 brief, run scheduled/manual Dream, inspect history & config",
+    )
+    dream_sub = dream_cmd.add_subparsers(dest="dream_action", required=True)
+    dream_sub.add_parser("detect", help="Detect locally available headless AutoDream runners (CLI / OpenAI-compatible)")
+    dream_prep = dream_sub.add_parser("prepare", help="Deterministically prepare a redacted Daily Stage-1 Dream brief")
+    dream_prep.add_argument("--date", default=None, help="Target local calendar date YYYY-MM-DD (default: incremental)")
+    dream_prep.add_argument("--lookback-hours", type=int, default=72)
+    dream_prep.add_argument("--max-episodes", type=int, default=25)
+    dream_prep.add_argument("--no-triage-noise", action="store_true")
+    dream_prep.add_argument("--allow-local-only", action="store_true")
+
+    dream_run = dream_sub.add_parser("run", help="Run one idempotent headless AutoDream consolidation pass")
+    dream_run.add_argument("--if-due", action="store_true", help="Respect enabled/pause/already-done/cooldown schedule gates")
+    dream_run.add_argument("--force", action="store_true", help="Bypass schedule/empty gates")
+    dream_run.add_argument("--dry-run", action="store_true", help="Prepare brief & show selected runner without invoking model")
+    dream_run.add_argument("--date", default=None, help="Target local calendar date YYYY-MM-DD")
+    dream_run.add_argument("--runner", default=None, help="Override runner: auto|claude|codex|gemini|agy|openai_compat|manual")
+    dream_run.add_argument("--trigger", default="manual", choices=("manual", "scheduled", "mcp_agent"))
+
+    dream_hist = dream_sub.add_parser("history", help="Show recent AutoDream run ledger")
+    dream_hist.add_argument("--limit", type=int, default=15)
+
+    dream_cfg = dream_sub.add_parser("config", help="View or update local AutoDream schedule & runner config")
+    dream_cfg.add_argument("--enable", action="store_true")
+    dream_cfg.add_argument("--disable", action="store_true")
+    dream_cfg.add_argument("--hour", type=int, default=None)
+    dream_cfg.add_argument("--minute", type=int, default=None)
+    dream_cfg.add_argument("--runner", default=None)
+    dream_cfg.add_argument("--openai-base-url", default=None)
+    dream_cfg.add_argument("--openai-model", default=None)
+    dream_cfg.add_argument("--openai-api-key-env", default=None)
 
     open_cmd = sub.add_parser("open", help="Open Context Workbench in your default browser")
     open_cmd.add_argument("--port", type=int, default=8765)
@@ -495,6 +537,87 @@ def main(argv: list[str] | None = None) -> int:
             print(_format_wiki_lint_summary(result, wiki_dir))
         return 0 if result.get("ok") else 1
 
+    if args.command == "dream":
+        action = args.dream_action
+        if action == "detect":
+            print(json.dumps(detect_dream_runners(args.data_dir), ensure_ascii=False, indent=2))
+            return 0
+        if action == "config":
+            patch: dict[str, object] = {}
+            if args.enable:
+                patch["enabled"] = True
+            elif args.disable:
+                patch["enabled"] = False
+            if args.hour is not None:
+                patch["schedule_hour"] = args.hour
+            if args.minute is not None:
+                patch["schedule_minute"] = args.minute
+            if args.runner is not None:
+                patch["runner_mode"] = args.runner
+            oai_patch: dict[str, object] = {}
+            if args.openai_base_url is not None:
+                oai_patch["base_url"] = args.openai_base_url
+            if args.openai_model is not None:
+                oai_patch["model"] = args.openai_model
+            if args.openai_api_key_env is not None:
+                oai_patch["api_key_env"] = args.openai_api_key_env
+            if oai_patch:
+                patch["openai_compat"] = oai_patch
+            cfg = save_dream_config(args.data_dir, patch) if patch else load_dream_config(args.data_dir)
+            print(
+                json.dumps(
+                    {
+                        "config": cfg,
+                        "next_scheduled_run_ms": compute_next_scheduled_run_ms(cfg),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        store = HubStore(args.data_dir)
+        try:
+            if action == "prepare":
+                brief = prepare_daily_dream_brief(
+                    store,
+                    target_date=args.date,
+                    lookback_hours=args.lookback_hours,
+                    max_episodes=args.max_episodes,
+                    auto_triage_noise=not bool(args.no_triage_noise),
+                    allow_local_only=bool(args.allow_local_only),
+                )
+                print(
+                    json.dumps(
+                        {k: v for k, v in brief.items() if k != "prompt_text"},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+            if action == "history":
+                print(
+                    json.dumps(
+                        {"runs": store.list_dream_runs(limit=args.limit)},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+            if action == "run":
+                res = run_daily_dream(
+                    store,
+                    trigger=args.trigger,
+                    if_due=bool(args.if_due),
+                    force=bool(args.force),
+                    dry_run=bool(args.dry_run),
+                    target_date=args.date,
+                    runner_override=args.runner,
+                )
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0 if res.get("ok") else 1
+        finally:
+            store.close()
+        return 0
     store = HubStore(args.data_dir)
     if args.command == "dream-status":
         print(

@@ -5,9 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from context_hub.diagnostics_log import (
+    DiagnosticsLogger,
+    make_signature,
+    scrub_diagnostic_text,
+    scrub_secrets_only,
+)
 from context_hub.mcp_server import default_data_dir
 from context_hub.store import HubStore
 
@@ -124,6 +132,120 @@ def _build_sink_and_checkpoints(args: argparse.Namespace) -> tuple[HubSink, Chec
         return sink, checkpoints
     store = HubStore(data_dir)
     return DirectHubSink(store), HubCheckpointStore(store)
+
+
+def make_watch_tick_logger(
+    data_dir: Path,
+    *,
+    stream: Any = None,
+    heartbeat_seconds: float = 900.0,
+    slow_ms: float = 2000.0,
+) -> Any:
+    """Create an AI-First watch tick callback that avoids noisy identical heartbeats.
+
+    - Writes high-density scrubbed errors/slow ticks to `<data_dir>/logs/ai_diagnostics.jsonl`
+      with repeat cooldowns so persistent environment errors (e.g. missing Full Disk Access)
+      preserve full detail without spamming disk.
+    - Prints timestamped stderr lines only on first tick, new activity, state/error changes,
+      or periodic heartbeat intervals.
+    """
+    out_stream = stream if stream is not None else sys.stderr
+    diag = DiagnosticsLogger(data_dir, component="collectors")
+    state: dict[str, Any] = {
+        "last_sig": None,
+        "last_printed_mono": 0.0,
+        "suppressed_ticks": 0,
+    }
+
+    def _on_tick(tick_reports: list[Any]) -> None:
+        now_mono = time.monotonic()
+        ts_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        parts: list[str] = []
+        sig_parts: list[tuple[Any, ...]] = []
+        has_activity = False
+
+        verbose = diag.is_verbose()
+        fmt_err = (lambda s, n: scrub_secrets_only(s, max_len=n)) if verbose else (lambda s, n: scrub_diagnostic_text(s, max_len=n))
+
+        for r in tick_reports:
+            raw_errs = (getattr(r, "errors", None) or [])[:5]
+            scrubbed_errs = [fmt_err(e, 320 if verbose else 240) for e in raw_errs]
+            first_err = scrubbed_errs[0] if scrubbed_errs else fmt_err(getattr(r, "message", ""), 260 if verbose else 200)
+            sig_err = scrub_diagnostic_text(raw_errs[0] if raw_errs else getattr(r, "message", ""), max_len=100)
+            dur = int(getattr(r, "duration_ms", 0) or 0)
+            created = int(getattr(r, "created", 0) or 0)
+            revoked = int(getattr(r, "revoked", 0) or 0)
+            spooled = int(getattr(r, "spooled", 0) or 0)
+            drained = int(getattr(r, "spool_drained", 0) or 0)
+            skipped_err = int(getattr(r, "skipped_errors", 0) or 0)
+            status = str(getattr(r, "status", "ok") or "ok")
+            collector_name = str(getattr(r, "collector", "unknown") or "unknown")
+            source_name = str(getattr(r, "source", collector_name) or collector_name)
+
+            if created > 0 or revoked > 0 or drained > 0:
+                has_activity = True
+
+            if status in {"error", "degraded"} or skipped_err > 0 or spooled > 0:
+                err_sig = make_signature(collector_name, status, sig_err)
+                diag.emit_deduped(
+                    err_sig,
+                    "collector_error" if status == "error" else "collector_warn",
+                    cooldown_seconds=heartbeat_seconds,
+                    severity="error" if status == "error" else "warn",
+                    signature=err_sig,
+                    detail=first_err or f"status={status} skipped_errors={skipped_err} spooled={spooled}",
+                    dur_ms=float(dur),
+                    extra={
+                        "collector": collector_name,
+                        "source": source_name,
+                        "status": status,
+                        "created": created,
+                        "skipped_errors": skipped_err,
+                        "spooled": spooled,
+                        "errors": scrubbed_errs[:3],
+                    },
+                )
+            elif dur >= slow_ms:
+                slow_sig = make_signature(collector_name, "slow")
+                diag.emit_deduped(
+                    slow_sig,
+                    "collector_slow",
+                    cooldown_seconds=300.0,
+                    severity="warn",
+                    signature=slow_sig,
+                    detail=f"collector sync exceeded {int(slow_ms)}ms",
+                    dur_ms=float(dur),
+                    extra={
+                        "collector": collector_name,
+                        "source": source_name,
+                        "created": created,
+                        "scanned": int(getattr(r, "sources_scanned", 0) or 0),
+                    },
+                )
+
+            err_note = f',err0="{first_err[:120]}"' if (skipped_err > 0 or status == "error") and first_err else ""
+            parts.append(f"{collector_name}:{status}(+{created},err={skipped_err},spool={spooled},{dur}ms{err_note})")
+            sig_parts.append((collector_name, status, skipped_err, spooled, first_err[:80]))
+
+        cur_sig = tuple(sig_parts)
+        should_print = (
+            state["last_sig"] is None
+            or has_activity
+            or cur_sig != state["last_sig"]
+            or (now_mono - state["last_printed_mono"]) >= heartbeat_seconds
+        )
+        if not should_print:
+            state["suppressed_ticks"] += 1
+            return
+
+        suppressed = int(state["suppressed_ticks"])
+        state["last_sig"] = cur_sig
+        state["last_printed_mono"] = now_mono
+        state["suppressed_ticks"] = 0
+        suffix = f" [suppressed_idle={suppressed}]" if suppressed > 0 else ""
+        print(f"{ts_iso} [watch] {' | '.join(parts)}{suffix}", file=out_stream, flush=True)
+
+    return _on_tick
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -390,13 +512,7 @@ def main(argv: list[str] | None = None) -> int:
             max_files_per_provider=args.max_files,
             data_dir=resolved_data_dir,
         )
-
-        def _on_tick(tick_reports: list[Any]) -> None:
-            summary = [
-                f"{r.collector}:{r.status}(+{r.created},err={r.skipped_errors},spool={r.spooled})"
-                for r in tick_reports
-            ]
-            print(f"[watch] {' | '.join(summary)}", file=sys.stderr, flush=True)
+        _on_tick = make_watch_tick_logger(resolved_data_dir, stream=sys.stderr)
 
         watch_collectors(
             cols,

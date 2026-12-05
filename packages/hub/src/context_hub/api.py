@@ -11,9 +11,17 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .curation_rules import build_curator_prompt, load_curation_rules
+from .dream_runner import (
+    compute_next_scheduled_run_ms,
+    detect_dream_runners,
+    is_capture_privacy_paused,
+    load_dream_config,
+    run_daily_dream,
+    save_dream_config,
+)
 from .models import (
     CollectorStatusIn,
     CurationBatchIn,
@@ -40,6 +48,27 @@ class DecisionCorrectBody(BaseModel):
 
 class FeedDiffAnnotateBody(BaseModel):
     annotation: str
+
+
+class DreamConfigBody(BaseModel):
+    enabled: bool | None = None
+    runner_mode: str | None = None
+    schedule_hour: int | None = Field(default=None, ge=0, le=23)
+    schedule_minute: int | None = Field(default=None, ge=0, le=59)
+    lookback_hours: int | None = Field(default=None, ge=6, le=336)
+    max_episodes_per_run: int | None = Field(default=None, ge=1, le=80)
+    timeout_seconds: int | None = Field(default=None, ge=30, le=1200)
+    failure_cooldown_hours: int | None = Field(default=None, ge=0, le=72)
+    auto_triage_noise: bool | None = None
+    allow_local_only: bool | None = None
+    openai_compat: dict[str, Any] | None = None
+
+
+class DreamRunBody(BaseModel):
+    date: str | None = None
+    runner: str | None = None
+    force: bool = True
+    dry_run: bool = False
 
 
 class BatchIngestBody(BaseModel):
@@ -639,6 +668,63 @@ def create_app(
             return store.revert_dream_diff(diff_id)
         except HubStoreError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+
+    # ---------------- Scheduled AutoDream Control API (REC-122) ----------------
+    @app.get("/api/v1/dream/config")
+    def dream_get_config(_: str = Depends(require_owner)) -> dict[str, Any]:
+        cfg = load_dream_config(store.data_dir)
+        return {
+            "config": cfg,
+            "runners": detect_dream_runners(store.data_dir, config=cfg),
+            "scheduler": {
+                "enabled": bool(cfg.get("enabled", True)),
+                "schedule_label": f"{int(cfg.get('schedule_hour', 23)):02d}:{int(cfg.get('schedule_minute', 30)):02d}",
+                "next_scheduled_run_ms": compute_next_scheduled_run_ms(cfg),
+                "privacy_paused": is_capture_privacy_paused(store.data_dir),
+            },
+            "latest_run": store.get_latest_dream_run(),
+            "latest_succeeded_run": store.get_latest_dream_run(status="succeeded"),
+        }
+
+    @app.post("/api/v1/dream/config")
+    def dream_update_config(
+        body: DreamConfigBody,
+        _: str = Depends(require_owner),
+    ) -> dict[str, Any]:
+        cfg = save_dream_config(store.data_dir, body.model_dump(exclude_none=True))
+        return {
+            "ok": True,
+            "config": cfg,
+            "runners": detect_dream_runners(store.data_dir, config=cfg),
+            "next_scheduled_run_ms": compute_next_scheduled_run_ms(cfg),
+        }
+
+    @app.get("/api/v1/dream/runners")
+    def dream_get_runners(_: str = Depends(require_owner)) -> dict[str, Any]:
+        return detect_dream_runners(store.data_dir)
+
+    @app.get("/api/v1/dream/runs")
+    def dream_get_runs(
+        limit: int = Query(default=15, ge=1, le=50),
+        _: str = Depends(require_owner),
+    ) -> dict[str, Any]:
+        return {"runs": store.list_dream_runs(limit=limit)}
+
+    @app.post("/api/v1/dream/run-now")
+    def dream_post_run_now(
+        body: DreamRunBody | None = None,
+        _: str = Depends(require_owner),
+    ) -> dict[str, Any]:
+        req = body or DreamRunBody()
+        return run_daily_dream(
+            store,
+            trigger="manual",
+            if_due=False,
+            force=req.force,
+            dry_run=req.dry_run,
+            target_date=req.date,
+            runner_override=req.runner,
+        )
 
     # ---------------- Embedded Static Workbench ----------------
     if (STATIC_DIR / "assets").is_dir():

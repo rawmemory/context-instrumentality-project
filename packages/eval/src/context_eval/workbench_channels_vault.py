@@ -19,7 +19,7 @@ import subprocess
 import threading
 import time
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -2257,15 +2257,31 @@ def build_channels_and_vault_router(
             )
             return s
 
+        from context_hub.diagnostics_log import (
+            scrub_jsonl_line_for_export,
+            summarize_recent_incidents,
+        )
+
         def _tail_scrubbed(log_name: str, max_lines: int = 12) -> list[str]:
-            p = root / log_name
-            if not p.is_file():
+            candidates = [root / "logs" / log_name, root / log_name]
+            p = next((cand for cand in candidates if cand.is_file()), None)
+            if p is None:
                 return []
             try:
                 lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
             except Exception:
                 return []
+            if log_name.endswith(".jsonl"):
+                return [scrub_jsonl_line_for_export(ln, max_len=240) for ln in lines if ln.strip()]
             return [_scrub(ln)[:240] for ln in lines if ln.strip()]
+
+        ai_diag_summary = summarize_recent_incidents(
+            root,
+            since_minutes=60,
+            limit_events=40,
+            limit_incidents=10,
+            scrub_for_export=True,
+        )
 
         try:
             pkg_ver = importlib.metadata.version("context-instrumentality")
@@ -2316,6 +2332,12 @@ def build_channels_and_vault_router(
             "error_logs_scrubbed": {
                 "workbench.err.log": _tail_scrubbed("workbench.err.log"),
                 "collectors.err.log": _tail_scrubbed("collectors.err.log"),
+                "ai_diagnostics.jsonl": _tail_scrubbed("ai_diagnostics.jsonl", max_lines=15),
+            },
+            "ai_diagnostics_summary": {
+                "window_minutes": ai_diag_summary["window_minutes"],
+                "severity_counts": ai_diag_summary["severity_counts"],
+                "incidents": ai_diag_summary["incidents"],
             },
         }
         formatted = _scrub(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -4677,10 +4699,21 @@ def build_channels_and_vault_router(
         db_path = root / "hub.sqlite3"
         capped = max(1, min(limit, 160))
         now = now_ms()
+        local_tz = datetime.now().astimezone().tzinfo
+        now_local = datetime.fromtimestamp(now / 1000.0, tz=local_tz)
+        today_start_dt = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_start_ms = int(today_start_dt.timestamp() * 1000)
+        today_day_key = today_start_dt.strftime("%Y-%m-%d")
+
+        def _day_key(ms_val: int) -> str:
+            if not ms_val or ms_val <= 0:
+                return ""
+            return datetime.fromtimestamp(ms_val / 1000.0, tz=local_tz).strftime("%Y-%m-%d")
+
         if range == "today":
-            since_ms = now - 24 * 3600 * 1000
+            since_ms = today_start_ms
         elif range == "7d":
-            since_ms = now - 7 * 24 * 3600 * 1000
+            since_ms = int((today_start_dt - timedelta(days=6)).timestamp() * 1000)
         else:
             since_ms = 0
 
@@ -4711,8 +4744,14 @@ def build_channels_and_vault_router(
             ep_pending = int(
                 conn.execute("SELECT COUNT(*) FROM episodes WHERE status = 'pending_curation'").fetchone()[0]
             )
+            ep_noise_triaged = int(
+                conn.execute("SELECT COUNT(*) FROM episodes WHERE status = 'skipped_low_signal'").fetchone()[0]
+            )
             ep_today = int(
-                conn.execute("SELECT COUNT(*) FROM episodes WHERE t_end >= ?", (now - 24 * 3600 * 1000,)).fetchone()[0]
+                conn.execute(
+                    "SELECT COUNT(*) FROM episodes WHERE status = 'pending_curation' AND COALESCE(t_end, created_at) >= ?",
+                    (today_start_ms,),
+                ).fetchone()[0]
             )
             kind_counts: dict[str, int] = {
                 "decision": dec_active,
@@ -4772,11 +4811,14 @@ def build_channels_and_vault_router(
                         (d["id"],),
                     ).fetchall()
                     srcs = _group_evidence_sources(ev_rows)
+                    dec_in_window = since_ms == 0 or ts >= since_ms
                     items.append(
                         {
                             "id": str(d["id"]),
                             "artifact_type": "decision",
                             "memory_kind": "decision",
+                            "bucket": "period_distilled" if dec_in_window else "evergreen",
+                            "day_key": _day_key(ts),
                             "kind_label": _MEM_KIND_META["decision"]["label"],
                             "kind_tone": _MEM_KIND_META["decision"]["tone"],
                             "title": str(d["topic"] or "决策记录"),
@@ -4844,11 +4886,14 @@ def build_channels_and_vault_router(
                     srcs = _group_evidence_sources(ev_rows)
                     mk = str(m["kind"] or "fact")
                     meta = _MEM_KIND_META.get(mk, {"label": mk, "tone": "slate"})
+                    mem_in_window = since_ms == 0 or ts >= since_ms
                     items.append(
                         {
                             "id": str(m["id"]),
                             "artifact_type": "memory",
                             "memory_kind": mk,
+                            "bucket": "period_distilled" if mem_in_window else "evergreen",
+                            "day_key": _day_key(ts),
                             "kind_label": meta["label"],
                             "kind_tone": meta["tone"],
                             "title": str(m["title"] or "记忆条目"),
@@ -4885,19 +4930,23 @@ def build_channels_and_vault_router(
             if want_episodes:
                 ep_sql = "SELECT * FROM episodes WHERE primary_source != 'notes.manual'"
                 ep_params: list[Any] = []
+                if not include_dismissed:
+                    ep_sql += " AND status != 'skipped_low_signal'"
                 if kind == "pending":
-                    ep_sql += " AND status != 'curated'"
+                    ep_sql += " AND status = 'pending_curation'"
                 if since_ms > 0:
-                    ep_sql += " AND (t_end >= ? OR status = 'curated')"
-                    ep_params.append(since_ms)
+                    ep_sql += " AND (COALESCE(t_end, created_at) >= ? OR (status = 'curated' AND COALESCE(updated_at, t_end, created_at) >= ?))"
+                    ep_params.extend([since_ms, since_ms])
                 if proj_filter:
                     ep_sql += " AND project = ?"
                     ep_params.append(proj_filter)
                 ep_sql += " ORDER BY CASE WHEN status='curated' THEN 0 ELSE 1 END, COALESCE(t_end, t_start, 0) DESC LIMIT ?"
                 ep_params.append(capped)
                 for ep in conn.execute(ep_sql, ep_params).fetchall():
+                    st_raw = str(ep["status"] or "pending_curation")
                     fb = _format_feedback_record(adjs.get(f"episode:{ep['id']}"))
-                    is_dismissed = bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
+                    is_noise = st_raw == "skipped_low_signal"
+                    is_dismissed = is_noise or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
                     if is_dismissed:
                         dismissed_count += 1
                         if not include_dismissed:
@@ -4905,9 +4954,9 @@ def build_channels_and_vault_router(
                     ev_rows = conn.execute(
                         """SELECT r.id, r.source, r.connector, r.title, r.body_text, r.actor, r.t_start, r.privacy_tier
                            FROM episode_events ee
-                           JOIN raw_events r ON r.id = ee.raw_id
+                           CROSS JOIN raw_events r ON r.id = ee.raw_id
                            WHERE ee.episode_id = ? AND r.deleted = 0
-                           ORDER BY r.t_start DESC LIMIT 30""",
+                           ORDER BY +r.t_start DESC LIMIT 30""",
                         (ep["id"],),
                     ).fetchall()
                     if not ev_rows:
@@ -4916,7 +4965,7 @@ def build_channels_and_vault_router(
                     total_ev = int(
                         conn.execute(
                             """SELECT COUNT(*) FROM episode_events ee
-                               JOIN raw_events r ON r.id = ee.raw_id
+                               CROSS JOIN raw_events r ON r.id = ee.raw_id
                                WHERE ee.episode_id = ? AND r.deleted = 0""",
                             (ep["id"],),
                         ).fetchone()[0]
@@ -4926,22 +4975,39 @@ def build_channels_and_vault_router(
                     ep_body = str(ep["overview"] or ep["summary"] or "").strip()
                     if not ep_body and srcs and srcs[0]["samples"]:
                         ep_body = srcs[0]["samples"][0]["snippet"]
+                    ep_end_ms = int(ep["t_end"] or ep["t_start"] or ep["created_at"] or 0)
+                    ep_curated_ms = int(ep["updated_at"] or ep_end_ms)
+                    if st == "curated":
+                        ep_bucket = "period_distilled" if (since_ms == 0 or ep_curated_ms >= since_ms) else "evergreen"
+                        ep_day_key = _day_key(ep_curated_ms)
+                    elif st == "skipped_low_signal":
+                        ep_bucket = "pending_noise"
+                        ep_day_key = _day_key(ep_end_ms)
+                    else:
+                        ep_bucket = "pending_signal"
+                        ep_day_key = _day_key(ep_end_ms)
                     items.append(
                         {
                             "id": str(ep["id"]),
                             "artifact_type": "episode",
                             "memory_kind": "episode",
-                            "kind_label": "已沉淀情景" if st == "curated" else "待沉淀片段",
+                            "bucket": ep_bucket,
+                            "day_key": ep_day_key,
+                            "kind_label": "已沉淀情景" if st == "curated" else ("低信号噪音" if st == "skipped_low_signal" else "待沉淀片段"),
                             "kind_tone": "emerald" if st == "curated" else "draft",
                             "title": ep_title or f"{_SOURCE_LABELS.get(str(ep['primary_source'] or ''), '多通道')} 活动片段",
                             "body": ep_body,
                             "tags": [],
                             "needs_review": False,
                             "dismissed": is_dismissed,
-                            "dismiss_reason": fb["verdict_label"] if is_dismissed and fb else "",
+                            "dismiss_reason": (
+                                fb["verdict_label"]
+                                if is_dismissed and fb
+                                else ("自动收纳低信号噪音" if st == "skipped_low_signal" else "")
+                            ),
                             "feedback": fb,
                             "t_ms": int(ep["t_start"] or ep["created_at"] or 0),
-                            "t_end_ms": int(ep["t_end"] or ep["t_start"] or 0),
+                            "t_end_ms": ep_end_ms,
                             "sources": srcs,
                             "evidence_count": total_ev,
                             "evidence_ids": [str(r["id"]) for r in ev_rows[:24]],
@@ -4965,9 +5031,17 @@ def build_channels_and_vault_router(
         rated_total = accurate_cnt + issue_cnt
         accuracy_rate = round(accurate_cnt / rated_total, 4) if rated_total else None
 
-        # Sort chronologically (newest first), keeping active curated decisions/memories visible right in flow
-        items.sort(key=lambda x: int(x.get("t_end_ms") or x.get("t_ms") or 0), reverse=True)
+        # Prioritize current-window artifacts over older evergreen memories before applying limit cap
+        items.sort(
+            key=lambda x: (
+                0 if x.get("bucket") in {"period_distilled", "pending_signal"} else 1,
+                -int(x.get("t_end_ms") or x.get("t_ms") or 0),
+            )
+        )
         items = items[:capped]
+        period_distilled_cnt = sum(1 for x in items if not x.get("dismissed") and x.get("bucket") == "period_distilled")
+        evergreen_cnt = sum(1 for x in items if not x.get("dismissed") and x.get("bucket") == "evergreen")
+        pending_signal_cnt = sum(1 for x in items if not x.get("dismissed") and x.get("bucket") == "pending_signal")
         return {
             "range": range,
             "kind": kind,
@@ -4982,6 +5056,12 @@ def build_channels_and_vault_router(
                 "episodes_curated": ep_curated,
                 "episodes_pending": ep_pending,
                 "episodes_today": ep_today,
+                "episodes_noise_triaged": ep_noise_triaged,
+                "period_distilled_count": period_distilled_cnt,
+                "evergreen_count": evergreen_cnt,
+                "pending_signal_count": pending_signal_cnt,
+                "today_day_key": today_day_key,
+                "window_since_ms": since_ms,
                 "dismissed_count": dismissed_count,
                 "returned": len(items),
                 "kind_counts": kind_counts,

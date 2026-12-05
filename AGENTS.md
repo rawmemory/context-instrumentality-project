@@ -8,6 +8,7 @@ This repository follows **Trunk-Based single-repo development** and **Magpie-sty
 1. **Subsystem Contracts**: Before changing any documented subsystem, read [docs/subsystems/README.md](docs/subsystems/README.md) and trace the linked source files.
 2. **Code Standards**: Write and review every change against [docs/code-standards.md](docs/code-standards.md).
 3. **Institutional Lessons**: Read [LESSONS.md](LESSONS.md) so known bugs and regressions are never reintroduced.
+4. **Autonomous Patrol & On-Call Boundaries**: Any scheduled/24h monitoring or auto-fix agent must follow [docs/ONCALL_BOUNDARIES.md](docs/ONCALL_BOUNDARIES.md).
 
 ## 2. Architecture Red Lines
 - **L0 Immutable Source of Truth**: Raw events are append-only (`raw/` + `raw_events`); indexes (`L1`), episodes (`L2`), and bi-temporal decisions/memories (`L3`) are derivable and traceable back to real `evidence_ids`.

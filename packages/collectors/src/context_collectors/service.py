@@ -17,10 +17,12 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from context_hub.dream_runner import load_dream_config
 from context_hub.mcp_server import default_data_dir
 
 WORKBENCH_LABEL = "app.rawmemory.workbench"
 COLLECTORS_LABEL = "app.rawmemory.collectors"
+DREAM_LABEL = "app.rawmemory.dream"
 DEFAULT_WATCH_COLLECTORS = "ai_chat,browser,clipcontext,window"
 _MACOS_TCC_DIRS = ("Downloads", "Desktop", "Documents")
 
@@ -196,6 +198,122 @@ def build_launchagent_plist(
     }
 
 
+def build_dream_launchagent_plist(
+    *,
+    program_arguments: list[str],
+    log_dir: Path,
+    data_dir: Path,
+    schedule_hour: int = 23,
+    schedule_minute: int = 30,
+    runtime_bin_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Construct a macOS calendar-scheduled LaunchAgent plist for nightly AutoDream.
+
+    Uses `StartCalendarInterval` with `RunAtLoad=False` so macOS `launchd` fires daily
+    at the configured local time and automatically catches up missed runs on next wake.
+    """
+    hour = max(0, min(23, int(schedule_hour)))
+    minute = max(0, min(59, int(schedule_minute)))
+    env: dict[str, str] = {
+        "PATH": _service_path_env(runtime_bin_dir),
+        "PYTHONUNBUFFERED": "1",
+        "CONTEXT_HUB_DATA_DIR": str(data_dir),
+        "RAW_MEMORY_HEADLESS_DREAM": "1",
+    }
+    return {
+        "Label": DREAM_LABEL,
+        "ProgramArguments": program_arguments,
+        "RunAtLoad": False,
+        "StartCalendarInterval": {"Hour": hour, "Minute": minute},
+        "ProcessType": "Background",
+        "LowPriorityBackgroundIO": True,
+        "WorkingDirectory": str(data_dir),
+        "StandardOutPath": str(log_dir / "dream.out.log"),
+        "StandardErrorPath": str(log_dir / "dream.err.log"),
+        "EnvironmentVariables": env,
+    }
+
+
+def sync_dream_launchagent(
+    *,
+    data_dir: Path | None = None,
+    agents_dir: Path | None = None,
+    config: dict[str, Any] | None = None,
+    runtime_bin_dir: Path | None = None,
+    load: bool = True,
+) -> dict[str, Any]:
+    """Write and (on macOS) reload or unload `app.rawmemory.dream.plist` from `dream_config.json`."""
+    resolved_data = Path(data_dir).expanduser() if data_dir else default_data_dir()
+    resolved_agents = Path(agents_dir).expanduser() if agents_dir else default_launch_agents_dir()
+    log_dir = resolved_data / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    resolved_agents.mkdir(parents=True, exist_ok=True)
+
+    cfg = config or load_dream_config(resolved_data)
+    enabled = bool(cfg.get("enabled", True))
+    iso_bin = resolved_data / "runtime" / "bin"
+    effective_bin = runtime_bin_dir or (iso_bin if (iso_bin / "raw-memory").is_file() else None)
+    dream_argv = _resolve_script_argv(
+        "raw-memory",
+        "context_hub.cli",
+        [
+            "--data-dir",
+            str(resolved_data),
+            "dream",
+            "run",
+            "--trigger",
+            "scheduled",
+            "--if-due",
+        ],
+        runtime_bin_dir=effective_bin,
+    )
+    plist_obj = build_dream_launchagent_plist(
+        program_arguments=dream_argv,
+        log_dir=log_dir,
+        data_dir=resolved_data,
+        schedule_hour=int(cfg.get("schedule_hour", 23)),
+        schedule_minute=int(cfg.get("schedule_minute", 30)),
+        runtime_bin_dir=effective_bin,
+    )
+    plist_path = resolved_agents / f"{DREAM_LABEL}.plist"
+    with plist_path.open("wb") as fh:
+        plistlib.dump(plist_obj, fh, fmt=plistlib.FMT_XML)
+
+    entry: dict[str, Any] = {
+        "label": DREAM_LABEL,
+        "plist": str(plist_path),
+        "enabled": enabled,
+        "schedule": {
+            "hour": plist_obj["StartCalendarInterval"]["Hour"],
+            "minute": plist_obj["StartCalendarInterval"]["Minute"],
+        },
+        "program_arguments": plist_obj["ProgramArguments"],
+        "logs": {
+            "stdout": str(log_dir / "dream.out.log"),
+            "stderr": str(log_dir / "dream.err.log"),
+        },
+        "loaded": False,
+    }
+    if load and platform.system() == "Darwin":
+        domain = _launchctl_domain()
+        _run_launchctl(["bootout", f"{domain}/{DREAM_LABEL}"])
+        if enabled:
+            for _ in range(10):
+                prc, _, _ = _run_launchctl(["print", f"{domain}/{DREAM_LABEL}"])
+                if prc != 0:
+                    break
+                time.sleep(0.2)
+            rc, _out, err = _run_launchctl(["bootstrap", domain, str(plist_path)])
+            if rc != 0:
+                time.sleep(0.5)
+                rc, _out, err = _run_launchctl(["bootstrap", domain, str(plist_path)])
+            if rc == 0:
+                entry["loaded"] = True
+            else:
+                entry["load_error"] = err
+    return entry
+
+
 def _launchctl_domain() -> str:
     return f"gui/{os.getuid()}"
 
@@ -353,6 +471,14 @@ def install_macos_services(
                 entry["load_error"] = err
         installed.append(entry)
 
+    dream_entry = sync_dream_launchagent(
+        data_dir=resolved_data,
+        agents_dir=resolved_agents,
+        runtime_bin_dir=runtime_bin_dir,
+        load=load,
+    )
+    installed.append(dream_entry)
+
     return {
         "platform": platform.system(),
         "data_dir": str(resolved_data),
@@ -372,7 +498,7 @@ def uninstall_macos_services(
     domain = _launchctl_domain()
     is_macos = platform.system() == "Darwin"
     removed: list[dict[str, Any]] = []
-    for label in (WORKBENCH_LABEL, COLLECTORS_LABEL):
+    for label in (WORKBENCH_LABEL, COLLECTORS_LABEL, DREAM_LABEL):
         plist_path = resolved_agents / f"{label}.plist"
         unloaded = False
         if unload and is_macos:
@@ -394,7 +520,7 @@ def macos_services_status(
     domain = _launchctl_domain()
     is_macos = platform.system() == "Darwin"
     services: list[dict[str, Any]] = []
-    for label in (WORKBENCH_LABEL, COLLECTORS_LABEL):
+    for label in (WORKBENCH_LABEL, COLLECTORS_LABEL, DREAM_LABEL):
         plist_path = resolved_agents / f"{label}.plist"
         info: dict[str, Any] = {
             "label": label,

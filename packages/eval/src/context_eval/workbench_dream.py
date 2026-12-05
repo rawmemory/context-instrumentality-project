@@ -1,0 +1,192 @@
+"""Standalone FastAPI router for Scheduled Daily AutoDream Control & Telemetry (REC-122)."""
+
+from __future__ import annotations
+
+import contextlib
+import platform
+import threading
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Query
+from pydantic import BaseModel, Field
+
+from context_hub.dream_runner import (
+    compute_next_scheduled_run_ms,
+    detect_dream_runners,
+    is_capture_privacy_paused,
+    load_dream_config,
+    run_daily_dream,
+    save_dream_config,
+)
+from context_hub.mcp_server import default_data_dir
+from context_hub.store import HubStore
+
+
+class DreamOpenAICompatIn(BaseModel):
+    base_url: str | None = None
+    model: str | None = None
+    api_key_env: str | None = None
+
+
+class DreamConfigPatchIn(BaseModel):
+    enabled: bool | None = None
+    runner_mode: str | None = None
+    schedule_hour: int | None = Field(default=None, ge=0, le=23)
+    schedule_minute: int | None = Field(default=None, ge=0, le=59)
+    lookback_hours: int | None = Field(default=None, ge=6, le=336)
+    max_episodes_per_run: int | None = Field(default=None, ge=1, le=80)
+    timeout_seconds: int | None = Field(default=None, ge=30, le=1200)
+    failure_cooldown_hours: int | None = Field(default=None, ge=0, le=72)
+    auto_triage_noise: bool | None = None
+    allow_local_only: bool | None = None
+    openai_compat: DreamOpenAICompatIn | None = None
+
+
+class DreamRunNowIn(BaseModel):
+    date: str | None = None
+    runner: str | None = None
+    force: bool = True
+    dry_run: bool = False
+
+
+def _scheduler_snapshot(data_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
+    plist_path = Path.home() / "Library" / "LaunchAgents" / "app.rawmemory.dream.plist"
+    return {
+        "platform": platform.system(),
+        "launchagent_installed": plist_path.is_file(),
+        "launchagent_plist": str(plist_path),
+        "enabled": bool(cfg.get("enabled", True)),
+        "schedule_label": f"{int(cfg.get('schedule_hour', 23)):02d}:{int(cfg.get('schedule_minute', 30)):02d}",
+        "next_scheduled_run_ms": compute_next_scheduled_run_ms(cfg),
+        "privacy_paused": is_capture_privacy_paused(data_dir),
+    }
+
+
+def _try_sync_launchagent(data_dir: Path, cfg: dict[str, Any]) -> dict[str, Any] | None:
+    if platform.system() != "Darwin":
+        return None
+    # Safety: never mutate the user's live ~/Library/LaunchAgents when running against a temp/test data_dir
+    try:
+        if Path(data_dir).expanduser().resolve() != default_data_dir().expanduser().resolve():
+            return None
+    except OSError:
+        return None
+    agents_dir = Path.home() / "Library" / "LaunchAgents"
+    has_any_rm = any(
+        (agents_dir / f"{lbl}.plist").is_file()
+        for lbl in ("app.rawmemory.dream", "app.rawmemory.collectors", "app.rawmemory.workbench")
+    )
+    if not has_any_rm:
+        return None
+    try:
+        from context_collectors.service import sync_dream_launchagent
+
+        return sync_dream_launchagent(data_dir=data_dir, agents_dir=agents_dir, config=cfg, load=True)
+    except Exception:
+        return None
+
+
+def build_dream_router(store: HubStore) -> APIRouter:
+    """Expose `/api/v1/dream/*` control & telemetry endpoints cleanly decoupled from legacy routes."""
+    router = APIRouter()
+    run_lock = threading.Lock()
+    state: dict[str, Any] = {"running": False, "last_result": None}
+
+    @router.get("/api/v1/dream/config")
+    def get_dream_config() -> dict[str, Any]:
+        cfg = load_dream_config(store.data_dir)
+        latest = store.get_latest_dream_run()
+        latest_ok = store.get_latest_dream_run(status="succeeded")
+        sticky = str(latest_ok.get("runner_kind") or "") if latest_ok else None
+        runners = detect_dream_runners(store.data_dir, config=cfg, preferred_sticky_runner=sticky)
+        return {
+            "config": cfg,
+            "runners": runners,
+            "scheduler": _scheduler_snapshot(store.data_dir, cfg),
+            "latest_run": latest,
+            "latest_succeeded_run": latest_ok,
+            "running_now": bool(state["running"]),
+            "last_manual_result": state["last_result"],
+        }
+
+    @router.post("/api/v1/dream/config")
+    def update_dream_config(body: DreamConfigPatchIn) -> dict[str, Any]:
+        patch = body.model_dump(exclude_none=True)
+        cfg = save_dream_config(store.data_dir, patch)
+        synced = _try_sync_launchagent(store.data_dir, cfg)
+        runners = detect_dream_runners(store.data_dir, config=cfg)
+        return {
+            "ok": True,
+            "config": cfg,
+            "runners": runners,
+            "scheduler": _scheduler_snapshot(store.data_dir, cfg),
+            "launchagent_synced": synced,
+        }
+
+    @router.get("/api/v1/dream/runners")
+    def get_dream_runners() -> dict[str, Any]:
+        cfg = load_dream_config(store.data_dir)
+        return detect_dream_runners(store.data_dir, config=cfg)
+
+    @router.get("/api/v1/dream/runs")
+    def get_dream_runs(limit: int = Query(default=15, ge=1, le=50)) -> dict[str, Any]:
+        return {
+            "runs": store.list_dream_runs(limit=limit),
+            "running_now": bool(state["running"]),
+            "last_manual_result": state["last_result"],
+        }
+
+    @router.post("/api/v1/dream/run-now")
+    def post_dream_run_now(body: DreamRunNowIn | None = None) -> dict[str, Any]:
+        req = body or DreamRunNowIn()
+        if req.dry_run:
+            return run_daily_dream(
+                store,
+                trigger="manual",
+                if_due=False,
+                force=req.force,
+                dry_run=True,
+                target_date=req.date,
+                runner_override=req.runner,
+            )
+
+        with run_lock:
+            if state["running"]:
+                return {
+                    "ok": True,
+                    "accepted": False,
+                    "status": "already_running",
+                    "message": "AutoDream 正在整理中，请稍候片刻…",
+                }
+            state["running"] = True
+            state["last_result"] = None
+
+        def _worker() -> None:
+            try:
+                res = run_daily_dream(
+                    store,
+                    trigger="manual",
+                    if_due=False,
+                    force=req.force,
+                    dry_run=False,
+                    target_date=req.date,
+                    runner_override=req.runner,
+                )
+                state["last_result"] = res
+            except Exception as exc:
+                state["last_result"] = {"ok": False, "status": "failed", "message": str(exc)[:300]}
+            finally:
+                with contextlib.suppress(Exception), run_lock:
+                    state["running"] = False
+
+        t = threading.Thread(target=_worker, name="raw-memory-dream-run-now", daemon=True)
+        t.start()
+        return {
+            "ok": True,
+            "accepted": True,
+            "status": "running",
+            "message": "已启动后台记忆整理，完成后主 Feed 会自动刷新。",
+        }
+
+    return router

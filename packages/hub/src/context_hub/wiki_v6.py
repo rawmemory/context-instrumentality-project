@@ -69,6 +69,7 @@ _PSEUDO_SELF_PREFIXES = (
     "<heartbeat>",
     "<external_codex_apps_open_page>",
     "<task-notification>",
+    "<raw_memory_headless_dream>",
     "Automation:",
     "A background task",
     "# AGENTS.md instructions",

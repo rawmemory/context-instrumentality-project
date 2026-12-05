@@ -208,14 +208,120 @@ function cycleTheme() {
   showToast(STATE.theme === "dark" ? "已切换深色模式" : "已切换浅色模式");
 }
 
+const CLIENT_DIAG_RING = [];
+const _CLIENT_DIAG_LAST_SENT = {};
+const _TOAST_ERROR_RE = /(?:失败|异常|错误|超时|崩溃|无法连接|未通过|not found|failed|error|denied)/i;
+const _TOAST_BENIGN_PREFIX_RE = /^(?:已|请先|请输入|请手动|正在)/;
+
+function _isErrorToastMessage(msg, opts) {
+  if (opts && typeof opts.isError === "boolean") return opts.isError;
+  const s = String(msg || "").trim();
+  if (!s || _TOAST_BENIGN_PREFIX_RE.test(s)) return false;
+  return _TOAST_ERROR_RE.test(s);
+}
+
+function reportClientDiagnostic(entry) {
+  try {
+    const kind = String((entry && entry.kind) || "window_error");
+    const message = String((entry && entry.message) || "").trim().slice(0, 500);
+    if (!message) return;
+    const payload = {
+      kind,
+      message,
+      source: String((entry && entry.source) || "").slice(0, 200),
+      lineno: typeof (entry && entry.lineno) === "number" ? entry.lineno : null,
+      colno: typeof (entry && entry.colno) === "number" ? entry.colno : null,
+      stack: String((entry && entry.stack) || "").slice(0, 1000),
+      tab: String((typeof STATE !== "undefined" && STATE && STATE.tab) || ""),
+      route: String((entry && entry.route) || (typeof location !== "undefined" ? location.pathname : "")).slice(0, 200),
+      status: typeof (entry && entry.status) === "number" ? entry.status : null,
+      dur_ms: typeof (entry && entry.dur_ms) === "number" ? entry.dur_ms : null,
+    };
+    CLIENT_DIAG_RING.push({ ts: new Date().toISOString(), ...payload });
+    if (CLIENT_DIAG_RING.length > 30) CLIENT_DIAG_RING.shift();
+
+    const dedupKey = kind + ":" + message.slice(0, 100);
+    const now = Date.now();
+    if (_CLIENT_DIAG_LAST_SENT[dedupKey] && now - _CLIENT_DIAG_LAST_SENT[dedupKey] < 15000) return;
+    _CLIENT_DIAG_LAST_SENT[dedupKey] = now;
+
+    if (typeof fetch === "function") {
+      fetch("/api/diagnostics/client-error", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+if (typeof window !== "undefined" && !window.__rmDiagBound) {
+  window.__rmDiagBound = true;
+  window.addEventListener("error", (ev) => {
+    const err = ev && ev.error;
+    reportClientDiagnostic({
+      kind: "window_error",
+      message: (ev && ev.message) || (err && err.message) || "Uncaught window error",
+      source: (ev && ev.filename) || "",
+      lineno: ev && typeof ev.lineno === "number" ? ev.lineno : null,
+      colno: ev && typeof ev.colno === "number" ? ev.colno : null,
+      stack: err && err.stack ? String(err.stack) : "",
+    });
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    const reason = ev && ev.reason;
+    const msg = reason && typeof reason === "object"
+      ? (reason.message || String(reason))
+      : String(reason || "Unhandled promise rejection");
+    reportClientDiagnostic({
+      kind: "unhandled_rejection",
+      message: msg,
+      stack: reason && reason.stack ? String(reason.stack) : "",
+    });
+  });
+}
+
 let _toastTimer = null;
-function showToast(msg) {
+let _lastToastErrorMsg = "";
+function showToast(msg, opts) {
   const el = document.getElementById("toast");
   if (!el) return;
-  el.textContent = msg;
+  const text = String(msg ?? "");
+  const isErr = _isErrorToastMessage(text, opts);
+  el.classList.toggle("is-error", isErr);
+  if (isErr) {
+    _lastToastErrorMsg = text;
+    reportClientDiagnostic({ kind: "toast_error", message: text });
+    el.innerHTML = `<span class="toast-msg">${esc(text)}</span><button type="button" class="toast-act" data-toast-report="1">上报现场</button>`;
+  } else {
+    el.textContent = text;
+  }
   el.classList.add("show");
   clearTimeout(_toastTimer);
-  _toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+  _toastTimer = setTimeout(() => {
+    el.classList.remove("show");
+    el.classList.remove("is-error");
+  }, isErr ? 5200 : 2600);
+}
+
+if (typeof document !== "undefined" && !document.__rmToastDiagBound) {
+  document.__rmToastDiagBound = true;
+  document.addEventListener("click", (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest("[data-toast-report]") : null;
+    if (!btn) return;
+    const toastEl = document.getElementById("toast");
+    if (toastEl) {
+      toastEl.classList.remove("show");
+      toastEl.classList.remove("is-error");
+    }
+    if (typeof openFeedbackModal === "function") {
+      const tabName = (typeof STATE !== "undefined" && STATE && STATE.tab) ? STATE.tab : "today";
+      openFeedbackModal({
+        category: "bug",
+        prefill: `页面 [${tabName}] 报错：${_lastToastErrorMsg}`,
+      });
+    }
+  });
 }
 
 function esc(s) {
@@ -782,6 +888,8 @@ async function reloadAll(announce) {
     const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
     const chUrl = announce ? "/api/channels/status?refresh=true" : "/api/channels/status";
     const pTl = loadTimeline();
+    if (typeof loadFeedMemoryDiffs === "function") loadFeedMemoryDiffs(true);
+    if (typeof loadDreamControlStatus === "function") loadDreamControlStatus(true);
     if (hasNativeActionBridge()) refreshNativeHostStatus();
     const pAg = fetch("/api/agents/status").then(r => r.json()).then(ag => {
       STATE.agents = ag;

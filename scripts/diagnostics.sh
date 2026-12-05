@@ -144,8 +144,24 @@ def tail_scrubbed(path: Path, max_lines: int = 35):
     if not path.is_file():
         return ["(log file not present)"]
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        return [scrub(line[:240]) for line in lines[-max_lines:]] or ["(empty)"]
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
+        out = []
+        is_jsonl = path.name.endswith(".jsonl")
+        for line in lines:
+            s = line.strip()
+            if not s:
+                continue
+            if is_jsonl:
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        for drop_k in ("raw_path", "q_params", "mode"):
+                            obj.pop(drop_k, None)
+                        s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+                except Exception:
+                    pass
+            out.append(scrub(s[:240]))
+        return out or ["(empty)"]
     except Exception as exc:
         return [f"(unreadable: {scrub(str(exc))})"]
 
@@ -264,6 +280,7 @@ if rc_la == 0:
 report["error_logs_scrubbed"] = {
     "workbench.err.log": tail_scrubbed(data_dir / "logs" / "workbench.err.log", 35),
     "collectors.err.log": tail_scrubbed(data_dir / "logs" / "collectors.err.log", 35),
+    "ai_diagnostics.jsonl": tail_scrubbed(data_dir / "logs" / "ai_diagnostics.jsonl", 30),
 }
 
 text_out = (
