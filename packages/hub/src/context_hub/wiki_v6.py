@@ -243,6 +243,8 @@ def run_stage1_prescreen(
     trunc_4k: Counter[str] = Counter()
     sensitive_hits: Counter[str] = Counter()
     pseudo_counts: Counter[str] = Counter()
+    ocr_noise_counts: Counter[str] = Counter()
+    recent_ocr_by_channel: dict[str, set[str]] = defaultdict(set)
     human_ai_turns: list[tuple[str, str, int | None, str, str]] = []
     vault_catalog: list[dict[str, str]] = []
 
@@ -321,6 +323,16 @@ def run_stage1_prescreen(
                 proj_stats[proj_norm]["notes_count"] += 1
         elif src in ("window", "browser") and day >= recent_cutoff and not is_generic:
             proj_stats[proj_norm]["recent_window_browser"] += 1
+        elif src.startswith("im.") or kind in ("ocr", "chat_ocr", "screen_ocr"):
+            recent_buf = recent_ocr_by_channel[src]
+            is_noise, ocr_reason = is_garbled_or_duplicate_ocr(body, recent_normalized=recent_buf)
+            if is_noise:
+                ocr_noise_counts[ocr_reason] += 1
+            else:
+                norm_ocr = re.sub(r"\s+", "", body.strip()).lower()
+                if len(recent_buf) >= 200:
+                    recent_buf.clear()
+                recent_buf.add(norm_ocr)
 
     # Objective communication & 24h rhythm fingerprint
     lengths = [len(b.strip()) for _, _, _, _, b in human_ai_turns]
@@ -381,6 +393,7 @@ def run_stage1_prescreen(
             for src in sorted(source_totals, key=lambda k: -source_totals[k])
         },
         "total_sensitive_in_corpus": sum(sensitive_hits.values()),
+        "excluded_ocr_noise": dict(ocr_noise_counts),
         "vault_redacted_pointers": vault_catalog,
         "communication_fingerprint": comm_fingerprint,
         "project_membership_gate": {

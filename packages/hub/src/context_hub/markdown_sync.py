@@ -201,9 +201,10 @@ def render_hot_memory_index(
 class MarkdownSync:
     """Maintains clean L2 Markdown files synchronized from Hub L1/L2/L3 records."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, create: bool = True):
         self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if create:
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def write_episode(
         self,

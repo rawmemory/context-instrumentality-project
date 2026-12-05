@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from context_hub.anchors import canonicalize_url
+from context_hub.anchors import canonicalize_url, is_low_signal_feed_url
 from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.models import RawEventIn
 
@@ -402,6 +402,19 @@ def _privacy_for_url(url: str, *, local_only_domains: list[str] | None = None) -
         if host and any(_host_matches_rule(host, rule) for rule in local_only_domains):
             return {"tier": "local_only", "pii_tags": ["user_local_only_domain"]}
     return {"tier": "shareable", "pii_tags": []}
+
+
+def _page_visit_signal_meta(
+    url_norm: str,
+    *,
+    base_attention: float,
+    dwell_ms: int = 0,
+) -> tuple[float, str, bool]:
+    """Compute `(attention, curation_tier, is_low_signal_feed)` for a browser `page_visit`."""
+    if is_low_signal_feed_url(url_norm):
+        return min(base_attention, 0.12), "low_signal", True
+    tier = "auto_curated" if dwell_ms >= 30_000 else "raw_history"
+    return base_attention, tier, False
 
 
 def _db_freshness_signature(db_path: Path) -> dict[str, int]:
@@ -790,16 +803,29 @@ class BrowserHistoryCollector:
                 merged_dwell = int(prev_ev.context.get("dwell_ms") or 0) + max(0, dwell_ms)
                 prev_ev.t_end = max(prev_ev.t_end or prev_ev.t_start, t_start + max(0, min(dwell_ms, 3_600_000)))
                 prev_ev.context["dwell_ms"] = merged_dwell
-                if merged_dwell >= 30_000:
+                if merged_dwell >= 30_000 and prev_ev.context.get("curation_tier") != "low_signal":
                     prev_ev.context["curation_tier"] = "auto_curated"
                 continue
 
             host = (urlparse(url_norm).hostname or "").casefold()
-            attention = min(1.0, round(0.35 + min(dwell_ms, 180_000) / 300_000 + min(visit_count, 5) * 0.05, 3))
+            base_att = min(1.0, round(0.35 + min(dwell_ms, 180_000) / 300_000 + min(visit_count, 5) * 0.05, 3))
+            attention, curation_tier, is_low_sig = _page_visit_signal_meta(
+                url_norm, base_attention=base_att, dwell_ms=dwell_ms
+            )
             source_id = hashlib.sha256(
                 f"{src.browser}:{src.profile}:{r['visit_id']}:{url_norm}".encode()
             ).hexdigest()[:24]
             summary = f"{title} ({host})" + (f" · dwell {dwell_ms // 1000}s" if dwell_ms >= 1000 else "")
+            ctx: dict[str, Any] = {
+                "browser": src.browser,
+                "profile": src.profile,
+                "domain": host,
+                "dwell_ms": dwell_ms,
+                "visit_count": visit_count,
+                "curation_tier": curation_tier,
+            }
+            if is_low_sig:
+                ctx["low_signal_reason"] = "feed_homepage"
             ev = RawEventIn(
                 source="browser",
                 kind="page_visit",
@@ -815,14 +841,7 @@ class BrowserHistoryCollector:
                     "text": f"{title}\n{url_norm}",
                     "summary": summary,
                 },
-                context={
-                    "browser": src.browser,
-                    "profile": src.profile,
-                    "domain": host,
-                    "dwell_ms": dwell_ms,
-                    "visit_count": visit_count,
-                    "curation_tier": "auto_curated" if dwell_ms >= 30_000 else "raw_history",
-                },
+                context=ctx,
                 provenance={
                     "connector": f"read-for-agent/{src.browser}",
                     "source_id": source_id,
@@ -884,9 +903,22 @@ class BrowserHistoryCollector:
 
             url_norm = canonicalize_url(url)
             host = (urlparse(url_norm).hostname or "").casefold()
+            base_att = min(1.0, round(0.4 + min(visit_count, 5) * 0.06, 3))
+            attention, curation_tier, is_low_sig = _page_visit_signal_meta(
+                url_norm, base_attention=base_att
+            )
             source_id = hashlib.sha256(
                 f"safari:{r['visit_id']}:{url_norm}".encode()
             ).hexdigest()[:24]
+            ctx: dict[str, Any] = {
+                "browser": "safari",
+                "profile": src.profile,
+                "domain": host,
+                "visit_count": visit_count,
+                "curation_tier": curation_tier,
+            }
+            if is_low_sig:
+                ctx["low_signal_reason"] = "feed_homepage"
             events.append(
                 RawEventIn(
                     source="browser",
@@ -895,7 +927,7 @@ class BrowserHistoryCollector:
                     t_end=t_start,
                     actor="self",
                     device_id=device_id,
-                    attention=min(1.0, round(0.4 + min(visit_count, 5) * 0.06, 3)),
+                    attention=attention,
                     content={
                         "title": title[:240],
                         "url": url,
@@ -903,13 +935,7 @@ class BrowserHistoryCollector:
                         "text": f"{title}\n{url_norm}",
                         "summary": f"{title} ({host})",
                     },
-                    context={
-                        "browser": "safari",
-                        "profile": src.profile,
-                        "domain": host,
-                        "visit_count": visit_count,
-                        "curation_tier": "raw_history",
-                    },
+                    context=ctx,
                     provenance={
                         "connector": "read-for-agent/safari",
                         "source_id": source_id,
@@ -970,9 +996,22 @@ class BrowserHistoryCollector:
 
             url_norm = canonicalize_url(url)
             host = (urlparse(url_norm).hostname or "").casefold()
+            base_att = min(1.0, round(0.4 + min(visit_count, 5) * 0.06, 3))
+            attention, curation_tier, is_low_sig = _page_visit_signal_meta(
+                url_norm, base_attention=base_att
+            )
             source_id = hashlib.sha256(
                 f"{src.browser}:{src.profile}:{r['visit_id']}:{url_norm}".encode()
             ).hexdigest()[:24]
+            ctx: dict[str, Any] = {
+                "browser": src.browser,
+                "profile": src.profile,
+                "domain": host,
+                "visit_count": visit_count,
+                "curation_tier": curation_tier,
+            }
+            if is_low_sig:
+                ctx["low_signal_reason"] = "feed_homepage"
             events.append(
                 RawEventIn(
                     source="browser",
@@ -981,7 +1020,7 @@ class BrowserHistoryCollector:
                     t_end=t_start,
                     actor="self",
                     device_id=device_id,
-                    attention=min(1.0, round(0.4 + min(visit_count, 5) * 0.06, 3)),
+                    attention=attention,
                     content={
                         "title": title[:240],
                         "url": url,
@@ -989,13 +1028,7 @@ class BrowserHistoryCollector:
                         "text": f"{title}\n{url_norm}",
                         "summary": f"{title} ({host})",
                     },
-                    context={
-                        "browser": src.browser,
-                        "profile": src.profile,
-                        "domain": host,
-                        "visit_count": visit_count,
-                        "curation_tier": "raw_history",
-                    },
+                    context=ctx,
                     provenance={
                         "connector": f"read-for-agent/{src.browser}",
                         "source_id": source_id,

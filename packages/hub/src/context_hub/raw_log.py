@@ -13,9 +13,10 @@ from typing import Any
 class RawLog:
     """Append-only raw JSONL archive partitioned by UTC date and source channel."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, create: bool = True):
         self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if create:
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.tombstones_path = self.root / "_tombstones.jsonl"
 
     def _bucket_path(self, source: str, t_start_ms: int) -> Path:

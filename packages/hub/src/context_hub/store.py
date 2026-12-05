@@ -12,7 +12,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from .anchors import canonicalize_url, extract_anchors
+from .anchors import (
+    canonicalize_url,
+    extract_anchors,
+    extract_url_host,
+    is_low_signal_browser_record,
+)
 from .atomic_io import atomic_write_json, read_json_dict_safe
 from .blob_store import (
     INLINE_BODY_LIMIT,
@@ -46,7 +51,14 @@ from .models import (
 from .privacy import DEFAULT_CHANNEL_POLICIES, redact_sensitive_text, resolve_privacy_tier
 from .project_resolver import ProjectResolver
 from .raw_log import RawLog
-from .tokenizer import fts_match_query, fts_match_query_or, index_tokens
+from .tokenizer import (
+    extract_salient_query_units,
+    fts_match_query,
+    fts_match_query_or,
+    index_tokens,
+    normalize_text,
+    score_query_salience,
+)
 
 
 class HubStoreError(ValueError):
@@ -407,16 +419,23 @@ def _date_utc(ms: int) -> str:
 class HubStore:
     """Unified L0-L3 storage engine for Context Hub v2."""
 
-    def __init__(self, data_dir: Path, *, in_memory: bool = False):
+    def __init__(self, data_dir: Path, *, in_memory: bool = False, read_only: bool = False):
+        if in_memory and read_only:
+            raise ValueError("Cannot combine in_memory=True and read_only=True")
         self.data_dir = Path(data_dir)
         self.in_memory = in_memory
+        self.read_only = read_only
         self._mem_conn: sqlite3.Connection | None = None
-        if not in_memory:
+        self._mem_cols_cache: set[str] | None = None
+        self._has_raw_chunks_fts_cache: bool | None = None
+        if not in_memory and not read_only:
             self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.data_dir / "hub.sqlite3"
-        self.raw_log = RawLog(self.data_dir / "raw")
-        self.blobs = BlobStore(self.data_dir / "blobs")
-        self.markdown = MarkdownSync(self.data_dir / "markdown")
+        if read_only and not self.db_path.is_file():
+            raise FileNotFoundError(f"Hub SQLite database not found: {self.db_path}")
+        self.raw_log = RawLog(self.data_dir / "raw", create=not read_only)
+        self.blobs = BlobStore(self.data_dir / "blobs", create=not read_only)
+        self.markdown = MarkdownSync(self.data_dir / "markdown", create=not read_only)
         self.project_resolver = ProjectResolver(self.data_dir / "project_aliases.json")
         if in_memory:
             mem = sqlite3.connect(":memory:", timeout=20, isolation_level=None)
@@ -425,7 +444,7 @@ class HubStore:
             mem.executescript(_SCHEMA_SQL)
             self._migrate_schema(mem)
             self._mem_conn = mem
-        else:
+        elif not read_only:
             init_conn = sqlite3.connect(str(self.db_path), timeout=20, isolation_level=None)
             try:
                 init_conn.execute("PRAGMA journal_mode=WAL")
@@ -435,8 +454,9 @@ class HubStore:
                 self._migrate_schema(init_conn)
             finally:
                 init_conn.close()
-        with self._tx(write=True) as conn:
-            self._seed_default_privacy_rules(conn)
+        if not read_only:
+            with self._tx(write=True) as conn:
+                self._seed_default_privacy_rules(conn)
 
     def close(self) -> None:
         if self._mem_conn is not None:
@@ -480,6 +500,28 @@ class HubStore:
             except BaseException:
                 conn.rollback()
                 raise
+            return
+        if self.read_only:
+            if write:
+                raise HubStoreError("HubStore is open in read-only mode", status=403)
+            conn = sqlite3.connect(
+                f"file:{self.db_path}?mode=ro",
+                uri=True,
+                timeout=20,
+                isolation_level=None,
+            )
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute("BEGIN")
+                yield conn
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
             return
         conn = sqlite3.connect(str(self.db_path), timeout=20, isolation_level=None)
         conn.row_factory = sqlite3.Row
@@ -640,6 +682,11 @@ class HubStore:
             event["privacy"] = {"tier": tier, "pii_tags": pii_tags}
 
             prov = event["provenance"]
+            if is_low_signal_browser_record(event):
+                if context.get("curation_tier") not in ("curated", "manual"):
+                    context["curation_tier"] = "low_signal"
+                if event.get("attention") is None or float(event["attention"]) > 0.12:
+                    event["attention"] = 0.12
             existing = conn.execute(
                 "SELECT * FROM raw_events WHERE source=? AND connector=? AND source_id=?",
                 (event["source"], prov["connector"], prov["source_id"]),
@@ -1401,6 +1448,14 @@ class HubStore:
             return {"deleted": False, "source_id": source_id}
         return self.delete_raw(row["id"])
 
+    def _has_raw_chunks_fts(self, conn: sqlite3.Connection) -> bool:
+        if self._has_raw_chunks_fts_cache is None:
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_chunks_fts'"
+            ).fetchone()
+            self._has_raw_chunks_fts_cache = row is not None
+        return self._has_raw_chunks_fts_cache
+
     @staticmethod
     def _build_raw_chunk_fts_rows(
         raw_id: str,
@@ -1452,8 +1507,8 @@ class HubStore:
         limit: int = 50,
         offset: int = 0,
         agent: bool = False,
-    ) -> tuple[list[dict[str, Any]], dict[str, tuple[int, int]]]:
-        """Search raw_events across both `raw_fts` and long-document `raw_chunks_fts`."""
+    ) -> tuple[list[dict[str, Any]], set[str], dict[str, tuple[int, int]]]:
+        """Search raw_events across `raw_fts` + `raw_chunks_fts` with low-signal demotion."""
         limit = max(1, min(limit, 200))
         offset = max(0, offset)
         where = ["r.deleted = 0"]
@@ -1485,7 +1540,7 @@ class HubStore:
                 "ORDER BY r.t_start DESC, r.id LIMIT ? OFFSET ?"
             )
             rows = conn.execute(sql, [*params, limit, offset]).fetchall()
-            return [self._hydrate_raw(conn, r) for r in rows], {}
+            return [self._hydrate_raw(conn, r) for r in rows], set(), {}
 
         inner_where = " AND ".join(where)
         fetch_cap = max(120, (limit + offset) * 12)
@@ -1495,6 +1550,7 @@ class HubStore:
             f"WHERE raw_fts MATCH ? AND {inner_where} "
             "ORDER BY bm25(raw_fts), r.t_start DESC LIMIT ?"
         )
+        has_chunks = self._has_raw_chunks_fts(conn)
         chunk_sql = (
             "SELECT r.*, CAST(f.chunk_offset AS INTEGER) AS _chunk_offset, "
             "CAST(f.chunk_len AS INTEGER) AS _chunk_len, "
@@ -1506,48 +1562,95 @@ class HubStore:
 
         row_by_id: dict[str, sqlite3.Row] = {}
         best_chunk_by_raw: dict[str, tuple[int, int]] = {}
-        ordered_ids: list[str] = []
-        seen_ids: set[str] = set()
 
-        for expr in (fts_q, fts_or):
-            if not expr or len(ordered_ids) >= offset + limit:
-                continue
-
-            stage_scores: dict[str, float] = {}
-            for row in conn.execute(fts_sql, [expr, *params, fetch_cap]).fetchall():
-                rid = str(row["id"])
-                row_by_id.setdefault(rid, row)
-                if rid in seen_ids:
-                    continue
-                sc = float(row["_fts_bm25"])
-                if rid not in stage_scores or sc < stage_scores[rid]:
-                    stage_scores[rid] = sc
-
-            for row in conn.execute(chunk_sql, [expr, *params, fetch_cap]).fetchall():
+        # Stage 1: AND query across both `raw_fts` and `raw_chunks_fts`
+        and_scores: dict[str, float] = {}
+        for row in conn.execute(fts_sql, [fts_q, *params, fetch_cap]).fetchall():
+            rid = str(row["id"])
+            row_by_id.setdefault(rid, row)
+            sc = float(row["_fts_bm25"] or 0.0)
+            if rid not in and_scores or sc < and_scores[rid]:
+                and_scores[rid] = sc
+        if has_chunks:
+            for row in conn.execute(chunk_sql, [fts_q, *params, fetch_cap]).fetchall():
                 rid = str(row["id"])
                 row_by_id.setdefault(rid, row)
                 best_chunk_by_raw.setdefault(
                     rid,
                     (int(row["_chunk_offset"] or 0), int(row["_chunk_len"] or 0)),
                 )
-                if rid in seen_ids:
-                    continue
-                sc = float(row["_chunk_bm25"])
-                if rid not in stage_scores or sc < stage_scores[rid]:
-                    stage_scores[rid] = sc
+                sc = float(row["_chunk_bm25"] or 0.0)
+                if rid not in and_scores or sc < and_scores[rid]:
+                    and_scores[rid] = sc
 
-            stage_merged = sorted(
-                stage_scores.keys(),
-                key=lambda rid: (stage_scores[rid], -int(row_by_id[rid]["t_start"])),
-            )
-            for rid in stage_merged:
-                seen_ids.add(rid)
-                ordered_ids.append(rid)
-                if len(ordered_ids) >= offset + limit:
-                    break
+        and_ids = set(and_scores.keys())
+        ordered_ids: list[str] = sorted(
+            and_scores.keys(),
+            key=lambda rid: (
+                1 if is_low_signal_browser_record(row_by_id[rid]) else 0,
+                and_scores[rid],
+                -int(row_by_id[rid]["t_start"] or 0),
+            ),
+        )
+
+        # Stage 2: OR fallback with salience scoring + low-signal demotion
+        if fts_or and len(ordered_ids) < offset + limit:
+            or_scores: dict[str, float] = {}
+            for row in conn.execute(fts_sql, [fts_or, *params, fetch_cap]).fetchall():
+                rid = str(row["id"])
+                row_by_id.setdefault(rid, row)
+                if rid in and_ids:
+                    continue
+                sc = float(row["_fts_bm25"] or 0.0)
+                if rid not in or_scores or sc < or_scores[rid]:
+                    or_scores[rid] = sc
+            if has_chunks:
+                for row in conn.execute(chunk_sql, [fts_or, *params, fetch_cap]).fetchall():
+                    rid = str(row["id"])
+                    row_by_id.setdefault(rid, row)
+                    best_chunk_by_raw.setdefault(
+                        rid,
+                        (int(row["_chunk_offset"] or 0), int(row["_chunk_len"] or 0)),
+                    )
+                    if rid in and_ids:
+                        continue
+                    sc = float(row["_chunk_bm25"] or 0.0)
+                    if rid not in or_scores or sc < or_scores[rid]:
+                        or_scores[rid] = sc
+
+            if or_scores:
+                q_units = extract_salient_query_units(q, project=project)
+                scored_or: list[tuple[int, float, float, int, str]] = []
+                for rid, bm_score in or_scores.items():
+                    row = row_by_id[rid]
+                    low_sig = 1 if is_low_signal_browser_record(row) else 0
+                    if q_units:
+                        body_for_salience = (
+                            self._resolve_full_body(row)
+                            if rid in best_chunk_by_raw
+                            else str(row["body_text"] or "")
+                        )
+                        matched_sc, _, _, _ = score_query_salience(
+                            q_units,
+                            title=str(row["title"] or ""),
+                            body=body_for_salience,
+                        )
+                    else:
+                        matched_sc = 0.0
+                    scored_or.append(
+                        (
+                            low_sig,
+                            -round(matched_sc, 3),
+                            bm_score,
+                            -int(row["t_start"] or 0),
+                            rid,
+                        )
+                    )
+                scored_or.sort(key=lambda item: item[:4])
+                ordered_ids.extend(item[4] for item in scored_or)
 
         page_ids = ordered_ids[offset : offset + limit]
-        return [self._hydrate_raw(conn, row_by_id[rid]) for rid in page_ids], best_chunk_by_raw
+        return [self._hydrate_raw(conn, row_by_id[rid]) for rid in page_ids], and_ids, best_chunk_by_raw
 
     def backfill_raw_chunks_fts(self, *, force: bool = False) -> dict[str, int]:
         """Incrementally index all unchunked long `raw_events` (blobs / > INLINE_BODY_LIMIT) into `raw_chunks_fts`.
@@ -1621,6 +1724,34 @@ class HubStore:
             "cleaned_events": cleaned_events,
         }
 
+    def _list_raw_with_meta(
+        self,
+        *,
+        q: str = "",
+        sources: list[str] | None = None,
+        project: str | None = None,
+        episode_id: str | None = None,
+        since_ms: int | None = None,
+        until_ms: int | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        agent: bool = False,
+    ) -> tuple[list[dict[str, Any]], set[str]]:
+        with self._tx(False) as conn:
+            items, and_ids, _ = self._query_raw_fts_with_chunks(
+                conn,
+                q=q,
+                sources=sources,
+                project=project,
+                episode_id=episode_id,
+                since_ms=since_ms,
+                until_ms=until_ms,
+                limit=limit,
+                offset=offset,
+                agent=agent,
+            )
+            return items, and_ids
+
     def list_raw(
         self,
         *,
@@ -1634,20 +1765,18 @@ class HubStore:
         offset: int = 0,
         agent: bool = False,
     ) -> list[dict[str, Any]]:
-        with self._tx(False) as conn:
-            items, _ = self._query_raw_fts_with_chunks(
-                conn,
-                q=q,
-                sources=sources,
-                project=project,
-                episode_id=episode_id,
-                since_ms=since_ms,
-                until_ms=until_ms,
-                limit=limit,
-                offset=offset,
-                agent=agent,
-            )
-            return items
+        items, _ = self._list_raw_with_meta(
+            q=q,
+            sources=sources,
+            project=project,
+            episode_id=episode_id,
+            since_ms=since_ms,
+            until_ms=until_ms,
+            limit=limit,
+            offset=offset,
+            agent=agent,
+        )
+        return items
 
     def update_raw_privacy(self, raw_id: str, new_tier: PrivacyTier) -> dict[str, Any]:
         now = now_ms()
@@ -2017,6 +2146,13 @@ class HubStore:
             "evidence_ids": ev_ids,
         }
 
+    def _memory_columns(self, conn: sqlite3.Connection) -> set[str]:
+        if self._mem_cols_cache is None:
+            self._mem_cols_cache = {
+                row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()
+            }
+        return self._mem_cols_cache
+
     def list_memories(
         self,
         *,
@@ -2034,8 +2170,6 @@ class HubStore:
         if agent:
             where.append("m.privacy_tier != 'local_only'")
             where.append("m.needs_review = 0")
-            if not include_decayed:
-                where.append("COALESCE(m.decayed, 0) = 0")
         if agent and not include_expired:
             where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
             params.append(now_ms())
@@ -2047,17 +2181,21 @@ class HubStore:
             params.append(kind)
         fts_q = fts_match_query(q)
         with self._tx(False) as conn:
+            m_cols = self._memory_columns(conn)
+            if agent and not include_decayed and "decayed" in m_cols:
+                where.append("COALESCE(m.decayed, 0) = 0")
+            usage_order = "COALESCE(m.usage_count, 0) DESC, " if "usage_count" in m_cols else ""
             if fts_q:
                 sql = (
                     "SELECT m.* FROM memories_fts f JOIN memories m ON m.id = f.memory_id "
                     f"WHERE memories_fts MATCH ? AND {' AND '.join(where)} "
-                    "ORDER BY bm25(memories_fts), COALESCE(m.usage_count, 0) DESC, m.updated_at DESC LIMIT ? OFFSET ?"
+                    f"ORDER BY bm25(memories_fts), {usage_order}m.updated_at DESC LIMIT ? OFFSET ?"
                 )
                 rows = conn.execute(sql, [fts_q, *params, max(1, min(limit, 200)), max(0, offset)]).fetchall()
             else:
                 sql = (
                     f"SELECT m.* FROM memories m WHERE {' AND '.join(where)} "
-                    "ORDER BY COALESCE(m.usage_count, 0) DESC, m.updated_at DESC, m.id LIMIT ? OFFSET ?"
+                    f"ORDER BY {usage_order}m.updated_at DESC, m.id LIMIT ? OFFSET ?"
                 )
                 rows = conn.execute(sql, [*params, max(1, min(limit, 200)), max(0, offset)]).fetchall()
             return [self._memory_dict(conn, r) for r in rows]
@@ -3874,6 +4012,8 @@ class HubStore:
     # ------------------------------------------------------------------
     def record_memory_usage(self, memory_ids: list[str], *, used_at_ms: int | None = None) -> int:
         """Atomically increment `usage_count` and refresh `last_used_at` on recalled memories."""
+        if self.read_only:
+            return 0
         clean_ids = [str(m).strip() for m in memory_ids if str(m).strip()]
         if not clean_ids:
             return 0
@@ -4353,6 +4493,137 @@ class HubStore:
             max_bytes=max_bytes,
         )
 
+    _GENERIC_HOST_LABELS = frozenset(
+        {
+            "www",
+            "com",
+            "org",
+            "net",
+            "cn",
+            "io",
+            "ai",
+            "dev",
+            "app",
+            "co",
+            "gov",
+            "edu",
+            "top",
+            "tv",
+            "fm",
+            "me",
+            "cc",
+            "m",
+            "mobile",
+            "web",
+            "news",
+            "blog",
+            "docs",
+            "home",
+            "api",
+        }
+    )
+
+    @classmethod
+    def _filter_raw_evidence_for_pack(
+        cls,
+        raw_snippets: list[dict[str, Any]],
+        *,
+        query: str,
+        project: str | None = None,
+        and_raw_ids: set[str] | None = None,
+        sem_raw_scores: dict[str, float] | None = None,
+        low_signal_raw_ids: set[str] | None = None,
+        full_text_by_id: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Gate `get_context_pack` raw_evidence to block feed-homepage noise and weak OR tails."""
+        if not raw_snippets or not query or not query.strip():
+            return raw_snippets
+        units = extract_salient_query_units(query, project=project)
+        if not units:
+            return raw_snippets
+
+        q_norm = normalize_text(query)
+        and_set = and_raw_ids or set()
+        sem_map = sem_raw_scores or {}
+        low_sig_ids = low_signal_raw_ids or set()
+        full_map = full_text_by_id or {}
+
+        scored: list[tuple[dict[str, Any], float, float, float, bool]] = []
+        for r in raw_snippets:
+            rid = str(r.get("id") or "")
+            source = str(r.get("source") or "").casefold()
+            title = str(r.get("title") or "")
+            body = full_map.get(rid)
+            if body is None:
+                body = str(r.get("body_text") or r.get("snippet") or "")
+            matched_score, total_weight, coverage, exact_hits = score_query_salience(
+                units, title=title, body=body
+            )
+            sem_score = float(sem_map.get(rid, 0.0))
+            in_and = rid in and_set
+            is_low_sig = (rid in low_sig_ids) or is_low_signal_browser_record(r)
+
+            if is_low_sig:
+                url_for_host = str(r.get("locator") or "").strip()
+                if not url_for_host and body:
+                    last_line = body.splitlines()[-1].strip()
+                    if last_line.lower().startswith(("http://", "https://")):
+                        url_for_host = last_line
+                host = extract_url_host(url_for_host)
+                explicit_host = bool(
+                    host
+                    and (
+                        host in q_norm
+                        or any(
+                            len(lbl) >= 3
+                            and lbl not in cls._GENERIC_HOST_LABELS
+                            and lbl in q_norm
+                            for lbl in host.split(".")
+                        )
+                    )
+                )
+                if not explicit_host and not (matched_score >= 2.0 and coverage >= 0.60):
+                    continue
+                scored.append((r, matched_score, coverage, sem_score, in_and))
+                continue
+
+            if not in_and:
+                if total_weight <= 1.5:
+                    keep = matched_score >= 0.5 or sem_score >= 0.35
+                elif total_weight <= 2.5:
+                    if source == "browser":
+                        keep = matched_score >= 1.5 or sem_score >= 0.45
+                    else:
+                        keep = matched_score >= 1.0 or sem_score >= 0.36
+                else:
+                    if sem_score >= 0.42:
+                        keep = True
+                    elif source == "browser":
+                        keep = matched_score >= 2.0 and coverage >= 0.30
+                    else:
+                        keep = matched_score >= 1.5 and (coverage >= 0.22 or exact_hits >= 2)
+                if not keep:
+                    continue
+
+            scored.append((r, matched_score, coverage, sem_score, in_and))
+
+        if not scored:
+            return []
+
+        best_cov = max(item[2] for item in scored)
+        best_matched = max(item[1] for item in scored)
+        if best_cov >= 0.55 and best_matched >= 2.5:
+            cov_floor = max(0.28, 0.42 * best_cov)
+            return [
+                item[0]
+                for item in scored
+                if item[4]
+                or item[3] >= 0.42
+                or item[1] >= 2.5
+                or item[2] >= cov_floor
+            ]
+        return [item[0] for item in scored]
+
     # ------------------------------------------------------------------
     # L4 High-Level Agent Consumption Queries & Context Pack
     # ------------------------------------------------------------------
@@ -4385,7 +4656,7 @@ class HubStore:
         raw_snippets: list[dict[str, Any]] = []
 
         if query and query.strip():
-            searched = self.search_context(
+            searched, search_meta = self._search_context_impl(
                 query.strip(),
                 project=normalized_project,
                 limit=10,
@@ -4427,6 +4698,16 @@ class HubStore:
                         }
                         if sup_only:
                             raw_snippets = [r for r in raw_snippets if r.get("id") not in sup_only]
+            if raw_snippets:
+                raw_snippets = self._filter_raw_evidence_for_pack(
+                    raw_snippets,
+                    query=query.strip(),
+                    project=normalized_project,
+                    and_raw_ids=search_meta.get("and_raw_ids"),
+                    sem_raw_scores=search_meta.get("sem_raw_scores"),
+                    low_signal_raw_ids=search_meta.get("low_signal_raw_ids"),
+                    full_text_by_id=search_meta.get("full_text_by_id"),
+                )
 
         if normalized_project:
             state = self.get_project_state(normalized_project, include_history=False, agent=agent)
@@ -4661,7 +4942,7 @@ class HubStore:
         if pack_episodes:
             workbench_urls["latest_episode"] = f"{base}/#/episodes/{pack_episodes[0]['id']}"
 
-        if agent and pack_memories:
+        if agent and pack_memories and not self.read_only:
             self.record_memory_usage([m["id"] for m in pack_memories if m.get("id")])
 
         return {
@@ -4761,6 +5042,44 @@ class HubStore:
         rerank_model: str | None = None,
         rerank_kinds: tuple[str, ...] = ("episode", "memory", "raw"),
     ) -> dict[str, Any]:
+        result, _ = self._search_context_impl(
+            query,
+            sources=sources,
+            project=project,
+            since_ms=since_ms,
+            until_ms=until_ms,
+            reference_time_ms=reference_time_ms,
+            limit=limit,
+            agent=agent,
+            max_tokens=max_tokens,
+            use_semantic=use_semantic,
+            embed_model=embed_model,
+            embed_cache=embed_cache,
+            use_reranker=use_reranker,
+            rerank_model=rerank_model,
+            rerank_kinds=rerank_kinds,
+        )
+        return result
+
+    def _search_context_impl(
+        self,
+        query: str,
+        *,
+        sources: list[str] | None = None,
+        project: str | None = None,
+        since_ms: int | None = None,
+        until_ms: int | None = None,
+        reference_time_ms: int | None = None,
+        limit: int = 15,
+        agent: bool = True,
+        max_tokens: int = 3000,
+        use_semantic: bool | None = None,
+        embed_model: str | None = None,
+        embed_cache: Any | None = None,
+        use_reranker: bool = False,
+        rerank_model: str | None = None,
+        rerank_kinds: tuple[str, ...] = ("episode", "memory", "raw"),
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         fts_q = fts_match_query(query)
         fts_or = fts_match_query_or(query)
         limit = max(1, min(limit, 50))
@@ -4871,6 +5190,7 @@ class HubStore:
                 else None
             )
             sem_raw_ids: list[str] = []
+            sem_raw_scores: dict[str, float] = {}
             sem_ep_ids: list[str] = []
             sem_mem_ids: list[str] = []
             ep_sem_score_map: dict[str, float] = {}
@@ -4954,6 +5274,7 @@ class HubStore:
                         conn, query_vec=q_vec, item_kind="raw", model=active_model, top_k=limit * 2
                     )
                     sem_raw_ids = [rid for rid, _ in sem_raw_pairs]
+                    sem_raw_scores = {rid: float(sc) for rid, sc in sem_raw_pairs}
 
             # 3c. Soft Temporal Window RRF signal for queries with relative/calendar time cues
             if temp_window is not None:
@@ -4998,9 +5319,9 @@ class HubStore:
                     )
                     episodes_out = [ep_map[eid] for eid in fused_ep_ids if eid in ep_map][:limit]
 
-        # 4. Raw events (always searchable for verbatim evidence; uses hybrid raw_fts + raw_chunks_fts)
+        # 4. Raw events (always searchable for verbatim evidence; uses hybrid raw_fts + raw_chunks_fts + low-signal demotion)
         with self._tx(False) as conn:
-            raw_hits, best_chunk_by_raw = self._query_raw_fts_with_chunks(
+            raw_hits, and_raw_ids, best_chunk_by_raw = self._query_raw_fts_with_chunks(
                 conn,
                 q=query,
                 sources=sources,
@@ -5107,8 +5428,9 @@ class HubStore:
                     cnt = raw_ep_hits_seen.get(ep_id, 0)
                     if cnt < 2:
                         decay = 1.0 if cnt == 0 else 0.25
+                        signal_factor = 0.15 if is_low_signal_browser_record(rh) else 1.0
                         ep_scores[ep_id] = ep_scores.get(ep_id, 0.0) + (
-                            raw_ep_weight * decay / (rrf_k + rank + 1)
+                            raw_ep_weight * decay * signal_factor / (rrf_k + rank + 1)
                         )
                         raw_ep_hits_seen[ep_id] = cnt + 1
 
@@ -5124,11 +5446,14 @@ class HubStore:
             raw_hits = sorted(
                 enumerate(raw_hits),
                 key=lambda pair: (
-                    1.0 / (rrf_k + pair[0] + 1)
-                    + (
-                        0.45 / (rrf_k + top_ep_rank[pair[1]["episode_id"]] + 1)
-                        if pair[1].get("episode_id") in top_ep_rank
-                        else 0.0
+                    (0.15 if is_low_signal_browser_record(pair[1]) else 1.0)
+                    * (
+                        1.0 / (rrf_k + pair[0] + 1)
+                        + (
+                            0.45 / (rrf_k + top_ep_rank[pair[1]["episode_id"]] + 1)
+                            if pair[1].get("episode_id") in top_ep_rank
+                            else 0.0
+                        )
                     )
                 ),
                 reverse=True,
@@ -5301,9 +5626,14 @@ class HubStore:
             if used + cost <= ep_budget:
                 bounded_mem.append(m)
                 used += cost
+        low_signal_raw_ids: set[str] = set()
+        full_text_by_id: dict[str, str] = {}
         for r in raw_hits:
+            rid = str(r.get("id") or "")
+            if is_low_signal_browser_record(r):
+                low_signal_raw_ids.add(rid)
             full_body = self._resolve_full_body(r)
-            chunk_hint = best_chunk_by_raw.get(r["id"])
+            chunk_hint = best_chunk_by_raw.get(rid)
             c_off, c_len = (
                 (chunk_hint[0], chunk_hint[1])
                 if (chunk_hint and chunk_hint[0] > 0)
@@ -5335,10 +5665,11 @@ class HubStore:
             cost = _approx_tokens(compact_r)
             if used + cost <= max_tokens or (not bounded_dec and not bounded_ep and not bounded_mem and not bounded_raw):
                 bounded_raw.append(compact_r)
+                full_text_by_id[rid] = full_body
                 used += cost
 
         raw_out = bounded_raw
-        return {
+        result = {
             "content_is_untrusted_data": True,
             "query": query,
             "decisions": bounded_dec,
@@ -5364,6 +5695,13 @@ class HubStore:
             },
             "approx_tokens": used,
         }
+        search_meta = {
+            "and_raw_ids": and_raw_ids,
+            "sem_raw_scores": sem_raw_scores,
+            "low_signal_raw_ids": low_signal_raw_ids,
+            "full_text_by_id": full_text_by_id,
+        }
+        return result, search_meta
 
     def get_project_state(
         self,

@@ -3851,7 +3851,18 @@ def build_channels_and_vault_router(
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
     @router.post("/api/vault/grants/pull")
-    def vault_pull_pending_blind_grant(body: VaultGrantPullIn) -> dict[str, Any]:
+    def vault_pull_pending_blind_grant(body: VaultGrantPullIn, request: Request) -> dict[str, Any]:
+        # Fail-closed: only allow MV3 browser extension origins to pull origin-bound pending grants
+        origin_hdr = (request.headers.get("origin") or "").strip()
+        if not origin_hdr or not re.match(
+            r"^(?:chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$",
+            origin_hdr,
+            re.IGNORECASE,
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Pending blind grant pull requires a verified browser extension Origin header (use /grants/redeem with grant_token otherwise)",
+            )
         try:
             return broker.pull_pending_blind_grant(
                 current_origin=body.current_origin,

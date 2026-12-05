@@ -49,6 +49,43 @@ def default_workbench_url() -> str:
 def _redact_expanded_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Redact structural secrets & PII spans from agent-facing `expand_evidence` payloads."""
     tags: list[str] = []
+    _text_keys = (
+        "body_text",
+        "text",
+        "snippet",
+        "title",
+        "summary",
+        "overview",
+        "quote",
+        "statement",
+        "body",
+        "url",
+        "url_norm",
+        "locator",
+        "window_title",
+    )
+    _nested_keys = (
+        "record",
+        "full_content",
+        "content",
+        "excerpts",
+        "provenance",
+        "context",
+        "evidence",
+        "events",
+        "turns",
+        "exchange_window",
+        "context_window",
+    )
+
+    def _redact_str(val: str) -> str:
+        redacted, matched = redact_sensitive_text(val)
+        if matched:
+            for tag in matched:
+                if tag not in tags:
+                    tags.append(tag)
+            return redacted
+        return val
 
     def _clean_fields(obj: Any) -> None:
         if isinstance(obj, list):
@@ -57,16 +94,16 @@ def _redact_expanded_payload(payload: dict[str, Any]) -> dict[str, Any]:
             return
         if not isinstance(obj, dict):
             return
-        for key in ("body_text", "text", "snippet", "title", "summary"):
+        for key in _text_keys:
             val = obj.get(key)
             if isinstance(val, str) and val:
-                redacted, matched = redact_sensitive_text(val)
-                if matched:
-                    obj[key] = redacted
-                    for tag in matched:
-                        if tag not in tags:
-                            tags.append(tag)
-        for nested_key in ("record", "full_content", "evidence", "events", "exchange_window", "context_window"):
+                obj[key] = _redact_str(val)
+        anchors_val = obj.get("anchors")
+        if isinstance(anchors_val, list):
+            obj["anchors"] = [
+                _redact_str(a) if isinstance(a, str) and a else a for a in anchors_val
+            ]
+        for nested_key in _nested_keys:
             if nested_key in obj:
                 _clean_fields(obj[nested_key])
 

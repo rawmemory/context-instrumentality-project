@@ -368,9 +368,10 @@ def extract_query_centered_snippet(
 class BlobStore:
     """Content-addressed UTF-8 text blob store under `<data_dir>/blobs/`."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, create: bool = True):
         self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if create:
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def _path_for(self, digest: str) -> Path:
         if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):

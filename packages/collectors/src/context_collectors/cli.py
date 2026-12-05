@@ -64,7 +64,7 @@ ALL_COLLECTOR_CHOICES = ("all", *SINGLE_COLLECTOR_NAMES)
 
 
 def _parse_collector_selection(selected: str) -> list[str]:
-    """Parse `'all'`, a single collector name, or a comma-separated list like `'browser,clipcontext,window'`."""
+    """Parse `'all'`, a single collector name, or a comma-separated list like `'ai_chat,browser,clipcontext,window'`."""
     raw = [tok.strip() for tok in str(selected or "all").split(",") if tok.strip()]
     if not raw or "all" in raw:
         return list(SINGLE_COLLECTOR_NAMES)
@@ -149,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     doc_p.add_argument(
         "--collector",
         default="all",
-        help="Collector name, comma-separated list (e.g. browser,clipcontext,window), or 'all'",
+        help="Collector name, comma-separated list (e.g. ai_chat,browser,clipcontext,window), or 'all'",
     )
     doc_p.add_argument(
         "--since-days",
@@ -168,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
     sync_p.add_argument(
         "--collector",
         default="all",
-        help="Collector name, comma-separated list (e.g. browser,clipcontext,window), or 'all'",
+        help="Collector name, comma-separated list (e.g. ai_chat,browser,clipcontext,window), or 'all'",
     )
     sync_p.add_argument("--asr-mode", default="auto", choices=("auto", "sensevoice", "existing_only"))
     sync_p.add_argument(
@@ -188,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
     watch_p.add_argument(
         "--collector",
         default="all",
-        help="Collector name, comma-separated list (e.g. browser,clipcontext,window), or 'all'",
+        help="Collector name, comma-separated list (e.g. ai_chat,browser,clipcontext,window), or 'all'",
     )
     watch_p.add_argument("--asr-mode", default="auto", choices=("auto", "sensevoice", "existing_only"))
     watch_p.add_argument("--interval", type=float, default=30.0, help="Polling interval in seconds")
