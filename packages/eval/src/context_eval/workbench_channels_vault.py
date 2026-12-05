@@ -685,21 +685,31 @@ def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None)
         active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         active_conn.row_factory = sqlite3.Row
     try:
+        conn_agg: dict[str, list[int]] = {}
         for r in active_conn.execute(
-            """SELECT kind, COUNT(*) AS cnt
-               FROM raw_events WHERE deleted = 0 AND source = 'browser'
-               GROUP BY kind"""
+            """SELECT kind, connector, COUNT(*) AS cnt, MAX(t_start) AS last_ts
+               FROM raw_events
+               WHERE deleted = 0 AND source = 'browser'
+               GROUP BY kind, connector"""
         ).fetchall():
-            out["by_kind"][str(r["kind"])] = int(r["cnt"])
-        for r in active_conn.execute(
-            """SELECT connector, COUNT(*) AS cnt, MAX(t_start) AS last_ts
-               FROM raw_events WHERE deleted = 0 AND source = 'browser'
-               GROUP BY connector ORDER BY cnt DESC"""
-        ).fetchall():
-            conn_name = str(r["connector"])
+            k = str(r["kind"] or "")
+            c = int(r["cnt"] or 0)
+            ts = int(r["last_ts"] or 0)
+            out["by_kind"][k] = out["by_kind"].get(k, 0) + c
+            conn_name = str(r["connector"] or "")
+            prev = conn_agg.get(conn_name)
+            if prev is None:
+                conn_agg[conn_name] = [c, ts]
+            else:
+                prev[0] += c
+                if ts > prev[1]:
+                    prev[1] = ts
+        for conn_name, (cnt_val, last_ts) in sorted(
+            conn_agg.items(), key=lambda kv: (-kv[1][0], kv[0])
+        ):
             out["by_connector"][conn_name] = {
-                "count": int(r["cnt"]),
-                "last_t_start": int(r["last_ts"] or 0),
+                "count": cnt_val,
+                "last_t_start": last_ts,
             }
             if conn_name == "browser-mv3":
                 out["mv3_connected"] = True
@@ -1677,6 +1687,10 @@ def build_channels_and_vault_router(
             "CREATE INDEX IF NOT EXISTS idx_raw_active_feed_kind_time "
             f"ON raw_events(t_start DESC, kind) WHERE deleted = 0 AND kind IN {_CONNECTOR_FEED_KINDS_SQL}"
         )
+        idx_conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_active_browser_breakdown "
+            "ON raw_events(source, kind, connector, t_start) WHERE deleted = 0 AND source = 'browser'"
+        )
     _schedule_background_cache_warmup(root, allowlist_path)
 
     # In-memory-only unlock state; NEVER persisted to disk.
@@ -1730,6 +1744,7 @@ def build_channels_and_vault_router(
         "ts": 0.0,
         "gen": 0,
         "refreshing": False,
+        "workbench_url": None,
         "data": None,
     }
     proc_topo_cache: dict[str, Any] = {
@@ -1892,11 +1907,15 @@ def build_channels_and_vault_router(
 
     def _refresh_agents_status_bg(start_gen: int) -> None:
         try:
-            fresh = _call_compat(get_agents_connect_status, root, store=store)
+            default_url = "http://127.0.0.1:8765"
+            fresh = _call_compat(
+                get_agents_connect_status, root, workbench_url=default_url, store=store
+            )
             if isinstance(fresh, dict):
                 with agents_status_cache["lock"]:
                     if int(agents_status_cache["gen"]) == start_gen:
                         agents_status_cache["data"] = fresh
+                        agents_status_cache["workbench_url"] = default_url
                         agents_status_cache["ts"] = time.monotonic()
         except Exception:
             pass
@@ -1904,15 +1923,27 @@ def build_channels_and_vault_router(
             with agents_status_cache["lock"]:
                 agents_status_cache["refreshing"] = False
 
-    def _get_agents_status_cached(*, non_blocking: bool = False) -> dict[str, Any] | None:
+    def _get_agents_status_cached(
+        *,
+        non_blocking: bool = False,
+        workbench_url: str | None = None,
+        refresh: bool = False,
+    ) -> dict[str, Any] | None:
         now_t = time.monotonic()
+        target_url = workbench_url or "http://127.0.0.1:8765"
         with agents_status_cache["lock"]:
             cached = agents_status_cache["data"]
+            cached_url = agents_status_cache.get("workbench_url")
             age = now_t - float(agents_status_cache["ts"])
-            if cached is not None and age < 30.0:
+            if (
+                not refresh
+                and cached is not None
+                and age < 30.0
+                and (workbench_url is None or cached_url == target_url)
+            ):
                 return cached
             start_gen = int(agents_status_cache["gen"])
-            if non_blocking:
+            if non_blocking and not refresh:
                 if not agents_status_cache["refreshing"]:
                     agents_status_cache["refreshing"] = True
                     threading.Thread(
@@ -1922,16 +1953,24 @@ def build_channels_and_vault_router(
                         daemon=True,
                     ).start()
                 return cached
-            if agents_status_cache["refreshing"] and cached is not None:
+            if not refresh and agents_status_cache["refreshing"] and cached is not None and (
+                workbench_url is None or cached_url == target_url
+            ):
                 return cached
             agents_status_cache["refreshing"] = True
 
         try:
-            fresh = _call_compat(get_agents_connect_status, root, store=store)
+            fresh = _call_compat(
+                get_agents_connect_status,
+                root,
+                workbench_url=target_url,
+                store=store,
+            )
             if isinstance(fresh, dict):
                 with agents_status_cache["lock"]:
                     if int(agents_status_cache["gen"]) == start_gen:
                         agents_status_cache["data"] = fresh
+                        agents_status_cache["workbench_url"] = target_url
                         agents_status_cache["ts"] = time.monotonic()
                     return fresh
         except Exception:
@@ -6611,11 +6650,19 @@ def build_channels_and_vault_router(
         return fn(*args, **filtered)
 
     @router.get("/api/agents/status")
-    def agents_status(request: Request) -> dict[str, Any]:
+    def agents_status(request: Request, refresh: bool = False) -> dict[str, Any]:
+        wb_url = _resolve_workbench_url(request)
+        cached = _get_agents_status_cached(
+            non_blocking=False,
+            workbench_url=wb_url,
+            refresh=refresh,
+        )
+        if isinstance(cached, dict):
+            return cached
         return _call_compat(
             get_agents_connect_status,
             root,
-            workbench_url=_resolve_workbench_url(request),
+            workbench_url=wb_url,
             store=store,
         )
 

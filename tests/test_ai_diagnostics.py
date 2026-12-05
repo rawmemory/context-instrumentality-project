@@ -1032,6 +1032,116 @@ def test_debug_query_single_search_returns_pack_superseded_and_raw_hits(
     assert any(h["id"] == ev_id for h in data["raw_search_hits"])
 
 
+def test_agent_visibility_grouped_query_and_status_cache_and_browser_covering_index(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+
+    from context_eval import workbench_channels_vault as wcv
+    from context_eval.agent_connect import build_agent_visibility_snapshot
+    from context_hub.models import RawEventIn, now_ms
+
+    hub_dir = tmp_path / "hub_vis_and_browser_idx"
+    store = HubStore(hub_dir)
+    base_t = now_ms() - 60_000
+    events = [
+        RawEventIn(
+            source="browser",
+            kind="page_visit",
+            t_start=base_t + 1000,
+            t_end=base_t + 1000,
+            actor="self",
+            privacy={"tier": "shareable"},
+            content={"title": "Docs", "text": "Docs page"},
+            provenance={"connector": "browser-history", "source_id": "b1"},
+        ),
+        RawEventIn(
+            source="browser",
+            kind="clip_selection",
+            t_start=base_t + 2000,
+            t_end=base_t + 2000,
+            actor="self",
+            privacy={"tier": "local_only"},
+            content={"title": "Clip", "text": "Clipped text"},
+            provenance={"connector": "browser-mv3", "source_id": "b2"},
+        ),
+        RawEventIn(
+            source="notes.markdown",
+            kind="note",
+            t_start=base_t + 3000,
+            t_end=base_t + 3000,
+            actor="self",
+            privacy={"tier": "shareable"},
+            content={"title": "Note A", "text": "Connector shareable"},
+            provenance={"connector": "notes-plugin", "source_id": "n1"},
+        ),
+        RawEventIn(
+            source="chat.demo",
+            kind="message",
+            t_start=base_t + 4000,
+            t_end=base_t + 4000,
+            actor="peer",
+            privacy={"tier": "local_only"},
+            content={"title": "DM", "text": "Connector local"},
+            provenance={"connector": "demo-chat", "source_id": "c1"},
+        ),
+    ]
+    for ev in events:
+        store.ingest_event(ev, write_l0=False)
+
+    # 1. Single grouped query produces exact shareable/local & connector counts
+    vis = build_agent_visibility_snapshot(hub_dir)
+    assert vis["raw_shareable"] == 2
+    assert vis["raw_local_only"] == 2
+    assert vis["connector_shareable"] == 1
+    assert vis["connector_local_only"] == 1
+
+    # 2. Browser covering index exists & eliminates temp B-tree sort in _browser_breakdown()
+    create_workbench_app(hub_dir)
+    conn = sqlite3.connect(f"file:{hub_dir / 'hub.sqlite3'}?mode=ro", uri=True)
+    try:
+        plan = " ".join(
+            str(r[3])
+            for r in conn.execute(
+                """EXPLAIN QUERY PLAN
+                   SELECT kind, connector, COUNT(*) AS cnt, MAX(t_start) AS last_ts
+                   FROM raw_events
+                   WHERE deleted = 0 AND source = 'browser'
+                   GROUP BY kind, connector"""
+            ).fetchall()
+        )
+        assert "idx_raw_active_browser_breakdown" in plan
+        assert "COVERING INDEX" in plan
+    finally:
+        conn.close()
+
+    bk = wcv._browser_breakdown(hub_dir / "hub.sqlite3")
+    assert bk["by_kind"] == {"page_visit": 1, "clip_selection": 1}
+    assert bk["by_connector"]["browser-mv3"]["count"] == 1
+    assert bk["by_connector"]["browser-history"]["count"] == 1
+    assert bk["mv3_connected"] is True
+
+    # 3. /api/agents/status reuses cache on repeat calls and bypasses on refresh=true
+    calls = 0
+    orig_status = wcv.get_agents_connect_status
+
+    def _counting_status(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_status(*args, **kwargs)
+
+    monkeypatch.setattr(wcv, "get_agents_connect_status", _counting_status)
+    client = TestClient(create_workbench_app(hub_dir))
+    r1 = client.get("/api/agents/status")
+    r2 = client.get("/api/agents/status")
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert calls == 1
+    r3 = client.get("/api/agents/status?refresh=true")
+    assert r3.status_code == 200
+    assert calls == 2
+
+
+
 
 
 

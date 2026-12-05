@@ -935,26 +935,26 @@ def build_agent_visibility_snapshot(data_dir: Path) -> dict[str, Any]:
                 "SELECT COUNT(*) FROM memories WHERE deleted=0 AND (privacy_tier = 'local_only' OR needs_review=1)"
             ).fetchone()[0]
         )
-        snap["raw_shareable"] = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM raw_events WHERE deleted=0 AND privacy_tier != 'local_only'"
-            ).fetchone()[0]
+        core_sources = frozenset(
+            {"browser", "clipboard", "window", "ai_chat", "audio", "vault", "notes.manual"}
         )
-        snap["raw_local_only"] = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM raw_events WHERE deleted=0 AND privacy_tier = 'local_only'"
-            ).fetchone()[0]
-        )
-        snap["connector_shareable"] = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM raw_events WHERE deleted=0 AND source NOT IN ('browser','clipboard','window','ai_chat','audio','vault','notes.manual') AND privacy_tier != 'local_only'"
-            ).fetchone()[0]
-        )
-        snap["connector_local_only"] = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM raw_events WHERE deleted=0 AND source NOT IN ('browser','clipboard','window','ai_chat','audio','vault','notes.manual') AND privacy_tier = 'local_only'"
-            ).fetchone()[0]
-        )
+        for src_val, pt_val, cnt_val in conn.execute(
+            """SELECT source, privacy_tier, COUNT(*)
+               FROM raw_events
+               WHERE deleted=0
+               GROUP BY source, privacy_tier"""
+        ).fetchall():
+            cnt = int(cnt_val or 0)
+            is_local = str(pt_val or "") == "local_only"
+            if is_local:
+                snap["raw_local_only"] += cnt
+            else:
+                snap["raw_shareable"] += cnt
+            if str(src_val or "") not in core_sources:
+                if is_local:
+                    snap["connector_local_only"] += cnt
+                else:
+                    snap["connector_shareable"] += cnt
         snap["episodes_pending"] = int(
             conn.execute("SELECT COUNT(*) FROM episodes WHERE status='pending_curation'").fetchone()[0]
         )

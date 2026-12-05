@@ -390,13 +390,13 @@ function renderMemory() {
                       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;">
                           <span class="chip">${esc(evLabel)}</span>
-                          ${ev.title ? `<strong style="font-size:12px;">${esc(ev.title)}</strong>` : ""}
+                          ${ev.title ? `<strong style="font-size:12px;">${_mdInline(esc(ev.title))}</strong>` : ""}
                           ${ev.privacy_tier === "local_only" ? `<span class="chip amber">仅本机</span>` : ""}
                           ${ev.t_start ? `<span class="mono" style="font-size:10.5px;color:var(--muted);">${esc(fmtTimeShort(ev.t_start))}</span>` : ""}
                         </div>
                         ${evSrc ? `<button style="font-size:11px;color:var(--accent);flex:none;" data-action="jump-source" data-source="${esc(evSrc)}" data-event-id="${esc(ev.id || "")}">打开来源 →</button>` : ""}
                       </div>
-                      <div style="font-size:12px;color:var(--fg-2);line-height:1.55;">${esc(ev.snippet || ev.text || "")}</div>
+                      <div style="font-size:12px;color:var(--fg-2);line-height:1.55;">${_mdInline(esc(ev.snippet || ev.text || ""))}</div>
                     </div>`;
                   }).join("")}
                 </div>
@@ -455,10 +455,10 @@ function renderMemory() {
             <button class="pill sm solid" onclick="STATE.memShowCompose=!STATE.memShowCompose; STATE.memEditingId=null; renderMemory();">${STATE.memShowCompose ? "取消" : "+ 新建"}</button>
           </div>
           <input id="memSearchInput" type="text" style="width:100%;height:29px;font-size:12px;" value="${esc(STATE.memQuery || "")}" oninput="STATE.memQuery=this.value; renderMemory();" placeholder="搜索标题、内容、项目或标签…" />
-          <div class="sub-seg" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
-            <button class="${STATE.memPrivacy === "all" ? "on" : ""}" onclick="STATE.memPrivacy='all'; renderMemory();">全部 ${cntShareable + cntLocal}</button>
-            <button class="${STATE.memPrivacy === "shareable" ? "on" : ""}" onclick="STATE.memPrivacy='shareable'; renderMemory();">Agent 可用 ${cntShareable}</button>
-            <button class="${STATE.memPrivacy === "local_only" ? "on" : ""}" onclick="STATE.memPrivacy='local_only'; renderMemory();">仅本机 ${cntLocal}</button>
+          <div class="sub-seg" style="width:100%;display:flex;">
+            <button style="flex:1;" class="${STATE.memPrivacy === "all" ? "on" : ""}" onclick="STATE.memPrivacy='all'; renderMemory();">全部 ${cntShareable + cntLocal}</button>
+            <button style="flex:1.15;" class="${STATE.memPrivacy === "shareable" ? "on" : ""}" onclick="STATE.memPrivacy='shareable'; renderMemory();">已放行 ${cntShareable}</button>
+            <button style="flex:1;" class="${STATE.memPrivacy === "local_only" ? "on" : ""}" onclick="STATE.memPrivacy='local_only'; renderMemory();">仅本机 ${cntLocal}</button>
           </div>
           ${activeKinds.length ? `
             <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
@@ -642,17 +642,17 @@ function renderProfiles() {
     ${headHtml}
     <div class="prof-grid">
       ${profs.map(p => {
-        const ptrs = (p.status_pointers || []).map(sp => `<li><strong>${esc(sp.label)}</strong> — ${esc(sp.how_to_check)}</li>`).join("");
-        const notes = (p.tech_notes || []).map(n => `<li>${esc(n)}</li>`).join("");
+        const ptrs = (p.status_pointers || []).map(sp => `<li><strong>${esc(sp.label)}</strong> — ${_mdInline(esc(sp.how_to_check))}</li>`).join("");
+        const notes = (p.tech_notes || []).map(n => `<li>${_mdInline(esc(n))}</li>`).join("");
         return `<div class="prof-card">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-            <strong style="font-size:14px;">${esc(p.display_name)}</strong>
-            <span class="chip mono accent">${esc(p.project)}</span>
+            <strong style="font-size:14px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.display_name)}</strong>
+            <span class="chip mono accent" style="flex:none;">${esc(p.project)}</span>
           </div>
-          <div style="font-size:12.5px;color:var(--fg-2);margin-bottom:10px;">${esc(p.summary)}</div>
+          <div style="font-size:12.5px;color:var(--fg-2);margin-bottom:10px;">${_mdInline(esc(p.summary))}</div>
           <div class="pill-row">
-            ${(p.domains || []).map(d => `<span class="chip accent">${esc(d)}</span>`).join("")}
-            ${(p.repos || []).map(r => `<span class="chip mono">${esc(r)}</span>`).join("")}
+            ${(p.domains || []).map(d => `<span class="chip accent" title="${esc(d)}">${esc(d)}</span>`).join("")}
+            ${(p.repos || []).map(r => `<span class="chip mono" title="${esc(r)}">${esc(r)}</span>`).join("")}
           </div>
           ${ptrs ? `<div style="margin-top:12px;"><div class="pane-h">状态入口</div><ul class="pts">${ptrs}</ul></div>` : ""}
           ${notes ? `<div style="margin-top:12px;"><div class="pane-h">技术备忘</div><ul class="pts">${notes}</ul></div>` : ""}

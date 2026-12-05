@@ -946,11 +946,12 @@ async function reloadAll(announce) {
   try {
     const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
     const chUrl = announce ? "/api/channels/status?refresh=true" : "/api/channels/status";
+    const agUrl = announce ? "/api/agents/status?refresh=true" : "/api/agents/status";
     const pTl = loadTimeline();
     if (typeof loadFeedMemoryDiffs === "function") loadFeedMemoryDiffs(true);
     if (typeof loadDreamControlStatus === "function") loadDreamControlStatus(true);
     if (hasNativeActionBridge()) refreshNativeHostStatus();
-    const pAg = fetch("/api/agents/status").then(r => r.json()).then(ag => {
+    const pAg = fetch(agUrl).then(r => r.json()).then(ag => {
       STATE.agents = ag;
       if (STATE.tab === "agents") safeRender(renderAgents, "tab-agents");
       if (STATE.tab === "today") safeRender(renderToday, "tab-today");
