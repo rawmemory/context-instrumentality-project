@@ -229,6 +229,68 @@ _ZH_STOPWORDS = frozenset(
     }
 )
 
+_ZH_SINGLE_CHAR_STOPWORDS = frozenset(
+    {
+        "我",
+        "你",
+        "他",
+        "她",
+        "它",
+        "的",
+        "了",
+        "着",
+        "过",
+        "是",
+        "在",
+        "有",
+        "和",
+        "与",
+        "或",
+        "及",
+        "从",
+        "到",
+        "对",
+        "为",
+        "把",
+        "被",
+        "给",
+        "向",
+        "往",
+        "将",
+        "就",
+        "都",
+        "也",
+        "还",
+        "又",
+        "很",
+        "更",
+        "最",
+        "这",
+        "那",
+        "哪",
+        "吗",
+        "呢",
+        "啊",
+        "吧",
+        "呀",
+        "么",
+        "时",
+        "中",
+        "上",
+        "下",
+        "里",
+        "内",
+        "外",
+        "个",
+        "些",
+        "于",
+        "之",
+        "而",
+        "以",
+        "按",
+    }
+)
+
 
 def normalize_text(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold()
@@ -341,7 +403,10 @@ def _extract_query_clauses(raw_query: str) -> tuple[list[str], int]:
 
     cjk_runs = [m.group(0) for m in _CJK_RUN.finditer(norm)]
     for run in cjk_runs:
-        if run in _ZH_STOPWORDS and (chosen_latin or len(cjk_runs) > 1):
+        if (
+            run in _ZH_STOPWORDS
+            or (len(run) == 1 and run in _ZH_SINGLE_CHAR_STOPWORDS)
+        ) and (chosen_latin or len(cjk_runs) > 1):
             continue
         # Treat long Chinese natural-language sentences as multi-concept queries
         if len(run) >= 7:
@@ -357,7 +422,7 @@ def _extract_query_clauses(raw_query: str) -> tuple[list[str], int]:
             run_bigrams: list[str] = []
             for i in range(len(run) - 1):
                 bg = run[i : i + 2]
-                if len(run) >= 7 and bg in _ZH_STOPWORDS:
+                if len(run) >= 4 and bg in _ZH_STOPWORDS:
                     continue
                 run_bigrams.append(bg)
             if not run_bigrams:
@@ -368,7 +433,7 @@ def _extract_query_clauses(raw_query: str) -> tuple[list[str], int]:
                     seen_expr.add(expr)
                     clauses.append(expr)
 
-    return clauses[:24], concept_count
+    return clauses[:36], concept_count
 
 
 def fts_match_query(raw_query: str) -> str:

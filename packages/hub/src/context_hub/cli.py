@@ -145,6 +145,15 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="Print JSON summary of local Hub data and curation queue")
     sub.add_parser("seed-demo", help="Load a multi-channel synthetic demo dataset")
     sub.add_parser("rebuild", help="Rebuild L1 SQLite index & links from immutable L0 raw/ logs")
+    backfill_chunks = sub.add_parser(
+        "backfill-chunks",
+        help="Incrementally populate `raw_chunks_fts` for existing long/blob raw records",
+    )
+    backfill_chunks.add_argument(
+        "--force",
+        action="store_true",
+        help="Rebuild all `raw_chunks_fts` chunks from scratch",
+    )
     sub.add_parser(
         "reconcile-projects",
         help="Re-normalize project names across raw_events, episodes, decisions & memories using project_aliases.json",
@@ -228,6 +237,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(seed_demo_data(store), ensure_ascii=False, indent=2))
     elif args.command == "rebuild":
         print(json.dumps(store.rebuild_from_l0(), ensure_ascii=False, indent=2))
+    elif args.command == "backfill-chunks":
+        print(json.dumps(store.backfill_raw_chunks_fts(force=args.force), ensure_ascii=False, indent=2))
     elif args.command == "reconcile-projects":
         print(json.dumps(store.reconcile_projects(), ensure_ascii=False, indent=2))
     return 0
