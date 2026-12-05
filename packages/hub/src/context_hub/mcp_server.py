@@ -384,12 +384,26 @@ def build_mcp_server(
                 retract_decision_ids=retract_decision_ids,
                 allow_local_only=allow_local_only_curation,
             )
+        if act == "lifecycle":
+            return {
+                "content_is_untrusted_data": True,
+                "lifecycle": store.get_memory_lifecycle_summary(agent=not allow_local_only_curation),
+            }
+        if act == "promote_procedural":
+            if not memory_id:
+                return {"ok": False, "error": "`memory_id` is required for action='promote_procedural'"}
+            return store.promote_procedural_memory(
+                memory_id,
+                promote=True,
+                dry_run=False,
+                actor=curator_agent or "agent",
+            )
         return {
             "ok": False,
             "error": (
                 f"Unknown action: {act!r}. Supported: status, rules, queue, commit, "
                 "upsert_project_profile, upsert_user_profile, correct_decision, "
-                "delete_memory, retract_decision, finish_dream."
+                "delete_memory, retract_decision, finish_dream, lifecycle, promote_procedural."
             ),
         }
 

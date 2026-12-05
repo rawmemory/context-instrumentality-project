@@ -513,6 +513,14 @@ class HubStore:
             conn.execute("ALTER TABLE memories ADD COLUMN manual_edited INTEGER NOT NULL DEFAULT 0")
         if "decayed" not in m_cols:
             conn.execute("ALTER TABLE memories ADD COLUMN decayed INTEGER NOT NULL DEFAULT 0")
+        if "decay_reason" not in m_cols:
+            conn.execute("ALTER TABLE memories ADD COLUMN decay_reason TEXT NOT NULL DEFAULT ''")
+        if "decayed_at" not in m_cols:
+            conn.execute("ALTER TABLE memories ADD COLUMN decayed_at INTEGER")
+        if "procedural" not in m_cols:
+            conn.execute("ALTER TABLE memories ADD COLUMN procedural INTEGER NOT NULL DEFAULT 0")
+        if "procedural_promoted_at" not in m_cols:
+            conn.execute("ALTER TABLE memories ADD COLUMN procedural_promoted_at INTEGER")
         d_cols = {row[1] for row in conn.execute("PRAGMA table_info(decisions)").fetchall()}
         if "trust_level" not in d_cols:
             conn.execute("ALTER TABLE decisions ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'user_direct'")
@@ -2079,10 +2087,17 @@ class HubStore:
                 ).fetchall()
             ]
             mem_tier = strictest_tier(tiers)
-            conn.execute(
-                "UPDATE memories SET privacy_tier=?, updated_at=? WHERE id=?",
-                (mem_tier, now, mem_id),
-            )
+            m_cols = self._memory_columns(conn)
+            if mem_tier == "local_only" and "procedural" in m_cols:
+                conn.execute(
+                    "UPDATE memories SET privacy_tier=?, procedural=0, procedural_promoted_at=NULL, updated_at=? WHERE id=?",
+                    (mem_tier, now, mem_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE memories SET privacy_tier=?, updated_at=? WHERE id=?",
+                    (mem_tier, now, mem_id),
+                )
             if mem_tier == "local_only":
                 conn.execute("DELETE FROM entity_edges WHERE item_kind='memory' AND item_id=?", (mem_id,))
                 conn.execute("DELETE FROM semantic_vectors WHERE item_kind='memory' AND item_id=?", (mem_id,))
@@ -2283,6 +2298,10 @@ class HubStore:
             "last_used_at": row["last_used_at"] if "last_used_at" in keys else None,
             "manual_edited": bool(row["manual_edited"]) if "manual_edited" in keys else False,
             "decayed": bool(row["decayed"]) if "decayed" in keys else False,
+            "decay_reason": str(row["decay_reason"] or "") if "decay_reason" in keys else "",
+            "decayed_at": row["decayed_at"] if "decayed_at" in keys else None,
+            "procedural": bool(row["procedural"]) if "procedural" in keys else False,
+            "procedural_promoted_at": row["procedural_promoted_at"] if "procedural_promoted_at" in keys else None,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "evidence_ids": ev_ids,
@@ -2326,18 +2345,19 @@ class HubStore:
             m_cols = self._memory_columns(conn)
             if agent and not include_decayed and "decayed" in m_cols:
                 where.append("COALESCE(m.decayed, 0) = 0")
+            proc_order = "COALESCE(m.procedural, 0) DESC, " if "procedural" in m_cols else ""
             usage_order = "COALESCE(m.usage_count, 0) DESC, " if "usage_count" in m_cols else ""
             if fts_q:
                 sql = (
                     "SELECT m.* FROM memories_fts f JOIN memories m ON m.id = f.memory_id "
                     f"WHERE memories_fts MATCH ? AND {' AND '.join(where)} "
-                    f"ORDER BY bm25(memories_fts), {usage_order}m.updated_at DESC LIMIT ? OFFSET ?"
+                    f"ORDER BY bm25(memories_fts), {proc_order}{usage_order}m.updated_at DESC LIMIT ? OFFSET ?"
                 )
                 rows = conn.execute(sql, [fts_q, *params, max(1, min(limit, 200)), max(0, offset)]).fetchall()
             else:
                 sql = (
                     f"SELECT m.* FROM memories m WHERE {' AND '.join(where)} "
-                    f"ORDER BY {usage_order}m.updated_at DESC, m.id LIMIT ? OFFSET ?"
+                    f"ORDER BY {proc_order}{usage_order}m.updated_at DESC, m.id LIMIT ? OFFSET ?"
                 )
                 rows = conn.execute(sql, [*params, max(1, min(limit, 200)), max(0, offset)]).fetchall()
             return [self._memory_dict(conn, r) for r in rows]
@@ -2885,6 +2905,9 @@ class HubStore:
             where.append("(m.project = ? OR m.project IS NULL)")
             params.append(norm_proj)
         with self._tx(False) as conn:
+            m_cols = self._memory_columns(conn)
+            if agent and "decayed" in m_cols:
+                where.append("COALESCE(m.decayed, 0) = 0")
             try:
                 rows = conn.execute(
                     "SELECT m.* FROM memories_fts f JOIN memories m ON m.id = f.memory_id "
@@ -4190,6 +4213,7 @@ class HubStore:
         """Materialize `markdown/MEMORY.md` (<=200 lines) and `markdown/memories/*.md` views."""
         projects = self.list_projects(agent=False)
         user_profile = self.get_user_profile()
+        now = now_ms()
         with self._tx(False) as conn:
             active_decisions = [
                 self._decision_dict(conn, r)
@@ -4197,10 +4221,20 @@ class HubStore:
                     "SELECT * FROM decisions WHERE status='active' ORDER BY valid_at DESC LIMIT 60"
                 ).fetchall()
             ]
+            m_cols = self._memory_columns(conn)
+            mem_where = ["deleted=0", "needs_review=0"]
+            mem_params: list[Any] = []
+            if "decayed" in m_cols:
+                mem_where.append("COALESCE(decayed, 0) = 0")
+            if "expires_at" in m_cols:
+                mem_where.append("(expires_at IS NULL OR expires_at > ?)")
+                mem_params.append(now)
+            proc_order = "COALESCE(procedural, 0) DESC, " if "procedural" in m_cols else ""
             memories = [
                 self._memory_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM memories WHERE deleted=0 AND needs_review=0 ORDER BY updated_at DESC LIMIT 200"
+                    f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} ORDER BY {proc_order}updated_at DESC LIMIT 200",
+                    mem_params,
                 ).fetchall()
             ]
             pending_curation = conn.execute(
@@ -4212,7 +4246,7 @@ class HubStore:
             active_decisions=active_decisions,
             memories=memories,
             pending_curation=pending_curation,
-            generated_at_ms=now_ms(),
+            generated_at_ms=now,
             user_profile=user_profile,
         )
         written.insert(0, index_path)
@@ -4270,11 +4304,19 @@ class HubStore:
             pending_episodes = int(
                 conn.execute(f"SELECT COUNT(*) FROM episodes WHERE {ep_where}").fetchone()[0]
             )
+            m_cols = self._memory_columns(conn)
             mem_where = ["deleted=0", "needs_review=0"]
+            mem_params: list[Any] = []
             if agent:
                 mem_where.append("privacy_tier != 'local_only'")
+            if "decayed" in m_cols:
+                mem_where.append("COALESCE(decayed, 0) = 0")
+            if "expires_at" in m_cols:
+                mem_where.append("(expires_at IS NULL OR expires_at > ?)")
+                mem_params.append(now)
             mem_rows = conn.execute(
-                f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} ORDER BY updated_at DESC LIMIT 200"
+                f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} ORDER BY updated_at DESC LIMIT 200",
+                mem_params,
             ).fetchall()
             memories = [self._memory_dict(conn, r) for r in mem_rows]
 
@@ -4406,6 +4448,84 @@ class HubStore:
             return 0
         return updated
 
+    _PROCEDURAL_ELIGIBLE_KINDS = frozenset({"preference", "workflow", "manual", "procedure"})
+    _CONFLICT_NEG_RE = re.compile(
+        r"(不要|禁止|避免|严禁|绝不|勿用|弃用|停用|取消|不再|切忌|拒绝|改用|替代"
+        r"|\bnever\b|\bavoid\b|\bdo\s+not\b|\bdon'?t\b|\bforbid\b|\bprohibit\b"
+        r"|\bdisable\b|\bstop\s+using\b|\bno\s+longer\b|\binstead\s+of\b)",
+        re.IGNORECASE,
+    )
+    _CONFLICT_POS_RE = re.compile(
+        r"(必须|总是|优先|一律|坚持|开启|启用|使用|推荐|固定|默认"
+        r"|\balways\b|\bprefer\b|\bmust\b|\benable\b|\brequire\b|\bdefault\s+to\b|\buse\b)",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _utc_day_str(ts_ms: int) -> str:
+        dt = datetime.datetime.fromtimestamp(max(0, int(ts_ms)) / 1000.0, tz=datetime.UTC)
+        return dt.strftime("%Y-%m-%d")
+
+    @classmethod
+    def _text_polarity(cls, text: str) -> str:
+        s = (text or "").strip()
+        if not s:
+            return "neutral"
+        has_neg = bool(cls._CONFLICT_NEG_RE.search(s))
+        has_pos = bool(cls._CONFLICT_POS_RE.search(s))
+        if has_neg and not has_pos:
+            return "neg"
+        if has_pos and not has_neg:
+            return "pos"
+        if has_neg and has_pos:
+            return "mixed"
+        return "neutral"
+
+    def expire_ttl_memories(
+        self,
+        *,
+        now_ts_ms: int | None = None,
+        dry_run: bool = False,
+        include_local_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Transition overdue TTL (`expires_at <= now`) memories to decayed state while keeping L0 intact."""
+        now_val = now_ts_ms if now_ts_ms is not None else now_ms()
+        expired_items: list[dict[str, Any]] = []
+        with self._tx(not dry_run) as conn:
+            m_cols = self._memory_columns(conn)
+            if "expires_at" not in m_cols or "decayed" not in m_cols:
+                return []
+            where = [
+                "deleted = 0",
+                "COALESCE(decayed, 0) = 0",
+                "expires_at IS NOT NULL",
+                "expires_at <= ?",
+            ]
+            if not include_local_only:
+                where.append("privacy_tier != 'local_only'")
+            rows = conn.execute(
+                f"SELECT * FROM memories WHERE {' AND '.join(where)} ORDER BY expires_at ASC",
+                (now_val,),
+            ).fetchall()
+            has_reason = "decay_reason" in m_cols and "decayed_at" in m_cols
+            for r in rows:
+                item = self._memory_dict(conn, r)
+                expired_items.append(item)
+                if not dry_run:
+                    if has_reason:
+                        conn.execute(
+                            """UPDATE memories
+                               SET decayed = 1, decay_reason = 'ttl_expired', decayed_at = ?, updated_at = ?
+                               WHERE id = ?""",
+                            (now_val, now_val, r["id"]),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE memories SET decayed = 1, updated_at = ? WHERE id = ?",
+                            (now_val, r["id"]),
+                        )
+        return expired_items
+
     def decay_unused_memories(
         self,
         *,
@@ -4413,23 +4533,34 @@ class HubStore:
         now_ts_ms: int | None = None,
         dry_run: bool = False,
     ) -> list[dict[str, Any]]:
-        """Soft-demote memories unused for > `max_unused_days` (Codex-style heat decay).
+        """Soft-demote memories unused for > `max_unused_days` (forgetting-curve heat decay).
 
-        Never decays human-edited (`manual_edited=1`) or `local_only` memories.
-        High-usage memories (`usage_count >= 5`) receive double the grace window.
+        Never decays human-edited (`manual_edited=1`), promoted procedural (`procedural=1`),
+        or `local_only` memories. High-usage memories (`usage_count >= 5`) receive double grace.
         """
         now_val = now_ts_ms if now_ts_ms is not None else now_ms()
         base_window_ms = max(1, int(max_unused_days)) * 86_400_000
         decayed_items: list[dict[str, Any]] = []
 
         with self._tx(not dry_run) as conn:
+            m_cols = self._memory_columns(conn)
+            where = [
+                "deleted = 0",
+                "COALESCE(decayed, 0) = 0",
+                "COALESCE(manual_edited, 0) = 0",
+                "privacy_tier != 'local_only'",
+            ]
+            params: list[Any] = []
+            if "procedural" in m_cols:
+                where.append("COALESCE(procedural, 0) = 0")
+            if "expires_at" in m_cols:
+                where.append("(expires_at IS NULL OR expires_at > ?)")
+                params.append(now_val)
             rows = conn.execute(
-                """SELECT * FROM memories
-                   WHERE deleted = 0
-                     AND COALESCE(decayed, 0) = 0
-                     AND COALESCE(manual_edited, 0) = 0
-                     AND privacy_tier != 'local_only'"""
+                f"SELECT * FROM memories WHERE {' AND '.join(where)}",
+                params,
             ).fetchall()
+            has_reason = "decay_reason" in m_cols and "decayed_at" in m_cols
             for r in rows:
                 usage = int(r["usage_count"] or 0)
                 effective_ts = int(r["last_used_at"] or r["updated_at"] or r["created_at"] or 0)
@@ -4438,11 +4569,799 @@ class HubStore:
                     item = self._memory_dict(conn, r)
                     decayed_items.append(item)
                     if not dry_run:
-                        conn.execute(
-                            "UPDATE memories SET decayed = 1, updated_at = ? WHERE id = ?",
-                            (now_val, r["id"]),
-                        )
+                        if has_reason:
+                            conn.execute(
+                                """UPDATE memories
+                                   SET decayed = 1, decay_reason = 'unused_decay', decayed_at = ?, updated_at = ?
+                                   WHERE id = ?""",
+                                (now_val, now_val, r["id"]),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE memories SET decayed = 1, updated_at = ? WHERE id = ?",
+                                (now_val, r["id"]),
+                            )
         return decayed_items
+
+    def detect_conflict_candidates(
+        self,
+        *,
+        agent: bool = True,
+        limit: int = 15,
+        now_ts_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Deterministically detect contradicting or overlapping active memories & decisions."""
+        now_val = now_ts_ms if now_ts_ms is not None else now_ms()
+        capped = max(1, min(int(limit), 50))
+        with self._tx(False) as conn:
+            m_cols = self._memory_columns(conn)
+            mem_where = ["deleted = 0", "needs_review = 0"]
+            mem_params: list[Any] = []
+            if agent:
+                mem_where.append("privacy_tier != 'local_only'")
+            if "decayed" in m_cols:
+                mem_where.append("COALESCE(decayed, 0) = 0")
+            if "expires_at" in m_cols:
+                mem_where.append("(expires_at IS NULL OR expires_at > ?)")
+                mem_params.append(now_val)
+            mem_rows = conn.execute(
+                f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} ORDER BY updated_at DESC LIMIT 120",
+                mem_params,
+            ).fetchall()
+            memories = [self._memory_dict(conn, r) for r in mem_rows]
+
+            dec_where = ["status = 'active'"]
+            if agent:
+                dec_where.append("privacy_tier != 'local_only'")
+            dec_rows = conn.execute(
+                f"SELECT * FROM decisions WHERE {' AND '.join(dec_where)} ORDER BY valid_at DESC LIMIT 80"
+            ).fetchall()
+            decisions = [self._decision_dict(conn, r) for r in dec_rows]
+
+        norm_titles = [
+            re.sub(r"[\s\-_:/·•]+", "", (m.get("title") or "").lower()) for m in memories
+        ]
+        title_toks = [self._memory_token_set(m.get("title") or "") for m in memories]
+        body_toks = [
+            self._memory_token_set(f"{m.get('title') or ''} {m.get('body') or ''}") for m in memories
+        ]
+        polarities = [
+            self._text_polarity(f"{m.get('title') or ''} {m.get('body') or ''}") for m in memories
+        ]
+
+        candidates: list[dict[str, Any]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+
+        # 1. Active Memory vs Active Memory within same scope
+        for i in range(len(memories)):
+            mi = memories[i]
+            ti, tti, si, pi = norm_titles[i], title_toks[i], body_toks[i], polarities[i]
+            for j in range(i + 1, len(memories)):
+                mj = memories[j]
+                if (mi.get("project") or "") != (mj.get("project") or ""):
+                    continue
+                tj, ttj, sj, pj = norm_titles[j], title_toks[j], body_toks[j], polarities[j]
+                union_s = si | sj
+                shared = sorted(si & sj)
+                jaccard = (len(shared) / len(union_s)) if union_s else 0.0
+                title_union = tti | ttj
+                title_sim = (len(tti & ttj) / len(title_union)) if title_union else 0.0
+                exact_title = bool(ti and ti == tj)
+                opposite_pol = (pi == "pos" and pj == "neg") or (pi == "neg" and pj == "pos")
+
+                conflict_type = ""
+                reason = ""
+                score = 0.0
+                if opposite_pol and (len(shared) >= 2 or jaccard >= 0.25 or title_sim >= 0.5):
+                    conflict_type = "contradiction"
+                    reason = "同作用域规则存在反向表述"
+                    score = round(min(1.0, 0.72 + jaccard * 0.28), 2)
+                elif exact_title and jaccard < 0.75:
+                    conflict_type = "contradiction"
+                    reason = "同名记忆内容不一致"
+                    score = 0.85
+                elif exact_title or jaccard >= 0.65:
+                    conflict_type = "overlap"
+                    reason = "同主题存在多条重叠记忆"
+                    score = round(1.0 if exact_title else jaccard, 2)
+                if not conflict_type:
+                    continue
+                pair_key = (min(mi["id"], mj["id"]), max(mi["id"], mj["id"]))
+                if pair_key in seen_pairs:
+                    continue
+                seen_pairs.add(pair_key)
+                candidates.append(
+                    {
+                        "kind": "memory_vs_memory",
+                        "conflict_type": conflict_type,
+                        "project": mi.get("project") or "global",
+                        "item_a": {
+                            "kind": "memory",
+                            "id": mi["id"],
+                            "title": mi["title"],
+                            "snippet": (mi.get("body") or "")[:160],
+                            "updated_at": mi["updated_at"],
+                        },
+                        "item_b": {
+                            "kind": "memory",
+                            "id": mj["id"],
+                            "title": mj["title"],
+                            "snippet": (mj.get("body") or "")[:160],
+                            "updated_at": mj["updated_at"],
+                        },
+                        "shared_tokens": shared[:8],
+                        "reason": reason,
+                        "score": score,
+                    }
+                )
+
+        # 2. Active Memory vs Active Decision within matching project scope
+        for d in decisions:
+            d_proj = (d.get("project") or "").strip()
+            d_topic = str(d.get("topic") or "")
+            d_stmt = str(d.get("statement") or "")
+            d_topic_toks = self._memory_token_set(d_topic)
+            d_toks = self._memory_token_set(f"{d_topic} {d_stmt}")
+            d_pol = self._text_polarity(f"{d_topic} {d_stmt}")
+            d_norm_topic = re.sub(r"[\s\-_:/·•]+", "", d_topic.lower())
+            for i, m in enumerate(memories):
+                m_proj = (m.get("project") or "").strip()
+                if d_proj and d_proj != "global" and m_proj and m_proj != d_proj:
+                    continue
+                si = body_toks[i]
+                shared = sorted(si & d_toks)
+                if not shared:
+                    continue
+                union_s = si | d_toks
+                jaccard = len(shared) / len(union_s) if union_s else 0.0
+                topic_hit = bool(
+                    (d_norm_topic and d_norm_topic in norm_titles[i])
+                    or (d_topic_toks and len(d_topic_toks & si) >= min(2, len(d_topic_toks)))
+                )
+                opposite_pol = (polarities[i] == "pos" and d_pol == "neg") or (
+                    polarities[i] == "neg" and d_pol == "pos"
+                )
+                if not (opposite_pol and (len(shared) >= 2 or topic_hit or jaccard >= 0.22)):
+                    continue
+                pair_key = (m["id"], d["id"])
+                if pair_key in seen_pairs:
+                    continue
+                seen_pairs.add(pair_key)
+                candidates.append(
+                    {
+                        "kind": "memory_vs_decision",
+                        "conflict_type": "contradiction",
+                        "project": m_proj or d_proj or "global",
+                        "item_a": {
+                            "kind": "memory",
+                            "id": m["id"],
+                            "title": m["title"],
+                            "snippet": (m.get("body") or "")[:160],
+                            "updated_at": m["updated_at"],
+                        },
+                        "item_b": {
+                            "kind": "decision",
+                            "id": d["id"],
+                            "title": d_topic,
+                            "snippet": d_stmt[:160],
+                            "updated_at": d.get("updated_at") or d.get("valid_at"),
+                        },
+                        "shared_tokens": shared[:8],
+                        "reason": "活跃记忆与现行决策表述相反",
+                        "score": round(min(1.0, 0.78 + jaccard * 0.22), 2),
+                    }
+                )
+
+        candidates.sort(
+            key=lambda c: (
+                0 if c["conflict_type"] == "contradiction" else 1,
+                -float(c["score"]),
+                c["item_a"]["id"],
+                c["item_b"]["id"],
+            )
+        )
+        return candidates[:capped]
+
+    def _inspect_procedural_evidence(
+        self,
+        conn: sqlite3.Connection,
+        memory_id: str,
+    ) -> tuple[bool, list[str], list[str]]:
+        """Return `(has_local_only_evidence, distinct_shareable_ev_ids, distinct_utc_days)`."""
+        ev_rows = conn.execute(
+            """SELECT r.id, r.t_start, r.privacy_tier, r.deleted
+               FROM memory_evidence me
+               JOIN raw_events r ON r.id = me.raw_id
+               WHERE me.memory_id = ?""",
+            (memory_id,),
+        ).fetchall()
+        has_local_only = False
+        ev_ids: set[str] = set()
+        ev_days: set[str] = set()
+        for r in ev_rows:
+            if str(r["privacy_tier"] or "local_only") == "local_only":
+                has_local_only = True
+                continue
+            if int(r["deleted"] or 0) != 0:
+                continue
+            ev_ids.add(str(r["id"]))
+            t_start = int(r["t_start"] or 0)
+            if t_start > 0:
+                ev_days.add(self._utc_day_str(t_start))
+        return has_local_only, sorted(ev_ids), sorted(ev_days)
+
+    def detect_procedural_candidates(
+        self,
+        *,
+        min_distinct_days: int = 2,
+        min_evidence_count: int = 3,
+        include_promoted: bool = False,
+        agent: bool = True,
+        now_ts_ms: int | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Detect durable preferences/workflows qualifying for Procedural Memory promotion.
+
+        Strict gates:
+        - Privacy: NEVER qualifies `local_only` memories or memories with ANY `local_only` evidence.
+        - Multi-evidence: requires >= `min_distinct_days` (default 2) distinct UTC calendar days
+          AND >= `min_evidence_count` (default 3) distinct supporting raw evidence IDs.
+        - Excludes ephemeral/TTL, decayed, deleted, or quarantined memories.
+        """
+        del agent  # Procedural rules are always shareable-only (strict fail-closed privacy gate).
+        now_val = now_ts_ms if now_ts_ms is not None else now_ms()
+        req_days = max(1, int(min_distinct_days))
+        req_evs = max(1, int(min_evidence_count))
+        capped = max(1, min(int(limit), 50))
+        candidates: list[dict[str, Any]] = []
+
+        with self._tx(False) as conn:
+            m_cols = self._memory_columns(conn)
+            where = [
+                "deleted = 0",
+                "needs_review = 0",
+                "privacy_tier != 'local_only'",
+            ]
+            if "decayed" in m_cols:
+                where.append("COALESCE(decayed, 0) = 0")
+            if "expires_at" in m_cols:
+                where.append("expires_at IS NULL")
+            if "scope" in m_cols:
+                where.append("COALESCE(scope, 'global') != 'ephemeral'")
+            if not include_promoted and "procedural" in m_cols:
+                where.append("COALESCE(procedural, 0) = 0")
+            rows = conn.execute(
+                f"SELECT * FROM memories WHERE {' AND '.join(where)} ORDER BY updated_at DESC LIMIT 200"
+            ).fetchall()
+            for r in rows:
+                kind = str(r["kind"] or "")
+                if kind not in self._PROCEDURAL_ELIGIBLE_KINDS:
+                    continue
+                if "expires_at" in m_cols and r["expires_at"] is not None and int(r["expires_at"]) <= now_val:
+                    continue
+                has_local_only, ev_ids, ev_days = self._inspect_procedural_evidence(conn, str(r["id"]))
+                if has_local_only:
+                    continue
+                if len(ev_days) < req_days or len(ev_ids) < req_evs:
+                    continue
+                mem = self._memory_dict(conn, r)
+                candidates.append(
+                    {
+                        "memory_id": mem["id"],
+                        "title": mem["title"],
+                        "body": mem["body"],
+                        "kind": mem["kind"],
+                        "project": mem.get("project"),
+                        "scope": mem.get("scope") or "global",
+                        "privacy_tier": mem["privacy_tier"],
+                        "procedural": bool(mem.get("procedural")),
+                        "procedural_promoted_at": mem.get("procedural_promoted_at"),
+                        "distinct_days": len(ev_days),
+                        "evidence_days": ev_days,
+                        "distinct_evidence_count": len(ev_ids),
+                        "evidence_ids": ev_ids[:10],
+                        "usage_count": mem.get("usage_count", 0),
+                        "qualified": True,
+                        "reason": f"跨 {len(ev_days)} 天由 {len(ev_ids)} 条独立证据印证",
+                    }
+                )
+
+        candidates.sort(
+            key=lambda c: (
+                -int(c["distinct_days"]),
+                -int(c["distinct_evidence_count"]),
+                -int(c["usage_count"]),
+                str(c["memory_id"]),
+            )
+        )
+        return candidates[:capped]
+
+    def promote_procedural_memory(
+        self,
+        memory_id: str,
+        *,
+        promote: bool = True,
+        min_distinct_days: int = 2,
+        min_evidence_count: int = 3,
+        dry_run: bool = False,
+        record_diff: bool = True,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        """Promote (or demote) a qualified memory into a high-priority Procedural Memory rule."""
+        del actor
+        now_val = now_ms()
+        req_days = max(1, int(min_distinct_days))
+        req_evs = max(1, int(min_evidence_count))
+
+        with self._tx(False) as conn:
+            row = conn.execute(
+                "SELECT * FROM memories WHERE id = ? AND deleted = 0",
+                (memory_id,),
+            ).fetchone()
+            if row is None:
+                raise HubStoreError(f"Memory not found: {memory_id}", 404)
+            m_cols = self._memory_columns(conn)
+            mem_before = self._memory_dict(conn, row)
+            has_local_only, ev_ids, ev_days = self._inspect_procedural_evidence(conn, memory_id)
+
+        if not promote:
+            if dry_run:
+                return {"ok": True, "action": "would_demote", "dry_run": True, "memory": mem_before}
+            with self._tx(True) as conn:
+                conn.execute(
+                    "UPDATE memories SET procedural = 0, procedural_promoted_at = NULL, updated_at = ? WHERE id = ?",
+                    (now_val, memory_id),
+                )
+                updated_row = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+                updated_mem = self._memory_dict(conn, updated_row)
+            self.sync_markdown_memory_layer()
+            return {"ok": True, "action": "demoted", "dry_run": False, "memory": updated_mem}
+
+        # Fail-closed privacy gate
+        if mem_before["privacy_tier"] == "local_only" or has_local_only:
+            raise HubStoreError(
+                "local_only memory or evidence cannot be promoted into a shareable procedural rule",
+                403,
+            )
+        if mem_before["needs_review"]:
+            raise HubStoreError("Quarantined memory cannot be promoted into a procedural rule", 400)
+        if mem_before["decayed"] or (
+            mem_before.get("expires_at") is not None and int(mem_before["expires_at"]) <= now_val
+        ):
+            raise HubStoreError("Expired or decayed memory cannot be promoted into a procedural rule", 400)
+        if mem_before.get("expires_at") is not None or mem_before.get("scope") == "ephemeral":
+            raise HubStoreError("Clear ephemeral TTL before promoting a memory to a procedural rule", 400)
+        if mem_before["kind"] not in self._PROCEDURAL_ELIGIBLE_KINDS:
+            raise HubStoreError(
+                f"Memory kind '{mem_before['kind']}' is not eligible for procedural promotion",
+                400,
+            )
+        if len(ev_days) < req_days or len(ev_ids) < req_evs:
+            raise HubStoreError(
+                f"Procedural promotion requires >= {req_days} distinct days and >= {req_evs} distinct "
+                f"supporting evidence items (found {len(ev_days)} day(s), {len(ev_ids)} evidence item(s))",
+                400,
+            )
+
+        if dry_run:
+            return {
+                "ok": True,
+                "action": "eligible",
+                "dry_run": True,
+                "distinct_days": len(ev_days),
+                "evidence_days": ev_days,
+                "distinct_evidence_count": len(ev_ids),
+                "memory": mem_before,
+            }
+
+        was_promoted = bool(mem_before.get("procedural"))
+        with self._tx(True) as conn:
+            if "procedural" in m_cols:
+                conn.execute(
+                    """UPDATE memories
+                       SET procedural = 1,
+                           procedural_promoted_at = COALESCE(procedural_promoted_at, ?),
+                           updated_at = ?
+                       WHERE id = ?""",
+                    (now_val, now_val, memory_id),
+                )
+            updated_row = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+            updated_mem = self._memory_dict(conn, updated_row)
+
+        emitted_diffs: list[dict[str, Any]] = []
+        if record_diff and not was_promoted:
+            rk = "proc_" + hashlib.sha256(
+                f"{memory_id}:{len(ev_days)}:{len(ev_ids)}:{now_val}".encode()
+            ).hexdigest()[:16]
+            emitted_diffs = self.record_dream_diff_batch(
+                dream_run_key=rk,
+                changes=[
+                    {
+                        "target_kind": "memory",
+                        "target_id": memory_id,
+                        "change_type": "procedural_promoted",
+                        "title": updated_mem["title"],
+                        "summary": f"已由 {len(ev_days)} 天 {len(ev_ids)} 条证据晋升为程序性规则（将优先注入会话热索引）。",
+                        "after_snapshot": updated_mem["body"],
+                        "evidence_ids": ev_ids[:8],
+                    }
+                ],
+                max_items=1,
+                created_at_ms=now_val,
+            )
+
+        self.sync_markdown_memory_layer()
+        return {
+            "ok": True,
+            "action": "already_promoted" if was_promoted else "promoted",
+            "dry_run": False,
+            "distinct_days": len(ev_days),
+            "evidence_days": ev_days,
+            "distinct_evidence_count": len(ev_ids),
+            "dream_diffs": emitted_diffs,
+            "memory": updated_mem,
+        }
+
+    def extend_or_restore_memory(
+        self,
+        memory_id: str,
+        *,
+        extend_days: int | None = None,
+        clear_ttl: bool = False,
+        restore: bool = True,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        """Extend or clear a memory's TTL and/or restore an expired or decayed memory."""
+        del actor
+        now_val = now_ms()
+        if extend_days is not None and (int(extend_days) < 1 or int(extend_days) > 3650):
+            raise HubStoreError("extend_days must be between 1 and 3650", 400)
+
+        with self._tx(True) as conn:
+            row = conn.execute(
+                "SELECT * FROM memories WHERE id = ? AND deleted = 0",
+                (memory_id,),
+            ).fetchone()
+            if row is None:
+                raise HubStoreError(f"Memory not found: {memory_id}", 404)
+            m_cols = self._memory_columns(conn)
+            cur_exp = row["expires_at"] if "expires_at" in m_cols else None
+            cur_scope = str(row["scope"] or "global") if "scope" in m_cols else "global"
+            cur_proj = row["project"]
+            was_decayed = bool(row["decayed"]) if "decayed" in m_cols else False
+            was_expired = bool(cur_exp is not None and int(cur_exp) <= now_val)
+
+            new_exp = cur_exp
+            new_scope = cur_scope
+            if clear_ttl:
+                new_exp = None
+                if new_scope == "ephemeral":
+                    new_scope = "project" if cur_proj else "global"
+            elif extend_days is not None:
+                base_ts = max(now_val, int(cur_exp or 0))
+                new_exp = base_ts + int(extend_days) * 86_400_000
+            elif restore and was_expired:
+                new_exp = None
+                if new_scope == "ephemeral":
+                    new_scope = "project" if cur_proj else "global"
+
+            if restore:
+                if "decay_reason" in m_cols and "decayed_at" in m_cols:
+                    conn.execute(
+                        """UPDATE memories
+                           SET expires_at = ?, scope = ?, decayed = 0, decay_reason = '',
+                               decayed_at = NULL, manual_edited = 1, last_used_at = ?, updated_at = ?
+                           WHERE id = ?""",
+                        (new_exp, new_scope, now_val, now_val, memory_id),
+                    )
+                else:
+                    conn.execute(
+                        """UPDATE memories
+                           SET expires_at = ?, scope = ?, decayed = 0, manual_edited = 1,
+                               last_used_at = ?, updated_at = ?
+                           WHERE id = ?""",
+                        (new_exp, new_scope, now_val, now_val, memory_id),
+                    )
+            else:
+                conn.execute(
+                    "UPDATE memories SET expires_at = ?, scope = ?, manual_edited = 1, updated_at = ? WHERE id = ?",
+                    (new_exp, new_scope, now_val, memory_id),
+                )
+            updated_row = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+            updated_mem = self._memory_dict(conn, updated_row)
+
+        self.sync_markdown_memory_layer()
+        return {
+            "ok": True,
+            "memory": updated_mem,
+            "expires_at": new_exp,
+            "restored": bool(restore and (was_decayed or was_expired)),
+        }
+
+    def get_memory_lifecycle_summary(
+        self,
+        *,
+        expiring_within_days: int = 7,
+        recent_days: int = 30,
+        min_distinct_days: int = 2,
+        min_evidence_count: int = 3,
+        agent: bool = True,
+        now_ts_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Pure read-only observability snapshot of memory lifecycle, conflicts & procedural rules."""
+        now_val = now_ts_ms if now_ts_ms is not None else now_ms()
+        soon_cutoff = now_val + max(1, int(expiring_within_days)) * 86_400_000
+        recent_cutoff = now_val - max(1, int(recent_days)) * 86_400_000
+
+        expiring_soon: list[dict[str, Any]] = []
+        expired_recent: list[dict[str, Any]] = []
+        procedural_active: list[dict[str, Any]] = []
+
+        with self._tx(False) as conn:
+            m_cols = self._memory_columns(conn)
+            priv_clause = "AND privacy_tier != 'local_only'" if agent else ""
+
+            if "expires_at" in m_cols:
+                dec_clause = "AND COALESCE(decayed, 0) = 0" if "decayed" in m_cols else ""
+                soon_rows = conn.execute(
+                    f"""SELECT * FROM memories
+                        WHERE deleted = 0 AND needs_review = 0 {priv_clause} {dec_clause}
+                          AND expires_at IS NOT NULL AND expires_at > ? AND expires_at <= ?
+                        ORDER BY expires_at ASC LIMIT 30""",
+                    (now_val, soon_cutoff),
+                ).fetchall()
+                for r in soon_rows:
+                    m = self._memory_dict(conn, r)
+                    rem_ms = max(0, int(m["expires_at"]) - now_val)
+                    expiring_soon.append(
+                        {
+                            "id": m["id"],
+                            "title": m["title"],
+                            "body": m["body"][:200],
+                            "kind": m["kind"],
+                            "project": m.get("project"),
+                            "scope": m.get("scope") or "ephemeral",
+                            "expires_at": m["expires_at"],
+                            "hours_remaining": round(rem_ms / 3_600_000.0, 1),
+                            "days_remaining": max(0, int((rem_ms + 86_399_999) // 86_400_000)),
+                            "evidence_ids": m.get("evidence_ids") or [],
+                        }
+                    )
+
+            decayed_cond = "COALESCE(decayed, 0) = 1" if "decayed" in m_cols else "0"
+            exp_cond = "expires_at IS NOT NULL AND expires_at <= ?" if "expires_at" in m_cols else "0"
+            exp_params: list[Any] = [now_val] if "expires_at" in m_cols else []
+            dec_time_expr = (
+                "COALESCE(decayed_at, expires_at, updated_at)"
+                if ("decayed_at" in m_cols and "expires_at" in m_cols)
+                else "updated_at"
+            )
+            recent_rows = conn.execute(
+                f"""SELECT * FROM memories
+                    WHERE deleted = 0 {priv_clause}
+                      AND (({decayed_cond}) OR ({exp_cond}))
+                      AND {dec_time_expr} >= ?
+                    ORDER BY {dec_time_expr} DESC LIMIT 30""",
+                [*exp_params, recent_cutoff],
+            ).fetchall()
+            for r in recent_rows:
+                m = self._memory_dict(conn, r)
+                reason = m.get("decay_reason") or (
+                    "ttl_expired"
+                    if (m.get("expires_at") is not None and int(m["expires_at"]) <= now_val)
+                    else "unused_decay"
+                )
+                expired_recent.append(
+                    {
+                        "id": m["id"],
+                        "title": m["title"],
+                        "body": m["body"][:200],
+                        "kind": m["kind"],
+                        "project": m.get("project"),
+                        "expires_at": m.get("expires_at"),
+                        "decayed": bool(m.get("decayed")),
+                        "decay_reason": reason,
+                        "decayed_at": m.get("decayed_at") or m.get("expires_at") or m.get("updated_at"),
+                        "evidence_ids": m.get("evidence_ids") or [],
+                    }
+                )
+
+            if "procedural" in m_cols:
+                proc_where = [
+                    "deleted = 0",
+                    "needs_review = 0",
+                    "privacy_tier != 'local_only'",
+                    "COALESCE(procedural, 0) = 1",
+                ]
+                proc_params: list[Any] = []
+                if "decayed" in m_cols:
+                    proc_where.append("COALESCE(decayed, 0) = 0")
+                if "expires_at" in m_cols:
+                    proc_where.append("(expires_at IS NULL OR expires_at > ?)")
+                    proc_params.append(now_val)
+                proc_rows = conn.execute(
+                    f"""SELECT * FROM memories
+                        WHERE {' AND '.join(proc_where)}
+                        ORDER BY COALESCE(procedural_promoted_at, updated_at) DESC, id ASC LIMIT 30""",
+                    proc_params,
+                ).fetchall()
+                for r in proc_rows:
+                    m = self._memory_dict(conn, r)
+                    _, ev_ids, ev_days = self._inspect_procedural_evidence(conn, m["id"])
+                    procedural_active.append(
+                        {
+                            "memory_id": m["id"],
+                            "id": m["id"],
+                            "title": m["title"],
+                            "body": m["body"][:240],
+                            "kind": m["kind"],
+                            "project": m.get("project"),
+                            "scope": m.get("scope") or "global",
+                            "procedural_promoted_at": m.get("procedural_promoted_at"),
+                            "distinct_days": len(ev_days),
+                            "distinct_evidence_count": len(ev_ids),
+                            "evidence_ids": ev_ids[:8],
+                        }
+                    )
+
+        conflict_candidates = self.detect_conflict_candidates(agent=agent, limit=15, now_ts_ms=now_val)
+        procedural_candidates = self.detect_procedural_candidates(
+            min_distinct_days=min_distinct_days,
+            min_evidence_count=min_evidence_count,
+            include_promoted=False,
+            agent=agent,
+            now_ts_ms=now_val,
+            limit=20,
+        )
+
+        return {
+            "expiring_soon": expiring_soon,
+            "expired_recent": expired_recent,
+            "conflict_candidates": conflict_candidates,
+            "procedural_candidates": procedural_candidates,
+            "procedural_active": procedural_active,
+            "counts": {
+                "expiring_soon": len(expiring_soon),
+                "expired_recent": len(expired_recent),
+                "conflict_candidates": len(conflict_candidates),
+                "procedural_candidates": len(procedural_candidates),
+                "procedural_active": len(procedural_active),
+            },
+        }
+
+    def sweep_memory_lifecycle(
+        self,
+        *,
+        now_ts_ms: int | None = None,
+        max_unused_days: int = 30,
+        expiring_within_days: int = 7,
+        recent_days: int = 30,
+        min_distinct_days: int = 2,
+        min_evidence_count: int = 3,
+        dry_run: bool = False,
+        record_diffs: bool = True,
+        include_local_only: bool = False,
+        auto_promote_procedural: bool = False,
+        actor: str = "autodream:lifecycle",
+    ) -> dict[str, Any]:
+        """Deterministic Phase-5 memory lifecycle sweep (TTL expiry, forgetting-curve decay, procedural gate).
+
+        Safe to run inside sleep-time AutoDream even when no LLM runner executes; strictly
+        respects `local_only` privacy boundaries and preserves 100% L0 raw evidence traceability.
+        """
+        now_val = now_ts_ms if now_ts_ms is not None else now_ms()
+        ttl_expired = self.expire_ttl_memories(
+            now_ts_ms=now_val,
+            dry_run=dry_run,
+            include_local_only=include_local_only,
+        )
+        unused_decayed = self.decay_unused_memories(
+            max_unused_days=max_unused_days,
+            now_ts_ms=now_val,
+            dry_run=dry_run,
+        )
+
+        promoted_items: list[dict[str, Any]] = []
+        if auto_promote_procedural:
+            candidates = self.detect_procedural_candidates(
+                min_distinct_days=min_distinct_days,
+                min_evidence_count=min_evidence_count,
+                include_promoted=False,
+                agent=True,
+                now_ts_ms=now_val,
+                limit=5,
+            )
+            for cand in candidates:
+                if dry_run:
+                    promoted_items.append(cand)
+                else:
+                    res = self.promote_procedural_memory(
+                        cand["memory_id"],
+                        promote=True,
+                        min_distinct_days=min_distinct_days,
+                        min_evidence_count=min_evidence_count,
+                        dry_run=False,
+                        record_diff=False,
+                        actor=actor,
+                    )
+                    promoted_items.append(res["memory"])
+
+        diff_changes: list[dict[str, Any]] = []
+        for item in ttl_expired:
+            diff_changes.append(
+                {
+                    "target_kind": "memory",
+                    "target_id": item["id"],
+                    "change_type": "expired",
+                    "title": item["title"],
+                    "summary": "已超过设定的 TTL 有效期，已自动归档退场（L0 原始证据完整保留，可一键恢复）。",
+                    "before_snapshot": item["body"],
+                    "evidence_ids": item.get("evidence_ids") or [],
+                }
+            )
+        for item in unused_decayed:
+            diff_changes.append(
+                {
+                    "target_kind": "memory",
+                    "target_id": item["id"],
+                    "change_type": "decayed",
+                    "title": item["title"],
+                    "summary": f"连续超过 {max_unused_days} 天未被调用，已自动降权退场（可一键恢复）。",
+                    "before_snapshot": item["body"],
+                    "evidence_ids": item.get("evidence_ids") or [],
+                }
+            )
+        for item in promoted_items:
+            mid = str(item.get("id") or item.get("memory_id") or "")
+            if not mid:
+                continue
+            diff_changes.append(
+                {
+                    "target_kind": "memory",
+                    "target_id": mid,
+                    "change_type": "procedural_promoted",
+                    "title": str(item.get("title") or ""),
+                    "summary": "满足跨日多证据门槛，已自动晋升为程序性规则（优先注入热索引）。",
+                    "after_snapshot": str(item.get("body") or ""),
+                    "evidence_ids": item.get("evidence_ids") or [],
+                }
+            )
+
+        emitted_diffs: list[dict[str, Any]] = []
+        if record_diffs and not dry_run and diff_changes:
+            fp_src = "|".join(
+                sorted(f"{c['target_kind']}:{c['target_id']}:{c['change_type']}" for c in diff_changes[:10])
+            )
+            run_key = "lifecycle_" + hashlib.sha256(fp_src.encode("utf-8")).hexdigest()[:16]
+            emitted_diffs = self.record_dream_diff_batch(
+                dream_run_key=run_key,
+                changes=diff_changes,
+                max_items=10,
+                created_at_ms=now_val,
+            )
+
+        if (ttl_expired or unused_decayed) and not dry_run:
+            self.sync_markdown_memory_layer()
+
+        summary = self.get_memory_lifecycle_summary(
+            expiring_within_days=expiring_within_days,
+            recent_days=recent_days,
+            min_distinct_days=min_distinct_days,
+            min_evidence_count=min_evidence_count,
+            agent=not include_local_only,
+            now_ts_ms=now_val,
+        )
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "ttl_expired_ids": [m["id"] for m in ttl_expired],
+            "unused_decayed_ids": [m["id"] for m in unused_decayed],
+            "procedural_promoted_ids": [
+                str(m.get("id") or m.get("memory_id")) for m in promoted_items if (m.get("id") or m.get("memory_id"))
+            ],
+            "dream_diffs": emitted_diffs,
+            **summary,
+        }
 
     def record_dream_diff_batch(
         self,
@@ -4645,11 +5564,53 @@ class HubStore:
                         raise
             elif change_type == "decayed":
                 with self._tx(True) as conn:
-                    conn.execute(
-                        "UPDATE memories SET decayed = 0, manual_edited = 1, last_used_at = ?, updated_at = ? WHERE id = ?",
-                        (ts, ts, target_id),
-                    )
+                    m_cols = self._memory_columns(conn)
+                    if "decay_reason" in m_cols and "decayed_at" in m_cols:
+                        conn.execute(
+                            """UPDATE memories
+                               SET decayed = 0, decay_reason = '', decayed_at = NULL,
+                                   expires_at = CASE WHEN expires_at IS NOT NULL AND expires_at <= ? THEN NULL ELSE expires_at END,
+                                   manual_edited = 1, last_used_at = ?, updated_at = ?
+                               WHERE id = ?""",
+                            (ts, ts, ts, target_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE memories SET decayed = 0, manual_edited = 1, last_used_at = ?, updated_at = ? WHERE id = ?",
+                            (ts, ts, target_id),
+                        )
                 action_taken = "restored_decayed_memory"
+            elif change_type == "expired":
+                with self._tx(True) as conn:
+                    m_cols = self._memory_columns(conn)
+                    if "decay_reason" in m_cols and "decayed_at" in m_cols:
+                        conn.execute(
+                            """UPDATE memories
+                               SET decayed = 0, decay_reason = '', decayed_at = NULL,
+                                   expires_at = NULL,
+                                   scope = CASE WHEN scope = 'ephemeral' THEN CASE WHEN project IS NOT NULL AND project != '' THEN 'project' ELSE 'global' END ELSE scope END,
+                                   manual_edited = 1, last_used_at = ?, updated_at = ?
+                               WHERE id = ?""",
+                            (ts, ts, target_id),
+                        )
+                    else:
+                        conn.execute(
+                            """UPDATE memories
+                               SET decayed = 0, expires_at = NULL, manual_edited = 1,
+                                   last_used_at = ?, updated_at = ?
+                               WHERE id = ?""",
+                            (ts, ts, target_id),
+                        )
+                action_taken = "restored_expired_memory"
+            elif change_type == "procedural_promoted":
+                with self._tx(True) as conn:
+                    m_cols = self._memory_columns(conn)
+                    if "procedural" in m_cols:
+                        conn.execute(
+                            "UPDATE memories SET procedural = 0, procedural_promoted_at = NULL, updated_at = ? WHERE id = ?",
+                            (ts, target_id),
+                        )
+                action_taken = "demoted_procedural_memory"
             elif change_type == "updated" and before_snap:
                 with self._tx(True) as conn:
                     conn.execute(
@@ -4747,8 +5708,24 @@ class HubStore:
         prev = self._load_consolidation_state()
         prev_ms = int(prev.get("last_consolidated_at_ms") or 0)
 
+        ttl_expired_memories: list[dict[str, Any]] = []
         decayed_memories: list[dict[str, Any]] = []
         if auto_decay_unused:
+            ttl_expired_memories = self.expire_ttl_memories(
+                now_ts_ms=now, dry_run=False, include_local_only=allow_local_only
+            )
+            for em in ttl_expired_memories:
+                diff_candidates.append(
+                    {
+                        "target_kind": "memory",
+                        "target_id": em["id"],
+                        "change_type": "expired",
+                        "title": em["title"],
+                        "summary": "已超过设定的 TTL 有效期，已自动归档退场（L0 原始证据完整保留，可一键恢复）。",
+                        "before_snapshot": em["body"],
+                        "evidence_ids": em.get("evidence_ids") or [],
+                    }
+                )
             decayed_memories = self.decay_unused_memories(
                 max_unused_days=max_unused_days, now_ts_ms=now, dry_run=False
             )
@@ -4843,6 +5820,7 @@ class HubStore:
             "ok": True,
             "deleted_memories": deleted_memories,
             "retracted_decisions": retracted_decisions,
+            "expired_memories": [d["id"] for d in ttl_expired_memories],
             "decayed_memories": [d["id"] for d in decayed_memories],
             "dream_diffs": emitted_diffs,
             "skipped": skipped,
@@ -5326,16 +6304,16 @@ class HubStore:
                     episodes.append(e)
                     seen_e.add(e["id"])
 
-        # Always include global manual/preference memories (strictly project-isolated:
+        # Always include global manual/preference/procedural memories (strictly project-isolated:
         # NEVER bleed Project B's memories into Project A!)
-        global_mems = self.list_memories(limit=12, agent=agent)
+        global_mems = self.list_memories(limit=15, agent=agent)
         seen_m = {m["id"] for m in memories}
         has_q = bool(query and query.strip())
-        global_auto_kinds = {"preference", "workflow", "manual", "commitment"}
+        global_auto_kinds = {"preference", "workflow", "procedure", "manual", "commitment"}
         for m in global_mems:
             is_truly_global = m.get("project") is None and m.get("scope") != "project"
             if m["id"] not in seen_m and is_truly_global:
-                if has_q and m.get("kind") not in global_auto_kinds:
+                if has_q and not m.get("procedural") and m.get("kind") not in global_auto_kinds:
                     continue
                 memories.append(m)
                 seen_m.add(m["id"])
@@ -5378,6 +6356,7 @@ class HubStore:
             stable_memories_src = sorted(
                 memories,
                 key=lambda m: (
+                    0 if m.get("procedural") else 1,
                     0 if normalized_project and m.get("project") == normalized_project else 1,
                     str(m.get("project") or ""),
                     str(m.get("kind") or ""),
@@ -5443,6 +6422,7 @@ class HubStore:
                 "origin": m["origin"],
                 "project": m.get("project"),
                 "scope": m.get("scope", "global"),
+                "procedural": bool(m.get("procedural")),
                 "title": m["title"],
                 "body": m["body"][:360],
                 "evidence_ids": m.get("evidence_ids", [])[:3],
@@ -5529,6 +6509,16 @@ class HubStore:
                 for tn in prof.get("tech_notes") or []:
                     stable_lines.append(f"  - Repo Note: {tn}")
             stable_lines.append("")
+        pack_procedural = [m for m in pack_memories if m.get("procedural")]
+        pack_regular_memories = [m for m in pack_memories if not m.get("procedural")]
+        if pack_procedural:
+            stable_lines.append("## Procedural Rules")
+            for m in pack_procedural:
+                scope = m["project"] or "global"
+                stable_lines.append(
+                    f"- **[procedural:{m['kind']} · {scope}] {m['title']}**: {m['body']} (`{m['id']}`)"
+                )
+            stable_lines.append("")
         if pack_decisions:
             stable_lines.append("## Active Decisions")
             for d in pack_decisions:
@@ -5536,9 +6526,9 @@ class HubStore:
                     f"- **[{d['project']}] {d['topic']}** (`{d['authority']}`): {d['statement']} (`{d['id']}`)"
                 )
             stable_lines.append("")
-        if pack_memories:
+        if pack_regular_memories:
             stable_lines.append("## Durable Memories & Preferences")
-            for m in pack_memories:
+            for m in pack_regular_memories:
                 scope = m["project"] or "global"
                 stable_lines.append(f"- **[{m['kind']} · {scope}] {m['title']}**: {m['body']} (`{m['id']}`)")
             stable_lines.append("")
@@ -5592,6 +6582,7 @@ class HubStore:
             "user_profile": user_profile,
             "project_profiles": project_profiles_out,
             "active_decisions": pack_decisions,
+            "procedural_memories": pack_procedural,
             "memories": pack_memories,
             "episodes": pack_episodes,
             "raw_evidence": pack_raw,
@@ -5799,15 +6790,19 @@ class HubStore:
                 e_rows = _fetch_two_stage(conn, e_sql, e_params, limit)
                 episodes_out = [self._episode_dict(conn, r) for r in e_rows]
 
-            # 3. Memories (two-stage AND -> BM25 OR backfill; TTL-filtered when agent=True)
+            # 3. Memories (two-stage AND -> BM25 OR backfill; TTL + decay-filtered when agent=True)
+            m_cols_search = self._memory_columns(conn)
             if fts_q:
                 m_where = ["memories_fts MATCH ?", "m.deleted = 0"]
                 m_params: list[Any] = []
                 if agent:
                     m_where.append("m.privacy_tier != 'local_only'")
                     m_where.append("m.needs_review = 0")
-                    m_where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
-                    m_params.append(now_ts)
+                    if "expires_at" in m_cols_search:
+                        m_where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
+                        m_params.append(now_ts)
+                    if "decayed" in m_cols_search:
+                        m_where.append("COALESCE(m.decayed, 0) = 0")
                 if project:
                     m_where.append("m.project = ?")
                     m_params.append(project)
@@ -5897,7 +6892,9 @@ class HubStore:
                             ).fetchall():
                                 if agent and (r["privacy_tier"] == "local_only" or r["needs_review"]):
                                     continue
-                                if agent and r["expires_at"] is not None and r["expires_at"] <= now_ts:
+                                if agent and "expires_at" in m_cols_search and r["expires_at"] is not None and r["expires_at"] <= now_ts:
+                                    continue
+                                if agent and "decayed" in m_cols_search and r["decayed"]:
                                     continue
                                 if project and r["project"] != project:
                                     continue

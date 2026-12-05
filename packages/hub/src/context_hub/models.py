@@ -21,6 +21,7 @@ MemoryKind = Literal[
     "fact",
     "commitment",
     "workflow",
+    "procedure",
     "person",
     "manual",
 ]

@@ -60,6 +60,7 @@ class DreamConfigBody(BaseModel):
     timeout_seconds: int | None = Field(default=None, ge=30, le=1200)
     failure_cooldown_hours: int | None = Field(default=None, ge=0, le=72)
     auto_triage_noise: bool | None = None
+    auto_promote_procedural: bool | None = None
     allow_local_only: bool | None = None
     openai_compat: dict[str, Any] | None = None
 
@@ -69,6 +70,25 @@ class DreamRunBody(BaseModel):
     runner: str | None = None
     force: bool = True
     dry_run: bool = False
+
+
+class DreamLifecycleExtendBody(BaseModel):
+    memory_id: str = Field(..., min_length=1, max_length=128)
+    extend_days: int | None = Field(default=None, ge=1, le=3650)
+    clear_ttl: bool = False
+    restore: bool = True
+
+
+class DreamLifecyclePromoteBody(BaseModel):
+    memory_id: str = Field(..., min_length=1, max_length=128)
+    promote: bool = True
+    dry_run: bool = False
+
+
+class DreamLifecycleSweepBody(BaseModel):
+    dry_run: bool = False
+    auto_promote_procedural: bool = False
+    max_unused_days: int = Field(default=30, ge=1, le=365)
 
 
 class BatchIngestBody(BaseModel):
@@ -725,6 +745,66 @@ def create_app(
             target_date=req.date,
             runner_override=req.runner,
         )
+
+    @app.get("/api/v1/dream/lifecycle")
+    def dream_get_lifecycle(
+        expiring_days: int = Query(default=7, ge=1, le=90),
+        recent_days: int = Query(default=30, ge=1, le=365),
+        _: str = Depends(require_owner),
+    ) -> dict[str, Any]:
+        return store.get_memory_lifecycle_summary(
+            expiring_within_days=expiring_days,
+            recent_days=recent_days,
+            agent=True,
+        )
+
+    @app.post("/api/v1/dream/lifecycle/sweep")
+    def dream_post_lifecycle_sweep(
+        body: DreamLifecycleSweepBody | None = None,
+        _: str = Depends(require_owner),
+    ) -> dict[str, Any]:
+        req = body or DreamLifecycleSweepBody()
+        return store.sweep_memory_lifecycle(
+            dry_run=req.dry_run,
+            record_diffs=not req.dry_run,
+            include_local_only=False,
+            auto_promote_procedural=req.auto_promote_procedural,
+            max_unused_days=req.max_unused_days,
+            actor="hub:lifecycle",
+        )
+
+    @app.post("/api/v1/dream/lifecycle/extend")
+    def dream_post_lifecycle_extend(
+        body: DreamLifecycleExtendBody,
+        _: str = Depends(require_owner),
+    ) -> dict[str, Any]:
+        try:
+            res = store.extend_or_restore_memory(
+                body.memory_id,
+                extend_days=body.extend_days,
+                clear_ttl=body.clear_ttl,
+                restore=body.restore,
+                actor="owner",
+            )
+        except HubStoreError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+        return {**res, "lifecycle": store.get_memory_lifecycle_summary(agent=True)}
+
+    @app.post("/api/v1/dream/lifecycle/promote")
+    def dream_post_lifecycle_promote(
+        body: DreamLifecyclePromoteBody,
+        _: str = Depends(require_owner),
+    ) -> dict[str, Any]:
+        try:
+            res = store.promote_procedural_memory(
+                body.memory_id,
+                promote=body.promote,
+                dry_run=body.dry_run,
+                actor="owner",
+            )
+        except HubStoreError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+        return {**res, "lifecycle": store.get_memory_lifecycle_summary(agent=True)}
 
     # ---------------- Embedded Static Workbench ----------------
     if (STATIC_DIR / "assets").is_dir():

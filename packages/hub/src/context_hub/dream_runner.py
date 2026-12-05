@@ -76,6 +76,7 @@ DEFAULT_DREAM_CONFIG: dict[str, Any] = {
     "timeout_seconds": 300,
     "failure_cooldown_hours": 6,
     "auto_triage_noise": True,
+    "auto_promote_procedural": False,
     "allow_local_only": False,
     "openai_compat": {
         "base_url": "",
@@ -146,6 +147,8 @@ def _sanitize_dream_config(raw: dict[str, Any]) -> dict[str, Any]:
         )
     if "auto_triage_noise" in raw:
         cfg["auto_triage_noise"] = bool(raw["auto_triage_noise"])
+    if "auto_promote_procedural" in raw:
+        cfg["auto_promote_procedural"] = bool(raw["auto_promote_procedural"])
     if "allow_local_only" in raw:
         cfg["allow_local_only"] = bool(raw["allow_local_only"])
 
@@ -520,6 +523,7 @@ def prepare_daily_dream_brief(
 
     pending_annotations = store.list_pending_diff_annotations(limit=20)
     dream_status = store.get_dream_status(agent=not allow_local_only)
+    lifecycle_snapshot = store.get_memory_lifecycle_summary(agent=True)
     existing_memories = store.list_memories(limit=40, agent=not allow_local_only)
     existing_decisions = store.list_decisions(status="active", limit=25, agent=not allow_local_only)
 
@@ -551,8 +555,14 @@ def prepare_daily_dream_brief(
             )
         lines.append("")
 
-    if dream_status.get("duplicate_memory_candidates") or dream_status.get("stale_relative_time_memories"):
-        lines.append("## 3. Hygiene Diagnostics")
+    if (
+        dream_status.get("duplicate_memory_candidates")
+        or dream_status.get("stale_relative_time_memories")
+        or lifecycle_snapshot.get("conflict_candidates")
+        or lifecycle_snapshot.get("expiring_soon")
+        or lifecycle_snapshot.get("procedural_candidates")
+    ):
+        lines.append("## 3. Hygiene & Lifecycle Diagnostics")
         for dup in (dream_status.get("duplicate_memory_candidates") or [])[:8]:
             lines.append(
                 f"- Possible duplicate: keep `{dup['keep_id']}` ({dup['keep_title']}) vs delete `{dup['duplicate_id']}` ({dup['duplicate_title']})"
@@ -560,6 +570,18 @@ def prepare_daily_dream_brief(
         for st in (dream_status.get("stale_relative_time_memories") or [])[:8]:
             lines.append(
                 f"- Relative date wording `{st['matched_phrase']}` in `{st['id']}` ({st['title']})"
+            )
+        for cf in (lifecycle_snapshot.get("conflict_candidates") or [])[:5]:
+            lines.append(
+                f"- Potential conflict ({cf['conflict_type']}): `{cf['item_a']['id']}` ({cf['item_a']['title']}) vs `{cf['item_b']['id']}` ({cf['item_b']['title']})"
+            )
+        for ex in (lifecycle_snapshot.get("expiring_soon") or [])[:5]:
+            lines.append(
+                f"- Expiring soon ({ex['days_remaining']}d): `{ex['id']}` ({ex['title']})"
+            )
+        for pc in (lifecycle_snapshot.get("procedural_candidates") or [])[:5]:
+            lines.append(
+                f"- Procedural rule candidate ({pc['distinct_days']}d / {pc['distinct_evidence_count']} ev): `{pc['memory_id']}` ({pc['title']})"
             )
         lines.append("")
 
@@ -1263,6 +1285,12 @@ def run_daily_dream(
         )
 
         if dry_run:
+            lifecycle_preview = store.sweep_memory_lifecycle(
+                dry_run=True,
+                record_diffs=False,
+                include_local_only=False,
+                auto_promote_procedural=bool(cfg.get("auto_promote_procedural", False)),
+            )
             return {
                 "ok": True,
                 "status": "dry_run",
@@ -1271,6 +1299,7 @@ def run_daily_dream(
                 "candidate_runners": candidate_kinds,
                 "runner_ready": bool(candidate_kinds),
                 "brief": {k: v for k, v in brief.items() if k != "prompt_text"},
+                "lifecycle": lifecycle_preview,
             }
 
         run_row = store.start_dream_run(
@@ -1283,16 +1312,38 @@ def run_daily_dream(
         run_id = str(run_row["id"])
         run_started_ms = int(run_row["started_at"])
 
+        # Deterministic Phase-5 lifecycle sweep runs safely on every sleep-time AutoDream
+        # cycle even when no LLM runner runs, without ever crossing local_only boundaries.
+        lifecycle = store.sweep_memory_lifecycle(
+            dry_run=False,
+            record_diffs=True,
+            include_local_only=False,
+            auto_promote_procedural=bool(cfg.get("auto_promote_procedural", False)),
+            actor="autodream:lifecycle",
+        )
+        lc_expired_n = len(lifecycle.get("ttl_expired_ids") or [])
+        lc_decayed_n = len(lifecycle.get("unused_decayed_ids") or [])
+        lc_promoted_n = len(lifecycle.get("procedural_promoted_ids") or [])
+        lc_parts: list[str] = []
+        if lc_expired_n:
+            lc_parts.append(f"归档 {lc_expired_n} 条到期记忆")
+        if lc_decayed_n:
+            lc_parts.append(f"降权 {lc_decayed_n} 条久未用记忆")
+        if lc_promoted_n:
+            lc_parts.append(f"晋升 {lc_promoted_n} 条程序性规则")
+        lc_note = f"；生命周期整理：{'、'.join(lc_parts)}" if lc_parts else ""
+
         if not brief["has_work"] and not force:
             done = store.finish_dream_run(
                 run_id,
                 status="skipped_empty",
                 episodes_scanned=0,
                 episodes_triaged_noise=brief["triaged_noise_count"],
+                diffs_created=len(lifecycle.get("dream_diffs") or []),
                 brief_path=brief["brief_path"],
-                summary=f"窗口内无新增高信号待沉淀片段（已自动收纳 {brief['triaged_noise_count']} 条低信号噪音）",
+                summary=f"窗口内无新增高信号待沉淀片段（已自动收纳 {brief['triaged_noise_count']} 条低信号噪音）{lc_note}",
             )
-            return {"ok": True, "status": "skipped_empty", "run": done}
+            return {"ok": True, "status": "skipped_empty", "run": done, "lifecycle": lifecycle}
 
         if not candidate_kinds:
             reason = (runner_info or {}).get("reason") or "本机未检测到可用的自动整理 Runner（可安装 claude/codex/gemini/agy 或配置本机 Ollama）"
@@ -1301,11 +1352,13 @@ def run_daily_dream(
                 status="runner_missing",
                 episodes_scanned=brief["episodes_count"],
                 episodes_triaged_noise=brief["triaged_noise_count"],
+                diffs_created=len(lifecycle.get("dream_diffs") or []),
                 brief_path=brief["brief_path"],
+                summary=f"已完成确定性生命周期扫描{lc_note}" if lc_note else "",
                 error_code="runner_missing",
                 error_message=reason,
             )
-            return {"ok": False, "status": "runner_missing", "run": done, "message": reason}
+            return {"ok": False, "status": "runner_missing", "run": done, "message": reason, "lifecycle": lifecycle}
 
         run_dir = Path(brief["brief_path"]).parent
         mcp_cfg = _write_ephemeral_mcp_config(
@@ -1443,8 +1496,8 @@ def run_daily_dream(
             annotations_consumed=consumed,
             brief_path=brief["brief_path"],
             log_path=runner_log_path,
-            summary=summary_msg,
+            summary=f"{summary_msg}{lc_note}",
         )
-        return {"ok": True, "status": "succeeded", "run": done}
+        return {"ok": True, "status": "succeeded", "run": done, "lifecycle": lifecycle}
     finally:
         lock.release()

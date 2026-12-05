@@ -229,7 +229,12 @@ async function revertFeedDiff(diffId) {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "撤销失败");
-    showToast(data.action_taken === "restored_decayed_memory" ? "已一键恢复该记忆" : "已一键撤销该变更");
+    const toastMap = {
+      restored_decayed_memory: "已恢复该记忆",
+      restored_expired_memory: "已恢复该到期记忆",
+      demoted_procedural_memory: "已降级该程序性规则",
+    };
+    showToast(toastMap[data.action_taken] || "已撤销该变更");
     await Promise.all([loadFeedMemoryDiffs(true), refreshTimelineAndOverview()]);
   } catch (err) {
     showToast("撤销失败：" + String(err.message || err));
@@ -247,6 +252,8 @@ function renderFeedMemoryDiffsHtml() {
     added: { label: "新增", cls: "fd-tag-add" },
     updated: { label: "更新", cls: "fd-tag-upd" },
     decayed: { label: "30天未用已降权", cls: "fd-tag-dec" },
+    expired: { label: "到期已归档", cls: "fd-tag-dec" },
+    procedural_promoted: { label: "晋升为规则", cls: "fd-tag-add" },
     retracted: { label: "已撤回", cls: "fd-tag-ret" },
   };
 
@@ -260,7 +267,10 @@ function renderFeedMemoryDiffsHtml() {
       const showEv = !!FEED_DIFF_STATE.expandedEvidence[it.id];
       const isEditing = !!FEED_DIFF_STATE.editingNote[it.id];
       const previews = Array.isArray(it.evidence_previews) ? it.evidence_previews : [];
-      const revertLabel = it.change_type === "decayed" ? "恢复" : "撤销";
+      const revertLabel =
+        it.change_type === "decayed" || it.change_type === "expired"
+          ? "恢复"
+          : (it.change_type === "procedural_promoted" ? "降级" : "撤销");
       const busyMode = FEED_DIFF_STATE.busyIds[it.id] || "";
       const annotatedBanner = it.user_annotation && !isEditing
         ? `<div class="fd-annotated">批注：${esc(it.user_annotation)}</div>`
@@ -369,7 +379,79 @@ const DREAM_CTRL_STATE = {
   saving: false,
   triggering: false,
   pollTimer: null,
+  lifecycle: null,
+  lifecycleLoading: false,
+  showLifecycle: false,
+  lifecycleBusyId: "",
 };
+
+async function loadDreamLifecycle(force) {
+  if (DREAM_CTRL_STATE.lifecycleLoading) return;
+  if (DREAM_CTRL_STATE.lifecycle && !force) return;
+  DREAM_CTRL_STATE.lifecycleLoading = true;
+  try {
+    const res = await fetch("/api/v1/dream/lifecycle");
+    if (res.ok) {
+      DREAM_CTRL_STATE.lifecycle = await res.json();
+      renderDreamStatusSlot();
+    }
+  } catch (_) {
+    // Non-blocking: lifecycle drawer degrades quietly if unavailable.
+  } finally {
+    DREAM_CTRL_STATE.lifecycleLoading = false;
+  }
+}
+
+async function extendDreamLifecycleMemory(memoryId, opts) {
+  if (!memoryId || DREAM_CTRL_STATE.lifecycleBusyId) return;
+  DREAM_CTRL_STATE.lifecycleBusyId = memoryId;
+  renderDreamStatusSlot();
+  try {
+    const res = await fetch("/api/v1/dream/lifecycle/extend", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        memory_id: memoryId,
+        extend_days: opts.extend_days || null,
+        clear_ttl: Boolean(opts.clear_ttl),
+        restore: opts.restore !== false,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "更新有效期失败");
+    if (data.lifecycle) DREAM_CTRL_STATE.lifecycle = data.lifecycle;
+    showToast(opts.clear_ttl ? "已转为长期记忆" : (opts.extend_days ? `已顺延 ${opts.extend_days} 天` : "已恢复该记忆"));
+    await Promise.all([loadFeedMemoryDiffs(true), refreshTimelineAndOverview()]);
+  } catch (err) {
+    showToast("操作失败：" + String(err.message || err));
+  } finally {
+    DREAM_CTRL_STATE.lifecycleBusyId = "";
+    renderDreamStatusSlot();
+  }
+}
+
+async function promoteDreamLifecycleMemory(memoryId, promote) {
+  if (!memoryId || DREAM_CTRL_STATE.lifecycleBusyId) return;
+  DREAM_CTRL_STATE.lifecycleBusyId = memoryId;
+  renderDreamStatusSlot();
+  try {
+    const res = await fetch("/api/v1/dream/lifecycle/promote", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ memory_id: memoryId, promote: Boolean(promote), dry_run: false }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "规则操作失败");
+    if (data.lifecycle) DREAM_CTRL_STATE.lifecycle = data.lifecycle;
+    showToast(promote ? "已晋升为程序性规则" : "已降级为普通记忆");
+    await Promise.all([loadFeedMemoryDiffs(true), refreshTimelineAndOverview()]);
+  } catch (err) {
+    showToast("操作失败：" + String(err.message || err));
+  } finally {
+    DREAM_CTRL_STATE.lifecycleBusyId = "";
+    renderDreamStatusSlot();
+  }
+}
 
 function _stopDreamPoll() {
   if (DREAM_CTRL_STATE.pollTimer) {
@@ -399,6 +481,7 @@ function _startDreamPoll() {
         }
         await Promise.all([
           loadDreamControlStatus(true),
+          loadDreamLifecycle(true),
           loadFeedMemoryDiffs(true),
           refreshTimelineAndOverview(),
         ]);
@@ -523,6 +606,126 @@ function _fmtDreamTs(ms) {
   }
 }
 
+function renderDreamLifecycleSectionHtml() {
+  const lc = DREAM_CTRL_STATE.lifecycle;
+  const counts = (lc && lc.counts) || {};
+  const expSoon = (lc && lc.expiring_soon) || [];
+  const expRecent = (lc && lc.expired_recent) || [];
+  const conflicts = (lc && lc.conflict_candidates) || [];
+  const procCands = (lc && lc.procedural_candidates) || [];
+  const procActive = (lc && lc.procedural_active) || [];
+
+  const summaryParts = [];
+  if (counts.expiring_soon) summaryParts.push(`即将到期 ${counts.expiring_soon}`);
+  if (counts.expired_recent) summaryParts.push(`已归档 ${counts.expired_recent}`);
+  if (counts.conflict_candidates) summaryParts.push(`冲突 ${counts.conflict_candidates}`);
+  if (counts.procedural_candidates) summaryParts.push(`待晋升 ${counts.procedural_candidates}`);
+  if (counts.procedural_active) summaryParts.push(`规则 ${counts.procedural_active}`);
+  const summaryTxt = DREAM_CTRL_STATE.lifecycleLoading && !lc
+    ? "加载中…"
+    : (summaryParts.length ? summaryParts.join(" · ") : "暂无待处理");
+
+  let bodyHtml = "";
+  if (DREAM_CTRL_STATE.showLifecycle) {
+    const sections = [];
+    const busyId = DREAM_CTRL_STATE.lifecycleBusyId;
+
+    if (expSoon.length) {
+      sections.push(`
+        <div class="dc-lc-group">
+          <div class="dc-lc-group-title">即将到期（7 天内）</div>
+          ${expSoon.slice(0, 6).map((m) => `
+            <div class="dc-lc-row">
+              <div class="dc-lc-main">
+                <span class="dc-lc-name">${esc(m.title || "")}</span>
+                <span class="dc-lc-meta">剩余 ${Number(m.days_remaining || 0)} 天${m.project ? ` · ${esc(m.project)}` : ""}</span>
+              </div>
+              <div class="dc-lc-acts">
+                <button type="button" class="fd-link-btn" data-dc-action="lc-extend" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>延 7 天</button>
+                <button type="button" class="fd-link-btn" data-dc-action="lc-clear-ttl" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>转长期</button>
+              </div>
+            </div>`).join("")}
+        </div>`);
+    }
+
+    if (expRecent.length) {
+      sections.push(`
+        <div class="dc-lc-group">
+          <div class="dc-lc-group-title">近期到期 / 降权</div>
+          ${expRecent.slice(0, 6).map((m) => `
+            <div class="dc-lc-row">
+              <div class="dc-lc-main">
+                <span class="dc-lc-name">${esc(m.title || "")}</span>
+                <span class="dc-lc-meta">${m.decay_reason === "ttl_expired" ? "已到期" : "久未用"}${m.project ? ` · ${esc(m.project)}` : ""}</span>
+              </div>
+              <div class="dc-lc-acts">
+                <button type="button" class="fd-link-btn" data-dc-action="lc-restore" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>恢复</button>
+              </div>
+            </div>`).join("")}
+        </div>`);
+    }
+
+    if (conflicts.length) {
+      sections.push(`
+        <div class="dc-lc-group">
+          <div class="dc-lc-group-title">待确认冲突</div>
+          ${conflicts.slice(0, 5).map((c) => `
+            <div class="dc-lc-row">
+              <div class="dc-lc-main">
+                <span class="dc-lc-name">${esc((c.item_a && c.item_a.title) || "")} ↔ ${esc((c.item_b && c.item_b.title) || "")}</span>
+                <span class="dc-lc-meta">${esc(c.reason || "")}${c.project ? ` · ${esc(c.project)}` : ""}</span>
+              </div>
+            </div>`).join("")}
+        </div>`);
+    }
+
+    if (procCands.length) {
+      sections.push(`
+        <div class="dc-lc-group">
+          <div class="dc-lc-group-title">可晋升为程序性规则</div>
+          ${procCands.slice(0, 5).map((c) => `
+            <div class="dc-lc-row">
+              <div class="dc-lc-main">
+                <span class="dc-lc-name">${esc(c.title || "")}</span>
+                <span class="dc-lc-meta">${Number(c.distinct_days || 0)} 天 · ${Number(c.distinct_evidence_count || 0)} 条证据</span>
+              </div>
+              <div class="dc-lc-acts">
+                <button type="button" class="fd-link-btn" data-dc-action="lc-promote" data-mem-id="${esc(c.memory_id)}" ${busyId === c.memory_id ? "disabled" : ""}>晋升</button>
+              </div>
+            </div>`).join("")}
+        </div>`);
+    }
+
+    if (procActive.length) {
+      sections.push(`
+        <div class="dc-lc-group">
+          <div class="dc-lc-group-title">已生效规则（优先注入会话索引）</div>
+          ${procActive.slice(0, 6).map((p) => `
+            <div class="dc-lc-row">
+              <div class="dc-lc-main">
+                <span class="dc-lc-name">${esc(p.title || "")}</span>
+                <span class="dc-lc-meta">${p.project ? esc(p.project) : "全局"}</span>
+              </div>
+              <div class="dc-lc-acts">
+                <button type="button" class="fd-link-btn danger" data-dc-action="lc-demote" data-mem-id="${esc(p.memory_id || p.id)}" ${busyId === (p.memory_id || p.id) ? "disabled" : ""}>降级</button>
+              </div>
+            </div>`).join("")}
+        </div>`);
+    }
+
+    bodyHtml = `<div class="dc-lc-body">${sections.length ? sections.join("") : '<div class="dc-lc-empty">当前没有即将到期、冲突或待晋升的记忆。</div>'}</div>`;
+  }
+
+  return `
+    <div class="dc-lifecycle">
+      <button type="button" class="dc-lc-toggle" data-dc-action="toggle-lifecycle">
+        <span>生命周期与规则晋升</span>
+        <span class="dc-lc-summary">${esc(summaryTxt)} ${DREAM_CTRL_STATE.showLifecycle ? "▾" : "▸"}</span>
+      </button>
+      ${bodyHtml}
+    </div>`;
+}
+
 function renderDreamStatusHtml() {
   const d = DREAM_CTRL_STATE.data;
   if (!d || !d.config) return "";
@@ -637,6 +840,7 @@ function renderDreamStatusHtml() {
              <button type="button" class="fd-btn" data-dc-action="save-settings" ${DREAM_CTRL_STATE.saving ? "disabled" : ""}>${DREAM_CTRL_STATE.saving ? "保存中…" : "保存设置"}</button>
            </div>
          </div>
+         ${renderDreamLifecycleSectionHtml()}
          ${runsHtml}
        </div>`
     : "";
@@ -671,9 +875,24 @@ function bindDreamStatusEvents(host) {
       triggerDreamRunNow();
     } else if (act === "toggle-settings") {
       DREAM_CTRL_STATE.showSettings = !DREAM_CTRL_STATE.showSettings;
+      if (DREAM_CTRL_STATE.showSettings) loadDreamLifecycle(false);
       renderDreamStatusSlot();
     } else if (act === "save-settings") {
       saveDreamSettingsForm();
+    } else if (act === "toggle-lifecycle") {
+      DREAM_CTRL_STATE.showLifecycle = !DREAM_CTRL_STATE.showLifecycle;
+      if (DREAM_CTRL_STATE.showLifecycle) loadDreamLifecycle(true);
+      renderDreamStatusSlot();
+    } else if (act === "lc-extend") {
+      extendDreamLifecycleMemory(btn.getAttribute("data-mem-id") || "", { extend_days: 7, restore: true });
+    } else if (act === "lc-clear-ttl") {
+      extendDreamLifecycleMemory(btn.getAttribute("data-mem-id") || "", { clear_ttl: true, restore: true });
+    } else if (act === "lc-restore") {
+      extendDreamLifecycleMemory(btn.getAttribute("data-mem-id") || "", { restore: true });
+    } else if (act === "lc-promote") {
+      promoteDreamLifecycleMemory(btn.getAttribute("data-mem-id") || "", true);
+    } else if (act === "lc-demote") {
+      promoteDreamLifecycleMemory(btn.getAttribute("data-mem-id") || "", false);
     }
   });
   host.addEventListener("change", (e) => {

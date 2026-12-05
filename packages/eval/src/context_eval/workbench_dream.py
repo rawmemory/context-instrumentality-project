@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from context_hub.dream_runner import (
@@ -20,7 +20,7 @@ from context_hub.dream_runner import (
     save_dream_config,
 )
 from context_hub.mcp_server import default_data_dir
-from context_hub.store import HubStore
+from context_hub.store import HubStore, HubStoreError
 
 
 class DreamOpenAICompatIn(BaseModel):
@@ -39,6 +39,7 @@ class DreamConfigPatchIn(BaseModel):
     timeout_seconds: int | None = Field(default=None, ge=30, le=1200)
     failure_cooldown_hours: int | None = Field(default=None, ge=0, le=72)
     auto_triage_noise: bool | None = None
+    auto_promote_procedural: bool | None = None
     allow_local_only: bool | None = None
     openai_compat: DreamOpenAICompatIn | None = None
 
@@ -48,6 +49,25 @@ class DreamRunNowIn(BaseModel):
     runner: str | None = None
     force: bool = True
     dry_run: bool = False
+
+
+class DreamLifecycleExtendIn(BaseModel):
+    memory_id: str = Field(..., min_length=1, max_length=128)
+    extend_days: int | None = Field(default=None, ge=1, le=3650)
+    clear_ttl: bool = False
+    restore: bool = True
+
+
+class DreamLifecyclePromoteIn(BaseModel):
+    memory_id: str = Field(..., min_length=1, max_length=128)
+    promote: bool = True
+    dry_run: bool = False
+
+
+class DreamLifecycleSweepIn(BaseModel):
+    dry_run: bool = False
+    auto_promote_procedural: bool = False
+    max_unused_days: int = Field(default=30, ge=1, le=365)
 
 
 def _scheduler_snapshot(data_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
@@ -187,6 +207,62 @@ def build_dream_router(store: HubStore) -> APIRouter:
             "accepted": True,
             "status": "running",
             "message": "已启动后台记忆整理，完成后主 Feed 会自动刷新。",
+        }
+
+    @router.get("/api/v1/dream/lifecycle")
+    def get_dream_lifecycle(
+        expiring_days: int = Query(default=7, ge=1, le=90),
+        recent_days: int = Query(default=30, ge=1, le=365),
+    ) -> dict[str, Any]:
+        return store.get_memory_lifecycle_summary(
+            expiring_within_days=expiring_days,
+            recent_days=recent_days,
+            agent=True,
+        )
+
+    @router.post("/api/v1/dream/lifecycle/sweep")
+    def post_dream_lifecycle_sweep(body: DreamLifecycleSweepIn | None = None) -> dict[str, Any]:
+        req = body or DreamLifecycleSweepIn()
+        return store.sweep_memory_lifecycle(
+            dry_run=req.dry_run,
+            record_diffs=not req.dry_run,
+            include_local_only=False,
+            auto_promote_procedural=req.auto_promote_procedural,
+            max_unused_days=req.max_unused_days,
+            actor="workbench:lifecycle",
+        )
+
+    @router.post("/api/v1/dream/lifecycle/extend")
+    def post_dream_lifecycle_extend(body: DreamLifecycleExtendIn) -> dict[str, Any]:
+        try:
+            res = store.extend_or_restore_memory(
+                body.memory_id,
+                extend_days=body.extend_days,
+                clear_ttl=body.clear_ttl,
+                restore=body.restore,
+                actor="owner",
+            )
+        except HubStoreError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+        return {
+            **res,
+            "lifecycle": store.get_memory_lifecycle_summary(agent=True),
+        }
+
+    @router.post("/api/v1/dream/lifecycle/promote")
+    def post_dream_lifecycle_promote(body: DreamLifecyclePromoteIn) -> dict[str, Any]:
+        try:
+            res = store.promote_procedural_memory(
+                body.memory_id,
+                promote=body.promote,
+                dry_run=body.dry_run,
+                actor="owner",
+            )
+        except HubStoreError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+        return {
+            **res,
+            "lifecycle": store.get_memory_lifecycle_summary(agent=True),
         }
 
     return router

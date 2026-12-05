@@ -113,9 +113,15 @@ def render_hot_memory_index(
         if isinstance(item, dict) and str(item.get("text") or item.get("topic") or "").strip()
     ]
     visible_mems = [
-        m for m in memories
-        if not m.get("deleted") and not m.get("needs_review") and m.get("privacy_tier") != "local_only"
+        m
+        for m in memories
+        if not m.get("deleted")
+        and not m.get("needs_review")
+        and not m.get("decayed")
+        and m.get("privacy_tier") != "local_only"
     ]
+    procedural_mems = [m for m in visible_mems if m.get("procedural")]
+    regular_mems = [m for m in visible_mems if not m.get("procedural")]
     visible_decs = [
         d for d in active_decisions
         if d.get("status") == "active" and d.get("privacy_tier") != "local_only"
@@ -153,6 +159,26 @@ def render_hot_memory_index(
             proj_tag = str(focus.get("project") or "").strip()
             lines.append("- [focus]" + (f" (`{proj_tag}`)" if proj_tag else "") + f" {text_val}")
 
+    if procedural_mems:
+        # Promoted procedural rules receive dedicated high-priority sectioning with
+        # deterministic ordering (no volatile usage/timestamp keys) for Prompt-Cache stability.
+        ordered_proc = sorted(
+            procedural_mems,
+            key=lambda m: (
+                0 if not m.get("project") else 1,
+                str(m.get("project") or ""),
+                str(m.get("kind") or ""),
+                str(m.get("id") or ""),
+            ),
+        )
+        lines += ["", "## Procedural Rules"]
+        for m in ordered_proc[:15]:
+            scope = f"`{m['project']}`" if m.get("project") else "`global`"
+            body = _compact_one_line(str(m.get("body") or ""), 140)
+            lines.append(
+                f"- **[procedural:{m.get('kind') or 'workflow'}] {m.get('title') or ''}** ({scope} · `{m['id']}`): {body}"
+            )
+
     if proj_names:
         lines += ["", "## Active Projects (use `recall_memory(project=...)` for full state)"]
         for name in proj_names[:18]:
@@ -171,11 +197,11 @@ def render_hot_memory_index(
                 f"- **[{d.get('project') or 'global'}] {d.get('topic') or 'decision'}** (`{dt}` · `{d['id']}`): {stmt}"
             )
 
-    if visible_mems:
+    if regular_mems:
         # Prioritize user preferences, manual pinned, and workflows in the hot TOC
         priority_order = {"manual": 0, "preference": 1, "workflow": 2, "procedure": 2, "commitment": 3, "fact": 4, "entity": 5}
         ordered_mems = sorted(
-            visible_mems,
+            regular_mems,
             key=lambda m: (
                 0 if m.get("origin") == "manual" else priority_order.get(str(m.get("kind") or "fact"), 4),
                 -int(m.get("updated_at") or 0),
@@ -477,10 +503,23 @@ class MarkdownSync:
             "- 用户显式固定记忆：`memories/manual.md`",
             "",
         ]
-        visible_mems = [m for m in memories if not m.get("deleted") and not m.get("needs_review")]
-        if visible_mems:
+        visible_mems = [
+            m
+            for m in memories
+            if not m.get("deleted") and not m.get("needs_review") and not m.get("decayed")
+        ]
+        proc_mems = [m for m in visible_mems if m.get("procedural")]
+        reg_mems = [m for m in visible_mems if not m.get("procedural")]
+        if proc_mems:
+            lines += ["## 程序性规则（Procedural Rules）", ""]
+            for m in proc_mems[:15]:
+                proj = f"`{m['project']}`" if m.get("project") else "`global`"
+                body = _compact_one_line(str(m.get("body") or ""), 160)
+                lines.append(f"- **[procedural:{m['kind']}] {m['title']}** ({proj} · `{m['id']}`): {body}")
+            lines.append("")
+        if reg_mems:
             lines += ["## 近期重点记忆", ""]
-            for m in visible_mems[:20]:
+            for m in reg_mems[:20]:
                 proj = f"`{m['project']}`" if m.get("project") else "`global`"
                 body = _compact_one_line(str(m.get("body") or ""), 160)
                 lines.append(f"- **[{m['kind']}] {m['title']}** ({proj} · `{m['id']}`): {body}")
