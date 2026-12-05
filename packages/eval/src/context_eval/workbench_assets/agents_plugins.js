@@ -228,13 +228,12 @@ function renderAgents() {
   el.innerHTML = `
     <div class="tl-head">
       <div>
-        <div class="tl-date">4-Layer Reliability Stack · SessionStart ≤200 行热目录 + 静态常驻规则 + Skills + 5 工具精简 MCP</div>
         <h1 class="tl-title">接入 Agent</h1>
-        <div class="tl-sub">一键把 Raw Memory 四层记忆协议接到常用 AI 客户端：<strong>不破坏 Prompt Cache</strong>、稳定自然触发召回与实时写入，且 <code>local_only</code> 永远严格隔离在本机。</div>
+        <div class="tl-sub">把本地记忆和资料库接到常用 AI 客户端，私密数据始终留在你的电脑。</div>
       </div>
       <div class="tl-head-actions">
         <button class="pill sm solid" ${STATE.agentsTesting ? "disabled" : ""} onclick="runAgentHandshakeTest()">
-          ${STATE.agentsTesting ? "正在握手测试…" : "⚡ 测试 MCP 握手"}
+          ${STATE.agentsTesting ? "测试中…" : "测试连接"}
         </button>
       </div>
     </div>
@@ -242,19 +241,19 @@ function renderAgents() {
     <div class="agent-stat-grid">
       <div class="agent-stat">
         <div class="agent-stat-num" style="color:var(--accent);">${fmtNum(vis.decisions_shareable || 0)}</div>
-        <div class="agent-stat-lbl">对 Agent 生效的决策</div>
+        <div class="agent-stat-lbl">生效决策</div>
       </div>
       <div class="agent-stat">
         <div class="agent-stat-num" style="color:var(--green);">${fmtNum(vis.memories_shareable || 0)}</div>
-        <div class="agent-stat-lbl">对 Agent 生效的记忆</div>
+        <div class="agent-stat-lbl">生效记忆</div>
       </div>
       <div class="agent-stat">
         <div class="agent-stat-num">${fmtNum(vis.raw_shareable || 0)}</div>
-        <div class="agent-stat-lbl">已放行原始证据</div>
+        <div class="agent-stat-lbl">共享记录</div>
       </div>
       <div class="agent-stat">
         <div class="agent-stat-num" style="color:var(--amber);">${fmtNum(vis.raw_local_only || 0)}</div>
-        <div class="agent-stat-lbl">🔒 严格隔离私密记录</div>
+        <div class="agent-stat-lbl">仅本机私密</div>
       </div>
     </div>
 
@@ -263,28 +262,28 @@ function renderAgents() {
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
           <div>
             <div style="font-size:13.5px;font-weight:650;display:flex;align-items:center;gap:8px;">
-              <span>AutoDream 记忆健康度 & 热目录门控</span>
-              <span class="chip ${dream.due ? "amber" : "ok"}">${dream.due ? "建议执行巩固" : "✓ 健康"}</span>
+              <span>记忆整理状态</span>
+              <span class="chip ${dream.due ? "amber" : "ok"}">${dream.due ? "建议整理" : "✓ 正常"}</span>
             </div>
             <div style="font-size:11.5px;color:var(--muted);margin-top:3px;">
-              热目录 <code>MEMORY.md</code> <strong>${fmtNum(mdLines)} / ${fmtNum(mdMax)}</strong> 行 · 待整理情景 <strong>${fmtNum(dream.pending_episodes || 0)}</strong> · 疑似重复记忆 <strong>${fmtNum(dupCount)}</strong> · 相对时间告警 <strong>${fmtNum(relCount)}</strong>
+              热目录 <strong>${fmtNum(mdLines)} / ${fmtNum(mdMax)}</strong> 行 · 待整理 <strong>${fmtNum(dream.pending_episodes || 0)}</strong> 条${dupCount ? ` · 重复候选 <strong>${fmtNum(dupCount)}</strong>` : ""}${relCount ? ` · 相对时间 <strong>${fmtNum(relCount)}</strong>` : ""}
             </div>
             ${dreamReasons.length ? `<div style="font-size:11.5px;color:var(--amber);margin-top:4px;">${dreamReasons.map(r => esc(r)).join(" · ")}</div>` : ""}
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="pill sm outline" onclick="runAgentDreamReindex()">重建 ≤200 行目录</button>
-            <button class="pill sm primary" onclick="copyAgentSnippet('dream')">复制 AutoDream 巩固 Prompt</button>
+            <button class="pill sm outline" onclick="runAgentDreamReindex()">刷新目录</button>
+            <button class="pill sm primary" onclick="copyAgentSnippet('dream')">复制整理指令</button>
           </div>
         </div>
       </div>
     </div>
 
-    <div class="tl-group-lbl">已探测到的本机 AI 客户端（已接入 ${ag.connected_count || 0} / ${ag.installed_count || 0}）</div>
+    <div class="tl-group-lbl">本机 AI 客户端（已接入 ${ag.connected_count || 0} / ${ag.installed_count || 0}）</div>
     <div class="agent-grid">
       ${clients.map(c => {
         const needsUp = _needsClientUpgrade(c);
         const stPill = c.connected
-          ? (!needsUp ? `<span class="chip ok">✓ 已接入</span>` : `<span class="chip amber">可升级四层接入</span>`)
+          ? (!needsUp ? `<span class="chip ok">✓ 已接入</span>` : `<span class="chip amber">可升级配置</span>`)
           : (c.installed ? `<span class="chip">已安装 · 未接入</span>` : `<span class="chip" style="opacity:.6;">未检测到</span>`);
         const btnHtml = c.connected
           ? `
@@ -304,7 +303,7 @@ function renderAgents() {
               </div>
               <div style="font-size:12px;color:var(--fg-2);margin-top:5px;">${esc(c.desc)}</div>
               ${_renderLayerBadges(c)}
-              <div class="mono" style="font-size:10.5px;color:var(--muted);margin-top:6px;word-break:break-all;">${esc(c.config_path)}</div>
+              <div class="mono" style="font-size:10.5px;color:var(--muted);margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(c.config_path)}">${esc(c.config_path)}</div>
               ${c.parse_error ? `<div style="font-size:11px;color:var(--red);margin-top:4px;">配置解析提示：${esc(c.parse_error)}</div>` : ""}
             </div>
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:8px;border-top:1px solid var(--line-2);">
@@ -320,13 +319,13 @@ function renderAgents() {
       <div class="list-pad">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
           <div>
-            <div style="font-size:13.5px;font-weight:650;">测试精简 MCP 连接 & 预览 Agent 视角</div>
-            <div style="font-size:11.5px;color:var(--muted);">真实拉起 <code>${esc(ag.command || "raw-memory")} mcp --profile compact</code> 执行握手，并预览上下文包与 SessionStart 热目录</div>
+            <div style="font-size:13.5px;font-weight:650;">连接测试与上下文预览</div>
+            <div style="font-size:11.5px;color:var(--muted);">验证本地 MCP 服务响应，并预览 Agent 实际收到的记忆内容</div>
           </div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <input id="agentPreviewQuery" type="text" style="flex:1;min-width:220px;" value="${esc(STATE.agentsPreviewQuery || "")}" placeholder="可选：输入模拟提问（如：最近 UI 做了什么决策？）或留空预览近期上下文…" onkeydown="if(event.key==='Enter') runAgentHandshakeTest()" />
-          <button class="pill sm solid" ${STATE.agentsTesting ? "disabled" : ""} onclick="runAgentHandshakeTest()">${STATE.agentsTesting ? "测试中…" : "测试握手并预览"}</button>
+          <input id="agentPreviewQuery" type="text" style="flex:1;min-width:220px;" value="${esc(STATE.agentsPreviewQuery || "")}" placeholder="可选：输入模拟提问，或留空预览近期上下文…" onkeydown="if(event.key==='Enter') runAgentHandshakeTest()" />
+          <button class="pill sm solid" ${STATE.agentsTesting ? "disabled" : ""} onclick="runAgentHandshakeTest()">${STATE.agentsTesting ? "测试中…" : "运行测试"}</button>
         </div>
         ${testResultHtml}
       </div>
@@ -336,13 +335,13 @@ function renderAgents() {
       <div class="list-pad">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
           <div class="sub-seg">
-            <button class="${snippetTab === "json" ? "on" : ""}" onclick="STATE.agentsSnippetTab='json'; renderAgents();">精简 MCP JSON</button>
+            <button class="${snippetTab === "json" ? "on" : ""}" onclick="STATE.agentsSnippetTab='json'; renderAgents();">MCP JSON</button>
             <button class="${snippetTab === "toml" ? "on" : ""}" onclick="STATE.agentsSnippetTab='toml'; renderAgents();">Codex TOML</button>
-            <button class="${snippetTab === "rule" ? "on" : ""}" onclick="STATE.agentsSnippetTab='rule'; renderAgents();">常驻规则 (Rule)</button>
-            <button class="${snippetTab === "dream" ? "on" : ""}" onclick="STATE.agentsSnippetTab='dream'; renderAgents();">AutoDream 巩固</button>
-            <button class="${snippetTab === "prompt" ? "on" : ""}" onclick="STATE.agentsSnippetTab='prompt'; renderAgents();">策展 Prompt</button>
+            <button class="${snippetTab === "rule" ? "on" : ""}" onclick="STATE.agentsSnippetTab='rule'; renderAgents();">常驻规则</button>
+            <button class="${snippetTab === "dream" ? "on" : ""}" onclick="STATE.agentsSnippetTab='dream'; renderAgents();">整理指令</button>
+            <button class="${snippetTab === "prompt" ? "on" : ""}" onclick="STATE.agentsSnippetTab='prompt'; renderAgents();">策展提示</button>
           </div>
-          <button class="pill sm outline" onclick="copyAgentSnippet('${snippetTab}')">一键复制</button>
+          <button class="pill sm outline" onclick="copyAgentSnippet('${snippetTab}')">复制</button>
         </div>
         <pre class="code-pre">${esc(snippetText)}</pre>
       </div>
@@ -350,12 +349,12 @@ function renderAgents() {
 
     <div class="list">
       <div class="list-pad">
-        <div style="font-size:13.5px;font-weight:650;margin-bottom:10px;">精简 MCP 开放给 Agent 的核心工具（共 ${tools.length} 项 · Prompt Cache 友好）</div>
-        <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:6px;">Just-in-Time 读取与证据下钻（只读，强制隐私过滤）</div>
+        <div style="font-size:13.5px;font-weight:650;margin-bottom:10px;">开放给 Agent 的工具（共 ${tools.length} 项）</div>
+        <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:6px;">按需读取（自动过滤仅本机数据）</div>
         <div class="tool-grid" style="margin-bottom:12px;">
           ${readTools.map(t => `<div class="tool-card"><div class="mono" style="font-size:11.5px;font-weight:600;color:var(--accent);">${esc(t.name)}</div><div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">${esc(t.desc)}</div></div>`).join("")}
         </div>
-        <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:6px;">实时写入与 AutoDream 巩固维护</div>
+        <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:6px;">写入与整理</div>
         <div class="tool-grid">
           ${curateTools.map(t => `<div class="tool-card"><div class="mono" style="font-size:11.5px;font-weight:600;color:var(--green);">${esc(t.name)}</div><div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">${esc(t.desc)}</div></div>`).join("")}
         </div>
@@ -941,7 +940,7 @@ function renderPlugins() {
                     <div style="font-size:12px;color:var(--fg-2);margin-top:7px;line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(item.description || "")}</div>
                   </div>
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid var(--line-2);flex-wrap:wrap;">
-                    <span class="chip ${isLocalOnly ? "amber" : "ok"}">${isLocalOnly ? "🔒 默认仅本机" : "✓ 默认可放行"}</span>
+                    <span class="chip ${isLocalOnly ? "amber" : "ok"}">${isLocalOnly ? "仅本机" : "Agent 可用"}</span>
                     <div style="display:flex;gap:6px;align-items:center;">
                       ${isOff ? `
                         <button class="pill sm outline" onclick="switchTab('channels', '${esc(item.source_namespace)}'); STATE.showChatConfig=true; renderChannels();">设置</button>
@@ -1063,9 +1062,8 @@ function renderPlugins() {
   patchInnerHtmlPreservingState(el, `
     <div class="tl-head">
       <div>
-        <div class="tl-date">Open Connector Protocol v1 · 所有数据源皆为连接器</div>
         <h1 class="tl-title">连接器市场</h1>
-        <div class="tl-sub">官方与社区连接器在同一目录统一浏览与管理，共享同一套阅读器、隐私边界与一键沉淀记忆体验。</div>
+        <div class="tl-sub">管理官方与社区数据源，按需开启。</div>
       </div>
       <div class="sub-seg">
         <button class="${sub === "market" ? "on" : ""}" onclick="STATE.pluginsSub='market'; STATE.pluginMarketSelected=null; prefetchSubscribedRegistries(false); renderPlugins();">连接器目录 (${cntAll})</button>

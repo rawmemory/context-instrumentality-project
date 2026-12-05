@@ -482,9 +482,11 @@ function renderVault() {
   </span>`;
 
   el.innerHTML = `
-    <div class="lead" style="align-items:center;">
-      <strong style="font-size:14px;color:var(--fg);">加密资料库</strong>
-      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+    <div class="tl-head">
+      <div>
+        <h1 class="tl-title">加密资料库</h1>
+      </div>
+      <div class="tl-head-actions">
         <button class="pill sm ${showForm ? "accent" : "primary"}" onclick="toggleVaultForm()">${showForm ? "收起" : "+ 添加"}</button>
         <button class="pill sm outline" onclick="loadVaultAudit()">使用记录</button>
         <button class="pill sm outline" onclick="vaultLock(false)">锁定</button>

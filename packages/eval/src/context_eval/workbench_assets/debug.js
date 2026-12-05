@@ -335,7 +335,7 @@ function renderMemory() {
           ${!isVerified && !cur.dismissed ? `<button class="pill sm outline" onclick="runMemoryStudioFeedback('${esc(cur.id)}', '${esc(cur.artifact_type)}', 'accurate')">✓ 确认准确</button>` : ""}
           <button class="pill sm outline ${isEditing ? "selected" : ""}" onclick="STATE.memEditingId=${isEditing ? "null" : `'${esc(cur.id)}'`}; renderMemory();">${isEditing ? "取消编辑" : "编辑"}</button>
           <div style="display:inline-flex;align-items:center;gap:8px;padding:3px 6px 3px 10px;border-radius:999px;background:var(--pill);border:1px solid var(--line);">
-            <span style="font-size:11.5px;font-weight:500;">${isAllow ? "已放行" : "仅本机"}</span>
+            <span style="font-size:11.5px;font-weight:500;">${isAllow ? "Agent 可用" : "仅本机"}</span>
             <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" onclick="toggleMemoryStudioPrivacy('${esc(cur.id)}', '${esc(cur.artifact_type)}', '${esc(sc.privacy_tier || "local_only")}')"></button>
           </div>
           ${cur.dismissed
@@ -356,9 +356,9 @@ function renderMemory() {
                   <div class="edit-field"><label>记忆类型</label><select id="ms_ed_kind">${typeCatalog.filter(t => t.key !== "decision").map(t => `<option value="${t.key}" ${(cur.memory_kind || "fact") === t.key ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select></div>
                   <div class="edit-field"><label>标签</label><input id="ms_ed_tags" type="text" value="${esc((cur.tags || []).join(", "))}" /></div>
                 ` : ""}
-                <div class="edit-field"><label>生效范围</label><select id="ms_ed_scope"><option value="global" ${scType === "global" ? "selected" : ""}>全局生效</option><option value="project" ${scType === "project" ? "selected" : ""}>指定项目</option><option value="ephemeral" ${scType === "ephemeral" ? "selected" : ""}>短期生效${sc.expiry_label ? `（${esc(sc.expiry_label)}）` : ""}</option></select></div>
-                <div class="edit-field"><label>归属项目</label><input id="ms_ed_proj" type="text" value="${esc(curProjVal)}" placeholder="留空则全局" /></div>
-                <div class="edit-field"><label>可见边界</label><select id="ms_ed_priv"><option value="shareable" ${isAllow ? "selected" : ""}>已放行给 Agent</option><option value="local_only" ${!isAllow ? "selected" : ""}>仅本机私密</option></select></div>
+                <div class="edit-field"><label>范围</label><select id="ms_ed_scope"><option value="global" ${scType === "global" ? "selected" : ""}>全局</option><option value="project" ${scType === "project" ? "selected" : ""}>指定项目</option><option value="ephemeral" ${scType === "ephemeral" ? "selected" : ""}>短期${sc.expiry_label ? `（${esc(sc.expiry_label)}）` : ""}</option></select></div>
+                <div class="edit-field"><label>所属项目</label><input id="ms_ed_proj" type="text" value="${esc(curProjVal)}" placeholder="留空则全局" /></div>
+                <div class="edit-field"><label>可见性</label><select id="ms_ed_priv"><option value="shareable" ${isAllow ? "selected" : ""}>Agent 可用</option><option value="local_only" ${!isAllow ? "selected" : ""}>仅本机</option></select></div>
               </div>
               <div style="display:flex;justify-content:flex-end;gap:8px;">
                 <button class="pill sm outline" onclick="STATE.memEditingId=null; renderMemory();">取消</button>
@@ -378,8 +378,7 @@ function renderMemory() {
           <div class="list">
             <div class="list-pad">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
-                <strong style="font-size:13px;">原始证据溯源（${fmtNum(evTotal)} 条）</strong>
-                <span style="font-size:11.5px;color:var(--muted);">每条记忆均绑定底层原始上下文，防幻觉、可审计</span>
+                <strong style="font-size:13px;">原始证据（${fmtNum(evTotal)} 条）</strong>
               </div>
               ${samples.length ? `
                 <div style="display:flex;flex-direction:column;gap:8px;">
@@ -409,7 +408,7 @@ function renderMemory() {
 
           <details class="list" style="padding:0;">
             <summary style="padding:11px 16px;font-size:12.5px;font-weight:600;color:var(--muted);cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;">
-              <span>纠偏反馈与高级核验</span>
+              <span>批注与纠偏</span>
               <span style="font-size:11px;">展开 ▾</span>
             </summary>
             <div class="list-pad" style="border-top:1px solid var(--line-2);display:flex;flex-direction:column;gap:9px;">
@@ -434,12 +433,12 @@ function renderMemory() {
   } else {
     rightHtml = `
       <div class="detail-scroll">
-        <div class="empty" style="max-width:520px;margin:40px auto;">
-          <strong>这里存放经核验的长期记忆与决策</strong>
-          从左侧各个第一方或社区连接器中点击「✦ 沉淀为记忆」，或直接点击下方新建一条长期规则，所有已放行条目会自动通过 MCP 注入到你的 AI Agent。
+        <div class="empty" style="max-width:480px;margin:40px auto;">
+          <strong>这里存放长期记忆与决策</strong>
+          在「今天」或连接器中保存的记忆会自动汇总到这里，开启「Agent 可用」后可被 AI 直接调用。
           <div style="margin-top:14px;display:flex;justify-content:center;gap:8px;">
-            <button class="pill sm solid" onclick="STATE.memShowCompose=true; renderMemory();">+ 新建记忆 / 决策</button>
-            <button class="pill sm outline" onclick="switchTab('today')">前往今天时间流 →</button>
+            <button class="pill sm solid" onclick="STATE.memShowCompose=true; renderMemory();">+ 新建记忆</button>
+            <button class="pill sm outline" onclick="switchTab('today')">返回今天 →</button>
           </div>
         </div>
       </div>
@@ -455,21 +454,21 @@ function renderMemory() {
             <span class="mid-title">记忆与决策</span>
             <button class="pill sm solid" onclick="STATE.memShowCompose=!STATE.memShowCompose; STATE.memEditingId=null; renderMemory();">${STATE.memShowCompose ? "取消" : "+ 新建"}</button>
           </div>
-          <input id="memSearchInput" type="text" style="width:100%;height:29px;font-size:12px;" value="${esc(STATE.memQuery || "")}" oninput="STATE.memQuery=this.value; renderMemory();" placeholder="搜索标题、正文、项目或标签…" />
+          <input id="memSearchInput" type="text" style="width:100%;height:29px;font-size:12px;" value="${esc(STATE.memQuery || "")}" oninput="STATE.memQuery=this.value; renderMemory();" placeholder="搜索标题、内容、项目或标签…" />
           <div class="sub-seg" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
             <button class="${STATE.memPrivacy === "all" ? "on" : ""}" onclick="STATE.memPrivacy='all'; renderMemory();">全部 ${cntShareable + cntLocal}</button>
-            <button class="${STATE.memPrivacy === "shareable" ? "on" : ""}" onclick="STATE.memPrivacy='shareable'; renderMemory();">已放行 ${cntShareable}</button>
+            <button class="${STATE.memPrivacy === "shareable" ? "on" : ""}" onclick="STATE.memPrivacy='shareable'; renderMemory();">Agent 可用 ${cntShareable}</button>
             <button class="${STATE.memPrivacy === "local_only" ? "on" : ""}" onclick="STATE.memPrivacy='local_only'; renderMemory();">仅本机 ${cntLocal}</button>
           </div>
           ${activeKinds.length ? `
             <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
-              <button class="chip ${STATE.memKind === "all" ? "accent" : ""}" style="cursor:pointer;" onclick="STATE.memKind='all'; renderMemory();">全部类型</button>
+              <button class="chip ${STATE.memKind === "all" ? "accent" : ""}" style="cursor:pointer;" onclick="STATE.memKind='all'; renderMemory();">全部</button>
               ${activeKinds.map(t => `<button class="chip ${STATE.memKind === t.key ? "accent" : ""}" style="cursor:pointer;" onclick="STATE.memKind='${t.key}'; renderMemory();">${t.label} ${byKind[t.key]}</button>`).join("")}
             </div>
           ` : ""}
           <label style="display:flex;align-items:center;gap:5px;font-size:11px;color:var(--muted);cursor:pointer;">
             <input type="checkbox" ${STATE.memIncludeDismissed ? "checked" : ""} onchange="STATE.memIncludeDismissed=this.checked; loadMemoryLibrary();" />
-            <span>包含已撤回 / 已归档条目</span>
+            <span>显示已忽略条目</span>
           </label>
         </div>
         <div class="mid-scroll">${listHtml}</div>
@@ -627,12 +626,20 @@ async function submitVerdict(kind, id, verdict, noteId, project, summary) {
 function renderProfiles() {
   const el = document.getElementById("tab-profiles");
   const profs = (STATE.overview || {}).project_profiles || [];
+  const headHtml = `
+    <div class="tl-head">
+      <div>
+        <h1 class="tl-title">项目档案</h1>
+        <div class="tl-sub">存放项目名称、仓库、域名与状态入口，方便 Agent 快速定位。</div>
+      </div>
+    </div>
+  `;
   if (!profs.length) {
-    el.innerHTML = `<div class="list"><div class="empty"><strong>暂无项目静态档案</strong>产品名、仓库、域名与实时状态查询指针应存放在项目档案，与个人长期记忆分离。</div></div>`;
+    el.innerHTML = `${headHtml}<div class="list"><div class="empty"><strong>暂无项目档案</strong>整理过项目仓库、域名或状态入口后，会显示在这里。</div></div>`;
     return;
   }
   el.innerHTML = `
-    <div class="lead"><span>静态实体档案：存放官方命名、代码仓库、线上域名与 <strong>Live Status Pointers</strong>（实时状态去哪查，绝不存过时快照）。</span></div>
+    ${headHtml}
     <div class="prof-grid">
       ${profs.map(p => {
         const ptrs = (p.status_pointers || []).map(sp => `<li><strong>${esc(sp.label)}</strong> — ${esc(sp.how_to_check)}</li>`).join("");
@@ -647,8 +654,8 @@ function renderProfiles() {
             ${(p.domains || []).map(d => `<span class="chip accent">${esc(d)}</span>`).join("")}
             ${(p.repos || []).map(r => `<span class="chip mono">${esc(r)}</span>`).join("")}
           </div>
-          ${ptrs ? `<div style="margin-top:12px;"><div class="pane-h">Live Status Pointers</div><ul class="pts">${ptrs}</ul></div>` : ""}
-          ${notes ? `<div style="margin-top:12px;"><div class="pane-h">Project Tech Notes</div><ul class="pts">${notes}</ul></div>` : ""}
+          ${ptrs ? `<div style="margin-top:12px;"><div class="pane-h">状态入口</div><ul class="pts">${ptrs}</ul></div>` : ""}
+          ${notes ? `<div style="margin-top:12px;"><div class="pane-h">技术备忘</div><ul class="pts">${notes}</ul></div>` : ""}
         </div>`;
       }).join("")}
     </div>

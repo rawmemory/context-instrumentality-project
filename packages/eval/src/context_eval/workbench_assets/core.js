@@ -703,6 +703,17 @@ function switchTab(name, channelSource) {
     }
   }
   if (STATE.tab === "vault") loadVault();
+  if (STATE.tab === "profiles") {
+    if (STATE.overview) {
+      renderProfiles();
+    } else {
+      const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
+      fetch("/api/debug/overview" + qs).then(r => r.json()).then(ov => {
+        STATE.overview = ov;
+        if (STATE.tab === "profiles") renderProfiles();
+      }).catch(() => renderProfiles());
+    }
+  }
   if (STATE.tab === "debug") setDebugSub(STATE.debugSub || "query");
 }
 
@@ -904,11 +915,13 @@ function renderSidebar() {
       || (c.source === "browser" && (browserDoc.readable_profiles || 0) > 0)
       || (c.source === "window" && cnt > 0);
     const iconKey = c.is_plugin ? (c.icon || "plug") : c.source;
-    return `<button class="sb-item ${isOn ? "on" : ""}" onclick="switchTab('channels', '${esc(c.source)}')">
+    const fullTitle = channelDisplayName(c);
+    const shortName = typeof channelSidebarName === "function" ? channelSidebarName(c) : fullTitle;
+    return `<button class="sb-item ${isOn ? "on" : ""}" onclick="switchTab('channels', '${esc(c.source)}')" title="${esc(fullTitle)}">
       <span class="sb-ic">${channelIconSvg(iconKey)}</span>
-      <span class="sb-name">${esc(channelDisplayName(c))}</span>
+      <span class="sb-name">${esc(shortName)}</span>
       ${isLive ? `<span class="sb-dot" title="实时运行中"></span>` : ""}
-      <span class="sb-cnt">${cnt ? fmtNum(cnt) : "—"}</span>
+      ${cnt ? `<span class="sb-cnt">${fmtNum(cnt)}</span>` : ""}
     </button>`;
   };
 
@@ -943,21 +956,21 @@ function renderSidebar() {
   const totalEvents = all.reduce((s, c) => s + ((c.counts || {}).total || 0), 0);
 
   footEl.innerHTML = `
-    <select class="sb-scope-sel" onchange="setProjectScope(this.value)" title="全局项目视角过滤">
-      <option value="" ${STATE.project === "" ? "selected" : ""}>全部项目视角</option>
-      ${projs.map(p => `<option value="${esc(p.project)}" ${STATE.project === p.project ? "selected" : ""}>项目 · ${esc(p.project)}</option>`).join("")}
+    <select class="sb-scope-sel" onchange="setProjectScope(this.value)" title="按项目筛选">
+      <option value="" ${STATE.project === "" ? "selected" : ""}>全部项目</option>
+      ${projs.map(p => `<option value="${esc(p.project)}" ${STATE.project === p.project ? "selected" : ""}>${esc(p.project)}</option>`).join("")}
     </select>
     <div class="sb-foot-row">
-      <span style="display:inline-flex;align-items:center;gap:6px;">
+      <span style="display:inline-flex;align-items:center;gap:6px;" title="本地引擎运行中 · 共 ${fmtNum(totalEvents)} 条原始记录">
         <span class="dot ok"></span>
-        <span class="mono">${fmtNum(totalEvents)}</span>
+        <span>运行中</span>
       </span>
       <div class="sb-foot-btns">
-        <button class="sb-debug-btn" onclick="openFeedbackModal()" title="遇到问题或有建议？10 秒直接反馈给团队">
+        <button class="sb-debug-btn" onclick="openFeedbackModal()" title="提交问题或建议">
           <span>反馈</span>
         </button>
-        <button class="sb-debug-btn ${STATE.tab === "debug" ? "on" : ""}" onclick="switchTab('debug')" title="开发者检索调试与基准评测">
-          <span>调试 ⚙</span>
+        <button class="sb-debug-btn ${STATE.tab === "debug" ? "on" : ""}" onclick="switchTab('debug')" title="开发者调试与评测">
+          <span>调试</span>
         </button>
       </div>
     </div>

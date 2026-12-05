@@ -19,6 +19,18 @@ function channelDisplayName(c) {
   return CHANNEL_LABELS[c.source] || c.product_name || c.source;
 }
 
+function channelSidebarName(c) {
+  const full = String(channelDisplayName(c) || "").trim();
+  if (!c || !c.is_plugin) return full;
+  let short = full
+    .replace(/\s*[\(（][^)）]*[\)）]\s*/g, " ")
+    .replace(/\s*(?:开发活动|工作流|归档|社区)?\s*(?:连接器|插件|Connector|Plugin)\s*$/i, "")
+    .replace(/^本地(?=\S{2,})/, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return short || full;
+}
+
 document.addEventListener("click", (ev) => {
   if (STATE.showChatImportMenu && !ev.target.closest(".pop-wrap")) {
     STATE.showChatImportMenu = false;
