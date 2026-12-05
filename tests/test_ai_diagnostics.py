@@ -515,4 +515,132 @@ def test_ai_chat_sessions_incremental_cache_turns_search_privacy_and_delete(tmp_
     assert by_sid3["ai_sess_1"]["turn_count"] == 2
 
 
+def test_command_palette_and_ai_chat_fts_survive_multichunk_rowid_drift_and_route_nav(tmp_path: Path) -> None:
+    from context_hub.models import MemoryCurationIn, RawEventIn, now_ms
+
+    hub_dir = tmp_path / "hub_fts_drift"
+    store = HubStore(hub_dir)
+    base_t = now_ms() - 60_000
+
+    # 1. Seed a long multi-chunk raw event first so raw_fts.rowid deliberately diverges from raw_events.rowid
+    long_chunks = "\n\n".join(f"Paragraph {i}: filler documentation text about architecture." for i in range(260))
+    store.ingest_event(
+        RawEventIn(
+            source="browser",
+            kind="page_visit",
+            t_start=base_t,
+            t_end=base_t,
+            actor="self",
+            privacy={"tier": "shareable"},
+            content={"title": "Long Spec", "text": long_chunks},
+            provenance={"connector": "browser", "source_id": "drift-long-1"},
+        )
+    )
+    # Decoy row sitting at raw_events.rowid = 2
+    store.ingest_event(
+        RawEventIn(
+            source="clipboard",
+            kind="clip",
+            t_start=base_t + 1000,
+            t_end=base_t + 1000,
+            actor="self",
+            privacy={"tier": "shareable"},
+            content={"title": "Unrelated Clip", "text": "completely unrelated grocery note"},
+            provenance={"connector": "clipboard", "source_id": "drift-decoy-1"},
+        )
+    )
+    # Target ai_chat turn containing unique token after multi-chunk rowid drift
+    ev_target = store.ingest_event(
+        RawEventIn(
+            source="ai_chat",
+            kind="turn",
+            t_start=base_t + 2000,
+            t_end=base_t + 2000,
+            actor="self",
+            project="proj-drift",
+            privacy={"tier": "shareable"},
+            content={"title": "Beacon Thread", "text": "Investigate ZirconiumBeaconToken latency", "role": "user"},
+            context={"session_id": "sess_beacon", "provider": "codex", "role": "user", "turn_index": 0},
+            provenance={"connector": "ai_chat", "source_id": "drift-ai-1"},
+        )
+    )
+    store.save_manual_memory(
+        MemoryCurationIn(
+            title="ZirconiumBeaconToken Guideline",
+            body="Always verify FTS joins via raw_id.",
+            kind="workflow",
+            project="proj-drift",
+            evidence_ids=[ev_target["event"]["id"]],
+        )
+    )
+
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # Command palette must hit the real target event & memory, never the decoy row, with accurate nav targets
+    r_cmd = client.get("/api/command/search", params={"q": "ZirconiumBeaconToken", "limit": 20})
+    assert r_cmd.status_code == 200
+    items = r_cmd.json()["items"]
+    assert all("Unrelated Clip" not in it["title"] for it in items)
+    mem_hits = [it for it in items if it["group"] == "记忆与决策"]
+    assert mem_hits and mem_hits[0]["nav"] == "memory"
+    ai_hits = [it for it in items if it["nav"] == "ai_chat"]
+    assert ai_hits and ai_hits[0].get("session_id") == "sess_beacon"
+    assert "ZirconiumBeaconToken" in ai_hits[0]["body"]
+
+    # AI chat keyword search must also find sess_beacon accurately across drifted FTS rowids
+    r_ai = client.get("/api/channels/ai_chat/sessions", params={"q": "ZirconiumBeaconToken"})
+    assert r_ai.status_code == 200
+    assert [s["session_id"] for s in r_ai.json()["sessions"]] == ["sess_beacon"]
+
+
+def test_render_safe_markdown_tables_and_h4_h6_xss_safe() -> None:
+    import subprocess
+
+    core_js = (
+        Path(__file__).resolve().parents[1]
+        / "packages"
+        / "eval"
+        / "src"
+        / "context_eval"
+        / "workbench_assets"
+        / "core.js"
+    )
+    script = f"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync({json.dumps(str(core_js))}, 'utf8');
+const ctx = {{ window: {{}}, document: {{}}, localStorage: {{ getItem: () => null, setItem: () => {{}} }} }};
+vm.createContext(ctx);
+// Extract esc + markdown helpers cleanly
+const start = src.indexOf('function esc(');
+const escEnd = src.indexOf('\\nfunction ', start + 1);
+const mdStart = src.indexOf('function _mdInline(');
+const mdEnd = src.indexOf('function channelIconSvg(');
+vm.runInContext(src.slice(start, escEnd) + '\\n' + src.slice(mdStart, mdEnd), ctx);
+
+const sample = [
+  '#### Section Four',
+  '##### Section Five',
+  '| Metric | Before | After |',
+  '| :--- | :---: | ---: |',
+  '| Latency | 1200ms | **20ms** |',
+  '| XSS | <script>alert(1)</script> | `safe` |',
+].join('\\n');
+const html = ctx.renderSafeMarkdown(sample);
+console.log(html);
+"""
+    res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    out = res.stdout
+    assert "<h4>Section Four</h4>" in out
+    assert "<h5>Section Five</h5>" in out
+    assert '<div class="md-table-wrap"><table><thead><tr>' in out
+    assert '<th style="text-align:center;">Before</th>' in out
+    assert '<th style="text-align:right;">After</th>' in out
+    assert "<strong>20ms</strong>" in out
+    assert "<code>safe</code>" in out
+    assert "<script>" not in out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in out
+
+
+
 

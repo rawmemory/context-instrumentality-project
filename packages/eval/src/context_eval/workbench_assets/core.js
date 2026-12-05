@@ -513,6 +513,34 @@ function _mdInline(rawEscaped) {
   return s;
 }
 
+function _splitMdTableCells(line) {
+  let s = String(line || "").trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const cells = [];
+  let cur = "";
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "\\" && s[i + 1] === "|") {
+      cur += "|";
+      i++;
+    } else if (s[i] === "|") {
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += s[i];
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function _isMdTableSep(line) {
+  const s = String(line || "").trim();
+  if (!s.includes("-") || !s.includes("|")) return false;
+  const cells = _splitMdTableCells(s);
+  return cells.length >= 1 && cells.every(c => /^:?-{3,}:?$/.test(c));
+}
+
 function renderSafeMarkdown(text) {
   const src = String(text || "").replace(/\r\n/g, "\n").trim();
   if (!src) return `<p style="color:var(--muted);">（暂无正文内容）</p>`;
@@ -557,7 +585,38 @@ function renderSafeMarkdown(text) {
       closeList();
       continue;
     }
-    const hMatch = ln.match(/^(#{1,3})\s+(.+)$/);
+    if (ln.includes("|") && i + 1 < lines.length && _isMdTableSep(lines[i + 1])) {
+      flushPara();
+      closeList();
+      const headers = _splitMdTableCells(ln);
+      const sepCells = _splitMdTableCells(lines[i + 1]);
+      const aligns = sepCells.map(c => {
+        if (c.startsWith(":") && c.endsWith(":")) return "center";
+        if (c.endsWith(":")) return "right";
+        return "left";
+      });
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        bodyRows.push(_splitMdTableCells(lines[i]));
+        i++;
+      }
+      i--;
+      const colCount = Math.max(headers.length, sepCells.length);
+      const headHtml = Array.from({ length: colCount }, (_, ci) => {
+        const align = aligns[ci] ? ` style="text-align:${aligns[ci]};"` : "";
+        return `<th${align}>${_mdInline(esc(headers[ci] || ""))}</th>`;
+      }).join("");
+      const bodyHtml = bodyRows.map(row => `<tr>${
+        Array.from({ length: colCount }, (_, ci) => {
+          const align = aligns[ci] ? ` style="text-align:${aligns[ci]};"` : "";
+          return `<td${align}>${_mdInline(esc(row[ci] || ""))}</td>`;
+        }).join("")
+      }</tr>`).join("");
+      out.push(`<div class="md-table-wrap"><table><thead><tr>${headHtml}</tr></thead>${bodyHtml ? `<tbody>${bodyHtml}</tbody>` : ""}</table></div>`);
+      continue;
+    }
+    const hMatch = ln.match(/^(#{1,6})\s+(.+)$/);
     if (hMatch) {
       flushPara();
       closeList();

@@ -1161,6 +1161,7 @@ function promoteSelectedConnectorFeed(targetId, surface) {
 
 // ==================== Global ⌘K Floating Command & Memory Palette ====================
 let _cmdkTimer = null;
+let _cmdkReqSeq = 0;
 function openCmdK() {
   STATE.cmdkOpen = true;
   const modal = document.getElementById("cmdkModal");
@@ -1183,8 +1184,10 @@ function onCmdKInput(val) {
 }
 
 async function fetchCmdK(q) {
+  const seq = ++_cmdkReqSeq;
   try {
     const res = await fetch("/api/command/search?limit=24&q=" + encodeURIComponent(q || "")).then(r => r.json());
+    if (seq !== _cmdkReqSeq) return;
     STATE.cmdkItems = res.items || [];
     STATE.cmdkSelectedIdx = 0;
     renderCmdK();
@@ -1193,20 +1196,37 @@ async function fetchCmdK(q) {
   }
 }
 
-function selectCmdK(idx) {
-  STATE.cmdkSelectedIdx = idx;
+function selectCmdK(idx, scrollRow) {
+  const items = STATE.cmdkItems || [];
+  if (!items.length) return;
+  const clamped = Math.max(0, Math.min(idx, items.length - 1));
+  STATE.cmdkSelectedIdx = clamped;
   renderCmdK();
+  if (scrollRow) {
+    const active = document.querySelector("#cmdkBody .cmdk-row.on");
+    if (active && typeof active.scrollIntoView === "function") {
+      active.scrollIntoView({ block: "nearest" });
+    }
+  }
 }
 
 function jumpCmdK(idx) {
   const it = STATE.cmdkItems[idx];
   if (!it) return;
   closeCmdK();
-  if (it.nav === "browser") {
-    switchTab("channels", "browser");
-  } else if (it.nav && it.nav !== "today") {
+  const topTabs = new Set(["today", "memory", "vault", "profiles", "agents", "plugins", "debug"]);
+  if (it.nav && topTabs.has(it.nav)) {
+    switchTab(it.nav);
+  } else if (it.nav === "ai_chat") {
+    switchTab("channels", "ai_chat");
+    if (it.session_id && typeof openAIChatSession === "function") {
+      openAIChatSession(it.session_id);
+    }
+  } else if (it.nav) {
     switchTab("channels", it.nav);
-    if (it.session_id) openPluginSession(it.session_id);
+    if (it.session_id && typeof openPluginSession === "function") {
+      openPluginSession(it.session_id);
+    }
   } else {
     switchTab("today");
   }
@@ -1250,7 +1270,7 @@ function renderCmdK() {
         <div style="font-size:12.5px;color:var(--fg-2);line-height:1.6;white-space:pre-wrap;word-break:break-word;">${esc(sel.body)}</div>
       </div>
       <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:16px;padding-top:10px;border-top:1px solid var(--line-2);">
-        <button class="pill sm outline" onclick="jumpCmdK(${STATE.cmdkSelectedIdx})">前往查看</button>
+        <button class="pill sm outline" onclick="jumpCmdK(${STATE.cmdkSelectedIdx})">前往查看 ⌘↵</button>
         <button class="pill sm primary" onclick="copyCmdKForAgent(${STATE.cmdkSelectedIdx})">复制给 Agent ↵</button>
       </div>
     </div>
@@ -1261,8 +1281,24 @@ document.addEventListener("keydown", (ev) => {
   if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
     ev.preventDefault();
     if (STATE.cmdkOpen) closeCmdK(); else openCmdK();
-  } else if (ev.key === "Escape" && STATE.cmdkOpen) {
+  } else if (!STATE.cmdkOpen) {
+    return;
+  } else if (ev.key === "Escape") {
+    ev.preventDefault();
     closeCmdK();
+  } else if (ev.key === "ArrowDown") {
+    ev.preventDefault();
+    selectCmdK((STATE.cmdkSelectedIdx || 0) + 1, true);
+  } else if (ev.key === "ArrowUp") {
+    ev.preventDefault();
+    selectCmdK((STATE.cmdkSelectedIdx || 0) - 1, true);
+  } else if (ev.key === "Enter" && !ev.isComposing) {
+    ev.preventDefault();
+    if (ev.metaKey || ev.ctrlKey || ev.shiftKey) {
+      jumpCmdK(STATE.cmdkSelectedIdx || 0);
+    } else {
+      copyCmdKForAgent(STATE.cmdkSelectedIdx || 0);
+    }
   }
 });
 

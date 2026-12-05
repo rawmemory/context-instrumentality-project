@@ -6006,7 +6006,22 @@ def build_channels_and_vault_router(
         conn.row_factory = sqlite3.Row
         out: list[dict[str, Any]] = []
         like = f"%{query}%"
+        _builtin_channel_navs = {"browser", "ai_chat", "clipboard", "window", "voice"}
         try:
+            # Refresh cached plugin source namespace map once (<1ms, zero SQLite queries)
+            now_t = time.monotonic()
+            if now_t - float(_plugin_labels_cache["ts"]) > 2.0:
+                _plugin_labels_cache["map"] = plugin_mgr.source_label_map()
+                _plugin_labels_cache["ts"] = now_t
+            plugin_ns_set = set((_plugin_labels_cache["map"] or {}).keys())
+
+            def _nav_for_source(src_name: str) -> str:
+                if src_name in _builtin_channel_navs or src_name in plugin_ns_set:
+                    return src_name
+                if src_name == "vault":
+                    return "vault"
+                return "today"
+
             # 1. Decisions
             for r in conn.execute(
                 """SELECT id, topic, statement, project, status, privacy_tier, updated_at
@@ -6025,7 +6040,7 @@ def build_channels_and_vault_router(
                         "body": str(r["statement"] or ""),
                         "privacy_tier": str(r["privacy_tier"] or "shareable"),
                         "t_ms": int(r["updated_at"] or 0),
-                        "nav": "today",
+                        "nav": "memory",
                     }
                 )
 
@@ -6047,13 +6062,14 @@ def build_channels_and_vault_router(
                         "body": str(r["body"] or ""),
                         "privacy_tier": str(r["privacy_tier"] or "shareable"),
                         "t_ms": int(r["updated_at"] or 0),
-                        "nav": "today",
+                        "nav": "memory",
                     }
                 )
 
             # 3. IM / Connector Sessions
             al = load_chat_allowlist(allowlist_path)
-            for s in _list_im_sessions(db_path, allowlist=al):
+            im_added = 0
+            for s in _list_im_sessions(db_path, allowlist=al, conn=conn):
                 if not query or query.lower() in f"{s['session_name']} {s['project'] or ''}".lower():
                     src_lbl = _label_for_source(str(s.get("source") or "im"))
                     out.append(
@@ -6067,31 +6083,71 @@ def build_channels_and_vault_router(
                             "body": f"{src_lbl}会话「{s['session_name']}」，共收录 {s['message_count']} 条本地消息。点击跳转阅读与管理隐私放行。",
                             "privacy_tier": s["privacy_tier"],
                             "t_ms": s["last_t_start"],
-                            "nav": str(s.get("source") or "today"),
+                            "nav": _nav_for_source(str(s.get("source") or "")),
                         }
                     )
-                    if len([x for x in out if x["group"] == "连接器会话"]) >= 6:
+                    im_added += 1
+                    if im_added >= 6:
                         break
 
-            # 4. Raw events via FTS5 first (<20ms on 58k rows!), falling back to bounded LIKE if needed
+            # 3b. Warm AI chat sessions (zero-latency in-memory metadata match if cache is already warm)
+            if query:
+                ai_cache_key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+                with _AI_CHAT_INDEX_LOCK:
+                    ai_cached = _AI_CHAT_INDEX_CACHE.get(ai_cache_key)
+                if ai_cached:
+                    q_low = query.lower()
+                    ai_hits = [
+                        s
+                        for s in ai_cached["sessions"].values()
+                        if q_low in f"{s['title']} {s['preview']} {s['project']} {s['provider']}".lower()
+                    ]
+                    ai_hits.sort(key=lambda s: -int(s["last_t_start"]))
+                    for s in ai_hits[:4]:
+                        ptier = "shareable" if int(s["shareable_count"]) > 0 else "local_only"
+                        out.append(
+                            {
+                                "id": f"ai:{s['session_id']}",
+                                "session_id": s["session_id"],
+                                "group": "AI 对话",
+                                "kind": s["provider"] or "AI 对话",
+                                "title": s["title"],
+                                "subtitle": f"{s['provider']} · {s['turn_count']} 轮 · {_PRIVACY_LABELS.get(ptier, ptier)}",
+                                "body": s["preview"] or s["title"],
+                                "privacy_tier": ptier,
+                                "t_ms": int(s["last_t_start"]),
+                                "nav": "ai_chat",
+                            }
+                        )
+
+            # 4. Raw events via FTS5 BM25 joined on `r.id = f.raw_id` (multi-chunk safe, <25ms)
             if query:
                 raw_limit = max(6, capped - len(out))
                 fts_rows: list[sqlite3.Row] = []
                 safe_fts = '"' + query.replace('"', '""') + '"'
                 try:
                     fts_rows = conn.execute(
-                        """SELECT r.id, r.source, r.kind, r.title, r.body_text, r.actor, r.privacy_tier, r.t_start
-                           FROM raw_fts f
-                           JOIN raw_events r ON r.rowid = f.rowid
-                           WHERE r.deleted = 0 AND raw_fts MATCH ?
-                           ORDER BY r.t_start DESC LIMIT ?""",
-                        (safe_fts, raw_limit),
+                        """SELECT r.id, r.source, r.kind, r.title, r.body_text, r.actor, r.privacy_tier, r.t_start,
+                                  json_extract(r.event_json, '$.context.session_id') AS session_id
+                           FROM (
+                               SELECT raw_id FROM raw_fts
+                               WHERE raw_fts MATCH ?
+                               ORDER BY bm25(raw_fts)
+                               LIMIT ?
+                           ) f
+                           JOIN raw_events r ON r.id = f.raw_id
+                           WHERE r.deleted = 0
+                           GROUP BY r.id
+                           ORDER BY r.t_start DESC
+                           LIMIT ?""",
+                        (safe_fts, max(60, raw_limit * 5), raw_limit),
                     ).fetchall()
                 except sqlite3.OperationalError:
                     fts_rows = []
                 if not fts_rows:
                     fts_rows = conn.execute(
-                        """SELECT id, source, kind, title, body_text, actor, privacy_tier, t_start
+                        """SELECT id, source, kind, title, body_text, actor, privacy_tier, t_start,
+                                  json_extract(event_json, '$.context.session_id') AS session_id
                            FROM raw_events
                            WHERE deleted = 0 AND (title LIKE ? OR body_text LIKE ?)
                            ORDER BY t_start DESC LIMIT ?""",
@@ -6099,19 +6155,20 @@ def build_channels_and_vault_router(
                     ).fetchall()
                 for r in fts_rows:
                     src = str(r["source"] or "")
-                    out.append(
-                        {
-                            "id": str(r["id"]),
-                            "group": _label_for_source(src),
-                            "kind": _label_for_source(src),
-                            "title": str(r["title"] or "") or str(r["body_text"] or "")[:60],
-                            "subtitle": f"{r['actor'] or src} · {_PRIVACY_LABELS.get(str(r['privacy_tier']), str(r['privacy_tier']))}",
-                            "body": str(r["body_text"] or "")[:600],
-                            "privacy_tier": str(r["privacy_tier"] or "local_only"),
-                            "t_ms": int(r["t_start"] or 0),
-                            "nav": "browser" if src == "browser" else (src if plugin_mgr.get_plugin_by_source(src) else "today"),
-                        }
-                    )
+                    item_rec: dict[str, Any] = {
+                        "id": str(r["id"]),
+                        "group": _label_for_source(src),
+                        "kind": _label_for_source(src),
+                        "title": str(r["title"] or "") or str(r["body_text"] or "")[:60],
+                        "subtitle": f"{r['actor'] or src} · {_PRIVACY_LABELS.get(str(r['privacy_tier']), str(r['privacy_tier']))}",
+                        "body": str(r["body_text"] or "")[:600],
+                        "privacy_tier": str(r["privacy_tier"] or "local_only"),
+                        "t_ms": int(r["t_start"] or 0),
+                        "nav": _nav_for_source(src),
+                    }
+                    if r["session_id"]:
+                        item_rec["session_id"] = str(r["session_id"])
+                    out.append(item_rec)
         finally:
             conn.close()
         return {"query": query, "items": out[:capped]}
@@ -6668,14 +6725,20 @@ def build_channels_and_vault_router(
                     ):
                         matched_sids.add(s["session_id"])
 
-                # FTS5 full-body search across ai_chat turns (<20ms)
+                # FTS5 full-body search across ai_chat turns (joined on r.id = f.raw_id for multi-chunk safety)
                 fts_rids: list[int] = []
                 safe_fts = '"' + clean_q.replace('"', '""') + '"'
                 try:
                     fts_sql = (
-                        """SELECT r.rowid FROM raw_fts f
-                           JOIN raw_events r ON r.rowid = f.rowid
-                           WHERE r.deleted = 0 AND r.source = 'ai_chat' AND raw_fts MATCH ?"""
+                        """SELECT DISTINCT r.rowid
+                           FROM (
+                               SELECT raw_id FROM raw_fts
+                               WHERE raw_fts MATCH ?
+                               ORDER BY bm25(raw_fts)
+                               LIMIT 2000
+                           ) f
+                           JOIN raw_events r ON r.id = f.raw_id
+                           WHERE r.deleted = 0 AND r.source = 'ai_chat'"""
                         + (" AND COALESCE(r.project, '') = ?" if clean_project else "")
                         + " LIMIT 4000"
                     )
