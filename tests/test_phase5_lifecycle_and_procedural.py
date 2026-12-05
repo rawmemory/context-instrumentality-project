@@ -528,6 +528,66 @@ def test_conflict_detection_for_contradicting_memories_and_decisions(tmp_path: P
     assert all("Private conflict test" not in (c["item_a"]["title"], c["item_b"]["title"]) for c in conflicts)
 
 
+def test_conflict_detection_ignores_generic_shared_tokens_while_catching_real_contradictions(tmp_path: Path) -> None:
+    store = HubStore(tmp_path)
+    ev1 = _seed_raw(store, text="空间检索工具使用高精度坐标索引", sid="cf-gen-1")
+    ev2 = _seed_raw(store, text="记忆整理任务按批处理避免频繁写入", sid="cf-gen-2")
+    ev3 = _seed_raw(store, text="推送前必须执行静态检查与单元测试", sid="cf-real-1")
+    ev4 = _seed_raw(store, text="推送前禁止执行静态检查与单元测试", sid="cf-real-2")
+
+    # Unrelated memory & decision sharing only generic tokens ("agent", "策略", "记忆") -> MUST NOT trigger
+    m_unrelated = store.save_manual_memory(
+        MemoryCurationIn(
+            title="空间索引 Agent 检索策略",
+            body="总是优先使用高精度坐标网格索引提升空间查询准确率。",
+            kind="preference",
+            project="proj-phase5",
+            evidence_ids=[ev1],
+        )
+    )
+    store.commit_curation_batch(
+        CurationBatchIn(
+            curator_agent="test",
+            decisions=[
+                DecisionCurationIn(
+                    project="proj-phase5",
+                    topic="curation_paradigm",
+                    statement="Agent 记忆策略避免每条普通日志都触发在线模型整理。",
+                    evidence_ids=[ev2],
+                )
+            ],
+        )
+    )
+
+    assert store.detect_conflict_candidates(agent=True) == []
+
+    # Genuine contradiction on specific domain topic -> MUST still trigger
+    m_pos = store.save_manual_memory(
+        MemoryCurationIn(
+            title="提交前静态检查与单元测试规范",
+            body="推送代码前必须运行静态检查与单元测试套件。",
+            kind="workflow",
+            project="proj-phase5",
+            evidence_ids=[ev3],
+        )
+    )
+    m_neg = store.save_manual_memory(
+        MemoryCurationIn(
+            title="跳过静态检查与单元测试规范",
+            body="推送代码前禁止运行静态检查与单元测试套件。",
+            kind="workflow",
+            project="proj-phase5",
+            evidence_ids=[ev4],
+        )
+    )
+
+    conflicts = store.detect_conflict_candidates(agent=True)
+    assert len(conflicts) == 1
+    pair = {conflicts[0]["item_a"]["id"], conflicts[0]["item_b"]["id"]}
+    assert pair == {m_pos["id"], m_neg["id"]}
+    assert m_unrelated["id"] not in pair
+
+
 def test_workbench_and_hub_lifecycle_apis_extend_promote_mcp_and_security_guards(tmp_path: Path) -> None:
     store = HubStore(tmp_path)
     now = now_ms()

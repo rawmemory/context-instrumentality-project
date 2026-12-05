@@ -4583,6 +4583,151 @@ class HubStore:
                             )
         return decayed_items
 
+    _CONFLICT_GENERIC_TOKENS = frozenset(
+        {
+            "agent",
+            "agents",
+            "ai",
+            "llm",
+            "mcp",
+            "app",
+            "api",
+            "ui",
+            "ux",
+            "always",
+            "never",
+            "avoid",
+            "disable",
+            "disabled",
+            "enable",
+            "enabled",
+            "prefer",
+            "preferred",
+            "should",
+            "must",
+            "using",
+            "default",
+            "system",
+            "config",
+            "model",
+            "strategy",
+            "policy",
+            "project",
+            "memory",
+            "memories",
+            "decision",
+            "decisions",
+            "local",
+            "data",
+            "user",
+            "users",
+            "tool",
+            "tools",
+            "rule",
+            "rules",
+            "preference",
+            "preferences",
+            "workflow",
+            "workflows",
+            "chat",
+            "dialog",
+            "language",
+            "interaction",
+            "for",
+            "the",
+            "and",
+            "with",
+            "from",
+            "that",
+            "this",
+            "into",
+            "only",
+            "策略",
+            "模型",
+            "系统",
+            "默认",
+            "功能",
+            "用户",
+            "数据",
+            "方案",
+            "问题",
+            "工具",
+            "项目",
+            "需求",
+            "规则",
+            "记录",
+            "记忆",
+            "决策",
+            "配置",
+            "接口",
+            "版本",
+            "开发",
+            "使用",
+            "支持",
+            "实现",
+            "处理",
+            "管理",
+            "优化",
+            "检查",
+            "测试",
+            "部署",
+            "服务",
+            "内容",
+            "方式",
+            "流程",
+            "本地",
+            "模式",
+            "状态",
+            "结果",
+            "建议",
+            "优先",
+            "自动",
+            "当前",
+            "需要",
+            "应该",
+            "可以",
+            "进行",
+            "通过",
+            "基于",
+            "相关",
+            "主要",
+            "避免",
+            "不要",
+            "禁止",
+            "必须",
+            "直接",
+            "所有",
+            "全部",
+            "整体",
+            "保持",
+            "核心",
+            "设计",
+            "偏好",
+            "交互",
+            "对话",
+            "语言",
+            "体验",
+            "场景",
+            "习惯",
+            "工作",
+            "信息",
+            "消息",
+            "文本",
+            "说明",
+            "提示",
+            "输出",
+            "输入",
+            "展示",
+            "页面",
+            "界面",
+            "操作",
+        }
+    )
+
+    @classmethod
+    def _conflict_topic_tokens(cls, text: str) -> set[str]:
+        return {t for t in cls._memory_token_set(text) if t not in cls._CONFLICT_GENERIC_TOKENS}
+
     def detect_conflict_candidates(
         self,
         *,
@@ -4621,9 +4766,9 @@ class HubStore:
         norm_titles = [
             re.sub(r"[\s\-_:/·•]+", "", (m.get("title") or "").lower()) for m in memories
         ]
-        title_toks = [self._memory_token_set(m.get("title") or "") for m in memories]
+        title_toks = [self._conflict_topic_tokens(m.get("title") or "") for m in memories]
         body_toks = [
-            self._memory_token_set(f"{m.get('title') or ''} {m.get('body') or ''}") for m in memories
+            self._conflict_topic_tokens(f"{m.get('title') or ''} {m.get('body') or ''}") for m in memories
         ]
         polarities = [
             self._text_polarity(f"{m.get('title') or ''} {m.get('body') or ''}") for m in memories
@@ -4644,15 +4789,22 @@ class HubStore:
                 union_s = si | sj
                 shared = sorted(si & sj)
                 jaccard = (len(shared) / len(union_s)) if union_s else 0.0
+                title_shared = tti & ttj
                 title_union = tti | ttj
-                title_sim = (len(tti & ttj) / len(title_union)) if title_union else 0.0
+                title_sim = (len(title_shared) / len(title_union)) if title_union else 0.0
                 exact_title = bool(ti and ti == tj)
                 opposite_pol = (pi == "pos" and pj == "neg") or (pi == "neg" and pj == "pos")
 
                 conflict_type = ""
                 reason = ""
                 score = 0.0
-                if opposite_pol and (len(shared) >= 2 or jaccard >= 0.25 or title_sim >= 0.5):
+                if opposite_pol and (
+                    exact_title
+                    or len(title_shared) >= 2
+                    or title_sim >= 0.45
+                    or len(shared) >= 3
+                    or jaccard >= 0.30
+                ):
                     conflict_type = "contradiction"
                     reason = "同作用域规则存在反向表述"
                     score = round(min(1.0, 0.72 + jaccard * 0.28), 2)
@@ -4660,7 +4812,7 @@ class HubStore:
                     conflict_type = "contradiction"
                     reason = "同名记忆内容不一致"
                     score = 0.85
-                elif exact_title or jaccard >= 0.65:
+                elif exact_title or (len(shared) >= 3 and jaccard >= 0.65):
                     conflict_type = "overlap"
                     reason = "同主题存在多条重叠记忆"
                     score = round(1.0 if exact_title else jaccard, 2)
@@ -4700,8 +4852,8 @@ class HubStore:
             d_proj = (d.get("project") or "").strip()
             d_topic = str(d.get("topic") or "")
             d_stmt = str(d.get("statement") or "")
-            d_topic_toks = self._memory_token_set(d_topic)
-            d_toks = self._memory_token_set(f"{d_topic} {d_stmt}")
+            d_topic_toks = self._conflict_topic_tokens(d_topic)
+            d_toks = self._conflict_topic_tokens(f"{d_topic} {d_stmt}")
             d_pol = self._text_polarity(f"{d_topic} {d_stmt}")
             d_norm_topic = re.sub(r"[\s\-_:/·•]+", "", d_topic.lower())
             for i, m in enumerate(memories):
@@ -4715,13 +4867,13 @@ class HubStore:
                 union_s = si | d_toks
                 jaccard = len(shared) / len(union_s) if union_s else 0.0
                 topic_hit = bool(
-                    (d_norm_topic and d_norm_topic in norm_titles[i])
+                    (d_norm_topic and len(d_norm_topic) >= 4 and d_norm_topic in norm_titles[i])
                     or (d_topic_toks and len(d_topic_toks & si) >= min(2, len(d_topic_toks)))
                 )
                 opposite_pol = (polarities[i] == "pos" and d_pol == "neg") or (
                     polarities[i] == "neg" and d_pol == "pos"
                 )
-                if not (opposite_pol and (len(shared) >= 2 or topic_hit or jaccard >= 0.22)):
+                if not (opposite_pol and (topic_hit or len(shared) >= 3 or jaccard >= 0.30)):
                     continue
                 pair_key = (m["id"], d["id"])
                 if pair_key in seen_pairs:

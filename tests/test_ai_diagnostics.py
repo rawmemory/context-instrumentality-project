@@ -308,3 +308,106 @@ def test_local_verbose_mode_for_owner_while_protecting_secrets_vault_and_exports
     assert "q_params" not in fb_text
     assert "ghp_1234567890abcdefghij" not in fb_text
 
+
+def test_long_poll_wait_endpoint_does_not_emit_false_slow_alert(tmp_path: Path, monkeypatch) -> None:
+    hub_dir = tmp_path / "hub_long_poll"
+    HubStore(hub_dir)
+    # Lower slow threshold aggressively (150ms) so a normal 1s long-poll would falsely fire without grace
+    monkeypatch.setenv("RAW_MEMORY_DIAG_SLOW_MS", "150")
+    app = create_workbench_app(hub_dir)
+    client = TestClient(app)
+
+    r_wait = client.get(
+        "/api/vault/requests/wait?timeout_seconds=1&since_seq=0",
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_wait.status_code == 200
+    assert read_recent_diagnostics(hub_dir, since_minutes=15, component="workbench") == []
+
+    # Errors (>=400) on the long-poll path must still be recorded (also exercises ValueError fallback)
+    r_bad = client.get(
+        "/api/vault/requests/wait?timeout_seconds=invalid&since_seq=0",
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_bad.status_code == 422
+    events = read_recent_diagnostics(hub_dir, since_minutes=15, component="workbench")
+    assert any(
+        e.get("ev") == "http_4xx"
+        and e.get("status") == 422
+        and e.get("path") == "/api/vault/requests/wait"
+        for e in events
+    )
+
+
+def test_im_sessions_incremental_cache_handles_append_privacy_and_delete(tmp_path: Path) -> None:
+    from context_eval.workbench_channels_vault import (
+        _invalidate_im_sessions_cache,
+        _list_im_sessions,
+    )
+    from context_hub.models import RawEventIn, now_ms
+
+    hub_dir = tmp_path / "hub_sessions_cache"
+    store = HubStore(hub_dir)
+    db_path = hub_dir / "hub.sqlite3"
+    _invalidate_im_sessions_cache(db_path)
+
+    base_t = now_ms() - 60_000
+
+    def _add_msg(sid: str, sname: str, idx: int, tier: str = "local_only", dt: int = 0) -> str:
+        res = store.ingest_event(
+            RawEventIn(
+                source="chat.demo",
+                kind="message",
+                t_start=base_t + dt,
+                t_end=base_t + dt,
+                actor="peer",
+                privacy={"tier": tier},
+                content={"title": sname, "text": f"hello {sid} #{idx}"},
+                context={"session_id": sid, "session_name": sname, "is_group": idx % 2 == 0},
+                provenance={"connector": "demo-chat", "source_id": f"{sid}-{idx}"},
+            )
+        )
+        return str(res["event"]["id"])
+
+    ev_a1 = _add_msg("sess_alpha", "Alpha Room", 1, tier="local_only", dt=1000)
+    _add_msg("sess_beta", "Beta Room", 1, tier="shareable", dt=2000)
+
+    # 1. Cold build + warm cache hit return identical sessions
+    cold = _list_im_sessions(db_path, source_filter="chat.demo")
+    warm = _list_im_sessions(db_path, source_filter="chat.demo")
+    assert cold == warm
+    by_id = {s["session_id"]: s for s in cold}
+    assert by_id["sess_alpha"]["message_count"] == 1
+    assert by_id["sess_alpha"]["privacy_tier"] == "local_only"
+    assert by_id["sess_beta"]["message_count"] == 1
+    assert by_id["sess_beta"]["privacy_tier"] == "shareable"
+
+    # 2. Append-only delta merges cleanly into existing session + adds new session
+    _add_msg("sess_alpha", "Alpha Room", 2, tier="local_only", dt=5000)
+    _add_msg("sess_gamma", "Gamma Room", 1, tier="redacted", dt=6000)
+    after_append = _list_im_sessions(db_path, source_filter="chat.demo")
+    by_id_app = {s["session_id"]: s for s in after_append}
+    assert by_id_app["sess_alpha"]["message_count"] == 2
+    assert by_id_app["sess_alpha"]["last_t_start"] == base_t + 5000
+    assert by_id_app["sess_gamma"]["message_count"] == 1
+    assert by_id_app["sess_gamma"]["privacy_tier"] == "redacted"
+
+    # 3. Privacy tier change is detected automatically by covering-index probe (even without manual invalidate)
+    store.update_raw_privacy(ev_a1, "shareable")
+    after_priv = {s["session_id"]: s for s in _list_im_sessions(db_path, source_filter="chat.demo")}
+    assert after_priv["sess_alpha"]["privacy_tier"] == "shareable"
+
+    # 4. Soft-delete is detected automatically by covering-index probe
+    store.delete_raw(ev_a1)
+    after_del = {s["session_id"]: s for s in _list_im_sessions(db_path, source_filter="chat.demo")}
+    assert after_del["sess_alpha"]["message_count"] == 1
+    assert after_del["sess_alpha"]["privacy_tier"] == "local_only"
+
+    # 5. Workbench endpoint /api/channels/chat/sessions/known reflects exact live state
+    client = TestClient(create_workbench_app(hub_dir))
+    r_known = client.get("/api/channels/chat/sessions/known?source=chat.demo")
+    assert r_known.status_code == 200
+    known_ids = {s["session_id"] for s in r_known.json()["sessions"]}
+    assert known_ids == {"sess_alpha", "sess_beta", "sess_gamma"}
+
+

@@ -42,6 +42,8 @@ from context_hub.diagnostics_log import (
 DEFAULT_SLOW_API_MS = 500.0
 CRITICAL_SLOW_API_MS = 5000.0
 _MAX_ERROR_BODY_PEEK_BYTES = 64 * 1024
+_LONG_POLL_PATHS = frozenset({"/api/vault/requests/wait"})
+_LONG_POLL_GRACE_MS = 3000.0
 
 
 def _configured_slow_ms() -> float:
@@ -124,7 +126,15 @@ class WorkbenchDiagnosticsMiddleware(BaseHTTPMiddleware):
         dur_ms = (time.perf_counter() - t0) * 1000.0
         status = int(response.status_code)
         is_error = status >= 400
-        is_slow = dur_ms >= self.slow_ms
+        effective_slow_ms = self.slow_ms
+        if norm_path in _LONG_POLL_PATHS:
+            try:
+                req_timeout_s = float(request.query_params.get("timeout_seconds", "25") or 25.0)
+            except ValueError:
+                req_timeout_s = 25.0
+            req_timeout_s = max(1.0, min(req_timeout_s, 120.0))
+            effective_slow_ms = max(self.slow_ms, req_timeout_s * 1000.0 + _LONG_POLL_GRACE_MS)
+        is_slow = dur_ms >= effective_slow_ms
 
         if not is_error and (not is_slow or is_diag_endpoint):
             return response
@@ -174,14 +184,15 @@ class WorkbenchDiagnosticsMiddleware(BaseHTTPMiddleware):
             sev = "warn"
         else:
             ev = "http_slow"
-            sev = "error" if dur_ms >= CRITICAL_SLOW_API_MS else "warn"
+            critical_ms = max(CRITICAL_SLOW_API_MS, effective_slow_ms * 1.5)
+            sev = "error" if dur_ms >= critical_ms else "warn"
 
         sig = make_signature(method, norm_path, status, scrub_diagnostic_text(err_detail, max_len=80) if err_detail else ev)
         self.logger.emit(
             ev,
             severity=sev,
             signature=sig,
-            detail=err_detail or (f"slow_api>{int(self.slow_ms)}ms" if is_slow else f"http_{status}"),
+            detail=err_detail or (f"slow_api>{int(effective_slow_ms)}ms" if is_slow else f"http_{status}"),
             dur_ms=dur_ms,
             force_strict_scrub=is_vault_endpoint,
             extra={

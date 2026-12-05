@@ -709,6 +709,112 @@ def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None)
     return out
 
 
+_IM_SESSIONS_CACHE_LOCK = threading.Lock()
+_IM_SESSIONS_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+_IM_SESSIONS_CACHE_TTL_SEC = 300.0
+_IM_SESSIONS_MAX_DELTA_ROWS = 2000
+
+
+def _invalidate_im_sessions_cache(db_path: Path | None = None) -> None:
+    """Clear cached incremental IM session aggregates after delete/merge/privacy writes."""
+    with _IM_SESSIONS_CACHE_LOCK:
+        if db_path is None:
+            _IM_SESSIONS_CACHE.clear()
+            return
+        prefix = str(db_path.resolve())
+        for key in [k for k in _IM_SESSIONS_CACHE if k[0] == prefix]:
+            _IM_SESSIONS_CACHE.pop(key, None)
+
+
+def _merge_im_session_row(
+    by_key: dict[tuple[str, str], dict[str, Any]],
+    r: sqlite3.Row,
+) -> None:
+    sid = str(r["sid"])
+    src = str(r["source"])
+    k = (sid, src)
+    notif_name = r["sname_notif"]
+    non_ocr_name = r["sname_non_ocr"]
+    any_name = r["sname_any"]
+    connector = str(r["connector"] or "")
+    is_group = bool(r["is_group"])
+    project = r["project"] or None
+    share_cnt = int(r["shareable_cnt"] or 0)
+    red_cnt = int(r["redacted_cnt"] or 0)
+    msg_cnt = int(r["message_count"] or 0)
+    last_t = int(r["last_t_start"] or 0)
+
+    existing = by_key.get(k)
+    if existing is None:
+        by_key[k] = {
+            "session_id": sid,
+            "source": src,
+            "sname_notif": notif_name,
+            "sname_non_ocr": non_ocr_name,
+            "sname_any": any_name,
+            "connector": connector,
+            "is_group": is_group,
+            "project": project,
+            "shareable_cnt": share_cnt,
+            "redacted_cnt": red_cnt,
+            "message_count": msg_cnt,
+            "last_t_start": last_t,
+        }
+        return
+
+    if notif_name and (not existing["sname_notif"] or str(notif_name) > str(existing["sname_notif"])):
+        existing["sname_notif"] = notif_name
+    if non_ocr_name and (not existing["sname_non_ocr"] or str(non_ocr_name) > str(existing["sname_non_ocr"])):
+        existing["sname_non_ocr"] = non_ocr_name
+    if any_name and (not existing["sname_any"] or str(any_name) > str(existing["sname_any"])):
+        existing["sname_any"] = any_name
+    if connector and connector > existing["connector"]:
+        existing["connector"] = connector
+    if is_group:
+        existing["is_group"] = True
+    if project and (not existing["project"] or str(project) > str(existing["project"])):
+        existing["project"] = project
+    existing["shareable_cnt"] += share_cnt
+    existing["redacted_cnt"] += red_cnt
+    existing["message_count"] += msg_cnt
+    if last_t > existing["last_t_start"]:
+        existing["last_t_start"] = last_t
+
+
+def _materialize_im_sessions(
+    by_key: dict[tuple[str, str], dict[str, Any]],
+    display_map: dict[str, Any],
+) -> list[dict[str, Any]]:
+    ordered = sorted(
+        by_key.values(),
+        key=lambda x: (-int(x["last_t_start"] or 0), x["session_id"], x["source"]),
+    )[:250]
+    out: list[dict[str, Any]] = []
+    for item in ordered:
+        sid = item["session_id"]
+        sname = item["sname_notif"] or item["sname_non_ocr"] or item["sname_any"] or sid
+        if item["shareable_cnt"] > 0:
+            ptier = "shareable"
+        elif item["redacted_cnt"] > 0:
+            ptier = "redacted"
+        else:
+            ptier = "local_only"
+        out.append(
+            {
+                "session_id": sid,
+                "session_name": str(display_map.get(sid) or sname),
+                "source": item["source"],
+                "connector": item["connector"],
+                "is_group": bool(item["is_group"]),
+                "project": item["project"],
+                "privacy_tier": ptier,
+                "message_count": int(item["message_count"]),
+                "last_t_start": int(item["last_t_start"] or 0),
+            }
+        )
+    return out
+
+
 def _list_im_sessions(
     db_path: Path,
     *,
@@ -719,59 +825,149 @@ def _list_im_sessions(
     if conn is None and not db_path.is_file():
         return []
     display_map = (allowlist or {}).get("session_display_names") or {}
+    try:
+        st = db_path.stat()
+        inode = (int(st.st_dev), int(st.st_ino))
+    except OSError:
+        inode = None
+    cache_key = (str(db_path.resolve()) if db_path.exists() else str(db_path), str(source_filter or ""))
+
     owned_conn = conn is None
     active_conn = conn
     if active_conn is None:
         active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         active_conn.row_factory = sqlite3.Row
     try:
-        where_src = "AND source = ?" if source_filter else "AND source NOT IN ('browser', 'clipboard', 'window', 'voice', 'vault', 'ai_chat', 'notes.manual')"
+        where_src = (
+            "AND source = ?"
+            if source_filter
+            else "AND source NOT IN ('browser', 'clipboard', 'window', 'voice', 'vault', 'ai_chat', 'notes.manual')"
+        )
+        where_src_delta = (
+            "AND +source = ?"
+            if source_filter
+            else "AND source NOT IN ('browser', 'clipboard', 'window', 'voice', 'vault', 'ai_chat', 'notes.manual')"
+        )
         params: list[Any] = [source_filter] if source_filter else []
-        rows = active_conn.execute(
-            f"""SELECT json_extract(event_json, '$.context.session_id') AS sid,
+        # Covering-index probe (idx_raw_privacy_time): detects inserts, deletes, and any
+        # privacy_tier change across the DB in ~10-15ms with zero heap page fetches.
+        probe_rows = active_conn.execute(
+            """SELECT privacy_tier, deleted, COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS max_rid
+               FROM raw_events
+               GROUP BY privacy_tier, deleted"""
+        ).fetchall()
+        cur_active_cnt = 0
+        cur_del_cnt = 0
+        cur_max_rid = 0
+        cur_priv_active: dict[str, int] = {}
+        for pr in probe_rows:
+            c = int(pr["cnt"] or 0)
+            mr = int(pr["max_rid"] or 0)
+            if mr > cur_max_rid:
+                cur_max_rid = mr
+            if int(pr["deleted"] or 0) == 0:
+                cur_active_cnt += c
+                pt = str(pr["privacy_tier"] or "")
+                cur_priv_active[pt] = cur_priv_active.get(pt, 0) + c
+            else:
+                cur_del_cnt += c
+        now_mono = time.monotonic()
+
+        with _IM_SESSIONS_CACHE_LOCK:
+            cached = _IM_SESSIONS_CACHE.get(cache_key)
+            if (
+                cached is not None
+                and inode is not None
+                and cached.get("inode") == inode
+                and (now_mono - float(cached.get("built_at") or 0.0)) < _IM_SESSIONS_CACHE_TTL_SEC
+            ):
+                prev_active_cnt = int(cached["active_cnt"])
+                prev_del_cnt = int(cached["del_cnt"])
+                prev_max_rid_cached = int(cached["max_rid"])
+                prev_priv_active: dict[str, int] = cached["priv_active"]
+                if (
+                    prev_active_cnt == cur_active_cnt
+                    and prev_del_cnt == cur_del_cnt
+                    and prev_max_rid_cached == cur_max_rid
+                    and prev_priv_active == cur_priv_active
+                ):
+                    return _materialize_im_sessions(cached["by_key"], display_map)
+                delta_cnt = cur_active_cnt - prev_active_cnt
+                priv_monotonic = all(
+                    cur_priv_active.get(t, 0) >= n for t, n in prev_priv_active.items()
+                )
+                if (
+                    prev_del_cnt == cur_del_cnt
+                    and delta_cnt > 0
+                    and cur_max_rid > prev_max_rid_cached
+                    and priv_monotonic
+                    and delta_cnt <= _IM_SESSIONS_MAX_DELTA_ROWS
+                ):
+                    delta_base = {k: dict(v) for k, v in cached["by_key"].items()}
+                    prev_max_rid = prev_max_rid_cached
+                    built_at = float(cached["built_at"])
+                else:
+                    delta_base = None
+                    prev_max_rid = 0
+                    built_at = now_mono
+            else:
+                delta_base = None
+                prev_max_rid = 0
+                built_at = now_mono
+
+        agg_sql_tmpl = """SELECT json_extract(event_json, '$.context.session_id') AS sid,
                       source,
-                      COALESCE(
-                          MAX(CASE WHEN connector LIKE '%notification%' THEN json_extract(event_json, '$.context.session_name') END),
-                          MAX(CASE WHEN connector NOT LIKE '%ocr%' THEN json_extract(event_json, '$.context.session_name') END),
-                          MAX(json_extract(event_json, '$.context.session_name'))
-                      ) AS sname,
+                      MAX(CASE WHEN connector LIKE '%notification%' THEN json_extract(event_json, '$.context.session_name') END) AS sname_notif,
+                      MAX(CASE WHEN connector NOT LIKE '%ocr%' THEN json_extract(event_json, '$.context.session_name') END) AS sname_non_ocr,
+                      MAX(json_extract(event_json, '$.context.session_name')) AS sname_any,
                       MAX(connector) AS connector,
                       MAX(CASE WHEN json_extract(event_json, '$.context.is_group') IN (1, 'true', 'True') THEN 1 ELSE 0 END) AS is_group,
                       MAX(CASE WHEN project IS NOT NULL AND project != '' THEN project END) AS project,
-                      CASE
-                          WHEN SUM(CASE WHEN privacy_tier = 'shareable' THEN 1 ELSE 0 END) > 0 THEN 'shareable'
-                          WHEN SUM(CASE WHEN privacy_tier = 'redacted' THEN 1 ELSE 0 END) > 0 THEN 'redacted'
-                          ELSE 'local_only'
-                      END AS privacy_tier,
+                      SUM(CASE WHEN privacy_tier = 'shareable' THEN 1 ELSE 0 END) AS shareable_cnt,
+                      SUM(CASE WHEN privacy_tier = 'redacted' THEN 1 ELSE 0 END) AS redacted_cnt,
                       COUNT(*) AS message_count,
                       MAX(t_start) AS last_t_start
                FROM raw_events
                WHERE deleted = 0
-                 {where_src}
+                 {where_src_clause}
+                 {rowid_clause}
                  AND kind NOT IN ('moment_post', 'article_read', 'favorite_item', 'channel_video', 'miniprogram_view')
                  AND json_extract(event_json, '$.context.session_id') IS NOT NULL
                  AND json_extract(event_json, '$.context.session_id') != ''
                  AND json_extract(event_json, '$.context.session_id') NOT LIKE 'wx_surface_%'
                  AND json_extract(event_json, '$.context.session_id') NOT LIKE 'wx_art_%'
-               GROUP BY sid, source
-               ORDER BY last_t_start DESC
-               LIMIT 250""",
-            params,
-        ).fetchall()
-        out = [
-            {
-                "session_id": str(r["sid"]),
-                "session_name": str(display_map.get(str(r["sid"])) or r["sname"] or r["sid"]),
-                "source": str(r["source"]),
-                "connector": str(r["connector"] or ""),
-                "is_group": bool(r["is_group"]),
-                "project": r["project"],
-                "privacy_tier": str(r["privacy_tier"]),
-                "message_count": int(r["message_count"]),
-                "last_t_start": int(r["last_t_start"] or 0),
-            }
-            for r in rows
-        ]
+               GROUP BY sid, source"""
+
+        if delta_base is not None:
+            rows = active_conn.execute(
+                agg_sql_tmpl.format(where_src_clause=where_src_delta, rowid_clause="AND rowid > ?"),
+                [*params, prev_max_rid],
+            ).fetchall()
+            by_key = delta_base
+            for r in rows:
+                _merge_im_session_row(by_key, r)
+        else:
+            rows = active_conn.execute(
+                agg_sql_tmpl.format(where_src_clause=where_src, rowid_clause=""),
+                params,
+            ).fetchall()
+            by_key = {}
+            for r in rows:
+                _merge_im_session_row(by_key, r)
+            built_at = now_mono
+
+        if inode is not None:
+            with _IM_SESSIONS_CACHE_LOCK:
+                _IM_SESSIONS_CACHE[cache_key] = {
+                    "inode": inode,
+                    "active_cnt": cur_active_cnt,
+                    "del_cnt": cur_del_cnt,
+                    "max_rid": cur_max_rid,
+                    "priv_active": cur_priv_active,
+                    "built_at": built_at,
+                    "by_key": by_key,
+                }
+        out = _materialize_im_sessions(by_key, display_map)
     finally:
         if owned_conn:
             active_conn.close()
@@ -1112,6 +1308,8 @@ def build_channels_and_vault_router(
             for k in targets:
                 doctors_cache["key_ts"][k] = 0.0
                 doctors_cache["key_gen"][k] = int(doctors_cache["key_gen"].get(k, 0)) + 1
+        if not keys or "chat" in keys:
+            _invalidate_im_sessions_cache(root / "hub.sqlite3")
 
     def _get_ro_conn_locked(
         ro_slot: dict[str, Any],
@@ -2970,6 +3168,7 @@ def build_channels_and_vault_router(
         cur_al["session_aliases"] = aliases
         cur_al["session_display_names"] = display_names
         saved_al = save_chat_allowlist(allowlist_path, cur_al)
+        _invalidate_doctors("chat")
         return {
             "ok": True,
             "source_session_id": src_sid,
@@ -3015,6 +3214,7 @@ def build_channels_and_vault_router(
         for rid in to_delete:
             store.delete_raw(rid)
             deleted += 1
+        _invalidate_doctors("chat")
         return {"session_id": session_id, "source": source, "deleted_messages": deleted}
 
     @router.post("/api/channels/chat/allowlist")
@@ -5844,6 +6044,7 @@ def build_channels_and_vault_router(
         for rid in target_ids:
             store.update_raw_privacy(rid, body.tier)
             updated += 1
+        _invalidate_im_sessions_cache(root / "hub.sqlite3")
         return {"ok": True, "target_id": body.target_id, "tier": body.tier, "updated": updated}
 
     @router.delete("/api/channels/chat/feed/{target_id}")
@@ -5868,6 +6069,7 @@ def build_channels_and_vault_router(
             ph = ",".join("?" for _ in ids)
             conn.execute(f"UPDATE raw_events SET deleted = 1 WHERE id IN ({ph})", ids)
             conn.execute(f"DELETE FROM raw_fts WHERE raw_id IN ({ph})", ids)
+        _invalidate_im_sessions_cache(root / "hub.sqlite3")
         return {"ok": True, "deleted": len(ids), "target_id": target_id, "deleted_at_ms": now}
 
     # ---------------- Connect Agents Studio (1-Click MCP Setup + Handshake Test + Agent Visibility Preview) ----------------
@@ -6014,6 +6216,7 @@ def build_channels_and_vault_router(
         updated = store.update_raw_privacy(body.event_id, body.tier)
         if not updated:
             raise HTTPException(status_code=404, detail="Event not found")
+        _invalidate_im_sessions_cache(root / "hub.sqlite3")
         return {"ok": True, "event_id": body.event_id, "tier": body.tier}
 
     @router.post("/api/channels/source/event/promote")
@@ -6127,6 +6330,7 @@ def build_channels_and_vault_router(
     @router.delete("/api/channels/source/event/{event_id}")
     def source_event_delete(event_id: str) -> dict[str, Any]:
         store.delete_raw(event_id)
+        _invalidate_im_sessions_cache(root / "hub.sqlite3")
         return {"ok": True, "deleted_id": event_id}
 
     def _merge_intervals_ms(intervals: list[tuple[int, int]]) -> tuple[int, int]:
