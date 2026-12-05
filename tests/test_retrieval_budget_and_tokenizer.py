@@ -274,3 +274,190 @@ def test_search_context_high_budget_does_not_starve_episodes_under_verbose_memor
         assert len(res["episodes"]) >= 3
     finally:
         store.close()
+
+
+def test_get_context_pack_1000_tokens_with_rich_user_profile_does_not_starve_memories(
+    tmp_path: Path,
+) -> None:
+    store = HubStore(tmp_path)
+    try:
+        # Realistic multi-trait UserProfile (~250 rendered tokens) like real production hubs
+        store.upsert_user_profile(
+            {
+                "profile_key": "self",
+                "static_traits": [
+                    "Prefer local-first architecture with immutable evidence logs and strict privacy isolation.",
+                    "Always verify backend data quality and deterministic regression suites before shipping UI polish.",
+                    "Use isolated git worktrees for parallel feature development and clean remote machine testing.",
+                    "Keep agent tool interfaces compact with progressive disclosure and low token overhead.",
+                    "Require explicit evidence provenance for every durable memory and decision record.",
+                ],
+                "dynamic_focus": [
+                    {
+                        "text": "Memory engine retrieval quality, lifecycle decay, and compact context packs",
+                        "project": "proj-core",
+                    },
+                    {
+                        "text": "Cross-machine verification workflow and desktop app packaging automation",
+                        "project": "proj-ops",
+                    },
+                ],
+            }
+        )
+
+        ev_dec = _raw_ev(
+            "ev_prof_dec",
+            title="Verification Environment Separation",
+            text="Keep staging and production verification environments isolated across remote test hosts.",
+            project="proj-ops",
+        )
+        ev_mem = _raw_ev(
+            "ev_prof_mem",
+            title="Remote Clean Machine Testing Workflow",
+            text="Run clean remote SSH verification on a secondary laptop before promoting releases.",
+            project="proj-ops",
+        )
+        for ev in (ev_dec, ev_mem):
+            store.ingest_event(ev, write_l0=False)
+
+        batch = store.commit_curation_batch(
+            CurationBatchIn(
+                curator_agent="test-curator",
+                decisions=[
+                    DecisionCurationIn(
+                        project="proj-ops",
+                        topic="verification_env_separation",
+                        statement="Separate verification hosts and clean temporary directories before every release.",
+                        authority="user_confirmed",
+                        valid_at=1_765_000_000_100,
+                        evidence_ids=["ev_prof_dec"],
+                    )
+                ],
+                memories=[
+                    MemoryCurationIn(
+                        kind="workflow",
+                        project="proj-ops",
+                        scope="project",
+                        title="Remote Clean Machine Verification Workflow",
+                        body="Always stream commits over SSH to a secondary clean machine and run pytest before shipping.",
+                        evidence_ids=["ev_prof_mem"],
+                    )
+                ],
+            )
+        )
+        mem_id = batch["committed"]["memories"][0]
+
+        pack = store.get_context_pack(
+            query="How should we run clean remote machine verification before release?",
+            max_tokens=1000,
+            agent=True,
+        )
+        assert pack["approx_tokens"] <= 1000
+        assert any(m["id"] == mem_id for m in pack["memories"])
+        assert len(pack["active_decisions"]) >= 1
+        assert len(pack["episodes"]) >= 1
+    finally:
+        store.close()
+
+
+def test_bilingual_concept_bridge_recalls_zero_overlap_l3_and_respects_privacy_and_ttl(
+    tmp_path: Path,
+) -> None:
+    from context_hub.models import now_ms
+
+    store = HubStore(tmp_path)
+    try:
+        ev_pub = _raw_ev(
+            "ev_bi_pub",
+            title="移动端卡片排版偏好",
+            text="分享卡片默认采用竖版 9:16 比例排版，保持画面简洁。",
+            project="proj-ux",
+            privacy="shareable",
+        )
+        ev_auth = _raw_ev(
+            "ev_bi_auth",
+            title="凭据授权方式",
+            text="敏感凭据采用自然语言声明授权，避免频繁弹窗打断对话。",
+            project="proj-sec",
+            privacy="shareable",
+        )
+        ev_priv = _raw_ev(
+            "ev_bi_priv",
+            title="私密分享卡片笔记",
+            text="仅本机私密的分享卡片比例草稿。",
+            project="proj-ux",
+            privacy="local_only",
+        )
+        for ev in (ev_pub, ev_auth, ev_priv):
+            store.ingest_event(ev, write_l0=False)
+
+        m_share = store.save_manual_memory(
+            MemoryCurationIn(
+                kind="preference",
+                project="proj-ux",
+                scope="project",
+                title="移动端分享卡片排版偏好",
+                body="分享卡片优先使用竖版比例排版，保持极简体验。",
+                evidence_ids=["ev_bi_pub"],
+            )
+        )
+        m_expired = store.save_manual_memory(
+            MemoryCurationIn(
+                kind="preference",
+                project="proj-ux",
+                scope="ephemeral",
+                title="已过期的分享卡片临时比例",
+                body="临时测试的分享卡片竖版比例，现已过期。",
+                expires_at=now_ms() - 60_000,
+                evidence_ids=["ev_bi_pub"],
+            )
+        )
+        m_priv = store.save_manual_memory(
+            MemoryCurationIn(
+                kind="preference",
+                project="proj-ux",
+                scope="project",
+                title="仅本机私密分享卡片比例",
+                body="严禁暴露给代理的私密分享卡片竖版排版偏好。",
+                evidence_ids=["ev_bi_priv"],
+            ),
+            allow_local_only=True,
+        )
+        store.commit_curation_batch(
+            CurationBatchIn(
+                curator_agent="test-curator",
+                decisions=[
+                    DecisionCurationIn(
+                        project="proj-sec",
+                        topic="凭据免弹窗授权",
+                        statement="用户通过自然语言声明即可放行敏感凭据，不要弹出确认框打断流程。",
+                        authority="user_confirmed",
+                        valid_at=1_765_000_000_200,
+                        evidence_ids=["ev_bi_auth"],
+                    )
+                ],
+            )
+        )
+
+        # Pure English query with ZERO literal word overlap recalls Chinese preference memory
+        res_ux = store.search_context("share card aspect ratio preference", agent=True, limit=8)
+        mem_ids = [m["id"] for m in res_ux["memories"]]
+        assert m_share["id"] in mem_ids
+        assert m_priv["id"] not in mem_ids
+        assert m_expired["id"] not in mem_ids
+
+        # Also surfaces inside compact 1000-token get_context_pack
+        pack_ux = store.get_context_pack(
+            query="share card aspect ratio preference", max_tokens=1000, agent=True
+        )
+        assert any(m["id"] == m_share["id"] for m in pack_ux["memories"])
+        assert all(m["id"] not in {m_priv["id"], m_expired["id"]} for m in pack_ux["memories"])
+
+        # Pure English query with ZERO literal word overlap recalls Chinese credential decision
+        res_sec = store.search_context(
+            "authorize credentials without popup interruption", agent=True, limit=8
+        )
+        assert any(d["topic"] == "凭据免弹窗授权" for d in res_sec["decisions"])
+    finally:
+        store.close()
+

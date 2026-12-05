@@ -6519,37 +6519,83 @@ class HubStore:
             stable_decisions_src = list(active_decisions[:12])
             stable_memories_src = list(memories[:12])
 
+        # Pre-render static User/Project Profile lines so token accounting measures actual
+        # rendered Markdown cost (not bloated raw JSON metadata like `evidence_ids`/`updated_at`).
+        user_profile_lines: list[str] = []
+        if user_profile and (user_profile.get("static_traits") or user_profile.get("dynamic_focus")):
+            user_profile_lines.append("## User Profile (Static & Active Dynamic Focus)")
+            for trait in user_profile.get("static_traits") or []:
+                user_profile_lines.append(f"- [Static] {trait}")
+            for df in user_profile.get("dynamic_focus") or []:
+                proj_tag = f" ({df['project']})" if df.get("project") else ""
+                user_profile_lines.append(f"- [Active Focus{proj_tag}] {df['text']}")
+            user_profile_lines.append("")
+
+        project_profile_lines: list[str] = []
+        if project_profiles_out:
+            project_profile_lines.append("## Project Profile (Identity & Live Status Pointers)")
+            for prof in project_profiles_out[:2]:
+                project_profile_lines.append(
+                    f"- **`{prof['display_name']}`** (`{prof['project']}`): {prof['summary']}"
+                )
+                if prof.get("domains"):
+                    project_profile_lines.append(f"  - Domains: {', '.join(prof['domains'])}")
+                if prof.get("repos"):
+                    project_profile_lines.append(f"  - Repos: {', '.join(prof['repos'])}")
+                for sp in prof.get("status_pointers") or []:
+                    project_profile_lines.append(f"  - Live Pointer [{sp['label']}]: {sp['how_to_check']}")
+                for tn in prof.get("tech_notes") or []:
+                    project_profile_lines.append(f"  - Repo Note: {tn}")
+            project_profile_lines.append("")
+
         # Apply strict progressive token budget across tiers
         budget = max(400, min(max_tokens, 16_000))
-        used = 140
+        used = 55
         pack_decisions, pack_memories, pack_episodes, pack_raw = [], [], [], []
-        if user_profile:
-            used += _approx_tokens(user_profile)
-        if project_profiles_out:
-            used += _approx_tokens(project_profiles_out[:2])
+        if user_profile_lines:
+            used += _approx_tokens("\n".join(user_profile_lines))
+        if project_profile_lines:
+            used += _approx_tokens("\n".join(project_profile_lines))
 
-        # When an explicit query matched verbatim raw evidence, reserve a guaranteed evidence
-        # slice so project memories & episodes never starve direct query hits under
-        # compact (1000–1200 token) budgets.
+        # Carve tier reserves proportionally from remaining budget *after* static profiles so
+        # compact (1000-token) calls with a populated User Profile never starve L3 Memories.
+        # Within a project scope (`normalized_project` set), keep Zone-1 budgets strictly
+        # independent of per-query raw matches so Prompt-Cache `stable_prefix_markdown` stays
+        # byte-identical across consecutive queries.
+        remaining = max(0, budget - used)
         has_query_raw = bool(has_q and raw_snippets)
-        raw_reserve = min(420, max(260, int(budget * 0.35))) if has_query_raw else 0
-        tier_budget = max(used, budget - raw_reserve) if raw_reserve else budget
-        avail_tier = max(0, tier_budget - used)
-        ep_reserve = (
-            min(155, max(110, int(avail_tier * 0.38)))
-            if (has_q and not normalized_project and episodes and avail_tier >= 140)
-            else 0
-        )
-        zone1_budget = max(used, tier_budget - ep_reserve)
-        dec_budget = (
-            max(used, min(zone1_budget, used + int((zone1_budget - used) * 0.33)))
-            if (has_q and not normalized_project and memories)
-            else (
-                max(used, min(zone1_budget, used + int((zone1_budget - used) * 0.45)))
-                if (has_q and not normalized_project and episodes)
+        if normalized_project:
+            raw_reserve = min(260, int(remaining * 0.28)) if has_q else 0
+            tier_budget = max(used, budget - raw_reserve)
+            zone1_budget = tier_budget
+            dec_budget = (
+                max(used, min(zone1_budget, used + int((zone1_budget - used) * 0.55)))
+                if memories
                 else zone1_budget
             )
-        )
+        else:
+            raw_reserve = (
+                min(300, max(150, int(remaining * 0.28)))
+                if (has_query_raw and remaining >= 220)
+                else (min(150, int(remaining * 0.35)) if has_query_raw else 0)
+            )
+            tier_budget = max(used, budget - raw_reserve) if raw_reserve else budget
+            avail_tier = max(0, tier_budget - used)
+            ep_reserve = (
+                min(145, max(95, int(avail_tier * 0.24)))
+                if (has_q and episodes and avail_tier >= 180)
+                else 0
+            )
+            zone1_budget = max(used, tier_budget - ep_reserve)
+            dec_budget = (
+                max(used, min(zone1_budget, used + int((zone1_budget - used) * 0.36)))
+                if (has_q and memories)
+                else (
+                    max(used, min(zone1_budget, used + int((zone1_budget - used) * 0.50)))
+                    if (has_q and episodes)
+                    else zone1_budget
+                )
+            )
 
         for d in stable_decisions_src:
             item = {
@@ -6563,7 +6609,7 @@ class HubStore:
                 "workbench_url": f"{base}/#/projects/{d['project']}",
             }
             cost = _approx_tokens(f"[{item['project']}] {item['topic']} ({item['authority']}): {item['statement']} ({item['id']})")
-            if used + cost <= dec_budget or not pack_decisions:
+            if used + cost <= dec_budget or (not pack_decisions and used + cost <= tier_budget):
                 pack_decisions.append(item)
                 used += cost
 
@@ -6580,7 +6626,13 @@ class HubStore:
                 "evidence_ids": m.get("evidence_ids", [])[:3],
             }
             cost = _approx_tokens(f"[{item['kind']}] {item['title']}: {item['body']} ({item['id']})")
-            if used + cost <= zone1_budget:
+            if used + cost <= zone1_budget or (
+                has_q
+                and not normalized_project
+                and m["id"] in searched_mem_ids
+                and not pack_memories
+                and used + cost <= tier_budget
+            ):
                 pack_memories.append(item)
                 used += cost
             elif has_q and m["id"] in searched_mem_ids:
@@ -6638,29 +6690,10 @@ class HubStore:
             f"# Context Pack{f' · `{normalized_project}`' if normalized_project else ''}",
             "",
         ]
-        if user_profile and (user_profile.get("static_traits") or user_profile.get("dynamic_focus")):
-            stable_lines.append("## User Profile (Static & Active Dynamic Focus)")
-            for trait in user_profile.get("static_traits") or []:
-                stable_lines.append(f"- [Static] {trait}")
-            for df in user_profile.get("dynamic_focus") or []:
-                proj_tag = f" ({df['project']})" if df.get("project") else ""
-                stable_lines.append(f"- [Active Focus{proj_tag}] {df['text']}")
-            stable_lines.append("")
-        if project_profiles_out:
-            stable_lines.append("## Project Profile (Identity & Live Status Pointers)")
-            for prof in project_profiles_out[:2]:
-                stable_lines.append(
-                    f"- **`{prof['display_name']}`** (`{prof['project']}`): {prof['summary']}"
-                )
-                if prof.get("domains"):
-                    stable_lines.append(f"  - Domains: {', '.join(prof['domains'])}")
-                if prof.get("repos"):
-                    stable_lines.append(f"  - Repos: {', '.join(prof['repos'])}")
-                for sp in prof.get("status_pointers") or []:
-                    stable_lines.append(f"  - Live Pointer [{sp['label']}]: {sp['how_to_check']}")
-                for tn in prof.get("tech_notes") or []:
-                    stable_lines.append(f"  - Repo Note: {tn}")
-            stable_lines.append("")
+        if user_profile_lines:
+            stable_lines.extend(user_profile_lines)
+        if project_profile_lines:
+            stable_lines.extend(project_profile_lines)
         pack_procedural = [m for m in pack_memories if m.get("procedural")]
         pack_regular_memories = [m for m in pack_memories if not m.get("procedural")]
         if pack_procedural:
@@ -6842,6 +6875,59 @@ class HubStore:
         )
         return result
 
+    # Zero-dependency bilingual (EN <-> ZH) concept bridge for small active L3 sets
+    # (`memories` + `decisions`). Breaks zero-literal-overlap preference/decision recall
+    # ceilings in <1ms without requiring heavy ONNX downloads. Strictly platform-neutral.
+    _BILINGUAL_CONCEPT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("auth_grant", ("authorize", "authorization", "auth", "approval", "approve", "grant", "permission", "consent", "allow", "授权", "审批", "许可", "放行", "同意")),
+        ("credential_secret", ("password", "passwords", "credential", "credentials", "secret", "secrets", "passphrase", "apikey", "api key", "token", "vault", "密码", "口令", "凭据", "凭证", "密钥", "资料库", "保险库")),
+        ("popup_interrupt", ("popup", "popups", "modal", "dialog", "prompt", "interrupt", "interruption", "confirm", "confirmation", "弹窗", "弹框", "确认框", "打断", "中断", "静默", "无感")),
+        ("biometric", ("biometric", "fingerprint", "touchid", "touch id", "faceid", "unlock", "指纹", "生物", "解锁", "触控")),
+        ("natural_language", ("natural", "conversation", "conversational", "speak", "intent", "declare", "自然语言", "对话", "直接说", "说话", "声明", "意图", "口述")),
+        ("share_card", ("share", "sharing", "card", "cards", "poster", "export", "分享", "卡片", "海报", "导出")),
+        ("aspect_ratio", ("ratio", "aspect", "proportion", "dimension", "size", "layout", "vertical", "portrait", "9:16", "比例", "长宽比", "尺寸", "排版", "布局", "竖版")),
+        ("mobile_device", ("mobile", "phone", "iphone", "ios", "android", "watch", "wearable", "手机", "移动端", "手表", "穿戴")),
+        ("screenshot_shortcut", ("screenshot", "capture", "screen", "shortcut", "shortcuts", "hotkey", "button", "截图", "截屏", "快捷指令", "快捷键", "侧边", "双击")),
+        ("schedule_periodic", ("schedule", "scheduled", "cron", "daily", "nightly", "periodic", "sleep", "timer", "auto", "automatic", "定时", "每日", "每天", "周期", "夜间", "睡眠", "自动")),
+        ("memory_curation", ("memory", "memories", "curate", "curation", "consolidate", "dream", "autodream", "distill", "summarize", "记忆", "整理", "沉淀", "汇总", "归纳", "蒸馏")),
+        ("audio_transcript", ("audio", "voice", "record", "recording", "transcript", "transcribe", "asr", "speech", "语音", "录音", "转写", "逐字稿", "音频")),
+        ("speaker_id", ("speaker", "diarization", "voiceprint", "multi-factor", "说话人", "声纹", "识别", "区分")),
+        ("test_verify", ("test", "testing", "verify", "verification", "benchmark", "eval", "evaluation", "e2e", "regression", "ci", "测试", "验证", "验收", "评测", "基准", "回归")),
+        ("multi_machine", ("remote", "ssh", "machine", "parallel", "worktree", "clean", "environment", "多机", "远端", "远程", "真机", "洁净", "并行", "环境")),
+        ("deploy_release", ("deploy", "release", "publish", "ship", "upgrade", "install", "build", "package", "sign", "部署", "发布", "发版", "上线", "升级", "安装", "打包", "签名")),
+        ("privacy_boundary", ("privacy", "private", "local", "redact", "redacted", "encrypt", "encrypted", "sandbox", "boundary", "隐私", "私密", "本机", "本地", "脱敏", "加密", "边界", "隔离")),
+        ("style_pref", ("preference", "prefer", "style", "concise", "habit", "tone", "ux", "ui", "clean", "minimal", "偏好", "习惯", "风格", "简洁", "极简", "体验", "界面")),
+        ("sync_cloud", ("sync", "cloud", "icloud", "backup", "drive", "transfer", "同步", "云盘", "云端", "备份", "传输")),
+        ("search_recall", ("search", "recall", "retrieve", "retrieval", "query", "index", "fts", "semantic", "rerank", "检索", "搜索", "召回", "查询", "索引", "语义", "重排")),
+        ("lifecycle_decay", ("ttl", "expire", "expired", "decay", "forget", "conflict", "contradiction", "duplicate", "promote", "procedural", "过期", "失效", "衰减", "遗忘", "冲突", "矛盾", "重复", "晋升", "规则")),
+        ("database_storage", ("sqlite", "database", "wal", "storage", "cache", "latency", "slow", "fast", "performance", "数据库", "存储", "缓存", "延迟", "耗时", "慢查询", "性能", "提速")),
+        ("browser_web", ("browser", "history", "extension", "web", "page", "url", "bookmark", "浏览器", "历史", "扩展", "插件", "网页", "书签")),
+        ("communication_collab", ("communicate", "communication", "perspective", "feedback", "review", "issue", "ticket", "plan", "沟通", "视角", "反馈", "评审", "工单", "规划", "推进")),
+    )
+
+    @classmethod
+    def _bilingual_concept_ids(cls, text: str) -> set[str]:
+        low = (text or "").lower()
+        if not low:
+            return set()
+        # Extract ASCII word set for exact English word boundary matching (avoids "ui" matching "build")
+        ascii_words = set(re.findall(r"[a-z0-9]+(?:[-_:][a-z0-9]+)*", low))
+        concepts: set[str] = set()
+        for cid, terms in cls._BILINGUAL_CONCEPT_GROUPS:
+            for t in terms:
+                if t.isascii():
+                    if " " in t:
+                        if t in low:
+                            concepts.add(cid)
+                            break
+                    elif t in ascii_words:
+                        concepts.add(cid)
+                        break
+                elif t in low:
+                    concepts.add(cid)
+                    break
+        return concepts
+
     def _search_context_impl(
         self,
         query: str,
@@ -6965,6 +7051,76 @@ class HubStore:
                 )
                 m_rows = _fetch_two_stage(conn, m_sql, m_params, limit)
                 memories_out = [self._memory_dict(conn, r) for r in m_rows]
+
+            # 3a. Zero-dependency Bilingual EN<->ZH Concept Bridge for active L3 Memories & Decisions
+            # Only fires when query triggers >=2 concept groups and lexical recall is sparse (< limit).
+            q_concepts = self._bilingual_concept_ids(query) if query.strip() else set()
+            if len(q_concepts) >= 2:
+                if len(memories_out) < limit:
+                    seen_m_ids = {m["id"] for m in memories_out}
+                    bm_where = ["deleted = 0"]
+                    bm_params: list[Any] = []
+                    if agent:
+                        bm_where.append("privacy_tier != 'local_only'")
+                        bm_where.append("needs_review = 0")
+                        if "expires_at" in m_cols_search:
+                            bm_where.append("(expires_at IS NULL OR expires_at > ?)")
+                            bm_params.append(now_ts)
+                        if "decayed" in m_cols_search:
+                            bm_where.append("COALESCE(decayed, 0) = 0")
+                    if project:
+                        bm_where.append("project = ?")
+                        bm_params.append(project)
+                    cand_m_rows = conn.execute(
+                        f"SELECT * FROM memories WHERE {' AND '.join(bm_where)} ORDER BY updated_at DESC LIMIT 200",
+                        bm_params,
+                    ).fetchall()
+                    scored_m: list[tuple[int, float, int, sqlite3.Row]] = []
+                    for mr in cand_m_rows:
+                        if str(mr["id"]) in seen_m_ids:
+                            continue
+                        mc = self._bilingual_concept_ids(f"{mr['title'] or ''} {mr['body'] or ''}")
+                        shared_c = q_concepts & mc
+                        if len(shared_c) >= 2:
+                            scored_m.append(
+                                (len(shared_c), len(shared_c) / len(q_concepts), int(mr["updated_at"] or 0), mr)
+                            )
+                    scored_m.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+                    for _, _, _, mr in scored_m[: max(0, limit - len(memories_out))]:
+                        memories_out.append(self._memory_dict(conn, mr))
+
+                if len(decisions_out) < limit:
+                    seen_d_ids = {d["id"] for d in decisions_out}
+                    bd_where = ["status = 'active'"]
+                    bd_params: list[Any] = []
+                    if agent:
+                        bd_where.append("privacy_tier != 'local_only'")
+                    if project:
+                        bd_where.append("project = ?")
+                        bd_params.append(project)
+                    if since_ms is not None:
+                        bd_where.append("valid_at >= ?")
+                        bd_params.append(since_ms)
+                    if until_ms is not None:
+                        bd_where.append("valid_at <= ?")
+                        bd_params.append(until_ms)
+                    cand_d_rows = conn.execute(
+                        f"SELECT * FROM decisions WHERE {' AND '.join(bd_where)} ORDER BY valid_at DESC LIMIT 200",
+                        bd_params,
+                    ).fetchall()
+                    scored_d: list[tuple[int, float, int, sqlite3.Row]] = []
+                    for dr in cand_d_rows:
+                        if str(dr["id"]) in seen_d_ids:
+                            continue
+                        dc = self._bilingual_concept_ids(f"{dr['topic'] or ''} {dr['statement'] or ''}")
+                        shared_c = q_concepts & dc
+                        if len(shared_c) >= 2:
+                            scored_d.append(
+                                (len(shared_c), len(shared_c) / len(q_concepts), int(dr["valid_at"] or 0), dr)
+                            )
+                    scored_d.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+                    for _, _, _, dr in scored_d[: max(0, limit - len(decisions_out))]:
+                        decisions_out.append(self._decision_dict(conn, dr))
 
             # 3b. Optional Local Semantic Vector RRF + Automatic Soft Temporal Window RRF
             from .temporal import parse_temporal_window, temporal_proximity_score
