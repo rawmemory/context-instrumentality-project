@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-import numpy as np
+import pytest
 
 from context_hub import cli as hub_cli
 from context_hub.models import CurationBatchIn, MemoryCurationIn, RawEventIn
@@ -190,6 +190,7 @@ def test_index_entity_graph_incremental_and_cli_backfill(tmp_path: Path, capsys)
 
 
 def test_index_semantic_excludes_local_only_and_cleans_on_privacy_change(tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
     store = HubStore(tmp_path)
     try:
         rid_pub = store.ingest_event(
@@ -209,7 +210,7 @@ def test_index_semantic_excludes_local_only_and_cleans_on_privacy_change(tmp_pat
                 "SELECT episode_id FROM raw_events WHERE id=?", (rid_priv,)
             ).fetchone()[0]
 
-        def _fake_embed(texts: list[str], *, model_name: str = "fake", batch_size: int = 64) -> np.ndarray:
+        def _fake_embed(texts: list[str], *, model_name: str = "fake", batch_size: int = 64):
             arr = np.ones((len(texts), 4), dtype=np.float32) * 0.5
             return arr
 
