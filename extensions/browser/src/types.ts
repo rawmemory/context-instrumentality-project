@@ -47,6 +47,7 @@ export interface BrowserRawEvent {
 export interface ExtensionSettings {
   hubUrl: string;
   ownerToken: string;
+  vaultExtensionToken?: string;
   enabled: boolean;
   sidebarEnabled: boolean;
   minDwellMs: number;
@@ -56,6 +57,7 @@ export interface ExtensionSettings {
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   hubUrl: 'http://127.0.0.1:8741',
   ownerToken: '',
+  vaultExtensionToken: '',
   enabled: true,
   sidebarEnabled: true,
   minDwellMs: 30_000,

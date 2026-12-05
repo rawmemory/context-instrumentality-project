@@ -252,6 +252,7 @@ class VaultApprovalBroker:
         http_headers: dict[str, str] | None = None,
         http_body: str | None = None,
         auto_dispatch: bool = True,
+        user_intent_quote: str = "",
         delegate_passphrase: str | None = None,
     ) -> dict[str, Any]:
         """Validate tier invariants and enqueue (or policy-dispatch) an owner-approval request."""
@@ -400,21 +401,66 @@ class VaultApprovalBroker:
                 "http_body": http_body,
             }
 
-        # Determine initial status based on per-record toggle & blind approval policy.
+        # Determine initial status based on per-record toggles & blind approval policy.
         # Strict invariant: `scoped_fields` plaintext ALWAYS stays `pending` (never chat_confirm / auto).
         blind_settings = self.vault.get_blind_settings()
-        blind_mode = str(blind_settings.get("blind_approval_mode") or "touch_id")
+        blind_mode = str(blind_settings.get("blind_approval_mode") or "natural_language")
+        clean_intent = (user_intent_quote or "").strip()[:400]
+        has_user_intent = len(clean_intent) >= 2
+        auto_target = clean_origin or (clean_cmd[0] if clean_cmd else "concealed_clipboard")
+
         can_auto_blind = False
         use_chat_confirm = False
+        auto_decider = "auto_blind_trusted_host"
+        auto_note = f"auto_blind_trusted_host ({auto_target})"
+
         if mode in BLIND_NON_PLAINTEXT_MODES and delegate_passphrase:
-            if matched_record_ids and self.vault.are_records_auto_blind(matched_record_ids):
+            is_always_confirm = bool(
+                matched_record_ids and self.vault.any_record_always_confirm(matched_record_ids)
+            )
+            is_record_auto_blind = bool(
+                matched_record_ids
+                and not is_always_confirm
+                and self.vault.are_records_auto_blind(matched_record_ids)
+            )
+            target_bound = (
+                (mode == "blind_grant" and self.vault.is_origin_bound_for_records(clean_origin, matched_record_ids))
+                or (mode == "blind_exec" and self.vault.is_command_allowlisted_for_bindings(clean_env, clean_cmd))
+                or (mode == "blind_http")  # `check_bindings_allow_origin` already enforced record allowed_hosts
+                or (mode == "blind_copy")  # local macOS concealed TTL clipboard (never leaves machine / never enters AI)
+            )
+
+            record_auto_allowed = is_record_auto_blind
+            if record_auto_allowed and (
+                (mode == "blind_grant" and self.vault.any_record_has_bound_hosts(matched_record_ids))
+                or (mode == "blind_exec" and self.vault.any_record_has_allowed_commands(matched_record_ids))
+            ):
+                record_auto_allowed = target_bound
+
+            if record_auto_allowed:
                 can_auto_blind = True
+                auto_decider = "auto_blind_record"
+                auto_note = f"auto_blind_record ({auto_target})"
+            elif blind_mode == "natural_language":
+                if target_bound:
+                    if is_always_confirm:
+                        use_chat_confirm = True
+                    elif has_user_intent:
+                        can_auto_blind = True
+                        auto_decider = "natural_language_intent"
+                        auto_note = f"nl_intent ({auto_target}): {clean_intent[:180]}"
+                    else:
+                        use_chat_confirm = True
+                # Unbound/new origin or unallowlisted CLI command fails closed to `pending` (owner confirmation).
             elif blind_mode == "auto_trusted_hosts":
-                can_auto_blind = (
-                    (mode == "blind_grant" and self.vault.is_origin_trusted(clean_origin, record_id=record_id))
+                if not is_always_confirm and (
+                    (mode == "blind_grant" and self.vault.is_origin_bound_for_records(clean_origin, matched_record_ids))
                     or (mode == "blind_exec" and self.vault.is_command_allowlisted_for_bindings(clean_env, clean_cmd))
-                    or (mode == "blind_http")  # `check_bindings_allow_origin` already enforced record allowed_hosts
-                )
+                    or (mode == "blind_http")
+                ):
+                    can_auto_blind = True
+                elif is_always_confirm and target_bound:
+                    use_chat_confirm = True
             elif blind_mode == "chat_confirm":
                 use_chat_confirm = True
 
@@ -462,13 +508,12 @@ class VaultApprovalBroker:
                 self._pending_cond.notify_all()
 
         if can_auto_blind and delegate_passphrase:
-            auto_target = clean_origin or (clean_cmd[0] if clean_cmd else "concealed_clipboard")
             self.decide_request(
                 req_id,
                 approve=True,
                 passphrase=delegate_passphrase,
-                note=f"auto_blind_trusted_host ({auto_target})",
-                decider="auto_blind_trusted_host",
+                note=auto_note,
+                decider=auto_decider,
             )
             req_out = self.get_request(req_id)
             req_out["auto_approved"] = True
@@ -498,7 +543,7 @@ class VaultApprovalBroker:
         delegate_passphrase: str | None,
         trust_origin: bool = False,
     ) -> dict[str, Any]:
-        """Step 2 of `chat_confirm`: complete a non-plaintext blind request after explicit user confirmation in chat."""
+        """Step 2 of chat confirmation: complete a non-plaintext blind request after explicit user confirmation in chat."""
         self._expire_stale_db_requests()
         req = self.get_request(request_id)
         if req["mode"] not in BLIND_NON_PLAINTEXT_MODES:
@@ -507,10 +552,16 @@ class VaultApprovalBroker:
                 "never for plaintext `scoped_fields`."
             )
         settings = self.vault.get_blind_settings()
-        if settings.get("blind_approval_mode") not in {"chat_confirm", "auto_trusted_hosts"}:
+        cur_mode = settings.get("blind_approval_mode")
+        if cur_mode not in {"natural_language", "chat_confirm", "auto_trusted_hosts"}:
             raise PermissionError(
                 "Owner's Vault blind mode is currently `touch_id` (requires native Touch ID / Workbench approval). "
-                "Ask the owner to approve in Raw Memory.app or switch blind mode to `chat_confirm`."
+                "Ask the owner to approve in Raw Memory.app or switch blind mode to `natural_language` / `chat_confirm`."
+            )
+        if cur_mode == "natural_language" and req["status"] == "pending":
+            raise PermissionError(
+                "This request targets a new/unbound website or unallowlisted command and requires one-time owner "
+                "confirmation in Raw Memory.app (cannot be approved purely in chat)."
             )
         if req["status"] not in {"awaiting_chat_confirmation", "pending"}:
             raise ValueError(f"Request {request_id} is already {req['status']}")

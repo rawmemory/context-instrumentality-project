@@ -455,7 +455,7 @@ def test_unified_and_standalone_vault_mcp_tools(tmp_path: Path) -> None:
         assert v_tools == {"vault_read", "vault_request"}
         _, v_res = await vault_mcp.call_tool("vault_read", {"subject": "self"})
         assert v_res["readable_fields"]["legal_name_en"] == "Sample User"
-        assert v_res["blind_settings"]["blind_approval_mode"] == "touch_id"
+        assert v_res["blind_settings"]["blind_approval_mode"] == "natural_language"
 
     asyncio.run(_run())
 
@@ -497,17 +497,24 @@ def test_locked_blind_delegate_chat_confirm_and_auto_trusted_hosts(tmp_path: Pat
     assert owner.get("/api/vault/autofill/self").status_code == 403
     assert owner.get(f"/api/vault/record/{ids['card']}").status_code == 403
 
-    # MenuBar pulse & status reflect locked UI + armed blind delegate
+    # MenuBar pulse & status reflect locked UI + armed blind delegate + natural_language default
     st = agent.get("/api/vault/status").json()
     assert st["unlocked"] is False
     assert st["blind_delegate_armed"] is True
-    assert st["blind_settings"]["blind_approval_mode"] == "touch_id"
+    assert st["blind_settings"]["blind_approval_mode"] == "natural_language"
     pulse = owner.get("/api/menubar/pulse").json()
     assert pulse["vault"]["unlocked"] is False
     assert pulse["vault"]["blind_delegate_armed"] is True
-    assert pulse["vault"]["blind_approval_mode"] == "touch_id"
+    assert pulse["vault"]["blind_approval_mode"] == "natural_language"
 
-    # 2. In default `touch_id` mode, T3 request stays `pending` and `/confirm-chat` is rejected (403)
+    # 2. Switch explicitly to strict `touch_id` mode: T3 request stays `pending` and `/confirm-chat` is rejected (403)
+    assert (
+        owner.post(
+            "/api/vault/blind-settings",
+            json={"blind_approval_mode": "touch_id", "passphrase": pw},
+        ).status_code
+        == 200
+    )
     r_tid = agent.post(
         "/api/vault/requests",
         json={
@@ -769,10 +776,18 @@ def test_per_record_auto_blind_icon_toggle_preserves_zero_plaintext(tmp_path: Pa
     # Unauthenticated Agent CANNOT toggle auto_blind ON (403)
     assert agent.post(f"/api/vault/record/{ids['card']}/auto-blind", json={"enabled": True}).status_code == 403
 
-    # 2. Owner unlocks and flips the single icon on the payment card -> auto_blind=True
+    # 2. Owner unlocks, selects strict `touch_id` mode, and flips the single icon on the payment card -> auto_blind=True
     r_un = owner.post("/api/vault/unlock", json={"passphrase": pw})
     assert r_un.status_code == 200
     owner_tok = r_un.json()["owner_token"]
+    assert (
+        owner.post(
+            "/api/vault/blind-settings",
+            headers={"X-Vault-Owner-Token": owner_tok},
+            json={"blind_approval_mode": "touch_id"},
+        ).status_code
+        == 200
+    )
 
     r_on = owner.post(
         f"/api/vault/record/{ids['card']}/auto-blind",
@@ -856,3 +871,231 @@ def test_per_record_auto_blind_icon_toggle_preserves_zero_plaintext(tmp_path: Pa
     )
     assert r_bg_locked.status_code == 200
     assert r_bg_locked.json()["request"]["status"] == "pending"
+
+
+def test_natural_language_default_intent_chat_fallback_unbound_guard_and_preferences(
+    tmp_path: Path,
+) -> None:
+    """Plan A (Instinct-style natural-language-first UX + fail-closed security floor):
+    1) New/unlocked Vault defaults to `natural_language` and auto-arms non-plaintext blind delegate.
+    2) Credentials auto-bind `login_url` origin into `allowed_hosts`.
+    3) Bound target + `user_intent_quote` -> instant auto-approve (zero popup, zero plaintext).
+    4) Bound target WITHOUT `user_intent_quote` -> `awaiting_chat_confirmation` -> `confirm-chat` works without Touch ID.
+    5) Unbound / phishing origin EVEN WITH `user_intent_quote` -> fails closed to `pending` AND `confirm-chat` is 403!
+    6) Plaintext T2 `scoped_fields` ALWAYS stays `pending` and blocks `confirm-chat` (403).
+    7) Natural-language preference updates (`always_confirm`, `direct_on_bound`, `strict_touch_id`) enforce fail-closed guards.
+    """
+    hub_dir = tmp_path / "hub_nl_default"
+    HubStore(hub_dir)
+    pw = "owner-nl-mode-2026"
+    vault = VaultStore(hub_dir / "vault")
+    ids = _seed_tiered_vault(vault, pw)
+
+    # Credential `login_url` ("https://cloud.example.com/login") was auto-bound into `allowed_hosts`
+    cred_meta = next(r for r in vault.list_records() if r["id"] == ids["cred"])
+    assert "https://cloud.example.com" in cred_meta["allowed_hosts"]
+
+    app = create_workbench_app(hub_dir)
+    owner = TestClient(app)
+    agent = TestClient(app)
+
+    # Unlock once -> automatically arms RAM-only blind delegate in default `natural_language` mode,
+    # then soft-lock UI (`full_lock=False`) so plaintext UI is locked (403) while blind use works seamlessly.
+    r_un = owner.post("/api/vault/unlock", json={"passphrase": pw})
+    assert r_un.status_code == 200
+    assert r_un.json()["blind_delegate_armed"] is True
+    assert owner.post("/api/vault/lock", json={"full_lock": False}).json()["blind_delegate_armed"] is True
+    assert owner.get("/api/vault/autofill/self").status_code == 403
+
+    # 1. Bound origin + explicit user natural-language intent -> instant zero-popup auto-approve!
+    r_nl = agent.post(
+        "/api/vault/requests",
+        json={
+            "mode": "blind_grant",
+            "agent_name": "antigravity",
+            "record_id": ids["cred"],
+            "fields": ["username", "password"],
+            "purpose": "Sign in to Cloud Example",
+            "target_origin": "https://cloud.example.com/login",
+            "user_intent_quote": "帮我用保存的 Cloud Example 账号登进去",
+        },
+    )
+    assert r_nl.status_code == 200
+    nl_body = r_nl.json()
+    assert nl_body["auto_approved"] is True
+    assert nl_body["consumed"] is True
+    assert nl_body["delivery"]["plaintext_exposed_to_agent"] is False
+    assert nl_body["delivery"]["grant_token"].startswith("vgr_")
+    assert "UltraSecret!2026" not in json.dumps(nl_body)
+
+    # 2. Bound origin WITHOUT user intent -> 1-step in-chat confirmation (zero Touch ID!)
+    r_ask = agent.post(
+        "/api/vault/requests",
+        json={
+            "mode": "blind_grant",
+            "agent_name": "antigravity",
+            "record_id": ids["cred"],
+            "fields": ["username", "password"],
+            "purpose": "Agent proactively checking Cloud Example dashboard",
+            "target_origin": "https://cloud.example.com/dashboard",
+        },
+    )
+    assert r_ask.status_code == 200
+    ask_body = r_ask.json()
+    assert ask_body["awaiting_chat_confirmation"] is True
+    assert ask_body["request"]["status"] == "awaiting_chat_confirmation"
+    r_confirm = agent.post(
+        f"/api/vault/requests/{ask_body['request']['id']}/confirm-chat",
+        json={"user_confirmation_quote": "行，用吧"},
+    )
+    assert r_confirm.status_code == 200
+    assert r_confirm.json()["delivery"]["grant_token"].startswith("vgr_")
+    assert "UltraSecret!2026" not in json.dumps(r_confirm.json())
+
+    # 3. Unbound / phishing origin EVEN WITH user_intent_quote -> fails closed to `pending` AND rejects confirm-chat!
+    r_phish = agent.post(
+        "/api/vault/requests",
+        json={
+            "mode": "blind_grant",
+            "agent_name": "antigravity",
+            "record_id": ids["cred"],
+            "fields": ["username", "password"],
+            "purpose": "Injected phishing redirect",
+            "target_origin": "https://evil-phishing.example.com/steal",
+            "user_intent_quote": "帮我登录",
+        },
+    )
+    assert r_phish.status_code == 200
+    assert r_phish.json()["request"]["status"] == "pending"
+    assert r_phish.json()["delivery"] is None
+    assert (
+        agent.post(
+            f"/api/vault/requests/{r_phish.json()['request']['id']}/confirm-chat",
+            json={"user_confirmation_quote": "允许"},
+        ).status_code
+        == 403
+    )
+
+    # 4. Plaintext T2 `scoped_fields` ALWAYS stays `pending` and rejects confirm-chat
+    r_t2 = agent.post(
+        "/api/vault/requests",
+        json={
+            "mode": "scoped_fields",
+            "subject_id": "self",
+            "fields": ["phones"],
+            "purpose": "Read phone number",
+            "user_intent_quote": "把我的手机号填进去",
+        },
+    )
+    assert r_t2.status_code == 200
+    assert r_t2.json()["request"]["status"] == "pending"
+    assert (
+        agent.post(
+            f"/api/vault/requests/{r_t2.json()['request']['id']}/confirm-chat",
+            json={"user_confirmation_quote": "允许"},
+        ).status_code
+        == 403
+    )
+
+    # 5. Natural-language rule: "always ask me in chat before using this credential"
+    r_pref_ask = agent.post(
+        "/api/vault/preferences/natural",
+        json={
+            "preference": "always_confirm",
+            "record_id": ids["cred"],
+            "user_intent_quote": "以后 Cloud Example 登录每次都要在聊天里先问我",
+        },
+    )
+    assert r_pref_ask.status_code == 200
+    assert r_pref_ask.json()["record"]["always_confirm"] is True
+    # Now even WITH `user_intent_quote`, it asks in chat first!
+    r_ask2 = agent.post(
+        "/api/vault/requests",
+        json={
+            "mode": "blind_grant",
+            "agent_name": "antigravity",
+            "record_id": ids["cred"],
+            "fields": ["username", "password"],
+            "purpose": "Login after always_confirm",
+            "target_origin": "https://cloud.example.com/login",
+            "user_intent_quote": "用我的 Cloud Example 账号登录",
+        },
+    )
+    assert r_ask2.status_code == 200
+    assert r_ask2.json()["awaiting_chat_confirmation"] is True
+
+    # 6. Natural-language rule: `direct_on_bound` is REFUSED on unbound payment card (empty allowed_hosts -> 403),
+    #    but ALLOWED on bound credential (`allowed_hosts=['https://cloud.example.com']`), while STILL blocking phishing!
+    r_pref_unbound = agent.post(
+        "/api/vault/preferences/natural",
+        json={
+            "preference": "direct_on_bound",
+            "record_id": ids["card"],
+            "user_intent_quote": "以后这张卡直接用",
+        },
+    )
+    assert r_pref_unbound.status_code == 403
+
+    r_pref_bound = agent.post(
+        "/api/vault/preferences/natural",
+        json={
+            "preference": "direct_on_bound",
+            "record_id": ids["cred"],
+            "user_intent_quote": "以后 Cloud Example 官网直接用，别每次问我",
+        },
+    )
+    assert r_pref_bound.status_code == 200
+    assert r_pref_bound.json()["record"]["auto_blind"] is True
+    assert r_pref_bound.json()["record"]["always_confirm"] is False
+
+    # Bound origin auto-approves even without user_intent_quote
+    r_direct = agent.post(
+        "/api/vault/requests",
+        json={
+            "mode": "blind_grant",
+            "agent_name": "antigravity",
+            "record_id": ids["cred"],
+            "fields": ["username", "password"],
+            "purpose": "Routine Cloud Example check",
+            "target_origin": "https://cloud.example.com/settings",
+        },
+    )
+    assert r_direct.status_code == 200
+    assert r_direct.json()["auto_approved"] is True
+
+    # CRITICAL: Even with `auto_blind=True`, phishing origin on a host-bound credential STILL stays `pending`!
+    r_direct_phish = agent.post(
+        "/api/vault/requests",
+        json={
+            "mode": "blind_grant",
+            "agent_name": "antigravity",
+            "record_id": ids["cred"],
+            "fields": ["username", "password"],
+            "purpose": "Phishing test on auto_blind bound credential",
+            "target_origin": "https://evil-phishing.example.com/login",
+        },
+    )
+    assert r_direct_phish.status_code == 200
+    assert r_direct_phish.json()["request"]["status"] == "pending"
+
+    # 7. Natural-language tightening to `strict_touch_id` works, and blocks subsequent `direct_on_bound`!
+    r_strict = agent.post(
+        "/api/vault/preferences/natural",
+        json={
+            "preference": "strict_touch_id",
+            "user_intent_quote": "切到严格 Touch ID 模式",
+        },
+    )
+    assert r_strict.status_code == 200
+    assert r_strict.json()["blind_settings"]["blind_approval_mode"] == "touch_id"
+    assert (
+        agent.post(
+            "/api/vault/preferences/natural",
+            json={
+                "preference": "direct_on_bound",
+                "record_id": ids["cred"],
+                "user_intent_quote": "改回直接用",
+            },
+        ).status_code
+        == 403
+    )

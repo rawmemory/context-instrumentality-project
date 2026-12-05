@@ -107,31 +107,86 @@ def test_expand_evidence_redacts_nested_content_anchors_locator_and_turns() -> N
     assert "openai_key" in (cleaned.get("outbound_redacted_tags") or [])
 
 
-def test_vault_grants_pull_requires_extension_origin(tmp_path: Path) -> None:
-    """Security guard: bare localhost / non-extension callers cannot pull pending blind grants."""
+def test_vault_grants_pull_requires_paired_extension(tmp_path: Path) -> None:
+    """Security guard (REC-111): only the owner-paired browser extension + secret token can pull blind grants."""
     app = create_workbench_app(tmp_path)
     client = TestClient(app)
+    good_ext = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    rogue_ext = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
-    r_no_origin = client.post(
+    # 1. Bare localhost, loopback origin, and unpaired extension all fail closed (403)
+    assert client.post("/api/vault/grants/pull", json={"current_origin": "https://checkout.example.com"}).status_code == 403
+    assert (
+        client.post(
+            "/api/vault/grants/pull",
+            headers={"Origin": "http://127.0.0.1:8765"},
+            json={"current_origin": "https://checkout.example.com"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/vault/grants/pull",
+            headers={"Origin": good_ext},
+            json={"current_origin": "https://checkout.example.com"},
+        ).status_code
+        == 403
+    )
+
+    # 2. Extension starts pairing; rogue extension cannot approve or claim it
+    r_start = client.post(
+        "/api/vault/extension/pair/start",
+        headers={"Origin": good_ext},
+        json={"label": "Read for Agent"},
+    )
+    assert r_start.status_code == 200
+    pair_id = r_start.json()["pair_id"]
+    assert client.post("/api/vault/extension/pair/approve", headers={"Origin": good_ext}, json={"pair_id": pair_id}).status_code == 403
+    assert client.post("/api/vault/extension/pair/approve", json={"pair_id": pair_id, "approve": True}).status_code == 200
+    assert client.post("/api/vault/extension/pair/claim", headers={"Origin": rogue_ext}, json={"pair_id": pair_id}).status_code == 403
+
+    # 3. Single-use claim succeeds for initiating extension and rejects replay
+    r_claim = client.post("/api/vault/extension/pair/claim", headers={"Origin": good_ext}, json={"pair_id": pair_id})
+    assert r_claim.status_code == 200
+    ext_token = r_claim.json()["extension_token"]
+    assert ext_token.startswith("vext_")
+    assert client.post("/api/vault/extension/pair/claim", headers={"Origin": good_ext}, json={"pair_id": pair_id}).status_code == 404
+
+    # 4. Paired extension + valid token succeeds (200); rogue extension or bad token fails closed (403)
+    assert (
+        client.post(
+            "/api/vault/grants/pull",
+            headers={"Origin": rogue_ext, "X-RawMemory-Extension-Token": ext_token},
+            json={"current_origin": "https://checkout.example.com"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/vault/grants/pull",
+            headers={"Origin": good_ext, "X-RawMemory-Extension-Token": "vext_wrong"},
+            json={"current_origin": "https://checkout.example.com"},
+        ).status_code
+        == 403
+    )
+    r_ok = client.post(
         "/api/vault/grants/pull",
+        headers={"Origin": good_ext, "X-RawMemory-Extension-Token": ext_token},
         json={"current_origin": "https://checkout.example.com"},
     )
-    assert r_no_origin.status_code == 403
+    assert r_ok.status_code == 200
+    assert r_ok.json()["has_pending"] is False
 
-    r_loopback_origin = client.post(
-        "/api/vault/grants/pull",
-        headers={"Origin": "http://127.0.0.1:8765"},
-        json={"current_origin": "https://checkout.example.com"},
+    # 5. Revoking pairing immediately blocks further pulls
+    assert client.delete("/api/vault/extension/pair").status_code == 200
+    assert (
+        client.post(
+            "/api/vault/grants/pull",
+            headers={"Origin": good_ext, "X-RawMemory-Extension-Token": ext_token},
+            json={"current_origin": "https://checkout.example.com"},
+        ).status_code
+        == 403
     )
-    assert r_loopback_origin.status_code == 403
-
-    r_ext_origin = client.post(
-        "/api/vault/grants/pull",
-        headers={"Origin": "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-        json={"current_origin": "https://checkout.example.com"},
-    )
-    assert r_ext_origin.status_code == 200
-    assert r_ext_origin.json()["has_pending"] is False
 
 
 def test_wiki_v6_stage1_prescreen_filters_im_ocr_noise(tmp_path: Path) -> None:

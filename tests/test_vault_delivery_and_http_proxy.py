@@ -513,10 +513,37 @@ def test_pointer_to_delivery_and_q23_end_to_end(
     assert bg_del["delivery"]["plaintext_exposed_to_agent"] is False
     assert "91440300MA1234567X" not in json.dumps(bg_del, ensure_ascii=False)
 
+    # Unpaired browser extension pull MUST be rejected fail-closed (403 pairing_required)
+    assert (
+        agent.post(
+            "/api/vault/grants/pull",
+            headers={"Origin": ext_origin},
+            json={"current_origin": "https://registry.example.com/step1"},
+        ).status_code
+        == 403
+    )
+
+    # Owner pairs Read for Agent extension once (start -> approve -> single-use claim)
+    p_start = agent.post(
+        "/api/vault/extension/pair/start",
+        headers={"Origin": ext_origin},
+        json={"label": "Read for Agent"},
+    ).json()
+    assert owner.post(
+        "/api/vault/extension/pair/approve",
+        json={"pair_id": p_start["pair_id"], "approve": True, "passphrase": pw},
+    ).status_code == 200
+    ext_token = agent.post(
+        "/api/vault/extension/pair/claim",
+        headers={"Origin": ext_origin},
+        json={"pair_id": p_start["pair_id"]},
+    ).json()["extension_token"]
+    ext_headers = {"Origin": ext_origin, "X-RawMemory-Extension-Token": ext_token}
+
     # Wrong-origin browser extension pull sees NO pending grant (fail-closed!)
     r_wrong_pull = agent.post(
         "/api/vault/grants/pull",
-        headers={"Origin": ext_origin},
+        headers=ext_headers,
         json={"current_origin": "https://phishing.example.com"},
     )
     assert r_wrong_pull.status_code == 200
@@ -525,7 +552,7 @@ def test_pointer_to_delivery_and_q23_end_to_end(
     # Matching-origin MV3 extension pulls and fills, then reports zero-plaintext receipt
     r_pull = agent.post(
         "/api/vault/grants/pull",
-        headers={"Origin": ext_origin},
+        headers=ext_headers,
         json={"current_origin": "https://registry.example.com/step1"},
     )
     assert r_pull.status_code == 200
@@ -535,7 +562,7 @@ def test_pointer_to_delivery_and_q23_end_to_end(
 
     r_rcpt = agent.post(
         "/api/vault/grants/receipt",
-        headers={"Origin": ext_origin},
+        headers=ext_headers,
         json={
             "grant_id": grant_id,
             "bound_origin": "https://registry.example.com",
@@ -566,7 +593,7 @@ def test_pointer_to_delivery_and_q23_end_to_end(
 
     r_pull_kyc = agent.post(
         "/api/vault/grants/pull",
-        headers={"Origin": ext_origin},
+        headers=ext_headers,
         json={"current_origin": "https://kyc.example.com"},
     )
     assert r_pull_kyc.json()["has_pending"] is True

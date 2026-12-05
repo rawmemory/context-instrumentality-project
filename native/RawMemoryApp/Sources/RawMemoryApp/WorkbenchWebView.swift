@@ -282,11 +282,17 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
 
             case "vaultSaveKeychain":
                 let pw = (body["passphrase"] as? String) ?? ""
-                let saved = !pw.isEmpty && state.vaultApprovals.saveMasterPassphraseToKeychain(pw)
+                let enableBlind = (body["enableBlindDelegate"] as? Bool) ?? true
+                let saved = !pw.isEmpty && state.vaultApprovals.saveMasterPassphraseToKeychain(
+                    pw,
+                    alsoEnableBlindDelegate: enableBlind
+                )
                 deliverNativeResult([
                     "requestId": requestId,
                     "ok": saved,
                     "hasKeychainPassphrase": state.vaultApprovals.hasKeychainPassphrase,
+                    "blindDelegateKeychain": state.vaultApprovals.blindDelegateEnabledInKeychain,
+                    "blindDelegateArmed": state.vaultApprovals.blindDelegateArmed,
                 ])
 
             case "vaultClearKeychain":

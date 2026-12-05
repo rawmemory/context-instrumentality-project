@@ -21,10 +21,33 @@ async function refresh(): Promise<void> {
   const domainEl = document.getElementById('curDomain')!;
   const pageMetaEl = document.getElementById('pageMeta')!;
   const blockBtn = document.getElementById('blockDomainBtn') as HTMLButtonElement;
+  const pairBadgeEl = document.getElementById('vaultPairBadge');
+  const pairBtn = document.getElementById('pairVaultBtn') as HTMLButtonElement | null;
 
-  const res = await chrome.runtime.sendMessage({ type: 'GET_STATUS' });
+  const [res, pairStatus] = await Promise.all([
+    chrome.runtime.sendMessage({ type: 'GET_STATUS' }),
+    chrome.runtime.sendMessage({ type: 'VAULT_PAIR_STATUS' }).catch(() => null),
+  ]);
   const settings = res.settings as ExtensionSettings;
   const activeUrl = String(res.activeHubUrl || settings.hubUrl);
+
+  if (pairBadgeEl && pairBtn) {
+    if (pairStatus?.paired) {
+      pairBadgeEl.textContent = '✓ 已授权';
+      pairBadgeEl.className = 'pill ok';
+      pairBtn.style.display = 'none';
+    } else if (pairStatus?.pending) {
+      pairBadgeEl.textContent = '等待确认…';
+      pairBadgeEl.className = 'pill warn';
+      pairBtn.style.display = '';
+      pairBtn.textContent = '继续去确认授权';
+    } else {
+      pairBadgeEl.textContent = '未绑定';
+      pairBadgeEl.className = 'pill warn';
+      pairBtn.style.display = '';
+      pairBtn.textContent = '授权自动填表（一次绑定）';
+    }
+  }
 
   statusEl.textContent = res.online
     ? `● 在线 (${activeUrl.replace(/^https?:\/\//, '')})`
@@ -140,6 +163,16 @@ document.addEventListener('DOMContentLoaded', () => {
     const status = await chrome.runtime.sendMessage({ type: 'GET_STATUS' });
     const target = String(status?.activeHubUrl || (document.getElementById('hubUrl') as HTMLInputElement).value.trim()).replace(/\/$/, '');
     await chrome.tabs.create({ url: target });
+  });
+
+  document.getElementById('pairVaultBtn')?.addEventListener('click', async () => {
+    const res = await chrome.runtime.sendMessage({ type: 'VAULT_PAIR_START' });
+    if (res?.ok) {
+      setFeedback('已打开 Raw Memory，请点击「确认授权自动填表」完成一次性绑定');
+    } else {
+      setFeedback(`发起授权失败：${res?.error || '未知错误'}`);
+    }
+    await refresh();
   });
 
   document.getElementById('pullFillBtn')?.addEventListener('click', async () => {

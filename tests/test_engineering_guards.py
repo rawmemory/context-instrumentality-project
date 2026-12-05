@@ -67,7 +67,22 @@ def test_localhost_security_middleware_blocks_dns_rebinding_and_cross_origin(tmp
     assert client.post("/api/vault/copy", json={"record_id": "v1"}, headers={"Origin": ext_origin}).status_code == 403
     assert client.post("/api/vault/http-proxy", json={"url": "https://api.example.com"}, headers={"Origin": ext_origin}).status_code == 403
     assert client.post("/api/vault/grants/enqueue", json={"target_origin": "https://example.com"}, headers={"Origin": ext_origin}).status_code == 403
-    assert client.post("/api/vault/grants/pull", json={"current_origin": "https://example.com"}, headers={"Origin": ext_origin}).status_code == 200
+    # Unpaired extension is blocked from pulling grants and CANNOT self-approve pairing!
+    assert client.post("/api/vault/grants/pull", json={"current_origin": "https://example.com"}, headers={"Origin": ext_origin}).status_code == 403
+    assert client.post("/api/vault/extension/pair/approve", json={"pair_id": "vpair_fake"}, headers={"Origin": ext_origin}).status_code == 403
+    p_st = client.post("/api/vault/extension/pair/start", json={"label": "Read for Agent"}, headers={"Origin": ext_origin})
+    assert p_st.status_code == 200
+    pair_id = p_st.json()["pair_id"]
+    assert client.post("/api/vault/extension/pair/approve", json={"pair_id": pair_id, "approve": True}).status_code == 200
+    ext_tok = client.post("/api/vault/extension/pair/claim", json={"pair_id": pair_id}, headers={"Origin": ext_origin}).json()["extension_token"]
+    assert (
+        client.post(
+            "/api/vault/grants/pull",
+            json={"current_origin": "https://example.com"},
+            headers={"Origin": ext_origin, "X-RawMemory-Extension-Token": ext_tok},
+        ).status_code
+        == 200
+    )
     assert client.get("/api/plugins", headers={"Origin": ext_origin}).status_code == 403
     assert client.get("/api/feedback/diagnostics", headers={"Origin": ext_origin}).status_code == 403
     assert client.get("/api/feedback/history", headers={"Origin": ext_origin}).status_code == 403

@@ -123,7 +123,7 @@ struct PulseVaultHealth: Sendable {
     var initialized: Bool = false
     var unlocked: Bool = false
     var blindDelegateArmed: Bool = false
-    var blindApprovalMode: String = "touch_id"
+    var blindApprovalMode: String = "natural_language"
     var pendingRequests: Int = 0
 }
 
@@ -719,7 +719,7 @@ final class EngineManager {
                     initialized: vt["initialized"] as? Bool ?? false,
                     unlocked: vt["unlocked"] as? Bool ?? false,
                     blindDelegateArmed: vt["blind_delegate_armed"] as? Bool ?? false,
-                    blindApprovalMode: vt["blind_approval_mode"] as? String ?? "touch_id",
+                    blindApprovalMode: vt["blind_approval_mode"] as? String ?? "natural_language",
                     pendingRequests: vt["pending_requests"] as? Int ?? 0
                 )
             }

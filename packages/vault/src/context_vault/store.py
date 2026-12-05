@@ -54,7 +54,10 @@ from .entities import (
 )
 from .http_proxy import HttpTransport, execute_allowlisted_http_request
 
-VALID_BLIND_APPROVAL_MODES: frozenset[str] = frozenset({"touch_id", "chat_confirm", "auto_trusted_hosts"})
+DEFAULT_BLIND_APPROVAL_MODE: str = "natural_language"
+VALID_BLIND_APPROVAL_MODES: frozenset[str] = frozenset(
+    {"natural_language", "touch_id", "chat_confirm", "auto_trusted_hosts"}
+)
 
 VaultRecordKind = Literal[
     "person_profile",
@@ -321,7 +324,7 @@ class VaultStore:
     # ------------------------------------------------------------------
     def get_blind_settings(self) -> dict[str, Any]:
         """Return local T3 blind-use authorization mode & trusted host allowlist."""
-        mode = "touch_id"
+        mode = DEFAULT_BLIND_APPROVAL_MODE
         trusted_hosts: list[str] = []
         with self._tx(False) as conn:
             for key, val in conn.execute(
@@ -429,6 +432,64 @@ class VaultStore:
                         return True
         return False
 
+    def is_origin_bound_for_records(self, origin: str, record_ids: Sequence[str]) -> bool:
+        """Return True if `origin` is globally trusted OR bound on every record in `record_ids`."""
+        norm = canonicalize_origin(origin)
+        if not norm:
+            return False
+        settings = self.get_blind_settings()
+        if norm in settings["trusted_hosts"]:
+            return True
+        clean_ids = [str(r).strip() for r in record_ids if str(r).strip()]
+        if not clean_ids:
+            return False
+        with self._tx(False) as conn:
+            for rid in clean_ids:
+                row = conn.execute(
+                    "SELECT allowed_hosts_json FROM vault_records WHERE id=? AND deleted=0",
+                    (rid,),
+                ).fetchone()
+                if row is None:
+                    return False
+                hosts = {
+                    o
+                    for o in (canonicalize_origin(str(x)) for x in json.loads(row["allowed_hosts_json"] or "[]"))
+                    if o
+                }
+                if norm not in hosts:
+                    return False
+        return True
+
+    def any_record_has_bound_hosts(self, record_ids: Sequence[str]) -> bool:
+        """Return True if any record in `record_ids` defines explicit `allowed_hosts`."""
+        clean_ids = [str(r).strip() for r in record_ids if str(r).strip()]
+        if not clean_ids:
+            return False
+        with self._tx(False) as conn:
+            for rid in clean_ids:
+                row = conn.execute(
+                    "SELECT allowed_hosts_json FROM vault_records WHERE id=? AND deleted=0",
+                    (rid,),
+                ).fetchone()
+                if row is not None and json.loads(row["allowed_hosts_json"] or "[]"):
+                    return True
+        return False
+
+    def any_record_has_allowed_commands(self, record_ids: Sequence[str]) -> bool:
+        """Return True if any record in `record_ids` defines explicit `allowed_commands`."""
+        clean_ids = [str(r).strip() for r in record_ids if str(r).strip()]
+        if not clean_ids:
+            return False
+        with self._tx(False) as conn:
+            for rid in clean_ids:
+                row = conn.execute(
+                    "SELECT allowed_commands_json FROM vault_records WHERE id=? AND deleted=0",
+                    (rid,),
+                ).fetchone()
+                if row is not None and json.loads(row["allowed_commands_json"] or "[]"):
+                    return True
+        return False
+
     def is_command_allowlisted_for_bindings(self, env_bindings: dict[str, str], command: Sequence[str]) -> bool:
         """Return True iff every referenced record explicitly allowlists `command[0]`."""
         if not env_bindings or not command:
@@ -473,6 +534,155 @@ class VaultStore:
         with self._tx(False) as conn:
             allowed = self._load_auto_blind_ids(conn)
         return all(rid in allowed for rid in clean)
+
+    @staticmethod
+    def _load_always_confirm_ids(conn: sqlite3.Connection) -> set[str]:
+        row = conn.execute("SELECT value FROM vault_meta WHERE key='always_confirm_record_ids'").fetchone()
+        if row is None or not row["value"]:
+            return set()
+        try:
+            raw = json.loads(row["value"])
+            if isinstance(raw, list):
+                return {str(x).strip() for x in raw if str(x).strip()}
+        except json.JSONDecodeError:
+            pass
+        return set()
+
+    def get_always_confirm_record_ids(self) -> list[str]:
+        """Return record IDs that must ALWAYS ask in chat before blind use, even with user_intent_quote."""
+        with self._tx(False) as conn:
+            return sorted(self._load_always_confirm_ids(conn))
+
+    def any_record_always_confirm(self, record_ids: Sequence[str]) -> bool:
+        clean = [str(r).strip() for r in record_ids if str(r).strip()]
+        if not clean:
+            return False
+        with self._tx(False) as conn:
+            flagged = self._load_always_confirm_ids(conn)
+        return any(rid in flagged for rid in clean)
+
+    def set_record_always_confirm(
+        self,
+        record_id: str,
+        enabled: bool,
+        *,
+        passphrase: str | None = None,
+        actor: str = "owner",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Toggle per-record always-ask-in-chat flag (tightening works while locked; relaxing requires passphrase)."""
+        rid = (record_id or "").strip()
+        if not rid:
+            raise ValueError("record_id is required")
+        if not enabled:
+            if not passphrase:
+                raise VaultAuthError("Unlock vault with passphrase to disable always-confirm on this record")
+            self.unlock_key(passphrase)
+        now = now_ms()
+        with self._tx(True) as conn:
+            row = conn.execute("SELECT * FROM vault_records WHERE id=? AND deleted=0", (rid,)).fetchone()
+            if row is None:
+                raise KeyError(f"Vault record not found: {rid}")
+            ids = self._load_always_confirm_ids(conn)
+            auto_ids = self._load_auto_blind_ids(conn)
+            if enabled:
+                ids.add(rid)
+                auto_ids.discard(rid)
+            else:
+                ids.discard(rid)
+            conn.execute(
+                """INSERT INTO vault_meta(key, value) VALUES ('always_confirm_record_ids', ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                (json.dumps(sorted(ids), ensure_ascii=False),),
+            )
+            conn.execute(
+                """INSERT INTO vault_meta(key, value) VALUES ('auto_blind_record_ids', ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                (json.dumps(sorted(auto_ids), ensure_ascii=False),),
+            )
+            suffix = f" ({note[:140]})" if note else ""
+            self._audit(
+                conn,
+                rid,
+                "record_always_confirm",
+                actor,
+                f"Set always_confirm={enabled} on {rid} ({row['kind']}){suffix}",
+                now,
+            )
+            return self._meta_dict(conn, row)
+
+    def apply_natural_language_preference(
+        self,
+        *,
+        preference: str,
+        user_intent_quote: str,
+        record_id: str | None = None,
+        delegate_passphrase: str | None = None,
+        actor: str = "natural_language_pref",
+    ) -> dict[str, Any]:
+        """Apply an owner's natural-language Vault rule update with fail-closed security guards.
+
+        - Tightening rules (`always_confirm`, `require_confirm`, `strict_touch_id`) ALWAYS succeed safely.
+        - Enabling `direct_on_bound` ONLY succeeds when mode != `touch_id`, delegate key is armed,
+          and the target record ALREADY has explicit `allowed_hosts` or `allowed_commands` (never opens
+          an unbound secret to arbitrary origins or downgrades strict `touch_id` mode).
+        """
+        pref = (preference or "").strip().lower()
+        quote = (user_intent_quote or "").strip()
+        if len(quote) < 2:
+            raise ValueError("`user_intent_quote` (the user's verbatim instruction) is required")
+        if pref == "strict_touch_id":
+            updated = self.update_blind_settings(blind_approval_mode="touch_id", actor=actor)
+            self.record_audit(None, "nl_pref_strict_touch_id", actor, f"Switched to touch_id: {quote[:160]}")
+            return {"ok": True, "preference": pref, "blind_settings": updated}
+        if pref not in {"always_confirm", "require_confirm", "direct_on_bound"}:
+            raise ValueError(
+                f"Unsupported preference {pref!r}; expected one of "
+                "['always_confirm', 'require_confirm', 'direct_on_bound', 'strict_touch_id']"
+            )
+        rid = (record_id or "").strip()
+        if not rid:
+            raise ValueError(f"`record_id` is required for preference={pref!r}")
+        if pref == "always_confirm":
+            rec = self.set_record_always_confirm(rid, True, actor=actor, note=quote)
+            return {"ok": True, "preference": pref, "record": rec}
+        if pref == "require_confirm":
+            rec = self.set_record_auto_blind(rid, False, actor=actor)
+            self.record_audit(rid, "nl_pref_require_confirm", actor, f"Disabled auto_blind: {quote[:160]}")
+            return {"ok": True, "preference": pref, "record": rec}
+
+        # `direct_on_bound`: fail-closed checks
+        settings = self.get_blind_settings()
+        if settings.get("blind_approval_mode") == "touch_id":
+            raise PermissionError(
+                "Vault is currently in strict `touch_id` mode; relaxing rules via natural language is blocked. "
+                "Switch Vault mode in Raw Memory.app first."
+            )
+        if not delegate_passphrase:
+            raise PermissionError(
+                "Blind-use key delegate is not armed while Vault is locked. Unlock Vault once in Raw Memory.app."
+            )
+        self.unlock_key(delegate_passphrase)
+        with self._tx(False) as conn:
+            row = conn.execute("SELECT * FROM vault_records WHERE id=? AND deleted=0", (rid,)).fetchone()
+            if row is None:
+                raise KeyError(f"Vault record not found: {rid}")
+            hosts = json.loads(row["allowed_hosts_json"] or "[]")
+            cmds = json.loads(row["allowed_commands_json"] or "[]")
+        if not hosts and not cmds:
+            raise PermissionError(
+                "This record has no bound website (`allowed_hosts`) or allowlisted command yet. "
+                "Approve its first target website once in Raw Memory.app (or toggle in Vault UI) before enabling direct use."
+            )
+        self.set_record_always_confirm(rid, False, passphrase=delegate_passphrase, actor=actor, note=quote)
+        rec = self.set_record_auto_blind(rid, True, passphrase=delegate_passphrase, actor=actor)
+        self.record_audit(
+            rid,
+            "nl_pref_direct_on_bound",
+            actor,
+            f"Enabled direct_on_bound (hosts={hosts}, cmds={cmds}): {quote[:160]}",
+        )
+        return {"ok": True, "preference": pref, "record": rec}
 
     def set_record_auto_blind(
         self,
@@ -664,6 +874,7 @@ class VaultStore:
         ]
         catalog = self._load_record_catalog(conn, str(row["id"]))
         auto_blind_ids = self._load_auto_blind_ids(conn)
+        always_confirm_ids = self._load_always_confirm_ids(conn)
         tier_counts = {"agent_readable": 0, "approval_required": 0, "blind_only": 0}
         for c in catalog:
             t = c["tier"]
@@ -679,6 +890,7 @@ class VaultStore:
             "allowed_commands": json.loads(row["allowed_commands_json"] or "[]"),
             "allowed_hosts": json.loads(row["allowed_hosts_json"] or "[]"),
             "auto_blind": str(row["id"]) in auto_blind_ids,
+            "always_confirm": str(row["id"]) in always_confirm_ids,
             "default_tier": row["default_tier"],
             "field_tiers": json.loads(row["field_tiers_json"] or "{}"),
             "field_catalog": catalog,
@@ -733,6 +945,10 @@ class VaultStore:
                 clean_field_tiers = json.loads(existing["field_tiers_json"] or "{}")
             if existing and allowed_hosts is None:
                 clean_allowed_hosts = json.loads(existing["allowed_hosts_json"] or "[]")
+            if kind == "credential" and allowed_hosts is None:
+                login_origin = canonicalize_origin(str(secret_payload.get("login_url") or ""))
+                if login_origin and login_origin not in clean_allowed_hosts:
+                    clean_allowed_hosts = sorted({*clean_allowed_hosts, login_origin})
 
             aad = f"{rid}:{kind}:v{version}"
             nonce, ct = encrypt_payload(key, secret_payload, aad=aad)

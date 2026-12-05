@@ -85,13 +85,17 @@
         <button id="openBtn">打开工作台 ↗</button>
       </div>
       <div style="margin-top:8px;padding-top:8px;border-top:1px solid #f0f0f2;">
-        <div style="font-size:11.5px;color:#52525b;">Vault 域名绑定盲填（自动拉取或输入单次 <code>vgr_...</code> 令牌）</div>
+        <div class="domain-row" style="margin-bottom:4px;">
+          <span style="font-size:11.5px;color:#52525b;">Vault 域名绑定自动填表</span>
+          <span id="vaultPairBadge" class="pill warn" style="font-size:10.5px;padding:2px 7px;">未绑定</span>
+        </div>
         <div class="row" style="margin-top:4px;">
+          <button id="pairVaultBtn" type="button" class="primary" style="flex:1;padding:6px 8px;border-radius:7px;">授权自动填表（一次绑定）</button>
           <button id="pullFillBtn" type="button" class="chip-btn" style="flex:1;padding:6px 8px;border-radius:7px;">一键填充待办表单</button>
         </div>
         <div class="row" style="margin-top:4px;">
-          <input id="blindGrantToken" type="password" style="margin-top:0;flex:2;" placeholder="vgr_..." />
-          <button id="blindFillBtn" type="button" style="flex:1;">安全盲填</button>
+          <input id="blindGrantToken" type="password" style="margin-top:0;flex:2;" placeholder="可选：单次 vgr_... 令牌" />
+          <button id="blindFillBtn" type="button" style="flex:1;">令牌盲填</button>
         </div>
       </div>
       <div id="feedback" class="hint"></div>

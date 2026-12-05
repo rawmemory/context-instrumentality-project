@@ -7,6 +7,7 @@ import contextlib
 import ctypes
 import errno
 import hashlib
+import hmac
 import inspect
 import json
 import os
@@ -46,6 +47,7 @@ from context_collectors.clipcontext import ClipContextCollector
 from context_collectors.registry import list_channel_specs
 from context_collectors.runtime import DirectHubSink, HubCheckpointStore, run_collector
 from context_collectors.window import WindowFocusCollector
+from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -446,6 +448,32 @@ class VaultRecordAutoBlindIn(BaseModel):
     passphrase: str | None = None
 
 
+class VaultRecordAlwaysConfirmIn(BaseModel):
+    enabled: bool
+    passphrase: str | None = None
+
+
+class VaultNaturalPrefIn(BaseModel):
+    preference: Literal["always_confirm", "require_confirm", "direct_on_bound", "strict_touch_id"]
+    record_id: str | None = Field(default=None, max_length=160)
+    user_intent_quote: str = Field(..., min_length=2, max_length=400)
+    agent_name: str = Field(default="agent", max_length=80)
+
+
+class VaultExtensionPairStartIn(BaseModel):
+    label: str = Field(default="Read for Agent", max_length=80)
+
+
+class VaultExtensionPairApproveIn(BaseModel):
+    pair_id: str = Field(..., min_length=8, max_length=120)
+    approve: bool = True
+    passphrase: str | None = None
+
+
+class VaultExtensionPairClaimIn(BaseModel):
+    pair_id: str = Field(..., min_length=8, max_length=120)
+
+
 class VaultRequestCreateIn(BaseModel):
     mode: Literal["scoped_fields", "blind_exec", "blind_grant", "blind_copy", "blind_http"] = "scoped_fields"
     agent_name: str = Field(default="agent", max_length=80)
@@ -462,6 +490,7 @@ class VaultRequestCreateIn(BaseModel):
     http_headers: dict[str, str] = Field(default_factory=dict)
     http_body: str | None = None
     auto_dispatch: bool = True
+    user_intent_quote: str = Field(default="", max_length=400)
     ttl_seconds: int = Field(default=300, ge=30, le=900)
     wait_seconds: int = Field(default=0, ge=0, le=120)
 
@@ -482,7 +511,7 @@ class VaultChatConfirmIn(BaseModel):
 
 
 class VaultBlindSettingsIn(BaseModel):
-    blind_approval_mode: Literal["touch_id", "chat_confirm", "auto_trusted_hosts"] | None = None
+    blind_approval_mode: Literal["natural_language", "touch_id", "chat_confirm", "auto_trusted_hosts"] | None = None
     trusted_hosts: list[str] | None = None
     passphrase: str | None = None
 
@@ -898,7 +927,82 @@ def build_channels_and_vault_router(
 ) -> APIRouter:
     """Build `/api/channels/*`, `/api/plugins/*`, `/api/agents/*`, `/api/vault/*`, and `/api/v2/*` routes."""
     router = APIRouter()
-    vault = VaultStore(default_vault_dir(root))
+    vault_dir_path = default_vault_dir(root)
+    vault = VaultStore(vault_dir_path)
+    ext_pairing_path = vault_dir_path / "extension_pairing.json"
+    ext_pair_lock = threading.Lock()
+    ext_pair_pending: dict[str, dict[str, Any]] = {}
+    _EXT_ORIGIN_RE = re.compile(r"^(?:chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$", re.IGNORECASE)
+
+    def _load_extension_pairing() -> dict[str, Any]:
+        data, corrupt = read_json_dict_safe(ext_pairing_path)
+        if corrupt or not data or not data.get("paired"):
+            return {"paired": False}
+        origin = str(data.get("extension_origin") or "").strip()
+        tok_hash = str(data.get("token_sha256") or "").strip()
+        if not origin or not _EXT_ORIGIN_RE.match(origin) or len(tok_hash) != 64:
+            return {"paired": False}
+        return {
+            "paired": True,
+            "extension_origin": origin,
+            "label": str(data.get("label") or "Read for Agent"),
+            "token_sha256": tok_hash,
+            "paired_at": int(data.get("paired_at") or 0),
+        }
+
+    def _prune_pending_pairs_locked(now_val: int) -> None:
+        stale = [k for k, v in ext_pair_pending.items() if int(v.get("expires_at") or 0) <= now_val]
+        for k in stale:
+            ext_pair_pending.pop(k, None)
+
+    def _list_pending_extension_pairs() -> list[dict[str, Any]]:
+        now_val = now_ms()
+        with ext_pair_lock:
+            _prune_pending_pairs_locked(now_val)
+            return [
+                {
+                    "pair_id": v["pair_id"],
+                    "extension_origin": v["extension_origin"],
+                    "label": v["label"],
+                    "status": v["status"],
+                    "created_at": v["created_at"],
+                    "expires_at": v["expires_at"],
+                }
+                for v in ext_pair_pending.values()
+                if v.get("status") == "pending"
+            ]
+
+    def _verify_paired_extension(request: Request) -> str:
+        origin_hdr = (request.headers.get("origin") or "").strip()
+        if not origin_hdr or not _EXT_ORIGIN_RE.match(origin_hdr):
+            raise HTTPException(
+                status_code=403,
+                detail="Pending blind grant pull requires a verified browser extension Origin header (use /grants/redeem with grant_token otherwise)",
+            )
+        pairing = _load_extension_pairing()
+        if not pairing.get("paired"):
+            raise HTTPException(
+                status_code=403,
+                detail="Browser extension is not paired with Raw Memory Vault (pairing_required). Click '授权自动填表' in Read for Agent.",
+            )
+        if origin_hdr.lower() != str(pairing["extension_origin"]).lower():
+            raise HTTPException(
+                status_code=403,
+                detail="Unrecognized browser extension Origin (does not match paired Read for Agent extension; pairing_required).",
+            )
+        raw_tok = (request.headers.get("x-rawmemory-extension-token") or "").strip()
+        if not raw_tok:
+            raise HTTPException(
+                status_code=403,
+                detail="Missing X-RawMemory-Extension-Token header for paired browser extension (pairing_required).",
+            )
+        got_hash = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(got_hash, str(pairing["token_sha256"])):
+            raise HTTPException(
+                status_code=403,
+                detail="Invalid X-RawMemory-Extension-Token header (pairing_required).",
+            )
+        return origin_hdr
     broker = VaultApprovalBroker(
         vault,
         clipboard_backend=vault_clipboard_backend,
@@ -2108,7 +2212,7 @@ def build_channels_and_vault_router(
                 "initialized": vault.is_initialized(),
                 "unlocked": _is_vault_unlocked(),
                 "blind_delegate_armed": _is_blind_delegate_armed(),
-                "blind_approval_mode": vault.get_blind_settings()["blind_approval_mode"] if vault.is_initialized() else "touch_id",
+                "blind_approval_mode": vault.get_blind_settings()["blind_approval_mode"] if vault.is_initialized() else "natural_language",
                 "pending_requests": _count_pending_vault_requests_fast(),
             },
             "recent": recent_items,
@@ -3480,13 +3584,26 @@ def build_channels_and_vault_router(
     @router.get("/api/vault/status")
     def vault_status() -> dict[str, Any]:
         inited = vault.is_initialized()
-        blind_settings = vault.get_blind_settings() if inited else {"blind_approval_mode": "touch_id", "trusted_hosts": []}
+        blind_settings = (
+            vault.get_blind_settings()
+            if inited
+            else {"blind_approval_mode": "natural_language", "trusted_hosts": []}
+        )
+        pairing = _load_extension_pairing()
         return {
             "initialized": inited,
             "unlocked": _is_vault_unlocked(),
             "blind_delegate_armed": _is_blind_delegate_armed(),
             "blind_settings": blind_settings,
             "auto_blind_records": vault.get_auto_blind_record_ids() if inited else [],
+            "always_confirm_records": vault.get_always_confirm_record_ids() if inited else [],
+            "extension_pairing": {
+                "paired": bool(pairing.get("paired")),
+                "extension_origin": pairing.get("extension_origin", ""),
+                "label": pairing.get("label", ""),
+                "paired_at": pairing.get("paired_at", 0),
+                "pending": _list_pending_extension_pairs(),
+            },
             "vault_path": str(vault.db_path),
             "subjects": vault.list_subjects() if inited else [],
             "records": vault.list_records() if inited else [],
@@ -3503,7 +3620,14 @@ def build_channels_and_vault_router(
         except (ValueError, VaultAuthError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         owner_token = _issue_owner_session(body.passphrase, response)
-        return {**res, "unlocked": True, "owner_token": owner_token}
+        if vault.get_blind_settings().get("blind_approval_mode") != "touch_id":
+            session_state["blind_passphrase"] = body.passphrase
+        return {
+            **res,
+            "unlocked": True,
+            "owner_token": owner_token,
+            "blind_delegate_armed": _is_blind_delegate_armed(),
+        }
 
     @router.post("/api/vault/unlock")
     def vault_unlock(body: VaultPassphraseIn, response: Response) -> dict[str, Any]:
@@ -3513,11 +3637,15 @@ def build_channels_and_vault_router(
             raise HTTPException(status_code=401, detail=str(exc)) from None
         owner_token = _issue_owner_session(body.passphrase, response)
         synced = vault.sync_tier_projections(body.passphrase)
-        if vault.get_auto_blind_record_ids():
+        if (
+            vault.get_auto_blind_record_ids()
+            or vault.get_blind_settings().get("blind_approval_mode") != "touch_id"
+        ):
             session_state["blind_passphrase"] = body.passphrase
         return {
             "unlocked": True,
             "owner_token": owner_token,
+            "blind_delegate_armed": _is_blind_delegate_armed(),
             "synced_tiers": synced,
             "subjects": vault.list_subjects(),
             "records": vault.list_records(),
@@ -3549,19 +3677,196 @@ def build_channels_and_vault_router(
 
     @router.post("/api/vault/blind-settings")
     def vault_update_blind_settings(body: VaultBlindSettingsIn, request: Request) -> dict[str, Any]:
-        _resolve_owner_passphrase(request, body.passphrase)
+        pw = _resolve_owner_passphrase(request, body.passphrase)
         try:
             updated = vault.update_blind_settings(
                 blind_approval_mode=body.blind_approval_mode,
                 trusted_hosts=body.trusted_hosts,
                 actor="workbench_owner",
             )
+            if body.blind_approval_mode is not None:
+                if body.blind_approval_mode != "touch_id":
+                    session_state["blind_passphrase"] = pw
+                elif not vault.get_auto_blind_record_ids():
+                    session_state["blind_passphrase"] = None
             return {
                 **updated,
                 "blind_delegate_armed": _is_blind_delegate_armed(),
             }
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/vault/preferences/natural")
+    def vault_apply_natural_preference(body: VaultNaturalPrefIn) -> dict[str, Any]:
+        try:
+            res = vault.apply_natural_language_preference(
+                preference=body.preference,
+                user_intent_quote=body.user_intent_quote,
+                record_id=body.record_id,
+                delegate_passphrase=_active_blind_delegate_passphrase(),
+                actor=f"nl_pref:{body.agent_name}",
+            )
+            if body.preference == "strict_touch_id" and not vault.get_auto_blind_record_ids():
+                session_state["blind_passphrase"] = None
+            return {
+                **res,
+                "blind_delegate_armed": _is_blind_delegate_armed(),
+            }
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except (ValueError, VaultAuthError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/vault/extension/pair/start")
+    def vault_extension_pair_start(body: VaultExtensionPairStartIn, request: Request) -> dict[str, Any]:
+        origin_hdr = (request.headers.get("origin") or "").strip()
+        if not origin_hdr or not _EXT_ORIGIN_RE.match(origin_hdr):
+            raise HTTPException(
+                status_code=403,
+                detail="Extension pairing start requires a valid chrome-extension:// or moz-extension:// Origin header",
+            )
+        now_val = now_ms()
+        pair_id = "vpair_" + secrets.token_urlsafe(16)
+        label = (body.label or "Read for Agent").strip()[:80] or "Read for Agent"
+        with ext_pair_lock:
+            _prune_pending_pairs_locked(now_val)
+            while len(ext_pair_pending) >= 16:
+                oldest = next(iter(ext_pair_pending))
+                ext_pair_pending.pop(oldest, None)
+            ext_pair_pending[pair_id] = {
+                "pair_id": pair_id,
+                "extension_origin": origin_hdr,
+                "label": label,
+                "status": "pending",
+                "created_at": now_val,
+                "expires_at": now_val + 300_000,
+                "claim_token": None,
+            }
+        return {
+            "ok": True,
+            "pair_id": pair_id,
+            "extension_origin": origin_hdr,
+            "label": label,
+            "status": "pending",
+            "approve_url": f"http://127.0.0.1:8765/#/vault?pair={quote(pair_id, safe='')}",
+        }
+
+    @router.get("/api/vault/extension/pair/status")
+    def vault_extension_pair_status(request: Request) -> dict[str, Any]:
+        pairing = _load_extension_pairing()
+        origin_hdr = (request.headers.get("origin") or "").strip()
+        if origin_hdr and _EXT_ORIGIN_RE.match(origin_hdr):
+            matched_origin = bool(
+                pairing.get("paired") and origin_hdr.lower() == str(pairing["extension_origin"]).lower()
+            )
+            raw_tok = (request.headers.get("x-rawmemory-extension-token") or "").strip()
+            token_valid = False
+            if matched_origin and raw_tok:
+                got_hash = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()
+                token_valid = hmac.compare_digest(got_hash, str(pairing["token_sha256"]))
+            return {
+                "paired": bool(pairing.get("paired")),
+                "matched_origin": matched_origin,
+                "token_valid": token_valid,
+                "label": pairing.get("label", "") if matched_origin else "",
+            }
+        return {
+            "paired": bool(pairing.get("paired")),
+            "extension_origin": pairing.get("extension_origin", ""),
+            "label": pairing.get("label", ""),
+            "paired_at": pairing.get("paired_at", 0),
+            "pending": _list_pending_extension_pairs(),
+        }
+
+    @router.post("/api/vault/extension/pair/approve")
+    def vault_extension_pair_approve(body: VaultExtensionPairApproveIn, request: Request) -> dict[str, Any]:
+        if vault.is_initialized():
+            _resolve_owner_passphrase(request, body.passphrase)
+        now_val = now_ms()
+        with ext_pair_lock:
+            _prune_pending_pairs_locked(now_val)
+            entry = ext_pair_pending.get(body.pair_id)
+            if entry is None:
+                raise HTTPException(status_code=404, detail="Pairing request not found or expired")
+            if entry.get("status") != "pending":
+                raise HTTPException(status_code=400, detail=f"Pairing request already {entry.get('status')}")
+            if not body.approve:
+                entry["status"] = "denied"
+                ext_pair_pending.pop(body.pair_id, None)
+                return {"ok": True, "approved": False, "pair_id": body.pair_id}
+            ext_token = "vext_" + secrets.token_urlsafe(32)
+            tok_hash = hashlib.sha256(ext_token.encode("utf-8")).hexdigest()
+            record = {
+                "paired": True,
+                "extension_origin": entry["extension_origin"],
+                "label": entry["label"],
+                "token_sha256": tok_hash,
+                "paired_at": now_val,
+            }
+            ext_pairing_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(ext_pairing_path, record)
+            with contextlib.suppress(OSError):
+                os.chmod(ext_pairing_path, 0o600)
+            entry["status"] = "approved"
+            entry["claim_token"] = ext_token
+            entry["expires_at"] = now_val + 120_000
+        if vault.is_initialized():
+            vault.record_audit(
+                None,
+                "extension_paired",
+                "workbench_owner",
+                f"Paired browser extension {record['extension_origin']} ({record['label']})",
+            )
+        return {
+            "ok": True,
+            "approved": True,
+            "pair_id": body.pair_id,
+            "extension_origin": record["extension_origin"],
+            "label": record["label"],
+            "paired_at": now_val,
+        }
+
+    @router.post("/api/vault/extension/pair/claim")
+    def vault_extension_pair_claim(body: VaultExtensionPairClaimIn, request: Request) -> dict[str, Any]:
+        origin_hdr = (request.headers.get("origin") or "").strip()
+        if not origin_hdr or not _EXT_ORIGIN_RE.match(origin_hdr):
+            raise HTTPException(status_code=403, detail="Extension pair claim requires a valid extension Origin")
+        now_val = now_ms()
+        with ext_pair_lock:
+            _prune_pending_pairs_locked(now_val)
+            entry = ext_pair_pending.get(body.pair_id)
+            if entry is None:
+                raise HTTPException(status_code=404, detail="Pairing request not found or expired")
+            if origin_hdr.lower() != str(entry["extension_origin"]).lower():
+                raise HTTPException(status_code=403, detail="Extension Origin mismatch on pair claim")
+            if entry["status"] == "pending":
+                return {"ok": True, "status": "pending"}
+            if entry["status"] != "approved" or not entry.get("claim_token"):
+                raise HTTPException(status_code=403, detail="Pairing request was not approved or already claimed")
+            tok = str(entry["claim_token"])
+            ext_origin = str(entry["extension_origin"])
+            label = str(entry["label"])
+            ext_pair_pending.pop(body.pair_id, None)
+        return {
+            "ok": True,
+            "status": "paired",
+            "extension_token": tok,
+            "extension_origin": ext_origin,
+            "label": label,
+        }
+
+    @router.delete("/api/vault/extension/pair")
+    def vault_extension_pair_revoke() -> dict[str, Any]:
+        with ext_pair_lock:
+            ext_pair_pending.clear()
+        with contextlib.suppress(OSError):
+            if ext_pairing_path.exists():
+                ext_pairing_path.unlink()
+        if vault.is_initialized():
+            vault.record_audit(None, "extension_unpaired", "workbench_owner", "Revoked paired browser extension")
+        return {"ok": True, "paired": False}
 
     @router.post("/api/vault/blind-delegate/arm")
     def vault_arm_blind_delegate(
@@ -3677,6 +3982,7 @@ def build_channels_and_vault_router(
                 http_headers=body.http_headers,
                 http_body=body.http_body,
                 auto_dispatch=body.auto_dispatch,
+                user_intent_quote=body.user_intent_quote,
                 delegate_passphrase=_active_blind_delegate_passphrase(),
             )
         except PermissionError as exc:
@@ -3852,17 +4158,8 @@ def build_channels_and_vault_router(
 
     @router.post("/api/vault/grants/pull")
     def vault_pull_pending_blind_grant(body: VaultGrantPullIn, request: Request) -> dict[str, Any]:
-        # Fail-closed: only allow MV3 browser extension origins to pull origin-bound pending grants
-        origin_hdr = (request.headers.get("origin") or "").strip()
-        if not origin_hdr or not re.match(
-            r"^(?:chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$",
-            origin_hdr,
-            re.IGNORECASE,
-        ):
-            raise HTTPException(
-                status_code=403,
-                detail="Pending blind grant pull requires a verified browser extension Origin header (use /grants/redeem with grant_token otherwise)",
-            )
+        # Fail-closed: only allow the owner-paired browser extension Origin + X-RawMemory-Extension-Token
+        _verify_paired_extension(request)
         try:
             return broker.pull_pending_blind_grant(
                 current_origin=body.current_origin,
@@ -4013,6 +4310,34 @@ def build_channels_and_vault_router(
             "record": rec,
             "auto_blind_records": vault.get_auto_blind_record_ids(),
             "blind_delegate_armed": _is_blind_delegate_armed(),
+        }
+
+    @router.post("/api/vault/record/{record_id}/always-confirm")
+    def vault_set_record_always_confirm(
+        record_id: str,
+        body: VaultRecordAlwaysConfirmIn,
+        request: Request,
+    ) -> dict[str, Any]:
+        pw: str | None = None
+        if not body.enabled or body.passphrase:
+            pw = _resolve_owner_passphrase(request, body.passphrase)
+        try:
+            rec = vault.set_record_always_confirm(
+                record_id,
+                body.enabled,
+                passphrase=pw,
+                actor="workbench_owner",
+            )
+        except VaultAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return {
+            "record": rec,
+            "always_confirm_records": vault.get_always_confirm_record_ids(),
+            "auto_blind_records": vault.get_auto_blind_record_ids(),
         }
 
     @router.get("/api/vault/record/{record_id}")

@@ -302,15 +302,28 @@ final class VaultApprovalCoordinator: ObservableObject {
     }
 
     @discardableResult
-    func saveMasterPassphraseToKeychain(_ passphrase: String) -> Bool {
+    func saveMasterPassphraseToKeychain(_ passphrase: String, alsoEnableBlindDelegate: Bool = true) -> Bool {
         let ok = VaultKeychainHelper.savePassphrase(passphrase, account: keychainAccount)
         hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
+        if ok && alsoEnableBlindDelegate {
+            _ = VaultKeychainHelper.saveBlindDelegatePassphrase(passphrase, account: keychainAccount)
+            blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let res = await self.postBlindDelegateArm(passphrase: passphrase)
+                if res.ok {
+                    self.blindDelegateArmed = true
+                }
+            }
+        }
         return ok
     }
 
     func clearStoredKeychainPassphrase() {
         VaultKeychainHelper.deletePassphrase(account: keychainAccount)
+        VaultKeychainHelper.deleteBlindDelegatePassphrase(account: keychainAccount)
         hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
+        blindDelegateEnabledInKeychain = false
     }
 
     /// Silently arms RAM-only T3 non-plaintext blind delegation if the owner previously opted in.
@@ -353,6 +366,14 @@ final class VaultApprovalCoordinator: ObservableObject {
             let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
             if code == 200 {
                 vaultUnlocked = true
+                let armed = obj["blind_delegate_armed"] as? Bool ?? false
+                if armed {
+                    blindDelegateArmed = true
+                    if !VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount) {
+                        _ = VaultKeychainHelper.saveBlindDelegatePassphrase(pw, account: keychainAccount)
+                        blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
+                    }
+                }
                 let token = obj["owner_token"] as? String ?? ""
                 return (true, token, "")
             }

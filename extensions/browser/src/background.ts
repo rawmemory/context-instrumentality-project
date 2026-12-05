@@ -25,6 +25,79 @@ const spool = new EventSpool(chromeLocalStorageAdapter());
 
 let windowFocused = true;
 let userActive = true;
+let pendingPairState: { pairId: string; baseUrl: string; expiresAt: number } | null = null;
+let pairClaimTimer: ReturnType<typeof setTimeout> | null = null;
+
+function vaultExtensionHeaders(settings: ExtensionSettings): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const extTok = (settings.vaultExtensionToken || '').trim();
+  if (extTok) {
+    headers['X-RawMemory-Extension-Token'] = extTok;
+  }
+  return headers;
+}
+
+async function resolveVaultWorkbenchUrls(settings: ExtensionSettings): Promise<string[]> {
+  return Array.from(
+    new Set(['http://127.0.0.1:8765', settings.hubUrl.replace(/\/$/, ''), ...FALLBACK_URLS]),
+  );
+}
+
+async function tryClaimPendingPair(): Promise<{ ok: boolean; status: string; error?: string }> {
+  if (!pendingPairState) {
+    return { ok: false, status: 'none' };
+  }
+  if (Date.now() > pendingPairState.expiresAt) {
+    pendingPairState = null;
+    return { ok: false, status: 'expired', error: '配对请求已过期，请重新点击授权' };
+  }
+  const { pairId, baseUrl } = pendingPairState;
+  try {
+    const resp = await fetch(`${baseUrl}/api/vault/extension/pair/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pair_id: pairId }),
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      status?: string;
+      extension_token?: string;
+      detail?: string;
+    };
+    if (resp.ok && data.status === 'paired' && data.extension_token) {
+      await saveSettings({ vaultExtensionToken: data.extension_token });
+      pendingPairState = null;
+      return { ok: true, status: 'paired' };
+    }
+    if (resp.ok && data.status === 'pending') {
+      return { ok: true, status: 'pending' };
+    }
+    pendingPairState = null;
+    return { ok: false, status: 'rejected', error: data.detail || `配对未通过 (HTTP ${resp.status})` };
+  } catch {
+    return { ok: false, status: 'offline', error: '本地 Raw Memory 服务暂不可达' };
+  }
+}
+
+function schedulePairClaimPoll(): void {
+  if (pairClaimTimer) {
+    clearTimeout(pairClaimTimer);
+    pairClaimTimer = null;
+  }
+  if (!pendingPairState || Date.now() > pendingPairState.expiresAt) {
+    pendingPairState = null;
+    return;
+  }
+  pairClaimTimer = setTimeout(() => {
+    pairClaimTimer = null;
+    void (async () => {
+      const res = await tryClaimPendingPair();
+      if (res.status === 'pending' && pendingPairState) {
+        schedulePairClaimPoll();
+      }
+    })();
+  }, 2000);
+}
 
 async function ensureAlarm(): Promise<void> {
   const existing = await chrome.alarms.get(FLUSH_ALARM).catch(() => null);
@@ -214,6 +287,7 @@ async function pollAndApplyPendingBlindFill(
 ): Promise<{
   ok: boolean;
   hasPending?: boolean;
+  pairingRequired?: boolean;
   boundOrigin?: string;
   filledFields?: string[];
   skippedFields?: string[];
@@ -224,9 +298,14 @@ async function pollAndApplyPendingBlindFill(
     return { ok: false, error: 'Blind fill only supports http/https pages' };
   }
   const settings = await loadSettings();
-  const endpoints = Array.from(
-    new Set(['http://127.0.0.1:8765', settings.hubUrl.replace(/\/$/, ''), ...FALLBACK_URLS]),
-  );
+  if (!(settings.vaultExtensionToken || '').trim()) {
+    return {
+      ok: false,
+      pairingRequired: true,
+      error: '请先在插件弹窗点击「授权自动填表」完成一次绑定',
+    };
+  }
+  const endpoints = await resolveVaultWorkbenchUrls(settings);
   let activeBase = '';
   interface PulledBlindGrantResponse {
     ok?: boolean;
@@ -234,19 +313,28 @@ async function pollAndApplyPendingBlindFill(
     grant_id?: string;
     bound_origin?: string;
     fields?: Record<string, unknown>;
+    detail?: string;
   }
   let pulled: PulledBlindGrantResponse | null = null;
   for (const base of endpoints) {
     try {
       const resp = await fetch(`${base}/api/vault/grants/pull`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: vaultExtensionHeaders(settings),
         body: JSON.stringify({ current_origin: currentOrigin, actor: 'mv3_blind_fill' }),
       });
       if (resp.ok) {
         activeBase = base;
         pulled = (await resp.json().catch(() => ({}))) as PulledBlindGrantResponse;
         break;
+      }
+      if (resp.status === 403) {
+        const errData = (await resp.json().catch(() => ({}))) as { detail?: string };
+        return {
+          ok: false,
+          pairingRequired: true,
+          error: errData.detail || '插件尚未绑定或授权已失效，请重新点击「授权自动填表」',
+        };
       }
     } catch {
       // Try next local endpoint
@@ -297,7 +385,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     return;
   }
   if (extractHttpOrigin(tab.url)) {
-    void pollAndApplyPendingBlindFill(tabId, tab.url);
+    void loadSettings().then((s) => {
+      if ((s.vaultExtensionToken || '').trim()) {
+        void pollAndApplyPendingBlindFill(tabId, tab.url!);
+      }
+    });
   }
 });
 
@@ -390,6 +482,77 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'FLUSH_SPOOL': {
         const result = await flushSpool();
         sendResponse(result);
+        return;
+      }
+      case 'VAULT_PAIR_STATUS': {
+        if (pendingPairState) {
+          await tryClaimPendingPair();
+        }
+        const settings = await loadSettings();
+        const endpoints = await resolveVaultWorkbenchUrls(settings);
+        interface PairStatusResp {
+          paired?: boolean;
+          matched_origin?: boolean;
+          token_valid?: boolean;
+          label?: string;
+        }
+        let pairInfo: PairStatusResp | null = null;
+        for (const base of endpoints) {
+          try {
+            const resp = await fetch(`${base}/api/vault/extension/pair/status`, {
+              method: 'GET',
+              headers: vaultExtensionHeaders(settings),
+            });
+            if (resp.ok) {
+              pairInfo = (await resp.json().catch(() => ({}))) as PairStatusResp;
+              break;
+            }
+          } catch {
+            // try next endpoint
+          }
+        }
+        sendResponse({
+          online: pairInfo !== null,
+          paired: Boolean(pairInfo?.matched_origin && pairInfo?.token_valid),
+          pending: Boolean(pendingPairState),
+        });
+        return;
+      }
+      case 'VAULT_PAIR_START': {
+        const settings = await loadSettings();
+        const endpoints = await resolveVaultWorkbenchUrls(settings);
+        let started: { pair_id?: string; approve_url?: string; baseUrl?: string } | null = null;
+        for (const base of endpoints) {
+          try {
+            const resp = await fetch(`${base}/api/vault/extension/pair/start`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ label: 'Read for Agent' }),
+            });
+            if (resp.ok) {
+              const data = (await resp.json().catch(() => ({}))) as { pair_id?: string; approve_url?: string };
+              if (data.pair_id) {
+                started = { ...data, baseUrl: base };
+                break;
+              }
+            }
+          } catch {
+            // try next endpoint
+          }
+        }
+        if (!started?.pair_id || !started.baseUrl) {
+          sendResponse({ ok: false, error: '无法连接本地 Raw Memory Workbench (:8765)，请先打开 Raw Memory.app' });
+          return;
+        }
+        pendingPairState = {
+          pairId: started.pair_id,
+          baseUrl: started.baseUrl,
+          expiresAt: Date.now() + 300_000,
+        };
+        schedulePairClaimPoll();
+        const approveUrl = started.approve_url || `${started.baseUrl}/#/vault?pair=${encodeURIComponent(started.pair_id)}`;
+        await chrome.tabs.create({ url: approveUrl }).catch(() => {});
+        sendResponse({ ok: true, pairId: started.pair_id, approveUrl });
         return;
       }
       case 'VAULT_POLL_PENDING_FILL': {
