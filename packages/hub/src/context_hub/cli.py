@@ -154,6 +154,50 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Rebuild all `raw_chunks_fts` chunks from scratch",
     )
+    index_graph_cmd = sub.add_parser(
+        "index-graph",
+        help="Incrementally build or rebuild the local SQLite `entity_edges` bipartite graph",
+    )
+    index_graph_cmd.add_argument(
+        "--kinds",
+        default="raw,memory",
+        help="Comma-separated kinds to index (default: raw,memory)",
+    )
+    index_graph_cmd.add_argument(
+        "--force",
+        action="store_true",
+        help="Rebuild selected kinds from scratch instead of incremental backfill",
+    )
+    index_sem_cmd = sub.add_parser(
+        "index-semantic",
+        help="Opt-in local ONNX semantic vector backfill into `semantic_vectors` (non-local_only)",
+    )
+    index_sem_cmd.add_argument(
+        "--kinds",
+        default="episode,memory",
+        help="Comma-separated kinds to index: episode,episode_chunk,memory,raw (default: episode,memory)",
+    )
+    index_sem_cmd.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional max items per kind to bound CPU embedding cost",
+    )
+    index_sem_cmd.add_argument(
+        "--model",
+        default=None,
+        help="Optional ONNX embedding model override (default: BAAI/bge-small-en-v1.5)",
+    )
+    index_sem_cmd.add_argument(
+        "--use-cache",
+        action="store_true",
+        help="Reuse `<data_dir>/embed_cache.sqlite3` content-hash vector cache",
+    )
+    index_sem_cmd.add_argument(
+        "--contextualize-turns",
+        action="store_true",
+        help="Include previous turn preview when indexing `raw` records",
+    )
     sub.add_parser(
         "reconcile-projects",
         help="Re-normalize project names across raw_events, episodes, decisions & memories using project_aliases.json",
@@ -239,6 +283,37 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(store.rebuild_from_l0(), ensure_ascii=False, indent=2))
     elif args.command == "backfill-chunks":
         print(json.dumps(store.backfill_raw_chunks_fts(force=args.force), ensure_ascii=False, indent=2))
+    elif args.command == "index-graph":
+        kinds = tuple(k.strip() for k in str(args.kinds).split(",") if k.strip()) or ("raw", "memory")
+        print(
+            json.dumps(
+                store.index_entity_graph(
+                    kinds=kinds,
+                    agent=True,
+                    incremental=not bool(args.force),
+                ),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    elif args.command == "index-semantic":
+        from .semantic import PersistentEmbedCache
+
+        kinds = tuple(k.strip() for k in str(args.kinds).split(",") if k.strip()) or ("episode", "memory")
+        embed_cache = PersistentEmbedCache(store.data_dir / "embed_cache.sqlite3") if args.use_cache else None
+        try:
+            res = store.index_semantic(
+                kinds=kinds,
+                model_name=args.model,
+                embed_cache=embed_cache,
+                limit_per_kind=args.limit,
+                contextualize_turns=bool(args.contextualize_turns),
+                agent=True,
+            )
+        finally:
+            if embed_cache is not None:
+                embed_cache.close()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.command == "reconcile-projects":
         print(json.dumps(store.reconcile_projects(), ensure_ascii=False, indent=2))
     return 0

@@ -339,6 +339,7 @@ CREATE TABLE IF NOT EXISTS entity_edges (
 );
 CREATE INDEX IF NOT EXISTS idx_entity_edges_entity ON entity_edges(entity, item_kind);
 CREATE INDEX IF NOT EXISTS idx_entity_edges_item ON entity_edges(item_kind, item_id);
+CREATE INDEX IF NOT EXISTS idx_entity_edges_kind_entity ON entity_edges(item_kind, entity, item_id);
 """
 
 _INJECTION_PATTERNS = (
@@ -756,6 +757,14 @@ class HubStore:
                     "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
                     chunk_fts_rows,
                 )
+            self._sync_entity_edges_for_raw(
+                conn,
+                event["id"],
+                episode_id=episode_id,
+                actor=event.get("actor"),
+                text=full_body or stored_body,
+                privacy_tier=tier,
+            )
             conn.executemany(
                 "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
                 [(event["id"], a) for a in anchors],
@@ -1672,25 +1681,38 @@ class HubStore:
             )
             if new_tier == "local_only":
                 conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id=?", (raw_id,))
-            elif row["body_blob_sha256"] or (row["body_char_len"] or 0) > INLINE_BODY_LIMIT:
-                existing_chunks = conn.execute(
-                    "SELECT COUNT(*) FROM raw_chunks_fts WHERE raw_id=?", (raw_id,)
-                ).fetchone()[0]
-                if existing_chunks == 0:
-                    full_body = self._resolve_full_body(row)
-                    chunk_rows = self._build_raw_chunk_fts_rows(
-                        raw_id,
-                        full_body,
-                        title=str(row["title"] or ""),
-                        project=row["project"],
-                        privacy_tier=new_tier,
-                        has_blob=bool(row["body_blob_sha256"]),
-                    )
-                    if chunk_rows:
-                        conn.executemany(
-                            "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
-                            chunk_rows,
+                conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
+                conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
+                self._invalidate_entity_df_cache()
+                self._invalidate_semantic_cache()
+            else:
+                full_body = self._resolve_full_body(row)
+                if row["body_blob_sha256"] or (row["body_char_len"] or 0) > INLINE_BODY_LIMIT:
+                    existing_chunks = conn.execute(
+                        "SELECT COUNT(*) FROM raw_chunks_fts WHERE raw_id=?", (raw_id,)
+                    ).fetchone()[0]
+                    if existing_chunks == 0:
+                        chunk_rows = self._build_raw_chunk_fts_rows(
+                            raw_id,
+                            full_body,
+                            title=str(row["title"] or ""),
+                            project=row["project"],
+                            privacy_tier=new_tier,
+                            has_blob=bool(row["body_blob_sha256"]),
                         )
+                        if chunk_rows:
+                            conn.executemany(
+                                "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
+                                chunk_rows,
+                            )
+                self._sync_entity_edges_for_raw(
+                    conn,
+                    raw_id,
+                    episode_id=str(row["episode_id"] or ""),
+                    actor=str(row["actor"] or ""),
+                    text=full_body,
+                    privacy_tier=new_tier,
+                )
             self._propagate_evidence_privacy(conn, raw_id, now)
             updated = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
             return self._hydrate_raw(conn, updated)
@@ -1706,6 +1728,7 @@ class HubStore:
             ep_id = row["episode_id"]
             conn.execute("DELETE FROM raw_fts WHERE raw_id=?", (raw_id,))
             conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id=?", (raw_id,))
+            conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
             conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
             conn.execute("DELETE FROM event_anchors WHERE event_id=?", (raw_id,))
             conn.execute("DELETE FROM links WHERE src_id=? OR dst_id=?", (raw_id, raw_id))
@@ -1723,9 +1746,15 @@ class HubStore:
                 )
                 conn.execute(f"DELETE FROM memories_fts WHERE memory_id IN ({ph_m})", affected_mems)
                 conn.execute(
+                    f"DELETE FROM entity_edges WHERE item_kind='memory' AND item_id IN ({ph_m})",
+                    affected_mems,
+                )
+                conn.execute(
                     f"DELETE FROM semantic_vectors WHERE item_kind='memory' AND item_id IN ({ph_m})",
                     affected_mems,
                 )
+            self._invalidate_entity_df_cache()
+            self._invalidate_semantic_cache()
             affected_decs = [
                 r[0]
                 for r in conn.execute(
@@ -1789,10 +1818,21 @@ class HubStore:
                     (ep_id,),
                 ).fetchall()
             ]
+            ep_tier = strictest_tier(tiers)
             conn.execute(
                 "UPDATE episodes SET privacy_tier=?, updated_at=? WHERE id=?",
-                (strictest_tier(tiers), now, ep_id),
+                (ep_tier, now, ep_id),
             )
+            if ep_tier == "local_only":
+                conn.execute(
+                    "DELETE FROM semantic_vectors WHERE item_kind='episode' AND item_id=?",
+                    (ep_id,),
+                )
+                conn.execute(
+                    "DELETE FROM semantic_vectors WHERE item_kind='episode_chunk' AND item_id LIKE ?",
+                    (f"{ep_id}::%",),
+                )
+                self._invalidate_semantic_cache()
 
         # Recompute Decisions
         dec_ids = [
@@ -1833,10 +1873,36 @@ class HubStore:
                     (mem_id,),
                 ).fetchall()
             ]
+            mem_tier = strictest_tier(tiers)
             conn.execute(
                 "UPDATE memories SET privacy_tier=?, updated_at=? WHERE id=?",
-                (strictest_tier(tiers), now, mem_id),
+                (mem_tier, now, mem_id),
             )
+            if mem_tier == "local_only":
+                conn.execute("DELETE FROM entity_edges WHERE item_kind='memory' AND item_id=?", (mem_id,))
+                conn.execute("DELETE FROM semantic_vectors WHERE item_kind='memory' AND item_id=?", (mem_id,))
+                self._invalidate_entity_df_cache()
+                self._invalidate_semantic_cache()
+            else:
+                mrow = conn.execute(
+                    "SELECT title, body, tags_json, needs_review, deleted FROM memories WHERE id=?",
+                    (mem_id,),
+                ).fetchone()
+                if mrow is not None:
+                    try:
+                        m_tags = json.loads(mrow["tags_json"] or "[]")
+                    except Exception:
+                        m_tags = []
+                    self._sync_entity_edges_for_memory(
+                        conn,
+                        mem_id,
+                        title=str(mrow["title"] or ""),
+                        body=str(mrow["body"] or ""),
+                        tags=[str(t) for t in m_tags],
+                        privacy_tier=mem_tier,
+                        needs_review=int(mrow["needs_review"] or 0),
+                        deleted=int(mrow["deleted"] or 0),
+                    )
 
     # ------------------------------------------------------------------
     # Episodes, Decisions, Memories Reads
@@ -2558,6 +2624,19 @@ class HubStore:
                     ),
                 ),
             )
+            self._sync_entity_edges_for_memory(
+                conn,
+                mem_id,
+                title=mem_in.title.strip(),
+                body=mem_in.body.strip(),
+                tags=[t.strip() for t in mem_in.tags if t.strip()],
+                privacy_tier=tier,
+            )
+        else:
+            conn.execute("DELETE FROM entity_edges WHERE item_kind='memory' AND item_id=?", (mem_id,))
+            conn.execute("DELETE FROM semantic_vectors WHERE item_kind='memory' AND item_id=?", (mem_id,))
+            self._invalidate_entity_df_cache()
+            self._invalidate_semantic_cache()
         return mem_id
 
     def find_similar_memories(
@@ -2824,6 +2903,10 @@ class HubStore:
                 (now, memory_id),
             )
             conn.execute("DELETE FROM memories_fts WHERE memory_id=?", (memory_id,))
+            conn.execute("DELETE FROM entity_edges WHERE item_kind='memory' AND item_id=?", (memory_id,))
+            conn.execute("DELETE FROM semantic_vectors WHERE item_kind='memory' AND item_id=?", (memory_id,))
+            self._invalidate_entity_df_cache()
+            self._invalidate_semantic_cache()
         if project:
             self.sync_markdown_for_project(project)
         self.sync_markdown_memory_layer()
@@ -3008,6 +3091,7 @@ class HubStore:
         raw_ids: list[str] | None = None,
         contextualize_turns: bool = False,
         batch_size: int = 64,
+        agent: bool = True,
     ) -> dict[str, Any]:
         """Incrementally compute and store L2-normalized local embeddings in `semantic_vectors`."""
         from .semantic import (
@@ -3023,21 +3107,23 @@ class HubStore:
         model = model_name or DEFAULT_EMBED_MODEL
         now = now_ms()
         indexed_counts: dict[str, int] = {}
+        priv_plain = "privacy_tier != 'local_only'" if agent else "1=1"
+        priv_r = "AND r.privacy_tier != 'local_only'" if agent else ""
 
         def _collect_items(conn: sqlite3.Connection, kind: str) -> list[tuple[str, str]]:
             lim = f" LIMIT {int(limit_per_kind)}" if limit_per_kind else ""
             if kind == "episode":
                 ep_rows = conn.execute(
-                    f"SELECT id, title, summary, overview FROM episodes ORDER BY t_end DESC{lim}"
+                    f"SELECT id, title, summary, overview FROM episodes WHERE {priv_plain} ORDER BY t_end DESC{lim}"
                 ).fetchall()
                 out: list[tuple[str, str]] = []
                 for er in ep_rows:
                     txt = f"{er['title']}\n{er['summary']}\n{er['overview']}".strip()
                     if len(txt) < 120:
                         turn_rows = conn.execute(
-                            """SELECT r.actor, r.body_text FROM raw_events r
+                            f"""SELECT r.actor, r.body_text FROM raw_events r
                                JOIN episode_events ee ON ee.raw_id = r.id
-                               WHERE ee.episode_id=? AND r.deleted=0
+                               WHERE ee.episode_id=? AND r.deleted=0 {priv_r}
                                ORDER BY r.t_start ASC LIMIT 40""",
                             (er["id"],),
                         ).fetchall()
@@ -3053,11 +3139,12 @@ class HubStore:
                         ]
                         joined = "\n".join(user_parts + other_parts)
                         txt = f"{txt}\n{joined}".strip()
-                    out.append((str(er["id"]), txt[:2000]))
+                    if txt:
+                        out.append((str(er["id"]), txt[:2000]))
                 return out
             if kind == "episode_chunk":
                 ep_rows = conn.execute(
-                    f"SELECT id, title, summary, overview FROM episodes ORDER BY t_end DESC{lim}"
+                    f"SELECT id, title, summary, overview FROM episodes WHERE {priv_plain} ORDER BY t_end DESC{lim}"
                 ).fetchall()
                 chunks_out: list[tuple[str, str]] = []
                 for er in ep_rows:
@@ -3067,9 +3154,9 @@ class HubStore:
                         chunks_out.append((f"{eid}::s0", summary_txt[:1500]))
                         continue
                     turn_rows = conn.execute(
-                        """SELECT r.actor, r.body_text FROM raw_events r
+                        f"""SELECT r.actor, r.body_text FROM raw_events r
                            JOIN episode_events ee ON ee.raw_id = r.id
-                           WHERE ee.episode_id=? AND r.deleted=0
+                           WHERE ee.episode_id=? AND r.deleted=0 {priv_r}
                            ORDER BY r.t_start ASC LIMIT 60""",
                         (eid,),
                     ).fetchall()
@@ -3094,12 +3181,13 @@ class HubStore:
                     if asst_turns:
                         asst_txt = f"{er['title']}\n" + "\n".join(asst_turns[:4])
                         chunks_out.append((f"{eid}::a0", asst_txt[:1400]))
-                    elif not user_turns:
+                    elif not user_turns and summary_txt:
                         chunks_out.append((f"{eid}::s0", summary_txt[:1400]))
                 return chunks_out
             if kind == "memory":
+                mem_extra = "AND needs_review=0" if agent else ""
                 rows = conn.execute(
-                    f"SELECT id, title, body FROM memories WHERE deleted=0 ORDER BY updated_at DESC{lim}"
+                    f"SELECT id, title, body FROM memories WHERE deleted=0 AND {priv_plain} {mem_extra} ORDER BY updated_at DESC{lim}"
                 ).fetchall()
                 return [(str(r["id"]), f"{r['title']}\n{r['body']}"[:2000]) for r in rows]
             if kind == "raw":
@@ -3108,13 +3196,13 @@ class HubStore:
                         return []
                     ph = ",".join("?" for _ in raw_ids)
                     rows = conn.execute(
-                        f"SELECT id, episode_id, t_start, actor, title, body_text FROM raw_events WHERE deleted=0 AND id IN ({ph}) ORDER BY episode_id, t_start ASC, id ASC",
+                        f"SELECT id, episode_id, t_start, actor, title, body_text FROM raw_events WHERE deleted=0 AND {priv_plain} AND id IN ({ph}) ORDER BY episode_id, t_start ASC, id ASC",
                         raw_ids,
                     ).fetchall()
                 else:
                     order_sql = "episode_id, t_start ASC, id ASC" if contextualize_turns else "t_start DESC"
                     rows = conn.execute(
-                        f"SELECT id, episode_id, t_start, actor, title, body_text FROM raw_events WHERE deleted=0 ORDER BY {order_sql}{lim}"
+                        f"SELECT id, episode_id, t_start, actor, title, body_text FROM raw_events WHERE deleted=0 AND {priv_plain} ORDER BY {order_sql}{lim}"
                     ).fetchall()
                 if not contextualize_turns:
                     return [(str(r["id"]), f"{r['title']}\n{r['body_text']}"[:2000]) for r in rows]
@@ -3136,6 +3224,28 @@ class HubStore:
                     prev_body = body
                 return out_raw
             return []
+
+        if agent:
+            with self._tx(True) as conn:
+                if "raw" in kinds:
+                    conn.execute(
+                        """DELETE FROM semantic_vectors
+                           WHERE item_kind='raw'
+                             AND item_id IN (SELECT id FROM raw_events WHERE deleted=1 OR privacy_tier='local_only')"""
+                    )
+                if "memory" in kinds:
+                    conn.execute(
+                        """DELETE FROM semantic_vectors
+                           WHERE item_kind='memory'
+                             AND item_id IN (SELECT id FROM memories WHERE deleted=1 OR needs_review=1 OR privacy_tier='local_only')"""
+                    )
+                if "episode" in kinds:
+                    conn.execute(
+                        """DELETE FROM semantic_vectors
+                           WHERE item_kind='episode'
+                             AND item_id IN (SELECT id FROM episodes WHERE privacy_tier='local_only')"""
+                    )
+                self._invalidate_semantic_cache()
 
         with self._tx(False) as conn:
             existing_hashes: dict[tuple[str, str], str] = {
@@ -3324,52 +3434,157 @@ class HubStore:
             return f"{ep.get('title') or ''}\n" + "\n".join(user_turns[:4])[:1100]
         return summary_txt[:1100]
 
+    def _invalidate_entity_df_cache(self) -> None:
+        if hasattr(self, "_entity_df_cache"):
+            self._entity_df_cache.clear()
+        if hasattr(self, "_entity_total_cache"):
+            self._entity_total_cache.clear()
+
+    def _sync_entity_edges_for_raw(
+        self,
+        conn: sqlite3.Connection,
+        raw_id: str,
+        *,
+        episode_id: str | None,
+        actor: str | None,
+        text: str,
+        privacy_tier: str,
+    ) -> None:
+        from .graph import extract_anchors
+
+        conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
+        if privacy_tier != "local_only" and text:
+            ep_str = str(episode_id or "")
+            actor_str = str(actor or "")
+            rows = [
+                (anc, "raw", raw_id, ep_str, w)
+                for anc, w in extract_anchors(text, actor=actor_str)
+            ]
+            if rows:
+                conn.executemany(
+                    """INSERT OR REPLACE INTO entity_edges
+                       (entity, item_kind, item_id, episode_id, weight)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    rows,
+                )
+        self._invalidate_entity_df_cache()
+
+    def _sync_entity_edges_for_memory(
+        self,
+        conn: sqlite3.Connection,
+        mem_id: str,
+        *,
+        title: str,
+        body: str,
+        tags: list[str],
+        privacy_tier: str,
+        needs_review: int = 0,
+        deleted: int = 0,
+    ) -> None:
+        from .graph import extract_anchors
+
+        conn.execute("DELETE FROM entity_edges WHERE item_kind='memory' AND item_id=?", (mem_id,))
+        if not deleted and not needs_review and privacy_tier != "local_only":
+            rows = [
+                (anc, "memory", mem_id, "", w)
+                for anc, w in extract_anchors(
+                    f"{title}\n{body}",
+                    extra_tags=[str(t) for t in tags],
+                )
+            ]
+            if rows:
+                conn.executemany(
+                    """INSERT OR REPLACE INTO entity_edges
+                       (entity, item_kind, item_id, episode_id, weight)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    rows,
+                )
+        self._invalidate_entity_df_cache()
+
     def index_entity_graph(
         self,
         *,
         kinds: tuple[str, ...] = ("raw", "memory"),
         agent: bool = True,
+        incremental: bool = False,
     ) -> dict[str, int]:
-        """Build the lightweight local SQLite entity-concept bipartite graph (`entity_edges`)."""
+        """Build or incrementally backfill the local SQLite entity-concept bipartite graph (`entity_edges`)."""
         from .graph import extract_anchors
 
         priv_c = "AND privacy_tier != 'local_only'" if agent else ""
+        mem_priv_c = "AND needs_review=0 AND privacy_tier != 'local_only'" if agent else ""
         rows_to_insert: list[tuple[str, str, str, str, float]] = []
-        distinct_entities: set[str] = set()
+        indexed_items = 0
+        cleaned_edges = 0
 
         with self._tx(True) as conn:
-            for k in kinds:
-                conn.execute("DELETE FROM entity_edges WHERE item_kind=?", (k,))
+            existing_by_kind: dict[str, set[str]] = {}
+            if incremental:
+                if "raw" in kinds and agent:
+                    cleaned_edges += conn.execute(
+                        """DELETE FROM entity_edges
+                           WHERE item_kind='raw'
+                             AND item_id NOT IN (
+                                 SELECT id FROM raw_events WHERE deleted=0 AND privacy_tier != 'local_only'
+                             )"""
+                    ).rowcount
+                if "memory" in kinds and agent:
+                    cleaned_edges += conn.execute(
+                        """DELETE FROM entity_edges
+                           WHERE item_kind='memory'
+                             AND item_id NOT IN (
+                                 SELECT id FROM memories WHERE deleted=0 AND needs_review=0 AND privacy_tier != 'local_only'
+                             )"""
+                    ).rowcount
+                for k in kinds:
+                    existing_by_kind[k] = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT DISTINCT item_id FROM entity_edges WHERE item_kind=?",
+                            (k,),
+                        ).fetchall()
+                    }
+            else:
+                for k in kinds:
+                    conn.execute("DELETE FROM entity_edges WHERE item_kind=?", (k,))
 
             if "raw" in kinds:
+                seen_raw = existing_by_kind.get("raw", set())
                 raw_rows = conn.execute(
                     f"SELECT id, episode_id, actor, body_text FROM raw_events WHERE deleted=0 {priv_c}"
                 ).fetchall()
                 for r in raw_rows:
                     rid = str(r["id"])
+                    if incremental and rid in seen_raw:
+                        continue
                     ep_id = str(r["episode_id"] or "")
-                    for anc, w in extract_anchors(
-                        str(r["body_text"] or ""), actor=str(r["actor"] or "")
-                    ):
+                    anchors = extract_anchors(str(r["body_text"] or ""), actor=str(r["actor"] or ""))
+                    if anchors:
+                        indexed_items += 1
+                    for anc, w in anchors:
                         rows_to_insert.append((anc, "raw", rid, ep_id, w))
-                        distinct_entities.add(anc)
 
             if "memory" in kinds:
+                seen_mem = existing_by_kind.get("memory", set())
                 mem_rows = conn.execute(
-                    f"SELECT id, title, body, tags_json FROM memories WHERE deleted=0 {priv_c}"
+                    f"SELECT id, title, body, tags_json FROM memories WHERE deleted=0 {mem_priv_c}"
                 ).fetchall()
                 for r in mem_rows:
                     mid = str(r["id"])
+                    if incremental and mid in seen_mem:
+                        continue
                     try:
                         tags = json.loads(r["tags_json"] or "[]")
                     except Exception:
                         tags = []
-                    for anc, w in extract_anchors(
+                    anchors = extract_anchors(
                         f"{r['title'] or ''}\n{r['body'] or ''}",
                         extra_tags=[str(t) for t in tags],
-                    ):
+                    )
+                    if anchors:
+                        indexed_items += 1
+                    for anc, w in anchors:
                         rows_to_insert.append((anc, "memory", mid, "", w))
-                        distinct_entities.add(anc)
 
             if rows_to_insert:
                 conn.executemany(
@@ -3379,9 +3594,20 @@ class HubStore:
                     rows_to_insert,
                 )
 
-        if hasattr(self, "_entity_df_cache"):
-            self._entity_df_cache.clear()
-        return {"edges": len(rows_to_insert), "entities": len(distinct_entities)}
+            total_edges = int(conn.execute("SELECT COUNT(*) FROM entity_edges").fetchone()[0] or 0)
+            distinct_entities = int(
+                conn.execute("SELECT COUNT(DISTINCT entity) FROM entity_edges").fetchone()[0] or 0
+            )
+
+        self._invalidate_entity_df_cache()
+        return {
+            "edges": total_edges if incremental else len(rows_to_insert),
+            "added_edges": len(rows_to_insert),
+            "total_edges": total_edges,
+            "entities": distinct_entities,
+            "indexed_items": indexed_items,
+            "cleaned_edges": cleaned_edges,
+        }
 
     def graph_bridge_search(
         self,
@@ -3393,48 +3619,92 @@ class HubStore:
         agent: bool = True,
         project: str | None = None,
     ) -> list[tuple[str, float]]:
-        """2-Hop Entity-Concept Bipartite Graph walk (HippoRAG / RM3 inspired, < 2 ms in SQLite).
+        """2-Hop Entity-Concept Bipartite Graph walk (HippoRAG / RM3 inspired, < 3 ms in SQLite).
 
         Combines query-anchored entities with highest-IDF bridge terms extracted from Hop-1
         seed evidence, rewarding items that co-connect a query entity and a bridge concept.
         """
         import math
 
-        from .graph import extract_bridge_terms, extract_query_entities
+        from .graph import (
+            extract_bridge_candidate_stats,
+            extract_bridge_terms,
+            extract_query_entities,
+        )
 
         q_entities = extract_query_entities(query)
+        cand_stats = extract_bridge_candidate_stats(query, seed_texts)
+        cand_terms = list(dict.fromkeys([*q_entities, *cand_stats[0].keys()]))
+        if not cand_terms:
+            return []
+
         with self._tx(False) as conn:
-            df_cache: dict[str, tuple[int, dict[str, int]]] = getattr(
-                self, "_entity_df_cache", {}
-            )
-            if not hasattr(self, "_entity_df_cache"):
-                self._entity_df_cache = df_cache
-            if item_kind in df_cache:
-                total_items, df_map = df_cache[item_kind]
+            total_cache: dict[str, int] = getattr(self, "_entity_total_cache", {})
+            if not hasattr(self, "_entity_total_cache"):
+                self._entity_total_cache = total_cache
+            if item_kind in total_cache:
+                total_items = total_cache[item_kind]
             else:
-                total_items = int(
-                    conn.execute(
-                        "SELECT COUNT(DISTINCT item_id) FROM entity_edges WHERE item_kind=?",
-                        (item_kind,),
-                    ).fetchone()[0]
-                    or 0
-                )
-                df_map = {}
-                if total_items > 0:
-                    for ent, cnt in conn.execute(
-                        "SELECT entity, COUNT(DISTINCT item_id) FROM entity_edges WHERE item_kind=? GROUP BY entity",
-                        (item_kind,),
-                    ).fetchall():
-                        df_map[str(ent)] = int(cnt)
-                df_cache[item_kind] = (total_items, df_map)
+                has_any = conn.execute(
+                    "SELECT 1 FROM entity_edges WHERE item_kind=? LIMIT 1",
+                    (item_kind,),
+                ).fetchone()
+                if not has_any:
+                    total_items = 0
+                else:
+                    total_items = int(
+                        conn.execute(
+                            "SELECT COUNT(DISTINCT item_id) FROM entity_edges WHERE item_kind=?",
+                            (item_kind,),
+                        ).fetchone()[0]
+                        or 0
+                    )
+                total_cache[item_kind] = total_items
             if total_items == 0:
                 return []
 
+            df_cache: dict[tuple[str, str], int] = getattr(self, "_entity_df_cache", {})
+            if not hasattr(self, "_entity_df_cache"):
+                self._entity_df_cache = df_cache
+            df_map: dict[str, int] = {}
+            missing_df_terms: list[str] = []
+            for term in cand_terms:
+                ckey = (item_kind, term)
+                if ckey in df_cache:
+                    df_map[term] = df_cache[ckey]
+                else:
+                    missing_df_terms.append(term)
+            if missing_df_terms:
+                for start in range(0, len(missing_df_terms), 200):
+                    chunk = missing_df_terms[start : start + 200]
+                    ph_t = ",".join("?" for _ in chunk)
+                    found_counts: dict[str, int] = {}
+                    for ent, cnt in conn.execute(
+                        f"SELECT entity, COUNT(DISTINCT item_id) FROM entity_edges "
+                        f"WHERE item_kind=? AND entity IN ({ph_t}) GROUP BY entity",
+                        [item_kind, *chunk],
+                    ).fetchall():
+                        found_counts[str(ent)] = int(cnt)
+                    for term in chunk:
+                        val = found_counts.get(term, 0)
+                        df_cache[(item_kind, term)] = val
+                        df_map[term] = val
+
             bridge_terms = extract_bridge_terms(
-                query, seed_texts, df_map=df_map, total_docs=total_items, max_terms=6
+                query,
+                seed_texts,
+                df_map=df_map,
+                total_docs=total_items,
+                max_terms=6,
+                candidate_stats=cand_stats,
             )
-            active_q = [e for e in q_entities if e in df_map]
-            active_b = [b for b in bridge_terms if b in df_map and b not in active_q]
+            max_q_df = (
+                total_items
+                if total_items <= 2000
+                else max(50, min(1500, int(0.15 * total_items)))
+            )
+            active_q = [e for e in q_entities if 0 < df_map.get(e, 0) <= max_q_df]
+            active_b = [b for b in bridge_terms if df_map.get(b, 0) > 0 and b not in active_q]
             all_terms = active_q + active_b
             if not all_terms:
                 return []
@@ -3450,38 +3720,11 @@ class HubStore:
             if not edge_rows:
                 return []
 
-            # Optional privacy/project visibility filter
-            cand_ids = list({str(r["item_id"]) for r in edge_rows})
-            allowed_ids: set[str] | None = None
-            if agent or project:
-                allowed_ids = set()
-                tbl = "raw_events" if item_kind == "raw" else "memories"
-                where_parts = ["deleted=0"]
-                extra_p: list[Any] = []
-                if agent:
-                    where_parts.append("privacy_tier != 'local_only'")
-                    if item_kind == "memory":
-                        where_parts.append("needs_review = 0")
-                if project:
-                    where_parts.append("project = ?")
-                    extra_p.append(project)
-                where_sql = " AND ".join(where_parts)
-                for start in range(0, len(cand_ids), 400):
-                    chunk = cand_ids[start : start + 400]
-                    ph_c = ",".join("?" for _ in chunk)
-                    for (iid,) in conn.execute(
-                        f"SELECT id FROM {tbl} WHERE id IN ({ph_c}) AND {where_sql}",
-                        [*chunk, *extra_p],
-                    ).fetchall():
-                        allowed_ids.add(str(iid))
-
             q_scores: dict[str, float] = {}
             b_scores: dict[str, float] = {}
             q_hits_cnt: dict[str, int] = {}
             for r in edge_rows:
                 iid = str(r["item_id"])
-                if allowed_ids is not None and iid not in allowed_ids:
-                    continue
                 ent = str(r["entity"])
                 w = float(r["weight"] or 1.0)
                 df = df_map.get(ent, 1)
@@ -3510,8 +3753,45 @@ class HubStore:
                 if total > 0.0:
                     combined.append((iid, round(total, 6)))
 
+            if not combined:
+                return []
             combined.sort(key=lambda kv: kv[1], reverse=True)
-            return combined[:top_k]
+
+            # Fast post-scoring visibility filter (validates small top slice rather than thousands of edges)
+            if not agent and not project:
+                return combined[:top_k]
+
+            tbl = "raw_events" if item_kind == "raw" else "memories"
+            where_parts = ["deleted=0"]
+            extra_p: list[Any] = []
+            if agent:
+                where_parts.append("privacy_tier != 'local_only'")
+                if item_kind == "memory":
+                    where_parts.append("needs_review = 0")
+            if project:
+                where_parts.append("project = ?")
+                extra_p.append(project)
+            where_sql = " AND ".join(where_parts)
+
+            verified: list[tuple[str, float]] = []
+            batch_n = max(top_k * 3, 60)
+            for start in range(0, len(combined), batch_n):
+                slice_items = combined[start : start + batch_n]
+                chunk_ids = [iid for iid, _ in slice_items]
+                ph_c = ",".join("?" for _ in chunk_ids)
+                allowed = {
+                    str(r[0])
+                    for r in conn.execute(
+                        f"SELECT id FROM {tbl} WHERE id IN ({ph_c}) AND {where_sql}",
+                        [*chunk_ids, *extra_p],
+                    ).fetchall()
+                }
+                for iid, sc in slice_items:
+                    if iid in allowed:
+                        verified.append((iid, sc))
+                        if len(verified) >= top_k:
+                            return verified
+            return verified
 
     def get_evidence_context_window(
         self,
@@ -5079,7 +5359,7 @@ class HubStore:
                             if until_ms is not None and r["t_start"] > until_ms:
                                 continue
                             raw_map_g[r["id"]] = self._hydrate_raw(conn, r)
-                g_weight = 0.28 if (q_plan.is_multi_hop or q_plan.is_open_inference) else 0.14
+                g_weight = 0.28 if (q_plan.is_multi_hop or q_plan.is_open_inference) else 0.025
                 fused_g_ids = rrf_fuse_lists(
                     [
                         ([r["id"] for r in raw_hits], 1.0),
@@ -5966,12 +6246,16 @@ class HubStore:
                 """
                 DELETE FROM raw_fts;
                 DELETE FROM raw_chunks_fts;
+                DELETE FROM entity_edges WHERE item_kind='raw';
+                DELETE FROM semantic_vectors WHERE item_kind='raw';
                 DELETE FROM event_anchors;
                 DELETE FROM links;
                 DELETE FROM episode_events;
                 DELETE FROM raw_events;
                 """
             )
+            self._invalidate_entity_df_cache()
+            self._invalidate_semantic_cache()
         replayed = 0
         for ev in self.raw_log.iter_events():
             self.ingest_event(ev, write_l0=False, sync_md=False)
