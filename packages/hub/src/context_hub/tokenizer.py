@@ -229,6 +229,63 @@ _ZH_STOPWORDS = frozenset(
     }
 )
 
+_ZH_SINGLE_STOPWORDS = frozenset(
+    "的了吗呢吧啊呀哦哇嘛在把被给让向从到和与或及而但早就也都还又很太更最里中上下之这那哪谁啥么些个为过着一用我有你是他她它"
+)
+
+_ZH_STOP_PHRASES: tuple[str, ...] = (
+    "是不是",
+    "有没有",
+    "为什么",
+    "怎么样",
+    "怎么",
+    "如何",
+    "什么",
+    "哪些",
+    "哪个",
+    "我们",
+    "你们",
+    "他们",
+    "之前",
+    "上次",
+    "现在",
+    "目前",
+    "还是",
+    "以及",
+    "因为",
+    "所以",
+    "如果",
+    "但是",
+    "然后",
+    "已经",
+    "就是",
+    "一个",
+    "一篇",
+    "没有",
+    "不是",
+    "打算",
+    "准备",
+    "请问",
+    "帮我",
+    "一下",
+    "这个",
+    "那个",
+    "可以",
+    "还能",
+    "继续",
+    "当时",
+    "分别",
+    "各自",
+    "主要",
+    "必须",
+    "应该",
+    "其实",
+    "到底",
+    "究竟",
+    "里面",
+)
+_ZH_GRAMMAR_SPLIT_RE = re.compile("[" + "".join(sorted(_ZH_SINGLE_STOPWORDS)) + r"\s]+")
+
 
 def normalize_text(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold()
@@ -343,6 +400,8 @@ def _extract_query_clauses(raw_query: str) -> tuple[list[str], int]:
     for run in cjk_runs:
         if run in _ZH_STOPWORDS and (chosen_latin or len(cjk_runs) > 1):
             continue
+        if len(run) == 1 and run in _ZH_SINGLE_STOPWORDS and (chosen_latin or len(cjk_runs) > 1):
+            continue
         # Treat long Chinese natural-language sentences as multi-concept queries
         if len(run) >= 7:
             concept_count += max(2, len(run) // 4)
@@ -390,3 +449,148 @@ def fts_match_query_or(raw_query: str) -> str:
     if len(clauses) < 2 or concept_count < 2:
         return ""
     return " OR ".join(clauses)
+
+
+def extract_salient_query_units(
+    raw_query: str,
+    *,
+    project: str | None = None,
+) -> list[tuple[str, str, str | tuple[str, ...]]]:
+    """Extract content-bearing EN/ZH query units for relevance and coverage scoring.
+
+    Strips conversational stopwords, CJK grammatical particles, and (when non-project units exist)
+    explicit project-slug tokens so project tags alone cannot satisfy content matching.
+    """
+    norm = normalize_text(raw_query).strip()
+    if not norm:
+        return []
+
+    proj_tokens: set[str] = set()
+    if project:
+        for m in _WORD_RUN.finditer(normalize_text(project)):
+            for part in re.split(r"[._-]+", m.group(0)):
+                if len(part) >= 2:
+                    proj_tokens.add(part)
+                    proj_tokens.add(_en_stem(part))
+
+    content_units: list[tuple[str, str, str | tuple[str, ...]]] = []
+    project_units: list[tuple[str, str, str | tuple[str, ...]]] = []
+    seen: set[str] = set()
+
+    for match in _WORD_RUN.finditer(norm):
+        word = match.group(0).strip(".-_")
+        if not word or (len(word) == 1 and not word.isdigit()) or word in _EN_STOPWORDS:
+            continue
+        if word in seen:
+            continue
+        seen.add(word)
+        stem = _en_stem(word)
+        item: tuple[str, str, str] = ("en", word, stem)
+        if word in proj_tokens or stem in proj_tokens:
+            project_units.append(item)
+        else:
+            content_units.append(item)
+
+    for match in _CJK_RUN.finditer(norm):
+        seg = match.group(0)
+        for sp in _ZH_STOP_PHRASES:
+            seg = seg.replace(sp, " ")
+        for chunk in _ZH_GRAMMAR_SPLIT_RE.split(seg):
+            chunk = chunk.strip()
+            if not chunk or chunk in seen:
+                continue
+            seen.add(chunk)
+            if len(chunk) == 1:
+                content_units.append(("zh1", chunk, (chunk,)))
+            else:
+                bgs = tuple(chunk[i : i + 2] for i in range(len(chunk) - 1))
+                content_units.append(("zh", chunk, bgs))
+
+    if content_units:
+        return content_units
+    if project_units:
+        return project_units
+    # Last resort if query consisted solely of stopwords
+    fallback: list[tuple[str, str, str | tuple[str, ...]]] = []
+    for match in _WORD_RUN.finditer(norm):
+        w = match.group(0).strip(".-_")
+        if len(w) >= 2:
+            fallback.append(("en", w, _en_stem(w)))
+    for match in _CJK_RUN.finditer(norm):
+        run = match.group(0)
+        if len(run) == 1:
+            fallback.append(("zh1", run, (run,)))
+        else:
+            fallback.append(("zh", run, tuple(run[i : i + 2] for i in range(len(run) - 1))))
+    return fallback
+
+
+def score_query_salience(
+    units: list[tuple[str, str, str | tuple[str, ...]]],
+    *,
+    title: str = "",
+    body: str = "",
+) -> tuple[float, float, float, int]:
+    """Score `(matched_weight, total_weight, coverage, exact_unit_hits)` of a doc against query units."""
+    if not units:
+        return 0.0, 0.0, 0.0, 0
+    doc = normalize_text(f"{title}\n{body}")
+    if not doc.strip():
+        total_w = sum(0.5 if kind == "zh1" else 1.0 for kind, _, _ in units)
+        return 0.0, total_w, 0.0, 0
+
+    doc_en: set[str] = set()
+    for match in _WORD_RUN.finditer(doc):
+        word = match.group(0).strip(".-_")
+        if not word:
+            continue
+        doc_en.add(word)
+        stem = _en_stem(word)
+        if len(stem) >= 3:
+            doc_en.add(stem)
+        if any(sep in word for sep in (".", "-", "_")):
+            for sub in re.split(r"[._-]+", word):
+                if sub:
+                    doc_en.add(sub)
+                    sub_stem = _en_stem(sub)
+                    if len(sub_stem) >= 3:
+                        doc_en.add(sub_stem)
+
+    matched = 0.0
+    total = 0.0
+    exact_hits = 0
+    for kind, val, aux in units:
+        weight = 0.5 if kind == "zh1" else 1.0
+        total += weight
+        if kind == "en":
+            assert isinstance(aux, str)
+            hit = (val in doc_en) or (aux in doc_en)
+            if not hit and len(aux) >= 4:
+                hit = any(
+                    (t.startswith(aux) and len(t) - len(aux) <= 4)
+                    or (aux.startswith(t) and len(t) >= 4 and len(aux) - len(t) <= 4)
+                    for t in doc_en
+                )
+            if not hit and ("-" in val or "_" in val):
+                sub_parts = [s for s in re.split(r"[-_]", val) if len(s) >= 2]
+                hit = bool(sub_parts) and all(s in doc_en or _en_stem(s) in doc_en for s in sub_parts)
+            if hit:
+                matched += 1.0
+                exact_hits += 1
+        elif kind == "zh1":
+            if val in doc:
+                matched += 0.5
+                exact_hits += 1
+        else:
+            if val in doc:
+                matched += 1.0
+                exact_hits += 1
+            else:
+                bgs = aux
+                bg_hits = sum(1 for bg in bgs if bg in doc)
+                if bg_hits:
+                    matched += bg_hits / len(bgs)
+                    if bg_hits >= 2 or len(bgs) == 1:
+                        exact_hits += 1
+    coverage = matched / max(1e-6, total)
+    return matched, total, coverage, exact_hits

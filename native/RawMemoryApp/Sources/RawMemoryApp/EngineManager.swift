@@ -150,7 +150,7 @@ final class EngineManager {
     static let collectorsAgentLabel = "app.rawmemory.collectors"
     /// NativeFocusSensor exclusively captures macOS foreground focus when RawMemoryApp owns collectors,
     /// avoiding double-counting with the Python window collector.
-    static let defaultWatchCollectors = "browser,clipcontext"
+    static let defaultWatchCollectors = "ai_chat,browser,clipcontext"
     private static let maxLogBytes: UInt64 = 5 * 1024 * 1024
 
     let dataDir: URL

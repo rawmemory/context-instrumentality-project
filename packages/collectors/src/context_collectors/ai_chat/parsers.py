@@ -676,6 +676,11 @@ def make_chat_event(
         if signal_hints is not None
         else extract_signal_hints(role, cleaned_text, step_meta=step_meta)
     )
+    resolved_actor = (
+        "automation"
+        if (role == "user" and effective_origin == "automation")
+        else ("self" if role == "user" else provider)
+    )
 
     context: dict[str, Any] = {
         "session_id": session_id,
@@ -712,7 +717,7 @@ def make_chat_event(
         t_start=ts,
         t_end=ts,
         device_id=device_id or default_device_id(),
-        actor="self" if role == "user" else provider,
+        actor=resolved_actor,
         project=resolved_project,
         content={
             "role": role,

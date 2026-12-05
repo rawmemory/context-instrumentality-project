@@ -101,6 +101,9 @@ class HubCheckpointStore:
     def get(self, collector: str, source_key: str) -> dict[str, Any] | None:
         return self.store.get_collector_checkpoint(collector, source_key)
 
+    def get_all(self, collector: str) -> dict[str, dict[str, Any]]:
+        return {cp["source_key"]: cp for cp in self.store.list_collector_checkpoints(collector)}
+
     def put(
         self,
         collector: str,
@@ -167,6 +170,23 @@ class StandaloneCheckpointStore:
                 return None
             out = dict(row)
             out["cursor"] = json.loads(out.pop("cursor_json") or "{}")
+            return out
+        finally:
+            conn.close()
+
+    def get_all(self, collector: str) -> dict[str, dict[str, Any]]:
+        conn = sqlite3.connect(str(self.db_path), timeout=15)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT * FROM collector_checkpoints WHERE collector=?",
+                (collector,),
+            ).fetchall()
+            out: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                item = dict(row)
+                item["cursor"] = json.loads(item.pop("cursor_json") or "{}")
+                out[item["source_key"]] = item
             return out
         finally:
             conn.close()

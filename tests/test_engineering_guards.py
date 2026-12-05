@@ -184,7 +184,11 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
     assert "installStandardEditMenuIfNeeded" in app_swift
     assert "rawMemoryReloadWorkbench" in app_swift
     assert "RAW_MEMORY_NATIVE_HOST" in eng_swift
-    assert '"browser,clipcontext"' in eng_swift
+    assert '"ai_chat,browser,clipcontext"' in eng_swift
+    default_watch_line = next(
+        line for line in eng_swift.splitlines() if "defaultWatchCollectors" in line
+    )
+    assert "window" not in default_watch_line
     assert "openAppendLogHandle" in eng_swift
     assert "maxLogBytes" in eng_swift
     assert "ensureCollectorsRunning" in eng_swift

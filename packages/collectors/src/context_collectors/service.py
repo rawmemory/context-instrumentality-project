@@ -21,7 +21,7 @@ from context_hub.mcp_server import default_data_dir
 
 WORKBENCH_LABEL = "app.rawmemory.workbench"
 COLLECTORS_LABEL = "app.rawmemory.collectors"
-DEFAULT_WATCH_COLLECTORS = "browser,clipcontext,window"
+DEFAULT_WATCH_COLLECTORS = "ai_chat,browser,clipcontext,window"
 _MACOS_TCC_DIRS = ("Downloads", "Desktop", "Documents")
 
 
