@@ -23,4 +23,14 @@ uv run raw-vault sync-receipts
 
 # 零暴露注入执行命令（任何意外回显自动替换为 ***VAULT_REDACTED***）
 uv run raw-vault run --secret OPENAI_API_KEY=vault_... -- curl -s https://api.openai.com/v1/models
+
+# 受控隐蔽剪贴板直写（macOS ConcealedType + TransientType 防采集回流，stdout 严格零明文，到期自动清空）
+uv run raw-vault copy vrec_self_cn_id:doc_number --ttl 30 --wait
+
+# 配置并调用域白名单 HTTPS 受控代理（fail-closed：仅允许记录 allowed_hosts 匹配域名，禁止重定向/内网 SSRF，响应体自动脱敏）
+uv run raw-vault allow-host vrec_api_demo --host https://api.openai.com
+uv run raw-vault http https://api.openai.com/v1/models --secret K=vrec_api_demo --header "Authorization=Bearer {{K}}"
+
+# 受控 origin 绑定自动填表桥接（向 Read for Agent MV3 扩展下发一次性 grant，stdout 零明文）
+uv run raw-vault autofill --subject company:demo --origin https://registry.example.com/apply
 ```

@@ -34,7 +34,9 @@ MCP_INSTRUCTIONS = (
     "T1 `agent_readable` fields are returned immediately without a password, alongside a non-secret catalog of T2/T3 fields. "
     "6) For T2 `approval_required` fields (phone, ID number, bank account), call `vault_request(action='request_fields', ...)` for local Touch ID/owner approval. "
     "For T3 `blind_only` secrets (payment cards, CVV, passwords, API keys), NEVER ask the user to paste them into chat; call "
-    "`vault_request(action='request_blind_grant', target_origin='https://...', ...)` or `vault_request(action='request_exec', ...)`. "
+    "`vault_request(action='request_blind_grant', target_origin='https://...', ...)`, "
+    "`vault_request(action='request_copy', record_id=..., fields=[...], copy_ttl_seconds=30, ...)`, "
+    "`vault_request(action='request_http', http_url='https://...', env_bindings=..., ...)`, or `vault_request(action='request_exec', ...)`. "
     "Maintenance (AutoDream / Agent-as-Curator): use consolidate_memory (or get_curation_rules + get_curation_queue + commit_curation_batch) "
     "to distill pending episodes, convert relative dates to YYYY-MM-DD, merge duplicates, and keep MEMORY.md <= 200 lines."
 )
@@ -153,6 +155,13 @@ def build_mcp_server(
         env_bindings: dict[str, str] | None = None,
         command: list[str] | None = None,
         request_id: str | None = None,
+        grant_id: str | None = None,
+        copy_ttl_seconds: int = 30,
+        http_method: str = "GET",
+        http_url: str = "",
+        http_headers: dict[str, str] | None = None,
+        http_body: str | None = None,
+        auto_dispatch: bool = True,
         user_confirmation_quote: str = "",
         trust_origin: bool = False,
         agent_name: str = "agent",
@@ -171,6 +180,13 @@ def build_mcp_server(
             env_bindings=env_bindings,
             command=command,
             request_id=request_id,
+            grant_id=grant_id,
+            copy_ttl_seconds=copy_ttl_seconds,
+            http_method=http_method,
+            http_url=http_url,
+            http_headers=http_headers,
+            http_body=http_body,
+            auto_dispatch=auto_dispatch,
             user_confirmation_quote=user_confirmation_quote,
             trust_origin=trust_origin,
             wait_seconds=wait_seconds,
@@ -500,12 +516,19 @@ def build_mcp_server(
             env_bindings: dict[str, str] | None = None,
             command: list[str] | None = None,
             request_id: str | None = None,
+            grant_id: str | None = None,
+            copy_ttl_seconds: int = 30,
+            http_method: str = "GET",
+            http_url: str = "",
+            http_headers: dict[str, str] | None = None,
+            http_body: str | None = None,
+            auto_dispatch: bool = True,
             user_confirmation_quote: str = "",
             trust_origin: bool = False,
             agent_name: str = "agent",
             wait_seconds: int = 45,
         ) -> dict[str, Any]:
-            """Request owner-approved local Vault consumption. Actions: `request_fields` (T2 approval_required fields like phone/ID/bank; hard-blocks blind_only), `request_blind_grant` (T3 payment cards/passwords -> returns ONLY an origin-bound single-use `grant_token` or `awaiting_chat_confirmation` prompt, zero plaintext to AI), `request_exec` (T3 secrets -> local env injection + redacted output), `confirm_blind_use` (complete a T3 blind request after user explicitly confirms in chat), `check_status` (poll an earlier `request_id`)."""
+            """Request owner-approved local Vault consumption. Actions: `request_fields` (T2 approval_required fields like phone/ID/bank; hard-blocks blind_only), `request_blind_grant` (T3 payment cards/passwords -> returns ONLY an origin-bound single-use `grant_token` or `awaiting_chat_confirmation` prompt, zero plaintext to AI), `request_copy` (deliver one field to macOS Concealed/Transient clipboard with TTL auto-clear, zero plaintext to AI), `request_exec` (T3 secrets -> local env injection + redacted output), `request_http` (allowlisted HTTPS API proxy -> zero secret exposure & redacted response), `confirm_blind_use` (complete a T3 blind request after user explicitly confirms in chat), `check_status` (poll an earlier `request_id`), `check_grant` (check browser fill status for `grant_id`)."""
             return _handle_vault_request(
                 action=action,
                 purpose=purpose,
@@ -516,6 +539,13 @@ def build_mcp_server(
                 env_bindings=env_bindings,
                 command=command,
                 request_id=request_id,
+                grant_id=grant_id,
+                copy_ttl_seconds=copy_ttl_seconds,
+                http_method=http_method,
+                http_url=http_url,
+                http_headers=http_headers,
+                http_body=http_body,
+                auto_dispatch=auto_dispatch,
                 user_confirmation_quote=user_confirmation_quote,
                 trust_origin=trust_origin,
                 agent_name=agent_name,
@@ -852,12 +882,19 @@ def build_mcp_server(
         env_bindings: dict[str, str] | None = None,
         command: list[str] | None = None,
         request_id: str | None = None,
+        grant_id: str | None = None,
+        copy_ttl_seconds: int = 30,
+        http_method: str = "GET",
+        http_url: str = "",
+        http_headers: dict[str, str] | None = None,
+        http_body: str | None = None,
+        auto_dispatch: bool = True,
         user_confirmation_quote: str = "",
         trust_origin: bool = False,
         agent_name: str = "agent",
         wait_seconds: int = 45,
     ) -> dict[str, Any]:
-        """Request owner-approved local Vault consumption (`request_fields` for T2, `request_blind_grant` / `request_exec` / `confirm_blind_use` for T3 blind_only secrets, `check_status` to poll)."""
+        """Request owner-approved local Vault consumption (`request_fields` for T2, `request_blind_grant` / `request_copy` / `request_exec` / `request_http` / `confirm_blind_use` for T3 blind_only secrets, `check_status` / `check_grant` to poll)."""
         return _handle_vault_request(
             action=action,
             purpose=purpose,
@@ -868,6 +905,13 @@ def build_mcp_server(
             env_bindings=env_bindings,
             command=command,
             request_id=request_id,
+            grant_id=grant_id,
+            copy_ttl_seconds=copy_ttl_seconds,
+            http_method=http_method,
+            http_url=http_url,
+            http_headers=http_headers,
+            http_body=http_body,
+            auto_dispatch=auto_dispatch,
             user_confirmation_quote=user_confirmation_quote,
             trust_origin=trust_origin,
             agent_name=agent_name,

@@ -21,14 +21,48 @@ const FIELD_PATTERNS: Record<string, RegExp> = {
   expiry_year: /\b(cc-exp-year|exp[-_ ]?year)\b/i,
   expiry: /\b(cc-exp|expir|exp[-_ ]?date)\b|有效期/i,
   cvv: /\b(cc-csc|cvv|cvc|security[-_ ]?code)\b|安全码/i,
-  username: /\b(username|email|login|user[-_ ]?id)\b|账号|邮箱/i,
+  username: /\b(username|login|user[-_ ]?id)\b|账号|用户名/i,
   password: /\b(current-password|new-password|password|passwd)\b|密码/i,
+  doc_number: /\b(id[-_ ]?num(ber)?|id[-_ ]?card|passport|doc[-_ ]?num(ber)?|national[-_ ]?id)\b|身份证|证件号|护照号/i,
+  unified_social_credit_code: /\b(uscc|credit[-_ ]?code|tax[-_ ]?id|vat[-_ ]?id)\b|统一社会信用代码|信用代码|税号/i,
+  company_name: /\b(company[-_ ]?name|organization|org[-_ ]?name|company)\b|企业名称|公司名称|企业全称/i,
+  legal_representative: /\b(legal[-_ ]?rep(resentative)?)\b|法定代表人|法人/i,
+  bank_accounts: /\b(bank[-_ ]?acct|account[-_ ]?num(ber)?|iban|bank[-_ ]?account)\b|银行账号|收款账号/i,
+  emails: /\b(e?mail)\b|邮箱/i,
   phones: /\b(tel|phone|mobile)\b|手机|电话/i,
-  full_name: /\b(name|full[-_ ]?name)\b|姓名/i,
-  legal_name_en: /\b(name|full[-_ ]?name|billing[-_ ]?name)\b/i,
   postal_code: /\b(postal|zip|postcode)\b|邮编/i,
+  city: /\b(city|locality)\b|城市/i,
+  province: /\b(province|state|region)\b|省份/i,
+  country: /\b(country)\b|国家/i,
   addresses: /\b(street-address|address-line1|address|addr)\b|地址/i,
+  legal_name_en: /\b(legal[-_ ]?name[-_ ]?en|billing[-_ ]?name)\b/i,
+  full_name: /\b(full[-_ ]?name|your[-_ ]?name|applicant[-_ ]?name|holder[-_ ]?name)\b|姓名/i,
 };
+
+const MATCH_PRIORITY: string[] = [
+  'card_number',
+  'cardholder_name',
+  'expiry_month',
+  'expiry_year',
+  'expiry',
+  'cvv',
+  'password',
+  'username',
+  'doc_number',
+  'unified_social_credit_code',
+  'company_name',
+  'legal_representative',
+  'bank_accounts',
+  'emails',
+  'phones',
+  'postal_code',
+  'city',
+  'province',
+  'country',
+  'addresses',
+  'legal_name_en',
+  'full_name',
+];
 
 function setNativeControlValue(
   el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
@@ -88,6 +122,7 @@ function coercePrimaryString(fieldKey: string, raw: unknown): string {
       if (fieldKey === 'phones') return String(rec.number || '').trim();
       if (fieldKey === 'emails') return String(rec.address || '').trim();
       if (fieldKey === 'addresses') return String(rec.full_address || rec.address || '').trim();
+      if (fieldKey === 'bank_accounts') return String(rec.account_number || rec.account_no || '').trim();
     }
   }
   return '';
@@ -122,7 +157,13 @@ export function fillFieldsInDocument(
   const allControls = Array.from(doc.querySelectorAll('input, textarea, select')).filter(isFillableElement);
   const used = new Set<Element>();
 
-  for (const [fieldKey, rawVal] of Object.entries(expanded)) {
+  const orderedEntries = Object.entries(expanded).sort(([a], [b]) => {
+    const ia = MATCH_PRIORITY.indexOf(a);
+    const ib = MATCH_PRIORITY.indexOf(b);
+    return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+  });
+
+  for (const [fieldKey, rawVal] of orderedEntries) {
     const strVal = coercePrimaryString(fieldKey, rawVal);
     if (!strVal) {
       skippedFields.push(fieldKey);
@@ -148,6 +189,15 @@ export function fillFieldsInDocument(
         for (const ctrl of allControls) {
           if (used.has(ctrl)) continue;
           if (fieldKey === 'password' && ctrl instanceof HTMLInputElement && ctrl.type.toLowerCase() === 'password') {
+            target = ctrl;
+            break;
+          }
+          if (
+            fieldKey === 'full_name' &&
+            ((ctrl.getAttribute('autocomplete') || '').toLowerCase() === 'name' ||
+              (ctrl.getAttribute('name') || '').toLowerCase() === 'name' ||
+              ctrl.id.toLowerCase() === 'name')
+          ) {
             target = ctrl;
             break;
           }

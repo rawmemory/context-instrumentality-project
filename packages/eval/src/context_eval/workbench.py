@@ -215,6 +215,10 @@ def create_workbench_app(
     data_dir: Path,
     *,
     results_dir: Path | None = None,
+    vault_clipboard_backend: Any = None,
+    vault_http_transport: Any = None,
+    vault_allow_insecure_http_for_test: bool = False,
+    vault_allow_private_network_for_test: bool = False,
 ) -> FastAPI:
     """Create the localhost-only Raw Memory Human-in-the-Loop Debug Workbench FastAPI app."""
     root = Path(data_dir).expanduser()
@@ -234,7 +238,16 @@ def create_workbench_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.include_router(build_channels_and_vault_router(root, store))
+    app.include_router(
+        build_channels_and_vault_router(
+            root,
+            store,
+            vault_clipboard_backend=vault_clipboard_backend,
+            vault_http_transport=vault_http_transport,
+            vault_allow_insecure_http_for_test=vault_allow_insecure_http_for_test,
+            vault_allow_private_network_for_test=vault_allow_private_network_for_test,
+        )
+    )
     app.include_router(build_feed_diffs_router(store))
 
     @app.get("/", response_class=HTMLResponse)

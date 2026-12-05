@@ -68,8 +68,19 @@ def main(argv: list[str] | None = None) -> int:
     set_p.add_argument("--value-env", default=None, help="Read simple secret value from an env var")
     set_p.add_argument("--json-file", type=Path, default=None, help="Read structured JSON payload")
     set_p.add_argument("--allow-cmd", action="append", default=[], help="Allowlist executable name for `run`")
+    set_p.add_argument(
+        "--allow-host",
+        action="append",
+        default=[],
+        help="Allowlist target origin (e.g. https://api.openai.com) for controlled HTTP proxy",
+    )
     set_p.add_argument("--tag", action="append", default=[])
     set_p.add_argument("--default-tier", choices=tuple(sorted(VALID_ACCESS_TIERS)), default=None)
+
+    hosts_p = sub.add_parser("allow-host", help="Set or clear strict allowed_hosts origin allowlist on a record")
+    hosts_p.add_argument("record_id")
+    hosts_p.add_argument("--host", action="append", default=[], help="Origin/host to allow (e.g. https://api.openai.com)")
+    hosts_p.add_argument("--clear", action="store_true", help="Clear all allowlisted origins (fail-closed)")
 
     att_p = sub.add_parser("attach", help="Encrypt and attach a scan/PDF/photo to a vault record")
     att_p.add_argument("record_id")
@@ -92,9 +103,41 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("sync-tiers", help="Unlock once and rebuild T1 agent_readable projections & field catalog for all records")
 
-    af_p = sub.add_parser("autofill", help="Build unified Form-Fill bundle (profile + extracted ID/license fields)")
+    af_p = sub.add_parser("autofill", help="Build unified Form-Fill bundle or dispatch origin-bound browser autofill")
     af_p.add_argument("--subject", default="self")
     af_p.add_argument("--masked", action="store_true", help="Mask PII values for safe preview")
+    af_p.add_argument(
+        "--origin",
+        default=None,
+        help="Dispatch origin-bound single-use autofill grant to Read for Agent extension (zero plaintext stdout)",
+    )
+    af_p.add_argument("--record-id", default=None, help="Optional specific record_id when dispatching autofill")
+    af_p.add_argument("--fields", default=None, help="Comma-separated field keys to include when dispatching")
+    af_p.add_argument("--workbench-url", default=None)
+
+    copy_p = sub.add_parser(
+        "copy",
+        help="Decrypt one field to macOS Concealed/Transient clipboard with TTL auto-clear (zero plaintext stdout)",
+    )
+    copy_p.add_argument("target", help="Target in the form `<record_id>` or `<record_id>:<field>`")
+    copy_p.add_argument("--ttl", type=float, default=30.0, help="Seconds before auto-clearing unchanged clipboard (default 30)")
+    copy_p.add_argument("--wait", action="store_true", help="Wait in foreground and clear clipboard when TTL expires")
+
+    http_p = sub.add_parser(
+        "http",
+        help="Execute a domain-allowlisted HTTP request with zero-exposure Vault secret injection",
+    )
+    http_p.add_argument("url", help="Target HTTPS URL (must match record allowed_hosts)")
+    http_p.add_argument(
+        "--secret",
+        action="append",
+        required=True,
+        help="Binding in the form VAR=vault_record_id (or VAR=vault_record_id:field)",
+    )
+    http_p.add_argument("--method", default="GET", help="HTTP method (GET/POST/PUT/PATCH/DELETE/HEAD)")
+    http_p.add_argument("--header", action="append", default=[], help="Header in `Key=Value` or `Key: Value` form (supports {{VAR}})")
+    http_p.add_argument("--body", default=None, help="Optional request body string (supports {{VAR}})")
+    http_p.add_argument("--timeout", type=float, default=20.0, help="HTTP timeout seconds")
 
     list_p = sub.add_parser("list", help="List non-secret metadata of vault records")
     list_p.add_argument("--subject", default=None)
@@ -211,9 +254,96 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "autofill":
             pw = _resolve_passphrase(args)
+            if args.origin:
+                vault.unlock_key(pw)
+                field_list = (
+                    [x.strip() for x in str(args.fields).split(",") if x.strip()]
+                    if args.fields
+                    else []
+                )
+                res = _local_http_json(
+                    args.workbench_url or default_workbench_url(),
+                    "POST",
+                    "/api/vault/grants/enqueue",
+                    {
+                        "passphrase": pw,
+                        "subject_id": args.subject,
+                        "record_id": args.record_id,
+                        "fields": field_list,
+                        "target_origin": args.origin,
+                        "actor": "cli_autofill",
+                    },
+                )
+                if not res.get("ok"):
+                    print(f"error: {res.get('error') or res}", file=sys.stderr)
+                    return 1
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
             bundle = vault.build_autofill_bundle(pw, args.subject, masked=args.masked)
             print(json.dumps(bundle, ensure_ascii=False, indent=2))
             return 0
+
+        if args.command == "copy":
+            pw = _resolve_passphrase(args)
+            target = str(args.target).strip()
+            rid, field_spec = (target.split(":", 1) if ":" in target else (target, None))
+            tick_cb = (
+                (lambda rem: print(f"[raw-vault copy] auto-clear countdown: {rem}s", file=sys.stderr))
+                if args.wait
+                else None
+            )
+            res = vault.copy_field_to_clipboard(
+                pw,
+                record_id=rid.strip(),
+                field=(field_spec.strip() if field_spec else None),
+                ttl_seconds=float(args.ttl),
+                wait=bool(args.wait),
+                actor="cli_copy",
+                on_tick=tick_cb,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "allow-host":
+            if args.clear:
+                res = vault.set_record_allowed_hosts(args.record_id, [], passphrase=None, actor="cli_allow_host")
+            else:
+                if not args.host:
+                    raise ValueError("Provide at least one --host or pass --clear")
+                pw = _resolve_passphrase(args)
+                res = vault.set_record_allowed_hosts(args.record_id, args.host, passphrase=pw, actor="cli_allow_host")
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "http":
+            pw = _resolve_passphrase(args)
+            bindings: dict[str, str] = {}
+            for item in args.secret:
+                if "=" not in item:
+                    raise ValueError(f"Invalid --secret binding '{item}', expected VAR=record_id[:field]")
+                k, v = item.split("=", 1)
+                bindings[k.strip()] = v.strip()
+            headers: dict[str, str] = {}
+            for h_raw in args.header:
+                if ":" in h_raw and ("=" not in h_raw or h_raw.index(":") < h_raw.index("=")):
+                    hk, hv = h_raw.split(":", 1)
+                elif "=" in h_raw:
+                    hk, hv = h_raw.split("=", 1)
+                else:
+                    raise ValueError(f"Invalid --header '{h_raw}', expected Key=Value or Key: Value")
+                headers[hk.strip()] = hv.strip()
+            res = vault.proxy_http_request(
+                pw,
+                method=args.method,
+                url=args.url,
+                headers=headers,
+                body=args.body,
+                secret_bindings=bindings,
+                timeout_seconds=float(args.timeout),
+                actor="cli_http_proxy",
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
 
         if args.command == "attach":
             pw = _resolve_passphrase(args)
@@ -262,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
                 project=args.project,
                 tags=args.tag,
                 allowed_commands=args.allow_cmd,
+                allowed_hosts=args.allow_host if args.allow_host else None,
                 default_tier=args.default_tier,
             )
             print(json.dumps(meta, ensure_ascii=False, indent=2))

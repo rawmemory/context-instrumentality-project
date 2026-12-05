@@ -14,6 +14,7 @@ Supports:
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -298,10 +299,13 @@ def extract_cn_id_metadata(id_number: str) -> dict[str, str]:
     }
 
 
+_ORIGIN_HOST_RE = re.compile(r"^[a-z0-9._-]+$|^[0-9a-f:]+$")
+
+
 def canonicalize_origin(raw: str | None) -> str:
     """Normalize a URL or origin into strict `scheme://host[:port]` for origin-bound blind grants."""
     s = (raw or "").strip()
-    if not s:
+    if not s or any(ch in s for ch in ("*", " ", "\t", "\r", "\n", "\\", "@")):
         return ""
     if "://" not in s:
         s = "https://" + s
@@ -310,14 +314,44 @@ def canonicalize_origin(raw: str | None) -> str:
     except ValueError:
         return ""
     scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
     if scheme not in {"http", "https"} or not host:
         return ""
-    port = parsed.port
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    if not _ORIGIN_HOST_RE.match(host):
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return ""
+    host_fmt = f"[{host}]" if ":" in host else host
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
     default_port = 443 if scheme == "https" else 80
     if port and port != default_port:
-        return f"{scheme}://{host}:{port}"
-    return f"{scheme}://{host}"
+        return f"{scheme}://{host_fmt}:{port}"
+    return f"{scheme}://{host_fmt}"
+
+
+def normalize_allowed_hosts(hosts: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Canonicalize an allowlist of origins/hosts, failing closed on invalid/wildcard entries."""
+    if not hosts:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in hosts:
+        item = str(raw or "").strip()
+        if not item:
+            raise ValueError("Allowed host entry must not be empty")
+        norm = canonicalize_origin(item)
+        if not norm:
+            raise ValueError(f"Invalid or wildcard allowed host: {raw!r}")
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return sorted(out)
 
 
 def is_hard_blind_field(record_kind: str, field_key: str) -> bool:
@@ -502,6 +536,170 @@ def mask_value(kind: str, value: str) -> str:
     if len(s) <= 6:
         return "***"
     return f"{s[:4]}{'*' * min(10, len(s) - 8)}{s[-4:]}"
+
+
+DEFAULT_COPY_FIELD_BY_KIND: dict[str, tuple[str, ...]] = {
+    "api_key": ("value",),
+    "credential": ("password", "totp_secret", "username"),
+    "payment_card": ("card_number", "cvv"),
+    "identity_doc": ("doc_number",),
+    "business_license": ("unified_social_credit_code",),
+    "person_profile": ("phones", "emails", "addresses", "full_name"),
+    "company_entity": ("unified_social_credit_code", "tax_id", "company_name"),
+    "address": ("full_address", "address", "value"),
+    "note": ("value", "text", "notes"),
+}
+
+
+def mask_field_preview(field_key: str, value: str) -> str:
+    """Return a strictly zero-leak masked preview for receipts/CLI output."""
+    fk = (field_key or "").strip().lower()
+    if fk in {"password", "passcode", "totp_secret", "cvv", "cvc", "security_code", "pin", "private_key", "recovery_codes"}:
+        return "••••••••"
+    if fk == "card_number":
+        return mask_value("card", value)
+    if fk in {"phones", "phone", "mobile"}:
+        return mask_value("phone", value)
+    if fk in {"emails", "email", "username"}:
+        return mask_value("email", value)
+    if fk in {"addresses", "address", "full_address", "registered_address", "operating_address", "billing_address"}:
+        return mask_value("address", value)
+    if fk in {"full_name", "legal_name_en", "holder_name", "holder_name_en", "cardholder_name", "legal_representative"}:
+        return mask_value("name", value)
+    if fk in {"value", "secret", "api_key", "token"}:
+        s = (value or "").strip()
+        if len(s) <= 8:
+            return "••••••••"
+        return f"{s[:3]}{'*' * min(10, len(s) - 6)}{s[-3:]}"
+    return mask_value("generic", value)
+
+
+def coerce_field_to_str(field_key: str, value: Any) -> str:
+    """Coerce a structured field value (str, scalar, list of entries, dict) into a single copyable string."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (int, float, bool)):
+        return str(value)
+    fk = (field_key or "").strip().lower()
+    if isinstance(value, list) and value:
+        chosen = next((x for x in value if isinstance(x, dict) and x.get("primary")), value[0])
+        if isinstance(chosen, str):
+            return chosen.strip()
+        if isinstance(chosen, dict):
+            for key in ("number", "address", "full_address", "account_number", "account_no", "value"):
+                cand = str(chosen.get(key) or "").strip()
+                if cand:
+                    return cand
+            if fk == "phones":
+                return str(chosen.get("number") or "").strip()
+            if fk == "emails":
+                return str(chosen.get("address") or "").strip()
+            if fk == "addresses":
+                return str(chosen.get("full_address") or chosen.get("address") or "").strip()
+            if fk == "bank_accounts":
+                return str(chosen.get("account_number") or chosen.get("account_no") or "").strip()
+        return str(chosen).strip()
+    if isinstance(value, dict):
+        for key in ("value", "number", "address", "full_address", "account_number"):
+            cand = str(value.get(key) or "").strip()
+            if cand:
+                return cand
+        return ""
+    return str(value).strip()
+
+
+def resolve_record_field_value(
+    record_kind: str,
+    payload: dict[str, Any],
+    field_spec: str | None = None,
+) -> tuple[str, Any, str]:
+    """Resolve `(field_key, raw_value, copyable_str)` from a decrypted record payload."""
+    if not isinstance(payload, dict):
+        raise ValueError("Vault record payload must be an object")
+
+    effective = dict(payload)
+    if record_kind == "identity_doc" and str(payload.get("doc_type") or "") == "cn_id_card":
+        for k, v in extract_cn_id_metadata(str(payload.get("doc_number") or "")).items():
+            if not str(effective.get(k) or "").strip() and v:
+                effective[k] = v
+
+    spec = (field_spec or "").strip()
+    if spec:
+        if spec in effective and _is_non_empty(effective[spec]):
+            raw_val = effective[spec]
+            str_val = coerce_field_to_str(spec, raw_val)
+            if not str_val:
+                raise ValueError(f"Field '{spec}' is empty")
+            return spec, raw_val, str_val
+        # Support dotted nested path e.g. `phones.0.number` or `custom_fields.Team ID`
+        if "." in spec:
+            cur: Any = effective
+            parts = spec.split(".")
+            for part in parts:
+                if isinstance(cur, dict) and part in cur:
+                    cur = cur[part]
+                elif isinstance(cur, list) and part.isdigit() and 0 <= int(part) < len(cur):
+                    cur = cur[int(part)]
+                else:
+                    cur = None
+                    break
+            if _is_non_empty(cur):
+                leaf_key = parts[0]
+                str_val = coerce_field_to_str(leaf_key, cur)
+                if str_val:
+                    return spec, cur, str_val
+        raise KeyError(f"Field '{spec}' not found or empty in vault record")
+
+    for cand in DEFAULT_COPY_FIELD_BY_KIND.get(record_kind, ("value",)):
+        if cand in effective and _is_non_empty(effective[cand]):
+            str_val = coerce_field_to_str(cand, effective[cand])
+            if str_val:
+                return cand, effective[cand], str_val
+
+    non_empty = [k for k, v in effective.items() if _is_non_empty(v) and coerce_field_to_str(k, v)]
+    if len(non_empty) == 1:
+        only_key = non_empty[0]
+        return only_key, effective[only_key], coerce_field_to_str(only_key, effective[only_key])
+    if non_empty:
+        raise ValueError(
+            f"Record kind '{record_kind}' has multiple fields {non_empty}; specify `<record_id>:<field>`"
+        )
+    raise ValueError("Vault record has no non-empty copyable field")
+
+
+def flatten_autofill_bundle_fields(
+    bundle: dict[str, Any],
+    *,
+    fields: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Flatten a unified autofill bundle into a control-ready `{field_key: value}` map (no T3 secrets)."""
+    flat: dict[str, Any] = {}
+    for k, v in (bundle.get("basic_fields") or {}).items():
+        if _is_non_empty(v):
+            flat[str(k)] = v
+    for list_key in ("phones", "emails", "addresses", "bank_accounts"):
+        items = bundle.get(list_key) or []
+        if items:
+            flat[list_key] = items
+            if list_key == "addresses" and isinstance(items[0], dict) and items[0].get("postal_code"):
+                flat.setdefault("postal_code", str(items[0]["postal_code"]))
+    for doc in bundle.get("documents") or []:
+        if not isinstance(doc, dict):
+            continue
+        if doc.get("doc_number"):
+            flat.setdefault("doc_number", str(doc["doc_number"]))
+        if doc.get("company_name"):
+            flat.setdefault("company_name", str(doc["company_name"]))
+    for ck, cv in (bundle.get("custom_fields") or {}).items():
+        if _is_non_empty(cv):
+            flat.setdefault(str(ck), cv)
+
+    if fields:
+        wanted = {str(f).strip() for f in fields if str(f).strip()}
+        return {k: v for k, v in flat.items() if k in wanted}
+    return flat
 
 
 def merge_autofill_bundle(

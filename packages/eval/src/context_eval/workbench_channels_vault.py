@@ -400,9 +400,33 @@ class VaultRecordIn(BaseModel):
     project: str | None = None
     tags: list[str] = Field(default_factory=list)
     allowed_commands: list[str] = Field(default_factory=list)
+    allowed_hosts: list[str] = Field(default_factory=list)
     default_tier: str | None = None
     field_tiers: dict[str, str] | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class VaultRecordAllowedHostsIn(BaseModel):
+    allowed_hosts: list[str] = Field(default_factory=list)
+    passphrase: str | None = None
+
+
+class VaultCopyIn(BaseModel):
+    record_id: str = Field(..., min_length=1, max_length=160)
+    field: str | None = Field(default=None, max_length=120)
+    ttl_seconds: float = Field(default=30.0, gt=0.0, le=3600.0)
+    wait: bool = False
+    passphrase: str | None = None
+
+
+class VaultHttpProxyIn(BaseModel):
+    method: str = Field(default="GET", max_length=16)
+    url: str = Field(..., min_length=8, max_length=2000)
+    headers: dict[str, str] = Field(default_factory=dict)
+    body: str | None = None
+    secret_bindings: dict[str, str] = Field(default_factory=dict)
+    timeout_seconds: float = Field(default=20.0, ge=1.0, le=60.0)
+    passphrase: str | None = None
 
 
 class VaultAttachmentIn(BaseModel):
@@ -423,7 +447,7 @@ class VaultRecordAutoBlindIn(BaseModel):
 
 
 class VaultRequestCreateIn(BaseModel):
-    mode: Literal["scoped_fields", "blind_exec", "blind_grant"] = "scoped_fields"
+    mode: Literal["scoped_fields", "blind_exec", "blind_grant", "blind_copy", "blind_http"] = "scoped_fields"
     agent_name: str = Field(default="agent", max_length=80)
     subject_id: str | None = Field(default=None, max_length=160)
     record_id: str | None = Field(default=None, max_length=160)
@@ -432,6 +456,12 @@ class VaultRequestCreateIn(BaseModel):
     target_origin: str = Field(default="", max_length=260)
     env_bindings: dict[str, str] = Field(default_factory=dict)
     command: list[str] = Field(default_factory=list)
+    copy_ttl_seconds: int = Field(default=30, ge=1, le=300)
+    http_method: str = Field(default="GET", max_length=16)
+    http_url: str = Field(default="", max_length=2000)
+    http_headers: dict[str, str] = Field(default_factory=dict)
+    http_body: str | None = None
+    auto_dispatch: bool = True
     ttl_seconds: int = Field(default=300, ge=30, le=900)
     wait_seconds: int = Field(default=0, ge=0, le=120)
 
@@ -470,6 +500,28 @@ class VaultGrantRedeemIn(BaseModel):
     grant_token: str = Field(..., min_length=8, max_length=256)
     current_origin: str = Field(..., min_length=4, max_length=260)
     actor: str = Field(default="blind_executor", max_length=80)
+
+
+class VaultGrantEnqueueIn(BaseModel):
+    passphrase: str | None = None
+    subject_id: str | None = Field(default="self", max_length=160)
+    record_id: str | None = Field(default=None, max_length=160)
+    fields: list[str] = Field(default_factory=list)
+    target_origin: str = Field(..., min_length=4, max_length=260)
+    actor: str = Field(default="cli_autofill", max_length=80)
+
+
+class VaultGrantPullIn(BaseModel):
+    current_origin: str = Field(..., min_length=4, max_length=260)
+    actor: str = Field(default="mv3_blind_fill", max_length=80)
+
+
+class VaultGrantReceiptIn(BaseModel):
+    grant_id: str = Field(..., min_length=4, max_length=160)
+    bound_origin: str = Field(..., min_length=4, max_length=260)
+    filled_fields: list[str] = Field(default_factory=list)
+    skipped_fields: list[str] = Field(default_factory=list)
+    actor: str = Field(default="mv3_blind_fill", max_length=80)
 
 
 class VaultGrantPeekIn(BaseModel):
@@ -835,11 +887,25 @@ class _DarwinLibProcSampler:
         return pct, rss_mb
 
 
-def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
+def build_channels_and_vault_router(
+    root: Path,
+    store: HubStore,
+    *,
+    vault_clipboard_backend: Any = None,
+    vault_http_transport: Any = None,
+    vault_allow_insecure_http_for_test: bool = False,
+    vault_allow_private_network_for_test: bool = False,
+) -> APIRouter:
     """Build `/api/channels/*`, `/api/plugins/*`, `/api/agents/*`, `/api/vault/*`, and `/api/v2/*` routes."""
     router = APIRouter()
     vault = VaultStore(default_vault_dir(root))
-    broker = VaultApprovalBroker(vault)
+    broker = VaultApprovalBroker(
+        vault,
+        clipboard_backend=vault_clipboard_backend,
+        http_transport=vault_http_transport,
+        allow_insecure_http_for_test=vault_allow_insecure_http_for_test,
+        allow_private_network_for_test=vault_allow_private_network_for_test,
+    )
     plugin_mgr = PluginManager(root)
     inbox_dir = default_chat_inbox_dir(root)
     allowlist_path = inbox_dir / "chat_allowlist.json"
@@ -3605,6 +3671,12 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 env_bindings=body.env_bindings,
                 command=body.command,
                 ttl_seconds=body.ttl_seconds,
+                copy_ttl_seconds=body.copy_ttl_seconds,
+                http_method=body.http_method,
+                http_url=body.http_url,
+                http_headers=body.http_headers,
+                http_body=body.http_body,
+                auto_dispatch=body.auto_dispatch,
                 delegate_passphrase=_active_blind_delegate_passphrase(),
             )
         except PermissionError as exc:
@@ -3700,6 +3772,52 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
+    @router.post("/api/vault/copy")
+    def vault_copy_concealed(body: VaultCopyIn, request: Request) -> dict[str, Any]:
+        pw = _resolve_owner_passphrase(request, body.passphrase)
+        try:
+            return vault.copy_field_to_clipboard(
+                pw,
+                record_id=body.record_id,
+                field=body.field,
+                ttl_seconds=body.ttl_seconds,
+                wait=body.wait,
+                clipboard=vault_clipboard_backend,
+                actor="workbench_owner_copy",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from None
+
+    @router.post("/api/vault/http-proxy")
+    def vault_http_proxy(body: VaultHttpProxyIn, request: Request) -> dict[str, Any]:
+        pw = _resolve_owner_passphrase(request, body.passphrase)
+        try:
+            return vault.proxy_http_request(
+                pw,
+                method=body.method,
+                url=body.url,
+                headers=body.headers,
+                body=body.body,
+                secret_bindings=body.secret_bindings,
+                timeout_seconds=body.timeout_seconds,
+                allow_insecure_http=vault_allow_insecure_http_for_test,
+                allow_private_network=vault_allow_private_network_for_test,
+                transport=vault_http_transport,
+                actor="workbench_owner_http_proxy",
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from None
+
     @router.post("/api/vault/grants/redeem")
     def vault_redeem_blind_grant(body: VaultGrantRedeemIn) -> dict[str, Any]:
         try:
@@ -3714,6 +3832,57 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from None
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/vault/grants/enqueue")
+    def vault_enqueue_autofill_grant(body: VaultGrantEnqueueIn, request: Request) -> dict[str, Any]:
+        pw = _resolve_owner_passphrase(request, body.passphrase)
+        try:
+            return broker.enqueue_owner_autofill_grant(
+                pw,
+                subject_id=body.subject_id,
+                record_id=body.record_id,
+                fields=body.fields,
+                target_origin=body.target_origin,
+                actor=body.actor,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/vault/grants/pull")
+    def vault_pull_pending_blind_grant(body: VaultGrantPullIn) -> dict[str, Any]:
+        try:
+            return broker.pull_pending_blind_grant(
+                current_origin=body.current_origin,
+                actor=body.actor,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/vault/grants/receipt")
+    def vault_record_grant_receipt(body: VaultGrantReceiptIn) -> dict[str, Any]:
+        try:
+            return broker.record_blind_grant_receipt(
+                body.grant_id,
+                bound_origin=body.bound_origin,
+                filled_fields=body.filled_fields,
+                skipped_fields=body.skipped_fields,
+                actor=body.actor,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.get("/api/vault/grants/{grant_id}/status")
+    def vault_grant_status(grant_id: str) -> dict[str, Any]:
+        try:
+            return broker.get_grant_status(grant_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
 
     @router.post("/api/vault/grants/{grant_id}/owner-peek")
     def vault_owner_peek_grant(
@@ -3741,11 +3910,37 @@ def build_channels_and_vault_router(root: Path, store: HubStore) -> APIRouter:
                 project=body.project,
                 tags=body.tags,
                 allowed_commands=body.allowed_commands,
+                allowed_hosts=body.allowed_hosts if body.allowed_hosts else None,
                 default_tier=body.default_tier,
                 field_tiers=body.field_tiers,
             )
             return {"record": meta}
         except (ValueError, VaultAuthError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/vault/record/{record_id}/allowed-hosts")
+    def vault_set_record_allowed_hosts(
+        record_id: str,
+        body: VaultRecordAllowedHostsIn,
+        request: Request,
+    ) -> dict[str, Any]:
+        pw: str | None = None
+        if body.allowed_hosts or body.passphrase:
+            pw = _resolve_owner_passphrase(request, body.passphrase)
+        try:
+            return {
+                "record": vault.set_record_allowed_hosts(
+                    record_id,
+                    body.allowed_hosts,
+                    passphrase=pw,
+                    actor="workbench_owner",
+                )
+            }
+        except VaultAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
     @router.post("/api/vault/record/{record_id}/tier")

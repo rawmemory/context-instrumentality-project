@@ -142,6 +142,26 @@ document.addEventListener('DOMContentLoaded', () => {
     await chrome.tabs.create({ url: target });
   });
 
+  document.getElementById('pullFillBtn')?.addEventListener('click', async () => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tab?.id === undefined) {
+      setFeedback('未检测到可填充标签页');
+      return;
+    }
+    const res = await chrome.runtime.sendMessage({
+      type: 'VAULT_POLL_PENDING_FILL',
+      tabId: tab.id,
+    });
+    if (res?.ok && res?.hasPending) {
+      const filled = (res.filledFields || []).join(', ') || '无匹配输入框';
+      setFeedback(`已自动安全填表（${res.boundOrigin}）：${filled}`);
+    } else if (res?.ok) {
+      setFeedback(`当前站点 (${res.boundOrigin || activeDomain}) 暂无待填 Vault 授权`);
+    } else {
+      setFeedback(`拉取失败：${res?.error || '未知错误'}`);
+    }
+  });
+
   document.getElementById('blindFillBtn')?.addEventListener('click', async () => {
     const tokenInput = document.getElementById('blindGrantToken') as HTMLInputElement;
     const grantToken = (tokenInput?.value || '').trim();

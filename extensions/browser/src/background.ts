@@ -194,6 +194,113 @@ chrome.idle.onStateChanged.addListener((state) => {
   void broadcastSignalState();
 });
 
+function extractHttpOrigin(rawUrl?: string): string {
+  if (!rawUrl) return '';
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.origin;
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return '';
+}
+
+async function pollAndApplyPendingBlindFill(
+  tabId: number,
+  tabUrl: string,
+  selectorMap: Record<string, string> = {},
+): Promise<{
+  ok: boolean;
+  hasPending?: boolean;
+  boundOrigin?: string;
+  filledFields?: string[];
+  skippedFields?: string[];
+  error?: string;
+}> {
+  const currentOrigin = extractHttpOrigin(tabUrl);
+  if (!currentOrigin) {
+    return { ok: false, error: 'Blind fill only supports http/https pages' };
+  }
+  const settings = await loadSettings();
+  const endpoints = Array.from(
+    new Set(['http://127.0.0.1:8765', settings.hubUrl.replace(/\/$/, ''), ...FALLBACK_URLS]),
+  );
+  let activeBase = '';
+  interface PulledBlindGrantResponse {
+    ok?: boolean;
+    has_pending?: boolean;
+    grant_id?: string;
+    bound_origin?: string;
+    fields?: Record<string, unknown>;
+  }
+  let pulled: PulledBlindGrantResponse | null = null;
+  for (const base of endpoints) {
+    try {
+      const resp = await fetch(`${base}/api/vault/grants/pull`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current_origin: currentOrigin, actor: 'mv3_blind_fill' }),
+      });
+      if (resp.ok) {
+        activeBase = base;
+        pulled = (await resp.json().catch(() => ({}))) as PulledBlindGrantResponse;
+        break;
+      }
+    } catch {
+      // Try next local endpoint
+    }
+  }
+  if (!pulled) {
+    return { ok: false, error: 'Local Raw Memory Workbench (:8765) is unreachable' };
+  }
+  if (!pulled.has_pending || !pulled.fields) {
+    return { ok: true, hasPending: false, boundOrigin: currentOrigin };
+  }
+  const fillRes = await chrome.tabs
+    .sendMessage(tabId, {
+      type: 'APPLY_BLIND_FILL',
+      fields: pulled.fields,
+      selectorMap,
+    })
+    .catch(() => null);
+  if (!fillRes) {
+    return { ok: false, error: 'Content script unavailable — refresh this page and retry' };
+  }
+  const filledFields = Array.isArray(fillRes.filledFields) ? (fillRes.filledFields as string[]) : [];
+  const skippedFields = Array.isArray(fillRes.skippedFields) ? (fillRes.skippedFields as string[]) : [];
+  if (pulled.grant_id && activeBase) {
+    void fetch(`${activeBase}/api/vault/grants/receipt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        grant_id: pulled.grant_id,
+        bound_origin: pulled.bound_origin || currentOrigin,
+        filled_fields: filledFields,
+        skipped_fields: skippedFields,
+        actor: 'mv3_blind_fill',
+      }),
+    }).catch(() => {});
+  }
+  return {
+    ok: true,
+    hasPending: true,
+    boundOrigin: pulled.bound_origin || currentOrigin,
+    filledFields,
+    skippedFields,
+  };
+}
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.status !== 'complete' || !tab.active || tab.incognito || !tab.url) {
+    return;
+  }
+  if (extractHttpOrigin(tab.url)) {
+    void pollAndApplyPendingBlindFill(tabId, tab.url);
+  }
+});
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   void (async () => {
     void ensureAlarm();
@@ -283,6 +390,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'FLUSH_SPOOL': {
         const result = await flushSpool();
         sendResponse(result);
+        return;
+      }
+      case 'VAULT_POLL_PENDING_FILL': {
+        const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : sender.tab?.id;
+        if (targetTabId === undefined) {
+          sendResponse({ ok: false, error: 'No active tab to blind-fill' });
+          return;
+        }
+        const tab = await chrome.tabs.get(targetTabId).catch(() => null);
+        if (!tab?.url || tab.incognito) {
+          sendResponse({ ok: false, error: 'Target tab is unavailable or incognito' });
+          return;
+        }
+        const selMap = msg.selectorMap && typeof msg.selectorMap === 'object' ? msg.selectorMap : {};
+        const res = await pollAndApplyPendingBlindFill(targetTabId, tab.url, selMap);
+        sendResponse(res);
         return;
       }
       case 'VAULT_BLIND_FILL': {

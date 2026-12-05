@@ -212,4 +212,51 @@ describe('Origin-bound Vault blind fill', () => {
     expect(JSON.stringify(res)).not.toContain('4242424242424242');
     expect(JSON.stringify(res)).not.toContain('999');
   });
+
+  it('fills Q23 identity, company business license, email, phone & bank controls without leaking hidden traps', () => {
+    document.body.innerHTML = `
+      <form>
+        <input type="hidden" name="doc_number" id="trap_doc" />
+        <input type="text" name="company_name" id="co_name" />
+        <input type="text" name="uscc" id="co_uscc" />
+        <input type="text" name="legal_rep" id="co_rep" />
+        <input type="text" autocomplete="name" id="person_name" />
+        <input type="text" name="id_number" id="id_num" />
+        <input type="email" name="email" id="user_email" />
+        <input type="tel" name="phone" id="user_phone" />
+        <input type="text" name="bank_account" id="bank_acct" />
+      </form>
+    `;
+    const res = fillFieldsInDocument(document, {
+      company_name: 'Example Tech Ltd',
+      unified_social_credit_code: '91440300MA1234567X',
+      legal_representative: 'Sample Founder',
+      full_name: 'Sample User',
+      doc_number: '44030119930415123X',
+      emails: [{ label: 'work', address: 'sample@example.com', primary: true }],
+      phones: [{ label: 'mobile', number: '13800138999', primary: true }],
+      bank_accounts: [{ label: 'main', account_number: '6222020000123456789' }],
+    });
+    expect(res.filledFields).toEqual(
+      expect.arrayContaining([
+        'company_name',
+        'unified_social_credit_code',
+        'legal_representative',
+        'full_name',
+        'doc_number',
+        'emails',
+        'phones',
+        'bank_accounts',
+      ]),
+    );
+    expect((document.getElementById('trap_doc') as HTMLInputElement).value).toBe('');
+    expect((document.getElementById('co_name') as HTMLInputElement).value).toBe('Example Tech Ltd');
+    expect((document.getElementById('co_uscc') as HTMLInputElement).value).toBe('91440300MA1234567X');
+    expect((document.getElementById('id_num') as HTMLInputElement).value).toBe('44030119930415123X');
+    expect((document.getElementById('user_email') as HTMLInputElement).value).toBe('sample@example.com');
+    expect((document.getElementById('bank_acct') as HTMLInputElement).value).toBe('6222020000123456789');
+    expect(JSON.stringify(res)).not.toContain('44030119930415123X');
+    expect(JSON.stringify(res)).not.toContain('91440300MA1234567X');
+    expect(JSON.stringify(res)).not.toContain('6222020000123456789');
+  });
 });

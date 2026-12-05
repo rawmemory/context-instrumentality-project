@@ -1,6 +1,14 @@
 """Vault for Agent — Encrypted Entity, Identity Doc, Payment Card, Credential, Tiered Access & Blind Broker."""
 
 from .broker import VaultApprovalBroker
+from .clipboard import (
+    CONCEALED_TYPE,
+    CONCEALED_UTIS,
+    PLAIN_TEXT_TYPE,
+    TRANSIENT_TYPE,
+    MacOSConcealedClipboard,
+    MemoryClipboardBackend,
+)
 from .crypto import VaultAuthError
 from .entities import (
     DEFAULT_FIELD_TIERS,
@@ -22,11 +30,16 @@ from .entities import (
     extract_cn_id_metadata,
     extract_record_fields_with_tiers,
     field_display_label,
+    flatten_autofill_bundle_fields,
     is_hard_blind_field,
+    mask_field_preview,
     mask_value,
     merge_autofill_bundle,
+    normalize_allowed_hosts,
     resolve_field_tier,
+    resolve_record_field_value,
 )
+from .http_proxy import validate_proxy_target
 from .mcp_server import (
     VAULT_MCP_INSTRUCTIONS,
     build_vault_mcp_server,
@@ -42,16 +55,22 @@ __all__ = [
     "AddressEntry",
     "BankAccountEntry",
     "BusinessLicensePayload",
+    "CONCEALED_TYPE",
+    "CONCEALED_UTIS",
     "CompanyEntityPayload",
     "CredentialPayload",
     "DEFAULT_FIELD_TIERS",
     "EmailEntry",
     "HARD_BLIND_ONLY_FIELDS",
     "IdentityDocPayload",
+    "MacOSConcealedClipboard",
+    "MemoryClipboardBackend",
+    "PLAIN_TEXT_TYPE",
     "PaymentCardPayload",
     "PersonProfilePayload",
     "PhoneEntry",
     "STRICT_BLIND_ONLY_KINDS",
+    "TRANSIENT_TYPE",
     "VALID_ACCESS_TIERS",
     "VAULT_MCP_INSTRUCTIONS",
     "VaultApprovalBroker",
@@ -65,10 +84,15 @@ __all__ = [
     "extract_cn_id_metadata",
     "extract_record_fields_with_tiers",
     "field_display_label",
+    "flatten_autofill_bundle_fields",
     "is_hard_blind_field",
+    "mask_field_preview",
     "mask_value",
     "merge_autofill_bundle",
+    "normalize_allowed_hosts",
     "redact_secrets",
     "resolve_field_tier",
+    "resolve_record_field_value",
     "run_vault_stdio_mcp",
+    "validate_proxy_target",
 ]

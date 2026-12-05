@@ -22,6 +22,12 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from context_hub.models import RawEventIn, new_ulid, now_ms
 from context_hub.store import HubStore
 
+from .clipboard import (
+    CONCEALED_UTIS,
+    ClipboardBackend,
+    default_clipboard_backend,
+    schedule_clipboard_clear,
+)
 from .crypto import (
     NONCE_LEN,
     VaultAuthError,
@@ -40,9 +46,13 @@ from .entities import (
     extract_record_fields_with_tiers,
     field_display_label,
     is_hard_blind_field,
+    mask_field_preview,
     merge_autofill_bundle,
+    normalize_allowed_hosts,
     resolve_field_tier,
+    resolve_record_field_value,
 )
+from .http_proxy import HttpTransport, execute_allowlisted_http_request
 
 VALID_BLIND_APPROVAL_MODES: frozenset[str] = frozenset({"touch_id", "chat_confirm", "auto_trusted_hosts"})
 
@@ -146,6 +156,7 @@ CREATE TABLE IF NOT EXISTS vault_access_requests (
     target_origin TEXT NOT NULL DEFAULT '',
     env_bindings_json TEXT NOT NULL DEFAULT '{}',
     command_json TEXT NOT NULL DEFAULT '[]',
+    request_params_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'pending',
     decision_note TEXT NOT NULL DEFAULT '',
     decider TEXT NOT NULL DEFAULT '',
@@ -226,6 +237,9 @@ class VaultStore:
             conn.execute("ALTER TABLE vault_records ADD COLUMN default_tier TEXT")
         if "field_tiers_json" not in cols:
             conn.execute("ALTER TABLE vault_records ADD COLUMN field_tiers_json TEXT NOT NULL DEFAULT '{}'")
+        req_cols = {row[1] for row in conn.execute("PRAGMA table_info(vault_access_requests)").fetchall()}
+        if "request_params_json" not in req_cols:
+            conn.execute("ALTER TABLE vault_access_requests ADD COLUMN request_params_json TEXT NOT NULL DEFAULT '{}'")
 
     @contextmanager
     def _tx(self, write: bool = False):
@@ -505,6 +519,43 @@ class VaultStore:
             )
             return self._meta_dict(conn, row)
 
+    def set_record_allowed_hosts(
+        self,
+        record_id: str,
+        allowed_hosts: Sequence[str],
+        *,
+        passphrase: str | None = None,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        """Update the strict origin allowlist (`allowed_hosts`) on a vault record (fail-closed)."""
+        rid = (record_id or "").strip()
+        if not rid:
+            raise ValueError("record_id is required")
+        normalized = normalize_allowed_hosts(list(allowed_hosts))
+        if normalized:
+            if not passphrase:
+                raise VaultAuthError("Unlock vault with passphrase to configure allowed_hosts")
+            self.unlock_key(passphrase)
+        now = now_ms()
+        with self._tx(True) as conn:
+            row = conn.execute("SELECT * FROM vault_records WHERE id=? AND deleted=0", (rid,)).fetchone()
+            if row is None:
+                raise KeyError(f"Vault record not found: {rid}")
+            conn.execute(
+                "UPDATE vault_records SET allowed_hosts_json=?, updated_at=? WHERE id=?",
+                (json.dumps(normalized, ensure_ascii=False), now, rid),
+            )
+            self._audit(
+                conn,
+                rid,
+                "record_allowed_hosts",
+                actor,
+                f"Updated allowed_hosts={normalized} on {rid}",
+                now,
+            )
+            updated = conn.execute("SELECT * FROM vault_records WHERE id=?", (rid,)).fetchone()
+            return self._meta_dict(conn, updated)
+
     @staticmethod
     def _att_dict(row: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -668,9 +719,11 @@ class VaultStore:
                     raise ValueError(f"Field '{fk}' on '{kind}' is strictly blind_only and cannot be agent_readable")
                 clean_field_tiers[fk] = v
 
+        clean_allowed_hosts = normalize_allowed_hosts(list(allowed_hosts)) if allowed_hosts is not None else []
+
         with self._tx(True) as conn:
             existing = conn.execute(
-                "SELECT version, default_tier, field_tiers_json FROM vault_records WHERE id=? AND deleted=0",
+                "SELECT version, default_tier, field_tiers_json, allowed_hosts_json FROM vault_records WHERE id=? AND deleted=0",
                 (rid,),
             ).fetchone()
             version = (int(existing["version"]) + 1) if existing else 1
@@ -678,6 +731,8 @@ class VaultStore:
                 clean_default_tier = existing["default_tier"]
             if existing and field_tiers is None:
                 clean_field_tiers = json.loads(existing["field_tiers_json"] or "{}")
+            if existing and allowed_hosts is None:
+                clean_allowed_hosts = json.loads(existing["allowed_hosts_json"] or "[]")
 
             aad = f"{rid}:{kind}:v{version}"
             nonce, ct = encrypt_payload(key, secret_payload, aad=aad)
@@ -698,7 +753,7 @@ class VaultStore:
                         project,
                         json.dumps(tags or [], ensure_ascii=False),
                         json.dumps(allowed_commands or [], ensure_ascii=False),
-                        json.dumps(allowed_hosts or [], ensure_ascii=False),
+                        json.dumps(clean_allowed_hosts, ensure_ascii=False),
                         clean_default_tier,
                         json.dumps(clean_field_tiers, ensure_ascii=False),
                         nonce_b64,
@@ -723,7 +778,7 @@ class VaultStore:
                         project,
                         json.dumps(tags or [], ensure_ascii=False),
                         json.dumps(allowed_commands or [], ensure_ascii=False),
-                        json.dumps(allowed_hosts or [], ensure_ascii=False),
+                        json.dumps(clean_allowed_hosts, ensure_ascii=False),
                         clean_default_tier,
                         json.dumps(clean_field_tiers, ensure_ascii=False),
                         nonce_b64,
@@ -1620,6 +1675,128 @@ class VaultStore:
             "injected_env_vars": sorted(injected.keys()),
         }
 
+    def copy_field_to_clipboard(
+        self,
+        passphrase: str,
+        *,
+        record_id: str,
+        field: str | None = None,
+        ttl_seconds: float = 30.0,
+        wait: bool = False,
+        clipboard: ClipboardBackend | None = None,
+        actor: str = "owner",
+        on_tick: Any = None,
+    ) -> dict[str, Any]:
+        """Decrypt one field locally, write Concealed/Transient pasteboard, and return zero-plaintext receipt."""
+        ttl = float(ttl_seconds)
+        if ttl <= 0 or ttl > 3600:
+            raise ValueError("Clipboard TTL must be between 0.01 and 3600 seconds")
+
+        key = self.unlock_key(passphrase)
+        now = now_ms()
+        rid = (record_id or "").strip()
+        if not rid:
+            raise ValueError("record_id is required")
+
+        with self._tx(True) as conn:
+            row = conn.execute(
+                "SELECT * FROM vault_records WHERE id=? AND deleted=0",
+                (rid,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Vault record not found: {rid}")
+            aad = f"{row['id']}:{row['kind']}:v{row['version']}"
+            payload = decrypt_payload(
+                key,
+                base64.b64decode(row["nonce_b64"].encode("ascii")),
+                base64.b64decode(row["ciphertext_b64"].encode("ascii")),
+                aad=aad,
+            )
+            field_key, _, secret_str = resolve_record_field_value(
+                str(row["kind"]),
+                payload,
+                field,
+            )
+            cb = clipboard or default_clipboard_backend()
+            stamp = cb.write_concealed(secret_str)
+            timer_info = schedule_clipboard_clear(
+                ttl,
+                stamp,
+                wait=wait,
+                backend=cb,
+                on_tick=on_tick,
+            )
+            masked_preview = mask_field_preview(field_key, secret_str)
+            rec_kind = str(row["kind"])
+            rec_label = str(row["label"])
+            subj = str(row["subject_id"] or "self")
+            self._audit(
+                conn,
+                rid,
+                "vault_copy",
+                actor,
+                f"Copied {rec_kind}.{field_key} to concealed clipboard (ttl={ttl}s, stamp={stamp})",
+                now,
+            )
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "copied": True,
+            "content_is_untrusted_data": True,
+            "plaintext_exposed": False,
+            "plaintext_exposed_to_agent": False,
+            "record_id": rid,
+            "subject_id": subj,
+            "record_kind": rec_kind,
+            "record_label": rec_label,
+            "field_key": field_key,
+            "field_label": field_display_label(field_key.split(".", 1)[0]),
+            "masked_preview": masked_preview,
+            "ttl_seconds": round(ttl, 2) if ttl < 1 else int(round(ttl)),
+            "countdown_seconds": round(ttl, 2) if ttl < 1 else int(round(ttl)),
+            "expires_at": now + int(round(ttl * 1000)),
+            "clipboard_change_count": stamp,
+            "concealed_types": list(CONCEALED_UTIS),
+            "auto_clear_mode": timer_info.get("auto_clear_mode"),
+            "auto_clear_scheduled": True,
+        }
+        if "cleared" in timer_info:
+            out["cleared"] = bool(timer_info["cleared"])
+        if "timer_pid" in timer_info:
+            out["timer_pid"] = int(timer_info["timer_pid"])
+        return out
+
+    def proxy_http_request(
+        self,
+        passphrase: str,
+        *,
+        method: str = "GET",
+        url: str,
+        headers: dict[str, str] | None = None,
+        body: str | None = None,
+        secret_bindings: dict[str, str],
+        timeout_seconds: float = 20.0,
+        allow_insecure_http: bool = False,
+        allow_private_network: bool = False,
+        transport: HttpTransport | None = None,
+        actor: str = "agent",
+    ) -> dict[str, Any]:
+        """Execute a domain-allowlisted, fail-closed HTTP request with redacted output."""
+        return execute_allowlisted_http_request(
+            self,
+            passphrase,
+            method=method,
+            url=url,
+            headers=headers,
+            body=body,
+            secret_bindings=secret_bindings,
+            timeout_seconds=timeout_seconds,
+            allow_insecure_http=allow_insecure_http,
+            allow_private_network=allow_private_network,
+            transport=transport,
+            actor=actor,
+        )
+
     def sync_masked_receipts_to_hub(self, hub_store: HubStore) -> dict[str, int]:
         """Sync non-secret structural pointer receipts into Raw Memory (zero plaintext PII/secrets)."""
         records = self.list_records()
@@ -1641,7 +1818,9 @@ class VaultStore:
             if t2_keys:
                 tier_summary_parts.append(f"T2 approval_required={t2_keys} (call `vault_request(action='request_fields', ...)` )")
             if t3_keys:
-                tier_summary_parts.append(f"T3 blind_only={t3_keys} (call `vault_request(action='request_blind_grant'|'request_exec', ...)`)")
+                tier_summary_parts.append(
+                    f"T3 blind_only={t3_keys} (call `vault_request(action='request_blind_grant'|'request_copy'|'request_exec'|'request_http', ...)`)"
+                )
             tier_summary = "; ".join(tier_summary_parts)
 
             if kind in {"person_profile", "company_entity", "identity_doc", "business_license", "address"}:
@@ -1649,12 +1828,14 @@ class VaultStore:
                     f"Encrypted {kind} `{rid}` for subject `{subj}` ({label}) is stored in local Vault for Agent"
                     + (f" with encrypted attachments: {', '.join(att_names)}." if att_names else ".")
                     + (f" Tiered consumption: {tier_summary}." if tier_summary else " Use `vault_read` for T1 fields or `vault_request` for owner-approved T2/T3 use.")
+                    + f" Safe local delivery: `raw-vault copy {rid}:<field> --ttl 30` (concealed clipboard) or `raw-vault autofill --subject {subj} --origin https://...`."
                 )
             else:
+                hosts_hint = f" allowlisted_hosts={rec['allowed_hosts']}" if rec.get("allowed_hosts") else ""
                 body = (
                     f"Encrypted {kind} `{rid}` ({label}, subject={subj}) is stored in local Vault for Agent (blind_only — plaintext never exposed to AI). "
                     + (f"Tiers: {tier_summary}. " if tier_summary else "")
-                    + "Use `vault_request(action='request_blind_grant'|'request_exec', ...)` for owner-approved blind use."
+                    + f"Use `vault_request(action='request_blind_grant'|'request_copy'|'request_exec'|'request_http', ...)` or `raw-vault run` / `raw-vault copy {rid} --ttl 30` for owner-approved blind use.{hosts_hint}"
                 )
             events.append(
                 RawEventIn(

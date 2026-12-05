@@ -64,6 +64,10 @@ def test_localhost_security_middleware_blocks_dns_rebinding_and_cross_origin(tmp
     assert client.get("/api/channels/browser/recent", headers={"Origin": ext_origin}).status_code == 403
     assert client.post("/api/channels/browser/config", json={}, headers={"Origin": ext_origin}).status_code == 403
     assert client.get("/api/vault/status", headers={"Origin": ext_origin}).status_code == 403
+    assert client.post("/api/vault/copy", json={"record_id": "v1"}, headers={"Origin": ext_origin}).status_code == 403
+    assert client.post("/api/vault/http-proxy", json={"url": "https://api.example.com"}, headers={"Origin": ext_origin}).status_code == 403
+    assert client.post("/api/vault/grants/enqueue", json={"target_origin": "https://example.com"}, headers={"Origin": ext_origin}).status_code == 403
+    assert client.post("/api/vault/grants/pull", json={"current_origin": "https://example.com"}, headers={"Origin": ext_origin}).status_code == 200
     assert client.get("/api/plugins", headers={"Origin": ext_origin}).status_code == 403
     assert client.get("/api/feedback/diagnostics", headers={"Origin": ext_origin}).status_code == 403
     assert client.get("/api/feedback/history", headers={"Origin": ext_origin}).status_code == 403
@@ -200,6 +204,18 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
     assert "NSCalendarsFullAccessUsageDescription" in build_sh
     assert "NSRemindersFullAccessUsageDescription" in build_sh
     assert 'IDENTITY="${SIGN_IDENTITY:--}"' in build_sh
+
+    vault_swift = (_REPO_ROOT / "native/RawMemoryApp/Sources/RawMemoryApp/VaultApprovalManager.swift").read_text(
+        encoding="utf-8"
+    )
+    assert "LAContext" in vault_swift
+    assert ".deviceOwnerAuthentication" in vault_swift
+    assert "touchIDAuthenticationAllowableReuseDuration = 0" in vault_swift
+    assert "kSecAttrAccessibleWhenUnlockedThisDeviceOnly" in vault_swift
+    assert "kSecAttrSynchronizable" in vault_swift
+    assert "org.nspasteboard.ConcealedType" in vault_swift
+    assert "org.nspasteboard.TransientType" in vault_swift
+    assert '"unlock_ui": false' in vault_swift
 
 
 def test_workbench_modular_assets_syntax_and_serving(tmp_path: Path) -> None:

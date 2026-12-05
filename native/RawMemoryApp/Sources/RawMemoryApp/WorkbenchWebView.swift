@@ -289,6 +289,25 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                     "hasKeychainPassphrase": state.vaultApprovals.hasKeychainPassphrase,
                 ])
 
+            case "vaultClearKeychain":
+                state.vaultApprovals.clearStoredKeychainPassphrase()
+                deliverNativeResult([
+                    "requestId": requestId,
+                    "ok": true,
+                    "hasKeychainPassphrase": state.vaultApprovals.hasKeychainPassphrase,
+                ])
+
+            case "vaultCopyConcealed":
+                let val = (body["value"] as? String) ?? ""
+                let ttl = (body["ttlSeconds"] as? Double)
+                    ?? Double((body["ttlSeconds"] as? Int) ?? 30)
+                guard !val.isEmpty else {
+                    deliverNativeResult(["requestId": requestId, "ok": false, "error": "empty_value"])
+                    return
+                }
+                VaultConcealedClipboard.copyConcealed(val, clearAfterSeconds: max(1.0, min(ttl, 300.0)))
+                deliverNativeResult(["requestId": requestId, "ok": true])
+
             case "vaultSetBlindDelegate":
                 let enabled = (body["enabled"] as? Bool) ?? false
                 let pw = body["passphrase"] as? String

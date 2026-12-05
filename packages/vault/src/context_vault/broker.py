@@ -16,20 +16,39 @@ import json
 import secrets
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from context_hub.models import new_ulid, now_ms
 
-from .entities import canonicalize_origin, field_display_label
+from .clipboard import ClipboardBackend
+from .entities import (
+    canonicalize_origin,
+    field_display_label,
+    flatten_autofill_bundle_fields,
+)
+from .http_proxy import (
+    HttpTransport,
+    check_bindings_allow_origin,
+    validate_http_templates,
+    validate_proxy_target,
+)
 from .store import VaultStore
 
-RequestMode = Literal["scoped_fields", "blind_exec", "blind_grant"]
-VALID_REQUEST_MODES: frozenset[str] = frozenset({"scoped_fields", "blind_exec", "blind_grant"})
+RequestMode = Literal["scoped_fields", "blind_exec", "blind_grant", "blind_copy", "blind_http"]
+VALID_REQUEST_MODES: frozenset[str] = frozenset(
+    {"scoped_fields", "blind_exec", "blind_grant", "blind_copy", "blind_http"}
+)
+BLIND_NON_PLAINTEXT_MODES: frozenset[str] = frozenset(
+    {"blind_exec", "blind_grant", "blind_copy", "blind_http"}
+)
 
 DEFAULT_REQUEST_TTL_SEC = 300
 DEFAULT_DELIVERY_TTL_SEC = 90
 DEFAULT_GRANT_TTL_SEC = 120
+DEFAULT_COPY_TTL_SEC = 30
+DEFAULT_RECEIPT_TTL_SEC = 300
 
 
 @dataclass
@@ -51,13 +70,38 @@ class _ActiveBlindGrant:
     field_keys: list[str]
     expires_at_ms: int
     expires_mono: float
+    auto_dispatch: bool = True
+
+
+@dataclass
+class _GrantReceipt:
+    grant_id: str
+    bound_origin: str
+    field_keys: list[str]
+    status: str  # "issued" | "redeemed" | "filled" | "revoked"
+    filled_fields: list[str]
+    skipped_fields: list[str]
+    expires_mono: float
+    updated_at_ms: int
 
 
 class VaultApprovalBroker:
     """Thread-safe approval queue & RAM-only ephemeral delivery / blind-grant manager."""
 
-    def __init__(self, vault: VaultStore):
+    def __init__(
+        self,
+        vault: VaultStore,
+        *,
+        clipboard_backend: ClipboardBackend | None = None,
+        http_transport: HttpTransport | None = None,
+        allow_insecure_http_for_test: bool = False,
+        allow_private_network_for_test: bool = False,
+    ):
         self.vault = vault
+        self._clipboard_backend = clipboard_backend
+        self._http_transport = http_transport
+        self._allow_insecure_http_for_test = allow_insecure_http_for_test
+        self._allow_private_network_for_test = allow_private_network_for_test
         self._lock = threading.Lock()
         self._pending_cond = threading.Condition(self._lock)
         self._pending_seq: int = 0
@@ -65,6 +109,7 @@ class VaultApprovalBroker:
         self._ephemeral_deliveries: dict[str, _EphemeralDelivery] = {}
         self._active_grants_by_token: dict[str, _ActiveBlindGrant] = {}
         self._active_grants_by_id: dict[str, _ActiveBlindGrant] = {}
+        self._grant_receipts: dict[str, _GrantReceipt] = {}
 
     def _purge_expired_locked(self) -> None:
         now_m = time.monotonic()
@@ -74,8 +119,13 @@ class VaultApprovalBroker:
             g = self._active_grants_by_token.pop(tok, None)
             if g:
                 self._active_grants_by_id.pop(g.grant_id, None)
+                rec = self._grant_receipts.get(g.grant_id)
+                if rec and rec.status == "issued":
+                    rec.status = "expired"
         for gid in [k for k, v in self._active_grants_by_id.items() if v.expires_mono <= now_m]:
             self._active_grants_by_id.pop(gid, None)
+        for gid in [k for k, v in self._grant_receipts.items() if v.expires_mono <= now_m]:
+            self._grant_receipts.pop(gid, None)
 
     def _expire_stale_db_requests(self) -> None:
         now = now_ms()
@@ -102,6 +152,11 @@ class VaultApprovalBroker:
     def _row_to_dict(row: Any) -> dict[str, Any]:
         req_fields = json.loads(row["requested_fields_json"] or "[]")
         app_fields = json.loads(row["approved_fields_json"] or "[]")
+        row_map = dict(row)
+        raw_params = row_map.get("request_params_json") or "{}"
+        params = json.loads(raw_params or "{}")
+        if not isinstance(params, dict):
+            params = {}
         return {
             "id": str(row["id"]),
             "mode": str(row["mode"]),
@@ -115,6 +170,12 @@ class VaultApprovalBroker:
             "target_origin": str(row["target_origin"] or ""),
             "env_bindings": json.loads(row["env_bindings_json"] or "{}"),
             "command": json.loads(row["command_json"] or "[]"),
+            "copy_ttl_seconds": params.get("copy_ttl_seconds"),
+            "http_method": params.get("http_method"),
+            "http_url": params.get("http_url"),
+            "http_headers": params.get("http_headers") or {},
+            "http_body": params.get("http_body"),
+            "auto_dispatch": bool(params.get("auto_dispatch", True)),
             "status": str(row["status"]),
             "decision_note": str(row["decision_note"] or ""),
             "decider": str(row["decider"] or ""),
@@ -149,7 +210,7 @@ class VaultApprovalBroker:
         out = [self._row_to_dict(r) for r in rows]
         # Attach safe record/field classification metadata for Owner approval UI
         for item in out:
-            if item["mode"] in {"scoped_fields", "blind_grant"}:
+            if item["mode"] in {"scoped_fields", "blind_grant", "blind_copy"}:
                 info = self.vault.inspect_requested_fields(
                     subject_id=item["subject_id"],
                     record_id=item["record_id"],
@@ -185,6 +246,12 @@ class VaultApprovalBroker:
         env_bindings: dict[str, str] | None = None,
         command: list[str] | None = None,
         ttl_seconds: int = DEFAULT_REQUEST_TTL_SEC,
+        copy_ttl_seconds: int = DEFAULT_COPY_TTL_SEC,
+        http_method: str = "GET",
+        http_url: str = "",
+        http_headers: dict[str, str] | None = None,
+        http_body: str | None = None,
+        auto_dispatch: bool = True,
         delegate_passphrase: str | None = None,
     ) -> dict[str, Any]:
         """Validate tier invariants and enqueue (or policy-dispatch) an owner-approval request."""
@@ -200,6 +267,7 @@ class VaultApprovalBroker:
         clean_fields = [str(f).strip() for f in (fields or []) if str(f).strip()]
         clean_env = {str(k).strip(): str(v).strip() for k, v in (env_bindings or {}).items() if str(k).strip()}
         clean_cmd = [str(c) for c in (command or []) if str(c).strip()]
+        request_params: dict[str, Any] = {}
 
         matched_summary: list[str] = []
         matched_record_ids: list[str] = []
@@ -218,7 +286,7 @@ class VaultApprovalBroker:
             if inspected["blind_fields"]:
                 raise PermissionError(
                     f"Fields {inspected['blind_fields']} are classified as `blind_only` and can NEVER be returned "
-                    "in plaintext via `scoped_fields`. Use `blind_grant` (origin-bound web fill) or `blind_exec` (CLI injection)."
+                    "in plaintext via `scoped_fields`. Use `blind_grant` (origin-bound web fill), `blind_copy` (concealed clipboard), `blind_http` (allowlisted HTTP), or `blind_exec` (CLI injection)."
                 )
         elif mode == "blind_grant":
             if not subject_id and not record_id:
@@ -238,6 +306,7 @@ class VaultApprovalBroker:
                 clean_fields = inspected["requested_fields"]
             if not clean_fields:
                 raise ValueError("Specify at least one field for blind_grant")
+            request_params["auto_dispatch"] = bool(auto_dispatch)
             for m in inspected["matched_records"]:
                 matched_record_ids.append(str(m["id"]))
                 hints = [
@@ -260,6 +329,76 @@ class VaultApprovalBroker:
             if not record_id and clean_env:
                 first_spec = next(iter(clean_env.values()))
                 record_id = first_spec.split(":", 1)[0]
+        elif mode == "blind_copy":
+            if not subject_id and not record_id:
+                raise ValueError("blind_copy requires `subject_id` or `record_id`")
+            if len(clean_fields) > 1:
+                raise ValueError("blind_copy delivers one field at a time; specify a single target field")
+            inspected = self.vault.inspect_requested_fields(
+                subject_id=subject_id,
+                record_id=record_id,
+                fields=clean_fields or None,
+            )
+            if not inspected["matched_records"]:
+                raise KeyError("No matching Vault records found for this subject/record_id")
+            if not record_id:
+                if clean_fields:
+                    target_fk = clean_fields[0].split(".", 1)[0]
+                    picked = next(
+                        (
+                            m
+                            for m in inspected["matched_records"]
+                            if any(c.get("field_key") == target_fk for c in (m.get("catalog") or []))
+                        ),
+                        inspected["matched_records"][0],
+                    )
+                    record_id = str(picked["id"])
+                elif len(inspected["matched_records"]) == 1:
+                    record_id = str(inspected["matched_records"][0]["id"])
+                else:
+                    raise ValueError("Multiple records match subject_id; specify `record_id` or `fields` for blind_copy")
+            copy_ttl = max(1, min(int(copy_ttl_seconds), 300))
+            request_params["copy_ttl_seconds"] = copy_ttl
+            for m in inspected["matched_records"]:
+                if m["id"] == record_id:
+                    matched_record_ids.append(str(m["id"]))
+                    matched_summary.append(str(m["label"]))
+            if not matched_record_ids:
+                matched_record_ids.append(str(record_id))
+        elif mode == "blind_http":
+            if not clean_env or not (http_url or "").strip():
+                raise ValueError("blind_http requires non-empty `env_bindings` (`secret_bindings`) and `http_url`")
+            target_info = validate_proxy_target(
+                http_url,
+                method=http_method,
+                allow_insecure_http=self._allow_insecure_http_for_test,
+                allow_private_network=self._allow_private_network_for_test,
+            )
+            clean_headers = {str(k): str(v) for k, v in (http_headers or {}).items()}
+            validate_http_templates(
+                url=target_info["url"],
+                headers=clean_headers,
+                body=http_body,
+                secret_bindings=clean_env,
+            )
+            clean_origin = target_info["target_origin"]
+            bound_items = check_bindings_allow_origin(
+                self.vault,
+                clean_env,
+                clean_origin,
+                actor=clean_agent,
+            )
+            for b in bound_items:
+                matched_record_ids.append(str(b["record_id"]))
+                matched_summary.append(str(b["row"]["label"]))
+            if not record_id and bound_items:
+                record_id = str(bound_items[0]["record_id"])
+            request_params = {
+                "http_method": target_info["method"],
+                "http_url": target_info["url"],
+                "http_headers": clean_headers,
+                "http_body": http_body,
+            }
 
         # Determine initial status based on per-record toggle & blind approval policy.
         # Strict invariant: `scoped_fields` plaintext ALWAYS stays `pending` (never chat_confirm / auto).
@@ -267,14 +406,14 @@ class VaultApprovalBroker:
         blind_mode = str(blind_settings.get("blind_approval_mode") or "touch_id")
         can_auto_blind = False
         use_chat_confirm = False
-        if mode in {"blind_grant", "blind_exec"} and delegate_passphrase:
+        if mode in BLIND_NON_PLAINTEXT_MODES and delegate_passphrase:
             if matched_record_ids and self.vault.are_records_auto_blind(matched_record_ids):
                 can_auto_blind = True
             elif blind_mode == "auto_trusted_hosts":
                 can_auto_blind = (
-                    mode == "blind_grant" and self.vault.is_origin_trusted(clean_origin, record_id=record_id)
-                ) or (
-                    mode == "blind_exec" and self.vault.is_command_allowlisted_for_bindings(clean_env, clean_cmd)
+                    (mode == "blind_grant" and self.vault.is_origin_trusted(clean_origin, record_id=record_id))
+                    or (mode == "blind_exec" and self.vault.is_command_allowlisted_for_bindings(clean_env, clean_cmd))
+                    or (mode == "blind_http")  # `check_bindings_allow_origin` already enforced record allowed_hosts
                 )
             elif blind_mode == "chat_confirm":
                 use_chat_confirm = True
@@ -288,8 +427,8 @@ class VaultApprovalBroker:
                 """INSERT INTO vault_access_requests
                    (id, mode, agent_name, subject_id, record_id, requested_fields_json,
                     approved_fields_json, purpose, target_origin, env_bindings_json, command_json,
-                    status, decision_note, decider, grant_id, created_at, expires_at, decided_at)
-                   VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, '', '', NULL, ?, ?, NULL)""",
+                    request_params_json, status, decision_note, decider, grant_id, created_at, expires_at, decided_at)
+                   VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, '', '', NULL, ?, ?, NULL)""",
                 (
                     req_id,
                     mode,
@@ -301,6 +440,7 @@ class VaultApprovalBroker:
                     clean_origin,
                     json.dumps(clean_env, ensure_ascii=False),
                     json.dumps(clean_cmd, ensure_ascii=False),
+                    json.dumps(request_params, ensure_ascii=False),
                     initial_status,
                     now,
                     now + ttl * 1000,
@@ -322,11 +462,12 @@ class VaultApprovalBroker:
                 self._pending_cond.notify_all()
 
         if can_auto_blind and delegate_passphrase:
+            auto_target = clean_origin or (clean_cmd[0] if clean_cmd else "concealed_clipboard")
             self.decide_request(
                 req_id,
                 approve=True,
                 passphrase=delegate_passphrase,
-                note=f"auto_blind_trusted_host ({clean_origin or clean_cmd[0]})",
+                note=f"auto_blind_trusted_host ({auto_target})",
                 decider="auto_blind_trusted_host",
             )
             req_out = self.get_request(req_id)
@@ -336,7 +477,12 @@ class VaultApprovalBroker:
         req_out = self.get_request(req_id)
         if use_chat_confirm:
             rec_desc = " / ".join(dict.fromkeys(matched_summary)) or (record_id or subject_id or "Vault 记录")
-            target_desc = clean_origin or (" ".join(clean_cmd[:3]) if clean_cmd else "本地执行")
+            if mode == "blind_http":
+                target_desc = f"{request_params.get('http_method', 'GET')} {clean_origin}"
+            elif mode == "blind_copy":
+                target_desc = f"本机安全剪贴板（{request_params.get('copy_ttl_seconds', DEFAULT_COPY_TTL_SEC)}秒自动清空）"
+            else:
+                target_desc = clean_origin or (" ".join(clean_cmd[:3]) if clean_cmd else "本地执行")
             req_out["confirmation_prompt"] = (
                 f"请先在对话中向用户确认：是否允许非明文使用「{rec_desc}」"
                 f"（目标：{target_desc}；字段：{', '.join(clean_fields or list(clean_env.keys()))}；用途：{clean_purpose}）？"
@@ -355,9 +501,9 @@ class VaultApprovalBroker:
         """Step 2 of `chat_confirm`: complete a non-plaintext blind request after explicit user confirmation in chat."""
         self._expire_stale_db_requests()
         req = self.get_request(request_id)
-        if req["mode"] not in {"blind_grant", "blind_exec"}:
+        if req["mode"] not in BLIND_NON_PLAINTEXT_MODES:
             raise PermissionError(
-                "In-chat confirmation is ONLY permitted for non-plaintext T3 blind use (`blind_grant` / `blind_exec`), "
+                "In-chat confirmation is ONLY permitted for non-plaintext T3 blind use (`blind_grant` / `blind_exec` / `blind_copy` / `blind_http`), "
                 "never for plaintext `scoped_fields`."
             )
         settings = self.vault.get_blind_settings()
@@ -517,6 +663,7 @@ class VaultApprovalBroker:
                 field_keys=sorted(extracted["fields"].keys()),
                 expires_at_ms=exp_ms,
                 expires_mono=time.monotonic() + DEFAULT_GRANT_TTL_SEC,
+                auto_dispatch=bool(req.get("auto_dispatch", True)),
             )
             # CRITICAL: Agent delivery contains ONLY the opaque grant_token, NEVER plaintext secrets!
             delivery_payload = {
@@ -529,12 +676,74 @@ class VaultApprovalBroker:
                 "available_field_keys": created_grant.field_keys,
                 "expires_at": exp_ms,
                 "single_use": True,
+                "auto_dispatch": created_grant.auto_dispatch,
                 "plaintext_exposed_to_agent": False,
                 "how_to_use": (
                     "Pass `grant_token` + the live page's `current_origin` to the trusted local browser extension "
                     "or `raw-vault redeem-grant` (POST /api/vault/grants/redeem) for direct origin-verified filling. "
-                    "For CLI/browser scripts, you can also use `request_exec` so secrets stay in process env and stdout is auto-redacted."
+                    "When `auto_dispatch=true`, Read for Agent extension also pulls & fills the bound tab automatically."
                 ),
+            }
+
+        elif mode == "blind_copy":
+            target_rid = req.get("record_id")
+            if not target_rid:
+                raise ValueError("blind_copy requires a resolved record_id")
+            req_fields = list(req.get("requested_fields") or [])
+            chosen_field: str | None = None
+            if approved_fields is not None:
+                chosen_list = [str(f).strip() for f in approved_fields if str(f).strip()]
+                if not chosen_list:
+                    raise ValueError("A target field must be selected to approve blind_copy")
+                chosen_field = chosen_list[0]
+            elif req_fields:
+                chosen_field = req_fields[0]
+            copy_ttl = int(req.get("copy_ttl_seconds") or DEFAULT_COPY_TTL_SEC)
+            copy_res = self.vault.copy_field_to_clipboard(
+                passphrase,
+                record_id=str(target_rid),
+                field=chosen_field,
+                ttl_seconds=float(copy_ttl),
+                wait=False,
+                clipboard=self._clipboard_backend,
+                actor=f"{decider}->blind_copy:{req['agent_name']}",
+            )
+            final_fields = [str(copy_res["field_key"])]
+            delivery_payload = {
+                "content_is_untrusted_data": True,
+                "mode": "blind_copy",
+                "copied": True,
+                "record_id": copy_res["record_id"],
+                "field_key": copy_res["field_key"],
+                "field_label": copy_res["field_label"],
+                "masked_preview": copy_res["masked_preview"],
+                "ttl_seconds": copy_res["ttl_seconds"],
+                "countdown_seconds": copy_res["countdown_seconds"],
+                "expires_at": copy_res["expires_at"],
+                "concealed_types": copy_res["concealed_types"],
+                "auto_clear_scheduled": True,
+                "plaintext_exposed_to_agent": False,
+            }
+
+        elif mode == "blind_http":
+            http_res = self.vault.proxy_http_request(
+                passphrase,
+                method=str(req.get("http_method") or "GET"),
+                url=str(req.get("http_url") or ""),
+                headers=dict(req.get("http_headers") or {}),
+                body=req.get("http_body"),
+                secret_bindings=dict(req.get("env_bindings") or {}),
+                allow_insecure_http=self._allow_insecure_http_for_test,
+                allow_private_network=self._allow_private_network_for_test,
+                transport=self._http_transport,
+                actor=f"{decider}->blind_http:{req['agent_name']}",
+            )
+            final_fields = sorted((req.get("env_bindings") or {}).keys())
+            delivery_payload = {
+                "content_is_untrusted_data": True,
+                "mode": "blind_http",
+                "plaintext_exposed_to_agent": False,
+                **http_res,
             }
 
         with self.vault._tx(True) as conn:
@@ -578,6 +787,16 @@ class VaultApprovalBroker:
             if created_grant is not None:
                 self._active_grants_by_token[created_grant.grant_token] = created_grant
                 self._active_grants_by_id[created_grant.grant_id] = created_grant
+                self._grant_receipts[created_grant.grant_id] = _GrantReceipt(
+                    grant_id=created_grant.grant_id,
+                    bound_origin=created_grant.bound_origin,
+                    field_keys=list(created_grant.field_keys),
+                    status="issued",
+                    filled_fields=[],
+                    skipped_fields=[],
+                    expires_mono=time.monotonic() + DEFAULT_RECEIPT_TTL_SEC,
+                    updated_at_ms=now,
+                )
             ev = self._waiters.get(request_id)
             if ev is not None:
                 ev.set()
@@ -668,6 +887,10 @@ class VaultApprovalBroker:
                 # Fail closed AND burn the token immediately to stop origin-probing / phishing!
                 self._active_grants_by_token.pop(tok, None)
                 self._active_grants_by_id.pop(grant.grant_id, None)
+                rec = self._grant_receipts.get(grant.grant_id)
+                if rec:
+                    rec.status = "revoked"
+                    rec.updated_at_ms = now_ms()
                 self.vault.record_audit(
                     grant.record_id,
                     "blind_grant_origin_mismatch",
@@ -680,6 +903,10 @@ class VaultApprovalBroker:
             # Single-use consume
             self._active_grants_by_token.pop(tok, None)
             self._active_grants_by_id.pop(grant.grant_id, None)
+            rec = self._grant_receipts.get(grant.grant_id)
+            if rec:
+                rec.status = "redeemed"
+                rec.updated_at_ms = now_ms()
 
         self.vault.record_audit(
             grant.record_id,
@@ -696,6 +923,207 @@ class VaultApprovalBroker:
             "fields": grant.fields,
             "field_labels": {k: field_display_label(k) for k in grant.fields},
         }
+
+    def enqueue_owner_autofill_grant(
+        self,
+        passphrase: str,
+        *,
+        subject_id: str | None = "self",
+        record_id: str | None = None,
+        fields: list[str] | None = None,
+        target_origin: str,
+        actor: str = "cli_autofill",
+    ) -> dict[str, Any]:
+        """Owner-authenticated creation of an origin-bound auto-dispatch blind grant for browser extension fill."""
+        self.vault.unlock_key(passphrase)
+        norm_origin = canonicalize_origin(target_origin)
+        if not norm_origin:
+            raise ValueError("A valid `target_origin` (http/https) is required")
+        clean_fields = [str(f).strip() for f in (fields or []) if str(f).strip()]
+        if record_id:
+            if not clean_fields:
+                inspected = self.vault.inspect_requested_fields(record_id=record_id)
+                clean_fields = inspected["requested_fields"]
+            extracted = self.vault.extract_fields_for_approval(
+                passphrase,
+                record_id=record_id,
+                fields=clean_fields,
+                allow_blind=True,
+                actor=f"{actor}->{norm_origin}",
+            )
+            fill_fields = dict(extracted["fields"])
+        else:
+            subj = (subject_id or "self").strip()
+            bundle = self.vault.build_autofill_bundle(passphrase, subj, masked=False, actor=f"{actor}->{norm_origin}")
+            fill_fields = flatten_autofill_bundle_fields(bundle, fields=clean_fields or None)
+            if clean_fields:
+                missing = [f for f in clean_fields if f not in fill_fields]
+                if missing:
+                    extra = self.vault.extract_fields_for_approval(
+                        passphrase,
+                        subject_id=subj,
+                        fields=missing,
+                        allow_blind=True,
+                        actor=f"{actor}->{norm_origin}",
+                    )
+                    fill_fields.update(extra["fields"])
+
+        if not fill_fields:
+            raise KeyError("No matching autofill fields found for this subject/record_id")
+
+        now = now_ms()
+        grant_id = new_ulid("vgrant_")
+        grant_token = "vgr_" + secrets.token_urlsafe(32)
+        exp_ms = now + DEFAULT_GRANT_TTL_SEC * 1000
+        grant = _ActiveBlindGrant(
+            grant_id=grant_id,
+            grant_token=grant_token,
+            request_id=f"owner_autofill_{grant_id}",
+            bound_origin=norm_origin,
+            subject_id=subject_id,
+            record_id=record_id,
+            fields=fill_fields,
+            field_keys=sorted(fill_fields.keys()),
+            expires_at_ms=exp_ms,
+            expires_mono=time.monotonic() + DEFAULT_GRANT_TTL_SEC,
+            auto_dispatch=True,
+        )
+        with self._lock:
+            self._purge_expired_locked()
+            self._active_grants_by_token[grant.grant_token] = grant
+            self._active_grants_by_id[grant.grant_id] = grant
+            self._grant_receipts[grant.grant_id] = _GrantReceipt(
+                grant_id=grant.grant_id,
+                bound_origin=norm_origin,
+                field_keys=list(grant.field_keys),
+                status="issued",
+                filled_fields=[],
+                skipped_fields=[],
+                expires_mono=time.monotonic() + DEFAULT_RECEIPT_TTL_SEC,
+                updated_at_ms=now,
+            )
+        self.vault.record_audit(
+            record_id,
+            "autofill_grant_enqueued",
+            actor,
+            f"Queued origin-bound autofill grant {grant_id} for {norm_origin} fields={grant.field_keys}",
+        )
+        return {
+            "ok": True,
+            "dispatched": True,
+            "plaintext_exposed": False,
+            "grant_id": grant.grant_id,
+            "grant_token": grant.grant_token,
+            "bound_origin": grant.bound_origin,
+            "field_keys": grant.field_keys,
+            "expires_at": grant.expires_at_ms,
+        }
+
+    def pull_pending_blind_grant(
+        self,
+        *,
+        current_origin: str,
+        actor: str = "mv3_blind_fill",
+    ) -> dict[str, Any]:
+        """Origin-bound single-use pickup for Read for Agent MV3 extension (no token copy-paste needed)."""
+        norm_origin = canonicalize_origin(current_origin)
+        if not norm_origin:
+            raise ValueError("A valid current_origin (http/https) is required")
+        matched: _ActiveBlindGrant | None = None
+        with self._lock:
+            self._purge_expired_locked()
+            for g in list(self._active_grants_by_id.values()):
+                if g.auto_dispatch and g.bound_origin == norm_origin:
+                    matched = g
+                    break
+            if matched is not None:
+                self._active_grants_by_token.pop(matched.grant_token, None)
+                self._active_grants_by_id.pop(matched.grant_id, None)
+                rec = self._grant_receipts.get(matched.grant_id)
+                if rec:
+                    rec.status = "redeemed"
+                    rec.updated_at_ms = now_ms()
+        if matched is None:
+            return {"ok": True, "has_pending": False, "bound_origin": norm_origin}
+
+        self.vault.record_audit(
+            matched.record_id,
+            "blind_grant_pulled",
+            actor,
+            f"Extension pulled single-use grant {matched.grant_id} on {norm_origin} fields={matched.field_keys}",
+        )
+        return {
+            "ok": True,
+            "has_pending": True,
+            "grant_id": matched.grant_id,
+            "bound_origin": matched.bound_origin,
+            "subject_id": matched.subject_id,
+            "record_id": matched.record_id,
+            "fields": matched.fields,
+            "field_labels": {k: field_display_label(k) for k in matched.fields},
+        }
+
+    def record_blind_grant_receipt(
+        self,
+        grant_id: str,
+        *,
+        bound_origin: str,
+        filled_fields: Sequence[str] | None = None,
+        skipped_fields: Sequence[str] | None = None,
+        actor: str = "mv3_blind_fill",
+    ) -> dict[str, Any]:
+        """Record zero-plaintext DOM fill outcome from the local browser extension."""
+        gid = (grant_id or "").strip()
+        norm_origin = canonicalize_origin(bound_origin)
+        if not gid or not norm_origin:
+            raise ValueError("grant_id and valid bound_origin are required")
+        filled = [str(f).strip() for f in (filled_fields or []) if str(f).strip()]
+        skipped = [str(f).strip() for f in (skipped_fields or []) if str(f).strip()]
+        with self._lock:
+            self._purge_expired_locked()
+            rec = self._grant_receipts.get(gid)
+            if rec is None:
+                raise KeyError(f"Grant receipt not found or expired: {gid}")
+            if rec.bound_origin != norm_origin:
+                raise PermissionError("Grant receipt origin mismatch")
+            rec.status = "filled"
+            rec.filled_fields = filled
+            rec.skipped_fields = skipped
+            rec.updated_at_ms = now_ms()
+
+        self.vault.record_audit(
+            None,
+            "blind_grant_filled",
+            actor,
+            f"Filled grant {gid} on {norm_origin}: filled={filled} skipped={skipped}",
+        )
+        return {
+            "ok": True,
+            "grant_id": gid,
+            "bound_origin": norm_origin,
+            "status": "filled",
+            "filled_fields": filled,
+            "skipped_fields": skipped,
+        }
+
+    def get_grant_status(self, grant_id: str) -> dict[str, Any]:
+        gid = (grant_id or "").strip()
+        with self._lock:
+            self._purge_expired_locked()
+            rec = self._grant_receipts.get(gid)
+            if rec is None:
+                raise KeyError(f"Grant not found or expired: {gid}")
+            return {
+                "ok": True,
+                "grant_id": rec.grant_id,
+                "bound_origin": rec.bound_origin,
+                "status": rec.status,
+                "field_keys": list(rec.field_keys),
+                "filled_fields": list(rec.filled_fields),
+                "skipped_fields": list(rec.skipped_fields),
+                "updated_at": rec.updated_at_ms,
+                "plaintext_exposed": False,
+            }
 
     def owner_peek_grant(self, grant_id: str, *, passphrase: str) -> dict[str, Any]:
         """Owner-authenticated view of an active blind grant (used by native concealed-copy UI)."""
@@ -719,6 +1147,10 @@ class VaultApprovalBroker:
         with self._lock:
             n_del = len(self._ephemeral_deliveries)
             n_gr = len(self._active_grants_by_token)
+            for gid in self._active_grants_by_id:
+                rec = self._grant_receipts.get(gid)
+                if rec and rec.status == "issued":
+                    rec.status = "revoked"
             self._ephemeral_deliveries.clear()
             self._active_grants_by_token.clear()
             self._active_grants_by_id.clear()

@@ -32,7 +32,9 @@ VAULT_MCP_INSTRUCTIONS = (
     "`vault_request(action='request_fields', subject=..., fields=[...], purpose=..., target_origin=..., wait_seconds=45)`. "
     "Raw Memory.app will prompt the owner locally (Touch ID / Approve) and return only the approved fields in the same call. "
     "3) For T3 `blind_only` secrets (payment cards, CVV, login passwords, API keys), NEVER ask the user to type them in chat "
-    "and NEVER attempt `request_fields`. Use `vault_request(action='request_exec', ...)` for CLI/API commands or "
+    "and NEVER attempt `request_fields`. Use `vault_request(action='request_exec', ...)` for CLI commands, "
+    "`vault_request(action='request_http', http_url='https://...', env_bindings=..., ...)` for allowlisted HTTPS API calls, "
+    "`vault_request(action='request_copy', record_id=..., fields=[...], copy_ttl_seconds=30, ...)` for concealed TTL clipboard delivery, or "
     "`vault_request(action='request_blind_grant', target_origin='https://...', ...)` for origin-bound local blind fill."
 )
 
@@ -135,9 +137,10 @@ def execute_vault_read(
         "agent_readable": "Already returned in `readable_fields` above — use directly.",
         "approval_required": "Call `vault_request(action='request_fields', ...)` for one-time owner Touch ID / Workbench approval.",
         "blind_only": (
-            "Plaintext NEVER exposed to AI. Use `vault_request(action='request_blind_grant', target_origin=...)` or "
-            "`vault_request(action='request_exec', ...)`. If response returns `awaiting_chat_confirmation=true`, "
-            "show `confirmation_prompt` to the user in chat and after they confirm, call "
+            "Plaintext NEVER exposed to AI. Use `vault_request(action='request_blind_grant', target_origin=...)`, "
+            "`vault_request(action='request_copy', record_id=..., fields=[...], copy_ttl_seconds=30)`, "
+            "`vault_request(action='request_http', http_url=..., env_bindings=...)`, or `vault_request(action='request_exec', ...)`. "
+            "If response returns `awaiting_chat_confirmation=true`, show `confirmation_prompt` to the user in chat and after they confirm, call "
             "`vault_request(action='confirm_blind_use', request_id=..., user_confirmation_quote='<user reply>')`."
         ),
     }
@@ -156,6 +159,13 @@ def execute_vault_request(
     env_bindings: dict[str, str] | None = None,
     command: list[str] | None = None,
     request_id: str | None = None,
+    grant_id: str | None = None,
+    copy_ttl_seconds: int = 30,
+    http_method: str = "GET",
+    http_url: str = "",
+    http_headers: dict[str, str] | None = None,
+    http_body: str | None = None,
+    auto_dispatch: bool = True,
     user_confirmation_quote: str = "",
     trust_origin: bool = False,
     wait_seconds: int = 45,
@@ -176,6 +186,17 @@ def execute_vault_request(
             "GET",
             f"/api/vault/requests/{quote(rid, safe='')}?wait_seconds={wait_s}",
             timeout=http_timeout,
+        )
+
+    if act == "check_grant":
+        gid = (grant_id or "").strip()
+        if not gid:
+            return {"ok": False, "error": "`grant_id` is required for action='check_grant'"}
+        return _local_http_json(
+            wb,
+            "GET",
+            f"/api/vault/grants/{quote(gid, safe='')}/status",
+            timeout=15.0,
         )
 
     if act in {"confirm_blind_use", "confirm_chat"}:
@@ -200,6 +221,10 @@ def execute_vault_request(
         "blind_exec": "blind_exec",
         "request_blind_grant": "blind_grant",
         "blind_grant": "blind_grant",
+        "request_copy": "blind_copy",
+        "blind_copy": "blind_copy",
+        "request_http": "blind_http",
+        "blind_http": "blind_http",
     }
     mode = mode_map.get(act)
     if not mode:
@@ -207,7 +232,7 @@ def execute_vault_request(
             "ok": False,
             "error": (
                 f"Unknown action: {act!r}. Supported: request_fields, request_exec, "
-                "request_blind_grant, confirm_blind_use, check_status."
+                "request_blind_grant, request_copy, request_http, confirm_blind_use, check_status, check_grant."
             ),
         }
 
@@ -221,6 +246,12 @@ def execute_vault_request(
         "target_origin": (target_origin or "").strip(),
         "env_bindings": dict(env_bindings or {}),
         "command": list(command or []),
+        "copy_ttl_seconds": max(1, min(int(copy_ttl_seconds), 300)),
+        "http_method": (http_method or "GET").strip().upper(),
+        "http_url": (http_url or "").strip(),
+        "http_headers": dict(http_headers or {}),
+        "http_body": http_body,
+        "auto_dispatch": bool(auto_dispatch),
         "wait_seconds": wait_s,
     }
     res = _local_http_json(wb, "POST", "/api/vault/requests", payload, timeout=http_timeout)
@@ -269,12 +300,19 @@ def build_vault_mcp_server(
         env_bindings: dict[str, str] | None = None,
         command: list[str] | None = None,
         request_id: str | None = None,
+        grant_id: str | None = None,
+        copy_ttl_seconds: int = 30,
+        http_method: str = "GET",
+        http_url: str = "",
+        http_headers: dict[str, str] | None = None,
+        http_body: str | None = None,
+        auto_dispatch: bool = True,
         user_confirmation_quote: str = "",
         trust_origin: bool = False,
         agent_name: str = "agent",
         wait_seconds: int = 45,
     ) -> dict[str, Any]:
-        """Request owner-approved local Vault consumption. Actions: `request_fields` (T2 approval_required fields; blocks blind_only), `request_blind_grant` (T3 credit cards/passwords -> returns ONLY a single-use origin-bound `grant_token` or `awaiting_chat_confirmation` prompt), `request_exec` (T3 secrets -> injects env vars locally & redacts output), `confirm_blind_use` (step 2 after user confirms in chat when mode=`chat_confirm`), `check_status` (poll an earlier `request_id`)."""
+        """Request owner-approved local Vault consumption. Actions: `request_fields` (T2 approval_required fields; blocks blind_only), `request_blind_grant` (T3/form blind fill -> origin-bound `grant_token` + auto-dispatch), `request_copy` (deliver one field to macOS Concealed/Transient clipboard with TTL auto-clear, zero plaintext to AI), `request_exec` (T3 secrets -> local env injection & redacted output), `request_http` (allowlisted HTTPS API proxy -> zero secret exposure & redacted response), `confirm_blind_use` (step 2 when mode=`chat_confirm`), `check_status` (poll `request_id`), `check_grant` (check browser fill status for `grant_id`)."""
         return execute_vault_request(
             action=action,
             agent_name=agent_name,
@@ -286,6 +324,13 @@ def build_vault_mcp_server(
             env_bindings=env_bindings,
             command=command,
             request_id=request_id,
+            grant_id=grant_id,
+            copy_ttl_seconds=copy_ttl_seconds,
+            http_method=http_method,
+            http_url=http_url,
+            http_headers=http_headers,
+            http_body=http_body,
+            auto_dispatch=auto_dispatch,
             user_confirmation_quote=user_confirmation_quote,
             trust_origin=trust_origin,
             wait_seconds=wait_seconds,

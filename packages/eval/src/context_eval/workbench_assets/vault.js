@@ -119,8 +119,12 @@ function _renderPendingRequestsCard(v) {
   if (!reqs.length) return "";
   const isNative = typeof hasNativeActionBridge === "function" && hasNativeActionBridge();
   const cards = reqs.map(req => {
-    const isBlind = req.mode === "blind_grant" || req.mode === "blind_exec";
-    const modeLabel = isBlind ? "隐私凭据非明文使用" : "隐私字段单次确认";
+    const isBlind = req.mode === "blind_grant" || req.mode === "blind_exec" || req.mode === "blind_copy" || req.mode === "blind_http";
+    const modeLabel = req.mode === "blind_http"
+      ? "受控 HTTP 白名单代理"
+      : (req.mode === "blind_copy"
+        ? "限时安全剪贴板"
+        : (isBlind ? "隐私凭据非明文使用" : "隐私字段单次确认"));
     const modeCls = isBlind ? "bad" : "amber";
     const labelsMap = req.requested_field_labels || {};
     const fieldsHtml = (req.requested_fields || []).length
@@ -134,7 +138,11 @@ function _renderPendingRequestsCard(v) {
       : "";
     const cmdHtml = req.mode === "blind_exec" && (req.command || []).length
       ? `<div style="margin-top:6px;font-size:12px;">命令：<code>${esc((req.command || []).join(" "))}</code></div>`
-      : "";
+      : (req.mode === "blind_http" && req.http_url
+        ? `<div style="margin-top:6px;font-size:12px;">HTTP 请求：<code>${esc((req.http_method || "GET") + " " + req.http_url)}</code></div>`
+        : (req.mode === "blind_copy"
+          ? `<div style="margin-top:6px;font-size:12px;color:var(--muted);">交付方式：写入 macOS 防采集剪贴板（${esc(String(req.copy_ttl_seconds || 30))} 秒自动清空）</div>`
+          : ""));
     const originHtml = req.target_origin
       ? `<span class="chip mono accent">${esc(req.target_origin)}</span>`
       : "";
@@ -279,8 +287,9 @@ function renderVault() {
     }).join("");
 
     const isSecretRec = SECRET_KINDS.has(r.kind);
+    const hostBadges = (r.allowed_hosts || []).map(h => `<span class="chip mono accent" style="margin-top:6px;">${esc(h)}</span>`).join("");
     const catalogChips = isSecretRec
-      ? `<span class="chip ${r.auto_blind ? "ok" : "bad"}" style="margin-top:6px;">${r.auto_blind ? "允许直接非明文使用（不暴露明文）" : "隐私加密 · 使用时需你确认"}</span>`
+      ? `<span class="chip ${r.auto_blind ? "ok" : "bad"}" style="margin-top:6px;">${r.auto_blind ? "允许直接非明文使用（不暴露明文）" : "隐私加密 · 使用时需你确认"}</span>${hostBadges}`
       : (r.field_catalog || []).map(fc => {
           const direct = fc.tier === "agent_readable";
           const nextTier = direct ? "approval_required" : "agent_readable";
@@ -554,6 +563,21 @@ let _vaultAutofillSeq = 0;
 
 function copyFieldIdx(idx, btn) {
   const val = _COPY_BUF[idx] ?? "";
+  if (typeof hasNativeActionBridge === "function" && hasNativeActionBridge()) {
+    callNativeAction("vaultCopyConcealed", { value: String(val), ttlSeconds: 30 }, 4000)
+      .then(res => {
+        if (res && res.ok) {
+          const prev = btn.textContent;
+          btn.textContent = "已安全复制";
+          setTimeout(() => { btn.textContent = prev; }, 1200);
+          showToast(STATE.vaultMasked ? "已安全复制脱敏值（防采集 · 30s 清空）" : "已安全复制明文（防采集 · 30s 自动清空）");
+          return;
+        }
+        throw new Error(res?.error || "native copy failed");
+      })
+      .catch(() => showToast("安全剪贴板写入失败"));
+    return;
+  }
   navigator.clipboard.writeText(val).then(() => {
     const prev = btn.textContent;
     btn.textContent = "已复制";

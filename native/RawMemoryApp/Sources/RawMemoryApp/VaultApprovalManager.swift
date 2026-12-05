@@ -15,17 +15,22 @@ struct VaultPendingRequest: Identifiable, Equatable, Sendable {
     let purpose: String
     let targetOrigin: String
     let command: [String]
+    let copyTtlSeconds: Int
+    let httpMethod: String
+    let httpUrl: String
     let createdAt: Int64
     let expiresAt: Int64
 
     var isBlindMode: Bool {
-        mode == "blind_grant" || mode == "blind_exec"
+        mode == "blind_grant" || mode == "blind_exec" || mode == "blind_copy" || mode == "blind_http"
     }
 
     var modeBadgeTitle: String {
         switch mode {
         case "blind_grant": return "T3 · 高敏盲填令牌（明文永不给 AI）"
         case "blind_exec": return "T3 · 盲注入执行命令（输出脱敏）"
+        case "blind_copy": return "T3 · 限时安全剪贴板交付（防采集 · 自动清空）"
+        case "blind_http": return "T3 · 受控 HTTP 白名单代理（零密钥暴露）"
         default: return "T2 · 单次审批放行字段"
         }
     }
@@ -92,6 +97,7 @@ enum VaultKeychainHelper {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
             kSecValueData as String: data,
         ]
         return SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess
@@ -115,6 +121,7 @@ enum VaultKeychainHelper {
             kSecAttrService as String: blindDelegateService,
             kSecAttrAccount as String: account,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
             kSecValueData as String: data,
         ]
         let ok = SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess
@@ -160,17 +167,35 @@ enum VaultKeychainHelper {
 
     static func retrieveWithBiometrics(account: String, reason: String) async -> (passphrase: String?, error: String?) {
         let ctx = LAContext()
+        ctx.touchIDAuthenticationAllowableReuseDuration = 0
         var authErr: NSError?
         guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authErr) else {
             return (nil, authErr?.localizedDescription ?? "本机未启用 Touch ID 或系统密码验证")
         }
-        let passed: Bool = await withCheckedContinuation { cont in
-            ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in
-                cont.resume(returning: ok)
+        let evalResult: (Bool, String?) = await withCheckedContinuation { cont in
+            ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, err in
+                if ok && err == nil {
+                    cont.resume(returning: (true, nil))
+                } else if let laErr = err as? LAError {
+                    let msg: String
+                    switch laErr.code {
+                    case .userCancel, .appCancel, .systemCancel:
+                        msg = "已取消生物识别验证"
+                    case .biometryLockout:
+                        msg = "Touch ID 已被系统锁定，请先输入设备密码解锁"
+                    case .authenticationFailed:
+                        msg = "Touch ID / 身份验证未通过"
+                    default:
+                        msg = laErr.localizedDescription
+                    }
+                    cont.resume(returning: (false, msg))
+                } else {
+                    cont.resume(returning: (false, err?.localizedDescription ?? "生物识别验证失败"))
+                }
             }
         }
-        guard passed else {
-            return (nil, "已取消生物识别验证")
+        guard evalResult.0 else {
+            return (nil, evalResult.1 ?? "已取消生物识别验证")
         }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -281,6 +306,11 @@ final class VaultApprovalCoordinator: ObservableObject {
         let ok = VaultKeychainHelper.savePassphrase(passphrase, account: keychainAccount)
         hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
         return ok
+    }
+
+    func clearStoredKeychainPassphrase() {
+        VaultKeychainHelper.deletePassphrase(account: keychainAccount)
+        hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
     }
 
     /// Silently arms RAM-only T3 non-plaintext blind delegation if the owner previously opted in.
@@ -607,6 +637,9 @@ final class VaultApprovalCoordinator: ObservableObject {
                     purpose: row["purpose"] as? String ?? "",
                     targetOrigin: row["target_origin"] as? String ?? "",
                     command: row["command"] as? [String] ?? [],
+                    copyTtlSeconds: (row["copy_ttl_seconds"] as? NSNumber)?.intValue ?? 30,
+                    httpMethod: row["http_method"] as? String ?? "",
+                    httpUrl: row["http_url"] as? String ?? "",
                     createdAt: (row["created_at"] as? NSNumber)?.int64Value ?? 0,
                     expiresAt: (row["expires_at"] as? NSNumber)?.int64Value ?? 0
                 )
@@ -809,6 +842,21 @@ private struct VaultApprovalPanelView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
             }
+        } else if req.mode == "blind_http" && !req.httpUrl.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("受控 HTTP 白名单请求（响应自动脱敏）")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text("\(req.httpMethod.isEmpty ? "GET" : req.httpMethod) \(req.httpUrl)")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+            }
+        } else if req.mode == "blind_copy" {
+            Text("批准后将仅写入本机防采集剪贴板（\(req.copyTtlSeconds) 秒自动清空，明文永不给 AI）")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
         }
 
         VStack(alignment: .leading, spacing: 8) {

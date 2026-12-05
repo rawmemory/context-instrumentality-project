@@ -37,8 +37,10 @@ description: Recall personal cross-channel context (decisions, episodes, durable
    - 本机 `Raw Memory.app` 会弹出原生审批窗（支持 Touch ID 解锁并勾选字段），批准后在同一轮工具调用内直接返回本次放行字段。
 3. **T3 `blind_only` 高敏凭据（信用卡号/CVV、登录密码、API Key）**：
    - **严禁要求用户在聊天框输入 Vault 主密码、卡号或密码**，也不要用 `request_fields` 索取明文（服务端会硬拒绝）。
-   - 网页结账/登录：调用 `vault_request(action="request_blind_grant", record_id=..., fields=[...], target_origin="https://...", purpose=...)`，批准后仅获得绑定该域名的单次不透明 `grant_token`（明文永不进入对话上下文），交由本机受信任浏览器扩展/执行器或 `Raw Memory.app` 安全防录屏复制完成填表。
-   - 命令行/API 密钥/本地浏览器自动化脚本：调用 `vault_request(action="request_exec", env_bindings={...}, command=[...], purpose=...)`，由本地引擎在内存中注入环境变量执行并自动脱敏输出（卡号空格/连字符格式与 URL 编码均自动擦除）。
+   - 网页结账/登录/表单填表：调用 `vault_request(action="request_blind_grant", record_id=..., fields=[...], target_origin="https://...", purpose=...)`，批准后仅获得绑定该域名的单次不透明 `grant_token`（明文永不进入对话上下文），交由本机受信任 `Read for Agent` 扩展自动拉取填表或 `Raw Memory.app` 安全防录屏复制完成填表。
+   - 限时安全剪贴板交付：调用 `vault_request(action="request_copy", record_id=..., fields=[...], copy_ttl_seconds=30, purpose=...)`（或让用户本地运行 `raw-vault copy <record_id[:field]> --ttl 30`），直写带 `org.nspasteboard.ConcealedType` / `TransientType` 标记的 macOS 剪贴板并到期自动清空，明文绝不进入对话或 L0/L1。
+   - 受控 HTTP 白名单代理：调用 `vault_request(action="request_http", http_url="https://...", http_method="GET", http_headers={"Authorization": "Bearer {{KEY}}"}, env_bindings={"KEY": "vault_..."}, purpose=...)`（或 `raw-vault http`），仅允许记录白名单域名且返回自动脱敏。
+   - 命令行/API 密钥/本地脚本：调用 `vault_request(action="request_exec", env_bindings={...}, command=[...], purpose=...)`，由本地引擎在内存中注入环境变量执行并自动脱敏输出（卡号空格/连字符格式与 URL 编码均自动擦除）。
    - **支持 3 种主人可选盲用策略**：
      - `touch_id`（默认）：由本机 `Raw Memory.app` 弹 Touch ID / 口令窗单次批准；
      - `chat_confirm`（对话确认模式）：首次调用返回 `status="awaiting_chat_confirmation"` 与 `confirmation_prompt`；请原样向用户确认并在用户明确回复后，调用 `vault_request(action="confirm_blind_use", request_id=..., user_confirmation_quote="<用户确认原话>")`（仅放行非明文盲用，明文绝不进入对话）；
