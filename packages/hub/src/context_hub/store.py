@@ -14,7 +14,14 @@ from typing import Any
 
 from .anchors import canonicalize_url, extract_anchors
 from .atomic_io import atomic_write_json, read_json_dict_safe
-from .blob_store import INLINE_BODY_LIMIT, BlobStore, chunk_text
+from .blob_store import (
+    INLINE_BODY_LIMIT,
+    MAX_BLOB_FTS_CHUNKS,
+    BlobStore,
+    chunk_text,
+    chunk_text_with_offsets,
+    extract_query_centered_snippet,
+)
 from .markdown_sync import (
     MEMORY_INDEX_MAX_LINES,
     MarkdownSync,
@@ -86,6 +93,14 @@ CREATE INDEX IF NOT EXISTS idx_raw_device_interval ON raw_events(device_id, sour
 
 CREATE VIRTUAL TABLE IF NOT EXISTS raw_fts USING fts5(
     raw_id UNINDEXED,
+    tokens,
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS raw_chunks_fts USING fts5(
+    raw_id UNINDEXED,
+    chunk_offset UNINDEXED,
+    chunk_len UNINDEXED,
     tokens,
     tokenize='unicode61 remove_diacritics 2'
 );
@@ -639,6 +654,12 @@ class HubStore:
 
             event["anchors"] = anchors
             title, full_body = _extract_title_and_body(event)
+            if (
+                len(full_body) <= INLINE_BODY_LIMIT
+                and content.get("body_blob_sha256")
+                and self.blobs.has_blob(str(content["body_blob_sha256"]))
+            ):
+                full_body = str(self.blobs.get_text(str(content["body_blob_sha256"]))["text"])
             body_char_len = len(full_body)
             body_blob_sha256: str | None = None
             stored_body = full_body
@@ -722,6 +743,19 @@ class HubStore:
                 "INSERT INTO raw_fts(raw_id, tokens) VALUES (?, ?)",
                 fts_rows,
             )
+            chunk_fts_rows = self._build_raw_chunk_fts_rows(
+                event["id"],
+                full_body,
+                title=title,
+                project=project,
+                privacy_tier=tier,
+                has_blob=(body_blob_sha256 is not None),
+            )
+            if chunk_fts_rows:
+                conn.executemany(
+                    "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
+                    chunk_fts_rows,
+                )
             conn.executemany(
                 "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
                 [(event["id"], a) for a in anchors],
@@ -797,6 +831,7 @@ class HubStore:
             ep_fts_rows: list[tuple[str, str]] = []
             raw_rows: list[tuple[Any, ...]] = []
             raw_fts_rows: list[tuple[str, str]] = []
+            raw_chunk_fts_rows: list[tuple[str, str, str, str]] = []
             ep_ev_rows: list[tuple[str, str]] = []
 
             for sess in sessions:
@@ -904,6 +939,16 @@ class HubStore:
                         raw_fts_rows.append(
                             (rid, index_tokens(f"{header}\n{ch}" if idx == 0 else ch))
                         )
+                    if len(body) > INLINE_BODY_LIMIT:
+                        raw_chunk_fts_rows.extend(
+                            self._build_raw_chunk_fts_rows(
+                                rid,
+                                body,
+                                title=turn_title,
+                                project=project,
+                                privacy_tier="shareable",
+                            )
+                        )
                     raw_count += 1
 
             conn.executemany(
@@ -931,6 +976,11 @@ class HubStore:
                 "INSERT INTO raw_fts(raw_id, tokens) VALUES (?, ?)",
                 raw_fts_rows,
             )
+            if raw_chunk_fts_rows:
+                conn.executemany(
+                    "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
+                    raw_chunk_fts_rows,
+                )
             conn.executemany(
                 "INSERT OR IGNORE INTO episode_events(episode_id, raw_id) VALUES (?, ?)",
                 ep_ev_rows,
@@ -1351,10 +1401,49 @@ class HubStore:
             return {"deleted": False, "source_id": source_id}
         return self.delete_raw(row["id"])
 
-    def list_raw(
-        self,
+    @staticmethod
+    def _build_raw_chunk_fts_rows(
+        raw_id: str,
+        full_body: str,
         *,
-        q: str = "",
+        title: str = "",
+        project: str | None = None,
+        privacy_tier: str = "shareable",
+        has_blob: bool = False,
+    ) -> list[tuple[str, str, str, str]]:
+        """Build `(raw_id, chunk_offset, chunk_len, tokens)` tuples for long raw records."""
+        if privacy_tier == "local_only" or not full_body:
+            return []
+        if not has_blob and len(full_body) <= INLINE_BODY_LIMIT:
+            return []
+        chunk_pairs = chunk_text_with_offsets(full_body, max_chunks=MAX_BLOB_FTS_CHUNKS)
+        if not chunk_pairs:
+            return []
+        header = "\n".join(p for p in (title.strip(), (project or "").strip()) if p)
+        rows: list[tuple[str, str, str, str]] = []
+        for idx, (offset, piece) in enumerate(chunk_pairs):
+            text_for_tok = f"{header}\n{piece}" if (idx == 0 and header) else piece
+            toks = index_tokens(text_for_tok)
+            if toks:
+                rows.append((raw_id, str(offset), str(len(piece)), toks))
+        return rows
+
+    def _resolve_full_body(self, row: dict[str, Any] | sqlite3.Row) -> str:
+        """Resolve full verbatim body from L0.5 blob store when tiered, else inline `body_text`."""
+        blob_sha = row["body_blob_sha256"] if isinstance(row, sqlite3.Row) else row.get("body_blob_sha256")
+        inline_text = str((row["body_text"] if isinstance(row, sqlite3.Row) else row.get("body_text")) or "")
+        if blob_sha and self.blobs.has_blob(str(blob_sha)):
+            try:
+                return str(self.blobs.get_text(str(blob_sha))["text"])
+            except Exception:
+                return inline_text
+        return inline_text
+
+    def _query_raw_fts_with_chunks(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        q: str,
         sources: list[str] | None = None,
         project: str | None = None,
         episode_id: str | None = None,
@@ -1363,7 +1452,8 @@ class HubStore:
         limit: int = 50,
         offset: int = 0,
         agent: bool = False,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], dict[str, tuple[int, int]]]:
+        """Search raw_events across both `raw_fts` and long-document `raw_chunks_fts`."""
         limit = max(1, min(limit, 200))
         offset = max(0, offset)
         where = ["r.deleted = 0"]
@@ -1389,37 +1479,175 @@ class HubStore:
 
         fts_q = fts_match_query(q)
         fts_or = fts_match_query_or(q)
-        with self._tx(False) as conn:
-            if fts_q:
-                inner_where = " AND ".join(where)
-                fetch_cap = max(64, (limit + offset) * 6)
-                sql = (
-                    "SELECT r.* FROM raw_fts f JOIN raw_events r ON r.id = f.raw_id "
-                    f"WHERE raw_fts MATCH ? AND {inner_where} "
-                    "ORDER BY bm25(raw_fts), r.t_start DESC LIMIT ?"
+        if not fts_q:
+            sql = (
+                f"SELECT r.* FROM raw_events r WHERE {' AND '.join(where)} "
+                "ORDER BY r.t_start DESC, r.id LIMIT ? OFFSET ?"
+            )
+            rows = conn.execute(sql, [*params, limit, offset]).fetchall()
+            return [self._hydrate_raw(conn, r) for r in rows], {}
+
+        inner_where = " AND ".join(where)
+        fetch_cap = max(120, (limit + offset) * 12)
+        fts_sql = (
+            "SELECT r.*, bm25(raw_fts) AS _fts_bm25 "
+            "FROM raw_fts f JOIN raw_events r ON r.id = f.raw_id "
+            f"WHERE raw_fts MATCH ? AND {inner_where} "
+            "ORDER BY bm25(raw_fts), r.t_start DESC LIMIT ?"
+        )
+        chunk_sql = (
+            "SELECT r.*, CAST(f.chunk_offset AS INTEGER) AS _chunk_offset, "
+            "CAST(f.chunk_len AS INTEGER) AS _chunk_len, "
+            "bm25(raw_chunks_fts) AS _chunk_bm25 "
+            "FROM raw_chunks_fts f JOIN raw_events r ON r.id = f.raw_id "
+            f"WHERE raw_chunks_fts MATCH ? AND {inner_where} "
+            "ORDER BY bm25(raw_chunks_fts), r.t_start DESC LIMIT ?"
+        )
+
+        row_by_id: dict[str, sqlite3.Row] = {}
+        best_chunk_by_raw: dict[str, tuple[int, int]] = {}
+        ordered_ids: list[str] = []
+        seen_ids: set[str] = set()
+
+        for expr in (fts_q, fts_or):
+            if not expr or len(ordered_ids) >= offset + limit:
+                continue
+
+            stage_scores: dict[str, float] = {}
+            for row in conn.execute(fts_sql, [expr, *params, fetch_cap]).fetchall():
+                rid = str(row["id"])
+                row_by_id.setdefault(rid, row)
+                if rid in seen_ids:
+                    continue
+                sc = float(row["_fts_bm25"])
+                if rid not in stage_scores or sc < stage_scores[rid]:
+                    stage_scores[rid] = sc
+
+            for row in conn.execute(chunk_sql, [expr, *params, fetch_cap]).fetchall():
+                rid = str(row["id"])
+                row_by_id.setdefault(rid, row)
+                best_chunk_by_raw.setdefault(
+                    rid,
+                    (int(row["_chunk_offset"] or 0), int(row["_chunk_len"] or 0)),
                 )
-                deduped: list[sqlite3.Row] = []
-                seen_ids: set[str] = set()
-                for expr in (fts_q, fts_or):
-                    if not expr or len(deduped) >= offset + limit:
-                        continue
-                    raw_rows = conn.execute(sql, [expr, *params, fetch_cap]).fetchall()
-                    for row in raw_rows:
-                        rid = row["id"]
-                        if rid in seen_ids:
-                            continue
-                        seen_ids.add(rid)
-                        deduped.append(row)
-                        if len(deduped) >= offset + limit:
-                            break
-                rows = deduped[offset : offset + limit]
+                if rid in seen_ids:
+                    continue
+                sc = float(row["_chunk_bm25"])
+                if rid not in stage_scores or sc < stage_scores[rid]:
+                    stage_scores[rid] = sc
+
+            stage_merged = sorted(
+                stage_scores.keys(),
+                key=lambda rid: (stage_scores[rid], -int(row_by_id[rid]["t_start"])),
+            )
+            for rid in stage_merged:
+                seen_ids.add(rid)
+                ordered_ids.append(rid)
+                if len(ordered_ids) >= offset + limit:
+                    break
+
+        page_ids = ordered_ids[offset : offset + limit]
+        return [self._hydrate_raw(conn, row_by_id[rid]) for rid in page_ids], best_chunk_by_raw
+
+    def backfill_raw_chunks_fts(self, *, force: bool = False) -> dict[str, int]:
+        """Incrementally index all unchunked long `raw_events` (blobs / > INLINE_BODY_LIMIT) into `raw_chunks_fts`.
+
+        Also purges any stale rows belonging to deleted or `local_only` events.
+        """
+        indexed_events = 0
+        chunks_written = 0
+        cleaned_events = 0
+
+        with self._tx(True) as conn:
+            if force:
+                cleaned_events = conn.execute("SELECT COUNT(DISTINCT raw_id) FROM raw_chunks_fts").fetchone()[0]
+                conn.execute("DELETE FROM raw_chunks_fts")
+                existing_chunked: set[str] = set()
             else:
-                sql = (
-                    f"SELECT r.* FROM raw_events r WHERE {' AND '.join(where)} "
-                    "ORDER BY r.t_start DESC, r.id LIMIT ? OFFSET ?"
+                stale_ids = [
+                    r[0]
+                    for r in conn.execute(
+                        """SELECT DISTINCT f.raw_id
+                           FROM raw_chunks_fts f
+                           LEFT JOIN raw_events r ON r.id = f.raw_id
+                           WHERE r.id IS NULL OR r.deleted != 0 OR r.privacy_tier = 'local_only'"""
+                    ).fetchall()
+                ]
+                for sid in stale_ids:
+                    conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id=?", (sid,))
+                cleaned_events = len(stale_ids)
+                existing_chunked = {
+                    str(r[0])
+                    for r in conn.execute("SELECT DISTINCT raw_id FROM raw_chunks_fts").fetchall()
+                }
+
+            long_rows = conn.execute(
+                """SELECT id, title, project, privacy_tier, body_text, body_blob_sha256, body_char_len
+                   FROM raw_events
+                   WHERE deleted = 0
+                     AND privacy_tier != 'local_only'
+                     AND (body_blob_sha256 IS NOT NULL OR body_char_len > ?)""",
+                (INLINE_BODY_LIMIT,),
+            ).fetchall()
+
+            to_insert: list[tuple[str, str, str, str]] = []
+            for r in long_rows:
+                rid = str(r["id"])
+                if rid in existing_chunked:
+                    continue
+                full_body = self._resolve_full_body(r)
+                rows = self._build_raw_chunk_fts_rows(
+                    rid,
+                    full_body,
+                    title=str(r["title"] or ""),
+                    project=r["project"],
+                    privacy_tier=str(r["privacy_tier"]),
+                    has_blob=bool(r["body_blob_sha256"]),
                 )
-                rows = conn.execute(sql, [*params, limit, offset]).fetchall()
-            return [self._hydrate_raw(conn, r) for r in rows]
+                if rows:
+                    to_insert.extend(rows)
+                    indexed_events += 1
+                    chunks_written += len(rows)
+
+            if to_insert:
+                conn.executemany(
+                    "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
+                    to_insert,
+                )
+
+        return {
+            "indexed_events": indexed_events,
+            "chunks_written": chunks_written,
+            "cleaned_events": cleaned_events,
+        }
+
+    def list_raw(
+        self,
+        *,
+        q: str = "",
+        sources: list[str] | None = None,
+        project: str | None = None,
+        episode_id: str | None = None,
+        since_ms: int | None = None,
+        until_ms: int | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        agent: bool = False,
+    ) -> list[dict[str, Any]]:
+        with self._tx(False) as conn:
+            items, _ = self._query_raw_fts_with_chunks(
+                conn,
+                q=q,
+                sources=sources,
+                project=project,
+                episode_id=episode_id,
+                since_ms=since_ms,
+                until_ms=until_ms,
+                limit=limit,
+                offset=offset,
+                agent=agent,
+            )
+            return items
 
     def update_raw_privacy(self, raw_id: str, new_tier: PrivacyTier) -> dict[str, Any]:
         now = now_ms()
@@ -1442,6 +1670,27 @@ class HubStore:
                     raw_id,
                 ),
             )
+            if new_tier == "local_only":
+                conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id=?", (raw_id,))
+            elif row["body_blob_sha256"] or (row["body_char_len"] or 0) > INLINE_BODY_LIMIT:
+                existing_chunks = conn.execute(
+                    "SELECT COUNT(*) FROM raw_chunks_fts WHERE raw_id=?", (raw_id,)
+                ).fetchone()[0]
+                if existing_chunks == 0:
+                    full_body = self._resolve_full_body(row)
+                    chunk_rows = self._build_raw_chunk_fts_rows(
+                        raw_id,
+                        full_body,
+                        title=str(row["title"] or ""),
+                        project=row["project"],
+                        privacy_tier=new_tier,
+                        has_blob=bool(row["body_blob_sha256"]),
+                    )
+                    if chunk_rows:
+                        conn.executemany(
+                            "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
+                            chunk_rows,
+                        )
             self._propagate_evidence_privacy(conn, raw_id, now)
             updated = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
             return self._hydrate_raw(conn, updated)
@@ -1456,6 +1705,7 @@ class HubStore:
                 raise HubStoreError("Raw event not found", 404)
             ep_id = row["episode_id"]
             conn.execute("DELETE FROM raw_fts WHERE raw_id=?", (raw_id,))
+            conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id=?", (raw_id,))
             conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
             conn.execute("DELETE FROM event_anchors WHERE event_id=?", (raw_id,))
             conn.execute("DELETE FROM links WHERE src_id=? OR dst_id=?", (raw_id, raw_id))
@@ -4317,9 +4567,13 @@ class HubStore:
                 "t_start": r["t_start"],
                 "title": r["title"],
                 "snippet": (r.get("snippet") or r.get("body_text") or "")[:320],
+                "offset": int(r.get("offset") or 0),
                 "locator": r.get("locator"),
                 "episode_id": r.get("episode_id"),
             }
+            if r.get("body_truncated"):
+                item["body_truncated"] = True
+                item["body_char_len"] = r.get("body_char_len")
             cost = _approx_tokens(f"{item['id']} ({item['source']}): {item['title']} — {item['snippet']}")
             if used + cost <= budget:
                 pack_raw.append(item)
@@ -4382,7 +4636,10 @@ class HubStore:
         if pack_raw:
             dynamic_lines.append("## Direct Evidence Matches")
             for r in pack_raw:
-                dynamic_lines.append(f"- `{r['id']}` ({r['source']}): {r['title']} — {r['snippet']}")
+                off_tag = f" · offset={r['offset']}" if r.get("offset") else ""
+                dynamic_lines.append(
+                    f"- `{r['id']}` ({r['source']}{off_tag}): {r['title']} — {r['snippet']}"
+                )
             dynamic_lines.append("")
 
         stable_prefix_md = "\n".join(stable_lines).strip()
@@ -4741,16 +4998,18 @@ class HubStore:
                     )
                     episodes_out = [ep_map[eid] for eid in fused_ep_ids if eid in ep_map][:limit]
 
-        # 4. Raw events (always searchable for verbatim evidence; uses same two-stage BM25)
-        raw_hits = self.list_raw(
-            q=query,
-            sources=sources,
-            project=project,
-            since_ms=since_ms,
-            until_ms=until_ms,
-            limit=limit,
-            agent=agent,
-        )
+        # 4. Raw events (always searchable for verbatim evidence; uses hybrid raw_fts + raw_chunks_fts)
+        with self._tx(False) as conn:
+            raw_hits, best_chunk_by_raw = self._query_raw_fts_with_chunks(
+                conn,
+                q=query,
+                sources=sources,
+                project=project,
+                since_ms=since_ms,
+                until_ms=until_ms,
+                limit=limit,
+                agent=agent,
+            )
         if has_sem and sem_raw_ids:
             from .semantic import rrf_fuse_lists
 
@@ -4857,7 +5116,11 @@ class HubStore:
                 key=lambda ep: (ep_scores.get(ep["id"], 0.0), int(ep.get("t_end") or 0)),
                 reverse=True,
             )
-            top_ep_rank = {ep["id"]: idx for idx, ep in enumerate(episodes_out[:10])}
+            top_ep_rank = {
+                ep["id"]: idx
+                for idx, ep in enumerate(episodes_out[:10])
+                if (ep.get("summary") or "").strip() or ep.get("primary_source") != "notes.obsidian"
+            }
             raw_hits = sorted(
                 enumerate(raw_hits),
                 key=lambda pair: (
@@ -5039,7 +5302,21 @@ class HubStore:
                 bounded_mem.append(m)
                 used += cost
         for r in raw_hits:
-            compact_r = {
+            full_body = self._resolve_full_body(r)
+            chunk_hint = best_chunk_by_raw.get(r["id"])
+            c_off, c_len = (
+                (chunk_hint[0], chunk_hint[1])
+                if (chunk_hint and chunk_hint[0] > 0)
+                else (None, None)
+            )
+            snippet_text, snippet_offset = extract_query_centered_snippet(
+                full_body,
+                query,
+                chunk_offset=c_off,
+                chunk_len=c_len,
+                max_chars=320,
+            )
+            compact_r: dict[str, Any] = {
                 "id": r["id"],
                 "source": r["source"],
                 "kind": r["kind"],
@@ -5048,9 +5325,13 @@ class HubStore:
                 "episode_id": r.get("episode_id"),
                 "t_start": r["t_start"],
                 "title": r["title"],
-                "snippet": r["body_text"][:400],
+                "snippet": snippet_text,
+                "offset": snippet_offset,
                 "locator": r.get("locator"),
             }
+            if r.get("body_blob_sha256"):
+                compact_r["body_truncated"] = True
+                compact_r["body_char_len"] = r.get("body_char_len") or len(full_body)
             cost = _approx_tokens(compact_r)
             if used + cost <= max_tokens or (not bounded_dec and not bounded_ep and not bounded_mem and not bounded_raw):
                 bounded_raw.append(compact_r)
@@ -5684,6 +5965,7 @@ class HubStore:
             conn.executescript(
                 """
                 DELETE FROM raw_fts;
+                DELETE FROM raw_chunks_fts;
                 DELETE FROM event_anchors;
                 DELETE FROM links;
                 DELETE FROM episode_events;
