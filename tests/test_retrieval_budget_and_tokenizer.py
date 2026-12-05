@@ -461,3 +461,115 @@ def test_bilingual_concept_bridge_recalls_zero_overlap_l3_and_respects_privacy_a
     finally:
         store.close()
 
+
+def test_graph_bridge_search_caps_high_df_bridge_terms_and_preserves_rare_bridges(
+    tmp_path: Path,
+) -> None:
+    store = HubStore(tmp_path)
+    try:
+        # Ingest real raw_events for visibility verification
+        for ev_id, text in [
+            ("seed_1", "AnchorProject hubgenericterm quartzpipeline deployment checklist"),
+            ("target_rare", "AnchorProject quartzpipeline staging verification steps"),
+            ("target_generic_only", "AnchorProject hubgenericterm unrelated daily log"),
+        ]:
+            store.ingest_event(
+                _raw_ev(ev_id, title=ev_id, text=text, source="notes.markdown"),
+                write_l0=False,
+            )
+
+        # Simulate a large corpus (>2000 docs) so max_q_df cap (min(1500, 15% of total)) is active.
+        with store._tx(True) as conn:
+            bulk_edges: list[tuple[str, str, str, str, float]] = [
+                ("hubgenericterm", "raw", f"bulk_{i}", "", 1.0) for i in range(2100)
+            ]
+            # Seed & target_rare share rare bridge "quartzpipeline" (df=2 <= max_q_df).
+            # target_generic_only shares "anchorproject" + ultra-high-DF "hubgenericterm" (df=2102 > max_q_df):
+            # without the max_q_df cap on active_b, target_generic_only would satisfy co-occurrence and leak in.
+            bulk_edges.extend(
+                [
+                    ("anchorproject", "raw", "seed_1", "", 1.0),
+                    ("hubgenericterm", "raw", "seed_1", "", 1.0),
+                    ("quartzpipeline", "raw", "seed_1", "", 1.0),
+                    ("quartzpipeline", "raw", "target_rare", "", 1.0),
+                    ("anchorproject", "raw", "target_rare", "", 1.0),
+                    ("anchorproject", "raw", "target_generic_only", "", 1.0),
+                    ("hubgenericterm", "raw", "target_generic_only", "", 1.0),
+                ]
+            )
+            conn.executemany(
+                "INSERT OR IGNORE INTO entity_edges(entity, item_kind, item_id, episode_id, weight) "
+                "VALUES (?, ?, ?, ?, ?)",
+                bulk_edges,
+            )
+        store._invalidate_entity_df_cache()
+        store._entity_total_cache = {"raw": 2105}
+
+        # Seed mentions both the generic hub term and the rare bridge term.
+        hits = store.graph_bridge_search(
+            "AnchorProject",
+            seed_texts=[
+                "AnchorProject hubgenericterm quartzpipeline deployment verification checklist"
+            ],
+            item_kind="raw",
+            top_k=10,
+        )
+        hit_ids = [item_id for item_id, _ in hits]
+        assert "target_rare" in hit_ids
+        assert "target_generic_only" not in hit_ids
+        # Verify COUNT(*) matches exact row count in df cache
+        assert store._entity_df_cache[("raw", "hubgenericterm")] == 2102
+        assert store._entity_df_cache[("raw", "quartzpipeline")] == 2
+    finally:
+        store.close()
+
+
+def test_chunked_blob_or_fallback_ranks_and_locates_matching_chunk_window(
+    tmp_path: Path,
+) -> None:
+    from context_hub.blob_store import INLINE_BODY_LIMIT
+
+    store = HubStore(tmp_path)
+    try:
+        filler_para = "Routine system architecture overview and baseline operational notes.\n\n"
+        # Ensure document exceeds INLINE_BODY_LIMIT so body is stored in L0.5 compressed blob + raw_chunks_fts
+        long_prefix = filler_para * ((INLINE_BODY_LIMIT // len(filler_para)) + 30)
+        needle = (
+            "Deep verification milestone: CobaltHarbor telemetry shard requires checksum validation."
+        )
+        long_doc = long_prefix + needle + "\n\n" + (filler_para * 20)
+        assert len(long_doc) > INLINE_BODY_LIMIT
+
+        ev_target = _raw_ev(
+            "ev_blob_target",
+            title="Long Operational Manual",
+            text=long_doc,
+            source="notes.markdown",
+            project="proj-ops",
+        )
+        ev_decoy = _raw_ev(
+            "ev_blob_decoy",
+            title="Short Telemetry Note",
+            text="Telemetry shard overview without specific milestone identifier.",
+            source="notes.markdown",
+            project="proj-ops",
+        )
+        store.ingest_event(ev_target, write_l0=False)
+        store.ingest_event(ev_decoy, write_l0=False)
+
+        # Include one unmatched term ("NonExistentSentinelTerm") so Stage-1 AND returns empty
+        # and Stage-2 OR fallback + chunk-window salience scoring runs.
+        res = store.search_context(
+            "CobaltHarbor telemetry NonExistentSentinelTerm",
+            agent=True,
+            limit=5,
+        )
+        raw_hits = res["raw_matches"]
+        assert raw_hits
+        assert raw_hits[0]["id"] == "ev_blob_target"
+        assert "CobaltHarbor" in str(raw_hits[0].get("snippet") or "")
+        assert int(raw_hits[0].get("offset") or 0) > INLINE_BODY_LIMIT // 2
+    finally:
+        store.close()
+
+

@@ -1592,7 +1592,7 @@ class HubStore:
             return [self._hydrate_raw(conn, r) for r in rows], set(), {}
 
         inner_where = " AND ".join(where)
-        fetch_cap = max(120, (limit + offset) * 12)
+        fetch_cap = max(64, (limit + offset) * 6)
         unfiltered = (
             sources is None
             and project is None
@@ -1600,7 +1600,7 @@ class HubStore:
             and since_ms is None
             and until_ms is None
         )
-        sub_cap = max(360, fetch_cap * 3)
+        sub_cap = max(160, fetch_cap * 3)
         sub_priv = "r.deleted = 0 AND r.privacy_tier != 'local_only'" if agent else "r.deleted = 0"
         fts_sub_sql = (
             "SELECT r.*, f._fts_bm25 FROM ("
@@ -1713,16 +1713,26 @@ class HubStore:
 
             if or_scores:
                 q_units = extract_salient_query_units(q, project=project)
+                salience_cap = max(64, (limit + offset) * 6)
+                top_or_items = sorted(or_scores.items(), key=lambda kv: kv[1])[:salience_cap]
                 scored_or: list[tuple[int, float, float, int, str]] = []
-                for rid, bm_score in or_scores.items():
+                for rid, bm_score in top_or_items:
                     row = row_by_id[rid]
                     low_sig = 1 if is_low_signal_browser_record(row) else 0
                     if q_units:
-                        body_for_salience = (
-                            self._resolve_full_body(row)
-                            if rid in best_chunk_by_raw
-                            else str(row["body_text"] or "")
-                        )
+                        if rid in best_chunk_by_raw:
+                            full_txt = self._resolve_full_body(row)
+                            c_off, c_len = best_chunk_by_raw[rid]
+                            win_start = max(0, c_off - 400)
+                            win_end = c_off + max(c_len, 1600) + 400
+                            chunk_slice = full_txt[win_start:win_end]
+                            body_for_salience = (
+                                f"{full_txt[: min(800, win_start)]}\n{chunk_slice}"
+                                if win_start > 0
+                                else chunk_slice
+                            )
+                        else:
+                            body_for_salience = str(row["body_text"] or "")
                         matched_sc, _, _, _ = score_query_salience(
                             q_units,
                             title=str(row["title"] or ""),
@@ -3931,7 +3941,7 @@ class HubStore:
                     ph_t = ",".join("?" for _ in chunk)
                     found_counts: dict[str, int] = {}
                     for ent, cnt in conn.execute(
-                        f"SELECT entity, COUNT(DISTINCT item_id) FROM entity_edges "
+                        f"SELECT entity, COUNT(*) FROM entity_edges "
                         f"WHERE item_kind=? AND entity IN ({ph_t}) GROUP BY entity",
                         [item_kind, *chunk],
                     ).fetchall():
@@ -3955,7 +3965,9 @@ class HubStore:
                 else max(50, min(1500, int(0.15 * total_items)))
             )
             active_q = [e for e in q_entities if 0 < df_map.get(e, 0) <= max_q_df]
-            active_b = [b for b in bridge_terms if df_map.get(b, 0) > 0 and b not in active_q]
+            active_b = [
+                b for b in bridge_terms if 0 < df_map.get(b, 0) <= max_q_df and b not in active_q
+            ]
             all_terms = active_q + active_b
             if not all_terms:
                 return []
