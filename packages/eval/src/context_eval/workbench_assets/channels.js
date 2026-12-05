@@ -2386,6 +2386,8 @@ function renderAIChatWorkspace(ch) {
               : `<div class="empty">该会话暂无可展示的对话消息</div>`)}
       </div>
     `;
+  } else if (STATE.aiSessionLoading && !sessions.length) {
+    rightHtml = `<div class="detail-scroll"><div class="empty" style="max-width:520px;margin:36px auto;"><strong>正在整理 AI 对话会话…</strong>首次按会话分组可能需要数秒，完成后即可秒级浏览与搜索。</div></div>`;
   } else {
     const hasAiFilters = Boolean((STATE.aiQuery || "").trim() || (STATE.aiProviderFilter && STATE.aiProviderFilter !== "all") || (STATE.aiPrivacyFilter && STATE.aiPrivacyFilter !== "all"));
     rightHtml = hasAiFilters
@@ -2409,7 +2411,7 @@ function renderAIChatWorkspace(ch) {
           </div>
           <input id="aiChatSearchInput" type="text" style="width:100%;height:29px;font-size:12px;" value="${esc(STATE.aiQuery || "")}" oninput="setAIQuery(this.value)" placeholder="搜索会话标题、项目或内容…" />
           <div class="sub-seg" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
-            <button class="${STATE.aiPrivacyFilter === "all" ? "on" : ""}" onclick="setAIPrivacyFilter('all')">全部 ${fmtCompact(sData.total_sessions || sessions.length)}</button>
+            <button class="${STATE.aiPrivacyFilter === "all" ? "on" : ""}" onclick="setAIPrivacyFilter('all')">全部 ${STATE.aiSessionLoading && !sData.total_sessions && !sessions.length ? "…" : fmtCompact(sData.total_sessions || sessions.length)}</button>
             <button class="${STATE.aiPrivacyFilter === "local_only" ? "on" : ""}" onclick="setAIPrivacyFilter('local_only')">仅本机</button>
             <button class="${STATE.aiPrivacyFilter === "shareable" ? "on" : ""}" onclick="setAIPrivacyFilter('shareable')">已放行</button>
           </div>

@@ -411,3 +411,108 @@ def test_im_sessions_incremental_cache_handles_append_privacy_and_delete(tmp_pat
     assert known_ids == {"sess_alpha", "sess_beta", "sess_gamma"}
 
 
+def test_ai_chat_sessions_incremental_cache_turns_search_privacy_and_delete(tmp_path: Path) -> None:
+    from context_eval.workbench_channels_vault import _invalidate_ai_chat_cache
+    from context_hub.models import RawEventIn, now_ms
+
+    hub_dir = tmp_path / "hub_ai_chat_cache"
+    store = HubStore(hub_dir)
+    _invalidate_ai_chat_cache(hub_dir / "hub.sqlite3")
+    base_t = now_ms() - 120_000
+
+    def _add_turn(
+        sid: str,
+        idx: int,
+        role: str,
+        text: str,
+        *,
+        provider: str = "codex",
+        project: str = "proj-alpha",
+        tier: str = "local_only",
+        dt: int = 0,
+    ) -> str:
+        res = store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=base_t + dt,
+                t_end=base_t + dt,
+                actor="self" if role == "user" else provider,
+                project=project,
+                privacy={"tier": tier},
+                content={"title": f"turn-{idx}", "text": text, "role": role},
+                context={"session_id": sid, "provider": provider, "role": role, "turn_index": idx},
+                provenance={"connector": "ai_chat", "source_id": f"{sid}-{idx}-{dt}"},
+            )
+        )
+        return str(res["event"]["id"])
+
+    ev_s1_0 = _add_turn("ai_sess_1", 0, "user", "Build a fast incremental session index", dt=1000, tier="local_only")
+    _add_turn("ai_sess_1", 1, "assistant", "Use covering index probe plus rowid delta", dt=2000, tier="local_only")
+    _add_turn("ai_sess_2", 0, "user", "Review SQLite WAL checkpoint config", provider="cursor", project="proj-beta", dt=3000, tier="shareable")
+
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # 1. Cold + warm hit match identically
+    r_cold = client.get("/api/channels/ai_chat/sessions")
+    r_warm = client.get("/api/channels/ai_chat/sessions")
+    assert r_cold.status_code == 200 and r_warm.status_code == 200
+    assert r_cold.json() == r_warm.json()
+    d0 = r_warm.json()
+    assert d0["total_sessions"] == 2
+    assert d0["total_turns"] == 3
+    assert d0["by_provider"] == {"codex": 1, "cursor": 1}
+    by_sid = {s["session_id"]: s for s in d0["sessions"]}
+    assert by_sid["ai_sess_1"]["title"].startswith("Build a fast incremental session index")
+    assert by_sid["ai_sess_1"]["privacy_state"] == "local_only"
+    assert by_sid["ai_sess_1"]["turn_count"] == 2
+    assert by_sid["ai_sess_1"]["user_turns"] == 1
+
+    # 2. Append-only delta merges new turn into ai_sess_1 (becoming mixed) & adds ai_sess_3
+    _add_turn("ai_sess_1", 2, "assistant", "UniqueTokenDeltaXYZ verified cleanly", dt=8000, tier="shareable")
+    _add_turn("ai_sess_3", 0, "user", "Draft release notes", provider="codex", project="proj-alpha", dt=9000, tier="shareable")
+    d1 = client.get("/api/channels/ai_chat/sessions").json()
+    assert d1["total_sessions"] == 3
+    assert d1["total_turns"] == 5
+    by_sid1 = {s["session_id"]: s for s in d1["sessions"]}
+    assert by_sid1["ai_sess_1"]["turn_count"] == 3
+    assert by_sid1["ai_sess_1"]["privacy_state"] == "mixed"
+    assert by_sid1["ai_sess_1"]["last_t_start"] == base_t + 8000
+    assert "ai_sess_3" in by_sid1
+
+    # 3. FTS5 search & mid-word substring fallback preserve full session stats
+    r_fts = client.get("/api/channels/ai_chat/sessions", params={"q": "UniqueTokenDeltaXYZ"}).json()
+    assert [s["session_id"] for s in r_fts["sessions"]] == ["ai_sess_1"]
+    assert r_fts["sessions"][0]["turn_count"] == 3
+    assert r_fts["sessions"][0]["privacy_state"] == "mixed"
+
+    r_sub = client.get("/api/channels/ai_chat/sessions", params={"q": "TokenDelta"}).json()
+    assert [s["session_id"] for s in r_sub["sessions"]] == ["ai_sess_1"]
+
+    # 4. Single-session turns lookup uses cached rowids in order & handles unknown session cleanly
+    r_turns = client.get("/api/channels/ai_chat/session/ai_sess_1/turns")
+    assert r_turns.status_code == 200
+    turns_body = r_turns.json()
+    assert turns_body["total_turns"] == 3
+    assert [t["turn_index"] for t in turns_body["turns"]] == [0, 1, 2]
+    assert turns_body["turns"][0]["role"] == "user"
+    assert client.get("/api/channels/ai_chat/session/nonexistent_sid/turns").json()["total_turns"] == 0
+
+    # 5. Session privacy toggle invalidates cache and immediately reflects new state
+    r_priv = client.post(
+        "/api/channels/ai_chat/session/privacy",
+        json={"session_id": "ai_sess_1", "tier": "shareable"},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_priv.status_code == 200
+    assert r_priv.json()["updated"] == 3
+    by_sid2 = {s["session_id"]: s for s in client.get("/api/channels/ai_chat/sessions").json()["sessions"]}
+    assert by_sid2["ai_sess_1"]["privacy_state"] == "shareable"
+
+    # 6. External soft-delete is detected automatically by covering-index probe
+    store.delete_raw(ev_s1_0)
+    by_sid3 = {s["session_id"]: s for s in client.get("/api/channels/ai_chat/sessions").json()["sessions"]}
+    assert by_sid3["ai_sess_1"]["turn_count"] == 2
+
+
+

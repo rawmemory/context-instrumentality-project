@@ -711,8 +711,14 @@ def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None)
 
 _IM_SESSIONS_CACHE_LOCK = threading.Lock()
 _IM_SESSIONS_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
-_IM_SESSIONS_CACHE_TTL_SEC = 300.0
+_IM_SESSIONS_CACHE_TTL_SEC = 1800.0
 _IM_SESSIONS_MAX_DELTA_ROWS = 2000
+
+_AI_CHAT_INDEX_LOCK = threading.Lock()
+_AI_CHAT_BUILD_LOCK = threading.Lock()
+_AI_CHAT_INDEX_CACHE: dict[str, dict[str, Any]] = {}
+_AI_CHAT_CACHE_TTL_SEC = 1800.0
+_AI_CHAT_MAX_DELTA_ROWS = 2000
 
 
 def _invalidate_im_sessions_cache(db_path: Path | None = None) -> None:
@@ -724,6 +730,255 @@ def _invalidate_im_sessions_cache(db_path: Path | None = None) -> None:
         prefix = str(db_path.resolve())
         for key in [k for k in _IM_SESSIONS_CACHE if k[0] == prefix]:
             _IM_SESSIONS_CACHE.pop(key, None)
+
+
+def _invalidate_ai_chat_cache(db_path: Path | None = None) -> None:
+    """Clear cached incremental ai_chat session index after delete/privacy writes."""
+    with _AI_CHAT_INDEX_LOCK:
+        if db_path is None:
+            _AI_CHAT_INDEX_CACHE.clear()
+            return
+        key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+        _AI_CHAT_INDEX_CACHE.pop(key, None)
+
+
+def _probe_raw_events_state(conn: sqlite3.Connection) -> tuple[int, int, int, dict[str, int]]:
+    """Covering-index probe (idx_raw_privacy_time) returning (active_cnt, del_cnt, max_rid, priv_active)."""
+    probe_rows = conn.execute(
+        """SELECT privacy_tier, deleted, COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS max_rid
+           FROM raw_events
+           GROUP BY privacy_tier, deleted"""
+    ).fetchall()
+    cur_active_cnt = 0
+    cur_del_cnt = 0
+    cur_max_rid = 0
+    cur_priv_active: dict[str, int] = {}
+    for pr in probe_rows:
+        c = int(pr["cnt"] or 0)
+        mr = int(pr["max_rid"] or 0)
+        if mr > cur_max_rid:
+            cur_max_rid = mr
+        if int(pr["deleted"] or 0) == 0:
+            cur_active_cnt += c
+            pt = str(pr["privacy_tier"] or "")
+            cur_priv_active[pt] = cur_priv_active.get(pt, 0) + c
+        else:
+            cur_del_cnt += c
+    return cur_active_cnt, cur_del_cnt, cur_max_rid, cur_priv_active
+
+
+def _merge_ai_chat_row(
+    sessions_by_id: dict[str, dict[str, Any]],
+    rowid_to_sid: dict[int, str],
+    r: sqlite3.Row,
+) -> None:
+    rid = int(r["rowid"])
+    ctx_raw = r["ctx_json"]
+    if ctx_raw:
+        try:
+            ctx = json.loads(ctx_raw)
+            if not isinstance(ctx, dict):
+                ctx = {}
+        except (TypeError, ValueError):
+            ctx = {}
+    else:
+        ctx = {}
+    sid = str(ctx.get("session_id") or "").strip() or str(r["id"])
+    prov = str(ctx.get("provider") or "").strip() or "ai"
+    actor_l = str(r["actor"] or "").strip().lower()
+    role = str(
+        ctx.get("role") or ("user" if actor_l in {"user", "self", "owner", "human"} else "assistant")
+    ).strip().lower()
+    is_user = role in {"user", "human", "self", "owner"}
+    proj = str(r["project"] or "")
+    ptier = str(r["privacy_tier"] or "local_only")
+    t_start = int(r["t_start"] or 0)
+    title_rank = (0 if is_user else 1, t_start, rid)
+
+    rowid_to_sid[rid] = sid
+    existing = sessions_by_id.get(sid)
+    if existing is None:
+        raw_txt = str(r["body_head"] or r["title"] or "").strip()
+        first_line = next((ln.strip() for ln in raw_txt.splitlines() if ln.strip()), "")
+        clean_title = re.sub(r"^#+\s*", "", first_line)[:96] or "AI 对话会话"
+        preview = re.sub(r"\s+", " ", raw_txt)[:140]
+        sessions_by_id[sid] = {
+            "session_id": sid,
+            "provider": prov,
+            "project": proj,
+            "projects": {proj},
+            "turn_count": 1,
+            "user_turns": 1 if is_user else 0,
+            "shareable_count": 1 if ptier != "local_only" else 0,
+            "local_only_count": 1 if ptier == "local_only" else 0,
+            "first_t_start": t_start,
+            "last_t_start": t_start,
+            "title_rank": title_rank,
+            "title": clean_title,
+            "preview": preview,
+            "rowids": [rid],
+        }
+        return
+
+    if prov > existing["provider"]:
+        existing["provider"] = prov
+    if proj > existing["project"]:
+        existing["project"] = proj
+    existing["projects"].add(proj)
+    existing["turn_count"] += 1
+    if is_user:
+        existing["user_turns"] += 1
+    if ptier != "local_only":
+        existing["shareable_count"] += 1
+    else:
+        existing["local_only_count"] += 1
+    if t_start < existing["first_t_start"]:
+        existing["first_t_start"] = t_start
+    if t_start > existing["last_t_start"]:
+        existing["last_t_start"] = t_start
+    if title_rank < existing["title_rank"]:
+        raw_txt = str(r["body_head"] or r["title"] or "").strip()
+        first_line = next((ln.strip() for ln in raw_txt.splitlines() if ln.strip()), "")
+        existing["title"] = re.sub(r"^#+\s*", "", first_line)[:96] or "AI 对话会话"
+        existing["preview"] = re.sub(r"\s+", " ", raw_txt)[:140]
+        existing["title_rank"] = title_rank
+    existing["rowids"].append(rid)
+
+
+def _get_ai_chat_index(
+    db_path: Path,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> dict[str, Any]:
+    """Return cached incremental ai_chat session index (`sessions`, `rowid_to_sid`)."""
+    if conn is None and not db_path.is_file():
+        return {"sessions": {}, "rowid_to_sid": {}}
+    try:
+        st = db_path.stat()
+        inode: tuple[int, int] | None = (int(st.st_dev), int(st.st_ino))
+    except OSError:
+        inode = None
+    cache_key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+
+    owned_conn = conn is None
+    active_conn = conn
+    if active_conn is None:
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn.row_factory = sqlite3.Row
+
+    try:
+        cur_active_cnt, cur_del_cnt, cur_max_rid, cur_priv_active = _probe_raw_events_state(active_conn)
+        now_mono = time.monotonic()
+
+        with _AI_CHAT_INDEX_LOCK:
+            cached = _AI_CHAT_INDEX_CACHE.get(cache_key)
+            if (
+                cached is not None
+                and inode is not None
+                and cached.get("inode") == inode
+                and (now_mono - float(cached.get("built_at") or 0.0)) < _AI_CHAT_CACHE_TTL_SEC
+                and int(cached["active_cnt"]) == cur_active_cnt
+                and int(cached["del_cnt"]) == cur_del_cnt
+                and int(cached["max_rid"]) == cur_max_rid
+                and cached["priv_active"] == cur_priv_active
+            ):
+                return cached
+
+        with _AI_CHAT_BUILD_LOCK:
+            # Double-check after acquiring build lock so concurrent cold requests share one build
+            cur_active_cnt, cur_del_cnt, cur_max_rid, cur_priv_active = _probe_raw_events_state(active_conn)
+            now_mono = time.monotonic()
+            delta_base: dict[str, dict[str, Any]] | None = None
+            delta_r2s: dict[int, str] | None = None
+            prev_max_rid = 0
+            built_at = now_mono
+
+            with _AI_CHAT_INDEX_LOCK:
+                cached = _AI_CHAT_INDEX_CACHE.get(cache_key)
+                if (
+                    cached is not None
+                    and inode is not None
+                    and cached.get("inode") == inode
+                    and (now_mono - float(cached.get("built_at") or 0.0)) < _AI_CHAT_CACHE_TTL_SEC
+                ):
+                    prev_active_cnt = int(cached["active_cnt"])
+                    prev_del_cnt = int(cached["del_cnt"])
+                    prev_max_rid_cached = int(cached["max_rid"])
+                    prev_priv_active: dict[str, int] = cached["priv_active"]
+                    if (
+                        prev_active_cnt == cur_active_cnt
+                        and prev_del_cnt == cur_del_cnt
+                        and prev_max_rid_cached == cur_max_rid
+                        and prev_priv_active == cur_priv_active
+                    ):
+                        return cached
+                    delta_cnt = cur_active_cnt - prev_active_cnt
+                    priv_monotonic = all(
+                        cur_priv_active.get(t, 0) >= n for t, n in prev_priv_active.items()
+                    )
+                    if (
+                        prev_del_cnt == cur_del_cnt
+                        and delta_cnt > 0
+                        and cur_max_rid > prev_max_rid_cached
+                        and priv_monotonic
+                        and delta_cnt <= _AI_CHAT_MAX_DELTA_ROWS
+                    ):
+                        delta_base = {
+                            k: {
+                                **v,
+                                "projects": set(v["projects"]),
+                                "rowids": list(v["rowids"]),
+                            }
+                            for k, v in cached["sessions"].items()
+                        }
+                        delta_r2s = dict(cached["rowid_to_sid"])
+                        prev_max_rid = prev_max_rid_cached
+                        built_at = float(cached["built_at"])
+
+            if delta_base is not None and delta_r2s is not None:
+                rows = active_conn.execute(
+                    """SELECT rowid, id, actor, project, privacy_tier, t_start, title,
+                              substr(body_text, 1, 240) AS body_head,
+                              json_extract(event_json, '$.context') AS ctx_json
+                       FROM raw_events
+                       WHERE deleted = 0 AND +source = 'ai_chat' AND rowid > ?""",
+                    (prev_max_rid,),
+                ).fetchall()
+                sessions_by_id = delta_base
+                rowid_to_sid = delta_r2s
+                for r in rows:
+                    _merge_ai_chat_row(sessions_by_id, rowid_to_sid, r)
+            else:
+                rows = active_conn.execute(
+                    """SELECT rowid, id, actor, project, privacy_tier, t_start, title,
+                              substr(body_text, 1, 240) AS body_head,
+                              json_extract(event_json, '$.context') AS ctx_json
+                       FROM raw_events
+                       WHERE deleted = 0 AND source = 'ai_chat'"""
+                ).fetchall()
+                sessions_by_id = {}
+                rowid_to_sid = {}
+                for r in rows:
+                    _merge_ai_chat_row(sessions_by_id, rowid_to_sid, r)
+                built_at = now_mono
+
+            snapshot = {
+                "inode": inode,
+                "active_cnt": cur_active_cnt,
+                "del_cnt": cur_del_cnt,
+                "max_rid": cur_max_rid,
+                "priv_active": cur_priv_active,
+                "built_at": built_at,
+                "sessions": sessions_by_id,
+                "rowid_to_sid": rowid_to_sid,
+            }
+            if inode is not None:
+                with _AI_CHAT_INDEX_LOCK:
+                    _AI_CHAT_INDEX_CACHE[cache_key] = snapshot
+            return snapshot
+    finally:
+        if owned_conn:
+            active_conn.close()
 
 
 def _merge_im_session_row(
@@ -1310,6 +1565,8 @@ def build_channels_and_vault_router(
                 doctors_cache["key_gen"][k] = int(doctors_cache["key_gen"].get(k, 0)) + 1
         if not keys or "chat" in keys:
             _invalidate_im_sessions_cache(root / "hub.sqlite3")
+        if not keys or "ai_chat" in keys:
+            _invalidate_ai_chat_cache(root / "hub.sqlite3")
 
     def _get_ro_conn_locked(
         ro_slot: dict[str, Any],
@@ -6217,6 +6474,7 @@ def build_channels_and_vault_router(
         if not updated:
             raise HTTPException(status_code=404, detail="Event not found")
         _invalidate_im_sessions_cache(root / "hub.sqlite3")
+        _invalidate_ai_chat_cache(root / "hub.sqlite3")
         return {"ok": True, "event_id": body.event_id, "tier": body.tier}
 
     @router.post("/api/channels/source/event/promote")
@@ -6331,6 +6589,7 @@ def build_channels_and_vault_router(
     def source_event_delete(event_id: str) -> dict[str, Any]:
         store.delete_raw(event_id)
         _invalidate_im_sessions_cache(root / "hub.sqlite3")
+        _invalidate_ai_chat_cache(root / "hub.sqlite3")
         return {"ok": True, "deleted_id": event_id}
 
     def _merge_intervals_ms(intervals: list[tuple[int, int]]) -> tuple[int, int]:
@@ -6365,117 +6624,109 @@ def build_channels_and_vault_router(
         project: str | None = None,
         limit: int = 80,
     ) -> dict[str, Any]:
-        """Group flat ai_chat turns into readable multi-turn conversation sessions."""
+        """Group flat ai_chat turns into readable multi-turn conversation sessions (cached incremental index)."""
         db_path = root / "hub.sqlite3"
         capped = max(1, min(int(limit), 200))
         if not db_path.is_file():
             return {"total_sessions": 0, "total_turns": 0, "by_provider": {}, "sessions": []}
 
-        sess_expr = "COALESCE(NULLIF(json_extract(event_json, '$.context.session_id'), ''), id)"
-        prov_expr = "COALESCE(NULLIF(json_extract(event_json, '$.context.provider'), ''), 'ai')"
-        role_expr = "COALESCE(NULLIF(json_extract(event_json, '$.content.role'), ''), COALESCE(json_extract(event_json, '$.context.role'), ''))"
         clean_project = (project or "").strip()
-
+        clean_q = q.strip()
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
-            scope_clauses = ["deleted = 0", "source = 'ai_chat'"]
-            scope_params: list[Any] = []
+            idx_data = _get_ai_chat_index(db_path, conn=conn)
+            all_sessions: dict[str, dict[str, Any]] = idx_data["sessions"]
+            rowid_to_sid: dict[int, str] = idx_data["rowid_to_sid"]
+
             if clean_project:
-                scope_clauses.append("COALESCE(project, '') = ?")
-                scope_params.append(clean_project)
-            scope_sql = " AND ".join(scope_clauses)
+                scoped_sessions = [s for s in all_sessions.values() if clean_project in s["projects"]]
+            else:
+                scoped_sessions = list(all_sessions.values())
 
-            by_provider = {
-                str(r["prov"]): int(r["cnt"])
-                for r in conn.execute(
-                    f"""SELECT {prov_expr} AS prov, COUNT(DISTINCT {sess_expr}) AS cnt
-                        FROM raw_events WHERE {scope_sql}
-                        GROUP BY prov ORDER BY cnt DESC""",
-                    scope_params,
-                ).fetchall()
-                if str(r["prov"] or "").strip()
-            }
-            tot_row = conn.execute(
-                f"""SELECT COUNT(*) AS turns, COUNT(DISTINCT {sess_expr}) AS sessions
-                    FROM raw_events WHERE {scope_sql}""",
-                scope_params,
-            ).fetchone()
+            prov_counts: dict[str, int] = {}
+            total_turns = 0
+            for s in scoped_sessions:
+                total_turns += int(s["turn_count"])
+                p_name = str(s["provider"] or "").strip()
+                if p_name:
+                    prov_counts[p_name] = prov_counts.get(p_name, 0) + 1
+            by_provider = dict(sorted(prov_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+            total_sessions = len(scoped_sessions)
 
-            match_clauses = list(scope_clauses)
-            match_params: list[Any] = list(scope_params)
-            if provider and provider != "all":
-                match_clauses.append(f"{prov_expr} = ?")
-                match_params.append(provider)
-            clean_q = q.strip()
+            matched_sids: set[str] | None = None
             if clean_q:
-                like = f"%{clean_q}%"
-                match_clauses.append("(title LIKE ? OR body_text LIKE ? OR COALESCE(project, '') LIKE ?)")
-                match_params.extend([like, like, like])
+                matched_sids = set()
+                q_low = clean_q.lower()
+                # Fast in-memory hit on cached session metadata
+                for s in scoped_sessions:
+                    if (
+                        q_low in s["title"].lower()
+                        or q_low in s["preview"].lower()
+                        or q_low in s["project"].lower()
+                        or q_low in s["provider"].lower()
+                    ):
+                        matched_sids.add(s["session_id"])
 
-            having_clauses: list[str] = []
-            if privacy == "shareable":
-                having_clauses.append("SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) > 0")
-            elif privacy == "local_only":
-                having_clauses.append("SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) = 0")
-            having_sql = f"HAVING {' AND '.join(having_clauses)}" if having_clauses else ""
-
-            # Aggregate full session stats across ALL turns of matching sessions (so keyword search never skews turn_count or privacy_state)
-            agg_params: list[Any] = [*match_params, *scope_params, capped]
-            rows = conn.execute(
-                f"""WITH matched_sessions AS (
-                        SELECT DISTINCT {sess_expr} AS sid
-                        FROM raw_events
-                        WHERE {' AND '.join(match_clauses)}
+                # FTS5 full-body search across ai_chat turns (<20ms)
+                fts_rids: list[int] = []
+                safe_fts = '"' + clean_q.replace('"', '""') + '"'
+                try:
+                    fts_sql = (
+                        """SELECT r.rowid FROM raw_fts f
+                           JOIN raw_events r ON r.rowid = f.rowid
+                           WHERE r.deleted = 0 AND r.source = 'ai_chat' AND raw_fts MATCH ?"""
+                        + (" AND COALESCE(r.project, '') = ?" if clean_project else "")
+                        + " LIMIT 4000"
                     )
-                    SELECT {sess_expr} AS session_id,
-                           MAX({prov_expr}) AS provider,
-                           MAX(COALESCE(project, '')) AS project,
-                           COUNT(*) AS turn_count,
-                           SUM(CASE WHEN {role_expr} = 'user' THEN 1 ELSE 0 END) AS user_turns,
-                           SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable_count,
-                           SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only_count,
-                           MIN(t_start) AS first_t_start,
-                           MAX(t_start) AS last_t_start
-                    FROM raw_events
-                    WHERE {scope_sql} AND {sess_expr} IN (SELECT sid FROM matched_sessions)
-                    GROUP BY session_id
-                    {having_sql}
-                    ORDER BY last_t_start DESC
-                    LIMIT ?""",
-                agg_params,
-            ).fetchall()
+                    fts_params: list[Any] = [safe_fts, clean_project] if clean_project else [safe_fts]
+                    fts_rids = [int(r[0]) for r in conn.execute(fts_sql, fts_params).fetchall()]
+                except sqlite3.OperationalError:
+                    fts_rids = []
 
-            session_ids = [str(r["session_id"]) for r in rows]
-            title_map: dict[str, tuple[str, str]] = {}
-            if session_ids:
-                placeholders = ",".join("?" for _ in session_ids)
-                # Prefer the earliest user turn as session title, falling back to earliest turn
-                trows = conn.execute(
-                    f"""SELECT {sess_expr} AS sid, {role_expr} AS role, title, body_text, t_start
-                        FROM raw_events
-                        WHERE deleted = 0 AND source = 'ai_chat' AND {sess_expr} IN ({placeholders})
-                        ORDER BY CASE WHEN {role_expr} = 'user' THEN 0 ELSE 1 END ASC, t_start ASC""",
-                    session_ids,
-                ).fetchall()
-                for tr in trows:
-                    sid = str(tr["sid"])
-                    if sid in title_map:
-                        continue
-                    raw_txt = str(tr["body_text"] or tr["title"] or "").strip()
-                    first_line = next((ln.strip() for ln in raw_txt.splitlines() if ln.strip()), "")
-                    clean_title = re.sub(r"^#+\s*", "", first_line)[:96] or "AI 对话会话"
-                    preview = re.sub(r"\s+", " ", raw_txt)[:140]
-                    title_map[sid] = (clean_title, preview)
+                for rid in fts_rids:
+                    sid_hit = rowid_to_sid.get(rid)
+                    if sid_hit:
+                        matched_sids.add(sid_hit)
+
+                # Substring fallback if neither metadata nor FTS5 found hits
+                if not matched_sids:
+                    like = f"%{clean_q}%"
+                    like_sql = (
+                        """SELECT rowid FROM raw_events
+                           WHERE deleted = 0 AND source = 'ai_chat'
+                             AND (title LIKE ? OR body_text LIKE ? OR COALESCE(project, '') LIKE ?)"""
+                        + (" AND COALESCE(project, '') = ?" if clean_project else "")
+                        + " LIMIT 4000"
+                    )
+                    like_params: list[Any] = (
+                        [like, like, like, clean_project] if clean_project else [like, like, like]
+                    )
+                    for r in conn.execute(like_sql, like_params).fetchall():
+                        sid_hit = rowid_to_sid.get(int(r[0]))
+                        if sid_hit:
+                            matched_sids.add(sid_hit)
         finally:
             conn.close()
 
+        filtered: list[dict[str, Any]] = []
+        for s in scoped_sessions:
+            if matched_sids is not None and s["session_id"] not in matched_sids:
+                continue
+            if provider and provider != "all" and s["provider"] != provider:
+                continue
+            sh_cnt = int(s["shareable_count"])
+            if privacy == "shareable" and sh_cnt <= 0:
+                continue
+            if privacy == "local_only" and sh_cnt > 0:
+                continue
+            filtered.append(s)
+
+        filtered.sort(key=lambda s: (-int(s["last_t_start"]), s["session_id"]))
         sessions: list[dict[str, Any]] = []
-        for r in rows:
-            sid = str(r["session_id"])
-            title_val, preview_val = title_map.get(sid, ("AI 对话会话", ""))
-            sh_cnt = int(r["shareable_count"] or 0)
-            lo_cnt = int(r["local_only_count"] or 0)
+        for s in filtered[:capped]:
+            sh_cnt = int(s["shareable_count"])
+            lo_cnt = int(s["local_only_count"])
             if sh_cnt > 0 and lo_cnt > 0:
                 privacy_state = "mixed"
             elif sh_cnt > 0:
@@ -6484,66 +6735,82 @@ def build_channels_and_vault_router(
                 privacy_state = "local_only"
             sessions.append(
                 {
-                    "session_id": sid,
-                    "provider": str(r["provider"] or "ai"),
-                    "project": str(r["project"] or ""),
-                    "title": title_val,
-                    "preview": preview_val,
-                    "turn_count": int(r["turn_count"] or 0),
-                    "user_turns": int(r["user_turns"] or 0),
+                    "session_id": s["session_id"],
+                    "provider": s["provider"],
+                    "project": s["project"],
+                    "title": s["title"],
+                    "preview": s["preview"],
+                    "turn_count": int(s["turn_count"]),
+                    "user_turns": int(s["user_turns"]),
                     "shareable_count": sh_cnt,
                     "local_only_count": lo_cnt,
                     "privacy_state": privacy_state,
                     "privacy_tier": "shareable" if sh_cnt > 0 else "local_only",
-                    "first_t_start": int(r["first_t_start"] or 0),
-                    "last_t_start": int(r["last_t_start"] or 0),
+                    "first_t_start": int(s["first_t_start"]),
+                    "last_t_start": int(s["last_t_start"]),
                 }
             )
         return {
-            "total_sessions": int((tot_row["sessions"] if tot_row else 0) or 0),
-            "total_turns": int((tot_row["turns"] if tot_row else 0) or 0),
+            "total_sessions": total_sessions,
+            "total_turns": total_turns,
             "by_provider": by_provider,
             "sessions": sessions,
         }
 
     @router.get("/api/channels/ai_chat/session/{session_id}/turns")
     def ai_chat_session_turns(session_id: str, limit: int = 160) -> dict[str, Any]:
-        """Fetch ordered conversation turns for a single ai_chat session."""
+        """Fetch ordered conversation turns for a single ai_chat session via cached primary-key rowids."""
         db_path = root / "hub.sqlite3"
         capped = max(1, min(int(limit), 300))
         if not db_path.is_file():
             return {"session_id": session_id, "total_turns": 0, "turns": []}
-        sess_expr = "COALESCE(NULLIF(json_extract(event_json, '$.context.session_id'), ''), id)"
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
-            tot_r = conn.execute(
-                f"SELECT COUNT(*) AS cnt FROM raw_events WHERE deleted = 0 AND source = 'ai_chat' AND {sess_expr} = ?",
-                (session_id,),
-            ).fetchone()
-            total_turns = int((tot_r["cnt"] if tot_r else 0) or 0)
-            rows = conn.execute(
-                f"""SELECT id, kind, actor, project, privacy_tier, t_start, title, body_text,
-                           body_blob_sha256, body_char_len, event_json
-                    FROM raw_events
-                    WHERE deleted = 0 AND source = 'ai_chat' AND {sess_expr} = ?
-                    ORDER BY COALESCE(CAST(json_extract(event_json, '$.context.turn_index') AS INTEGER), 0) ASC,
-                             t_start ASC
-                    LIMIT ?""",
-                (session_id, capped),
-            ).fetchall()
+            idx_data = _get_ai_chat_index(db_path, conn=conn)
+            sess = idx_data["sessions"].get(session_id)
+            if not sess or not sess["rowids"]:
+                return {"session_id": session_id, "total_turns": 0, "turns": []}
+            rids: list[int] = list(sess["rowids"])
+            total_turns = len(rids)
+            rows: list[sqlite3.Row] = []
+            for start in range(0, len(rids), 400):
+                chunk = rids[start : start + 400]
+                ph = ",".join("?" for _ in chunk)
+                rows.extend(
+                    conn.execute(
+                        f"""SELECT id, kind, actor, project, privacy_tier, t_start, title, body_text,
+                                   body_blob_sha256, body_char_len, event_json
+                            FROM raw_events
+                            WHERE rowid IN ({ph}) AND deleted = 0 AND source = 'ai_chat'""",
+                        chunk,
+                    ).fetchall()
+                )
         finally:
             conn.close()
 
-        turns: list[dict[str, Any]] = []
-        for idx, r in enumerate(rows):
+        parsed_rows: list[tuple[int, int, sqlite3.Row, dict[str, Any], dict[str, Any]]] = []
+        for r in rows:
             try:
                 ev = json.loads(r["event_json"] or "{}")
             except json.JSONDecodeError:
                 ev = {}
             content = ev.get("content") if isinstance(ev, dict) and isinstance(ev.get("content"), dict) else {}
             ctx = ev.get("context") if isinstance(ev, dict) and isinstance(ev.get("context"), dict) else {}
-            role = str(content.get("role") or ctx.get("role") or ("user" if r["actor"] in {"self", "owner", "user"} else "assistant")).strip().lower()
+            try:
+                t_idx_sort = int(ctx.get("turn_index") or 0)
+            except (TypeError, ValueError):
+                t_idx_sort = 0
+            parsed_rows.append((t_idx_sort, int(r["t_start"] or 0), r, content, ctx))
+        parsed_rows.sort(key=lambda item: (item[0], item[1]))
+
+        turns: list[dict[str, Any]] = []
+        for idx, (_, _, r, content, ctx) in enumerate(parsed_rows[:capped]):
+            role = str(
+                content.get("role")
+                or ctx.get("role")
+                or ("user" if r["actor"] in {"self", "owner", "user"} else "assistant")
+            ).strip().lower()
             text_body = str(content.get("text") or r["body_text"] or "").strip()
             turns.append(
                 {
@@ -6586,12 +6853,31 @@ def build_channels_and_vault_router(
     @router.post("/api/channels/ai_chat/session/privacy")
     def ai_chat_session_privacy(body: AIChatSessionPrivacyIn) -> dict[str, Any]:
         """Toggle privacy tier for all turns in an ai_chat session via HubStore (cascading to derived memories)."""
+        db_path = root / "hub.sqlite3"
         sess_expr = "COALESCE(NULLIF(json_extract(event_json, '$.context.session_id'), ''), id)"
+        cached_rids: list[int] | None = None
+        if db_path.is_file():
+            idx_data = _get_ai_chat_index(db_path)
+            sess = idx_data["sessions"].get(body.session_id)
+            if sess is not None:
+                cached_rids = list(sess["rowids"])
+        rows: list[sqlite3.Row] = []
         with store._tx(False) as conn:
-            rows = conn.execute(
-                f"SELECT id, project FROM raw_events WHERE deleted = 0 AND source = 'ai_chat' AND {sess_expr} = ?",
-                (body.session_id,),
-            ).fetchall()
+            if cached_rids is not None:
+                for start in range(0, len(cached_rids), 400):
+                    chunk = cached_rids[start : start + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    rows.extend(
+                        conn.execute(
+                            f"SELECT id, project FROM raw_events WHERE rowid IN ({ph}) AND deleted = 0 AND source = 'ai_chat'",
+                            chunk,
+                        ).fetchall()
+                    )
+            else:
+                rows = conn.execute(
+                    f"SELECT id, project FROM raw_events WHERE deleted = 0 AND source = 'ai_chat' AND {sess_expr} = ?",
+                    (body.session_id,),
+                ).fetchall()
         updated = 0
         projects: set[str] = set()
         for r in rows:
@@ -6603,6 +6889,7 @@ def build_channels_and_vault_router(
                     projects.add(str(r["project"]))
             except Exception:
                 continue
+        _invalidate_ai_chat_cache(db_path)
         for p in projects or {None}:
             _safe_sync_markdown(p)
         return {"ok": True, "session_id": body.session_id, "tier": body.tier, "updated": updated}
