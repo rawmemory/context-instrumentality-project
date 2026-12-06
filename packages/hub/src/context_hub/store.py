@@ -377,10 +377,64 @@ CREATE TABLE IF NOT EXISTS entity_edges (
     weight REAL NOT NULL DEFAULT 1.0,
     PRIMARY KEY(entity, item_kind, item_id)
 );
-CREATE INDEX IF NOT EXISTS idx_entity_edges_entity ON entity_edges(entity, item_kind);
 CREATE INDEX IF NOT EXISTS idx_entity_edges_item ON entity_edges(item_kind, item_id);
 CREATE INDEX IF NOT EXISTS idx_entity_edges_kind_entity ON entity_edges(item_kind, entity, item_id);
 """
+
+_HYGIENE_USER_REQUEST_PAIR_RE = re.compile(
+    r"<USER_REQUEST\b[^>]*>(.*?)</USER_REQUEST>",
+    re.IGNORECASE | re.DOTALL,
+)
+_HYGIENE_LEADING_USER_REQUEST_RE = re.compile(
+    r"^\s*<USER_REQUEST\b[^>]*>[ \t]*\r?\n?",
+    re.IGNORECASE,
+)
+_HYGIENE_TRAILING_USER_REQUEST_RE = re.compile(
+    r"\r?\n?[ \t]*</USER_REQUEST\s*>\s*$",
+    re.IGNORECASE,
+)
+_HYGIENE_STANDALONE_USER_REQUEST_RE = re.compile(
+    r"(?mi)^[ \t]*</?USER_REQUEST\b[^>]*>[ \t]*(?:\r?\n|$)",
+)
+_HYGIENE_TITLE_PROVIDER_RE = re.compile(r"^(\[[^\]]+\]\s*)")
+
+
+def _strip_orphan_user_request_tags(text: str) -> tuple[str, bool]:
+    """Strip paired or orphan `<USER_REQUEST>` / `</USER_REQUEST>` envelope tags cleanly.
+
+    Preserves mid-sentence prose mentions (e.g. discussing `<USER_REQUEST>` in text).
+    """
+    if not text or "user_request" not in text.lower():
+        return text, False
+    cur = text
+    changed = False
+    matches = list(_HYGIENE_USER_REQUEST_PAIR_RE.finditer(cur))
+    if matches:
+        outside = _HYGIENE_USER_REQUEST_PAIR_RE.sub("", cur).strip()
+        inner_parts = [m.group(1).strip() for m in matches if m.group(1).strip()]
+        combined = "\n\n".join(inner_parts)
+        if outside:
+            combined = f"{combined}\n\n{outside}" if combined else outside
+        cur = combined
+        changed = True
+    while True:
+        next_cur, cnt = _HYGIENE_LEADING_USER_REQUEST_RE.subn("", cur, count=1)
+        if not cnt:
+            break
+        cur = next_cur
+        changed = True
+    next_cur, cnt = _HYGIENE_TRAILING_USER_REQUEST_RE.subn("", cur, count=1)
+    if cnt:
+        cur = next_cur
+        changed = True
+    next_cur, cnt = _HYGIENE_STANDALONE_USER_REQUEST_RE.subn("", cur)
+    if cnt:
+        cur = next_cur
+        changed = True
+    if not changed:
+        return text, False
+    cur = re.sub(r"\n{3,}", "\n\n", cur).strip()
+    return cur, True
 
 _INJECTION_PATTERNS = (
     re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?", re.I),
@@ -457,6 +511,7 @@ class HubStore:
         self._mem_conn: sqlite3.Connection | None = None
         self._mem_cols_cache: set[str] | None = None
         self._has_raw_chunks_fts_cache: bool | None = None
+        self._migration_dropped_indexes: list[str] = []
         if not in_memory and not read_only:
             self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.data_dir / "hub.sqlite3"
@@ -471,7 +526,7 @@ class HubStore:
             mem.row_factory = sqlite3.Row
             mem.execute("PRAGMA foreign_keys=ON")
             mem.executescript(_SCHEMA_SQL)
-            self._migrate_schema(mem)
+            self._migration_dropped_indexes = self._migrate_schema(mem)
             self._mem_conn = mem
         elif not read_only:
             init_conn = sqlite3.connect(str(self.db_path), timeout=20, isolation_level=None)
@@ -480,7 +535,7 @@ class HubStore:
                 init_conn.execute("PRAGMA synchronous=NORMAL")
                 init_conn.execute("PRAGMA foreign_keys=ON")
                 init_conn.executescript(_SCHEMA_SQL)
-                self._migrate_schema(init_conn)
+                self._migration_dropped_indexes = self._migrate_schema(init_conn)
             finally:
                 init_conn.close()
         if not read_only:
@@ -493,7 +548,7 @@ class HubStore:
             self._mem_conn = None
 
     @staticmethod
-    def _migrate_schema(conn: sqlite3.Connection) -> None:
+    def _migrate_schema(conn: sqlite3.Connection) -> list[str]:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(raw_events)").fetchall()}
         if "body_blob_sha256" not in cols:
             conn.execute("ALTER TABLE raw_events ADD COLUMN body_blob_sha256 TEXT")
@@ -526,6 +581,17 @@ class HubStore:
         if "trust_level" not in d_cols:
             conn.execute("ALTER TABLE decisions ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'user_direct'")
         conn.execute("DROP INDEX IF EXISTS idx_raw_project_del_priv_time")
+        # PRIMARY KEY(entity, item_kind, item_id) already covers (entity) & (entity, item_kind)
+        had_redundant_ee_idx = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_entity_edges_entity'"
+            ).fetchone()
+            is not None
+        )
+        dropped_redundant: list[str] = []
+        if had_redundant_ee_idx:
+            conn.execute("DROP INDEX IF EXISTS idx_entity_edges_entity")
+            dropped_redundant.append("idx_entity_edges_entity")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_raw_project_active_priv_time "
             "ON raw_events(project, privacy_tier, t_start DESC) WHERE deleted = 0"
@@ -534,6 +600,7 @@ class HubStore:
             "CREATE INDEX IF NOT EXISTS idx_decisions_superseded "
             "ON decisions(superseded_by) WHERE superseded_by IS NOT NULL"
         )
+        return dropped_redundant
 
     @contextmanager
     def _tx(self, write: bool = False):
@@ -1945,85 +2012,471 @@ class HubStore:
             updated = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
             return self._hydrate_raw(conn, updated)
 
-    def delete_raw(self, raw_id: str) -> dict[str, Any]:
-        now = now_ms()
-        with self._tx(True) as conn:
-            row = conn.execute(
-                "SELECT * FROM raw_events WHERE id=? AND deleted=0", (raw_id,)
-            ).fetchone()
-            if row is None:
-                raise HubStoreError("Raw event not found", 404)
-            ep_id = row["episode_id"]
-            conn.execute("DELETE FROM raw_fts WHERE raw_id=?", (raw_id,))
-            conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id=?", (raw_id,))
-            conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
-            conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
-            conn.execute("DELETE FROM event_anchors WHERE event_id=?", (raw_id,))
-            conn.execute("DELETE FROM links WHERE src_id=? OR dst_id=?", (raw_id, raw_id))
-            affected_mems = [
-                r[0]
-                for r in conn.execute(
-                    "SELECT memory_id FROM memory_evidence WHERE raw_id=?", (raw_id,)
-                ).fetchall()
-            ]
-            if affected_mems:
-                ph_m = ",".join("?" for _ in affected_mems)
+    def _soft_delete_raw_ids_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        raw_ids: list[str],
+        *,
+        now: int | None = None,
+    ) -> dict[str, Any]:
+        """Atomically soft-delete active raw_events and clean every derived index/graph table."""
+        ts = now if now is not None else now_ms()
+        unique_ids = list(dict.fromkeys(str(rid) for rid in raw_ids if rid))
+        if not unique_ids:
+            return {
+                "deleted_ids": [],
+                "deleted": 0,
+                "memories_flagged": 0,
+                "decisions_retracted": 0,
+                "episodes_touched": 0,
+            }
+
+        active_ids: list[str] = []
+        affected_episodes: set[str] = set()
+        for start in range(0, len(unique_ids), 400):
+            chunk = unique_ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"SELECT id, episode_id FROM raw_events WHERE id IN ({ph}) AND deleted=0",
+                chunk,
+            ).fetchall():
+                active_ids.append(str(row["id"]))
+                if row["episode_id"]:
+                    affected_episodes.add(str(row["episode_id"]))
+
+        if not active_ids:
+            return {
+                "deleted_ids": [],
+                "deleted": 0,
+                "memories_flagged": 0,
+                "decisions_retracted": 0,
+                "episodes_touched": 0,
+            }
+
+        has_chunks_fts = self._has_raw_chunks_fts(conn)
+        affected_mems_set: set[str] = set()
+        affected_decs_set: set[str] = set()
+
+        for start in range(0, len(active_ids), 400):
+            chunk = active_ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            conn.execute(f"DELETE FROM raw_fts WHERE raw_id IN ({ph})", chunk)
+            if has_chunks_fts:
+                conn.execute(f"DELETE FROM raw_chunks_fts WHERE raw_id IN ({ph})", chunk)
+            conn.execute(
+                f"DELETE FROM entity_edges WHERE item_kind='raw' AND item_id IN ({ph})",
+                chunk,
+            )
+            conn.execute(
+                f"DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id IN ({ph})",
+                chunk,
+            )
+            conn.execute(f"DELETE FROM event_anchors WHERE event_id IN ({ph})", chunk)
+            conn.execute(
+                f"DELETE FROM links WHERE src_id IN ({ph}) OR dst_id IN ({ph})",
+                [*chunk, *chunk],
+            )
+            for r in conn.execute(
+                f"SELECT DISTINCT memory_id FROM memory_evidence WHERE raw_id IN ({ph})",
+                chunk,
+            ).fetchall():
+                affected_mems_set.add(str(r[0]))
+            for r in conn.execute(
+                f"SELECT DISTINCT decision_id FROM decision_evidence WHERE raw_id IN ({ph})",
+                chunk,
+            ).fetchall():
+                affected_decs_set.add(str(r[0]))
+            conn.execute(f"DELETE FROM memory_evidence WHERE raw_id IN ({ph})", chunk)
+            conn.execute(f"DELETE FROM decision_evidence WHERE raw_id IN ({ph})", chunk)
+            conn.execute(f"DELETE FROM episode_events WHERE raw_id IN ({ph})", chunk)
+            conn.execute(
+                f"""UPDATE raw_events
+                    SET deleted=1, title='', body_text='', event_json=NULL, locator=NULL,
+                        revision=revision+1, updated_at=?
+                    WHERE id IN ({ph})""",
+                [ts, *chunk],
+            )
+
+        affected_mems = sorted(affected_mems_set)
+        if affected_mems:
+            for start in range(0, len(affected_mems), 400):
+                m_chunk = affected_mems[start : start + 400]
+                ph_m = ",".join("?" for _ in m_chunk)
                 conn.execute(
                     f"UPDATE memories SET needs_review=1, updated_at=? WHERE id IN ({ph_m})",
-                    [now, *affected_mems],
+                    [ts, *m_chunk],
                 )
-                conn.execute(f"DELETE FROM memories_fts WHERE memory_id IN ({ph_m})", affected_mems)
+                conn.execute(f"DELETE FROM memories_fts WHERE memory_id IN ({ph_m})", m_chunk)
                 conn.execute(
                     f"DELETE FROM entity_edges WHERE item_kind='memory' AND item_id IN ({ph_m})",
-                    affected_mems,
+                    m_chunk,
                 )
                 conn.execute(
                     f"DELETE FROM semantic_vectors WHERE item_kind='memory' AND item_id IN ({ph_m})",
-                    affected_mems,
+                    m_chunk,
                 )
-            self._invalidate_entity_df_cache()
-            self._invalidate_semantic_cache()
-            affected_decs = [
-                r[0]
-                for r in conn.execute(
-                    "SELECT decision_id FROM decision_evidence WHERE raw_id=?", (raw_id,)
-                ).fetchall()
-            ]
-            conn.execute("DELETE FROM memory_evidence WHERE raw_id=?", (raw_id,))
-            conn.execute("DELETE FROM decision_evidence WHERE raw_id=?", (raw_id,))
-            # Cascade invalidation: any decision left with zero remaining evidence is retracted
-            decisions_retracted = 0
-            for dec_id in affected_decs:
-                rem = conn.execute(
-                    "SELECT COUNT(*) FROM decision_evidence WHERE decision_id=?", (dec_id,)
-                ).fetchone()[0]
-                if rem == 0:
-                    cur = conn.execute(
-                        """UPDATE decisions
-                           SET status='retracted', invalid_at=COALESCE(invalid_at, ?),
-                               revision=revision+1, updated_at=?
-                           WHERE id=? AND status='active'""",
-                        (now, now, dec_id),
-                    )
-                    if cur.rowcount:
-                        decisions_retracted += 1
-                    conn.execute("DELETE FROM decisions_fts WHERE decision_id=?", (dec_id,))
-            conn.execute("DELETE FROM episode_events WHERE raw_id=?", (raw_id,))
-            conn.execute(
-                """UPDATE raw_events
-                   SET deleted=1, title='', body_text='', event_json=NULL, locator=NULL,
-                       revision=revision+1, updated_at=?
-                   WHERE id=?""",
-                (now, raw_id),
-            )
-            if ep_id:
-                self._recompute_episode_envelope(conn, ep_id, now)
+
+        self._invalidate_entity_df_cache()
+        self._invalidate_semantic_cache()
+
+        # Cascade invalidation: any decision left with zero remaining evidence is retracted
+        decisions_retracted = 0
+        for dec_id in sorted(affected_decs_set):
+            rem = conn.execute(
+                "SELECT COUNT(*) FROM decision_evidence WHERE decision_id=?", (dec_id,)
+            ).fetchone()[0]
+            if rem == 0:
+                cur = conn.execute(
+                    """UPDATE decisions
+                       SET status='retracted', invalid_at=COALESCE(invalid_at, ?),
+                           revision=revision+1, updated_at=?
+                       WHERE id=? AND status='active'""",
+                    (ts, ts, dec_id),
+                )
+                if cur.rowcount:
+                    decisions_retracted += 1
+                conn.execute("DELETE FROM decisions_fts WHERE decision_id=?", (dec_id,))
+
+        for ep_id in sorted(affected_episodes):
+            self._recompute_episode_envelope(conn, ep_id, ts)
+
+        return {
+            "deleted_ids": active_ids,
+            "deleted": len(active_ids),
+            "memories_flagged": len(affected_mems),
+            "decisions_retracted": decisions_retracted,
+            "episodes_touched": len(affected_episodes),
+        }
+
+    def delete_raw(self, raw_id: str) -> dict[str, Any]:
+        now = now_ms()
+        with self._tx(True) as conn:
+            res = self._soft_delete_raw_ids_in_tx(conn, [raw_id], now=now)
+            if res["deleted"] == 0:
+                raise HubStoreError("Raw event not found", 404)
         self.raw_log.record_tombstone(raw_id, now)
         return {
             "id": raw_id,
             "deleted": True,
-            "memories_flagged": len(affected_mems),
-            "decisions_retracted": decisions_retracted,
+            "memories_flagged": res["memories_flagged"],
+            "decisions_retracted": res["decisions_retracted"],
+        }
+
+    def delete_raw_batch(
+        self,
+        raw_ids: list[str],
+        *,
+        record_tombstones: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically soft-delete a batch of raw_events with full FTS5/graph/episode cleanup."""
+        now = now_ms()
+        with self._tx(True) as conn:
+            res = self._soft_delete_raw_ids_in_tx(conn, raw_ids, now=now)
+        if record_tombstones:
+            for rid in res["deleted_ids"]:
+                self.raw_log.record_tombstone(rid, now)
+        return res
+
+    def repair_raw_hygiene(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """Idempotent, non-destructive hygiene repair for live raw stores.
+
+        Performs three safe repairs:
+        1. Purges orphan rows from `raw_fts`, `raw_chunks_fts`, `entity_edges`,
+           `semantic_vectors`, `event_anchors`, and `links` whose `raw_events` row
+           is soft-deleted or missing.
+        2. Re-sanitizes active `ai_chat` rows containing leaked paired/orphan
+           `<USER_REQUEST>` / `</USER_REQUEST>` envelope tags (handling both inline
+           and L0.5 blob-tiered payloads) and re-indexes `raw_fts` / `raw_chunks_fts`.
+        3. Drops the redundant `idx_entity_edges_entity` index already covered by
+           `PRIMARY KEY(entity, item_kind, item_id)`.
+        """
+        now = now_ms()
+        empty_envelope_ids: list[str] = []
+        with self._tx(not dry_run) as conn:
+            has_chunks_fts = self._has_raw_chunks_fts(conn)
+
+            # 1a. Orphan rows in FTS5 tables
+            fts_orphan_ids = [
+                str(r[0])
+                for r in conn.execute(
+                    """SELECT DISTINCT f.raw_id
+                       FROM raw_fts f
+                       LEFT JOIN raw_events r ON r.id = f.raw_id
+                       WHERE r.id IS NULL OR r.deleted != 0"""
+                ).fetchall()
+            ]
+            chunks_orphan_ids: list[str] = []
+            if has_chunks_fts:
+                chunks_orphan_ids = [
+                    str(r[0])
+                    for r in conn.execute(
+                        """SELECT DISTINCT f.raw_id
+                           FROM raw_chunks_fts f
+                           LEFT JOIN raw_events r ON r.id = f.raw_id
+                           WHERE r.id IS NULL OR r.deleted != 0"""
+                    ).fetchall()
+                ]
+
+            # 1b. Satellite orphans for soft-deleted raw_events (indexed lookup via deleted=1 ids)
+            deleted_raw_ids = [
+                str(r[0])
+                for r in conn.execute("SELECT id FROM raw_events WHERE deleted != 0").fetchall()
+            ]
+            entity_edge_orphan_ids: list[str] = []
+            sem_vec_orphan_ids: list[str] = []
+            anchor_orphan_ids: list[str] = []
+            link_orphan_ids: list[str] = []
+            for start in range(0, len(deleted_raw_ids), 400):
+                chunk = deleted_raw_ids[start : start + 400]
+                ph = ",".join("?" for _ in chunk)
+                entity_edge_orphan_ids.extend(
+                    str(r[0])
+                    for r in conn.execute(
+                        f"SELECT DISTINCT item_id FROM entity_edges WHERE item_kind='raw' AND item_id IN ({ph})",
+                        chunk,
+                    ).fetchall()
+                )
+                sem_vec_orphan_ids.extend(
+                    str(r[0])
+                    for r in conn.execute(
+                        f"SELECT DISTINCT item_id FROM semantic_vectors WHERE item_kind='raw' AND item_id IN ({ph})",
+                        chunk,
+                    ).fetchall()
+                )
+                anchor_orphan_ids.extend(
+                    str(r[0])
+                    for r in conn.execute(
+                        f"SELECT DISTINCT event_id FROM event_anchors WHERE event_id IN ({ph})",
+                        chunk,
+                    ).fetchall()
+                )
+                link_orphan_ids.extend(
+                    str(r[0])
+                    for r in conn.execute(
+                        f"SELECT DISTINCT src_id FROM links WHERE src_id IN ({ph}) "
+                        f"UNION SELECT DISTINCT dst_id FROM links WHERE dst_id IN ({ph})",
+                        [*chunk, *chunk],
+                    ).fetchall()
+                )
+
+            fts_orphans_purged = 0
+            chunks_orphans_purged = 0
+            entity_edge_orphans_purged = 0
+            if not dry_run:
+                for start in range(0, len(fts_orphan_ids), 400):
+                    chunk = fts_orphan_ids[start : start + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(f"DELETE FROM raw_fts WHERE raw_id IN ({ph})", chunk)
+                    fts_orphans_purged += len(chunk)
+                if has_chunks_fts:
+                    for start in range(0, len(chunks_orphan_ids), 400):
+                        chunk = chunks_orphan_ids[start : start + 400]
+                        ph = ",".join("?" for _ in chunk)
+                        conn.execute(f"DELETE FROM raw_chunks_fts WHERE raw_id IN ({ph})", chunk)
+                        chunks_orphans_purged += len(chunk)
+                for start in range(0, len(entity_edge_orphan_ids), 400):
+                    chunk = entity_edge_orphan_ids[start : start + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"DELETE FROM entity_edges WHERE item_kind='raw' AND item_id IN ({ph})",
+                        chunk,
+                    )
+                    entity_edge_orphans_purged += len(chunk)
+                for start in range(0, len(sem_vec_orphan_ids), 400):
+                    chunk = sem_vec_orphan_ids[start : start + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id IN ({ph})",
+                        chunk,
+                    )
+                for start in range(0, len(anchor_orphan_ids), 400):
+                    chunk = anchor_orphan_ids[start : start + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(f"DELETE FROM event_anchors WHERE event_id IN ({ph})", chunk)
+                for start in range(0, len(link_orphan_ids), 400):
+                    chunk = link_orphan_ids[start : start + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"DELETE FROM links WHERE src_id IN ({ph}) OR dst_id IN ({ph})",
+                        [*chunk, *chunk],
+                    )
+                if entity_edge_orphans_purged:
+                    self._invalidate_entity_df_cache()
+                if sem_vec_orphan_ids:
+                    self._invalidate_semantic_cache()
+
+            # 2. Active ai_chat leaked `<USER_REQUEST>` / `</USER_REQUEST>` envelope repair
+            candidate_rows = conn.execute(
+                """SELECT id, title, project, privacy_tier, body_text, body_blob_sha256,
+                          body_char_len, event_json
+                   FROM raw_events
+                   WHERE deleted = 0 AND source = 'ai_chat'
+                     AND (
+                       body_text LIKE '%<USER_REQUEST%'
+                       OR body_text LIKE '%</USER_REQUEST%'
+                       OR body_text LIKE '%<user_request%'
+                       OR body_text LIKE '%</user_request%'
+                       OR title LIKE '%<USER_REQUEST%'
+                       OR title LIKE '%<user_request%'
+                     )"""
+            ).fetchall()
+
+            leaked_envelopes_found = 0
+            leaked_envelopes_repaired = 0
+            empty_envelopes_found = 0
+            for row in candidate_rows:
+                rid = str(row["id"])
+                full_body = self._resolve_full_body(row)
+                cleaned_body, body_changed = _strip_orphan_user_request_tags(full_body)
+                old_title = str(row["title"] or "")
+                m_pref = _HYGIENE_TITLE_PROVIDER_RE.match(old_title)
+                title_prefix = m_pref.group(1) if m_pref else ""
+                title_rest = old_title[len(title_prefix) :]
+                _, title_changed = _strip_orphan_user_request_tags(title_rest)
+                if not body_changed and not title_changed:
+                    continue
+
+                leaked_envelopes_found += 1
+                if not cleaned_body:
+                    empty_envelopes_found += 1
+                    empty_envelope_ids.append(rid)
+                    continue
+
+                if dry_run:
+                    continue
+
+                new_title = old_title
+                if title_changed:
+                    first_line = cleaned_body.splitlines()[0][:100]
+                    new_title = f"{title_prefix}{first_line}"[:240]
+
+                new_char_len = len(cleaned_body)
+                new_blob_sha: str | None = None
+                stored_body = cleaned_body
+                if new_char_len > INLINE_BODY_LIMIT:
+                    new_blob_sha, new_char_len = self.blobs.put_text(cleaned_body)
+                    stored_body = cleaned_body[:INLINE_BODY_LIMIT]
+
+                ev_raw = row["event_json"]
+                new_event_json = ev_raw
+                if ev_raw:
+                    try:
+                        ev_obj = json.loads(ev_raw)
+                        if isinstance(ev_obj, dict):
+                            content_obj = dict(ev_obj.get("content") or {})
+                            content_obj["text"] = stored_body
+                            content_obj["title"] = new_title
+                            content_obj["source_hash"] = hashlib.sha256(
+                                cleaned_body.encode("utf-8")
+                            ).hexdigest()
+                            if new_blob_sha is not None:
+                                content_obj["body_blob_sha256"] = new_blob_sha
+                                content_obj["body_char_len"] = new_char_len
+                            else:
+                                content_obj.pop("body_blob_sha256", None)
+                                content_obj.pop("body_char_len", None)
+                            ev_obj["content"] = content_obj
+                            ctx_obj = dict(ev_obj.get("context") or {})
+                            ctx_obj["reflexive_filtered"] = True
+                            ev_obj["context"] = ctx_obj
+                            new_event_json = json.dumps(
+                                ev_obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                            )
+                    except ValueError:
+                        pass
+
+                conn.execute(
+                    """UPDATE raw_events
+                       SET title = ?, body_text = ?, body_blob_sha256 = ?, body_char_len = ?,
+                           event_json = ?, revision = revision + 1, updated_at = ?
+                       WHERE id = ?""",
+                    (
+                        new_title,
+                        stored_body,
+                        new_blob_sha,
+                        new_char_len,
+                        new_event_json,
+                        now,
+                        rid,
+                    ),
+                )
+
+                anchors = [
+                    str(a[0])
+                    for a in conn.execute(
+                        "SELECT anchor FROM event_anchors WHERE event_id = ?", (rid,)
+                    ).fetchall()
+                ]
+                header_meta = f"{new_title}\n{row['project'] or ''}\n{' '.join(anchors)}"
+                body_chunks = chunk_text(cleaned_body) if cleaned_body else [""]
+                fts_rows = [
+                    (
+                        rid,
+                        index_tokens(f"{header_meta}\n{ch}" if idx == 0 else ch),
+                    )
+                    for idx, ch in enumerate(body_chunks)
+                ]
+                conn.execute("DELETE FROM raw_fts WHERE raw_id = ?", (rid,))
+                conn.executemany("INSERT INTO raw_fts(raw_id, tokens) VALUES (?, ?)", fts_rows)
+                if has_chunks_fts:
+                    conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id = ?", (rid,))
+                    chunk_fts_rows = self._build_raw_chunk_fts_rows(
+                        rid,
+                        cleaned_body,
+                        title=new_title,
+                        project=row["project"],
+                        privacy_tier=str(row["privacy_tier"] or "shareable"),
+                        has_blob=(new_blob_sha is not None),
+                    )
+                    if chunk_fts_rows:
+                        conn.executemany(
+                            "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
+                            chunk_fts_rows,
+                        )
+                leaked_envelopes_repaired += 1
+
+            empty_envelopes_removed = 0
+            if empty_envelope_ids and not dry_run:
+                del_res = self._soft_delete_raw_ids_in_tx(conn, empty_envelope_ids, now=now)
+                empty_envelopes_removed = int(del_res["deleted"])
+
+            # 3. Redundant `entity_edges` index cleanup
+            redundant_found = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_entity_edges_entity'"
+                ).fetchall()
+            ]
+            redundant_dropped: list[str] = []
+            if redundant_found and not dry_run:
+                conn.execute("DROP INDEX IF EXISTS idx_entity_edges_entity")
+                redundant_dropped = list(redundant_found)
+            if not dry_run and self._migration_dropped_indexes:
+                for idx_name in self._migration_dropped_indexes:
+                    if idx_name not in redundant_found:
+                        redundant_found.append(idx_name)
+                    if idx_name not in redundant_dropped:
+                        redundant_dropped.append(idx_name)
+                self._migration_dropped_indexes = []
+
+        if empty_envelope_ids and not dry_run:
+            for rid in empty_envelope_ids:
+                self.raw_log.record_tombstone(rid, now)
+
+        return {
+            "dry_run": dry_run,
+            "fts_orphans_found": len(fts_orphan_ids),
+            "fts_orphans_purged": fts_orphans_purged,
+            "chunks_fts_orphans_found": len(chunks_orphan_ids),
+            "chunks_fts_orphans_purged": chunks_orphans_purged,
+            "entity_edge_orphans_found": len(entity_edge_orphan_ids),
+            "entity_edge_orphans_purged": entity_edge_orphans_purged,
+            "leaked_envelopes_found": leaked_envelopes_found,
+            "leaked_envelopes_repaired": leaked_envelopes_repaired,
+            "empty_envelopes_found": empty_envelopes_found,
+            "empty_envelopes_removed": empty_envelopes_removed,
+            "redundant_indexes_found": redundant_found,
+            "redundant_indexes_dropped": redundant_dropped,
         }
 
     def _propagate_evidence_privacy(
