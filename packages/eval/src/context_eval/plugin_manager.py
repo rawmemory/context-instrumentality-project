@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -29,6 +30,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -39,7 +41,87 @@ from context_hub.models import now_ms
 
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
 SOURCE_NS_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+ENV_KEY_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+MAX_ARCHIVE_FILES = 2000
+MAX_UNCOMPRESSED_BYTES = 150 * 1024 * 1024  # 150 MB
+DEFAULT_PLUGIN_SYNC_COOLDOWN_S = 900.0  # 15 minutes
+
+ACTIVE_CORE_NAMESPACES = frozenset(
+    {"browser", "clipboard", "window", "ai_chat", "voice", "vault", "notes.manual"}
+)
+SYNC_ACTION_IDS: tuple[str, ...] = ("sync", "sync_now", "sync_once")
+NON_OK_ACTION_STATUSES = frozenset(
+    {
+        "error",
+        "failed",
+        "auth_required",
+        "cli_missing",
+        "permission_denied",
+        "timeout",
+        "degraded",
+        "exec_error",
+    }
+)
+_SAFE_PLUGIN_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "VIRTUAL_ENV",
+    "SYSTEMROOT",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+)
+_BLOCKED_ENV_PREFIXES: tuple[str, ...] = (
+    "OPENAI_",
+    "ANTHROPIC_",
+    "AWS_",
+    "GEMINI_",
+    "GOOGLE_API_",
+    "AZURE_OPENAI_",
+    "GH_",
+    "GITHUB_",
+    "SLACK_",
+    "LINEAR_",
+    "STRIPE_",
+    "VAULT_",
+)
+_BLOCKED_ENV_SUBSTRINGS: tuple[str, ...] = (
+    "SECRET",
+    "TOKEN",
+    "API_KEY",
+    "APIKEY",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "PRIVATE_KEY",
+    "AUTH_HEADER",
+    "COOKIE",
+)
 
 
 class PluginSettingField(BaseModel):
@@ -91,6 +173,8 @@ class ConnectorManifest(BaseModel):
     settings_schema: list[PluginSettingField] = Field(default_factory=list)
     daemon: PluginDaemonSpec | None = None
     actions: list[PluginActionSpec] = Field(default_factory=list)
+    env_passthrough: list[str] = Field(default_factory=list, max_length=16)
+    sync_interval_seconds: int | None = Field(default=None, ge=60, le=86400)
 
     @field_validator("id")
     @classmethod
@@ -131,9 +215,135 @@ def _safe_rel_path(member: str) -> Path:
     return p
 
 
+def is_blocked_plugin_env_key(key: str) -> bool:
+    """Return True if an environment variable name is a sensitive secret/token that must never leak to plugins."""
+    up = (key or "").strip().upper()
+    if not up:
+        return True
+    if any(up.startswith(pfx) for pfx in _BLOCKED_ENV_PREFIXES):
+        return True
+    return any(sub in up for sub in _BLOCKED_ENV_SUBSTRINGS)
+
+
+def build_sanitized_plugin_env(
+    *,
+    data_dir: Path,
+    workbench_url: str,
+    plugin_dir: Path,
+    config_path: Path,
+    state_dir: Path | None = None,
+    passthrough_keys: list[str] | None = None,
+    extra: dict[str, str] | None = None,
+    source_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Construct a strict allowlist + proxy-preserving subprocess environment for connector plugins.
+
+    Never passes unrelated host API keys, tokens, or credentials (`OPENAI_*`, `ANTHROPIC_*`,
+    `AWS_*`, `*_TOKEN`, `*_SECRET`, `*_API_KEY`) into community plugin processes — even if listed
+    in `manifest.env_passthrough`.
+    """
+    src = os.environ if source_env is None else source_env
+    env: dict[str, str] = {k: src[k] for k in _SAFE_PLUGIN_ENV_KEYS if k in src}
+    for raw_k in passthrough_keys or []:
+        k = str(raw_k or "").strip()
+        if not k or not ENV_KEY_NAME_RE.match(k) or is_blocked_plugin_env_key(k):
+            continue
+        if k in src:
+            env[k] = src[k]
+    env.update(
+        {
+            "RAW_MEMORY_DATA_DIR": str(data_dir),
+            "RAW_MEMORY_WORKBENCH_URL": workbench_url.rstrip("/"),
+            "RAW_MEMORY_PLUGIN_DIR": str(plugin_dir),
+            "RAW_MEMORY_PLUGIN_CONFIG": str(config_path),
+            "PYTHONUNBUFFERED": "1",
+        }
+    )
+    if state_dir is not None:
+        env["RAW_MEMORY_PLUGIN_STATE_DIR"] = str(state_dir)
+    if extra:
+        for k, v in extra.items():
+            if not is_blocked_plugin_env_key(k):
+                env[str(k)] = str(v)
+    return env
+
+
+def is_plugin_privacy_paused(data_dir: Path) -> bool:
+    """Return True when global capture privacy pause is active (`<data_dir>/privacy_pause.json`).
+
+    Supports both `{"paused_until_ms": ...}` (macOS native app & collectors) and
+    `{"paused": true, "until_ms": ...}` (AutoDream). Fails closed on corrupt JSON.
+    """
+    pause_path = Path(data_dir).expanduser() / "privacy_pause.json"
+    if not pause_path.is_file():
+        return False
+    data, corrupt = read_json_dict_safe(pause_path)
+    if corrupt or not isinstance(data, dict):
+        return True
+    now = now_ms()
+    paused_until = data.get("paused_until_ms")
+    if paused_until is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            if int(paused_until) > now:
+                return True
+    if bool(data.get("paused")):
+        until_ms = data.get("until_ms")
+        if until_ms is None:
+            return True
+        with contextlib.suppress(TypeError, ValueError):
+            return int(until_ms) > now
+        return True
+    return False
+
+
+def _normalize_expected_sha256(expected_sha256: str | None) -> str | None:
+    if expected_sha256 is None:
+        return None
+    s = expected_sha256.strip().lower()
+    if not s:
+        return None
+    if s.startswith("sha256:"):
+        s = s[7:].strip()
+    if not SHA256_HEX_RE.match(s):
+        raise ValueError("Invalid expected_sha256: expected a 64-character lowercase hex SHA-256 digest")
+    return s
+
+
+def parse_action_stdout_report(stdout: str) -> dict[str, Any] | None:
+    """Parse structured JSON summary printed by connector plugin sync actions."""
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    candidates = [text]
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if lines:
+        candidates.extend(reversed(lines[-6:]))
+    for cand in candidates:
+        if not (cand.startswith("{") and cand.endswith("}")):
+            continue
+        try:
+            obj = json.loads(cand)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and (
+            "status" in obj or "ingest" in obj or "notes" in obj or "created" in obj or "error" in obj
+        ):
+            return obj
+    return None
+
+
+def _reap_if_child(pid: int) -> None:
+    """Non-blocking waitpid to reap an exited direct child daemon (prevents zombie false-alive)."""
+    if pid <= 0 or not hasattr(os, "waitpid"):
+        return
+    with contextlib.suppress(ChildProcessError, OSError):
+        os.waitpid(pid, os.WNOHANG)
+
+
 def _pid_is_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    _reap_if_child(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -161,7 +371,7 @@ def _verify_pid_matches_plugin(
         return True
     try:
         proc = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
+            ["ps", "-p", str(pid), "-o", "stat=,command="],
             capture_output=True,
             text=True,
             timeout=2.0,
@@ -171,7 +381,14 @@ def _verify_pid_matches_plugin(
         return None if _pid_is_alive(pid) else False
     if proc.returncode != 0:
         return None if _pid_is_alive(pid) else False
-    cmdline = (proc.stdout or "").strip()
+    raw_line = (proc.stdout or "").strip()
+    if not raw_line:
+        return None if _pid_is_alive(pid) else False
+    parts = raw_line.split(None, 1)
+    proc_stat = parts[0] if parts else ""
+    if proc_stat.startswith("Z"):
+        return False
+    cmdline = parts[1].strip() if len(parts) > 1 else ""
     if not cmdline:
         return None if _pid_is_alive(pid) else False
     cmdline_low = cmdline.lower()
@@ -228,31 +445,52 @@ class PluginManager:
     def __init__(self, data_dir: Path) -> None:
         self.root = Path(data_dir).expanduser()
         self.plugins_dir = self.root / "plugins"
+        self.plugin_state_root = self.root / "plugin_state"
         self.logs_dir = self.root / "logs"
         self.state_path = self.plugins_dir / "plugins_state.json"
+        self._state_lock = threading.RLock()
+        self._action_locks_guard = threading.Lock()
+        self._action_locks: dict[str, threading.Lock] = {}
+        self._scheduler_lock = threading.Lock()
+        self._scheduler_stop: threading.Event | None = None
+        self._scheduler_thread: threading.Thread | None = None
+        self._scheduler_last_cycle_ms: int = 0
+        self._scheduler_last_summary: dict[str, Any] | None = None
 
     def _ensure_dirs(self) -> None:
         self.plugins_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.plugin_state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    def _action_lock(self, plugin_id: str) -> threading.Lock:
+        with self._action_locks_guard:
+            lock = self._action_locks.get(plugin_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._action_locks[plugin_id] = lock
+            return lock
 
     def _load_state(self) -> dict[str, Any]:
         default: dict[str, Any] = {
             "enabled": {},
             "meta": {},
             "registries": [],
+            "last_runs": {},
             "_corrupt": False,
         }
-        if not self.state_path.is_file():
-            return default
-        obj, is_corrupt = read_json_dict_safe(self.state_path)
-        if is_corrupt or not isinstance(obj, dict):
-            return {**default, "_corrupt": True}
-        return {
-            "enabled": dict(obj.get("enabled") or {}),
-            "meta": dict(obj.get("meta") or {}),
-            "registries": list(obj.get("registries") or []),
-            "_corrupt": False,
-        }
+        with self._state_lock:
+            if not self.state_path.is_file():
+                return default
+            obj, is_corrupt = read_json_dict_safe(self.state_path)
+            if is_corrupt or not isinstance(obj, dict):
+                return {**default, "_corrupt": True}
+            return {
+                "enabled": dict(obj.get("enabled") or {}),
+                "meta": dict(obj.get("meta") or {}),
+                "registries": list(obj.get("registries") or []),
+                "last_runs": dict(obj.get("last_runs") or {}),
+                "_corrupt": False,
+            }
 
     def _is_enabled(self, plugin_id: str, state: dict[str, Any] | None = None) -> bool:
         st = state if state is not None else self._load_state()
@@ -261,9 +499,36 @@ class PluginManager:
         return bool(st["enabled"].get(plugin_id, False))
 
     def _save_state(self, state: dict[str, Any]) -> None:
-        self._ensure_dirs()
-        clean = {k: v for k, v in state.items() if not k.startswith("_")}
-        atomic_write_json(self.state_path, clean, mode=0o600)
+        with self._state_lock:
+            self._ensure_dirs()
+            clean = {k: v for k, v in state.items() if not k.startswith("_")}
+            atomic_write_json(self.state_path, clean, mode=0o600)
+
+    def _record_last_run(self, plugin_id: str, record: dict[str, Any]) -> None:
+        with self._state_lock:
+            state = self._load_state()
+            if state.get("_corrupt"):
+                return
+            state.setdefault("last_runs", {})[plugin_id] = record
+            self._save_state(state)
+
+    def _append_plugin_log(self, plugin_id: str, message: str) -> None:
+        with contextlib.suppress(OSError):
+            self.logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            clean = message.replace("\r", " ").strip()
+            if len(clean) > 1200:
+                clean = clean[:1200] + "..."
+            with self._log_file(plugin_id).open("a", encoding="utf-8") as fh:
+                fh.write(f"[{ts}] {clean}\n")
+
+    def resolve_state_dir(self, plugin_id: str, *, create: bool = True) -> Path:
+        if not PLUGIN_ID_RE.match(plugin_id):
+            raise ValueError(f"Invalid plugin id: {plugin_id}")
+        sdir = self.plugin_state_root / plugin_id
+        if create:
+            sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return sdir
 
     def _plugin_dir(self, plugin_id: str) -> Path:
         if not PLUGIN_ID_RE.match(plugin_id):
@@ -394,13 +659,16 @@ class PluginManager:
         tokens: list[str],
         *,
         workbench_url: str,
+        state_dir: Path | None = None,
     ) -> list[str]:
         cfg_path = self.resolve_config_path(manifest)
+        resolved_state = state_dir if state_dir is not None else self.resolve_state_dir(manifest.id, create=True)
         subs = {
             "{plugin_dir}": str(plugin_dir),
             "{data_dir}": str(self.root),
             "{workbench_url}": workbench_url.rstrip("/"),
             "{config_path}": str(cfg_path),
+            "{state_dir}": str(resolved_state),
             "{source_namespace}": manifest.source_namespace,
         }
         resolved: list[str] = []
@@ -428,11 +696,13 @@ class PluginManager:
             return {"ok": True, "already_running": True, **st}
 
         cfg_path = self._migrate_legacy_config_if_needed(manifest, pdir)
+        state_dir = self.resolve_state_dir(manifest.id, create=True)
         cmd = self._resolve_command_tokens(
             pdir,
             manifest,
             [*manifest.daemon.command, *manifest.daemon.args],
             workbench_url=workbench_url,
+            state_dir=state_dir,
         )
         exe = Path(cmd[0])
         if exe.is_file() and not os.access(exe, os.X_OK):
@@ -443,14 +713,14 @@ class PluginManager:
             )
 
         log_path = self._log_file(plugin_id)
-        env = {
-            **os.environ,
-            "RAW_MEMORY_DATA_DIR": str(self.root),
-            "RAW_MEMORY_WORKBENCH_URL": workbench_url.rstrip("/"),
-            "RAW_MEMORY_PLUGIN_DIR": str(pdir),
-            "RAW_MEMORY_PLUGIN_CONFIG": str(cfg_path),
-            "PYTHONUNBUFFERED": "1",
-        }
+        env = build_sanitized_plugin_env(
+            data_dir=self.root,
+            workbench_url=workbench_url,
+            plugin_dir=pdir,
+            config_path=cfg_path,
+            state_dir=state_dir,
+            passthrough_keys=manifest.env_passthrough,
+        )
         with log_path.open("a", encoding="utf-8") as log_fh:
             proc = subprocess.Popen(
                 cmd,
@@ -468,11 +738,18 @@ class PluginManager:
         )
         return {"ok": True, "already_running": False, **self.daemon_status(plugin_id)}
 
-    def stop_daemon(self, plugin_id: str) -> dict[str, Any]:
+    def stop_daemon(
+        self,
+        plugin_id: str,
+        *,
+        grace_s: float = 2.0,
+        kill_grace_s: float = 1.0,
+    ) -> dict[str, Any]:
         pdir = self._plugin_dir(plugin_id)
         pid_path = self._pid_file(plugin_id)
         stopped_pid: int | None = None
         still_alive = False
+        forced_kill = False
         pid, recorded_cmd = self._read_pid_record(plugin_id)
         if pid is not None:
             expected_cmd = recorded_cmd
@@ -490,9 +767,23 @@ class PluginManager:
             if verdict is True:
                 with contextlib.suppress(OSError):
                     os.kill(pid, signal.SIGTERM)
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + max(0.05, float(grace_s))
                 while time.monotonic() < deadline and _pid_is_alive(pid):
                     time.sleep(0.05)
+                if _pid_is_alive(pid):
+                    recheck = _verify_pid_matches_plugin(
+                        pid,
+                        plugin_id=plugin_id,
+                        plugin_dir=pdir,
+                        expected_cmd=expected_cmd,
+                    )
+                    if recheck is True and hasattr(signal, "SIGKILL"):
+                        forced_kill = True
+                        with contextlib.suppress(OSError):
+                            os.kill(pid, signal.SIGKILL)
+                        kill_deadline = time.monotonic() + max(0.05, float(kill_grace_s))
+                        while time.monotonic() < kill_deadline and _pid_is_alive(pid):
+                            time.sleep(0.05)
                 if _pid_is_alive(pid):
                     still_alive = True
                 else:
@@ -504,12 +795,18 @@ class PluginManager:
                 "ok": False,
                 "error": "Timed out waiting for plugin daemon to exit",
                 "stopped_pid": None,
+                "forced_kill": forced_kill,
                 **self.daemon_status(plugin_id, cleanup_stale=False),
             }
         cur_pid, _ = self._read_pid_record(plugin_id)
         if cur_pid == pid or pid is None:
             pid_path.unlink(missing_ok=True)
-        return {"ok": True, "stopped_pid": stopped_pid, **self.daemon_status(plugin_id, cleanup_stale=False)}
+        return {
+            "ok": True,
+            "stopped_pid": stopped_pid,
+            "forced_kill": forced_kill,
+            **self.daemon_status(plugin_id, cleanup_stale=False),
+        }
 
     def run_action(
         self,
@@ -518,6 +815,8 @@ class PluginManager:
         *,
         workbench_url: str = "http://127.0.0.1:8765",
         timeout_s: float = 30.0,
+        trigger: str = "manual",
+        skip_if_busy: bool = False,
     ) -> dict[str, Any]:
         pdir = self._plugin_dir(plugin_id)
         manifest = self._load_manifest(pdir)
@@ -526,35 +825,473 @@ class PluginManager:
         act = next((a for a in manifest.actions if a.id == action_id), None)
         if act is None:
             raise KeyError(f"Unknown action '{action_id}' for plugin '{plugin_id}'")
-        cfg_path = self._migrate_legacy_config_if_needed(manifest, pdir)
-        cmd = self._resolve_command_tokens(
-            pdir,
-            manifest,
-            [*act.command, *act.args],
-            workbench_url=workbench_url,
-        )
-        env = {
-            **os.environ,
-            "RAW_MEMORY_DATA_DIR": str(self.root),
-            "RAW_MEMORY_WORKBENCH_URL": workbench_url.rstrip("/"),
-            "RAW_MEMORY_PLUGIN_DIR": str(pdir),
-            "RAW_MEMORY_PLUGIN_CONFIG": str(cfg_path),
-        }
-        proc = subprocess.run(
-            cmd,
-            cwd=str(pdir),
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            env=env,
-            check=False,
-        )
+
+        lock = self._action_lock(plugin_id)
+        if skip_if_busy:
+            if not lock.acquire(blocking=False):
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "busy",
+                    "action_id": action_id,
+                    "status": "busy",
+                    "notes": [],
+                }
+        else:
+            lock.acquire()
+
+        try:
+            cfg_path = self._migrate_legacy_config_if_needed(manifest, pdir)
+            state_dir = self.resolve_state_dir(manifest.id, create=True)
+            cmd = self._resolve_command_tokens(
+                pdir,
+                manifest,
+                [*act.command, *act.args],
+                workbench_url=workbench_url,
+                state_dir=state_dir,
+            )
+            env = build_sanitized_plugin_env(
+                data_dir=self.root,
+                workbench_url=workbench_url,
+                plugin_dir=pdir,
+                config_path=cfg_path,
+                state_dir=state_dir,
+                passthrough_keys=manifest.env_passthrough,
+            )
+
+            t0 = time.monotonic()
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(pdir),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                    env=env,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                dur_ms = int((time.monotonic() - t0) * 1000)
+                raw_out = exc.stdout if isinstance(exc.stdout, str) else ((exc.stdout or b"").decode("utf-8", errors="replace"))
+                raw_err = exc.stderr if isinstance(exc.stderr, str) else ((exc.stderr or b"").decode("utf-8", errors="replace"))
+                notes = [f"Action '{action_id}' timed out after {timeout_s:.0f}s"]
+                last_run = {
+                    "at_ms": now_ms(),
+                    "action": action_id,
+                    "ok": False,
+                    "status": "timeout",
+                    "created": 0,
+                    "updated": 0,
+                    "existing": 0,
+                    "notes": notes,
+                    "returncode": 124,
+                    "duration_ms": dur_ms,
+                    "trigger": trigger,
+                }
+                self._record_last_run(plugin_id, last_run)
+                self._append_plugin_log(
+                    plugin_id,
+                    f"action={action_id} trigger={trigger} status=timeout rc=124 dur={dur_ms}ms note={notes[0]}",
+                )
+                return {
+                    "ok": False,
+                    "action_id": action_id,
+                    "returncode": 124,
+                    "status": "timeout",
+                    "notes": notes,
+                    "ingest": {},
+                    "created": 0,
+                    "updated": 0,
+                    "existing": 0,
+                    "last_run": last_run,
+                    "stdout": raw_out[-4000:],
+                    "stderr": raw_err[-2000:],
+                }
+            except OSError as exc:
+                dur_ms = int((time.monotonic() - t0) * 1000)
+                notes = [f"Failed to execute action '{action_id}': {exc}"]
+                last_run = {
+                    "at_ms": now_ms(),
+                    "action": action_id,
+                    "ok": False,
+                    "status": "exec_error",
+                    "created": 0,
+                    "updated": 0,
+                    "existing": 0,
+                    "notes": notes,
+                    "returncode": 127,
+                    "duration_ms": dur_ms,
+                    "trigger": trigger,
+                }
+                self._record_last_run(plugin_id, last_run)
+                self._append_plugin_log(
+                    plugin_id,
+                    f"action={action_id} trigger={trigger} status=exec_error rc=127 dur={dur_ms}ms err={exc}",
+                )
+                return {
+                    "ok": False,
+                    "action_id": action_id,
+                    "returncode": 127,
+                    "status": "exec_error",
+                    "notes": notes,
+                    "ingest": {},
+                    "created": 0,
+                    "updated": 0,
+                    "existing": 0,
+                    "last_run": last_run,
+                    "stdout": "",
+                    "stderr": str(exc)[:2000],
+                }
+
+            dur_ms = int((time.monotonic() - t0) * 1000)
+            stdout_full = proc.stdout or ""
+            stderr_full = proc.stderr or ""
+            parsed = parse_action_stdout_report(stdout_full)
+            parsed_status = str((parsed or {}).get("status") or "").strip().lower()
+            ingest_raw = (parsed or {}).get("ingest")
+            ingest = dict(ingest_raw) if isinstance(ingest_raw, dict) else {}
+
+            if proc.returncode != 0:
+                status = parsed_status if parsed_status in NON_OK_ACTION_STATUSES else "error"
+            else:
+                status = parsed_status or "ok"
+
+            ok = (proc.returncode == 0) and (status not in NON_OK_ACTION_STATUSES)
+
+            notes: list[str] = []
+            raw_notes = (parsed or {}).get("notes")
+            if isinstance(raw_notes, list):
+                for item in raw_notes:
+                    txt = str(item or "").strip()
+                    if txt and txt not in notes:
+                        notes.append(txt[:300])
+            elif isinstance(raw_notes, str) and raw_notes.strip():
+                notes.append(raw_notes.strip()[:300])
+            for extra_key in ("error", "message"):
+                extra_val = str((parsed or {}).get(extra_key) or "").strip()
+                if extra_val and (not ok or extra_key == "error") and extra_val not in notes:
+                    notes.append(extra_val[:300])
+            if not ok and not notes and stderr_full.strip():
+                notes.append(stderr_full.strip().splitlines()[-1][:300])
+
+            created = int(ingest.get("created") or (parsed or {}).get("created") or 0)
+            updated = int(ingest.get("updated") or (parsed or {}).get("updated") or 0)
+            existing = int(ingest.get("existing") or (parsed or {}).get("existing") or 0)
+
+            last_run = {
+                "at_ms": now_ms(),
+                "action": action_id,
+                "ok": ok,
+                "status": status,
+                "created": created,
+                "updated": updated,
+                "existing": existing,
+                "notes": notes[:6],
+                "returncode": proc.returncode,
+                "duration_ms": dur_ms,
+                "trigger": trigger,
+            }
+            self._record_last_run(plugin_id, last_run)
+
+            log_parts = [
+                f"action={action_id}",
+                f"trigger={trigger}",
+                f"ok={ok}",
+                f"status={status}",
+                f"rc={proc.returncode}",
+                f"created={created}",
+                f"updated={updated}",
+                f"dur={dur_ms}ms",
+            ]
+            if notes:
+                log_parts.append(f"note={notes[0][:240]}")
+            if stderr_full.strip():
+                err_snip = " | ".join(ln.strip() for ln in stderr_full.strip().splitlines()[-3:])[:320]
+                log_parts.append(f"stderr={err_snip}")
+            self._append_plugin_log(plugin_id, " ".join(log_parts))
+
+            return {
+                "ok": ok,
+                "action_id": action_id,
+                "returncode": proc.returncode,
+                "status": status,
+                "notes": notes[:6],
+                "ingest": ingest,
+                "created": created,
+                "updated": updated,
+                "existing": existing,
+                "last_run": last_run,
+                "stdout": stdout_full[-4000:],
+                "stderr": stderr_full[-2000:],
+            }
+        finally:
+            lock.release()
+
+    @staticmethod
+    def find_sync_action(manifest: ConnectorManifest) -> PluginActionSpec | None:
+        for aid in SYNC_ACTION_IDS:
+            for act in manifest.actions:
+                if act.id == aid:
+                    return act
+        return None
+
+    def bootstrap_auto_start_daemons(
+        self,
+        *,
+        workbench_url: str = "http://127.0.0.1:8765",
+        respect_privacy_pause: bool = True,
+    ) -> dict[str, Any]:
+        """Start any enabled plugin daemons declaring `daemon.auto_start = True`."""
+        if respect_privacy_pause and is_plugin_privacy_paused(self.root):
+            return {
+                "skipped": True,
+                "reason": "privacy_paused",
+                "started": [],
+                "already_running": [],
+                "errors": [],
+            }
+        state = self._load_state()
+        if state.get("_corrupt") or not self.plugins_dir.is_dir():
+            return {
+                "skipped": bool(state.get("_corrupt")),
+                "reason": "corrupt_state" if state.get("_corrupt") else "no_plugins",
+                "started": [],
+                "already_running": [],
+                "errors": [],
+            }
+        started: list[str] = []
+        already_running: list[str] = []
+        errors: list[dict[str, str]] = []
+        cur_plat = _platform_key()
+        for entry in sorted(self.plugins_dir.iterdir()):
+            if not entry.is_dir() or not (entry / "manifest.json").is_file():
+                continue
+            try:
+                manifest = self._load_manifest(entry)
+            except Exception:
+                continue
+            if not self._is_enabled(manifest.id, state):
+                continue
+            if manifest.daemon is None or not manifest.daemon.auto_start:
+                continue
+            if cur_plat not in manifest.platforms:
+                continue
+            try:
+                res = self.start_daemon(manifest.id, workbench_url=workbench_url)
+                if res.get("already_running"):
+                    already_running.append(manifest.id)
+                else:
+                    started.append(manifest.id)
+            except Exception as exc:
+                errors.append({"plugin_id": manifest.id, "error": str(exc)})
+                self._append_plugin_log(manifest.id, f"auto_start_failed err={exc}")
         return {
-            "ok": proc.returncode == 0,
-            "action_id": action_id,
-            "returncode": proc.returncode,
-            "stdout": (proc.stdout or "")[-4000:],
-            "stderr": (proc.stderr or "")[-2000:],
+            "skipped": False,
+            "started": started,
+            "already_running": already_running,
+            "errors": errors,
+        }
+
+    def run_scheduled_sync_cycle(
+        self,
+        *,
+        workbench_url: str = "http://127.0.0.1:8765",
+        respect_privacy_pause: bool = True,
+        default_cooldown_s: float = DEFAULT_PLUGIN_SYNC_COOLDOWN_S,
+        action_timeout_s: float = 30.0,
+        force: bool = False,
+        include_auto_start_daemons: bool = False,
+        now_ts_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Run one bounded, single-flight scheduled sync pass across enabled action-based plugins."""
+        if respect_privacy_pause and is_plugin_privacy_paused(self.root):
+            summary: dict[str, Any] = {
+                "skipped": True,
+                "reason": "privacy_paused",
+                "ran": [],
+                "skipped_plugins": [],
+                "daemons": None,
+                "ran_count": 0,
+            }
+            self._scheduler_last_cycle_ms = now_ts_ms if now_ts_ms is not None else now_ms()
+            self._scheduler_last_summary = summary
+            return summary
+
+        daemons_res = (
+            self.bootstrap_auto_start_daemons(
+                workbench_url=workbench_url,
+                respect_privacy_pause=respect_privacy_pause,
+            )
+            if include_auto_start_daemons
+            else None
+        )
+
+        state = self._load_state()
+        if state.get("_corrupt") or not self.plugins_dir.is_dir():
+            summary = {
+                "skipped": bool(state.get("_corrupt")),
+                "reason": "corrupt_state" if state.get("_corrupt") else "no_plugins",
+                "ran": [],
+                "skipped_plugins": [],
+                "daemons": daemons_res,
+                "ran_count": 0,
+            }
+            self._scheduler_last_cycle_ms = now_ts_ms if now_ts_ms is not None else now_ms()
+            self._scheduler_last_summary = summary
+            return summary
+
+        ran: list[dict[str, Any]] = []
+        skipped_plugins: list[dict[str, Any]] = []
+        cur_plat = _platform_key()
+        cur_ms = now_ts_ms if now_ts_ms is not None else now_ms()
+
+        for entry in sorted(self.plugins_dir.iterdir()):
+            if not entry.is_dir() or not (entry / "manifest.json").is_file():
+                continue
+            try:
+                manifest = self._load_manifest(entry)
+            except Exception:
+                continue
+            if not self._is_enabled(manifest.id, state):
+                continue
+            if cur_plat not in manifest.platforms:
+                skipped_plugins.append({"plugin_id": manifest.id, "reason": "unsupported_platform"})
+                continue
+            sync_act = self.find_sync_action(manifest)
+            if sync_act is None:
+                continue
+
+            cfg = self.get_config(manifest.id)
+            if cfg.get("enabled_auto_sync") is False:
+                skipped_plugins.append({"plugin_id": manifest.id, "reason": "auto_sync_disabled"})
+                continue
+
+            cooldown_s = float(default_cooldown_s)
+            cfg_interval = cfg.get("sync_interval_seconds")
+            if cfg_interval is not None:
+                with contextlib.suppress(TypeError, ValueError):
+                    parsed_iv = float(cfg_interval)
+                    if parsed_iv >= 60.0:
+                        cooldown_s = min(86400.0, parsed_iv)
+            elif manifest.sync_interval_seconds is not None:
+                cooldown_s = float(manifest.sync_interval_seconds)
+
+            last_run = (state.get("last_runs") or {}).get(manifest.id)
+            last_at_ms = int(last_run.get("at_ms") or 0) if isinstance(last_run, dict) else 0
+            if not force and last_at_ms > 0 and (cur_ms - last_at_ms) < int(cooldown_s * 1000):
+                skipped_plugins.append({"plugin_id": manifest.id, "reason": "cooldown"})
+                continue
+
+            if respect_privacy_pause and is_plugin_privacy_paused(self.root):
+                skipped_plugins.append({"plugin_id": manifest.id, "reason": "privacy_paused"})
+                break
+
+            res = self.run_action(
+                manifest.id,
+                sync_act.id,
+                workbench_url=workbench_url,
+                timeout_s=action_timeout_s,
+                trigger="scheduled",
+                skip_if_busy=True,
+            )
+            if res.get("skipped"):
+                skipped_plugins.append({"plugin_id": manifest.id, "reason": str(res.get("reason") or "busy")})
+            else:
+                ran.append(
+                    {
+                        "plugin_id": manifest.id,
+                        "action_id": sync_act.id,
+                        "ok": bool(res.get("ok")),
+                        "status": str(res.get("status") or ""),
+                        "created": int(res.get("created") or 0),
+                        "notes": list(res.get("notes") or []),
+                    }
+                )
+
+        summary = {
+            "skipped": False,
+            "ran": ran,
+            "skipped_plugins": skipped_plugins,
+            "daemons": daemons_res,
+            "ran_count": len(ran),
+        }
+        self._scheduler_last_cycle_ms = now_ms()
+        self._scheduler_last_summary = summary
+        return summary
+
+    def start_background_scheduler(
+        self,
+        *,
+        workbench_url: str = "http://127.0.0.1:8765",
+        poll_interval_s: float = 60.0,
+        cooldown_s: float = DEFAULT_PLUGIN_SYNC_COOLDOWN_S,
+        action_timeout_s: float = 30.0,
+        initial_delay_s: float = 5.0,
+        respect_privacy_pause: bool = True,
+    ) -> dict[str, Any]:
+        """Start an idempotent background daemon thread for `auto_start` daemons and scheduled plugin syncs."""
+        with self._scheduler_lock:
+            if self._scheduler_thread is not None and self._scheduler_thread.is_alive():
+                return {"running": True, "already_running": True}
+            stop_ev = threading.Event()
+            self._scheduler_stop = stop_ev
+
+            def _loop() -> None:
+                if initial_delay_s > 0 and stop_ev.wait(initial_delay_s):
+                    return
+                bootstrapped = False
+                while not stop_ev.is_set():
+                    try:
+                        if not bootstrapped:
+                            d_res = self.bootstrap_auto_start_daemons(
+                                workbench_url=workbench_url,
+                                respect_privacy_pause=respect_privacy_pause,
+                            )
+                            if not d_res.get("skipped"):
+                                bootstrapped = True
+                        self.run_scheduled_sync_cycle(
+                            workbench_url=workbench_url,
+                            respect_privacy_pause=respect_privacy_pause,
+                            default_cooldown_s=cooldown_s,
+                            action_timeout_s=action_timeout_s,
+                        )
+                    except Exception:
+                        pass
+                    if stop_ev.wait(max(0.05, float(poll_interval_s))):
+                        break
+
+            thread = threading.Thread(
+                target=_loop,
+                name=f"rm-plugin-sched-{self.root.name}",
+                daemon=True,
+            )
+            self._scheduler_thread = thread
+            thread.start()
+            return {"running": True, "already_running": False}
+
+    def stop_background_scheduler(self, timeout_s: float = 5.0) -> dict[str, Any]:
+        with self._scheduler_lock:
+            stop_ev = self._scheduler_stop
+            thread = self._scheduler_thread
+        if stop_ev is not None:
+            stop_ev.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.1, float(timeout_s)))
+        alive = bool(thread is not None and thread.is_alive())
+        if not alive:
+            with self._scheduler_lock:
+                if self._scheduler_thread is thread:
+                    self._scheduler_thread = None
+                    self._scheduler_stop = None
+        return {"running": alive, "stopped": not alive}
+
+    def scheduler_status(self) -> dict[str, Any]:
+        with self._scheduler_lock:
+            running = bool(self._scheduler_thread is not None and self._scheduler_thread.is_alive())
+        return {
+            "running": running,
+            "last_cycle_at_ms": self._scheduler_last_cycle_ms,
+            "last_cycle_summary": self._scheduler_last_summary,
         }
 
     def _source_event_counts(self) -> dict[str, dict[str, int]]:
@@ -610,6 +1347,7 @@ class PluginManager:
     ) -> dict[str, Any]:
         enabled = self._is_enabled(manifest.id, state)
         meta = state["meta"].get(manifest.id) or {}
+        last_run = (state.get("last_runs") or {}).get(manifest.id)
         dstat = self.daemon_status(manifest.id, cleanup_stale=False)
         lpath = self._log_file(manifest.id)
         log_tail = self._read_log_tail(lpath, max_lines=25) if lpath.is_file() else ""
@@ -618,35 +1356,56 @@ class PluginManager:
             "enabled": enabled,
             "install_dir": str(pdir),
             "config_path": str(self.resolve_config_path(manifest)),
+            "state_dir": str(self.resolve_state_dir(manifest.id, create=False)),
             "config": self.get_config(manifest.id),
             "daemon_status": dstat,
+            "last_run": last_run if isinstance(last_run, dict) else None,
             "log_tail": log_tail,
             "counts": counts_map.get(manifest.source_namespace, {"total": 0, "shareable": 0, "local_only": 0}),
             "platform_supported": _platform_key() in manifest.platforms,
             "installed_at_ms": int(meta.get("installed_at_ms") or 0),
             "origin": str(meta.get("origin") or "local"),
             "sha256": str(meta.get("sha256") or ""),
+            "sha256_verified": bool(meta.get("sha256_verified", False)),
         }
+
+    def list_plugins_detailed(
+        self,
+        *,
+        counts_map: dict[str, dict[str, int]] | None = None,
+    ) -> dict[str, Any]:
+        """List installed valid plugins alongside any directories with corrupt/invalid manifests."""
+        if not self.plugins_dir.is_dir():
+            return {"plugins": [], "broken_plugins": []}
+        state = self._load_state()
+        eff_counts = counts_map if counts_map is not None else self._source_event_counts()
+        plugins: list[dict[str, Any]] = []
+        broken: list[dict[str, Any]] = []
+        for entry in sorted(self.plugins_dir.iterdir()):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            mpath = entry / "manifest.json"
+            if not mpath.is_file():
+                continue
+            try:
+                manifest = self._load_manifest(entry)
+                plugins.append(self._serialize_plugin(entry, manifest, state, eff_counts))
+            except Exception as exc:
+                broken.append(
+                    {
+                        "id": entry.name,
+                        "install_dir": str(entry),
+                        "error": str(exc)[:300],
+                    }
+                )
+        return {"plugins": plugins, "broken_plugins": broken}
 
     def list_plugins(
         self,
         *,
         counts_map: dict[str, dict[str, int]] | None = None,
     ) -> list[dict[str, Any]]:
-        if not self.plugins_dir.is_dir():
-            return []
-        state = self._load_state()
-        eff_counts = counts_map if counts_map is not None else self._source_event_counts()
-        out: list[dict[str, Any]] = []
-        for entry in sorted(self.plugins_dir.iterdir()):
-            if not entry.is_dir() or not (entry / "manifest.json").is_file():
-                continue
-            try:
-                manifest = self._load_manifest(entry)
-                out.append(self._serialize_plugin(entry, manifest, state, eff_counts))
-            except Exception:
-                continue
-        return out
+        return list(self.list_plugins_detailed(counts_map=counts_map)["plugins"])
 
     def get_plugin(self, plugin_id: str) -> dict[str, Any]:
         pdir = self._plugin_dir(plugin_id)
@@ -682,39 +1441,109 @@ class PluginManager:
         pdir = self._plugin_dir(plugin_id)
         self._load_manifest(pdir)
         if not enabled:
-            self.stop_daemon(plugin_id)
-        state = self._load_state()
-        state["enabled"][plugin_id] = bool(enabled)
-        self._save_state(state)
+            stop_res = self.stop_daemon(plugin_id)
+            if not stop_res.get("ok"):
+                raise RuntimeError(
+                    str(stop_res.get("error") or f"Failed to stop running daemon for plugin '{plugin_id}'")
+                )
+        with self._state_lock:
+            state = self._load_state()
+            state["enabled"][plugin_id] = bool(enabled)
+            self._save_state(state)
         return self.get_plugin(plugin_id)
 
     def uninstall_plugin(self, plugin_id: str) -> dict[str, Any]:
         pdir = self._plugin_dir(plugin_id)
         if not pdir.is_dir():
             raise FileNotFoundError(f"Plugin '{plugin_id}' is not installed")
-        self.stop_daemon(plugin_id)
+        stop_res = self.stop_daemon(plugin_id)
+        if not stop_res.get("ok"):
+            raise RuntimeError(
+                str(stop_res.get("error") or f"Refusing to uninstall '{plugin_id}': daemon process is still alive")
+            )
         shutil.rmtree(pdir)
-        state = self._load_state()
-        state["enabled"].pop(plugin_id, None)
-        state["meta"].pop(plugin_id, None)
-        self._save_state(state)
+        with self._state_lock:
+            state = self._load_state()
+            state["enabled"].pop(plugin_id, None)
+            state["meta"].pop(plugin_id, None)
+            state.setdefault("last_runs", {}).pop(plugin_id, None)
+            self._save_state(state)
         return {"ok": True, "uninstalled": plugin_id}
+
+    def _check_namespace_allowed(
+        self,
+        manifest: ConnectorManifest,
+        *,
+        check_installed_conflicts: bool = True,
+    ) -> None:
+        if manifest.source_namespace in ACTIVE_CORE_NAMESPACES:
+            raise ValueError(
+                f"source_namespace '{manifest.source_namespace}' conflicts with an active built-in core channel"
+            )
+        if not check_installed_conflicts or not self.plugins_dir.is_dir():
+            return
+        for entry in sorted(self.plugins_dir.iterdir()):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            mpath = entry / "manifest.json"
+            if not mpath.is_file():
+                continue
+            try:
+                other = self._load_manifest(entry)
+            except Exception:
+                continue
+            if other.id != manifest.id and other.source_namespace == manifest.source_namespace:
+                raise ValueError(
+                    f"source_namespace '{manifest.source_namespace}' is already claimed by installed plugin '{other.id}'"
+                )
+
+    @staticmethod
+    def _preserve_upgrade_artifacts(backup_dir: Path | None, target_dir: Path) -> None:
+        """Carry forward plugin-local runtime watermarks (e.g. `checkpoint.json`) across upgrades."""
+        if backup_dir is None or not backup_dir.is_dir():
+            return
+        old_ckpt = backup_dir / "checkpoint.json"
+        new_ckpt = target_dir / "checkpoint.json"
+        if old_ckpt.is_file() and not new_ckpt.exists():
+            shutil.copy2(old_ckpt, new_ckpt)
 
     def install_from_zip_bytes(
         self,
         raw_bytes: bytes,
         *,
         origin: str = "upload",
+        expected_sha256: str | None = None,
     ) -> dict[str, Any]:
         if len(raw_bytes) > MAX_UPLOAD_BYTES:
             raise ValueError(f"Plugin package exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
+        norm_expected = _normalize_expected_sha256(expected_sha256)
         sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        if norm_expected is not None and not hmac.compare_digest(sha256, norm_expected):
+            raise ValueError(
+                f"Plugin archive SHA-256 mismatch: expected {norm_expected[:16]}..., got {sha256[:16]}..."
+            )
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-            names = [n for n in zf.namelist() if n and not n.startswith("__MACOSX/")]
-            if not names:
+            infos = [info for info in zf.infolist() if info.filename and not info.filename.startswith("__MACOSX/")]
+            if not infos:
                 raise ValueError("Empty plugin archive")
-            for n in names:
-                _safe_rel_path(n)
+            names: list[str] = []
+            file_count = 0
+            declared_uncompressed = 0
+            for info in infos:
+                _safe_rel_path(info.filename)
+                ext_mode = (info.external_attr >> 16) & 0o170000
+                if stat.S_ISLNK(ext_mode):
+                    raise ValueError(f"Symlink entries are not allowed in plugin archives: {info.filename}")
+                names.append(info.filename)
+                if not info.filename.endswith("/"):
+                    file_count += 1
+                    if file_count > MAX_ARCHIVE_FILES:
+                        raise ValueError(f"Plugin archive exceeds maximum file count ({MAX_ARCHIVE_FILES})")
+                    declared_uncompressed += max(0, int(info.file_size))
+                    if declared_uncompressed > MAX_UNCOMPRESSED_BYTES:
+                        raise ValueError(
+                            f"Plugin archive exceeds maximum uncompressed size ({MAX_UNCOMPRESSED_BYTES // (1024 * 1024)} MB)"
+                        )
 
             # Locate manifest.json at archive root or inside a single top-level directory
             strip_prefix = ""
@@ -729,17 +1558,21 @@ class PluginManager:
 
             manifest = ConnectorManifest.model_validate(json.loads(manifest_raw.decode("utf-8")))
             self._ensure_dirs()
+            self._check_namespace_allowed(manifest, check_installed_conflicts=True)
             target_dir = self._plugin_dir(manifest.id)
             if target_dir.is_dir():
-                self.stop_daemon(manifest.id)
+                stop_res = self.stop_daemon(manifest.id)
+                if not stop_res.get("ok"):
+                    raise RuntimeError(
+                        str(stop_res.get("error") or f"Failed to stop running daemon before upgrading '{manifest.id}'")
+                    )
                 self._migrate_legacy_config_if_needed(manifest, target_dir)
             with tempfile.TemporaryDirectory(prefix="rm_plug_ext_") as tmp:
                 stage = Path(tmp) / manifest.id
                 stage.mkdir(parents=True, exist_ok=True)
-                for info in zf.infolist():
+                extracted_bytes = 0
+                for info in infos:
                     name = info.filename
-                    if not name or name.startswith("__MACOSX/"):
-                        continue
                     if strip_prefix:
                         if not name.startswith(strip_prefix):
                             continue
@@ -752,7 +1585,16 @@ class PluginManager:
                     dst = stage / rel
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(info, "r") as src_fh, dst.open("wb") as dst_fh:
-                        shutil.copyfileobj(src_fh, dst_fh)
+                        while True:
+                            chunk = src_fh.read(65536)
+                            if not chunk:
+                                break
+                            extracted_bytes += len(chunk)
+                            if extracted_bytes > MAX_UNCOMPRESSED_BYTES:
+                                raise ValueError(
+                                    f"Plugin archive exceeds maximum uncompressed size ({MAX_UNCOMPRESSED_BYTES // (1024 * 1024)} MB)"
+                                )
+                            dst_fh.write(chunk)
                     unix_mode = (info.external_attr >> 16) & 0o777
                     if unix_mode & 0o111 or (rel.parts and rel.parts[0] == "bin") or rel.suffix == ".sh":
                         dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
@@ -764,6 +1606,7 @@ class PluginManager:
                     target_dir.rename(backup_dir)
                 try:
                     shutil.move(str(stage), str(target_dir))
+                    self._preserve_upgrade_artifacts(backup_dir, target_dir)
                 except Exception:
                     if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
                         backup_dir.rename(target_dir)
@@ -771,14 +1614,17 @@ class PluginManager:
                 if backup_dir is not None and backup_dir.exists():
                     shutil.rmtree(backup_dir, ignore_errors=True)
 
-        state = self._load_state()
-        state["enabled"][manifest.id] = True
-        state["meta"][manifest.id] = {
-            "installed_at_ms": now_ms(),
-            "origin": origin,
-            "sha256": sha256,
-        }
-        self._save_state(state)
+        self.resolve_state_dir(manifest.id, create=True)
+        with self._state_lock:
+            state = self._load_state()
+            state["enabled"][manifest.id] = True
+            state["meta"][manifest.id] = {
+                "installed_at_ms": now_ms(),
+                "origin": origin,
+                "sha256": sha256,
+                "sha256_verified": bool(norm_expected),
+            }
+            self._save_state(state)
         return self.get_plugin(manifest.id)
 
     def install_from_local_dir(self, source_dir: Path, *, origin: str | None = None) -> dict[str, Any]:
@@ -787,17 +1633,35 @@ class PluginManager:
             raise FileNotFoundError(f"Plugin directory not found: {src}")
         manifest = self._load_manifest(src)
         self._ensure_dirs()
+        self._check_namespace_allowed(manifest, check_installed_conflicts=True)
         target_dir = self._plugin_dir(manifest.id)
         if target_dir.resolve() == src:
             self._migrate_legacy_config_if_needed(manifest, target_dir)
-            state = self._load_state()
-            state["enabled"][manifest.id] = True
-            state["meta"].setdefault(manifest.id, {"installed_at_ms": now_ms(), "origin": origin or "local"})
-            self._save_state(state)
+            self.resolve_state_dir(manifest.id, create=True)
+            with self._state_lock:
+                state = self._load_state()
+                state["enabled"][manifest.id] = True
+                state["meta"].setdefault(
+                    manifest.id,
+                    {"installed_at_ms": now_ms(), "origin": origin or "local", "sha256_verified": False},
+                )
+                self._save_state(state)
             return self.get_plugin(manifest.id)
         if target_dir.is_dir():
-            self.stop_daemon(manifest.id)
+            stop_res = self.stop_daemon(manifest.id)
+            if not stop_res.get("ok"):
+                raise RuntimeError(
+                    str(stop_res.get("error") or f"Failed to stop running daemon before upgrading '{manifest.id}'")
+                )
             self._migrate_legacy_config_if_needed(manifest, target_dir)
+
+        # Reject symlinks escaping the plugin source directory
+        for cand in src.rglob("*"):
+            if cand.is_symlink():
+                try:
+                    cand.resolve().relative_to(src)
+                except ValueError as exc:
+                    raise ValueError(f"Symlink escapes plugin directory: {cand.name}") from exc
 
         ignore = shutil.ignore_patterns(".git", ".build", "__pycache__", "*.pyc", "dist", ".DS_Store")
         with tempfile.TemporaryDirectory(prefix="rm_plug_local_") as tmp:
@@ -814,6 +1678,7 @@ class PluginManager:
                 target_dir.rename(backup_dir)
             try:
                 shutil.move(str(stage), str(target_dir))
+                self._preserve_upgrade_artifacts(backup_dir, target_dir)
             except Exception:
                 if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
                     backup_dir.rename(target_dir)
@@ -821,26 +1686,41 @@ class PluginManager:
             if backup_dir is not None and backup_dir.exists():
                 shutil.rmtree(backup_dir, ignore_errors=True)
 
-        state = self._load_state()
-        state["enabled"][manifest.id] = True
-        state["meta"][manifest.id] = {
-            "installed_at_ms": now_ms(),
-            "origin": origin or str(src),
-            "sha256": "",
-        }
-        self._save_state(state)
+        self.resolve_state_dir(manifest.id, create=True)
+        with self._state_lock:
+            state = self._load_state()
+            state["enabled"][manifest.id] = True
+            state["meta"][manifest.id] = {
+                "installed_at_ms": now_ms(),
+                "origin": origin or str(src),
+                "sha256": "",
+                "sha256_verified": False,
+            }
+            self._save_state(state)
         return self.get_plugin(manifest.id)
 
-    def install_from_url(self, url: str) -> dict[str, Any]:
+    def install_from_url(
+        self,
+        url: str,
+        *,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
         u = url.strip()
         if not u:
             raise ValueError("URL is required")
+        norm_expected = _normalize_expected_sha256(expected_sha256)
         # Local path convenience
         local_p = Path(u).expanduser()
         if local_p.is_dir():
+            if norm_expected is not None:
+                raise ValueError("expected_sha256 can only be verified for .rmplugin/.zip archives, not directories")
             return self.install_from_local_dir(local_p, origin=str(local_p))
         if local_p.is_file() and local_p.suffix.lower() in {".rmplugin", ".zip"}:
-            return self.install_from_zip_bytes(local_p.read_bytes(), origin=str(local_p))
+            return self.install_from_zip_bytes(
+                local_p.read_bytes(),
+                origin=str(local_p),
+                expected_sha256=norm_expected,
+            )
 
         if not (u.startswith("https://") or u.startswith("http://")):
             raise ValueError("Only https://, http://, or local directory/.rmplugin paths are supported")
@@ -849,7 +1729,10 @@ class PluginManager:
             req = urllib.request.Request(u, headers={"User-Agent": "RawMemory-PluginHost/1.0"})
             with urllib.request.urlopen(req, timeout=30.0) as resp:
                 raw = resp.read(MAX_UPLOAD_BYTES + 1)
-            return self.install_from_zip_bytes(raw, origin=u)
+            return self.install_from_zip_bytes(raw, origin=u, expected_sha256=norm_expected)
+
+        if norm_expected is not None:
+            raise ValueError("expected_sha256 can only be verified for .rmplugin/.zip archive URLs, not Git repositories")
 
         # Treat as Git repository URL
         if not shutil.which("git"):
@@ -901,6 +1784,27 @@ class PluginManager:
     _REGISTRY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
     _REGISTRY_CACHE_TTL_SEC = 300.0
 
+    def _sync_registry_metadata_if_subscribed(self, url: str, catalog: dict[str, Any]) -> None:
+        """Keep cached `plugin_count` / description fresh in `plugins_state.json` for subscribed registries."""
+        new_count = len(catalog.get("plugins") or [])
+        new_desc = str(catalog.get("description") or "")
+        with self._state_lock:
+            state = self._load_state()
+            if state.get("_corrupt"):
+                return
+            changed = False
+            for reg in state.get("registries") or []:
+                if not isinstance(reg, dict) or reg.get("url") != url:
+                    continue
+                if int(reg.get("plugin_count") or 0) != new_count:
+                    reg["plugin_count"] = new_count
+                    changed = True
+                if new_desc and not reg.get("description"):
+                    reg["description"] = new_desc
+                    changed = True
+            if changed:
+                self._save_state(state)
+
     def fetch_registry_catalog(self, url: str, *, force_refresh: bool = False) -> dict[str, Any]:
         u = url.strip()
         p = Path(u).expanduser()
@@ -916,6 +1820,7 @@ class PluginManager:
                     and not force_refresh
                     and (now_mono - cached_entry[0]) < self._REGISTRY_CACHE_TTL_SEC
                 ):
+                    self._sync_registry_metadata_if_subscribed(u, cached_entry[1])
                     return cached_entry[1]
             req = urllib.request.Request(u, headers={"User-Agent": "RawMemory-PluginHost/1.0"})
             try:
@@ -932,11 +1837,13 @@ class PluginManager:
                     oldest_key = min(self._REGISTRY_CACHE, key=lambda k: self._REGISTRY_CACHE[k][0])
                     self._REGISTRY_CACHE.pop(oldest_key, None)
                 self._REGISTRY_CACHE[u] = (time.monotonic(), obj)
+            self._sync_registry_metadata_if_subscribed(u, obj)
             return obj
         else:
             raise ValueError("Registry must be an https://, http://, or local JSON file path")
         if not isinstance(obj, dict) or not isinstance(obj.get("plugins"), list):
             raise ValueError("Invalid community registry JSON: expected object with 'plugins' array")
+        self._sync_registry_metadata_if_subscribed(u, obj)
         return obj
 
     # ---------------- Authoring, Validation & Packaging Tools ("插件上传方法") ----------------
@@ -954,6 +1861,10 @@ class PluginManager:
         try:
             manifest = ConnectorManifest.model_validate(json.loads(mpath.read_text(encoding="utf-8")))
             manifest_dict = manifest.model_dump()
+            if manifest.source_namespace in ACTIVE_CORE_NAMESPACES:
+                errors.append(
+                    f"source_namespace '{manifest.source_namespace}' conflicts with an active built-in core channel"
+                )
             if not manifest.disclaimer:
                 warnings.append("建议在 manifest.json 中填写 disclaimer（社区免责声明）")
             if manifest.daemon:
@@ -1069,44 +1980,101 @@ class PluginManager:
         )
         dst = Path(target_dir).expanduser().resolve()
         (dst / "scripts").mkdir(parents=True, exist_ok=True)
+        (dst / "fixtures").mkdir(parents=True, exist_ok=True)
         (dst / "manifest.json").write_text(
             json.dumps(manifest.model_dump(), ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
+        fixture_sample = [
+            {
+                "source_id": "demo-sample-1",
+                "t_start": 1700000000000,
+                "actor": "demo",
+                "title": f"{manifest.name} 示例",
+                "text": "这是一条通过标准 Connector 协议推送的幂等示例事件。",
+                "session_id": "demo_session_1",
+                "session_name": "示例会话",
+            }
+        ]
+        (dst / "fixtures" / "sample.json").write_text(
+            json.dumps(fixture_sample, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
         sync_py = f'''#!/usr/bin/env python3
-"""Minimal starter connector pushing a standard event to Raw Memory's open local bus."""
+"""Minimal idempotent starter connector pushing events to Raw Memory's open local bus."""
 import argparse
 import json
-import time
+import os
 import urllib.request
+from pathlib import Path
+
+
+def _load_sample_items() -> list[dict]:
+    plugin_dir = Path(os.environ.get("RAW_MEMORY_PLUGIN_DIR") or Path(__file__).resolve().parent.parent)
+    fixture_dir = Path(os.environ.get("RAW_MEMORY_FIXTURE_DIR") or (plugin_dir / "fixtures"))
+    sample_file = fixture_dir / "sample.json"
+    if sample_file.is_file():
+        data = json.loads(sample_file.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+    return [
+        {{
+            "source_id": "demo-sample-1",
+            "t_start": 1700000000000,
+            "actor": "demo",
+            "title": "{manifest.name} 示例",
+            "text": "这是一条通过标准 Connector 协议推送的幂等示例事件。",
+            "session_id": "demo_session_1",
+            "session_name": "示例会话",
+        }}
+    ]
+
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--endpoint", default="http://127.0.0.1:8765/api/v2/events/batch")
+    default_wb = os.environ.get("RAW_MEMORY_WORKBENCH_URL", "http://127.0.0.1:8765").rstrip("/")
+    parser.add_argument("--endpoint", default=f"{{default_wb}}/api/v2/events/batch")
     args = parser.parse_args()
-    now_ms = int(time.time() * 1000)
-    payload = {{
-        "events": [
-            {{
-                "source": "{manifest.source_namespace}",
-                "kind": "message",
-                "t_start": now_ms,
-                "actor": "demo",
-                "content": {{"title": "{manifest.name} 示例", "text": "这是一条通过标准 Connector 协议推送的事件。"}},
-                "context": {{"session_id": "demo_session_1", "session_name": "示例会话"}},
-                "provenance": {{"connector": "{manifest.id}", "source_id": f"demo-{{now_ms}}"}},
-                "privacy": {{"tier": "{manifest.default_privacy}"}},
-            }}
-        ]
-    }}
+    items = _load_sample_items()
+    events = [
+        {{
+            "source": "{manifest.source_namespace}",
+            "kind": "message",
+            "t_start": int(item.get("t_start") or 1700000000000),
+            "actor": str(item.get("actor") or "demo"),
+            "content": {{
+                "title": str(item.get("title") or "{manifest.name} 示例"),
+                "text": str(item.get("text") or ""),
+            }},
+            "context": {{
+                "session_id": str(item.get("session_id") or "demo_session_1"),
+                "session_name": str(item.get("session_name") or "示例会话"),
+            }},
+            "provenance": {{
+                "connector": "{manifest.id}",
+                "source_id": str(item.get("source_id") or "demo-sample-1"),
+            }},
+            "privacy": {{"tier": "{manifest.default_privacy}"}},
+        }}
+        for item in items
+    ]
     req = urllib.request.Request(
         args.endpoint,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        data=json.dumps({{"events": events}}, ensure_ascii=False).encode("utf-8"),
         headers={{"Content-Type": "application/json"}},
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
-        print(resp.read().decode("utf-8"))
+        ingest = json.loads(resp.read().decode("utf-8"))
+    summary = {{
+        "plugin_id": "{manifest.id}",
+        "source_namespace": "{manifest.source_namespace}",
+        "mode": "fixture" if os.environ.get("RAW_MEMORY_CONFORMANCE_FIXTURE") else "live",
+        "status": "ok",
+        "ingest": ingest,
+    }}
+    print(json.dumps(summary, ensure_ascii=False))
+
 
 if __name__ == "__main__":
     main()

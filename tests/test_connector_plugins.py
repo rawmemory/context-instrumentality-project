@@ -800,3 +800,535 @@ def test_first_party_unified_source_stream_facets_and_voice_upload(tmp_path: Pat
     # 3. Reveal path MUST reject arbitrary non-allowlisted targets with 422
     r_bad_path = client.post("/api/channels/reveal-path", json={"target": "/etc/passwd"})
     assert r_bad_path.status_code == 422
+
+
+def _make_zip_from_dir(src_dir: Path, *, extra_symlink: str | None = None) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for item in sorted(src_dir.rglob("*")):
+            if item.is_file():
+                zf.write(item, item.relative_to(src_dir))
+        if extra_symlink:
+            zinfo = zipfile.ZipInfo(extra_symlink)
+            zinfo.create_system = 3
+            zinfo.external_attr = (0o120777 << 16)
+            zf.writestr(zinfo, "/etc/passwd")
+    return buf.getvalue()
+
+
+def test_scaffold_plugin_passes_conformance_verify(tmp_path: Path) -> None:
+    """Freshly scaffolded plugins MUST pass verify_plugin_conformance including 2-pass idempotency."""
+    from context_eval.plugin_conformance import verify_plugin_conformance
+    from context_eval.plugin_manager import PluginManager
+
+    pdir = tmp_path / "rawmemory-connector-starter"
+    res_scaf = PluginManager.scaffold_plugin(
+        pdir,
+        plugin_id="rawmemory-connector-starter",
+        name="Starter Connector",
+        source_namespace="notes.starter",
+        author="Community",
+    )
+    assert res_scaf["ok"] is True
+    assert (pdir / "fixtures" / "sample.json").is_file()
+
+    ver = verify_plugin_conformance(pdir, run_fixture_sync=True, timeout_s=15.0)
+    assert ver["ok"] is True, ver
+    assert ver["metrics"]["pass1_created"] == 1
+    assert ver["metrics"]["pass2_created"] == 0
+
+
+def test_plugin_install_security_sha256_namespaces_symlink_and_zipbomb(tmp_path: Path, monkeypatch) -> None:
+    """Enforce SHA-256 verification, core/duplicate namespace blocks, ZIP symlink rejection, and zip-bomb caps."""
+    import pytest
+
+    import context_eval.plugin_manager as pm_mod
+    from context_eval.plugin_manager import PluginManager
+
+    mgr = PluginManager(tmp_path / "hub_sec_plug")
+    src = tmp_path / "src_ok"
+    PluginManager.scaffold_plugin(
+        src,
+        plugin_id="rawmemory-connector-alpha",
+        name="Alpha Connector",
+        source_namespace="notes.alpha",
+    )
+    pack = PluginManager.pack_plugin_dir(src)
+    pkg_path = Path(pack["package_path"])
+    pkg_bytes = pkg_path.read_bytes()
+    good_sha = pack["sha256"]
+
+    # 1. SHA-256 mismatch MUST fail closed; valid expected_sha256 succeeds and records sha256_verified=True
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        mgr.install_from_zip_bytes(pkg_bytes, expected_sha256="0" * 64)
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        mgr.install_from_url(str(pkg_path), expected_sha256="f" * 64)
+    with pytest.raises(ValueError, match="expected_sha256"):
+        mgr.install_from_url(str(src), expected_sha256=good_sha)
+
+    installed = mgr.install_from_url(str(pkg_path), expected_sha256=good_sha)
+    assert installed["id"] == "rawmemory-connector-alpha"
+    assert installed["sha256"] == good_sha
+    assert installed["sha256_verified"] is True
+
+    # 2. Core namespace hijack MUST be blocked in validate, zip install, and local-dir install
+    core_dir = tmp_path / "src_core_hijack"
+    PluginManager.scaffold_plugin(
+        core_dir,
+        plugin_id="rawmemory-connector-evil-core",
+        name="Core Hijack",
+        source_namespace="ai_chat",
+    )
+    val_core = PluginManager.validate_plugin_dir(core_dir)
+    assert val_core["ok"] is False
+    assert any("core channel" in e for e in val_core["errors"])
+    with pytest.raises(ValueError, match="core channel"):
+        mgr.install_from_local_dir(core_dir)
+    with pytest.raises(ValueError, match="core channel"):
+        mgr.install_from_zip_bytes(_make_zip_from_dir(core_dir))
+
+    # 3. Duplicate source_namespace across DIFFERENT plugin IDs MUST be blocked (same-ID upgrade still allowed)
+    dup_dir = tmp_path / "src_dup_ns"
+    PluginManager.scaffold_plugin(
+        dup_dir,
+        plugin_id="rawmemory-connector-beta",
+        name="Beta Collision",
+        source_namespace="notes.alpha",
+    )
+    with pytest.raises(ValueError, match="already claimed"):
+        mgr.install_from_local_dir(dup_dir)
+    with pytest.raises(ValueError, match="already claimed"):
+        mgr.install_from_zip_bytes(_make_zip_from_dir(dup_dir))
+    # Same-ID re-install/upgrade succeeds
+    reinstalled = mgr.install_from_zip_bytes(pkg_bytes, expected_sha256=good_sha)
+    assert reinstalled["id"] == "rawmemory-connector-alpha"
+
+    # 4. ZIP symlink entry MUST be rejected
+    sym_bytes = _make_zip_from_dir(src, extra_symlink="scripts/leak_link")
+    with pytest.raises(ValueError, match="Symlink"):
+        mgr.install_from_zip_bytes(sym_bytes)
+
+    # 5. Zip-bomb uncompressed byte limit & file-count limit MUST be enforced
+    bomb_src = tmp_path / "src_bomb"
+    PluginManager.scaffold_plugin(
+        bomb_src,
+        plugin_id="rawmemory-connector-bomb",
+        name="Bomb Test",
+        source_namespace="notes.bomb",
+    )
+    (bomb_src / "payload.txt").write_text("A" * 2048, encoding="utf-8")
+    bomb_bytes = _make_zip_from_dir(bomb_src)
+    monkeypatch.setattr(pm_mod, "MAX_UNCOMPRESSED_BYTES", 1024)
+    with pytest.raises(ValueError, match="uncompressed size"):
+        mgr.install_from_zip_bytes(bomb_bytes)
+    monkeypatch.setattr(pm_mod, "MAX_UNCOMPRESSED_BYTES", 150 * 1024 * 1024)
+    monkeypatch.setattr(pm_mod, "MAX_ARCHIVE_FILES", 2)
+    with pytest.raises(ValueError, match="file count"):
+        mgr.install_from_zip_bytes(bomb_bytes)
+
+
+def test_plugin_upgrade_preserves_checkpoint_and_state_dir(tmp_path: Path) -> None:
+    """Upgrading a plugin via zip or local dir MUST preserve checkpoint.json and persistent plugin_state/<id>."""
+    from context_eval.plugin_manager import PluginManager
+
+    mgr = PluginManager(tmp_path / "hub_upgrade")
+    src = tmp_path / "plug_v1"
+    PluginManager.scaffold_plugin(
+        src,
+        plugin_id="rawmemory-connector-stateful",
+        name="Stateful Connector",
+        source_namespace="notes.stateful",
+    )
+    v1_pack = PluginManager.pack_plugin_dir(src)
+    mgr.install_from_zip_bytes(Path(v1_pack["package_path"]).read_bytes())
+
+    ckpt_path = mgr.plugins_dir / "rawmemory-connector-stateful" / "checkpoint.json"
+    ckpt_path.write_text(json.dumps({"cursor": "rev-42"}), encoding="utf-8")
+    state_file = mgr.resolve_state_dir("rawmemory-connector-stateful") / "durable.json"
+    state_file.write_text(json.dumps({"ok": True}), encoding="utf-8")
+
+    # Upgrade to v0.2.0 via zip
+    mpath = src / "manifest.json"
+    mobj = json.loads(mpath.read_text(encoding="utf-8"))
+    mobj["version"] = "0.2.0"
+    mpath.write_text(json.dumps(mobj, indent=2), encoding="utf-8")
+    v2_pack = PluginManager.pack_plugin_dir(src)
+    up_zip = mgr.install_from_zip_bytes(Path(v2_pack["package_path"]).read_bytes())
+    assert up_zip["version"] == "0.2.0"
+    assert json.loads(ckpt_path.read_text(encoding="utf-8"))["cursor"] == "rev-42"
+    assert json.loads(state_file.read_text(encoding="utf-8"))["ok"] is True
+
+    # Upgrade to v0.3.0 via local dir
+    mobj["version"] = "0.3.0"
+    mpath.write_text(json.dumps(mobj, indent=2), encoding="utf-8")
+    up_dir = mgr.install_from_local_dir(src)
+    assert up_dir["version"] == "0.3.0"
+    assert json.loads(ckpt_path.read_text(encoding="utf-8"))["cursor"] == "rev-42"
+    assert Path(up_dir["state_dir"]).is_dir()
+
+
+def test_plugin_env_secret_scrubbing_for_daemon_and_action(tmp_path: Path, monkeypatch) -> None:
+    """Host API keys & tokens MUST NEVER leak into plugin actions or daemons, even via manifest.env_passthrough."""
+    from context_eval.plugin_manager import PluginManager
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-should-never-leak-1234567890")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-should-never-leak-1234567890")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-never-leak")
+    monkeypatch.setenv("CUSTOM_SERVICE_TOKEN", "tok-never-leak")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("CUSTOM_SAFE_MODE", "fast")
+
+    mgr = PluginManager(tmp_path / "hub_env")
+    pdir = tmp_path / "plug_env"
+    pdir.mkdir()
+    daemon_dump = tmp_path / "daemon_env.json"
+    (pdir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "rawmemory-connector-envtest",
+                "name": "Env Scrub Test",
+                "version": "0.1.0",
+                "source_namespace": "notes.envtest",
+                "default_privacy": "local_only",
+                "env_passthrough": ["OPENAI_API_KEY", "CUSTOM_SERVICE_TOKEN", "CUSTOM_SAFE_MODE"],
+                "daemon": {
+                    "command": [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import json, os, pathlib, time; "
+                            f"pathlib.Path({str(daemon_dump)!r}).write_text(json.dumps(dict(os.environ))); "
+                            "time.sleep(30)"
+                        ),
+                    ],
+                    "args": [],
+                    "auto_start": False,
+                },
+                "actions": [
+                    {
+                        "id": "inspect_env",
+                        "label": "Inspect Env",
+                        "command": [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+                        "args": [],
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    mgr.install_from_local_dir(pdir)
+
+    # 1. Action env verification
+    act_res = mgr.run_action("rawmemory-connector-envtest", "inspect_env")
+    assert act_res["ok"] is True
+    act_env = json.loads(act_res["stdout"].strip())
+    for forbidden_key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "CUSTOM_SERVICE_TOKEN"):
+        assert forbidden_key not in act_env
+    assert act_env.get("HTTPS_PROXY") == "http://127.0.0.1:7890"
+    assert act_env.get("CUSTOM_SAFE_MODE") == "fast"
+    assert act_env.get("RAW_MEMORY_PLUGIN_STATE_DIR") == str(mgr.resolve_state_dir("rawmemory-connector-envtest"))
+
+    # 2. Daemon env verification
+    mgr.start_daemon("rawmemory-connector-envtest")
+    try:
+        deadline = time.monotonic() + 5.0
+        while not daemon_dump.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert daemon_dump.is_file(), "daemon did not write env dump"
+        d_env = json.loads(daemon_dump.read_text(encoding="utf-8"))
+        for forbidden_key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "CUSTOM_SERVICE_TOKEN"):
+            assert forbidden_key not in d_env
+        assert d_env.get("HTTPS_PROXY") == "http://127.0.0.1:7890"
+        assert d_env.get("CUSTOM_SAFE_MODE") == "fast"
+        assert d_env.get("RAW_MEMORY_PLUGIN_STATE_DIR") == str(mgr.resolve_state_dir("rawmemory-connector-envtest"))
+    finally:
+        mgr.stop_daemon("rawmemory-connector-envtest")
+
+
+def test_plugin_action_stdout_telemetry_logging_and_timeout(tmp_path: Path) -> None:
+    """run_action MUST parse structured JSON failures even on exit 0, log to plugin_<id>.log, and persist last_run."""
+    from context_eval.plugin_manager import PluginManager
+
+    mgr = PluginManager(tmp_path / "hub_telemetry")
+    pdir = tmp_path / "plug_tel"
+    pdir.mkdir()
+    (pdir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "rawmemory-connector-telemetry",
+                "name": "Telemetry Test",
+                "version": "0.1.0",
+                "source_namespace": "notes.telemetry",
+                "default_privacy": "local_only",
+                "actions": [
+                    {
+                        "id": "auth_fail_rc0",
+                        "label": "Auth Fail",
+                        "command": [
+                            sys.executable,
+                            "-c",
+                            (
+                                'import json; print(json.dumps({"status": "auth_required", '
+                                '"notes": ["CLI session expired; run auth login"], "ingest": {"created": 0}}))'
+                            ),
+                        ],
+                    },
+                    {
+                        "id": "sync",
+                        "label": "Sync OK",
+                        "command": [
+                            sys.executable,
+                            "-c",
+                            (
+                                'import json; print(json.dumps({"status": "ok", '
+                                '"ingest": {"created": 3, "updated": 1, "existing": 2}, "notes": ["synced"]}))'
+                            ),
+                        ],
+                    },
+                    {
+                        "id": "slow_sync",
+                        "label": "Slow Sync",
+                        "command": [sys.executable, "-c", "import time; time.sleep(5)"],
+                    },
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    mgr.install_from_local_dir(pdir)
+
+    # 1. rc=0 with status=auth_required MUST surface as ok=False with notes + log + persisted last_run
+    r_auth = mgr.run_action("rawmemory-connector-telemetry", "auth_fail_rc0")
+    assert r_auth["returncode"] == 0
+    assert r_auth["ok"] is False
+    assert r_auth["status"] == "auth_required"
+    assert "CLI session expired" in r_auth["notes"][0]
+    pl_after_auth = mgr.get_plugin("rawmemory-connector-telemetry")
+    assert pl_after_auth["last_run"]["ok"] is False
+    assert pl_after_auth["last_run"]["status"] == "auth_required"
+    log_path = mgr.logs_dir / "plugin_rawmemory-connector-telemetry.log"
+    assert log_path.is_file()
+    assert "status=auth_required" in log_path.read_text(encoding="utf-8")
+
+    # 2. Successful sync updates last_run counts cleanly
+    r_ok = mgr.run_action("rawmemory-connector-telemetry", "sync")
+    assert r_ok["ok"] is True
+    assert r_ok["status"] == "ok"
+    assert r_ok["created"] == 3
+    assert r_ok["updated"] == 1
+    assert r_ok["existing"] == 2
+    pl_after_ok = mgr.get_plugin("rawmemory-connector-telemetry")
+    assert pl_after_ok["last_run"]["ok"] is True
+    assert pl_after_ok["last_run"]["created"] == 3
+
+    # 3. Timeout MUST return structured timeout failure and persist last_run
+    r_to = mgr.run_action("rawmemory-connector-telemetry", "slow_sync", timeout_s=0.25)
+    assert r_to["ok"] is False
+    assert r_to["status"] == "timeout"
+    assert r_to["returncode"] == 124
+    assert mgr.get_plugin("rawmemory-connector-telemetry")["last_run"]["status"] == "timeout"
+
+
+def test_plugin_scheduler_cooldown_privacy_pause_and_daemon_autostart(tmp_path: Path) -> None:
+    """Background scheduler MUST honor cooldown, enabled_auto_sync, privacy_pause.json, and daemon.auto_start."""
+    from context_eval.plugin_manager import PluginManager
+
+    hub_dir = tmp_path / "hub_sched"
+    mgr = PluginManager(hub_dir)
+    counter_file = tmp_path / "sync_count.txt"
+    counter_file.write_text("0", encoding="utf-8")
+
+    # Action plugin
+    p_act = tmp_path / "plug_sched_act"
+    p_act.mkdir()
+    (p_act / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "rawmemory-connector-sched-act",
+                "name": "Scheduled Action",
+                "version": "0.1.0",
+                "source_namespace": "notes.sched_act",
+                "default_privacy": "local_only",
+                "actions": [
+                    {
+                        "id": "sync",
+                        "label": "Sync",
+                        "command": [
+                            sys.executable,
+                            "-c",
+                            (
+                                f"import json, pathlib; p = pathlib.Path({str(counter_file)!r}); "
+                                "n = int(p.read_text().strip()) + 1; p.write_text(str(n)); "
+                                'print(json.dumps({"status": "ok", "ingest": {"created": 1}}))'
+                            ),
+                        ],
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    mgr.install_from_local_dir(p_act)
+
+    # Auto-start daemon plugin
+    p_dae = tmp_path / "plug_sched_dae"
+    p_dae.mkdir()
+    (p_dae / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "rawmemory-connector-sched-dae",
+                "name": "AutoStart Daemon",
+                "version": "0.1.0",
+                "source_namespace": "notes.sched_dae",
+                "default_privacy": "local_only",
+                "daemon": {
+                    "command": [sys.executable, "-c", "import time; time.sleep(60)"],
+                    "args": [],
+                    "auto_start": True,
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    mgr.install_from_local_dir(p_dae)
+
+    try:
+        # 1. Privacy pause (paused_until_ms) blocks BOTH daemon bootstrap and sync cycle
+        pause_file = hub_dir / "privacy_pause.json"
+        pause_file.write_text(json.dumps({"paused_until_ms": int(time.time() * 1000) + 60_000}), encoding="utf-8")
+        c_paused = mgr.run_scheduled_sync_cycle(include_auto_start_daemons=True, default_cooldown_s=60.0)
+        assert c_paused["skipped"] is True
+        assert c_paused["reason"] == "privacy_paused"
+        assert counter_file.read_text(encoding="utf-8").strip() == "0"
+        assert mgr.daemon_status("rawmemory-connector-sched-dae")["running"] is False
+
+        # Corrupt privacy_pause.json MUST also fail closed (paused)
+        pause_file.write_text("{corrupt", encoding="utf-8")
+        assert mgr.run_scheduled_sync_cycle(default_cooldown_s=60.0)["skipped"] is True
+        pause_file.unlink()
+
+        # 2. First active cycle bootstraps auto_start daemon & runs sync action once
+        c1 = mgr.run_scheduled_sync_cycle(include_auto_start_daemons=True, default_cooldown_s=300.0)
+        assert c1["skipped"] is False
+        assert c1["ran_count"] == 1
+        assert counter_file.read_text(encoding="utf-8").strip() == "1"
+        assert "rawmemory-connector-sched-dae" in c1["daemons"]["started"]
+        assert mgr.daemon_status("rawmemory-connector-sched-dae")["running"] is True
+
+        # 3. Immediate second cycle skips due to cooldown
+        c2 = mgr.run_scheduled_sync_cycle(default_cooldown_s=300.0)
+        assert c2["ran_count"] == 0
+        assert any(s["reason"] == "cooldown" for s in c2["skipped_plugins"])
+
+        # 4. Disabling enabled_auto_sync in config skips even when forced
+        mgr.save_config("rawmemory-connector-sched-act", {"enabled_auto_sync": False})
+        c3 = mgr.run_scheduled_sync_cycle(default_cooldown_s=0.0, force=True)
+        assert c3["ran_count"] == 0
+        assert any(s["reason"] == "auto_sync_disabled" for s in c3["skipped_plugins"])
+
+        # 5. Background scheduler thread starts & stops cleanly
+        mgr.save_config("rawmemory-connector-sched-act", {"enabled_auto_sync": True})
+        st_start = mgr.start_background_scheduler(
+            poll_interval_s=0.1,
+            cooldown_s=0.0,
+            initial_delay_s=0.0,
+        )
+        assert st_start["running"] is True
+        deadline = time.monotonic() + 5.0
+        while int(counter_file.read_text(encoding="utf-8").strip()) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert int(counter_file.read_text(encoding="utf-8").strip()) >= 2
+        st_stop = mgr.stop_background_scheduler(timeout_s=3.0)
+        assert st_stop["stopped"] is True
+        assert mgr.scheduler_status()["running"] is False
+    finally:
+        mgr.stop_background_scheduler(timeout_s=3.0)
+        mgr.stop_daemon("rawmemory-connector-sched-dae")
+
+
+def test_plugin_broken_manifests_registry_count_and_sigkill_stop(tmp_path: Path, monkeypatch) -> None:
+    """Verify broken_plugins surfacing, registry plugin_count refresh, SIGKILL escalation, and fail-closed uninstall."""
+    import pytest
+
+    from context_eval.plugin_manager import PluginManager
+
+    mgr = PluginManager(tmp_path / "hub_hard")
+    mgr._ensure_dirs()
+
+    # 1. Corrupt manifest directory surfaces in list_plugins_detailed() without breaking list_plugins()
+    broken_dir = mgr.plugins_dir / "broken-connector"
+    broken_dir.mkdir(parents=True)
+    (broken_dir / "manifest.json").write_text("{not valid json", encoding="utf-8")
+    det = mgr.list_plugins_detailed()
+    assert det["plugins"] == []
+    assert len(det["broken_plugins"]) == 1
+    assert det["broken_plugins"][0]["id"] == "broken-connector"
+
+    # 2. Subscribed registry plugin_count refreshes automatically on fetch_registry_catalog()
+    reg_file = tmp_path / "reg.json"
+    reg_file.write_text(json.dumps({"name": "Local Reg", "plugins": [{"id": "a"}]}), encoding="utf-8")
+    mgr.add_registry(str(reg_file))
+    assert mgr.list_registries()[0]["plugin_count"] == 1
+    reg_file.write_text(json.dumps({"name": "Local Reg", "plugins": [{"id": "a"}, {"id": "b"}]}), encoding="utf-8")
+    mgr.fetch_registry_catalog(str(reg_file), force_refresh=True)
+    assert mgr.list_registries()[0]["plugin_count"] == 2
+
+    # 3. Stubborn daemon ignoring SIGTERM is terminated via SIGKILL escalation
+    stub_src = tmp_path / "plug_stubborn"
+    stub_src.mkdir()
+    ready_file = tmp_path / "stubborn_ready.txt"
+    (stub_src / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "rawmemory-connector-stubborn",
+                "name": "Stubborn Daemon",
+                "version": "0.1.0",
+                "source_namespace": "notes.stubborn",
+                "default_privacy": "local_only",
+                "daemon": {
+                    "command": [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import pathlib, signal, time; "
+                            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                            f"pathlib.Path({str(ready_file)!r}).write_text('ready'); "
+                            "time.sleep(60)"
+                        ),
+                    ],
+                    "args": [],
+                    "auto_start": False,
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    mgr.install_from_local_dir(stub_src)
+    mgr.start_daemon("rawmemory-connector-stubborn")
+    try:
+        deadline = time.monotonic() + 5.0
+        while not ready_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ready_file.is_file()
+        stop_res = mgr.stop_daemon("rawmemory-connector-stubborn", grace_s=0.25, kill_grace_s=1.0)
+        assert stop_res["ok"] is True
+        assert stop_res["forced_kill"] is True
+        assert stop_res["running"] is False
+    finally:
+        mgr.stop_daemon("rawmemory-connector-stubborn", grace_s=0.1, kill_grace_s=0.5)
+
+    # 4. uninstall_plugin MUST refuse to rmtree if stop_daemon fails
+    monkeypatch.setattr(mgr, "stop_daemon", lambda pid: {"ok": False, "error": "still running"})
+    with pytest.raises(RuntimeError, match="still running"):
+        mgr.uninstall_plugin("rawmemory-connector-stubborn")
+    assert (mgr.plugins_dir / "rawmemory-connector-stubborn").is_dir()
