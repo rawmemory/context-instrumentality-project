@@ -1,4 +1,4 @@
-"""Tests for REC-145: Zero-Build Material Design 3 Tokens, Detached Sidebar, Single-Layer Containers & 4-Type Button Kit."""
+"""Tests for REC-145 / REC-177: Gemini App Neutral Material Design 3 Tokens, Detached Sidebar, Single-Layer Containers & 4-Type Button Kit."""
 
 from __future__ import annotations
 
@@ -13,6 +13,14 @@ from context_eval.workbench import _render_workbench_html
 
 _ASSETS_DIR = Path(__file__).resolve().parents[1] / "packages" / "eval" / "src" / "context_eval" / "workbench_assets"
 _CSS_PATH = _ASSETS_DIR / "workbench.css"
+_AGENTS_JS_PATH = _ASSETS_DIR / "agents_plugins.js"
+
+
+def _parse_css_custom_props(block: str) -> dict[str, str]:
+    props: dict[str, str] = {}
+    for match in re.finditer(r"(--[a-zA-Z0-9_-]+)\s*:\s*([^;]+);", block):
+        props[match.group(1)] = match.group(2).strip()
+    return props
 
 
 def _find_jsdom_node_modules() -> Path | None:
@@ -59,7 +67,7 @@ def test_m3_token_layer_light_dark_and_guards() -> None:
         flags=re.IGNORECASE,
     ), "External CDN / webfont URLs are forbidden in local-first workbench.css"
 
-    # 2. Core M3 --md-sys-* tokens defined for Light and Dark modes
+    # 2. Core Gemini App Neutral M3 --md-sys-* tokens defined for Light and Dark modes (REC-177)
     required_tokens = (
         "--md-sys-typescale-font-sans",
         "--md-sys-typescale-font-mono",
@@ -80,6 +88,12 @@ def test_m3_token_layer_light_dark_and_guards() -> None:
         "--md-sys-color-on-primary",
         "--md-sys-color-secondary-container",
         "--md-sys-color-on-secondary-container",
+        "--md-sys-color-tonal-btn",
+        "--md-sys-color-chip-selected",
+        "--md-sys-color-selected-card-bg",
+        "--md-sys-color-selected-card-border",
+        "--md-sys-color-accent",
+        "--md-sys-color-accent-container",
         "--md-sys-color-error",
         "--md-sys-color-error-container",
         "--md-sys-color-error-outline",
@@ -91,29 +105,92 @@ def test_m3_token_layer_light_dark_and_guards() -> None:
     for tok in required_tokens:
         assert f"{tok}:" in css, f"Missing M3 token {tok} in workbench.css"
 
-    # Verify Dark theme override defines core surface/color elevation tokens
+    # Verify Light mode uses macOS Gemini App 95% achromatic neutral palette (no blue-gray/cobalt cast)
+    root_match = re.search(r"  :root\s*\{([\s\S]*?)\n  \}", css)
+    assert root_match is not None, "Missing :root Light token block"
+    light_props = _parse_css_custom_props(root_match.group(1))
+    expected_light = {
+        "--md-sys-color-surface-base": "#F4F4F5",
+        "--md-sys-color-surface-sidebar": "#FFFFFF",
+        "--md-sys-color-surface-card": "#FFFFFF",
+        "--md-sys-color-surface-container-high": "#EBEBED",
+        "--md-sys-color-on-surface": "#1F1F1F",
+        "--md-sys-color-primary": "#1F1F1F",
+        "--md-sys-color-on-primary": "#FFFFFF",
+        "--md-sys-color-secondary-container": "#E8E8EA",
+        "--md-sys-color-on-secondary-container": "#1F1F1F",
+        "--md-sys-color-tonal-btn": "#EBEBED",
+        "--md-sys-color-chip-selected": "#E6E6EA",
+        "--md-sys-color-accent": "#1A73E8",
+        "--md-sys-color-ok": "#18794E",
+        "--md-sys-color-ok-container": "#EBF6F0",
+        "--md-sys-color-warn": "#9A5B13",
+        "--md-sys-color-warn-container": "#FBF3E4",
+        "--md-sys-color-error": "#B42318",
+        "--md-sys-color-error-container": "#FDF2F2",
+    }
+    for key, val in expected_light.items():
+        assert light_props.get(key) == val, f"Light token {key}: expected {val!r}, got {light_props.get(key)!r}"
+
+    # Verify Dark theme override defines canonical Gemini Dark neutral surfaces & exact parity with media query
     dark_match = re.search(r':root\[data-theme="dark"\]\s*\{([\s\S]*?)\n  \}', css)
     assert dark_match is not None, 'Missing :root[data-theme="dark"] token block'
-    dark_block = dark_match.group(1)
-    for dark_tok in (
-        "--md-sys-color-surface-base: #111216",
-        "--md-sys-color-surface-sidebar: #1A1D24",
-        "--md-sys-color-surface-card: #1E212B",
-        "--md-sys-color-primary: #A8C7FA",
-        "--md-sys-card-highlight:",
-    ):
-        assert dark_tok in dark_block, f"Missing dark-mode M3 token {dark_tok!r}"
+    dark_props = _parse_css_custom_props(dark_match.group(1))
 
-    # Verify backward-compatible aliases map cleanly to M3 tokens
+    media_dark_match = re.search(
+        r'@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme="light"\]\)\s*\{([\s\S]*?)\n    \}\s*\n  \}',
+        css,
+    )
+    assert media_dark_match is not None, "Missing @media (prefers-color-scheme: dark) token block"
+    media_dark_props = _parse_css_custom_props(media_dark_match.group(1))
+    assert dark_props == media_dark_props, (
+        "Dark token drift between @media (prefers-color-scheme: dark) and :root[data-theme=\"dark\"]"
+    )
+
+    expected_dark = {
+        "--md-sys-color-surface-base": "#131314",
+        "--md-sys-color-surface-sidebar": "#1B1C1E",
+        "--md-sys-color-surface-card": "#1E1F20",
+        "--md-sys-color-surface-container-high": "#27282A",
+        "--md-sys-color-on-surface": "#E3E3E3",
+        "--md-sys-color-primary": "#E3E3E3",
+        "--md-sys-color-on-primary": "#131314",
+        "--md-sys-color-secondary-container": "#2D2E30",
+        "--md-sys-color-on-secondary-container": "#F1F1F2",
+        "--md-sys-color-tonal-btn": "#2B2C2F",
+        "--md-sys-color-chip-selected": "#303134",
+        "--md-sys-color-accent": "#8AB4F8",
+        "--md-sys-color-ok": "#81C995",
+        "--md-sys-color-ok-container": "#1A2B22",
+        "--md-sys-color-warn": "#F6C873",
+        "--md-sys-color-warn-container": "#2D2518",
+        "--md-sys-color-error": "#F28B82",
+        "--md-sys-color-error-container": "#331E20",
+    }
+    for key, val in expected_dark.items():
+        assert dark_props.get(key) == val, f"Dark token {key}: expected {val!r}, got {dark_props.get(key)!r}"
+    assert "--md-sys-card-highlight" in dark_props, "Missing dark-mode --md-sys-card-highlight"
+
+    # Guard against regression to loud cobalt-blue / baby-blue / blue-slate surfaces
+    for forbidden in ("#0B57D0", "#DCE7FA", "#D3E3FD", "#ECEEF2", "#111216", "#1E212B", "#1F3557"):
+        assert forbidden.lower() not in css.lower(), f"Forbidden legacy blue-cast token {forbidden} found in workbench.css"
+
+    # Verify backward-compatible aliases map cleanly to Gemini Neutral & Restrained Accent tokens
     for alias in (
         "--bg: var(--md-sys-color-surface-base)",
         "--sidebar: var(--md-sys-color-surface-sidebar)",
         "--card: var(--md-sys-color-surface-card)",
-        "--accent: var(--md-sys-color-primary)",
-        "--accent-soft: var(--md-sys-color-secondary-container)",
+        "--accent: var(--md-sys-color-accent)",
+        "--accent-soft: var(--md-sys-color-accent-container)",
         "--red: var(--md-sys-color-error)",
     ):
         assert alias in css, f"Missing M3 legacy alias {alias!r}"
+
+    # Verify Agents Studio KPI numbers use calm primary ink (no rainbow inline style="color:...")
+    agents_js = _AGENTS_JS_PATH.read_text(encoding="utf-8")
+    assert not re.search(r'class="agent-stat-num"[^>]*style="[^"]*color:', agents_js), (
+        "Agents Studio .agent-stat-num must use clean primary ink without rainbow inline colors"
+    )
 
 
 def test_m3_four_type_button_primitives_and_harmonized_controls() -> None:

@@ -326,11 +326,11 @@ function renderAgents() {
 
     <div class="agent-stat-grid">
       <div class="agent-stat">
-        <div class="agent-stat-num" style="color:var(--accent);">${fmtNum(vis.decisions_shareable || 0)}</div>
+        <div class="agent-stat-num">${fmtNum(vis.decisions_shareable || 0)}</div>
         <div class="agent-stat-lbl">生效决策</div>
       </div>
       <div class="agent-stat">
-        <div class="agent-stat-num" style="color:var(--green);">${fmtNum(vis.memories_shareable || 0)}</div>
+        <div class="agent-stat-num">${fmtNum(vis.memories_shareable || 0)}</div>
         <div class="agent-stat-lbl">生效记忆</div>
       </div>
       <div class="agent-stat">
@@ -338,7 +338,7 @@ function renderAgents() {
         <div class="agent-stat-lbl">共享记录</div>
       </div>
       <div class="agent-stat">
-        <div class="agent-stat-num" style="color:var(--amber);">${fmtNum(vis.raw_local_only || 0)}</div>
+        <div class="agent-stat-num">${fmtNum(vis.raw_local_only || 0)}</div>
         <div class="agent-stat-lbl">仅本机私密</div>
       </div>
     </div>
@@ -428,11 +428,11 @@ function renderAgents() {
     <section class="md-surface-card ap-card">
       <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:6px;">按需读取（自动过滤仅本机数据）</div>
       <div class="tool-grid" style="margin-bottom:14px;">
-        ${readTools.map(t => `<div class="tool-card"><div class="mono" style="font-size:11.5px;font-weight:600;color:var(--accent);">${esc(t.name)}</div><div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">${esc(t.desc)}</div></div>`).join("")}
+        ${readTools.map(t => `<div class="tool-card"><div class="mono" style="font-size:11.5px;font-weight:600;color:var(--fg);">${esc(t.name)}</div><div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">${esc(t.desc)}</div></div>`).join("")}
       </div>
       <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:6px;">写入与整理</div>
       <div class="tool-grid">
-        ${curateTools.map(t => `<div class="tool-card"><div class="mono" style="font-size:11.5px;font-weight:600;color:var(--green);">${esc(t.name)}</div><div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">${esc(t.desc)}</div></div>`).join("")}
+        ${curateTools.map(t => `<div class="tool-card"><div class="mono" style="font-size:11.5px;font-weight:600;color:var(--fg);">${esc(t.name)}</div><div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">${esc(t.desc)}</div></div>`).join("")}
       </div>
     </section>
   `;
