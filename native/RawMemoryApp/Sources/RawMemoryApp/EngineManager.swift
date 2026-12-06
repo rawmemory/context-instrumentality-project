@@ -152,6 +152,8 @@ final class EngineManager {
     /// avoiding double-counting with the Python window collector.
     static let defaultWatchCollectors = "ai_chat,browser,clipcontext"
     private static let maxLogBytes: UInt64 = 5 * 1024 * 1024
+    private static let supervisorWindowSec: TimeInterval = 120.0
+    private static let supervisorMaxRestartsPerWindow: Int = 5
 
     let dataDir: URL
     let port: Int
@@ -160,6 +162,13 @@ final class EngineManager {
     private var collectorIntervalSec: Int = 60
     private let collectorsLock = NSLock()
     private var collectorsStartTask: Task<Void, Never>?
+    private let processStateLock = NSLock()
+    private var isShuttingDown: Bool = false
+    private var intentionalStopPids: Set<Int32> = []
+    private var workbenchRestartTimes: [Date] = []
+    private var collectorRestartTimes: [Date] = []
+    private var workbenchRespawnTask: Task<Void, Never>?
+    private var collectorRespawnTask: Task<Void, Never>?
     private let session: URLSession
     private var isBootingEngine: Bool = false
     private(set) var hostMode: String = "unknown"
@@ -238,6 +247,9 @@ final class EngineManager {
     /// Ensure Workbench (:8765) is running and preferably owned by RawMemoryApp so macOS TCC
     /// attributes all child process & plugin permissions to "Raw Memory" rather than "python3.12".
     func ensureRunning(preferAppOwned: Bool = true) async -> Bool {
+        if isAppShuttingDown() {
+            return false
+        }
         if isBootingEngine {
             return await waitForHealth()
         }
@@ -298,7 +310,10 @@ final class EngineManager {
     }
 
     private func acquireOrCreateCollectorsStartTask() -> Task<Void, Never>? {
-        collectorsLock.withLock {
+        if isAppShuttingDown() {
+            return nil
+        }
+        return collectorsLock.withLock {
             if let existing = collectorsStartTask {
                 return existing
             }
@@ -308,7 +323,8 @@ final class EngineManager {
             let task = Task { [weak self] in
                 guard let self else { return }
                 defer { self.clearCollectorsStartTask() }
-                guard self.collectorProcess?.isRunning != true,
+                guard !self.isAppShuttingDown(),
+                      self.collectorProcess?.isRunning != true,
                       let bin = self.runtimeBin("raw-collectors")
                 else { return }
                 if await self.isLaunchAgentLoaded(Self.collectorsAgentLabel) {
@@ -318,7 +334,7 @@ final class EngineManager {
                         try? await Task.sleep(nanoseconds: 150_000_000)
                     }
                 }
-                if self.collectorProcess?.isRunning != true {
+                if !self.isAppShuttingDown(), self.collectorProcess?.isRunning != true {
                     _ = self.spawnOwnedCollectors(bin: bin)
                 }
             }
@@ -341,8 +357,13 @@ final class EngineManager {
               proc.isRunning,
               collectorIntervalSec != targetInterval
         else { return }
+        markIntentionalStop(proc)
         terminateProcessGracefully(proc)
-        collectorProcess = nil
+        processStateLock.withLock {
+            if collectorProcess === proc {
+                collectorProcess = nil
+            }
+        }
         await ensureCollectorsRunning()
     }
 
@@ -364,9 +385,20 @@ final class EngineManager {
 
     /// Restart the app-owned Workbench (e.g. after upgrading the local Python wheel).
     func restartOwnedWorkbench() async -> Bool {
-        if let p = workbenchProcess, p.isRunning {
+        let existing: Process? = processStateLock.withLock {
+            workbenchRespawnTask?.cancel()
+            workbenchRespawnTask = nil
+            let p = workbenchProcess
+            if let p {
+                if p.processIdentifier > 0 {
+                    intentionalStopPids.insert(p.processIdentifier)
+                }
+                workbenchProcess = nil
+            }
+            return p
+        }
+        if let p = existing, p.isRunning {
             terminateProcessGracefully(p)
-            workbenchProcess = nil
             _ = await waitUntilPortReleased(maxAttempts: 16)
         }
         return await ensureRunning(preferAppOwned: true)
@@ -424,6 +456,165 @@ final class EngineManager {
         return fh
     }
 
+    private func isAppShuttingDown() -> Bool {
+        processStateLock.withLock { isShuttingDown }
+    }
+
+    private func markIntentionalStop(_ proc: Process) {
+        let pid = proc.processIdentifier
+        guard pid > 0 else { return }
+        processStateLock.withLock {
+            _ = intentionalStopPids.insert(pid)
+        }
+    }
+
+    private func appendSupervisorLog(_ filename: String, message: String) {
+        guard let fh = openAppendLogHandle(filename) else { return }
+        defer { try? fh.close() }
+        let ts = ISO8601DateFormatter().string(from: Date())
+        if let data = "[\(ts)] [RawMemoryApp supervisor] \(message)\n".data(using: .utf8) {
+            try? fh.write(contentsOf: data)
+        }
+    }
+
+    private func handleOwnedWorkbenchExit(_ terminated: Process) {
+        let pid = terminated.processIdentifier
+        let status = terminated.terminationStatus
+        let reasonRaw = terminated.terminationReason.rawValue
+
+        enum Action {
+            case ignore
+            case circuitOpen(count: Int)
+            case respawn(delaySec: Double, attempt: Int)
+        }
+
+        let action: Action = processStateLock.withLock {
+            if workbenchProcess === terminated {
+                workbenchProcess = nil
+            }
+            if isShuttingDown || intentionalStopPids.remove(pid) != nil {
+                return .ignore
+            }
+            if workbenchRespawnTask != nil {
+                return .ignore
+            }
+            let now = Date()
+            workbenchRestartTimes = workbenchRestartTimes.filter {
+                now.timeIntervalSince($0) < Self.supervisorWindowSec
+            }
+            if workbenchRestartTimes.count >= Self.supervisorMaxRestartsPerWindow {
+                return .circuitOpen(count: workbenchRestartTimes.count)
+            }
+            let attemptIdx = workbenchRestartTimes.count
+            let delaySec = min(16.0, pow(2.0, Double(attemptIdx)))
+            workbenchRestartTimes.append(now)
+            return .respawn(delaySec: delaySec, attempt: attemptIdx + 1)
+        }
+
+        switch action {
+        case .ignore:
+            return
+        case .circuitOpen(let count):
+            appendSupervisorLog(
+                "workbench.err.log",
+                message: "workbench pid=\(pid) exited unexpectedly (status=\(status), reason=\(reasonRaw)); circuit breaker open (\(count) restarts within \(Int(Self.supervisorWindowSec))s)"
+            )
+            return
+        case .respawn(let delaySec, let attempt):
+            appendSupervisorLog(
+                "workbench.err.log",
+                message: "workbench pid=\(pid) exited unexpectedly (status=\(status), reason=\(reasonRaw)); scheduling self-heal respawn in \(Int(delaySec))s (attempt \(attempt)/\(Self.supervisorMaxRestartsPerWindow))"
+            )
+            let task = Task { [weak self] in
+                guard let self else { return }
+                defer {
+                    self.processStateLock.withLock {
+                        self.workbenchRespawnTask = nil
+                    }
+                }
+                try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
+                guard !Task.isCancelled, !self.isAppShuttingDown() else { return }
+                _ = await self.ensureRunning(preferAppOwned: true)
+            }
+            processStateLock.withLock {
+                if isShuttingDown {
+                    task.cancel()
+                } else {
+                    workbenchRespawnTask = task
+                }
+            }
+        }
+    }
+
+    private func handleOwnedCollectorsExit(_ terminated: Process) {
+        let pid = terminated.processIdentifier
+        let status = terminated.terminationStatus
+        let reasonRaw = terminated.terminationReason.rawValue
+
+        enum Action {
+            case ignore
+            case circuitOpen(count: Int)
+            case respawn(delaySec: Double, attempt: Int)
+        }
+
+        let action: Action = processStateLock.withLock {
+            if collectorProcess === terminated {
+                collectorProcess = nil
+            }
+            if isShuttingDown || intentionalStopPids.remove(pid) != nil {
+                return .ignore
+            }
+            if collectorRespawnTask != nil {
+                return .ignore
+            }
+            let now = Date()
+            collectorRestartTimes = collectorRestartTimes.filter {
+                now.timeIntervalSince($0) < Self.supervisorWindowSec
+            }
+            if collectorRestartTimes.count >= Self.supervisorMaxRestartsPerWindow {
+                return .circuitOpen(count: collectorRestartTimes.count)
+            }
+            let attemptIdx = collectorRestartTimes.count
+            let delaySec = min(16.0, pow(2.0, Double(attemptIdx)))
+            collectorRestartTimes.append(now)
+            return .respawn(delaySec: delaySec, attempt: attemptIdx + 1)
+        }
+
+        switch action {
+        case .ignore:
+            return
+        case .circuitOpen(let count):
+            appendSupervisorLog(
+                "collectors.err.log",
+                message: "collectors pid=\(pid) exited unexpectedly (status=\(status), reason=\(reasonRaw)); circuit breaker open (\(count) restarts within \(Int(Self.supervisorWindowSec))s)"
+            )
+            return
+        case .respawn(let delaySec, let attempt):
+            appendSupervisorLog(
+                "collectors.err.log",
+                message: "collectors pid=\(pid) exited unexpectedly (status=\(status), reason=\(reasonRaw)); scheduling self-heal respawn in \(Int(delaySec))s (attempt \(attempt)/\(Self.supervisorMaxRestartsPerWindow))"
+            )
+            let task = Task { [weak self] in
+                guard let self else { return }
+                defer {
+                    self.processStateLock.withLock {
+                        self.collectorRespawnTask = nil
+                    }
+                }
+                try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
+                guard !Task.isCancelled, !self.isAppShuttingDown() else { return }
+                await self.ensureCollectorsRunning()
+            }
+            processStateLock.withLock {
+                if isShuttingDown {
+                    task.cancel()
+                } else {
+                    collectorRespawnTask = task
+                }
+            }
+        }
+    }
+
     private func spawnOwnedWorkbench(bin: URL) -> Bool {
         let proc = Process()
         proc.executableURL = bin
@@ -440,14 +631,20 @@ final class EngineManager {
         let errFH = openAppendLogHandle("workbench.err.log")
         proc.standardOutput = outFH ?? FileHandle.nullDevice
         proc.standardError = errFH ?? FileHandle.nullDevice
+        proc.terminationHandler = { [weak self] terminated in
+            self?.handleOwnedWorkbenchExit(terminated)
+        }
 
         do {
             try proc.run()
-            self.workbenchProcess = proc
+            processStateLock.withLock {
+                self.workbenchProcess = proc
+            }
             try? outFH?.close()
             try? errFH?.close()
             return true
         } catch {
+            proc.terminationHandler = nil
             try? outFH?.close()
             try? errFH?.close()
             return false
@@ -472,15 +669,21 @@ final class EngineManager {
         let errFH = openAppendLogHandle("collectors.err.log")
         proc.standardOutput = outFH ?? FileHandle.nullDevice
         proc.standardError = errFH ?? FileHandle.nullDevice
+        proc.terminationHandler = { [weak self] terminated in
+            self?.handleOwnedCollectorsExit(terminated)
+        }
 
         do {
             try proc.run()
-            self.collectorProcess = proc
-            self.collectorIntervalSec = intervalInt
+            processStateLock.withLock {
+                self.collectorProcess = proc
+                self.collectorIntervalSec = intervalInt
+            }
             try? outFH?.close()
             try? errFH?.close()
             return true
         } catch {
+            proc.terminationHandler = nil
             try? outFH?.close()
             try? errFH?.close()
             return false
@@ -552,13 +755,29 @@ final class EngineManager {
     }
 
     func stopOwnedProcesses() {
-        if let p = collectorProcess {
-            terminateProcessGracefully(p)
+        let procs: (collector: Process?, workbench: Process?) = processStateLock.withLock {
+            isShuttingDown = true
+            workbenchRespawnTask?.cancel()
+            workbenchRespawnTask = nil
+            collectorRespawnTask?.cancel()
+            collectorRespawnTask = nil
+            let cp = collectorProcess
+            let wp = workbenchProcess
+            if let cp, cp.processIdentifier > 0 {
+                intentionalStopPids.insert(cp.processIdentifier)
+            }
+            if let wp, wp.processIdentifier > 0 {
+                intentionalStopPids.insert(wp.processIdentifier)
+            }
             collectorProcess = nil
-        }
-        if let p = workbenchProcess {
-            terminateProcessGracefully(p)
             workbenchProcess = nil
+            return (cp, wp)
+        }
+        if let p = procs.collector {
+            terminateProcessGracefully(p)
+        }
+        if let p = procs.workbench {
+            terminateProcessGracefully(p)
         }
     }
 
