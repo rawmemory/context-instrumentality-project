@@ -19,12 +19,29 @@
     default: { w: 220, h: 54 },
   };
 
+  const COMPACT_EGO_DIMS = {
+    episode: { w: 156, h: 50 },
+    source: { w: 156, h: 50 },
+    raw: { w: 162, h: 52 },
+    memory: { w: 172, h: 54 },
+    decision: { w: 172, h: 54 },
+    default: { w: 164, h: 52 },
+  };
+
   const COL_GAP = 108;
   const ROW_GAP = 16;
   const PAD_X = 36;
   const PAD_TOP = 54;
   const PAD_BOTTOM = 44;
   const ARC_MARGIN = 96;
+
+  const COMPACT_EGO_MAX_NODES = 18;
+  const COMPACT_EGO_COL_GAP = 38;
+  const COMPACT_EGO_ROW_GAP = 12;
+  const COMPACT_EGO_PAD_X = 14;
+  const COMPACT_EGO_PAD_TOP = 44;
+  const COMPACT_EGO_PAD_BOTTOM = 30;
+  const COMPACT_EGO_ARC_MARGIN = 32;
 
   function _esc(s) {
     return String(s ?? "").replace(/[&<>"']/g, (c) => ({
@@ -84,6 +101,9 @@
     const rawNodes = Array.isArray(raw.nodes) ? raw.nodes : [];
     const rawEdges = Array.isArray(raw.edges) ? raw.edges : [];
 
+    const isCompactEgo = mode === "ego" && rawNodes.length > 0 && rawNodes.length <= COMPACT_EGO_MAX_NODES;
+    const dimsTable = isCompactEgo ? COMPACT_EGO_DIMS : NODE_DIMS;
+
     const nodes = [];
     const nodeMap = new Map();
     rawNodes.forEach((n) => {
@@ -93,7 +113,7 @@
       const nodeKind = String(n.node_kind || "memory");
       const isFocus = Boolean(n.is_focus || (focusId && id === focusId));
       const col = Number.isInteger(n.column) ? Number(n.column) : _fallbackColumn(nodeKind, mode, isFocus);
-      const dims = NODE_DIMS[nodeKind] || NODE_DIMS.default;
+      const dims = dimsTable[nodeKind] || dimsTable.default;
       const item = {
         id,
         node_kind: nodeKind,
@@ -166,6 +186,7 @@
     return {
       mode,
       focus_id: focusId,
+      isCompactEgo,
       truncated: Boolean(raw.truncated),
       nodes,
       edges,
@@ -268,6 +289,14 @@
       for (let c = sortedColKeys.length - 2; c >= 0; c--) reorderColByNeighbor(c, c + 1);
     }
 
+    const isCompactEgo = Boolean(g.isCompactEgo);
+    const colGap = isCompactEgo ? COMPACT_EGO_COL_GAP : COL_GAP;
+    const rowGap = isCompactEgo ? COMPACT_EGO_ROW_GAP : ROW_GAP;
+    const padX = isCompactEgo ? COMPACT_EGO_PAD_X : PAD_X;
+    const padTop = isCompactEgo ? COMPACT_EGO_PAD_TOP : PAD_TOP;
+    const padBottom = isCompactEgo ? COMPACT_EGO_PAD_BOTTOM : PAD_BOTTOM;
+    const arcMargin = isCompactEgo ? COMPACT_EGO_ARC_MARGIN : ARC_MARGIN;
+
     // Compute per-column heights & max width
     const colWidths = sortedColKeys.map((ck) => {
       const list = colBuckets.get(ck);
@@ -275,16 +304,15 @@
     });
     const colHeights = sortedColKeys.map((ck) => {
       const list = colBuckets.get(ck);
-      return list.reduce((sum, n, idx) => sum + n.h + (idx > 0 ? ROW_GAP : 0), 0);
+      return list.reduce((sum, n, idx) => sum + n.h + (idx > 0 ? rowGap : 0), 0);
     });
-    const maxColHeight = Math.max(220, ...colHeights);
+    const maxColHeight = Math.max(isCompactEgo ? 180 : 220, ...colHeights);
 
     // Check if any same-column arcs exist on left-most or right-most columns
     const nodeMap = new Map(g.nodes.map((n) => [n.id, n]));
     let hasRightArc = false;
     let hasLeftArc = false;
     const minColKey = sortedColKeys[0];
-    const maxColKey = sortedColKeys[sortedColKeys.length - 1];
     g.edges.forEach((e) => {
       const s = nodeMap.get(e.src);
       const d = nodeMap.get(e.dst);
@@ -294,7 +322,7 @@
       }
     });
 
-    const leftPad = PAD_X + (hasLeftArc ? ARC_MARGIN * 0.7 : 0);
+    const leftPad = padX + (hasLeftArc ? arcMargin * 0.75 : 0);
     const focusNode = g.nodes.find((n) => n.is_focus) || (g.focus_id ? nodeMap.get(g.focus_id) : null);
     let colTitles = FLOW_COL_TITLES;
     if (g.mode === "ego") {
@@ -308,7 +336,7 @@
       const list = colBuckets.get(ck);
       const cw = colWidths[idx];
       const ch = colHeights[idx];
-      const startY = PAD_TOP + Math.round((maxColHeight - ch) / 2);
+      const startY = padTop + Math.round((maxColHeight - ch) / 2);
       let y = startY;
       list.forEach((n, rowIdx) => {
         n.colIndex = idx;
@@ -317,7 +345,7 @@
         n.y = y;
         n.cx = curX + n.w / 2;
         n.cy = y + n.h / 2;
-        y += n.h + ROW_GAP;
+        y += n.h + rowGap;
       });
       columns.push({
         key: ck,
@@ -328,11 +356,11 @@
         count: list.length,
         nodeIds: list.map((n) => n.id),
       });
-      curX += cw + COL_GAP;
+      curX += cw + colGap;
     });
 
-    const totalWidth = Math.max(640, curX - COL_GAP + PAD_X + (hasRightArc ? ARC_MARGIN : 0));
-    const totalHeight = Math.max(320, PAD_TOP + maxColHeight + PAD_BOTTOM);
+    const totalWidth = Math.max(isCompactEgo ? 380 : 640, curX - colGap + padX + (hasRightArc ? arcMargin : 0));
+    const totalHeight = Math.max(isCompactEgo ? 240 : 320, padTop + maxColHeight + padBottom);
 
     // Compute smooth SVG path strings for all edges (sorted so strong edges render cleanly above weak edges)
     const sortedEdges = [...g.edges].sort((a, b) => _edgePriority(b.edge_kind) - _edgePriority(a.edge_kind));
@@ -351,7 +379,9 @@
         const goLeft = s.column === minColKey && sortedColKeys.length > 1;
         const anchorX = goLeft ? s.x : (s.x + s.w);
         const spanY = Math.abs(d.cy - s.cy);
-        const bulge = 26 + Math.min(68, spanY * 0.16) + (lane % 4) * 14;
+        const bulge = isCompactEgo
+          ? Math.min(arcMargin - 4, 15 + Math.min(18, spanY * 0.1) + (lane % 3) * 5)
+          : (26 + Math.min(68, spanY * 0.16) + (lane % 4) * 14);
         const ctrlX = goLeft ? (anchorX - bulge) : (anchorX + bulge);
         // Slight vertical offset when multiple arcs share endpoints
         const y1 = s.cy;
@@ -364,7 +394,8 @@
         const y1 = leftNode.cy;
         const x2 = rightNode.x;
         const y2 = rightNode.cy;
-        const dx = Math.max(38, Math.abs(x2 - x1) * 0.46);
+        const minDx = isCompactEgo ? 18 : 38;
+        const dx = Math.max(minDx, Math.abs(x2 - x1) * 0.46);
         if (directed && s.x > d.x) {
           path = `M ${x2.toFixed(1)} ${y2.toFixed(1)} C ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${x1.toFixed(1)} ${y1.toFixed(1)}`;
         } else {
@@ -389,6 +420,7 @@
     return {
       mode: g.mode,
       focus_id: g.focus_id,
+      isCompactEgo,
       truncated: g.truncated,
       stats: g.stats,
       width: totalWidth,
@@ -535,10 +567,15 @@
 
     const nodesHtml = layout.nodes.map((n) => {
       const isSelected = Boolean(selectedId && n.id === selectedId);
-      const badgeText = _truncateLabel(_nodeKindBadge(n), 10);
-      const titleText = _truncateLabel(n.label, n.w >= 230 ? 23 : 20);
+      const badgeMaxUnits = n.is_hub
+        ? Math.max(5, Math.floor((n.w - 74) / 7.4))
+        : Math.max(7, Math.min(10, Math.floor((n.w - 34) / 7.4)));
+      const titleMaxUnits = Math.max(12, Math.min(23, Math.floor((n.w - 26) / 8.2)));
+      const subMaxUnits = Math.max(14, Math.min(27, Math.floor((n.w - 24) / 6.8)));
+      const badgeText = _truncateLabel(_nodeKindBadge(n), badgeMaxUnits);
+      const titleText = _truncateLabel(n.label, titleMaxUnits);
       const subRaw = n.sublabel || (n.project ? n.project : "");
-      const subText = _truncateLabel(subRaw, n.w >= 230 ? 27 : 24);
+      const subText = _truncateLabel(subRaw, subMaxUnits);
       const dotCls = _privacyDotClass(n.privacy_tier);
       const isDimStatus = n.status === "superseded" || n.status === "retracted" || n.status === "decayed" || n.status === "expired";
       const clsList = [
@@ -551,12 +588,14 @@
       ].filter(Boolean).join(" ");
 
       const hubBadge = n.is_hub
-        ? `<g class="mg-hub-pill" transform="translate(${n.w - 48}, 7)">
-             <rect x="0" y="0" width="40" height="15" rx="7.5" />
-             <text x="20" y="10.8" text-anchor="middle">共享×${Math.max(2, Number(n.hub_count || 2))}</text>
+        ? `<g class="mg-hub-pill" transform="translate(${n.w - 46}, 6.5)">
+             <rect x="0" y="0" width="39" height="14.5" rx="7.25" />
+             <text x="19.5" y="10.4" text-anchor="middle">共享×${Math.max(2, Number(n.hub_count || 2))}</text>
            </g>`
         : "";
 
+      const titleY = n.h <= 50 ? 31.5 : (n.h <= 54 ? 33.0 : 34.5);
+      const subY = n.h <= 50 ? 44.0 : (n.h <= 54 ? 45.8 : 48.0);
       const fullTip = [n.label, n.sublabel, n.project ? `项目: ${n.project}` : ""].filter(Boolean).join(" · ");
 
       return `
@@ -572,11 +611,11 @@
           <title>${_esc(fullTip)}</title>
           <rect class="mg-node-bg" x="0" y="0" width="${n.w}" height="${n.h}" rx="11" />
           <rect class="mg-node-accent" x="0" y="9" width="3" height="${n.h - 18}" rx="1.5" />
-          <circle class="mg-priv-dot mg-dot-${dotCls}" cx="14" cy="15" r="3.2" />
-          <text class="mg-node-badge" x="22" y="18.2">${_esc(badgeText)}</text>
+          <circle class="mg-priv-dot mg-dot-${dotCls}" cx="14" cy="14.5" r="3.1" />
+          <text class="mg-node-badge" x="22" y="17.6">${_esc(badgeText)}</text>
           ${hubBadge}
-          <text class="mg-node-title" x="12" y="34.5">${_esc(titleText)}</text>
-          ${subText ? `<text class="mg-node-sub" x="12" y="48">${_esc(subText)}</text>` : ""}
+          <text class="mg-node-title" x="12" y="${titleY}">${_esc(titleText)}</text>
+          ${subText ? `<text class="mg-node-sub" x="12" y="${subY}">${_esc(subText)}</text>` : ""}
         </g>
       `;
     }).join("");
@@ -605,6 +644,25 @@
   }
 
   /**
+   * Compute crisp viewport-fit transform (exposed for deterministic unit tests).
+   */
+  function computeFitTransform(layout, vw, vh) {
+    const cw = Math.max(240, Number(vw || 820));
+    const ch = Math.max(200, Number(vh || 520));
+    const isCompact = Boolean(layout && layout.isCompactEgo);
+    const margin = isCompact ? 16 : 24;
+    const sx = (cw - margin) / Math.max(1, Number((layout && layout.width) || 1));
+    const sy = (ch - margin) / Math.max(1, Number((layout && layout.height) || 1));
+    const rawFit = Math.min(sx, sy);
+    const minK = isCompact ? 0.58 : 0.42;
+    const maxK = 1.05;
+    const k = Math.max(minK, Math.min(maxK, rawFit));
+    const x = Math.round((cw - ((layout && layout.width) || 0) * k) / 2);
+    const y = Math.round(Math.max(isCompact ? 8 : 12, (ch - ((layout && layout.height) || 0) * k) / 2));
+    return { x, y, k };
+  }
+
+  /**
    * Mount interactive pan/zoom/hover-path/select/dblclick-focus SVG graph into `containerEl`.
    * Returns a lightweight controller `{ layout, fitToView, zoomBy, setSelected, destroy }`.
    */
@@ -619,19 +677,13 @@
     const vw = rect.width > 120 ? rect.width : 820;
     const vh = rect.height > 120 ? rect.height : 520;
 
-    const computeFitTransform = () => {
-      const cw = typeof containerEl.getBoundingClientRect === "function"
-        ? (containerEl.getBoundingClientRect().width || vw)
-        : vw;
-      const ch = typeof containerEl.getBoundingClientRect === "function"
-        ? (containerEl.getBoundingClientRect().height || vh)
-        : vh;
-      const sx = (cw - 24) / Math.max(1, layout.width);
-      const sy = (ch - 24) / Math.max(1, layout.height);
-      const k = Math.max(0.42, Math.min(1.06, Math.min(sx, sy)));
-      const x = Math.round((cw - layout.width * k) / 2);
-      const y = Math.round(Math.max(12, (ch - layout.height * k) / 2));
-      return { x, y, k };
+    const getFitTransform = () => {
+      const box = typeof containerEl.getBoundingClientRect === "function"
+        ? containerEl.getBoundingClientRect()
+        : { width: vw, height: vh };
+      const cw = box.width > 120 ? box.width : vw;
+      const ch = box.height > 120 ? box.height : vh;
+      return computeFitTransform(layout, cw, ch);
     };
 
     const initTf = cb.initialTransform && typeof cb.initialTransform === "object"
@@ -639,7 +691,7 @@
       && Number.isFinite(cb.initialTransform.y)
       && Number.isFinite(cb.initialTransform.k)
       ? { x: cb.initialTransform.x, y: cb.initialTransform.y, k: cb.initialTransform.k }
-      : computeFitTransform();
+      : getFitTransform();
     const tf = initTf;
     containerEl.innerHTML = buildSvgMarkup(layout, {
       selectedId: cb.selectedId || layout.focus_id || "",
@@ -815,7 +867,7 @@
         return { x: tf.x, y: tf.y, k: tf.k };
       },
       fitToView() {
-        const next = computeFitTransform();
+        const next = getFitTransform();
         tf.x = next.x;
         tf.y = next.y;
         tf.k = next.k;
@@ -859,6 +911,7 @@
 
   const api = {
     computeLayout,
+    computeFitTransform,
     computeHighlightSet,
     buildSvgMarkup,
     mount,

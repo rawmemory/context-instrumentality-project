@@ -31,7 +31,40 @@ function channelSidebarName(c) {
   return short || full;
 }
 
+function _renderDerivedMemoryBadge(item, opts) {
+  if (!item || typeof item !== "object") return "";
+  const total = Number(item.derived_count || 0);
+  if (!Number.isFinite(total) || total <= 0) return "";
+  const evId = String(item.raw_id || item.id || "").trim();
+  if (!evId) return "";
+  const memCnt = Number(item.derived_memory_count || 0);
+  const decCnt = Number(item.derived_decision_count || 0);
+  const parts = [];
+  if (memCnt > 0) parts.push(`${fmtNum(memCnt)} 条记忆`);
+  if (decCnt > 0) parts.push(`${fmtNum(decCnt)} 条决策`);
+  const detail = parts.length ? parts.join("、") : `${fmtNum(total)} 条记忆`;
+  const tip = `由此原文沉淀出 ${detail}（点击前往记忆全景溯源）`;
+  const label = String(item.title || item.body_text || item.text || evId).replace(/\s+/g, " ").trim().slice(0, 60);
+  const compact = Boolean(opts && opts.compact);
+  return `<button type="button" class="ch-derived-pill ${compact ? "is-compact" : ""}" data-ch-action="open-memory-focus" data-event-id="${esc(evId)}" data-label="${esc(label)}" title="${esc(tip)}">✦ 已沉淀 ${fmtNum(total)} 条记忆</button>`;
+}
+
 document.addEventListener("click", (ev) => {
+  const focusBtn = ev.target && ev.target.closest ? ev.target.closest("[data-ch-action='open-memory-focus']") : null;
+  if (focusBtn) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const evId = focusBtn.dataset.eventId || "";
+    const lbl = focusBtn.dataset.label || evId;
+    if (evId) {
+      if (typeof navigateToMemoryFocus === "function") {
+        navigateToMemoryFocus(evId, "raw", lbl);
+      } else {
+        location.hash = `#memory/focus/${encodeURIComponent(evId)}`;
+      }
+    }
+    return;
+  }
   if (STATE.showChatImportMenu && !ev.target.closest(".pop-wrap")) {
     STATE.showChatImportMenu = false;
     renderChannels();
@@ -578,7 +611,10 @@ function renderChannels() {
                     ${msgs.map(m => {
                       const isSelf = String(m.actor || "").toLowerCase() === "self" || m.actor === "我";
                       return `<div class="msg-item ${isSelf ? "self" : ""}">
-                        <div class="msg-who">${esc(isSelf ? "我" : (m.actor || "对方"))} ${m.t_start ? `· ${esc(fmtTimeShort(m.t_start))}` : ""}</div>
+                        <div class="msg-who" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                          <span>${esc(isSelf ? "我" : (m.actor || "对方"))} ${m.t_start ? `· ${esc(fmtTimeShort(m.t_start))}` : ""}</span>
+                          ${_renderDerivedMemoryBadge(m, { compact: true })}
+                        </div>
                         <div style="white-space:pre-wrap;word-break:break-word;">${esc(m.text)}</div>
                       </div>`;
                     }).join("")}
@@ -642,6 +678,7 @@ function renderChannels() {
                 </div>
               </div>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                ${_renderDerivedMemoryBadge(selFeed)}
                 <button class="pill sm outline" onclick="promoteSelectedConnectorFeed('${esc(selFeed.id)}', '${esc(fSurf)}')">✦ 沉淀为记忆</button>
                 <div style="display:inline-flex;align-items:center;gap:8px;padding:3px 6px 3px 10px;border-radius:999px;background:var(--pill);border:1px solid var(--line);">
                   <span style="font-size:11.5px;font-weight:500;">${isAllow ? "已放行 Agent" : "仅本机私密"}</span>
@@ -2175,6 +2212,7 @@ function renderWindowFocusWorkspace(ch) {
                               <div class="feed-dur-bar" title="专注时长 ${esc(fmtDurationHuman(it.dwell_ms))}"><div class="feed-dur-fill" style="width:${barPct}%;"></div></div>
                               <span class="mono" style="width:58px;text-align:right;font-size:11.5px;color:var(--fg-2);flex:none;">${esc(fmtDurationHuman(it.dwell_ms))}</span>
                               <div class="feed-acts">
+                                ${_renderDerivedMemoryBadge(it, { compact: true })}
                                 <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}" onclick="toggleRawEventPrivacy('${esc(it.id)}', '${nextTier}', 'window')"></button>
                                 <button class="pill sm outline" title="沉淀为记忆" onclick="promoteRawStreamEvent('${esc(it.id)}', 'window')">✦</button>
                                 <button class="pill sm danger" title="移除记录" onclick="deleteRawStreamEvent('${esc(it.id)}', 'window')">删</button>
@@ -2297,6 +2335,7 @@ function renderBrowserWorkspace(ch) {
                               </div>
                             </div>
                             <div class="feed-acts">
+                              ${_renderDerivedMemoryBadge(it, { compact: true })}
                               ${hasRichBody ? `<button class="pill sm outline ${isExp ? "selected" : ""}" onclick="toggleRawExpanded('${esc(it.id)}')">${isExp ? "收起正文" : "阅读正文"}</button>` : ""}
                               ${it.url ? `<button class="pill sm outline" title="复制链接" data-action="copy-url" data-url="${esc(it.url)}">复制</button>` : ""}
                               <button class="pill sm outline" title="沉淀为记忆" onclick="promoteRawStreamEvent('${esc(it.id)}', 'browser')">✦</button>
@@ -2373,7 +2412,8 @@ function renderAIChatWorkspace(ch) {
                             <span class="mono" style="font-weight:400;color:var(--muted);">${esc(fmtTimeShort(t.t_start))}</span>
                             ${isMixed ? `<span class="chip ${tIsLocal ? "amber" : "ok"}" style="height:17px;font-size:10px;padding:0 5px;">${tIsLocal ? "仅本机" : "已放行"}</span>` : ""}
                           </span>
-                          <div style="display:flex;align-items:center;gap:5px;">
+                          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                            ${_renderDerivedMemoryBadge(t)}
                             ${needsFull ? `<button class="pill sm outline" data-action="load-full-text" data-event-id="${esc(t.id)}">${fullLoading[t.id] ? "加载中…" : `完整原文 (${fmtCompact(t.body_char_len || 0)} 字)`}</button>` : ""}
                             <button class="pill sm outline" onclick="promoteAIChatTurn('${esc(t.id)}')">✦ 沉淀</button>
                             <button class="pill sm outline" data-action="copy-ai-turn" data-turn-id="${esc(t.id)}">复制</button>
@@ -2583,6 +2623,7 @@ function renderCalendarWorkspace(ch) {
                           </div>
                         </div>
                         <div class="feed-acts">
+                          ${_renderDerivedMemoryBadge(it, { compact: true })}
                           ${hasNotes ? `<button class="pill sm outline ${isExp ? "selected" : ""}" onclick="toggleRawExpanded('${esc(it.id)}')">${isExp ? "收起" : "备注"}</button>` : ""}
                           <button class="pill sm outline" onclick="promoteRawStreamEvent('${esc(it.id)}', 'calendar.local')">✦ 沉淀</button>
                           <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" onclick="toggleRawEventPrivacy('${esc(it.id)}', '${nextTier}', 'calendar.local')"></button>
@@ -2721,6 +2762,7 @@ function renderRawStreamPluginWorkspace(ch) {
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:none;">
+          ${_renderDerivedMemoryBadge(cur)}
           <button class="pill sm outline" onclick="promoteRawStreamEvent('${esc(cur.id)}', '${esc(ch.source)}')">✦ 沉淀为记忆</button>
           ${(cur.source === "clipboard" || cur.source === "voice" || cur.source === "notes.obsidian") ? `<button class="pill sm outline" data-action="copy-raw-body" data-event-id="${esc(cur.id)}">复制原文</button>` : ""}
           ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="pill sm outline" style="text-decoration:none;">${cur.source === "dev.github" ? "在 GitHub 打开 ↗" : "打开链接 ↗"}</a>` : ""}
@@ -2828,6 +2870,7 @@ function renderRawStreamPluginWorkspace(ch) {
                 <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
                   <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.title)}</span>
                   <div style="display:flex;align-items:center;gap:5px;flex:none;">
+                    ${_renderDerivedMemoryBadge(it, { compact: true })}
                     ${it.source === "clipboard" ? `<button class="mid-copy-btn" data-action="copy-raw-body" data-event-id="${esc(it.id)}">复制</button>` : ""}
                     <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
                   </div>
