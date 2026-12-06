@@ -27,7 +27,7 @@ from typing import Any
 from .atomic_io import atomic_write_text
 from .markdown_sync import MEMORY_INDEX_MAX_BYTES, MEMORY_INDEX_MAX_LINES
 from .privacy import detect_outbound_sensitive
-from .project_resolver import _GENERIC_DIRS
+from .project_resolver import _GENERIC_DIRS, normalize_project_slug
 
 TYPE_ORDER_V6: tuple[tuple[str, str], ...] = (
     ("user", "关于你（User）"),
@@ -210,6 +210,10 @@ def run_stage1_prescreen(
     as_of_date: str | None = None,
     tz_offset_hours: int = 8,
     recent_days: int = 14,
+    min_project_work_days: int = 2,
+    min_project_ai_turns: int = 3,
+    min_project_gh_work: int = 1,
+    allow_cold_start_single_day: bool = True,
 ) -> dict[str, Any]:
     """Stage-1 deterministic full-corpus quantitative pre-screener across all 9 channels.
 
@@ -253,6 +257,7 @@ def run_stage1_prescreen(
         lambda: {
             "work_days": set(),
             "pure_self_ai": 0,
+            "total_ai_events": 0,
             "gh_work": 0,
             "gh_star": 0,
             "notes_count": 0,
@@ -295,12 +300,16 @@ def run_stage1_prescreen(
             if not is_generic:
                 st = proj_stats[proj_norm]
                 st["pure_self_ai"] += 1
+                st["total_ai_events"] += 1
                 st["work_days"].add(day)
                 if day > st["last_work_day"]:
                     st["last_work_day"] = day
                 if day >= recent_cutoff:
                     st["recent_days"].add(day)
                     st["recent_self_ai"] += 1
+        elif src == "ai_chat":
+            if not is_generic:
+                proj_stats[proj_norm]["total_ai_events"] += 1
         elif src == "dev.github":
             is_star = (
                 title.lower().startswith("star")
@@ -353,30 +362,72 @@ def run_stage1_prescreen(
         "hourly_24": [hours.get(h, 0) for h in range(24)],
     }
 
-    # Zero-blacklist Project Membership Gate
-    qualified_projects: list[dict[str, Any]] = []
-    notes_topics: list[dict[str, Any]] = []
-    rejected_noise = 0
-    for proj_norm, st in proj_stats.items():
-        wd = len(st["work_days"])
-        if wd >= 2 and (st["pure_self_ai"] >= 3 or st["gh_work"] >= 1):
-            qualified_projects.append(
-                {
-                    "project": proj_norm,
-                    "work_days": wd,
-                    "pure_self_ai": st["pure_self_ai"],
-                    "gh_work": st["gh_work"],
-                    "last_work_day": st["last_work_day"],
-                    "recent_days": len(st["recent_days"]),
-                    "recent_self_ai": st["recent_self_ai"],
-                    "recent_gh_work": st["recent_gh_work"],
-                    "recent_window_browser": st["recent_window_browser"],
-                }
+    # Zero-blacklist Project Membership Gate with Cold-Start / Small-Corpus Protection (REC-184)
+    min_wd_req = max(1, int(min_project_work_days))
+    min_ai_req = max(1, int(min_project_ai_turns))
+    min_gh_req = max(1, int(min_project_gh_work))
+    all_active_days = len(
+        {d for _, d, _, _, _ in human_ai_turns if d != "unknown"}
+        | {d for st in proj_stats.values() for d in st["work_days"] if d != "unknown"}
+    )
+
+    def _evaluate_project_gate(
+        min_wd: int, *, cold_start: bool = False
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+        qual: list[dict[str, Any]] = []
+        notes: list[dict[str, Any]] = []
+        rejected = 0
+        for proj_norm, st in proj_stats.items():
+            wd = len(st["work_days"])
+            valid_slug = normalize_project_slug(proj_norm, allow_home_username=True) is not None
+            has_work_signal = (
+                st["pure_self_ai"] >= min_ai_req
+                or st["gh_work"] >= min_gh_req
+                or (cold_start and st["pure_self_ai"] >= 2 and st["total_ai_events"] >= 6)
             )
-        elif st["notes_count"] >= 2 and st["pure_self_ai"] == 0 and st["gh_work"] == 0:
-            notes_topics.append({"topic": proj_norm, "notes_count": st["notes_count"]})
-        else:
-            rejected_noise += 1
+            if valid_slug and wd >= min_wd and has_work_signal:
+                qual.append(
+                    {
+                        "project": proj_norm,
+                        "work_days": wd,
+                        "pure_self_ai": st["pure_self_ai"],
+                        "gh_work": st["gh_work"],
+                        "last_work_day": st["last_work_day"],
+                        "recent_days": len(st["recent_days"]),
+                        "recent_self_ai": st["recent_self_ai"],
+                        "recent_gh_work": st["recent_gh_work"],
+                        "recent_window_browser": st["recent_window_browser"],
+                    }
+                )
+            elif st["notes_count"] >= 2 and st["pure_self_ai"] == 0 and st["gh_work"] == 0:
+                notes.append({"topic": proj_norm, "notes_count": st["notes_count"]})
+            else:
+                rejected += 1
+        return qual, notes, rejected
+
+    cold_start_applied = False
+    effective_min_work_days = min_wd_req
+    if allow_cold_start_single_day and min_wd_req > 1 and all_active_days < min_wd_req:
+        effective_min_work_days = 1
+        cold_start_applied = True
+
+    qualified_projects, notes_topics, rejected_noise = _evaluate_project_gate(
+        effective_min_work_days, cold_start=cold_start_applied
+    )
+    # Small-corpus fallback: if a fresh multi-day DB (< 40 human AI turns) had zero projects
+    # reaching `min_wd_req` (e.g. Day 1 worked on proj-a, Day 2 worked on proj-b), relax to 1 day
+    # while preserving strict turn/commit minimums and valid-slug filtering.
+    if (
+        allow_cold_start_single_day
+        and not qualified_projects
+        and effective_min_work_days > 1
+        and len(human_ai_turns) < 40
+    ):
+        cand_qual, cand_notes, cand_rej = _evaluate_project_gate(1, cold_start=True)
+        if cand_qual:
+            qualified_projects, notes_topics, rejected_noise = cand_qual, cand_notes, cand_rej
+            effective_min_work_days = 1
+            cold_start_applied = True
 
     qualified_projects.sort(key=lambda x: (-x["work_days"], -(x["pure_self_ai"] + x["gh_work"] * 5)))
     notes_topics.sort(key=lambda x: -x["notes_count"])
@@ -401,6 +452,8 @@ def run_stage1_prescreen(
             "qualified_projects": qualified_projects,
             "notes_research_topics_separated": len(notes_topics),
             "auto_rejected_noise_slugs": rejected_noise,
+            "cold_start_mode": cold_start_applied,
+            "effective_min_work_days": effective_min_work_days,
         },
     }
 

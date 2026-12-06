@@ -1620,6 +1620,11 @@ def parse_claude_code_records(
         for k, v in (meta.get("tool_names_by_id") or {}).items()
         if isinstance(k, str) and isinstance(v, str)
     }
+    session_projects: dict[str, str] = {
+        str(k): str(v)
+        for k, v in (meta.get("session_projects") or {}).items()
+        if isinstance(k, str) and isinstance(v, str) and v.strip()
+    }
     raw_last_ts = meta.get("last_ts_ms")
     last_ts_ms: int | None = int(raw_last_ts) if isinstance(raw_last_ts, int) else None
     in_subagents_dir = "subagents" in path.parts
@@ -1745,12 +1750,45 @@ def parse_claude_code_records(
         events.append(ev)
         turn_index += 1
 
+    # Session-level project propagation (REC-184): if a session starts or hovers in a generic
+    # root cwd (resolving project=None) while other turns in the same session resolve a concrete
+    # project, propagate the session's dominant concrete project to its project-less turns without
+    # overwriting turns that already belong to a concrete project.
+    batch_proj_counts: dict[str, dict[str, int]] = defaultdict(dict)
+    for ev in events:
+        sid = ev.context.get("session_id")
+        if isinstance(sid, str) and sid and ev.project:
+            counts = batch_proj_counts[sid]
+            counts[ev.project] = counts.get(ev.project, 0) + 1
+    for sid, counts in batch_proj_counts.items():
+        dominant = max(counts.items(), key=lambda item: item[1])[0]
+        session_projects.pop(sid, None)
+        session_projects[sid] = dominant
+    for ev in events:
+        if ev.project is not None:
+            continue
+        sid = ev.context.get("session_id")
+        parent_sid = ev.context.get("parent_session_id")
+        propagated = (
+            (session_projects.get(sid) if isinstance(sid, str) else None)
+            or (session_projects.get(parent_sid) if isinstance(parent_sid, str) else None)
+        )
+        if propagated:
+            ev.project = propagated
+            ev.context["project"] = propagated
+            ev.context["project_propagated_from_session"] = True
+
     if len(tool_names_by_id) > _TOOL_CALL_ID_CACHE_MAX:
         trim_count = len(tool_names_by_id) - _TOOL_CALL_ID_CACHE_MAX
         for old_tid in list(tool_names_by_id.keys())[:trim_count]:
             tool_names_by_id.pop(old_tid, None)
+    if len(session_projects) > _TOOL_CALL_ID_CACHE_MAX:
+        trim_count = len(session_projects) - _TOOL_CALL_ID_CACHE_MAX
+        for old_sid in list(session_projects.keys())[:trim_count]:
+            session_projects.pop(old_sid, None)
     meta["turn_index"] = turn_index
     meta["tool_names_by_id"] = tool_names_by_id
+    meta["session_projects"] = session_projects
     meta["last_ts_ms"] = last_ts_ms
     return events, meta
 

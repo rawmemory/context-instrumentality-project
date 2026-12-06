@@ -1207,6 +1207,86 @@ class HubStore:
 
         return {"episodes": ep_count, "raw_events": raw_count, "memories": mem_count}
 
+    @staticmethod
+    def _extract_event_session_id(event: dict[str, Any]) -> str | None:
+        ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+        meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
+        for cand in (ctx.get("session_id"), meta.get("session_id"), event.get("session_id")):
+            if isinstance(cand, str) and cand.strip():
+                return cand.strip()
+        return None
+
+    def _promote_episode_project(
+        self,
+        conn: sqlite3.Connection,
+        episode_id: str,
+        project: str,
+        now: int,
+        *,
+        only_raw_id: str | None = None,
+    ) -> None:
+        """Promote an episode's NULL project and backfill project-less raw events in that episode."""
+        ep = conn.execute(
+            "SELECT title, summary, overview, project FROM episodes WHERE id=?",
+            (episode_id,),
+        ).fetchone()
+        if ep is None:
+            return
+        if not ep["project"]:
+            conn.execute(
+                "UPDATE episodes SET project=?, updated_at=? WHERE id=?",
+                (project, now, episode_id),
+            )
+            conn.execute("DELETE FROM episodes_fts WHERE episode_id=?", (episode_id,))
+            fts_text = "\n".join(
+                p for p in (ep["title"], ep["summary"], ep["overview"], project) if p
+            )
+            conn.execute(
+                "INSERT INTO episodes_fts(episode_id, tokens) VALUES (?, ?)",
+                (episode_id, index_tokens(fts_text)),
+            )
+
+        if only_raw_id is not None:
+            null_rows = conn.execute(
+                """SELECT r.id, r.event_json
+                   FROM raw_events r
+                   WHERE r.id = ? AND r.deleted = 0 AND r.project IS NULL""",
+                (only_raw_id,),
+            ).fetchall()
+        else:
+            null_rows = conn.execute(
+                """SELECT r.id, r.event_json
+                   FROM raw_events r
+                   JOIN episode_events ee ON ee.raw_id = r.id
+                   WHERE ee.episode_id = ? AND r.deleted = 0 AND r.project IS NULL""",
+                (episode_id,),
+            ).fetchall()
+
+        for r in null_rows:
+            updated_json = r["event_json"]
+            if updated_json:
+                try:
+                    ev_obj = json.loads(updated_json)
+                    if isinstance(ev_obj, dict):
+                        ev_obj["project"] = project
+                        ctx = ev_obj.get("context")
+                        if isinstance(ctx, dict):
+                            ctx["project"] = project
+                            ctx["project_inferred"] = True
+                        updated_json = json.dumps(
+                            ev_obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                        )
+                except ValueError:
+                    pass
+            conn.execute(
+                "UPDATE raw_events SET project=?, event_json=?, updated_at=? WHERE id=?",
+                (project, updated_json, now, r["id"]),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
+                (r["id"], f"project:{project}"),
+            )
+
     def _assign_episode(
         self,
         conn: sqlite3.Connection,
@@ -1219,8 +1299,12 @@ class HubStore:
     ) -> str:
         explicit_ep = event.get("episode_id")
         if explicit_ep:
-            row = conn.execute("SELECT id FROM episodes WHERE id=?", (explicit_ep,)).fetchone()
+            row = conn.execute(
+                "SELECT id, project FROM episodes WHERE id=?", (explicit_ep,)
+            ).fetchone()
             if row is not None:
+                if row["project"] is None and project:
+                    self._promote_episode_project(conn, row["id"], project, now)
                 return row["id"]
             ep_title = title[:120] or f"{event['source']} 会话"
             conn.execute(
@@ -1247,6 +1331,46 @@ class HubStore:
             )
             return explicit_ep
 
+        # Session-aware matching (REC-184): prioritize an active/recent open episode with the
+        # same (source, session_id) within the session window so mid-session cwd/project
+        # transitions (None <-> concrete project) keep one unified Episode and preserve project
+        # attribution for earlier turns.
+        session_id = self._extract_event_session_id(event)
+        if session_id:
+            session_candidate = conn.execute(
+                """SELECT e.id, e.project
+                   FROM raw_events r
+                   JOIN episodes e ON e.id = r.episode_id
+                   WHERE r.source = ?
+                     AND r.deleted = 0
+                     AND r.episode_id IS NOT NULL
+                     AND r.t_start >= ?
+                     AND r.t_start <= ?
+                     AND e.t_end >= ?
+                     AND e.t_start <= ?
+                     AND (
+                       json_extract(r.event_json, '$.context.session_id') = ?
+                       OR json_extract(r.event_json, '$.meta.session_id') = ?
+                       OR json_extract(r.event_json, '$.session_id') = ?
+                     )
+                   ORDER BY e.t_end DESC
+                   LIMIT 1""",
+                (
+                    event["source"],
+                    event["t_start"] - EPISODE_GAP_MS * 4,
+                    event["t_end"] + EPISODE_GAP_MS,
+                    event["t_start"] - EPISODE_GAP_MS,
+                    event["t_end"] + EPISODE_GAP_MS,
+                    session_id,
+                    session_id,
+                    session_id,
+                ),
+            ).fetchone()
+            if session_candidate is not None:
+                if session_candidate["project"] is None and project:
+                    self._promote_episode_project(conn, session_candidate["id"], project, now)
+                return session_candidate["id"]
+
         # Otherwise find most recent open episode within 30min window for same project
         if project:
             candidate = conn.execute(
@@ -1262,6 +1386,31 @@ class HubStore:
                    ORDER BY t_end DESC LIMIT 1""",
                 (event["t_start"] - EPISODE_GAP_MS, event["t_end"] + EPISODE_GAP_MS),
             ).fetchone()
+            # Keep distinct unattributed sessions from the same source separated so later
+            # session-scoped project promotion never leaks across unrelated sessions.
+            if candidate is not None and session_id:
+                other_session = conn.execute(
+                    """SELECT 1
+                       FROM raw_events r
+                       JOIN episode_events ee ON ee.raw_id = r.id
+                       WHERE ee.episode_id = ?
+                         AND r.source = ?
+                         AND r.deleted = 0
+                         AND COALESCE(
+                           NULLIF(json_extract(r.event_json, '$.context.session_id'), ''),
+                           NULLIF(json_extract(r.event_json, '$.meta.session_id'), ''),
+                           NULLIF(json_extract(r.event_json, '$.session_id'), '')
+                         ) IS NOT NULL
+                         AND COALESCE(
+                           NULLIF(json_extract(r.event_json, '$.context.session_id'), ''),
+                           NULLIF(json_extract(r.event_json, '$.meta.session_id'), ''),
+                           NULLIF(json_extract(r.event_json, '$.session_id'), '')
+                         ) != ?
+                       LIMIT 1""",
+                    (candidate["id"], event["source"], session_id),
+                ).fetchone()
+                if other_session is not None:
+                    candidate = None
 
         if candidate is not None:
             return candidate["id"]
@@ -1296,7 +1445,7 @@ class HubStore:
         self, conn: sqlite3.Connection, episode_id: str, now: int
     ) -> None:
         rows = conn.execute(
-            """SELECT r.t_start, r.t_end, r.privacy_tier, r.source
+            """SELECT r.id, r.t_start, r.t_end, r.privacy_tier, r.source, r.project, r.event_json
                FROM raw_events r JOIN episode_events ee ON ee.raw_id = r.id
                WHERE ee.episode_id = ? AND r.deleted = 0""",
             (episode_id,),
@@ -1306,7 +1455,9 @@ class HubStore:
         t_start = min(r["t_start"] for r in rows)
         t_end = max(r["t_end"] for r in rows)
         tier = strictest_tier([r["privacy_tier"] for r in rows])
-        ep = conn.execute("SELECT status FROM episodes WHERE id=?", (episode_id,)).fetchone()
+        ep = conn.execute(
+            "SELECT status, project FROM episodes WHERE id=?", (episode_id,)
+        ).fetchone()
         new_status = ep["status"] if ep and ep["status"] == "manual" else "pending_curation"
         conn.execute(
             """UPDATE episodes
@@ -1314,6 +1465,21 @@ class HubStore:
                WHERE id=?""",
             (t_start, t_end, tier, new_status, now, episode_id),
         )
+        ep_project = ep["project"] if ep else None
+        if ep_project:
+            for r in rows:
+                if r["project"] is not None:
+                    continue
+                if not r["event_json"]:
+                    continue
+                try:
+                    ev_obj = json.loads(r["event_json"])
+                except ValueError:
+                    continue
+                if isinstance(ev_obj, dict) and self._extract_event_session_id(ev_obj):
+                    self._promote_episode_project(
+                        conn, episode_id, ep_project, now, only_raw_id=r["id"]
+                    )
 
     def _insert_link(
         self,
@@ -4679,8 +4845,10 @@ class HubStore:
             ]
         return self.markdown.write_daily(date_str, episodes, decisions)
 
-    def sync_markdown_memory_layer(self) -> list[str]:
-        """Materialize `markdown/MEMORY.md` (<=200 lines) and `markdown/memories/*.md` views."""
+    def sync_markdown_memory_layer(self, *, refresh_projects: bool = False) -> list[str]:
+        """Materialize `markdown/MEMORY.md` (<=200 lines), `markdown/memories/*.md`, and missing `markdown/projects/*.md` views."""
+        from .markdown_sync import _slug as _md_slug
+
         projects = self.list_projects(agent=False)
         user_profile = self.get_user_profile()
         now = now_ms()
@@ -4711,6 +4879,18 @@ class HubStore:
                 "SELECT COUNT(*) FROM episodes WHERE status='pending_curation'"
             ).fetchone()[0]
         written = self.markdown.write_memory_views(memories)
+        seen_proj_slugs: set[str] = set()
+        for p in projects[:20]:
+            pname = str(p.get("project") or "").strip()
+            if not pname or pname == "unassigned":
+                continue
+            slug = _md_slug(pname, 64)
+            if slug in seen_proj_slugs:
+                continue
+            seen_proj_slugs.add(slug)
+            proj_file = self.markdown.root / "projects" / f"{slug}.md"
+            if refresh_projects or not proj_file.is_file():
+                written.append(self.sync_markdown_for_project(pname))
         index_path = self.markdown.write_memory_index(
             projects=projects,
             active_decisions=active_decisions,
@@ -4721,6 +4901,210 @@ class HubStore:
         )
         written.insert(0, index_path)
         return written
+
+    def export_static_memory_bundle(
+        self,
+        out_dir: Path | str,
+        *,
+        max_bytes: int = 8 * 1024 * 1024,
+    ) -> dict[str, Any]:
+        """Export a self-contained, read-only, no-MCP static Markdown bundle strictly excluding `local_only` / `vault` data."""
+        from .markdown_sync import export_static_memory_bundle as _export_static_memory_bundle
+
+        target_path = Path(out_dir).expanduser()
+        resolved_target = target_path.resolve()
+        if not self.in_memory:
+            data_resolved = self.data_dir.resolve()
+            md_resolved = self.markdown.root.resolve()
+            if data_resolved.is_relative_to(resolved_target):
+                raise HubStoreError(
+                    "Refusing to export static memory bundle over HubStore data_dir or its ancestor",
+                    400,
+                )
+            if md_resolved.is_relative_to(resolved_target) or resolved_target.is_relative_to(md_resolved):
+                raise HubStoreError(
+                    "Refusing to export static memory bundle over live markdown directory or its ancestor",
+                    400,
+                )
+
+        projects = [
+            p
+            for p in self.list_projects(agent=True)
+            if str(p.get("project") or "").strip() not in {"", "unassigned", "vault"}
+        ]
+        shareable_proj_names = {str(p["project"]) for p in projects}
+        raw_project_profiles = self.list_project_profiles()
+        raw_user_profile = self.get_user_profile()
+        now = now_ms()
+
+        def _has_private_evidence(conn: sqlite3.Connection, ev_ids: list[str]) -> bool:
+            clean_ids = [str(x).strip() for x in ev_ids if str(x).strip()]
+            if not clean_ids:
+                return False
+            ph = ",".join("?" for _ in clean_ids)
+            hit = conn.execute(
+                f"SELECT 1 FROM raw_events WHERE id IN ({ph}) AND (privacy_tier='local_only' OR source='vault') LIMIT 1",
+                clean_ids,
+            ).fetchone()
+            return hit is not None
+
+        def _attach_episode_highlights(conn: sqlite3.Connection, ep: dict[str, Any]) -> dict[str, Any]:
+            if ep.get("summary") or ep.get("overview"):
+                return ep
+            rows = conn.execute(
+                """SELECT r.source, r.actor, r.title, r.body_text
+                   FROM episode_events ee
+                   JOIN raw_events r ON r.id = ee.raw_id
+                   WHERE ee.episode_id = ? AND r.deleted = 0
+                     AND r.privacy_tier != 'local_only' AND r.source != 'vault'
+                   ORDER BY r.t_start ASC
+                   LIMIT 5""",
+                (ep["id"],),
+            ).fetchall()
+            highlights: list[str] = []
+            for r in rows:
+                snippet = str(r["body_text"] or r["title"] or "").strip()
+                if not snippet:
+                    continue
+                snippet, _ = redact_sensitive_text(re.sub(r"\s+", " ", snippet))
+                snippet = snippet[:220]
+                src = str(r["source"] or "unknown")
+                actor = str(r["actor"] or "user")
+                highlights.append(f"[{src} · {actor}] {snippet}")
+            if not highlights:
+                return ep
+            return {**ep, "highlights": highlights}
+
+        with self._tx(False) as conn:
+            m_cols = self._memory_columns(conn)
+            mem_where = ["deleted=0", "needs_review=0", "privacy_tier != 'local_only'"]
+            mem_params: list[Any] = []
+            if "decayed" in m_cols:
+                mem_where.append("COALESCE(decayed, 0) = 0")
+            if "expires_at" in m_cols:
+                mem_where.append("(expires_at IS NULL OR expires_at > ?)")
+                mem_params.append(now)
+            proc_order = "COALESCE(procedural, 0) DESC, " if "procedural" in m_cols else ""
+            memories = [
+                self._memory_dict(conn, r)
+                for r in conn.execute(
+                    f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} ORDER BY {proc_order}updated_at DESC LIMIT 500",
+                    mem_params,
+                ).fetchall()
+            ]
+            for m in memories:
+                mp = str(m.get("project") or "").strip()
+                if mp and mp not in {"unassigned", "vault"} and mp not in shareable_proj_names:
+                    shareable_proj_names.add(mp)
+                    projects.append(
+                        {
+                            "project": mp,
+                            "event_count": 0,
+                            "episode_count": 0,
+                            "pending_curation": 0,
+                            "active_decisions": 0,
+                            "last_activity_ms": int(m.get("updated_at") or 0),
+                        }
+                    )
+
+            all_decisions = [
+                self._decision_dict(conn, r)
+                for r in conn.execute(
+                    "SELECT * FROM decisions WHERE privacy_tier != 'local_only' ORDER BY valid_at DESC LIMIT 300"
+                ).fetchall()
+            ]
+            active_decisions = [d for d in all_decisions if d.get("status") == "active"]
+            decisions_by_project: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for d in all_decisions:
+                dp = str(d.get("project") or "").strip()
+                if dp in shareable_proj_names:
+                    decisions_by_project[dp].append(d)
+
+            local_only_projects = (
+                {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT DISTINCT project FROM raw_events WHERE deleted=0 AND project IS NOT NULL AND privacy_tier='local_only'"
+                    ).fetchall()
+                }
+                | {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT DISTINCT project FROM memories WHERE deleted=0 AND project IS NOT NULL AND privacy_tier='local_only'"
+                    ).fetchall()
+                }
+                | {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT DISTINCT project FROM decisions WHERE project IS NOT NULL AND privacy_tier='local_only'"
+                    ).fetchall()
+                }
+                | {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT DISTINCT project FROM episodes WHERE project IS NOT NULL AND privacy_tier='local_only'"
+                    ).fetchall()
+                }
+            )
+            private_only_projects = local_only_projects - shareable_proj_names
+
+            project_profiles: list[dict[str, Any]] = []
+            for pp in raw_project_profiles:
+                pname = str(pp.get("project") or "").strip()
+                if pname not in shareable_proj_names:
+                    continue
+                if _has_private_evidence(conn, pp.get("evidence_ids") or []):
+                    continue
+                project_profiles.append(pp)
+
+            user_profile = raw_user_profile
+            if user_profile is not None:
+                if _has_private_evidence(conn, user_profile.get("evidence_ids") or []):
+                    user_profile = None
+                else:
+                    clean_focus = [
+                        f
+                        for f in (user_profile.get("dynamic_focus") or [])
+                        if str((f or {}).get("project") or "").strip() not in private_only_projects
+                    ]
+                    user_profile = {**user_profile, "dynamic_focus": clean_focus}
+
+            recent_episodes = [
+                _attach_episode_highlights(conn, self._episode_dict(conn, r))
+                for r in conn.execute(
+                    """SELECT * FROM episodes
+                       WHERE privacy_tier != 'local_only' AND COALESCE(primary_source, '') != 'vault'
+                       ORDER BY t_end DESC
+                       LIMIT 80"""
+                ).fetchall()
+            ]
+            episodes_by_project: dict[str, list[dict[str, Any]]] = {}
+            for p in projects[:50]:
+                pname = str(p["project"])
+                rows = conn.execute(
+                    """SELECT * FROM episodes
+                       WHERE project = ? AND privacy_tier != 'local_only' AND COALESCE(primary_source, '') != 'vault'
+                       ORDER BY t_end DESC
+                       LIMIT 30""",
+                    (pname,),
+                ).fetchall()
+                episodes_by_project[pname] = [
+                    _attach_episode_highlights(conn, self._episode_dict(conn, r)) for r in rows
+                ]
+
+        return _export_static_memory_bundle(
+            target_path,
+            projects=projects,
+            project_profiles=project_profiles,
+            active_decisions=active_decisions,
+            decisions_by_project=dict(decisions_by_project),
+            memories=memories,
+            episodes_by_project=episodes_by_project,
+            recent_episodes=recent_episodes,
+            user_profile=user_profile,
+            max_bytes=max_bytes,
+            generated_at_ms=now,
+        )
 
     # ------------------------------------------------------------------
     # Hot Memory Index (Prompt-Cache-Stable SessionStart TOC) & AutoDream
