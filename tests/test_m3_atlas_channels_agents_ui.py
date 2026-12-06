@@ -604,3 +604,102 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["moreText1"] == "收起项目" and out["moreExp1"] == "true"
     assert len(out["collapsedWithActive"]) == 5
     assert "ev-only-6" in out["collapsedWithActive"]
+
+
+def test_rec181_agents_memory_consumption_guide_jsdom(tmp_path: Path) -> None:
+    """REC-181: Verify collapsible single-layer 3-step memory consumption guide in Agents Studio."""
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#agents',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    win.fetch = async (url) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/agents/status')) {
+        return ok({
+          connected_count: 1,
+          installed_count: 2,
+          visibility: { decisions_shareable: 11, memories_shareable: 16, raw_shareable: 142641, raw_local_only: 32970 },
+          dream_status: { due: false, memory_index_lines: 86, memory_index_max_lines: 200 },
+          clients: [],
+          tools: [],
+        });
+      }
+      if (u.startsWith('/api/summary')) return ok({ counts: {}, projects: [], engine: { ok: true } });
+      return ok({});
+    };
+  },
+});
+
+async function run() {
+  const w = dom.window;
+  const doc = w.document;
+  await new Promise((r) => setTimeout(r, 220));
+
+  const tab = doc.getElementById('tab-agents');
+  const howCard = tab.querySelector('.ag-how-card');
+  const statGrid = tab.querySelector('.agent-stat-grid');
+  const placedAboveKpis = Boolean(
+    howCard && statGrid && (howCard.compareDocumentPosition(statGrid) & w.Node.DOCUMENT_POSITION_FOLLOWING)
+  );
+  const stepTitles = Array.from(tab.querySelectorAll('.ag-how-step-title')).map((el) => el.textContent.trim());
+  const howText = howCard ? howCard.textContent : '';
+  const howHtml = howCard ? howCard.innerHTML : '';
+  const toggleBtn0 = tab.querySelector('[data-ag-action="toggle-how"]');
+  const exp0 = toggleBtn0?.getAttribute('aria-expanded');
+
+  // Collapse via delegated action and check localStorage persistence
+  toggleBtn0?.click();
+  const collapsedHasGrid = Boolean(tab.querySelector('.ag-how-grid'));
+  const exp1 = tab.querySelector('[data-ag-action="toggle-how"]')?.getAttribute('aria-expanded');
+  const lsCollapsed = w.localStorage.getItem('rm_agents_how_collapsed');
+
+  // Re-expand via delegated action
+  tab.querySelector('[data-ag-action="toggle-how"]')?.click();
+  const reExpandedHasGrid = Boolean(tab.querySelector('.ag-how-grid'));
+  const lsExpanded = w.localStorage.getItem('rm_agents_how_collapsed');
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    placedAboveKpis,
+    stepTitles,
+    howText,
+    hasInlineHandlers: /\bon(?:click|change|input|keydown)\s*=/i.test(howHtml),
+    hasNestedCards: Boolean(howCard && howCard.querySelector('.md-surface-card, .ap-sub-block')),
+    exp0,
+    collapsedHasGrid,
+    exp1,
+    lsCollapsed,
+    reExpandedHasGrid,
+    lsExpanded,
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+    out = _run_jsdom_script(tmp_path, "agents_how_guide", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert out["placedAboveKpis"] is True
+    assert out["stepTitles"] == ["开场先带轻量目录", "聊到相关再按需深查", "边聊边记，严守私密边界"]
+    assert "AI 如何按需使用你的记忆" in out["howText"]
+    assert "不塞爆上下文，仅按需读取并严守私密边界" in out["howText"]
+    for jargon in ("JIT", "L0", "L1", "L2", "L3", "MCP", "SessionStart", "Hook", "MEMORY.md", "LaunchAgent", "AutoDream", "Runner"):
+        assert jargon not in out["howText"], f"Forbidden jargon {jargon!r} in .ag-how-card"
+    assert out["hasInlineHandlers"] is False
+    assert out["hasNestedCards"] is False
+    assert out["exp0"] == "true"
+    assert out["collapsedHasGrid"] is False and out["exp1"] == "false" and out["lsCollapsed"] == "1"
+    assert out["reExpandedHasGrid"] is True and out["lsExpanded"] == "0"
