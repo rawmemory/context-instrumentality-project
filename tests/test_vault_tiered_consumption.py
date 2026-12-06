@@ -1110,3 +1110,90 @@ def test_natural_language_default_intent_chat_fallback_unbound_guard_and_prefere
         ).status_code
         == 403
     )
+
+
+def test_vault_blind_delegate_disarmed_by_owner_flag_tracks_explicit_lock_vs_cold_start(
+    tmp_path: Path,
+) -> None:
+    hub_dir = tmp_path / "hub_blind_disarm_state"
+    HubStore(hub_dir)
+    pw = "OwnerVaultPassphrase!2026"
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # Initialize & verify fresh engine starts with disarmed_by_owner=False
+    r_init = client.post(
+        "/api/vault/init",
+        json={"passphrase": pw},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_init.status_code == 200
+
+    # Simulate a fresh cold-boot Workbench process on the already-initialized Vault
+    cold_client = TestClient(create_workbench_app(hub_dir))
+    st0 = cold_client.get("/api/vault/status").json()
+    assert st0["initialized"] is True
+    assert st0["blind_delegate_armed"] is False
+    assert st0["blind_delegate_disarmed_by_owner"] is False
+
+    w0 = cold_client.get("/api/vault/requests/wait?since_seq=0&timeout_seconds=0").json()
+    assert w0["blind_delegate_armed"] is False
+    assert w0["blind_delegate_disarmed_by_owner"] is False
+
+    # Arm blind delegate (UI stays locked)
+    r_arm = cold_client.post(
+        "/api/vault/blind-delegate/arm",
+        json={"passphrase": pw, "unlock_ui": False},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_arm.status_code == 200
+    assert r_arm.json()["blind_delegate_armed"] is True
+    assert r_arm.json()["blind_delegate_disarmed_by_owner"] is False
+
+    # Regular lock (full_lock=False) keeps blind delegate armed and disarmed_by_owner=False
+    r_lock = cold_client.post(
+        "/api/vault/lock",
+        json={"full_lock": False},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_lock.status_code == 200
+    assert r_lock.json()["blind_delegate_armed"] is True
+    assert r_lock.json()["blind_delegate_disarmed_by_owner"] is False
+
+    # Explicit full_lock=True disarms and marks disarmed_by_owner=True so native app won't auto-rearm
+    r_full = cold_client.post(
+        "/api/vault/lock",
+        json={"full_lock": True},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_full.status_code == 200
+    assert r_full.json()["blind_delegate_armed"] is False
+    assert r_full.json()["blind_delegate_disarmed_by_owner"] is True
+    w_full = cold_client.get("/api/vault/requests/wait?since_seq=0&timeout_seconds=0").json()
+    assert w_full["blind_delegate_disarmed_by_owner"] is True
+
+    # Re-arm resets disarmed_by_owner=False; explicit /disarm sets it back to True
+    r_rearm = cold_client.post(
+        "/api/vault/blind-delegate/arm",
+        json={"passphrase": pw, "unlock_ui": False},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_rearm.status_code == 200
+    assert r_rearm.json()["blind_delegate_disarmed_by_owner"] is False
+
+    r_disarm = cold_client.post(
+        "/api/vault/blind-delegate/disarm",
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_disarm.status_code == 200
+    assert r_disarm.json()["blind_delegate_armed"] is False
+    assert r_disarm.json()["blind_delegate_disarmed_by_owner"] is True
+
+    # Explicit unlock resets disarmed_by_owner=False
+    r_un = cold_client.post(
+        "/api/vault/unlock",
+        json={"passphrase": pw},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_un.status_code == 200
+    assert r_un.json()["blind_delegate_disarmed_by_owner"] is False
+

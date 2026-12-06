@@ -1699,6 +1699,7 @@ def build_channels_and_vault_router(
         "passphrase": None,
         "owner_token": None,
         "blind_passphrase": None,
+        "blind_disarmed_by_owner": False,
         "last_active": 0.0,
     }
     doctors_cache: dict[str, Any] = {
@@ -4317,6 +4318,7 @@ def build_channels_and_vault_router(
             "unlocked": _is_vault_unlocked(),
             "owner_session_valid": _has_valid_owner_session(request),
             "blind_delegate_armed": _is_blind_delegate_armed(),
+            "blind_delegate_disarmed_by_owner": bool(session_state.get("blind_disarmed_by_owner")),
             "blind_settings": blind_settings,
             "auto_blind_records": vault.get_auto_blind_record_ids() if inited else [],
             "always_confirm_records": vault.get_always_confirm_record_ids() if inited else [],
@@ -4343,6 +4345,7 @@ def build_channels_and_vault_router(
         except (ValueError, VaultAuthError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         owner_token = _issue_owner_session(body.passphrase, response)
+        session_state["blind_disarmed_by_owner"] = False
         if vault.get_blind_settings().get("blind_approval_mode") != "touch_id":
             session_state["blind_passphrase"] = body.passphrase
         return {
@@ -4350,6 +4353,7 @@ def build_channels_and_vault_router(
             "unlocked": True,
             "owner_token": owner_token,
             "blind_delegate_armed": _is_blind_delegate_armed(),
+            "blind_delegate_disarmed_by_owner": False,
         }
 
     @router.post("/api/vault/unlock")
@@ -4359,6 +4363,7 @@ def build_channels_and_vault_router(
         except VaultAuthError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from None
         owner_token = _issue_owner_session(body.passphrase, response)
+        session_state["blind_disarmed_by_owner"] = False
         synced = vault.sync_tier_projections(body.passphrase)
         if (
             vault.get_auto_blind_record_ids()
@@ -4369,6 +4374,7 @@ def build_channels_and_vault_router(
             "unlocked": True,
             "owner_token": owner_token,
             "blind_delegate_armed": _is_blind_delegate_armed(),
+            "blind_delegate_disarmed_by_owner": False,
             "synced_tiers": synced,
             "subjects": vault.list_subjects(),
             "records": vault.list_records(),
@@ -4382,11 +4388,13 @@ def build_channels_and_vault_router(
         session_state["last_active"] = 0.0
         if body and body.full_lock:
             session_state["blind_passphrase"] = None
+            session_state["blind_disarmed_by_owner"] = True
         revoked = broker.revoke_all_ephemeral()
         response.delete_cookie(key=_VAULT_OWNER_COOKIE, path="/api/vault")
         return {
             "unlocked": False,
             "blind_delegate_armed": _is_blind_delegate_armed(),
+            "blind_delegate_disarmed_by_owner": bool(session_state.get("blind_disarmed_by_owner")),
             "revoked": revoked,
         }
 
@@ -4617,11 +4625,13 @@ def build_channels_and_vault_router(
             response=response if body.unlock_ui else None,
         )
         session_state["blind_passphrase"] = pw
+        session_state["blind_disarmed_by_owner"] = False
         # Sync T1 projections once when arming so name/address are immediately available
         synced = vault.sync_tier_projections(pw)
         return {
             "ok": True,
             "blind_delegate_armed": True,
+            "blind_delegate_disarmed_by_owner": False,
             "unlocked": _is_vault_unlocked(),
             "synced_tiers": synced,
             **vault.get_blind_settings(),
@@ -4630,10 +4640,12 @@ def build_channels_and_vault_router(
     @router.post("/api/vault/blind-delegate/disarm")
     def vault_disarm_blind_delegate() -> dict[str, Any]:
         session_state["blind_passphrase"] = None
+        session_state["blind_disarmed_by_owner"] = True
         revoked = broker.revoke_all_ephemeral()
         return {
             "ok": True,
             "blind_delegate_armed": _is_blind_delegate_armed(),
+            "blind_delegate_disarmed_by_owner": True,
             "revoked": revoked,
         }
 
@@ -4687,6 +4699,7 @@ def build_channels_and_vault_router(
         res["vault_initialized"] = vault.is_initialized()
         res["vault_unlocked"] = _is_vault_unlocked()
         res["blind_delegate_armed"] = _is_blind_delegate_armed()
+        res["blind_delegate_disarmed_by_owner"] = bool(session_state.get("blind_disarmed_by_owner"))
         return res
 
     @router.get("/api/vault/requests")

@@ -259,6 +259,10 @@ final class VaultApprovalCoordinator: ObservableObject {
     private var lastSeq: Int = 0
     private var seenPopupIds: Set<String> = []
     private var isSleeping: Bool = false
+    private var userFullLocked: Bool = false
+    private var serverDisarmedByOwner: Bool = false
+    private var autoArmAuthRejected: Bool = false
+    private var lastAutoArmAttemptAt: Date = .distantPast
     private var panel: NSPanel?
 
     var keychainAccount: String {
@@ -280,7 +284,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         guard watchTask == nil else { return }
         watchTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.autoArmBlindDelegateIfConfigured()
+            await self.autoArmBlindDelegateIfConfigured(force: true)
             await self.runWatchLoop()
         }
     }
@@ -308,6 +312,9 @@ final class VaultApprovalCoordinator: ObservableObject {
         if ok && alsoEnableBlindDelegate {
             _ = VaultKeychainHelper.saveBlindDelegatePassphrase(passphrase, account: keychainAccount)
             blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
+            userFullLocked = false
+            serverDisarmedByOwner = false
+            autoArmAuthRejected = false
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let res = await self.postBlindDelegateArm(passphrase: passphrase)
@@ -324,18 +331,32 @@ final class VaultApprovalCoordinator: ObservableObject {
         VaultKeychainHelper.deleteBlindDelegatePassphrase(account: keychainAccount)
         hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
         blindDelegateEnabledInKeychain = false
+        autoArmAuthRejected = false
     }
 
     /// Silently arms RAM-only T3 non-plaintext blind delegation if the owner previously opted in.
-    /// NEVER unlocks plaintext Vault UI (`unlock_ui: false`).
-    func autoArmBlindDelegateIfConfigured() async {
+    /// NEVER unlocks plaintext Vault UI (`unlock_ui: false`), and strictly respects explicit owner full-lock/disarm.
+    func autoArmBlindDelegateIfConfigured(force: Bool = false) async {
         blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
         guard blindDelegateEnabledInKeychain,
-              let pw = VaultKeychainHelper.readBlindDelegatePassphraseSilently(account: keychainAccount)
+              !userFullLocked,
+              !serverDisarmedByOwner,
+              !autoArmAuthRejected
+        else { return }
+        let now = Date()
+        if !force && now.timeIntervalSince(lastAutoArmAttemptAt) < 1.5 {
+            return
+        }
+        lastAutoArmAttemptAt = now
+        guard let pw = VaultKeychainHelper.readBlindDelegatePassphraseSilently(account: keychainAccount)
         else { return }
         let res = await postBlindDelegateArm(passphrase: pw)
         if res.ok {
             blindDelegateArmed = true
+            autoArmAuthRejected = false
+        } else if res.statusCode == 401 || res.statusCode == 403 {
+            // Stop retrying if the stored Keychain passphrase no longer matches the Vault master key.
+            autoArmAuthRejected = true
         }
     }
 
@@ -366,6 +387,9 @@ final class VaultApprovalCoordinator: ObservableObject {
             let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
             if code == 200 {
                 vaultUnlocked = true
+                userFullLocked = false
+                serverDisarmedByOwner = false
+                autoArmAuthRejected = false
                 let armed = obj["blind_delegate_armed"] as? Bool ?? false
                 if armed {
                     blindDelegateArmed = true
@@ -412,6 +436,9 @@ final class VaultApprovalCoordinator: ObservableObject {
         _ = VaultKeychainHelper.saveBlindDelegatePassphrase(pw, account: keychainAccount)
         hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
         blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
+        userFullLocked = false
+        serverDisarmedByOwner = false
+        autoArmAuthRejected = false
         blindDelegateArmed = true
         return (true, "")
     }
@@ -419,13 +446,17 @@ final class VaultApprovalCoordinator: ObservableObject {
     func disableBlindDelegate() async -> Bool {
         VaultKeychainHelper.deleteBlindDelegatePassphrase(account: keychainAccount)
         blindDelegateEnabledInKeychain = false
+        userFullLocked = true
         let url = engine.baseURL.appendingPathComponent("api/vault/blind-delegate/disarm")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         do {
             let (_, resp) = try await longPollSession.data(for: req)
             let ok = (resp as? HTTPURLResponse)?.statusCode == 200
-            if ok { blindDelegateArmed = false }
+            if ok {
+                blindDelegateArmed = false
+                serverDisarmedByOwner = true
+            }
             return ok
         } catch {
             return false
@@ -445,6 +476,8 @@ final class VaultApprovalCoordinator: ObservableObject {
                 vaultUnlocked = false
                 if fullLock {
                     blindDelegateArmed = false
+                    userFullLocked = true
+                    serverDisarmedByOwner = true
                 }
             }
             return ok
@@ -455,15 +488,22 @@ final class VaultApprovalCoordinator: ObservableObject {
 
     private func runWatchLoop() async {
         while !Task.isCancelled && !isSleeping {
+            if !blindDelegateArmed && !userFullLocked && !serverDisarmedByOwner && !autoArmAuthRejected && blindDelegateEnabledInKeychain {
+                await self.autoArmBlindDelegateIfConfigured()
+            }
             let result = await fetchPendingWait(sinceSeq: lastSeq, timeoutSeconds: 25)
             guard !Task.isCancelled else { break }
             if let res = result {
                 self.lastSeq = res.seq
                 self.vaultUnlocked = res.vaultUnlocked
                 self.blindDelegateArmed = res.blindDelegateArmed
+                self.serverDisarmedByOwner = res.blindDelegateDisarmedByOwner
                 self.pendingRequests = res.pending
                 self.hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
                 self.blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
+                if !res.blindDelegateArmed && !userFullLocked && !res.blindDelegateDisarmedByOwner && !autoArmAuthRejected && blindDelegateEnabledInKeychain {
+                    await self.autoArmBlindDelegateIfConfigured()
+                }
                 let newIds = res.pending.map(\.id).filter { !seenPopupIds.contains($0) }
                 if !newIds.isEmpty {
                     for nid in newIds { seenPopupIds.insert(nid) }
@@ -472,8 +512,10 @@ final class VaultApprovalCoordinator: ObservableObject {
                     dismissPanel()
                 }
             } else {
-                // Engine offline or restarting: quiet backoff to keep idle CPU near 0%
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                // Engine offline or restarting: clear stale server-side disarm state and use faster startup retry
+                self.serverDisarmedByOwner = false
+                let backoffNs: UInt64 = (lastSeq == 0 && !blindDelegateArmed) ? 1_500_000_000 : 5_000_000_000
+                try? await Task.sleep(nanoseconds: backoffNs)
             }
         }
     }
@@ -601,7 +643,7 @@ final class VaultApprovalCoordinator: ObservableObject {
 
     // MARK: - Loopback HTTP Calls
 
-    private func postBlindDelegateArm(passphrase: String) async -> (ok: Bool, error: String) {
+    private func postBlindDelegateArm(passphrase: String) async -> (ok: Bool, statusCode: Int, error: String) {
         let url = engine.baseURL.appendingPathComponent("api/vault/blind-delegate/arm")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -614,19 +656,25 @@ final class VaultApprovalCoordinator: ObservableObject {
             let (data, resp) = try await longPollSession.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
             if code == 200 {
-                return (true, "")
+                return (true, code, "")
             }
             let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-            return (false, obj["detail"] as? String ?? "HTTP \(code)")
+            return (false, code, obj["detail"] as? String ?? "HTTP \(code)")
         } catch {
-            return (false, error.localizedDescription)
+            return (false, 0, error.localizedDescription)
         }
     }
 
     private func fetchPendingWait(
         sinceSeq: Int,
         timeoutSeconds: Int
-    ) async -> (seq: Int, vaultUnlocked: Bool, blindDelegateArmed: Bool, pending: [VaultPendingRequest])? {
+    ) async -> (
+        seq: Int,
+        vaultUnlocked: Bool,
+        blindDelegateArmed: Bool,
+        blindDelegateDisarmedByOwner: Bool,
+        pending: [VaultPendingRequest]
+    )? {
         guard var comps = URLComponents(
             url: engine.baseURL.appendingPathComponent("api/vault/requests/wait"),
             resolvingAgainstBaseURL: false
@@ -644,6 +692,7 @@ final class VaultApprovalCoordinator: ObservableObject {
             let seq = obj["seq"] as? Int ?? sinceSeq
             let unlocked = obj["vault_unlocked"] as? Bool ?? false
             let armed = obj["blind_delegate_armed"] as? Bool ?? false
+            let disarmedByOwner = obj["blind_delegate_disarmed_by_owner"] as? Bool ?? false
             let arr = obj["pending"] as? [[String: Any]] ?? []
             let parsed: [VaultPendingRequest] = arr.compactMap { row in
                 guard let rid = row["id"] as? String else { return nil }
@@ -665,7 +714,7 @@ final class VaultApprovalCoordinator: ObservableObject {
                     expiresAt: (row["expires_at"] as? NSNumber)?.int64Value ?? 0
                 )
             }
-            return (seq, unlocked, armed, parsed)
+            return (seq, unlocked, armed, disarmedByOwner, parsed)
         } catch {
             return nil
         }
