@@ -1064,8 +1064,11 @@
   }
   .sb-head .md-icon-btn { width: 28px; height: 28px; }
   .sb-top { flex: none; }
+  body.native-macos .app-shell {
+    padding: 8px;
+  }
   body.native-macos .sb-head {
-    padding-top: 34px;
+    padding-top: 44px;
     -webkit-app-region: drag;
   }
   body.native-macos .sb-head button,
@@ -1073,6 +1076,7 @@
   body.native-macos .sb-head input {
     -webkit-app-region: no-drag;
   }
+  body.native-macos .view:not(.flush) { padding-top: 24px; }
   body.native-macos .mid-head { padding-top: 22px; }
   body.native-macos .detail-head { padding-top: 22px; }
   body.native-macos .canvas-pad { padding-top: 24px; }
