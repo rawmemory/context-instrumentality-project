@@ -1,0 +1,637 @@
+"""Tests for REC-146: Quiet Detached Sidebar with More Disclosure, Single-Layer Today & Vault M3 Alignment."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+from context_eval.workbench import _render_workbench_html
+
+_ASSETS_DIR = Path(__file__).resolve().parents[1] / "packages" / "eval" / "src" / "context_eval" / "workbench_assets"
+_CSS_PATH = _ASSETS_DIR / "workbench.css"
+_HTML_PATH = _ASSETS_DIR / "index.html"
+_CORE_JS = _ASSETS_DIR / "core.js"
+_TODAY_JS = _ASSETS_DIR / "today.js"
+_VAULT_JS = _ASSETS_DIR / "vault.js"
+
+
+def _find_jsdom_node_modules() -> Path | None:
+    repo_root = Path(__file__).resolve().parents[1]
+    direct = repo_root / "extensions" / "browser" / "node_modules"
+    if (direct / "jsdom").exists():
+        return direct
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            common_git = Path(res.stdout.strip())
+            if not common_git.is_absolute():
+                common_git = (repo_root / common_git).resolve()
+            cand = common_git.parent / "extensions" / "browser" / "node_modules"
+            if (cand / "jsdom").exists():
+                return cand
+    except Exception:
+        pass
+    return None
+
+
+def _run_jsdom_script(tmp_path: Path, name: str, script: str) -> dict:
+    node_bin = shutil.which("node")
+    jsdom_dir = _find_jsdom_node_modules()
+    assert node_bin, "node binary required for JSDOM UI test"
+    assert jsdom_dir is not None, "jsdom package required under extensions/browser/node_modules"
+
+    wb_html = _render_workbench_html()
+    payload_path = tmp_path / f"{name}_payload.json"
+    payload_path.write_text(json.dumps({"html": wb_html}), encoding="utf-8")
+
+    env = dict(os.environ)
+    env["NODE_PATH"] = str(jsdom_dir)
+    proc = subprocess.run(
+        [node_bin, "-e", script, str(payload_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30.0,
+    )
+    assert proc.returncode == 0, f"JSDOM {name} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+    assert lines, f"Expected JSON summary line from JSDOM {name}"
+    return json.loads(lines[-1])
+
+
+def test_rec146_static_hygiene_and_zero_inline_handlers() -> None:
+    node_bin = shutil.which("node")
+    assert node_bin, "node binary required for JS syntax checks"
+
+    for js_file in sorted(_ASSETS_DIR.glob("*.js")):
+        chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=10.0)
+        assert chk.returncode == 0, f"Syntax error in {js_file.name}: {chk.stderr}"
+
+    inline_re = re.compile(r"\bon(?:click|change|input|keydown)\s*=", re.IGNORECASE)
+
+    # Zero inline DOM event handlers in today.js and vault.js
+    today_src = _TODAY_JS.read_text(encoding="utf-8")
+    vault_src = _VAULT_JS.read_text(encoding="utf-8")
+    assert not inline_re.search(today_src), "today.js must not contain inline onclick/onchange/oninput/onkeydown"
+    assert not inline_re.search(vault_src), "vault.js must not contain inline onclick/onchange/oninput/onkeydown"
+
+    # Sidebar markup in index.html: compact icon button #cmdkBtn, no clunky .sb-cmdk bar, zero inline handlers
+    html_src = _HTML_PATH.read_text(encoding="utf-8")
+    aside_match = re.search(r"<aside\b[^>]*>[\s\S]*?</aside>", html_src)
+    assert aside_match is not None, "Missing <aside class='sidebar'> in index.html"
+    aside_html = aside_match.group(0)
+    assert 'id="cmdkBtn"' in aside_html
+    assert 'class="sb-cmdk"' not in aside_html
+    assert not inline_re.search(aside_html), "Sidebar header in index.html must use delegated events, not inline onclick"
+
+    # renderSidebar() in core.js must use delegated events only
+    core_src = _CORE_JS.read_text(encoding="utf-8")
+    rs_match = re.search(r"function renderSidebar\(\) \{[\s\S]*?\n\}", core_src)
+    assert rs_match is not None, "Missing renderSidebar() in core.js"
+    assert not inline_re.search(rs_match.group(0)), "renderSidebar() must not emit inline onclick/onchange handlers"
+
+    # Guardrails in workbench.css
+    css_src = _CSS_PATH.read_text(encoding="utf-8")
+    assert css_src.count("{") == css_src.count("}"), "Unbalanced CSS braces in workbench.css"
+    assert ".hidden { display: none !important; }" in css_src
+    assert "body.native-macos .ma-topbar { padding-top: 30px; }" in css_src
+    assert "padding-top: 34px;" in css_src and "-webkit-app-region: drag;" in css_src
+    assert not re.search(
+        r"https?://(?:fonts\.googleapis|fonts\.gstatic|cdn\.|unpkg\.com|cdn\.jsdelivr|cdnjs\.cloudflare|esm\.sh)",
+        css_src,
+        flags=re.IGNORECASE,
+    ), "External CDN / webfont URLs are forbidden"
+
+
+def test_rec146_quiet_sidebar_more_disclosure_and_projects_jsdom(tmp_path: Path) -> None:
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#today',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.__atlasCalls = [];
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    win.fetch = async (url) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: { returned: 42, memories_active: 18 } });
+      if (u.startsWith('/api/memory/atlas')) {
+        win.__atlasCalls.push(u);
+        return ok({ memories: [], decisions: [], summary: { active_memories: 18, active_decisions: 4 }, user_profile: {}, project_profiles: {} });
+      }
+      if (u.startsWith('/api/channels/status')) {
+        return ok({
+          channels: [
+            { source: 'browser', label: '浏览器', counts: { total: 89927 }, is_plugin: false, category: 'core' },
+            { source: 'ai_chat', label: 'AI 对话', counts: { total: 4210 }, is_plugin: false, category: 'core' },
+            { source: 'clipboard', label: '剪贴板', counts: { total: 315 }, is_plugin: false, category: 'core' },
+            { source: 'notes.sample', label: '本地笔记', counts: { total: 120 }, is_plugin: true, icon: 'plug', daemon_status: { running: true } },
+            { source: 'vault', label: '加密资料库', counts: { total: 5 }, is_plugin: false, category: 'vault' },
+          ],
+          im_sessions: [],
+          doctors: { browser: { readable_profiles: 2 } },
+        });
+      }
+      if (u.startsWith('/api/agents/status')) return ok({ clients: [], connected_count: 2, installed_count: 3 });
+      if (u.startsWith('/api/plugins')) return ok({ plugins: [{ id: 'notes.sample' }] });
+      if (u.startsWith('/api/vault/status')) return ok({ initialized: true, unlocked: false, pending_requests: [], pending_requests_count: 0 });
+      if (u.startsWith('/api/debug/overview')) {
+        return ok({
+          projects: [
+            { project: 'alpha-core', event_count: 140 },
+            { project: 'beta-docs', event_count: 32 },
+            { project: 'unassigned', event_count: 19 },
+          ],
+        });
+      }
+      if (u.startsWith('/api/v1/feed/memory-diffs')) return ok({ batches: [] });
+      if (u.startsWith('/api/v1/dream/config')) return ok({ config: { enabled: true }, scheduler: {}, runners: { has_automated_runner: true, active_runner: 'local-cli', runners: [] } });
+      if (u.startsWith('/api/v1/dream/runs')) return ok({ runs: [] });
+      return ok({});
+    };
+  },
+});
+
+setTimeout(() => {
+  const w = dom.window;
+  const doc = w.document;
+  w.renderSidebar();
+
+  const primaryBtns = Array.from(doc.querySelectorAll('.sb-primary > .sb-item[data-tab]'));
+  const primaryTabs = primaryBtns.map((b) => b.dataset.tab);
+  const primaryLabels = primaryBtns.map((b) => b.querySelector('.sb-name')?.textContent?.trim() || '');
+  const cntBadges = doc.querySelectorAll('#sidebarNav .sb-cnt').length;
+  const greenDots = doc.querySelectorAll('#sidebarNav .sb-dot').length;
+
+  // CmdK icon button opens #cmdkModal
+  const cmdkBefore = doc.getElementById('cmdkModal')?.classList.contains('hidden');
+  doc.getElementById('cmdkBtn')?.click();
+  const cmdkAfter = doc.getElementById('cmdkModal')?.classList.contains('hidden');
+  if (typeof w.closeCmdK === 'function') w.closeCmdK();
+
+  // More disclosure starts collapsed
+  const moreBtn0 = doc.querySelector('.sb-more-btn');
+  const moreExpanded0 = moreBtn0?.getAttribute('aria-expanded');
+  const morePanelHidden0 = doc.getElementById('sidebarMorePanel')?.classList.contains('hidden');
+
+  // Click More -> expands with plugins, profiles & channels (zero counters/dots)
+  moreBtn0?.click();
+  const moreExpanded1 = doc.querySelector('.sb-more-btn')?.getAttribute('aria-expanded');
+  const morePanelHidden1 = doc.getElementById('sidebarMorePanel')?.classList.contains('hidden');
+  const moreSubLabels = Array.from(doc.querySelectorAll('#sidebarMorePanel .sb-sub-item .sb-name')).map((el) => el.textContent.trim());
+
+  // Collapse manually, then navigate directly to a channel -> auto-expands
+  doc.querySelector('.sb-more-btn')?.click();
+  const collapsedAgain = doc.getElementById('sidebarMorePanel')?.classList.contains('hidden');
+  w.switchTab('channels', 'browser');
+  const autoExpandedOnChannel = doc.querySelector('.sb-more-btn')?.getAttribute('aria-expanded');
+  const autoPanelHiddenOnChannel = doc.getElementById('sidebarMorePanel')?.classList.contains('hidden');
+  // Clicking More while on channel still collapses cleanly
+  doc.querySelector('.sb-more-btn')?.click();
+  const manualCollapseOnChannel = doc.getElementById('sidebarMorePanel')?.classList.contains('hidden');
+
+  // Calm project list: clicking a project selects it & jumps to Memory Atlas
+  const projItems = Array.from(doc.querySelectorAll('.sb-proj-item')).map((b) => b.dataset.project);
+  doc.querySelector('.sb-proj-item[data-project="alpha-core"]')?.click();
+  const stateObj = w.eval('STATE');
+  const projSelected = stateObj.project;
+  const tabAfterProj = stateObj.tab;
+  const hiddenSelVal = doc.getElementById('projectSel')?.value;
+  const hiddenSelIsHidden = doc.getElementById('projectSel')?.classList.contains('hidden');
+  const hasClearBtn = Boolean(doc.querySelector('.sb-proj-clear'));
+
+  // Clicking active project again clears project filter
+  doc.querySelector('.sb-proj-item[data-project="alpha-core"]')?.click();
+  const projCleared = stateObj.project;
+
+  const footText = doc.getElementById('sidebarFoot')?.textContent || '';
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    primaryTabs,
+    primaryLabels,
+    cntBadges,
+    greenDots,
+    cmdkBefore,
+    cmdkAfter,
+    moreExpanded0,
+    morePanelHidden0,
+    moreExpanded1,
+    morePanelHidden1,
+    moreSubLabels,
+    collapsedAgain,
+    autoExpandedOnChannel,
+    autoPanelHiddenOnChannel,
+    manualCollapseOnChannel,
+    projItems,
+    projSelected,
+    tabAfterProj,
+    hiddenSelVal,
+    hiddenSelIsHidden,
+    hasClearBtn,
+    projCleared,
+    footHasEngineReady: footText.includes('本地引擎就绪'),
+    footHasFeedback: footText.includes('反馈'),
+    footHasDebug: footText.includes('调试'),
+    atlasFilteredCall: w.__atlasCalls.some((u) => u.includes('project=alpha-core')),
+  }));
+  process.exit(0);
+}, 260);
+"""
+    out = _run_jsdom_script(tmp_path, "sidebar", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert out["primaryTabs"] == ["today", "memory", "agents", "vault"]
+    assert out["primaryLabels"] == ["今天", "记忆全景", "接入 Agent", "加密资料库"]
+    assert out["cntBadges"] == 0, "Sidebar must not display noisy numeric counter badges"
+    assert out["greenDots"] == 0, "Sidebar must not display noisy green indicator dots"
+    assert out["cmdkBefore"] is True and out["cmdkAfter"] is False
+    assert out["moreExpanded0"] == "false" and out["morePanelHidden0"] is True
+    assert out["moreExpanded1"] == "true" and out["morePanelHidden1"] is False
+    assert "连接器市场" in out["moreSubLabels"] and "项目档案" in out["moreSubLabels"]
+    assert len(out["moreSubLabels"]) >= 5
+    assert out["collapsedAgain"] is True
+    assert out["autoExpandedOnChannel"] == "true" and out["autoPanelHiddenOnChannel"] is False
+    assert out["manualCollapseOnChannel"] is True
+    assert out["projItems"] == ["alpha-core", "beta-docs"]
+    assert out["projSelected"] == "alpha-core"
+    assert out["tabAfterProj"] == "memory"
+    assert out["hiddenSelVal"] == "alpha-core" and out["hiddenSelIsHidden"] is True
+    assert out["hasClearBtn"] is True
+    assert out["projCleared"] == ""
+    assert out["footHasEngineReady"] is True
+    assert out["footHasFeedback"] is True and out["footHasDebug"] is True
+    assert out["atlasFilteredCall"] is True
+
+
+def test_rec146_today_single_layer_and_m3_button_hierarchy_jsdom(tmp_path: Path) -> None:
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#today',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.localStorage.setItem('rawmemory_quickstart_dismissed_v1', '1');
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    win.fetch = async (url) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/timeline/memory')) {
+        return ok({
+          items: [
+            {
+              id: 'mem_1',
+              artifact_type: 'memory',
+              bucket: 'period_distilled',
+              kind_label: '偏好',
+              kind_tone: 'indigo',
+              memory_kind: 'preference',
+              title: '优先使用单层卡片与高对比度按钮',
+              body: '保持界面清爽克制，每屏仅保留一个高饱和主按钮。',
+              t_ms: Date.now() - 600000,
+              evidence_count: 2,
+              effective_scope: { scope_type: 'global', scope_label: '全局', privacy_tier: 'shareable', status: 'active', status_label: '生效中' },
+              sources: [{ source: 'ai_chat', label: 'AI 对话', count: 2, samples: [{ title: '设计评审', snippet: '减少视觉噪音', t_start: Date.now() - 700000 }] }],
+            },
+            {
+              id: 'ep_1',
+              artifact_type: 'episode',
+              bucket: 'pending_signal',
+              kind_label: '待整理片段',
+              kind_tone: 'draft',
+              title: '工作区布局讨论记录',
+              body: '讨论了侧边栏折叠与项目列表切换。',
+              t_ms: Date.now() - 300000,
+              evidence_count: 1,
+              effective_scope: { scope_type: 'project', project: 'alpha-core', scope_label: 'alpha-core', privacy_tier: 'local_only', status: 'pending_curation', status_label: '待整理' },
+              sources: [{ source: 'browser', label: '浏览器', count: 1, samples: [] }],
+            },
+          ],
+          summary: { returned: 2, memories_active: 1, episodes_today: 1, today_day_key: '2026-12-06' },
+        });
+      }
+      if (u.startsWith('/api/v1/feed/memory-diffs')) {
+        return ok({
+          batches: [
+            {
+              dream_run_key: 'run_20261206',
+              created_at: Date.now() - 120000,
+              items: [
+                { id: 'diff_add', change_type: 'added', title: '新增偏好规则', summary: '已沉淀到长期记忆', evidence_previews: [{ source: 'ai_chat', snippet: '原文摘录' }] },
+                { id: 'diff_dec', change_type: 'decayed', title: '旧规则降权', summary: '30 天未命中', evidence_previews: [] },
+              ],
+            },
+          ],
+        });
+      }
+      if (u.startsWith('/api/v1/dream/config')) {
+        return ok({
+          config: { enabled: true, auto_triage_noise: true, schedule_hour: 23, schedule_minute: 30, runner_mode: 'auto' },
+          scheduler: { schedule_label: '23:30', launchagent_installed: true },
+          runners: { has_automated_runner: true, active_runner: 'local-runner', recommended_runner: 'local-runner', runners: [] },
+        });
+      }
+      if (u.startsWith('/api/v1/dream/lifecycle')) return ok({ summary: {}, expiring_soon: [], expired_or_decayed: [], conflicts: [], procedural_candidates: [], active_procedural: [] });
+      if (u.startsWith('/api/v1/dream/runs')) return ok({ runs: [] });
+      if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
+      if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
+      if (u.startsWith('/api/agents/status')) return ok({ clients: [], connected_count: 1, installed_count: 1 });
+      if (u.startsWith('/api/plugins')) return ok({ plugins: [] });
+      if (u.startsWith('/api/vault/status')) return ok({ initialized: true, unlocked: false, pending_requests: [], pending_requests_count: 0 });
+      if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
+      return ok({});
+    };
+  },
+});
+
+setTimeout(() => {
+  const w = dom.window;
+  const doc = w.document;
+  const tab = doc.getElementById('tab-today');
+
+  const filledClosed = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
+  const runNowBtn = tab.querySelector('[data-dc-action="run-now"]');
+  const settingsBtn = tab.querySelector('[data-dc-action="toggle-settings"]');
+  const rangeSegBtns = Array.from(tab.querySelectorAll('.tl-head-actions .md-seg .md-seg-btn')).map((b) => b.textContent.trim());
+  const privacySegBtns = Array.from(tab.querySelectorAll('.tl-filters .md-seg .md-seg-btn')).map((b) => b.textContent.trim());
+
+  const diffRevertBtn = tab.querySelector('[data-diff-id="diff_add"] [data-fd-action="revert"]');
+  const diffRestoreBtn = tab.querySelector('[data-diff-id="diff_dec"] [data-fd-action="revert"]');
+  const memFeedbackBtn = tab.querySelector('[data-tl-action="toggle-panel"][data-id="mem_1"][data-panel="feedback"]');
+  const epSkipBtn = tab.querySelector('[data-tl-action="submit-fb"][data-id="ep_1"][data-choice="safe_to_skip"]');
+
+  // Open Quick Capture form via delegated click -> + 记一条 becomes tonal, 保存 becomes the sole filled CTA
+  tab.querySelector('[data-tl-action="toggle-quick-form"]')?.click();
+  const filledOpen = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
+  const quickFormExists = Boolean(tab.querySelector('.quick-compose'));
+
+  // Toggle AutoDream settings drawer via delegated click
+  tab.querySelector('[data-dc-action="toggle-settings"]')?.click();
+  const dreamDrawerExists = Boolean(tab.querySelector('.dc-drawer'));
+
+  // Toggle memory edit drawer via delegated click
+  tab.querySelector('[data-tl-action="toggle-panel"][data-id="mem_1"][data-panel="edit"]')?.click();
+  const memEditDrawerExists = Boolean(tab.querySelector('.mem-drawer'));
+
+  // Expand evidence via delegated click
+  tab.querySelector('[data-tl-action="toggle-card"][data-id="mem_1"]')?.click();
+  const evDrawerExists = Boolean(tab.querySelector('.mem-ev-drawer'));
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    filledClosed,
+    runNowIsTonal: Boolean(runNowBtn?.classList.contains('md-btn--tonal')),
+    runNowIsFilled: Boolean(runNowBtn?.classList.contains('md-btn--filled')),
+    settingsIsOutlined: Boolean(settingsBtn?.classList.contains('md-btn--outlined')),
+    rangeSegBtns,
+    privacySegBtns,
+    diffRevertIsDanger: Boolean(diffRevertBtn?.classList.contains('md-btn--danger')),
+    diffRestoreIsTonal: Boolean(diffRestoreBtn?.classList.contains('md-btn--tonal')),
+    memFeedbackIsDanger: Boolean(memFeedbackBtn?.classList.contains('md-btn--danger')),
+    epSkipIsDanger: Boolean(epSkipBtn?.classList.contains('md-btn--danger')),
+    filledOpen,
+    quickFormExists,
+    dreamDrawerExists,
+    memEditDrawerExists,
+    evDrawerExists,
+  }));
+  process.exit(0);
+}, 280);
+"""
+    out = _run_jsdom_script(tmp_path, "today", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert out["filledClosed"] == ["+ 记一条"], f"Expected single Filled button '+ 记一条', got {out['filledClosed']}"
+    assert out["runNowIsTonal"] is True and out["runNowIsFilled"] is False
+    assert out["settingsIsOutlined"] is True
+    assert out["rangeSegBtns"] == ["今天", "近 7 天", "全部"]
+    assert out["privacySegBtns"] == ["全部", "Agent 可用", "仅本机"]
+    assert out["diffRevertIsDanger"] is True
+    assert out["diffRestoreIsTonal"] is True
+    assert out["memFeedbackIsDanger"] is True
+    assert out["epSkipIsDanger"] is True
+    assert out["filledOpen"] == ["保存"], f"Expected single Filled button '保存' while compose open, got {out['filledOpen']}"
+    assert out["quickFormExists"] is True
+    assert out["dreamDrawerExists"] is True
+    assert out["memEditDrawerExists"] is True
+    assert out["evDrawerExists"] is True
+
+
+def test_rec146_vault_single_layer_m3_buttons_and_delegated_flows_jsdom(tmp_path: Path) -> None:
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#vault',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.__xssTriggered = false;
+    win.__fetchCalls = [];
+    win.__nativePosts = [];
+    win.__copied = [];
+    win.confirm = () => true;
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async (v) => { win.__copied.push(v); } };
+    win.__vaultUnlocked = false;
+    win.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      win.__fetchCalls.push({ url: u, method: (opts && opts.method) || 'GET' });
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/vault/unlock')) {
+        win.__vaultUnlocked = true;
+        return ok({ ok: true, owner_token: 'tok-local' });
+      }
+      if (u.startsWith('/api/vault/lock')) {
+        win.__vaultUnlocked = false;
+        return ok({ ok: true });
+      }
+      if (u.startsWith('/api/vault/audit')) {
+        return ok({ audit: [{ action: 'vault_read', detail: '读取基础资料', actor: 'agent', created_at: Date.now() }] });
+      }
+      if (u.startsWith('/api/vault/autofill/')) {
+        return ok({
+          basic_fields: { full_name: 'Sample User' },
+          emails: [{ label: 'Work', address: 'user@example.com' }],
+          tier_policy: { full_name: 'agent_readable', emails: 'approval_required' },
+        });
+      }
+      if (u.startsWith('/api/vault/status')) {
+        if (!win.__vaultUnlocked) {
+          return ok({
+            initialized: true,
+            unlocked: false,
+            pending_requests: [],
+            pending_requests_count: 0,
+            extension_pairing: { paired: false, pending: [] },
+          });
+        }
+        return ok({
+          initialized: true,
+          unlocked: true,
+          owner_session_valid: true,
+          subjects: [{ subject_id: 'self' }, { subject_id: 'acme-corp' }],
+          blind_settings: { blind_approval_mode: 'natural_language' },
+          extension_pairing: { paired: true, pending: [] },
+          pending_requests: [
+            {
+              id: 'req_1',
+              mode: 'blind_grant',
+              agent_name: 'dev-agent',
+              purpose: 'Fill checkout <img src=x onerror="window.__xssTriggered=true">',
+              target_origin: 'https://example.org',
+              requested_fields: ['emails'],
+            },
+          ],
+          pending_requests_count: 1,
+          records: [
+            {
+              id: 'rec_1',
+              kind: 'person_profile',
+              subject_id: 'self',
+              label: 'Personal Profile <script>window.__xssTriggered=true</script>',
+              field_catalog: [{ field_key: 'full_name', field_label: '姓名', tier: 'agent_readable' }],
+              attachments: [{ id: 'att_1', filename: 'id-card.png', mime_type: 'image/png', byte_size: 4096 }],
+            },
+          ],
+        });
+      }
+      if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
+      if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
+      if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
+      if (u.startsWith('/api/agents/status')) return ok({ clients: [], connected_count: 1, installed_count: 1 });
+      if (u.startsWith('/api/plugins')) return ok({ plugins: [] });
+      if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
+      if (u.startsWith('/api/v1/feed/memory-diffs')) return ok({ batches: [] });
+      if (u.startsWith('/api/v1/dream/config')) return ok({ config: { enabled: true }, scheduler: {}, runners: {} });
+      if (u.startsWith('/api/v1/dream/runs')) return ok({ runs: [] });
+      return ok({ ok: true });
+    };
+  },
+});
+
+async function run() {
+  const w = dom.window;
+  const doc = w.document;
+  await new Promise((r) => setTimeout(r, 240));
+  const tab = doc.getElementById('tab-vault');
+  const stateObj = w.eval('STATE');
+
+  // 1. Locked state checks: single Filled button ('解锁'), Enter submits via delegated keydown
+  const lockedFilled = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
+  const hasVaultAuthCard = Boolean(tab.querySelector('.vault-auth-card'));
+  const pwInput = doc.getElementById('vaultPw');
+  pwInput.value = 'demo-passphrase';
+  pwInput.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await new Promise((r) => setTimeout(r, 140));
+
+  // 2. Unlocked state checks
+  const unlockedFilled = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
+  const dangerLabels = Array.from(tab.querySelectorAll('.md-btn--danger')).map((b) => b.textContent.trim());
+  const modeSegBtns = Array.from(tab.querySelectorAll('[data-v-action="set-blind-mode"]')).map((b) => b.textContent.trim());
+  const subjSegBtns = Array.from(tab.querySelectorAll('[data-action="select-vault-subject"]')).map((b) => b.textContent.trim());
+  const maskSwitch = tab.querySelector('.md-switch[data-v-action="toggle-masked"]');
+  const maskBefore = maskSwitch?.getAttribute('aria-checked');
+
+  // Toggle mask switch via delegated click
+  maskSwitch?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  const maskAfter = tab.querySelector('.md-switch[data-v-action="toggle-masked"]')?.getAttribute('aria-checked');
+
+  // Copy field via delegated click
+  tab.querySelector('[data-v-action="copy-field"]')?.click();
+  await new Promise((r) => setTimeout(r, 40));
+
+  // Open attachment preview modal via delegated click
+  tab.querySelector('[data-v-action="preview-att"]')?.click();
+  const previewOpen = !doc.getElementById('previewModal')?.classList.contains('hidden');
+  w.closePreviewModal();
+
+  // Open add-record form -> + 添加 becomes tonal, 保存 becomes the sole Filled button
+  tab.querySelector('[data-v-action="toggle-form"]')?.click();
+  const formFilled = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
+
+  // Load audit log via delegated click
+  tab.querySelector('[data-v-action="load-audit"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  const auditVisible = tab.textContent.includes('读取基础资料');
+
+  // Lock vault via delegated danger button
+  tab.querySelector('[data-v-action="vault-lock"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  const lockedAgain = !stateObj.vault?.unlocked;
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    xssTriggered: w.__xssTriggered,
+    lockedFilled,
+    hasVaultAuthCard,
+    unlockedFilled,
+    dangerLabels,
+    modeSegBtns,
+    subjSegBtns,
+    maskBefore,
+    maskAfter,
+    copiedCount: w.__copied.length,
+    previewOpen,
+    formFilled,
+    auditVisible,
+    lockedAgain,
+    fetchedUnmaskedAutofill: w.__fetchCalls.some((c) => c.url.includes('/api/vault/autofill/self?masked=false')),
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+    out = _run_jsdom_script(tmp_path, "vault", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert out["xssTriggered"] is False
+    assert out["hasVaultAuthCard"] is True
+    assert out["lockedFilled"] == ["解锁"]
+    assert out["unlockedFilled"] == ["+ 添加"], f"Expected single Filled button '+ 添加', got {out['unlockedFilled']}"
+    assert {"锁定", "拒绝", "解除", "删除"}.issubset(set(out["dangerLabels"])), f"Missing danger buttons: {out['dangerLabels']}"
+    assert out["modeSegBtns"] == ["自然语言优先", "Touch ID 严格锁"]
+    assert out["subjSegBtns"] == ["本人", "acme-corp"]
+    assert out["maskBefore"] == "false" and out["maskAfter"] == "true"
+    assert out["fetchedUnmaskedAutofill"] is True
+    assert out["copiedCount"] == 1
+    assert out["previewOpen"] is True
+    assert out["formFilled"] == ["保存"]
+    assert out["auditVisible"] is True
+    assert out["lockedAgain"] is True

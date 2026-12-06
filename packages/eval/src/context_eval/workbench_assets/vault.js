@@ -82,21 +82,95 @@ function _vaultLockIconSvg(directUse, size = 14) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>`;
 }
 
-function _vaultToggleBtnHtml({ directUse, isSecret = false, title, onclick }) {
-  const color = directUse
-    ? "var(--green, #16a34a)"
-    : (isSecret ? "var(--red, #dc2626)" : "var(--amber, #d97706)");
-  const bg = directUse
-    ? "color-mix(in srgb, var(--green, #16a34a) 12%, transparent)"
-    : (isSecret
-      ? "color-mix(in srgb, var(--red, #dc2626) 11%, transparent)"
-      : "color-mix(in srgb, var(--amber, #d97706) 12%, transparent)");
-  const border = directUse
-    ? "color-mix(in srgb, var(--green, #16a34a) 30%, transparent)"
-    : (isSecret
-      ? "color-mix(in srgb, var(--red, #dc2626) 28%, transparent)"
-      : "color-mix(in srgb, var(--amber, #d97706) 30%, transparent)");
-  return `<button type="button" onclick="${onclick}" title="${esc(title)}" aria-label="${esc(title)}" style="display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:8px;border:1px solid ${border};background:${bg};color:${color};cursor:pointer;flex:none;transition:opacity 0.12s;">${_vaultLockIconSvg(directUse, 14)}</button>`;
+function _vaultToggleBtnHtml({ directUse, isSecret = false, title, action, attrs = "" }) {
+  const toneCls = directUse ? "is-direct" : (isSecret ? "is-secret" : "is-confirm");
+  return `<button type="button" class="v-tier-btn ${toneCls}" data-v-action="${esc(action)}" ${attrs} title="${esc(title)}" aria-label="${esc(title)}">${_vaultLockIconSvg(directUse, 14)}</button>`;
+}
+
+function _bindVaultEvents(host) {
+  if (!host || host.dataset.vaultBound === "1") return;
+  host.dataset.vaultBound = "1";
+  host.addEventListener("click", (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest("[data-v-action]") : null;
+    if (!btn || !host.contains(btn)) return;
+    const act = btn.dataset.vAction;
+    if (act === "touch-id-unlock") {
+      vaultTouchIDUnlock();
+    } else if (act === "vault-auth") {
+      vaultAuth(btn.dataset.mode || "unlock");
+    } else if (act === "toggle-form") {
+      toggleVaultForm();
+    } else if (act === "load-audit") {
+      loadVaultAudit();
+    } else if (act === "close-audit") {
+      _VAULT_AUDIT_ROWS = null;
+      renderVault();
+      if (STATE.vault?.unlocked) loadAutofillPreview();
+    } else if (act === "vault-lock") {
+      vaultLock(false);
+    } else if (act === "save-form") {
+      saveVaultForm();
+    } else if (act === "toggle-masked") {
+      STATE.vaultMasked = !STATE.vaultMasked;
+      renderVault();
+      if (STATE.vault?.unlocked) loadAutofillPreview();
+    } else if (act === "set-blind-mode") {
+      setVaultBlindApprovalMode(btn.dataset.mode || "natural_language");
+    } else if (act === "revoke-pairing") {
+      revokeExtensionPairing();
+    } else if (act === "approve-pairing") {
+      approveExtensionPairing(btn.dataset.pairId || "", btn.dataset.approve === "1");
+    } else if (act === "decide-request") {
+      decideVaultRequest(btn.dataset.reqId || "", btn.dataset.approve === "1");
+    } else if (act === "set-record-field-tier") {
+      setVaultRecordFieldTier(
+        btn.dataset.recordId || "",
+        btn.dataset.fieldKey || "",
+        btn.dataset.tier || "approval_required",
+        btn.dataset.label || "",
+      );
+    } else if (act === "toggle-subject-field") {
+      toggleSubjectFieldAccess(
+        btn.dataset.fieldKey || "",
+        btn.dataset.allowDirect === "1",
+        btn.dataset.label || "",
+      );
+    } else if (act === "toggle-auto-blind") {
+      toggleVaultRecordAutoBlind(
+        btn.dataset.recordId || "",
+        btn.dataset.enabled === "1",
+        btn.dataset.label || "",
+      );
+    } else if (act === "copy-field") {
+      copyFieldIdx(Number(btn.dataset.copyIdx || 0), btn);
+    } else if (act === "preview-att") {
+      openPreviewModal(
+        btn.dataset.previewUrl || "",
+        btn.dataset.filename || "",
+        btn.dataset.mime || "",
+        btn.dataset.dlUrl || "",
+      );
+    } else if (act === "delete-rec") {
+      deleteVaultRec(btn.dataset.recordId || "");
+    }
+  });
+  host.addEventListener("change", (ev) => {
+    const t = ev.target;
+    if (!(t instanceof Element) || !host.contains(t)) return;
+    if (t.id === "vFormKind") {
+      renderVaultFormFields();
+    } else if (t.matches('input[type="file"][data-v-upload-rec]')) {
+      uploadVaultAtt(t.dataset.vUploadRec || "", t);
+    }
+  });
+  host.addEventListener("keydown", (ev) => {
+    const t = ev.target;
+    if (!(t instanceof Element) || !host.contains(t)) return;
+    if (t.id === "vaultPw" && ev.key === "Enter") {
+      ev.preventDefault();
+      vaultAuth(t.dataset.authMode || "unlock");
+    }
+  });
 }
 
 function _formatDirectPreviewVal(val) {
@@ -232,11 +306,11 @@ function _renderPendingRequestsCard(v) {
       : "";
     const unlockInline = !hasOwnerSession
       ? `${isNative && _VAULT_NATIVE_CAPS.hasKeychainPassphrase
-          ? `<button class="pill sm outline" onclick="vaultTouchIDUnlock()">Touch ID 解锁</button>`
+          ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-v-action="touch-id-unlock">Touch ID 解锁</button>`
           : ""
         }<input id="vreqPw_${esc(req.id)}" type="password" style="height:28px;width:168px;font-size:12px;" placeholder="输入主口令以确认" />`
       : "";
-    return `<div class="list-pad" style="border-bottom:1px solid var(--line);">
+    return `<div class="vault-card-item">
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
         <span class="chip ${modeCls}">${esc(modeLabel)}</span>
         <strong style="font-size:13px;">${esc(req.agent_name || "agent")}</strong>
@@ -248,8 +322,8 @@ function _renderPendingRequestsCard(v) {
       <div style="margin-top:10px;display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
         ${trustOriginHtml}
         ${unlockInline}
-        <button class="pill sm danger" onclick="decideVaultRequest('${esc(req.id)}', false)">拒绝</button>
-        <button class="pill sm primary" onclick="decideVaultRequest('${esc(req.id)}', true)">确认放行</button>
+        <button type="button" class="md-btn md-btn--danger md-btn--compact" data-v-action="decide-request" data-req-id="${esc(req.id)}" data-approve="0">拒绝</button>
+        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-v-action="decide-request" data-req-id="${esc(req.id)}" data-approve="1">确认放行</button>
       </div>
     </div>`;
   }).join("");
@@ -258,7 +332,7 @@ function _renderPendingRequestsCard(v) {
     <div class="sec-head">
       <span class="sec-title">待确认请求（${reqs.length}）</span>
     </div>
-    <div class="list" style="border-color:color-mix(in srgb, var(--amber) 45%, var(--line));">${cards}</div>
+    <div class="vault-card vault-card--warn">${cards}</div>
   `;
 }
 
@@ -275,11 +349,11 @@ function _renderExtensionPairingBanner(v) {
   const rows = pending.map(p => {
     const unlockInline = needPw
       ? `${isNative && _VAULT_NATIVE_CAPS.hasKeychainPassphrase
-          ? `<button class="pill sm outline" onclick="vaultTouchIDUnlock()">Touch ID 解锁</button>`
+          ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-v-action="touch-id-unlock">Touch ID 解锁</button>`
           : ""
         }<input id="vpairPw_${esc(p.pair_id)}" type="password" style="height:28px;width:168px;font-size:12px;" placeholder="输入主口令以绑定" />`
       : "";
-    return `<div class="list-pad" style="border-bottom:1px solid var(--line);">
+    return `<div class="vault-card-item">
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
         <span class="chip accent">浏览器自动填表</span>
         <strong style="font-size:13px;">${esc(p.label || "Read for Agent")}</strong>
@@ -290,8 +364,8 @@ function _renderExtensionPairingBanner(v) {
       ${crossWindowHint}
       <div style="margin-top:10px;display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
         ${unlockInline}
-        <button class="pill sm danger" onclick="approveExtensionPairing('${esc(p.pair_id)}', false)">拒绝</button>
-        <button class="pill sm primary" onclick="approveExtensionPairing('${esc(p.pair_id)}', true)">确认授权自动填表</button>
+        <button type="button" class="md-btn md-btn--danger md-btn--compact" data-v-action="approve-pairing" data-pair-id="${esc(p.pair_id)}" data-approve="0">拒绝</button>
+        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-v-action="approve-pairing" data-pair-id="${esc(p.pair_id)}" data-approve="1">确认授权自动填表</button>
       </div>
     </div>`;
   }).join("");
@@ -299,7 +373,7 @@ function _renderExtensionPairingBanner(v) {
     <div class="sec-head">
       <span class="sec-title">浏览器插件配对请求（${pending.length}）</span>
     </div>
-    <div class="list" style="border-color:color-mix(in srgb, var(--accent, #2563eb) 45%, var(--line));">${rows}</div>
+    <div class="vault-card vault-card--accent">${rows}</div>
   `;
 }
 
@@ -310,11 +384,11 @@ function _renderVaultModeAndPairingCard(v) {
   const ep = v.extension_pairing || {};
   const extStatusHtml = ep.paired
     ? `<span class="chip ok">✓ 已绑定</span>
-       <button class="pill sm outline" onclick="revokeExtensionPairing()">解除</button>`
+       <button type="button" class="md-btn md-btn--danger md-btn--compact" data-v-action="revoke-pairing">解除</button>`
     : `<span class="chip">未绑定</span>`;
   return `
-    <div class="list" style="margin-bottom:14px;">
-      <div class="row" style="align-items:center;padding-top:10px;padding-bottom:10px;gap:12px;">
+    <div class="vault-card">
+      <div class="row" style="align-items:center;padding-top:11px;padding-bottom:11px;gap:12px;">
         <div class="row-who">
           <div class="row-title" style="font-size:13px;">Agent 使用方式</div>
           <div class="row-sub wrap" style="margin-top:2px;">
@@ -324,13 +398,13 @@ function _renderVaultModeAndPairingCard(v) {
           </div>
         </div>
         <div class="row-right" style="gap:6px;flex:none;">
-          <div class="sub-seg">
-            <button class="${!isStrict ? "on" : ""}" onclick="setVaultBlindApprovalMode('natural_language')">自然语言优先</button>
-            <button class="${isStrict ? "on" : ""}" onclick="setVaultBlindApprovalMode('touch_id')">Touch ID 严格锁</button>
+          <div class="md-seg" role="tablist" aria-label="Agent 使用方式">
+            <button type="button" class="md-seg-btn ${!isStrict ? "on" : ""}" data-v-action="set-blind-mode" data-mode="natural_language">自然语言优先</button>
+            <button type="button" class="md-seg-btn ${isStrict ? "on" : ""}" data-v-action="set-blind-mode" data-mode="touch_id">Touch ID 严格锁</button>
           </div>
         </div>
       </div>
-      <div class="row" style="align-items:center;padding-top:10px;padding-bottom:10px;gap:12px;">
+      <div class="row" style="align-items:center;padding-top:11px;padding-bottom:11px;gap:12px;">
         <div class="row-who">
           <div class="row-title" style="font-size:13px;">浏览器自动填表</div>
           <div class="row-sub wrap" style="margin-top:2px;">
@@ -354,7 +428,8 @@ function _renderLockedDirectPreview(v) {
         directUse: true,
         isSecret: false,
         title: "可直接用 · 点击改为需确认",
-        onclick: `setVaultRecordFieldTier('${esc(rec.record_id)}', '${esc(fk)}', 'approval_required')`,
+        action: "set-record-field-tier",
+        attrs: `data-record-id="${esc(rec.record_id)}" data-field-key="${esc(fk)}" data-tier="approval_required" data-label="${esc(lbl)}"`,
       });
       rows.push(`<div class="row" style="min-height:42px;">
         <div style="width:110px;flex:none;"><span class="chip">${esc(lbl)}</span></div>
@@ -370,14 +445,16 @@ function _renderLockedDirectPreview(v) {
     <div class="sec-head" style="margin-top:20px;">
       <span class="sec-title">Agent 可直接读取（${rows.length}）</span>
     </div>
-    <div class="list">${rows.join("")}</div>
+    <div class="vault-card">${rows.join("")}</div>
   `;
 }
 
 function renderVault() {
   const el = document.getElementById("tab-vault");
+  if (!el) return;
+  _bindVaultEvents(el);
   const v = STATE.vault;
-  if (!v) { el.innerHTML = `<div class="list"><div class="empty">加载资料库中…</div></div>`; return; }
+  if (!v) { el.innerHTML = `<div class="empty md-surface-card">加载资料库中…</div>`; return; }
 
   const pendingHtml = _renderPendingRequestsCard(v);
   const pairingBannerHtml = _renderExtensionPairingBanner(v);
@@ -390,33 +467,31 @@ function renderVault() {
     el.innerHTML = `
       ${pairingBannerHtml}
       ${pendingHtml}
-      <div class="list" style="max-width:440px;margin:28px auto;">
-        <div class="list-pad" style="padding:24px 22px;">
-          <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;">
-            <div class="row-ic accent">${channelIconSvg("vault")}</div>
-            <div>
-              <div class="row-title">${v.initialized ? "解锁加密资料库" : "初始化 Vault"}</div>
-              <div class="row-sub">本地加密存储，密码与卡号永不发给 AI</div>
-            </div>
+      <section class="vault-card vault-auth-card">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;">
+          <div class="row-ic accent">${channelIconSvg("vault")}</div>
+          <div>
+            <div class="row-title">${v.initialized ? "解锁加密资料库" : "初始化 Vault"}</div>
+            <div class="row-sub">本地加密存储，密码与卡号永不发给 AI</div>
           </div>
-          ${canTouchID ? `
-            <button class="pill primary" style="width:100%;height:36px;justify-content:center;margin-bottom:10px;font-weight:600;" onclick="vaultTouchIDUnlock()">
-              使用 Touch ID 解锁
-            </button>
-          ` : ""}
-          <div style="display:flex;gap:8px;">
-            <input id="vaultPw" type="password" style="flex:1;height:34px;" placeholder="${canTouchID ? "或输入主口令" : (v.initialized ? "输入主口令" : "设置主口令")}" onkeydown="if(event.key==='Enter') vaultAuth('${mode}')" />
-            <button class="pill ${canTouchID ? "outline" : "primary"}" style="height:34px;padding:0 14px;" onclick="vaultAuth('${mode}')">${v.initialized ? "解锁" : "初始化"}</button>
-          </div>
-          ${isNative ? `
-            <label style="display:inline-flex;align-items:center;gap:6px;margin-top:10px;font-size:11.5px;color:var(--muted);cursor:pointer;">
-              <input id="vaultSaveKeychainCb" type="checkbox" ${!_VAULT_NATIVE_CAPS.hasKeychainPassphrase ? "checked" : ""} />
-              <span>存入 macOS 钥匙串（支持 Touch ID 解锁）</span>
-            </label>
-          ` : ""}
-          <div id="vaultAuthErr" style="margin-top:8px;font-size:12px;color:var(--red);"></div>
         </div>
-      </div>
+        ${canTouchID ? `
+          <button type="button" class="md-btn md-btn--filled" style="width:100%;height:36px;margin-bottom:10px;" data-v-action="touch-id-unlock">
+            使用 Touch ID 解锁
+          </button>
+        ` : ""}
+        <div style="display:flex;gap:8px;">
+          <input id="vaultPw" type="password" data-auth-mode="${esc(mode)}" style="flex:1;height:34px;" placeholder="${canTouchID ? "或输入主口令" : (v.initialized ? "输入主口令" : "设置主口令")}" />
+          <button type="button" class="md-btn ${canTouchID ? "md-btn--outlined" : "md-btn--filled"}" style="height:34px;" data-v-action="vault-auth" data-mode="${esc(mode)}">${v.initialized ? "解锁" : "初始化"}</button>
+        </div>
+        ${isNative ? `
+          <label style="display:inline-flex;align-items:center;gap:6px;margin-top:10px;font-size:11.5px;color:var(--muted);cursor:pointer;">
+            <input id="vaultSaveKeychainCb" type="checkbox" ${!_VAULT_NATIVE_CAPS.hasKeychainPassphrase ? "checked" : ""} />
+            <span>存入 macOS 钥匙串（支持 Touch ID 解锁）</span>
+          </label>
+        ` : ""}
+        <div id="vaultAuthErr" style="margin-top:8px;font-size:12px;color:var(--red);"></div>
+      </section>
       ${_renderLockedDirectPreview(v)}
     `;
     return;
@@ -439,7 +514,7 @@ function renderVault() {
       const kb = Math.max(1, Math.round(a.byte_size / 1024));
       if (SAFE_PREVIEW_MIMES.has(mime)) {
         const previewUrl = `${dlUrl}?preview=1`;
-        return `<button class="chip accent" style="cursor:pointer;" onclick="openPreviewModal(${esc(JSON.stringify(previewUrl))}, ${esc(JSON.stringify(a.filename))}, ${esc(JSON.stringify(mime))}, ${esc(JSON.stringify(dlUrl))})">${esc(a.filename)} · ${kb}KB</button>`;
+        return `<button type="button" class="chip accent" style="cursor:pointer;" data-v-action="preview-att" data-preview-url="${esc(previewUrl)}" data-filename="${esc(a.filename)}" data-mime="${esc(mime)}" data-dl-url="${esc(dlUrl)}">${esc(a.filename)} · ${kb}KB</button>`;
       }
       return `<a href="${dlUrl}" download="${esc(a.filename)}" class="chip accent" style="text-decoration:none;">⬇ ${esc(a.filename)} · ${kb}KB</a>`;
     }).join("");
@@ -466,7 +541,7 @@ function renderVault() {
           const nextTier = direct ? "approval_required" : "agent_readable";
           const color = direct ? "var(--green, #16a34a)" : "var(--amber, #d97706)";
           const tip = direct ? `${fc.field_label}：可直接用 · 点击改为需确认` : `${fc.field_label}：需确认 · 点击允许直接用`;
-          return `<button type="button" class="chip ${direct ? "ok" : "amber"}" title="${esc(tip)}" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;margin:2px 4px 2px 0;" onclick="setVaultRecordFieldTier('${esc(r.id)}', '${esc(fc.field_key)}', '${nextTier}')"><span style="display:inline-flex;color:${color};">${_vaultLockIconSvg(direct, 11)}</span><span>${esc(fc.field_label)}</span></button>`;
+          return `<button type="button" class="chip ${direct ? "ok" : "amber"}" title="${esc(tip)}" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;margin:2px 4px 2px 0;" data-v-action="set-record-field-tier" data-record-id="${esc(r.id)}" data-field-key="${esc(fc.field_key)}" data-tier="${esc(nextTier)}" data-label="${esc(fc.field_label)}"><span style="display:inline-flex;color:${color};">${_vaultLockIconSvg(direct, 11)}</span><span>${esc(fc.field_label)}</span></button>`;
         }).join("");
 
     const secretRecToggle = isSecretRec
@@ -474,11 +549,12 @@ function renderVault() {
           directUse: Boolean(r.auto_blind),
           isSecret: true,
           title: r.auto_blind ? "免问直用 · 点击恢复默认" : "点击设为已绑定官网免问直用",
-          onclick: `toggleVaultRecordAutoBlind('${esc(r.id)}', ${!r.auto_blind}, ${esc(JSON.stringify(r.label))})`,
+          action: "toggle-auto-blind",
+          attrs: `data-record-id="${esc(r.id)}" data-enabled="${!r.auto_blind ? "1" : "0"}" data-label="${esc(r.label)}"`,
         })
       : "";
 
-    return `<div class="row" style="align-items:flex-start;padding-top:10px;padding-bottom:10px;">
+    return `<div class="row" style="align-items:flex-start;padding-top:11px;padding-bottom:11px;">
       <div class="row-ic accent">${channelIconSvg("vault")}</div>
       <div class="row-who">
         <div class="row-title">${esc(r.label)} <span class="chip">${esc(kindLabel)}</span> ${subjChip}</div>
@@ -487,8 +563,8 @@ function renderVault() {
       </div>
       <div class="row-right" style="gap:6px;">
         ${secretRecToggle}
-        ${showAttControls ? `<label class="pill sm" style="cursor:pointer;">+ 原件<input type="file" style="display:none;" onchange="uploadVaultAtt('${esc(r.id)}', this)" /></label>` : ""}
-        <button class="pill sm danger" onclick="deleteVaultRec('${esc(r.id)}')">删除</button>
+        ${showAttControls ? `<label class="md-btn md-btn--outlined md-btn--compact vault-file-btn">+ 原件<input type="file" style="display:none;" data-v-upload-rec="${esc(r.id)}" /></label>` : ""}
+        <button type="button" class="md-btn md-btn--danger md-btn--compact vault-act-sep" data-v-action="delete-rec" data-record-id="${esc(r.id)}">删除</button>
       </div>
     </div>`;
   }).join("");
@@ -496,9 +572,9 @@ function renderVault() {
   const auditHtml = _VAULT_AUDIT_ROWS
     ? `<div class="sec-head" style="margin-top:14px;">
          <span class="sec-title">使用记录（${_VAULT_AUDIT_ROWS.length}）</span>
-         <button class="pill sm outline" onclick="_VAULT_AUDIT_ROWS=null; renderVault(); loadAutofillPreview();">收起</button>
+         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-v-action="close-audit">收起</button>
        </div>
-       <div class="list">${_VAULT_AUDIT_ROWS.map(a => `<div class="row" style="min-height:38px;">
+       <div class="vault-card">${_VAULT_AUDIT_ROWS.map(a => `<div class="row" style="min-height:38px;">
          <div style="width:130px;flex:none;"><span class="chip mono">${esc(a.action)}</span></div>
          <div class="row-who" style="font-size:12px;">${esc(a.detail)} <span style="color:var(--muted);">· ${esc(a.actor)}</span></div>
          <div class="row-right" style="font-size:11px;color:var(--muted);">${esc(new Date(a.created_at).toLocaleString())}</div>
@@ -516,9 +592,9 @@ function renderVault() {
         <h1 class="tl-title">加密资料库</h1>
       </div>
       <div class="tl-head-actions">
-        <button class="pill sm ${showForm ? "accent" : "primary"}" onclick="toggleVaultForm()">${showForm ? "收起" : "+ 添加"}</button>
-        <button class="pill sm outline" onclick="loadVaultAudit()">使用记录</button>
-        <button class="pill sm outline" onclick="vaultLock(false)">锁定</button>
+        <button type="button" class="md-btn ${showForm ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact" data-v-action="toggle-form">${showForm ? "收起" : "+ 添加"}</button>
+        <button type="button" class="md-btn ${_VAULT_AUDIT_ROWS ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-v-action="load-audit">使用记录</button>
+        <button type="button" class="md-btn md-btn--danger md-btn--compact vault-act-sep" data-v-action="vault-lock">锁定</button>
       </div>
     </div>
 
@@ -527,52 +603,52 @@ function renderVault() {
     ${_renderVaultModeAndPairingCard(v)}
 
     ${showForm ? `
-    <div class="list">
-      <div class="list-pad">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
-          <strong style="font-size:13px;">添加资料</strong>
-          <select id="vFormKind" class="pill-sel" onchange="renderVaultFormFields()">
-            <option value="person_profile">个人资料</option>
-            <option value="credential">网站账号密码</option>
-            <option value="payment_card">银行卡 / 信用卡</option>
-            <option value="api_key">API Key</option>
-            <option value="identity_doc">身份证 / 护照</option>
-            <option value="company_entity">企业档案</option>
-            <option value="business_license">营业执照</option>
-          </select>
-        </div>
-        <div class="grid-2" style="margin-bottom:8px;">
-          <input id="vLabel" type="text" placeholder="名称（如：本人档案 / GitHub 账号 / 招商卡）" />
-          <input id="vSubj" type="text" value="${esc(STATE.vaultSubject)}" placeholder="归属（默认 self，可选企业或家人）" />
-        </div>
-        <div id="vFormFields"></div>
-        <div style="margin-top:10px;display:flex;justify-content:flex-end;gap:8px;">
-          ${recs.length > 0 ? `<button class="pill outline" onclick="toggleVaultForm()">取消</button>` : ""}
-          <button class="pill primary" onclick="saveVaultForm()">保存</button>
-        </div>
+    <section class="vault-card vault-form-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <strong style="font-size:13px;">添加资料</strong>
+        <select id="vFormKind" class="pill-sel">
+          <option value="person_profile">个人资料</option>
+          <option value="credential">网站账号密码</option>
+          <option value="payment_card">银行卡 / 信用卡</option>
+          <option value="api_key">API Key</option>
+          <option value="identity_doc">身份证 / 护照</option>
+          <option value="company_entity">企业档案</option>
+          <option value="business_license">营业执照</option>
+        </select>
       </div>
-    </div>` : ""}
+      <div class="grid-2" style="margin-bottom:8px;">
+        <input id="vLabel" type="text" placeholder="名称（如：本人档案 / GitHub 账号 / 招商卡）" />
+        <input id="vSubj" type="text" value="${esc(STATE.vaultSubject)}" placeholder="归属（默认 self，可选企业或家人）" />
+      </div>
+      <div id="vFormFields"></div>
+      <div style="margin-top:10px;display:flex;justify-content:flex-end;gap:8px;">
+        ${recs.length > 0 ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-v-action="toggle-form">取消</button>` : ""}
+        <button type="button" class="md-btn md-btn--filled md-btn--compact" data-v-action="save-form">保存</button>
+      </div>
+    </section>` : ""}
 
     ${recs.length > 0 ? `
     <div class="sec-head">
-      <div class="sub-seg">
-        ${subjOpts.map(s => `<button class="${s === STATE.vaultSubject ? "on" : ""}" data-action="select-vault-subject" data-subject="${esc(s)}">${esc(s === "self" ? "本人" : s)}</button>`).join("")}
+      <div class="md-seg" role="tablist" aria-label="资料归属主体">
+        ${subjOpts.map(s => `<button type="button" class="md-seg-btn ${s === STATE.vaultSubject ? "on" : ""}" data-action="select-vault-subject" data-subject="${esc(s)}">${esc(s === "self" ? "本人" : s)}</button>`).join("")}
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         ${legendHtml}
-        <span style="font-size:12px;color:var(--muted);">显示明文</span>
-        <button class="switch ${!STATE.vaultMasked ? "on" : ""}" role="switch" aria-checked="${!STATE.vaultMasked}" onclick="STATE.vaultMasked=!STATE.vaultMasked; renderVault(); loadAutofillPreview();"></button>
+        <label class="md-switch-wrap">
+          <span>显示明文</span>
+          <button type="button" class="md-switch ${!STATE.vaultMasked ? "on" : ""}" role="switch" aria-checked="${!STATE.vaultMasked}" data-v-action="toggle-masked"></button>
+        </label>
       </div>
     </div>
 
-    <div class="list" id="autofillView">
+    <div class="vault-card" id="autofillView">
       <div class="empty">加载中…</div>
     </div>
 
     <div class="sec-head">
       <span class="sec-title">已保存记录（${recs.length}）</span>
     </div>
-    <div class="list">
+    <div class="vault-card">
       ${recRows}
     </div>` : ""}
     ${auditHtml}
@@ -1044,7 +1120,7 @@ async function loadAutofillPreview() {
       </div>
       <div class="row-right" style="gap:6px;">
         ${toggleBtnHtml}
-        <button class="pill sm" onclick="copyFieldIdx(${idx}, this)">复制</button>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-v-action="copy-field" data-copy-idx="${idx}">复制</button>
       </div>
     </div>`;
   };
@@ -1060,7 +1136,8 @@ async function loadAutofillPreview() {
       title: direct
         ? `${label}：Agent 可直接使用 · 点击切换为使用时需确认`
         : `${label}：使用时需你确认 · 点击允许 Agent 直接使用`,
-      onclick: `toggleSubjectFieldAccess('${esc(policyKey)}', ${!direct}, ${esc(JSON.stringify(label))})`,
+      action: "toggle-subject-field",
+      attrs: `data-field-key="${esc(policyKey)}" data-allow-direct="${!direct ? "1" : "0"}" data-label="${esc(label)}"`,
     });
   };
 
@@ -1074,7 +1151,8 @@ async function loadAutofillPreview() {
       title: direct
         ? `${label}：Agent 可直接使用 · 点击切换为使用时需确认`
         : `${label}：使用时需你确认 · 点击允许 Agent 直接使用`,
-      onclick: `setVaultRecordFieldTier('${esc(recordId)}', '${esc(fieldKey)}', '${nextTier}', ${esc(JSON.stringify(label))})`,
+      action: "set-record-field-tier",
+      attrs: `data-record-id="${esc(recordId)}" data-field-key="${esc(fieldKey)}" data-tier="${esc(nextTier)}" data-label="${esc(label)}"`,
     });
   };
 
@@ -1086,7 +1164,8 @@ async function loadAutofillPreview() {
       title: direct
         ? `${label}：Agent 可直接非明文使用（明文永不给 AI）· 点击改为使用时需确认`
         : `${label}：隐私加密 · 使用时需你确认（点击切换为直接非明文使用）`,
-      onclick: `toggleVaultRecordAutoBlind('${esc(recordId)}', ${!direct}, ${esc(JSON.stringify(label))})`,
+      action: "toggle-auto-blind",
+      attrs: `data-record-id="${esc(recordId)}" data-enabled="${!direct ? "1" : "0"}" data-label="${esc(label)}"`,
     });
   };
 

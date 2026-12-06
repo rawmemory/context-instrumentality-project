@@ -11,9 +11,9 @@
 <body>
 
 <div class="app-shell">
-  <!-- Plan B: Full-Height Native macOS Left Sidebar -->
-  <aside class="sidebar">
-    <div>
+  <!-- Detached Rounded Left Sidebar -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sb-top">
       <div class="sb-head">
         <div class="brand" title="Raw Memory · Every agent's context, one place.">
           <span class="brand-mark" aria-hidden="true">
@@ -27,22 +27,17 @@
           <span>raw memory</span>
         </div>
         <div class="top-actions">
-          <button class="icon-btn" id="themeBtn" onclick="cycleTheme()" title="切换浅色 / 深色主题">
+          <button type="button" class="md-icon-btn icon-btn" id="cmdkBtn" data-sb-action="open-cmdk" title="搜索记忆 (⌘K)" aria-label="搜索记忆 (⌘K)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="20.5" y1="20.5" x2="16.35" y2="16.35"/></svg>
+          </button>
+          <button type="button" class="md-icon-btn icon-btn" id="themeBtn" data-sb-action="cycle-theme" title="切换浅色 / 深色主题" aria-label="切换浅色 / 深色主题">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
           </button>
-          <button class="icon-btn" id="refreshBtn" onclick="reloadAll(true)" title="刷新状态">
+          <button type="button" class="md-icon-btn icon-btn" id="refreshBtn" data-sb-action="reload-all" title="刷新状态" aria-label="刷新状态">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
           </button>
         </div>
       </div>
-
-      <button class="sb-cmdk" onclick="openCmdK()">
-        <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:hidden;">
-          <svg width="13" height="13" style="flex:none;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">搜索记忆…</span>
-        </span>
-        <span class="kbd" style="flex:none;">⌘K</span>
-      </button>
     </div>
 
     <div class="sb-scroll" id="sidebarNav"></div>
