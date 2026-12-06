@@ -106,7 +106,7 @@ async function copyAgentSnippet(kind) {
     json: "已复制精简 MCP JSON 配置",
     toml: "已复制 Codex TOML 配置",
     rule: "已复制静态常驻规则（Always-On Rule）",
-    dream: "已复制 AutoDream 4 阶段巩固 Prompt",
+    dream: "已复制记忆整理指令，可直接粘贴给 AI 执行",
     prompt: "已复制记忆策展 Prompt",
   };
   const text = map[kind] || "";

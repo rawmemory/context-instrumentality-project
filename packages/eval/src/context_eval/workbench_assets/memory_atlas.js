@@ -5,7 +5,7 @@ const ATLAS_KIND_CATALOG = [
   { key: "preference", label: "偏好", desc: "个人习惯、审美与长期约束" },
   { key: "fact", label: "事实", desc: "项目、环境与稳定背景知识" },
   { key: "workflow", label: "工作流", desc: "常用步骤、SOP 与操作惯例" },
-  { key: "procedure", label: "程序性规则", desc: "高频复用的确定性执行规程" },
+  { key: "procedure", label: "常驻原则", desc: "长期固定生效的工作原则与步骤" },
   { key: "commitment", label: "承诺", desc: "约定、待办与带期限的事项" },
   { key: "person", label: "人物", desc: "联系人、角色与协作关系" },
   { key: "episode_note", label: "情景要点", desc: "单次讨论或调研的浓缩要点" },
@@ -131,7 +131,7 @@ function _maNormalizeArtifact(raw, artifactType) {
     id: String(raw.id || ""),
     artifact_type: type,
     kind,
-    kind_label: String(raw.kind_label || (ATLAS_KIND_MAP[kind] && ATLAS_KIND_MAP[kind].label) || kind),
+    kind_label: String((ATLAS_KIND_MAP[kind] && ATLAS_KIND_MAP[kind].label) || raw.kind_label || kind),
     title: String(isDec ? (raw.topic || raw.title || "决策记录") : (raw.title || "记忆条目")),
     body: String(isDec ? (raw.statement || raw.body || "") : (raw.body || "")),
     project: cleanProj,
@@ -977,7 +977,7 @@ function _maNormalizeSharedArtifacts(provData) {
       id: String(it.id || it.target_id || ""),
       artifact_type: type,
       kind,
-      kind_label: String(it.kind_label || (ATLAS_KIND_MAP[kind] && ATLAS_KIND_MAP[kind].label) || kind),
+      kind_label: String((ATLAS_KIND_MAP[kind] && ATLAS_KIND_MAP[kind].label) || it.kind_label || kind),
       title: String(it.title || it.topic || "关联记忆"),
       project: String(it.project || ""),
       privacy_tier: String(it.privacy_tier || "shareable"),
@@ -1332,7 +1332,7 @@ function _maRenderReverseRawDrawer(rawId) {
               ${derived.map((d) => {
                 const dk = (d.artifact_type === "decision" || d.target_kind === "decision" || d.kind === "decision") ? "decision" : "memory";
                 const kName = dk === "decision" ? "decision" : String(d.kind || "fact");
-                const kLbl = String(d.kind_label || (ATLAS_KIND_MAP[kName] && ATLAS_KIND_MAP[kName].label) || kName);
+                const kLbl = String((ATLAS_KIND_MAP[kName] && ATLAS_KIND_MAP[kName].label) || d.kind_label || kName);
                 return `
                   <button type="button" class="ma-related-row" data-ma-action="select-item" data-kind="${esc(dk)}" data-id="${esc(d.id || d.target_id || "")}">
                     <span class="ma-kind-pill"><span class="ma-kind-ic">${_maKindIconSvg(kName)}</span><span>${esc(kLbl)}</span></span>
@@ -1559,7 +1559,7 @@ function _maRenderArtifactDrawer(cur) {
           </span>
           <span class="ma-detail-title">${esc(cur.title)}</span>
           ${isVerified ? `<span class="chip ok">✓ 本人核验</span>` : ""}
-          ${cur.procedural ? `<span class="chip accent">程序性规则</span>` : ""}
+          ${cur.procedural ? `<span class="chip accent">常驻记忆</span>` : ""}
           ${cur.needs_review ? `<span class="chip amber">⚠ 待复核</span>` : ""}
           ${cur.status === "superseded" ? `<span class="ma-pill-neutral">已被新版取代</span>` : ""}
         </div>
