@@ -14,7 +14,10 @@ Supported export archives:
 - ChatGPT (`conversations.json`)
 - Claude.ai Web (`conversations.json`)
 - Gemini CLI / Export JSON
-- Generic `transcript` JSON
+- Harbor ATIF (`ATIF-v1.x` trajectory JSON)
+- OpenCode JSON export (`opencode export`)
+- ACP (`session/update` JSON / JSONL transcripts)
+- Generic `transcript` JSON (with auto-sniffing)
 """
 
 from __future__ import annotations
@@ -29,12 +32,342 @@ from pathlib import Path
 from typing import Any
 
 from context_hub.models import RawEventIn
+from context_hub.privacy import SECRET_PATTERNS
 from context_hub.project_resolver import normalize_project_slug, project_from_path
 
 from ..runtime import default_device_id, open_maybe_zstd, open_readonly_sqlite
 
 _ABS_PATH_RE = re.compile(r"(/(?:Users|home|workspace|Volumes)/[^\s\"'`<>|()]+)")
 _ANTIGRAVITY_SENDER_RE = re.compile(r"\bsender=([A-Za-z0-9_-]{8,128})\b")
+
+# ----------------------------------------------------------------------
+# Compact Secret-Redacted Tool Call / Result Extraction Helpers (REC-183)
+# ----------------------------------------------------------------------
+_EXTRA_TOOL_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "private_key_block",
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+    ),
+    ("slack_token", re.compile(r"\bxox[bpas]-[A-Za-z0-9-]{10,}\b")),
+    ("google_api_key", re.compile(r"\bAIzaSy[A-Za-z0-9_-]{20,}\b")),
+    ("linear_api_key", re.compile(r"\blin_api_[A-Za-z0-9_-]{16,}\b")),
+    ("bce_key", re.compile(r"\bbce-v3/[A-Za-z0-9/_-]{12,}")),
+    ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE)),
+)
+_TOOL_KV_SECRET_RE = re.compile(
+    r"((?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|password|passwd|private[_-]?token)"
+    r"\s*[=:]\s*['\"]?)([A-Za-z0-9._~+/=-]{8,})(['\"]?)",
+    re.IGNORECASE,
+)
+_TOOL_ERROR_LINE_RE = re.compile(
+    r"(?:"
+    r"\b(?:FAIL(?:ED|URE)?|ERROR|EXCEPTION|TRACEBACK|ASSERTIONERROR|PANIC|FATAL|"
+    r"SYNTAXERROR|TYPEERROR|VALUEERROR|KEYERROR|IMPORTERROR|MODULENOTFOUNDERROR|"
+    r"EXIT\s+CODE\s*[1-9]\d*|DENIED|REFUSED|TIMED?\s*OUT|MISSING\b)"
+    r"|^\s*E\s+"
+    r")",
+    re.IGNORECASE,
+)
+_TOOL_PRIMARY_ARG_KEYS: tuple[str, ...] = (
+    "command",
+    "cmd",
+    "file_path",
+    "path",
+    "target_file",
+    "Path",
+    "CommandLine",
+    "Directory",
+    "pattern",
+    "query",
+    "url",
+    "script",
+    "code",
+    "input",
+    "prompt",
+    "description",
+    "workdir",
+)
+_TOOL_CALL_ID_CACHE_MAX = 500
+_TOOL_OUTPUT_MAX_CHARS = 1200
+_TOOL_ARG_MAX_CHARS = 320
+
+
+def _redact_tool_secrets(text: str) -> str:
+    """Redact credentials, API tokens, and password assignments from tool inputs/outputs."""
+    if not text:
+        return ""
+    out = text
+    for tag, pat in _EXTRA_TOOL_SECRET_PATTERNS:
+        out = pat.sub(f"[REDACTED:{tag}]", out)
+    for tag, pat in SECRET_PATTERNS:
+        out = pat.sub(f"[REDACTED:{tag}]", out)
+    out = _TOOL_KV_SECRET_RE.sub(r"\1[REDACTED:secret]\3", out)
+    return out
+
+
+def _flatten_tool_value_text(value: Any) -> str:
+    """Convert heterogeneous tool output payloads (str, list of blocks, dict) to plain text."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                if item.strip():
+                    parts.append(item)
+            elif isinstance(item, dict):
+                txt = (
+                    item.get("text")
+                    or item.get("output")
+                    or item.get("content")
+                    or item.get("message")
+                )
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt)
+                elif isinstance(txt, (list, dict)):
+                    nested = _flatten_tool_value_text(txt)
+                    if nested.strip():
+                        parts.append(nested)
+        return "\n".join(parts)
+    if isinstance(value, dict):
+        # Prefer explicit output/stdout/stderr/error/text fields over raw JSON dumps
+        pieces: list[str] = []
+        for k in ("error", "stderr", "output", "stdout", "text", "content", "message", "result"):
+            v = value.get(k)
+            if v is not None:
+                flat = _flatten_tool_value_text(v).strip()
+                if flat:
+                    pieces.append(flat)
+        if pieces:
+            return "\n".join(pieces)
+        try:
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            return str(value)
+    return str(value)
+
+
+def _extract_exit_code_and_output(raw_output: Any) -> tuple[str, int | None, bool]:
+    """Extract plain output text, optional integer exit code, and MCP-echo flag from raw tool output."""
+    exit_code: int | None = None
+    parsed: Any = raw_output
+    if isinstance(raw_output, str):
+        s = raw_output.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except ValueError:
+                parsed = raw_output
+    if isinstance(parsed, dict):
+        if _is_echoed_mcp_payload(parsed):
+            return "", None, True
+        meta = parsed.get("metadata") if isinstance(parsed.get("metadata"), dict) else {}
+        for cand in (
+            parsed.get("exit_code"),
+            parsed.get("exitCode"),
+            parsed.get("returncode"),
+            meta.get("exit_code"),
+            meta.get("exitCode"),
+            meta.get("exit"),
+        ):
+            if isinstance(cand, int) and not isinstance(cand, bool):
+                exit_code = cand
+                break
+    text = _flatten_tool_value_text(parsed)
+    return text, exit_code, False
+
+
+def _compact_tool_output(raw_text: str, *, max_chars: int = _TOOL_OUTPUT_MAX_CHARS) -> str:
+    """Redact secrets and compact long tool outputs while prioritizing failure/error lines."""
+    if not raw_text:
+        return ""
+    redacted = _redact_tool_secrets(raw_text).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not redacted:
+        return ""
+    if len(redacted) <= max_chars:
+        return redacted
+
+    lines = [ln.rstrip() for ln in redacted.splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return redacted[: max_chars - 14].rstrip() + " ...[truncated]"
+
+    head_budget = max(160, max_chars // 5)
+    err_budget = max(320, int(max_chars * 0.55))
+    tail_budget = max(140, max_chars // 5)
+
+    head_lines: list[str] = []
+    head_len = 0
+    used_indices: set[int] = set()
+    for i, ln in enumerate(lines[:3]):
+        piece = ln[:220]
+        if head_len + len(piece) + 1 > head_budget and head_lines:
+            break
+        head_lines.append(piece)
+        head_len += len(piece) + 1
+        used_indices.add(i)
+
+    err_lines: list[str] = []
+    err_len = 0
+    for i, ln in enumerate(lines):
+        if i in used_indices:
+            continue
+        if _TOOL_ERROR_LINE_RE.search(ln):
+            piece = ln[:260]
+            if err_len + len(piece) + 1 > err_budget:
+                break
+            err_lines.append(piece)
+            err_len += len(piece) + 1
+            used_indices.add(i)
+
+    tail_lines: list[str] = []
+    tail_len = 0
+    for i in range(len(lines) - 1, max(-1, len(lines) - 4), -1):
+        if i in used_indices:
+            continue
+        piece = lines[i][:220]
+        if tail_len + len(piece) + 1 > tail_budget and tail_lines:
+            break
+        tail_lines.append(piece)
+        tail_len += len(piece) + 1
+        used_indices.add(i)
+    tail_lines.reverse()
+
+    sections: list[str] = []
+    if head_lines:
+        sections.append("\n".join(head_lines))
+    if err_lines:
+        sections.append("\n".join(err_lines))
+    if tail_lines:
+        sections.append("\n".join(tail_lines))
+
+    joined = "\n... [truncated] ...\n".join(sections)
+    if len(joined) > max_chars:
+        joined = joined[: max_chars - 14].rstrip() + " ...[truncated]"
+    return joined
+
+
+def _extract_tool_primary_args(raw_args: Any, *, max_chars: int = _TOOL_ARG_MAX_CHARS) -> str:
+    """Extract a compact, secret-redacted argument preview from tool_use / function_call args."""
+    if raw_args is None:
+        return ""
+    parsed: Any = raw_args
+    if isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            return ""
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+            except ValueError:
+                parsed = s
+        else:
+            parsed = s
+
+    if isinstance(parsed, dict):
+        parts: list[str] = []
+        seen_keys: set[str] = set()
+        for key in _TOOL_PRIMARY_ARG_KEYS:
+            if key not in parsed:
+                continue
+            val = parsed[key]
+            if val is None or val == "":
+                continue
+            seen_keys.add(key)
+            if isinstance(val, list):
+                rendered = " ".join(str(x) for x in val if x is not None).strip()
+            elif isinstance(val, dict):
+                rendered = json.dumps(val, ensure_ascii=False, separators=(",", ":"))
+            else:
+                rendered = str(val).strip()
+            if not rendered:
+                continue
+            rendered = " ".join(_redact_tool_secrets(rendered).split())
+            if len(rendered) > 180:
+                rendered = rendered[:177] + "..."
+            parts.append(f"{key}={rendered}")
+            if len(", ".join(parts)) >= max_chars:
+                break
+        if not parts:
+            for key, val in parsed.items():
+                if key in seen_keys or val is None or val == "":
+                    continue
+                rendered = " ".join(_redact_tool_secrets(str(val)).split())
+                if len(rendered) > 120:
+                    rendered = rendered[:117] + "..."
+                parts.append(f"{key}={rendered}")
+                if len(parts) >= 3 or len(", ".join(parts)) >= max_chars:
+                    break
+        summary = ", ".join(parts)
+    else:
+        summary = " ".join(_redact_tool_secrets(str(parsed)).split())
+
+    if len(summary) > max_chars:
+        summary = summary[: max_chars - 3].rstrip() + "..."
+    return summary
+
+
+def _format_tool_call_summary(name: str, raw_args: Any) -> str:
+    clean_name = _redact_tool_secrets(str(name or "tool")).strip()[:80] or "tool"
+    arg_preview = _extract_tool_primary_args(raw_args)
+    if arg_preview and ("<" in arg_preview or "{" in arg_preview):
+        arg_preview, _ = sanitize_turn_text("tool", arg_preview)
+    if arg_preview:
+        return f"[tool_call: {clean_name}] {arg_preview}"
+    return f"[tool_call: {clean_name}]"
+
+
+def _format_tool_result_summary(
+    raw_output: Any,
+    *,
+    tool_name: str | None = None,
+    is_error: bool = False,
+    exit_code: int | None = None,
+) -> tuple[str, bool]:
+    text, inferred_exit, was_echo = _extract_exit_code_and_output(raw_output)
+    if was_echo:
+        return "", True
+    eff_exit = exit_code if exit_code is not None else inferred_exit
+    eff_err = bool(is_error) or (eff_exit is not None and eff_exit != 0)
+    was_filtered = False
+    if text:
+        # Strip reflexive memory/MCP echo payloads and runtime envelopes inside tool outputs
+        cleaned_body, was_filtered = sanitize_turn_text("tool", text)
+        if not cleaned_body:
+            if not eff_err:
+                return "", was_filtered
+            compact = ""
+        else:
+            compact = _compact_tool_output(cleaned_body)
+    else:
+        compact = ""
+    if not compact and not eff_err:
+        return "", was_filtered
+
+    clean_tname = _redact_tool_secrets(tool_name).strip()[:80] if tool_name else ""
+    label = f"tool_result: {clean_tname}" if clean_tname else "tool_result"
+    status_parts: list[str] = []
+    if eff_err:
+        status_parts.append("error")
+    if eff_exit is not None:
+        status_parts.append(f"exit={eff_exit}")
+    suffix = f" ({', '.join(status_parts)})" if status_parts else ""
+    header = f"[{label}{suffix}]"
+    return (f"{header}\n{compact}" if compact else header), was_filtered
+
+
+def _slugify_provider(raw: Any, default: str = "atif") -> str:
+    if not isinstance(raw, str):
+        return default
+    slug = re.sub(r"[^a-z0-9_-]+", "-", raw.strip().lower()).strip("-_")
+    if not slug or not slug[0].isalpha():
+        return default
+    return slug[:48]
 
 # ----------------------------------------------------------------------
 # Reflexive Session Memory Defenses (No-Echo / Anti-Loop) & Signal Hints
@@ -429,7 +762,7 @@ def sanitize_turn_text(role: str, text: str) -> tuple[str, bool]:
             if cnt:
                 filtered = True
                 buf = new_buf
-        if role == "user":
+        if role in ("user", "tool"):
             for pat in _USER_ENVELOPE_PAIRED_TAG_RES:
                 new_buf, cnt = pat.subn("\n", buf)
                 if cnt:
@@ -448,7 +781,7 @@ def sanitize_turn_text(role: str, text: str) -> tuple[str, bool]:
     # Unwrap Antigravity `<USER_REQUEST>...</USER_REQUEST>` cleanly, and also strip
     # orphan/unclosed `<USER_REQUEST>` or `</USER_REQUEST>` envelope tags (e.g. from
     # truncated transcripts) without touching mid-sentence prose mentions.
-    if role == "user" and "user_request" in cur.lower():
+    if role in ("user", "tool") and "user_request" in cur.lower():
         matches = list(_USER_REQUEST_RE.finditer(cur))
         if matches:
             outside = _USER_REQUEST_RE.sub("", cur).strip()
@@ -933,7 +1266,7 @@ def _codex_turn_id(
     sid = safe_id(explicit_id)
     if sid:
         return sid
-    role_tag = "u" if role == "user" else "a"
+    role_tag = {"user": "u", "assistant": "a", "tool": "t"}.get(role, "a")
     ts_part = str(ts_ms) if ts_ms is not None else "notime"
     return f"turn-{role_tag}-{ts_part}-{text_hash}"
 
@@ -970,13 +1303,23 @@ def parse_codex_file(
         for k, v in (resume_state.get("seen_turns") or {}).items()
         if isinstance(v, (int, float))
     }
+    tool_calls_by_id: dict[str, str] = {
+        str(k): str(v)
+        for k, v in (resume_state.get("tool_calls_by_id") or {}).items()
+        if isinstance(k, str) and isinstance(v, str)
+    }
+    saw_tool_call = bool(resume_state.get("saw_tool_call"))
+    raw_last_ts = resume_state.get("last_ts_ms")
+    last_ts_ms: int | None = int(raw_last_ts) if isinstance(raw_last_ts, int) else None
 
     native: dict[str, tuple[str, str, str, int | None, int, bool, str]] = {}
     legacy: list[tuple[str, str, str, int | None, int, bool, str]] = []
     messages: list[tuple[str, str, str, int | None, int, bool, str]] = []
+    tool_events: list[tuple[str, str, str, int | None, int, bool, str, dict[str, Any]]] = []
 
     def _consume_line(raw_line: bytes, number: int) -> None:
         nonlocal session, origin, cwd, model, parent_session_id, is_subagent, own
+        nonlocal saw_tool_call, last_ts_ms
         if not raw_line.strip():
             return
         try:
@@ -988,7 +1331,13 @@ def parse_codex_file(
         tag, p = obj.get("type"), obj.get("payload")
         if not isinstance(p, dict):
             return
+        rec_ts = parse_timestamp_ms(obj.get("timestamp"))
+        if rec_ts is not None:
+            last_ts_ms = rec_ts
         if tag == "session_meta":
+            meta_ts = parse_timestamp_ms(p.get("timestamp"))
+            if rec_ts is None and meta_ts is not None:
+                last_ts_ms = meta_ts
             ids = (p.get("id"), p.get("session_id"))
             session = session or next((i for i in ids if isinstance(i, str) and i), None)
             own = bool(session and session in ids)
@@ -1072,6 +1421,57 @@ def parse_codex_file(
                 text_hash = _normalize_codex_turn_hash(cleaned)
                 idx = _codex_turn_id(p.get("id"), role=role, ts_ms=ts_ms, text_hash=text_hash)
                 messages.append((idx, role, cleaned, ts_ms, number, filtered, text_hash))
+        elif own and tag == "response_item" and p.get("type") in ("function_call", "custom_tool_call"):
+            name = str(p.get("name") or "").strip()
+            call_id = safe_id(p.get("call_id"))
+            raw_args = p.get("arguments") if p.get("type") == "function_call" else p.get("input")
+            if not name and raw_args is None:
+                return
+            saw_tool_call = True
+            if call_id and name:
+                tool_calls_by_id.pop(call_id, None)
+                tool_calls_by_id[call_id] = name
+            summary = _format_tool_call_summary(name or "tool", raw_args)
+            if summary:
+                ts_ms = rec_ts if rec_ts is not None else last_ts_ms
+                text_hash = _normalize_codex_turn_hash(summary)
+                explicit = safe_id(p.get("id")) or (f"call-{call_id}" if call_id else None)
+                idx = _codex_turn_id(explicit, role="assistant", ts_ms=ts_ms, text_hash=text_hash)
+                extra_ctx: dict[str, Any] = {"has_tool_calls": True}
+                if name:
+                    extra_ctx["tool_name"] = name
+                    extra_ctx["tool_names"] = [name]
+                if call_id:
+                    extra_ctx["call_id"] = call_id
+                tool_events.append((idx, "assistant", summary, ts_ms, number, False, text_hash, extra_ctx))
+        elif own and tag == "response_item" and p.get("type") in ("function_call_output", "custom_tool_call_output"):
+            call_id = safe_id(p.get("call_id"))
+            # Ignore orphan synthetic padding records that have no call_id, no timestamp,
+            # and no preceding tool call in this session.
+            if not call_id and not saw_tool_call and obj.get("timestamp") is None:
+                return
+            tool_name = tool_calls_by_id.get(call_id) if call_id else safe_id(p.get("name"))
+            summary, was_filtered = _format_tool_result_summary(
+                p.get("output"),
+                tool_name=tool_name,
+                is_error=bool(p.get("is_error")),
+            )
+            if summary:
+                ts_ms = rec_ts if rec_ts is not None else last_ts_ms
+                text_hash = _normalize_codex_turn_hash(summary)
+                raw_id = safe_id(p.get("id"))
+                explicit = (
+                    (f"out-{raw_id}" if raw_id and raw_id == call_id else raw_id)
+                    or (f"out-{call_id}" if call_id else None)
+                )
+                idx = _codex_turn_id(explicit, role="tool", ts_ms=ts_ms, text_hash=text_hash)
+                extra_ctx = {"has_tool_results": True}
+                if tool_name:
+                    extra_ctx["tool_name"] = tool_name
+                    extra_ctx["tool_names"] = [tool_name]
+                if call_id:
+                    extra_ctx["call_id"] = call_id
+                tool_events.append((idx, "tool", summary, ts_ms, number, was_filtered, text_hash, extra_ctx))
 
     cursor_offset = 0
     if is_compressed:
@@ -1125,10 +1525,15 @@ def parse_codex_file(
                 chosen = []
             selected_turns.extend(chosen)
 
-        selected_turns.sort(key=lambda t: (t[3] if t[3] is not None else 0, t[4], t[0]))
+        combined_turns: list[
+            tuple[str, str, str, int | None, int, bool, str, dict[str, Any] | None]
+        ] = [(*t, None) for t in selected_turns]
+        combined_turns.extend(tool_events)
+        combined_turns.sort(key=lambda t: (t[3] if t[3] is not None else 0, t[4], t[0]))
 
-        for idx, role, text, ts_ms, src_line_no, filtered, text_hash in selected_turns:
-            dedup_key = f"{role}:{text_hash}"
+        for idx, role, text, ts_ms, src_line_no, filtered, text_hash, extra_ctx in combined_turns:
+            cid = extra_ctx.get("call_id") if extra_ctx else None
+            dedup_key = f"{role}:{cid}:{text_hash}" if cid else f"{role}:{text_hash}"
             prev_ts = seen_turns.get(dedup_key)
             if prev_ts is not None and (
                 (ts_ms is None and prev_ts == -1)
@@ -1138,6 +1543,8 @@ def parse_codex_file(
             seen_turns.pop(dedup_key, None)
             seen_turns[dedup_key] = ts_ms if ts_ms is not None else -1
 
+            ev_origin = "subagent" if is_subagent else ("tool" if role == "tool" else origin)
+            ev_hints: list[str] | None = [] if extra_ctx is not None else None
             ev = make_chat_event(
                 provider="codex",
                 session_id=session,
@@ -1147,22 +1554,29 @@ def parse_codex_file(
                 timestamp_ms=ts_ms,
                 project=project,
                 cwd=cwd,
-                origin=origin,
+                origin=ev_origin,
                 parent_session_id=parent_session_id,
                 is_subagent=is_subagent,
                 reflexive_filtered=filtered,
+                signal_hints=ev_hints,
                 locator=f"codex://{path.name}#{idx}",
                 order=src_line_no,
                 turn_index=base_turn_index + len(events),
             )
             if model:
                 ev.context["model"] = model
+            if extra_ctx:
+                ev.context.update(extra_ctx)
             events.append(ev)
 
     if len(seen_turns) > _CODEX_MAX_SEEN_TURNS:
         trim_count = len(seen_turns) - _CODEX_MAX_SEEN_TURNS
         for old_key in list(seen_turns.keys())[:trim_count]:
             seen_turns.pop(old_key, None)
+    if len(tool_calls_by_id) > _TOOL_CALL_ID_CACHE_MAX:
+        trim_count = len(tool_calls_by_id) - _TOOL_CALL_ID_CACHE_MAX
+        for old_cid in list(tool_calls_by_id.keys())[:trim_count]:
+            tool_calls_by_id.pop(old_cid, None)
 
     if state_out is not None:
         state_out.clear()
@@ -1181,6 +1595,9 @@ def parse_codex_file(
                 "turn_index": base_turn_index + len(events),
                 "wire_modes": wire_modes,
                 "seen_turns": seen_turns,
+                "tool_calls_by_id": tool_calls_by_id,
+                "saw_tool_call": saw_tool_call,
+                "last_ts_ms": last_ts_ms,
             }
         )
     return events
@@ -1198,6 +1615,13 @@ def parse_claude_code_records(
 ) -> tuple[list[RawEventIn], dict[str, Any]]:
     meta = dict(state or {})
     turn_index = int(meta.get("turn_index") or 0)
+    tool_names_by_id: dict[str, str] = {
+        str(k): str(v)
+        for k, v in (meta.get("tool_names_by_id") or {}).items()
+        if isinstance(k, str) and isinstance(v, str)
+    }
+    raw_last_ts = meta.get("last_ts_ms")
+    last_ts_ms: int | None = int(raw_last_ts) if isinstance(raw_last_ts, int) else None
     in_subagents_dir = "subagents" in path.parts
     events: list[RawEventIn] = []
     for line_no, obj in records:
@@ -1205,17 +1629,67 @@ def parse_claude_code_records(
         msg = obj.get("message")
         if role not in ("user", "assistant") or not isinstance(msg, dict) or msg.get("role") != role:
             continue
-        if (
-            obj.get("isMeta")
-            or obj.get("isCompactSummary")
-            or "toolUseResult" in obj
-            or "sourceToolAssistantUUID" in obj
-        ):
+        if obj.get("isMeta") or obj.get("isCompactSummary"):
             continue
-        text = extract_text_blocks(msg.get("content"), ("text",))
-        cleaned, reflexive_filtered = sanitize_turn_text(role, text)
-        if not cleaned:
+
+        raw_content = msg.get("content")
+        text = extract_text_blocks(raw_content, ("text",))
+        cleaned_text, reflexive_filtered = sanitize_turn_text(role, text) if text else ("", False)
+
+        tool_summaries: list[str] = []
+        tool_names: list[str] = []
+        has_tool_calls = False
+        has_tool_results = False
+
+        if isinstance(raw_content, list):
+            for item in raw_content:
+                if not isinstance(item, dict):
+                    continue
+                btype = item.get("type")
+                if btype == "tool_use":
+                    name = str(item.get("name") or "").strip()
+                    tid = safe_id(item.get("id"))
+                    if tid and name:
+                        tool_names_by_id.pop(tid, None)
+                        tool_names_by_id[tid] = name
+                    summary = _format_tool_call_summary(name or "tool", item.get("input"))
+                    if summary:
+                        tool_summaries.append(summary)
+                        has_tool_calls = True
+                        if name and name not in tool_names:
+                            tool_names.append(name)
+                elif btype == "tool_result":
+                    tid = safe_id(item.get("tool_use_id"))
+                    tname = tool_names_by_id.get(tid) if tid else None
+                    block_content = item.get("content")
+                    if (
+                        block_content is None
+                        or block_content == ""
+                        or block_content == []
+                    ) and obj.get("toolUseResult") is not None:
+                        block_content = obj.get("toolUseResult")
+                    summary, res_filtered = _format_tool_result_summary(
+                        block_content,
+                        tool_name=tname,
+                        is_error=bool(item.get("is_error")),
+                    )
+                    if res_filtered:
+                        reflexive_filtered = True
+                    if summary:
+                        tool_summaries.append(summary)
+                        has_tool_results = True
+                        if tname and tname not in tool_names:
+                            tool_names.append(tname)
+
+        parts: list[str] = []
+        if cleaned_text:
+            parts.append(cleaned_text)
+        if tool_summaries:
+            parts.extend(tool_summaries)
+        final_text = "\n\n".join(parts).strip()
+        if not final_text:
             continue
+
         raw_session = safe_id(obj.get("sessionId") or obj.get("session_id")) or path.stem
         agent_id = safe_id(obj.get("agentId"))
         session = f"{raw_session}/{agent_id}" if agent_id else raw_session
@@ -1225,28 +1699,59 @@ def parse_claude_code_records(
         cwd = obj.get("cwd") if isinstance(obj.get("cwd"), str) else meta.get("cwd")
         if cwd:
             meta["cwd"] = cwd
-        events.append(
-            make_chat_event(
-                provider="claude",
-                session_id=session,
-                message_id=mid,
-                role=role,
-                text=cleaned,
-                timestamp_ms=parse_timestamp_ms(obj.get("timestamp")),
-                project=project,
-                cwd=cwd,
-                origin="subagent" if is_subagent else "user",
-                parent_message_id=safe_id(obj.get("parentUuid")),
-                parent_session_id=parent_session_id,
-                is_subagent=is_subagent,
-                reflexive_filtered=reflexive_filtered,
-                locator=f"claude://{session}#{mid}",
-                order=line_no,
-                turn_index=turn_index,
-            )
+
+        rec_ts = parse_timestamp_ms(obj.get("timestamp"))
+        if rec_ts is not None:
+            last_ts_ms = rec_ts
+        ev_ts = rec_ts if rec_ts is not None else (last_ts_ms if (has_tool_calls or has_tool_results) else None)
+
+        pure_tool_result = role == "user" and not cleaned_text and has_tool_results
+        effective_role = "tool" if pure_tool_result else role
+        effective_origin = (
+            "subagent" if is_subagent else ("tool" if pure_tool_result else "user")
         )
+        if tool_summaries:
+            ev_hints: list[str] | None = (
+                extract_signal_hints(effective_role, cleaned_text) if cleaned_text else []
+            )
+        else:
+            ev_hints = None
+
+        ev = make_chat_event(
+            provider="claude",
+            session_id=session,
+            message_id=mid,
+            role=effective_role,
+            text=final_text,
+            timestamp_ms=ev_ts,
+            project=project,
+            cwd=cwd,
+            origin=effective_origin,
+            parent_message_id=safe_id(obj.get("parentUuid")),
+            parent_session_id=parent_session_id,
+            is_subagent=is_subagent,
+            reflexive_filtered=reflexive_filtered,
+            signal_hints=ev_hints,
+            locator=f"claude://{session}#{mid}",
+            order=line_no,
+            turn_index=turn_index,
+        )
+        if has_tool_calls:
+            ev.context["has_tool_calls"] = True
+        if has_tool_results:
+            ev.context["has_tool_results"] = True
+        if tool_names:
+            ev.context["tool_names"] = tool_names
+        events.append(ev)
         turn_index += 1
+
+    if len(tool_names_by_id) > _TOOL_CALL_ID_CACHE_MAX:
+        trim_count = len(tool_names_by_id) - _TOOL_CALL_ID_CACHE_MAX
+        for old_tid in list(tool_names_by_id.keys())[:trim_count]:
+            tool_names_by_id.pop(old_tid, None)
     meta["turn_index"] = turn_index
+    meta["tool_names_by_id"] = tool_names_by_id
+    meta["last_ts_ms"] = last_ts_ms
     return events, meta
 
 
@@ -1809,7 +2314,830 @@ def parse_gemini_session_file(
     return new_events, all_source_ids
 
 
-def parse_generic_transcript(data: dict[str, Any], *, project: str | None = None) -> list[RawEventIn]:
+def _load_json_or_jsonl(path: Path) -> Any:
+    """Load either a JSON document or a JSONL stream (supports optional zstd compression)."""
+    with open_maybe_zstd(path) as fh:
+        raw_bytes = fh.read()
+    text = raw_bytes.decode("utf-8") if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes)
+    stripped = text.strip()
+    if not stripped:
+        return []
+    try:
+        return json.loads(stripped)
+    except ValueError:
+        items: list[Any] = []
+        for line in stripped.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            items.append(json.loads(s))
+        return items
+
+
+def _is_atif_payload(data: Any) -> bool:
+    sample = data[0] if isinstance(data, list) and data else data
+    if not isinstance(sample, dict):
+        return False
+    sv = sample.get("schema_version")
+    return (
+        isinstance(sv, str)
+        and sv.upper().startswith("ATIF-V1")
+        and isinstance(sample.get("steps"), list)
+    )
+
+
+def _is_opencode_json_payload(data: Any) -> bool:
+    sample = data[0] if isinstance(data, list) and data else data
+    if not isinstance(sample, dict):
+        return False
+    info = sample.get("info")
+    msgs = sample.get("messages")
+    if not isinstance(info, dict) or not isinstance(msgs, list):
+        return False
+    if not safe_id(info.get("id")):
+        return False
+    if not msgs:
+        return True
+    first = msgs[0]
+    return isinstance(first, dict) and ("parts" in first or isinstance(first.get("info"), dict))
+
+
+def _is_acp_payload(data: Any) -> bool:
+    if isinstance(data, dict):
+        if str(data.get("protocol") or "").strip().lower() == "acp":
+            return True
+        if data.get("method") == "session/update" and isinstance(data.get("params"), dict):
+            return True
+        if "sessionUpdate" in data:
+            return True
+        items = data.get("updates") if isinstance(data.get("updates"), list) else data.get("events")
+        if isinstance(items, list) and items:
+            first = items[0]
+            if isinstance(first, dict) and (
+                "sessionUpdate" in first
+                or first.get("method") == "session/update"
+                or (isinstance(first.get("update"), dict) and "sessionUpdate" in first["update"])
+            ):
+                return True
+        return False
+    if isinstance(data, list) and data:
+        first = data[0]
+        return isinstance(first, dict) and (
+            "sessionUpdate" in first
+            or first.get("method") == "session/update"
+            or (isinstance(first.get("update"), dict) and "sessionUpdate" in first["update"])
+        )
+    return False
+
+
+def parse_atif_trajectory(data: Any, *, project: str | None = None) -> list[RawEventIn]:
+    """Parse Harbor ATIF (`ATIF-v1.x`) agent trajectory JSON into `RawEventIn` records."""
+    docs = data if isinstance(data, list) else [data]
+    events: list[RawEventIn] = []
+
+    for doc in docs:
+        if not isinstance(doc, dict):
+            continue
+        schema_version = str(doc.get("schema_version") or "").strip()
+        if not schema_version.upper().startswith("ATIF-V1"):
+            continue
+        sid = safe_id(doc.get("session_id"))
+        if not sid:
+            continue
+
+        agent = doc.get("agent") if isinstance(doc.get("agent"), dict) else {}
+        extra = doc.get("extra") if isinstance(doc.get("extra"), dict) else {}
+        provider = _slugify_provider(agent.get("name"), default="atif")
+        agent_model = str(agent.get("model_name") or "").strip() or None
+        agent_version = str(agent.get("version") or "").strip() or None
+        cwd_raw = doc.get("cwd") or extra.get("cwd")
+        cwd = cwd_raw if isinstance(cwd_raw, str) and cwd_raw.strip() else None
+        resolved_project = (
+            project
+            or (doc.get("project") if isinstance(doc.get("project"), str) else None)
+            or (extra.get("project") if isinstance(extra.get("project"), str) else None)
+        )
+        parent_session_id = safe_id(doc.get("parent_session_id") or extra.get("parent_session_id"))
+        is_subagent = bool(parent_session_id or doc.get("is_subagent") or extra.get("is_subagent"))
+
+        tool_names_by_id: dict[str, str] = {}
+        last_ts_ms: int | None = None
+        turn_idx = 0
+
+        for step_idx, step in enumerate(doc.get("steps") or []):
+            if not isinstance(step, dict):
+                continue
+            src = str(step.get("source") or "").strip().lower()
+            if src == "system":
+                continue
+            role = {
+                "user": "user",
+                "human": "user",
+                "agent": "assistant",
+                "assistant": "assistant",
+                "model": "assistant",
+                "tool": "tool",
+            }.get(src)
+            if not role:
+                continue
+
+            step_id = step.get("step_id")
+            step_key = str(step_id) if step_id is not None else str(step_idx + 1)
+            step_mid = f"step-{step_key}"
+
+            rec_ts = parse_timestamp_ms(step.get("timestamp"))
+            if rec_ts is not None:
+                last_ts_ms = rec_ts
+            step_ts = rec_ts if rec_ts is not None else last_ts_ms
+            step_model = str(step.get("model_name") or "").strip() or agent_model
+
+            raw_msg = extract_text_blocks(step.get("message"), ("text", ""))
+            cleaned_msg, reflexive_filtered = (
+                sanitize_turn_text(role, raw_msg) if raw_msg else ("", False)
+            )
+
+            call_summaries: list[str] = []
+            call_tool_names: list[str] = []
+            for tc in step.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn_name = str(tc.get("function_name") or tc.get("name") or "").strip()
+                cid = safe_id(tc.get("tool_call_id") or tc.get("id"))
+                raw_args = tc.get("arguments") if "arguments" in tc else tc.get("input")
+                if cid and fn_name:
+                    tool_names_by_id[cid] = fn_name
+                summary = _format_tool_call_summary(fn_name or "tool", raw_args)
+                if summary:
+                    call_summaries.append(summary)
+                    if fn_name and fn_name not in call_tool_names:
+                        call_tool_names.append(fn_name)
+
+            parts: list[str] = []
+            if cleaned_msg:
+                parts.append(cleaned_msg)
+            if call_summaries:
+                parts.extend(call_summaries)
+            step_text = "\n\n".join(parts).strip()
+
+            emitted_step_mid: str | None = None
+            if step_text:
+                ev_hints: list[str] | None = (
+                    (extract_signal_hints(role, cleaned_msg) if cleaned_msg else [])
+                    if call_summaries
+                    else None
+                )
+                ev = make_chat_event(
+                    provider=provider,
+                    session_id=sid,
+                    message_id=step_mid,
+                    role=role,
+                    text=step_text,
+                    timestamp_ms=step_ts,
+                    project=resolved_project,
+                    cwd=cwd,
+                    origin="subagent" if is_subagent else ("tool" if role == "tool" else "user"),
+                    parent_session_id=parent_session_id,
+                    is_subagent=is_subagent,
+                    reflexive_filtered=reflexive_filtered,
+                    signal_hints=ev_hints,
+                    locator=f"atif://{sid}#{step_mid}",
+                    order=step_idx,
+                    turn_index=turn_idx,
+                )
+                ev.context["trajectory_format"] = "atif"
+                ev.context["schema_version"] = schema_version
+                if step_id is not None:
+                    ev.context["step_id"] = step_id
+                if step_model:
+                    ev.context["model"] = step_model
+                if agent_version:
+                    ev.context["agent_version"] = agent_version
+                if call_summaries:
+                    ev.context["has_tool_calls"] = True
+                if call_tool_names:
+                    ev.context["tool_names"] = call_tool_names
+                events.append(ev)
+                emitted_step_mid = step_mid
+                turn_idx += 1
+
+            obs = step.get("observation")
+            obs_results: list[Any] = []
+            if isinstance(obs, dict):
+                raw_res = obs.get("results")
+                if isinstance(raw_res, list):
+                    obs_results = raw_res
+                elif obs.get("content") is not None:
+                    obs_results = [obs]
+            elif isinstance(obs, list):
+                obs_results = obs
+            elif isinstance(obs, str) and obs.strip():
+                obs_results = [{"content": obs}]
+
+            for obs_idx, res in enumerate(obs_results):
+                if isinstance(res, dict):
+                    src_cid = safe_id(res.get("source_call_id") or res.get("tool_call_id"))
+                    tname = (
+                        (tool_names_by_id.get(src_cid) if src_cid else None)
+                        or safe_id(res.get("tool_name") or res.get("function_name"))
+                    )
+                    raw_exit = res.get("exit_code")
+                    exit_code = (
+                        raw_exit
+                        if isinstance(raw_exit, int) and not isinstance(raw_exit, bool)
+                        else None
+                    )
+                    res_summary, res_filtered = _format_tool_result_summary(
+                        res.get("content"),
+                        tool_name=tname,
+                        is_error=bool(res.get("is_error")),
+                        exit_code=exit_code,
+                    )
+                else:
+                    src_cid = None
+                    tname = None
+                    res_summary, res_filtered = _format_tool_result_summary(res)
+
+                if not res_summary:
+                    continue
+                obs_mid = f"{step_mid}-obs-{obs_idx}"
+                obs_ev = make_chat_event(
+                    provider=provider,
+                    session_id=sid,
+                    message_id=obs_mid,
+                    role="tool",
+                    text=res_summary,
+                    timestamp_ms=step_ts,
+                    project=resolved_project,
+                    cwd=cwd,
+                    origin="subagent" if is_subagent else "tool",
+                    parent_message_id=emitted_step_mid,
+                    parent_session_id=parent_session_id,
+                    is_subagent=is_subagent,
+                    reflexive_filtered=res_filtered,
+                    signal_hints=[],
+                    locator=f"atif://{sid}#{obs_mid}",
+                    order=step_idx,
+                    turn_index=turn_idx,
+                )
+                obs_ev.context["trajectory_format"] = "atif"
+                obs_ev.context["schema_version"] = schema_version
+                obs_ev.context["has_tool_results"] = True
+                if step_id is not None:
+                    obs_ev.context["step_id"] = step_id
+                if src_cid:
+                    obs_ev.context["call_id"] = src_cid
+                if tname:
+                    obs_ev.context["tool_name"] = tname
+                    obs_ev.context["tool_names"] = [tname]
+                if step_model:
+                    obs_ev.context["model"] = step_model
+                events.append(obs_ev)
+                turn_idx += 1
+
+    return events
+
+
+def parse_opencode_json_export(data: Any, *, project: str | None = None) -> list[RawEventIn]:
+    """Parse OpenCode JSON export (`opencode export`) including text & tool parts."""
+    sessions = data if isinstance(data, list) else [data]
+    events: list[RawEventIn] = []
+
+    for sess in sessions:
+        if not isinstance(sess, dict):
+            continue
+        info = sess.get("info") if isinstance(sess.get("info"), dict) else {}
+        sid = safe_id(info.get("id") or sess.get("session_id") or sess.get("id"))
+        if not sid:
+            continue
+        cwd_raw = info.get("directory") or sess.get("cwd")
+        cwd = cwd_raw if isinstance(cwd_raw, str) and cwd_raw.strip() else None
+        parent_session = safe_id(info.get("parentID") or info.get("parent_id"))
+        is_subagent = bool(parent_session)
+        info_time = info.get("time") if isinstance(info.get("time"), dict) else {}
+        last_ts_ms = parse_timestamp_ms(info_time.get("created") or info.get("created_at"))
+        turn_idx = 0
+
+        for m_idx, msg in enumerate(sess.get("messages") or []):
+            if not isinstance(msg, dict):
+                continue
+            m_info = msg.get("info") if isinstance(msg.get("info"), dict) else msg
+            role = m_info.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            if isinstance(m_info.get("summary"), bool) and m_info.get("summary"):
+                continue
+            mid = safe_id(m_info.get("id")) or f"msg-{m_idx}"
+            m_time = m_info.get("time") if isinstance(m_info.get("time"), dict) else {}
+            rec_ts = parse_timestamp_ms(
+                m_time.get("created") if m_time.get("created") is not None else m_info.get("timestamp")
+            )
+            if rec_ts is not None:
+                last_ts_ms = rec_ts
+            msg_ts = rec_ts if rec_ts is not None else last_ts_ms
+            model_id = str(m_info.get("modelID") or m_info.get("model") or "").strip() or None
+            parent_mid = safe_id(m_info.get("parentID") or m_info.get("parent_id"))
+
+            text_parts: list[str] = []
+            call_summaries: list[str] = []
+            call_tool_names: list[str] = []
+            tool_results: list[tuple[int, str, str | None, str | None, bool]] = []
+
+            raw_parts = msg.get("parts") if isinstance(msg.get("parts"), list) else []
+            if not raw_parts and isinstance(msg.get("text"), str):
+                text_parts.append(msg["text"])
+
+            for p_idx, part in enumerate(raw_parts):
+                if not isinstance(part, dict):
+                    continue
+                if part.get("synthetic") or part.get("ignored"):
+                    continue
+                ptype = str(part.get("type") or "").strip().lower()
+                if ptype == "text":
+                    t = part.get("text")
+                    if isinstance(t, str) and t.strip():
+                        text_parts.append(t)
+                elif ptype in ("tool", "tool-invocation", "tool_use"):
+                    inv = (
+                        part.get("toolInvocation")
+                        if isinstance(part.get("toolInvocation"), dict)
+                        else part
+                    )
+                    state = inv.get("state") if isinstance(inv.get("state"), dict) else {}
+                    tname = str(
+                        inv.get("tool") or inv.get("toolName") or inv.get("name") or ""
+                    ).strip()
+                    cid = safe_id(inv.get("callID") or inv.get("toolCallId") or inv.get("id"))
+                    raw_in = (
+                        state.get("input")
+                        if "input" in state
+                        else (
+                            inv.get("input")
+                            if "input" in inv
+                            else inv.get("args")
+                        )
+                    )
+                    csum = _format_tool_call_summary(tname or "tool", raw_in)
+                    if csum:
+                        call_summaries.append(csum)
+                        if tname and tname not in call_tool_names:
+                            call_tool_names.append(tname)
+
+                    status = str(state.get("status") or inv.get("state") or "").strip().lower()
+                    meta = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+                    raw_exit = (
+                        meta.get("exit_code")
+                        if meta.get("exit_code") is not None
+                        else meta.get("exit")
+                    )
+                    exit_code = (
+                        raw_exit
+                        if isinstance(raw_exit, int) and not isinstance(raw_exit, bool)
+                        else None
+                    )
+                    is_err = (
+                        status in ("error", "failed")
+                        or bool(state.get("error"))
+                        or (exit_code is not None and exit_code != 0)
+                    )
+                    raw_out = (
+                        state.get("error")
+                        if status in ("error", "failed") and state.get("error") is not None
+                        else (
+                            state.get("output")
+                            if "output" in state
+                            else (
+                                inv.get("result")
+                                if "result" in inv
+                                else inv.get("output")
+                            )
+                        )
+                    )
+                    if raw_out is not None or is_err:
+                        rsum, rfilt = _format_tool_result_summary(
+                            raw_out,
+                            tool_name=tname or None,
+                            is_error=is_err,
+                            exit_code=exit_code,
+                        )
+                        if rsum:
+                            tool_results.append((p_idx, rsum, tname or None, cid, rfilt))
+
+            raw_text = "\n".join(text_parts).strip()
+            cleaned_text, reflexive_filtered = (
+                sanitize_turn_text(role, raw_text) if raw_text else ("", False)
+            )
+            combined_parts: list[str] = []
+            if cleaned_text:
+                combined_parts.append(cleaned_text)
+            if call_summaries:
+                combined_parts.extend(call_summaries)
+            final_text = "\n\n".join(combined_parts).strip()
+
+            emitted_mid: str | None = None
+            if final_text:
+                ev_hints: list[str] | None = (
+                    (extract_signal_hints(role, cleaned_text) if cleaned_text else [])
+                    if call_summaries
+                    else None
+                )
+                ev = make_chat_event(
+                    provider="opencode",
+                    session_id=sid,
+                    message_id=mid,
+                    role=role,
+                    text=final_text,
+                    timestamp_ms=msg_ts,
+                    project=project,
+                    cwd=cwd,
+                    origin="subagent" if is_subagent else "user",
+                    parent_message_id=parent_mid,
+                    parent_session_id=parent_session,
+                    is_subagent=is_subagent,
+                    reflexive_filtered=reflexive_filtered,
+                    signal_hints=ev_hints,
+                    locator=f"opencode://{sid}#{mid}",
+                    order=m_idx,
+                    turn_index=turn_idx,
+                )
+                ev.context["trajectory_format"] = "opencode-json"
+                if model_id:
+                    ev.context["model"] = model_id
+                if call_summaries:
+                    ev.context["has_tool_calls"] = True
+                if call_tool_names:
+                    ev.context["tool_names"] = call_tool_names
+                events.append(ev)
+                emitted_mid = mid
+                turn_idx += 1
+
+            for p_idx, rsum, tname, cid, rfilt in tool_results:
+                res_mid = f"{mid}-tool-{p_idx}"
+                res_ev = make_chat_event(
+                    provider="opencode",
+                    session_id=sid,
+                    message_id=res_mid,
+                    role="tool",
+                    text=rsum,
+                    timestamp_ms=msg_ts,
+                    project=project,
+                    cwd=cwd,
+                    origin="subagent" if is_subagent else "tool",
+                    parent_message_id=emitted_mid or parent_mid,
+                    parent_session_id=parent_session,
+                    is_subagent=is_subagent,
+                    reflexive_filtered=rfilt,
+                    signal_hints=[],
+                    locator=f"opencode://{sid}#{res_mid}",
+                    order=m_idx,
+                    turn_index=turn_idx,
+                )
+                res_ev.context["trajectory_format"] = "opencode-json"
+                res_ev.context["has_tool_results"] = True
+                if cid:
+                    res_ev.context["call_id"] = cid
+                if tname:
+                    res_ev.context["tool_name"] = tname
+                    res_ev.context["tool_names"] = [tname]
+                if model_id:
+                    res_ev.context["model"] = model_id
+                events.append(res_ev)
+                turn_idx += 1
+
+    return events
+
+
+def _extract_acp_content_text(content: Any) -> str:
+    """Extract readable text from ACP message or tool_call content blocks."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        ctype = str(content.get("type") or "").strip().lower()
+        if ctype == "diff":
+            path = str(content.get("path") or "").strip()
+            new_text = str(content.get("newText") or content.get("new_text") or "").strip()
+            return f"diff {path}: {new_text}" if path else new_text
+        if ctype == "content" and "content" in content:
+            return _extract_acp_content_text(content.get("content"))
+        if isinstance(content.get("text"), str):
+            return content["text"]
+        return _flatten_tool_value_text(content)
+    if isinstance(content, list):
+        parts = [_extract_acp_content_text(item) for item in content]
+        return "\n".join(p for p in parts if p)
+    return str(content)
+
+
+def parse_acp_transcript(data: Any, *, project: str | None = None) -> list[RawEventIn]:
+    """Parse Agent Client Protocol (ACP) `session/update` JSON or JSONL transcripts."""
+    default_sid: str | None = None
+    cwd: str | None = None
+    resolved_project = project
+    provider = "acp"
+    raw_items: list[Any]
+
+    if isinstance(data, dict):
+        default_sid = safe_id(data.get("sessionId") or data.get("session_id"))
+        cwd_raw = data.get("cwd")
+        cwd = cwd_raw if isinstance(cwd_raw, str) and cwd_raw.strip() else None
+        if not resolved_project and isinstance(data.get("project"), str):
+            resolved_project = data["project"]
+        raw_agent = data.get("provider") or (
+            data["agent"].get("name")
+            if isinstance(data.get("agent"), dict)
+            else data.get("agent")
+        )
+        provider = _slugify_provider(raw_agent, default="acp")
+        if isinstance(data.get("updates"), list):
+            raw_items = data["updates"]
+        elif isinstance(data.get("events"), list):
+            raw_items = data["events"]
+        else:
+            raw_items = [data]
+    elif isinstance(data, list):
+        raw_items = data
+    else:
+        return []
+
+    events: list[RawEventIn] = []
+    tool_names_by_id: dict[str, str] = {}
+    last_ts_ms: int | None = None
+    turn_idx = 0
+
+    buf_sid: str | None = None
+    buf_role: str | None = None
+    buf_chunks: list[str] = []
+    buf_ts: int | None = None
+    buf_order: int = 0
+
+    def _flush_buffer() -> None:
+        nonlocal buf_sid, buf_role, buf_chunks, buf_ts, turn_idx
+        if not buf_role or not buf_chunks:
+            buf_sid = None
+            buf_role = None
+            buf_chunks = []
+            buf_ts = None
+            return
+        raw_text = "".join(buf_chunks)
+        cleaned, filtered = sanitize_turn_text(buf_role, raw_text)
+        sid = buf_sid or default_sid or "acp-session"
+        if cleaned:
+            mid = f"acp-{buf_order}-{turn_idx}"
+            ev = make_chat_event(
+                provider=provider,
+                session_id=sid,
+                message_id=mid,
+                role=buf_role,
+                text=cleaned,
+                timestamp_ms=buf_ts,
+                project=resolved_project,
+                cwd=cwd,
+                origin="user",
+                reflexive_filtered=filtered,
+                locator=f"acp://{sid}#{mid}",
+                order=buf_order,
+                turn_index=turn_idx,
+            )
+            ev.context["trajectory_format"] = "acp"
+            events.append(ev)
+            turn_idx += 1
+        buf_sid = None
+        buf_role = None
+        buf_chunks = []
+        buf_ts = None
+
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            continue
+        if item.get("method") == "session/update" and isinstance(item.get("params"), dict):
+            params = item["params"]
+            sid = safe_id(params.get("sessionId") or params.get("session_id")) or default_sid
+            upd = params.get("update") if isinstance(params.get("update"), dict) else params
+            rec_ts = parse_timestamp_ms(
+                item.get("timestamp") or params.get("timestamp") or upd.get("timestamp")
+            )
+        else:
+            sid = safe_id(item.get("sessionId") or item.get("session_id")) or default_sid
+            upd = item.get("update") if isinstance(item.get("update"), dict) else item
+            rec_ts = parse_timestamp_ms(item.get("timestamp") or upd.get("timestamp"))
+
+        if sid and not default_sid:
+            default_sid = sid
+        if rec_ts is not None:
+            last_ts_ms = rec_ts
+        ev_ts = rec_ts if rec_ts is not None else last_ts_ms
+
+        kind = str(upd.get("sessionUpdate") or upd.get("type") or "").strip()
+        if kind in ("user_message_chunk", "agent_message_chunk"):
+            role = "user" if kind == "user_message_chunk" else "assistant"
+            chunk = (
+                _extract_acp_content_text(upd.get("content"))
+                if "content" in upd
+                else str(upd.get("text") or "")
+            )
+            if not chunk:
+                continue
+            if buf_role != role or (buf_sid and sid and buf_sid != sid):
+                _flush_buffer()
+                buf_sid = sid
+                buf_role = role
+                buf_ts = ev_ts
+                buf_order = idx
+            elif buf_ts is None and ev_ts is not None:
+                buf_ts = ev_ts
+            buf_chunks.append(chunk)
+        elif kind in ("user_message", "agent_message"):
+            _flush_buffer()
+            role = "user" if kind == "user_message" else "assistant"
+            raw_text = (
+                _extract_acp_content_text(upd.get("content"))
+                if "content" in upd
+                else str(upd.get("text") or "")
+            )
+            cleaned, filtered = sanitize_turn_text(role, raw_text)
+            if not cleaned:
+                continue
+            resolved_sid = sid or default_sid or "acp-session"
+            mid = safe_id(upd.get("id")) or f"acp-{idx}-{turn_idx}"
+            ev = make_chat_event(
+                provider=provider,
+                session_id=resolved_sid,
+                message_id=mid,
+                role=role,
+                text=cleaned,
+                timestamp_ms=ev_ts,
+                project=resolved_project,
+                cwd=cwd,
+                origin="user",
+                reflexive_filtered=filtered,
+                locator=f"acp://{resolved_sid}#{mid}",
+                order=idx,
+                turn_index=turn_idx,
+            )
+            ev.context["trajectory_format"] = "acp"
+            events.append(ev)
+            turn_idx += 1
+        elif kind == "tool_call":
+            _flush_buffer()
+            resolved_sid = sid or default_sid or "acp-session"
+            call_id = safe_id(upd.get("toolCallId") or upd.get("tool_call_id") or upd.get("id"))
+            title = str(upd.get("title") or upd.get("name") or upd.get("kind") or "tool").strip()
+            if call_id and title:
+                tool_names_by_id[call_id] = title
+            raw_in = (
+                upd.get("rawInput")
+                if "rawInput" in upd
+                else (upd.get("raw_input") if "raw_input" in upd else upd.get("arguments"))
+            )
+            call_summary = _format_tool_call_summary(title, raw_in)
+            call_mid = f"acp-call-{call_id}" if call_id else f"acp-call-{idx}"
+            if call_summary:
+                ev = make_chat_event(
+                    provider=provider,
+                    session_id=resolved_sid,
+                    message_id=call_mid,
+                    role="assistant",
+                    text=call_summary,
+                    timestamp_ms=ev_ts,
+                    project=resolved_project,
+                    cwd=cwd,
+                    origin="user",
+                    signal_hints=[],
+                    locator=f"acp://{resolved_sid}#{call_mid}",
+                    order=idx,
+                    turn_index=turn_idx,
+                )
+                ev.context["trajectory_format"] = "acp"
+                ev.context["has_tool_calls"] = True
+                ev.context["tool_name"] = title
+                ev.context["tool_names"] = [title]
+                if call_id:
+                    ev.context["call_id"] = call_id
+                events.append(ev)
+                turn_idx += 1
+
+            status = str(upd.get("status") or "").strip().lower()
+            if status in ("completed", "failed", "error") and (
+                "rawOutput" in upd or "raw_output" in upd or upd.get("content") is not None
+            ):
+                raw_out = (
+                    upd.get("rawOutput")
+                    if "rawOutput" in upd
+                    else (
+                        upd.get("raw_output")
+                        if "raw_output" in upd
+                        else _extract_acp_content_text(upd.get("content"))
+                    )
+                )
+                res_summary, res_filtered = _format_tool_result_summary(
+                    raw_out,
+                    tool_name=title,
+                    is_error=status in ("failed", "error") or bool(upd.get("is_error")),
+                )
+                if res_summary:
+                    res_mid = f"acp-out-{call_id}" if call_id else f"acp-out-{idx}"
+                    res_ev = make_chat_event(
+                        provider=provider,
+                        session_id=resolved_sid,
+                        message_id=res_mid,
+                        role="tool",
+                        text=res_summary,
+                        timestamp_ms=ev_ts,
+                        project=resolved_project,
+                        cwd=cwd,
+                        origin="tool",
+                        parent_message_id=call_mid,
+                        reflexive_filtered=res_filtered,
+                        signal_hints=[],
+                        locator=f"acp://{resolved_sid}#{res_mid}",
+                        order=idx,
+                        turn_index=turn_idx,
+                    )
+                    res_ev.context["trajectory_format"] = "acp"
+                    res_ev.context["has_tool_results"] = True
+                    res_ev.context["tool_name"] = title
+                    res_ev.context["tool_names"] = [title]
+                    if call_id:
+                        res_ev.context["call_id"] = call_id
+                    events.append(res_ev)
+                    turn_idx += 1
+        elif kind == "tool_call_update":
+            _flush_buffer()
+            resolved_sid = sid or default_sid or "acp-session"
+            call_id = safe_id(upd.get("toolCallId") or upd.get("tool_call_id") or upd.get("id"))
+            title = (
+                (tool_names_by_id.get(call_id) if call_id else None)
+                or safe_id(upd.get("title") or upd.get("name"))
+            )
+            status = str(upd.get("status") or "").strip().lower()
+            has_output = (
+                upd.get("rawOutput") is not None
+                or upd.get("raw_output") is not None
+                or upd.get("content") is not None
+            )
+            is_err = status in ("failed", "error") or bool(upd.get("is_error"))
+            if not has_output and not is_err:
+                continue
+            raw_out = (
+                upd.get("rawOutput")
+                if upd.get("rawOutput") is not None
+                else (
+                    upd.get("raw_output")
+                    if upd.get("raw_output") is not None
+                    else _extract_acp_content_text(upd.get("content"))
+                )
+            )
+            res_summary, res_filtered = _format_tool_result_summary(
+                raw_out,
+                tool_name=title,
+                is_error=is_err,
+            )
+            if not res_summary:
+                continue
+            res_mid = f"acp-out-{call_id}-{idx}" if call_id else f"acp-out-{idx}"
+            res_ev = make_chat_event(
+                provider=provider,
+                session_id=resolved_sid,
+                message_id=res_mid,
+                role="tool",
+                text=res_summary,
+                timestamp_ms=ev_ts,
+                project=resolved_project,
+                cwd=cwd,
+                origin="tool",
+                parent_message_id=f"acp-call-{call_id}" if call_id else None,
+                reflexive_filtered=res_filtered,
+                signal_hints=[],
+                locator=f"acp://{resolved_sid}#{res_mid}",
+                order=idx,
+                turn_index=turn_idx,
+            )
+            res_ev.context["trajectory_format"] = "acp"
+            res_ev.context["has_tool_results"] = True
+            if title:
+                res_ev.context["tool_name"] = title
+                res_ev.context["tool_names"] = [title]
+            if call_id:
+                res_ev.context["call_id"] = call_id
+            events.append(res_ev)
+            turn_idx += 1
+
+    _flush_buffer()
+    return events
+
+
+def parse_generic_transcript(data: Any, *, project: str | None = None) -> list[RawEventIn]:
+    """Parse generic transcript JSON with auto-sniffing for ATIF v1.x, OpenCode JSON, and ACP."""
+    if _is_atif_payload(data):
+        return parse_atif_trajectory(data, project=project)
+    if _is_opencode_json_payload(data):
+        return parse_opencode_json_export(data, project=project)
+    if _is_acp_payload(data):
+        return parse_acp_transcript(data, project=project)
+    if not isinstance(data, dict):
+        raise ValueError("Expected transcript object or recognized trajectory format (ATIF/OpenCode/ACP).")
+
     provider = data.get("provider", "transcript")
     if not isinstance(provider, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,48}", provider):
         raise ValueError("Expected short provider key.")
@@ -1886,14 +3214,63 @@ def parse_export_file(path: Path, source: str, *, project: str | None = None) ->
             records, conversation_id=conv_id, path=path, project=project
         )
         return events
-    with open_maybe_zstd(path) as fh:
-        data = json.load(fh)
+
+    data = _load_json_or_jsonl(path)
     if source == "chatgpt":
         return parse_chatgpt_export(data, project=project)
     if source == "claude-web":
         return parse_claude_web_export(data, project=project)
     if source == "gemini":
         return parse_gemini_export(data, project=project)
-    if source == "transcript":
+    if source == "atif":
+        return parse_atif_trajectory(data, project=project)
+    if source == "opencode":
+        return parse_opencode_json_export(data, project=project)
+    if source == "acp":
+        return parse_acp_transcript(data, project=project)
+    if source in ("transcript", "generic"):
         return parse_generic_transcript(data, project=project)
+    if source == "auto":
+        if _is_atif_payload(data):
+            return parse_atif_trajectory(data, project=project)
+        if _is_opencode_json_payload(data):
+            return parse_opencode_json_export(data, project=project)
+        if _is_acp_payload(data):
+            return parse_acp_transcript(data, project=project)
+        if isinstance(data, list) and data:
+            head = [d for d in data[:10] if isinstance(d, dict)]
+            if any(
+                d.get("type") in ("session_meta", "response_item", "event_msg")
+                and isinstance(d.get("payload"), dict)
+                for d in head
+            ):
+                return parse_codex_file(path, project=project)
+            if any(
+                d.get("type") in ("user", "assistant")
+                and isinstance(d.get("message"), dict)
+                and ("sessionId" in d or "uuid" in d or "session_id" in d)
+                for d in head
+            ):
+                rec_list = [(i, d) for i, d in enumerate(data, 1) if isinstance(d, dict)]
+                events, _ = parse_claude_code_records(rec_list, path=path, project=project)
+                return events
+            if any(d.get("type") in ("user/message", "assistant/message") for d in head):
+                rec_list = [(i, d) for i, d in enumerate(data, 1) if isinstance(d, dict)]
+                events, _ = parse_deepseek_records(rec_list, path=path, project=project)
+                return events
+            if head and "mapping" in head[0]:
+                return parse_chatgpt_export(data, project=project)
+            if head and "chat_messages" in head[0]:
+                return parse_claude_web_export(data, project=project)
+            if head and ("sessionId" in head[0] or "messages" in head[0]) and "provider" not in head[0]:
+                return parse_gemini_export(data, project=project)
+        if isinstance(data, dict):
+            if "mapping" in data:
+                return parse_chatgpt_export(data, project=project)
+            if "chat_messages" in data:
+                return parse_claude_web_export(data, project=project)
+            if "sessionId" in data and "messages" in data:
+                return parse_gemini_export(data, project=project)
+            return parse_generic_transcript(data, project=project)
+        raise ValueError(f"Could not auto-detect chat export format for {path.name}")
     raise ValueError(f"Unsupported chat source: {source}")
