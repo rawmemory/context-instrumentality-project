@@ -720,9 +720,13 @@ def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None)
 
 
 _IM_SESSIONS_CACHE_LOCK = threading.Lock()
+_IM_SESSIONS_BUILD_LOCK = threading.Lock()
 _IM_SESSIONS_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 _IM_SESSIONS_CACHE_TTL_SEC = 1800.0
 _IM_SESSIONS_MAX_DELTA_ROWS = 2000
+_NON_IM_CORE_SOURCES = frozenset(
+    {"browser", "clipboard", "window", "voice", "vault", "ai_chat", "notes.manual"}
+)
 
 _AI_CHAT_INDEX_LOCK = threading.Lock()
 _AI_CHAT_BUILD_LOCK = threading.Lock()
@@ -1247,9 +1251,16 @@ def _merge_im_session_row(
 def _materialize_im_sessions(
     by_key: dict[tuple[str, str], dict[str, Any]],
     display_map: dict[str, Any],
+    *,
+    source_filter: str | None = None,
 ) -> list[dict[str, Any]]:
+    vals = (
+        (v for v in by_key.values() if v["source"] == source_filter)
+        if source_filter
+        else by_key.values()
+    )
     ordered = sorted(
-        by_key.values(),
+        vals,
         key=lambda x: (-int(x["last_t_start"] or 0), x["session_id"], x["source"]),
     )[:250]
     out: list[dict[str, Any]] = []
@@ -1278,22 +1289,28 @@ def _materialize_im_sessions(
     return out
 
 
-def _list_im_sessions(
+def _get_im_sessions_by_key(
     db_path: Path,
     *,
-    allowlist: dict[str, Any] | None = None,
     source_filter: str | None = None,
     conn: sqlite3.Connection | None = None,
-) -> list[dict[str, Any]]:
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Return untruncated `(session_id, source) -> agg` dict with unified canonical caching.
+
+    All non-core connector sources (including `?source=<ns>` queries) share a single canonical
+    `(db_path, '')` cache bucket so warmup, `/api/channels/status`, and `/api/channels/chat/sessions/known`
+    never duplicate full JSON table scans.
+    """
     if conn is None and not db_path.is_file():
-        return []
-    display_map = (allowlist or {}).get("session_display_names") or {}
+        return {}
     try:
         st = db_path.stat()
         inode = (int(st.st_dev), int(st.st_ino))
     except OSError:
         inode = None
-    cache_key = (str(db_path.resolve()) if db_path.exists() else str(db_path), str(source_filter or ""))
+    # Explicit queries for excluded core sources keep their own bucket; all IM/plugin sources share "".
+    bucket_src = source_filter if (source_filter and source_filter in _NON_IM_CORE_SOURCES) else ""
+    cache_key = (str(db_path.resolve()) if db_path.exists() else str(db_path), bucket_src)
 
     owned_conn = conn is None
     active_conn = conn
@@ -1303,138 +1320,186 @@ def _list_im_sessions(
     try:
         where_src = (
             "AND source = ?"
-            if source_filter
+            if bucket_src
             else "AND source NOT IN ('browser', 'clipboard', 'window', 'voice', 'vault', 'ai_chat', 'notes.manual')"
         )
         where_src_delta = (
             "AND +source = ?"
-            if source_filter
+            if bucket_src
             else "AND source NOT IN ('browser', 'clipboard', 'window', 'voice', 'vault', 'ai_chat', 'notes.manual')"
         )
-        params: list[Any] = [source_filter] if source_filter else []
-        # Covering-index probe (idx_raw_privacy_time): detects inserts, deletes, and any
-        # privacy_tier change across the DB in ~10-15ms with zero heap page fetches.
-        probe_rows = active_conn.execute(
-            """SELECT privacy_tier, deleted, COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS max_rid
-               FROM raw_events
-               GROUP BY privacy_tier, deleted"""
-        ).fetchall()
-        cur_active_cnt = 0
-        cur_del_cnt = 0
-        cur_max_rid = 0
-        cur_priv_active: dict[str, int] = {}
-        for pr in probe_rows:
-            c = int(pr["cnt"] or 0)
-            mr = int(pr["max_rid"] or 0)
-            if mr > cur_max_rid:
-                cur_max_rid = mr
-            if int(pr["deleted"] or 0) == 0:
-                cur_active_cnt += c
-                pt = str(pr["privacy_tier"] or "")
-                cur_priv_active[pt] = cur_priv_active.get(pt, 0) + c
-            else:
-                cur_del_cnt += c
-        now_mono = time.monotonic()
+        params: list[Any] = [bucket_src] if bucket_src else []
 
-        with _IM_SESSIONS_CACHE_LOCK:
-            cached = _IM_SESSIONS_CACHE.get(cache_key)
-            if (
-                cached is not None
-                and inode is not None
-                and cached.get("inode") == inode
-                and (now_mono - float(cached.get("built_at") or 0.0)) < _IM_SESSIONS_CACHE_TTL_SEC
-            ):
-                prev_active_cnt = int(cached["active_cnt"])
-                prev_del_cnt = int(cached["del_cnt"])
-                prev_max_rid_cached = int(cached["max_rid"])
-                prev_priv_active: dict[str, int] = cached["priv_active"]
-                if (
-                    prev_active_cnt == cur_active_cnt
-                    and prev_del_cnt == cur_del_cnt
-                    and prev_max_rid_cached == cur_max_rid
-                    and prev_priv_active == cur_priv_active
-                ):
-                    return _materialize_im_sessions(cached["by_key"], display_map)
-                delta_cnt = cur_active_cnt - prev_active_cnt
-                priv_monotonic = all(
-                    cur_priv_active.get(t, 0) >= n for t, n in prev_priv_active.items()
-                )
-                if (
-                    prev_del_cnt == cur_del_cnt
-                    and delta_cnt > 0
-                    and cur_max_rid > prev_max_rid_cached
-                    and priv_monotonic
-                    and delta_cnt <= _IM_SESSIONS_MAX_DELTA_ROWS
-                ):
-                    delta_base = {k: dict(v) for k, v in cached["by_key"].items()}
-                    prev_max_rid = prev_max_rid_cached
-                    built_at = float(cached["built_at"])
+        def _probe_and_check() -> tuple[
+            dict[tuple[str, str], dict[str, Any]] | None,
+            dict[tuple[str, str], dict[str, Any]] | None,
+            int,
+            float,
+            int,
+            int,
+            int,
+            dict[str, int],
+        ]:
+            # Covering-index probe (idx_raw_privacy_time): detects inserts, deletes, and any
+            # privacy_tier change across the DB with zero heap page fetches.
+            probe_rows = active_conn.execute(
+                """SELECT privacy_tier, deleted, COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS max_rid
+                   FROM raw_events
+                   GROUP BY privacy_tier, deleted"""
+            ).fetchall()
+            cur_active_cnt = 0
+            cur_del_cnt = 0
+            cur_max_rid = 0
+            cur_priv_active: dict[str, int] = {}
+            for pr in probe_rows:
+                c = int(pr["cnt"] or 0)
+                mr = int(pr["max_rid"] or 0)
+                if mr > cur_max_rid:
+                    cur_max_rid = mr
+                if int(pr["deleted"] or 0) == 0:
+                    cur_active_cnt += c
+                    pt = str(pr["privacy_tier"] or "")
+                    cur_priv_active[pt] = cur_priv_active.get(pt, 0) + c
                 else:
-                    delta_base = None
-                    prev_max_rid = 0
-                    built_at = now_mono
-            else:
-                delta_base = None
-                prev_max_rid = 0
-                built_at = now_mono
-
-        agg_sql_tmpl = """SELECT json_extract(event_json, '$.context.session_id') AS sid,
-                      source,
-                      MAX(CASE WHEN connector LIKE '%notification%' THEN json_extract(event_json, '$.context.session_name') END) AS sname_notif,
-                      MAX(CASE WHEN connector NOT LIKE '%ocr%' THEN json_extract(event_json, '$.context.session_name') END) AS sname_non_ocr,
-                      MAX(json_extract(event_json, '$.context.session_name')) AS sname_any,
-                      MAX(connector) AS connector,
-                      MAX(CASE WHEN json_extract(event_json, '$.context.is_group') IN (1, 'true', 'True') THEN 1 ELSE 0 END) AS is_group,
-                      MAX(CASE WHEN project IS NOT NULL AND project != '' THEN project END) AS project,
-                      SUM(CASE WHEN privacy_tier = 'shareable' THEN 1 ELSE 0 END) AS shareable_cnt,
-                      SUM(CASE WHEN privacy_tier = 'redacted' THEN 1 ELSE 0 END) AS redacted_cnt,
-                      COUNT(*) AS message_count,
-                      MAX(t_start) AS last_t_start
-               FROM raw_events
-               WHERE deleted = 0
-                 {where_src_clause}
-                 {rowid_clause}
-                 AND kind NOT IN ('moment_post', 'article_read', 'favorite_item', 'channel_video', 'miniprogram_view')
-                 AND json_extract(event_json, '$.context.session_id') IS NOT NULL
-                 AND json_extract(event_json, '$.context.session_id') != ''
-                 AND json_extract(event_json, '$.context.session_id') NOT LIKE 'wx_surface_%'
-                 AND json_extract(event_json, '$.context.session_id') NOT LIKE 'wx_art_%'
-               GROUP BY sid, source"""
-
-        if delta_base is not None:
-            rows = active_conn.execute(
-                agg_sql_tmpl.format(where_src_clause=where_src_delta, rowid_clause="AND rowid > ?"),
-                [*params, prev_max_rid],
-            ).fetchall()
-            by_key = delta_base
-            for r in rows:
-                _merge_im_session_row(by_key, r)
-        else:
-            rows = active_conn.execute(
-                agg_sql_tmpl.format(where_src_clause=where_src, rowid_clause=""),
-                params,
-            ).fetchall()
-            by_key = {}
-            for r in rows:
-                _merge_im_session_row(by_key, r)
-            built_at = now_mono
-
-        if inode is not None:
+                    cur_del_cnt += c
+            now_mono = time.monotonic()
             with _IM_SESSIONS_CACHE_LOCK:
-                _IM_SESSIONS_CACHE[cache_key] = {
-                    "inode": inode,
-                    "active_cnt": cur_active_cnt,
-                    "del_cnt": cur_del_cnt,
-                    "max_rid": cur_max_rid,
-                    "priv_active": cur_priv_active,
-                    "built_at": built_at,
-                    "by_key": by_key,
-                }
-        out = _materialize_im_sessions(by_key, display_map)
+                cached = _IM_SESSIONS_CACHE.get(cache_key)
+                if (
+                    cached is not None
+                    and inode is not None
+                    and cached.get("inode") == inode
+                    and (now_mono - float(cached.get("built_at") or 0.0)) < _IM_SESSIONS_CACHE_TTL_SEC
+                ):
+                    prev_active_cnt = int(cached["active_cnt"])
+                    prev_del_cnt = int(cached["del_cnt"])
+                    prev_max_rid_cached = int(cached["max_rid"])
+                    prev_priv_active: dict[str, int] = cached["priv_active"]
+                    if (
+                        prev_active_cnt == cur_active_cnt
+                        and prev_del_cnt == cur_del_cnt
+                        and prev_max_rid_cached == cur_max_rid
+                        and prev_priv_active == cur_priv_active
+                    ):
+                        return (
+                            cached["by_key"],
+                            None,
+                            0,
+                            now_mono,
+                            cur_active_cnt,
+                            cur_del_cnt,
+                            cur_max_rid,
+                            cur_priv_active,
+                        )
+                    delta_cnt = cur_active_cnt - prev_active_cnt
+                    priv_monotonic = all(
+                        cur_priv_active.get(t, 0) >= n for t, n in prev_priv_active.items()
+                    )
+                    if (
+                        prev_del_cnt == cur_del_cnt
+                        and delta_cnt > 0
+                        and cur_max_rid > prev_max_rid_cached
+                        and priv_monotonic
+                        and delta_cnt <= _IM_SESSIONS_MAX_DELTA_ROWS
+                    ):
+                        return (
+                            None,
+                            {k: dict(v) for k, v in cached["by_key"].items()},
+                            prev_max_rid_cached,
+                            float(cached["built_at"]),
+                            cur_active_cnt,
+                            cur_del_cnt,
+                            cur_max_rid,
+                            cur_priv_active,
+                        )
+            return None, None, 0, now_mono, cur_active_cnt, cur_del_cnt, cur_max_rid, cur_priv_active
+
+        hit, _, _, _, _, _, _, _ = _probe_and_check()
+        if hit is not None:
+            return hit
+
+        with _IM_SESSIONS_BUILD_LOCK:
+            (
+                hit2,
+                delta_base,
+                prev_max_rid,
+                built_at,
+                cur_active_cnt,
+                cur_del_cnt,
+                cur_max_rid,
+                cur_priv_active,
+            ) = _probe_and_check()
+            if hit2 is not None:
+                return hit2
+
+            agg_sql_tmpl = """SELECT json_extract(event_json, '$.context.session_id') AS sid,
+                          source,
+                          MAX(CASE WHEN connector LIKE '%notification%' THEN json_extract(event_json, '$.context.session_name') END) AS sname_notif,
+                          MAX(CASE WHEN connector NOT LIKE '%ocr%' THEN json_extract(event_json, '$.context.session_name') END) AS sname_non_ocr,
+                          MAX(json_extract(event_json, '$.context.session_name')) AS sname_any,
+                          MAX(connector) AS connector,
+                          MAX(CASE WHEN json_extract(event_json, '$.context.is_group') IN (1, 'true', 'True') THEN 1 ELSE 0 END) AS is_group,
+                          MAX(CASE WHEN project IS NOT NULL AND project != '' THEN project END) AS project,
+                          SUM(CASE WHEN privacy_tier = 'shareable' THEN 1 ELSE 0 END) AS shareable_cnt,
+                          SUM(CASE WHEN privacy_tier = 'redacted' THEN 1 ELSE 0 END) AS redacted_cnt,
+                          COUNT(*) AS message_count,
+                          MAX(t_start) AS last_t_start
+                   FROM raw_events
+                   WHERE deleted = 0
+                     {where_src_clause}
+                     {rowid_clause}
+                     AND kind NOT IN ('moment_post', 'article_read', 'favorite_item', 'channel_video', 'miniprogram_view')
+                     AND json_extract(event_json, '$.context.session_id') IS NOT NULL
+                     AND json_extract(event_json, '$.context.session_id') != ''
+                     AND json_extract(event_json, '$.context.session_id') NOT LIKE 'wx_surface_%'
+                     AND json_extract(event_json, '$.context.session_id') NOT LIKE 'wx_art_%'
+                   GROUP BY sid, source"""
+
+            if delta_base is not None:
+                rows = active_conn.execute(
+                    agg_sql_tmpl.format(where_src_clause=where_src_delta, rowid_clause="AND rowid > ?"),
+                    [*params, prev_max_rid],
+                ).fetchall()
+                by_key = delta_base
+                for r in rows:
+                    _merge_im_session_row(by_key, r)
+            else:
+                rows = active_conn.execute(
+                    agg_sql_tmpl.format(where_src_clause=where_src, rowid_clause=""),
+                    params,
+                ).fetchall()
+                by_key = {}
+                for r in rows:
+                    _merge_im_session_row(by_key, r)
+                built_at = time.monotonic()
+
+            if inode is not None:
+                with _IM_SESSIONS_CACHE_LOCK:
+                    _IM_SESSIONS_CACHE[cache_key] = {
+                        "inode": inode,
+                        "active_cnt": cur_active_cnt,
+                        "del_cnt": cur_del_cnt,
+                        "max_rid": cur_max_rid,
+                        "priv_active": cur_priv_active,
+                        "built_at": built_at,
+                        "by_key": by_key,
+                    }
+            return by_key
     finally:
         if owned_conn:
             active_conn.close()
-    return out
+
+
+def _list_im_sessions(
+    db_path: Path,
+    *,
+    allowlist: dict[str, Any] | None = None,
+    source_filter: str | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
+    display_map = (allowlist or {}).get("session_display_names") or {}
+    by_key = _get_im_sessions_by_key(db_path, source_filter=source_filter, conn=conn)
+    return _materialize_im_sessions(by_key, display_map, source_filter=source_filter)
 
 
 class _ProcTaskInfo(ctypes.Structure):
@@ -1731,6 +1796,8 @@ def build_channels_and_vault_router(
         "inode": None,
         "cache_key": None,
         "cache_data": None,
+        "im_by_key_sig": None,
+        "im_by_key": None,
         "recomputing": False,
     }
     plugin_meta_cache: dict[str, Any] = {
@@ -1785,6 +1852,9 @@ def build_channels_and_vault_router(
         if not keys or "chat" in keys:
             _invalidate_im_sessions_cache(root / "hub.sqlite3")
             _invalidate_connector_feeds_cache(root / "hub.sqlite3")
+            with channels_ro_db["state_lock"]:
+                channels_ro_db["cache_key"] = None
+                channels_ro_db["im_by_key_sig"] = None
         if not keys or "ai_chat" in keys:
             _invalidate_ai_chat_cache(root / "hub.sqlite3")
 
@@ -2426,7 +2496,7 @@ def build_channels_and_vault_router(
                             for r in conn.execute(
                                 """SELECT source, COUNT(*) AS cnt
                                    FROM raw_events WHERE deleted = 0 AND t_start >= ?
-                                   GROUP BY source""",
+                                   GROUP BY +source""",
                                 (start_of_today_ms,),
                             ).fetchall():
                                 today_by_src[str(r["source"] or "")] = int(r["cnt"] or 0)
@@ -2549,7 +2619,9 @@ def build_channels_and_vault_router(
             },
         ]
 
-        def _discover_topology_ps() -> tuple[set[int], dict[str, list[int]], dict[str, set[int]], dict[int, tuple[float, float]]]:
+        def _discover_topology_ps(
+            daemons_snapshot: list[dict[str, Any]],
+        ) -> tuple[set[int], dict[str, list[int]], dict[str, set[int]], dict[int, tuple[float, float]]]:
             core_pids: set[int] = {os.getpid()}
             mcp_by_client: dict[str, list[int]] = {}
             plugin_pids: dict[str, set[int]] = {}
@@ -2636,7 +2708,7 @@ def build_channels_and_vault_router(
 
             # Mutually exclusive plugin PID attribution with strict path-boundary matching
             claimed_plugin_pids: set[int] = set()
-            for d in plugin_daemons:
+            for d in daemons_snapshot:
                 did = str(d.get("id") or "")
                 did_low = did.lower()
                 dpid = d.get("pid")
@@ -2665,7 +2737,7 @@ def build_channels_and_vault_router(
             return core_pids, mcp_by_client, plugin_pids, pid_to_stats
 
         def _sample_processes() -> tuple[int, dict[str, int], dict[str, Any]]:
-            """Zero-fork Darwin libproc sampling over cached PID topology (single-flight rare `ps` discovery)."""
+            """Zero-fork Darwin libproc sampling over cached PID topology (single-flight SWR `ps` discovery)."""
             empty_res: dict[str, Any] = {
                 "level": "normal",
                 "warning": "",
@@ -2683,9 +2755,11 @@ def build_channels_and_vault_router(
             now_t = time.monotonic()
             topo_ttl = (120.0 if is_lite else 15.0) if libproc_sampler.available else (30.0 if is_lite else 5.0)
             do_topo = False
+            has_cached_topo = False
             start_gen = 0
             with proc_topo_cache["lock"]:
-                expired = proc_topo_cache["ts"] == 0.0 or (now_t - float(proc_topo_cache["ts"])) >= topo_ttl
+                has_cached_topo = float(proc_topo_cache["ts"]) > 0.0
+                expired = (not has_cached_topo) or (now_t - float(proc_topo_cache["ts"])) >= topo_ttl
                 if expired and not proc_topo_cache["refreshing"]:
                     proc_topo_cache["refreshing"] = True
                     do_topo = True
@@ -2696,18 +2770,34 @@ def build_channels_and_vault_router(
                 ps_fallback = dict(proc_topo_cache["ps_fallback"])
 
             if do_topo:
-                try:
-                    core_pids, mcp_by_client, plugin_pids, ps_fallback = _discover_topology_ps()
-                    with proc_topo_cache["lock"]:
-                        if int(proc_topo_cache["gen"]) == start_gen:
-                            proc_topo_cache["ts"] = time.monotonic()
-                            proc_topo_cache["core_pids"] = set(core_pids)
-                            proc_topo_cache["mcp_by_client"] = {k: list(v) for k, v in mcp_by_client.items()}
-                            proc_topo_cache["plugin_pids"] = {k: set(v) for k, v in plugin_pids.items()}
-                            proc_topo_cache["ps_fallback"] = dict(ps_fallback)
-                finally:
-                    with proc_topo_cache["lock"]:
-                        proc_topo_cache["refreshing"] = False
+                daemons_snap = [dict(d) for d in plugin_daemons]
+
+                def _refresh_topo() -> tuple[
+                    set[int], dict[str, list[int]], dict[str, set[int]], dict[int, tuple[float, float]]
+                ]:
+                    try:
+                        c_pids, m_by_c, p_pids, ps_fb = _discover_topology_ps(daemons_snap)
+                        with proc_topo_cache["lock"]:
+                            if int(proc_topo_cache["gen"]) == start_gen:
+                                proc_topo_cache["ts"] = time.monotonic()
+                                proc_topo_cache["core_pids"] = set(c_pids)
+                                proc_topo_cache["mcp_by_client"] = {k: list(v) for k, v in m_by_c.items()}
+                                proc_topo_cache["plugin_pids"] = {k: set(v) for k, v in p_pids.items()}
+                                proc_topo_cache["ps_fallback"] = dict(ps_fb)
+                        return c_pids, m_by_c, p_pids, ps_fb
+                    finally:
+                        with proc_topo_cache["lock"]:
+                            proc_topo_cache["refreshing"] = False
+
+                if has_cached_topo and libproc_sampler.available:
+                    # Stale-while-revalidate: serve zero-fork libproc metrics immediately without blocking on `ps`.
+                    threading.Thread(
+                        target=_refresh_topo,
+                        name="menubar-topo-refresh",
+                        daemon=True,
+                    ).start()
+                else:
+                    core_pids, mcp_by_client, plugin_pids, ps_fallback = _refresh_topo()
 
             # Always include self and any live pidfile daemon PID even before next topology scan
             core_pids.add(os.getpid())
@@ -2916,6 +3006,29 @@ def build_channels_and_vault_router(
             },
             "recent": recent_items,
         }
+
+    # Pre-seed pulse SQLite snapshot + process topology asynchronously on real DB boot so the first
+    # Menu Bar poll after app startup returns in <15ms instead of stalling on cold scan + `ps -eo`.
+    if (
+        os.environ.get("RAW_MEMORY_DISABLE_WARMUP") != "1"
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        _pulse_db_path = root / "hub.sqlite3"
+        try:
+            _should_warm_pulse = (
+                _pulse_db_path.is_file() and _pulse_db_path.stat().st_size >= _WARMUP_MIN_DB_BYTES
+            )
+        except OSError:
+            _should_warm_pulse = False
+        if _should_warm_pulse:
+            def _warm_menubar_pulse() -> None:
+                time.sleep(0.2)
+                with contextlib.suppress(Exception):
+                    menubar_pulse(recent_limit=0, mode="lite")
+
+            threading.Thread(
+                target=_warm_menubar_pulse, name="menubar-pulse-warmup", daemon=True
+            ).start()
 
     @router.get("/api/feedback/diagnostics")
     def feedback_diagnostics() -> dict[str, Any]:
@@ -3136,8 +3249,13 @@ def build_channels_and_vault_router(
             with channels_ro_db["lock"]:
                 conn, db_sig = _get_ro_conn_locked(channels_ro_db, db_path)
                 if conn is not None and db_sig is not None:
-                    if not refresh and channels_ro_db["cache_key"] == db_sig and channels_ro_db["cache_data"] is not None:
-                        cached_ch = channels_ro_db["cache_data"]
+                    with channels_ro_db["state_lock"]:
+                        cached_ch = (
+                            channels_ro_db["cache_data"]
+                            if (not refresh and channels_ro_db["cache_key"] == db_sig)
+                            else None
+                        )
+                    if cached_ch is not None:
                         inv = cached_ch["inv"]
                         browser_bk = cached_ch["browser_bk"]
                         raw_im_sessions = cached_ch["raw_im_sessions"]
@@ -3146,6 +3264,7 @@ def build_channels_and_vault_router(
                             channels_ro_db["recomputing"] = True
                         snap_sig = db_sig
                         in_tx = False
+                        im_by_key: dict[tuple[str, str], dict[str, Any]] = {}
                         try:
                             conn.execute("BEGIN")
                             in_tx = True
@@ -3154,19 +3273,23 @@ def build_channels_and_vault_router(
                                 snap_sig = (db_sig[0], db_sig[1], int(dv_snap_row[0]))
                             inv = _inventory_by_source(db_path, conn=conn)
                             browser_bk = _browser_breakdown(db_path, conn=conn)
-                            raw_im_sessions = _list_im_sessions(db_path, allowlist=None, conn=conn)
+                            im_by_key = _get_im_sessions_by_key(db_path, source_filter=None, conn=conn)
+                            raw_im_sessions = _materialize_im_sessions(im_by_key, {})
                         finally:
                             if in_tx:
                                 with contextlib.suppress(sqlite3.Error):
                                     conn.execute("COMMIT")
                             with channels_ro_db["state_lock"]:
                                 channels_ro_db["recomputing"] = False
-                        channels_ro_db["cache_key"] = snap_sig
-                        channels_ro_db["cache_data"] = {
-                            "inv": inv,
-                            "browser_bk": browser_bk,
-                            "raw_im_sessions": raw_im_sessions,
-                        }
+                        with channels_ro_db["state_lock"]:
+                            channels_ro_db["cache_key"] = snap_sig
+                            channels_ro_db["cache_data"] = {
+                                "inv": inv,
+                                "browser_bk": browser_bk,
+                                "raw_im_sessions": raw_im_sessions,
+                            }
+                            channels_ro_db["im_by_key_sig"] = snap_sig
+                            channels_ro_db["im_by_key"] = im_by_key
 
         # Apply live display-name overlay in memory (zero DB re-query on chat rename & zero read/stat race)
         im_sessions = [
@@ -3185,7 +3308,15 @@ def build_channels_and_vault_router(
             enriched.append({**sp, "is_plugin": False, "counts": counts})
             seen_sources.add(sp["source"])
 
-        installed_plugins = plugin_mgr.list_plugins()
+        plugin_counts_map = {
+            src: {
+                "total": int(c.get("total") or 0),
+                "shareable": int(c.get("shareable") or 0),
+                "local_only": int(c.get("local_only") or 0),
+            }
+            for src, c in inv.items()
+        }
+        installed_plugins = plugin_mgr.list_plugins(counts_map=plugin_counts_map)
         active_core_sources = {
             sp["source"] for sp in specs if sp.get("category") not in {"reserved", "planned"}
         }
@@ -3755,8 +3886,50 @@ def build_channels_and_vault_router(
     @router.get("/api/channels/chat/sessions/known")
     def chat_known_sessions(source: str | None = None) -> dict[str, Any]:
         """Fast (<10ms) known IM session list for connector daemons (skips slow collector doctor probes)."""
+        db_path = root / "hub.sqlite3"
         chat_al = load_chat_allowlist(allowlist_path)
-        sessions = _list_im_sessions(root / "hub.sqlite3", allowlist=chat_al, source_filter=source)
+        display_map = chat_al.get("session_display_names") or {}
+        if source and source in _NON_IM_CORE_SOURCES:
+            sessions = _list_im_sessions(db_path, allowlist=chat_al, source_filter=source)
+            return {"sessions": sessions, "count": len(sessions)}
+
+        # Non-blocking stale-while-revalidate when /api/channels/status is recomputing snapshots.
+        with channels_ro_db["state_lock"]:
+            if channels_ro_db["recomputing"] and channels_ro_db["im_by_key"] is not None:
+                sessions = _materialize_im_sessions(
+                    channels_ro_db["im_by_key"], display_map, source_filter=source
+                )
+                return {"sessions": sessions, "count": len(sessions)}
+
+        with channels_ro_db["lock"]:
+            conn, db_sig = _get_ro_conn_locked(channels_ro_db, db_path)
+            if conn is None or db_sig is None:
+                return {"sessions": [], "count": 0}
+            with channels_ro_db["state_lock"]:
+                if (
+                    channels_ro_db["im_by_key_sig"] == db_sig
+                    and channels_ro_db["im_by_key"] is not None
+                ):
+                    by_key = channels_ro_db["im_by_key"]
+                    sessions = _materialize_im_sessions(by_key, display_map, source_filter=source)
+                    return {"sessions": sessions, "count": len(sessions)}
+            snap_sig = db_sig
+            in_tx = False
+            try:
+                conn.execute("BEGIN")
+                in_tx = True
+                dv_snap_row = conn.execute("PRAGMA data_version").fetchone()
+                if dv_snap_row:
+                    snap_sig = (db_sig[0], db_sig[1], int(dv_snap_row[0]))
+                by_key = _get_im_sessions_by_key(db_path, source_filter=None, conn=conn)
+            finally:
+                if in_tx:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute("COMMIT")
+            with channels_ro_db["state_lock"]:
+                channels_ro_db["im_by_key_sig"] = snap_sig
+                channels_ro_db["im_by_key"] = by_key
+        sessions = _materialize_im_sessions(by_key, display_map, source_filter=source)
         return {"sessions": sessions, "count": len(sessions)}
 
     @router.post("/api/channels/chat/batch-allow")

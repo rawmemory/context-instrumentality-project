@@ -1141,6 +1141,128 @@ def test_agent_visibility_grouped_query_and_status_cache_and_browser_covering_in
     assert calls == 2
 
 
+def test_rec136_unified_im_cache_plugin_counts_tail_log_and_pulse_plan(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """REC-136: verify unified IM cache, plugin counts reuse + tail-seek log, and pulse today_by_src plan."""
+    import sqlite3
+
+    from context_eval import workbench_channels_vault as wcv
+    from context_eval.plugin_manager import PluginManager
+    from context_hub.models import RawEventIn, now_ms
+
+    hub_dir = tmp_path / "hub_rec136"
+    store = HubStore(hub_dir)
+    db_path = hub_dir / "hub.sqlite3"
+    wcv._invalidate_im_sessions_cache(db_path)
+
+    base_t = now_ms() - 30_000
+    for src, sid, sname, dt in (
+        ("chat.alpha", "s_a1", "Alpha Room", 1000),
+        ("chat.beta", "s_b1", "Beta Room", 2000),
+    ):
+        store.ingest_event(
+            RawEventIn(
+                source=src,
+                kind="message",
+                t_start=base_t + dt,
+                t_end=base_t + dt,
+                actor="peer",
+                privacy={"tier": "local_only"},
+                content={"title": sname, "text": f"msg in {sname}"},
+                context={"session_id": sid, "session_name": sname, "is_group": False},
+                provenance={"connector": f"{src}-conn", "source_id": f"{sid}-1"},
+            ),
+            write_l0=False,
+        )
+
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # 1. pulse today_by_src query plan uses range SEARCH on idx_raw_active_time_source (GROUP BY +source)
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        plan = " ".join(
+            str(r[3])
+            for r in conn.execute(
+                """EXPLAIN QUERY PLAN
+                   SELECT source, COUNT(*) AS cnt
+                   FROM raw_events WHERE deleted = 0 AND t_start >= ?
+                   GROUP BY +source""",
+                (base_t,),
+            ).fetchall()
+        )
+        assert "idx_raw_active_time_source" in plan
+        assert "SEARCH" in plan
+    finally:
+        conn.close()
+
+    # 2. Unified canonical IM cache serves ?source=<ns> without creating duplicate cache buckets
+    all_sess = wcv._list_im_sessions(db_path)
+    assert {s["session_id"] for s in all_sess} == {"s_a1", "s_b1"}
+    alpha_sess = wcv._list_im_sessions(db_path, source_filter="chat.alpha")
+    beta_sess = wcv._list_im_sessions(db_path, source_filter="chat.beta")
+    assert [s["session_id"] for s in alpha_sess] == ["s_a1"]
+    assert [s["session_id"] for s in beta_sess] == ["s_b1"]
+    resolved_prefix = str(db_path.resolve())
+    with wcv._IM_SESSIONS_CACHE_LOCK:
+        buckets = [k[1] for k in wcv._IM_SESSIONS_CACHE if k[0] == resolved_prefix]
+    assert buckets == [""]
+
+    # 3. /api/channels/chat/sessions/known reuses channels_ro_db snapshot on repeat calls & refreshes on write
+    r_st = client.get("/api/channels/status")
+    assert r_st.status_code == 200
+    orig_get_by_key = wcv._get_im_sessions_by_key
+    by_key_calls = 0
+
+    def _counting_get_by_key(*args, **kwargs):
+        nonlocal by_key_calls
+        by_key_calls += 1
+        return orig_get_by_key(*args, **kwargs)
+
+    monkeypatch.setattr(wcv, "_get_im_sessions_by_key", _counting_get_by_key)
+    r_k1 = client.get("/api/channels/chat/sessions/known?source=chat.alpha")
+    assert r_k1.status_code == 200
+    assert [s["session_id"] for s in r_k1.json()["sessions"]] == ["s_a1"]
+    assert by_key_calls == 0  # Zero DB scan: served straight from channels_ro_db PRAGMA data_version cache
+
+    # Insert a new session -> PRAGMA data_version bumps -> known endpoint reflects it automatically
+    store.ingest_event(
+        RawEventIn(
+            source="chat.alpha",
+            kind="message",
+            t_start=base_t + 5000,
+            t_end=base_t + 5000,
+            actor="peer",
+            privacy={"tier": "shareable"},
+            content={"title": "Alpha 2", "text": "fresh msg"},
+            context={"session_id": "s_a2", "session_name": "Alpha Two", "is_group": True},
+            provenance={"connector": "chat.alpha-conn", "source_id": "s_a2-1"},
+        ),
+        write_l0=False,
+    )
+    r_k2 = client.get("/api/channels/chat/sessions/known?source=chat.alpha")
+    assert r_k2.status_code == 200
+    assert {s["session_id"] for s in r_k2.json()["sessions"]} == {"s_a1", "s_a2"}
+    assert by_key_calls == 1
+
+    # 4. PluginManager._read_log_tail handles large logs in O(1) tail seek & channels_status skips _source_event_counts
+    big_log = tmp_path / "big_plugin.log"
+    big_log.write_text("\n".join(f"line-{i:04d}-" + ("x" * 120) for i in range(600)) + "\n", encoding="utf-8")
+    tail = PluginManager._read_log_tail(big_log, max_lines=25, max_bytes=16384)
+    tail_lines = tail.splitlines()
+    assert len(tail_lines) == 25
+    assert tail_lines[0].startswith("line-0575-")
+    assert tail_lines[-1].startswith("line-0599-")
+
+    def _forbid_redundant_counts(self):
+        raise AssertionError("PluginManager._source_event_counts should not run inside /api/channels/status")
+
+    monkeypatch.setattr(PluginManager, "_source_event_counts", _forbid_redundant_counts)
+    r_st2 = client.get("/api/channels/status?refresh=true")
+    assert r_st2.status_code == 200
+
+
+
 
 
 

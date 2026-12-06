@@ -580,6 +580,25 @@ class PluginManager:
             conn.close()
         return out
 
+    @staticmethod
+    def _read_log_tail(path: Path, *, max_lines: int = 25, max_bytes: int = 16384) -> str:
+        try:
+            with path.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                if size <= 0:
+                    return ""
+                offset = max(0, size - max_bytes)
+                fh.seek(offset)
+                chunk = fh.read()
+            text = chunk.decode("utf-8", errors="replace")
+            lines = text.splitlines()
+            if offset > 0 and len(lines) > 1:
+                lines = lines[1:]
+            return "\n".join(lines[-max_lines:])
+        except OSError:
+            return ""
+
     def _serialize_plugin(
         self,
         pdir: Path,
@@ -590,12 +609,8 @@ class PluginManager:
         enabled = self._is_enabled(manifest.id, state)
         meta = state["meta"].get(manifest.id) or {}
         dstat = self.daemon_status(manifest.id, cleanup_stale=False)
-        log_tail = ""
         lpath = self._log_file(manifest.id)
-        if lpath.is_file():
-            with contextlib.suppress(OSError):
-                lines = lpath.read_text(encoding="utf-8", errors="replace").splitlines()
-                log_tail = "\n".join(lines[-25:])
+        log_tail = self._read_log_tail(lpath, max_lines=25) if lpath.is_file() else ""
         return {
             **manifest.model_dump(),
             "enabled": enabled,
@@ -611,18 +626,22 @@ class PluginManager:
             "sha256": str(meta.get("sha256") or ""),
         }
 
-    def list_plugins(self) -> list[dict[str, Any]]:
+    def list_plugins(
+        self,
+        *,
+        counts_map: dict[str, dict[str, int]] | None = None,
+    ) -> list[dict[str, Any]]:
         if not self.plugins_dir.is_dir():
             return []
         state = self._load_state()
-        counts_map = self._source_event_counts()
+        eff_counts = counts_map if counts_map is not None else self._source_event_counts()
         out: list[dict[str, Any]] = []
         for entry in sorted(self.plugins_dir.iterdir()):
             if not entry.is_dir() or not (entry / "manifest.json").is_file():
                 continue
             try:
                 manifest = self._load_manifest(entry)
-                out.append(self._serialize_plugin(entry, manifest, state, counts_map))
+                out.append(self._serialize_plugin(entry, manifest, state, eff_counts))
             except Exception:
                 continue
         return out
