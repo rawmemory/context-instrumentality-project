@@ -102,7 +102,8 @@ def test_default_watch_collectors_include_ai_chat_and_plist(tmp_path: Path) -> N
     assert "ai_chat" in DEFAULT_WATCH_COLLECTORS.split(",")
     parsed = _parse_collector_selection(DEFAULT_WATCH_COLLECTORS)
     assert parsed[0] == "ai_chat"
-    assert set(parsed) >= {"ai_chat", "browser", "clipcontext", "window"}
+    assert set(parsed) >= {"ai_chat", "browser", "clipcontext", "audio"}
+    assert "window" not in parsed
 
     agents_dir = tmp_path / "LaunchAgents"
     inst = install_macos_services(

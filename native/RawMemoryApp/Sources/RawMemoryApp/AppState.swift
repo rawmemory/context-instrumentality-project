@@ -24,6 +24,7 @@ final class AppState: ObservableObject {
     @Published var openWorkbenchRequestCount: Int = 0
 
     private static let didAutoOpenFirstRunKey = "rawmemory.didAutoOpenFirstRunWorkbench"
+    private static let periodicCalendarSyncInterval: TimeInterval = 30 * 60
 
     let engine: EngineManager
     let vaultApprovals: VaultApprovalCoordinator
@@ -40,6 +41,9 @@ final class AppState: ObservableObject {
     private var pendingFullRefresh: Bool = false
     private var refreshEpoch: Int = 0
     private var isPermissionCheckInFlight: Bool = false
+    private var lastPeriodicCalendarSyncAt: Date? = nil
+    private var isPeriodicCalendarSyncInFlight: Bool = false
+    private var periodicCalendarSyncTask: Task<Void, Never>? = nil
     private var didBootstrap: Bool = false
     private var consecutiveHealthFailures: Int = 0
 
@@ -129,6 +133,7 @@ final class AppState: ObservableObject {
                     : "本地引擎在线 · 127.0.0.1:\(engine.port)"
                 await self.applyPulseRefresh()
                 self.vaultApprovals.start()
+                self.maybeRunPeriodicCalendarSync()
             } else {
                 self.statusNote = "未找到本地 runtime，请前往 rawmemory.app/beta 运行一键安装命令"
             }
@@ -199,6 +204,9 @@ final class AppState: ObservableObject {
         if nowAsleep {
             pendingWakeTask?.cancel()
             pendingWakeTask = nil
+            periodicCalendarSyncTask?.cancel()
+            periodicCalendarSyncTask = nil
+            isPeriodicCalendarSyncInFlight = false
             vaultApprovals.setSleeping(true)
             if !wasAsleep {
                 focusSensor?.onSystemSleepChanged(sleeping: true)
@@ -275,6 +283,9 @@ final class AppState: ObservableObject {
         refreshTimer = nil
         pendingWakeTask?.cancel()
         pendingWakeTask = nil
+        periodicCalendarSyncTask?.cancel()
+        periodicCalendarSyncTask = nil
+        isPeriodicCalendarSyncInFlight = false
         activeRefreshTask?.cancel()
         activeRefreshTask = nil
         if let obs = powerModeObserver {
@@ -344,6 +355,7 @@ final class AppState: ObservableObject {
             case "browser": c.browser = ch.total
             case "clipboard": c.clipboard = ch.total
             case "ai_chat": c.aiChat = ch.total
+            case "voice": c.voice = ch.total
             case "window": c.window = ch.total
             default: break
             }
@@ -404,6 +416,7 @@ final class AppState: ObservableObject {
                 self.collectorProcessRunning = engine.isCollectorsRunning
             }
             self.applyPulsePayload(p, mode: mode, epoch: epoch)
+            self.maybeRunPeriodicCalendarSync()
         } else {
             let health = await engine.fetchHealth()
             if health.ok {
@@ -521,6 +534,41 @@ final class AppState: ObservableObject {
             } else {
                 self.statusNote = "重启未成功，请检查 runtime 日志"
             }
+        }
+    }
+
+    private func maybeRunPeriodicCalendarSync() {
+        guard engineOnline,
+              !isAnySleepActive,
+              !isPrivacyPaused,
+              !isSyncing,
+              !isPeriodicCalendarSyncInFlight,
+              (permissions.calendar || permissions.reminders)
+        else { return }
+        let now = Date()
+        if let last = lastPeriodicCalendarSyncAt,
+           now.timeIntervalSince(last) < Self.periodicCalendarSyncInterval
+        {
+            return
+        }
+        isPeriodicCalendarSyncInFlight = true
+        lastPeriodicCalendarSyncAt = now
+        let includeReminders = permissions.reminders
+        periodicCalendarSyncTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isPeriodicCalendarSyncInFlight = false
+                self.periodicCalendarSyncTask = nil
+            }
+            guard await self.engine.isConnectorEnabled("calendar.local") else { return }
+            guard !Task.isCancelled, !self.isAnySleepActive, !self.isPrivacyPaused else { return }
+            _ = await self.syncNativeCalendar(
+                daysBack: 30,
+                daysAhead: 14,
+                includeReminders: includeReminders,
+                promptIfNeeded: false,
+                defaultPrivacyTier: "local_only"
+            )
         }
     }
 
@@ -652,17 +700,22 @@ final class AppState: ObservableObject {
             return
         }
         isSyncing = true
-        statusNote = "正在同步浏览器、剪贴板与已启用原生来源…"
+        statusNote = "正在同步浏览器、剪贴板、AI 对话、语音记录与已启用原生来源…"
         Task {
             defer { self.isSyncing = false }
             let brOK = await engine.triggerCollectorSync("browser")
             let clOK = await engine.triggerCollectorSync("clipcontext")
+            let aiOK = await engine.triggerCollectorSync("ai_chat")
+            let auOK = await engine.triggerCollectorSync("audio")
             var failed: [String] = []
             if !brOK { failed.append("浏览器") }
             if !clOK { failed.append("剪贴板") }
+            if !aiOK { failed.append("AI 对话") }
+            if !auOK { failed.append("语音记录") }
             if (self.permissions.calendar || self.permissions.reminders),
                await engine.isConnectorEnabled("calendar.local")
             {
+                self.lastPeriodicCalendarSyncAt = Date()
                 let calRes = await self.syncNativeCalendar(
                     daysBack: 30,
                     daysAhead: 14,

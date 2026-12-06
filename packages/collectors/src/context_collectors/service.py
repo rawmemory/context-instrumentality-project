@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import os
 import platform
@@ -23,7 +24,7 @@ from context_hub.mcp_server import default_data_dir
 WORKBENCH_LABEL = "app.rawmemory.workbench"
 COLLECTORS_LABEL = "app.rawmemory.collectors"
 DREAM_LABEL = "app.rawmemory.dream"
-DEFAULT_WATCH_COLLECTORS = "ai_chat,browser,clipcontext,window"
+DEFAULT_WATCH_COLLECTORS = "ai_chat,browser,clipcontext,audio"
 _MACOS_TCC_DIRS = ("Downloads", "Desktop", "Documents")
 
 
@@ -93,10 +94,23 @@ def _service_path_env(runtime_bin_dir: Path | None = None) -> str:
     return ":".join(seen)
 
 
+def _should_install_audio_asr(data_dir: Path) -> bool:
+    """Return True when offline ASR (`[audio]` extra: `sherpa-onnx` + `numpy`) should be provisioned."""
+    models_dir = data_dir / "models"
+    if models_dir.is_dir():
+        with contextlib.suppress(OSError):
+            if any(models_dir.rglob("*.onnx")):
+                return True
+    if importlib.util.find_spec("sherpa_onnx") is not None:
+        return True
+    return platform.system() == "Darwin"
+
+
 def install_isolated_runtime(
     *,
     data_dir: Path,
     repo_root: Path | None = None,
+    install_audio_asr: bool | None = None,
 ) -> dict[str, Any]:
     """Deploy a TCC-safe self-contained runtime venv under `<data_dir>/runtime`.
 
@@ -146,6 +160,39 @@ def install_isolated_runtime(
         timeout=120.0,
     )
 
+    # Best-effort non-fatal offline ASR provisioning (`[audio]` extra: sherpa-onnx + numpy)
+    want_asr = _should_install_audio_asr(data_dir) if install_audio_asr is None else bool(install_audio_asr)
+    asr_installed = False
+    asr_install_error: str | None = None
+    if want_asr:
+        asr_target = f"{install_target}[audio]"
+        try:
+            subprocess.run(
+                [
+                    uv_bin,
+                    "pip",
+                    "install",
+                    "--python",
+                    str(runtime_py),
+                    asr_target,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=180.0,
+            )
+            asr_installed = True
+        except (OSError, subprocess.SubprocessError) as exc:
+            err_detail = ""
+            if isinstance(exc, subprocess.CalledProcessError):
+                err_detail = (exc.stderr or exc.stdout or "").strip()
+            asr_install_error = err_detail or str(exc)
+            print(
+                f"[raw-memory] warning: optional audio ASR extra ([audio]) install failed "
+                f"(continuing without offline ASR): {asr_install_error[:240]}",
+                file=sys.stderr,
+            )
+
     # Also stage built MV3 browser extension dist/ outside TCC folders so Workbench can serve its path
     staged_ext_dist: str | None = None
     src_ext_dist = root / "extensions" / "browser" / "dist"
@@ -162,6 +209,9 @@ def install_isolated_runtime(
         "bin_dir": str(runtime_dir / "bin"),
         "install_target": install_target,
         "staged_ext_dist": staged_ext_dist,
+        "asr_requested": want_asr,
+        "asr_installed": asr_installed,
+        "asr_install_error": asr_install_error,
     }
 
 

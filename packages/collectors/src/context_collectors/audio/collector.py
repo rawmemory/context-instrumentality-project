@@ -192,6 +192,7 @@ class AudioCollector:
 
     name = "audio"
     source = "voice"
+    DEFAULT_MAX_TRANSCRIBE_PER_SYNC = 10
 
     def __init__(
         self,
@@ -201,12 +202,27 @@ class AudioCollector:
         asr_mode: str = "auto",  # "auto" | "sensevoice" | "existing_only"
         upgrade_apple_transcripts: bool = False,
         max_segments_per_sync: int = 100,
+        max_transcribe_per_sync: int | None = None,
     ):
         self.paths = paths or discover_audio_paths()
         self._transcriber = transcriber
         self.asr_mode = asr_mode
         self.upgrade_apple_transcripts = upgrade_apple_transcripts
         self.max_segments_per_sync = max(1, max_segments_per_sync)
+        self.max_transcribe_per_sync = self._resolve_max_transcribe(max_transcribe_per_sync)
+
+    @classmethod
+    def _resolve_max_transcribe(cls, explicit: int | None) -> int | None:
+        if explicit is not None:
+            return None if explicit <= 0 else int(explicit)
+        raw_env = os.environ.get("CONTEXT_AUDIO_MAX_TRANSCRIBE_PER_SYNC")
+        if raw_env is not None and raw_env.strip():
+            try:
+                val = int(raw_env.strip())
+                return None if val <= 0 else val
+            except ValueError:
+                pass
+        return cls.DEFAULT_MAX_TRANSCRIBE_PER_SYNC
 
     def _get_transcriber(self) -> AudioTranscriber | None:
         if self.asr_mode == "existing_only":
@@ -262,6 +278,7 @@ class AudioCollector:
         checkpoints: CheckpointBackend,
         report: SyncReport,
         transcriber: AudioTranscriber | None,
+        stats: dict[str, int],
     ) -> None:
         db_path = library_dir / "library.sqlite3"
         if not db_path.is_file():
@@ -316,10 +333,19 @@ class AudioCollector:
             engine = "none"
             locale = "zh-CN"
             speech_s: float | None = None
+            asr_succeeded = False
 
             if want_sensevoice and transcriber is not None and audio_file is not None:
+                if (
+                    self.max_transcribe_per_sync is not None
+                    and stats["asr_transcribed"] >= self.max_transcribe_per_sync
+                ):
+                    stats["asr_deferred"] += 1
+                    continue
                 try:
                     asr_res: ASRResult = transcriber.transcribe_file(audio_file)
+                    stats["asr_transcribed"] += 1
+                    asr_succeeded = True
                     text = asr_res.text
                     spans_out = [sp.to_dict(t_start) for sp in asr_res.spans]
                     engine = asr_res.engine
@@ -333,6 +359,9 @@ class AudioCollector:
                         text = apple_text
                         engine = str((existing_tr or {}).get("engine") or "apple-speech-transcriber")
                         locale = str((existing_tr or {}).get("locale") or "zh-CN")
+                    else:
+                        # Do not permanently checkpoint failed ASR without a fallback transcript
+                        continue
             elif apple_text:
                 text = apple_text
                 engine = str((existing_tr or {}).get("engine") or "apple-speech-transcriber")
@@ -351,12 +380,13 @@ class AudioCollector:
                             }
                         )
             else:
-                # No transcript and no transcriber available yet; skip without marking permanently done
+                # No transcript and no transcriber (or missing audio file) yet; skip without marking permanently done
                 if transcriber is None:
-                    continue
+                    stats["skipped_no_asr"] += 1
+                continue
 
             handled_this_pass += 1
-            processed[rid] = f"asr:{engine}" if want_sensevoice else f"existing:{engine}"
+            processed[rid] = f"asr:{engine}" if asr_succeeded else f"existing:{engine}"
 
             if not text.strip():
                 # Pure silence — checkpointed so we don't waste CPU re-running ASR
@@ -404,6 +434,7 @@ class AudioCollector:
         checkpoints: CheckpointBackend,
         report: SyncReport,
         transcriber: AudioTranscriber | None,
+        stats: dict[str, int],
     ) -> None:
         """Ingest compressed `.m4a`/`.caf` + `.json` sidecars dropped by CloudKit Mac companion."""
         if not inbox_dir.is_dir():
@@ -451,19 +482,44 @@ class AudioCollector:
                 engine = str(manifest.get("asr_engine") or "inbox-metadata")
                 locale = str(manifest.get("locale") or "zh-CN")
                 speech_s: float | None = None
+                ran_asr = False
 
-                if transcriber is not None and audio_file is not None and (
-                    self.upgrade_apple_transcripts or not text
-                ):
-                    asr_res = transcriber.transcribe_file(audio_file)
-                    text = asr_res.text
-                    spans_out = [sp.to_dict(t_start) for sp in asr_res.spans]
-                    engine = asr_res.engine
-                    locale = asr_res.locale
-                    speech_s = asr_res.speech_seconds
+                needs_asr = bool(audio_file is not None and (self.upgrade_apple_transcripts or not text))
+                if needs_asr and transcriber is None:
+                    if not text:
+                        # No transcript and no transcriber available yet: leave un-checkpointed so
+                        # future runs automatically transcribe once ASR is ready.
+                        stats["skipped_no_asr"] += 1
+                        continue
+                elif needs_asr and transcriber is not None and audio_file is not None:
+                    if (
+                        self.max_transcribe_per_sync is not None
+                        and stats["asr_transcribed"] >= self.max_transcribe_per_sync
+                    ):
+                        stats["asr_deferred"] += 1
+                        continue
+                    try:
+                        asr_res = transcriber.transcribe_file(audio_file)
+                        stats["asr_transcribed"] += 1
+                        ran_asr = True
+                        text = asr_res.text
+                        spans_out = [sp.to_dict(t_start) for sp in asr_res.spans]
+                        engine = asr_res.engine
+                        locale = asr_res.locale
+                        speech_s = asr_res.speech_seconds
+                    except Exception as exc:  # noqa: BLE001
+                        report.skipped_errors += 1
+                        report.errors.append(f"inbox-asr:{meta_path.name}: {exc}")
+                        if not text:
+                            # ASR failed without fallback transcript: skip checkpointing so next sync retries
+                            continue
+
+                if not text.strip() and not ran_asr:
+                    # Neither metadata transcript nor completed ASR (e.g., sidecar landed before audio file)
+                    continue
 
                 handled += 1
-                if text:
+                if text.strip():
                     events.append(
                         _build_voice_event(
                             recording_id=rid,
@@ -484,7 +540,12 @@ class AudioCollector:
                     inode=st.st_ino,
                     file_size=st.st_size,
                     mtime_ns=st.st_mtime_ns,
-                    cursor={"recording_id": rid, "engine": engine},
+                    cursor={
+                        "recording_id": rid,
+                        "engine": f"asr:{engine}" if ran_asr else engine,
+                        "asr_done": ran_asr,
+                        "has_transcript": bool(text.strip()),
+                    },
                 )
             except Exception as exc:  # noqa: BLE001
                 report.skipped_errors += 1
@@ -501,22 +562,32 @@ class AudioCollector:
         report = SyncReport(collector=self.name, source=self.source)
         transcriber = self._get_transcriber()
         found_any = False
+        stats = {"skipped_no_asr": 0, "asr_transcribed": 0, "asr_deferred": 0}
 
         if self.paths.library_dir and (self.paths.library_dir / "library.sqlite3").is_file():
             found_any = True
-            self._sync_library_sqlite(self.paths.library_dir, sink, checkpoints, report, transcriber)
+            self._sync_library_sqlite(self.paths.library_dir, sink, checkpoints, report, transcriber, stats)
 
         if self.paths.inbox_dir and self.paths.inbox_dir.is_dir():
             found_any = True
-            self._sync_inbox_dir(self.paths.inbox_dir, sink, checkpoints, report, transcriber)
+            self._sync_inbox_dir(self.paths.inbox_dir, sink, checkpoints, report, transcriber, stats)
 
         if not found_any:
             report.status = "idle"
             report.message = "No RecordForAgent library or CloudKit audio inbox found yet."
         else:
             asr_label = transcriber.engine_name if transcriber else "existing-transcripts-only"
+            extras: list[str] = []
+            if stats["skipped_no_asr"] > 0:
+                extras.append(f"skipped_no_asr={stats['skipped_no_asr']}")
+            if stats["asr_deferred"] > 0:
+                extras.append(f"asr_deferred={stats['asr_deferred']}")
+            extra_str = (", " + ", ".join(extras)) if extras else ""
             report.message = (
                 f"Audio synced ({asr_label}): created={report.created}, "
-                f"existing={report.existing}, skipped_errors={report.skipped_errors}"
+                f"existing={report.existing}, skipped_errors={report.skipped_errors}{extra_str}"
             )
+            if extras:
+                wm_parts = [p for p in (report.watermark, *extras) if p]
+                report.watermark = " ".join(wm_parts)
         return report
