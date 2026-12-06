@@ -47,7 +47,10 @@ Raw Memory 主程序**不预置**任何第三方社区目录。如果你想浏�
 
 ### 日常管理：启停守护进程、独立授权、隐私放行与卸载
 
-- **启停独立进程**：若插件包含本地采集守护进程（`daemon`），在 **「已安装」** 卡片或该连接器工作区顶部点击 **「启动 / 停止进程」**；Raw Memory 会以独立子进程启动它，并把运行日志持久化到 `~/.local/share/context-hub-v2/logs/plugin-<id>.log`。
+- **启停独立进程**：若插件包含本地采集守护进程（`daemon`），在 **「已安装」** 卡片或该连接器工作区顶部点击 **「启动 / 停止进程」**；Raw Memory 会以独立子进程启动它，并把运行日志持久化到 `~/.local/share/context-hub-v2/logs/plugin_<id>.log`（同时 `daemon.auto_start: true` 的已启用插件会在调度器启动时自动拉起；动作执行摘要也会追加写入同一日志文件）。
+- **后台自动同步与隐私暂停**：已启用且声明了标准同步动作（`sync` / `sync_now` / `sync_once`）的插件，会在后台调度周期内按冷却间隔（默认 15 分钟，可通过 `sync_interval_seconds` 或插件配置调整，设 `enabled_auto_sync: false` 可关闭）自动增量同步；当用户开启全局「隐私暂停」时自动跳过。
+- **安装安全与校验**：安装 `.rmplugin` 包时强制执行 Zip-Slip 路径检查、符号链接拒绝、解压文件数/体积上限、核心命名空间与重复命名空间防冲突校验，以及可选的 `expected_sha256` 完整性强校验；升级插件时自动保留原有 `checkpoint.json` 与持久化状态目录 `plugin_state/<id>/`。
+- **子进程环境变量隔离**：插件进程仅继承安全白名单环境变量（如 `PATH`、`HOME`、代理变量及 `RAW_MEMORY_*`），绝不向第三方插件透传宿主 `OPENAI_*`、`ANTHROPIC_*`、`AWS_*`、`*_TOKEN`、`*_SECRET`、`*_API_KEY` 等敏感凭据。
 - **macOS 独立系统权限**：如果某个社区插件需要「录屏」或「辅助功能」权限，请在 macOS 系统设置中**仅授权该插件自身的二进制程序**（位于 `~/.local/share/context-hub-v2/plugins/<id>/bin/...`），主程序 `Raw Memory.app` 无需也不申请录屏权限。
 - **插件参数配置**：点击连接器右上角 **「设置」**，界面会根据该插件 `manifest.json` 里的 `settings_schema` 自动渲染配置表单并写入该插件的 `config_file`。
 - **隐私边界放行**：社区连接器写入的数据默认全部为 `local_only`（对 Agent 不可见）。只有在连接器工作区中把特定会话/来源切换为 `shareable`（放行给 Agent）或 `redacted`（脱敏放行）后，MCP 才会向你的 AI Agent 暴露对应内容。
@@ -149,11 +152,14 @@ rawmemory-connector-example/
   - `other_feeds`：其他子面视图（收藏、轻应用等非会话非文章内容）
   - `raw_stream`：通用非聊天三栏阅读器（笔记 / 日程 / 待办 / 代码 / 邮件），支持全文搜索、按 `kind` 筛选、单条隐私开关、一键「✦ 沉淀为记忆」与复制给 Agent
 - `settings_schema` 支持字段类型：`boolean` | `string` | `text` | `string_list` | `select`。
-- `daemon.args` 与 `actions[].args` 支持 4 个运行时变量插值（同时作为环境变量 `RAW_MEMORY_PLUGIN_DIR`、`RAW_MEMORY_DATA_DIR`、`RAW_MEMORY_PLUGIN_CONFIG`、`RAW_MEMORY_WORKBENCH_URL` 注入进程）：
+- `daemon.args` 与 `actions[].args` 支持 6 个运行时变量插值（同时作为环境变量 `RAW_MEMORY_PLUGIN_DIR`、`RAW_MEMORY_DATA_DIR`、`RAW_MEMORY_PLUGIN_CONFIG`、`RAW_MEMORY_PLUGIN_STATE_DIR`、`RAW_MEMORY_WORKBENCH_URL` 注入进程）：
   - `{plugin_dir}`：当前插件安装目录绝对路径
   - `{data_dir}`：Raw Memory 数据目录（默认 `~/.local/share/context-hub-v2`）
   - `{config_path}`：该插件的配置文件绝对路径
+  - `{state_dir}`：跨版本升级持久保留的插件运行状态目录（`<data_dir>/plugin_state/<id>`，推荐存放 `checkpoint.json`）
   - `{workbench_url}`：本地 Workbench 地址（默认 `http://127.0.0.1:8765`）
+  - `{source_namespace}`：当前插件声明的数据命名空间
+- **结构化同步输出契约**：同步动作向 `stdout` 输出单行 JSON 摘要（`{"status": "ok"|"auth_required"|"cli_missing"|"permission_denied"|"error"|"degraded", "ingest": {"created": 0, "updated": 0, "existing": 0}, "notes": [...]}`）。即使进程退出码为 `0`，非正常 `status` 也会被宿主识别为失败/降级、记录到 `last_run` 与 `logs/plugin_<id>.log` 并在界面提示。
 
 ### 3. 写入数据协议：`POST /api/v2/events/batch`
 
@@ -229,7 +235,7 @@ rawmemory-connector-example/
 | :--- | :---: | :--- |
 | `/api/plugins` | `GET` | 列出已安装插件、启用状态、守护进程状态、事件统计与已订阅目录 |
 | `/api/plugins/install/upload` | `POST` | 上传 `.rmplugin` / `.zip`（支持 `multipart/form-data` 或 JSON `content_b64`） |
-| `/api/plugins/install/url` | `POST` | 从 HTTPS `.rmplugin` 链接、Git URL 或本地目录/文件安装 |
+| `/api/plugins/install/url` | `POST` | 从 HTTPS `.rmplugin` 链接、Git URL 或本地目录/文件安装（支持可选 `expected_sha256` 校验） |
 | `/api/plugins/{id}/enable` | `POST` | 启用或停用插件（停用自动终止其守护进程） |
 | `/api/plugins/{id}` | `DELETE` | 卸载插件（停止进程并清理插件目录） |
 | `/api/plugins/{id}/config` | `GET` / `POST` | 读取或保存插件动态配置（匹配 `settings_schema`） |

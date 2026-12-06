@@ -17,7 +17,6 @@ Enforces 5 objective gates:
 from __future__ import annotations
 
 import json
-import os
 import py_compile
 import re
 import shutil
@@ -31,9 +30,14 @@ from typing import Any
 from context_hub.models import RawEventIn
 from context_hub.store import HubStore
 
-from .plugin_manager import ConnectorManifest, PluginManager
+from .plugin_manager import (
+    ACTIVE_CORE_NAMESPACES,
+    ConnectorManifest,
+    PluginManager,
+    build_sanitized_plugin_env,
+)
 
-_ACTIVE_CORE_NAMESPACES = frozenset({"browser", "clipboard", "window", "ai_chat", "voice", "vault", "notes.manual"})
+_ACTIVE_CORE_NAMESPACES = ACTIVE_CORE_NAMESPACES
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("github_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
     ("openai_or_anthropic_key", re.compile(r"\bsk-[A-Za-z0-9_-]{24,}\b")),
@@ -123,12 +127,16 @@ def _resolve_action_cmd(
     workbench_url: str,
     data_dir: Path,
     config_path: Path,
+    state_dir: Path | None = None,
+    source_namespace: str = "",
 ) -> list[str]:
     repl = {
         "{plugin_dir}": str(src),
         "{data_dir}": str(data_dir),
         "{config_path}": str(config_path),
         "{workbench_url}": workbench_url,
+        "{state_dir}": str(state_dir) if state_dir is not None else str(data_dir),
+        "{source_namespace}": source_namespace,
     }
     full: list[str] = []
     for tok in [*command, *args]:
@@ -244,6 +252,8 @@ def verify_plugin_conformance(
             try:
                 cfg_path = tmp_hub / "plugin_configs" / f"{manifest.id}.json"
                 cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                state_dir = tmp_hub / "plugin_state" / manifest.id
+                state_dir.mkdir(parents=True, exist_ok=True)
                 cmd = _resolve_action_cmd(
                     src,
                     sync_action.command,
@@ -251,33 +261,21 @@ def verify_plugin_conformance(
                     workbench_url=sandbox.base_url,
                     data_dir=tmp_hub,
                     config_path=cfg_path,
+                    state_dir=state_dir,
+                    source_namespace=manifest.source_namespace,
                 )
-                # Minimal sanitized environment — avoid leaking unrelated host API tokens/secrets
-                safe_keys = (
-                    "PATH",
-                    "HOME",
-                    "TMPDIR",
-                    "TEMP",
-                    "TMP",
-                    "LANG",
-                    "LC_ALL",
-                    "LC_CTYPE",
-                    "PYTHONUTF8",
-                    "SYSTEMROOT",
-                    "VIRTUAL_ENV",
-                )
-                env = {k: os.environ[k] for k in safe_keys if k in os.environ}
-                env.update(
-                    {
-                        "RAW_MEMORY_WORKBENCH_URL": sandbox.base_url,
-                        "RAW_MEMORY_DATA_DIR": str(tmp_hub),
-                        "RAW_MEMORY_PLUGIN_DIR": str(src),
-                        "RAW_MEMORY_PLUGIN_CONFIG": str(cfg_path),
-                        "RAW_MEMORY_CONFORMANCE_FIXTURE": "1",
-                    }
-                )
+                extra_env = {"RAW_MEMORY_CONFORMANCE_FIXTURE": "1"}
                 if fixture_dir.is_dir():
-                    env["RAW_MEMORY_FIXTURE_DIR"] = str(fixture_dir)
+                    extra_env["RAW_MEMORY_FIXTURE_DIR"] = str(fixture_dir)
+                env = build_sanitized_plugin_env(
+                    data_dir=tmp_hub,
+                    workbench_url=sandbox.base_url,
+                    plugin_dir=src,
+                    config_path=cfg_path,
+                    state_dir=state_dir,
+                    passthrough_keys=manifest.env_passthrough,
+                    extra=extra_env,
+                )
 
                 # Pass 1: Initial sync
                 p1 = subprocess.run(
