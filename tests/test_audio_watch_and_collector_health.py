@@ -1,0 +1,430 @@
+"""Regression tests for REC-189: Audio watch wiring, ASR checkpoint safety, soak report health & native macOS sync."""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+import sqlite3
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from context_collectors import service as service_mod
+from context_collectors.audio import (
+    ASRResult,
+    ASRSpan,
+    AudioCollector,
+    AudioPaths,
+    build_audio_soak_report,
+)
+from context_collectors.runtime import DirectHubSink, HubCheckpointStore, run_collector
+from context_hub.store import HubStore
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class _FlakyOrStubTranscriber:
+    engine_name = "sensevoice-test"
+
+    def __init__(self, responses: dict[str, ASRResult | Exception]):
+        self.responses = responses
+        self.calls: list[str] = []
+
+    def transcribe_file(self, audio_path: Path) -> ASRResult:
+        self.calls.append(audio_path.name)
+        resp = self.responses.get(audio_path.name)
+        if isinstance(resp, Exception):
+            raise resp
+        if isinstance(resp, ASRResult):
+            return resp
+        return ASRResult(text="", spans=[], engine=self.engine_name, audio_seconds=60.0)
+
+
+def _write_inbox_pair(
+    inbox: Path,
+    seg_id: str,
+    *,
+    transcript: str = "",
+    started_at: str = "2026-12-07T01:00:00Z",
+    ended_at: str = "2026-12-07T01:01:00Z",
+    session_id: str = "sess-inbox",
+    sequence: int = 1,
+    write_audio: bool = True,
+) -> tuple[Path, Path]:
+    audio_path = inbox / f"{seg_id}.m4a"
+    payload = f"audio-bytes-{seg_id}".encode()
+    if write_audio:
+        audio_path.write_bytes(payload)
+    meta: dict[str, Any] = {
+        "id": seg_id,
+        "sessionID": session_id,
+        "sequence": sequence,
+        "startedAt": started_at,
+        "endedAt": ended_at,
+        "fileName": audio_path.name,
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "byteCount": len(payload),
+        "originalByteCount": len(payload) * 20,
+        "timeZoneIdentifier": "Asia/Shanghai",
+    }
+    if transcript:
+        meta["transcript"] = transcript
+    meta_path = inbox / f"{seg_id}.json"
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    return meta_path, audio_path
+
+
+def test_inbox_without_asr_does_not_checkpoint_and_recovers_when_asr_ready(tmp_path: Path) -> None:
+    store = HubStore(tmp_path / "hub")
+    sink = DirectHubSink(store)
+    cps = HubCheckpointStore(store)
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    _write_inbox_pair(inbox, "seg-a", transcript="", sequence=1)
+    _write_inbox_pair(inbox, "seg-b", transcript="", sequence=2)
+    _write_inbox_pair(inbox, "seg-c", transcript="已附带转写文本的片段", sequence=3)
+
+    # Pass 1: No ASR available (existing_only) -> ingest seg-c, NEVER permanently checkpoint seg-a/seg-b
+    col_no_asr = AudioCollector(AudioPaths(inbox_dir=inbox), asr_mode="existing_only")
+    r1 = run_collector(col_no_asr, sink, cps)
+    assert r1.status == "ok"
+    assert r1.created == 1
+    assert "skipped_no_asr=2" in r1.message
+    assert cps.get("audio", "inbox:seg-c.json") is not None
+    assert cps.get("audio", "inbox:seg-a.json") is None
+    assert cps.get("audio", "inbox:seg-b.json") is None
+
+    # Pass 2: ASR becomes available -> automatically picks up seg-a & seg-b without losing data!
+    stub = _FlakyOrStubTranscriber(
+        {
+            "seg-a.m4a": ASRResult(
+                text="第一段云端录音离线转写恢复成功。",
+                spans=[ASRSpan(start=0.2, end=2.5, text="第一段云端录音离线转写恢复成功。")],
+                engine="sensevoice-test",
+                locale="zh",
+                audio_seconds=60.0,
+                speech_seconds=2.3,
+            ),
+            "seg-b.m4a": ASRResult(
+                text="第二段云端录音也完整保留。",
+                spans=[ASRSpan(start=0.5, end=2.1, text="第二段云端录音也完整保留。")],
+                engine="sensevoice-test",
+                locale="zh",
+                audio_seconds=60.0,
+                speech_seconds=1.6,
+            ),
+        }
+    )
+    col_with_asr = AudioCollector(AudioPaths(inbox_dir=inbox), transcriber=stub, asr_mode="auto")
+    r2 = run_collector(col_with_asr, sink, cps)
+    assert r2.status == "ok"
+    assert r2.created == 2
+    assert stub.calls == ["seg-a.m4a", "seg-b.m4a"]
+    assert len(store.list_raw(sources=["voice"], limit=10)) == 3
+
+    # Pass 3: Fully checkpointed -> zero redundant ASR calls
+    stub.calls.clear()
+    r3 = run_collector(col_with_asr, sink, cps)
+    assert r3.created == 0
+    assert stub.calls == []
+
+
+def test_inbox_and_library_asr_error_does_not_checkpoint_empty_and_retries(tmp_path: Path) -> None:
+    store = HubStore(tmp_path / "hub")
+    sink = DirectHubSink(store)
+    cps = HubCheckpointStore(store)
+
+    # Setup inbox segment + library segment both missing pre-existing transcripts
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    _write_inbox_pair(inbox, "inbox-err-1", transcript="")
+
+    lib_dir = tmp_path / "Library"
+    (lib_dir / "objects" / "lib-err-1").mkdir(parents=True)
+    (lib_dir / "objects" / "lib-err-1" / "lib-err-1.caf").write_bytes(b"fake-caf")
+    conn = sqlite3.connect(lib_dir / "library.sqlite3")
+    conn.execute(
+        """CREATE TABLE recordings (
+            id TEXT PRIMARY KEY, session_id TEXT, sequence INTEGER,
+            started_at INTEGER, ended_at INTEGER, manifest_json TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE transcripts (
+            recording_id TEXT PRIMARY KEY, transcript_json TEXT, search_text TEXT
+        )"""
+    )
+    t0 = 1_765_000_000_000
+    conn.execute(
+        "INSERT INTO recordings VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            "lib-err-1",
+            "sess-lib",
+            1,
+            t0,
+            t0 + 60_000,
+            json.dumps({"id": "lib-err-1", "startedAt": t0, "endedAt": t0 + 60_000}),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    # Pass 1: Transient ASR failure -> neither inbox nor library segment is checkpointed
+    failing = _FlakyOrStubTranscriber(
+        {
+            "inbox-err-1.m4a": RuntimeError("transient onnx error"),
+            "lib-err-1.caf": RuntimeError("transient decoder error"),
+        }
+    )
+    col_fail = AudioCollector(AudioPaths(library_dir=lib_dir, inbox_dir=inbox), transcriber=failing)
+    r1 = run_collector(col_fail, sink, cps)
+    assert r1.created == 0
+    assert r1.skipped_errors == 2
+    assert cps.get("audio", "inbox:inbox-err-1.json") is None
+
+    # Pass 2: ASR recovers -> both segments are retried and ingested cleanly
+    ok_asr = _FlakyOrStubTranscriber(
+        {
+            "inbox-err-1.m4a": ASRResult(text="重试后的收件箱转写。", spans=[], engine="sensevoice-test"),
+            "lib-err-1.caf": ASRResult(text="重试后的本地库转写。", spans=[], engine="sensevoice-test"),
+        }
+    )
+    col_ok = AudioCollector(AudioPaths(library_dir=lib_dir, inbox_dir=inbox), transcriber=ok_asr)
+    r2 = run_collector(col_ok, sink, cps)
+    assert r2.created == 2
+    assert r2.skipped_errors == 0
+    assert len(store.list_raw(sources=["voice"], limit=10)) == 2
+
+
+def test_inbox_pure_silence_after_asr_is_checkpointed_once(tmp_path: Path) -> None:
+    store = HubStore(tmp_path / "hub")
+    sink = DirectHubSink(store)
+    cps = HubCheckpointStore(store)
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    _write_inbox_pair(inbox, "silent-1", transcript="")
+
+    silence_asr = _FlakyOrStubTranscriber(
+        {"silent-1.m4a": ASRResult(text="", spans=[], engine="sensevoice-test", audio_seconds=60.0)}
+    )
+    col = AudioCollector(AudioPaths(inbox_dir=inbox), transcriber=silence_asr)
+    r1 = run_collector(col, sink, cps)
+    assert r1.created == 0
+    assert silence_asr.calls == ["silent-1.m4a"]
+    cp = cps.get("audio", "inbox:silent-1.json")
+    assert cp is not None and cp["cursor"]["asr_done"] is True
+
+    # Pass 2: pure silence stays skipped without burning CPU again
+    silence_asr.calls.clear()
+    r2 = run_collector(col, sink, cps)
+    assert r2.created == 0
+    assert silence_asr.calls == []
+
+
+def test_bounded_max_transcribe_per_sync_and_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CONTEXT_AUDIO_MAX_TRANSCRIBE_PER_SYNC", raising=False)
+    assert AudioCollector().max_transcribe_per_sync == AudioCollector.DEFAULT_MAX_TRANSCRIBE_PER_SYNC
+
+    monkeypatch.setenv("CONTEXT_AUDIO_MAX_TRANSCRIBE_PER_SYNC", "3")
+    assert AudioCollector().max_transcribe_per_sync == 3
+
+    monkeypatch.setenv("CONTEXT_AUDIO_MAX_TRANSCRIBE_PER_SYNC", "0")
+    assert AudioCollector().max_transcribe_per_sync is None
+
+    monkeypatch.delenv("CONTEXT_AUDIO_MAX_TRANSCRIBE_PER_SYNC", raising=False)
+
+    store = HubStore(tmp_path / "hub")
+    sink = DirectHubSink(store)
+    cps = HubCheckpointStore(store)
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    responses: dict[str, ASRResult | Exception] = {}
+    for idx in range(1, 6):
+        sid = f"cap-{idx:02d}"
+        _write_inbox_pair(inbox, sid, sequence=idx)
+        responses[f"{sid}.m4a"] = ASRResult(text=f"第 {idx} 段内容", spans=[], engine="sensevoice-test")
+
+    stub = _FlakyOrStubTranscriber(responses)
+    col = AudioCollector(AudioPaths(inbox_dir=inbox), transcriber=stub, max_transcribe_per_sync=2)
+
+    r1 = run_collector(col, sink, cps)
+    assert r1.created == 2
+    assert "asr_deferred=3" in r1.message
+
+    r2 = run_collector(col, sink, cps)
+    assert r2.created == 2
+    assert "asr_deferred=1" in r2.message
+
+    r3 = run_collector(col, sink, cps)
+    assert r3.created == 1
+    assert "asr_deferred=" not in r3.message
+    assert len(store.list_raw(sources=["voice"], limit=10)) == 5
+
+
+def test_audio_soak_report_iso_ended_at_gaps_and_status_json_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Simulate running companion process deterministically
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="12345\n", stderr="")
+
+    monkeypatch.setattr("context_collectors.audio.cloud_sync.subprocess.run", _fake_run)
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    comp_dir = tmp_path / "companion"
+    comp_dir.mkdir()
+    (comp_dir / "ck-engine-state.bin").write_bytes(b"engine-state")
+    (comp_dir / "synced-ids.json").write_text('["iso-1", "iso-2"]', encoding="utf-8")
+
+    now_dt = datetime.datetime.now(datetime.UTC)
+    ended_iso = (now_dt - datetime.timedelta(seconds=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    started_iso = (now_dt - datetime.timedelta(seconds=80)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # 1. Healthy baseline with ISO-8601 endedAt & clean status.json
+    _write_inbox_pair(inbox, "iso-1", started_at=started_iso, ended_at=ended_iso, sequence=1)
+    _write_inbox_pair(inbox, "iso-2", started_at=started_iso, ended_at=ended_iso, sequence=2)
+    (comp_dir / "status.json").write_text(
+        json.dumps(
+            {
+                "is_online": True,
+                "last_error": "",
+                "synced_count": 2,
+                "updated_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_ok = build_audio_soak_report(
+        inbox_dir=inbox,
+        companion_state_dir=comp_dir,
+        since_hours=24.0,
+        verify_sha256=True,
+        probe_cloud=False,
+    )
+    assert rep_ok["healthy"] is True
+    assert rep_ok["issues"] == []
+    assert rep_ok["inbox"]["segments_recorded_in_window"] == 2
+    assert rep_ok["inbox"]["delivery_latency_seconds"]["samples"] == 2
+    assert rep_ok["inbox"]["delivery_latency_seconds"]["p50"] >= 15.0
+
+    # 2. Recent CloudKit error in status.json -> healthy=False + cloudkit_error issue
+    (comp_dir / "status.json").write_text(
+        json.dumps(
+            {
+                "is_online": True,
+                "last_error": "CKErrorDomain#4 | NSURLErrorDomain: -1001: The request timed out.",
+                "synced_count": 2,
+                "updated_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_err = build_audio_soak_report(
+        inbox_dir=inbox,
+        companion_state_dir=comp_dir,
+        since_hours=24.0,
+        verify_sha256=True,
+        probe_cloud=False,
+    )
+    assert rep_err["healthy"] is False
+    assert any(item.startswith("cloudkit_error:") for item in rep_err["issues"])
+
+    # 3. Clear status error, introduce sequence gap (sequence 1, 2, 5 -> missing 3, 4) -> healthy=False
+    (comp_dir / "status.json").write_text(
+        json.dumps(
+            {
+                "is_online": True,
+                "last_error": "",
+                "synced_count": 3,
+                "updated_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_inbox_pair(inbox, "iso-5", started_at=started_iso, ended_at=ended_iso, sequence=5)
+    rep_gap = build_audio_soak_report(
+        inbox_dir=inbox,
+        companion_state_dir=comp_dir,
+        since_hours=24.0,
+        verify_sha256=True,
+        probe_cloud=False,
+    )
+    assert rep_gap["healthy"] is False
+    assert rep_gap["inbox"]["sequence_gap_sessions"] == 1
+    assert any(item == "sequence_gaps:1_sessions_2_chunks" for item in rep_gap["issues"])
+
+
+def test_default_watch_collectors_and_isolated_runtime_asr_provisioning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert service_mod.DEFAULT_WATCH_COLLECTORS == "ai_chat,browser,clipcontext,audio"
+
+    data_dir = tmp_path / "data"
+    (data_dir / "models" / "sensevoice").mkdir(parents=True)
+    (data_dir / "models" / "sensevoice" / "model.onnx").write_bytes(b"onnx")
+    assert service_mod._should_install_audio_asr(data_dir) is True
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "dist" / "deliverables" / "python").mkdir(parents=True)
+    fake_whl = fake_repo / "dist" / "deliverables" / "python" / "context_instrumentality-0.5.0b4-py3-none-any.whl"
+    fake_whl.write_bytes(b"whl")
+
+    # Case 1: Core install succeeds + [audio] extra succeeds
+    calls: list[list[str]] = []
+
+    def _fake_ok_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        if cmd[1] == "venv":
+            py = Path(cmd[-1]) / "bin" / "python"
+            py.parent.mkdir(parents=True, exist_ok=True)
+            py.write_text("#!/bin/sh\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(service_mod.shutil, "which", lambda name: "/usr/bin/uv" if name == "uv" else None)
+    monkeypatch.setattr(service_mod.subprocess, "run", _fake_ok_run)
+
+    res_ok = service_mod.install_isolated_runtime(data_dir=data_dir, repo_root=fake_repo)
+    assert res_ok["asr_requested"] is True
+    assert res_ok["asr_installed"] is True
+    assert res_ok["asr_install_error"] is None
+    assert any(str(fake_whl) + "[audio]" in c for c in calls)
+
+    # Case 2: [audio] extra fails offline -> non-fatal warning, core runtime still succeeds
+    def _fake_offline_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if any(str(arg).endswith("[audio]") for arg in cmd):
+            raise subprocess.CalledProcessError(1, cmd, stderr="offline: cannot resolve sherpa-onnx")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(service_mod.subprocess, "run", _fake_offline_run)
+    res_offline = service_mod.install_isolated_runtime(data_dir=data_dir, repo_root=fake_repo)
+    assert res_offline["asr_requested"] is True
+    assert res_offline["asr_installed"] is False
+    assert "offline" in (res_offline["asr_install_error"] or "")
+
+
+def test_native_macos_swift_guards_audio_watch_voice_counts_and_periodic_calendar() -> None:
+    eng_swift = (_REPO_ROOT / "native/RawMemoryApp/Sources/RawMemoryApp/EngineManager.swift").read_text(
+        encoding="utf-8"
+    )
+    state_swift = (_REPO_ROOT / "native/RawMemoryApp/Sources/RawMemoryApp/AppState.swift").read_text(
+        encoding="utf-8"
+    )
+
+    assert 'static let defaultWatchCollectors = "ai_chat,browser,clipcontext,audio"' in eng_swift
+    assert "syncSession" in eng_swift
+
+    assert 'case "voice": c.voice = ch.total' in state_swift
+    assert 'triggerCollectorSync("ai_chat")' in state_swift
+    assert 'triggerCollectorSync("audio")' in state_swift
+    assert "periodicCalendarSyncInterval" in state_swift
+    assert "maybeRunPeriodicCalendarSync()" in state_swift
+    assert 'defaultPrivacyTier: "local_only"' in state_swift
+    assert "promptIfNeeded: false" in state_swift

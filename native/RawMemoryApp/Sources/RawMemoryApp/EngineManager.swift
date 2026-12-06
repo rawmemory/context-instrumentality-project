@@ -149,8 +149,9 @@ final class EngineManager {
     static let workbenchAgentLabel = "app.rawmemory.workbench"
     static let collectorsAgentLabel = "app.rawmemory.collectors"
     /// NativeFocusSensor exclusively captures macOS foreground focus when RawMemoryApp owns collectors,
-    /// avoiding double-counting with the Python window collector.
-    static let defaultWatchCollectors = "ai_chat,browser,clipcontext"
+    /// avoiding double-counting with the Python window collector. AudioCollector bounds per-tick ASR
+    /// work so watch cycles stay fast even when an audio backlog exists.
+    static let defaultWatchCollectors = "ai_chat,browser,clipcontext,audio"
     private static let maxLogBytes: UInt64 = 5 * 1024 * 1024
     private static let supervisorWindowSec: TimeInterval = 120.0
     private static let supervisorMaxRestartsPerWindow: Int = 5
@@ -170,6 +171,7 @@ final class EngineManager {
     private var workbenchRespawnTask: Task<Void, Never>?
     private var collectorRespawnTask: Task<Void, Never>?
     private let session: URLSession
+    private let syncSession: URLSession
     private var isBootingEngine: Bool = false
     private(set) var hostMode: String = "unknown"
 
@@ -199,6 +201,10 @@ final class EngineManager {
         cfg.timeoutIntervalForRequest = 4.0
         cfg.timeoutIntervalForResource = 10.0
         self.session = URLSession(configuration: cfg)
+        let syncCfg = URLSessionConfiguration.ephemeral
+        syncCfg.timeoutIntervalForRequest = 30.0
+        syncCfg.timeoutIntervalForResource = 90.0
+        self.syncSession = URLSession(configuration: syncCfg)
     }
 
     func runtimeBin(_ name: String) -> URL? {
@@ -972,7 +978,7 @@ final class EngineManager {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["event_id": eventId, "tier": tier])
         do {
-            let (_, resp) = try await session.data(for: req)
+            let (_, resp) = try await syncSession.data(for: req)
             return (resp as? HTTPURLResponse)?.statusCode == 200
         } catch {
             return false
@@ -984,7 +990,7 @@ final class EngineManager {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         do {
-            let (_, resp) = try await session.data(for: req)
+            let (_, resp) = try await syncSession.data(for: req)
             return (resp as? HTTPURLResponse)?.statusCode == 200
         } catch {
             return false
@@ -1048,7 +1054,7 @@ final class EngineManager {
         let body: [String: Any] = ["collector": collector, "since_days": 14.0]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
-            let (_, resp) = try await session.data(for: req)
+            let (_, resp) = try await syncSession.data(for: req)
             return (resp as? HTTPURLResponse)?.statusCode == 200
         } catch {
             return false

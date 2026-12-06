@@ -19,6 +19,7 @@ How Hub v2 fixes it for ordinary users (zero self-hosted cloud required):
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import json
 import os
@@ -606,6 +607,21 @@ def _percentile(sorted_values: list[float], p: float) -> float | None:
     return round(sorted_values[idx], 2)
 
 
+def _parse_timestamp_seconds(value: Any) -> float | None:
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return v / 1000.0 if abs(v) > 1e11 else v
+    if isinstance(value, str) and value.strip():
+        try:
+            dt = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.UTC)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
 def build_audio_soak_report(
     *,
     inbox_dir: Path | None = None,
@@ -631,6 +647,7 @@ def build_audio_soak_report(
 
     state_file = comp_dir / "ck-engine-state.bin"
     ledger_file = comp_dir / "synced-ids.json"
+    status_file = comp_dir / "status.json"
     synced_ledger_count = 0
     if ledger_file.is_file():
         try:
@@ -640,7 +657,27 @@ def build_audio_soak_report(
         except Exception:  # noqa: BLE001
             pass
 
-    companion_info = {
+    status_last_error: str | None = None
+    status_is_online: bool | None = None
+    status_updated_age_s: float | None = None
+    status_parse_error: str | None = None
+    if status_file.is_file():
+        try:
+            st_obj = json.loads(status_file.read_text(encoding="utf-8"))
+            if isinstance(st_obj, dict):
+                raw_err = str(st_obj.get("last_error") or "").strip()
+                if raw_err:
+                    status_last_error = raw_err
+                if isinstance(st_obj.get("is_online"), bool):
+                    status_is_online = st_obj["is_online"]
+                upd_s = _parse_timestamp_seconds(st_obj.get("updated_at"))
+                if upd_s is None:
+                    upd_s = status_file.stat().st_mtime
+                status_updated_age_s = round(max(0.0, now - upd_s), 1)
+        except Exception as exc:  # noqa: BLE001
+            status_parse_error = str(exc)
+
+    companion_info: dict[str, Any] = {
         "process_running": companion_running,
         "ck_engine_state_exists": state_file.is_file(),
         "ck_engine_state_bytes": state_file.stat().st_size if state_file.is_file() else 0,
@@ -648,7 +685,13 @@ def build_audio_soak_report(
             round(max(0.0, now - state_file.stat().st_mtime), 1) if state_file.is_file() else None
         ),
         "synced_ledger_count": synced_ledger_count,
+        "status_file_exists": status_file.is_file(),
+        "status_is_online": status_is_online,
+        "status_last_error": status_last_error,
+        "status_updated_age_seconds": status_updated_age_s,
     }
+    if status_parse_error:
+        companion_info["status_parse_error"] = status_parse_error
 
     # 2. Inbox segments integrity, compression ratio, latency & sequence gaps
     sidecars = sorted(p for p in inbox.glob("*.json") if p.is_file() and not p.is_symlink()) if inbox.is_dir() else []
@@ -691,10 +734,7 @@ def build_audio_soak_report(
         if newest_landed_at is None or landed_ts > newest_landed_at:
             newest_landed_at = landed_ts
 
-        ended_raw = m.get("endedAt")
-        ended_s: float | None = None
-        if isinstance(ended_raw, (int, float)):
-            ended_s = float(ended_raw) / 1000.0 if ended_raw > 1e11 else float(ended_raw)
+        ended_s = _parse_timestamp_seconds(m.get("endedAt"))
 
         if ended_s is not None and ended_s >= cutoff:
             recent_landed += 1
@@ -715,6 +755,33 @@ def build_audio_soak_report(
             missing_seqs = sorted(set(range(lo, hi + 1)) - seqs)
             if missing_seqs:
                 sequence_gaps.append({"session_id": sess_id, "missing_sequences": missing_seqs})
+
+    issues: list[str] = []
+    if not companion_info["process_running"]:
+        issues.append("companion_not_running")
+    if not companion_info["ck_engine_state_exists"]:
+        issues.append("missing_ck_engine_state")
+    if missing_audio:
+        issues.append(f"missing_audio_pairs:{len(missing_audio)}")
+    if sha_mismatches:
+        issues.append(f"sha256_mismatches:{len(sha_mismatches)}")
+    if parse_errors:
+        issues.append(f"sidecar_parse_errors:{len(parse_errors)}")
+    if sequence_gaps:
+        total_missing_chunks = sum(len(g["missing_sequences"]) for g in sequence_gaps)
+        issues.append(f"sequence_gaps:{len(sequence_gaps)}_sessions_{total_missing_chunks}_chunks")
+    if status_is_online is False:
+        issues.append("companion_offline")
+    if status_parse_error:
+        issues.append("companion_status_parse_error")
+    if status_last_error:
+        is_recent_err = (
+            status_updated_age_s is None
+            or since_hours <= 0
+            or status_updated_age_s <= since_hours * 3600.0
+        )
+        if is_recent_err:
+            issues.append(f"cloudkit_error:{status_last_error[:160]}")
 
     latencies_s.sort()
     report: dict[str, Any] = {
@@ -742,13 +809,8 @@ def build_audio_soak_report(
                 "max": round(latencies_s[-1], 2) if latencies_s else None,
             },
         },
-        "healthy": (
-            companion_info["process_running"]
-            and companion_info["ck_engine_state_exists"]
-            and not missing_audio
-            and not sha_mismatches
-            and not parse_errors
-        ),
+        "issues": issues,
+        "healthy": len(issues) == 0,
     }
     if probe_cloud:
         report["cloud_endpoints"] = probe_cloud_endpoints()
