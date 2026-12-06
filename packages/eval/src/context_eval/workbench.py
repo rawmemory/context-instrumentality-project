@@ -401,6 +401,7 @@ _ASSETS_DIR = Path(__file__).resolve().parent / "workbench_assets"
 _WORKBENCH_JS_MODULES: tuple[str, ...] = (
     "core.js",
     "today.js",
+    "memory_graph.js",
     "memory_atlas.js",
     "agents_plugins.js",
     "channels.js",
