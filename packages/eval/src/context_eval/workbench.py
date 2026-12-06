@@ -45,6 +45,7 @@ from .workbench_channels_vault import build_channels_and_vault_router
 from .workbench_diagnostics import WorkbenchDiagnosticsMiddleware, build_diagnostics_router
 from .workbench_dream import build_dream_router
 from .workbench_feed_diffs import build_feed_diffs_router
+from .workbench_memory_atlas import register_memory_atlas_routes
 
 VerdictType = Literal[
     "accurate",
@@ -254,6 +255,7 @@ def create_workbench_app(
     app.include_router(build_feed_diffs_router(store))
     app.include_router(build_diagnostics_router(root))
     app.include_router(build_dream_router(store))
+    register_memory_atlas_routes(app, store=store, root=root)
 
     @app.get("/", response_class=HTMLResponse)
     def index(modular: bool = False) -> HTMLResponse:
