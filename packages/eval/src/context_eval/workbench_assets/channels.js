@@ -2044,7 +2044,7 @@ function renderFirstPartySettingsDrawer(ch) {
           <div class="cfg-row">
             <div>
               <div style="font-size:13px;font-weight:600;">连接器类型</div>
-              <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">第一方内置采集器（由本地 LaunchAgent 后台定时增量运行，也可随时手动触发）</div>
+              <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">内置采集器（后台自动增量同步，也可随时手动同步）</div>
             </div>
             <span class="chip accent">第一方内置</span>
           </div>

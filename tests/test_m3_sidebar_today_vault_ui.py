@@ -635,3 +635,58 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["formFilled"] == ["保存"]
     assert out["auditVisible"] is True
     assert out["lockedAgain"] is True
+
+
+def test_rec179_product_copy_dejargon_and_flat_lifecycle_drawer() -> None:
+    """REC-179: Guard against engineer jargon leaks and nested box-in-box styling in .dc-lifecycle."""
+    forbidden_jargon = (
+        "LaunchAgent",
+        "程序性规则",
+        "规则晋升",
+        "生命周期与规则",
+        "L0 原文",
+        "CLI Runner",
+        "AutoDream",
+        "主 Feed",
+    )
+    asset_files = list(sorted(_ASSETS_DIR.glob("*.js"))) + [_CSS_PATH]
+    for asset in asset_files:
+        text = asset.read_text(encoding="utf-8")
+        for term in forbidden_jargon:
+            assert term not in text, f"Forbidden engineer jargon {term!r} leaked in {asset.name}"
+
+    today_src = _TODAY_JS.read_text(encoding="utf-8")
+    for expected in (
+        "开启每日定时整理（电脑休眠错过时，唤醒后自动补跑）",
+        "自动忽略无意义切屏与随手浏览（原始记录仍保留可搜）",
+        "整理使用的 AI 工具",
+        "✓ 每日后台定时已生效",
+        "记忆维护建议",
+        "建议设为常驻记忆",
+        "多天被反复提及，开启后每次新开 AI 对话都会自动带上",
+        "设为常驻",
+        "取消常驻",
+        "已常驻的记忆（每次新对话自动带给 AI）",
+        "已过期 / 久未用到",
+        "恢复生效",
+        "所有记忆状态良好，暂无待处理建议。",
+    ):
+        assert expected in today_src, f"Missing plain-Chinese copy {expected!r} in today.js"
+
+    atlas_src = (_ASSETS_DIR / "memory_atlas.js").read_text(encoding="utf-8")
+    assert "常驻原则" in atlas_src and "常驻记忆" in atlas_src
+
+    channels_src = (_ASSETS_DIR / "channels.js").read_text(encoding="utf-8")
+    assert "内置采集器（后台自动增量同步，也可随时手动同步）" in channels_src
+
+    agents_src = (_ASSETS_DIR / "agents_plugins.js").read_text(encoding="utf-8")
+    assert "已复制记忆整理指令，可直接粘贴给 AI 执行" in agents_src
+
+    css_src = _CSS_PATH.read_text(encoding="utf-8")
+    lc_match = re.search(r"\.dc-lifecycle\s*\{([^}]*)\}", css_src)
+    toggle_match = re.search(r"\.dc-lc-toggle\s*\{([^}]*)\}", css_src)
+    row_match = re.search(r"\.dc-lc-row\s*\{([^}]*)\}", css_src)
+    assert lc_match and "background: transparent" in lc_match.group(1)
+    assert toggle_match and "background: transparent" in toggle_match.group(1) and "border: 0" in toggle_match.group(1)
+    assert row_match and "background: transparent" in row_match.group(1)
+    assert ".dc-lc-hint" in css_src

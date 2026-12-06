@@ -232,7 +232,7 @@ async function revertFeedDiff(diffId) {
     const toastMap = {
       restored_decayed_memory: "已恢复该记忆",
       restored_expired_memory: "已恢复该到期记忆",
-      demoted_procedural_memory: "已降级该程序性规则",
+      demoted_procedural_memory: "已取消常驻，恢复为普通记忆",
     };
     showToast(toastMap[data.action_taken] || "已撤销该变更");
     await Promise.all([loadFeedMemoryDiffs(true), refreshTimelineAndOverview()]);
@@ -251,9 +251,9 @@ function renderFeedMemoryDiffsHtml() {
   const typeMeta = {
     added: { label: "新增", cls: "fd-tag-add" },
     updated: { label: "更新", cls: "fd-tag-upd" },
-    decayed: { label: "30天未用已降权", cls: "fd-tag-dec" },
+    decayed: { label: "久未用已收纳", cls: "fd-tag-dec" },
     expired: { label: "到期已归档", cls: "fd-tag-dec" },
-    procedural_promoted: { label: "晋升为规则", cls: "fd-tag-add" },
+    procedural_promoted: { label: "设为常驻", cls: "fd-tag-add" },
     retracted: { label: "已撤回", cls: "fd-tag-ret" },
   };
 
@@ -270,7 +270,7 @@ function renderFeedMemoryDiffsHtml() {
       const revertLabel =
         it.change_type === "decayed" || it.change_type === "expired"
           ? "恢复"
-          : (it.change_type === "procedural_promoted" ? "降级" : "撤销");
+          : (it.change_type === "procedural_promoted" ? "取消常驻" : "撤销");
       const busyMode = FEED_DIFF_STATE.busyIds[it.id] || "";
       const annotatedBanner = it.user_annotation && !isEditing
         ? `<div class="fd-annotated">批注：${esc(it.user_annotation)}</div>`
@@ -373,7 +373,7 @@ function renderFeedDiffSlot() {
   bindFeedDiffEvents(host);
 }
 
-// ==================== Scheduled Daily AutoDream Status Bar & Drawer (REC-122 / REC-123) ====================
+// ==================== Scheduled Daily Consolidation Status Bar & Drawer (REC-122 / REC-123 / REC-179) ====================
 const DREAM_CTRL_STATE = {
   loaded: false,
   loading: false,
@@ -445,9 +445,9 @@ async function promoteDreamLifecycleMemory(memoryId, promote) {
       body: JSON.stringify({ memory_id: memoryId, promote: Boolean(promote), dry_run: false }),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "规则操作失败");
+    if (!res.ok) throw new Error(data.detail || "操作失败");
     if (data.lifecycle) DREAM_CTRL_STATE.lifecycle = data.lifecycle;
-    showToast(promote ? "已晋升为程序性规则" : "已降级为普通记忆");
+    showToast(promote ? "已设为常驻记忆，新对话将自动优先带给 AI" : "已取消常驻，保留为普通记忆按需检索");
     await Promise.all([loadFeedMemoryDiffs(true), refreshTimelineAndOverview()]);
   } catch (err) {
     showToast("操作失败：" + String(err.message || err));
@@ -477,7 +477,7 @@ function _startDreamPoll() {
         DREAM_CTRL_STATE.triggering = false;
         const last = d.last_manual_result || d.latest_run || {};
         if (last.status === "succeeded") {
-          showToast("AutoDream 整理完成 · 主 Feed 已同步最新记忆");
+          showToast("记忆整理完成，已同步最新变化");
         } else if (last.status === "skipped_empty") {
           showToast("本次无新增高信号待沉淀片段");
         } else if (last.message || last.error_message) {
@@ -623,11 +623,11 @@ function renderDreamLifecycleSectionHtml() {
   if (counts.expiring_soon) summaryParts.push(`即将到期 ${counts.expiring_soon}`);
   if (counts.expired_recent) summaryParts.push(`已归档 ${counts.expired_recent}`);
   if (counts.conflict_candidates) summaryParts.push(`冲突 ${counts.conflict_candidates}`);
-  if (counts.procedural_candidates) summaryParts.push(`待晋升 ${counts.procedural_candidates}`);
-  if (counts.procedural_active) summaryParts.push(`规则 ${counts.procedural_active}`);
+  if (counts.procedural_candidates) summaryParts.push(`建议常驻 ${counts.procedural_candidates}`);
+  if (counts.procedural_active) summaryParts.push(`常驻记忆 ${counts.procedural_active}`);
   const summaryTxt = DREAM_CTRL_STATE.lifecycleLoading && !lc
     ? "加载中…"
-    : (summaryParts.length ? summaryParts.join(" · ") : "暂无待处理");
+    : (summaryParts.length ? summaryParts.join(" · ") : "状态良好");
 
   let bodyHtml = "";
   if (DREAM_CTRL_STATE.showLifecycle) {
@@ -655,7 +655,7 @@ function renderDreamLifecycleSectionHtml() {
     if (expRecent.length) {
       sections.push(`
         <div class="dc-lc-group">
-          <div class="dc-lc-group-title">近期到期 / 降权</div>
+          <div class="dc-lc-group-title">已过期 / 久未用到</div>
           ${expRecent.slice(0, 6).map((m) => `
             <div class="dc-lc-row">
               <div class="dc-lc-main">
@@ -663,7 +663,7 @@ function renderDreamLifecycleSectionHtml() {
                 <span class="dc-lc-meta">${m.decay_reason === "ttl_expired" ? "已到期" : "久未用"}${m.project ? ` · ${esc(m.project)}` : ""}</span>
               </div>
               <div class="dc-lc-acts">
-                <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="lc-restore" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>恢复</button>
+                <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="lc-restore" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>恢复生效</button>
               </div>
             </div>`).join("")}
         </div>`);
@@ -686,15 +686,16 @@ function renderDreamLifecycleSectionHtml() {
     if (procCands.length) {
       sections.push(`
         <div class="dc-lc-group">
-          <div class="dc-lc-group-title">可晋升为程序性规则</div>
+          <div class="dc-lc-group-title">建议设为常驻记忆</div>
+          <div class="dc-lc-hint">多天被反复提及，开启后每次新开 AI 对话都会自动带上</div>
           ${procCands.slice(0, 5).map((c) => `
             <div class="dc-lc-row">
               <div class="dc-lc-main">
                 <span class="dc-lc-name">${esc(c.title || "")}</span>
-                <span class="dc-lc-meta">${Number(c.distinct_days || 0)} 天 · ${Number(c.distinct_evidence_count || 0)} 条证据</span>
+                <span class="dc-lc-meta">跨 ${Number(c.distinct_days || 0)} 天出现 · 关联 ${Number(c.distinct_evidence_count || 0)} 条原文</span>
               </div>
               <div class="dc-lc-acts">
-                <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="lc-promote" data-mem-id="${esc(c.memory_id)}" ${busyId === c.memory_id ? "disabled" : ""}>晋升</button>
+                <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="lc-promote" data-mem-id="${esc(c.memory_id)}" ${busyId === c.memory_id ? "disabled" : ""}>设为常驻</button>
               </div>
             </div>`).join("")}
         </div>`);
@@ -703,7 +704,7 @@ function renderDreamLifecycleSectionHtml() {
     if (procActive.length) {
       sections.push(`
         <div class="dc-lc-group">
-          <div class="dc-lc-group-title">已生效规则（优先注入会话索引）</div>
+          <div class="dc-lc-group-title">已常驻的记忆（每次新对话自动带给 AI）</div>
           ${procActive.slice(0, 6).map((p) => `
             <div class="dc-lc-row">
               <div class="dc-lc-main">
@@ -711,19 +712,19 @@ function renderDreamLifecycleSectionHtml() {
                 <span class="dc-lc-meta">${p.project ? esc(p.project) : "全局"}</span>
               </div>
               <div class="dc-lc-acts">
-                <button type="button" class="md-btn md-btn--danger md-btn--compact" data-dc-action="lc-demote" data-mem-id="${esc(p.memory_id || p.id)}" ${busyId === (p.memory_id || p.id) ? "disabled" : ""}>降级</button>
+                <button type="button" class="md-btn md-btn--danger md-btn--compact" data-dc-action="lc-demote" data-mem-id="${esc(p.memory_id || p.id)}" ${busyId === (p.memory_id || p.id) ? "disabled" : ""}>取消常驻</button>
               </div>
             </div>`).join("")}
         </div>`);
     }
 
-    bodyHtml = `<div class="dc-lc-body">${sections.length ? sections.join("") : '<div class="dc-lc-empty">当前没有即将到期、冲突或待晋升的记忆。</div>'}</div>`;
+    bodyHtml = `<div class="dc-lc-body">${sections.length ? sections.join("") : '<div class="dc-lc-empty">所有记忆状态良好，暂无待处理建议。</div>'}</div>`;
   }
 
   return `
     <div class="dc-lifecycle">
       <button type="button" class="dc-lc-toggle" data-dc-action="toggle-lifecycle">
-        <span>生命周期与规则晋升</span>
+        <span>记忆维护建议</span>
         <span class="dc-lc-summary">${esc(summaryTxt)} ${DREAM_CTRL_STATE.showLifecycle ? "▾" : "▸"}</span>
       </button>
       ${bodyHtml}
@@ -747,7 +748,7 @@ function renderDreamStatusHtml() {
   let statusLine = "";
   if (isRunning) {
     dotCls = "accent";
-    statusLine = `正在执行 AutoDream 整理（${esc(activeRunner)}）…`;
+    statusLine = `正在自动整理记忆（${esc(activeRunner)}）…`;
   } else if (sched.privacy_paused) {
     dotCls = "amber";
     statusLine = "采集处于隐私暂停态，自动整理已顺延";
@@ -756,7 +757,7 @@ function renderDreamStatusHtml() {
     statusLine = "每日自动整理已关闭（仅手动或对话内整理）";
   } else if (!hasAuto) {
     dotCls = "amber";
-    statusLine = "未检测到本机 CLI Runner · 点右侧「设置」配置本机模型或安装 CLI";
+    statusLine = "未检测到可用的本机 AI 工具 · 点右侧「自动整理设置」配置";
   } else {
     const lastPart = latestOk
       ? `上次整理 ${_fmtDreamTs(latestOk.finished_at || latestOk.started_at)}（${esc(latestOk.runner_kind || activeRunner)}）`
@@ -767,7 +768,7 @@ function renderDreamStatusHtml() {
 
   const errHint =
     !isRunning && latest && ["failed", "timeout", "auth_required", "rate_limited", "runner_missing"].includes(latest.status)
-      ? `<div class="dc-err-banner">最近一次整理异常（${esc(latest.status)}）：${esc(latest.error_message || "请检查 Runner 状态")}</div>`
+      ? `<div class="dc-err-banner">最近一次整理异常（${esc(latest.status)}）：${esc(latest.error_message || "请检查 AI 工具登录状态")}</div>`
       : "";
 
   const timeVal = `${String(cfg.schedule_hour ?? 23).padStart(2, "0")}:${String(cfg.schedule_minute ?? 30).padStart(2, "0")}`;
@@ -785,13 +786,13 @@ function renderDreamStatusHtml() {
              failed: "失败",
              timeout: "超时",
              auth_required: "需登录",
-             runner_missing: "缺 Runner",
+             runner_missing: "未找到 AI",
              rate_limited: "限流",
            };
            const stLbl = stMap[r.status] || r.status;
            const delta =
              r.status === "succeeded"
-               ? `+${r.memories_added || 0} 记忆 / +${r.decisions_added || 0} 决策 / 收纳 ${r.episodes_triaged_noise || 0} 噪音`
+               ? `+${r.memories_added || 0} 记忆 / +${r.decisions_added || 0} 决策 / 过滤 ${r.episodes_triaged_noise || 0} 条低价值记录`
                : (r.error_message || r.summary || "");
            return `<div class="dc-run-row">
              <span class="mono">${esc(_fmtDreamTs(r.started_at))}</span>
@@ -808,29 +809,29 @@ function renderDreamStatusHtml() {
          <div class="dc-form-grid">
            <label class="dc-chk-row">
              <input id="dc_enabled" type="checkbox" ${cfg.enabled ? "checked" : ""} />
-             <span>开启每日定时自动整理（macOS 休眠错过时唤醒自动补跑）</span>
+             <span>开启每日定时整理（电脑休眠错过时，唤醒后自动补跑）</span>
            </label>
            <label class="dc-chk-row">
              <input id="dc_auto_triage" type="checkbox" ${cfg.auto_triage_noise ? "checked" : ""} />
-             <span>自动收纳纯窗口切换 / 低信号被动浏览噪音（保留 L0 原文可搜）</span>
+             <span>自动忽略无意义切屏与随手浏览（原始记录仍保留可搜）</span>
            </label>
            <div class="dc-field">
              <label for="dc_time">每日运行时间</label>
              <input id="dc_time" type="time" value="${esc(timeVal)}" />
            </div>
            <div class="dc-field">
-             <label for="dc_runner_mode">执行 Runner（零内置收费 Key）</label>
+             <label for="dc_runner_mode">整理使用的 AI 工具</label>
              <select id="dc_runner_mode" data-dc-select="runner">
-               <option value="auto" ${cfg.runner_mode === "auto" ? "selected" : ""}>自动探测优先（当前：${esc(runnersInfo.recommended_runner || "manual")}）</option>
+               <option value="auto" ${cfg.runner_mode === "auto" ? "selected" : ""}>自动选择本机已登录的 AI（当前：${esc(runnersInfo.recommended_runner || "manual")}）</option>
                ${runners.map((r) => `<option value="${esc(r.kind)}" ${cfg.runner_mode === r.kind ? "selected" : ""}>${esc(r.label)}${r.ready ? " ✓" : "（未就绪）"}</option>`).join("")}
              </select>
            </div>
            <div class="dc-field dc-oai-row" style="${showOai ? "" : "display:none;"}">
-             <label for="dc_oai_url">本地 / OpenAI 兼容 Base URL</label>
+             <label for="dc_oai_url">自定义模型接口地址（兼容 OpenAI）</label>
              <input id="dc_oai_url" type="text" value="${esc(oai.base_url || "")}" placeholder="如 http://127.0.0.1:11434/v1（Ollama）" />
            </div>
            <div class="dc-field dc-oai-row" style="${showOai ? "" : "display:none;"}">
-             <label for="dc_oai_model">模型名称 &amp; 可选 Key 环境变量名（不落盘明文 Key）</label>
+             <label for="dc_oai_model">模型名称与环境变量 Key（不保存明文密钥）</label>
              <div style="display:flex;gap:6px;">
                <input id="dc_oai_model" type="text" style="flex:1;" value="${esc(oai.model || "")}" placeholder="如 qwen2.5:14b" />
                <input id="dc_oai_env" type="text" style="width:155px;" value="${esc(oai.api_key_env || "")}" placeholder="ENV 名（本机可留空）" />
@@ -838,7 +839,7 @@ function renderDreamStatusHtml() {
            </div>
          </div>
          <div class="dc-drawer-foot">
-           <span class="dc-sched-note">${sched.launchagent_installed ? "✓ macOS 定时 LaunchAgent 已就绪" : "提示：执行 make deploy-local 后可启用原生 macOS 休眠唤醒定时"}</span>
+           <span class="dc-sched-note">${sched.launchagent_installed ? "✓ 每日后台定时已生效" : "后台定时未开启，安装桌面客户端后自动启用"}</span>
            <div style="display:flex;gap:6px;">
              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="toggle-settings">收起</button>
              <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="save-settings" ${DREAM_CTRL_STATE.saving ? "disabled" : ""}>${DREAM_CTRL_STATE.saving ? "保存中…" : "保存设置"}</button>
@@ -1626,7 +1627,7 @@ function renderToday() {
             </div>
           `);
       const pendingHtml = recentEps.length
-        ? `<div class="tl-group-lbl">今日待整理片段（${recentEps.length}）${noiseTriagedCnt ? `<span class="tl-noise-pill">已自动收纳 ${fmtNum(noiseTriagedCnt)} 条低信号噪音</span>` : ""}</div>${recentEps.map(renderCard).join("")}`
+        ? `<div class="tl-group-lbl">今日待整理片段（${recentEps.length}）${noiseTriagedCnt ? `<span class="tl-noise-pill">已过滤 ${fmtNum(noiseTriagedCnt)} 条低价值记录</span>` : ""}</div>${recentEps.map(renderCard).join("")}`
         : "";
       const dismissedHtml = dismissedItems.length
         ? `<div class="tl-group-lbl">已忽略 / 已收纳（${dismissedItems.length}）</div>${dismissedItems.map(renderCard).join("")}`
@@ -1643,7 +1644,7 @@ function renderToday() {
     return `
       <div class="tl-rail">
         ${allDistilled.length ? `<div class="tl-group-lbl">已生效记忆（${allDistilled.length}）</div>${allDistilled.map(renderCard).join("")}` : ""}
-        ${recentEps.length ? `<div class="tl-group-lbl">待整理片段（${recentEps.length}）${noiseTriagedCnt ? `<span class="tl-noise-pill">已自动收纳 ${fmtNum(noiseTriagedCnt)} 条低信号噪音</span>` : ""}</div>${recentEps.map(renderCard).join("")}` : ""}
+        ${recentEps.length ? `<div class="tl-group-lbl">待整理片段（${recentEps.length}）${noiseTriagedCnt ? `<span class="tl-noise-pill">已过滤 ${fmtNum(noiseTriagedCnt)} 条低价值记录</span>` : ""}</div>${recentEps.map(renderCard).join("")}` : ""}
         ${dismissedItems.length ? `<div class="tl-group-lbl">已忽略（${dismissedItems.length}）</div>${dismissedItems.map(renderCard).join("")}` : ""}
       </div>
     `;

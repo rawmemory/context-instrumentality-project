@@ -507,7 +507,7 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   if (!html.includes('Alpha Core Engine')) throw new Error('Missing inline project display_name');
   if (!html.includes('Core local memory engine')) throw new Error('Missing inline project summary');
   if (!html.includes('org/alpha-core')) throw new Error('Missing inline project repo');
-  if (!html.includes('程序性规则')) throw new Error('Missing procedure kind label');
+  if (!html.includes('常驻原则')) throw new Error('Missing procedure kind label');
   if (!html.includes('共享证据')) throw new Error('Missing shared evidence pill');
   if (!tabEl.querySelector('[role="tree"]')) throw new Error('Missing ARIA role=tree');
 
