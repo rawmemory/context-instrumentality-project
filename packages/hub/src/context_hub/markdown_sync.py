@@ -572,15 +572,16 @@ class MarkdownSync:
 # Self-Contained No-MCP Static Memory Bundle Export
 # ------------------------------------------------------------------
 DEFAULT_STATIC_BUNDLE_MAX_BYTES = 8 * 1024 * 1024
-_STATIC_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+_STATIC_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\r\n]+)\)")
 _STATIC_BACKTICK_MD_RE = re.compile(
     r"`((?:(?:memories|projects|episodes|daily)/[A-Za-z0-9_.\u4e00-\u9fff/-]+|MEMORY)\.md)`"
 )
-_STATIC_EXCERPT_REL_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_STATIC_EXCERPT_REL_LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)\r\n]+)\)")
+_STATIC_UNCLOSED_LINK_RE = re.compile(r"\]\((?![^)\r\n]*\))")
 
 
 def _sanitize_static_text(text: str, *, max_chars: int = 0, single_line: bool = False) -> str:
-    """Redact secrets and neutralize accidental relative Markdown links/paths inside untrusted snippets."""
+    """Redact secrets and neutralize accidental relative/unclosed Markdown links/paths inside untrusted snippets."""
     cleaned, _ = redact_sensitive_text(str(text or ""))
 
     def _neutralize_link(match: re.Match[str]) -> str:
@@ -588,16 +589,19 @@ def _sanitize_static_text(text: str, *, max_chars: int = 0, single_line: bool = 
         target = match.group(2).strip()
         if target.startswith(("http://", "https://", "mailto:", "#")):
             return match.group(0)
-        return f"{label} ({target})"
+        return f"{label} ({target})" if label else f"({target})"
 
     cleaned = _STATIC_EXCERPT_REL_LINK_RE.sub(_neutralize_link, cleaned)
     while _STATIC_BACKTICK_MD_RE.search(cleaned):
         cleaned = _STATIC_BACKTICK_MD_RE.sub(lambda m: m.group(1), cleaned)
     if single_line:
-        return _compact_one_line(cleaned, max_chars or 200)
-    cleaned = cleaned.strip()
-    if max_chars > 0 and len(cleaned) > max_chars:
-        return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+        cleaned = _compact_one_line(cleaned, max_chars or 200)
+    else:
+        cleaned = cleaned.strip()
+        if max_chars > 0 and len(cleaned) > max_chars:
+            cleaned = cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+    # Break any unclosed `](` left over from pre-truncated or clipped excerpts so a later `)` cannot form a fake link.
+    cleaned = _STATIC_UNCLOSED_LINK_RE.sub("] (", cleaned)
     return cleaned
 
 

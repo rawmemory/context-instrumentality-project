@@ -629,3 +629,55 @@ def test_export_static_memory_bundle_backtick_paths_ancestor_wipe_guard_and_priv
     assert "ep-secret-proj" not in all_text
     assert "Keep alpha-lab green" in all_text
 
+
+def test_export_static_memory_bundle_neutralizes_unclosed_truncated_links(tmp_path: Path) -> None:
+    """Pre-truncated or clipped unclosed `[label](file:///...` links in excerpts must not crash static export."""
+    store = HubStore(tmp_path / "hub_unclosed_links")
+    base_ms = 1_776_300_000_000
+
+    # Long raw turns containing file:// and empty-label links that get truncated mid-URL when excerpted
+    store.ingest_event(
+        RawEventIn(
+            source="ai_chat",
+            kind="chat_turn",
+            t_start=base_ms,
+            actor="user",
+            project="alpha-lab",
+            content={
+                "title": "Inspect [notes.md](file:///workspace/alpha/notes",
+                "text": (
+                    "Checked [handler.py](file:///workspace/alpha/src/handler.py#L10-L40) and "
+                    + ("context padding " * 14)
+                    + "see [broken.py](file:///workspace/alpha/deep/path/truncated_without_paren"
+                ),
+            },
+            provenance={"connector": "test-cli", "source_id": "u1"},
+            metadata={"session_id": "sess_unclosed_1"},
+        )
+    )
+    store.ingest_event(
+        RawEventIn(
+            source="ai_chat",
+            kind="chat_turn",
+            t_start=base_ms + 30_000,
+            actor="assistant",
+            project="alpha-lab",
+            content={
+                "title": "Follow-up note (with closing paren)",
+                "text": "Also check [](projects/ghost-empty.md) and trailing note (closed here).",
+            },
+            provenance={"connector": "test-cli", "source_id": "u2"},
+            metadata={"session_id": "sess_unclosed_1"},
+        )
+    )
+
+    out_dir = tmp_path / "bundle_unclosed"
+    res = store.export_static_memory_bundle(out_dir)
+    assert res["ok"] is True
+    assert res["broken_links"] == []
+
+    check = verify_static_bundle(out_dir)
+    assert check["ok"] is True, check["issues"]
+    assert check["broken_links"] == []
+
+
