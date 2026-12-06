@@ -17,15 +17,18 @@ import {
   type ExtensionSettings,
   type RelatedResponse,
 } from './types';
+import { VaultPairingStore } from './vault_pairing';
 
 const SETTINGS_KEY = 'context_hub_settings_v1';
 const FLUSH_ALARM = 'context_hub_spool_flush';
+const PAIR_CLAIM_ALARM = 'context_hub_vault_pair_claim';
 const FALLBACK_URLS = ['http://127.0.0.1:8765', 'http://127.0.0.1:8741'];
-const spool = new EventSpool(chromeLocalStorageAdapter());
+const storageAdapter = chromeLocalStorageAdapter();
+const spool = new EventSpool(storageAdapter);
+const pairingStore = new VaultPairingStore(storageAdapter);
 
 let windowFocused = true;
 let userActive = true;
-let pendingPairState: { pairId: string; baseUrl: string; expiresAt: number } | null = null;
 let pairClaimTimer: ReturnType<typeof setTimeout> | null = null;
 
 function vaultExtensionHeaders(settings: ExtensionSettings): Record<string, string> {
@@ -44,57 +47,46 @@ async function resolveVaultWorkbenchUrls(settings: ExtensionSettings): Promise<s
   );
 }
 
-async function tryClaimPendingPair(): Promise<{ ok: boolean; status: string; error?: string }> {
-  if (!pendingPairState) {
-    return { ok: false, status: 'none' };
-  }
-  if (Date.now() > pendingPairState.expiresAt) {
-    pendingPairState = null;
-    return { ok: false, status: 'expired', error: '配对请求已过期，请重新点击授权' };
-  }
-  const { pairId, baseUrl } = pendingPairState;
-  try {
-    const resp = await fetch(`${baseUrl}/api/vault/extension/pair/claim`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pair_id: pairId }),
-    });
-    const data = (await resp.json().catch(() => ({}))) as {
-      ok?: boolean;
-      status?: string;
-      extension_token?: string;
-      detail?: string;
-    };
-    if (resp.ok && data.status === 'paired' && data.extension_token) {
-      await saveSettings({ vaultExtensionToken: data.extension_token });
-      pendingPairState = null;
-      return { ok: true, status: 'paired' };
-    }
-    if (resp.ok && data.status === 'pending') {
-      return { ok: true, status: 'pending' };
-    }
-    pendingPairState = null;
-    return { ok: false, status: 'rejected', error: data.detail || `配对未通过 (HTTP ${resp.status})` };
-  } catch {
-    return { ok: false, status: 'offline', error: '本地 Raw Memory 服务暂不可达' };
-  }
-}
-
-function schedulePairClaimPoll(): void {
+async function clearPairClaimPoll(): Promise<void> {
   if (pairClaimTimer) {
     clearTimeout(pairClaimTimer);
     pairClaimTimer = null;
   }
-  if (!pendingPairState || Date.now() > pendingPairState.expiresAt) {
-    pendingPairState = null;
+  await chrome.alarms.clear(PAIR_CLAIM_ALARM).catch(() => {});
+}
+
+async function tryClaimPendingPair(): Promise<{ ok: boolean; status: string; error?: string }> {
+  const res = await pairingStore.claim({
+    onPaired: async (token) => {
+      await saveSettings({ vaultExtensionToken: token });
+    },
+  });
+  if (res.status !== 'pending' && res.status !== 'offline') {
+    await clearPairClaimPoll();
+  }
+  return res;
+}
+
+async function schedulePairClaimPoll(): Promise<void> {
+  if (pairClaimTimer) {
+    clearTimeout(pairClaimTimer);
+    pairClaimTimer = null;
+  }
+  const pending = await pairingStore.load();
+  if (!pending) {
+    await chrome.alarms.clear(PAIR_CLAIM_ALARM).catch(() => {});
     return;
+  }
+  const existingAlarm = await chrome.alarms.get(PAIR_CLAIM_ALARM).catch(() => null);
+  if (!existingAlarm) {
+    chrome.alarms.create(PAIR_CLAIM_ALARM, { delayInMinutes: 0.5, periodInMinutes: 0.5 });
   }
   pairClaimTimer = setTimeout(() => {
     pairClaimTimer = null;
     void (async () => {
       const res = await tryClaimPendingPair();
-      if (res.status === 'pending' && pendingPairState) {
-        schedulePairClaimPoll();
+      if (res.status === 'pending' || res.status === 'offline') {
+        await schedulePairClaimPoll();
       }
     })();
   }, 2000);
@@ -250,11 +242,15 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.runtime.onStartup.addListener(() => {
   void ensureAlarm();
+  void tryClaimPendingPair();
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === FLUSH_ALARM) {
     void flushSpool();
+    void tryClaimPendingPair();
+  } else if (alarm.name === PAIR_CLAIM_ALARM) {
+    void tryClaimPendingPair();
   }
 });
 
@@ -298,7 +294,13 @@ async function pollAndApplyPendingBlindFill(
   if (!currentOrigin) {
     return { ok: false, error: 'Blind fill only supports http/https pages' };
   }
-  const settings = await loadSettings();
+  let settings = await loadSettings();
+  if (!(settings.vaultExtensionToken || '').trim()) {
+    const claimed = await tryClaimPendingPair();
+    if (claimed.status === 'paired') {
+      settings = await loadSettings();
+    }
+  }
   if (!(settings.vaultExtensionToken || '').trim()) {
     return {
       ok: false,
@@ -362,7 +364,7 @@ async function pollAndApplyPendingBlindFill(
   if (pulled.grant_id && activeBase) {
     void fetch(`${activeBase}/api/vault/grants/receipt`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: vaultExtensionHeaders(settings),
       body: JSON.stringify({
         grant_id: pulled.grant_id,
         bound_origin: pulled.bound_origin || currentOrigin,
@@ -486,10 +488,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       case 'VAULT_PAIR_STATUS': {
-        if (pendingPairState) {
-          await tryClaimPendingPair();
-        }
-        const settings = await loadSettings();
+        await tryClaimPendingPair();
+        const [settings, pendingPair] = await Promise.all([loadSettings(), pairingStore.load()]);
         const endpoints = await resolveVaultWorkbenchUrls(settings);
         interface PairStatusResp {
           paired?: boolean;
@@ -516,11 +516,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({
           online: pairInfo !== null,
           paired: Boolean(pairInfo?.matched_origin && pairInfo?.token_valid),
-          pending: Boolean(pendingPairState),
+          pending: Boolean(pendingPair),
         });
         return;
       }
       case 'VAULT_PAIR_START': {
+        const existingPending = await pairingStore.load();
+        if (existingPending) {
+          const claimed = await tryClaimPendingPair();
+          if (claimed.status === 'paired') {
+            sendResponse({ ok: true, alreadyPaired: true });
+            return;
+          }
+          if (claimed.status === 'pending') {
+            await schedulePairClaimPoll();
+            await chrome.tabs.create({ url: existingPending.approveUrl }).catch(() => {});
+            sendResponse({
+              ok: true,
+              pairId: existingPending.pairId,
+              approveUrl: existingPending.approveUrl,
+            });
+            return;
+          }
+        }
         const settings = await loadSettings();
         const endpoints = await resolveVaultWorkbenchUrls(settings);
         let started: { pair_id?: string; approve_url?: string; baseUrl?: string } | null = null;
@@ -546,13 +564,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, error: '无法连接本地 Raw Memory Workbench (:8765)，请先打开 Raw Memory.app' });
           return;
         }
-        pendingPairState = {
+        const approveUrl = started.approve_url || `${started.baseUrl}/#/vault?pair=${encodeURIComponent(started.pair_id)}`;
+        await pairingStore.save({
           pairId: started.pair_id,
           baseUrl: started.baseUrl,
+          approveUrl,
           expiresAt: Date.now() + 300_000,
-        };
-        schedulePairClaimPoll();
-        const approveUrl = started.approve_url || `${started.baseUrl}/#/vault?pair=${encodeURIComponent(started.pair_id)}`;
+        });
+        await schedulePairClaimPoll();
         await chrome.tabs.create({ url: approveUrl }).catch(() => {});
         sendResponse({ ok: true, pairId: started.pair_id, approveUrl });
         return;
@@ -611,7 +630,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           try {
             const resp = await fetch(`${base}/api/vault/grants/redeem`, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: vaultExtensionHeaders(settings),
               body: JSON.stringify({
                 grant_token: token,
                 current_origin: currentOrigin,

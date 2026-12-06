@@ -167,7 +167,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
   document.getElementById('pairVaultBtn')?.addEventListener('click', async () => {
     const res = await chrome.runtime.sendMessage({ type: 'VAULT_PAIR_START' });
-    if (res?.ok) {
+    if (res?.ok && res?.alreadyPaired) {
+      setFeedback('✓ 已完成自动填表绑定');
+    } else if (res?.ok) {
       setFeedback('已打开 Raw Memory，请点击「确认授权自动填表」完成一次性绑定');
     } else {
       setFeedback(`发起授权失败：${res?.error || '未知错误'}`);

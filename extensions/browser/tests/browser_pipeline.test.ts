@@ -12,6 +12,7 @@ import {
 } from '../src/sanitizer';
 import { EventSpool, type KeyValueStorage } from '../src/spool';
 import type { BrowserRawEvent } from '../src/types';
+import { VaultPairingStore } from '../src/vault_pairing';
 
 function memoryStorage(): KeyValueStorage {
   const map = new Map<string, unknown>();
@@ -258,5 +259,153 @@ describe('Origin-bound Vault blind fill', () => {
     expect(JSON.stringify(res)).not.toContain('44030119930415123X');
     expect(JSON.stringify(res)).not.toContain('91440300MA1234567X');
     expect(JSON.stringify(res)).not.toContain('6222020000123456789');
+  });
+
+  it('blocks hidden-ancestor, CSS-hidden, zero-opacity & readonly-textarea traps and matches label/aria-labelledby controls (REC-142)', () => {
+    document.head.innerHTML = `<style>.css-hidden { display: none; } .ghost-trap { opacity: 0; }</style>`;
+    document.body.innerHTML = `
+      <form>
+        <div hidden><input type="text" name="card_number" id="trap_hidden_parent" /></div>
+        <div style="display:none"><input type="text" name="cvv" id="trap_display_none_parent" /></div>
+        <div class="css-hidden"><input type="text" name="doc_number" id="trap_css_hidden" /></div>
+        <input type="text" name="password" class="ghost-trap" id="trap_opacity_zero" />
+        <textarea name="addresses" readonly id="trap_ro_textarea"></textarea>
+
+        <label for="rc_01">统一社会信用代码</label>
+        <input type="text" id="rc_01" />
+
+        <label><span>信用卡号</span><input type="text" id="rc_02" /></label>
+
+        <span id="lbl_cvv">安全码</span>
+        <input type="text" id="rc_03" aria-labelledby="lbl_cvv" />
+
+        <input type="text" autocomplete="cc-exp-month" id="exp_m" />
+        <input type="text" autocomplete="cc-exp-year" id="exp_y" />
+      </form>
+    `;
+
+    const res = fillFieldsInDocument(document, {
+      unified_social_credit_code: '91440300MA9988776X',
+      card_number: '4111111111111111',
+      cvv: '842',
+      expiry_month: '09',
+      expiry_year: '2030',
+      password: 'MustNotFillZeroOpacity',
+      addresses: 'MustNotFillReadonlyTextarea',
+      doc_number: 'MustNotFillCssHidden',
+    });
+
+    // Hidden / zero-opacity / readonly traps must remain completely empty
+    expect((document.getElementById('trap_hidden_parent') as HTMLInputElement).value).toBe('');
+    expect((document.getElementById('trap_display_none_parent') as HTMLInputElement).value).toBe('');
+    expect((document.getElementById('trap_css_hidden') as HTMLInputElement).value).toBe('');
+    expect((document.getElementById('trap_opacity_zero') as HTMLInputElement).value).toBe('');
+    expect((document.getElementById('trap_ro_textarea') as HTMLTextAreaElement).value).toBe('');
+
+    // Label-associated opaque controls fill accurately
+    expect((document.getElementById('rc_01') as HTMLInputElement).value).toBe('91440300MA9988776X');
+    expect((document.getElementById('rc_02') as HTMLInputElement).value).toBe('4111111111111111');
+    expect((document.getElementById('rc_03') as HTMLInputElement).value).toBe('842');
+    expect((document.getElementById('exp_m') as HTMLInputElement).value).toBe('09');
+    expect((document.getElementById('exp_y') as HTMLInputElement).value).toBe('2030');
+
+    // Separate expiry month+year filled -> synthetic `expiry` must NOT pollute skippedFields
+    expect(res.filledFields).toEqual(
+      expect.arrayContaining(['unified_social_credit_code', 'card_number', 'cvv', 'expiry_month', 'expiry_year']),
+    );
+    expect(res.skippedFields).not.toContain('expiry');
+    expect(res.skippedFields).toEqual(expect.arrayContaining(['password', 'addresses', 'doc_number']));
+  });
+
+  it('reconciles single MM/YY expiry control cleanly without reporting expiry_month/year as skipped (REC-142)', () => {
+    document.body.innerHTML = `<form><input type="text" autocomplete="cc-exp" id="single_exp" /></form>`;
+    const res = fillFieldsInDocument(document, {
+      expiry_month: '07',
+      expiry_year: '2028',
+    });
+    expect((document.getElementById('single_exp') as HTMLInputElement).value).toBe('07/28');
+    expect(res.filledFields).toEqual(['expiry']);
+    expect(res.skippedFields).toEqual([]);
+  });
+});
+
+describe('MV3 VaultPairingStore persistence across Service Worker restarts (REC-142)', () => {
+  it('persists pending pairId across fresh store instances and claims extension_token reliably', async () => {
+    const backing = new Map<string, unknown>();
+    const storage: KeyValueStorage = {
+      async get(key) {
+        return backing.get(key);
+      },
+      async set(key, value) {
+        backing.set(key, value);
+      },
+    };
+
+    const sw1 = new VaultPairingStore(storage);
+    await sw1.save({
+      pairId: 'vpair_abc123',
+      baseUrl: 'http://127.0.0.1:8765',
+      approveUrl: 'http://127.0.0.1:8765/#/vault?pair=vpair_abc123',
+      expiresAt: 2_000_000,
+    });
+
+    // Simulate MV3 Service Worker termination & fresh cold start (new VaultPairingStore instance)
+    const sw2 = new VaultPairingStore(storage);
+    const loaded = await sw2.load(1_500_000);
+    expect(loaded?.pairId).toBe('vpair_abc123');
+
+    // While Workbench is offline, state is preserved for retry
+    const offlineRes = await sw2.claim({
+      now: 1_500_100,
+      onPaired: async () => {},
+      fetchFn: (async () => {
+        throw new Error('ECONNREFUSED');
+      }) as unknown as typeof fetch,
+    });
+    expect(offlineRes.status).toBe('offline');
+    expect((await sw2.load(1_500_200))?.pairId).toBe('vpair_abc123');
+
+    // Once user approves in Workbench, claim saves token and clears pending state
+    let savedToken = '';
+    const pairedRes = await sw2.claim({
+      now: 1_500_300,
+      onPaired: async (tok) => {
+        savedToken = tok;
+      },
+      fetchFn: (async () =>
+        ({
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, status: 'paired', extension_token: 'vext_secret_tok_999' }),
+        }) as unknown as Response) as unknown as typeof fetch,
+    });
+    expect(pairedRes).toEqual({ ok: true, status: 'paired' });
+    expect(savedToken).toBe('vext_secret_tok_999');
+    expect(await sw2.load(1_500_400)).toBeNull();
+  });
+
+  it('auto-expires stale pending pairs cleanly', async () => {
+    const backing = new Map<string, unknown>();
+    const storage: KeyValueStorage = {
+      async get(key) {
+        return backing.get(key);
+      },
+      async set(key, value) {
+        backing.set(key, value);
+      },
+    };
+    const store = new VaultPairingStore(storage);
+    await store.save({
+      pairId: 'vpair_old',
+      baseUrl: 'http://127.0.0.1:8765',
+      approveUrl: 'http://127.0.0.1:8765/#/vault?pair=vpair_old',
+      expiresAt: 1_000,
+    });
+    const res = await store.claim({
+      now: 2_000,
+      onPaired: async () => {},
+    });
+    expect(res.status).toBe('expired');
+    expect(await store.load(2_000)).toBeNull();
   });
 });

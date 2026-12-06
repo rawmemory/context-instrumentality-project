@@ -92,7 +92,10 @@ function isFillableElement(el: Element): el is HTMLInputElement | HTMLTextAreaEl
   ) {
     return false;
   }
-  if (el.disabled || (el instanceof HTMLInputElement && el.readOnly)) {
+  if (
+    el.disabled ||
+    ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && el.readOnly)
+  ) {
     return false;
   }
   if (el instanceof HTMLInputElement) {
@@ -101,12 +104,33 @@ function isFillableElement(el: Element): el is HTMLInputElement | HTMLTextAreaEl
       return false;
     }
   }
-  if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') {
+  if (el.closest('[hidden], [aria-hidden="true"]')) {
     return false;
   }
-  const style = (el as HTMLElement).style;
-  if (style && (style.display === 'none' || style.visibility === 'hidden')) {
-    return false;
+  const doc = el.ownerDocument;
+  const win = doc?.defaultView;
+  let cur: Element | null = el;
+  while (cur && cur !== doc?.documentElement) {
+    const inlineStyle = (cur as HTMLElement).style;
+    if (
+      inlineStyle &&
+      (inlineStyle.display === 'none' ||
+        inlineStyle.visibility === 'hidden' ||
+        (inlineStyle.opacity !== '' && Number.parseFloat(inlineStyle.opacity) === 0))
+    ) {
+      return false;
+    }
+    if (win && typeof win.getComputedStyle === 'function') {
+      const cs = win.getComputedStyle(cur);
+      if (
+        cs.display === 'none' ||
+        cs.visibility === 'hidden' ||
+        (cs.opacity !== '' && Number.parseFloat(cs.opacity) === 0)
+      ) {
+        return false;
+      }
+    }
+    cur = cur.parentElement;
   }
   return true;
 }
@@ -128,13 +152,55 @@ function coercePrimaryString(fieldKey: string, raw: unknown): string {
   return '';
 }
 
-function controlSignalText(el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): string {
+function collectAssociatedLabelText(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+  doc: Document,
+): string {
+  const texts: string[] = [];
+  const seen = new Set<Element>();
+  const pushNode = (node: Element | null | undefined) => {
+    if (!node || seen.has(node)) return;
+    seen.add(node);
+    const txt = (node.textContent || '').replace(/\s+/g, ' ').trim();
+    if (txt) texts.push(txt.slice(0, 120));
+  };
+
+  if ('labels' in el && el.labels) {
+    for (const lbl of Array.from(el.labels)) {
+      pushNode(lbl);
+    }
+  }
+  const parentLabel = el.closest('label');
+  if (parentLabel) {
+    pushNode(parentLabel);
+  }
+  if (el.id) {
+    for (const lbl of Array.from(doc.querySelectorAll('label[for]'))) {
+      if (lbl.getAttribute('for') === el.id) {
+        pushNode(lbl);
+      }
+    }
+  }
+  const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
+  if (labelledBy) {
+    for (const refId of labelledBy.split(/\s+/)) {
+      if (refId) pushNode(doc.getElementById(refId));
+    }
+  }
+  return texts.join(' ');
+}
+
+function controlSignalText(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+  doc: Document,
+): string {
   const parts = [
     el.getAttribute('autocomplete') || '',
     el.getAttribute('name') || '',
     el.id || '',
     el.getAttribute('placeholder') || '',
     el.getAttribute('aria-label') || '',
+    collectAssociatedLabelText(el, doc),
   ];
   return parts.join(' ').trim();
 }
@@ -148,7 +214,8 @@ export function fillFieldsInDocument(
   const skippedFields: string[] = [];
 
   const expanded: Record<string, unknown> = { ...fields };
-  if (expanded.expiry_month && expanded.expiry_year && !expanded.expiry) {
+  const hasSyntheticExpiry = Boolean(expanded.expiry_month && expanded.expiry_year && !expanded.expiry);
+  if (hasSyntheticExpiry) {
     const m = String(expanded.expiry_month).padStart(2, '0');
     const y = String(expanded.expiry_year).slice(-2);
     expanded.expiry = `${m}/${y}`;
@@ -164,6 +231,14 @@ export function fillFieldsInDocument(
   });
 
   for (const [fieldKey, rawVal] of orderedEntries) {
+    if (
+      fieldKey === 'expiry' &&
+      hasSyntheticExpiry &&
+      filledFields.includes('expiry_month') &&
+      filledFields.includes('expiry_year')
+    ) {
+      continue;
+    }
     const strVal = coercePrimaryString(fieldKey, rawVal);
     if (!strVal) {
       skippedFields.push(fieldKey);
@@ -201,7 +276,7 @@ export function fillFieldsInDocument(
             target = ctrl;
             break;
           }
-          if (pattern.test(controlSignalText(ctrl))) {
+          if (pattern.test(controlSignalText(ctrl, doc))) {
             target = ctrl;
             break;
           }
@@ -218,5 +293,10 @@ export function fillFieldsInDocument(
     }
   }
 
-  return { filledFields, skippedFields };
+  const finalSkipped =
+    hasSyntheticExpiry && filledFields.includes('expiry')
+      ? skippedFields.filter((k) => k !== 'expiry_month' && k !== 'expiry_year')
+      : skippedFields;
+
+  return { filledFields, skippedFields: finalSkipped };
 }
