@@ -661,15 +661,19 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   if (vpBefore === vpAfter) throw new Error('Zoom-in button did not update SVG viewport transform');
   tabEl.querySelector('[data-ma-action="graph-fit"]').click();
 
-  // 6. Switch back to Tree and test Tree leaf -> Graph Ego pivot button
+  // 6. Switch back to Tree and test selecting dec_1 -> detail header 关系图 Ego-Graph pivot
   tabEl.querySelector('[data-ma-action="set-view-mode"][data-value="tree"]').click();
   await tick(60);
-  const leafGraphBtn = tabEl.querySelector('.ma-leaf-graph-btn[data-id="dec_1"]');
-  if (!leafGraphBtn) throw new Error('Missing 关系图 pivot button on Tree leaf');
-  leafGraphBtn.click();
+  const decLeaf = tabEl.querySelector('.ma-leaf[data-id="dec_1"]');
+  if (!decLeaf) throw new Error('Missing dec_1 leaf in Tree');
+  decLeaf.click();
+  await tick(60);
+  const detailGraphBtn = tabEl.querySelector('.ma-detail-actions [data-ma-action="open-graph-ego"][data-id="dec_1"]');
+  if (!detailGraphBtn) throw new Error('Missing 关系图 pivot button in detail header for dec_1');
+  detailGraphBtn.click();
   await tick(100);
   if (dom.window.eval('STATE.maViewMode') !== 'graph' || dom.window.eval('STATE.maGraphFocusId') !== 'dec_1') {
-    throw new Error('Tree leaf 关系图 button did not open Ego-Graph on dec_1');
+    throw new Error('Detail header 关系图 button did not open Ego-Graph on dec_1');
   }
 
   // 7. Hash deep-link #memory/focus/mem_1 from another tab
@@ -689,10 +693,11 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
     }));
   }
 
-  // 8. Privacy / redaction switches must clear stale SVG graph state immediately (before new fetch resolves)
+  // 8. Privacy / redaction switches inside filter popover must clear stale SVG graph state immediately
   if (!tabEl.querySelector('svg.mg-svg')) {
     throw new Error('Expected mounted SVG before privacy switch check');
   }
+  tabEl.querySelector('[data-ma-action="toggle-filter-popover"]').click();
   const redactBtn = tabEl.querySelector('[data-ma-action="toggle-redact"]');
   redactBtn.click();
   // Synchronously right after click, stale graph data & SVG nodes must already be cleared
@@ -707,6 +712,9 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
     throw new Error('Expected graph refetch with redact_preview=true');
   }
 
+  if (!tabEl.querySelector('[data-ma-action="set-privacy"][data-value="agent"]')) {
+    tabEl.querySelector('[data-ma-action="toggle-filter-popover"]').click();
+  }
   const privAgentBtn = tabEl.querySelector('[data-ma-action="set-privacy"][data-value="agent"]');
   privAgentBtn.click();
   if (dom.window.eval('STATE.maGraphData') !== null || tabEl.querySelector('svg.mg-svg')) {
