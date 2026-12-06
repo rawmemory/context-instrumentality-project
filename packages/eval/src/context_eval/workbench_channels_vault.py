@@ -71,6 +71,7 @@ from .agent_connect import (
 )
 from .plugin_conformance import verify_plugin_conformance
 from .plugin_manager import PluginManager
+from .workbench_memory_atlas import fetch_derived_artifact_counts
 
 _UPLOAD_ALLOWED_SUFFIXES = (".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm", ".zip")
 
@@ -3638,14 +3639,20 @@ def build_channels_and_vault_router(
     def browser_recent(limit: int = 30) -> dict[str, Any]:
         capped = max(1, min(limit, 100))
         rows = store.list_raw(sources=["browser"], limit=capped, agent=False)
+        derived_map: dict[str, dict[str, int]] = {}
+        if rows:
+            with store._tx(False) as conn:
+                derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows])
         items = []
         for r in rows:
             content = r.get("content") or {}
             ctx = r.get("context") or {}
             prov = r.get("provenance") or {}
+            rid = str(r["id"])
+            dc = derived_map.get(rid)
             items.append(
                 {
-                    "id": r["id"],
+                    "id": rid,
                     "kind": r["kind"],
                     "title": r.get("title") or content.get("title") or "",
                     "url": content.get("url_norm") or content.get("url") or "",
@@ -3658,6 +3665,9 @@ def build_channels_and_vault_router(
                     "project": r.get("project"),
                     "t_start": r["t_start"],
                     "snippet": (r.get("body_text") or "")[:220],
+                    "derived_count": dc["derived_count"] if dc else 0,
+                    "derived_memory_count": dc["derived_memory_count"] if dc else 0,
+                    "derived_decision_count": dc["derived_decision_count"] if dc else 0,
                 }
             )
         return {"items": items}
@@ -3804,11 +3814,14 @@ def build_channels_and_vault_router(
                        ORDER BY t_start DESC LIMIT ?""",
                     (session_id, capped),
                 ).fetchall()
+            derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows])
             for r in rows:
                 ctx = (json.loads(r["event_json"] or "{}")).get("context") or {}
+                rid = str(r["id"])
+                dc = derived_map.get(rid)
                 items.append(
                     {
-                        "id": r["id"],
+                        "id": rid,
                         "source": r["source"],
                         "actor": r["actor"],
                         "t_start": r["t_start"],
@@ -3817,6 +3830,9 @@ def build_channels_and_vault_router(
                         "text": r["body_text"],
                         "quote_text": ctx.get("quote_text"),
                         "id_kind": ctx.get("id_kind"),
+                        "derived_count": dc["derived_count"] if dc else 0,
+                        "derived_memory_count": dc["derived_memory_count"] if dc else 0,
+                        "derived_decision_count": dc["derived_decision_count"] if dc else 0,
                     }
                 )
         finally:
@@ -7511,35 +7527,40 @@ def build_channels_and_vault_router(
                         chunk,
                     ).fetchall()
                 )
+            parsed_rows: list[tuple[int, int, sqlite3.Row, dict[str, Any], dict[str, Any]]] = []
+            for r in rows:
+                try:
+                    ev = json.loads(r["event_json"] or "{}")
+                except json.JSONDecodeError:
+                    ev = {}
+                content = ev.get("content") if isinstance(ev, dict) and isinstance(ev.get("content"), dict) else {}
+                ctx = ev.get("context") if isinstance(ev, dict) and isinstance(ev.get("context"), dict) else {}
+                try:
+                    t_idx_sort = int(ctx.get("turn_index") or 0)
+                except (TypeError, ValueError):
+                    t_idx_sort = 0
+                parsed_rows.append((t_idx_sort, int(r["t_start"] or 0), r, content, ctx))
+            parsed_rows.sort(key=lambda item: (item[0], item[1]))
+            sliced_rows = parsed_rows[:capped]
+            derived_map = fetch_derived_artifact_counts(
+                conn, [str(r["id"]) for _, _, r, _, _ in sliced_rows]
+            )
         finally:
             conn.close()
 
-        parsed_rows: list[tuple[int, int, sqlite3.Row, dict[str, Any], dict[str, Any]]] = []
-        for r in rows:
-            try:
-                ev = json.loads(r["event_json"] or "{}")
-            except json.JSONDecodeError:
-                ev = {}
-            content = ev.get("content") if isinstance(ev, dict) and isinstance(ev.get("content"), dict) else {}
-            ctx = ev.get("context") if isinstance(ev, dict) and isinstance(ev.get("context"), dict) else {}
-            try:
-                t_idx_sort = int(ctx.get("turn_index") or 0)
-            except (TypeError, ValueError):
-                t_idx_sort = 0
-            parsed_rows.append((t_idx_sort, int(r["t_start"] or 0), r, content, ctx))
-        parsed_rows.sort(key=lambda item: (item[0], item[1]))
-
         turns: list[dict[str, Any]] = []
-        for idx, (_, _, r, content, ctx) in enumerate(parsed_rows[:capped]):
+        for idx, (_, _, r, content, ctx) in enumerate(sliced_rows):
             role = str(
                 content.get("role")
                 or ctx.get("role")
                 or ("user" if r["actor"] in {"self", "owner", "user"} else "assistant")
             ).strip().lower()
             text_body = str(content.get("text") or r["body_text"] or "").strip()
+            rid = str(r["id"])
+            dc = derived_map.get(rid)
             turns.append(
                 {
-                    "id": str(r["id"]),
+                    "id": rid,
                     "role": "user" if role in {"user", "human", "self", "owner"} else "assistant",
                     "actor": str(r["actor"] or ""),
                     "provider": str(ctx.get("provider") or ""),
@@ -7552,6 +7573,9 @@ def build_channels_and_vault_router(
                     "body_text": text_body,
                     "body_truncated": bool(r["body_blob_sha256"]),
                     "body_char_len": int(r["body_char_len"] or len(text_body)),
+                    "derived_count": dc["derived_count"] if dc else 0,
+                    "derived_memory_count": dc["derived_memory_count"] if dc else 0,
+                    "derived_decision_count": dc["derived_decision_count"] if dc else 0,
                 }
             )
         return {"session_id": session_id, "total_turns": total_turns, "turns": turns}
@@ -7573,7 +7597,15 @@ def build_channels_and_vault_router(
                     page["has_more"] = (max(0, int(offset)) + len(page["text"])) < len(fallback)
         except Exception as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return {"ok": True, **page}
+        with store._tx(False) as conn:
+            dc = fetch_derived_artifact_counts(conn, [event_id]).get(event_id)
+        return {
+            "ok": True,
+            **page,
+            "derived_count": dc["derived_count"] if dc else 0,
+            "derived_memory_count": dc["derived_memory_count"] if dc else 0,
+            "derived_decision_count": dc["derived_decision_count"] if dc else 0,
+        }
 
     @router.post("/api/channels/ai_chat/session/privacy")
     def ai_chat_session_privacy(body: AIChatSessionPrivacyIn) -> dict[str, Any]:
@@ -7831,6 +7863,7 @@ def build_channels_and_vault_router(
                     LIMIT ?""",
                 params,
             ).fetchall()
+            derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows])
         finally:
             conn.close()
 
@@ -7848,9 +7881,11 @@ def build_channels_and_vault_router(
             title_val = str(r["title"] or content.get("title") or ctx.get("window_title") or "").strip()
             if not title_val:
                 title_val = text_body.splitlines()[0][:72] if text_body else f"{r['source']} · {r['kind']}"
+            rid = str(r["id"])
+            dc = derived_map.get(rid)
             items.append(
                 {
-                    "id": str(r["id"]),
+                    "id": rid,
                     "source": str(r["source"]),
                     "kind": str(r["kind"]),
                     "connector": str(r["connector"] or ""),
@@ -7879,6 +7914,9 @@ def build_channels_and_vault_router(
                     "role": str(content.get("role") or ctx.get("role") or "").strip(),
                     "tags": content.get("tags") if isinstance(content.get("tags"), list) else [],
                     "context": ctx,
+                    "derived_count": dc["derived_count"] if dc else 0,
+                    "derived_memory_count": dc["derived_memory_count"] if dc else 0,
+                    "derived_decision_count": dc["derived_decision_count"] if dc else 0,
                 }
             )
         return {
