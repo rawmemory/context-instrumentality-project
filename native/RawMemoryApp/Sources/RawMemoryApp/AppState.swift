@@ -334,6 +334,8 @@ final class AppState: ObservableObject {
             next.recent = []
         }
         self.pulse = next
+        vaultApprovals.vaultUnlocked = next.vault.unlocked
+        vaultApprovals.blindDelegateArmed = next.vault.blindDelegateArmed
         var c = ChannelCountsSummary()
         c.total = next.totalEvents
         c.plugins = next.pluginTotal

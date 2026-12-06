@@ -253,6 +253,13 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
     assert "org.nspasteboard.ConcealedType" in vault_swift
     assert "org.nspasteboard.TransientType" in vault_swift
     assert '"unlock_ui": false' in vault_swift
+    menubar_swift = (_REPO_ROOT / "native/RawMemoryApp/Sources/RawMemoryApp/MenuBarView.swift").read_text(
+        encoding="utf-8"
+    )
+    assert "blindDelegateArmed" in menubar_swift
+    assert "lockVault(fullLock: true)" in menubar_swift
+    assert "enableBlindDelegate(passphrase: nil)" in menubar_swift
+    assert "vaultApprovals.blindDelegateArmed" in state_swift
 
 
 def test_workbench_modular_assets_syntax_and_serving(tmp_path: Path) -> None:

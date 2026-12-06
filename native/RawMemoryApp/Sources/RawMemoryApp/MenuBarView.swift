@@ -93,6 +93,7 @@ struct MenuBarView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
     @State private var showResourceDetails: Bool = false
+    @State private var isUpdatingVaultDelegate: Bool = false
 
     init(state: AppState) {
         self.state = state
@@ -310,68 +311,173 @@ struct MenuBarView: View {
                     .stroke(state.isPrivacyPaused ? palette.amber.opacity(0.4) : palette.hairline, lineWidth: 0.75)
             )
 
-            // 2.5 Local Vault Quick Status & Touch ID Strip (when Vault is initialized)
+            // 2.5 Local Vault Quick Status & Blind-Delegate / Touch ID Strip (when Vault is initialized)
             if state.engineOnline && state.pulse.vault.initialized {
                 let isUnlocked = vaultApprovals.vaultUnlocked || state.pulse.vault.unlocked
-                HStack(spacing: 8) {
-                    HStack(spacing: 5) {
-                        Image(systemName: isUnlocked ? "lock.open.fill" : "lock.fill")
+                let isBlindArmed = vaultApprovals.blindDelegateArmed || state.pulse.vault.blindDelegateArmed
+                let vaultIcon = isUnlocked ? "lock.open.fill" : (isBlindArmed ? "lock.shield.fill" : "lock.fill")
+                let vaultTone = (isUnlocked || isBlindArmed) ? palette.emerald : palette.inkMuted
+                let vaultBadgeText = isUnlocked ? "已解锁" : (isBlindArmed ? "代用就绪" : "完全锁定")
+                let vaultHelp = isUnlocked
+                    ? "明文界面已解锁，Agent 非明文代用同步就绪"
+                    : (isBlindArmed
+                        ? "明文界面已锁定；Agent 可按你的对话授权执行非明文填表与命令注入"
+                        : "明文界面与 Agent 非明文代用均已锁定")
+                let vaultBusy = vaultApprovals.isUnlockingVault || isUpdatingVaultDelegate
+                HStack(spacing: 5) {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: vaultIcon)
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(isUnlocked ? palette.emerald : palette.inkSecondary)
+                            .foregroundStyle((isUnlocked || isBlindArmed) ? palette.emerald : palette.inkSecondary)
                         Text("Vault")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(palette.ink)
-                        Text(isUnlocked ? "已解锁" : "已锁定")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text(vaultBadgeText)
                             .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(isUnlocked ? palette.emerald : palette.inkMuted)
+                            .foregroundStyle(vaultTone)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 5.5)
                             .padding(.vertical, 1.5)
-                            .background(
-                                (isUnlocked ? palette.emerald : palette.inkMuted).opacity(0.12),
-                                in: Capsule()
-                            )
+                            .background(vaultTone.opacity(0.12), in: Capsule())
                     }
+                    .help(vaultHelp)
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     if isUnlocked {
                         Button {
                             Task {
-                                _ = await vaultApprovals.lockVault(fullLock: false)
-                                state.periodicRefresh()
+                                isUpdatingVaultDelegate = true
+                                defer { isUpdatingVaultDelegate = false }
+                                let ok = await vaultApprovals.lockVault(fullLock: false)
+                                if ok {
+                                    state.pulse.vault.unlocked = false
+                                }
+                                state.periodicRefresh(mode: "full", checkSystemState: false)
                             }
                         } label: {
                             Text("锁定")
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(palette.inkSecondary)
-                                .padding(.horizontal, 8)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 7.5)
                                 .padding(.vertical, 3.5)
                                 .background(palette.surfaceSubtle, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .disabled(vaultBusy)
+                        .help("锁定明文界面（保留 Agent 非明文代用就绪）")
+                    } else if isBlindArmed {
+                        Button {
+                            Task {
+                                isUpdatingVaultDelegate = true
+                                defer { isUpdatingVaultDelegate = false }
+                                let ok = await vaultApprovals.lockVault(fullLock: true)
+                                if ok {
+                                    state.pulse.vault.unlocked = false
+                                    state.pulse.vault.blindDelegateArmed = false
+                                }
+                                state.periodicRefresh(mode: "full", checkSystemState: false)
+                            }
+                        } label: {
+                            Text("暂停")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(palette.inkSecondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3.5)
+                                .background(palette.surfaceSubtle, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vaultBusy)
+                        .help("完全锁定并暂停 Agent 非明文代用")
+
+                        if vaultApprovals.hasKeychainPassphrase {
+                            Button {
+                                Task {
+                                    let res = await vaultApprovals.unlockWithTouchID()
+                                    if res.ok {
+                                        state.pulse.vault.unlocked = true
+                                        state.pulse.vault.blindDelegateArmed = true
+                                        openWorkbench(route: "vault")
+                                    }
+                                    state.periodicRefresh(mode: "full", checkSystemState: false)
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "touchid")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text(vaultApprovals.isUnlockingVault ? "验证…" : "解锁")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 7.5)
+                                .padding(.vertical, 3.5)
+                                .background(palette.accent.opacity(0.13), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(vaultBusy)
+                            .help("使用 Touch ID 解锁明文界面")
+                        }
                     } else if vaultApprovals.hasKeychainPassphrase {
                         Button {
                             Task {
-                                let res = await vaultApprovals.unlockWithTouchID()
-                                state.periodicRefresh()
+                                isUpdatingVaultDelegate = true
+                                defer { isUpdatingVaultDelegate = false }
+                                let res = await vaultApprovals.enableBlindDelegate(passphrase: nil)
                                 if res.ok {
+                                    state.pulse.vault.blindDelegateArmed = true
+                                }
+                                state.periodicRefresh(mode: "full", checkSystemState: false)
+                            }
+                        } label: {
+                            Text("恢复")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(palette.emerald)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3.5)
+                                .background(palette.emerald.opacity(0.13), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vaultBusy)
+                        .help("经 Touch ID 恢复 Agent 非明文代用（明文界面保持锁定）")
+
+                        Button {
+                            Task {
+                                let res = await vaultApprovals.unlockWithTouchID()
+                                if res.ok {
+                                    state.pulse.vault.unlocked = true
+                                    state.pulse.vault.blindDelegateArmed = true
                                     openWorkbench(route: "vault")
                                 }
+                                state.periodicRefresh(mode: "full", checkSystemState: false)
                             }
                         } label: {
                             HStack(spacing: 3) {
                                 Image(systemName: "touchid")
                                     .font(.system(size: 10, weight: .semibold))
-                                Text(vaultApprovals.isUnlockingVault ? "验证中…" : "Touch ID 解锁")
+                                Text(vaultApprovals.isUnlockingVault ? "验证…" : "解锁")
                                     .font(.system(size: 10.5, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .foregroundStyle(palette.accent)
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, 7.5)
                             .padding(.vertical, 3.5)
                             .background(palette.accent.opacity(0.13), in: Capsule())
                         }
                         .buttonStyle(.plain)
-                        .disabled(vaultApprovals.isUnlockingVault)
+                        .disabled(vaultBusy)
+                        .help("使用 Touch ID 解锁明文界面")
                     }
 
                     Button {
@@ -380,6 +486,8 @@ struct MenuBarView: View {
                         Text("管理")
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(palette.inkSecondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3.5)
                             .background(palette.surfaceSubtle, in: Capsule())
