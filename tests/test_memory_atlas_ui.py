@@ -1,0 +1,533 @@
+"""UI, JSDOM, and XSS smoke tests for Memory Atlas frontend (REC-149)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from context_eval.workbench import (
+    _ASSETS_DIR,
+    _WORKBENCH_JS_MODULES,
+    _render_workbench_html,
+    create_workbench_app,
+)
+from context_hub.store import HubStore
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _find_jsdom_node_modules() -> Path | None:
+    """Locate `extensions/browser/node_modules` in repo root or linked git worktree common parent."""
+    candidates: list[Path] = [_REPO_ROOT / "extensions" / "browser" / "node_modules"]
+    try:
+        common = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(_REPO_ROOT),
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if common:
+            common_path = Path(common)
+            if not common_path.is_absolute():
+                common_path = (_REPO_ROOT / common_path).resolve()
+            candidates.append(common_path.parent / "extensions" / "browser" / "node_modules")
+    except Exception:
+        pass
+    for cand in candidates:
+        if (cand / "jsdom").is_dir():
+            return cand
+    return None
+
+
+def test_memory_atlas_module_registered_syntax_and_hygiene(tmp_path: Path) -> None:
+    assert "memory_atlas.js" in _WORKBENCH_JS_MODULES
+    atlas_js = _ASSETS_DIR / "memory_atlas.js"
+    debug_js = _ASSETS_DIR / "debug.js"
+    wb_css = _ASSETS_DIR / "workbench.css"
+
+    assert atlas_js.is_file()
+    atlas_src = atlas_js.read_text(encoding="utf-8")
+    debug_src = debug_js.read_text(encoding="utf-8")
+    css_src = wb_css.read_text(encoding="utf-8")
+
+    # REC-103: zero dynamic inline DOM event handlers in memory_atlas.js
+    inline_ev = re.search(r"\bon(?:click|input|change|submit|keydown|keyup)\s*=", atlas_src, re.IGNORECASE)
+    assert inline_ev is None, f"Unexpected inline event handler in memory_atlas.js: {inline_ev.group(0)!r}"
+
+    # Legacy renderMemory removed from debug.js while developer fidelity ledger remains intact
+    assert "function renderMemory(" not in debug_src
+    assert "async function loadMemoryLibrary(" not in debug_src
+    assert "function renderExchangeBlock(" in debug_src
+    assert "function renderFidelityDebug(" in debug_src
+
+    # Preserve engineering guard CSS rule and scoped .ma-* rules
+    assert ".hidden { display: none !important; }" in css_src
+    assert ".ma-shell {" in css_src
+    assert ".ma-tree {" in css_src
+    assert ".ma-exchange {" in css_src
+
+    # Node syntax check across all modular workbench JS assets
+    if shutil.which("node"):
+        for mod in _WORKBENCH_JS_MODULES:
+            subprocess.run(["node", "--check", str(_ASSETS_DIR / mod)], check=True, timeout=10.0)
+
+    # Modular asset serving check
+    hub_dir = tmp_path / "hub_ma_ui"
+    HubStore(hub_dir)
+    client = TestClient(create_workbench_app(hub_dir))
+    r_asset = client.get("/assets/memory_atlas.js")
+    assert r_asset.status_code == 200
+    assert "javascript" in r_asset.headers["content-type"]
+    assert "ATLAS_KIND_CATALOG" in r_asset.text
+
+
+def test_memory_atlas_jsdom_tree_provenance_interactions_and_xss_escape(tmp_path: Path) -> None:
+    node_bin = shutil.which("node")
+    jsdom_dir = _find_jsdom_node_modules()
+    assert node_bin, "node binary required for Memory Atlas JSDOM smoke test"
+    assert jsdom_dir is not None, "jsdom package required under extensions/browser/node_modules"
+
+    wb_html = _render_workbench_html()
+    now_ms = 1_765_000_000_000
+    xss_img = '<img src=x onerror="window.__xss=1">'
+    xss_script = '<script>window.__xss=2</script>'
+
+    atlas_payload = {
+        "user_profile": {
+            "profile_key": "self",
+            "static_traits": [
+                f"Local-first architecture preference {xss_img}",
+                "Evidence-gated memory curation",
+            ],
+            "dynamic_focus": [
+                {
+                    "text": f"Ship Memory Atlas phase 1 {xss_script}",
+                    "project": "alpha-core",
+                    "expires_at": now_ms + 7 * 86_400_000,
+                }
+            ],
+            "updated_at": now_ms,
+        },
+        "project_profiles": {
+            "alpha-core": {
+                "project": "alpha-core",
+                "display_name": "Alpha Core Engine",
+                "summary": f"Core local memory engine {xss_img}",
+                "repos": ["org/alpha-core"],
+                "domains": ["alpha.example"],
+            }
+        },
+        "memories": [
+            {
+                "id": "mem_pref_1",
+                "kind": "preference",
+                "title": f"Calm minimal layout {xss_img}",
+                "body": f"Prefer generous spacing and neutral pills {xss_script}",
+                "project": "alpha-core",
+                "scope": "project",
+                "privacy_tier": "shareable",
+                "trust_level": "user_direct",
+                "tags": ["design", "layout"],
+                "evidence_count": 2,
+                "evidence_sources": ["ai_chat", "voice"],
+                "shared_evidence_count": 1,
+                "episode_ids": ["ep_1"],
+                "usage_count": 5,
+                "expires_at": None,
+                "decayed": False,
+                "procedural": False,
+                "needs_review": False,
+                "manual_edited": False,
+                "updated_at": now_ms - 1_000,
+            },
+            {
+                "id": "mem_proc_2",
+                "kind": "procedure",
+                "title": "Run full guard suite before merge",
+                "body": "Always run lint, syntax check, and pytest before merging branches.",
+                "project": None,
+                "scope": "global",
+                "privacy_tier": "shareable",
+                "trust_level": "curated_verified",
+                "tags": ["qa"],
+                "evidence_count": 1,
+                "evidence_sources": ["ai_chat"],
+                "shared_evidence_count": 0,
+                "episode_ids": ["ep_2"],
+                "usage_count": 3,
+                "expires_at": None,
+                "decayed": False,
+                "procedural": True,
+                "needs_review": False,
+                "manual_edited": False,
+                "updated_at": now_ms - 2_000,
+            },
+        ],
+        "decisions": [
+            {
+                "id": "dec_arch_1",
+                "topic": "Tree-first Memory Atlas layout",
+                "statement": "Default to a multi-level tree with right-side provenance drawer.",
+                "project": "alpha-core",
+                "status": "active",
+                "authority": "user_confirmed",
+                "confidence": 0.95,
+                "privacy_tier": "shareable",
+                "trust_level": "user_direct",
+                "superseded_by": None,
+                "evidence_count": 1,
+                "evidence_sources": ["ai_chat"],
+                "shared_evidence_count": 1,
+                "episode_ids": ["ep_1"],
+                "valid_at": now_ms - 500,
+                "updated_at": now_ms - 500,
+            }
+        ],
+        "facets": {
+            "by_project": {"alpha-core": 2},
+            "by_kind": {"preference": 1, "procedure": 1, "decision": 1},
+            "by_source": {"ai_chat": 3, "voice": 1},
+            "by_privacy": {"shareable": 3, "local_only": 0},
+        },
+        "summary": {
+            "active_memories": 2,
+            "inactive_memories": 0,
+            "active_decisions": 1,
+            "inactive_decisions": 0,
+            "total_memories": 2,
+            "total_decisions": 1,
+            "total_artifacts": 3,
+        },
+        "source_labels": {
+            "ai_chat": "AI 对话",
+            "voice": "语音记录",
+        },
+    }
+
+    prov_mem_1 = {
+        "target_kind": "memory",
+        "target_id": "mem_pref_1",
+        "target": atlas_payload["memories"][0],
+        "evidence_groups": [
+            {
+                "episode_id": "ep_1",
+                "title": f"Design architecture review {xss_img}",
+                "summary": "Reviewed layout density and provenance display.",
+                "status": "curated",
+                "status_label": "已沉淀情景",
+                "primary_source": "ai_chat",
+                "primary_source_label": "AI 对话",
+                "t_start": now_ms - 60_000,
+                "t_end": now_ms - 10_000,
+                "events": [
+                    {
+                        "raw_id": "ev_raw_1",
+                        "id": "ev_raw_1",
+                        "source": "ai_chat",
+                        "source_label": "AI 对话",
+                        "actor": "self",
+                        "title": "Layout discussion turn",
+                        "snippet": f"Use neutral category pills and calm spacing {xss_img}",
+                        "body_preview": f"Use neutral category pills and calm spacing {xss_img}",
+                        "t_start": now_ms - 30_000,
+                        "privacy_tier": "shareable",
+                        "shared_by_count": 2,
+                        "truncated": False,
+                        "exchange_window": [
+                            {
+                                "raw_id": "ev_raw_0",
+                                "role": "prev_context",
+                                "actor": "assistant",
+                                "source": "ai_chat",
+                                "t_start": now_ms - 40_000,
+                                "quote": "Should categories use colored badges?",
+                            },
+                            {
+                                "raw_id": "ev_raw_1",
+                                "role": "cited",
+                                "actor": "self",
+                                "source": "ai_chat",
+                                "t_start": now_ms - 30_000,
+                                "quote": f"Use neutral category pills and calm spacing {xss_script}",
+                            },
+                            {
+                                "raw_id": "ev_raw_2",
+                                "role": "next_context",
+                                "actor": "assistant",
+                                "source": "ai_chat",
+                                "t_start": now_ms - 20_000,
+                                "quote": "Understood, reserving status colors for privacy only.",
+                            },
+                        ],
+                    }
+                ],
+            }
+        ],
+        "shared_artifacts": [
+            {
+                "id": "dec_arch_1",
+                "artifact_type": "decision",
+                "kind": "decision",
+                "kind_label": "决策",
+                "title": "Tree-first Memory Atlas layout",
+                "project": "alpha-core",
+                "privacy_tier": "shareable",
+                "match_type": "shared_raw",
+                "shared_raw_ids": ["ev_raw_1"],
+                "shared_episode_ids": ["ep_1"],
+            }
+        ],
+        "supersession_chain": [],
+    }
+
+    prov_dec_1 = {
+        "target_kind": "decision",
+        "target_id": "dec_arch_1",
+        "target": atlas_payload["decisions"][0],
+        "evidence_groups": prov_mem_1["evidence_groups"],
+        "shared_artifacts": [
+            {
+                "id": "mem_pref_1",
+                "artifact_type": "memory",
+                "kind": "preference",
+                "kind_label": "偏好",
+                "title": "Calm minimal layout",
+                "project": "alpha-core",
+                "privacy_tier": "shareable",
+                "match_type": "shared_raw",
+                "shared_raw_ids": ["ev_raw_1"],
+                "shared_episode_ids": ["ep_1"],
+            }
+        ],
+        "supersession_chain": [
+            {
+                "id": "dec_arch_0",
+                "topic": "Tree-first Memory Atlas layout",
+                "statement": "Initial flat list view.",
+                "status": "superseded",
+                "status_label": "已被取代",
+                "valid_at": now_ms - 90_000,
+                "superseded_by": "dec_arch_1",
+                "relation": "predecessor",
+                "is_current": False,
+            },
+            {
+                "id": "dec_arch_1",
+                "topic": "Tree-first Memory Atlas layout",
+                "statement": "Default to a multi-level tree with right-side provenance drawer.",
+                "status": "active",
+                "status_label": "生效中",
+                "valid_at": now_ms - 500,
+                "superseded_by": None,
+                "relation": "current",
+                "is_current": True,
+            },
+        ],
+    }
+
+    prov_raw_1 = {
+        "target_kind": "raw",
+        "target_id": "ev_raw_1",
+        "target": {
+            "id": "ev_raw_1",
+            "raw_id": "ev_raw_1",
+            "source": "ai_chat",
+            "source_label": "AI 对话",
+            "title": "Layout discussion turn",
+            "snippet": "Use neutral category pills and calm spacing",
+            "body_preview": "Use neutral category pills and calm spacing",
+            "privacy_tier": "shareable",
+            "t_start": now_ms - 30_000,
+            "truncated": False,
+        },
+        "episode": {
+            "episode_id": "ep_1",
+            "title": "Design architecture review",
+        },
+        "exchange_window": prov_mem_1["evidence_groups"][0]["events"][0]["exchange_window"],
+        "derived_memories": [
+            {
+                "id": "mem_pref_1",
+                "artifact_type": "memory",
+                "kind": "preference",
+                "kind_label": "偏好",
+                "title": "Calm minimal layout",
+                "project": "alpha-core",
+            }
+        ],
+        "derived_decisions": [
+            {
+                "id": "dec_arch_1",
+                "artifact_type": "decision",
+                "kind": "decision",
+                "kind_label": "决策",
+                "title": "Tree-first Memory Atlas layout",
+                "project": "alpha-core",
+            }
+        ],
+        "derived_count": 2,
+        "l1_links": [],
+        "evidence_groups": [],
+        "shared_artifacts": [],
+        "supersession_chain": [],
+    }
+
+    payload_path = tmp_path / "atlas_dom_payload.json"
+    payload_path.write_text(
+        json.dumps(
+            {
+                "html": wb_html,
+                "atlas": atlas_payload,
+                "provenance": {
+                    "mem_pref_1": prov_mem_1,
+                    "dec_arch_1": prov_dec_1,
+                    "ev_raw_1": prov_raw_1,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dom_script = r"""
+const { JSDOM } = require('jsdom');
+const fs = require('fs');
+const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+
+(async () => {
+  const errs = [];
+  const fetchLog = [];
+  const annotatePayloads = [];
+
+  const dom = new JSDOM(fixture.html, {
+    url: 'http://127.0.0.1:8765/',
+    runScripts: 'dangerously',
+    beforeParse(win) {
+      win.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {} });
+      win.requestAnimationFrame = (cb) => setTimeout(cb, 0);
+      win.fetch = async (url, init) => {
+        const u = String(url);
+        fetchLog.push({ url: u, method: (init && init.method) || 'GET' });
+        if (u.startsWith('/api/memory/atlas')) {
+          return { ok: true, status: 200, json: async () => fixture.atlas };
+        }
+        if (u.startsWith('/api/memory/provenance/')) {
+          const id = decodeURIComponent(u.split('/api/memory/provenance/')[1].split('?')[0]);
+          const data = fixture.provenance[id] || { target: null, episodes: [], shared_artifacts: [], supersession_chain: [] };
+          return { ok: true, status: 200, json: async () => data };
+        }
+        if (u.startsWith('/api/timeline/memory/annotate')) {
+          annotatePayloads.push(JSON.parse((init && init.body) || '{}'));
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ items: [], channels: [], plugins: [], summary: {} }) };
+      };
+      win.addEventListener('error', (e) => errs.push(String(e.error || e.message)));
+      win.addEventListener('unhandledrejection', (e) => errs.push(String(e.reason)));
+    },
+  });
+
+  const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+  await tick(120);
+
+  // 1. Switch to Memory Atlas tab
+  dom.window.eval('switchTab("memory");');
+  await tick(120);
+
+  const doc = dom.window.document;
+  const tabEl = doc.getElementById('tab-memory');
+  const html = tabEl.innerHTML;
+
+  // Verify User Profile strip, inline Project Profile summary, neutral kind pills, shared badge
+  if (!html.includes('用户画像与当前焦点')) throw new Error('Missing User Profile strip');
+  if (!html.includes('Local-first architecture preference')) throw new Error('Missing static trait');
+  if (!html.includes('Ship Memory Atlas phase 1')) throw new Error('Missing dynamic focus');
+  if (!html.includes('Alpha Core Engine')) throw new Error('Missing inline project display_name');
+  if (!html.includes('Core local memory engine')) throw new Error('Missing inline project summary');
+  if (!html.includes('org/alpha-core')) throw new Error('Missing inline project repo');
+  if (!html.includes('程序性规则')) throw new Error('Missing procedure kind label');
+  if (!html.includes('共享证据')) throw new Error('Missing shared evidence pill');
+  if (!tabEl.querySelector('[role="tree"]')) throw new Error('Missing ARIA role=tree');
+
+  // Verify XSS payloads were escaped (zero executed script, zero injected img/script inside #tab-memory)
+  if (dom.window.__xss !== undefined) throw new Error('XSS executed!');
+  if (tabEl.querySelectorAll('script').length > 0) throw new Error('Injected <script> found in #tab-memory');
+  if (tabEl.querySelectorAll('img[onerror]').length > 0) throw new Error('Injected <img onerror> found in #tab-memory');
+
+  // 2. Select mem_pref_1 and inspect Deep Provenance Drawer (±1 context + shared artifact)
+  const memLeaf = tabEl.querySelector('[data-ma-action="select-item"][data-id="mem_pref_1"]');
+  if (!memLeaf) throw new Error('mem_pref_1 treeitem not found');
+  memLeaf.click();
+  await tick(100);
+
+  const drawerHtml = tabEl.querySelector('.ma-detail-col').innerHTML;
+  if (!drawerHtml.includes('Design architecture review')) throw new Error('Missing grouped Episode title');
+  if (!drawerHtml.includes('Should categories use colored badges?')) throw new Error('Missing prev_context ±1 turn');
+  if (!drawerHtml.includes('Understood, reserving status colors for privacy only.')) throw new Error('Missing next_context ±1 turn');
+  if (!drawerHtml.includes('共享原文的关联记忆')) throw new Error('Missing shared artifacts section');
+
+  // 3. Edit ONLY title and save -> verify REC-100 partial update preserves scope & project
+  tabEl.querySelector('[data-ma-action="toggle-edit"]').click();
+  await tick(30);
+  doc.getElementById('ma_ed_title').value = 'Calm minimal layout v2';
+  tabEl.querySelector('[data-ma-action="save-edit"]').click();
+  await tick(80);
+  if (annotatePayloads.length !== 1) throw new Error('Expected 1 annotate POST');
+  if (annotatePayloads[0].title !== 'Calm minimal layout v2') throw new Error('Title not sent in annotate');
+  if ('scope' in annotatePayloads[0] || 'project' in annotatePayloads[0]) {
+    throw new Error('REC-100 violation: unchanged scope/project should not be sent: ' + JSON.stringify(annotatePayloads[0]));
+  }
+
+  // 4. Jump via shared artifact to dec_arch_1 -> verify Decision supersession chain renders
+  const sharedBtn = tabEl.querySelector('.ma-related-row[data-id="dec_arch_1"]');
+  if (!sharedBtn) throw new Error('Shared artifact button for dec_arch_1 not found');
+  sharedBtn.click();
+  await tick(100);
+  const decHtml = tabEl.querySelector('.ma-detail-col').innerHTML;
+  if (!decHtml.includes('决策演进链')) throw new Error('Missing supersession chain for decision');
+  if (!decHtml.includes('Initial flat list view.')) throw new Error('Missing superseded decision predecessor');
+
+  // 5. Inspect reverse provenance on raw event ev_raw_1 and navigate back
+  const revBtn = tabEl.querySelector('[data-ma-action="inspect-raw"][data-raw-id="ev_raw_1"]');
+  if (!revBtn) throw new Error('Reverse provenance button not found');
+  revBtn.click();
+  await tick(100);
+  const rawHtml = tabEl.querySelector('.ma-detail-col').innerHTML;
+  if (!rawHtml.includes('由此原文衍生出的记忆与决策')) throw new Error('Missing reverse provenance section');
+  tabEl.querySelector('[data-ma-action="nav-back"]').click();
+  await tick(60);
+
+  // 6. Switch group-by to kind and source, and toggle Agent redact_preview
+  tabEl.querySelector('[data-ma-action="set-groupby"][data-value="kind"]').click();
+  await tick(30);
+  tabEl.querySelector('[data-ma-action="set-groupby"][data-value="source"]').click();
+  await tick(30);
+  if (!tabEl.innerHTML.includes('语音记录')) throw new Error('Source grouping missing voice channel');
+  tabEl.querySelector('[data-ma-action="toggle-redact"]').click();
+  await tick(80);
+  const sawRedactFetch = fetchLog.some((x) => x.url.includes('/api/memory/atlas') && x.url.includes('redact_preview=true'));
+  if (!sawRedactFetch) throw new Error('Expected redact_preview=true fetch on toggle');
+
+  if (errs.length) {
+    console.error('JSDOM runtime errors:', errs);
+    process.exit(1);
+  }
+})();
+"""
+
+    env = os.environ.copy()
+    existing_np = env.get("NODE_PATH", "")
+    env["NODE_PATH"] = f"{jsdom_dir}{os.pathsep}{existing_np}" if existing_np else str(jsdom_dir)
+    res = subprocess.run(
+        [node_bin, "-e", dom_script, str(payload_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30.0,
+    )
+    assert res.returncode == 0, f"JSDOM test failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"

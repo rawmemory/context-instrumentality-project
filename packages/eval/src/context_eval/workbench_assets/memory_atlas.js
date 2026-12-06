@@ -1,0 +1,1746 @@
+// ==================== View 3: Memory Atlas (Multi-Level Tree & Deep Provenance Drawer · REC-149) ====================
+
+const ATLAS_KIND_CATALOG = [
+  { key: "decision", label: "决策", desc: "带取代链与明确结论的拍板" },
+  { key: "preference", label: "偏好", desc: "个人习惯、审美与长期约束" },
+  { key: "fact", label: "事实", desc: "项目、环境与稳定背景知识" },
+  { key: "workflow", label: "工作流", desc: "常用步骤、SOP 与操作惯例" },
+  { key: "procedure", label: "程序性规则", desc: "高频复用的确定性执行规程" },
+  { key: "commitment", label: "承诺", desc: "约定、待办与带期限的事项" },
+  { key: "person", label: "人物", desc: "联系人、角色与协作关系" },
+  { key: "episode_note", label: "情景要点", desc: "单次讨论或调研的浓缩要点" },
+  { key: "manual", label: "手动备忘", desc: "手工写下的硬规则或备忘" },
+];
+
+const ATLAS_KIND_MAP = Object.fromEntries(ATLAS_KIND_CATALOG.map((k) => [k.key, k]));
+
+function _maStateInit() {
+  if (!STATE.maGroupBy) STATE.maGroupBy = "project";
+  if (!STATE.maPrivacy) STATE.maPrivacy = "all";
+  if (typeof STATE.maRedactPreview !== "boolean") STATE.maRedactPreview = false;
+  if (typeof STATE.maIncludeInactive !== "boolean") STATE.maIncludeInactive = false;
+  if (!STATE.maKind) STATE.maKind = "all";
+  if (typeof STATE.maQuery !== "string") STATE.maQuery = "";
+  if (typeof STATE.maProfileCollapsed !== "boolean") STATE.maProfileCollapsed = false;
+  if (!STATE.maCollapsedGroups || typeof STATE.maCollapsedGroups !== "object") STATE.maCollapsedGroups = {};
+  if (!STATE.maProvenanceCache || typeof STATE.maProvenanceCache !== "object") STATE.maProvenanceCache = {};
+  if (!STATE.maExpandedWindows || typeof STATE.maExpandedWindows !== "object") STATE.maExpandedWindows = {};
+  if (!STATE.maFullTextCache || typeof STATE.maFullTextCache !== "object") STATE.maFullTextCache = {};
+  if (!STATE.maFullTextLoading || typeof STATE.maFullTextLoading !== "object") STATE.maFullTextLoading = {};
+  if (!Array.isArray(STATE.maHistory)) STATE.maHistory = [];
+  if (!STATE.maComposeType) STATE.maComposeType = "preference";
+}
+
+function _maKindIconSvg(kind) {
+  const icons = {
+    decision: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5 12 15l3.5-7.5"/></svg>`,
+    preference: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2.2"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2.2"/></svg>`,
+    fact: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5z"/><line x1="8.5" y1="8" x2="16" y2="8"/><line x1="8.5" y1="12" x2="14" y2="12"/></svg>`,
+    workflow: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="6" height="6" rx="1.5"/><rect x="15" y="14" width="6" height="6" rx="1.5"/><path d="M9 7h4a2 2 0 0 1 2 2v5"/></svg>`,
+    procedure: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>`,
+    commitment: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V4s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/></svg>`,
+    person: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>`,
+    episode_note: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>`,
+    manual: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>`,
+  };
+  return icons[kind] || icons.fact;
+}
+
+function _maSourceLabel(src) {
+  const s = String(src || "").trim();
+  if (!s || s === "manual") return "手动记录";
+  const srvLabels = STATE.memAtlas && STATE.memAtlas.source_labels;
+  if (srvLabels && srvLabels[s]) return String(srvLabels[s]);
+  if (typeof CHANNEL_LABELS !== "undefined" && CHANNEL_LABELS[s]) return CHANNEL_LABELS[s];
+  if (s.startsWith("dev.")) return `开发 · ${s.slice(4)}`;
+  if (s.startsWith("notes.")) return `笔记 · ${s.slice(6)}`;
+  if (s.startsWith("im.")) return `连接器 · ${s.slice(3)}`;
+  return s;
+}
+
+function _maFmtDateRange(startMs, endMs) {
+  const a = startMs ? fmtTimeShort(startMs) : "";
+  const b = endMs ? fmtTimeShort(endMs) : "";
+  if (a && b && Math.abs(Number(endMs) - Number(startMs)) > 120000) return `${a} – ${b}`;
+  return b || a;
+}
+
+function _maExpiryLabel(expiresAt) {
+  if (!expiresAt) return "";
+  const remDays = (Number(expiresAt) - Date.now()) / 86400000;
+  if (remDays <= 0) return "已到期";
+  if (remDays < 1) return "24h 内到期";
+  return `剩 ${Math.ceil(remDays)} 天`;
+}
+
+function _maNormalizeArtifact(raw, artifactType) {
+  const isDec = artifactType === "decision" || raw.artifact_type === "decision" || raw.target_kind === "decision";
+  const type = isDec ? "decision" : "memory";
+  const kind = isDec ? "decision" : String(raw.kind || raw.memory_kind || "fact");
+  const project = String(raw.project || (raw.effective_scope && raw.effective_scope.project) || "").trim();
+  const cleanProj = project && project !== "unassigned" ? project : "";
+  const scopeRaw = String(raw.scope || (raw.effective_scope && raw.effective_scope.scope_type) || "").trim().toLowerCase();
+  const expiresAt = raw.expires_at ?? (raw.effective_scope && raw.effective_scope.expires_at) ?? null;
+  let scopeType = scopeRaw;
+  if (!scopeType) {
+    if (expiresAt) scopeType = "ephemeral";
+    else scopeType = cleanProj ? "project" : "global";
+  }
+  const privacyTier = String(raw.privacy_tier || (raw.effective_scope && raw.effective_scope.privacy_tier) || "shareable");
+  const status = String(
+    raw.status || (raw.effective_scope && raw.effective_scope.status) || (raw.deleted ? "deleted" : "active"),
+  );
+  const isExpired = Boolean(raw.expired || (expiresAt && Number(expiresAt) <= Date.now()));
+  const isInactive = Boolean(
+    raw.active === false
+    || raw.deleted
+    || raw.dismissed
+    || raw.decayed
+    || isExpired
+    || status === "superseded"
+    || status === "retracted"
+    || status === "deleted",
+  );
+  const sourcesRaw = Array.isArray(raw.evidence_sources)
+    ? raw.evidence_sources
+    : (Array.isArray(raw.sources) ? raw.sources : []);
+  const evidenceSources = sourcesRaw
+    .map((s) => (typeof s === "string" ? s : String((s && s.source) || "")))
+    .filter(Boolean);
+  const uniqSources = Array.from(new Set(evidenceSources));
+  const tags = Array.isArray(raw.tags) ? raw.tags.map((t) => String(t).trim()).filter(Boolean) : [];
+  const episodeIds = Array.isArray(raw.episode_ids) ? raw.episode_ids.map(String) : [];
+
+  return {
+    key: `${type}:${raw.id}`,
+    id: String(raw.id || ""),
+    artifact_type: type,
+    kind,
+    kind_label: String(raw.kind_label || (ATLAS_KIND_MAP[kind] && ATLAS_KIND_MAP[kind].label) || kind),
+    title: String(isDec ? (raw.topic || raw.title || "决策记录") : (raw.title || "记忆条目")),
+    body: String(isDec ? (raw.statement || raw.body || "") : (raw.body || "")),
+    project: cleanProj,
+    scope: scopeType,
+    privacy_tier: privacyTier,
+    trust_level: String(raw.trust_level || (raw.effective_scope && raw.effective_scope.trust_level) || ""),
+    status,
+    status_label: String(raw.status_label || ""),
+    authority: String(raw.authority || ""),
+    confidence: raw.confidence != null ? Number(raw.confidence) : null,
+    superseded_by: raw.superseded_by || null,
+    valid_at: raw.valid_at || null,
+    invalid_at: raw.invalid_at || null,
+    expires_at: expiresAt,
+    is_expired: isExpired,
+    usage_count: Number(raw.usage_count || 0),
+    last_used_at: raw.last_used_at || null,
+    decayed: Boolean(raw.decayed),
+    decay_reason: String(raw.decay_reason || ""),
+    procedural: Boolean(raw.procedural || kind === "procedure"),
+    needs_review: Boolean(raw.needs_review),
+    manual_edited: Boolean(raw.manual_edited),
+    deleted: Boolean(raw.deleted),
+    inactive: isInactive,
+    redacted: Boolean(raw.redacted),
+    tags,
+    evidence_count: Number(raw.evidence_count || 0),
+    evidence_sources: uniqSources,
+    shared_evidence_count: Number(raw.shared_evidence_count || 0),
+    shared_artifact_count: Number(raw.shared_artifact_count || 0),
+    episode_ids: episodeIds,
+    created_at: raw.created_at || raw.valid_at || raw.t_ms || 0,
+    updated_at: raw.updated_at || raw.created_at || raw.valid_at || raw.t_ms || 0,
+    feedback: raw.feedback || null,
+    dismiss_reason: String(raw.dismiss_reason || ""),
+  };
+}
+
+function _maNormalizeProjectProfiles(rawProfiles) {
+  const out = {};
+  if (!rawProfiles) return out;
+  if (Array.isArray(rawProfiles)) {
+    rawProfiles.forEach((p) => {
+      if (p && p.project) out[String(p.project)] = p;
+    });
+    return out;
+  }
+  if (typeof rawProfiles === "object") {
+    Object.entries(rawProfiles).forEach(([slug, val]) => {
+      if (val && typeof val === "object") out[String(val.project || slug)] = val;
+    });
+  }
+  return out;
+}
+
+function _maAllItemsFromAtlas(atlas) {
+  if (!atlas || typeof atlas !== "object") return [];
+  const mems = Array.isArray(atlas.memories) ? atlas.memories.map((m) => _maNormalizeArtifact(m, "memory")) : [];
+  const decs = Array.isArray(atlas.decisions) ? atlas.decisions.map((d) => _maNormalizeArtifact(d, "decision")) : [];
+  // Fallback compatibility if a test payload still passes combined `items`
+  if (!mems.length && !decs.length && Array.isArray(atlas.items)) {
+    return atlas.items
+      .filter((x) => x && (x.artifact_type === "memory" || x.artifact_type === "decision"))
+      .map((x) => _maNormalizeArtifact(x, x.artifact_type));
+  }
+  return [...decs, ...mems].sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+}
+
+function _maScopeLabel(item) {
+  if (item.scope === "ephemeral" || item.expires_at) {
+    const exp = _maExpiryLabel(item.expires_at);
+    const base = item.project ? `短期 · ${item.project}` : "短期生效";
+    return exp ? `${base}（${exp}）` : base;
+  }
+  if (item.scope === "global" || !item.project) {
+    return item.project ? `全局（${item.project}）` : "全局生效";
+  }
+  return `项目 · ${item.project}`;
+}
+
+function _maPrivacyMeta(tier) {
+  if (tier === "local_only") return { label: "仅本机", dotCls: "amber", chipCls: "amber" };
+  if (tier === "redacted") return { label: "脱敏指针", dotCls: "accent", chipCls: "accent" };
+  return { label: "Agent 可用", dotCls: "ok", chipCls: "ok" };
+}
+
+function _maProvCacheKey(targetKind, targetId) {
+  return `${targetKind}:${targetId}:${STATE.maPrivacy || "all"}:${STATE.maRedactPreview ? "1" : "0"}`;
+}
+
+let _maSearchTimer = null;
+let _maAtlasReqSeq = 0;
+let _maProvReqSeq = 0;
+
+async function loadMemoryLibrary(opts) {
+  _maStateInit();
+  const seq = ++_maAtlasReqSeq;
+  const silent = Boolean(opts && opts.silent);
+  if (!silent) STATE.maLoading = true;
+  if (STATE.tab === "memory" && !STATE.memAtlas) renderMemory();
+  try {
+    const params = new URLSearchParams({
+      privacy: STATE.maPrivacy || "all",
+      limit: "500",
+    });
+    if (STATE.maRedactPreview) params.set("redact_preview", "true");
+    if (STATE.maIncludeInactive) params.set("include_inactive", "true");
+    if (STATE.project) params.set("project", STATE.project);
+    if (STATE.maQuery && STATE.maQuery.trim()) params.set("q", STATE.maQuery.trim());
+
+    const res = await fetch("/api/memory/atlas?" + params.toString());
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (seq !== _maAtlasReqSeq) return;
+    STATE.memAtlas = data;
+    STATE.memLibrary = data;
+    STATE.maLoading = false;
+
+    const allItems = _maAllItemsFromAtlas(data);
+    const visible = _maFilterItems(allItems);
+    if (!STATE.maReverseRawId && (!STATE.maSelectedKey || !visible.some((x) => x.key === STATE.maSelectedKey))) {
+      const first = visible[0] || null;
+      STATE.maSelectedKey = first ? first.key : null;
+      STATE.memSelectedId = first ? first.id : null;
+    }
+
+    if (STATE.tab === "memory") {
+      renderMemory();
+      if (STATE.maReverseRawId) {
+        loadMemoryProvenance("raw", STATE.maReverseRawId);
+      } else if (STATE.maSelectedKey && !STATE.maShowCompose) {
+        const cur = visible.find((x) => x.key === STATE.maSelectedKey);
+        if (cur) loadMemoryProvenance(cur.artifact_type, cur.id);
+      }
+    }
+    if (typeof scheduleSidebarRender === "function") scheduleSidebarRender();
+    else if (typeof renderSidebar === "function") renderSidebar();
+  } catch (err) {
+    if (seq !== _maAtlasReqSeq) return;
+    STATE.maLoading = false;
+    console.error("loadMemoryLibrary failed:", err);
+    if (STATE.tab === "memory") renderMemory();
+  }
+}
+
+async function loadMemoryProvenance(targetKind, targetId, opts) {
+  _maStateInit();
+  if (!targetId) return;
+  const force = Boolean(opts && opts.force);
+  const cacheKey = _maProvCacheKey(targetKind, targetId);
+  if (!force && STATE.maProvenanceCache[cacheKey]) {
+    STATE.maProvenanceLoading = false;
+    STATE.maProvenanceError = "";
+    renderMemory();
+    return;
+  }
+  const seq = ++_maProvReqSeq;
+  STATE.maProvenanceLoading = true;
+  STATE.maProvenanceError = "";
+  renderMemory();
+  try {
+    const params = new URLSearchParams({
+      target_kind: targetKind,
+      privacy: STATE.maPrivacy || "all",
+      context_window: "1",
+      evidence_limit: "20",
+    });
+    if (STATE.maRedactPreview) params.set("redact_preview", "true");
+    const res = await fetch(`/api/memory/provenance/${encodeURIComponent(targetId)}?${params.toString()}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (seq !== _maProvReqSeq) return;
+    STATE.maProvenanceCache[cacheKey] = data;
+    STATE.maProvenanceLoading = false;
+    STATE.maProvenanceError = "";
+
+    // Auto-expand the first evidence item that actually has ±1 exchange turns so users immediately see context
+    const eps = _maNormalizeEpisodes(data);
+    let autoOpened = false;
+    for (const ep of eps) {
+      for (const ev of ep.events) {
+        if (!autoOpened && ev.exchange_window.length > 1 && STATE.maExpandedWindows[ev.id] === undefined) {
+          STATE.maExpandedWindows[ev.id] = true;
+          autoOpened = true;
+        }
+      }
+    }
+    renderMemory();
+  } catch (err) {
+    if (seq !== _maProvReqSeq) return;
+    STATE.maProvenanceLoading = false;
+    STATE.maProvenanceError = String((err && err.message) || err || "加载溯源失败");
+    renderMemory();
+  }
+}
+
+function _maFilterItems(allItems) {
+  const q = (STATE.maQuery || "").trim().toLowerCase();
+  const agentOnly = STATE.maPrivacy === "agent" || Boolean(STATE.maRedactPreview);
+  return allItems.filter((it) => {
+    if (!STATE.maIncludeInactive && it.inactive) return false;
+    if (STATE.maKind && STATE.maKind !== "all" && it.kind !== STATE.maKind) return false;
+    if (agentOnly && (it.privacy_tier === "local_only" || it.needs_review)) return false;
+    if (!agentOnly && STATE.maPrivacy === "local_only" && it.privacy_tier !== "local_only") return false;
+    if (q) {
+      const hay = `${it.title} ${it.body} ${it.project} ${it.tags.join(" ")} ${it.evidence_sources.join(" ")}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function _maBuildTreeGroups(items, projectProfiles) {
+  const mode = STATE.maGroupBy || "project";
+  const groups = [];
+
+  if (mode === "kind") {
+    const byKind = new Map();
+    items.forEach((it) => {
+      if (!byKind.has(it.kind)) byKind.set(it.kind, []);
+      byKind.get(it.kind).push(it);
+    });
+    const orderedKeys = [
+      ...ATLAS_KIND_CATALOG.map((k) => k.key).filter((k) => byKind.has(k)),
+      ...Array.from(byKind.keys()).filter((k) => !ATLAS_KIND_MAP[k]),
+    ];
+    orderedKeys.forEach((k) => {
+      const meta = ATLAS_KIND_MAP[k] || { label: k, desc: "" };
+      groups.push({
+        id: `kind:${k}`,
+        title: meta.label,
+        subtitle: meta.desc,
+        iconHtml: _maKindIconSvg(k),
+        items: byKind.get(k) || [],
+        subgroups: null,
+        profile: null,
+      });
+    });
+    return groups;
+  }
+
+  if (mode === "source") {
+    const bySrc = new Map();
+    items.forEach((it) => {
+      const srcs = it.evidence_sources.length ? it.evidence_sources : ["manual"];
+      srcs.forEach((src) => {
+        if (!bySrc.has(src)) bySrc.set(src, []);
+        bySrc.get(src).push(it);
+      });
+    });
+    Array.from(bySrc.entries())
+      .sort((a, b) => {
+        if (a[0] === "manual") return 1;
+        if (b[0] === "manual") return -1;
+        return b[1].length - a[1].length || a[0].localeCompare(b[0]);
+      })
+      .forEach(([src, list]) => {
+        groups.push({
+          id: `source:${src}`,
+          title: _maSourceLabel(src),
+          subtitle: src === "manual" ? "未绑定底层原文" : src,
+          iconHtml: typeof channelIconSvg === "function" ? channelIconSvg(src) : _maKindIconSvg("fact"),
+          items: list,
+          subgroups: null,
+          profile: null,
+        });
+      });
+    return groups;
+  }
+
+  // Default: group by Scope & Project (embedding project_profiles inline on Project root nodes!)
+  const globalItems = [];
+  const byProj = new Map();
+  items.forEach((it) => {
+    if (!it.project || (it.scope === "global" && !it.project)) {
+      globalItems.push(it);
+    } else {
+      if (!byProj.has(it.project)) byProj.set(it.project, []);
+      byProj.get(it.project).push(it);
+    }
+  });
+
+  const _maybeSubgroups = (parentId, list) => {
+    const distinctKinds = new Set(list.map((x) => x.kind));
+    if (list.length <= 6 || distinctKinds.size <= 1) return null;
+    const byK = new Map();
+    list.forEach((it) => {
+      if (!byK.has(it.kind)) byK.set(it.kind, []);
+      byK.get(it.kind).push(it);
+    });
+    return ATLAS_KIND_CATALOG.filter((k) => byK.has(k.key)).map((k) => ({
+      id: `${parentId}::kind:${k.key}`,
+      title: k.label,
+      iconHtml: _maKindIconSvg(k.key),
+      items: byK.get(k.key) || [],
+    }));
+  };
+
+  if (globalItems.length) {
+    groups.push({
+      id: "project:__global__",
+      title: "全局记忆与偏好",
+      slug: "global",
+      subtitle: "跨所有项目与 Agent 自动生效",
+      iconHtml: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 0 1 3.5 9A14 14 0 0 1 12 21a14 14 0 0 1-3.5-9A14 14 0 0 1 12 3z"/></svg>`,
+      items: globalItems,
+      subgroups: _maybeSubgroups("project:__global__", globalItems),
+      profile: null,
+    });
+  }
+
+  Array.from(byProj.entries())
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
+    .forEach(([slug, list]) => {
+      const prof = projectProfiles[slug] || null;
+      const displayName = (prof && prof.display_name) ? String(prof.display_name) : slug;
+      groups.push({
+        id: `project:${slug}`,
+        title: displayName,
+        slug,
+        subtitle: (prof && prof.summary) ? String(prof.summary) : "",
+        iconHtml: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
+        items: list,
+        subgroups: _maybeSubgroups(`project:${slug}`, list),
+        profile: prof,
+      });
+    });
+
+  return groups;
+}
+
+function _maNormalizeEpisodes(provData) {
+  if (!provData || typeof provData !== "object") return [];
+  const rawList = Array.isArray(provData.evidence_groups)
+    ? provData.evidence_groups
+    : (Array.isArray(provData.episodes)
+        ? provData.episodes
+        : (Array.isArray(provData.episode_groups) ? provData.episode_groups : []));
+
+  return rawList.map((ep, idx) => {
+    const evsRaw = Array.isArray(ep.events)
+      ? ep.events
+      : (Array.isArray(ep.evidence) ? ep.evidence : (Array.isArray(ep.items) ? ep.items : []));
+    const events = evsRaw.map((ev) => {
+      const winRaw = Array.isArray(ev.exchange_window)
+        ? ev.exchange_window
+        : (Array.isArray(ev.context_window) ? ev.context_window : (Array.isArray(ev.turns) ? ev.turns : []));
+      const exchangeWindow = winRaw.map((t) => ({
+        id: String(t.raw_id || t.id || ""),
+        role: String(t.role || (t.is_cited ? "cited" : "context")),
+        actor: String(t.actor || t.turn_role || ""),
+        source: String(t.source || ev.source || ""),
+        source_label: String(t.source_label || ""),
+        t_start: t.t_start || 0,
+        text: String(t.quote || t.snippet || t.body_preview || t.body_text || t.text || ""),
+      }));
+      return {
+        id: String(ev.raw_id || ev.id || ""),
+        source: String(ev.source || ep.primary_source || ""),
+        source_label: String(ev.source_label || ""),
+        connector: String(ev.connector || ""),
+        title: String(ev.title || ""),
+        snippet: String(ev.body_preview || ev.snippet || ev.quote || ev.body_text || ev.text || ""),
+        actor: String(ev.actor || ev.turn_role || ""),
+        t_start: ev.t_start || 0,
+        privacy_tier: String(ev.privacy_tier || "shareable"),
+        shared_by_count: Number(ev.shared_by_count || 0),
+        body_truncated: Boolean(ev.truncated || ev.has_blob || ev.body_truncated || (ev.body_char_len && ev.body_char_len > 240)),
+        exchange_window: exchangeWindow,
+      };
+    });
+    return {
+      id: String(ep.episode_id || ep.id || `ep_${idx}`),
+      title: String(ep.title || "相关情景片段"),
+      summary: String(ep.summary || ""),
+      status: String(ep.status || ""),
+      status_label: String(ep.status_label || ""),
+      project: String(ep.project || ""),
+      primary_source: String(ep.primary_source || (events[0] && events[0].source) || ""),
+      primary_source_label: String(ep.primary_source_label || ""),
+      t_start: ep.t_start || 0,
+      t_end: ep.t_end || 0,
+      events,
+    };
+  });
+}
+
+function _maNormalizeSharedArtifacts(provData) {
+  if (!provData || typeof provData !== "object") return [];
+  const raw = Array.isArray(provData.shared_artifacts)
+    ? provData.shared_artifacts
+    : (Array.isArray(provData.related_artifacts) ? provData.related_artifacts : []);
+  return raw.map((it) => {
+    const type = (it.artifact_type === "decision" || it.target_kind === "decision" || it.kind === "decision")
+      ? "decision"
+      : "memory";
+    const kind = type === "decision" ? "decision" : String(it.kind || it.memory_kind || "fact");
+    const sharedRawCnt = Array.isArray(it.shared_raw_ids)
+      ? it.shared_raw_ids.length
+      : Number(it.shared_raw_count || it.shared_count || 0);
+    const sharedEpCnt = Array.isArray(it.shared_episode_ids)
+      ? it.shared_episode_ids.length
+      : Number(it.shared_episode_count || 0);
+    return {
+      id: String(it.id || it.target_id || ""),
+      artifact_type: type,
+      kind,
+      kind_label: String(it.kind_label || (ATLAS_KIND_MAP[kind] && ATLAS_KIND_MAP[kind].label) || kind),
+      title: String(it.title || it.topic || "关联记忆"),
+      project: String(it.project || ""),
+      privacy_tier: String(it.privacy_tier || "shareable"),
+      match_type: String(it.match_type || ""),
+      shared_raw_count: sharedRawCnt,
+      shared_episode_count: sharedEpCnt,
+      reason: String(it.reason || ""),
+    };
+  }).filter((x) => x.id);
+}
+
+function _maNormalizeSupersessionChain(provData, currentId) {
+  if (!provData || typeof provData !== "object" || !Array.isArray(provData.supersession_chain)) return [];
+  return provData.supersession_chain.map((d) => ({
+    id: String(d.id || ""),
+    title: String(d.topic || d.title || "决策版本"),
+    body: String(d.statement || d.body || ""),
+    status: String(d.status || "active"),
+    status_label: String(d.status_label || ""),
+    valid_at: d.valid_at || d.created_at || 0,
+    superseded_by: d.superseded_by || null,
+    relation: String(d.relation || ""),
+    is_current: Boolean(d.is_current || d.relation === "current" || (currentId && d.id === currentId)),
+  })).filter((x) => x.id);
+}
+
+function _maRenderUserProfileStrip(userProfile) {
+  if (!userProfile || typeof userProfile !== "object") return "";
+  const traits = Array.isArray(userProfile.static_traits) ? userProfile.static_traits.filter(Boolean) : [];
+  const focus = Array.isArray(userProfile.dynamic_focus) ? userProfile.dynamic_focus.filter((f) => f && f.text) : [];
+  if (!traits.length && !focus.length) return "";
+  const collapsed = Boolean(STATE.maProfileCollapsed);
+
+  return `
+    <section class="ma-profile-strip ${collapsed ? "is-collapsed" : ""}" aria-label="用户画像与当前焦点">
+      <button type="button" class="ma-profile-head" data-ma-action="toggle-profile" aria-expanded="${!collapsed}">
+        <span class="ma-profile-head-left">
+          <span class="ma-profile-ic" aria-hidden="true">${_maKindIconSvg("person")}</span>
+          <span class="ma-profile-title">用户画像与当前焦点</span>
+          <span class="ma-pill-neutral">${traits.length} 项长期特征 · ${focus.length} 项近期焦点</span>
+        </span>
+        <span class="ma-chev">${collapsed ? "展开 ▸" : "收起 ▾"}</span>
+      </button>
+      ${collapsed ? "" : `
+        <div class="ma-profile-body">
+          ${traits.length ? `
+            <div class="ma-profile-row">
+              <span class="ma-profile-lbl">长期特征</span>
+              <div class="ma-profile-chips">
+                ${traits.map((t) => `<span class="ma-trait-pill">${esc(t)}</span>`).join("")}
+              </div>
+            </div>
+          ` : ""}
+          ${focus.length ? `
+            <div class="ma-profile-row">
+              <span class="ma-profile-lbl">当前焦点</span>
+              <div class="ma-profile-focus-list">
+                ${focus.map((f) => {
+                  const exp = _maExpiryLabel(f.expires_at);
+                  return `
+                    <div class="ma-focus-item">
+                      ${f.project ? `<span class="ma-pill-neutral mono">${esc(f.project)}</span>` : ""}
+                      <span class="ma-focus-txt">${esc(f.text)}</span>
+                      ${exp ? `<span class="ma-pill-neutral">${esc(exp)}</span>` : ""}
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            </div>
+          ` : ""}
+        </div>
+      `}
+    </section>
+  `;
+}
+
+function _maRenderLeaf(it, isSelected) {
+  const priv = _maPrivacyMeta(it.privacy_tier);
+  const expLbl = _maExpiryLabel(it.expires_at);
+  const srcCount = it.evidence_count;
+  const showShared = it.shared_evidence_count > 0;
+  const statusTag = it.status === "superseded"
+    ? `<span class="ma-pill-neutral">已取代</span>`
+    : (it.status === "retracted"
+        ? `<span class="ma-pill-neutral">已撤回</span>`
+        : (it.decayed ? `<span class="ma-pill-neutral">已降权</span>` : ""));
+
+  return `
+    <div
+      class="ma-leaf ${isSelected ? "on" : ""} ${it.inactive ? "is-dim" : ""}"
+      role="treeitem"
+      tabindex="0"
+      aria-selected="${isSelected ? "true" : "false"}"
+      data-ma-action="select-item"
+      data-kind="${esc(it.artifact_type)}"
+      data-id="${esc(it.id)}"
+    >
+      <div class="ma-leaf-top">
+        <span class="ma-kind-pill" title="${esc(it.kind_label)}">
+          <span class="ma-kind-ic" aria-hidden="true">${_maKindIconSvg(it.kind)}</span>
+          <span>${esc(it.kind_label)}</span>
+        </span>
+        <span class="ma-leaf-title">${esc(it.title)}</span>
+        <span class="dot ${priv.dotCls}" title="${esc(priv.label)}"></span>
+      </div>
+      ${it.body ? `<div class="ma-leaf-preview">${esc(it.body.slice(0, 120))}</div>` : ""}
+      <div class="ma-leaf-meta">
+        <span class="ma-meta-pill">${srcCount > 0 ? `${fmtNum(srcCount)} 条原文` : "手动记录"}</span>
+        ${showShared ? `<span class="ma-meta-pill is-shared" title="与其它记忆或决策共享同一底层原文">共享证据</span>` : ""}
+        ${it.procedural ? `<span class="ma-meta-pill is-accent">规则</span>` : ""}
+        ${it.needs_review ? `<span class="ma-meta-pill is-amber">待复核</span>` : ""}
+        ${expLbl ? `<span class="ma-meta-pill">${esc(expLbl)}</span>` : ""}
+        ${statusTag}
+        ${STATE.maGroupBy !== "project" && it.project ? `<span class="ma-meta-pill mono">${esc(it.project)}</span>` : ""}
+        ${it.usage_count > 0 ? `<span class="ma-leaf-stat">用过 ${fmtNum(it.usage_count)} 次</span>` : ""}
+        <span class="ma-leaf-time mono">${esc(fmtTimeShort(it.updated_at))}</span>
+      </div>
+    </div>
+  `;
+}
+
+function _maRenderTree(groups, selectedKey) {
+  if (!groups.length) {
+    return `
+      <div class="ma-empty-tree">
+        <strong>暂无匹配记忆</strong>
+        <p>可调整上方筛选条件，或点击右上角「+ 新建」手工录入一条记忆。</p>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="ma-tree" role="tree" aria-label="记忆全景目录树">
+      ${groups.map((grp) => {
+        const isCollapsed = Boolean(STATE.maCollapsedGroups[grp.id]);
+        const prof = grp.profile;
+        const repos = prof && Array.isArray(prof.repos) ? prof.repos.slice(0, 2) : [];
+        const domains = prof && Array.isArray(prof.domains) ? prof.domains.slice(0, 2) : [];
+
+        const childrenHtml = isCollapsed
+          ? ""
+          : (grp.subgroups
+              ? grp.subgroups.map((sub) => {
+                  const subCollapsed = Boolean(STATE.maCollapsedGroups[sub.id]);
+                  return `
+                    <div class="ma-subbranch" role="group">
+                      <button
+                        type="button"
+                        class="ma-subhead"
+                        data-ma-action="toggle-group"
+                        data-group="${esc(sub.id)}"
+                        aria-expanded="${!subCollapsed}"
+                      >
+                        <span class="ma-branch-chev">${subCollapsed ? "▸" : "▾"}</span>
+                        <span class="ma-kind-ic" aria-hidden="true">${sub.iconHtml}</span>
+                        <span class="ma-subhead-title">${esc(sub.title)}</span>
+                        <span class="ma-branch-cnt">${sub.items.length}</span>
+                      </button>
+                      ${subCollapsed ? "" : `<div class="ma-leaf-list">${sub.items.map((it) => _maRenderLeaf(it, !STATE.maShowCompose && !STATE.maReverseRawId && it.key === selectedKey)).join("")}</div>`}
+                    </div>
+                  `;
+                }).join("")
+              : `<div class="ma-leaf-list">${grp.items.map((it) => _maRenderLeaf(it, !STATE.maShowCompose && !STATE.maReverseRawId && it.key === selectedKey)).join("")}</div>`);
+
+        return `
+          <div class="ma-branch" role="treeitem" aria-expanded="${!isCollapsed}">
+            <div class="ma-branch-head-wrap">
+              <button
+                type="button"
+                class="ma-branch-head"
+                data-ma-action="toggle-group"
+                data-group="${esc(grp.id)}"
+              >
+                <span class="ma-branch-chev">${isCollapsed ? "▸" : "▾"}</span>
+                <span class="ma-branch-ic" aria-hidden="true">${grp.iconHtml}</span>
+                <span class="ma-branch-title-col">
+                  <span class="ma-branch-title-row">
+                    <span class="ma-branch-title">${esc(grp.title)}</span>
+                    ${grp.slug && grp.slug !== grp.title && grp.slug !== "global" ? `<span class="ma-branch-slug mono">${esc(grp.slug)}</span>` : ""}
+                    <span class="ma-branch-cnt">${grp.items.length}</span>
+                  </span>
+                  ${grp.subtitle ? `<span class="ma-branch-sub">${esc(grp.subtitle)}</span>` : ""}
+                </span>
+              </button>
+              ${prof ? `
+                <div class="ma-proj-inline-meta">
+                  ${domains.map((d) => `<span class="ma-pill-neutral">${esc(d)}</span>`).join("")}
+                  ${repos.map((r) => `<span class="ma-pill-neutral mono">${esc(r)}</span>`).join("")}
+                  <button type="button" class="ma-link-subtle" data-ma-action="open-profiles">项目档案 →</button>
+                </div>
+              ` : ""}
+            </div>
+            ${childrenHtml}
+          </div>
+        `;
+      }).join("")}
+    </div>
+  `;
+}
+
+function _maRenderComposeDrawer() {
+  const activeMeta = ATLAS_KIND_MAP[STATE.maComposeType] || ATLAS_KIND_CATALOG[1];
+  const dr = STATE.maComposeDraft || {
+    title: "",
+    body: "",
+    scope: "global",
+    project: STATE.project || "",
+    privacy_tier: "shareable",
+    tags: "",
+  };
+  return `
+    <div class="detail-head">
+      <div>
+        <div class="ma-detail-title">+ 新建长期记忆或决策</div>
+        <div class="ma-detail-sub">手动记录默认标记为本人核验，保存后即时同步至本地记忆库</div>
+      </div>
+      <button type="button" class="pill sm outline" data-ma-action="close-compose">取消</button>
+    </div>
+    <div class="detail-scroll ma-detail-scroll">
+      <div class="ma-detail-inner">
+        <div class="list"><div class="list-pad ma-stack">
+          <div>
+            <div class="ma-field-lbl">选择记忆类型</div>
+            <div class="fb-chip-row">
+              ${ATLAS_KIND_CATALOG.map((t) => `
+                <button type="button" class="fb-chip ${STATE.maComposeType === t.key ? "on" : ""}" data-ma-action="set-compose-type" data-value="${esc(t.key)}">
+                  ${esc(t.label)}
+                </button>
+              `).join("")}
+            </div>
+            <div class="ma-hint-sm">${esc(activeMeta.desc)}</div>
+          </div>
+          <div class="edit-grid">
+            <div class="edit-field full"><label for="ma_new_title">标题</label><input id="ma_new_title" type="text" data-ma-draft="title" value="${esc(dr.title)}" placeholder="用一句清晰的结论概括这条记忆或决策…" /></div>
+            <div class="edit-field full"><label for="ma_new_body">详细说明</label><textarea id="ma_new_body" style="min-height:110px;" data-ma-draft="body" placeholder="写明约束条件、理由、偏好细节或操作步骤…">${esc(dr.body)}</textarea></div>
+            <div class="edit-field"><label for="ma_new_scope">生效范围</label><select id="ma_new_scope" data-ma-draft="scope"><option value="global" ${dr.scope === "global" ? "selected" : ""}>全局生效（所有 Agent 共享）</option><option value="project" ${dr.scope === "project" ? "selected" : ""}>仅指定项目生效</option><option value="ephemeral" ${dr.scope === "ephemeral" ? "selected" : ""}>短期生效（7 天后退出）</option></select></div>
+            <div class="edit-field"><label for="ma_new_proj">归属项目（选指定项目时填写）</label><input id="ma_new_proj" type="text" data-ma-draft="project" value="${esc(dr.project)}" placeholder="留空则全局" /></div>
+            <div class="edit-field"><label for="ma_new_priv">可见边界</label><select id="ma_new_priv" data-ma-draft="privacy_tier"><option value="shareable" ${dr.privacy_tier !== "local_only" ? "selected" : ""}>已对 Agent 生效（放行）</option><option value="local_only" ${dr.privacy_tier === "local_only" ? "selected" : ""}>仅本机私密</option></select></div>
+            <div class="edit-field"><label for="ma_new_tags">标签（空格或逗号分隔）</label><input id="ma_new_tags" type="text" data-ma-draft="tags" value="${esc(dr.tags)}" placeholder="架构, 偏好, 规范" /></div>
+          </div>
+          <div class="ma-row-end">
+            <button type="button" class="pill sm outline" data-ma-action="close-compose">取消</button>
+            <button type="button" class="pill sm solid" data-ma-action="create-submit" ${STATE.maBusyAction ? "disabled" : ""}>${STATE.maBusyAction === "create" ? "保存中…" : "保存并生效"}</button>
+          </div>
+        </div></div>
+      </div>
+    </div>
+  `;
+}
+
+function _maRenderReverseRawDrawer(rawId) {
+  const cacheKey = _maProvCacheKey("raw", rawId);
+  const prov = STATE.maProvenanceCache[cacheKey] || null;
+  const target = (prov && (prov.target || prov.raw_event || prov.item)) || null;
+  const derivedRaw = (prov && (prov.derived_artifacts || prov.derived || prov.shared_artifacts)) || [];
+  const derivedMems = (prov && Array.isArray(prov.derived_memories)) ? prov.derived_memories : [];
+  const derivedDecs = (prov && Array.isArray(prov.derived_decisions)) ? prov.derived_decisions : [];
+  const derived = (derivedMems.length || derivedDecs.length)
+    ? [
+        ...derivedDecs.map((d) => ({ ...d, artifact_type: "decision" })),
+        ...derivedMems.map((m) => ({ ...m, artifact_type: "memory" })),
+      ]
+    : derivedRaw;
+  const parentEp = (prov && (prov.episode || (Array.isArray(prov.episodes) && prov.episodes[0]))) || null;
+  const rawWin = (prov && Array.isArray(prov.exchange_window)) ? prov.exchange_window : [];
+  const l1Links = (prov && Array.isArray(prov.l1_links)) ? prov.l1_links : [];
+  const rawSrc = String((target && target.source) || "");
+  const rawSrcLabel = String((target && target.source_label) || _maSourceLabel(rawSrc));
+  const rawTruncated = Boolean(target && (target.truncated || target.has_blob));
+  const priv = _maPrivacyMeta(String((target && target.privacy_tier) || "shareable"));
+
+  return `
+    <div class="detail-head">
+      <div class="ma-detail-head-main">
+        <div class="ma-detail-title-row">
+          <button type="button" class="pill sm outline" data-ma-action="nav-back">← 返回记忆</button>
+          <span class="ma-kind-pill">原文反查</span>
+          <span class="ma-detail-title">${esc((target && target.title) || rawId)}</span>
+        </div>
+        <div class="ma-detail-sub">
+          ${rawSrc ? `<span>${esc(rawSrcLabel)}</span><span>·</span>` : ""}
+          <span class="chip ${priv.chipCls}">${esc(priv.label)}</span>
+          ${target && target.t_start ? `<span>·</span><span class="mono">${esc(fmtTimeShort(target.t_start))}</span>` : ""}
+        </div>
+      </div>
+      <div class="ma-detail-actions">
+        ${rawTruncated && !STATE.maFullTextCache[rawId] ? `<button type="button" class="pill sm outline" data-ma-action="load-raw-full" data-raw-id="${esc(rawId)}" ${STATE.maFullTextLoading[rawId] ? "disabled" : ""}>${STATE.maFullTextLoading[rawId] ? "读取中…" : "展开全文"}</button>` : ""}
+        ${rawSrc ? `<button type="button" class="pill sm outline" data-action="jump-source" data-source="${esc(rawSrc)}" data-event-id="${esc(rawId)}">前往原始渠道 →</button>` : ""}
+      </div>
+    </div>
+    <div class="detail-scroll ma-detail-scroll">
+      <div class="ma-detail-inner">
+        ${STATE.maProvenanceLoading && !prov ? `<div class="ma-loading-box">正在反查该原文衍生的记忆与决策…</div>` : ""}
+        ${STATE.maProvenanceError ? `<div class="ma-err-box">反查失败：${esc(STATE.maProvenanceError)}</div>` : ""}
+        ${target ? `
+          <div class="list"><div class="list-pad ma-stack-sm">
+            <div class="ma-sec-title">原始记录内容</div>
+            ${rawWin.length > 1 ? `
+              <div class="ma-exchange">
+                ${rawWin.map((t) => {
+                  const isCited = t.role === "cited" || String(t.raw_id || "") === rawId;
+                  const roleLbl = isCited ? "当前原文" : (t.role === "prev_context" ? "上文" : "下文");
+                  return `
+                    <div class="ma-turn ${isCited ? "is-cited" : ""}">
+                      <div class="ma-turn-meta">
+                        <span class="ma-turn-role">${esc(roleLbl)}</span>
+                        ${t.actor ? `<span>· ${esc(t.actor)}</span>` : ""}
+                        ${t.t_start ? `<span class="mono">· ${esc(fmtTimeShort(t.t_start))}</span>` : ""}
+                      </div>
+                      <div class="ma-turn-body">${esc(isCited && STATE.maFullTextCache[rawId] ? STATE.maFullTextCache[rawId] : (t.quote || ""))}</div>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            ` : `<div class="ma-raw-excerpt">${esc(STATE.maFullTextCache[rawId] || target.body_preview || target.body_text || target.snippet || target.text || "（无正文摘录）")}</div>`}
+            ${parentEp ? `<div class="ma-hint-sm">所属情景：<strong>${esc(parentEp.title || parentEp.episode_id || parentEp.id || "")}</strong></div>` : ""}
+          </div></div>
+        ` : ""}
+        <div class="list"><div class="list-pad ma-stack-sm">
+          <div class="ma-sec-title">由此原文衍生出的记忆与决策（${derived.length}）</div>
+          ${derived.length ? `
+            <div class="ma-related-list">
+              ${derived.map((d) => {
+                const dk = (d.artifact_type === "decision" || d.target_kind === "decision" || d.kind === "decision") ? "decision" : "memory";
+                const kName = dk === "decision" ? "decision" : String(d.kind || "fact");
+                const kLbl = String(d.kind_label || (ATLAS_KIND_MAP[kName] && ATLAS_KIND_MAP[kName].label) || kName);
+                return `
+                  <button type="button" class="ma-related-row" data-ma-action="select-item" data-kind="${esc(dk)}" data-id="${esc(d.id || d.target_id || "")}">
+                    <span class="ma-kind-pill"><span class="ma-kind-ic">${_maKindIconSvg(kName)}</span><span>${esc(kLbl)}</span></span>
+                    <span class="ma-related-title">${esc(d.title || d.topic || d.id)}</span>
+                    ${d.project ? `<span class="ma-pill-neutral mono">${esc(d.project)}</span>` : ""}
+                    <span class="ma-chev">→</span>
+                  </button>
+                `;
+              }).join("")}
+            </div>
+          ` : `<div class="ma-hint-sm">当前隐私视角下暂无由此原文衍生的其它记忆。</div>`}
+        </div></div>
+        ${l1Links.length ? `
+          <div class="list"><div class="list-pad ma-stack-sm">
+            <div class="ma-sec-title">相邻原始关联（L1 · ${l1Links.length}）</div>
+            <div class="ma-related-list">
+              ${l1Links.map((lk) => `
+                <button type="button" class="ma-related-row" data-ma-action="inspect-raw" data-raw-id="${esc(lk.peer_raw_id || "")}">
+                  <span class="ma-pill-neutral">${esc(lk.peer_source_label || _maSourceLabel(lk.peer_source))}</span>
+                  <span class="ma-related-title">${esc(lk.peer_title || lk.peer_snippet || lk.peer_raw_id || "")}</span>
+                  <span class="ma-pill-neutral mono">${esc(lk.relation || "related")}</span>
+                  <span class="ma-chev">→</span>
+                </button>
+              `).join("")}
+            </div>
+          </div></div>
+        ` : ""}
+      </div>
+    </div>
+    <div class="detail-foot">
+      <span class="mono ma-foot-id">raw · ${esc(rawId)}</span>
+    </div>
+  `;
+}
+
+function _maRenderProvenanceSection(cur, prov) {
+  if (STATE.maProvenanceLoading && !prov) {
+    return `<div class="list"><div class="list-pad"><div class="ma-loading-box">正在加载原文溯源与 ±1 问答上下文…</div></div></div>`;
+  }
+  if (STATE.maProvenanceError && !prov) {
+    return `<div class="list"><div class="list-pad"><div class="ma-err-box">加载原文溯源失败：${esc(STATE.maProvenanceError)}</div></div></div>`;
+  }
+  const episodes = _maNormalizeEpisodes(prov);
+  const totalEv = episodes.reduce((acc, ep) => acc + ep.events.length, 0) || cur.evidence_count;
+
+  return `
+    <section class="list" aria-label="原文溯源">
+      <div class="list-pad ma-stack-sm">
+        <div class="ma-sec-head">
+          <div class="ma-sec-title">原文溯源 · 按情景分组（${fmtNum(totalEv)} 条）</div>
+          ${STATE.maRedactPreview ? `<span class="chip accent">已启用脱敏预览</span>` : ""}
+        </div>
+        ${episodes.length ? `
+          <div class="ma-ep-stack">
+            ${episodes.map((ep) => {
+              const epRange = _maFmtDateRange(ep.t_start, ep.t_end);
+              return `
+                <div class="ma-ep-card">
+                  <div class="ma-ep-head">
+                    <div class="ma-ep-title-row">
+                      <span class="ma-ep-badge">${esc(ep.primary_source_label || _maSourceLabel(ep.primary_source))}</span>
+                      <strong class="ma-ep-title">${esc(ep.title)}</strong>
+                      ${ep.status_label ? `<span class="ma-pill-neutral">${esc(ep.status_label)}</span>` : (ep.status === "curated" ? `<span class="ma-pill-neutral">已沉淀情景</span>` : "")}
+                    </div>
+                    ${epRange ? `<span class="mono ma-ep-time">${esc(epRange)}</span>` : ""}
+                  </div>
+                  ${ep.summary ? `<div class="ma-ep-summary">${esc(ep.summary)}</div>` : ""}
+                  <div class="ma-ev-list">
+                    ${ep.events.map((ev) => {
+                      const hasWin = ev.exchange_window.length > 1;
+                      const winOpen = Boolean(STATE.maExpandedWindows[ev.id]);
+                      const fullTxt = STATE.maFullTextCache[ev.id];
+                      const fullBusy = Boolean(STATE.maFullTextLoading[ev.id]);
+                      return `
+                        <div class="ma-ev-card">
+                          <div class="ma-ev-top">
+                            <div class="ma-ev-meta">
+                              <span class="ma-pill-neutral">${esc(ev.source_label || _maSourceLabel(ev.source))}</span>
+                              ${ev.actor ? `<span class="ma-ev-actor">${esc(ev.actor)}</span>` : ""}
+                              ${ev.shared_by_count > 1 ? `<span class="ma-meta-pill is-shared">被 ${fmtNum(ev.shared_by_count)} 条记忆引用</span>` : ""}
+                              ${ev.privacy_tier === "local_only" ? `<span class="chip amber">仅本机</span>` : (ev.privacy_tier === "redacted" ? `<span class="chip accent">脱敏指针</span>` : "")}
+                              ${ev.t_start ? `<span class="mono ma-ev-time">${esc(fmtTimeShort(ev.t_start))}</span>` : ""}
+                            </div>
+                            <div class="ma-ev-acts">
+                              ${hasWin ? `
+                                <button type="button" class="ma-link-subtle" data-ma-action="toggle-window" data-raw-id="${esc(ev.id)}">
+                                  ${winOpen ? "收起 ±1 上下文 ▴" : `展开 ±1 上下文 (${ev.exchange_window.length}) ▾`}
+                                </button>
+                              ` : ""}
+                              <button type="button" class="ma-link-subtle" data-ma-action="inspect-raw" data-raw-id="${esc(ev.id)}" title="查看由这条原文衍生出的所有记忆与决策">反查衍生</button>
+                              ${ev.body_truncated && !fullTxt ? `
+                                <button type="button" class="ma-link-subtle" data-ma-action="load-raw-full" data-raw-id="${esc(ev.id)}" ${fullBusy ? "disabled" : ""}>${fullBusy ? "读取中…" : "展开全文"}</button>
+                              ` : ""}
+                              ${ev.source ? `<button type="button" class="ma-link-subtle" data-action="jump-source" data-source="${esc(ev.source)}" data-event-id="${esc(ev.id)}">打开来源 →</button>` : ""}
+                            </div>
+                          </div>
+                          ${ev.title && ev.title !== ev.snippet ? `<div class="ma-ev-title">${esc(ev.title)}</div>` : ""}
+                          ${winOpen && hasWin ? `
+                            <div class="ma-exchange">
+                              ${ev.exchange_window.map((t) => {
+                                const isCited = t.role === "cited" || t.id === ev.id;
+                                const roleLbl = isCited ? "命中证据" : (t.role === "prev_context" || t.role === "prev" ? "上文" : "下文");
+                                return `
+                                  <div class="ma-turn ${isCited ? "is-cited" : ""}">
+                                    <div class="ma-turn-meta">
+                                      <span class="ma-turn-role">${esc(roleLbl)}</span>
+                                      ${t.actor ? `<span>· ${esc(t.actor)}</span>` : ""}
+                                      ${t.t_start ? `<span class="mono">· ${esc(fmtTimeShort(t.t_start))}</span>` : ""}
+                                    </div>
+                                    <div class="ma-turn-body">${esc(isCited && fullTxt ? fullTxt : t.text)}</div>
+                                  </div>
+                                `;
+                              }).join("")}
+                            </div>
+                          ` : `
+                            <div class="ma-ev-body">${esc(fullTxt || ev.snippet || "（无正文摘录）")}</div>
+                          `}
+                        </div>
+                      `;
+                    }).join("")}
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        ` : (totalEv > 0
+            ? `<div class="ma-hint-sm">已绑定 ${fmtNum(totalEv)} 条底层原文（当前隐私过滤视角下暂不可见，切换为「全部」可查看本机私密原文）。</div>`
+            : `<div class="ma-hint-sm">该条目由用户手动创建，尚未绑定底层原始记录。</div>`)}
+      </div>
+    </section>
+  `;
+}
+
+function _maRenderSupersessionSection(cur, prov) {
+  if (cur.artifact_type !== "decision") return "";
+  const chain = _maNormalizeSupersessionChain(prov, cur.id);
+  if (chain.length <= 1 && !cur.superseded_by) return "";
+  return `
+    <section class="list" aria-label="决策演进链">
+      <div class="list-pad ma-stack-sm">
+        <div class="ma-sec-title">决策演进链（${chain.length || 2} 个版本）</div>
+        <div class="ma-chain">
+          ${chain.map((step, idx) => `
+            <button
+              type="button"
+              class="ma-chain-step ${step.is_current ? "on" : ""}"
+              data-ma-action="select-item"
+              data-kind="decision"
+              data-id="${esc(step.id)}"
+            >
+              <span class="ma-chain-idx">${idx + 1}</span>
+              <span class="ma-chain-body">
+                <span class="ma-chain-top">
+                  <strong>${esc(step.title)}</strong>
+                  <span class="ma-pill-neutral">${step.is_current ? "当前查看" : (step.status === "active" ? "生效中" : (step.status === "superseded" ? "已被取代" : esc(step.status)))}</span>
+                  ${step.valid_at ? `<span class="mono ma-ev-time">${esc(fmtTimeShort(step.valid_at))}</span>` : ""}
+                </span>
+                ${step.body ? `<span class="ma-chain-excerpt">${esc(step.body.slice(0, 140))}</span>` : ""}
+              </span>
+            </button>
+          `).join("")}
+        </div>
+      </div>
+    </section>
+  `;
+}
+
+function _maRenderSharedArtifactsSection(prov) {
+  const shared = _maNormalizeSharedArtifacts(prov);
+  if (!shared.length) return "";
+  return `
+    <section class="list" aria-label="共享原文的关联记忆">
+      <div class="list-pad ma-stack-sm">
+        <div class="ma-sec-title">共享原文的关联记忆（${shared.length}）</div>
+        <div class="ma-related-list">
+          ${shared.map((it) => {
+            const priv = _maPrivacyMeta(it.privacy_tier);
+            const reasonTxt = it.shared_raw_count > 0
+              ? `共享 ${it.shared_raw_count} 条原文`
+              : (it.shared_episode_count > 0 ? `同属 ${it.shared_episode_count} 个情景` : (it.reason || "同源关联"));
+            return `
+              <button
+                type="button"
+                class="ma-related-row"
+                data-ma-action="select-item"
+                data-kind="${esc(it.artifact_type)}"
+                data-id="${esc(it.id)}"
+              >
+                <span class="ma-kind-pill">
+                  <span class="ma-kind-ic" aria-hidden="true">${_maKindIconSvg(it.kind)}</span>
+                  <span>${esc(it.kind_label)}</span>
+                </span>
+                <span class="ma-related-title">${esc(it.title)}</span>
+                <span class="ma-pill-neutral">${esc(reasonTxt)}</span>
+                <span class="dot ${priv.dotCls}" title="${esc(priv.label)}"></span>
+                <span class="ma-chev">→</span>
+              </button>
+            `;
+          }).join("")}
+        </div>
+      </div>
+    </section>
+  `;
+}
+
+function _maRenderArtifactDrawer(cur) {
+  const priv = _maPrivacyMeta(cur.privacy_tier);
+  const isAllow = cur.privacy_tier !== "local_only";
+  const isEditing = STATE.maEditingId === cur.id;
+  const isVerified = cur.trust_level === "user_direct" || (cur.feedback && cur.feedback.verdict === "accurate");
+  const cacheKey = _maProvCacheKey(cur.artifact_type, cur.id);
+  const prov = STATE.maProvenanceCache[cacheKey] || null;
+  const canBack = STATE.maHistory.length > 0;
+
+  return `
+    <div class="detail-head">
+      <div class="ma-detail-head-main">
+        <div class="ma-detail-title-row">
+          ${canBack ? `<button type="button" class="pill sm outline" data-ma-action="nav-back" title="返回上一查看项">←</button>` : ""}
+          <span class="ma-kind-pill">
+            <span class="ma-kind-ic" aria-hidden="true">${_maKindIconSvg(cur.kind)}</span>
+            <span>${esc(cur.kind_label)}</span>
+          </span>
+          <span class="ma-detail-title">${esc(cur.title)}</span>
+          ${isVerified ? `<span class="chip ok">✓ 本人核验</span>` : ""}
+          ${cur.procedural ? `<span class="chip accent">程序性规则</span>` : ""}
+          ${cur.needs_review ? `<span class="chip amber">⚠ 待复核</span>` : ""}
+          ${cur.status === "superseded" ? `<span class="ma-pill-neutral">已被新版取代</span>` : ""}
+        </div>
+        <div class="ma-detail-sub">
+          <span>${esc(_maScopeLabel(cur))}</span>
+          <span>·</span>
+          <span>${cur.inactive ? (cur.dismiss_reason || (cur.status === "superseded" ? "已取代" : "已停用")) : "生效中"}</span>
+          ${cur.usage_count > 0 ? `<span>·</span><span>Agent 调用 ${fmtNum(cur.usage_count)} 次</span>` : ""}
+          ${cur.updated_at ? `<span>·</span><span class="mono">${esc(fmtTimeShort(cur.updated_at))}</span>` : ""}
+        </div>
+      </div>
+      <div class="ma-detail-actions">
+        ${!isVerified && !cur.inactive ? `<button type="button" class="pill sm outline" data-ma-action="verify-accurate" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">✓ 确认准确</button>` : ""}
+        <button type="button" class="pill sm outline ${isEditing ? "selected" : ""}" data-ma-action="toggle-edit" data-id="${esc(cur.id)}">${isEditing ? "取消编辑" : "编辑"}</button>
+        <div class="ma-priv-switch-wrap">
+          <span class="ma-priv-switch-lbl">${esc(priv.label)}</span>
+          <button
+            type="button"
+            class="switch ${isAllow ? "on" : ""}"
+            role="switch"
+            aria-checked="${isAllow ? "true" : "false"}"
+            aria-label="切换 Agent 可见性"
+            data-ma-action="toggle-privacy"
+            data-kind="${esc(cur.artifact_type)}"
+            data-id="${esc(cur.id)}"
+            data-tier="${esc(cur.privacy_tier)}"
+          ></button>
+        </div>
+        ${cur.inactive
+          ? `<button type="button" class="pill sm primary" data-ma-action="restore-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">恢复</button>`
+          : `<button type="button" class="pill sm danger" data-ma-action="archive-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">归档</button>`}
+      </div>
+    </div>
+
+    <div class="detail-scroll ma-detail-scroll">
+      <div class="ma-detail-inner">
+        ${isEditing ? `
+          <div class="list"><div class="list-pad ma-stack">
+            <div class="ma-sec-title">编辑这条${cur.artifact_type === "decision" ? "决策（保存将自动生成新版本并保留取代链）" : "记忆"}</div>
+            <div class="edit-grid">
+              <div class="edit-field full"><label for="ma_ed_title">标题</label><input id="ma_ed_title" type="text" value="${esc(cur.title)}" /></div>
+              <div class="edit-field full"><label for="ma_ed_body">正文</label><textarea id="ma_ed_body" style="min-height:120px;">${esc(cur.body)}</textarea></div>
+              ${cur.artifact_type === "memory" ? `
+                <div class="edit-field"><label for="ma_ed_kind">记忆类型</label><select id="ma_ed_kind">${ATLAS_KIND_CATALOG.filter((t) => t.key !== "decision").map((t) => `<option value="${esc(t.key)}" ${cur.kind === t.key ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select></div>
+                <div class="edit-field"><label for="ma_ed_tags">标签</label><input id="ma_ed_tags" type="text" value="${esc(cur.tags.join(", "))}" /></div>
+              ` : ""}
+              <div class="edit-field"><label for="ma_ed_scope">范围</label><select id="ma_ed_scope"><option value="global" ${cur.scope === "global" ? "selected" : ""}>全局</option><option value="project" ${cur.scope === "project" ? "selected" : ""}>指定项目</option><option value="ephemeral" ${cur.scope === "ephemeral" ? "selected" : ""}>短期</option></select></div>
+              <div class="edit-field"><label for="ma_ed_proj">所属项目</label><input id="ma_ed_proj" type="text" value="${esc(cur.project)}" placeholder="留空则全局" /></div>
+              <div class="edit-field"><label for="ma_ed_priv">可见性</label><select id="ma_ed_priv"><option value="shareable" ${isAllow ? "selected" : ""}>Agent 可用</option><option value="local_only" ${!isAllow ? "selected" : ""}>仅本机</option></select></div>
+            </div>
+            <div class="ma-row-end">
+              <button type="button" class="pill sm outline" data-ma-action="cancel-edit">取消</button>
+              <button type="button" class="pill sm solid" data-ma-action="save-edit" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" ${STATE.maBusyAction ? "disabled" : ""}>${STATE.maBusyAction === "save" ? "保存中…" : "保存修改"}</button>
+            </div>
+          </div></div>
+        ` : `
+          ${cur.tags.length || cur.evidence_sources.length ? `
+            <div class="ma-tags-bar">
+              ${cur.evidence_sources.map((src) => `<button type="button" class="ma-pill-neutral ma-clickable" data-action="jump-source" data-source="${esc(src)}" title="前往该原始数据源">来源：${esc(_maSourceLabel(src))} ↗</button>`).join("")}
+              ${cur.tags.map((t) => `<span class="ma-pill-neutral">#${esc(t)}</span>`).join("")}
+            </div>
+          ` : ""}
+          <div class="md-prose carded">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(cur.body || "（暂无详细正文）") : esc(cur.body || "（暂无详细正文）")}</div>
+        `}
+
+        ${_maRenderSupersessionSection(cur, prov)}
+        ${_maRenderProvenanceSection(cur, prov)}
+        ${_maRenderSharedArtifactsSection(prov)}
+
+        <details class="list ma-fb-details">
+          <summary class="ma-fb-summary">
+            <span>批注与纠偏</span>
+            <span class="ma-chev">展开 ▾</span>
+          </summary>
+          <div class="list-pad ma-fb-body">
+            <input id="ma_fb_note" type="text" class="ma-fb-input" placeholder="写下纠偏说明（如：已经过时、表述越权、应限定项目范围…）" />
+            <div class="ma-fb-acts">
+              <div class="ma-fb-btns">
+                <button type="button" class="pill sm outline" data-ma-action="feedback-submit" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" data-verdict="over_extrapolated">不准确 / 暂停注入</button>
+                <button type="button" class="pill sm outline" data-ma-action="feedback-submit" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" data-verdict="stale">标记过时</button>
+              </div>
+              <button type="button" class="ma-link-subtle" data-ma-action="open-debug-fidelity">打开开发者忠实度账本 →</button>
+            </div>
+          </div>
+        </details>
+      </div>
+    </div>
+
+    <div class="detail-foot">
+      <span class="mono ma-foot-id">${esc(cur.artifact_type)} · ${esc(cur.id)}</span>
+      <button type="button" class="pill sm outline" data-ma-action="copy-artifact" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">复制给 Agent</button>
+    </div>
+  `;
+}
+
+function renderMemory() {
+  _maStateInit();
+  const el = document.getElementById("tab-memory");
+  if (!el) return;
+  const atlas = STATE.memAtlas;
+  if (!atlas) {
+    el.innerHTML = `<div class="ma-loading-center"><div class="empty">${STATE.maLoading ? "正在加载记忆全景…" : "正在准备记忆全景…"}</div></div>`;
+    return;
+  }
+
+  const allItems = _maAllItemsFromAtlas(atlas);
+  const projectProfiles = _maNormalizeProjectProfiles(atlas.project_profiles);
+  const filtered = _maFilterItems(allItems);
+
+  const byKind = {};
+  let cntAgent = 0;
+  let cntLocal = 0;
+  allItems.forEach((it) => {
+    if (!STATE.maIncludeInactive && it.inactive) return;
+    byKind[it.kind] = (byKind[it.kind] || 0) + 1;
+    if (it.privacy_tier === "local_only") cntLocal += 1;
+    else cntAgent += 1;
+  });
+
+  if (!STATE.maReverseRawId && (!STATE.maSelectedKey || !filtered.some((x) => x.key === STATE.maSelectedKey))) {
+    const first = filtered[0] || null;
+    STATE.maSelectedKey = first ? first.key : null;
+    STATE.memSelectedId = first ? first.id : null;
+  }
+  const cur = filtered.find((x) => x.key === STATE.maSelectedKey) || null;
+  const groups = _maBuildTreeGroups(filtered, projectProfiles);
+  const activeKinds = ATLAS_KIND_CATALOG.filter((k) => byKind[k.key] > 0 || STATE.maKind === k.key);
+
+  const summary = atlas.summary || {};
+  const memCnt = summary.active_memories != null
+    ? Number(summary.active_memories)
+    : (summary.memories_active != null
+        ? Number(summary.memories_active)
+        : allItems.filter((x) => x.artifact_type === "memory" && !x.inactive).length);
+  const decCnt = summary.active_decisions != null
+    ? Number(summary.active_decisions)
+    : (summary.decisions_active != null
+        ? Number(summary.decisions_active)
+        : allItems.filter((x) => x.artifact_type === "decision" && !x.inactive).length);
+
+  let rightHtml = "";
+  if (STATE.maShowCompose) {
+    rightHtml = _maRenderComposeDrawer();
+  } else if (STATE.maReverseRawId) {
+    rightHtml = _maRenderReverseRawDrawer(STATE.maReverseRawId);
+  } else if (cur) {
+    rightHtml = _maRenderArtifactDrawer(cur);
+  } else {
+    rightHtml = `
+      <div class="detail-scroll ma-detail-scroll">
+        <div class="empty ma-empty-detail">
+          <strong>记忆全景 · 所有长期记忆与原文关系</strong>
+          在「今天」或连接器中沉淀的记忆会自动汇聚在这里，点击左侧任意条目即可追溯其完整情景与 ±1 问答原文。
+          <div class="ma-empty-acts">
+            <button type="button" class="pill sm solid" data-ma-action="open-compose">+ 新建记忆</button>
+            <button type="button" class="pill sm outline" data-ma-action="goto-today">返回今天 →</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  const html = `
+    <div class="ma-shell">
+      <header class="ma-topbar">
+        <div class="ma-topbar-row">
+          <div class="ma-title-group">
+            <h1 class="ma-page-title">记忆全景</h1>
+            <span class="ma-pill-neutral">${fmtNum(memCnt)} 条记忆 · ${fmtNum(decCnt)} 条决策</span>
+            ${STATE.maRedactPreview ? `<span class="chip accent">Agent 脱敏视角</span>` : ""}
+          </div>
+          <div class="ma-topbar-right">
+            <div class="sub-seg" role="tablist" aria-label="视图模式">
+              <button type="button" class="on" role="tab" aria-selected="true" data-ma-action="mode-tree">目录树</button>
+              <button type="button" role="tab" aria-selected="false" data-ma-action="mode-graph-soon" title="交互式溯源图将在下一阶段上线">溯源图 <span class="ma-soon-tag">即将上线</span></button>
+            </div>
+            <button type="button" class="pill sm solid" data-ma-action="toggle-compose">${STATE.maShowCompose ? "取消" : "+ 新建"}</button>
+          </div>
+        </div>
+
+        <div class="ma-toolbar-row">
+          <div class="sub-seg" aria-label="分组维度">
+            <button type="button" class="${STATE.maGroupBy === "project" ? "on" : ""}" data-ma-action="set-groupby" data-value="project">按项目</button>
+            <button type="button" class="${STATE.maGroupBy === "kind" ? "on" : ""}" data-ma-action="set-groupby" data-value="kind">按类型</button>
+            <button type="button" class="${STATE.maGroupBy === "source" ? "on" : ""}" data-ma-action="set-groupby" data-value="source">按来源渠道</button>
+          </div>
+
+          <div class="sub-seg" aria-label="隐私边界">
+            <button type="button" class="${STATE.maPrivacy === "all" ? "on" : ""}" data-ma-action="set-privacy" data-value="all">全部 ${cntAgent + cntLocal}</button>
+            <button type="button" class="${STATE.maPrivacy === "agent" ? "on" : ""}" data-ma-action="set-privacy" data-value="agent">Agent 可见 ${cntAgent}</button>
+            <button type="button" class="${STATE.maPrivacy === "local_only" ? "on" : ""}" data-ma-action="set-privacy" data-value="local_only">仅本机 ${cntLocal}</button>
+          </div>
+
+          <button type="button" class="pill sm ${STATE.maRedactPreview ? "selected" : "outline"}" data-ma-action="toggle-redact" aria-pressed="${STATE.maRedactPreview ? "true" : "false"}">
+            ${STATE.maRedactPreview ? "✓ Agent 脱敏视角" : "Agent 脱敏视角"}
+          </button>
+
+          <input id="maSearchInput" class="ma-search-input" type="search" value="${esc(STATE.maQuery || "")}" placeholder="搜索标题、正文、项目或标签…" aria-label="搜索记忆" />
+
+          <div class="ma-toolbar-utils">
+            <label class="ma-chk-lbl">
+              <input type="checkbox" data-ma-change="toggle-inactive" ${STATE.maIncludeInactive ? "checked" : ""} />
+              <span>含已停用/已取代</span>
+            </label>
+            <button type="button" class="ma-link-subtle" data-ma-action="expand-all">展开全部</button>
+            <button type="button" class="ma-link-subtle" data-ma-action="collapse-all">全部折叠</button>
+          </div>
+        </div>
+
+        ${activeKinds.length ? `
+          <div class="ma-kind-strip" aria-label="按类型筛选">
+            <button type="button" class="ma-filter-pill ${STATE.maKind === "all" ? "on" : ""}" data-ma-action="set-kind" data-value="all">全部类型</button>
+            ${activeKinds.map((t) => `
+              <button type="button" class="ma-filter-pill ${STATE.maKind === t.key ? "on" : ""}" data-ma-action="set-kind" data-value="${esc(t.key)}">
+                <span class="ma-kind-ic" aria-hidden="true">${_maKindIconSvg(t.key)}</span>
+                <span>${esc(t.label)}</span>
+                <span class="ma-filter-cnt">${byKind[t.key] || 0}</span>
+              </button>
+            `).join("")}
+          </div>
+        ` : ""}
+      </header>
+
+      ${_maRenderUserProfileStrip(atlas.user_profile)}
+
+      <div class="ma-body">
+        <div class="ma-tree-col">
+          <div class="ma-tree-scroll">${_maRenderTree(groups, STATE.maSelectedKey)}</div>
+        </div>
+        <div class="detail-col ma-detail-col">${rightHtml}</div>
+      </div>
+    </div>
+  `;
+
+  if (typeof patchInnerHtmlPreservingState === "function") {
+    patchInnerHtmlPreservingState(el, html);
+  } else {
+    el.innerHTML = html;
+  }
+  _maBindEvents(el);
+}
+
+function _maCaptureComposeDraft() {
+  const titleEl = document.getElementById("ma_new_title");
+  if (!titleEl) return;
+  STATE.maComposeDraft = {
+    title: titleEl.value || "",
+    body: document.getElementById("ma_new_body")?.value || "",
+    scope: document.getElementById("ma_new_scope")?.value || "global",
+    project: document.getElementById("ma_new_proj")?.value ?? (STATE.project || ""),
+    privacy_tier: document.getElementById("ma_new_priv")?.value || "shareable",
+    tags: document.getElementById("ma_new_tags")?.value || "",
+  };
+}
+
+function _maSelectItem(kind, id, opts) {
+  if (!id) return;
+  const pushHist = !(opts && opts.skipHistory);
+  if (pushHist) {
+    if (STATE.maReverseRawId) {
+      STATE.maHistory.push({ kind: "raw", id: STATE.maReverseRawId });
+    } else if (STATE.maSelectedKey) {
+      const [prevK, prevId] = STATE.maSelectedKey.split(":");
+      if (prevId && (prevK !== kind || prevId !== id)) {
+        STATE.maHistory.push({ kind: prevK, id: prevId });
+      }
+    }
+    if (STATE.maHistory.length > 20) STATE.maHistory.shift();
+  }
+  STATE.maReverseRawId = null;
+  STATE.maShowCompose = false;
+  STATE.maEditingId = null;
+  STATE.maSelectedKey = `${kind}:${id}`;
+  STATE.memSelectedId = id;
+  renderMemory();
+  loadMemoryProvenance(kind, id);
+}
+
+async function _maSaveStudioEdit(id, artifactType) {
+  const title = (document.getElementById("ma_ed_title")?.value || "").trim();
+  const body = (document.getElementById("ma_ed_body")?.value || "").trim();
+  const scope = document.getElementById("ma_ed_scope")?.value || "global";
+  const project = (document.getElementById("ma_ed_proj")?.value || "").trim();
+  const privacyTier = document.getElementById("ma_ed_priv")?.value || "shareable";
+  const kind = document.getElementById("ma_ed_kind")?.value;
+  const tagsRaw = document.getElementById("ma_ed_tags")?.value || "";
+  if (!title || !body) {
+    showToast("标题和正文不能为空");
+    return;
+  }
+
+  // Strictly preserve REC-100 partial-update semantics: only send scope/project if actually changed
+  const allItems = _maAllItemsFromAtlas(STATE.memAtlas);
+  const orig = allItems.find((x) => x.id === id && x.artifact_type === artifactType) || null;
+  const origScope = orig ? orig.scope : null;
+  const origProj = orig ? orig.project : "";
+
+  const payload = {
+    artifact_type: artifactType,
+    target_id: id,
+    title,
+    body,
+    privacy_tier: privacyTier,
+    trust_level: "user_direct",
+    needs_review: false,
+  };
+  if (!orig || scope !== origScope) {
+    payload.scope = scope;
+  }
+  if (!orig || project !== origProj || scope !== origScope) {
+    payload.project = scope === "global" ? "" : project;
+  }
+  if (artifactType === "memory") {
+    if (kind) payload.kind = kind;
+    payload.tags = tagsRaw.split(/[,，\s]+/).map((s) => s.replace(/^#/, "").trim()).filter(Boolean);
+  }
+
+  STATE.maBusyAction = "save";
+  renderMemory();
+  try {
+    const res = await fetch("/api/timeline/memory/annotate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(d.detail || "保存失败");
+      return;
+    }
+    STATE.maEditingId = null;
+    STATE.maProvenanceCache = {};
+    if (d.id && d.id !== id && artifactType === "decision") {
+      STATE.maSelectedKey = `decision:${d.id}`;
+      STATE.memSelectedId = d.id;
+    }
+    showToast(d.superseded_from ? "已保存新版决策并保留取代链" : "已保存修改并同步至 Agent 记忆");
+    await loadMemoryLibrary({ silent: true });
+    if (typeof loadTimeline === "function") loadTimeline();
+  } finally {
+    STATE.maBusyAction = "";
+    renderMemory();
+  }
+}
+
+async function _maCreateStudioItem() {
+  const title = (document.getElementById("ma_new_title")?.value || "").trim();
+  const body = (document.getElementById("ma_new_body")?.value || "").trim();
+  const scope = document.getElementById("ma_new_scope")?.value || "global";
+  const project = (document.getElementById("ma_new_proj")?.value || "").trim();
+  const privacyTier = document.getElementById("ma_new_priv")?.value || "shareable";
+  const tagsRaw = document.getElementById("ma_new_tags")?.value || "";
+  if (!title || !body) {
+    showToast("请填写标题和详细内容");
+    return;
+  }
+  const targetType = STATE.maComposeType || "preference";
+  STATE.maBusyAction = "create";
+  renderMemory();
+  try {
+    const res = await fetch("/api/timeline/memory/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target_type: targetType,
+        title,
+        body,
+        scope,
+        project: scope === "global" ? null : (project || null),
+        privacy_tier: privacyTier,
+        tags: tagsRaw.split(/[,，\s]+/).map((s) => s.replace(/^#/, "").trim()).filter(Boolean),
+      }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(d.detail || "创建失败");
+      return;
+    }
+    STATE.maShowCompose = false;
+    STATE.maComposeDraft = null;
+    STATE.maProvenanceCache = {};
+    if (d.id) {
+      const createdKind = targetType === "decision" ? "decision" : "memory";
+      STATE.maSelectedKey = `${createdKind}:${d.id}`;
+      STATE.memSelectedId = d.id;
+    }
+    showToast("已写入长期记忆并即时生效");
+    await loadMemoryLibrary({ silent: true });
+    if (typeof loadTimeline === "function") loadTimeline();
+  } finally {
+    STATE.maBusyAction = "";
+    renderMemory();
+  }
+}
+
+async function _maTogglePrivacy(id, artifactType, currentTier) {
+  const nextTier = currentTier === "shareable" ? "local_only" : "shareable";
+  const res = await fetch("/api/timeline/memory/annotate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ artifact_type: artifactType, target_id: id, privacy_tier: nextTier }),
+  });
+  if (!res.ok) {
+    showToast("切换隐私边界失败");
+    return;
+  }
+  STATE.maProvenanceCache = {};
+  showToast(nextTier === "shareable" ? "已放行给 Agent 生效" : "已切为仅本机私密");
+  await loadMemoryLibrary({ silent: true });
+  if (typeof loadTimeline === "function") loadTimeline();
+}
+
+async function _maSubmitFeedback(id, artifactType, verdict, note) {
+  const res = await fetch("/api/timeline/memory/feedback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      artifact_type: artifactType,
+      target_id: id,
+      verdict,
+      note: note || "",
+      apply_action: true,
+    }),
+  });
+  if (!res.ok) {
+    showToast("提交反馈失败");
+    return;
+  }
+  STATE.maProvenanceCache = {};
+  const labels = {
+    accurate: "已核验准确 · 标记为本人核验",
+    over_extrapolated: "已标记不准确 · 暂停向 Agent 注入",
+    stale: "已标记过时 · 已退出生效范围",
+    noise: "已归档为噪点",
+  };
+  showToast(labels[verdict] || "已保存反馈");
+  await loadMemoryLibrary({ silent: true });
+  if (typeof loadTimeline === "function") loadTimeline();
+}
+
+async function _maRestoreItem(id, artifactType) {
+  const res = await fetch("/api/timeline/memory/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ artifact_type: artifactType, target_id: id }),
+  });
+  if (!res.ok) {
+    showToast("恢复失败");
+    return;
+  }
+  STATE.maProvenanceCache = {};
+  showToast("已恢复生效");
+  await loadMemoryLibrary({ silent: true });
+  if (typeof loadTimeline === "function") loadTimeline();
+}
+
+async function _maLoadRawFullText(rawId) {
+  if (!rawId || STATE.maFullTextLoading[rawId]) return;
+  STATE.maFullTextLoading[rawId] = true;
+  renderMemory();
+  try {
+    const res = await fetch(`/api/channels/source/event/${encodeURIComponent(rawId)}/full`);
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data && typeof data.text === "string") {
+      STATE.maFullTextCache[rawId] = data.text;
+    } else {
+      showToast("未能读取完整原文");
+    }
+  } catch (_) {
+    showToast("读取完整原文失败");
+  } finally {
+    delete STATE.maFullTextLoading[rawId];
+    renderMemory();
+  }
+}
+
+function _maBindEvents(host) {
+  if (!host || host.dataset.maBound === "1") return;
+  host.dataset.maBound = "1";
+
+  host.addEventListener("click", (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest("[data-ma-action]") : null;
+    if (!btn) return;
+    const act = btn.dataset.maAction || "";
+
+    if (act === "toggle-profile") {
+      STATE.maProfileCollapsed = !STATE.maProfileCollapsed;
+      renderMemory();
+    } else if (act === "mode-tree") {
+      // Already in Tree mode (Phase 1 default)
+    } else if (act === "mode-graph-soon") {
+      showToast("交互式溯源图（分层流向 + 单节点关系星图）将在 Phase 2 上线");
+    } else if (act === "set-groupby") {
+      STATE.maGroupBy = btn.dataset.value || "project";
+      STATE.maCollapsedGroups = {};
+      renderMemory();
+    } else if (act === "set-privacy") {
+      STATE.maPrivacy = btn.dataset.value || "all";
+      STATE.maProvenanceCache = {};
+      loadMemoryLibrary({ silent: true });
+    } else if (act === "toggle-redact") {
+      STATE.maRedactPreview = !STATE.maRedactPreview;
+      if (STATE.maRedactPreview && STATE.maPrivacy === "local_only") {
+        STATE.maPrivacy = "agent";
+      }
+      STATE.maProvenanceCache = {};
+      loadMemoryLibrary({ silent: true });
+    } else if (act === "set-kind") {
+      STATE.maKind = btn.dataset.value || "all";
+      renderMemory();
+    } else if (act === "expand-all") {
+      STATE.maCollapsedGroups = {};
+      renderMemory();
+    } else if (act === "collapse-all") {
+      const allItems = _maFilterItems(_maAllItemsFromAtlas(STATE.memAtlas));
+      const profiles = _maNormalizeProjectProfiles((STATE.memAtlas || {}).project_profiles);
+      const groups = _maBuildTreeGroups(allItems, profiles);
+      const next = {};
+      groups.forEach((g) => { next[g.id] = true; });
+      STATE.maCollapsedGroups = next;
+      renderMemory();
+    } else if (act === "toggle-group") {
+      const gid = btn.dataset.group || "";
+      if (gid) {
+        STATE.maCollapsedGroups[gid] = !STATE.maCollapsedGroups[gid];
+        renderMemory();
+      }
+    } else if (act === "select-item") {
+      _maSelectItem(btn.dataset.kind || "memory", btn.dataset.id || "");
+    } else if (act === "inspect-raw") {
+      const rid = btn.dataset.rawId || "";
+      if (rid) {
+        if (STATE.maSelectedKey) {
+          const [pk, pid] = STATE.maSelectedKey.split(":");
+          if (pid) STATE.maHistory.push({ kind: pk, id: pid });
+        }
+        STATE.maReverseRawId = rid;
+        STATE.maShowCompose = false;
+        STATE.maEditingId = null;
+        renderMemory();
+        loadMemoryProvenance("raw", rid);
+      }
+    } else if (act === "nav-back") {
+      const prev = STATE.maHistory.pop();
+      if (prev && prev.kind === "raw") {
+        STATE.maReverseRawId = prev.id;
+        renderMemory();
+        loadMemoryProvenance("raw", prev.id);
+      } else if (prev && prev.id) {
+        _maSelectItem(prev.kind || "memory", prev.id, { skipHistory: true });
+      } else {
+        STATE.maReverseRawId = null;
+        renderMemory();
+      }
+    } else if (act === "toggle-window") {
+      const rid = btn.dataset.rawId || "";
+      if (rid) {
+        STATE.maExpandedWindows[rid] = !STATE.maExpandedWindows[rid];
+        renderMemory();
+      }
+    } else if (act === "load-raw-full") {
+      _maLoadRawFullText(btn.dataset.rawId || "");
+    } else if (act === "toggle-compose") {
+      STATE.maShowCompose = !STATE.maShowCompose;
+      STATE.maEditingId = null;
+      STATE.maReverseRawId = null;
+      if (!STATE.maShowCompose) STATE.maComposeDraft = null;
+      renderMemory();
+    } else if (act === "open-compose") {
+      STATE.maShowCompose = true;
+      STATE.maEditingId = null;
+      STATE.maReverseRawId = null;
+      renderMemory();
+    } else if (act === "close-compose") {
+      STATE.maShowCompose = false;
+      STATE.maComposeDraft = null;
+      renderMemory();
+    } else if (act === "set-compose-type") {
+      _maCaptureComposeDraft();
+      STATE.maComposeType = btn.dataset.value || "preference";
+      renderMemory();
+    } else if (act === "create-submit") {
+      _maCreateStudioItem();
+    } else if (act === "toggle-edit") {
+      const id = btn.dataset.id || "";
+      STATE.maEditingId = STATE.maEditingId === id ? null : id;
+      renderMemory();
+    } else if (act === "cancel-edit") {
+      STATE.maEditingId = null;
+      renderMemory();
+    } else if (act === "save-edit") {
+      _maSaveStudioEdit(btn.dataset.id || "", btn.dataset.kind || "memory");
+    } else if (act === "toggle-privacy") {
+      _maTogglePrivacy(btn.dataset.id || "", btn.dataset.kind || "memory", btn.dataset.tier || "local_only");
+    } else if (act === "verify-accurate") {
+      _maSubmitFeedback(btn.dataset.id || "", btn.dataset.kind || "memory", "accurate", "");
+    } else if (act === "archive-item") {
+      _maSubmitFeedback(btn.dataset.id || "", btn.dataset.kind || "memory", "noise", "");
+    } else if (act === "restore-item") {
+      _maRestoreItem(btn.dataset.id || "", btn.dataset.kind || "memory");
+    } else if (act === "feedback-submit") {
+      const note = (document.getElementById("ma_fb_note")?.value || "").trim();
+      _maSubmitFeedback(btn.dataset.id || "", btn.dataset.kind || "memory", btn.dataset.verdict || "annotated", note);
+    } else if (act === "copy-artifact") {
+      const id = btn.dataset.id || "";
+      const kind = btn.dataset.kind || "memory";
+      const cur = _maAllItemsFromAtlas(STATE.memAtlas).find((x) => x.id === id && x.artifact_type === kind);
+      if (cur && typeof copyTextVal === "function") {
+        copyTextVal(`[${cur.kind_label}] ${cur.title}\n\n${cur.body || ""}`, "已复制记忆内容到剪贴板");
+      }
+    } else if (act === "open-profiles") {
+      if (typeof switchTab === "function") switchTab("profiles");
+    } else if (act === "goto-today") {
+      if (typeof switchTab === "function") switchTab("today");
+    } else if (act === "open-debug-fidelity") {
+      if (typeof switchTab === "function") {
+        switchTab("debug");
+        if (typeof setDebugSub === "function") setDebugSub("memory");
+      }
+    }
+  });
+
+  host.addEventListener("input", (ev) => {
+    const t = ev.target;
+    if (!t) return;
+    if (t.id === "maSearchInput") {
+      STATE.maQuery = t.value || "";
+      renderMemory();
+      clearTimeout(_maSearchTimer);
+      _maSearchTimer = setTimeout(() => {
+        loadMemoryLibrary({ silent: true });
+      }, 220);
+    } else if (t.dataset && t.dataset.maDraft) {
+      _maCaptureComposeDraft();
+    }
+  });
+
+  host.addEventListener("change", (ev) => {
+    const t = ev.target;
+    if (!t) return;
+    if (t.dataset && t.dataset.maChange === "toggle-inactive") {
+      STATE.maIncludeInactive = Boolean(t.checked);
+      STATE.maProvenanceCache = {};
+      loadMemoryLibrary({ silent: true });
+    } else if (t.dataset && t.dataset.maDraft) {
+      _maCaptureComposeDraft();
+    }
+  });
+
+  host.addEventListener("keydown", (ev) => {
+    const leaf = ev.target && ev.target.closest ? ev.target.closest(".ma-leaf[role='treeitem']") : null;
+    if (!leaf) return;
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      _maSelectItem(leaf.dataset.kind || "memory", leaf.dataset.id || "");
+    } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      const leaves = Array.from(host.querySelectorAll(".ma-leaf[role='treeitem']"));
+      const idx = leaves.indexOf(leaf);
+      const next = leaves[ev.key === "ArrowDown" ? idx + 1 : idx - 1];
+      if (next) next.focus();
+    }
+  });
+}
+
+const loadMemoryAtlas = loadMemoryLibrary;
+const renderMemoryAtlas = renderMemory;
