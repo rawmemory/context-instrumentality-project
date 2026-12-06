@@ -164,6 +164,7 @@
   @keyframes spin { to { transform: rotate(360deg); } }
 
   /* ---- Centered Page Frame ---- */
+  .hidden { display: none !important; }
   .page { max-width: 1080px; margin: 0 auto; padding: 18px 22px 28px; }
   .view { animation: view-in .18s var(--ease); }
   .view.hidden { display: none; }

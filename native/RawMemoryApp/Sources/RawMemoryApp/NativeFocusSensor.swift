@@ -1,17 +1,20 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import Foundation
 
 /// 0ms Event-Driven Focus for Agent sensor powered by `NSWorkspace.didActivateApplicationNotification`.
-/// Includes privacy-pause segment truncation and a disk-backed offline spool queue so transient
-/// backend disconnects or app shutdown never drop focus intervals.
+/// Includes HID idle-aware AFK truncation, display/system sleep gating, macOS system overlay daemon
+/// filtering, privacy-pause segment truncation, and a disk-backed offline spool queue so transient
+/// backend disconnects or app shutdown never drop valid focus intervals.
 final class NativeFocusSensor {
     private let engine: EngineManager
     private let isPaused: () -> Bool
     private let onEventsIngested: (Int) -> Void
 
     private var observer: NSObjectProtocol?
-    private var sliceTimer: Timer?
+    private var heartbeatTimer: Timer?
+    private var isSystemSleeping: Bool = false
     private var activeAppName: String = ""
     private var activeBundleID: String = ""
     private var activeWindowTitle: String = ""
@@ -23,9 +26,21 @@ final class NativeFocusSensor {
         engine.dataDir.appendingPathComponent("logs/focus_pending_queue.json")
     }
 
+    private static let heartbeatIntervalSec: TimeInterval = 30.0
+    private static let idleThresholdSec: TimeInterval = 180.0
+    private static let maxSliceDurationMs: Int64 = 300_000
+    private static let maxUnbrokenSliceMs: Int64 = 900_000
+
     private static let blockedAppTokens = [
         "1password", "bitwarden", "keychain", "keepass", "passwords",
         "loginwindow", "screensaver", "securityagent", "authagent",
+        "usernotificationcenter", "notificationcenter", "controlcenter",
+        "coreservicesuiagent", "coreautha", "localauthentication.uiagent",
+        "universalcontrol", "com.apple.dock", "com.apple.spotlight",
+        "com.apple.windowmanager", "com.apple.systemuiserver",
+    ]
+    private static let blockedExactAppNames: Set<String> = [
+        "dock", "spotlight", "windowmanager", "systemuiserver", "coreauthui",
     ]
     private static let blockedTitleTokens = [
         "incognito", "inprivate", "private browsing", "无痕", "隐私浏览", "password", "密码",
@@ -45,9 +60,30 @@ final class NativeFocusSensor {
         loadSpoolFromDisk()
     }
 
+    private static func systemIdleSeconds() -> TimeInterval {
+        guard let anyInput = CGEventType(rawValue: UInt32.max) else { return 0 }
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
+        return (idle.isFinite && idle >= 0) ? idle : 0
+    }
+
+    private static func isBlockedWindow(appName: String, bundleID: String, windowTitle: String) -> Bool {
+        let exactName = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if blockedExactAppNames.contains(exactName) {
+            return true
+        }
+        let appLow = "\(appName) \(bundleID)".lowercased()
+        if blockedAppTokens.contains(where: { appLow.contains($0) }) {
+            return true
+        }
+        let titleLow = windowTitle.lowercased()
+        return blockedTitleTokens.contains(where: { titleLow.contains($0) })
+    }
+
     func start() {
         stop()
-        if !isPaused(), let front = NSWorkspace.shared.frontmostApplication {
+        if !isPaused(), !isSystemSleeping, Self.systemIdleSeconds() < Self.idleThresholdSec,
+           let front = NSWorkspace.shared.frontmostApplication
+        {
             handleActivation(front)
         }
         observer = NSWorkspace.shared.notificationCenter.addObserver(
@@ -58,9 +94,10 @@ final class NativeFocusSensor {
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             self?.handleActivation(app)
         }
-        // Flush long continuous focus slices every 5 minutes without requiring an app switch
-        sliceTimer = Timer.scheduledTimer(withTimeInterval: 300.0, repeats: true) { [weak self] _ in
-            self?.flushCurrentSession(keepOpen: true)
+        // Poll HID idle state every 30s so AFK/overnight stretches stop cleanly at the last real input
+        // while continuous active sessions still flush every 5 minutes without requiring an app switch.
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: Self.heartbeatIntervalSec, repeats: true) { [weak self] _ in
+            self?.handleHeartbeatTick()
         }
         drainPendingQueueAsync()
     }
@@ -69,14 +106,48 @@ final class NativeFocusSensor {
     /// so paused intervals are never folded into post-resume focus time.
     func onPrivacyPauseChanged(paused: Bool) {
         if paused {
-            flushCurrentSession(keepOpen: false, allowWhilePaused: true)
+            let idleSec = Self.systemIdleSeconds()
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            let effectiveEndMs: Int64? = idleSec >= 5.0 ? (nowMs - Int64(idleSec * 1000.0)) : nil
+            flushCurrentSession(keepOpen: false, allowWhilePaused: true, customEndMs: effectiveEndMs)
             sessionStartMs = 0
         } else {
-            if let front = NSWorkspace.shared.frontmostApplication {
+            if !isSystemSleeping, Self.systemIdleSeconds() < Self.idleThresholdSec,
+               let front = NSWorkspace.shared.frontmostApplication
+            {
                 activeAppName = front.localizedName ?? ""
                 activeBundleID = front.bundleIdentifier ?? ""
                 activeWindowTitle = frontWindowTitle(pid: front.processIdentifier)
                 sessionStartMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            } else {
+                sessionStartMs = 0
+            }
+            drainPendingQueueAsync()
+        }
+    }
+
+    /// Suspend focus recording across display/system sleep so overnight idle or dark-wake cycles
+    /// never emit bogus focus slices.
+    func onSystemSleepChanged(sleeping: Bool) {
+        if sleeping {
+            isSystemSleeping = true
+            let idleSec = Self.systemIdleSeconds()
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            let effectiveEndMs: Int64? = idleSec >= 5.0 ? (nowMs - Int64(idleSec * 1000.0)) : nil
+            flushCurrentSession(keepOpen: false, allowWhilePaused: true, customEndMs: effectiveEndMs)
+            sessionStartMs = 0
+        } else {
+            isSystemSleeping = false
+            if !isPaused(), Self.systemIdleSeconds() < Self.idleThresholdSec,
+               let front = NSWorkspace.shared.frontmostApplication
+            {
+                activeAppName = front.localizedName ?? ""
+                activeBundleID = front.bundleIdentifier ?? ""
+                activeWindowTitle = frontWindowTitle(pid: front.processIdentifier)
+                sessionStartMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            } else {
+                // Dark wake / Power Nap while still idle: keep closed until real input returns.
+                sessionStartMs = 0
             }
             drainPendingQueueAsync()
         }
@@ -87,18 +158,54 @@ final class NativeFocusSensor {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             observer = nil
         }
-        sliceTimer?.invalidate()
-        sliceTimer = nil
-        if let evt = buildCurrentSessionEvent(keepOpen: false, allowWhilePaused: false) {
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
+        let idleSec = Self.systemIdleSeconds()
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let effectiveEndMs: Int64? = idleSec >= 5.0 ? (nowMs - Int64(idleSec * 1000.0)) : nil
+        if let evt = buildCurrentSessionEvent(keepOpen: false, allowWhilePaused: false, customEndMs: effectiveEndMs) {
             enqueueEvent(evt)
         }
         saveSpoolToDisk()
     }
 
-    private func handleActivation(_ app: NSRunningApplication) {
-        flushCurrentSession(keepOpen: false)
+    private func handleHeartbeatTick() {
+        if isPaused() || isSystemSleeping {
+            sessionStartMs = 0
+            return
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let idleSec = Self.systemIdleSeconds()
+        if idleSec >= Self.idleThresholdSec {
+            if sessionStartMs > 0 {
+                let effectiveEndMs = nowMs - Int64(idleSec * 1000.0)
+                flushCurrentSession(keepOpen: false, customEndMs: effectiveEndMs)
+                sessionStartMs = 0
+            }
+            return
+        }
+        if sessionStartMs == 0 {
+            if let front = NSWorkspace.shared.frontmostApplication {
+                activeAppName = front.localizedName ?? ""
+                activeBundleID = front.bundleIdentifier ?? ""
+                activeWindowTitle = frontWindowTitle(pid: front.processIdentifier)
+                sessionStartMs = nowMs - Int64(min(idleSec, Self.heartbeatIntervalSec) * 1000.0)
+            }
+            drainPendingQueueAsync()
+            return
+        }
+        if nowMs - sessionStartMs >= Self.maxSliceDurationMs {
+            flushCurrentSession(keepOpen: true)
+        }
+    }
 
-        if isPaused() {
+    private func handleActivation(_ app: NSRunningApplication) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let idleSec = Self.systemIdleSeconds()
+        let effectiveEndMs: Int64? = idleSec >= 5.0 ? (nowMs - Int64(idleSec * 1000.0)) : nil
+        flushCurrentSession(keepOpen: false, customEndMs: effectiveEndMs)
+
+        if isPaused() || isSystemSleeping || idleSec >= Self.idleThresholdSec {
             sessionStartMs = 0
             return
         }
@@ -109,7 +216,7 @@ final class NativeFocusSensor {
         activeAppName = name
         activeBundleID = bundle
         activeWindowTitle = frontWindowTitle(pid: app.processIdentifier)
-        sessionStartMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        sessionStartMs = nowMs
     }
 
     private func frontWindowTitle(pid: pid_t) -> String {
@@ -126,28 +233,32 @@ final class NativeFocusSensor {
         return (titleRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    private func buildCurrentSessionEvent(keepOpen: Bool, allowWhilePaused: Bool) -> [String: Any]? {
-        if !allowWhilePaused && isPaused() {
+    private func buildCurrentSessionEvent(
+        keepOpen: Bool,
+        allowWhilePaused: Bool,
+        customEndMs: Int64? = nil
+    ) -> [String: Any]? {
+        if !allowWhilePaused && (isPaused() || isSystemSleeping) {
             sessionStartMs = 0
             return nil
         }
         guard !activeAppName.isEmpty, sessionStartMs > 0 else { return nil }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-        let dwellMs = nowMs - sessionStartMs
-        guard dwellMs >= 10_000 else {
-            if !keepOpen { sessionStartMs = 0 }
+        let endMs = customEndMs ?? nowMs
+        let dwellMs = endMs - sessionStartMs
+        guard dwellMs >= 10_000, dwellMs <= Self.maxUnbrokenSliceMs else {
+            if !keepOpen || dwellMs > Self.maxUnbrokenSliceMs {
+                sessionStartMs = 0
+            }
+            return nil
+        }
+
+        if Self.isBlockedWindow(appName: activeAppName, bundleID: activeBundleID, windowTitle: activeWindowTitle) {
+            sessionStartMs = keepOpen ? endMs : 0
             return nil
         }
 
         let appLow = "\(activeAppName) \(activeBundleID)".lowercased()
-        let titleLow = activeWindowTitle.lowercased()
-        if Self.blockedAppTokens.contains(where: { appLow.contains($0) })
-            || Self.blockedTitleTokens.contains(where: { titleLow.contains($0) })
-        {
-            sessionStartMs = keepOpen ? nowMs : 0
-            return nil
-        }
-
         let isLocalOnly = Self.localOnlyApps.contains(where: { appLow.contains($0) })
         let dwellSec = (Double(dwellMs) / 1000.0 * 10.0).rounded() / 10.0
         let title = activeWindowTitle.isEmpty ? activeAppName : "\(activeAppName): \(activeWindowTitle)"
@@ -158,7 +269,7 @@ final class NativeFocusSensor {
             "source": "window",
             "kind": "window_focus",
             "t_start": sessionStartMs,
-            "t_end": nowMs,
+            "t_end": endMs,
             "actor": "self",
             "device_id": EngineManager.defaultDeviceID(),
             "attention": attention,
@@ -185,12 +296,16 @@ final class NativeFocusSensor {
             ],
         ]
 
-        sessionStartMs = keepOpen ? nowMs : 0
+        sessionStartMs = keepOpen ? endMs : 0
         return event
     }
 
-    private func flushCurrentSession(keepOpen: Bool, allowWhilePaused: Bool = false) {
-        if let evt = buildCurrentSessionEvent(keepOpen: keepOpen, allowWhilePaused: allowWhilePaused) {
+    private func flushCurrentSession(keepOpen: Bool, allowWhilePaused: Bool = false, customEndMs: Int64? = nil) {
+        if let evt = buildCurrentSessionEvent(
+            keepOpen: keepOpen,
+            allowWhilePaused: allowWhilePaused,
+            customEndMs: customEndMs
+        ) {
             enqueueEvent(evt)
             saveSpoolToDisk()
             drainPendingQueueAsync()

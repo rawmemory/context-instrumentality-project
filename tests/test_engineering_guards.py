@@ -228,8 +228,16 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
     assert "calendarTruncated" in cal_swift
     assert "has_due_date" in cal_swift
     assert "focus_pending_queue.json" in focus_swift
+    assert "secondsSinceLastEventType" in focus_swift
+    assert "onSystemSleepChanged" in focus_swift
+    assert "usernotificationcenter" in focus_swift
     assert "privacy_pause.json" in state_swift
     assert "onPrivacyPauseChanged" in state_swift
+    assert "onSystemSleepChanged" in state_swift
+    wb_css = (_REPO_ROOT / "packages/eval/src/context_eval/workbench_assets/workbench.css").read_text(
+        encoding="utf-8"
+    )
+    assert ".hidden { display: none !important; }" in wb_css
     assert "NSCalendarsFullAccessUsageDescription" in build_sh
     assert "NSRemindersFullAccessUsageDescription" in build_sh
     assert 'IDENTITY="${SIGN_IDENTITY:--}"' in build_sh

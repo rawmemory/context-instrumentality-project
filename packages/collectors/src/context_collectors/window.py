@@ -37,6 +37,26 @@ _BLOCKED_APP_TOKENS = (
     "screensaver",
     "securityagent",
     "authagent",
+    "usernotificationcenter",
+    "notificationcenter",
+    "controlcenter",
+    "coreservicesuiagent",
+    "coreautha",
+    "localauthentication.uiagent",
+    "universalcontrol",
+    "com.apple.dock",
+    "com.apple.spotlight",
+    "com.apple.windowmanager",
+    "com.apple.systemuiserver",
+)
+_BLOCKED_EXACT_APP_NAMES = frozenset(
+    {
+        "dock",
+        "spotlight",
+        "windowmanager",
+        "systemuiserver",
+        "coreauthui",
+    }
 )
 _BLOCKED_TITLE_TOKENS = (
     "incognito",
@@ -89,7 +109,9 @@ class WindowSample:
 
 
 def is_blocked_window(app_name: str, app_bundle: str, title: str) -> bool:
-    """Return True if the window belongs to a password manager, lock screen, or private browsing."""
+    """Return True if the window belongs to a password manager, lock screen, system overlay daemon, or private browsing."""
+    if app_name.strip().casefold() in _BLOCKED_EXACT_APP_NAMES:
+        return True
     app_low = f"{app_name} {app_bundle}".casefold()
     if any(tok in app_low for tok in _BLOCKED_APP_TOKENS):
         return True

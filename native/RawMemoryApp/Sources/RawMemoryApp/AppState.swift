@@ -201,6 +201,7 @@ final class AppState: ObservableObject {
             pendingWakeTask = nil
             vaultApprovals.setSleeping(true)
             if !wasAsleep {
+                focusSensor?.onSystemSleepChanged(sleeping: true)
                 scheduleRefreshTimer()
             }
             return
@@ -208,6 +209,7 @@ final class AppState: ObservableObject {
 
         if wasAsleep && !nowAsleep {
             vaultApprovals.setSleeping(false)
+            focusSensor?.onSystemSleepChanged(sleeping: false)
             scheduleRefreshTimer()
             pendingWakeTask?.cancel()
             pendingWakeTask = Task { @MainActor [weak self] in

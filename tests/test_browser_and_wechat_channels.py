@@ -796,7 +796,32 @@ def test_chat_sibling_stem_dedup_focus_periodic_flush_and_launchd_service(tmp_pa
         install_macos_services,
         uninstall_macos_services,
     )
-    from context_collectors.window import WindowFocusCollector, WindowSample
+    from context_collectors.window import (
+        WindowFocusCollector,
+        WindowSample,
+        coalesce_window_samples,
+        is_blocked_window,
+    )
+
+    # 0. REC-135: macOS system overlay daemons are dropped without collateral false positives (e.g. Docker)
+    assert is_blocked_window("UserNotificationCenter", "com.apple.UserNotificationCenter", "") is True
+    assert is_blocked_window("ControlCenter", "com.apple.controlcenter", "") is True
+    assert is_blocked_window("NotificationCenter", "com.apple.notificationcenterui", "") is True
+    assert is_blocked_window("CoreServicesUIAgent", "com.apple.coreservices.uiagent", "") is True
+    assert is_blocked_window("CoreAuthUI", "com.apple.LocalAuthentication.UIAgent", "") is True
+    assert is_blocked_window("Dock", "com.apple.dock", "") is True
+    assert is_blocked_window("Dock", "", "") is True
+    assert is_blocked_window("Spotlight", "", "") is True
+    assert is_blocked_window("WindowManager", "com.apple.WindowManager", "") is True
+    assert is_blocked_window("Docker Desktop", "com.docker.docker", "Containers") is False
+    assert is_blocked_window("Xcode", "com.apple.dt.Xcode", "AppState.swift") is False
+    filtered = coalesce_window_samples(
+        [
+            WindowSample("UserNotificationCenter", "com.apple.UserNotificationCenter", "", 1_000_000, 1_300_000),
+            WindowSample("Docker Desktop", "com.docker.docker", "Containers", 1_300_000, 1_360_000),
+        ]
+    )
+    assert [s.app_name for s in filtered] == ["Docker Desktop"]
 
     # 1. Sibling-stem dedup: `.jsonl` wins over `.csv` and `.txt` for same stem; viewer `index.html` & `media/` skipped
     watch_dir = tmp_path / "wechat_exports"
