@@ -7,7 +7,7 @@ if (new URLSearchParams(location.search).get("native") === "1") {
       const t = ev.target;
       if (!(t instanceof Element)) return;
       if (t.closest("button, a, input, textarea, select, label, summary, [role='button'], [role='switch'], [onclick], [data-action]")) return;
-      const inHeader = ev.clientY <= 34 || Boolean(t.closest(".sb-head, .mid-head, .detail-head, .tl-head"));
+      const inHeader = ev.clientY <= 34 || Boolean(t.closest(".sb-head, .mid-head, .detail-head, .tl-head, .ma-topbar"));
       if (!inHeader) return;
       ev.preventDefault();
       _dragHandler.postMessage(ev.detail >= 2 ? "zoom" : "drag");

@@ -27,6 +27,7 @@ function _maStateInit() {
   if (!STATE.maExpandedWindows || typeof STATE.maExpandedWindows !== "object") STATE.maExpandedWindows = {};
   if (!STATE.maFullTextCache || typeof STATE.maFullTextCache !== "object") STATE.maFullTextCache = {};
   if (!STATE.maFullTextLoading || typeof STATE.maFullTextLoading !== "object") STATE.maFullTextLoading = {};
+  if (typeof STATE.maExplicitSelection !== "boolean") STATE.maExplicitSelection = false;
   if (!Array.isArray(STATE.maHistory)) STATE.maHistory = [];
   if (!STATE.maComposeType) STATE.maComposeType = "preference";
 }
@@ -237,10 +238,17 @@ async function loadMemoryLibrary(opts) {
 
     const allItems = _maAllItemsFromAtlas(data);
     const visible = _maFilterItems(allItems);
-    if (!STATE.maReverseRawId && (!STATE.maSelectedKey || !visible.some((x) => x.key === STATE.maSelectedKey))) {
+    const keepExplicit = Boolean(
+      STATE.maExplicitSelection
+      && STATE.maSelectedKey
+      && !STATE.maRedactPreview
+      && STATE.maPrivacy === "all",
+    );
+    if (!STATE.maReverseRawId && !keepExplicit && (!STATE.maSelectedKey || !visible.some((x) => x.key === STATE.maSelectedKey))) {
       const first = visible[0] || null;
       STATE.maSelectedKey = first ? first.key : null;
       STATE.memSelectedId = first ? first.id : null;
+      STATE.maExplicitSelection = false;
     }
 
     if (STATE.tab === "memory") {
@@ -248,8 +256,8 @@ async function loadMemoryLibrary(opts) {
       if (STATE.maReverseRawId) {
         loadMemoryProvenance("raw", STATE.maReverseRawId);
       } else if (STATE.maSelectedKey && !STATE.maShowCompose) {
-        const cur = visible.find((x) => x.key === STATE.maSelectedKey);
-        if (cur) loadMemoryProvenance(cur.artifact_type, cur.id);
+        const [selKind, selId] = STATE.maSelectedKey.split(":");
+        if (selKind && selId) loadMemoryProvenance(selKind, selId);
       }
     }
     if (typeof scheduleSidebarRender === "function") scheduleSidebarRender();
@@ -309,6 +317,9 @@ async function loadMemoryProvenance(targetKind, targetId, opts) {
     if (seq !== _maProvReqSeq) return;
     STATE.maProvenanceLoading = false;
     STATE.maProvenanceError = String((err && err.message) || err || "加载溯源失败");
+    if (STATE.maExplicitSelection && !STATE.maReverseRawId) {
+      STATE.maExplicitSelection = false;
+    }
     renderMemory();
   }
 }
@@ -794,6 +805,7 @@ function _maRenderReverseRawDrawer(rawId) {
   const rawSrc = String((target && target.source) || "");
   const rawSrcLabel = String((target && target.source_label) || _maSourceLabel(rawSrc));
   const rawTruncated = Boolean(target && (target.truncated || target.has_blob));
+  const rawFullTxt = STATE.maRedactPreview ? null : STATE.maFullTextCache[rawId];
   const priv = _maPrivacyMeta(String((target && target.privacy_tier) || "shareable"));
 
   return `
@@ -811,7 +823,7 @@ function _maRenderReverseRawDrawer(rawId) {
         </div>
       </div>
       <div class="ma-detail-actions">
-        ${rawTruncated && !STATE.maFullTextCache[rawId] ? `<button type="button" class="pill sm outline" data-ma-action="load-raw-full" data-raw-id="${esc(rawId)}" ${STATE.maFullTextLoading[rawId] ? "disabled" : ""}>${STATE.maFullTextLoading[rawId] ? "读取中…" : "展开全文"}</button>` : ""}
+        ${!STATE.maRedactPreview && rawTruncated && !rawFullTxt ? `<button type="button" class="pill sm outline" data-ma-action="load-raw-full" data-raw-id="${esc(rawId)}" ${STATE.maFullTextLoading[rawId] ? "disabled" : ""}>${STATE.maFullTextLoading[rawId] ? "读取中…" : "展开全文"}</button>` : ""}
         ${rawSrc ? `<button type="button" class="pill sm outline" data-action="jump-source" data-source="${esc(rawSrc)}" data-event-id="${esc(rawId)}">前往原始渠道 →</button>` : ""}
       </div>
     </div>
@@ -834,12 +846,12 @@ function _maRenderReverseRawDrawer(rawId) {
                         ${t.actor ? `<span>· ${esc(t.actor)}</span>` : ""}
                         ${t.t_start ? `<span class="mono">· ${esc(fmtTimeShort(t.t_start))}</span>` : ""}
                       </div>
-                      <div class="ma-turn-body">${esc(isCited && STATE.maFullTextCache[rawId] ? STATE.maFullTextCache[rawId] : (t.quote || ""))}</div>
+                      <div class="ma-turn-body">${esc(isCited && rawFullTxt ? rawFullTxt : (t.quote || ""))}</div>
                     </div>
                   `;
                 }).join("")}
               </div>
-            ` : `<div class="ma-raw-excerpt">${esc(STATE.maFullTextCache[rawId] || target.body_preview || target.body_text || target.snippet || target.text || "（无正文摘录）")}</div>`}
+            ` : `<div class="ma-raw-excerpt">${esc(rawFullTxt || target.body_preview || target.body_text || target.snippet || target.text || "（无正文摘录）")}</div>`}
             ${parentEp ? `<div class="ma-hint-sm">所属情景：<strong>${esc(parentEp.title || parentEp.episode_id || parentEp.id || "")}</strong></div>` : ""}
           </div></div>
         ` : ""}
@@ -922,7 +934,7 @@ function _maRenderProvenanceSection(cur, prov) {
                     ${ep.events.map((ev) => {
                       const hasWin = ev.exchange_window.length > 1;
                       const winOpen = Boolean(STATE.maExpandedWindows[ev.id]);
-                      const fullTxt = STATE.maFullTextCache[ev.id];
+                      const fullTxt = STATE.maRedactPreview ? null : STATE.maFullTextCache[ev.id];
                       const fullBusy = Boolean(STATE.maFullTextLoading[ev.id]);
                       return `
                         <div class="ma-ev-card">
@@ -930,7 +942,7 @@ function _maRenderProvenanceSection(cur, prov) {
                             <div class="ma-ev-meta">
                               <span class="ma-pill-neutral">${esc(ev.source_label || _maSourceLabel(ev.source))}</span>
                               ${ev.actor ? `<span class="ma-ev-actor">${esc(ev.actor)}</span>` : ""}
-                              ${ev.shared_by_count > 1 ? `<span class="ma-meta-pill is-shared">被 ${fmtNum(ev.shared_by_count)} 条记忆引用</span>` : ""}
+                              ${ev.shared_by_count > 0 ? `<span class="ma-meta-pill is-shared">另有 ${fmtNum(ev.shared_by_count)} 条记忆共同引用</span>` : ""}
                               ${ev.privacy_tier === "local_only" ? `<span class="chip amber">仅本机</span>` : (ev.privacy_tier === "redacted" ? `<span class="chip accent">脱敏指针</span>` : "")}
                               ${ev.t_start ? `<span class="mono ma-ev-time">${esc(fmtTimeShort(ev.t_start))}</span>` : ""}
                             </div>
@@ -941,7 +953,7 @@ function _maRenderProvenanceSection(cur, prov) {
                                 </button>
                               ` : ""}
                               <button type="button" class="ma-link-subtle" data-ma-action="inspect-raw" data-raw-id="${esc(ev.id)}" title="查看由这条原文衍生出的所有记忆与决策">反查衍生</button>
-                              ${ev.body_truncated && !fullTxt ? `
+                              ${!STATE.maRedactPreview && ev.body_truncated && !fullTxt ? `
                                 <button type="button" class="ma-link-subtle" data-ma-action="load-raw-full" data-raw-id="${esc(ev.id)}" ${fullBusy ? "disabled" : ""}>${fullBusy ? "读取中…" : "展开全文"}</button>
                               ` : ""}
                               ${ev.source ? `<button type="button" class="ma-link-subtle" data-action="jump-source" data-source="${esc(ev.source)}" data-event-id="${esc(ev.id)}">打开来源 →</button>` : ""}
@@ -1172,6 +1184,24 @@ function _maRenderArtifactDrawer(cur) {
   `;
 }
 
+function _maResolveSelectedItem(allItems, filtered) {
+  if (!STATE.maSelectedKey) return null;
+  const fromFiltered = filtered.find((x) => x.key === STATE.maSelectedKey);
+  if (fromFiltered) return fromFiltered;
+  const fromAll = allItems.find((x) => x.key === STATE.maSelectedKey);
+  if (fromAll) return fromAll;
+  const colonIdx = STATE.maSelectedKey.indexOf(":");
+  if (colonIdx > 0) {
+    const selKind = STATE.maSelectedKey.slice(0, colonIdx);
+    const selId = STATE.maSelectedKey.slice(colonIdx + 1);
+    const cached = STATE.maProvenanceCache[_maProvCacheKey(selKind, selId)];
+    if (cached && cached.target) {
+      return _maNormalizeArtifact(cached.target, selKind);
+    }
+  }
+  return null;
+}
+
 function renderMemory() {
   _maStateInit();
   const el = document.getElementById("tab-memory");
@@ -1196,12 +1226,21 @@ function renderMemory() {
     else cntAgent += 1;
   });
 
-  if (!STATE.maReverseRawId && (!STATE.maSelectedKey || !filtered.some((x) => x.key === STATE.maSelectedKey))) {
+  let cur = STATE.maReverseRawId ? null : _maResolveSelectedItem(allItems, filtered);
+  const waitingExplicitTarget = Boolean(
+    !STATE.maReverseRawId
+    && !cur
+    && STATE.maExplicitSelection
+    && STATE.maSelectedKey
+    && STATE.maProvenanceLoading,
+  );
+  if (!STATE.maReverseRawId && !cur && !waitingExplicitTarget) {
     const first = filtered[0] || null;
     STATE.maSelectedKey = first ? first.key : null;
     STATE.memSelectedId = first ? first.id : null;
+    STATE.maExplicitSelection = false;
+    cur = first;
   }
-  const cur = filtered.find((x) => x.key === STATE.maSelectedKey) || null;
   const groups = _maBuildTreeGroups(filtered, projectProfiles);
   const activeKinds = ATLAS_KIND_CATALOG.filter((k) => byKind[k.key] > 0 || STATE.maKind === k.key);
 
@@ -1224,6 +1263,20 @@ function renderMemory() {
     rightHtml = _maRenderReverseRawDrawer(STATE.maReverseRawId);
   } else if (cur) {
     rightHtml = _maRenderArtifactDrawer(cur);
+  } else if (waitingExplicitTarget) {
+    rightHtml = `
+      <div class="detail-head">
+        <div class="ma-detail-head-main">
+          <div class="ma-detail-title-row">
+            ${STATE.maHistory.length ? `<button type="button" class="pill sm outline" data-ma-action="nav-back">← 返回</button>` : ""}
+            <span class="ma-detail-title">正在加载关联条目…</span>
+          </div>
+        </div>
+      </div>
+      <div class="detail-scroll ma-detail-scroll">
+        <div class="ma-detail-inner"><div class="ma-loading-box">正在加载该条目的详情与原文溯源…</div></div>
+      </div>
+    `;
   } else {
     rightHtml = `
       <div class="detail-scroll ma-detail-scroll">
@@ -1351,6 +1404,11 @@ function _maSelectItem(kind, id, opts) {
   STATE.maEditingId = null;
   STATE.maSelectedKey = `${kind}:${id}`;
   STATE.memSelectedId = id;
+  STATE.maExplicitSelection = true;
+  const cacheKey = _maProvCacheKey(kind, id);
+  if (!STATE.maProvenanceCache[cacheKey]) {
+    STATE.maProvenanceLoading = true;
+  }
   renderMemory();
   loadMemoryProvenance(kind, id);
 }
@@ -1534,12 +1592,13 @@ async function _maRestoreItem(id, artifactType) {
 }
 
 async function _maLoadRawFullText(rawId) {
-  if (!rawId || STATE.maFullTextLoading[rawId]) return;
+  if (!rawId || STATE.maRedactPreview || STATE.maFullTextLoading[rawId]) return;
   STATE.maFullTextLoading[rawId] = true;
   renderMemory();
   try {
     const res = await fetch(`/api/channels/source/event/${encodeURIComponent(rawId)}/full`);
     const data = await res.json().catch(() => ({}));
+    if (STATE.maRedactPreview) return;
     if (res.ok && data && typeof data.text === "string") {
       STATE.maFullTextCache[rawId] = data.text;
     } else {
@@ -1575,14 +1634,20 @@ function _maBindEvents(host) {
       renderMemory();
     } else if (act === "set-privacy") {
       STATE.maPrivacy = btn.dataset.value || "all";
+      STATE.maExplicitSelection = false;
       STATE.maProvenanceCache = {};
+      STATE.maFullTextCache = {};
+      STATE.maFullTextLoading = {};
       loadMemoryLibrary({ silent: true });
     } else if (act === "toggle-redact") {
       STATE.maRedactPreview = !STATE.maRedactPreview;
       if (STATE.maRedactPreview && STATE.maPrivacy === "local_only") {
         STATE.maPrivacy = "agent";
       }
+      STATE.maExplicitSelection = false;
       STATE.maProvenanceCache = {};
+      STATE.maFullTextCache = {};
+      STATE.maFullTextLoading = {};
       loadMemoryLibrary({ silent: true });
     } else if (act === "set-kind") {
       STATE.maKind = btn.dataset.value || "all";
@@ -1683,7 +1748,12 @@ function _maBindEvents(host) {
     } else if (act === "copy-artifact") {
       const id = btn.dataset.id || "";
       const kind = btn.dataset.kind || "memory";
-      const cur = _maAllItemsFromAtlas(STATE.memAtlas).find((x) => x.id === id && x.artifact_type === kind);
+      const allItems = _maAllItemsFromAtlas(STATE.memAtlas);
+      let cur = allItems.find((x) => x.id === id && x.artifact_type === kind);
+      if (!cur) {
+        const cached = STATE.maProvenanceCache[_maProvCacheKey(kind, id)];
+        if (cached && cached.target) cur = _maNormalizeArtifact(cached.target, kind);
+      }
       if (cur && typeof copyTextVal === "function") {
         copyTextVal(`[${cur.kind_label}] ${cur.title}\n\n${cur.body || ""}`, "已复制记忆内容到剪贴板");
       }

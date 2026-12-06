@@ -66,11 +66,13 @@ def test_memory_atlas_module_registered_syntax_and_hygiene(tmp_path: Path) -> No
     assert "function renderExchangeBlock(" in debug_src
     assert "function renderFidelityDebug(" in debug_src
 
-    # Preserve engineering guard CSS rule and scoped .ma-* rules
+    # Preserve engineering guard CSS rule, macOS titlebar clearance (L1), and scoped .ma-* rules
     assert ".hidden { display: none !important; }" in css_src
     assert ".ma-shell {" in css_src
     assert ".ma-tree {" in css_src
     assert ".ma-exchange {" in css_src
+    assert "body.native-macos .ma-topbar { padding-top: 30px; }" in css_src
+    assert "body.native-macos .ma-detail-col .detail-head { padding-top: 13px; }" in css_src
 
     # Node syntax check across all modular workbench JS assets
     if shutil.which("node"):
@@ -237,8 +239,8 @@ def test_memory_atlas_jsdom_tree_provenance_interactions_and_xss_escape(tmp_path
                         "body_preview": f"Use neutral category pills and calm spacing {xss_img}",
                         "t_start": now_ms - 30_000,
                         "privacy_tier": "shareable",
-                        "shared_by_count": 2,
-                        "truncated": False,
+                        "shared_by_count": 1,
+                        "truncated": True,
                         "exchange_window": [
                             {
                                 "raw_id": "ev_raw_0",
@@ -378,6 +380,57 @@ def test_memory_atlas_jsdom_tree_provenance_interactions_and_xss_escape(tmp_path
         "supersession_chain": [],
     }
 
+    prov_dec_0 = {
+        "target_kind": "decision",
+        "target_id": "dec_arch_0",
+        "target": {
+            "id": "dec_arch_0",
+            "artifact_type": "decision",
+            "kind": "decision",
+            "kind_label": "决策",
+            "topic": "Tree-first Memory Atlas layout",
+            "title": "Tree-first Memory Atlas layout",
+            "statement": "Initial flat list view.",
+            "body": "Initial flat list view.",
+            "project": "alpha-core",
+            "status": "superseded",
+            "status_label": "已被取代",
+            "active": False,
+            "superseded_by": "dec_arch_1",
+            "privacy_tier": "shareable",
+            "valid_at": now_ms - 90_000,
+            "updated_at": now_ms - 90_000,
+            "evidence_count": 1,
+            "evidence_sources": ["ai_chat"],
+        },
+        "evidence_groups": prov_mem_1["evidence_groups"],
+        "shared_artifacts": [],
+        "supersession_chain": [
+            {
+                "id": "dec_arch_0",
+                "topic": "Tree-first Memory Atlas layout",
+                "statement": "Initial flat list view.",
+                "status": "superseded",
+                "status_label": "已被取代",
+                "valid_at": now_ms - 90_000,
+                "superseded_by": "dec_arch_1",
+                "relation": "current",
+                "is_current": True,
+            },
+            {
+                "id": "dec_arch_1",
+                "topic": "Tree-first Memory Atlas layout",
+                "statement": "Default to a multi-level tree with right-side provenance drawer.",
+                "status": "active",
+                "status_label": "生效中",
+                "valid_at": now_ms - 500,
+                "superseded_by": None,
+                "relation": "successor",
+                "is_current": False,
+            },
+        ],
+    }
+
     payload_path = tmp_path / "atlas_dom_payload.json"
     payload_path.write_text(
         json.dumps(
@@ -387,6 +440,7 @@ def test_memory_atlas_jsdom_tree_provenance_interactions_and_xss_escape(tmp_path
                 "provenance": {
                     "mem_pref_1": prov_mem_1,
                     "dec_arch_1": prov_dec_1,
+                    "dec_arch_0": prov_dec_0,
                     "ev_raw_1": prov_raw_1,
                 },
             }
@@ -424,6 +478,9 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
         if (u.startsWith('/api/timeline/memory/annotate')) {
           annotatePayloads.push(JSON.parse((init && init.body) || '{}'));
           return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (u.startsWith('/api/channels/source/event/') && u.endsWith('/full')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, text: 'UNREDACTED_RAW_SECRET_PAYLOAD_999' }) };
         }
         return { ok: true, status: 200, json: async () => ({ items: [], channels: [], plugins: [], summary: {} }) };
       };
@@ -467,9 +524,19 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
 
   const drawerHtml = tabEl.querySelector('.ma-detail-col').innerHTML;
   if (!drawerHtml.includes('Design architecture review')) throw new Error('Missing grouped Episode title');
+  if (!drawerHtml.includes('另有 1 条记忆共同引用')) throw new Error('Missing shared_by_count=1 badge');
   if (!drawerHtml.includes('Should categories use colored badges?')) throw new Error('Missing prev_context ±1 turn');
   if (!drawerHtml.includes('Understood, reserving status colors for privacy only.')) throw new Error('Missing next_context ±1 turn');
   if (!drawerHtml.includes('共享原文的关联记忆')) throw new Error('Missing shared artifacts section');
+
+  // 2b. Expand raw full text in normal mode, then verify redact_preview hides/clears it and blocks /full
+  const fullBtn = tabEl.querySelector('[data-ma-action="load-raw-full"][data-raw-id="ev_raw_1"]');
+  if (!fullBtn) throw new Error('Expected 展开全文 button for truncated evidence in normal mode');
+  fullBtn.click();
+  await tick(60);
+  if (!tabEl.querySelector('.ma-detail-col').innerHTML.includes('UNREDACTED_RAW_SECRET_PAYLOAD_999')) {
+    throw new Error('Full raw text did not render in normal mode');
+  }
 
   // 3. Edit ONLY title and save -> verify REC-100 partial update preserves scope & project
   tabEl.querySelector('[data-ma-action="toggle-edit"]').click();
@@ -492,6 +559,20 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   if (!decHtml.includes('决策演进链')) throw new Error('Missing supersession chain for decision');
   if (!decHtml.includes('Initial flat list view.')) throw new Error('Missing superseded decision predecessor');
 
+  // 4b. Click superseded dec_arch_0 (not in active filtered list) -> must NOT snap back to filtered[0]
+  const supBtn = tabEl.querySelector('.ma-chain-step[data-id="dec_arch_0"]');
+  if (!supBtn) throw new Error('Superseded chain step dec_arch_0 not found');
+  supBtn.click();
+  await tick(100);
+  const selAfterSup = dom.window.eval('STATE.maSelectedKey');
+  if (selAfterSup !== 'decision:dec_arch_0') {
+    throw new Error('Selection snapped back instead of showing superseded dec_arch_0: ' + selAfterSup);
+  }
+  const supDrawerHtml = tabEl.querySelector('.ma-detail-col').innerHTML;
+  if (!supDrawerHtml.includes('Initial flat list view.') || !supDrawerHtml.includes('已被新版取代')) {
+    throw new Error('Superseded decision drawer did not render dec_arch_0 target');
+  }
+
   // 5. Inspect reverse provenance on raw event ev_raw_1 and navigate back
   const revBtn = tabEl.querySelector('[data-ma-action="inspect-raw"][data-raw-id="ev_raw_1"]');
   if (!revBtn) throw new Error('Reverse provenance button not found');
@@ -508,10 +589,23 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   tabEl.querySelector('[data-ma-action="set-groupby"][data-value="source"]').click();
   await tick(30);
   if (!tabEl.innerHTML.includes('语音记录')) throw new Error('Source grouping missing voice channel');
+  const fullFetchCountBeforeRedact = fetchLog.filter((x) => x.url.endsWith('/full')).length;
   tabEl.querySelector('[data-ma-action="toggle-redact"]').click();
-  await tick(80);
+  await tick(100);
   const sawRedactFetch = fetchLog.some((x) => x.url.includes('/api/memory/atlas') && x.url.includes('redact_preview=true'));
   if (!sawRedactFetch) throw new Error('Expected redact_preview=true fetch on toggle');
+  const redactDrawerHtml = tabEl.querySelector('.ma-detail-col').innerHTML;
+  if (redactDrawerHtml.includes('UNREDACTED_RAW_SECRET_PAYLOAD_999')) {
+    throw new Error('Privacy leak: cached unredacted full text rendered under redact_preview!');
+  }
+  if (tabEl.querySelector('[data-ma-action="load-raw-full"]')) {
+    throw new Error('Privacy leak: 展开全文 button still visible under redact_preview!');
+  }
+  await dom.window.eval('_maLoadRawFullText("ev_raw_1")');
+  const fullFetchCountAfterRedact = fetchLog.filter((x) => x.url.endsWith('/full')).length;
+  if (fullFetchCountAfterRedact !== fullFetchCountBeforeRedact) {
+    throw new Error('Privacy leak: _maLoadRawFullText fetched /full while redact_preview=true!');
+  }
 
   if (errs.length) {
     console.error('JSDOM runtime errors:', errs);

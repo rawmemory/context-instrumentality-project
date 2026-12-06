@@ -1730,6 +1730,8 @@
     flex-direction: column;
     gap: 9px;
   }
+  body.native-macos .ma-topbar { padding-top: 30px; }
+  body.native-macos .ma-detail-col .detail-head { padding-top: 13px; }
   .ma-topbar-row {
     display: flex;
     align-items: center;
