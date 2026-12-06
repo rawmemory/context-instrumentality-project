@@ -2,18 +2,40 @@ import AppKit
 import SwiftUI
 import WebKit
 
-/// Transparent native AppKit drag strip occupying the hidden-titlebar top band (right of macOS traffic lights).
-/// Guarantees native window dragging, Sequoia window tiling, and double-click zoom even while WebView loads or is offline.
+/// Transparent native AppKit drag strip occupying the unified-titlebar top band (right of macOS traffic lights).
+/// Guarantees native window dragging, Sequoia/Tahoe window tiling, double-click zoom, and unified traffic-light inset
+/// so traffic lights sit cleanly inside the detached rounded sidebar without intersecting its border.
 private final class TitlebarDragNSView: NSView {
+    private static let unifiedToolbarIdentifier = NSToolbar.Identifier("RawMemoryUnifiedTitlebar")
+
     override var mouseDownCanMoveWindow: Bool { true }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        configureWindowChrome()
+    }
+
+    func configureWindowChrome() {
         guard let win = window else { return }
         win.isMovable = true
         win.isMovableByWindowBackground = true
+        win.styleMask.insert(.fullSizeContentView)
+        win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
+        win.titlebarSeparatorStyle = .none
+        if win.toolbar?.identifier != Self.unifiedToolbarIdentifier {
+            let toolbar = NSToolbar(identifier: Self.unifiedToolbarIdentifier)
+            toolbar.displayMode = .iconOnly
+            toolbar.allowsUserCustomization = false
+            toolbar.autosavesConfiguration = false
+            win.toolbar = toolbar
+        }
+        if win.toolbarStyle != .unified {
+            win.toolbarStyle = .unified
+        }
     }
+
+    override func menu(for event: NSEvent) -> NSMenu? { nil }
 
     override func mouseDown(with event: NSEvent) {
         guard let win = window else {
@@ -36,7 +58,9 @@ private struct NativeTitlebarDragStrip: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_ nsView: TitlebarDragNSView, context: Context) {}
+    func updateNSView(_ nsView: TitlebarDragNSView, context: Context) {
+        nsView.configureWindowChrome()
+    }
 }
 
 struct WorkbenchWebViewRepresentable: NSViewRepresentable {
@@ -628,15 +652,15 @@ struct WorkbenchWindowView: View {
                 .padding(.top, 30)
             }
 
-            // Always-draggable native AppKit top titlebar strip (leaves left 76pt clear for traffic lights)
+            // Always-draggable native AppKit top titlebar strip (leaves left 92pt clear for unified traffic lights x=19..79pt)
             HStack(spacing: 0) {
                 Color.clear
-                    .frame(width: 76, height: 26)
+                    .frame(width: 92, height: 24)
                     .allowsHitTesting(false)
                 NativeTitlebarDragStrip()
-                    .frame(maxWidth: .infinity, maxHeight: 26)
+                    .frame(maxWidth: .infinity, maxHeight: 24)
             }
-            .frame(height: 26)
+            .frame(height: 24)
             .ignoresSafeArea(edges: .top)
         }
         .frame(minWidth: 960, minHeight: 640)

@@ -105,7 +105,7 @@ def test_rec146_static_hygiene_and_zero_inline_handlers() -> None:
     assert css_src.count("{") == css_src.count("}"), "Unbalanced CSS braces in workbench.css"
     assert ".hidden { display: none !important; }" in css_src
     assert "body.native-macos .ma-topbar { padding-top: 30px; }" in css_src
-    assert "padding-top: 34px;" in css_src and "-webkit-app-region: drag;" in css_src
+    assert "padding-top: 44px;" in css_src and "-webkit-app-region: drag;" in css_src
     assert not re.search(
         r"https?://(?:fonts\.googleapis|fonts\.gstatic|cdn\.|unpkg\.com|cdn\.jsdelivr|cdnjs\.cloudflare|esm\.sh)",
         css_src,

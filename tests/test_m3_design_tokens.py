@@ -251,12 +251,40 @@ def test_detached_sidebar_single_layer_containers_and_macos_clearance() -> None:
     assert "--md-sys-color-secondary-container" in sb_active
     assert "box-shadow: none" in sb_active
 
-    # 2. macOS Native Traffic-Light Clearance & Drag Region Preservation
+    # 2. macOS Native Traffic-Light Clearance, Concentric Sidebar Inset & Unified Toolbar Guard (REC-178)
+    native_shell = _extract_rule_block(css, "body.native-macos .app-shell")
+    assert "padding: 8px" in native_shell
     native_sb = _extract_rule_block(css, "body.native-macos .sb-head")
-    assert "padding-top: 34px" in native_sb
+    assert "padding-top: 44px" in native_sb
     assert "-webkit-app-region: drag" in native_sb
     assert "-webkit-app-region: no-drag" in css
+    native_view = _extract_rule_block(css, "body.native-macos .view:not(.flush)")
+    assert "padding-top: 24px" in native_view
     assert "body.native-macos .ma-topbar" in css
+
+    swift_wv_path = (
+        Path(__file__).resolve().parents[1]
+        / "native"
+        / "RawMemoryApp"
+        / "Sources"
+        / "RawMemoryApp"
+        / "WorkbenchWebView.swift"
+    )
+    swift_src = swift_wv_path.read_text(encoding="utf-8")
+    for expected_swift in (
+        'NSToolbar.Identifier("RawMemoryUnifiedTitlebar")',
+        "win.toolbarStyle = .unified",
+        "win.titleVisibility = .hidden",
+        "win.titlebarAppearsTransparent = true",
+        "win.titlebarSeparatorStyle = .none",
+        "win.styleMask.insert(.fullSizeContentView)",
+        "toolbar.displayMode = .iconOnly",
+        ".frame(width: 92, height: 24)",
+    ):
+        assert expected_swift in swift_src, f"Missing native macOS unified titlebar guard {expected_swift!r}"
+    assert "showsBaselineSeparator" not in swift_src, (
+        "Deprecated macOS 15 NSToolbar.showsBaselineSeparator must not be used; use win.titlebarSeparatorStyle = .none"
+    )
 
     # 3. Strict Single-Layer Containers (ZERO 2-layer box-in-box nesting)
     diff_outer = _extract_rule_block(css, ".feed-diff-card")
