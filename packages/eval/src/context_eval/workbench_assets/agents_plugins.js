@@ -185,6 +185,25 @@ function _needsClientUpgrade(c) {
   return false;
 }
 
+const _AG_HOW_STORAGE_KEY = "rm_agents_how_collapsed";
+
+function _isAgentsHowCollapsed() {
+  if (typeof STATE.agentsHowCollapsed === "boolean") return STATE.agentsHowCollapsed;
+  try {
+    STATE.agentsHowCollapsed = localStorage.getItem(_AG_HOW_STORAGE_KEY) === "1";
+  } catch (_) {
+    STATE.agentsHowCollapsed = false;
+  }
+  return STATE.agentsHowCollapsed;
+}
+
+function _setAgentsHowCollapsed(collapsed) {
+  STATE.agentsHowCollapsed = Boolean(collapsed);
+  try {
+    localStorage.setItem(_AG_HOW_STORAGE_KEY, STATE.agentsHowCollapsed ? "1" : "0");
+  } catch (_) {}
+}
+
 function _bindAgentsEvents(host) {
   if (!host || host.dataset.agBound === "1") return;
   host.dataset.agBound = "1";
@@ -192,7 +211,10 @@ function _bindAgentsEvents(host) {
     const btn = ev.target instanceof Element ? ev.target.closest("[data-ag-action]") : null;
     if (!btn || !host.contains(btn)) return;
     const act = btn.dataset.agAction;
-    if (act === "run-handshake") {
+    if (act === "toggle-how") {
+      _setAgentsHowCollapsed(!_isAgentsHowCollapsed());
+      renderAgents();
+    } else if (act === "run-handshake") {
       runAgentHandshakeTest();
     } else if (act === "report-handshake") {
       const errMsg = (STATE.agentsTest && STATE.agentsTest.handshake && STATE.agentsTest.handshake.error) || "未知错误";
@@ -311,6 +333,46 @@ function renderAgents() {
     </div>
   ` : "";
 
+  const howCollapsed = _isAgentsHowCollapsed();
+  const howCardHtml = `
+    <section class="md-surface-card ap-card ag-how-card ${howCollapsed ? "is-collapsed" : ""}" aria-label="AI 如何按需使用你的记忆">
+      <div class="ag-how-head">
+        <div class="ag-how-title-wrap">
+          <span class="ag-how-title">AI 如何按需使用你的记忆</span>
+          <span class="ag-how-sub">不塞爆上下文，仅按需读取并严守私密边界</span>
+        </div>
+        <button type="button" class="ag-how-toggle" data-ag-action="toggle-how" aria-expanded="${howCollapsed ? "false" : "true"}">
+          ${howCollapsed ? "展开 ▾" : "收起 ▴"}
+        </button>
+      </div>
+      ${howCollapsed ? "" : `
+        <div class="ag-how-grid">
+          <div class="ag-how-step">
+            <div class="ag-how-step-head">
+              <span class="ag-how-num" aria-hidden="true">1</span>
+              <span class="ag-how-step-title">开场先带轻量目录</span>
+            </div>
+            <div class="ag-how-step-desc">新开对话时只自动带上常驻原则和近期摘要目录，不会把十几万条原始记录全塞给 AI。</div>
+          </div>
+          <div class="ag-how-step">
+            <div class="ag-how-step-head">
+              <span class="ag-how-num" aria-hidden="true">2</span>
+              <span class="ag-how-step-title">聊到相关再按需深查</span>
+            </div>
+            <div class="ag-how-step-desc">提到过去的项目、偏好或原话时，AI 会自动检索对应记忆，需要精确措辞时再调出原始出处。</div>
+          </div>
+          <div class="ag-how-step">
+            <div class="ag-how-step-head">
+              <span class="ag-how-num" aria-hidden="true">3</span>
+              <span class="ag-how-step-title">边聊边记，严守私密边界</span>
+            </div>
+            <div class="ag-how-step-desc">对话里说一句「记住这个」即可即时沉淀；标为「仅本机」的内容绝不传给 AI，敏感凭据仅在授权后盲用。</div>
+          </div>
+        </div>
+      `}
+    </section>
+  `;
+
   el.innerHTML = `
     <div class="tl-head">
       <div>
@@ -323,6 +385,8 @@ function renderAgents() {
         </button>
       </div>
     </div>
+
+    ${howCardHtml}
 
     <div class="agent-stat-grid">
       <div class="agent-stat">
