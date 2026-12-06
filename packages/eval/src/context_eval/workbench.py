@@ -20,7 +20,9 @@ and adjudicate Raw Memory:
 from __future__ import annotations
 
 import json
+import os
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -40,6 +42,7 @@ from .frozen_bench import (
     evaluate_personal_golden_set,
     evaluate_rawmemory_bench,
 )
+from .plugin_manager import PluginManager
 from .security import LocalhostSecurityMiddleware
 from .workbench_channels_vault import build_channels_and_vault_router
 from .workbench_diagnostics import WorkbenchDiagnosticsMiddleware, build_diagnostics_router
@@ -222,12 +225,35 @@ def create_workbench_app(
     vault_http_transport: Any = None,
     vault_allow_insecure_http_for_test: bool = False,
     vault_allow_private_network_for_test: bool = False,
+    enable_plugin_scheduler: bool | None = None,
+    plugin_scheduler_workbench_url: str | None = None,
 ) -> FastAPI:
     """Create the localhost-only Raw Memory Human-in-the-Loop Debug Workbench FastAPI app."""
     root = Path(data_dir).expanduser()
     store = HubStore(root)
+    plugin_mgr = PluginManager(root)
 
-    app = FastAPI(title="Raw Memory — Human-in-the-Loop Debug Workbench")
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        should_start = (
+            enable_plugin_scheduler
+            if enable_plugin_scheduler is not None
+            else (not bool(os.environ.get("PYTEST_CURRENT_TEST")))
+        )
+        if should_start:
+            wb_url = (
+                (plugin_scheduler_workbench_url or "").strip()
+                or (os.environ.get("RAW_MEMORY_WORKBENCH_URL") or "").strip()
+                or "http://127.0.0.1:8765"
+            )
+            plugin_mgr.start_background_scheduler(workbench_url=wb_url)
+        try:
+            yield
+        finally:
+            plugin_mgr.stop_background_scheduler()
+
+    app = FastAPI(title="Raw Memory — Human-in-the-Loop Debug Workbench", lifespan=_lifespan)
+    app.state.plugin_mgr = plugin_mgr
     app.add_middleware(WorkbenchDiagnosticsMiddleware, data_dir=root)
     app.add_middleware(LocalhostSecurityMiddleware)
     app.add_middleware(
@@ -246,6 +272,7 @@ def create_workbench_app(
         build_channels_and_vault_router(
             root,
             store,
+            plugin_mgr=plugin_mgr,
             vault_clipboard_backend=vault_clipboard_backend,
             vault_http_transport=vault_http_transport,
             vault_allow_insecure_http_for_test=vault_allow_insecure_http_for_test,

@@ -256,10 +256,12 @@ class FeedbackReceiptIn(BaseModel):
 class PluginUploadIn(BaseModel):
     filename: str = Field(..., min_length=1, max_length=200)
     content_b64: str = Field(..., min_length=1)
+    expected_sha256: str | None = Field(default=None, max_length=128)
 
 
 class PluginUrlInstallIn(BaseModel):
     url: str = Field(..., min_length=1, max_length=1000)
+    expected_sha256: str | None = Field(default=None, max_length=128)
 
 
 class PluginEnableIn(BaseModel):
@@ -1752,10 +1754,45 @@ class _DarwinLibProcSampler:
         return pct, rss_mb
 
 
+_VALID_PRIVACY_TIERS = frozenset({"local_only", "redacted", "shareable"})
+
+
+def _explicit_calendar_privacy_tier(pl: dict[str, Any]) -> str | None:
+    """Return a user-persisted `default_privacy_tier` from disk config when valid."""
+    cfg_path_raw = str(pl.get("config_path") or "").strip()
+    if cfg_path_raw:
+        cfg_path = Path(cfg_path_raw)
+        if not cfg_path.is_file():
+            return None
+        raw, corrupt = read_json_dict_safe(cfg_path)
+        if corrupt or not isinstance(raw, dict):
+            return None
+        tier = str(raw.get("default_privacy_tier") or "").strip().lower()
+        return tier if tier in _VALID_PRIVACY_TIERS else None
+    cfg = pl.get("config") if isinstance(pl.get("config"), dict) else {}
+    tier = str(cfg.get("default_privacy_tier") or "").strip().lower()
+    return tier if tier in _VALID_PRIVACY_TIERS else None
+
+
+def _apply_calendar_fail_closed_privacy(pl: dict[str, Any]) -> dict[str, Any]:
+    """Fail-closed `calendar.local` default privacy to `local_only` unless explicitly configured."""
+    if str(pl.get("source_namespace") or "").strip().lower() != "calendar.local":
+        return pl
+    explicit = _explicit_calendar_privacy_tier(pl)
+    effective = explicit if explicit is not None else "local_only"
+    out = dict(pl)
+    out["default_privacy"] = effective
+    cfg = out.get("config")
+    if isinstance(cfg, dict) and explicit is None and "default_privacy_tier" in cfg:
+        out["config"] = {**cfg, "default_privacy_tier": "local_only"}
+    return out
+
+
 def build_channels_and_vault_router(
     root: Path,
     store: HubStore,
     *,
+    plugin_mgr: PluginManager | None = None,
     vault_clipboard_backend: Any = None,
     vault_http_transport: Any = None,
     vault_allow_insecure_http_for_test: bool = False,
@@ -1846,7 +1883,7 @@ def build_channels_and_vault_router(
         allow_insecure_http_for_test=vault_allow_insecure_http_for_test,
         allow_private_network_for_test=vault_allow_private_network_for_test,
     )
-    plugin_mgr = PluginManager(root)
+    plugin_mgr = plugin_mgr if plugin_mgr is not None else PluginManager(root)
     inbox_dir = default_chat_inbox_dir(root)
     allowlist_path = inbox_dir / "chat_allowlist.json"
     browser_cfg_path = default_browser_config_path(root)
@@ -3461,7 +3498,10 @@ def build_channels_and_vault_router(
         seen_sources: set[str] = set()
         for sp in specs:
             counts = inv.get(sp["source"], {"total": 0, "shareable": 0, "local_only": 0, "last_t_start": 0})
-            enriched.append({**sp, "is_plugin": False, "counts": counts})
+            entry = {**sp, "is_plugin": False, "counts": counts}
+            if sp["source"] == "calendar.local":
+                entry["default_privacy"] = "local_only"
+            enriched.append(entry)
             seen_sources.add(sp["source"])
 
         plugin_counts_map = {
@@ -3472,7 +3512,10 @@ def build_channels_and_vault_router(
             }
             for src, c in inv.items()
         }
-        installed_plugins = plugin_mgr.list_plugins(counts_map=plugin_counts_map)
+        installed_plugins = [
+            _apply_calendar_fail_closed_privacy(pl)
+            for pl in plugin_mgr.list_plugins(counts_map=plugin_counts_map)
+        ]
         active_core_sources = {
             sp["source"] for sp in specs if sp.get("category") not in {"reserved", "planned"}
         }
@@ -3510,6 +3553,7 @@ def build_channels_and_vault_router(
                     "settings_schema": pl.get("settings_schema", []),
                     "actions": pl.get("actions", []),
                     "daemon_status": pl.get("daemon_status", {}),
+                    "last_run": pl.get("last_run"),
                     "config": pl.get("config", {}),
                     "counts": counts,
                 }
@@ -7177,11 +7221,15 @@ def build_channels_and_vault_router(
                 }
                 for src, c in cached_inv.items()
             }
+        detailed = plugin_mgr.list_plugins_detailed(counts_map=counts_map)
+        plugins = [_apply_calendar_fail_closed_privacy(pl) for pl in detailed["plugins"]]
         return {
             "plugins_dir": str(plugin_mgr.plugins_dir),
             "workbench_url": _resolve_workbench_url(request),
             "ingest_endpoint": f"{_resolve_workbench_url(request)}/api/v2/events/batch",
-            "plugins": plugin_mgr.list_plugins(counts_map=counts_map),
+            "plugins": plugins,
+            "broken_plugins": detailed["broken_plugins"],
+            "scheduler": plugin_mgr.scheduler_status(),
             "registries": plugin_mgr.list_registries(),
         }
 
@@ -7189,7 +7237,14 @@ def build_channels_and_vault_router(
     def plugins_install_upload(body: PluginUploadIn) -> dict[str, Any]:
         try:
             raw = base64.b64decode(body.content_b64.encode("ascii"))
-            installed = plugin_mgr.install_from_zip_bytes(raw, origin=f"upload:{body.filename}")
+            expected = (body.expected_sha256 or "").strip() or None
+            installed = _apply_calendar_fail_closed_privacy(
+                plugin_mgr.install_from_zip_bytes(
+                    raw,
+                    origin=f"upload:{body.filename}",
+                    expected_sha256=expected,
+                )
+            )
             _invalidate_doctors()
             _invalidate_plugin_caches(invalidate_procs=True)
             return {"ok": True, "plugin": installed}
@@ -7199,7 +7254,10 @@ def build_channels_and_vault_router(
     @router.post("/api/plugins/install/url")
     def plugins_install_url(body: PluginUrlInstallIn) -> dict[str, Any]:
         try:
-            installed = plugin_mgr.install_from_url(body.url)
+            expected = (body.expected_sha256 or "").strip() or None
+            installed = _apply_calendar_fail_closed_privacy(
+                plugin_mgr.install_from_url(body.url, expected_sha256=expected)
+            )
             _invalidate_doctors()
             _invalidate_plugin_caches(invalidate_procs=True)
             return {"ok": True, "plugin": installed}
@@ -7993,7 +8051,7 @@ def build_channels_and_vault_router(
     @router.post("/api/plugins/{plugin_id}/enable")
     def plugins_set_enabled(plugin_id: str, body: PluginEnableIn) -> dict[str, Any]:
         try:
-            pl = plugin_mgr.set_enabled(plugin_id, body.enabled)
+            pl = _apply_calendar_fail_closed_privacy(plugin_mgr.set_enabled(plugin_id, body.enabled))
             _invalidate_plugin_caches(invalidate_procs=True)
             return {"ok": True, "plugin": pl}
         except FileNotFoundError as exc:
@@ -8015,7 +8073,19 @@ def build_channels_and_vault_router(
     @router.get("/api/plugins/{plugin_id}/config")
     def plugins_get_config(plugin_id: str) -> dict[str, Any]:
         try:
-            return {"ok": True, "plugin_id": plugin_id, "config": plugin_mgr.get_config(plugin_id)}
+            cfg = plugin_mgr.get_config(plugin_id)
+            pdir = plugin_mgr._plugin_dir(plugin_id)
+            manifest = plugin_mgr._load_manifest(pdir)
+            if manifest.source_namespace == "calendar.local" and "default_privacy_tier" in cfg:
+                explicit = _explicit_calendar_privacy_tier(
+                    {
+                        "config_path": str(plugin_mgr.resolve_config_path(manifest)),
+                        "config": cfg,
+                    }
+                )
+                if explicit is None:
+                    cfg = {**cfg, "default_privacy_tier": "local_only"}
+            return {"ok": True, "plugin_id": plugin_id, "config": cfg}
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -8055,7 +8125,13 @@ def build_channels_and_vault_router(
     @router.post("/api/plugins/{plugin_id}/action/{action_id}")
     def plugins_run_action(plugin_id: str, action_id: str, request: Request) -> dict[str, Any]:
         try:
-            return plugin_mgr.run_action(plugin_id, action_id, workbench_url=_resolve_workbench_url(request))
+            res = plugin_mgr.run_action(plugin_id, action_id, workbench_url=_resolve_workbench_url(request))
+            _invalidate_plugin_caches()
+            _invalidate_connector_feeds_cache(root / "hub.sqlite3")
+            with channels_ro_db["state_lock"]:
+                channels_ro_db["cache_key"] = None
+                channels_ro_db["im_by_key_sig"] = None
+            return res
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (FileNotFoundError, KeyError) as exc:

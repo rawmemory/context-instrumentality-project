@@ -517,6 +517,7 @@ async function loadPlugins() {
 async function prefetchSubscribedRegistries(forceRefresh) {
   const regs = ((STATE.plugins || {}).registries || []);
   if (!regs.length) return;
+  if (!STATE.pluginRegistryErrors) STATE.pluginRegistryErrors = {};
   const targets = regs.filter(r => forceRefresh || !STATE.pluginRegistryCatalogs[r.url]);
   if (!targets.length) return;
   STATE.pluginCatalogLoading = true;
@@ -527,8 +528,15 @@ async function prefetchSubscribedRegistries(forceRefresh) {
         const qs = "url=" + encodeURIComponent(r.url) + (forceRefresh ? "&refresh=true" : "");
         const res = await fetch("/api/plugins/registries/catalog?" + qs);
         const data = await res.json().catch(() => ({}));
-        if (res.ok && data) STATE.pluginRegistryCatalogs[r.url] = data;
-      } catch (_) {}
+        if (res.ok && data) {
+          STATE.pluginRegistryCatalogs[r.url] = data;
+          delete STATE.pluginRegistryErrors[r.url];
+        } else {
+          STATE.pluginRegistryErrors[r.url] = String((data && data.detail) || `HTTP ${res.status}`);
+        }
+      } catch (err) {
+        STATE.pluginRegistryErrors[r.url] = String((err && err.message) || err || "无法连接目录源");
+      }
     })
   );
   STATE.pluginCatalogLoading = false;
@@ -634,6 +642,9 @@ function _collectUnifiedConnectors() {
     const base = inst || mkt;
     if (!base) return;
     const hasUpdate = Boolean(inst && mkt && _cmpSemver(mkt.version, inst.version) > 0);
+    const instSha = String((inst && inst.sha256) || "").trim().toLowerCase();
+    const mktSha = String((mkt && mkt.sha256) || "").trim().toLowerCase();
+    const shaVerified = Boolean(inst && instSha && (!mktSha || instSha === mktSha));
     out.push({
       id: pid,
       origin: "community",
@@ -654,7 +665,12 @@ function _collectUnifiedConnectors() {
       has_update: hasUpdate,
       download_url: (mkt && mkt.download_url) || "",
       repository: (mkt && mkt.repository) || (inst && inst.repository) || "",
-      sha256: (mkt && mkt.sha256) || "",
+      sha256: mktSha || instSha,
+      market_sha256: mktSha,
+      installed_sha256: instSha,
+      sha256_verified: shaVerified,
+      last_run: (inst && inst.last_run && typeof inst.last_run === "object") ? inst.last_run : null,
+      log_tail: (inst && inst.log_tail) || "",
       daemon_status: (inst && inst.daemon_status) || {},
       actions: (inst && inst.actions) || [],
     });
@@ -700,7 +716,7 @@ async function uploadPluginPackage(input) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || "安装失败");
-    STATE.pluginsSub = "installed";
+    STATE.pluginsSub = "market";
     await reloadAll(false);
     showToast(`已安装连接器「${(data.plugin || {}).name || file.name}」`);
   } catch (err) {
@@ -710,21 +726,23 @@ async function uploadPluginPackage(input) {
   }
 }
 
-async function installPluginFromUrl(urlOverride) {
+async function installPluginFromUrl(urlOverride, expectedSha256) {
   const inp = document.getElementById("pluginInstallUrl");
   const url = (urlOverride !== undefined ? urlOverride : (inp ? inp.value : "")).trim();
   if (!url) { showToast("请输入 .rmplugin 链接、Git 仓库地址或本地插件目录"); return; }
+  const digest = String(expectedSha256 || "").trim();
+  const payload = digest ? { url, expected_sha256: digest } : { url };
   showToast("正在获取并校验社区连接器…");
   try {
     const res = await fetch("/api/plugins/install/url", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url }),
+      body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || "安装失败");
     if (inp) inp.value = "";
-    STATE.pluginsSub = "installed";
+    STATE.pluginsSub = "market";
     await reloadAll(false);
     showToast(`已安装连接器「${(data.plugin || {}).name || "插件"}」`);
   } catch (err) {
@@ -772,6 +790,40 @@ async function togglePluginDaemon(pluginId, start) {
   }
 }
 
+function _pluginRunStatusLabel(status) {
+  const s = String(status || "").trim().toLowerCase();
+  if (!s || s === "ok" || s === "success") return "正常";
+  if (s === "auth_required") return "需登录授权";
+  if (s === "cli_missing") return "缺少本地工具";
+  if (s === "permission_denied") return "缺少系统权限";
+  if (s === "timeout") return "同步超时";
+  if (s === "busy") return "同步进行中";
+  if (s === "degraded") return "部分异常";
+  return "同步异常";
+}
+
+function _renderPluginLastRunHtml(lastRun, compact) {
+  if (!lastRun || typeof lastRun !== "object") return "";
+  const ok = lastRun.ok !== false;
+  const ts = lastRun.at_ms ? fmtTimeShort(lastRun.at_ms) : "";
+  const statusLbl = _pluginRunStatusLabel(lastRun.status);
+  const notes = Array.isArray(lastRun.notes)
+    ? lastRun.notes.map(x => String(x || "").trim()).filter(Boolean)
+    : [];
+  const note = notes[0] || "";
+  const created = Number(lastRun.created || 0);
+  if (compact) {
+    if (ok) {
+      return `<div class="pl-run-meta"><span>上次同步 ${esc(ts || "刚刚")} · ${esc(statusLbl)}${created > 0 ? `（+${fmtNum(created)}）` : ""}</span></div>`;
+    }
+    return `<div class="pl-run-meta is-warn"><span class="chip amber">${esc(statusLbl)}</span>${note ? `<span class="pl-run-note" title="${esc(note)}">${esc(note)}</span>` : (ts ? `<span>${esc(ts)}</span>` : "")}</div>`;
+  }
+  if (ok) {
+    return `<span class="scope-tag">上次同步 ${esc(ts || "刚刚")} · ${esc(statusLbl)}${created > 0 ? `（+${fmtNum(created)} 条）` : ""}</span>`;
+  }
+  return `<div class="pl-warn-strip" role="status"><strong>上次同步${ts ? `（${esc(ts)}）` : ""}：${esc(statusLbl)}</strong>${note ? `<div style="margin-top:3px;color:var(--fg-2);">${esc(note)}</div>` : ""}</div>`;
+}
+
 async function runPluginAction(pluginId, actionId, label) {
   if ((actionId === "sync" || actionId === "sync_now") && typeof hasNativeActionBridge === "function" && hasNativeActionBridge() && typeof syncCalendarViaNativeEventKit === "function") {
     const matchedPl = ((STATE.plugins || {}).plugins || []).find(p => p.id === pluginId);
@@ -780,15 +832,33 @@ async function runPluginAction(pluginId, actionId, label) {
       return;
     }
   }
-  showToast(`正在执行：${label || actionId}…`);
+  const actLabel = label || actionId || "同步";
+  showToast(`正在执行：${actLabel}…`);
   try {
     const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/action/${encodeURIComponent(actionId)}`, { method: "POST" });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.ok) throw new Error(data.stderr || data.detail || "执行失败");
+    if (!res.ok || data.ok === false) {
+      const notes = Array.isArray(data.notes)
+        ? data.notes.map(x => String(x || "").trim()).filter(Boolean)
+        : [];
+      const statusLbl = data.status ? _pluginRunStatusLabel(data.status) : "";
+      const detailTxt = notes[0] || String(data.detail || data.stderr || "").trim();
+      const reason = statusLbl && detailTxt
+        ? `${statusLbl}：${detailTxt.slice(0, 120)}`
+        : (detailTxt ? detailTxt.slice(0, 140) : (statusLbl || "请检查连接器设置或权限"));
+      await reloadAll(false);
+      showToast(`${actLabel}未完成：${reason}`);
+      return;
+    }
     await reloadAll(false);
-    showToast(`${label || actionId} 执行完成`);
+    if (data.skipped && data.reason === "busy") {
+      showToast(`${actLabel}正在后台进行中`);
+      return;
+    }
+    const created = Number((data.ingest && data.ingest.created) ?? data.created ?? 0);
+    showToast(created > 0 ? `${actLabel}完成 · 新增 ${fmtNum(created)} 条` : `${actLabel}完成 · 暂无新记录`);
   } catch (err) {
-    showToast("执行失败：" + String(err.message || err));
+    showToast(`${actLabel}失败：` + String(err.message || err));
   }
 }
 
@@ -813,13 +883,17 @@ async function addPluginRegistry() {
 }
 
 async function fetchPluginRegistryCatalog(url) {
+  if (!STATE.pluginRegistryErrors) STATE.pluginRegistryErrors = {};
   try {
     const res = await fetch("/api/plugins/registries/catalog?url=" + encodeURIComponent(url) + "&refresh=true");
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || "拉取失败");
     STATE.pluginRegistryCatalogs[url] = data;
+    delete STATE.pluginRegistryErrors[url];
     renderPlugins();
   } catch (err) {
+    STATE.pluginRegistryErrors[url] = String(err.message || err);
+    renderPlugins();
     showToast("拉取目录失败：" + String(err.message || err));
   }
 }
@@ -827,6 +901,7 @@ async function fetchPluginRegistryCatalog(url) {
 async function removePluginRegistry(url) {
   await fetch("/api/plugins/registries?url=" + encodeURIComponent(url), { method: "DELETE" });
   delete STATE.pluginRegistryCatalogs[url];
+  if (STATE.pluginRegistryErrors) delete STATE.pluginRegistryErrors[url];
   await loadPlugins();
   showToast("已移除该社区目录源");
 }
@@ -925,6 +1000,8 @@ function _bindPluginsEvents(host) {
       document.getElementById("pluginZipUpload")?.click();
     } else if (act === "install-url-input") {
       installPluginFromUrl();
+    } else if (act === "install-plugin-url") {
+      installPluginFromUrl(btn.dataset.url || "", btn.dataset.sha256 || "");
     } else if (act === "select-detail") {
       STATE.pluginMarketSelected = btn.dataset.pluginId || null;
       renderPlugins();
@@ -1023,6 +1100,36 @@ function renderPlugins() {
     });
 
     const detailItem = STATE.pluginMarketSelected ? unified.find(x => x.id === STATE.pluginMarketSelected) : null;
+    const brokenPlugins = Array.isArray(data.broken_plugins) ? data.broken_plugins : [];
+    const regErrors = Object.entries(STATE.pluginRegistryErrors || {}).filter(([, msg]) => Boolean(msg));
+    const alertsHtml = (brokenPlugins.length || regErrors.length) ? `
+      <section class="md-surface-card ap-card pl-alert-card" role="status">
+        ${brokenPlugins.length ? `
+          <div class="pl-alert-head">
+            <strong style="font-size:13px;">发现 ${brokenPlugins.length} 个损坏或配置无效的本地连接器</strong>
+            <span class="chip amber">已跳过加载</span>
+          </div>
+          ${brokenPlugins.map(bp => `
+            <div class="pl-alert-row">
+              <span class="mono" style="font-weight:600;color:var(--fg);">${esc(bp.id || "未知插件")}</span>
+              <span style="color:var(--fg-2);flex:1;min-width:180px;">${esc(bp.error || "manifest.json 解析失败")}</span>
+            </div>
+          `).join("")}
+        ` : ""}
+        ${regErrors.length ? `
+          <div class="pl-alert-head" ${brokenPlugins.length ? 'style="padding-top:8px;border-top:1px solid var(--md-sys-color-outline-variant);"' : ""}>
+            <strong style="font-size:13px;">社区目录刷新异常（${regErrors.length}）</strong>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="refresh-registries">重试刷新</button>
+          </div>
+          ${regErrors.map(([rUrl, rErr]) => `
+            <div class="pl-alert-row">
+              <span class="mono" style="font-size:11.5px;color:var(--fg);word-break:break-all;">${esc(rUrl)}</span>
+              <span style="color:var(--fg-2);">${esc(rErr)}</span>
+            </div>
+          `).join("")}
+        ` : ""}
+      </section>
+    ` : "";
 
     const manualDrawerHtml = STATE.pluginShowManual ? `
       <section class="md-surface-card ap-card" style="display:flex;flex-direction:column;gap:14px;">
@@ -1082,14 +1189,14 @@ function renderPlugins() {
                 <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置与向导</button>
                 ${detailItem.collector_name ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="sync-first-party" data-collector="${esc(detailItem.collector_name)}" data-namespace="${esc(detailItem.source_namespace)}">立即同步</button>` : ""}
               ` : (detailItem.installed ? `
-                ${detailItem.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}">升级至 v${esc(detailItem.latest_version)} ↑</button>` : ""}
+                ${detailItem.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}" data-sha256="${esc(detailItem.market_sha256 || "")}">升级至 v${esc(detailItem.latest_version)} ↑</button>` : ""}
                 ${detailItem.enabled ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">打开视图 →</button>` : ""}
                 ${detailItem.enabled && syncAct ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="plugin-action" data-plugin-id="${esc(detailItem.id)}" data-action-id="${esc(syncAct.id)}" data-label="${esc(syncAct.label)}">同步</button>` : ""}
                 ${ds.configured ? (ds.running
                   ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="toggle-daemon" data-plugin-id="${esc(detailItem.id)}" data-start="0">停止进程</button>`
                   : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="toggle-daemon" data-plugin-id="${esc(detailItem.id)}" data-start="1">启动进程</button>`) : ""}
                 <button type="button" class="md-btn md-btn--danger md-btn--compact" data-action="uninstall-plugin" data-plugin-id="${esc(detailItem.id)}" data-plugin-name="${esc(detailItem.name)}">卸载</button>
-              ` : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}">一键安装 v${esc(detailItem.version)}</button>`)}
+              ` : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}" data-sha256="${esc(detailItem.market_sha256 || "")}">一键安装 v${esc(detailItem.version)}</button>`)}
             </div>
           </div>
           <div style="display:flex;align-items:flex-start;gap:12px;">
@@ -1108,9 +1215,13 @@ function renderPlugins() {
             <span class="scope-tag mono">命名空间: ${esc(detailItem.source_namespace)}</span>
             <span class="scope-tag">默认边界: ${privacyLabel(detailItem.default_privacy)}</span>
             ${detailItem.installed ? `<span class="scope-tag">已收录 ${fmtNum(detailItem.counts_total)} 条</span>` : ""}
-            ${detailItem.sha256 ? `<span class="scope-tag mono">SHA-256 校验通过</span>` : ""}
+            ${detailItem.installed && detailItem.last_run && detailItem.last_run.ok !== false ? _renderPluginLastRunHtml(detailItem.last_run, false) : ""}
+            ${detailItem.sha256_verified
+              ? `<span class="scope-tag mono is-verified">✓ SHA-256 已校验</span>`
+              : (detailItem.market_sha256 ? `<span class="scope-tag mono">含 SHA-256 摘要</span>` : "")}
             ${safeExternalUrl(detailItem.repository) ? `<a href="${esc(safeExternalUrl(detailItem.repository))}" target="_blank" rel="noopener noreferrer" class="scope-tag" style="text-decoration:none;color:var(--accent);">查看开源仓库 ↗</a>` : ""}
           </div>
+          ${detailItem.installed && detailItem.last_run && detailItem.last_run.ok === false ? _renderPluginLastRunHtml(detailItem.last_run, false) : ""}
           ${detailItem.disclaimer ? `<div class="hint-banner"><div><strong>社区免责与权限说明：</strong>${esc(detailItem.disclaimer)}</div></div>` : ""}
         </section>
       `;
@@ -1138,6 +1249,7 @@ function renderPlugins() {
         </div>
 
         ${manualDrawerHtml}
+        ${alertsHtml}
 
         ${filtered.length ? `
           <div class="agent-grid">
@@ -1160,6 +1272,7 @@ function renderPlugins() {
                     </div>
                     <div style="font-size:11px;color:var(--muted);margin-top:4px;">${esc(item.author)} · <span class="mono">${esc(item.source_namespace)}</span>${item.installed && item.counts_total ? ` · ${fmtNum(item.counts_total)} 条` : ""}${ds.configured ? (ds.running ? ` · 运行中` : ` · 进程已停`) : ""}</div>
                     <div style="font-size:12px;color:var(--fg-2);margin-top:7px;line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(item.description || "")}</div>
+                    ${item.installed && item.last_run ? _renderPluginLastRunHtml(item.last_run, true) : ""}
                   </div>
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid var(--md-sys-color-outline-variant);flex-wrap:wrap;">
                     <span class="chip ${isLocalOnly ? "amber" : "ok"}">${isLocalOnly ? "仅本机" : "Agent 可用"}</span>
@@ -1168,10 +1281,10 @@ function renderPlugins() {
                         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}" data-open-config="1">设置</button>
                         <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>
                       ` : (item.installed ? `
-                        ${item.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}">升级 ↑</button>` : ""}
+                        ${item.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}" data-sha256="${esc(item.market_sha256 || "")}">升级 ↑</button>` : ""}
                         ${item.enabled ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>` : `<span class="chip">已停用</span>`}
                       ` : `
-                        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}">一键安装</button>
+                        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}" data-sha256="${esc(item.market_sha256 || "")}">一键安装</button>
                       `)}
                     </div>
                   </div>

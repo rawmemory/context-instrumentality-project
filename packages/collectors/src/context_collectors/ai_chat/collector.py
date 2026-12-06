@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 import time
 from contextlib import suppress
@@ -24,19 +25,24 @@ from .parsers import (
     parse_codex_file,
     parse_cursor_db,
     parse_deepseek_records,
+    parse_gemini_session_file,
     parse_opencode_db,
     parse_workbuddy_or_qclaw_records,
 )
+
+_CODEX_SESSION_UUID_RE = re.compile(r"([0-9a-fA-F-]{36})\.jsonl(?:\.zstd?)?$")
 
 
 @dataclass
 class AIChatPaths:
     antigravity_brain: Path | None = None
     codex_sessions: Path | None = None
+    codex_archived: Path | None = None
     claude_projects: Path | None = None
     cursor_global_db: Path | None = None
     cursor_workspaces: Path | None = None
     opencode_db: Path | None = None
+    gemini_cli_dir: Path | None = None
     workbuddy_dir: Path | None = None
     qclaw_dir: Path | None = None
     deepseek_dir: Path | None = None
@@ -47,6 +53,7 @@ class AIChatPaths:
             "claude",
             "cursor",
             "opencode",
+            "gemini_cli",
             "workbuddy",
             "qclaw",
             "deepseek",
@@ -62,11 +69,32 @@ def discover_default_paths(home: Path | None = None) -> AIChatPaths:
         val = os.environ.get(env_key)
         return Path(val).expanduser() if val else default
 
+    antigravity_env = os.environ.get("CONTEXT_ANTIGRAVITY_BRAIN_DIR")
+    antigravity_brain = (
+        Path(antigravity_env).expanduser()
+        if antigravity_env
+        else (h / ".gemini" / "antigravity" / "brain")
+    )
+    codex_sessions_env = os.environ.get("CONTEXT_CODEX_SESSIONS_DIR")
+    codex_sessions = (
+        Path(codex_sessions_env).expanduser()
+        if codex_sessions_env
+        else (h / ".codex" / "sessions")
+    )
+    codex_archived_default = codex_sessions.parent / "archived_sessions"
+
+    if antigravity_env:
+        if antigravity_brain.name == "brain" and antigravity_brain.parent.name == "antigravity":
+            gemini_cli_default = antigravity_brain.parent.parent / "tmp"
+        else:
+            gemini_cli_default = antigravity_brain.parent / "gemini_tmp"
+    else:
+        gemini_cli_default = h / ".gemini" / "tmp"
+
     return AIChatPaths(
-        antigravity_brain=_env_or(
-            "CONTEXT_ANTIGRAVITY_BRAIN_DIR", h / ".gemini" / "antigravity" / "brain"
-        ),
-        codex_sessions=_env_or("CONTEXT_CODEX_SESSIONS_DIR", h / ".codex" / "sessions"),
+        antigravity_brain=antigravity_brain,
+        codex_sessions=codex_sessions,
+        codex_archived=_env_or("CONTEXT_CODEX_ARCHIVED_SESSIONS_DIR", codex_archived_default),
         claude_projects=_env_or("CONTEXT_CLAUDE_PROJECTS_DIR", h / ".claude" / "projects"),
         cursor_global_db=_env_or(
             "CONTEXT_CURSOR_GLOBAL_DB", cursor_user / "globalStorage" / "state.vscdb"
@@ -77,6 +105,7 @@ def discover_default_paths(home: Path | None = None) -> AIChatPaths:
         opencode_db=_env_or(
             "CONTEXT_OPENCODE_DB", h / ".local" / "share" / "opencode" / "opencode.db"
         ),
+        gemini_cli_dir=_env_or("CONTEXT_GEMINI_CLI_DIR", gemini_cli_default),
         workbuddy_dir=_env_or("CONTEXT_WORKBUDDY_DIR", h / ".workbuddy"),
         qclaw_dir=_env_or("CONTEXT_QCLAW_DIR", h / ".qclaw" / "agents"),
         deepseek_dir=_env_or("CONTEXT_DEEPSEEK_DIR", h / ".deepseek" / "sessions"),
@@ -263,6 +292,104 @@ class AIChatCollector:
         files, _ = self._discover_glob_files(root, patterns)
         return files
 
+    def _scan_codex_entries(self) -> tuple[list[tuple[int, int, int, Path]], int, int]:
+        """Discover Codex rollouts across both active `sessions` and `archived_sessions`.
+
+        Deduplicates overlapping session UUIDs (preferring active sessions, then newest mtime)
+        so archiving a rollout never collides or duplicates turns.
+        """
+        suffixes = (".jsonl", ".jsonl.zst", ".jsonl.zstd")
+        raw_active = self._scan_suffix_entries_unfiltered(self.paths.codex_sessions, suffixes)
+        raw_archived = self._scan_suffix_entries_unfiltered(self.paths.codex_archived, suffixes)
+
+        by_key: dict[str, tuple[int, int, int, Path, bool]] = {}
+        for is_archived, batch in ((False, raw_active), (True, raw_archived)):
+            for mtime_ns, st_ino, st_size, path in batch:
+                m = _CODEX_SESSION_UUID_RE.search(path.name)
+                dedup_key = f"uuid:{m.group(1).lower()}" if m else f"path:{path}"
+                prev = by_key.get(dedup_key)
+                if prev is None:
+                    by_key[dedup_key] = (mtime_ns, st_ino, st_size, path, is_archived)
+                elif prev[4] and not is_archived:
+                    # Active session supersedes archived copy
+                    by_key[dedup_key] = (mtime_ns, st_ino, st_size, path, is_archived)
+                elif prev[4] == is_archived and mtime_ns > prev[0]:
+                    by_key[dedup_key] = (mtime_ns, st_ino, st_size, path, is_archived)
+
+        merged = list(by_key.values())
+        total = len(merged)
+        archived_total = sum(1 for item in merged if item[4])
+        merged.sort(key=lambda item: item[0], reverse=True)
+        cutoff_ns = self._cutoff_ns()
+        if cutoff_ns is not None:
+            merged = [item for item in merged if item[0] >= cutoff_ns]
+        if self.max_files_per_provider is not None:
+            merged = merged[: self.max_files_per_provider]
+        return [(m, i, s, p) for m, i, s, p, _ in merged], total, archived_total
+
+    def _scan_suffix_entries_unfiltered(
+        self, root: Path | None, suffixes: tuple[str, ...]
+    ) -> list[tuple[int, int, int, Path]]:
+        if not root or not root.is_dir():
+            return []
+        entries: list[tuple[int, int, int, Path]] = []
+        stack: list[str] = [str(root)]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.name.endswith(suffixes) and entry.is_file(follow_symlinks=False):
+                                st = entry.stat(follow_symlinks=False)
+                                entries.append((st.st_mtime_ns, st.st_ino, st.st_size, Path(entry.path)))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return entries
+
+    def _scan_gemini_cli_entries(self) -> tuple[list[tuple[int, int, int, Path]], int]:
+        """Discover local Gemini CLI `chats/session-*.json` files under `~/.gemini/tmp`."""
+        root = self.paths.gemini_cli_dir
+        if not root or not root.is_dir():
+            return [], 0
+        entries: list[tuple[int, int, int, Path]] = []
+        stack: list[tuple[str, int]] = [(str(root), 0)]
+        while stack:
+            cur, depth = stack.pop()
+            if depth > 4:
+                continue
+            cur_name = os.path.basename(cur)
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append((entry.path, depth + 1))
+                            elif (
+                                cur_name == "chats"
+                                and entry.name.startswith("session-")
+                                and entry.name.endswith(".json")
+                                and entry.is_file(follow_symlinks=False)
+                            ):
+                                st = entry.stat(follow_symlinks=False)
+                                entries.append((st.st_mtime_ns, st.st_ino, st.st_size, Path(entry.path)))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        total = len(entries)
+        entries.sort(key=lambda item: item[0], reverse=True)
+        cutoff_ns = self._cutoff_ns()
+        if cutoff_ns is not None:
+            entries = [item for item in entries if item[0] >= cutoff_ns]
+        if self.max_files_per_provider is not None:
+            entries = entries[: self.max_files_per_provider]
+        return entries, total
+
     def doctor(self) -> dict[str, Any]:
         checks: dict[str, Any] = {}
         p = self.paths
@@ -273,14 +400,14 @@ class AIChatCollector:
             "files": len(ag),
             "total_files": ag_total,
         }
-        codex, codex_total = self._discover_glob_files(
-            p.codex_sessions, ("**/*.jsonl", "**/*.jsonl.zst", "**/*.jsonl.zstd")
-        )
+        codex_entries, codex_total, codex_archived_total = self._scan_codex_entries()
         checks["codex"] = {
             "path": str(p.codex_sessions) if p.codex_sessions else None,
+            "archived_path": str(p.codex_archived) if p.codex_archived else None,
             "available": codex_total > 0,
-            "files": len(codex),
+            "files": len(codex_entries),
             "total_files": codex_total,
+            "archived_files": codex_archived_total,
         }
         claude, claude_total = self._discover_glob_files(p.claude_projects, ("**/*.jsonl",))
         checks["claude"] = {
@@ -323,6 +450,13 @@ class AIChatCollector:
             "available": ds_total > 0,
             "files": len(ds),
             "total_files": ds_total,
+        }
+        gem_entries, gem_total = self._scan_gemini_cli_entries()
+        checks["gemini_cli"] = {
+            "path": str(p.gemini_cli_dir) if p.gemini_cli_dir else None,
+            "available": gem_total > 0,
+            "files": len(gem_entries),
+            "total_files": gem_total,
         }
         return {
             "collector": self.name,
@@ -435,31 +569,57 @@ class AIChatCollector:
                     stat_tuple=(mtime_ns, st_ino, st_size),
                 )
 
-        # 2. Codex (stat-gated rollout parser with native/legacy wire dedup)
+        # 2. Codex (incremental byte-offset tailing for `.jsonl`, full parse for `.zst`/`.zstd`, active + archived)
         if "codex" in enabled:
-            codex_entries, _ = self._scan_suffix_entries(
-                self.paths.codex_sessions, (".jsonl", ".jsonl.zst", ".jsonl.zstd")
-            )
+            codex_entries, _, _ = self._scan_codex_entries()
             for mtime_ns, st_ino, st_size, path in codex_entries:
                 report.sources_scanned += 1
                 source_key = f"codex:{path}"
                 cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
+                is_compressed = path.suffix in {".zst", ".zstd"}
                 try:
                     if self._stat_matches_checkpoint(
-                        cp, inode=st_ino, file_size=st_size, mtime_ns=mtime_ns
+                        cp,
+                        inode=st_ino,
+                        file_size=st_size,
+                        mtime_ns=mtime_ns,
+                        require_full_offset=not is_compressed,
                     ):
                         report.sources_unchanged += 1
                         continue
-                    events = parse_codex_file(path)
+                    prev_cursor = (cp or {}).get("cursor") or {}
+                    prev_state = prev_cursor.get("state") if isinstance(prev_cursor, dict) else None
+                    cp_inode = int((cp or {}).get("inode") or 0)
+                    cp_offset = int((cp or {}).get("byte_offset") or 0)
+                    can_resume = (
+                        not is_compressed
+                        and cp is not None
+                        and cp_inode == st_ino
+                        and 0 < cp_offset <= st_size
+                        and isinstance(prev_state, dict)
+                        and prev_state.get("format_version") == 1
+                    )
+                    next_state: dict[str, Any] = {}
+                    events = parse_codex_file(
+                        path,
+                        byte_offset=cp_offset if can_resume else 0,
+                        state=prev_state if can_resume else None,
+                        state_out=next_state,
+                    )
                     self._emit(sink, events, report)
                     provider_counts["codex"] = provider_counts.get("codex", 0) + len(events)
+                    saved_offset = int(next_state.get("next_offset") or st_size)
+                    persisted_state = {
+                        k: v for k, v in next_state.items() if k != "next_offset"
+                    }
                     saved_cp = checkpoints.put(
                         self.name,
                         source_key,
                         inode=st_ino,
                         file_size=st_size,
                         mtime_ns=mtime_ns,
-                        byte_offset=st_size,
+                        byte_offset=saved_offset,
+                        cursor={"state": persisted_state},
                     )
                     if cp_cache is not None:
                         cp_cache[source_key] = saved_cp
@@ -625,6 +785,41 @@ class AIChatCollector:
             except Exception as exc:  # noqa: BLE001
                 report.skipped_errors += 1
                 report.errors.append(f"opencode: {exc}")
+
+        # 8. Gemini CLI local session JSONs (`~/.gemini/tmp/**/chats/session-*.json`)
+        if "gemini_cli" in enabled:
+            gem_entries, _ = self._scan_gemini_cli_entries()
+            for mtime_ns, st_ino, st_size, path in gem_entries:
+                report.sources_scanned += 1
+                source_key = f"gemini_cli:{path}"
+                cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
+                try:
+                    if self._stat_matches_checkpoint(
+                        cp, inode=st_ino, file_size=st_size, mtime_ns=mtime_ns
+                    ):
+                        report.sources_unchanged += 1
+                        continue
+                    prev_seen = ((cp or {}).get("cursor") or {}).get("seen_source_ids") or []
+                    events, all_source_ids = parse_gemini_session_file(
+                        path,
+                        seen_source_ids=prev_seen if isinstance(prev_seen, list) else None,
+                    )
+                    self._emit(sink, events, report)
+                    provider_counts["gemini_cli"] = provider_counts.get("gemini_cli", 0) + len(events)
+                    saved_cp = checkpoints.put(
+                        self.name,
+                        source_key,
+                        inode=st_ino,
+                        file_size=st_size,
+                        mtime_ns=mtime_ns,
+                        byte_offset=st_size,
+                        cursor={"seen_source_ids": all_source_ids},
+                    )
+                    if cp_cache is not None:
+                        cp_cache[source_key] = saved_cp
+                except (OSError, ValueError) as exc:
+                    report.skipped_errors += 1
+                    report.errors.append(f"gemini_cli:{path.name}: {exc}")
 
         if report.skipped_errors > 0 and report.created == 0 and report.sources_scanned > 0:
             report.status = "degraded"

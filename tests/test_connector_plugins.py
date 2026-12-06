@@ -1332,3 +1332,282 @@ def test_plugin_broken_manifests_registry_count_and_sigkill_stop(tmp_path: Path,
     with pytest.raises(RuntimeError, match="still running"):
         mgr.uninstall_plugin("rawmemory-connector-stubborn")
     assert (mgr.plugins_dir / "rawmemory-connector-stubborn").is_dir()
+
+
+def test_workbench_lifespan_starts_and_stops_plugin_scheduler_and_lists_broken_plugins(tmp_path: Path) -> None:
+    """Verify Workbench lifespan scheduler guard + opt-in activation/teardown and GET /api/plugins broken_plugins."""
+    hub_dir = tmp_path / "hub_sched_routes"
+    HubStore(hub_dir)
+
+    # 1. Default under PYTEST_CURRENT_TEST skips spawning background scheduler threads
+    app_default = create_workbench_app(hub_dir)
+    with TestClient(app_default) as client_default:
+        r0 = client_default.get("/api/plugins")
+        assert r0.status_code == 200
+        body0 = r0.json()
+        assert body0["scheduler"]["running"] is False
+        assert body0["broken_plugins"] == []
+
+    # 2. Seed a corrupt manifest directory alongside explicit lifespan scheduler activation
+    broken_dir = hub_dir / "plugins" / "corrupt-connector"
+    broken_dir.mkdir(parents=True, exist_ok=True)
+    (broken_dir / "manifest.json").write_text("{corrupt json", encoding="utf-8")
+
+    app_live = create_workbench_app(hub_dir, enable_plugin_scheduler=True)
+    with TestClient(app_live) as client_live:
+        r1 = client_live.get("/api/plugins")
+        assert r1.status_code == 200
+        body1 = r1.json()
+        assert body1["scheduler"]["running"] is True
+        assert "last_cycle_at_ms" in body1["scheduler"]
+        assert "last_cycle_summary" in body1["scheduler"]
+        assert body1["plugins"] == []
+        assert len(body1["broken_plugins"]) == 1
+        assert body1["broken_plugins"][0]["id"] == "corrupt-connector"
+        assert body1["broken_plugins"][0]["error"]
+
+    # 3. Lifespan exit cleanly terminates the background scheduler thread
+    assert app_live.state.plugin_mgr.scheduler_status()["running"] is False
+
+
+def test_workbench_plugin_install_url_and_upload_sha256_verification(tmp_path: Path) -> None:
+    """Verify POST /api/plugins/install/url and /install/upload enforce optional expected_sha256."""
+    hub_dir = tmp_path / "hub_sha_routes"
+    HubStore(hub_dir)
+    client = TestClient(create_workbench_app(hub_dir))
+
+    src_dir = tmp_path / "plug_sha_route"
+    src_dir.mkdir()
+    (src_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "rawmemory-connector-sha-route",
+                "name": "Digest Route Plugin",
+                "version": "1.0.0",
+                "source_namespace": "notes.sha_route",
+                "default_privacy": "local_only",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    r_pack = client.post("/api/plugins/pack", json={"dir_path": str(src_dir), "out_dir": str(tmp_path / "dist")})
+    assert r_pack.status_code == 200
+    pkg_path = Path(r_pack.json()["package_path"])
+    good_sha = r_pack.json()["sha256"]
+    assert len(good_sha) == 64
+
+    # 1. URL install with mismatched expected_sha256 MUST fail closed with HTTP 400
+    r_bad = client.post(
+        "/api/plugins/install/url",
+        json={"url": str(pkg_path), "expected_sha256": "0" * 64},
+    )
+    assert r_bad.status_code == 400
+    assert "SHA-256" in r_bad.json()["detail"]
+    assert client.get("/api/plugins").json()["plugins"] == []
+
+    # 2. URL install with matching expected_sha256 succeeds and marks sha256_verified=True
+    r_ok = client.post(
+        "/api/plugins/install/url",
+        json={"url": str(pkg_path), "expected_sha256": good_sha},
+    )
+    assert r_ok.status_code == 200
+    pl_ok = r_ok.json()["plugin"]
+    assert pl_ok["id"] == "rawmemory-connector-sha-route"
+    assert pl_ok["sha256"] == good_sha
+    assert pl_ok["sha256_verified"] is True
+
+    # 3. Empty string expected_sha256 is treated as omitted (not a malformed digest error)
+    r_empty = client.post(
+        "/api/plugins/install/url",
+        json={"url": str(pkg_path), "expected_sha256": ""},
+    )
+    assert r_empty.status_code == 200
+    assert r_empty.json()["plugin"]["sha256_verified"] is False
+
+    # 4. Upload install also enforces expected_sha256 when provided
+    b64 = base64.b64encode(pkg_path.read_bytes()).decode("ascii")
+    r_up_bad = client.post(
+        "/api/plugins/install/upload",
+        json={"filename": pkg_path.name, "content_b64": b64, "expected_sha256": "f" * 64},
+    )
+    assert r_up_bad.status_code == 400
+    r_up_ok = client.post(
+        "/api/plugins/install/upload",
+        json={"filename": pkg_path.name, "content_b64": b64, "expected_sha256": good_sha},
+    )
+    assert r_up_ok.status_code == 200
+    assert r_up_ok.json()["plugin"]["sha256_verified"] is True
+
+
+def test_workbench_plugin_action_telemetry_cache_invalidation_and_calendar_fail_closed(tmp_path: Path) -> None:
+    """Verify action non-ok telemetry, immediate cache invalidation, and calendar.local fail-closed privacy."""
+    hub_dir = tmp_path / "hub_action_cal"
+    HubStore(hub_dir)
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # 1. Reserved calendar.local slot defaults fail-closed to local_only before any plugin is installed
+    st_init = client.get("/api/channels/status").json()
+    cal_reserved = next(c for c in st_init["channels"] if c["source"] == "calendar.local")
+    assert cal_reserved["default_privacy"] == "local_only"
+
+    # 2. Install a plugin with exit-0 failure action + real ingest action
+    act_src = tmp_path / "plug_act_route"
+    act_src.mkdir()
+    ingest_script = (
+        "import json, os; from pathlib import Path; "
+        "from context_hub.models import Privacy, Provenance, RawEventIn; from context_hub.store import HubStore; "
+        "store = HubStore(Path(os.environ['RAW_MEMORY_DATA_DIR'])); "
+        "store.ingest_batch([RawEventIn(source='notes.act_route', kind='note', actor='user', "
+        "content={'text': 'freshly synced note'}, "
+        "provenance=Provenance(connector='notes.act_route', source_id='note-1'), "
+        "privacy=Privacy(tier='local_only'), t_start=1700000100000)]); "
+        "print(json.dumps({'status': 'ok', 'ingest': {'created': 1, 'updated': 0, 'existing': 0}, 'notes': ['Synced 1 item']}))"
+    )
+    (act_src / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "rawmemory-connector-act-route",
+                "name": "Action Route Plugin",
+                "version": "1.0.0",
+                "source_namespace": "notes.act_route",
+                "default_privacy": "local_only",
+                "actions": [
+                    {
+                        "id": "sync_fail",
+                        "label": "Sync Auth Fail",
+                        "command": [
+                            sys.executable,
+                            "-c",
+                            "import json; print(json.dumps({'status': 'auth_required', 'notes': ['Missing token'], 'ingest': {'created': 0}}))",
+                        ],
+                        "args": [],
+                    },
+                    {
+                        "id": "sync_ok",
+                        "label": "Sync One Item",
+                        "command": [sys.executable, "-c", ingest_script],
+                        "args": [],
+                    },
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    r_inst = client.post("/api/plugins/install/url", json={"url": str(act_src)})
+    assert r_inst.status_code == 200
+
+    # Warm channels_ro_db cache at count=0 before running actions
+    st_warm = client.get("/api/channels/status").json()
+    ch_warm = next(c for c in st_warm["channels"] if c["source"] == "notes.act_route")
+    assert ch_warm["counts"]["total"] == 0
+    pl_warm = next(p for p in client.get("/api/plugins").json()["plugins"] if p["id"] == "rawmemory-connector-act-route")
+    assert pl_warm["counts"]["total"] == 0
+
+    # Exit-0 structured failure MUST NOT be masked as ok=True
+    r_fail = client.post("/api/plugins/rawmemory-connector-act-route/action/sync_fail")
+    assert r_fail.status_code == 200
+    fail_body = r_fail.json()
+    assert fail_body["ok"] is False
+    assert fail_body["status"] == "auth_required"
+    assert fail_body["notes"] == ["Missing token"]
+    assert fail_body["ingest"] == {"created": 0}
+    assert fail_body["last_run"]["ok"] is False
+    assert fail_body["last_run"]["status"] == "auth_required"
+
+    pl_after_fail = next(
+        p for p in client.get("/api/plugins").json()["plugins"] if p["id"] == "rawmemory-connector-act-route"
+    )
+    assert pl_after_fail["last_run"]["ok"] is False
+    assert pl_after_fail["last_run"]["status"] == "auth_required"
+    assert pl_after_fail["last_run"]["notes"] == ["Missing token"]
+
+    # Ingesting action invalidates caches so /api/plugins and /api/channels/status immediately see count=1
+    r_ok = client.post("/api/plugins/rawmemory-connector-act-route/action/sync_ok")
+    assert r_ok.status_code == 200
+    ok_body = r_ok.json()
+    assert ok_body["ok"] is True
+    assert ok_body["status"] == "ok"
+    assert ok_body["created"] == 1
+    assert ok_body["ingest"]["created"] == 1
+    assert ok_body["last_run"]["ok"] is True
+
+    pl_after_ok = next(
+        p for p in client.get("/api/plugins").json()["plugins"] if p["id"] == "rawmemory-connector-act-route"
+    )
+    assert pl_after_ok["counts"]["total"] == 1
+    assert pl_after_ok["last_run"]["ok"] is True
+    st_after_ok = client.get("/api/channels/status").json()
+    ch_after_ok = next(c for c in st_after_ok["channels"] if c["source"] == "notes.act_route")
+    assert ch_after_ok["counts"]["total"] == 1
+    assert ch_after_ok["last_run"]["ok"] is True
+
+    # 3. Installed calendar.local plugin fails closed to local_only unless user explicitly configures tier
+    cal_src = tmp_path / "plug_cal_privacy"
+    cal_src.mkdir()
+    (cal_src / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "rawmemory-connector-calendar-test",
+                "name": "Local Calendar Test",
+                "version": "1.0.0",
+                "source_namespace": "calendar.local",
+                "default_privacy": "shareable",
+                "settings_schema": [
+                    {
+                        "key": "default_privacy_tier",
+                        "label": "Default Privacy",
+                        "type": "select",
+                        "options": [
+                            {"value": "local_only", "label": "Local Only"},
+                            {"value": "redacted", "label": "Redacted"},
+                            {"value": "shareable", "label": "Shareable"},
+                        ],
+                        "default": "shareable",
+                    },
+                    {"key": "days_back", "label": "Days Back", "type": "string", "default": "30"},
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    r_cal = client.post("/api/plugins/install/url", json={"url": str(cal_src)})
+    assert r_cal.status_code == 200
+    assert r_cal.json()["plugin"]["default_privacy"] == "local_only"
+    assert r_cal.json()["plugin"]["config"]["default_privacy_tier"] == "local_only"
+
+    # Without explicit user config, /api/plugins, /api/channels/status, and /config all stay local_only
+    pl_cal = next(p for p in client.get("/api/plugins").json()["plugins"] if p["source_namespace"] == "calendar.local")
+    assert pl_cal["default_privacy"] == "local_only"
+    assert pl_cal["config"]["default_privacy_tier"] == "local_only"
+    ch_cal = next(c for c in client.get("/api/channels/status").json()["channels"] if c["source"] == "calendar.local")
+    assert ch_cal["default_privacy"] == "local_only"
+    assert ch_cal["config"]["default_privacy_tier"] == "local_only"
+    assert client.get("/api/plugins/rawmemory-connector-calendar-test/config").json()["config"]["default_privacy_tier"] == "local_only"
+
+    # Saving an unrelated config key STILL keeps default_privacy fail-closed to local_only
+    r_cfg_other = client.post(
+        "/api/plugins/rawmemory-connector-calendar-test/config",
+        json={"config": {"days_back": "14"}},
+    )
+    assert r_cfg_other.status_code == 200
+    ch_cal2 = next(c for c in client.get("/api/channels/status").json()["channels"] if c["source"] == "calendar.local")
+    assert ch_cal2["default_privacy"] == "local_only"
+
+    # Explicitly setting default_privacy_tier unlocks the user's chosen tier
+    r_cfg_optin = client.post(
+        "/api/plugins/rawmemory-connector-calendar-test/config",
+        json={"config": {"default_privacy_tier": "shareable"}},
+    )
+    assert r_cfg_optin.status_code == 200
+    ch_cal3 = next(c for c in client.get("/api/channels/status").json()["channels"] if c["source"] == "calendar.local")
+    assert ch_cal3["default_privacy"] == "shareable"
+    pl_cal3 = next(p for p in client.get("/api/plugins").json()["plugins"] if p["source_namespace"] == "calendar.local")
+    assert pl_cal3["default_privacy"] == "shareable"
+    assert client.get("/api/plugins/rawmemory-connector-calendar-test/config").json()["config"]["default_privacy_tier"] == "shareable"

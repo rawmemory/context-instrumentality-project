@@ -555,7 +555,7 @@ def extract_text_blocks(content: Any, allowed_types: tuple[str, ...]) -> str:
             parts.append(item)
         elif (
             isinstance(item, dict)
-            and item.get("type", "") in allowed_types
+            and (item.get("type") or "") in allowed_types
             and isinstance(item.get("text"), str)
         ):
             parts.append(item["text"])
@@ -912,143 +912,277 @@ def parse_antigravity_records(
 # ----------------------------------------------------------------------
 # 2. Codex CLI / Desktop Rollout Parser (`.jsonl` and `.zst`/`.zstd`)
 # ----------------------------------------------------------------------
-def parse_codex_file(path: Path, *, project: str | None = None) -> list[RawEventIn]:
-    """Parse a Codex rollout file while deduplicating native/legacy/response wire formats."""
-    found = re.search(r"([0-9a-fA-F-]{36})\.jsonl(?:\.zstd?)?$", path.name)
-    session = found.group(1) if found else None
-    origin = "unknown"
-    cwd: str | None = None
-    parent_session_id: str | None = None
-    is_subagent = False
-    native: dict[str, tuple[str, str, str, Any, int, bool]] = {}
-    legacy: list[tuple[str, str, str, Any, int, bool]] = []
-    messages: list[tuple[str, str, str, Any, int, bool]] = []
-    own = False
+_CODEX_UUID_RE = re.compile(r"([0-9a-fA-F-]{36})\.jsonl(?:\.zstd?)?$")
+_CODEX_DEDUP_WINDOW_MS = 5_000
+_CODEX_MAX_SEEN_TURNS = 4_000
 
-    with open_maybe_zstd(path) as stream:
-        for number, raw_line in enumerate(stream, 1):
-            if not raw_line.strip():
-                continue
-            try:
-                obj = json.loads(raw_line)
-            except (ValueError, UnicodeError):
-                continue
-            if not isinstance(obj, dict):
-                continue
-            tag, p = obj.get("type"), obj.get("payload")
-            if not isinstance(p, dict):
-                continue
-            if tag == "session_meta":
-                ids = (p.get("id"), p.get("session_id"))
-                session = session or next((i for i in ids if isinstance(i, str) and i), None)
-                own = bool(session and session in ids)
-                if own:
-                    if isinstance(p.get("cwd"), str):
-                        cwd = p["cwd"]
-                    category, src = p.get("thread_source"), p.get("source")
-                    subagent_meta = src.get("subagent") if isinstance(src, dict) else None
-                    thread_spawn = (
-                        subagent_meta.get("thread_spawn")
-                        if isinstance(subagent_meta, dict)
-                        else None
-                    )
-                    parent_tid = safe_id(
-                        p.get("parent_thread_id")
-                        or (thread_spawn.get("parent_thread_id") if isinstance(thread_spawn, dict) else None)
-                        or (subagent_meta.get("parent_thread_id") if isinstance(subagent_meta, dict) else None)
-                    )
-                    if parent_tid:
-                        parent_session_id = parent_tid
-                    if (
-                        parent_tid
-                        or p.get("agent_path")
-                        or category == "subagent"
-                        or (isinstance(src, dict) and "subagent" in src)
-                    ):
-                        origin = "subagent"
-                        is_subagent = True
-                    elif category == "automation" or src == "exec":
-                        origin = "automation"
-                    elif category == "user" or src in ("vscode", "cli", "desktop"):
-                        origin = "user"
-                continue
-            item = p.get("item") or {}
-            if (
-                tag == "event_msg"
-                and p.get("type") == "item_completed"
-                and item.get("type") in ("UserMessage", "AgentMessage")
-            ):
-                if (p.get("thread_id") and session != p["thread_id"]) or (
-                    not p.get("thread_id") and not own
-                ):
-                    continue
-                role = "user" if item["type"] == "UserMessage" else "assistant"
-                text = extract_text_blocks(item.get("content"), ("text", "Text"))
-                cleaned, filtered = sanitize_turn_text(role, text)
-                if cleaned:
-                    idx = safe_id(item.get("id")) or f"line-{number}"
-                    native[idx] = (idx, role, cleaned, obj.get("timestamp"), number, filtered)
-            elif own and tag == "event_msg" and p.get("type") in ("user_message", "agent_message"):
-                role = "user" if p["type"] == "user_message" else "assistant"
-                text = p.get("message")
-                if isinstance(text, str):
-                    cleaned, filtered = sanitize_turn_text(role, text)
-                    if cleaned:
-                        idx = safe_id(p.get("id")) or f"line-{number}"
-                        legacy.append((idx, role, cleaned, obj.get("timestamp"), number, filtered))
-            elif own and tag == "response_item" and p.get("type") == "message":
-                role = p.get("role")
-                if role not in ("assistant", "user") or p.get("recipient") not in (None, "all"):
-                    continue
-                text = extract_text_blocks(
-                    p.get("content"), ("output_text",) if role == "assistant" else ("input_text",)
+
+def _normalize_codex_turn_hash(text: str) -> str:
+    normalized = " ".join(text.split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+
+
+def _codex_turn_id(
+    explicit_id: Any,
+    *,
+    role: str,
+    ts_ms: int | None,
+    text_hash: str,
+) -> str:
+    """Return explicit message ID when present, else a line-number-independent deterministic ID."""
+    sid = safe_id(explicit_id)
+    if sid:
+        return sid
+    role_tag = "u" if role == "user" else "a"
+    ts_part = str(ts_ms) if ts_ms is not None else "notime"
+    return f"turn-{role_tag}-{ts_part}-{text_hash}"
+
+
+def parse_codex_file(
+    path: Path,
+    *,
+    project: str | None = None,
+    byte_offset: int = 0,
+    state: dict[str, Any] | None = None,
+    state_out: dict[str, Any] | None = None,
+) -> list[RawEventIn]:
+    """Parse a Codex rollout file (full or incremental byte-offset tail) with wire & same-session dedup."""
+    is_compressed = path.suffix in {".zst", ".zstd"}
+    resume_state = dict(state or {}) if (not is_compressed and byte_offset > 0 and state) else {}
+
+    found = _CODEX_UUID_RE.search(path.name)
+    session: str | None = safe_id(resume_state.get("session_id")) or (found.group(1) if found else None)
+    origin = str(resume_state.get("origin") or "unknown")
+    cwd: str | None = resume_state.get("cwd") if isinstance(resume_state.get("cwd"), str) else None
+    model: str | None = resume_state.get("model") if isinstance(resume_state.get("model"), str) else None
+    parent_session_id: str | None = safe_id(resume_state.get("parent_session_id"))
+    is_subagent = bool(resume_state.get("is_subagent"))
+    own = bool(resume_state.get("own"))
+    base_turn_index = int(resume_state.get("turn_index") or 0)
+    line_no = int(resume_state.get("line_no") or 0)
+    wire_modes: dict[str, str] = {
+        str(k): str(v)
+        for k, v in (resume_state.get("wire_modes") or {}).items()
+        if str(k) in ("user", "assistant") and str(v) in ("native", "legacy", "messages")
+    }
+    seen_turns: dict[str, int] = {
+        str(k): int(v)
+        for k, v in (resume_state.get("seen_turns") or {}).items()
+        if isinstance(v, (int, float))
+    }
+
+    native: dict[str, tuple[str, str, str, int | None, int, bool, str]] = {}
+    legacy: list[tuple[str, str, str, int | None, int, bool, str]] = []
+    messages: list[tuple[str, str, str, int | None, int, bool, str]] = []
+
+    def _consume_line(raw_line: bytes, number: int) -> None:
+        nonlocal session, origin, cwd, model, parent_session_id, is_subagent, own
+        if not raw_line.strip():
+            return
+        try:
+            obj = json.loads(raw_line)
+        except (ValueError, UnicodeError):
+            return
+        if not isinstance(obj, dict):
+            return
+        tag, p = obj.get("type"), obj.get("payload")
+        if not isinstance(p, dict):
+            return
+        if tag == "session_meta":
+            ids = (p.get("id"), p.get("session_id"))
+            session = session or next((i for i in ids if isinstance(i, str) and i), None)
+            own = bool(session and session in ids)
+            if own:
+                if isinstance(p.get("cwd"), str):
+                    cwd = p["cwd"]
+                if isinstance(p.get("model"), str) and p["model"].strip():
+                    model = p["model"].strip()
+                category, src = p.get("thread_source"), p.get("source")
+                subagent_meta = src.get("subagent") if isinstance(src, dict) else None
+                thread_spawn = (
+                    subagent_meta.get("thread_spawn")
+                    if isinstance(subagent_meta, dict)
+                    else None
                 )
+                parent_tid = safe_id(
+                    p.get("parent_thread_id")
+                    or (thread_spawn.get("parent_thread_id") if isinstance(thread_spawn, dict) else None)
+                    or (subagent_meta.get("parent_thread_id") if isinstance(subagent_meta, dict) else None)
+                )
+                if parent_tid:
+                    parent_session_id = parent_tid
+                if (
+                    parent_tid
+                    or p.get("agent_path")
+                    or category == "subagent"
+                    or (isinstance(src, dict) and "subagent" in src)
+                ):
+                    origin = "subagent"
+                    is_subagent = True
+                elif category == "automation" or src == "exec":
+                    origin = "automation"
+                elif category == "user" or src in ("vscode", "cli", "desktop"):
+                    origin = "user"
+            return
+        if tag == "turn_context":
+            if isinstance(p.get("model"), str) and p["model"].strip():
+                model = p["model"].strip()
+            if not cwd and isinstance(p.get("cwd"), str) and p["cwd"].strip():
+                cwd = p["cwd"].strip()
+            return
+
+        item = p.get("item") or {}
+        if (
+            tag == "event_msg"
+            and p.get("type") == "item_completed"
+            and item.get("type") in ("UserMessage", "AgentMessage")
+        ):
+            if (p.get("thread_id") and session != p["thread_id"]) or (
+                not p.get("thread_id") and not own
+            ):
+                return
+            role = "user" if item["type"] == "UserMessage" else "assistant"
+            text = extract_text_blocks(item.get("content"), ("text", "Text"))
+            cleaned, filtered = sanitize_turn_text(role, text)
+            if cleaned:
+                ts_ms = parse_timestamp_ms(obj.get("timestamp"))
+                text_hash = _normalize_codex_turn_hash(cleaned)
+                idx = _codex_turn_id(item.get("id"), role=role, ts_ms=ts_ms, text_hash=text_hash)
+                native[idx] = (idx, role, cleaned, ts_ms, number, filtered, text_hash)
+        elif own and tag == "event_msg" and p.get("type") in ("user_message", "agent_message"):
+            role = "user" if p["type"] == "user_message" else "assistant"
+            text = p.get("message")
+            if isinstance(text, str):
                 cleaned, filtered = sanitize_turn_text(role, text)
                 if cleaned:
-                    idx = safe_id(p.get("id")) or f"line-{number}"
-                    messages.append((idx, role, cleaned, obj.get("timestamp"), number, filtered))
+                    ts_ms = parse_timestamp_ms(obj.get("timestamp"))
+                    text_hash = _normalize_codex_turn_hash(cleaned)
+                    idx = _codex_turn_id(p.get("id"), role=role, ts_ms=ts_ms, text_hash=text_hash)
+                    legacy.append((idx, role, cleaned, ts_ms, number, filtered, text_hash))
+        elif own and tag == "response_item" and p.get("type") == "message":
+            role = p.get("role")
+            if role not in ("assistant", "user") or p.get("recipient") not in (None, "all"):
+                return
+            text = extract_text_blocks(
+                p.get("content"), ("output_text",) if role == "assistant" else ("input_text",)
+            )
+            cleaned, filtered = sanitize_turn_text(role, text)
+            if cleaned:
+                ts_ms = parse_timestamp_ms(obj.get("timestamp"))
+                text_hash = _normalize_codex_turn_hash(cleaned)
+                idx = _codex_turn_id(p.get("id"), role=role, ts_ms=ts_ms, text_hash=text_hash)
+                messages.append((idx, role, cleaned, ts_ms, number, filtered, text_hash))
 
-    if not session:
-        return []
+    cursor_offset = 0
+    if is_compressed:
+        line_no = 0
+        with open_maybe_zstd(path) as stream:
+            for number, raw_line in enumerate(stream, 1):
+                line_no = number
+                _consume_line(raw_line, number)
+        cursor_offset = path.stat().st_size
+    else:
+        start_offset = max(0, int(byte_offset)) if resume_state else 0
+        if start_offset == 0:
+            line_no = 0
+        cursor_offset = start_offset
+        with path.open("rb") as fh:
+            if start_offset > 0:
+                fh.seek(start_offset)
+            while True:
+                raw_line = fh.readline()
+                if not raw_line:
+                    break
+                # Guard against partial concurrent writes during incremental tailing
+                if state_out is not None and not raw_line.endswith(b"\n"):
+                    break
+                cursor_offset += len(raw_line)
+                line_no += 1
+                _consume_line(raw_line, line_no)
 
     events: list[RawEventIn] = []
-    for role in ("user", "assistant"):
-        turns = next(
-            (
-                group
-                for group in (
-                    [v for v in native.values() if v[1] == role],
-                    [v for v in legacy if v[1] == role],
-                    [v for v in messages if v[1] == role],
-                )
-                if group
-            ),
-            [],
-        )
-        for idx, _, text, when, line_no, filtered in turns:
-            events.append(
-                make_chat_event(
-                    provider="codex",
-                    session_id=session,
-                    message_id=idx,
-                    role=role,
-                    text=text,
-                    timestamp_ms=parse_timestamp_ms(when),
-                    project=project,
-                    cwd=cwd,
-                    origin=origin,
-                    parent_session_id=parent_session_id,
-                    is_subagent=is_subagent,
-                    reflexive_filtered=filtered,
-                    locator=f"codex://{path.name}#{idx}",
-                    order=line_no,
-                )
+    if session:
+        selected_turns: list[tuple[str, str, str, int | None, int, bool, str]] = []
+        for role in ("user", "assistant"):
+            native_turns = [v for v in native.values() if v[1] == role]
+            legacy_turns = [v for v in legacy if v[1] == role]
+            msg_turns = [v for v in messages if v[1] == role]
+            prior_mode = wire_modes.get(role)
+            if native_turns:
+                chosen = native_turns
+                wire_modes[role] = "native"
+            elif prior_mode == "native":
+                chosen = []
+            elif legacy_turns:
+                chosen = legacy_turns
+                wire_modes[role] = "legacy"
+            elif prior_mode == "legacy":
+                chosen = []
+            elif msg_turns:
+                chosen = msg_turns
+                wire_modes[role] = "messages"
+            else:
+                chosen = []
+            selected_turns.extend(chosen)
+
+        selected_turns.sort(key=lambda t: (t[3] if t[3] is not None else 0, t[4], t[0]))
+
+        for idx, role, text, ts_ms, src_line_no, filtered, text_hash in selected_turns:
+            dedup_key = f"{role}:{text_hash}"
+            prev_ts = seen_turns.get(dedup_key)
+            if prev_ts is not None and (
+                (ts_ms is None and prev_ts == -1)
+                or (ts_ms is not None and prev_ts >= 0 and abs(ts_ms - prev_ts) <= _CODEX_DEDUP_WINDOW_MS)
+            ):
+                continue
+            seen_turns.pop(dedup_key, None)
+            seen_turns[dedup_key] = ts_ms if ts_ms is not None else -1
+
+            ev = make_chat_event(
+                provider="codex",
+                session_id=session,
+                message_id=idx,
+                role=role,
+                text=text,
+                timestamp_ms=ts_ms,
+                project=project,
+                cwd=cwd,
+                origin=origin,
+                parent_session_id=parent_session_id,
+                is_subagent=is_subagent,
+                reflexive_filtered=filtered,
+                locator=f"codex://{path.name}#{idx}",
+                order=src_line_no,
+                turn_index=base_turn_index + len(events),
             )
-    events.sort(
-        key=lambda e: (e.t_start, int(e.context.get("source_order") or 0), e.provenance.source_id)
-    )
-    for turn_idx, ev in enumerate(events):
-        ev.context["turn_index"] = turn_idx
+            if model:
+                ev.context["model"] = model
+            events.append(ev)
+
+    if len(seen_turns) > _CODEX_MAX_SEEN_TURNS:
+        trim_count = len(seen_turns) - _CODEX_MAX_SEEN_TURNS
+        for old_key in list(seen_turns.keys())[:trim_count]:
+            seen_turns.pop(old_key, None)
+
+    if state_out is not None:
+        state_out.clear()
+        state_out.update(
+            {
+                "format_version": 1,
+                "next_offset": cursor_offset,
+                "session_id": session,
+                "cwd": cwd,
+                "model": model,
+                "origin": origin,
+                "parent_session_id": parent_session_id,
+                "is_subagent": is_subagent,
+                "own": own,
+                "line_no": line_no,
+                "turn_index": base_turn_index + len(events),
+                "wire_modes": wire_modes,
+                "seen_turns": seen_turns,
+            }
+        )
     return events
 
 
@@ -1596,7 +1730,12 @@ def parse_claude_web_export(data: Any, *, project: str | None = None) -> list[Ra
     return events
 
 
-def parse_gemini_export(data: Any, *, project: str | None = None) -> list[RawEventIn]:
+def parse_gemini_export(
+    data: Any,
+    *,
+    project: str | None = None,
+    cwd: str | None = None,
+) -> list[RawEventIn]:
     events: list[RawEventIn] = []
     sessions = data if isinstance(data, list) else [data]
     for sess in sessions:
@@ -1607,6 +1746,8 @@ def parse_gemini_export(data: Any, *, project: str | None = None) -> list[RawEve
             continue
         turn_idx = 0
         for idx, m in enumerate(sess.get("messages") or []):
+            if not isinstance(m, dict):
+                continue
             role = {"user": "user", "gemini": "assistant", "model": "assistant"}.get(m.get("type") or m.get("role"))
             text = extract_text_blocks(m.get("content"), ("", "text"))
             if not role:
@@ -1614,24 +1755,58 @@ def parse_gemini_export(data: Any, *, project: str | None = None) -> list[RawEve
             cleaned, filtered = sanitize_turn_text(role, text)
             if cleaned:
                 mid = safe_id(m.get("id")) or f"msg-{idx}"
-                events.append(
-                    make_chat_event(
-                        provider="gemini",
-                        session_id=sid,
-                        message_id=mid,
-                        role=role,
-                        text=cleaned,
-                        timestamp_ms=parse_timestamp_ms(m.get("timestamp")),
-                        project=project,
-                        origin="user",
-                        reflexive_filtered=filtered,
-                        locator=f"gemini://{sid}#{mid}",
-                        order=idx,
-                        turn_index=turn_idx,
-                    )
+                ev = make_chat_event(
+                    provider="gemini",
+                    session_id=sid,
+                    message_id=mid,
+                    role=role,
+                    text=cleaned,
+                    timestamp_ms=parse_timestamp_ms(m.get("timestamp")),
+                    project=project,
+                    cwd=cwd,
+                    origin="user",
+                    reflexive_filtered=filtered,
+                    locator=f"gemini://{sid}#{mid}",
+                    order=idx,
+                    turn_index=turn_idx,
                 )
+                model_name = m.get("model")
+                if isinstance(model_name, str) and model_name.strip():
+                    ev.context["model"] = model_name.strip()
+                events.append(ev)
                 turn_idx += 1
     return events
+
+
+def parse_gemini_session_file(
+    path: Path,
+    *,
+    cwd: str | None = None,
+    project: str | None = None,
+    seen_source_ids: set[str] | list[str] | None = None,
+) -> tuple[list[RawEventIn], list[str]]:
+    """Parse a local Gemini CLI `chats/session-*.json` file with optional `.project_root` & incremental ID filter."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    resolved_cwd = cwd
+    if not resolved_cwd:
+        proj_root_marker = path.parent.parent / ".project_root"
+        if proj_root_marker.is_file() and not proj_root_marker.is_symlink():
+            try:
+                first_line = next(
+                    (ln.strip() for ln in proj_root_marker.read_text(encoding="utf-8").splitlines() if ln.strip()),
+                    "",
+                )
+                if first_line:
+                    resolved_cwd = first_line
+            except OSError:
+                pass
+    all_events = parse_gemini_export(raw, project=project, cwd=resolved_cwd)
+    all_source_ids = [ev.provenance.source_id for ev in all_events]
+    if not seen_source_ids:
+        return all_events, all_source_ids
+    seen = set(seen_source_ids)
+    new_events = [ev for ev in all_events if ev.provenance.source_id not in seen]
+    return new_events, all_source_ids
 
 
 def parse_generic_transcript(data: dict[str, Any], *, project: str | None = None) -> list[RawEventIn]:

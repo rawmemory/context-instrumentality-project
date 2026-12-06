@@ -388,12 +388,27 @@ function renderPluginSettingsDrawer(pluginCh) {
         <input id="${fid}" data-plkey="${esc(f.key)}" data-pltype="string_list" type="text" style="width:100%;" value="${esc(txt)}" />
       </div>`;
     }
-    if (f.type === "text") {
-      const txt = Array.isArray(curVal) ? curVal.join("\n") : String(curVal || "");
+    if (f.type === "select") {
+      const opts = Array.isArray(f.options) ? f.options : [];
+      const curStr = String(curVal ?? "");
+      const optsHtml = opts.map(opt => {
+        const val = (opt && typeof opt === "object") ? String(opt.value ?? "") : String(opt ?? "");
+        const lbl = (opt && typeof opt === "object") ? String(opt.label ?? opt.value ?? "") : String(opt ?? "");
+        return `<option value="${esc(val)}"${val === curStr ? " selected" : ""}>${esc(lbl)}</option>`;
+      }).join("");
       return `<div class="list-pad" style="border-top:1px solid var(--line-2);">
         <div style="font-size:12px;font-weight:600;margin-bottom:4px;">${esc(f.label)}</div>
         ${f.description ? `<div style="font-size:11px;color:var(--muted);margin-bottom:5px;">${esc(f.description)}</div>` : ""}
-        <textarea id="${fid}" data-plkey="${esc(f.key)}" data-pltype="text" rows="2" style="width:100%;">${esc(txt)}</textarea>
+        <select id="${fid}" class="pl-cfg-select" data-plkey="${esc(f.key)}" data-pltype="select">${optsHtml}</select>
+      </div>`;
+    }
+    if (f.type === "text") {
+      const isListDefault = Array.isArray(f.default);
+      const txt = Array.isArray(curVal) ? curVal.join("\n") : String(curVal ?? "");
+      return `<div class="list-pad" style="border-top:1px solid var(--line-2);">
+        <div style="font-size:12px;font-weight:600;margin-bottom:4px;">${esc(f.label)}</div>
+        ${f.description ? `<div style="font-size:11px;color:var(--muted);margin-bottom:5px;">${esc(f.description)}</div>` : ""}
+        <textarea id="${fid}" data-plkey="${esc(f.key)}" data-pltype="text"${isListDefault ? ' data-pl-array="1"' : ""} rows="2" style="width:100%;">${esc(txt)}</textarea>
       </div>`;
     }
     return `<div class="list-pad" style="border-top:1px solid var(--line-2);">
@@ -987,7 +1002,13 @@ async function savePluginDynamicConfig(pluginId) {
     } else if (typ === "string_list") {
       config[key] = String(inp.value || "").split(/[,，\n]/).map(x => x.trim()).filter(Boolean);
     } else if (typ === "text") {
-      config[key] = String(inp.value || "").split("\n").map(x => x.trim()).filter(Boolean);
+      if (inp.getAttribute("data-pl-array") === "1") {
+        config[key] = String(inp.value || "").split("\n").map(x => x.trim()).filter(Boolean);
+      } else {
+        config[key] = String(inp.value ?? "");
+      }
+    } else if (typ === "select") {
+      config[key] = String(inp.value ?? "");
     } else {
       config[key] = String(inp.value || "").trim();
     }

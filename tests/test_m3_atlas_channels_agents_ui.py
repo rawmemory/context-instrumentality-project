@@ -703,3 +703,295 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["exp0"] == "true"
     assert out["collapsedHasGrid"] is False and out["exp1"] == "false" and out["lsCollapsed"] == "1"
     assert out["reExpandedHasGrid"] is True and out["lsExpanded"] == "0"
+
+
+def test_rec190_plugin_workbench_sha256_telemetry_alerts_and_settings_jsdom(tmp_path: Path) -> None:
+    """REC-190: Verify honest SHA-256 badges & expected_sha256 POST, action error toasts, last_run, broken_plugins/registry errors, and select/text dynamic settings."""
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#plugins',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.__toasts = [];
+    win.__installPosts = [];
+    win.__configPosts = [];
+    win.__actionResp = { ok: false, status: 'auth_required', notes: ['CLI token expired'] };
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    const now = Date.now();
+    win.fetch = async (url, opts) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      const fail = (status, obj) => ({ ok: false, status, json: async () => obj });
+      if (u.startsWith('/api/plugins/install/url')) {
+        win.__installPosts.push(JSON.parse(String((opts && opts.body) || '{}')));
+        return ok({ ok: true, plugin: { id: 'uninstalled-demo', name: '演示社区连接器' } });
+      }
+      if (u.includes('/action/')) {
+        return ok(win.__actionResp);
+      }
+      if (u.includes('/config') && opts && opts.method === 'POST') {
+        win.__configPosts.push(JSON.parse(String(opts.body || '{}')));
+        return ok({ ok: true });
+      }
+      if (u.startsWith('/api/plugins/registries/catalog')) {
+        if (u.includes('bad.example')) {
+          return fail(502, { detail: 'Upstream registry unreachable' });
+        }
+        return ok({
+          name: 'Community Registry',
+          plugins: [
+            {
+              id: 'uninstalled-demo',
+              name: '未安装演示连接器',
+              version: '1.2.0',
+              author: 'Community',
+              source_namespace: 'docs.uninstalled',
+              description: '仅在目录中的连接器',
+              download_url: 'https://registry.example/uninstalled-demo.rmplugin',
+              sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            },
+            {
+              id: 'verified-demo',
+              name: '已校验连接器',
+              version: '1.0.0',
+              author: 'Community',
+              source_namespace: 'docs.verified',
+              description: 'SHA-256 完全匹配',
+              download_url: 'https://registry.example/verified-demo.rmplugin',
+              sha256: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            },
+            {
+              id: 'mismatch-demo',
+              name: '待校验连接器',
+              version: '1.1.0',
+              author: 'Community',
+              source_namespace: 'docs.mismatch',
+              description: '目录摘要与本地不一致',
+              download_url: 'https://registry.example/mismatch-demo.rmplugin',
+              sha256: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+            },
+          ],
+        });
+      }
+      if (u.startsWith('/api/plugins')) {
+        return ok({
+          plugins: [
+            {
+              id: 'verified-demo',
+              name: '已校验连接器',
+              version: '1.0.0',
+              author: 'Community',
+              source_namespace: 'docs.verified',
+              description: '本地已安装且摘要匹配',
+              enabled: true,
+              default_privacy: 'local_only',
+              sha256: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+              sha256_verified: true,
+              counts: { total: 12 },
+              actions: [{ id: 'sync', label: '立即同步' }],
+              last_run: { at_ms: now - 60000, ok: true, status: 'ok', created: 4, notes: [] },
+            },
+            {
+              id: 'mismatch-demo',
+              name: '待校验连接器',
+              version: '1.0.0',
+              author: 'Community',
+              source_namespace: 'docs.mismatch',
+              description: '存在旧摘要或失败记录',
+              enabled: true,
+              default_privacy: 'local_only',
+              sha256: 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
+              counts: { total: 0 },
+              actions: [{ id: 'sync', label: '立即同步' }],
+              last_run: { at_ms: now - 120000, ok: false, status: 'auth_required', created: 0, notes: ['需要先完成账号授权'] },
+            },
+          ],
+          broken_plugins: [
+            { id: 'corrupt-plug', error: 'Invalid manifest JSON syntax' },
+          ],
+          registries: [
+            { name: 'Main Catalog', url: 'https://registry.example/registry.json' },
+            { name: 'Broken Mirror', url: 'https://bad.example/registry.json' },
+          ],
+        });
+      }
+      if (u.startsWith('/api/channels/status')) {
+        return ok({
+          channels: [
+            {
+              source: 'docs.verified',
+              plugin_id: 'verified-demo',
+              product_name: '已校验连接器',
+              label: '已校验连接器',
+              is_plugin: true,
+              counts: { total: 12 },
+              settings_schema: [
+                {
+                  key: 'privacy_mode',
+                  type: 'select',
+                  label: '同步隐私边界',
+                  default: 'local_only',
+                  options: [
+                    { value: 'local_only', label: '仅本机' },
+                    { value: 'shareable', label: 'Agent 可见' },
+                  ],
+                },
+                {
+                  key: 'note_template',
+                  type: 'text',
+                  label: '正文模板',
+                  default: 'line1\nline2',
+                },
+                {
+                  key: 'legacy_lines',
+                  type: 'text',
+                  label: '多行目录列表',
+                  default: ['dir-a', 'dir-b'],
+                },
+              ],
+              config: { privacy_mode: 'local_only', note_template: 'line1\nline2', legacy_lines: ['dir-a', 'dir-b'] },
+            },
+          ],
+          im_sessions: [],
+          doctors: {},
+        });
+      }
+      if (u.startsWith('/api/agents/status')) return ok({ clients: [], connected_count: 0, installed_count: 0 });
+      if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
+      if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
+      if (u.startsWith('/api/vault/status')) return ok({ initialized: true, unlocked: false, pending_requests: [], pending_requests_count: 0 });
+      if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
+      if (u.startsWith('/api/v1/feed/memory-diffs')) return ok({ batches: [] });
+      if (u.startsWith('/api/v1/dream/config')) return ok({ config: { enabled: true }, scheduler: {}, runners: {} });
+      if (u.startsWith('/api/v1/dream/runs')) return ok({ runs: [] });
+      return ok({});
+    };
+  },
+});
+
+async function run() {
+  const w = dom.window;
+  const doc = w.document;
+  await new Promise((r) => setTimeout(r, 260));
+  const origShowToast = w.showToast;
+  w.showToast = (msg) => {
+    w.__toasts.push(String(msg || ''));
+    if (typeof origShowToast === 'function') origShowToast(msg);
+  };
+
+  const plTab = doc.getElementById('tab-plugins');
+  const marketText = plTab.textContent || '';
+  const hasBrokenBanner = marketText.includes('corrupt-plug') && marketText.includes('Invalid manifest JSON syntax');
+  const hasRegistryErrBanner = marketText.includes('Upstream registry unreachable');
+  const cardHasLastRunOk = marketText.includes('正常（+4）');
+  const cardHasLastRunWarn = marketText.includes('需登录授权') && marketText.includes('需要先完成账号授权');
+
+  // 1. Uninstalled catalog entry: honest neutral badge + expected_sha256 POST
+  plTab.querySelector('[data-pl-action="select-detail"][data-plugin-id="uninstalled-demo"]')?.click();
+  const uninstalledDetailText = plTab.textContent || '';
+  plTab.querySelector('[data-pl-action="install-plugin-url"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+
+  // 2. Installed verified plugin: shows ✓ SHA-256 已校验
+  plTab.querySelector('[data-pl-action="close-detail"]')?.click();
+  plTab.querySelector('[data-pl-action="select-detail"][data-plugin-id="verified-demo"]')?.click();
+  const verifiedDetailText = plTab.textContent || '';
+
+  // 3. Installed mismatched plugin: does NOT show ✓ SHA-256 已校验, shows last_run warning strip
+  plTab.querySelector('[data-pl-action="close-detail"]')?.click();
+  plTab.querySelector('[data-pl-action="select-detail"][data-plugin-id="mismatch-demo"]')?.click();
+  const mismatchDetailText = plTab.textContent || '';
+
+  // 4. runPluginAction honest feedback (non-ok -> surfaces status & notes, never "执行完成"; ok -> created count)
+  w.__toasts = [];
+  w.__actionResp = { ok: false, status: 'auth_required', notes: ['CLI token expired'] };
+  await w.runPluginAction('verified-demo', 'sync', '立即同步');
+  const failedToasts = [...w.__toasts];
+
+  w.__toasts = [];
+  w.__actionResp = { ok: true, status: 'ok', ingest: { created: 3 }, notes: [] };
+  await w.runPluginAction('verified-demo', 'sync', '立即同步');
+  const okToasts = [...w.__toasts];
+
+  // 5. Dynamic settings drawer in channels.js: <select> rendering + scalar text vs legacy array text
+  const chData = w.eval('STATE.channels.channels[0]');
+  const chTab = doc.getElementById('tab-channels');
+  chTab.innerHTML = w.renderPluginSettingsDrawer(chData);
+  const selEl = chTab.querySelector('select.pl-cfg-select[data-plkey="privacy_mode"][data-pltype="select"]');
+  const selOpts = selEl ? Array.from(selEl.options).map((o) => ({ value: o.value, label: o.textContent, selected: o.selected })) : [];
+  const scalarTa = chTab.querySelector('textarea[data-plkey="note_template"]');
+  const arrayTa = chTab.querySelector('textarea[data-plkey="legacy_lines"]');
+  if (selEl) selEl.value = 'shareable';
+  if (scalarTa) scalarTa.value = 'alpha\nbeta';
+  if (arrayTa) arrayTa.value = 'x\ny\n';
+  await w.savePluginDynamicConfig('verified-demo');
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    hasBrokenBanner,
+    hasRegistryErrBanner,
+    cardHasLastRunOk,
+    cardHasLastRunWarn,
+    uninstalledHasDigestTag: uninstalledDetailText.includes('含 SHA-256 摘要'),
+    uninstalledFalselyVerified: uninstalledDetailText.includes('SHA-256 校验通过') || uninstalledDetailText.includes('SHA-256 已校验'),
+    installPosts: w.__installPosts,
+    verifiedHasVerifiedTag: verifiedDetailText.includes('✓ SHA-256 已校验'),
+    mismatchFalselyVerified: mismatchDetailText.includes('SHA-256 已校验') || mismatchDetailText.includes('SHA-256 校验通过'),
+    mismatchHasWarnStrip: Boolean(plTab.querySelector('.pl-warn-strip')),
+    failedToasts,
+    okToasts,
+    selOpts,
+    scalarHasArrayAttr: Boolean(scalarTa && scalarTa.getAttribute('data-pl-array') === '1'),
+    arrayHasArrayAttr: Boolean(arrayTa && arrayTa.getAttribute('data-pl-array') === '1'),
+    configPosts: w.__configPosts,
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+    out = _run_jsdom_script(tmp_path, "rec190_plugin_ui", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert out["hasBrokenBanner"] is True
+    assert out["hasRegistryErrBanner"] is True
+    assert out["cardHasLastRunOk"] is True
+    assert out["cardHasLastRunWarn"] is True
+    assert out["uninstalledHasDigestTag"] is True
+    assert out["uninstalledFalselyVerified"] is False
+    assert out["installPosts"] == [
+        {
+            "url": "https://registry.example/uninstalled-demo.rmplugin",
+            "expected_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        }
+    ]
+    assert out["verifiedHasVerifiedTag"] is True
+    assert out["mismatchFalselyVerified"] is False
+    assert out["mismatchHasWarnStrip"] is True
+    assert any("需登录授权" in t and "CLI token expired" in t for t in out["failedToasts"])
+    assert not any("执行完成" in t for t in out["failedToasts"])
+    assert any("新增 3 条" in t for t in out["okToasts"])
+    assert out["selOpts"] == [
+        {"value": "local_only", "label": "仅本机", "selected": True},
+        {"value": "shareable", "label": "Agent 可见", "selected": False},
+    ]
+    assert out["scalarHasArrayAttr"] is False
+    assert out["arrayHasArrayAttr"] is True
+    assert out["configPosts"] == [
+        {
+            "config": {
+                "privacy_mode": "shareable",
+                "note_template": "alpha\nbeta",
+                "legacy_lines": ["x", "y"],
+            }
+        }
+    ]
