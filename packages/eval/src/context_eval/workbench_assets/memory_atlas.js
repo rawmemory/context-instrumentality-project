@@ -13,6 +13,8 @@ const ATLAS_KIND_CATALOG = [
 ];
 
 const ATLAS_KIND_MAP = Object.fromEntries(ATLAS_KIND_CATALOG.map((k) => [k.key, k]));
+const MA_GROUP_BATCH_SIZE = 50;
+const MA_WINDOWING_TOTAL_THRESHOLD = 200;
 
 function _maStateInit() {
   if (!STATE.maGroupBy) STATE.maGroupBy = "project";
@@ -23,6 +25,8 @@ function _maStateInit() {
   if (typeof STATE.maQuery !== "string") STATE.maQuery = "";
   if (typeof STATE.maProfileCollapsed !== "boolean") STATE.maProfileCollapsed = false;
   if (!STATE.maCollapsedGroups || typeof STATE.maCollapsedGroups !== "object") STATE.maCollapsedGroups = {};
+  if (!STATE.maGroupVisibleLimits || typeof STATE.maGroupVisibleLimits !== "object") STATE.maGroupVisibleLimits = {};
+  if (typeof STATE.maLoadingMore !== "boolean") STATE.maLoadingMore = false;
   if (!STATE.maProvenanceCache || typeof STATE.maProvenanceCache !== "object") STATE.maProvenanceCache = {};
   if (!STATE.maExpandedWindows || typeof STATE.maExpandedWindows !== "object") STATE.maExpandedWindows = {};
   if (!STATE.maFullTextCache || typeof STATE.maFullTextCache !== "object") STATE.maFullTextCache = {};
@@ -227,6 +231,7 @@ let _maGraphMountKey = "";
 let _maGraphSavedTransform = null;
 let _maPendingFocusHashId = null;
 let _maInitialFocusConsumed = false;
+let _maSkipNextLibraryFocusRefresh = null;
 
 function _maInferKindFromId(id) {
   const s = String(id || "");
@@ -462,6 +467,52 @@ function _maMountGraphCanvas() {
   }
 }
 
+function navigateToMemoryFocus(focusId, nodeKind, label) {
+  _maStateInit();
+  const fid = String(focusId || "").trim();
+  if (!fid) return;
+  const kind = String(nodeKind || _maInferKindFromId(fid));
+  const title = String(label || fid);
+
+  _maPendingFocusHashId = null;
+  STATE.maViewMode = "graph";
+  STATE.maGraphMode = "ego";
+  STATE.maGraphFocusId = fid;
+  STATE.maShowCompose = false;
+  STATE.maEditingId = null;
+  STATE.maGraphData = null;
+  STATE.maGraphError = "";
+  _maGraphSavedTransform = null;
+  _maGraphMountKey = "";
+
+  const entry = { id: fid, kind, label: title };
+  const existingIdx = STATE.maGraphBreadcrumbs.findIndex((b) => b.id === entry.id);
+  if (existingIdx >= 0) {
+    STATE.maGraphBreadcrumbs = STATE.maGraphBreadcrumbs.slice(0, existingIdx + 1);
+    if (label) STATE.maGraphBreadcrumbs[existingIdx].label = title;
+  } else {
+    STATE.maGraphBreadcrumbs = [...STATE.maGraphBreadcrumbs, entry].slice(-8);
+  }
+
+  _maSyncSelectionForGraphNode({ id: fid, node_kind: kind, label: title }, { silentRender: true });
+
+  if (STATE.tab !== "memory" && typeof switchTab === "function") {
+    _maSkipNextLibraryFocusRefresh = fid;
+    switchTab("memory");
+  } else if (!STATE.memAtlas && !STATE.maLoading) {
+    _maSkipNextLibraryFocusRefresh = fid;
+    loadMemoryLibrary();
+  }
+
+  _maSyncFocusHash();
+  renderMemory();
+  loadMemoryGraph();
+}
+
+if (typeof window !== "undefined") {
+  window.navigateToMemoryFocus = navigateToMemoryFocus;
+}
+
 if (typeof window !== "undefined" && !window.__rmAtlasFocusHashBound) {
   window.__rmAtlasFocusHashBound = true;
   window.addEventListener("hashchange", (ev) => {
@@ -478,6 +529,106 @@ if (typeof window !== "undefined" && !window.__rmAtlasFocusHashBound) {
   }, true);
 }
 
+function _maBuildAtlasQueryParams(opts) {
+  const params = new URLSearchParams({
+    privacy: STATE.maPrivacy || "all",
+    limit: String((opts && opts.limit) || 500),
+  });
+  if (opts && opts.offset != null && Number(opts.offset) > 0) {
+    params.set("offset", String(Number(opts.offset)));
+  }
+  if (STATE.maRedactPreview) params.set("redact_preview", "true");
+  if (STATE.maIncludeInactive) params.set("include_inactive", "true");
+  if (STATE.project) params.set("project", STATE.project);
+  if (STATE.maQuery && STATE.maQuery.trim()) params.set("q", STATE.maQuery.trim());
+  return params;
+}
+
+function _maMergeAtlasPage(prevAtlas, nextPage) {
+  if (!prevAtlas || typeof prevAtlas !== "object") return nextPage;
+  const dedupeById = (baseList, addList) => {
+    const seen = new Set();
+    const out = [];
+    (baseList || []).forEach((x) => {
+      if (x && x.id && !seen.has(String(x.id))) {
+        seen.add(String(x.id));
+        out.push(x);
+      }
+    });
+    (addList || []).forEach((x) => {
+      if (x && x.id && !seen.has(String(x.id))) {
+        seen.add(String(x.id));
+        out.push(x);
+      }
+    });
+    return out;
+  };
+  const mergedMems = dedupeById(prevAtlas.memories, nextPage.memories);
+  const mergedDecs = dedupeById(prevAtlas.decisions, nextPage.decisions);
+  const mergedProj = (!Array.isArray(prevAtlas.project_profiles) && !Array.isArray(nextPage.project_profiles))
+    ? { ...(prevAtlas.project_profiles || {}), ...(nextPage.project_profiles || {}) }
+    : (nextPage.project_profiles || prevAtlas.project_profiles);
+  return {
+    ...prevAtlas,
+    ...nextPage,
+    user_profile: nextPage.user_profile || prevAtlas.user_profile,
+    project_profiles: mergedProj,
+    source_labels: { ...(prevAtlas.source_labels || {}), ...(nextPage.source_labels || {}) },
+    evidence_index: (prevAtlas.evidence_index || nextPage.evidence_index)
+      ? { ...(prevAtlas.evidence_index || {}), ...(nextPage.evidence_index || {}) }
+      : undefined,
+    episodes_index: (prevAtlas.episodes_index || nextPage.episodes_index)
+      ? { ...(prevAtlas.episodes_index || {}), ...(nextPage.episodes_index || {}) }
+      : undefined,
+    memories: mergedMems,
+    decisions: mergedDecs,
+    summary: {
+      ...(prevAtlas.summary || {}),
+      ...(nextPage.summary || {}),
+      total_memories: mergedMems.length,
+      total_decisions: mergedDecs.length,
+      total_artifacts: mergedMems.length + mergedDecs.length,
+    },
+    pagination: nextPage.pagination || prevAtlas.pagination || null,
+  };
+}
+
+async function loadMoreMemoryAtlas() {
+  _maStateInit();
+  const atlas = STATE.memAtlas;
+  if (!atlas || STATE.maLoadingMore || STATE.maLoading) return;
+  const pag = atlas.pagination || null;
+  if (!pag || !pag.has_more) return;
+
+  const seq = _maAtlasReqSeq;
+  const loadedCount = (Array.isArray(atlas.memories) ? atlas.memories.length : 0)
+    + (Array.isArray(atlas.decisions) ? atlas.decisions.length : 0);
+  const pageLimit = Math.max(1, Number(pag.limit || 100));
+  const nextOffset = (pag.offset != null && pag.limit != null)
+    ? (Number(pag.offset) + Number(pag.limit))
+    : loadedCount;
+
+  STATE.maLoadingMore = true;
+  renderMemory();
+  try {
+    const params = _maBuildAtlasQueryParams({ limit: pageLimit, offset: nextOffset });
+    const res = await fetch("/api/memory/atlas?" + params.toString());
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const pageData = await res.json();
+    if (seq !== _maAtlasReqSeq) return;
+    STATE.memAtlas = _maMergeAtlasPage(STATE.memAtlas, pageData);
+    STATE.memLibrary = STATE.memAtlas;
+  } catch (err) {
+    console.error("loadMoreMemoryAtlas failed:", err);
+    if (typeof showToast === "function") showToast("加载更多记忆失败");
+  } finally {
+    if (seq === _maAtlasReqSeq) {
+      STATE.maLoadingMore = false;
+      if (STATE.tab === "memory") renderMemory();
+    }
+  }
+}
+
 async function loadMemoryLibrary(opts) {
   _maStateInit();
   if (!_maInitialFocusConsumed && typeof location !== "undefined") {
@@ -489,18 +640,12 @@ async function loadMemoryLibrary(opts) {
   }
   const seq = ++_maAtlasReqSeq;
   const silent = Boolean(opts && opts.silent);
+  STATE.maLoadingMore = false;
+  STATE.maGroupVisibleLimits = {};
   if (!silent) STATE.maLoading = true;
   if (STATE.tab === "memory" && !STATE.memAtlas) renderMemory();
   try {
-    const params = new URLSearchParams({
-      privacy: STATE.maPrivacy || "all",
-      limit: "500",
-    });
-    if (STATE.maRedactPreview) params.set("redact_preview", "true");
-    if (STATE.maIncludeInactive) params.set("include_inactive", "true");
-    if (STATE.project) params.set("project", STATE.project);
-    if (STATE.maQuery && STATE.maQuery.trim()) params.set("q", STATE.maQuery.trim());
-
+    const params = _maBuildAtlasQueryParams({ limit: 500 });
     const res = await fetch("/api/memory/atlas?" + params.toString());
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
@@ -508,6 +653,9 @@ async function loadMemoryLibrary(opts) {
     STATE.memAtlas = data;
     STATE.memLibrary = data;
     STATE.maLoading = false;
+
+    const skipFocusId = _maSkipNextLibraryFocusRefresh;
+    _maSkipNextLibraryFocusRefresh = null;
 
     if (STATE.tab === "memory" && _maPendingFocusHashId) {
       const fid = _maPendingFocusHashId;
@@ -541,14 +689,17 @@ async function loadMemoryLibrary(opts) {
 
     if (STATE.tab === "memory") {
       renderMemory();
-      if (STATE.maViewMode === "graph") {
+      const skipDupFocus = Boolean(skipFocusId && STATE.maGraphFocusId === skipFocusId);
+      if (STATE.maViewMode === "graph" && !skipDupFocus) {
         loadMemoryGraph({ silent: Boolean(STATE.maGraphData) });
       }
-      if (STATE.maReverseRawId) {
-        loadMemoryProvenance("raw", STATE.maReverseRawId);
-      } else if (!STATE.maSelectedEpisodeNode && STATE.maSelectedKey && !STATE.maShowCompose) {
-        const [selKind, selId] = STATE.maSelectedKey.split(":");
-        if (selKind && selId) loadMemoryProvenance(selKind, selId);
+      if (!skipDupFocus) {
+        if (STATE.maReverseRawId) {
+          loadMemoryProvenance("raw", STATE.maReverseRawId);
+        } else if (!STATE.maSelectedEpisodeNode && STATE.maSelectedKey && !STATE.maShowCompose) {
+          const [selKind, selId] = STATE.maSelectedKey.split(":");
+          if (selKind && selId) loadMemoryProvenance(selKind, selId);
+        }
       }
     }
     if (typeof scheduleSidebarRender === "function") scheduleSidebarRender();
@@ -949,7 +1100,32 @@ function _maRenderLeaf(it, isSelected) {
   `;
 }
 
-function _maRenderTree(groups, selectedKey) {
+function _maRenderBatchedLeafList(bucketId, items, selectedKey, totalFilteredCount) {
+  const list = Array.isArray(items) ? items : [];
+  const shouldWindow = totalFilteredCount > MA_WINDOWING_TOTAL_THRESHOLD || list.length > MA_GROUP_BATCH_SIZE;
+  const visibleLimit = shouldWindow
+    ? Math.max(MA_GROUP_BATCH_SIZE, Number((STATE.maGroupVisibleLimits || {})[bucketId] || MA_GROUP_BATCH_SIZE))
+    : list.length;
+  const slice = list.length > visibleLimit ? list.slice(0, visibleLimit) : list;
+  const remaining = Math.max(0, list.length - slice.length);
+
+  return `
+    <div class="ma-leaf-list">
+      ${slice.map((it) => _maRenderLeaf(it, !STATE.maShowCompose && !STATE.maReverseRawId && it.key === selectedKey)).join("")}
+      ${remaining > 0 ? `
+        <button
+          type="button"
+          class="ma-show-more-btn"
+          data-ma-action="show-more-group"
+          data-bucket-id="${esc(bucketId)}"
+          data-total="${list.length}"
+        >显示更多 (剩余 ${fmtNum(remaining)} 条)</button>
+      ` : ""}
+    </div>
+  `;
+}
+
+function _maRenderTree(groups, selectedKey, totalFilteredCount) {
   if (!groups.length) {
     return `
       <div class="ma-empty-tree">
@@ -958,6 +1134,7 @@ function _maRenderTree(groups, selectedKey) {
       </div>
     `;
   }
+  const totalCnt = Number(totalFilteredCount || 0);
 
   return `
     <div class="ma-tree" role="tree" aria-label="记忆全景目录树">
@@ -986,11 +1163,11 @@ function _maRenderTree(groups, selectedKey) {
                         <span class="ma-subhead-title">${esc(sub.title)}</span>
                         <span class="ma-branch-cnt">${sub.items.length}</span>
                       </button>
-                      ${subCollapsed ? "" : `<div class="ma-leaf-list">${sub.items.map((it) => _maRenderLeaf(it, !STATE.maShowCompose && !STATE.maReverseRawId && it.key === selectedKey)).join("")}</div>`}
+                      ${subCollapsed ? "" : _maRenderBatchedLeafList(sub.id, sub.items, selectedKey, totalCnt)}
                     </div>
                   `;
                 }).join("")
-              : `<div class="ma-leaf-list">${grp.items.map((it) => _maRenderLeaf(it, !STATE.maShowCompose && !STATE.maReverseRawId && it.key === selectedKey)).join("")}</div>`);
+              : _maRenderBatchedLeafList(grp.id, grp.items, selectedKey, totalCnt));
 
         return `
           <div class="ma-branch" role="treeitem" aria-expanded="${!isCollapsed}">
@@ -1865,7 +2042,17 @@ function renderMemory() {
       <div class="ma-body ${STATE.maViewMode === "graph" ? "is-graph" : ""}">
         ${STATE.maViewMode === "graph"
           ? _maRenderGraphPane()
-          : `<div class="ma-tree-col"><div class="ma-tree-scroll">${_maRenderTree(groups, STATE.maSelectedKey)}</div></div>`}
+          : `<div class="ma-tree-col"><div class="ma-tree-scroll">
+               ${_maRenderTree(groups, STATE.maSelectedKey, filtered.length)}
+               ${atlas.pagination && atlas.pagination.has_more ? `
+                 <div class="ma-load-more-bar">
+                   <span class="ma-load-more-meta">已加载 ${fmtNum(allItems.length)} / ${fmtNum(atlas.pagination.total || allItems.length)} 条记忆与决策</span>
+                   <button type="button" class="pill sm outline" data-ma-action="load-more-atlas" ${STATE.maLoadingMore ? "disabled" : ""}>
+                     ${STATE.maLoadingMore ? "加载中…" : "加载更多记忆"}
+                   </button>
+                 </div>
+               ` : ""}
+             </div></div>`}
         <div class="detail-col ma-detail-col">${rightHtml}</div>
       </div>
     </div>
@@ -2199,7 +2386,20 @@ function _maBindEvents(host) {
     } else if (act === "set-groupby") {
       STATE.maGroupBy = btn.dataset.value || "project";
       STATE.maCollapsedGroups = {};
+      STATE.maGroupVisibleLimits = {};
       renderMemory();
+    } else if (act === "show-more-group") {
+      const bid = btn.dataset.bucketId || "";
+      if (bid) {
+        const curLim = Number((STATE.maGroupVisibleLimits || {})[bid] || MA_GROUP_BATCH_SIZE);
+        STATE.maGroupVisibleLimits = {
+          ...(STATE.maGroupVisibleLimits || {}),
+          [bid]: curLim + MA_GROUP_BATCH_SIZE,
+        };
+        renderMemory();
+      }
+    } else if (act === "load-more-atlas") {
+      loadMoreMemoryAtlas();
     } else if (act === "set-privacy") {
       STATE.maPrivacy = btn.dataset.value || "all";
       STATE.maExplicitSelection = false;
@@ -2237,6 +2437,7 @@ function _maBindEvents(host) {
       loadMemoryLibrary({ silent: true });
     } else if (act === "set-kind") {
       STATE.maKind = btn.dataset.value || "all";
+      STATE.maGroupVisibleLimits = {};
       renderMemory();
       if (STATE.maViewMode === "graph") loadMemoryGraph();
     } else if (act === "expand-all") {
@@ -2365,6 +2566,7 @@ function _maBindEvents(host) {
     if (!t) return;
     if (t.id === "maSearchInput") {
       STATE.maQuery = t.value || "";
+      STATE.maGroupVisibleLimits = {};
       renderMemory();
       clearTimeout(_maSearchTimer);
       _maSearchTimer = setTimeout(() => {
