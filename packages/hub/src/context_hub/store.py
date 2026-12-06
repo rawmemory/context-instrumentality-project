@@ -194,6 +194,7 @@ CREATE TABLE IF NOT EXISTS decisions (
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_project ON decisions(project, status, valid_at DESC);
 CREATE INDEX IF NOT EXISTS idx_decisions_privacy ON decisions(privacy_tier, status, valid_at DESC);
+CREATE INDEX IF NOT EXISTS idx_decisions_superseded ON decisions(superseded_by) WHERE superseded_by IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS decision_evidence (
     decision_id TEXT NOT NULL REFERENCES decisions(id) ON DELETE CASCADE,
@@ -528,6 +529,10 @@ class HubStore:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_raw_project_active_priv_time "
             "ON raw_events(project, privacy_tier, t_start DESC) WHERE deleted = 0"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_decisions_superseded "
+            "ON decisions(superseded_by) WHERE superseded_by IS NOT NULL"
         )
 
     @contextmanager
