@@ -43,6 +43,17 @@ _USER_REQUEST_RE = re.compile(
     r"<USER_REQUEST\b[^>]*>(.*?)</USER_REQUEST>",
     re.IGNORECASE | re.DOTALL,
 )
+_LEADING_USER_REQUEST_OPEN_RE = re.compile(
+    r"^\s*<USER_REQUEST\b[^>]*>[ \t]*\r?\n?",
+    re.IGNORECASE,
+)
+_TRAILING_USER_REQUEST_CLOSE_RE = re.compile(
+    r"\r?\n?[ \t]*</USER_REQUEST\s*>\s*$",
+    re.IGNORECASE,
+)
+_STANDALONE_USER_REQUEST_TAG_RE = re.compile(
+    r"(?mi)^[ \t]*</?USER_REQUEST\b[^>]*>[ \t]*(?:\r?\n|$)",
+)
 _SYSTEM_MESSAGE_BLOCK_RE = re.compile(
     r"(?:The following is a <SYSTEM_MESSAGE>[^\n]*(?:\n|$))?\s*<SYSTEM_MESSAGE\b[^>]*>.*?</SYSTEM_MESSAGE>",
     re.IGNORECASE | re.DOTALL,
@@ -434,8 +445,10 @@ def sanitize_turn_text(role: str, text: str) -> tuple[str, bool]:
 
     cur = _strip_blocks(cur)
 
-    # Unwrap Antigravity `<USER_REQUEST>...</USER_REQUEST>` cleanly
-    if role == "user" and "<USER_REQUEST" in cur.upper():
+    # Unwrap Antigravity `<USER_REQUEST>...</USER_REQUEST>` cleanly, and also strip
+    # orphan/unclosed `<USER_REQUEST>` or `</USER_REQUEST>` envelope tags (e.g. from
+    # truncated transcripts) without touching mid-sentence prose mentions.
+    if role == "user" and "user_request" in cur.lower():
         matches = list(_USER_REQUEST_RE.finditer(cur))
         if matches:
             outside = _USER_REQUEST_RE.sub("", cur).strip()
@@ -444,6 +457,24 @@ def sanitize_turn_text(role: str, text: str) -> tuple[str, bool]:
             if outside:
                 combined = f"{combined}\n\n{outside}" if combined else outside
             cur = _strip_blocks(combined)
+        orphan_stripped = False
+        while True:
+            next_cur, cnt = _LEADING_USER_REQUEST_OPEN_RE.subn("", cur, count=1)
+            if not cnt:
+                break
+            cur = next_cur
+            orphan_stripped = True
+        next_cur, cnt = _TRAILING_USER_REQUEST_CLOSE_RE.subn("", cur, count=1)
+        if cnt:
+            cur = next_cur
+            orphan_stripped = True
+        next_cur, cnt = _STANDALONE_USER_REQUEST_TAG_RE.subn("", cur)
+        if cnt:
+            cur = next_cur
+            orphan_stripped = True
+        if orphan_stripped:
+            filtered = True
+            cur = _strip_blocks(cur)
 
     # Unwrap structured `<send_user_message_question_reply>` JSON envelopes into readable Q&A
     if role == "user" and "<send_user_message_question_reply>" in cur.lower():
@@ -562,9 +593,12 @@ def is_human_visible_turn(role: str, text: str) -> bool:
         "<SYSTEM_MESSAGE>",
         "<ADDITIONAL_METADATA>",
         "<context_hub_memory>",
+        "<context_pack>",
+        "<memory_index>",
         "<command-name>",
         "<heartbeat>",
         "<external_codex_apps_open_page>",
+        "<in-app-browser-context>",
         "<task-notification>",
         "Automation:",
         "A background task",

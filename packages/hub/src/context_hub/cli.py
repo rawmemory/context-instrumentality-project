@@ -319,6 +319,15 @@ def main(argv: list[str] | None = None) -> int:
         "reconcile-projects",
         help="Re-normalize project names across raw_events, episodes, decisions & memories using project_aliases.json",
     )
+    repair_cmd = sub.add_parser(
+        "repair-hygiene",
+        help="Idempotently purge FTS5/graph orphans, sanitize leaked USER_REQUEST tags, and drop redundant indexes",
+    )
+    repair_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report hygiene issues without modifying SQLite state",
+    )
 
     prompt_cmd = sub.add_parser(
         "curate-prompt",
@@ -617,6 +626,19 @@ def main(argv: list[str] | None = None) -> int:
                 return 0 if res.get("ok") else 1
         finally:
             store.close()
+        return 0
+    if args.command == "repair-hygiene":
+        repair_store = HubStore(args.data_dir, read_only=bool(args.dry_run))
+        try:
+            print(
+                json.dumps(
+                    repair_store.repair_raw_hygiene(dry_run=bool(args.dry_run)),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        finally:
+            repair_store.close()
         return 0
     store = HubStore(args.data_dir)
     if args.command == "dream-status":

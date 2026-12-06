@@ -8,6 +8,7 @@ import ctypes
 import errno
 import hashlib
 import hmac
+import importlib.metadata
 import inspect
 import json
 import os
@@ -718,6 +719,19 @@ def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None)
         if owned_conn:
             active_conn.close()
     return out
+
+
+_CACHED_PACKAGE_VERSION: str | None = None
+
+
+def _resolve_package_version() -> str:
+    global _CACHED_PACKAGE_VERSION
+    if _CACHED_PACKAGE_VERSION is None:
+        try:
+            _CACHED_PACKAGE_VERSION = importlib.metadata.version("context-instrumentality")
+        except importlib.metadata.PackageNotFoundError:
+            _CACHED_PACKAGE_VERSION = "0.5.0"
+    return _CACHED_PACKAGE_VERSION
 
 
 _IM_SESSIONS_CACHE_LOCK = threading.Lock()
@@ -2510,7 +2524,7 @@ def build_channels_and_vault_router(
         host_mode = "app-owned" if os.environ.get("RAW_MEMORY_NATIVE_HOST") == "1" else "standalone"
         return {
             "status": "ok",
-            "version": "0.4.0",
+            "version": _resolve_package_version(),
             "service": "raw-memory-workbench",
             "data_dir": str(root),
             "engine_host_mode": host_mode,
@@ -3907,6 +3921,7 @@ def build_channels_and_vault_router(
                 (merge_source, src_sid),
             ).fetchall()
 
+            dedup_ids: list[str] = []
             for r in src_rows:
                 rid = str(r["id"])
                 ev = json.loads(r["event_json"] or "{}")
@@ -3919,8 +3934,7 @@ def build_channels_and_vault_router(
                 ts_list = existing_target_times.get(key) or []
                 is_near_dup = any(abs(ts - existing_ts) <= 60_000 for existing_ts in ts_list)
                 if is_near_dup and rid not in referenced_ids:
-                    conn.execute("UPDATE raw_events SET deleted = 1, updated_at = ? WHERE id = ?", (now, rid))
-                    deduped += 1
+                    dedup_ids.append(rid)
                     continue
                 existing_target_times.setdefault(key, []).append(ts)
                 ctx["session_id"] = dst_sid
@@ -3939,6 +3953,15 @@ def build_channels_and_vault_router(
                     (json.dumps(ev, ensure_ascii=False), preserved_tier, target_proj, now, rid),
                 )
                 moved += 1
+
+            deleted_dedup_ids: list[str] = []
+            if dedup_ids:
+                del_res = store._soft_delete_raw_ids_in_tx(conn, dedup_ids, now=now)
+                deduped = int(del_res["deleted"])
+                deleted_dedup_ids = list(del_res["deleted_ids"])
+
+        for rid in deleted_dedup_ids:
+            store.raw_log.record_tombstone(rid, now)
 
         aliases[src_sid] = dst_sid
         for old_n in src_names:
@@ -4296,18 +4319,9 @@ def build_channels_and_vault_router(
 
         deleted_count = 0
         if to_delete and not body.dry_run:
-            now = now_ms()
             ids = [rid for rid, _, _ in to_delete]
-            with store._tx(True) as conn:
-                for i in range(0, len(ids), 400):
-                    chunk = ids[i : i + 400]
-                    ph = ",".join("?" for _ in chunk)
-                    conn.execute(
-                        f"UPDATE raw_events SET deleted = 1, updated_at = ? WHERE id IN ({ph})",
-                        [now, *chunk],
-                    )
-                    conn.execute(f"DELETE FROM raw_fts WHERE raw_id IN ({ph})", chunk)
-                    deleted_count += len(chunk)
+            del_res = store.delete_raw_batch(ids)
+            deleted_count = int(del_res["deleted"])
             _invalidate_doctors()
 
         return {
@@ -7025,12 +7039,13 @@ def build_channels_and_vault_router(
                 ids = [str(row["id"])] if row else []
             if not ids:
                 raise HTTPException(status_code=404, detail="Feed item not found")
-            ph = ",".join("?" for _ in ids)
-            conn.execute(f"UPDATE raw_events SET deleted = 1 WHERE id IN ({ph})", ids)
-            conn.execute(f"DELETE FROM raw_fts WHERE raw_id IN ({ph})", ids)
+            del_res = store._soft_delete_raw_ids_in_tx(conn, ids, now=now)
+            deleted_ids = list(del_res["deleted_ids"])
+        for rid in deleted_ids:
+            store.raw_log.record_tombstone(rid, now)
         _invalidate_im_sessions_cache(root / "hub.sqlite3")
         _invalidate_connector_feeds_cache(root / "hub.sqlite3")
-        return {"ok": True, "deleted": len(ids), "target_id": target_id, "deleted_at_ms": now}
+        return {"ok": True, "deleted": len(deleted_ids), "target_id": target_id, "deleted_at_ms": now}
 
     # ---------------- Connect Agents Studio (1-Click MCP Setup + Handshake Test + Agent Visibility Preview) ----------------
     def _resolve_workbench_url(request: Request) -> str:

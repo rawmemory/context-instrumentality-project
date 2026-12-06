@@ -73,7 +73,7 @@ def audit_raw_data(data_dir: Path, *, probe_query: str | None = None) -> RawAudi
             ],
         )
 
-    store = HubStore(root)
+    store = HubStore(root, read_only=True)
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
@@ -99,6 +99,32 @@ def audit_raw_data(data_dir: Path, *, probe_query: str | None = None) -> RawAudi
         }
         indexed_ids = {r[0] for r in conn.execute("SELECT raw_id FROM raw_fts").fetchall()}
         unindexed_raw = len(active_ids - indexed_ids)
+        fts_orphan_rows = int(
+            conn.execute(
+                """SELECT COUNT(*) FROM raw_fts f
+                   LEFT JOIN raw_events r ON r.id = f.raw_id
+                   WHERE r.id IS NULL OR r.deleted != 0"""
+            ).fetchone()[0]
+            or 0
+        )
+        has_chunks_fts = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_chunks_fts'"
+            ).fetchone()
+            is not None
+        )
+        chunks_fts_orphan_rows = (
+            int(
+                conn.execute(
+                    """SELECT COUNT(*) FROM raw_chunks_fts f
+                       LEFT JOIN raw_events r ON r.id = f.raw_id
+                       WHERE r.id IS NULL OR r.deleted != 0"""
+                ).fetchone()[0]
+                or 0
+            )
+            if has_chunks_fts
+            else 0
+        )
         duplicate_source_keys = conn.execute(
             """SELECT COUNT(*) FROM (
                    SELECT source, connector, source_id
@@ -274,6 +300,7 @@ def audit_raw_data(data_dir: Path, *, probe_query: str | None = None) -> RawAudi
         queue_ok = (pending_total == 0) or (queue_returned > 0)
     finally:
         conn.close()
+        store.close()
 
     checks = [
         GateCheck(
@@ -293,6 +320,12 @@ def audit_raw_data(data_dir: Path, *, probe_query: str | None = None) -> RawAudi
             passed=unindexed_raw == 0 and fts_rows >= total_raw,
             value=f"unindexed={unindexed_raw}, fts_rows={fts_rows}",
             target="unindexed == 0",
+        ),
+        GateCheck(
+            name="fts5_zero_orphans",
+            passed=fts_orphan_rows == 0 and chunks_fts_orphan_rows == 0,
+            value=f"raw_fts={fts_orphan_rows}, chunks_fts={chunks_fts_orphan_rows}",
+            target="0",
         ),
         GateCheck(
             name="zero_duplicates",
@@ -361,6 +394,8 @@ def audit_raw_data(data_dir: Path, *, probe_query: str | None = None) -> RawAudi
             "by_source": by_source,
             "by_connector": by_connector,
             "fts_rows": fts_rows,
+            "fts_orphan_rows": fts_orphan_rows,
+            "chunks_fts_orphan_rows": chunks_fts_orphan_rows,
             "raw_log_files": len(raw_log_files),
             "raw_log_lines": raw_log_lines,
             "blob_refs": len(blob_refs),
