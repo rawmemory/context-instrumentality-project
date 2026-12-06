@@ -220,6 +220,21 @@ function renderAgents() {
   const relCount = (dream.stale_relative_time_memories || []).length;
   const mdLines = dream.memory_index_lines || 0;
   const mdMax = dream.memory_index_max_lines || 200;
+  const hasLastDream = Boolean(dream.last_consolidated_at_ms);
+  const newPending = dream.new_pending_episodes !== undefined
+    ? Number(dream.new_pending_episodes || 0)
+    : Number(dream.pending_episodes || 0);
+  const histPending = dream.historical_pending_episodes !== undefined
+    ? Number(dream.historical_pending_episodes || 0)
+    : Math.max(0, Number(dream.pending_episodes || 0) - newPending);
+  const hoursSinceDream = dream.hours_since_last_consolidation;
+  let lastDreamLabel = "";
+  if (hasLastDream && typeof hoursSinceDream === "number" && Number.isFinite(hoursSinceDream)) {
+    if (hoursSinceDream < 0.1) lastDreamLabel = "刚刚";
+    else if (hoursSinceDream < 1) lastDreamLabel = `${Math.max(1, Math.round(hoursSinceDream * 60))} 分钟前`;
+    else if (hoursSinceDream < 48) lastDreamLabel = `${hoursSinceDream.toFixed(1).replace(/\.0$/, "")} 小时前`;
+    else lastDreamLabel = `${Math.floor(hoursSinceDream / 24)} 天前`;
+  }
 
   const testResultHtml = hs ? `
     <div style="margin-top:12px;display:flex;flex-direction:column;gap:10px;">
@@ -302,7 +317,7 @@ function renderAgents() {
               <span class="chip ${dream.due ? "amber" : "ok"}">${dream.due ? "建议整理" : "✓ 正常"}</span>
             </div>
             <div style="font-size:11.5px;color:var(--muted);margin-top:3px;">
-              热目录 <strong>${fmtNum(mdLines)} / ${fmtNum(mdMax)}</strong> 行 · 待整理 <strong>${fmtNum(dream.pending_episodes || 0)}</strong> 条${dupCount ? ` · 重复候选 <strong>${fmtNum(dupCount)}</strong>` : ""}${relCount ? ` · 相对时间 <strong>${fmtNum(relCount)}</strong>` : ""}
+              热目录 <strong>${fmtNum(mdLines)} / ${fmtNum(mdMax)}</strong> 行 · ${hasLastDream ? "新增待整理" : "待整理"} <strong>${fmtNum(newPending)}</strong> 条${histPending ? ` · 历史未整理 <strong>${fmtNum(histPending)}</strong> 条` : ""}${lastDreamLabel ? ` · 上次整理 ${esc(lastDreamLabel)}` : ""}${dupCount ? ` · 重复候选 <strong>${fmtNum(dupCount)}</strong>` : ""}${relCount ? ` · 相对时间 <strong>${fmtNum(relCount)}</strong>` : ""}
             </div>
             ${dreamReasons.length ? `<div style="font-size:11.5px;color:var(--amber);margin-top:4px;">${dreamReasons.map(r => esc(r)).join(" · ")}</div>` : ""}
           </div>

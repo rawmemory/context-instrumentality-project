@@ -4313,9 +4313,21 @@ class HubStore:
             ep_where = "status='pending_curation'"
             if agent:
                 ep_where += " AND privacy_tier != 'local_only'"
-            pending_episodes = int(
-                conn.execute(f"SELECT COUNT(*) FROM episodes WHERE {ep_where}").fetchone()[0]
-            )
+            if last_ms_int is not None:
+                ep_row = conn.execute(
+                    f"""SELECT COUNT(*),
+                               COALESCE(SUM(CASE WHEN t_end > ? THEN 1 ELSE 0 END), 0)
+                        FROM episodes WHERE {ep_where}""",
+                    (last_ms_int,),
+                ).fetchone()
+                pending_episodes = int(ep_row[0] or 0)
+                new_pending_episodes = int(ep_row[1] or 0)
+            else:
+                pending_episodes = int(
+                    conn.execute(f"SELECT COUNT(*) FROM episodes WHERE {ep_where}").fetchone()[0]
+                )
+                new_pending_episodes = pending_episodes
+            historical_pending_episodes = max(0, pending_episodes - new_pending_episodes)
             m_cols = self._memory_columns(conn)
             mem_where = ["deleted=0", "needs_review=0"]
             mem_params: list[Any] = []
@@ -4397,10 +4409,20 @@ class HubStore:
 
         reasons: list[str] = []
         time_gate_open = hours_since is None or hours_since >= min_hours
-        if pending_episodes >= min_pending_episodes and time_gate_open:
-            reasons.append(f"{pending_episodes} 个待整理情景已达巩固阈值（≥{min_pending_episodes}）")
-        elif pending_episodes >= max(15, min_pending_episodes * 3):
-            reasons.append(f"待整理情景积压较多（{pending_episodes} 条）")
+        if new_pending_episodes >= min_pending_episodes and time_gate_open:
+            if last_ms_int is not None:
+                reasons.append(
+                    f"上次整理后新增 {new_pending_episodes} 个待整理情景，已达巩固阈值（≥{min_pending_episodes}）"
+                )
+            else:
+                reasons.append(
+                    f"{new_pending_episodes} 个待整理情景已达巩固阈值（≥{min_pending_episodes}）"
+                )
+        elif new_pending_episodes >= max(15, min_pending_episodes * 3):
+            if last_ms_int is not None:
+                reasons.append(f"上次整理后新增待整理情景较多（{new_pending_episodes} 条）")
+            else:
+                reasons.append(f"待整理情景积压较多（{new_pending_episodes} 条）")
         if len(dup_candidates) >= 3:
             reasons.append(f"检测到 {len(dup_candidates)} 组疑似重复 L3 记忆待合并")
         if len(stale_relative) >= 3:
@@ -4415,6 +4437,8 @@ class HubStore:
             "due": bool(reasons),
             "reasons": reasons,
             "pending_episodes": pending_episodes,
+            "new_pending_episodes": new_pending_episodes,
+            "historical_pending_episodes": historical_pending_episodes,
             "min_pending_episodes": min_pending_episodes,
             "min_hours": min_hours,
             "last_consolidated_at_ms": last_ms_int,

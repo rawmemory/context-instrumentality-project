@@ -226,3 +226,100 @@ def test_rec120_revert_tolerates_pre_deleted_target_and_single_pass_list_project
     assert projs["proj-alpha"]["event_count"] == 1
     assert projs["proj-beta"]["event_count"] == 1
     assert ev2  # silence unused lint
+
+
+def test_rec140_dream_status_ignores_historical_pending_backlog(tmp_path: Path) -> None:
+    store = HubStore(tmp_path)
+    base_ts = now_ms() - 72 * 3_600_000
+
+    # Seed 20 historical pending episodes (each in its own explicit session)
+    for idx in range(20):
+        t = base_ts + idx * 60_000
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="chat_turn",
+                t_start=t,
+                t_end=t,
+                actor="self",
+                project="proj-backlog",
+                episode_id=f"ep-hist-{idx}",
+                content={"title": f"Historical turn {idx}", "text": f"Historical discussion item {idx}"},
+                provenance={"connector": "test", "source_id": f"hist-{idx}"},
+            )
+        )
+
+    # Before first consolidation: all 20 count as new_pending_episodes and trigger due=True
+    ds_initial = store.get_dream_status(agent=True)
+    assert ds_initial["due"] is True
+    assert ds_initial["pending_episodes"] == 20
+    assert ds_initial["new_pending_episodes"] == 20
+    assert ds_initial["historical_pending_episodes"] == 0
+    hot_before = store.render_hot_memory_index(agent=True, include_dream_hint=True)
+    assert "AutoDream consolidation is due" in hot_before
+
+    # Run consolidation without curating old historical episodes (mirrors 72h lookback window)
+    store.prune_and_reindex(curator_agent="test-curator", summary="Daily consolidation")
+    ds_after = store.get_dream_status(agent=True)
+    assert ds_after["last_consolidated_at_ms"] is not None
+    assert ds_after["pending_episodes"] == 20
+    assert ds_after["new_pending_episodes"] == 0
+    assert ds_after["historical_pending_episodes"] == 20
+    assert ds_after["due"] is False
+    assert ds_after["reasons"] == []
+    hot_after = store.render_hot_memory_index(agent=True, include_dream_hint=True)
+    assert "AutoDream consolidation is due" not in hot_after
+
+    # Add 6 fresh episodes after last_consolidated_at_ms: still below surge threshold (15) inside 24h
+    last_ms = int(ds_after["last_consolidated_at_ms"])
+    for idx in range(6):
+        t = last_ms + 1_000 + idx * 1_000
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="chat_turn",
+                t_start=t,
+                t_end=t,
+                actor="self",
+                project="proj-backlog",
+                episode_id=f"ep-fresh-{idx}",
+                content={"title": f"Fresh turn {idx}", "text": f"Fresh discussion item {idx}"},
+                provenance={"connector": "test", "source_id": f"fresh-{idx}"},
+            )
+        )
+
+    ds_six = store.get_dream_status(agent=True, min_hours=24.0, min_pending_episodes=5)
+    assert ds_six["pending_episodes"] == 26
+    assert ds_six["new_pending_episodes"] == 6
+    assert ds_six["historical_pending_episodes"] == 20
+    assert ds_six["due"] is False
+
+    # Once time gate opens (min_hours=0), 6 new pending episodes (>=5) trigger due=True
+    ds_time_open = store.get_dream_status(agent=True, min_hours=0.0, min_pending_episodes=5)
+    assert ds_time_open["due"] is True
+    assert any("上次整理后新增 6 个待整理情景" in r for r in ds_time_open["reasons"])
+
+    # Adding 9 more fresh episodes (total 15 new) triggers surge gate even inside 24h
+    for idx in range(6, 15):
+        t = last_ms + 1_000 + idx * 1_000
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="chat_turn",
+                t_start=t,
+                t_end=t,
+                actor="self",
+                project="proj-backlog",
+                episode_id=f"ep-fresh-{idx}",
+                content={"title": f"Fresh turn {idx}", "text": f"Fresh discussion item {idx}"},
+                provenance={"connector": "test", "source_id": f"fresh-{idx}"},
+            )
+        )
+
+    ds_surge = store.get_dream_status(agent=True, min_hours=24.0, min_pending_episodes=5)
+    assert ds_surge["pending_episodes"] == 35
+    assert ds_surge["new_pending_episodes"] == 15
+    assert ds_surge["historical_pending_episodes"] == 20
+    assert ds_surge["due"] is True
+    assert any("上次整理后新增待整理情景较多（15 条）" in r for r in ds_surge["reasons"])
+    store.close()
