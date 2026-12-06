@@ -1,10 +1,14 @@
-"""Fast, indexed, privacy-safe Memory Atlas & Deep Provenance API router (REC-149).
+"""Fast, indexed, privacy-safe Memory Atlas, Bounded Provenance Graph & Deep Provenance API router (REC-149 / REC-150).
 
-Exposes two read-only localhost endpoints under `/api/memory/*`:
+Exposes three read-only localhost endpoints under `/api/memory/*`:
   1. `GET /api/memory/atlas` — Unified L3 inventory (`user_profile`, `project_profiles`,
      `memories` across all kinds including `procedure`, `decisions` with `superseded_by`,
      `facets`, and `summary`) with batched SQL evidence/episode joins (zero N+1).
-  2. `GET /api/memory/provenance/{target_id}` — Bidirectional deep provenance:
+  2. `GET /api/memory/graph` — Deterministic bounded provenance graph (`mode=flow|ego`)
+     with strong provenance edges ON by default (`in_episode`, `grounded_by`, `supersedes`,
+     `shared_evidence`) and opt-in weak semantic edges OFF by default (`shared_entity`
+     strictly scoped to `item_kind IN ('memory', 'decision')`, `l1_link` capped at 10).
+  3. `GET /api/memory/provenance/{target_id}` — Bidirectional deep provenance:
      - Forward (`target_kind=memory|decision`): full target item, backing raw evidence
        grouped by Episode with bounded `±context_window` Q&A exchange turns, sibling
        `shared_artifacts` sharing any backing `raw_id` or `episode_id`, and decision
@@ -13,13 +17,16 @@ Exposes two read-only localhost endpoints under `/api/memory/*`:
        memories & decisions via `idx_mem_ev_raw`/`idx_dec_ev_raw`, and bounded top L1 `links`.
 
 Performance & Security Red Lines:
-  - Static `/api/memory/atlas` is strictly registered BEFORE `/api/memory/provenance/{target_id}`.
-  - ZERO queries on `entity_edges` (never scan `entity_edges WHERE item_kind='raw'`).
+  - Static `/api/memory/atlas` and `/api/memory/graph` are strictly registered BEFORE
+    `/api/memory/provenance/{target_id}` (`LESSONS.md` L3).
+  - ZERO scans on `entity_edges WHERE item_kind='raw'` (`shared_entity` is strictly
+    opt-in via `include_entities=true` and filtered to `item_kind IN ('memory', 'decision')`).
   - ZERO L0.5 blob decompression (`body_blob_sha256` is never read from disk).
   - ZERO collector, plugin, or daemon subprocess probes.
-  - Strict `privacy=agent` & `redact_preview=true` enforcement (zero `local_only` or
-    `needs_review` leaks across items, evidence, exchange windows, shared artifacts,
-    supersession chains, and L1 links; outbound redaction via `redact_sensitive_text`).
+  - Strict `privacy=agent|shareable|local_only` & `redact_preview=true` enforcement across
+    all endpoints (zero `local_only` or `needs_review` leaks across items, evidence,
+    exchange windows, shared artifacts, supersession chains, graph nodes/edges, and L1 links;
+    outbound redaction via `redact_sensitive_text`).
 """
 
 from __future__ import annotations
@@ -40,6 +47,19 @@ from context_hub.store import HubStore
 _BATCH_CHUNK = 400
 _MAX_L1_LINKS = 12
 _MAX_CHAIN_HOPS = 20
+_GRAPH_MAX_NODES_HARD_CAP = 120
+_GRAPH_FLOW_MAX_ARTIFACTS = 60
+_GRAPH_MAX_L1_LINKS = 10
+_GRAPH_MAX_SHARED_EVIDENCE_EDGES = 60
+_GRAPH_MAX_SHARED_ENTITY_EDGES = 36
+
+
+def _normalize_privacy(privacy: str) -> Literal["all", "agent", "local_only"]:
+    if privacy in {"agent", "shareable"}:
+        return "agent"
+    if privacy == "local_only":
+        return "local_only"
+    return "all"
 
 # Pure static built-in source labels — zero plugin/collector/process probes inside `/api/memory/*`.
 _SOURCE_LABELS: dict[str, str] = {
@@ -771,10 +791,10 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
     router = APIRouter(tags=["memory-atlas"])
     root_path = Path(root).expanduser()
 
-    # IMPORTANT (LESSONS.md L3): Static `/api/memory/atlas` MUST be registered BEFORE `/api/memory/provenance/{target_id}`.
+    # IMPORTANT (LESSONS.md L3): Static `/api/memory/atlas` and `/api/memory/graph` MUST be registered BEFORE `/api/memory/provenance/{target_id}`.
     @router.get("/api/memory/atlas")
     def get_memory_atlas(
-        privacy: Literal["all", "agent", "local_only"] = Query(default="all"),
+        privacy: Literal["all", "agent", "shareable", "local_only"] = Query(default="all"),
         redact_preview: bool = Query(default=False),
         include_inactive: bool = Query(default=False),
         project: str | None = Query(default=None),
@@ -785,7 +805,8 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         now = now_ms()
-        enforce_agent_privacy = privacy == "agent" or bool(redact_preview)
+        norm_privacy = _normalize_privacy(privacy)
+        enforce_agent_privacy = norm_privacy == "agent" or bool(redact_preview)
         proj_filter = (project or "").strip() or None
         kind_filter = (kind or "").strip().lower() or None
         source_filter = (source or "").strip() or None
@@ -806,7 +827,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
             d_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
 
             # Impossible intersection: asking specifically for `local_only` while forcing Agent redaction.
-            if privacy == "local_only" and redact_preview:
+            if norm_privacy == "local_only" and redact_preview:
                 mem_rows_all: list[sqlite3.Row] = []
                 dec_rows_all: list[sqlite3.Row] = []
             else:
@@ -814,7 +835,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 if enforce_agent_privacy:
                     mem_where.append("privacy_tier != 'local_only'")
                     mem_where.append("needs_review = 0")
-                elif privacy == "local_only":
+                elif norm_privacy == "local_only":
                     mem_where.append("privacy_tier = 'local_only'")
 
                 order_parts: list[str] = []
@@ -832,7 +853,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 dec_where: list[str] = ["1=1"]
                 if enforce_agent_privacy:
                     dec_where.append("privacy_tier != 'local_only'")
-                elif privacy == "local_only":
+                elif norm_privacy == "local_only":
                     dec_where.append("privacy_tier = 'local_only'")
 
                 dec_rows_all = conn.execute(
@@ -1144,7 +1165,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 "unique_episode_count": len(uniq_ep),
                 "project_profiles_count": len(project_profiles),
                 "has_user_profile": user_profile is not None,
-                "privacy": privacy,
+                "privacy": norm_privacy,
                 "redact_preview": redact_preview,
                 "include_inactive": include_inactive,
                 "query_ms": query_ms,
@@ -1153,25 +1174,91 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
             "source_labels": source_labels,
         }
 
+    @router.get("/api/memory/graph")
+    def get_memory_graph(
+        mode: Literal["flow", "ego"] = Query(default="flow"),
+        focus_id: str | None = Query(default=None),
+        project: str | None = Query(default=None),
+        kind: str | None = Query(default=None),
+        privacy: Literal["all", "agent", "shareable", "local_only"] = Query(default="all"),
+        include_superseded: bool = Query(default=True),
+        include_dismissed: bool = Query(default=False),
+        redact_preview: bool = Query(default=False),
+        include_entities: bool = Query(default=False),
+        include_l1_links: bool = Query(default=False),
+        q: str = Query(default=""),
+        max_nodes: int = Query(default=80, ge=1),
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        now = now_ms()
+        norm_privacy = _normalize_privacy(privacy)
+        enforce_agent_privacy = norm_privacy == "agent" or bool(redact_preview)
+        node_budget = max(1, min(int(max_nodes), _GRAPH_MAX_NODES_HARD_CAP))
+        clean_focus = (focus_id or "").strip() or None
+        adjs = _load_adjudications(root_path)
+
+        if mode == "ego":
+            if not clean_focus:
+                raise HTTPException(status_code=400, detail="focus_id is required when mode='ego'")
+            if norm_privacy == "local_only" and redact_preview:
+                raise HTTPException(status_code=404, detail="Focus target not found")
+            with store._tx(False) as conn:
+                return _build_ego_graph(
+                    conn,
+                    focus_id=clean_focus,
+                    privacy=norm_privacy,
+                    enforce_agent_privacy=enforce_agent_privacy,
+                    include_superseded=include_superseded,
+                    include_dismissed=include_dismissed,
+                    redact_preview=redact_preview,
+                    include_entities=include_entities,
+                    include_l1_links=include_l1_links,
+                    node_budget=node_budget,
+                    adjs=adjs,
+                    t0=t0,
+                    now=now,
+                )
+
+        with store._tx(False) as conn:
+            return _build_flow_graph(
+                conn,
+                focus_id=clean_focus,
+                project=(project or "").strip() or None,
+                kind=(kind or "").strip().lower() or None,
+                privacy=norm_privacy,
+                enforce_agent_privacy=enforce_agent_privacy,
+                include_superseded=include_superseded,
+                include_dismissed=include_dismissed,
+                redact_preview=redact_preview,
+                include_entities=include_entities,
+                include_l1_links=include_l1_links,
+                q=q,
+                node_budget=node_budget,
+                adjs=adjs,
+                t0=t0,
+                now=now,
+            )
+
     @router.get("/api/memory/provenance/{target_id}")
     def get_memory_provenance(
         target_id: str,
         target_kind: Literal["memory", "decision", "raw"] = Query(default="memory"),
-        privacy: Literal["all", "agent", "local_only"] = Query(default="all"),
+        privacy: Literal["all", "agent", "shareable", "local_only"] = Query(default="all"),
         redact_preview: bool = Query(default=False),
         context_window: int = Query(default=1, ge=0, le=3),
         evidence_limit: int = Query(default=20, ge=1, le=50),
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         now = now_ms()
-        if privacy == "local_only" and redact_preview:
+        norm_privacy = _normalize_privacy(privacy)
+        if norm_privacy == "local_only" and redact_preview:
             detail = (
                 "Raw event not found"
                 if target_kind == "raw"
                 else ("Decision not found" if target_kind == "decision" else "Memory not found")
             )
             raise HTTPException(status_code=404, detail=detail)
-        enforce_agent_privacy = privacy == "agent" or bool(redact_preview)
+        enforce_agent_privacy = norm_privacy == "agent" or bool(redact_preview)
         adjs = _load_adjudications(root_path)
 
         with store._tx(False) as conn:
@@ -1179,7 +1266,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 return _provenance_for_raw(
                     conn,
                     target_id=target_id,
-                    privacy=privacy,
+                    privacy=norm_privacy,
                     enforce_agent_privacy=enforce_agent_privacy,
                     redact_preview=redact_preview,
                     context_window=context_window,
@@ -1191,7 +1278,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 conn,
                 target_id=target_id,
                 target_kind=target_kind,
-                privacy=privacy,
+                privacy=norm_privacy,
                 enforce_agent_privacy=enforce_agent_privacy,
                 redact_preview=redact_preview,
                 context_window=context_window,
@@ -1936,13 +2023,1905 @@ def _provenance_for_raw(
     }
 
 
+_RAW_GRAPH_COLS_SQL = (
+    "r.id, r.id AS raw_id, r.source, r.connector, r.kind, "
+    "r.t_start, r.t_end, r.actor, r.project, r.episode_id, "
+    "r.privacy_tier, r.title, substr(r.body_text, 1, 200) AS snippet, "
+    "CASE WHEN r.body_blob_sha256 IS NOT NULL AND r.body_blob_sha256 != '' THEN 1 ELSE 0 END AS has_blob, "
+    "r.locator, "
+    "json_extract(r.event_json, '$.context.session_id') AS session_id, "
+    "json_extract(r.event_json, '$.context.session_name') AS session_name, "
+    "json_extract(r.event_json, '$.context.role') AS turn_role, "
+    "json_extract(r.event_json, '$.content.url') AS url"
+)
+
+
+def _graph_node_memory(
+    item: dict[str, Any], *, column: int, is_focus: bool = False
+) -> dict[str, Any]:
+    proj = item["project"]
+    return {
+        "id": item["id"],
+        "node_kind": "memory",
+        "column": column,
+        "label": item["title"],
+        "sublabel": f"{item['kind_label']} · {proj or '全局'}",
+        "project": proj,
+        "kind": item["kind"],
+        "privacy_tier": item["privacy_tier"],
+        "status": item["status"],
+        "degree": 0,
+        "is_focus": is_focus,
+        "meta": {
+            "artifact_type": "memory",
+            "kind_label": item["kind_label"],
+            "scope": item["scope"],
+            "scope_label": item["scope_label"],
+            "tags": item["tags"],
+            "usage_count": item["usage_count"],
+            "procedural": item["procedural"],
+            "decayed": item["decayed"],
+            "manual_edited": item["manual_edited"],
+            "needs_review": item["needs_review"],
+            "evidence_count": item["evidence_count"],
+            "shared_evidence_count": item["shared_evidence_count"],
+            "updated_at": item["updated_at"],
+            "redacted": item["redacted"],
+        },
+    }
+
+
+def _graph_node_decision(
+    item: dict[str, Any], *, column: int, is_focus: bool = False
+) -> dict[str, Any]:
+    proj = item["project"]
+    return {
+        "id": item["id"],
+        "node_kind": "decision",
+        "column": column,
+        "label": item["topic"],
+        "sublabel": f"决策 · {proj or '全局'} · {item['status_label']}",
+        "project": proj,
+        "kind": "decision",
+        "privacy_tier": item["privacy_tier"],
+        "status": item["status"],
+        "degree": 0,
+        "is_focus": is_focus,
+        "meta": {
+            "artifact_type": "decision",
+            "kind_label": item["kind_label"],
+            "status_label": item["status_label"],
+            "authority": item["authority"],
+            "confidence": item["confidence"],
+            "superseded_by": item["superseded_by"],
+            "supersedes": item["supersedes"],
+            "valid_at": item["valid_at"],
+            "evidence_count": item["evidence_count"],
+            "shared_evidence_count": item["shared_evidence_count"],
+            "updated_at": item["updated_at"],
+            "redacted": item["redacted"],
+        },
+    }
+
+
+def _graph_node_raw(
+    row: sqlite3.Row,
+    *,
+    public_ep_id: str | None,
+    column: int,
+    redact_preview: bool,
+    is_focus: bool = False,
+) -> dict[str, Any]:
+    r_keys = set(row.keys())
+    rid = str(row["id"])
+    src = str(row["source"] or "unknown")
+    src_label = _label_for_source(src)
+    actor = str(row["actor"] or "unknown")
+    title, ch_t = _maybe_redact(str(row["title"] or ""), redact_preview=redact_preview)
+    snippet_raw = str(row["snippet"] or "").replace("\n", " ").strip()[:200]
+    snippet, ch_s = _maybe_redact(snippet_raw, redact_preview=redact_preview)
+    sess_name, ch_sn = _maybe_redact_opt(
+        row["session_name"] if "session_name" in r_keys else None, redact_preview=redact_preview
+    )
+    locator, ch_loc = _maybe_redact_opt(
+        row["locator"] if "locator" in r_keys else None, redact_preview=redact_preview
+    )
+    url_val, ch_url = _maybe_redact_opt(
+        row["url"] if "url" in r_keys else None, redact_preview=redact_preview
+    )
+    priv_tier = str(row["privacy_tier"] or "local_only")
+    label = title or snippet[:48] or src_label
+    return {
+        "id": rid,
+        "node_kind": "raw",
+        "column": column,
+        "label": label,
+        "sublabel": f"{src_label} · {actor}",
+        "project": _norm_project(row["project"]) if "project" in r_keys else None,
+        "kind": src,
+        "privacy_tier": priv_tier,
+        "status": "active",
+        "degree": 0,
+        "is_focus": is_focus,
+        "meta": {
+            "raw_id": rid,
+            "source": src,
+            "source_label": src_label,
+            "connector": str(row["connector"] or "") if "connector" in r_keys else "",
+            "actor": actor,
+            "turn_role": str(row["turn_role"] or "") if "turn_role" in r_keys else "",
+            "episode_id": public_ep_id,
+            "session_id": str(row["session_id"]) if "session_id" in r_keys and row["session_id"] else None,
+            "session_name": sess_name,
+            "locator": locator,
+            "url": url_val,
+            "snippet": snippet,
+            "t_start": int(row["t_start"] or 0),
+            "has_blob": bool(row["has_blob"]) if "has_blob" in r_keys else False,
+            "derived_count": 0,
+            "is_shared_hub": False,
+            "redacted": ch_t or ch_s or ch_sn or ch_loc or ch_url,
+        },
+    }
+
+
+def _graph_node_episode(
+    ep_row: sqlite3.Row,
+    *,
+    column: int,
+    ev_count: int,
+    redact_preview: bool,
+    is_focus: bool = False,
+) -> dict[str, Any]:
+    ep_id = str(ep_row["id"])
+    ep_src = str(ep_row["primary_source"] or "unknown")
+    src_label = _label_for_source(ep_src)
+    ep_title, ch_t = _maybe_redact(str(ep_row["title"] or ""), redact_preview=redact_preview)
+    ep_summary, ch_s = _maybe_redact(str(ep_row["summary"] or ""), redact_preview=redact_preview)
+    ep_status = str(ep_row["status"] or "curated")
+    return {
+        "id": ep_id,
+        "node_kind": "episode",
+        "column": column,
+        "label": ep_title or f"{src_label} 情景",
+        "sublabel": f"{src_label} · {ev_count} 条原文",
+        "project": _norm_project(ep_row["project"]),
+        "kind": "episode",
+        "privacy_tier": str(ep_row["privacy_tier"] or "local_only"),
+        "status": ep_status,
+        "degree": 0,
+        "is_focus": is_focus,
+        "meta": {
+            "episode_id": ep_id,
+            "summary": ep_summary,
+            "primary_source": ep_src,
+            "primary_source_label": src_label,
+            "t_start": int(ep_row["t_start"] or 0),
+            "t_end": int(ep_row["t_end"] or 0),
+            "evidence_count": ev_count,
+            "synthetic": False,
+            "synthetic_source_cluster": False,
+            "redacted": ch_t or ch_s,
+        },
+    }
+
+
+def _graph_node_source_cluster(
+    source: str, *, column: int, ev_count: int, privacy_tier: str
+) -> dict[str, Any]:
+    src = source or "unknown"
+    src_label = _label_for_source(src)
+    return {
+        "id": f"src:{src}",
+        "node_kind": "episode",
+        "column": column,
+        "label": src_label,
+        "sublabel": f"{ev_count} 条独立原文",
+        "project": None,
+        "kind": "source_cluster",
+        "privacy_tier": privacy_tier,
+        "status": "orphan",
+        "degree": 0,
+        "is_focus": False,
+        "meta": {
+            "source": src,
+            "source_label": src_label,
+            "evidence_count": ev_count,
+            "synthetic": True,
+            "synthetic_source_cluster": True,
+            "redacted": False,
+        },
+    }
+
+
+def _fetch_episode_meta_for_raws(
+    conn: sqlite3.Connection,
+    raw_rows: dict[str, sqlite3.Row],
+    *,
+    enforce_agent_privacy: bool,
+) -> tuple[dict[str, str | None], dict[str, sqlite3.Row]]:
+    """Map each raw_id -> primary episode_id (masked if suppressed) and fetch allowed episode rows."""
+    raw_ids = sorted(raw_rows.keys())
+    if not raw_ids:
+        return {}, {}
+    raw_ep_map: dict[str, str | None] = {}
+    cand_eps: list[str] = []
+    seen_eps: set[str] = set()
+    for rid in raw_ids:
+        r = raw_rows[rid]
+        ep = str(r["episode_id"]) if r["episode_id"] else None
+        raw_ep_map[rid] = ep
+        if ep and ep not in seen_eps:
+            seen_eps.add(ep)
+            cand_eps.append(ep)
+    for lr in _batched_fetch(
+        conn,
+        "SELECT raw_id, episode_id FROM episode_events WHERE raw_id IN ({ph}) ORDER BY raw_id, episode_id",
+        raw_ids,
+    ):
+        rid = str(lr["raw_id"])
+        ep = str(lr["episode_id"])
+        if not raw_ep_map.get(rid):
+            raw_ep_map[rid] = ep
+        if ep not in seen_eps:
+            seen_eps.add(ep)
+            cand_eps.append(ep)
+
+    ep_priv_sql = "AND privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    ep_rows = _batched_fetch(
+        conn,
+        f"""SELECT id, title, summary, project, primary_source, t_start, t_end, status, privacy_tier
+            FROM episodes WHERE id IN ({{ph}}) {ep_priv_sql}""",
+        cand_eps,
+    )
+    ep_meta_map: dict[str, sqlite3.Row] = {str(e["id"]): e for e in ep_rows}
+    public_ep_map: dict[str, str | None] = {}
+    for rid, ep in raw_ep_map.items():
+        if ep and ep in ep_meta_map:
+            public_ep_map[rid] = ep
+        else:
+            public_ep_map[rid] = None
+    return public_ep_map, ep_meta_map
+
+
+def _fetch_shared_entity_edges_for_artifacts(
+    conn: sqlite3.Connection,
+    *,
+    mem_ids: list[str],
+    dec_ids: list[str],
+    redact_preview: bool,
+) -> list[dict[str, Any]]:
+    """Query `entity_edges` strictly on `item_kind IN ('memory', 'decision')` — NEVER `raw`."""
+    ent_to_items: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    if mem_ids:
+        for r in _batched_fetch(
+            conn,
+            "SELECT entity, item_id, weight FROM entity_edges WHERE item_kind = 'memory' AND item_id IN ({ph})",
+            sorted(mem_ids),
+        ):
+            ent_to_items[str(r["entity"])].append((str(r["item_id"]), float(r["weight"] or 1.0)))
+    if dec_ids:
+        for r in _batched_fetch(
+            conn,
+            "SELECT entity, item_id, weight FROM entity_edges WHERE item_kind = 'decision' AND item_id IN ({ph})",
+            sorted(dec_ids),
+        ):
+            ent_to_items[str(r["entity"])].append((str(r["item_id"]), float(r["weight"] or 1.0)))
+
+    pair_entities: dict[tuple[str, str], list[tuple[str, float]]] = defaultdict(list)
+    for ent, members in ent_to_items.items():
+        uniq = sorted({iid: w for iid, w in members}.items())
+        if len(uniq) < 2 or len(uniq) > 25:
+            continue
+        for i in range(len(uniq)):
+            id_a, wa = uniq[i]
+            for j in range(i + 1, len(uniq)):
+                id_b, wb = uniq[j]
+                pair_entities[(id_a, id_b)].append((ent, min(wa, wb)))
+
+    ranked = sorted(
+        pair_entities.items(),
+        key=lambda kv: (-len(kv[1]), -sum(w for _, w in kv[1]), kv[0][0], kv[0][1]),
+    )[:_GRAPH_MAX_SHARED_ENTITY_EDGES]
+
+    edges: list[dict[str, Any]] = []
+    for (id_a, id_b), ent_list in ranked:
+        top_ents = [e for e, _ in sorted(ent_list, key=lambda x: (-x[1], x[0]))[:3]]
+        safe_ents = [_maybe_redact(e, redact_preview=redact_preview)[0] for e in top_ents]
+        label = " · ".join(safe_ents)
+        edges.append(
+            {
+                "id": f"e:shared_entity:{id_a}->{id_b}",
+                "src": id_a,
+                "dst": id_b,
+                "edge_kind": "shared_entity",
+                "weight": len(ent_list),
+                "label": label,
+            }
+        )
+    return edges
+
+
+def _fetch_graph_l1_links(
+    conn: sqlite3.Connection,
+    *,
+    raw_ids: list[str],
+    enforce_agent_privacy: bool,
+    redact_preview: bool,
+) -> tuple[list[dict[str, Any]], dict[str, sqlite3.Row]]:
+    """Fetch bounded top `_GRAPH_MAX_L1_LINKS` L1 links incident to `raw_ids` via indexed queries."""
+    if not raw_ids:
+        return [], {}
+    uniq_ids = sorted(set(raw_ids))
+    src_rows = _batched_fetch(
+        conn,
+        "SELECT id, src_id, dst_id, relation, confidence, evidence, method, created_at "
+        "FROM links WHERE src_id IN ({ph})",
+        uniq_ids,
+    )
+    dst_rows = _batched_fetch(
+        conn,
+        "SELECT id, src_id, dst_id, relation, confidence, evidence, method, created_at "
+        "FROM links WHERE dst_id IN ({ph})",
+        uniq_ids,
+    )
+    dedup: dict[str, sqlite3.Row] = {}
+    for lr in (*src_rows, *dst_rows):
+        dedup[str(lr["id"])] = lr
+    if not dedup:
+        return [], {}
+
+    sorted_links = sorted(
+        dedup.values(),
+        key=lambda r: (-float(r["confidence"] or 0.0), -int(r["created_at"] or 0), str(r["id"])),
+    )
+
+    # Batch-validate endpoint raw_events so deleted or local_only peers NEVER leak
+    endpoint_ids = sorted(
+        {str(lr["src_id"]) for lr in sorted_links[: _GRAPH_MAX_L1_LINKS * 4]}
+        | {str(lr["dst_id"]) for lr in sorted_links[: _GRAPH_MAX_L1_LINKS * 4]}
+    )
+    priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    ep_raw_rows = _batched_fetch(
+        conn,
+        f"SELECT {_RAW_GRAPH_COLS_SQL} FROM raw_events r WHERE r.id IN ({{ph}}) AND r.deleted = 0 {priv_sql}",
+        endpoint_ids,
+    )
+    valid_raw_map: dict[str, sqlite3.Row] = {str(r["id"]): r for r in ep_raw_rows}
+
+    kept_links: list[dict[str, Any]] = []
+    for lr in sorted_links:
+        s_id, d_id = str(lr["src_id"]), str(lr["dst_id"])
+        if s_id == d_id or s_id not in valid_raw_map or d_id not in valid_raw_map:
+            continue
+        rel = str(lr["relation"] or "related")
+        ev_txt, _ = _maybe_redact(str(lr["evidence"] or ""), redact_preview=redact_preview)
+        kept_links.append(
+            {
+                "id": f"e:l1_link:{lr['id']}",
+                "src": s_id,
+                "dst": d_id,
+                "edge_kind": "l1_link",
+                "weight": round(float(lr["confidence"] or 0.5), 3),
+                "label": ev_txt[:60] if ev_txt else rel,
+            }
+        )
+        if len(kept_links) >= _GRAPH_MAX_L1_LINKS:
+            break
+    return kept_links, valid_raw_map
+
+
+def _finalize_graph_response(
+    *,
+    mode: str,
+    focus_id: str | None,
+    truncated: bool,
+    nodes_by_id: dict[str, dict[str, Any]],
+    raw_edges: list[dict[str, Any]],
+    t0: float,
+) -> dict[str, Any]:
+    # Deduplicate edges and strictly drop any edge whose endpoint isn't in nodes_by_id
+    dedup_edges: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for e in raw_edges:
+        src, dst, kind = str(e["src"]), str(e["dst"]), str(e["edge_kind"])
+        if src == dst or src not in nodes_by_id or dst not in nodes_by_id:
+            continue
+        key = (src, dst, kind)
+        prev = dedup_edges.get(key)
+        if prev is None or float(e.get("weight", 1)) > float(prev.get("weight", 1)):
+            dedup_edges[key] = {
+                "id": str(e["id"]),
+                "src": src,
+                "dst": dst,
+                "edge_kind": kind,
+                "weight": e.get("weight", 1),
+                "label": str(e.get("label") or ""),
+            }
+
+    edges = sorted(dedup_edges.values(), key=lambda x: (x["edge_kind"], x["src"], x["dst"]))
+
+    deg: dict[str, int] = defaultdict(int)
+    raw_derived: dict[str, int] = defaultdict(int)
+    edge_counts: dict[str, int] = defaultdict(int)
+    for e in edges:
+        deg[e["src"]] += 1
+        deg[e["dst"]] += 1
+        edge_counts[e["edge_kind"]] += 1
+        if e["edge_kind"] == "grounded_by":
+            raw_derived[e["src"]] += 1
+
+    for nid, node in nodes_by_id.items():
+        node["degree"] = deg.get(nid, 0)
+        if node["node_kind"] == "raw":
+            dc = raw_derived.get(nid, 0)
+            node["meta"]["derived_count"] = dc
+            node["meta"]["is_shared_hub"] = dc >= 2
+
+    nodes = sorted(
+        nodes_by_id.values(),
+        key=lambda n: (int(n["column"]), 0 if n.get("is_focus") else 1, -int(n["degree"]), str(n["id"])),
+    )
+
+    mem_cnt = sum(1 for n in nodes if n["node_kind"] == "memory")
+    dec_cnt = sum(1 for n in nodes if n["node_kind"] == "decision")
+    raw_cnt = sum(1 for n in nodes if n["node_kind"] == "raw")
+    ep_cnt = sum(1 for n in nodes if n["node_kind"] == "episode")
+    shared_hubs = sum(
+        1 for n in nodes if n["node_kind"] == "raw" and bool(n["meta"].get("is_shared_hub"))
+    )
+
+    return {
+        "mode": mode,
+        "focus_id": focus_id,
+        "truncated": truncated,
+        "nodes": nodes,
+        "edges": edges,
+        "stats": {
+            "total_nodes": len(nodes),
+            "total_edges": len(edges),
+            "artifacts": mem_cnt + dec_cnt,
+            "memories": mem_cnt,
+            "decisions": dec_cnt,
+            "raw_events": raw_cnt,
+            "episodes": ep_cnt,
+            "shared_raw_hubs": shared_hubs,
+            "edge_counts": dict(sorted(edge_counts.items())),
+            "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        },
+    }
+
+
+def _build_flow_graph(
+    conn: sqlite3.Connection,
+    *,
+    focus_id: str | None,
+    project: str | None,
+    kind: str | None,
+    privacy: Literal["all", "agent", "local_only"],
+    enforce_agent_privacy: bool,
+    include_superseded: bool,
+    include_dismissed: bool,
+    redact_preview: bool,
+    include_entities: bool,
+    include_l1_links: bool,
+    q: str,
+    node_budget: int,
+    adjs: dict[str, dict[str, Any]],
+    t0: float,
+    now: int,
+) -> dict[str, Any]:
+    if privacy == "local_only" and redact_preview:
+        return _finalize_graph_response(
+            mode="flow", focus_id=focus_id, truncated=False, nodes_by_id={}, raw_edges=[], t0=t0
+        )
+
+    m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+    d_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
+
+    mem_where: list[str] = ["1=1"]
+    if enforce_agent_privacy:
+        mem_where.append("privacy_tier != 'local_only'")
+        mem_where.append("needs_review = 0")
+    elif privacy == "local_only":
+        mem_where.append("privacy_tier = 'local_only'")
+    mem_rows_all = conn.execute(
+        f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} "
+        "ORDER BY COALESCE(updated_at, created_at, 0) DESC, id ASC"
+    ).fetchall()
+
+    dec_where: list[str] = ["1=1"]
+    if enforce_agent_privacy:
+        dec_where.append("privacy_tier != 'local_only'")
+    elif privacy == "local_only":
+        dec_where.append("privacy_tier = 'local_only'")
+    dec_rows_all = conn.execute(
+        f"SELECT * FROM decisions WHERE {' AND '.join(dec_where)} "
+        "ORDER BY COALESCE(updated_at, created_at, valid_at, 0) DESC, id ASC"
+    ).fetchall()
+
+    kept_mem_rows: list[sqlite3.Row] = []
+    for m in mem_rows_all:
+        fb = adjs.get(f"memory:{m['id']}")
+        exp_val = _row_val(m, m_cols, "expires_at")
+        is_dismissed = (
+            bool(m["deleted"])
+            or bool(exp_val is not None and int(exp_val) <= now)
+            or bool(_row_val(m, m_cols, "decayed", 0))
+            or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
+        )
+        if is_dismissed and not include_dismissed:
+            continue
+        kept_mem_rows.append(m)
+
+    supersedes_map: dict[str, list[str]] = defaultdict(list)
+    kept_dec_rows: list[sqlite3.Row] = []
+    for d in dec_rows_all:
+        sup_by = str(d["superseded_by"] or "").strip()
+        if sup_by:
+            supersedes_map[sup_by].append(str(d["id"]))
+        st = str(d["status"] or "active")
+        fb = adjs.get(f"decision:{d['id']}")
+        is_retracted_or_dismissed = st == "retracted" or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
+        if is_retracted_or_dismissed and not include_dismissed:
+            continue
+        if st == "superseded" and not include_superseded:
+            continue
+        kept_dec_rows.append(d)
+
+    # Batched evidence fetch with full raw graph columns (ZERO N+1, ZERO blobs)
+    ev_priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    mem_ev_rows = _batched_fetch(
+        conn,
+        f"""SELECT me.memory_id AS owner_id, {_RAW_GRAPH_COLS_SQL}
+            FROM memory_evidence me
+            JOIN raw_events r ON r.id = me.raw_id
+            WHERE me.memory_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}
+            ORDER BY me.memory_id, r.t_start DESC, r.id ASC""",
+        [str(m["id"]) for m in kept_mem_rows],
+    )
+    dec_ev_rows = _batched_fetch(
+        conn,
+        f"""SELECT de.decision_id AS owner_id, {_RAW_GRAPH_COLS_SQL}
+            FROM decision_evidence de
+            JOIN raw_events r ON r.id = de.raw_id
+            WHERE de.decision_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}
+            ORDER BY de.decision_id, r.t_start DESC, r.id ASC""",
+        [str(d["id"]) for d in kept_dec_rows],
+    )
+
+    mem_ev_map: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    dec_ev_map: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    raw_row_map: dict[str, sqlite3.Row] = {}
+    for r in mem_ev_rows:
+        rid = str(r["raw_id"])
+        mem_ev_map[str(r["owner_id"])].append(r)
+        raw_row_map[rid] = r
+    for r in dec_ev_rows:
+        rid = str(r["raw_id"])
+        dec_ev_map[str(r["owner_id"])].append(r)
+        raw_row_map[rid] = r
+
+    public_ep_map, ep_meta_map = _fetch_episode_meta_for_raws(
+        conn, raw_row_map, enforce_agent_privacy=enforce_agent_privacy
+    )
+
+    # Shared-evidence degree map across kept artifacts
+    raw_to_owners: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for mid, rlist in mem_ev_map.items():
+        for r in rlist:
+            raw_to_owners[str(r["raw_id"])].add(("memory", mid))
+    for did, rlist in dec_ev_map.items():
+        for r in rlist:
+            raw_to_owners[str(r["raw_id"])].add(("decision", did))
+
+    query_tokens = [tok for tok in q.strip().casefold().split() if tok]
+
+    def _matches(item: dict[str, Any], haystack: str) -> bool:
+        if project:
+            if project in {"global", "__global__"}:
+                if item["project"] is not None:
+                    return False
+            elif item["project"] != project:
+                return False
+        if kind:
+            if kind == "decision" and item["artifact_type"] != "decision":
+                return False
+            if kind == "memory" and item["artifact_type"] != "memory":
+                return False
+            if kind not in {"decision", "memory", "all"} and item["kind"] != kind:
+                return False
+        return not (query_tokens and not all(tok in haystack for tok in query_tokens))
+
+    artifacts: list[dict[str, Any]] = []
+    for m in kept_mem_rows:
+        mid = str(m["id"])
+        ev_rows = mem_ev_map.get(mid, [])
+        ep_ids = list(dict.fromkeys(ep for r in ev_rows if (ep := public_ep_map.get(str(r["raw_id"])))))
+        shared_ev = sum(1 for r in ev_rows if len(raw_to_owners.get(str(r["raw_id"]), set())) > 1)
+        item, hay = _serialize_memory_item(
+            m,
+            m_cols,
+            now=now,
+            ev_rows=ev_rows,
+            episode_ids=ep_ids,
+            shared_evidence_count=shared_ev,
+            shared_artifact_count=0,
+            feedback=adjs.get(f"memory:{mid}"),
+            redact_preview=redact_preview,
+        )
+        if _matches(item, hay):
+            artifacts.append(item)
+
+    for d in kept_dec_rows:
+        did = str(d["id"])
+        ev_rows = dec_ev_map.get(did, [])
+        ep_ids = list(dict.fromkeys(ep for r in ev_rows if (ep := public_ep_map.get(str(r["raw_id"])))))
+        shared_ev = sum(1 for r in ev_rows if len(raw_to_owners.get(str(r["raw_id"]), set())) > 1)
+        item, hay = _serialize_decision_item(
+            d,
+            d_cols,
+            now=now,
+            ev_rows=ev_rows,
+            episode_ids=ep_ids,
+            shared_evidence_count=shared_ev,
+            shared_artifact_count=0,
+            supersedes=supersedes_map.get(did, []),
+            feedback=adjs.get(f"decision:{did}"),
+            redact_preview=redact_preview,
+        )
+        if _matches(item, hay):
+            artifacts.append(item)
+
+    if not artifacts:
+        return _finalize_graph_response(
+            mode="flow", focus_id=focus_id, truncated=False, nodes_by_id={}, raw_edges=[], t0=t0
+        )
+
+    # Deterministic priority ranking: focus first, then active, shared-evidence hubs, usage, recency
+    artifacts.sort(
+        key=lambda a: (
+            0 if (focus_id and a["id"] == focus_id) else 1,
+            0 if a["active"] else 1,
+            -int(a["shared_evidence_count"]),
+            -int(a["evidence_count"]),
+            -int(a.get("usage_count") or 0),
+            -int(a["updated_at"]),
+            str(a["id"]),
+        )
+    )
+
+    truncated = False
+    max_flow_arts = min(_GRAPH_FLOW_MAX_ARTIFACTS, node_budget)
+    if len(artifacts) > max_flow_arts:
+        artifacts = artifacts[:max_flow_arts]
+        truncated = True
+
+    # Recompute raw degree strictly within the selected artifact slice
+    sel_raw_deg: dict[str, int] = defaultdict(int)
+    for a in artifacts:
+        for rid in a["evidence_ids"]:
+            sel_raw_deg[rid] += 1
+
+    def _cluster_id_for_raw(rid: str) -> str:
+        ep_id = public_ep_map.get(rid)
+        if ep_id:
+            return ep_id
+        r = raw_row_map[rid]
+        return f"src:{str(r['source'] or 'unknown')}"
+
+    # Check if full slice fits inside `node_budget`; otherwise run deterministic connected greedy packing
+    all_sel_raws = {rid for a in artifacts for rid in a["evidence_ids"] if rid in raw_row_map}
+    all_sel_clusters = {_cluster_id_for_raw(rid) for rid in all_sel_raws}
+
+    kept_artifact_ids: set[str] = set()
+    kept_raw_ids: set[str] = set()
+    kept_cluster_ids: set[str] = set()
+
+    if len(artifacts) + len(all_sel_raws) + len(all_sel_clusters) <= node_budget:
+        kept_artifact_ids = {a["id"] for a in artifacts}
+        kept_raw_ids = set(all_sel_raws)
+        kept_cluster_ids = set(all_sel_clusters)
+    else:
+        truncated = True
+        art_ranked_raws: dict[str, list[str]] = {}
+        for a in artifacts:
+            rids = [rid for rid in a["evidence_ids"] if rid in raw_row_map]
+            rids.sort(
+                key=lambda rid: (
+                    -sel_raw_deg[rid],
+                    -int(raw_row_map[rid]["t_start"] or 0),
+                    rid,
+                )
+            )
+            art_ranked_raws[a["id"]] = rids
+
+        # Pass 1: Coverage — add top prioritized artifacts with their highest-degree raw + episode cluster
+        for a in artifacts:
+            aid = a["id"]
+            rids = art_ranked_raws[aid]
+            add_nodes = {aid}
+            if rids:
+                top_rid = rids[0]
+                add_nodes.add(top_rid)
+                add_nodes.add(_cluster_id_for_raw(top_rid))
+            current_total = len(kept_artifact_ids) + len(kept_raw_ids) + len(kept_cluster_ids)
+            delta = sum(
+                1
+                for nid in add_nodes
+                if nid not in kept_artifact_ids
+                and nid not in kept_raw_ids
+                and nid not in kept_cluster_ids
+            )
+            if current_total + delta > node_budget:
+                # Always ensure at least the top artifact fits when node_budget >= 1
+                if not kept_artifact_ids and current_total + 1 <= node_budget:
+                    kept_artifact_ids.add(aid)
+                continue
+            kept_artifact_ids.add(aid)
+            if rids:
+                kept_raw_ids.add(rids[0])
+                kept_cluster_ids.add(_cluster_id_for_raw(rids[0]))
+
+        # Pass 2: Enrichment — fill remaining budget with additional shared/recent backing raws for kept artifacts
+        candidate_extra_raws: list[str] = sorted(
+            {
+                rid
+                for aid in kept_artifact_ids
+                for rid in art_ranked_raws.get(aid, [])
+                if rid not in kept_raw_ids
+            },
+            key=lambda rid: (-sel_raw_deg[rid], -int(raw_row_map[rid]["t_start"] or 0), rid),
+        )
+        for rid in candidate_extra_raws:
+            cid = _cluster_id_for_raw(rid)
+            delta = (0 if rid in kept_raw_ids else 1) + (0 if cid in kept_cluster_ids else 1)
+            current_total = len(kept_artifact_ids) + len(kept_raw_ids) + len(kept_cluster_ids)
+            if current_total + delta > node_budget:
+                continue
+            kept_raw_ids.add(rid)
+            kept_cluster_ids.add(cid)
+
+    # Assemble nodes and strong provenance edges
+    nodes_by_id: dict[str, dict[str, Any]] = {}
+    edges: list[dict[str, Any]] = []
+
+    kept_artifacts = [a for a in artifacts if a["id"] in kept_artifact_ids]
+    for a in kept_artifacts:
+        is_f = bool(focus_id and a["id"] == focus_id)
+        if a["artifact_type"] == "memory":
+            nodes_by_id[a["id"]] = _graph_node_memory(a, column=2, is_focus=is_f)
+        else:
+            nodes_by_id[a["id"]] = _graph_node_decision(a, column=2, is_focus=is_f)
+
+    cluster_raw_counts: dict[str, int] = defaultdict(int)
+    cluster_src_priv: dict[str, str] = {}
+    for rid in sorted(kept_raw_ids):
+        r = raw_row_map[rid]
+        pub_ep = public_ep_map.get(rid)
+        cid = _cluster_id_for_raw(rid)
+        cluster_raw_counts[cid] += 1
+        src = str(r["source"] or "unknown")
+        if cid not in cluster_src_priv or str(r["privacy_tier"]) == "local_only":
+            cluster_src_priv[cid] = str(r["privacy_tier"] or "shareable")
+        nodes_by_id[rid] = _graph_node_raw(
+            r,
+            public_ep_id=pub_ep,
+            column=1,
+            redact_preview=redact_preview,
+            is_focus=bool(focus_id and rid == focus_id),
+        )
+        edges.append(
+            {
+                "id": f"e:in_episode:{cid}->{rid}",
+                "src": cid,
+                "dst": rid,
+                "edge_kind": "in_episode",
+                "weight": 1,
+                "label": "",
+            }
+        )
+        _ = src
+
+    for cid in sorted(kept_cluster_ids):
+        cnt = cluster_raw_counts.get(cid, 0)
+        if cid in ep_meta_map:
+            nodes_by_id[cid] = _graph_node_episode(
+                ep_meta_map[cid],
+                column=0,
+                ev_count=cnt,
+                redact_preview=redact_preview,
+                is_focus=bool(focus_id and cid == focus_id),
+            )
+        elif cid.startswith("src:"):
+            nodes_by_id[cid] = _graph_node_source_cluster(
+                cid.split(":", 1)[1],
+                column=0,
+                ev_count=cnt,
+                privacy_tier=cluster_src_priv.get(cid, "shareable"),
+            )
+
+    # Strong edges: grounded_by (raw -> artifact), supersedes (old_dec -> new_dec), shared_evidence (art <-> art)
+    raw_to_kept_arts: dict[str, list[str]] = defaultdict(list)
+    for a in kept_artifacts:
+        aid = a["id"]
+        for rid in a["evidence_ids"]:
+            if rid in kept_raw_ids:
+                edges.append(
+                    {
+                        "id": f"e:grounded_by:{rid}->{aid}",
+                        "src": rid,
+                        "dst": aid,
+                        "edge_kind": "grounded_by",
+                        "weight": 1,
+                        "label": "",
+                    }
+                )
+                raw_to_kept_arts[rid].append(aid)
+        if a["artifact_type"] == "decision" and a.get("superseded_by"):
+            nxt = str(a["superseded_by"])
+            if nxt in kept_artifact_ids:
+                edges.append(
+                    {
+                        "id": f"e:supersedes:{aid}->{nxt}",
+                        "src": aid,
+                        "dst": nxt,
+                        "edge_kind": "supersedes",
+                        "weight": 1,
+                        "label": "取代为",
+                    }
+                )
+
+    shared_pair_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for _rid, aids in raw_to_kept_arts.items():
+        uniq_aids = sorted(set(aids))
+        for i in range(len(uniq_aids)):
+            for j in range(i + 1, len(uniq_aids)):
+                shared_pair_counts[(uniq_aids[i], uniq_aids[j])] += 1
+    for (a1, a2), cnt in sorted(
+        shared_pair_counts.items(), key=lambda kv: (-kv[1], kv[0][0], kv[0][1])
+    )[:_GRAPH_MAX_SHARED_EVIDENCE_EDGES]:
+        edges.append(
+            {
+                "id": f"e:shared_evidence:{a1}->{a2}",
+                "src": a1,
+                "dst": a2,
+                "edge_kind": "shared_evidence",
+                "weight": cnt,
+                "label": f"共享 {cnt} 条原文",
+            }
+        )
+
+    # Opt-in weak semantic edges: shared_entity (strictly item_kind IN ('memory','decision'))
+    if include_entities:
+        kept_m_ids = [a["id"] for a in kept_artifacts if a["artifact_type"] == "memory"]
+        kept_d_ids = [a["id"] for a in kept_artifacts if a["artifact_type"] == "decision"]
+        edges.extend(
+            _fetch_shared_entity_edges_for_artifacts(
+                conn,
+                mem_ids=kept_m_ids,
+                dec_ids=kept_d_ids,
+                redact_preview=redact_preview,
+            )
+        )
+
+    # Opt-in weak semantic edges: l1_link (capped at top 10 incident links)
+    if include_l1_links and kept_raw_ids:
+        l1_edges, valid_peer_raws = _fetch_graph_l1_links(
+            conn,
+            raw_ids=sorted(kept_raw_ids),
+            enforce_agent_privacy=enforce_agent_privacy,
+            redact_preview=redact_preview,
+        )
+        # Include any new peer raw node if within node_budget; otherwise keep links between existing nodes
+        new_peer_ids = sorted(
+            {
+                pid
+                for e in l1_edges
+                for pid in (e["src"], e["dst"])
+                if pid not in nodes_by_id and pid in valid_peer_raws
+            }
+        )
+        if new_peer_ids:
+            peer_pub_ep, _ = _fetch_episode_meta_for_raws(
+                conn,
+                {pid: valid_peer_raws[pid] for pid in new_peer_ids},
+                enforce_agent_privacy=enforce_agent_privacy,
+            )
+            for pid in new_peer_ids:
+                if len(nodes_by_id) >= node_budget:
+                    truncated = True
+                    break
+                nodes_by_id[pid] = _graph_node_raw(
+                    valid_peer_raws[pid],
+                    public_ep_id=peer_pub_ep.get(pid),
+                    column=1,
+                    redact_preview=redact_preview,
+                )
+        edges.extend(l1_edges)
+
+    return _finalize_graph_response(
+        mode="flow",
+        focus_id=focus_id,
+        truncated=truncated,
+        nodes_by_id=nodes_by_id,
+        raw_edges=edges,
+        t0=t0,
+    )
+
+
+def _resolve_ego_focus(
+    conn: sqlite3.Connection,
+    focus_id: str,
+    *,
+    privacy: Literal["all", "agent", "local_only"],
+    enforce_agent_privacy: bool,
+) -> tuple[Literal["memory", "decision", "raw", "episode"], sqlite3.Row]:
+    """Locate `focus_id` across L3/L2/L0 via PK lookup and enforce privacy visibility."""
+    if focus_id.startswith("mem_"):
+        order: tuple[Literal["memory", "decision", "raw", "episode"], ...] = (
+            "memory",
+            "decision",
+            "raw",
+            "episode",
+        )
+    elif focus_id.startswith("dec_"):
+        order = ("decision", "memory", "raw", "episode")
+    elif focus_id.startswith("ep_"):
+        order = ("episode", "raw", "memory", "decision")
+    elif focus_id.startswith("ev_"):
+        order = ("raw", "episode", "memory", "decision")
+    else:
+        order = ("memory", "decision", "episode", "raw")
+
+    for kind in order:
+        if kind == "memory":
+            row = conn.execute("SELECT * FROM memories WHERE id = ?", (focus_id,)).fetchone()
+            if row is None:
+                continue
+            if enforce_agent_privacy and (row["privacy_tier"] == "local_only" or bool(row["needs_review"])):
+                raise HTTPException(status_code=404, detail="Focus target not found")
+            if privacy == "local_only" and row["privacy_tier"] != "local_only":
+                raise HTTPException(status_code=404, detail="Focus target not found")
+            return "memory", row
+        if kind == "decision":
+            row = conn.execute("SELECT * FROM decisions WHERE id = ?", (focus_id,)).fetchone()
+            if row is None:
+                continue
+            if enforce_agent_privacy and row["privacy_tier"] == "local_only":
+                raise HTTPException(status_code=404, detail="Focus target not found")
+            if privacy == "local_only" and row["privacy_tier"] != "local_only":
+                raise HTTPException(status_code=404, detail="Focus target not found")
+            return "decision", row
+        if kind == "episode":
+            row = conn.execute(
+                "SELECT id, title, summary, project, primary_source, t_start, t_end, status, privacy_tier "
+                "FROM episodes WHERE id = ?",
+                (focus_id,),
+            ).fetchone()
+            if row is None:
+                continue
+            if enforce_agent_privacy and row["privacy_tier"] == "local_only":
+                raise HTTPException(status_code=404, detail="Focus target not found")
+            if privacy == "local_only" and row["privacy_tier"] != "local_only":
+                raise HTTPException(status_code=404, detail="Focus target not found")
+            return "episode", row
+        row = conn.execute(
+            f"SELECT {_RAW_GRAPH_COLS_SQL} FROM raw_events r WHERE r.id = ? AND r.deleted = 0",
+            (focus_id,),
+        ).fetchone()
+        if row is None:
+            continue
+        if enforce_agent_privacy and row["privacy_tier"] == "local_only":
+            raise HTTPException(status_code=404, detail="Focus target not found")
+        if privacy == "local_only" and row["privacy_tier"] != "local_only":
+            raise HTTPException(status_code=404, detail="Focus target not found")
+        return "raw", row
+
+    raise HTTPException(status_code=404, detail="Focus target not found")
+
+
+def _build_ego_graph(
+    conn: sqlite3.Connection,
+    *,
+    focus_id: str,
+    privacy: Literal["all", "agent", "local_only"],
+    enforce_agent_privacy: bool,
+    include_superseded: bool,
+    include_dismissed: bool,
+    redact_preview: bool,
+    include_entities: bool,
+    include_l1_links: bool,
+    node_budget: int,
+    adjs: dict[str, dict[str, Any]],
+    t0: float,
+    now: int,
+) -> dict[str, Any]:
+    focus_kind, focus_row = _resolve_ego_focus(
+        conn,
+        focus_id,
+        privacy=privacy,
+        enforce_agent_privacy=enforce_agent_privacy,
+    )
+    m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+    d_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
+
+    nodes_by_id: dict[str, dict[str, Any]] = {}
+    edges: list[dict[str, Any]] = []
+    truncated = False
+
+    def _try_add_node(node: dict[str, Any]) -> bool:
+        nonlocal truncated
+        nid = str(node["id"])
+        if nid in nodes_by_id:
+            return True
+        if len(nodes_by_id) >= node_budget:
+            truncated = True
+            return False
+        nodes_by_id[nid] = node
+        return True
+
+    raw_priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    mem_priv_sql = (
+        "AND privacy_tier != 'local_only' AND needs_review = 0"
+        if enforce_agent_privacy
+        else ("AND privacy_tier = 'local_only'" if privacy == "local_only" else "")
+    )
+    dec_priv_sql = (
+        "AND privacy_tier != 'local_only'"
+        if enforce_agent_privacy
+        else ("AND privacy_tier = 'local_only'" if privacy == "local_only" else "")
+    )
+
+    if focus_kind in {"memory", "decision"}:
+        ev_table, owner_col = (
+            ("memory_evidence", "memory_id")
+            if focus_kind == "memory"
+            else ("decision_evidence", "decision_id")
+        )
+        ev_rows = conn.execute(
+            f"""SELECT {_RAW_GRAPH_COLS_SQL}
+                FROM {ev_table} ev
+                JOIN raw_events r ON r.id = ev.raw_id
+                WHERE ev.{owner_col} = ? AND r.deleted = 0 {raw_priv_sql}
+                ORDER BY r.t_start ASC, r.id ASC""",
+            (focus_id,),
+        ).fetchall()
+        raw_map = {str(r["id"]): r for r in ev_rows}
+        public_ep_map, ep_meta_map = _fetch_episode_meta_for_raws(
+            conn, raw_map, enforce_agent_privacy=enforce_agent_privacy
+        )
+        visible_ep_ids = list(dict.fromkeys(ep for ep in public_ep_map.values() if ep))
+
+        # Focus node in column 2
+        if focus_kind == "memory":
+            f_item, _ = _serialize_memory_item(
+                focus_row,
+                m_cols,
+                now=now,
+                ev_rows=ev_rows,
+                episode_ids=visible_ep_ids,
+                shared_evidence_count=0,
+                shared_artifact_count=0,
+                feedback=adjs.get(f"memory:{focus_id}"),
+                redact_preview=redact_preview,
+            )
+            _try_add_node(_graph_node_memory(f_item, column=2, is_focus=True))
+            chain_nodes: list[dict[str, Any]] = []
+        else:
+            chain_nodes = _build_supersession_chain(
+                conn,
+                focus_row,
+                enforce_agent_privacy=enforce_agent_privacy,
+                redact_preview=redact_preview,
+            )
+            supersedes_ids = [c["id"] for c in chain_nodes if c["superseded_by"] == focus_id]
+            f_item, _ = _serialize_decision_item(
+                focus_row,
+                d_cols,
+                now=now,
+                ev_rows=ev_rows,
+                episode_ids=visible_ep_ids,
+                shared_evidence_count=0,
+                shared_artifact_count=0,
+                supersedes=supersedes_ids,
+                feedback=adjs.get(f"decision:{focus_id}"),
+                redact_preview=redact_preview,
+            )
+            _try_add_node(_graph_node_decision(f_item, column=2, is_focus=True))
+
+        # Column 1: backing raw events + Column 0: upstream episodes / synthetic source clusters
+        ep_raw_counts: dict[str, int] = defaultdict(int)
+        src_cluster_priv: dict[str, str] = {}
+        kept_backing_raws: list[str] = []
+        for r in ev_rows:
+            rid = str(r["id"])
+            pub_ep = public_ep_map.get(rid)
+            if not _try_add_node(
+                _graph_node_raw(r, public_ep_id=pub_ep, column=1, redact_preview=redact_preview)
+            ):
+                continue
+            kept_backing_raws.append(rid)
+            edges.append(
+                {
+                    "id": f"e:grounded_by:{rid}->{focus_id}",
+                    "src": rid,
+                    "dst": focus_id,
+                    "edge_kind": "grounded_by",
+                    "weight": 1,
+                    "label": "",
+                }
+            )
+            cid = pub_ep or f"src:{str(r['source'] or 'unknown')}"
+            ep_raw_counts[cid] += 1
+            if cid not in src_cluster_priv or str(r["privacy_tier"]) == "local_only":
+                src_cluster_priv[cid] = str(r["privacy_tier"] or "shareable")
+
+        for cid, cnt in sorted(ep_raw_counts.items()):
+            if cid in ep_meta_map:
+                added = _try_add_node(
+                    _graph_node_episode(
+                        ep_meta_map[cid], column=0, ev_count=cnt, redact_preview=redact_preview
+                    )
+                )
+            elif cid.startswith("src:"):
+                added = _try_add_node(
+                    _graph_node_source_cluster(
+                        cid.split(":", 1)[1],
+                        column=0,
+                        ev_count=cnt,
+                        privacy_tier=src_cluster_priv.get(cid, "shareable"),
+                    )
+                )
+            else:
+                added = False
+            if added:
+                for rid in kept_backing_raws:
+                    r_cid = public_ep_map.get(rid) or f"src:{str(raw_map[rid]['source'] or 'unknown')}"
+                    if r_cid == cid:
+                        edges.append(
+                            {
+                                "id": f"e:in_episode:{cid}->{rid}",
+                                "src": cid,
+                                "dst": rid,
+                                "edge_kind": "in_episode",
+                                "weight": 1,
+                                "label": "",
+                            }
+                        )
+
+        # Column 3 (Decision supersession chain neighbors)
+        if focus_kind == "decision" and chain_nodes:
+            chain_ids = [c["id"] for c in chain_nodes if c["id"] != focus_id]
+            chain_rows = _batched_fetch(
+                conn,
+                f"SELECT * FROM decisions WHERE id IN ({{ph}}) {dec_priv_sql}",
+                chain_ids,
+            )
+            chain_row_map = {str(dr["id"]): dr for dr in chain_rows}
+            for c in chain_nodes:
+                cid = c["id"]
+                if cid == focus_id or cid not in chain_row_map:
+                    continue
+                dr = chain_row_map[cid]
+                st = str(dr["status"] or "active")
+                if st == "superseded" and not include_superseded:
+                    continue
+                if st == "retracted" and not include_dismissed:
+                    continue
+                d_item, _ = _serialize_decision_item(
+                    dr,
+                    d_cols,
+                    now=now,
+                    ev_rows=[],
+                    episode_ids=[],
+                    shared_evidence_count=0,
+                    shared_artifact_count=0,
+                    supersedes=[],
+                    feedback=adjs.get(f"decision:{cid}"),
+                    redact_preview=redact_preview,
+                )
+                _try_add_node(_graph_node_decision(d_item, column=3))
+            # Wire directed supersedes arcs along chain
+            for c in chain_nodes:
+                nxt = c.get("superseded_by")
+                if nxt and c["id"] in nodes_by_id and nxt in nodes_by_id:
+                    edges.append(
+                        {
+                            "id": f"e:supersedes:{c['id']}->{nxt}",
+                            "src": c["id"],
+                            "dst": nxt,
+                            "edge_kind": "supersedes",
+                            "weight": 1,
+                            "label": "取代为",
+                        }
+                    )
+
+        # Column 3 (Shared-evidence sibling memories & decisions)
+        backing_raw_ids = sorted(raw_map.keys())
+        sib_raw_overlap: dict[tuple[str, str], set[str]] = defaultdict(set)
+        sib_ep_overlap: dict[tuple[str, str], set[str]] = defaultdict(set)
+        if backing_raw_ids:
+            for r in _batched_fetch(
+                conn,
+                "SELECT memory_id, raw_id FROM memory_evidence WHERE raw_id IN ({ph})",
+                backing_raw_ids,
+            ):
+                key = ("memory", str(r["memory_id"]))
+                if key != (focus_kind, focus_id):
+                    sib_raw_overlap[key].add(str(r["raw_id"]))
+            for r in _batched_fetch(
+                conn,
+                "SELECT decision_id, raw_id FROM decision_evidence WHERE raw_id IN ({ph})",
+                backing_raw_ids,
+            ):
+                key = ("decision", str(r["decision_id"]))
+                if key != (focus_kind, focus_id):
+                    sib_raw_overlap[key].add(str(r["raw_id"]))
+        if visible_ep_ids:
+            for r in _batched_fetch(
+                conn,
+                f"""SELECT DISTINCT me.memory_id AS sib_id, ee.episode_id
+                    FROM episode_events ee
+                    JOIN raw_events r ON r.id = ee.raw_id
+                    JOIN memory_evidence me ON me.raw_id = ee.raw_id
+                    WHERE ee.episode_id IN ({{ph}}) AND r.deleted = 0 {raw_priv_sql}""",
+                visible_ep_ids,
+            ):
+                key = ("memory", str(r["sib_id"]))
+                if key != (focus_kind, focus_id):
+                    sib_ep_overlap[key].add(str(r["episode_id"]))
+            for r in _batched_fetch(
+                conn,
+                f"""SELECT DISTINCT de.decision_id AS sib_id, ee.episode_id
+                    FROM episode_events ee
+                    JOIN raw_events r ON r.id = ee.raw_id
+                    JOIN decision_evidence de ON de.raw_id = ee.raw_id
+                    WHERE ee.episode_id IN ({{ph}}) AND r.deleted = 0 {raw_priv_sql}""",
+                visible_ep_ids,
+            ):
+                key = ("decision", str(r["sib_id"]))
+                if key != (focus_kind, focus_id):
+                    sib_ep_overlap[key].add(str(r["episode_id"]))
+
+        sib_keys = sorted(
+            set(sib_raw_overlap.keys()) | set(sib_ep_overlap.keys()),
+            key=lambda k: (-len(sib_raw_overlap.get(k, set())), -len(sib_ep_overlap.get(k, set())), k[0], k[1]),
+        )
+        sib_m_rows = {
+            str(r["id"]): r
+            for r in _batched_fetch(
+                conn,
+                f"SELECT * FROM memories WHERE id IN ({{ph}}) {mem_priv_sql}",
+                [k[1] for k in sib_keys if k[0] == "memory"],
+            )
+        }
+        sib_d_rows = {
+            str(r["id"]): r
+            for r in _batched_fetch(
+                conn,
+                f"SELECT * FROM decisions WHERE id IN ({{ph}}) {dec_priv_sql}",
+                [k[1] for k in sib_keys if k[0] == "decision"],
+            )
+        }
+        for skind, sid in sib_keys:
+            if skind == "memory":
+                mr = sib_m_rows.get(sid)
+                if mr is None:
+                    continue
+                exp_val = _row_val(mr, m_cols, "expires_at")
+                fb = adjs.get(f"memory:{sid}")
+                is_dis = (
+                    bool(mr["deleted"])
+                    or bool(exp_val is not None and int(exp_val) <= now)
+                    or bool(_row_val(mr, m_cols, "decayed", 0))
+                    or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
+                )
+                if is_dis and not include_dismissed:
+                    continue
+                m_item, _ = _serialize_memory_item(
+                    mr,
+                    m_cols,
+                    now=now,
+                    ev_rows=[],
+                    episode_ids=[],
+                    shared_evidence_count=len(sib_raw_overlap.get((skind, sid), set())),
+                    shared_artifact_count=1,
+                    feedback=fb,
+                    redact_preview=redact_preview,
+                )
+                added = _try_add_node(_graph_node_memory(m_item, column=3))
+            else:
+                dr = sib_d_rows.get(sid)
+                if dr is None:
+                    continue
+                st = str(dr["status"] or "active")
+                fb = adjs.get(f"decision:{sid}")
+                if (st == "retracted" or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)) and not include_dismissed:
+                    continue
+                if st == "superseded" and not include_superseded:
+                    continue
+                d_item, _ = _serialize_decision_item(
+                    dr,
+                    d_cols,
+                    now=now,
+                    ev_rows=[],
+                    episode_ids=[],
+                    shared_evidence_count=len(sib_raw_overlap.get((skind, sid), set())),
+                    shared_artifact_count=1,
+                    supersedes=[],
+                    feedback=fb,
+                    redact_preview=redact_preview,
+                )
+                added = _try_add_node(_graph_node_decision(d_item, column=3))
+            if added:
+                raw_cnt = len(sib_raw_overlap.get((skind, sid), set()))
+                ep_cnt = len(sib_ep_overlap.get((skind, sid), set()))
+                label = f"共享 {raw_cnt} 条原文" if raw_cnt else f"同情景 ({ep_cnt})"
+                edges.append(
+                    {
+                        "id": f"e:shared_evidence:{focus_id}->{sid}",
+                        "src": focus_id,
+                        "dst": sid,
+                        "edge_kind": "shared_evidence",
+                        "weight": raw_cnt or ep_cnt or 1,
+                        "label": label,
+                    }
+                )
+
+        # Opt-in Column 3: shared_entity siblings strictly via item_kind IN ('memory','decision')
+        if include_entities:
+            focus_ents = [
+                str(r["entity"])
+                for r in conn.execute(
+                    "SELECT entity FROM entity_edges WHERE item_kind = ? AND item_id = ? ORDER BY weight DESC, entity ASC LIMIT 40",
+                    (focus_kind, focus_id),
+                ).fetchall()
+            ]
+            if focus_ents:
+                ent_sib_map: dict[tuple[str, str], list[str]] = defaultdict(list)
+                for er in _batched_fetch(
+                    conn,
+                    "SELECT entity, item_kind, item_id FROM entity_edges "
+                    "WHERE item_kind IN ('memory', 'decision') AND entity IN ({ph})",
+                    focus_ents,
+                ):
+                    ekey = (str(er["item_kind"]), str(er["item_id"]))
+                    if ekey != (focus_kind, focus_id):
+                        ent = str(er["entity"])
+                        if ent not in ent_sib_map[ekey]:
+                            ent_sib_map[ekey].append(ent)
+
+                ranked_esibs = sorted(
+                    ent_sib_map.items(), key=lambda kv: (-len(kv[1]), kv[0][0], kv[0][1])
+                )[:_GRAPH_MAX_SHARED_ENTITY_EDGES]
+                em_rows = {
+                    str(r["id"]): r
+                    for r in _batched_fetch(
+                        conn,
+                        f"SELECT * FROM memories WHERE id IN ({{ph}}) {mem_priv_sql}",
+                        [k[1] for k, _ in ranked_esibs if k[0] == "memory"],
+                    )
+                }
+                ed_rows = {
+                    str(r["id"]): r
+                    for r in _batched_fetch(
+                        conn,
+                        f"SELECT * FROM decisions WHERE id IN ({{ph}}) {dec_priv_sql}",
+                        [k[1] for k, _ in ranked_esibs if k[0] == "decision"],
+                    )
+                }
+                for (ekind, eid), ents in ranked_esibs:
+                    if eid not in nodes_by_id:
+                        if ekind == "memory":
+                            mr = em_rows.get(eid)
+                            if mr is None:
+                                continue
+                            exp_val = _row_val(mr, m_cols, "expires_at")
+                            fb = adjs.get(f"memory:{eid}")
+                            is_dis = (
+                                bool(mr["deleted"])
+                                or bool(exp_val is not None and int(exp_val) <= now)
+                                or bool(_row_val(mr, m_cols, "decayed", 0))
+                                or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
+                            )
+                            if is_dis and not include_dismissed:
+                                continue
+                            m_item, _ = _serialize_memory_item(
+                                mr,
+                                m_cols,
+                                now=now,
+                                ev_rows=[],
+                                episode_ids=[],
+                                shared_evidence_count=0,
+                                shared_artifact_count=0,
+                                feedback=fb,
+                                redact_preview=redact_preview,
+                            )
+                            if not _try_add_node(_graph_node_memory(m_item, column=3)):
+                                continue
+                        else:
+                            dr = ed_rows.get(eid)
+                            if dr is None:
+                                continue
+                            st = str(dr["status"] or "active")
+                            fb = adjs.get(f"decision:{eid}")
+                            if (
+                                st == "retracted" or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
+                            ) and not include_dismissed:
+                                continue
+                            if st == "superseded" and not include_superseded:
+                                continue
+                            d_item, _ = _serialize_decision_item(
+                                dr,
+                                d_cols,
+                                now=now,
+                                ev_rows=[],
+                                episode_ids=[],
+                                shared_evidence_count=0,
+                                shared_artifact_count=0,
+                                supersedes=[],
+                                feedback=fb,
+                                redact_preview=redact_preview,
+                            )
+                            if not _try_add_node(_graph_node_decision(d_item, column=3)):
+                                continue
+                    safe_ents = [_maybe_redact(e, redact_preview=redact_preview)[0] for e in ents[:3]]
+                    edges.append(
+                        {
+                            "id": f"e:shared_entity:{focus_id}->{eid}",
+                            "src": focus_id,
+                            "dst": eid,
+                            "edge_kind": "shared_entity",
+                            "weight": len(ents),
+                            "label": " · ".join(safe_ents),
+                        }
+                    )
+
+        # Opt-in Column 1: L1 linked peer raw events (capped at top 10)
+        if include_l1_links and kept_backing_raws:
+            l1_edges, valid_peer_raws = _fetch_graph_l1_links(
+                conn,
+                raw_ids=kept_backing_raws,
+                enforce_agent_privacy=enforce_agent_privacy,
+                redact_preview=redact_preview,
+            )
+            new_peers = sorted(
+                {
+                    pid
+                    for e in l1_edges
+                    for pid in (e["src"], e["dst"])
+                    if pid not in nodes_by_id and pid in valid_peer_raws
+                }
+            )
+            if new_peers:
+                p_ep_map, _ = _fetch_episode_meta_for_raws(
+                    conn,
+                    {pid: valid_peer_raws[pid] for pid in new_peers},
+                    enforce_agent_privacy=enforce_agent_privacy,
+                )
+                for pid in new_peers:
+                    _try_add_node(
+                        _graph_node_raw(
+                            valid_peer_raws[pid],
+                            public_ep_id=p_ep_map.get(pid),
+                            column=1,
+                            redact_preview=redact_preview,
+                        )
+                    )
+            edges.extend(l1_edges)
+
+    elif focus_kind == "raw":
+        raw_map = {focus_id: focus_row}
+        public_ep_map, ep_meta_map = _fetch_episode_meta_for_raws(
+            conn, raw_map, enforce_agent_privacy=enforce_agent_privacy
+        )
+        pub_ep = public_ep_map.get(focus_id)
+        # Focus raw node in column 2
+        _try_add_node(
+            _graph_node_raw(
+                focus_row,
+                public_ep_id=pub_ep,
+                column=2,
+                redact_preview=redact_preview,
+                is_focus=True,
+            )
+        )
+        # Column 0: upstream parent episode or synthetic source cluster
+        cid = pub_ep or f"src:{str(focus_row['source'] or 'unknown')}"
+        if pub_ep and pub_ep in ep_meta_map:
+            added_ep = _try_add_node(
+                _graph_node_episode(
+                    ep_meta_map[pub_ep], column=0, ev_count=1, redact_preview=redact_preview
+                )
+            )
+        else:
+            added_ep = _try_add_node(
+                _graph_node_source_cluster(
+                    str(focus_row["source"] or "unknown"),
+                    column=0,
+                    ev_count=1,
+                    privacy_tier=str(focus_row["privacy_tier"] or "shareable"),
+                )
+            )
+        if added_ep:
+            edges.append(
+                {
+                    "id": f"e:in_episode:{cid}->{focus_id}",
+                    "src": cid,
+                    "dst": focus_id,
+                    "edge_kind": "in_episode",
+                    "weight": 1,
+                    "label": "",
+                }
+            )
+
+        # Column 3: derived memories & decisions via idx_mem_ev_raw / idx_dec_ev_raw
+        d_mems = conn.execute(
+            f"""SELECT m.* FROM memory_evidence me
+                JOIN memories m ON m.id = me.memory_id
+                WHERE me.raw_id = ? {mem_priv_sql}
+                ORDER BY COALESCE(m.updated_at, m.created_at, 0) DESC, m.id ASC""",
+            (focus_id,),
+        ).fetchall()
+        for mr in d_mems:
+            mid = str(mr["id"])
+            exp_val = _row_val(mr, m_cols, "expires_at")
+            fb = adjs.get(f"memory:{mid}")
+            is_dis = (
+                bool(mr["deleted"])
+                or bool(exp_val is not None and int(exp_val) <= now)
+                or bool(_row_val(mr, m_cols, "decayed", 0))
+                or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
+            )
+            if is_dis and not include_dismissed:
+                continue
+            m_item, _ = _serialize_memory_item(
+                mr,
+                m_cols,
+                now=now,
+                ev_rows=[focus_row],
+                episode_ids=[pub_ep] if pub_ep else [],
+                shared_evidence_count=0,
+                shared_artifact_count=0,
+                feedback=fb,
+                redact_preview=redact_preview,
+            )
+            if _try_add_node(_graph_node_memory(m_item, column=3)):
+                edges.append(
+                    {
+                        "id": f"e:grounded_by:{focus_id}->{mid}",
+                        "src": focus_id,
+                        "dst": mid,
+                        "edge_kind": "grounded_by",
+                        "weight": 1,
+                        "label": "",
+                    }
+                )
+
+        d_decs = conn.execute(
+            f"""SELECT d.* FROM decision_evidence de
+                JOIN decisions d ON d.id = de.decision_id
+                WHERE de.raw_id = ? {dec_priv_sql}
+                ORDER BY COALESCE(d.updated_at, d.created_at, d.valid_at, 0) DESC, d.id ASC""",
+            (focus_id,),
+        ).fetchall()
+        kept_dec_objs: list[sqlite3.Row] = []
+        for dr in d_decs:
+            did = str(dr["id"])
+            st = str(dr["status"] or "active")
+            fb = adjs.get(f"decision:{did}")
+            if (st == "retracted" or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)) and not include_dismissed:
+                continue
+            if st == "superseded" and not include_superseded:
+                continue
+            d_item, _ = _serialize_decision_item(
+                dr,
+                d_cols,
+                now=now,
+                ev_rows=[focus_row],
+                episode_ids=[pub_ep] if pub_ep else [],
+                shared_evidence_count=0,
+                shared_artifact_count=0,
+                supersedes=[],
+                feedback=fb,
+                redact_preview=redact_preview,
+            )
+            if _try_add_node(_graph_node_decision(d_item, column=3)):
+                kept_dec_objs.append(dr)
+                edges.append(
+                    {
+                        "id": f"e:grounded_by:{focus_id}->{did}",
+                        "src": focus_id,
+                        "dst": did,
+                        "edge_kind": "grounded_by",
+                        "weight": 1,
+                        "label": "",
+                    }
+                )
+        for dr in kept_dec_objs:
+            nxt = str(dr["superseded_by"] or "").strip()
+            if nxt and nxt in nodes_by_id:
+                edges.append(
+                    {
+                        "id": f"e:supersedes:{dr['id']}->{nxt}",
+                        "src": str(dr["id"]),
+                        "dst": nxt,
+                        "edge_kind": "supersedes",
+                        "weight": 1,
+                        "label": "取代为",
+                    }
+                )
+
+        # Opt-in Column 1: L1 linked peer raw events (capped at top 10)
+        if include_l1_links:
+            l1_edges, valid_peer_raws = _fetch_graph_l1_links(
+                conn,
+                raw_ids=[focus_id],
+                enforce_agent_privacy=enforce_agent_privacy,
+                redact_preview=redact_preview,
+            )
+            peer_ids = sorted(
+                {
+                    pid
+                    for e in l1_edges
+                    for pid in (e["src"], e["dst"])
+                    if pid != focus_id and pid in valid_peer_raws
+                }
+            )
+            if peer_ids:
+                p_ep_map, _ = _fetch_episode_meta_for_raws(
+                    conn,
+                    {pid: valid_peer_raws[pid] for pid in peer_ids},
+                    enforce_agent_privacy=enforce_agent_privacy,
+                )
+                for pid in peer_ids:
+                    _try_add_node(
+                        _graph_node_raw(
+                            valid_peer_raws[pid],
+                            public_ep_id=p_ep_map.get(pid),
+                            column=1,
+                            redact_preview=redact_preview,
+                        )
+                    )
+            edges.extend(l1_edges)
+
+    else:
+        # focus_kind == "episode": clean 3-column flow 0=focus episode -> 1=raw events -> 2=derived artifacts
+        ep_ev_rows = conn.execute(
+            f"""SELECT {_RAW_GRAPH_COLS_SQL}
+                FROM episode_events ee
+                JOIN raw_events r ON r.id = ee.raw_id
+                WHERE ee.episode_id = ? AND r.deleted = 0 {raw_priv_sql}
+                ORDER BY r.t_start ASC, r.id ASC""",
+            (focus_id,),
+        ).fetchall()
+        ep_raw_ids = [str(r["id"]) for r in ep_ev_rows]
+        ep_raw_map = {str(r["id"]): r for r in ep_ev_rows}
+
+        raw_to_mems: dict[str, list[str]] = defaultdict(list)
+        raw_to_decs: dict[str, list[str]] = defaultdict(list)
+        if ep_raw_ids:
+            for r in _batched_fetch(
+                conn,
+                "SELECT memory_id, raw_id FROM memory_evidence WHERE raw_id IN ({ph})",
+                ep_raw_ids,
+            ):
+                raw_to_mems[str(r["raw_id"])].append(str(r["memory_id"]))
+            for r in _batched_fetch(
+                conn,
+                "SELECT decision_id, raw_id FROM decision_evidence WHERE raw_id IN ({ph})",
+                ep_raw_ids,
+            ):
+                raw_to_decs[str(r["raw_id"])].append(str(r["decision_id"]))
+
+        # Prioritize raw events that actually ground >=1 memory/decision
+        cited_raw_ids = sorted(
+            [rid for rid in ep_raw_ids if raw_to_mems.get(rid) or raw_to_decs.get(rid)],
+            key=lambda rid: (-(len(raw_to_mems.get(rid, [])) + len(raw_to_decs.get(rid, []))), rid),
+        )
+        uncited_raw_ids = [rid for rid in ep_raw_ids if rid not in set(cited_raw_ids)]
+
+        _try_add_node(
+            _graph_node_episode(
+                focus_row,
+                column=0,
+                ev_count=len(cited_raw_ids) or len(ep_raw_ids),
+                redact_preview=redact_preview,
+                is_focus=True,
+            )
+        )
+
+        # Fetch derived artifacts first so we can keep both cited raws and derived artifacts balanced
+        all_m_ids = sorted({mid for mids in raw_to_mems.values() for mid in mids})
+        all_d_ids = sorted({did for dids in raw_to_decs.values() for did in dids})
+        m_rows_map = {
+            str(r["id"]): r
+            for r in _batched_fetch(
+                conn, f"SELECT * FROM memories WHERE id IN ({{ph}}) {mem_priv_sql}", all_m_ids
+            )
+        }
+        d_rows_map = {
+            str(r["id"]): r
+            for r in _batched_fetch(
+                conn, f"SELECT * FROM decisions WHERE id IN ({{ph}}) {dec_priv_sql}", all_d_ids
+            )
+        }
+
+        # Add cited raws (or top uncited turns if episode has no derived artifacts yet)
+        selected_raws = cited_raw_ids if cited_raw_ids else uncited_raw_ids[: max(1, node_budget - 1)]
+        if len(cited_raw_ids) == 0 and len(uncited_raw_ids) > len(selected_raws):
+            truncated = True
+        kept_ep_raws: set[str] = set()
+        raw_cap = max(1, (node_budget - 1) // 2) if (all_m_ids or all_d_ids) else (node_budget - 1)
+        for rid in selected_raws:
+            if len(kept_ep_raws) >= raw_cap:
+                truncated = True
+                break
+            if _try_add_node(
+                _graph_node_raw(
+                    ep_raw_map[rid], public_ep_id=focus_id, column=1, redact_preview=redact_preview
+                )
+            ):
+                kept_ep_raws.add(rid)
+                edges.append(
+                    {
+                        "id": f"e:in_episode:{focus_id}->{rid}",
+                        "src": focus_id,
+                        "dst": rid,
+                        "edge_kind": "in_episode",
+                        "weight": 1,
+                        "label": "",
+                    }
+                )
+
+        # Column 2: derived memories & decisions
+        for mid in all_m_ids:
+            mr = m_rows_map.get(mid)
+            if mr is None:
+                continue
+            exp_val = _row_val(mr, m_cols, "expires_at")
+            fb = adjs.get(f"memory:{mid}")
+            is_dis = (
+                bool(mr["deleted"])
+                or bool(exp_val is not None and int(exp_val) <= now)
+                or bool(_row_val(mr, m_cols, "decayed", 0))
+                or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
+            )
+            if is_dis and not include_dismissed:
+                continue
+            m_item, _ = _serialize_memory_item(
+                mr,
+                m_cols,
+                now=now,
+                ev_rows=[],
+                episode_ids=[focus_id],
+                shared_evidence_count=0,
+                shared_artifact_count=0,
+                feedback=fb,
+                redact_preview=redact_preview,
+            )
+            if _try_add_node(_graph_node_memory(m_item, column=2)):
+                for rid in kept_ep_raws:
+                    if mid in raw_to_mems.get(rid, []):
+                        edges.append(
+                            {
+                                "id": f"e:grounded_by:{rid}->{mid}",
+                                "src": rid,
+                                "dst": mid,
+                                "edge_kind": "grounded_by",
+                                "weight": 1,
+                                "label": "",
+                            }
+                        )
+
+        kept_ep_decs: list[sqlite3.Row] = []
+        for did in all_d_ids:
+            dr = d_rows_map.get(did)
+            if dr is None:
+                continue
+            st = str(dr["status"] or "active")
+            fb = adjs.get(f"decision:{did}")
+            if (st == "retracted" or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)) and not include_dismissed:
+                continue
+            if st == "superseded" and not include_superseded:
+                continue
+            d_item, _ = _serialize_decision_item(
+                dr,
+                d_cols,
+                now=now,
+                ev_rows=[],
+                episode_ids=[focus_id],
+                shared_evidence_count=0,
+                shared_artifact_count=0,
+                supersedes=[],
+                feedback=fb,
+                redact_preview=redact_preview,
+            )
+            if _try_add_node(_graph_node_decision(d_item, column=2)):
+                kept_ep_decs.append(dr)
+                for rid in kept_ep_raws:
+                    if did in raw_to_decs.get(rid, []):
+                        edges.append(
+                            {
+                                "id": f"e:grounded_by:{rid}->{did}",
+                                "src": rid,
+                                "dst": did,
+                                "edge_kind": "grounded_by",
+                                "weight": 1,
+                                "label": "",
+                            }
+                        )
+        for dr in kept_ep_decs:
+            nxt = str(dr["superseded_by"] or "").strip()
+            if nxt and nxt in nodes_by_id:
+                edges.append(
+                    {
+                        "id": f"e:supersedes:{dr['id']}->{nxt}",
+                        "src": str(dr["id"]),
+                        "dst": nxt,
+                        "edge_kind": "supersedes",
+                        "weight": 1,
+                        "label": "取代为",
+                    }
+                )
+
+        if include_entities:
+            ep_m_ids = [nid for nid, n in nodes_by_id.items() if n["node_kind"] == "memory"]
+            ep_d_ids = [nid for nid, n in nodes_by_id.items() if n["node_kind"] == "decision"]
+            edges.extend(
+                _fetch_shared_entity_edges_for_artifacts(
+                    conn, mem_ids=ep_m_ids, dec_ids=ep_d_ids, redact_preview=redact_preview
+                )
+            )
+        if include_l1_links and kept_ep_raws:
+            l1_edges, valid_peer_raws = _fetch_graph_l1_links(
+                conn,
+                raw_ids=sorted(kept_ep_raws),
+                enforce_agent_privacy=enforce_agent_privacy,
+                redact_preview=redact_preview,
+            )
+            new_peers = sorted(
+                {
+                    pid
+                    for e in l1_edges
+                    for pid in (e["src"], e["dst"])
+                    if pid not in nodes_by_id and pid in valid_peer_raws
+                }
+            )
+            if new_peers:
+                p_ep_map, _ = _fetch_episode_meta_for_raws(
+                    conn,
+                    {pid: valid_peer_raws[pid] for pid in new_peers},
+                    enforce_agent_privacy=enforce_agent_privacy,
+                )
+                for pid in new_peers:
+                    _try_add_node(
+                        _graph_node_raw(
+                            valid_peer_raws[pid],
+                            public_ep_id=p_ep_map.get(pid),
+                            column=1,
+                            redact_preview=redact_preview,
+                        )
+                    )
+            edges.extend(l1_edges)
+
+    return _finalize_graph_response(
+        mode="ego",
+        focus_id=focus_id,
+        truncated=truncated,
+        nodes_by_id=nodes_by_id,
+        raw_edges=edges,
+        t0=t0,
+    )
+
+
 def register_memory_atlas_routes(
     router_or_app: FastAPI | APIRouter,
     *,
     store: HubStore,
     root: Path,
 ) -> APIRouter:
-    """Register `/api/memory/atlas` and `/api/memory/provenance/{target_id}` on `router_or_app`."""
+    """Register `/api/memory/atlas`, `/api/memory/graph`, and `/api/memory/provenance/{target_id}` on `router_or_app`."""
     router = build_memory_atlas_router(store=store, root=root)
     router_or_app.include_router(router)
     return router
