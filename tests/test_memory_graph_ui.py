@@ -195,6 +195,36 @@ if (svg.includes('<img ')) throw new Error('Unescaped HTML tag leaked into SVG m
 if (!svg.includes('marker-end="url(#mg-arrow-supersedes)"')) throw new Error('Missing supersedes arrow marker');
 if (!svg.includes('共享×2')) throw new Error('Missing shared hub pill in SVG');
 if (!svg.includes('…')) throw new Error('Expected CJK truncation ellipsis for long title');
+
+// 5. Episode-focus Ego-Graph column titles & defensive node_kind class escaping
+const epEgoGraph = {
+  mode: 'ego',
+  focus_id: 'ep_1',
+  truncated: false,
+  nodes: [
+    { id: 'ep_1', node_kind: 'episode', column: 0, label: 'Focused Ep', is_focus: true, degree: 1 },
+    { id: 'ev_1', node_kind: 'raw', column: 1, label: 'Ep Raw', degree: 2 },
+    { id: 'mem_1', node_kind: 'memory', column: 2, label: 'Derived Mem', degree: 1 },
+  ],
+  edges: [
+    { id: 'ee1', src: 'ev_1', dst: 'ep_1', edge_kind: 'in_episode' },
+    { id: 'ee2', src: 'mem_1', dst: 'ev_1', edge_kind: 'grounded_by' },
+  ],
+};
+const lEpEgo = MG.computeLayout(epEgoGraph);
+const epTitles = lEpEgo.columns.map((c) => c.title);
+if (JSON.stringify(epTitles) !== JSON.stringify(['聚焦情景', '情景原文', '衍生记忆与决策'])) {
+  throw new Error('Unexpected Episode-focus Ego column titles: ' + JSON.stringify(epTitles));
+}
+const xssKindLayout = MG.computeLayout({
+  mode: 'flow',
+  nodes: [{ id: 'bad_1', node_kind: 'memory" onclick="alert(1)', column: 2, label: 'Safe' }],
+  edges: [],
+});
+const xssKindSvg = MG.buildSvgMarkup(xssKindLayout, {});
+if (xssKindSvg.includes('onclick="alert(1)"')) {
+  throw new Error('Unescaped node_kind leaked into class attribute');
+}
 """
 
     res = subprocess.run([node_bin, "-e", script, graph_js_path], capture_output=True, text=True, timeout=15.0)
@@ -657,6 +687,37 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
       view: dom.window.eval('STATE.maViewMode'),
       focus: dom.window.eval('STATE.maGraphFocusId'),
     }));
+  }
+
+  // 8. Privacy / redaction switches must clear stale SVG graph state immediately (before new fetch resolves)
+  if (!tabEl.querySelector('svg.mg-svg')) {
+    throw new Error('Expected mounted SVG before privacy switch check');
+  }
+  const redactBtn = tabEl.querySelector('[data-ma-action="toggle-redact"]');
+  redactBtn.click();
+  // Synchronously right after click, stale graph data & SVG nodes must already be cleared
+  if (dom.window.eval('STATE.maGraphData') !== null) {
+    throw new Error('Expected STATE.maGraphData to be cleared synchronously on toggle-redact');
+  }
+  if (tabEl.querySelector('svg.mg-svg')) {
+    throw new Error('Expected stale SVG canvas to be cleared immediately on toggle-redact');
+  }
+  await tick(120);
+  if (!graphFetches.some((u) => u.includes('redact_preview=true'))) {
+    throw new Error('Expected graph refetch with redact_preview=true');
+  }
+
+  const privAgentBtn = tabEl.querySelector('[data-ma-action="set-privacy"][data-value="agent"]');
+  privAgentBtn.click();
+  if (dom.window.eval('STATE.maGraphData') !== null || tabEl.querySelector('svg.mg-svg')) {
+    throw new Error('Expected stale SVG graph state to clear immediately on set-privacy');
+  }
+  await tick(120);
+  if (!graphFetches.some((u) => u.includes('privacy=agent'))) {
+    throw new Error('Expected graph refetch with privacy=agent');
+  }
+  if (dom.window.eval('_maInferKindFromId("src:dev.session")') !== 'source') {
+    throw new Error('Expected _maInferKindFromId to recognize src:<source> synthetic cluster IDs');
   }
 
   if (errs.length) {

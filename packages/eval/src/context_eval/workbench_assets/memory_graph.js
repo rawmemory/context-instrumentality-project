@@ -7,6 +7,8 @@
 
   const FLOW_COL_TITLES = ["情景与来源", "原文证据", "记忆与决策"];
   const EGO_COL_TITLES = ["上游情景", "支撑原文", "聚焦中心", "衍生与关联"];
+  const EGO_EPISODE_COL_TITLES = ["聚焦情景", "情景原文", "衍生记忆与决策"];
+  const EGO_RAW_COL_TITLES = ["上游情景", "相邻原文", "聚焦原文", "衍生记忆与决策"];
 
   const NODE_DIMS = {
     episode: { w: 206, h: 52 },
@@ -293,7 +295,13 @@
     });
 
     const leftPad = PAD_X + (hasLeftArc ? ARC_MARGIN * 0.7 : 0);
-    const colTitles = g.mode === "ego" ? EGO_COL_TITLES : FLOW_COL_TITLES;
+    const focusNode = g.nodes.find((n) => n.is_focus) || (g.focus_id ? nodeMap.get(g.focus_id) : null);
+    let colTitles = FLOW_COL_TITLES;
+    if (g.mode === "ego") {
+      if (focusNode && focusNode.node_kind === "episode") colTitles = EGO_EPISODE_COL_TITLES;
+      else if (focusNode && focusNode.node_kind === "raw") colTitles = EGO_RAW_COL_TITLES;
+      else colTitles = EGO_COL_TITLES;
+    }
     const columns = [];
     let curX = leftPad;
     sortedColKeys.forEach((ck, idx) => {
@@ -535,7 +543,7 @@
       const isDimStatus = n.status === "superseded" || n.status === "retracted" || n.status === "decayed" || n.status === "expired";
       const clsList = [
         "mg-node",
-        `mg-node-${n.node_kind}`,
+        `mg-node-${_esc(n.node_kind)}`,
         n.is_focus ? "is-focus" : "",
         n.is_hub ? "is-hub" : "",
         isSelected ? "is-selected" : "",

@@ -233,7 +233,7 @@ function _maInferKindFromId(id) {
   if (s.startsWith("dec_")) return "decision";
   if (s.startsWith("ev_")) return "raw";
   if (s.startsWith("ep_")) return "episode";
-  if (s.startsWith("src_")) return "source";
+  if (s.startsWith("src:") || s.startsWith("src_")) return "source";
   return "memory";
 }
 
@@ -384,6 +384,9 @@ async function loadMemoryGraph(opts) {
   } catch (err) {
     if (seq !== _maGraphReqSeq) return;
     STATE.maGraphLoading = false;
+    STATE.maGraphData = null;
+    _maGraphSavedTransform = null;
+    _maGraphMountKey = "";
     STATE.maGraphError = String((err && err.message) || err || "加载溯源图失败");
     if (STATE.tab === "memory" && STATE.maViewMode === "graph") renderMemory();
   }
@@ -399,7 +402,13 @@ function _maMountGraphCanvas() {
   }
   const host = document.getElementById("maGraphCanvas");
   const gData = STATE.maGraphData;
-  if (!host || !gData || !Array.isArray(gData.nodes) || !gData.nodes.length) return;
+  if (!host || !gData || !Array.isArray(gData.nodes) || !gData.nodes.length) {
+    if (_maGraphController) {
+      _maGraphController.destroy();
+      _maGraphController = null;
+    }
+    return;
+  }
   if (typeof window === "undefined" || !window.RawMemoryGraph) return;
 
   const newKey = JSON.stringify([
@@ -440,6 +449,10 @@ function _maMountGraphCanvas() {
       _maSyncSelectionForGraphNode(node);
     },
     onFocusNode(node) {
+      if (node.node_kind === "source" || (node.meta && node.meta.synthetic)) {
+        _maSyncSelectionForGraphNode(node);
+        return;
+      }
       _maOpenGraphEgo(node.id, node.node_kind, node.label);
     },
   });
@@ -2194,6 +2207,14 @@ function _maBindEvents(host) {
       STATE.maProvenanceCache = {};
       STATE.maFullTextCache = {};
       STATE.maFullTextLoading = {};
+      STATE.maGraphData = null;
+      STATE.maGraphError = "";
+      _maGraphSavedTransform = null;
+      _maGraphMountKey = "";
+      if (STATE.maViewMode === "graph") {
+        STATE.maGraphLoading = true;
+        renderMemory();
+      }
       loadMemoryLibrary({ silent: true });
     } else if (act === "toggle-redact") {
       STATE.maRedactPreview = !STATE.maRedactPreview;
@@ -2205,6 +2226,14 @@ function _maBindEvents(host) {
       STATE.maProvenanceCache = {};
       STATE.maFullTextCache = {};
       STATE.maFullTextLoading = {};
+      STATE.maGraphData = null;
+      STATE.maGraphError = "";
+      _maGraphSavedTransform = null;
+      _maGraphMountKey = "";
+      if (STATE.maViewMode === "graph") {
+        STATE.maGraphLoading = true;
+        renderMemory();
+      }
       loadMemoryLibrary({ silent: true });
     } else if (act === "set-kind") {
       STATE.maKind = btn.dataset.value || "all";
