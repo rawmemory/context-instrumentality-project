@@ -7,7 +7,7 @@ if (new URLSearchParams(location.search).get("native") === "1") {
       const t = ev.target;
       if (!(t instanceof Element)) return;
       if (t.closest("button, a, input, textarea, select, label, summary, [role='button'], [role='switch'], [onclick], [data-action]")) return;
-      const inHeader = ev.clientY <= 34 || Boolean(t.closest(".sb-head, .mid-head, .detail-head, .tl-head"));
+      const inHeader = ev.clientY <= 34 || Boolean(t.closest(".sb-head, .mid-head, .detail-head, .tl-head, .ma-topbar"));
       if (!inHeader) return;
       ev.preventDefault();
       _dragHandler.postMessage(ev.detail >= 2 ? "zoom" : "drag");
@@ -148,15 +148,31 @@ const STATE = {
   aiPrivacyFilter: "all",
   aiQuery: "",
   memLibrary: null,
-  memQuery: "",
-  memKind: "all",
-  memPrivacy: "all",
-  memIncludeDismissed: false,
+  memAtlas: null,
+  maLoading: false,
+  maGroupBy: "project",
+  maPrivacy: "all",
+  maRedactPreview: false,
+  maIncludeInactive: false,
+  maKind: "all",
+  maQuery: "",
+  maProfileCollapsed: false,
+  maCollapsedGroups: {},
+  maSelectedKey: null,
+  maReverseRawId: null,
+  maHistory: [],
+  maProvenanceCache: {},
+  maProvenanceLoading: false,
+  maProvenanceError: "",
+  maExpandedWindows: {},
+  maFullTextCache: {},
+  maFullTextLoading: {},
+  maEditingId: null,
+  maShowCompose: false,
+  maComposeType: "preference",
+  maComposeDraft: null,
+  maBusyAction: "",
   memSelectedId: null,
-  memEditingId: null,
-  memShowCompose: false,
-  memComposeType: "preference",
-  memShowFeedback: false,
   showVaultForm: false,
   timeline: null,
   timelineRange: "today",
@@ -714,7 +730,7 @@ function fmtTodayDateBanner() {
 function patchInnerHtmlPreservingState(el, html) {
   if (!el) return;
   const scrolls = [];
-  const trackSel = [".mid-scroll", ".detail-scroll", ".sb-scroll", ".conn-scroll"];
+  const trackSel = [".mid-scroll", ".detail-scroll", ".sb-scroll", ".conn-scroll", ".ma-tree-scroll"];
   const rootScroll = el.scrollTop || 0;
   trackSel.forEach(sel => {
     const node = el.querySelector(sel);
@@ -926,7 +942,11 @@ async function refreshTimelineAndOverview() {
     const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
     const ov = await fetch("/api/debug/overview" + qs).then(r => r.json());
     STATE.overview = ov;
-    renderMemory();
+    if (typeof loadMemoryLibrary === "function") {
+      await loadMemoryLibrary({ silent: true });
+    } else if (typeof renderMemory === "function") {
+      renderMemory();
+    }
     renderSidebar();
   } catch (_) {}
 }
@@ -1036,8 +1056,16 @@ function renderSidebar() {
   const moreSources = all.filter(c => c.source !== "vault" && !c.is_plugin && isReserved(c));
 
   const tlSum = (STATE.timeline || {}).summary || {};
+  const atlasSum = (STATE.memAtlas || {}).summary || {};
   const todayBadge = tlSum.returned != null ? fmtNum(tlSum.returned) : "";
-  const memBadge = (tlSum.decisions_active || 0) + (tlSum.memories_active || 0);
+  const atlasMemTotal = (atlasSum.active_decisions != null || atlasSum.active_memories != null)
+    ? (Number(atlasSum.active_decisions || 0) + Number(atlasSum.active_memories || 0))
+    : ((atlasSum.decisions_active != null || atlasSum.memories_active != null)
+        ? (Number(atlasSum.decisions_active || 0) + Number(atlasSum.memories_active || 0))
+        : (atlasSum.total_artifacts != null ? Number(atlasSum.total_artifacts) : null));
+  const memBadge = atlasMemTotal != null
+    ? atlasMemTotal
+    : ((tlSum.decisions_active || 0) + (tlSum.memories_active || 0));
   const vaultCount = ((all.find(c => c.source === "vault") || {}).counts || {}).total || 0;
   const agConnected = (STATE.agents || {}).connected_count || 0;
   const agInstalled = (STATE.agents || {}).installed_count || 0;
