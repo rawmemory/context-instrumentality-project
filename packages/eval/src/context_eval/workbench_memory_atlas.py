@@ -278,6 +278,58 @@ def _filter_agent_safe_raw_ids(conn: sqlite3.Connection, raw_ids: list[str]) -> 
     return {str(r["id"]) for r in rows}
 
 
+def fetch_derived_artifact_counts(
+    conn: sqlite3.Connection,
+    raw_ids: list[str],
+) -> dict[str, dict[str, int]]:
+    """Batch-count active derived memories & non-retracted decisions per `raw_id`.
+
+    Uses `idx_mem_ev_raw(raw_id)` and `idx_dec_ev_raw(raw_id)` in batched `IN (...)`
+    `GROUP BY` queries (< 1ms for typical page sizes), excluding soft-deleted memories
+    (`m.deleted = 0`) and retracted decisions (`d.status != 'retracted'`).
+    """
+    uniq_ids = list(dict.fromkeys(str(rid) for rid in raw_ids if rid))
+    if not uniq_ids:
+        return {}
+
+    mem_counts: dict[str, int] = {}
+    dec_counts: dict[str, int] = {}
+
+    for r in _batched_fetch(
+        conn,
+        """SELECT me.raw_id, COUNT(DISTINCT me.memory_id) AS cnt
+           FROM memory_evidence me
+           JOIN memories m ON m.id = me.memory_id
+           WHERE m.deleted = 0 AND me.raw_id IN ({ph})
+           GROUP BY me.raw_id""",
+        uniq_ids,
+    ):
+        mem_counts[str(r["raw_id"])] = int(r["cnt"] or 0)
+
+    for r in _batched_fetch(
+        conn,
+        """SELECT de.raw_id, COUNT(DISTINCT de.decision_id) AS cnt
+           FROM decision_evidence de
+           JOIN decisions d ON d.id = de.decision_id
+           WHERE d.status != 'retracted' AND de.raw_id IN ({ph})
+           GROUP BY de.raw_id""",
+        uniq_ids,
+    ):
+        dec_counts[str(r["raw_id"])] = int(r["cnt"] or 0)
+
+    out: dict[str, dict[str, int]] = {}
+    for rid in set(mem_counts.keys()) | set(dec_counts.keys()):
+        mc = mem_counts.get(rid, 0)
+        dc = dec_counts.get(rid, 0)
+        if mc or dc:
+            out[rid] = {
+                "derived_count": mc + dc,
+                "derived_memory_count": mc,
+                "derived_decision_count": dc,
+            }
+    return out
+
+
 def _existing_tables(conn: sqlite3.Connection) -> set[str]:
     rows = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('user_profiles', 'project_profiles')"
@@ -802,6 +854,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
         source: str | None = Query(default=None),
         q: str = Query(default=""),
         limit: int = Query(default=500, ge=1, le=2000),
+        offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         now = now_ms()
@@ -864,7 +917,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
             # Partition active vs inactive within the privacy-allowed scope
             active_mem_count = 0
             inactive_mem_count = 0
-            kept_mem_rows: list[sqlite3.Row] = []
+            kept_mem_rows: list[tuple[sqlite3.Row, bool]] = []
             for m in mem_rows_all:
                 fb = adjs.get(f"memory:{m['id']}")
                 exp_val = _row_val(m, m_cols, "expires_at")
@@ -880,12 +933,12 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                         continue
                 else:
                     active_mem_count += 1
-                kept_mem_rows.append(m)
+                kept_mem_rows.append((m, not is_inactive))
 
             supersedes_map: dict[str, list[str]] = defaultdict(list)
             active_dec_count = 0
             inactive_dec_count = 0
-            kept_dec_rows: list[sqlite3.Row] = []
+            kept_dec_rows: list[tuple[sqlite3.Row, bool]] = []
             for d in dec_rows_all:
                 sup_by = str(d["superseded_by"] or "").strip()
                 if sup_by:
@@ -899,232 +952,461 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                         continue
                 else:
                     active_dec_count += 1
-                kept_dec_rows.append(d)
+                kept_dec_rows.append((d, not is_inactive))
 
-            # Batched indexed joins for backing raw evidence & episode mappings (ZERO N+1, ZERO blobs).
-            ev_priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
-            mem_ids = [str(m["id"]) for m in kept_mem_rows]
-            dec_ids = [str(d["id"]) for d in kept_dec_rows]
-
-            mem_ev_rows = _batched_fetch(
-                conn,
-                f"""SELECT me.memory_id AS owner_id,
-                           r.id AS raw_id, r.source, r.connector, r.t_start,
-                           r.privacy_tier, r.episode_id, r.title,
-                           substr(r.body_text, 1, 180) AS snippet
-                    FROM memory_evidence me
-                    JOIN raw_events r ON r.id = me.raw_id
-                    WHERE me.memory_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}
-                    ORDER BY me.memory_id, r.t_start DESC, r.id ASC""",
-                mem_ids,
-            )
-            dec_ev_rows = _batched_fetch(
-                conn,
-                f"""SELECT de.decision_id AS owner_id,
-                           r.id AS raw_id, r.source, r.connector, r.t_start,
-                           r.privacy_tier, r.episode_id, r.title,
-                           substr(r.body_text, 1, 180) AS snippet
-                    FROM decision_evidence de
-                    JOIN raw_events r ON r.id = de.raw_id
-                    WHERE de.decision_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}
-                    ORDER BY de.decision_id, r.t_start DESC, r.id ASC""",
-                dec_ids,
-            )
-
-            mem_ev_map: dict[str, list[sqlite3.Row]] = defaultdict(list)
-            dec_ev_map: dict[str, list[sqlite3.Row]] = defaultdict(list)
-            all_backing_raw_ids: set[str] = set()
-            raw_direct_ep: dict[str, str] = {}
-
-            for r in mem_ev_rows:
-                rid = str(r["raw_id"])
-                mem_ev_map[str(r["owner_id"])].append(r)
-                all_backing_raw_ids.add(rid)
-                if r["episode_id"]:
-                    raw_direct_ep[rid] = str(r["episode_id"])
-
-            for r in dec_ev_rows:
-                rid = str(r["raw_id"])
-                dec_ev_map[str(r["owner_id"])].append(r)
-                all_backing_raw_ids.add(rid)
-                if r["episode_id"]:
-                    raw_direct_ep[rid] = str(r["episode_id"])
-
-            # Single batched lookup on idx_ep_events_raw(raw_id)
-            ep_ev_rows = _batched_fetch(
-                conn,
-                "SELECT raw_id, episode_id FROM episode_events WHERE raw_id IN ({ph}) ORDER BY raw_id, episode_id",
-                sorted(all_backing_raw_ids),
-            )
-            raw_to_episodes: dict[str, list[str]] = defaultdict(list)
-            for rid, dep in raw_direct_ep.items():
-                raw_to_episodes[rid].append(dep)
-            for r in ep_ev_rows:
-                rid = str(r["raw_id"])
-                ep_id = str(r["episode_id"])
-                if ep_id not in raw_to_episodes[rid]:
-                    raw_to_episodes[rid].append(ep_id)
-
-            if enforce_agent_privacy and raw_to_episodes:
-                cand_eps = sorted({ep_id for eps in raw_to_episodes.values() for ep_id in eps})
-                allowed_ep_rows = _batched_fetch(
-                    conn,
-                    "SELECT id FROM episodes WHERE id IN ({ph}) AND privacy_tier != 'local_only'",
-                    cand_eps,
-                )
-                allowed_ep_set = {str(r["id"]) for r in allowed_ep_rows}
-                for rid in list(raw_to_episodes.keys()):
-                    raw_to_episodes[rid] = [
-                        ep_id for ep_id in raw_to_episodes[rid] if ep_id in allowed_ep_set
-                    ]
-
-        # In-memory O(E) shared-evidence & shared-episode maps across all kept visible artifacts
-        raw_to_owners: dict[str, set[tuple[str, str]]] = defaultdict(set)
-        ep_to_owners: dict[str, set[tuple[str, str]]] = defaultdict(set)
-        mem_ep_ids: dict[str, list[str]] = {}
-        dec_ep_ids: dict[str, list[str]] = {}
-
-        for m in kept_mem_rows:
-            mid = str(m["id"])
-            owner = ("memory", mid)
-            ep_list: list[str] = []
-            seen_ep: set[str] = set()
-            for r in mem_ev_map.get(mid, []):
-                rid = str(r["raw_id"])
-                raw_to_owners[rid].add(owner)
-                for ep_id in raw_to_episodes.get(rid, []):
-                    ep_to_owners[ep_id].add(owner)
-                    if ep_id not in seen_ep:
-                        seen_ep.add(ep_id)
-                        ep_list.append(ep_id)
-            mem_ep_ids[mid] = ep_list
-
-        for d in kept_dec_rows:
-            did = str(d["id"])
-            owner = ("decision", did)
-            ep_list = []
-            seen_ep = set()
-            for r in dec_ev_map.get(did, []):
-                rid = str(r["raw_id"])
-                raw_to_owners[rid].add(owner)
-                for ep_id in raw_to_episodes.get(rid, []):
-                    ep_to_owners[ep_id].add(owner)
-                    if ep_id not in seen_ep:
-                        seen_ep.add(ep_id)
-                        ep_list.append(ep_id)
-            dec_ep_ids[did] = ep_list
-
-        def _shared_counts(
-            owner: tuple[str, str], ev_rows: list[sqlite3.Row], ep_ids: list[str]
-        ) -> tuple[int, int]:
-            shared_raw = 0
-            siblings: set[tuple[str, str]] = set()
-            for r in ev_rows:
-                owners = raw_to_owners.get(str(r["raw_id"]), set())
-                if len(owners) > 1:
-                    shared_raw += 1
-                    siblings.update(owners)
-            for ep_id in ep_ids:
-                owners = ep_to_owners.get(ep_id, set())
-                if len(owners) > 1:
-                    siblings.update(owners)
-            siblings.discard(owner)
-            return shared_raw, len(siblings)
-
-        def _matches_filters(item: dict[str, Any], haystack: str) -> bool:
-            if proj_filter:
-                if proj_filter in {"global", "__global__"}:
-                    if item["project"] is not None:
+            def _pre_matches_row(art_type: str, row: sqlite3.Row) -> bool:
+                proj = _norm_project(row["project"])
+                if proj_filter:
+                    if proj_filter in {"global", "__global__"}:
+                        if proj is not None:
+                            return False
+                    elif proj != proj_filter:
                         return False
-                elif item["project"] != proj_filter:
-                    return False
-            if kind_filter:
-                if kind_filter == "decision" and item["artifact_type"] != "decision":
-                    return False
-                if kind_filter == "memory" and item["artifact_type"] != "memory":
-                    return False
-                if kind_filter not in {"decision", "memory", "all"} and item["kind"] != kind_filter:
-                    return False
-            if source_filter and source_filter not in item["evidence_sources"]:
-                return False
-            return not (query_tokens and not all(tok in haystack for tok in query_tokens))
+                if kind_filter:
+                    if kind_filter == "decision" and art_type != "decision":
+                        return False
+                    if kind_filter == "memory" and art_type != "memory":
+                        return False
+                    if kind_filter not in {"decision", "memory", "all"}:
+                        rk = "decision" if art_type == "decision" else str(row["kind"] or "fact")
+                        if rk != kind_filter:
+                            return False
+                return True
 
-        matched_memories: list[dict[str, Any]] = []
-        for m in kept_mem_rows:
-            mid = str(m["id"])
-            ev_rows = mem_ev_map.get(mid, [])
-            ep_ids = mem_ep_ids.get(mid, [])
-            shared_ev, shared_art = _shared_counts(("memory", mid), ev_rows, ep_ids)
-            item, haystack = _serialize_memory_item(
-                m,
-                m_cols,
-                now=now,
-                ev_rows=ev_rows,
-                episode_ids=ep_ids,
-                shared_evidence_count=shared_ev,
-                shared_artifact_count=shared_art,
-                feedback=adjs.get(f"memory:{mid}"),
-                redact_preview=redact_preview,
-            )
-            if _matches_filters(item, haystack):
-                matched_memories.append(item)
+            cand_mems = [(m, act) for m, act in kept_mem_rows if _pre_matches_row("memory", m)]
+            cand_decs = [(d, act) for d, act in kept_dec_rows if _pre_matches_row("decision", d)]
 
-        matched_decisions: list[dict[str, Any]] = []
-        for d in kept_dec_rows:
-            did = str(d["id"])
-            ev_rows = dec_ev_map.get(did, [])
-            ep_ids = dec_ep_ids.get(did, [])
-            shared_ev, shared_art = _shared_counts(("decision", did), ev_rows, ep_ids)
-            item, haystack = _serialize_decision_item(
-                d,
-                d_cols,
-                now=now,
-                ev_rows=ev_rows,
-                episode_ids=ep_ids,
-                shared_evidence_count=shared_ev,
-                shared_artifact_count=shared_art,
-                supersedes=supersedes_map.get(did, []),
-                feedback=adjs.get(f"decision:{did}"),
-                redact_preview=redact_preview,
-            )
-            if _matches_filters(item, haystack):
-                matched_decisions.append(item)
+            ev_priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+            ep_priv_sql = "AND privacy_tier != 'local_only'" if enforce_agent_privacy else ""
 
-        # Compute facets strictly from privacy-safe matched items (before limit truncation)
-        by_project: dict[str, int] = {}
-        by_kind: dict[str, int] = {}
-        by_source: dict[str, int] = {}
-        by_privacy: dict[str, int] = {}
-        seen_sources: set[str] = set()
+            def _fetch_page_evidence_and_episodes(
+                page_m_ids: list[str], page_d_ids: list[str]
+            ) -> tuple[
+                dict[str, list[sqlite3.Row]],
+                dict[str, list[sqlite3.Row]],
+                dict[str, sqlite3.Row],
+                dict[str, list[str]],
+                dict[str, sqlite3.Row],
+            ]:
+                m_ev_rows = _batched_fetch(
+                    conn,
+                    f"""SELECT me.memory_id AS owner_id,
+                               r.id AS raw_id, r.source, r.connector, r.t_start,
+                               r.privacy_tier, r.episode_id, r.title,
+                               substr(r.body_text, 1, 180) AS snippet
+                        FROM memory_evidence me
+                        JOIN raw_events r ON r.id = me.raw_id
+                        WHERE me.memory_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}
+                        ORDER BY me.memory_id, r.t_start DESC, r.id ASC""",
+                    page_m_ids,
+                )
+                d_ev_rows = _batched_fetch(
+                    conn,
+                    f"""SELECT de.decision_id AS owner_id,
+                               r.id AS raw_id, r.source, r.connector, r.t_start,
+                               r.privacy_tier, r.episode_id, r.title,
+                               substr(r.body_text, 1, 180) AS snippet
+                        FROM decision_evidence de
+                        JOIN raw_events r ON r.id = de.raw_id
+                        WHERE de.decision_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}
+                        ORDER BY de.decision_id, r.t_start DESC, r.id ASC""",
+                    page_d_ids,
+                )
+                m_map: dict[str, list[sqlite3.Row]] = defaultdict(list)
+                d_map: dict[str, list[sqlite3.Row]] = defaultdict(list)
+                raw_rows: dict[str, sqlite3.Row] = {}
+                raw_direct_ep: dict[str, str] = {}
+                for r in m_ev_rows:
+                    rid = str(r["raw_id"])
+                    m_map[str(r["owner_id"])].append(r)
+                    raw_rows[rid] = r
+                    if r["episode_id"]:
+                        raw_direct_ep[rid] = str(r["episode_id"])
+                for r in d_ev_rows:
+                    rid = str(r["raw_id"])
+                    d_map[str(r["owner_id"])].append(r)
+                    raw_rows[rid] = r
+                    if r["episode_id"]:
+                        raw_direct_ep[rid] = str(r["episode_id"])
 
-        for item in (*matched_memories, *matched_decisions):
-            pk = item["project"] or "global"
-            by_project[pk] = by_project.get(pk, 0) + 1
-            kk = str(item["kind"])
-            by_kind[kk] = by_kind.get(kk, 0) + 1
-            pt = str(item["privacy_tier"])
-            by_privacy[pt] = by_privacy.get(pt, 0) + 1
-            for src in item["evidence_sources"]:
-                by_source[src] = by_source.get(src, 0) + 1
-                seen_sources.add(src)
+                ep_ev_rows = _batched_fetch(
+                    conn,
+                    "SELECT raw_id, episode_id FROM episode_events WHERE raw_id IN ({ph}) ORDER BY raw_id, episode_id",
+                    sorted(raw_rows.keys()),
+                )
+                r2ep: dict[str, list[str]] = defaultdict(list)
+                for rid, dep in raw_direct_ep.items():
+                    r2ep[rid].append(dep)
+                for r in ep_ev_rows:
+                    rid = str(r["raw_id"])
+                    ep_id = str(r["episode_id"])
+                    if ep_id not in r2ep[rid]:
+                        r2ep[rid].append(ep_id)
 
-        total_matched = len(matched_memories) + len(matched_decisions)
-        truncated = total_matched > limit
-        if truncated:
-            combined = sorted(
-                (*matched_memories, *matched_decisions),
-                key=lambda x: (
-                    0 if x["active"] else 1,
-                    -int(x.get("updated_at") or x.get("created_at") or 0),
-                    str(x["id"]),
-                ),
-            )[:limit]
-            memories_out = [x for x in combined if x["artifact_type"] == "memory"]
-            decisions_out = [x for x in combined if x["artifact_type"] == "decision"]
-        else:
-            memories_out = matched_memories
-            decisions_out = matched_decisions
+                cand_ep_ids = sorted({ep_id for eps in r2ep.values() for ep_id in eps})
+                ep_rows = _batched_fetch(
+                    conn,
+                    f"""SELECT id, title, summary, project, primary_source,
+                               t_start, t_end, status, privacy_tier
+                        FROM episodes WHERE id IN ({{ph}}) {ep_priv_sql}""",
+                    cand_ep_ids,
+                )
+                ep_meta: dict[str, sqlite3.Row] = {str(e["id"]): e for e in ep_rows}
+                if enforce_agent_privacy:
+                    allowed_ep_set = set(ep_meta.keys())
+                    for rid in list(r2ep.keys()):
+                        r2ep[rid] = [ep_id for ep_id in r2ep[rid] if ep_id in allowed_ep_set]
+                return m_map, d_map, raw_rows, r2ep, ep_meta
 
+            fast_page_path = (not source_filter) and (not query_tokens)
+            by_project: dict[str, int] = {}
+            by_kind: dict[str, int] = {}
+            by_source: dict[str, int] = {}
+            by_privacy: dict[str, int] = {}
+            seen_sources: set[str] = set()
+
+            if fast_page_path:
+                # Compute project/kind/privacy facets & deterministic page slice BEFORE touching raw_events!
+                combined_meta: list[tuple[int, int, str, str, sqlite3.Row]] = []
+                for m, act in cand_mems:
+                    pk = _norm_project(m["project"]) or "global"
+                    by_project[pk] = by_project.get(pk, 0) + 1
+                    kk = str(m["kind"] or "fact")
+                    by_kind[kk] = by_kind.get(kk, 0) + 1
+                    pt = str(m["privacy_tier"] or "local_only")
+                    by_privacy[pt] = by_privacy.get(pt, 0) + 1
+                    ts = int(m["updated_at"] or m["created_at"] or 0)
+                    combined_meta.append((0 if act else 1, -ts, str(m["id"]), "memory", m))
+
+                for d, act in cand_decs:
+                    pk = _norm_project(d["project"]) or "global"
+                    by_project[pk] = by_project.get(pk, 0) + 1
+                    by_kind["decision"] = by_kind.get("decision", 0) + 1
+                    pt = str(d["privacy_tier"] or "local_only")
+                    by_privacy[pt] = by_privacy.get(pt, 0) + 1
+                    ts = int(d["updated_at"] or d["created_at"] or d["valid_at"] or 0)
+                    combined_meta.append((0 if act else 1, -ts, str(d["id"]), "decision", d))
+
+                total_matched = len(combined_meta)
+                is_paginated_subset = offset > 0 or total_matched > limit
+                if is_paginated_subset:
+                    combined_meta.sort(key=lambda x: (x[0], x[1], x[2]))
+                    page_entries = combined_meta[offset : offset + limit]
+                    page_mem_rows = [row for _, _, _, at, row in page_entries if at == "memory"]
+                    page_dec_rows = [row for _, _, _, at, row in page_entries if at == "decision"]
+                else:
+                    page_mem_rows = [m for m, _ in cand_mems]
+                    page_dec_rows = [d for d, _ in cand_decs]
+
+                page_mem_ids = [str(m["id"]) for m in page_mem_rows]
+                page_dec_ids = [str(d["id"]) for d in page_dec_rows]
+                mem_ev_map, dec_ev_map, page_raw_rows, raw_to_episodes, ep_meta_map = (
+                    _fetch_page_evidence_and_episodes(page_mem_ids, page_dec_ids)
+                )
+
+                # Build shared-evidence owner map (in-memory for unpaginated small sets; indexed SQL for paginated slices)
+                raw_to_owners: dict[str, set[tuple[str, str]]] = defaultdict(set)
+                ep_to_owners: dict[str, set[tuple[str, str]]] = defaultdict(set)
+                page_mem_ep_ids: dict[str, list[str]] = {}
+                page_dec_ep_ids: dict[str, list[str]] = {}
+
+                for m in page_mem_rows:
+                    mid = str(m["id"])
+                    owner = ("memory", mid)
+                    ep_list: list[str] = []
+                    seen_ep: set[str] = set()
+                    for r in mem_ev_map.get(mid, []):
+                        rid = str(r["raw_id"])
+                        raw_to_owners[rid].add(owner)
+                        for ep_id in raw_to_episodes.get(rid, []):
+                            ep_to_owners[ep_id].add(owner)
+                            if ep_id not in seen_ep:
+                                seen_ep.add(ep_id)
+                                ep_list.append(ep_id)
+                    page_mem_ep_ids[mid] = ep_list
+
+                for d in page_dec_rows:
+                    did = str(d["id"])
+                    owner = ("decision", did)
+                    ep_list = []
+                    seen_ep = set()
+                    for r in dec_ev_map.get(did, []):
+                        rid = str(r["raw_id"])
+                        raw_to_owners[rid].add(owner)
+                        for ep_id in raw_to_episodes.get(rid, []):
+                            ep_to_owners[ep_id].add(owner)
+                            if ep_id not in seen_ep:
+                                seen_ep.add(ep_id)
+                                ep_list.append(ep_id)
+                    page_dec_ep_ids[did] = ep_list
+
+                if is_paginated_subset:
+                    # Enrich shared-evidence counts across ALL kept visible items via idx_mem_ev_raw / idx_dec_ev_raw
+                    kept_mem_id_set = {str(m["id"]) for m, _ in kept_mem_rows}
+                    kept_dec_id_set = {str(d["id"]) for d, _ in kept_dec_rows}
+                    p_raw_list = sorted(page_raw_rows.keys())
+                    if p_raw_list:
+                        for sr in _batched_fetch(
+                            conn,
+                            "SELECT raw_id, memory_id FROM memory_evidence WHERE raw_id IN ({ph})",
+                            p_raw_list,
+                        ):
+                            mid = str(sr["memory_id"])
+                            if mid in kept_mem_id_set:
+                                raw_to_owners[str(sr["raw_id"])].add(("memory", mid))
+                        for sr in _batched_fetch(
+                            conn,
+                            "SELECT raw_id, decision_id FROM decision_evidence WHERE raw_id IN ({ph})",
+                            p_raw_list,
+                        ):
+                            did = str(sr["decision_id"])
+                            if did in kept_dec_id_set:
+                                raw_to_owners[str(sr["raw_id"])].add(("decision", did))
+                    # Fast lightweight source facet across all matched candidates (no body/episode reads)
+                    all_cm_ids = [str(m["id"]) for m, _ in cand_mems]
+                    all_cd_ids = [str(d["id"]) for d, _ in cand_decs]
+                    for sr in _batched_fetch(
+                        conn,
+                        f"""SELECT r.source, COUNT(DISTINCT me.memory_id) AS cnt
+                            FROM memory_evidence me
+                            JOIN raw_events r ON r.id = me.raw_id
+                            WHERE me.memory_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}
+                            GROUP BY r.source""",
+                        all_cm_ids,
+                    ):
+                        s_key = str(sr["source"] or "unknown")
+                        by_source[s_key] = by_source.get(s_key, 0) + int(sr["cnt"] or 0)
+                        seen_sources.add(s_key)
+                    for sr in _batched_fetch(
+                        conn,
+                        f"""SELECT r.source, COUNT(DISTINCT de.decision_id) AS cnt
+                            FROM decision_evidence de
+                            JOIN raw_events r ON r.id = de.raw_id
+                            WHERE de.decision_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}
+                            GROUP BY r.source""",
+                        all_cd_ids,
+                    ):
+                        s_key = str(sr["source"] or "unknown")
+                        by_source[s_key] = by_source.get(s_key, 0) + int(sr["cnt"] or 0)
+                        seen_sources.add(s_key)
+
+                def _page_shared_counts(
+                    owner: tuple[str, str], ev_rows: list[sqlite3.Row], ep_ids: list[str]
+                ) -> tuple[int, int]:
+                    shared_raw = 0
+                    siblings: set[tuple[str, str]] = set()
+                    for r in ev_rows:
+                        owners = raw_to_owners.get(str(r["raw_id"]), set())
+                        if len(owners) > 1:
+                            shared_raw += 1
+                            siblings.update(owners)
+                    for ep_id in ep_ids:
+                        owners = ep_to_owners.get(ep_id, set())
+                        if len(owners) > 1:
+                            siblings.update(owners)
+                    siblings.discard(owner)
+                    return shared_raw, len(siblings)
+
+                memories_out: list[dict[str, Any]] = []
+                for m in page_mem_rows:
+                    mid = str(m["id"])
+                    ev_rows = mem_ev_map.get(mid, [])
+                    ep_ids = page_mem_ep_ids.get(mid, [])
+                    shared_ev, shared_art = _page_shared_counts(("memory", mid), ev_rows, ep_ids)
+                    item, _ = _serialize_memory_item(
+                        m,
+                        m_cols,
+                        now=now,
+                        ev_rows=ev_rows,
+                        episode_ids=ep_ids,
+                        shared_evidence_count=shared_ev,
+                        shared_artifact_count=shared_art,
+                        feedback=adjs.get(f"memory:{mid}"),
+                        redact_preview=redact_preview,
+                    )
+                    memories_out.append(item)
+                    if not is_paginated_subset:
+                        for src in item["evidence_sources"]:
+                            by_source[src] = by_source.get(src, 0) + 1
+                            seen_sources.add(src)
+
+                decisions_out: list[dict[str, Any]] = []
+                for d in page_dec_rows:
+                    did = str(d["id"])
+                    ev_rows = dec_ev_map.get(did, [])
+                    ep_ids = page_dec_ep_ids.get(did, [])
+                    shared_ev, shared_art = _page_shared_counts(("decision", did), ev_rows, ep_ids)
+                    item, _ = _serialize_decision_item(
+                        d,
+                        d_cols,
+                        now=now,
+                        ev_rows=ev_rows,
+                        episode_ids=ep_ids,
+                        shared_evidence_count=shared_ev,
+                        shared_artifact_count=shared_art,
+                        supersedes=supersedes_map.get(did, []),
+                        feedback=adjs.get(f"decision:{did}"),
+                        redact_preview=redact_preview,
+                    )
+                    decisions_out.append(item)
+                    if not is_paginated_subset:
+                        for src in item["evidence_sources"]:
+                            by_source[src] = by_source.get(src, 0) + 1
+                            seen_sources.add(src)
+            else:
+                # Filtered path (`source` or `q` set): pre-narrow by source in SQL, then filter post-redaction
+                if source_filter:
+                    m_src_rows = _batched_fetch(
+                        conn,
+                        f"""SELECT DISTINCT me.memory_id AS oid
+                            FROM memory_evidence me
+                            JOIN raw_events r ON r.id = me.raw_id
+                            WHERE r.source = ? AND me.memory_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}""",
+                        [str(m["id"]) for m, _ in cand_mems],
+                        prefix_params=[source_filter],
+                    )
+                    d_src_rows = _batched_fetch(
+                        conn,
+                        f"""SELECT DISTINCT de.decision_id AS oid
+                            FROM decision_evidence de
+                            JOIN raw_events r ON r.id = de.raw_id
+                            WHERE r.source = ? AND de.decision_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}""",
+                        [str(d["id"]) for d, _ in cand_decs],
+                        prefix_params=[source_filter],
+                    )
+                    m_src_ok = {str(r["oid"]) for r in m_src_rows}
+                    d_src_ok = {str(r["oid"]) for r in d_src_rows}
+                    cand_mems = [(m, act) for m, act in cand_mems if str(m["id"]) in m_src_ok]
+                    cand_decs = [(d, act) for d, act in cand_decs if str(d["id"]) in d_src_ok]
+
+                mem_ev_map, dec_ev_map, page_raw_rows, raw_to_episodes, ep_meta_map = (
+                    _fetch_page_evidence_and_episodes(
+                        [str(m["id"]) for m, _ in cand_mems],
+                        [str(d["id"]) for d, _ in cand_decs],
+                    )
+                )
+
+                raw_to_owners = defaultdict(set)
+                ep_to_owners = defaultdict(set)
+                mem_ep_ids: dict[str, list[str]] = {}
+                dec_ep_ids: dict[str, list[str]] = {}
+
+                for m, _ in cand_mems:
+                    mid = str(m["id"])
+                    owner = ("memory", mid)
+                    ep_list = []
+                    seen_ep = set()
+                    for r in mem_ev_map.get(mid, []):
+                        rid = str(r["raw_id"])
+                        raw_to_owners[rid].add(owner)
+                        for ep_id in raw_to_episodes.get(rid, []):
+                            ep_to_owners[ep_id].add(owner)
+                            if ep_id not in seen_ep:
+                                seen_ep.add(ep_id)
+                                ep_list.append(ep_id)
+                    mem_ep_ids[mid] = ep_list
+
+                for d, _ in cand_decs:
+                    did = str(d["id"])
+                    owner = ("decision", did)
+                    ep_list = []
+                    seen_ep = set()
+                    for r in dec_ev_map.get(did, []):
+                        rid = str(r["raw_id"])
+                        raw_to_owners[rid].add(owner)
+                        for ep_id in raw_to_episodes.get(rid, []):
+                            ep_to_owners[ep_id].add(owner)
+                            if ep_id not in seen_ep:
+                                seen_ep.add(ep_id)
+                                ep_list.append(ep_id)
+                    dec_ep_ids[did] = ep_list
+
+                def _filt_shared_counts(
+                    owner: tuple[str, str], ev_rows: list[sqlite3.Row], ep_ids: list[str]
+                ) -> tuple[int, int]:
+                    shared_raw = 0
+                    siblings: set[tuple[str, str]] = set()
+                    for r in ev_rows:
+                        owners = raw_to_owners.get(str(r["raw_id"]), set())
+                        if len(owners) > 1:
+                            shared_raw += 1
+                            siblings.update(owners)
+                    for ep_id in ep_ids:
+                        owners = ep_to_owners.get(ep_id, set())
+                        if len(owners) > 1:
+                            siblings.update(owners)
+                    siblings.discard(owner)
+                    return shared_raw, len(siblings)
+
+                matched_memories: list[dict[str, Any]] = []
+                for m, _ in cand_mems:
+                    mid = str(m["id"])
+                    ev_rows = mem_ev_map.get(mid, [])
+                    ep_ids = mem_ep_ids.get(mid, [])
+                    shared_ev, shared_art = _filt_shared_counts(("memory", mid), ev_rows, ep_ids)
+                    item, haystack = _serialize_memory_item(
+                        m,
+                        m_cols,
+                        now=now,
+                        ev_rows=ev_rows,
+                        episode_ids=ep_ids,
+                        shared_evidence_count=shared_ev,
+                        shared_artifact_count=shared_art,
+                        feedback=adjs.get(f"memory:{mid}"),
+                        redact_preview=redact_preview,
+                    )
+                    if not query_tokens or all(tok in haystack for tok in query_tokens):
+                        matched_memories.append(item)
+
+                matched_decisions: list[dict[str, Any]] = []
+                for d, _ in cand_decs:
+                    did = str(d["id"])
+                    ev_rows = dec_ev_map.get(did, [])
+                    ep_ids = dec_ep_ids.get(did, [])
+                    shared_ev, shared_art = _filt_shared_counts(("decision", did), ev_rows, ep_ids)
+                    item, haystack = _serialize_decision_item(
+                        d,
+                        d_cols,
+                        now=now,
+                        ev_rows=ev_rows,
+                        episode_ids=ep_ids,
+                        shared_evidence_count=shared_ev,
+                        shared_artifact_count=shared_art,
+                        supersedes=supersedes_map.get(did, []),
+                        feedback=adjs.get(f"decision:{did}"),
+                        redact_preview=redact_preview,
+                    )
+                    if not query_tokens or all(tok in haystack for tok in query_tokens):
+                        matched_decisions.append(item)
+
+                for item in (*matched_memories, *matched_decisions):
+                    pk = item["project"] or "global"
+                    by_project[pk] = by_project.get(pk, 0) + 1
+                    kk = str(item["kind"])
+                    by_kind[kk] = by_kind.get(kk, 0) + 1
+                    pt = str(item["privacy_tier"])
+                    by_privacy[pt] = by_privacy.get(pt, 0) + 1
+                    for src in item["evidence_sources"]:
+                        by_source[src] = by_source.get(src, 0) + 1
+                        seen_sources.add(src)
+
+                total_matched = len(matched_memories) + len(matched_decisions)
+                if offset > 0 or total_matched > limit:
+                    combined = sorted(
+                        (*matched_memories, *matched_decisions),
+                        key=lambda x: (
+                            0 if x["active"] else 1,
+                            -int(x.get("updated_at") or x.get("created_at") or 0),
+                            str(x["id"]),
+                        ),
+                    )[offset : offset + limit]
+                    memories_out = [x for x in combined if x["artifact_type"] == "memory"]
+                    decisions_out = [x for x in combined if x["artifact_type"] == "decision"]
+                else:
+                    memories_out = matched_memories
+                    decisions_out = matched_decisions
+
+        # Build bounded evidence_index & episodes_index strictly for returned page items
         uniq_ev: set[str] = set()
         uniq_ep: set[str] = set()
         shared_art_total = 0
@@ -1133,6 +1415,57 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
             uniq_ep.update(item["episode_ids"])
             if item["shared_evidence_count"] > 0:
                 shared_art_total += 1
+
+        evidence_index: dict[str, dict[str, Any]] = {}
+        for rid in sorted(uniq_ev):
+            r = page_raw_rows.get(rid)
+            if r is None:
+                continue
+            src = str(r["source"] or "unknown")
+            r_title, ch_t = _maybe_redact(str(r["title"] or ""), redact_preview=redact_preview)
+            r_snip, ch_s = _maybe_redact(
+                str(r["snippet"] or "").replace("\n", " ").strip()[:180],
+                redact_preview=redact_preview,
+            )
+            eps = raw_to_episodes.get(rid, [])
+            evidence_index[rid] = {
+                "raw_id": rid,
+                "source": src,
+                "source_label": _label_for_source(src),
+                "connector": str(r["connector"] or ""),
+                "t_start": int(r["t_start"] or 0),
+                "privacy_tier": str(r["privacy_tier"] or "local_only"),
+                "episode_id": eps[0] if eps else None,
+                "title": r_title,
+                "snippet": r_snip,
+                "redacted": ch_t or ch_s,
+            }
+
+        episodes_index: dict[str, dict[str, Any]] = {}
+        for ep_id in sorted(uniq_ep):
+            ep = ep_meta_map.get(ep_id)
+            if ep is None:
+                continue
+            ep_src = str(ep["primary_source"] or "unknown")
+            ep_title, ch_t = _maybe_redact(str(ep["title"] or ""), redact_preview=redact_preview)
+            ep_summary, ch_s = _maybe_redact(str(ep["summary"] or ""), redact_preview=redact_preview)
+            episodes_index[ep_id] = {
+                "episode_id": ep_id,
+                "title": ep_title,
+                "summary": ep_summary,
+                "project": _norm_project(ep["project"]),
+                "primary_source": ep_src,
+                "primary_source_label": _label_for_source(ep_src),
+                "status": str(ep["status"] or "curated"),
+                "privacy_tier": str(ep["privacy_tier"] or "local_only"),
+                "t_start": int(ep["t_start"] or 0),
+                "t_end": int(ep["t_end"] or 0),
+                "redacted": ch_t or ch_s,
+            }
+
+        returned_count = len(memories_out) + len(decisions_out)
+        has_more = (offset + returned_count) < total_matched
+        truncated = has_more or (offset > 0 and total_matched > 0)
 
         source_labels = {**_SOURCE_LABELS}
         for src in seen_sources:
@@ -1144,6 +1477,15 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
             "project_profiles": project_profiles,
             "memories": memories_out,
             "decisions": decisions_out,
+            "evidence_index": evidence_index,
+            "episodes_index": episodes_index,
+            "pagination": {
+                "total": total_matched,
+                "limit": limit,
+                "offset": offset,
+                "returned": returned_count,
+                "has_more": has_more,
+            },
             "facets": {
                 "by_project": dict(sorted(by_project.items(), key=lambda kv: (-kv[1], kv[0]))),
                 "by_kind": dict(sorted(by_kind.items(), key=lambda kv: (-kv[1], kv[0]))),
@@ -1153,7 +1495,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
             "summary": {
                 "total_memories": len(memories_out),
                 "total_decisions": len(decisions_out),
-                "total_artifacts": len(memories_out) + len(decisions_out),
+                "total_artifacts": returned_count,
                 "total_matched": total_matched,
                 "truncated": truncated,
                 "active_memories": active_mem_count,
@@ -2568,8 +2910,123 @@ def _build_flow_graph(
             continue
         kept_dec_rows.append(d)
 
-    # Batched evidence fetch with full raw graph columns (ZERO N+1, ZERO blobs)
+    # Pre-filter by project & kind before touching raw_events
+    def _row_matches_proj_kind(art_type: str, row: sqlite3.Row) -> bool:
+        proj = _norm_project(row["project"])
+        if project:
+            if project in {"global", "__global__"}:
+                if proj is not None:
+                    return False
+            elif proj != project:
+                return False
+        if kind:
+            if kind == "decision" and art_type != "decision":
+                return False
+            if kind == "memory" and art_type != "memory":
+                return False
+            if kind not in {"decision", "memory", "all"}:
+                rk = "decision" if art_type == "decision" else str(row["kind"] or "fact")
+                if rk != kind:
+                    return False
+        return True
+
+    kept_mem_rows = [m for m in kept_mem_rows if _row_matches_proj_kind("memory", m)]
+    kept_dec_rows = [d for d in kept_dec_rows if _row_matches_proj_kind("decision", d)]
+
+    query_tokens = [tok for tok in q.strip().casefold().split() if tok]
     ev_priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    truncated = False
+    max_flow_arts = min(_GRAPH_FLOW_MAX_ARTIFACTS, node_budget)
+
+    # Scale fast-path: when > max_flow_arts candidates and no text query, compute lightweight
+    # raw-overlap degrees first and fetch full `_RAW_GRAPH_COLS_SQL` ONLY for the top <= 60 winners!
+    pre_shared_counts: dict[tuple[str, str], int] | None = None
+    if not query_tokens and (len(kept_mem_rows) + len(kept_dec_rows) > max_flow_arts):
+        truncated = True
+        m_link_rows = _batched_fetch(
+            conn,
+            f"""SELECT me.memory_id AS owner_id, me.raw_id
+                FROM memory_evidence me
+                JOIN raw_events r ON r.id = me.raw_id
+                WHERE me.memory_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}""",
+            [str(m["id"]) for m in kept_mem_rows],
+        )
+        d_link_rows = _batched_fetch(
+            conn,
+            f"""SELECT de.decision_id AS owner_id, de.raw_id
+                FROM decision_evidence de
+                JOIN raw_events r ON r.id = de.raw_id
+                WHERE de.decision_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}""",
+            [str(d["id"]) for d in kept_dec_rows],
+        )
+        owner_raws: dict[tuple[str, str], list[str]] = defaultdict(list)
+        raw_deg: dict[str, int] = defaultdict(int)
+        for lr in m_link_rows:
+            k = ("memory", str(lr["owner_id"]))
+            rid = str(lr["raw_id"])
+            owner_raws[k].append(rid)
+            raw_deg[rid] += 1
+        for lr in d_link_rows:
+            k = ("decision", str(lr["owner_id"]))
+            rid = str(lr["raw_id"])
+            owner_raws[k].append(rid)
+            raw_deg[rid] += 1
+
+        ranked_cands: list[tuple[tuple[Any, ...], str, sqlite3.Row]] = []
+        pre_shared_counts = {}
+        for m in kept_mem_rows:
+            mid = str(m["id"])
+            k = ("memory", mid)
+            rids = owner_raws.get(k, [])
+            sh_cnt = sum(1 for rid in rids if raw_deg[rid] > 1)
+            pre_shared_counts[k] = sh_cnt
+            exp_val = _row_val(m, m_cols, "expires_at")
+            fb = adjs.get(f"memory:{mid}")
+            is_act = not (
+                bool(m["deleted"])
+                or bool(exp_val is not None and int(exp_val) <= now)
+                or bool(_row_val(m, m_cols, "decayed", 0))
+                or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
+            )
+            usage = int(_row_val(m, m_cols, "usage_count", 0) or 0)
+            upd = int(m["updated_at"] or m["created_at"] or 0)
+            rk = (
+                0 if (focus_id and mid == focus_id) else 1,
+                0 if is_act else 1,
+                -sh_cnt,
+                -len(rids),
+                -usage,
+                -upd,
+                mid,
+            )
+            ranked_cands.append((rk, "memory", m))
+        for d in kept_dec_rows:
+            did = str(d["id"])
+            k = ("decision", did)
+            rids = owner_raws.get(k, [])
+            sh_cnt = sum(1 for rid in rids if raw_deg[rid] > 1)
+            pre_shared_counts[k] = sh_cnt
+            st = str(d["status"] or "active")
+            fb = adjs.get(f"decision:{did}")
+            is_act = st == "active" and not bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
+            upd = int(d["updated_at"] or d["created_at"] or d["valid_at"] or 0)
+            rk = (
+                0 if (focus_id and did == focus_id) else 1,
+                0 if is_act else 1,
+                -sh_cnt,
+                -len(rids),
+                0,
+                -upd,
+                did,
+            )
+            ranked_cands.append((rk, "decision", d))
+
+        ranked_cands.sort(key=lambda x: x[0])
+        top_cands = ranked_cands[:max_flow_arts]
+        kept_mem_rows = [row for _, at, row in top_cands if at == "memory"]
+        kept_dec_rows = [row for _, at, row in top_cands if at == "decision"]
+
+    # Batched evidence fetch with full raw graph columns (ZERO N+1, ZERO blobs)
     mem_ev_rows = _batched_fetch(
         conn,
         f"""SELECT me.memory_id AS owner_id, {_RAW_GRAPH_COLS_SQL}
@@ -2614,22 +3071,7 @@ def _build_flow_graph(
         for r in rlist:
             raw_to_owners[str(r["raw_id"])].add(("decision", did))
 
-    query_tokens = [tok for tok in q.strip().casefold().split() if tok]
-
-    def _matches(item: dict[str, Any], haystack: str) -> bool:
-        if project:
-            if project in {"global", "__global__"}:
-                if item["project"] is not None:
-                    return False
-            elif item["project"] != project:
-                return False
-        if kind:
-            if kind == "decision" and item["artifact_type"] != "decision":
-                return False
-            if kind == "memory" and item["artifact_type"] != "memory":
-                return False
-            if kind not in {"decision", "memory", "all"} and item["kind"] != kind:
-                return False
+    def _matches(haystack: str) -> bool:
         return not (query_tokens and not all(tok in haystack for tok in query_tokens))
 
     artifacts: list[dict[str, Any]] = []
@@ -2637,7 +3079,11 @@ def _build_flow_graph(
         mid = str(m["id"])
         ev_rows = mem_ev_map.get(mid, [])
         ep_ids = list(dict.fromkeys(ep for r in ev_rows if (ep := public_ep_map.get(str(r["raw_id"])))))
-        shared_ev = sum(1 for r in ev_rows if len(raw_to_owners.get(str(r["raw_id"]), set())) > 1)
+        shared_ev = (
+            pre_shared_counts.get(("memory", mid), 0)
+            if pre_shared_counts is not None
+            else sum(1 for r in ev_rows if len(raw_to_owners.get(str(r["raw_id"]), set())) > 1)
+        )
         item, hay = _serialize_memory_item(
             m,
             m_cols,
@@ -2649,14 +3095,18 @@ def _build_flow_graph(
             feedback=adjs.get(f"memory:{mid}"),
             redact_preview=redact_preview,
         )
-        if _matches(item, hay):
+        if _matches(hay):
             artifacts.append(item)
 
     for d in kept_dec_rows:
         did = str(d["id"])
         ev_rows = dec_ev_map.get(did, [])
         ep_ids = list(dict.fromkeys(ep for r in ev_rows if (ep := public_ep_map.get(str(r["raw_id"])))))
-        shared_ev = sum(1 for r in ev_rows if len(raw_to_owners.get(str(r["raw_id"]), set())) > 1)
+        shared_ev = (
+            pre_shared_counts.get(("decision", did), 0)
+            if pre_shared_counts is not None
+            else sum(1 for r in ev_rows if len(raw_to_owners.get(str(r["raw_id"]), set())) > 1)
+        )
         item, hay = _serialize_decision_item(
             d,
             d_cols,
@@ -2669,7 +3119,7 @@ def _build_flow_graph(
             feedback=adjs.get(f"decision:{did}"),
             redact_preview=redact_preview,
         )
-        if _matches(item, hay):
+        if _matches(hay):
             artifacts.append(item)
 
     if not artifacts:
@@ -2690,8 +3140,6 @@ def _build_flow_graph(
         )
     )
 
-    truncated = False
-    max_flow_arts = min(_GRAPH_FLOW_MAX_ARTIFACTS, node_budget)
     if len(artifacts) > max_flow_arts:
         artifacts = artifacts[:max_flow_arts]
         truncated = True
