@@ -90,13 +90,14 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "nativeAction")
     }
 
-    final class Coordinator: NSObject, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler, WKDownloadDelegate {
         weak var webView: WKWebView?
         let state: AppState
         var onOpenPermissions: () -> Void
         var lastReloadToken: Int = 0
         var lastRouteToken: Int = 0
         var queuedRoute: String? = nil
+        private var downloadDestinations: [ObjectIdentifier: URL] = [:]
 
         init(state: AppState, onOpenPermissions: @escaping () -> Void) {
             self.state = state
@@ -116,6 +117,25 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         private func isSafeExternalURL(_ candidate: URL?) -> Bool {
             guard let u = candidate, let scheme = u.scheme?.lowercased() else { return false }
             return scheme == "http" || scheme == "https"
+        }
+
+        private func isAttachmentResponse(_ response: URLResponse) -> Bool {
+            guard let http = response as? HTTPURLResponse else { return false }
+            let disp = (http.value(forHTTPHeaderField: "Content-Disposition") ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            return disp.hasPrefix("attachment")
+        }
+
+        private func sanitizeDownloadFilename(_ suggested: String) -> String {
+            let base = URL(fileURLWithPath: suggested).lastPathComponent
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleaned = base.replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: ":", with: "_")
+            if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+                return "raw-memory-attachment"
+            }
+            return cleaned
         }
 
         @MainActor
@@ -150,6 +170,15 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
             }
         }
 
+        @MainActor
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            if isTrustedWorkbenchURL(webView.url) {
+                webView.reload()
+            } else if let nativeURL = URL(string: "http://127.0.0.1:\(state.engine.port)/?native=1") {
+                webView.load(URLRequest(url: nativeURL))
+            }
+        }
+
         func webView(
             _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction,
@@ -158,7 +187,11 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
             let targetURL = navigationAction.request.url
             if navigationAction.targetFrame?.isMainFrame == true {
                 if isTrustedWorkbenchURL(targetURL) {
-                    decisionHandler(.allow)
+                    if navigationAction.shouldPerformDownload {
+                        decisionHandler(.download)
+                    } else {
+                        decisionHandler(.allow)
+                    }
                     return
                 }
                 if isSafeExternalURL(targetURL), let u = targetURL {
@@ -168,10 +201,88 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                 return
             }
             if isTrustedWorkbenchURL(targetURL) {
-                decisionHandler(.allow)
+                if navigationAction.shouldPerformDownload {
+                    decisionHandler(.download)
+                } else {
+                    decisionHandler(.allow)
+                }
             } else {
                 decisionHandler(.cancel)
             }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationResponse: WKNavigationResponse,
+            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+        ) {
+            guard isTrustedWorkbenchURL(navigationResponse.response.url) else {
+                decisionHandler(.cancel)
+                return
+            }
+            if !navigationResponse.canShowMIMEType || isAttachmentResponse(navigationResponse.response) {
+                decisionHandler(.download)
+            } else {
+                decisionHandler(.allow)
+            }
+        }
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        func download(
+            _ download: WKDownload,
+            decideDestinationUsing response: URLResponse,
+            suggestedFilename: String,
+            completionHandler: @escaping (URL?) -> Void
+        ) {
+            guard isTrustedWorkbenchURL(response.url) else {
+                completionHandler(nil)
+                return
+            }
+            let safeName = sanitizeDownloadFilename(suggestedFilename)
+            DispatchQueue.main.async { [weak self] in
+                let panel = NSSavePanel()
+                panel.title = "保存文件"
+                panel.nameFieldStringValue = safeName
+                panel.canCreateDirectories = true
+                panel.isExtensionHidden = false
+                panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+                let finish: (NSApplication.ModalResponse) -> Void = { resp in
+                    guard resp == .OK, let dest = panel.url else {
+                        completionHandler(nil)
+                        return
+                    }
+                    // WKDownload requires destination not to pre-exist if user chose Replace in NSSavePanel
+                    if FileManager.default.fileExists(atPath: dest.path) {
+                        try? FileManager.default.removeItem(at: dest)
+                    }
+                    self?.downloadDestinations[ObjectIdentifier(download)] = dest
+                    completionHandler(dest)
+                }
+                if let win = self?.webView?.window {
+                    panel.beginSheetModal(for: win, completionHandler: finish)
+                } else {
+                    panel.begin(completionHandler: finish)
+                }
+            }
+        }
+
+        func downloadDidFinish(_ download: WKDownload) {
+            let key = ObjectIdentifier(download)
+            if let dest = downloadDestinations.removeValue(forKey: key),
+               FileManager.default.fileExists(atPath: dest.path) {
+                NSWorkspace.shared.activateFileViewerSelecting([dest])
+            }
+        }
+
+        func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            downloadDestinations.removeValue(forKey: ObjectIdentifier(download))
         }
 
         @MainActor
@@ -381,6 +492,20 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
 
         func webView(
             _ webView: WKWebView,
+            runJavaScriptAlertPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping () -> Void
+        ) {
+            let alert = NSAlert()
+            alert.messageText = "Raw Memory"
+            alert.informativeText = message
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+            completionHandler()
+        }
+
+        func webView(
+            _ webView: WKWebView,
             runJavaScriptConfirmPanelWithMessage message: String,
             initiatedByFrame frame: WKFrameInfo,
             completionHandler: @escaping (Bool) -> Void
@@ -391,6 +516,26 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
             alert.addButton(withTitle: "确认")
             alert.addButton(withTitle: "取消")
             completionHandler(alert.runModal() == .alertFirstButtonReturn)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptTextInputPanelWithPrompt prompt: String,
+            defaultText: String?,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping (String?) -> Void
+        ) {
+            let alert = NSAlert()
+            alert.messageText = "Raw Memory"
+            alert.informativeText = prompt
+            let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+            input.stringValue = defaultText ?? ""
+            alert.accessoryView = input
+            alert.addButton(withTitle: "确认")
+            alert.addButton(withTitle: "取消")
+            alert.window.initialFirstResponder = input
+            let response = alert.runModal()
+            completionHandler(response == .alertFirstButtonReturn ? input.stringValue : nil)
         }
 
         func webView(
