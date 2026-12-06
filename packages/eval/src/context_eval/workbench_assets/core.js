@@ -76,6 +76,7 @@ async function openNativePermissionsWindow() {
 
 const STATE = {
   tab: "today",
+  sidebarMoreOpen: false,
   debugSub: "query",
   memSub: "fidelity",
   project: "",
@@ -859,6 +860,9 @@ function switchTab(name, channelSource) {
     STATE.batchMode = false;
     STATE.batchSelectedIds = {};
   }
+  if (STATE.tab === "plugins" || STATE.tab === "profiles" || STATE.tab === "channels") {
+    STATE.sidebarMoreOpen = true;
+  }
   _syncRouteHash();
   ["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
     const el = document.getElementById("tab-" + t);
@@ -915,8 +919,30 @@ function setDebugSub(sub) {
 }
 
 function setProjectScope(proj) {
-  STATE.project = proj;
+  STATE.project = proj || "";
   reloadAll(false);
+}
+
+function selectSidebarProject(proj) {
+  const next = (proj && STATE.project === proj) ? "" : (proj || "");
+  STATE.project = next;
+  if (next) {
+    if (STATE.tab !== "memory") {
+      switchTab("memory");
+    } else {
+      renderSidebar();
+      if (typeof loadMemoryLibrary === "function") loadMemoryLibrary();
+    }
+    return;
+  }
+  renderSidebar();
+  if (STATE.tab === "memory" && typeof loadMemoryLibrary === "function") {
+    loadMemoryLibrary();
+  } else if (STATE.tab === "today") {
+    loadTimeline();
+  } else {
+    reloadAll(false);
+  }
 }
 
 async function loadTimeline() {
@@ -1035,14 +1061,56 @@ function renderScopeBar() {
   renderSidebar();
 }
 
+function _bindSidebarEvents() {
+  const aside = document.getElementById("sidebar") || document.querySelector(".sidebar");
+  if (!aside || aside.dataset.sbBound === "1") return;
+  aside.dataset.sbBound = "1";
+  aside.addEventListener("click", (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest("[data-sb-action]") : null;
+    if (!btn || !aside.contains(btn)) return;
+    const act = btn.dataset.sbAction;
+    if (act === "open-cmdk") {
+      if (typeof openCmdK === "function") openCmdK();
+    } else if (act === "cycle-theme") {
+      cycleTheme();
+    } else if (act === "reload-all") {
+      reloadAll(true);
+    } else if (act === "switch-tab") {
+      const tab = btn.dataset.tab || "today";
+      const ch = btn.dataset.channel || undefined;
+      switchTab(tab, ch);
+    } else if (act === "toggle-more") {
+      STATE.sidebarMoreOpen = !STATE.sidebarMoreOpen;
+      renderSidebar();
+    } else if (act === "open-market") {
+      STATE.sidebarMoreOpen = true;
+      STATE.pluginsSub = "market";
+      STATE.pluginOriginFilter = "all";
+      switchTab("plugins");
+      if (typeof renderPlugins === "function") renderPlugins();
+    } else if (act === "select-project") {
+      selectSidebarProject(btn.dataset.project || "");
+    } else if (act === "clear-project") {
+      selectSidebarProject("");
+    } else if (act === "open-feedback") {
+      openFeedbackModal();
+    }
+  });
+  aside.addEventListener("change", (ev) => {
+    const sel = ev.target instanceof Element ? ev.target.closest("#projectSel") : null;
+    if (!sel || !aside.contains(sel)) return;
+    setProjectScope(sel.value);
+  });
+}
+
 function renderSidebar() {
+  _bindSidebarEvents();
   const navEl = document.getElementById("sidebarNav");
   const footEl = document.getElementById("sidebarFoot");
   if (!navEl || !footEl) return;
 
   const chData = STATE.channels || {};
   const all = chData.channels || [];
-  const browserDoc = (chData.doctors || {}).browser || {};
   const isReserved = c => c.category === "reserved" || c.category === "planned";
 
   const coreSources = all
@@ -1053,126 +1121,145 @@ function renderSidebar() {
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     });
   const pluginSources = all.filter(c => c.is_plugin);
-  const moreSources = all.filter(c => c.source !== "vault" && !c.is_plugin && isReserved(c));
-
-  const tlSum = (STATE.timeline || {}).summary || {};
-  const atlasSum = (STATE.memAtlas || {}).summary || {};
-  const todayBadge = tlSum.returned != null ? fmtNum(tlSum.returned) : "";
-  const atlasMemTotal = (atlasSum.active_decisions != null || atlasSum.active_memories != null)
-    ? (Number(atlasSum.active_decisions || 0) + Number(atlasSum.active_memories || 0))
-    : ((atlasSum.decisions_active != null || atlasSum.memories_active != null)
-        ? (Number(atlasSum.decisions_active || 0) + Number(atlasSum.memories_active || 0))
-        : (atlasSum.total_artifacts != null ? Number(atlasSum.total_artifacts) : null));
-  const memBadge = atlasMemTotal != null
-    ? atlasMemTotal
-    : ((tlSum.decisions_active || 0) + (tlSum.memories_active || 0));
-  const vaultCount = ((all.find(c => c.source === "vault") || {}).counts || {}).total || 0;
-  const agConnected = (STATE.agents || {}).connected_count || 0;
-  const agInstalled = (STATE.agents || {}).installed_count || 0;
-  const agBadge = agConnected > 0 ? `${agConnected}/${agInstalled || agConnected}` : (agInstalled > 0 ? "未连" : "");
-  const pluginCount = ((STATE.plugins || {}).plugins || []).length;
-
   const unifiedConnectors = [...coreSources, ...pluginSources];
-  const totalConnectors = unifiedConnectors.length;
 
-  const workItems = [
+  const primaryItems = [
     {
-      tab: "today", label: "今天", badge: todayBadge,
+      tab: "today",
+      label: "今天",
       ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`,
     },
     {
-      tab: "agents", label: "接入 Agent", badge: agBadge,
-      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
-    },
-    {
-      tab: "plugins", label: "连接器市场", badge: totalConnectors ? fmtNum(totalConnectors) : "发现",
-      ic: channelIconSvg("plug"),
-    },
-    {
-      tab: "memory", label: "记忆与决策", badge: memBadge ? fmtNum(memBadge) : "",
+      tab: "memory",
+      label: "记忆全景",
       ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 0-7 7c0 2.5 1.3 4.7 3.3 6L9 19h6l.7-4c2-1.3 3.3-3.5 3.3-6a7 7 0 0 0-7-7z"/><line x1="9" y1="22" x2="15" y2="22"/></svg>`,
     },
     {
-      tab: "profiles", label: "项目档案", badge: "",
-      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
+      tab: "agents",
+      label: "接入 Agent",
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
     },
     {
       tab: "vault",
       label: "加密资料库",
-      badge: (STATE.vault && STATE.vault.pending_requests_count > 0)
-        ? `待审 ${STATE.vault.pending_requests_count}`
-        : (vaultCount ? fmtNum(vaultCount) : ""),
       ic: channelIconSvg("vault"),
     },
   ];
 
+  const inMoreTab = STATE.tab === "plugins" || STATE.tab === "profiles" || STATE.tab === "channels";
+  if (STATE._sbLastTab !== STATE.tab) {
+    STATE._sbLastTab = STATE.tab;
+    if (inMoreTab) STATE.sidebarMoreOpen = true;
+  }
+  const isMoreOpen = Boolean(STATE.sidebarMoreOpen);
+
   const renderSourceNav = (c) => {
-    const cnt = (c.counts || {}).total || 0;
     const isOn = STATE.tab === "channels" && STATE.selectedChannel === c.source;
-    const isLive = (c.is_plugin && (c.daemon_status || {}).running)
-      || (c.source === "browser" && (browserDoc.readable_profiles || 0) > 0)
-      || (c.source === "window" && cnt > 0);
     const iconKey = c.is_plugin ? (c.icon || "plug") : c.source;
     const fullTitle = channelDisplayName(c);
     const shortName = typeof channelSidebarName === "function" ? channelSidebarName(c) : fullTitle;
-    return `<button class="sb-item ${isOn ? "on" : ""}" onclick="switchTab('channels', '${esc(c.source)}')" title="${esc(fullTitle)}">
+    return `<button type="button" class="sb-item sb-sub-item ${isOn ? "on" : ""}" data-sb-action="switch-tab" data-tab="channels" data-channel="${esc(c.source)}" title="${esc(fullTitle)}">
       <span class="sb-ic">${channelIconSvg(iconKey)}</span>
       <span class="sb-name">${esc(shortName)}</span>
-      ${isLive ? `<span class="sb-dot" title="实时运行中"></span>` : ""}
-      ${cnt ? `<span class="sb-cnt">${fmtNum(cnt)}</span>` : ""}
     </button>`;
   };
 
+  const ov = STATE.overview || {};
+  const rawProjs = (ov.projects || []).filter(p => p.project && p.project !== "unassigned").slice(0, 12);
+  const projNames = rawProjs.map(p => String(p.project));
+  if (STATE.project && !projNames.includes(STATE.project)) {
+    projNames.unshift(STATE.project);
+  }
+  const totalEvents = all.reduce((s, c) => s + ((c.counts || {}).total || 0), 0);
+
   const prevNavScroll = navEl.scrollTop || 0;
   navEl.innerHTML = `
-    <div class="sb-sec">工作台</div>
-    ${workItems.map(it => `
-      <button class="sb-item ${STATE.tab === it.tab ? "on" : ""}" onclick="switchTab('${it.tab}')">
-        <span class="sb-ic">${it.ic}</span>
-        <span class="sb-name">${it.label}</span>
-        ${it.badge ? `<span class="sb-cnt">${it.badge}</span>` : ""}
-      </button>
-    `).join("")}
+    <nav class="sb-primary" aria-label="主导航">
+      ${primaryItems.map(it => `
+        <button type="button" class="sb-item ${STATE.tab === it.tab ? "on" : ""}" data-sb-action="switch-tab" data-tab="${esc(it.tab)}">
+          <span class="sb-ic">${it.ic}</span>
+          <span class="sb-name">${esc(it.label)}</span>
+        </button>
+      `).join("")}
 
-    <div class="sb-sec" style="display:flex;align-items:center;justify-content:space-between;">
-      <span>连接器</span>
-      <button class="sb-sec-add" onclick="switchTab('plugins'); STATE.pluginsSub='market'; STATE.pluginOriginFilter='all'; renderPlugins();" title="前往连接器市场添加或管理连接器" aria-label="添加或管理连接器">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      <button type="button" class="sb-item sb-more-btn ${isMoreOpen ? "open" : ""} ${(!isMoreOpen && inMoreTab) ? "on" : ""}" data-sb-action="toggle-more" aria-expanded="${isMoreOpen ? "true" : "false"}" aria-controls="sidebarMorePanel">
+        <span class="sb-ic" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="19" cy="12" r="1.4" fill="currentColor"/></svg>
+        </span>
+        <span class="sb-name">更多</span>
+        <span class="sb-chev" aria-hidden="true">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+        </span>
       </button>
+
+      <div id="sidebarMorePanel" class="sb-more-panel ${isMoreOpen ? "" : "hidden"}">
+        <button type="button" class="sb-item sb-sub-item ${STATE.tab === "plugins" ? "on" : ""}" data-sb-action="switch-tab" data-tab="plugins">
+          <span class="sb-ic">${channelIconSvg("plug")}</span>
+          <span class="sb-name">连接器市场</span>
+        </button>
+        <button type="button" class="sb-item sb-sub-item ${STATE.tab === "profiles" ? "on" : ""}" data-sb-action="switch-tab" data-tab="profiles">
+          <span class="sb-ic"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
+          <span class="sb-name">项目档案</span>
+        </button>
+        <div class="sb-sub-sec">
+          <span>数据通道</span>
+          <button type="button" class="sb-sec-add" data-sb-action="open-market" title="前往连接器市场添加或管理连接器" aria-label="添加或管理连接器">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          </button>
+        </div>
+        ${unifiedConnectors.length
+          ? unifiedConnectors.map(renderSourceNav).join("")
+          : `<button type="button" class="sb-item sb-sub-item sb-muted-item" data-sb-action="open-market">
+               <span class="sb-ic">${channelIconSvg("plug")}</span>
+               <span class="sb-name">发现与管理连接器…</span>
+             </button>`}
+      </div>
+    </nav>
+
+    <div class="sb-proj-section">
+      <div class="sb-sec sb-proj-head">
+        <span>项目</span>
+        ${STATE.project ? `<button type="button" class="sb-proj-clear" data-sb-action="clear-project" title="查看全部项目">全部</button>` : ""}
+      </div>
+      <div class="sb-proj-list" role="list">
+        ${projNames.length
+          ? projNames.map(proj => `
+              <button type="button" class="sb-item sb-proj-item ${STATE.project === proj ? "on" : ""}" data-sb-action="select-project" data-project="${esc(proj)}" title="在记忆全景中查看「${esc(proj)}」">
+                <span class="sb-ic" aria-hidden="true">
+                  <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+                </span>
+                <span class="sb-name">${esc(proj)}</span>
+              </button>
+            `).join("")
+          : `<div class="sb-proj-empty">暂无归档项目</div>`}
+      </div>
     </div>
-    ${unifiedConnectors.length
-      ? unifiedConnectors.map(renderSourceNav).join("")
-      : `<button class="sb-item" style="color:var(--muted);font-size:12px;" onclick="switchTab('plugins'); STATE.pluginsSub='market'; renderPlugins();">
-           <span class="sb-ic">${channelIconSvg("plug")}</span>
-           <span class="sb-name">发现与管理连接器…</span>
-         </button>`}
   `;
   if (prevNavScroll) navEl.scrollTop = prevNavScroll;
 
-  const ov = STATE.overview || {};
-  const projs = (ov.projects || []).filter(p => p.project && p.project !== "unassigned").slice(0, 12);
-  const totalEvents = all.reduce((s, c) => s + ((c.counts || {}).total || 0), 0);
-
   footEl.innerHTML = `
-    <select class="sb-scope-sel" onchange="setProjectScope(this.value)" title="按项目筛选">
+    <select id="projectSel" class="hidden" aria-hidden="true" tabindex="-1">
       <option value="" ${STATE.project === "" ? "selected" : ""}>全部项目</option>
-      ${projs.map(p => `<option value="${esc(p.project)}" ${STATE.project === p.project ? "selected" : ""}>${esc(p.project)}</option>`).join("")}
+      ${projNames.map(p => `<option value="${esc(p)}" ${STATE.project === p ? "selected" : ""}>${esc(p)}</option>`).join("")}
     </select>
     <div class="sb-foot-row">
-      <span style="display:inline-flex;align-items:center;gap:6px;" title="本地引擎运行中 · 共 ${fmtNum(totalEvents)} 条原始记录">
-        <span class="dot ok"></span>
-        <span>运行中</span>
-      </span>
+      <span class="sb-engine-status" title="本地引擎就绪 · 共 ${fmtNum(totalEvents)} 条原始记录">本地引擎就绪</span>
       <div class="sb-foot-btns">
-        <button class="sb-debug-btn" onclick="openFeedbackModal()" title="提交问题或建议">
+        <button type="button" class="sb-debug-btn" data-sb-action="open-feedback" title="提交问题或建议">
           <span>反馈</span>
         </button>
-        <button class="sb-debug-btn ${STATE.tab === "debug" ? "on" : ""}" onclick="switchTab('debug')" title="开发者调试与评测">
+        <button type="button" class="sb-debug-btn ${STATE.tab === "debug" ? "on" : ""}" data-sb-action="switch-tab" data-tab="debug" title="开发者调试与评测">
           <span>调试</span>
         </button>
       </div>
     </div>
   `;
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", _bindSidebarEvents);
+} else {
+  _bindSidebarEvents();
 }
 
 // ==================== In-App Instant Feedback Modal ====================

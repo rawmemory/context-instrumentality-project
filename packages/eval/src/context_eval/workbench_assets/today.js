@@ -63,7 +63,7 @@ function renderQuickStartCard() {
               : (c.installed ? "本机已检测到" : "支持一键写入配置");
             const actionBtn = c.connected
               ? `<span class="chip ok">✓ 已接入</span>`
-              : `<button class="pill sm primary" ${busy ? "disabled" : ""} onclick="quickStartInstallAgent('${esc(c.id)}', '${esc(c.name)}')">${busy ? "接入中…" : "一键接入"}</button>`;
+              : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" ${busy ? "disabled" : ""} data-tl-action="qs-install" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">${busy ? "接入中…" : "一键接入"}</button>`;
             return `
               <div class="qs-client-row ${c.connected ? "connected" : ""}">
                 <div>
@@ -82,7 +82,7 @@ function renderQuickStartCard() {
          <strong>${hs.ok ? "✓ MCP 握手通过" : "✕ MCP 握手异常"}</strong>
          ${hs.ok
            ? `<span>· ${fmtNum(hs.tool_count || 0)} 个工具就绪 · ${hs.latency_ms} ms</span>`
-           : `<span>· ${esc(hs.error || "")}</span> <button type="button" class="pill sm outline" style="margin-left:auto;" onclick="openFeedbackModal({category:'bug', prefill:'新手引导 MCP 握手异常：' + ((STATE.agentsTest && STATE.agentsTest.handshake && STATE.agentsTest.handshake.error) || '未知错误')})">一键上报</button>`}
+           : `<span>· ${esc(hs.error || "")}</span> <button type="button" class="md-btn md-btn--outlined md-btn--compact" style="margin-left:auto;" data-tl-action="qs-report">一键上报</button>`}
        </div>`
     : "";
 
@@ -90,8 +90,8 @@ function renderQuickStartCard() {
     ? `<div class="qs-prompt-box">
          <span><strong>试试看：</strong>在刚接入的 AI 里发送「<code>${esc(QUICKSTART_SAMPLE_PROMPT)}</code>」</span>
          <div style="display:flex;gap:6px;flex-wrap:wrap;">
-           <button class="pill sm outline" onclick="copyQuickStartPrompt()">复制测试句</button>
-           <button class="pill sm solid" ${STATE.agentsTesting ? "disabled" : ""} onclick="runAgentHandshakeTest()">${STATE.agentsTesting ? "测试中…" : "⚡ 测试握手"}</button>
+           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="qs-copy-prompt">复制测试句</button>
+           <button type="button" class="md-btn md-btn--tonal md-btn--compact" ${STATE.agentsTesting ? "disabled" : ""} data-tl-action="qs-test-handshake">${STATE.agentsTesting ? "测试中…" : "⚡ 测试握手"}</button>
          </div>
        </div>`
     : "";
@@ -109,7 +109,7 @@ function renderQuickStartCard() {
             ? "之后正常和 AI 对话即可自动调用本地记忆；下面的扩展数据源都是选配，随时按需开启。"
             : "你已经安装成功了，不需要配置复杂参数。点一下你常用的 AI 客户端完成「一键接入」，其余扩展全部是可选的。"}</div>
         </div>
-        <button class="pill sm outline" onclick="dismissQuickStart()">${connectedCount > 0 ? "完成，进入工作台" : "稍后再说"}</button>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="qs-dismiss">${connectedCount > 0 ? "完成，进入工作台" : "稍后再说"}</button>
       </div>
 
       <div class="qs-step qs-step-primary">
@@ -117,7 +117,7 @@ function renderQuickStartCard() {
           <span class="qs-num ${connectedCount > 0 ? "ok" : ""}">${connectedCount > 0 ? "✓" : "1"}</span>
           <span class="qs-step-title">连上你常用的 AI 客户端</span>
           <span class="qs-badge-req">${connectedCount > 0 ? `已连 ${connectedCount} 个` : "唯一必做 · 10 秒"}</span>
-          <button class="fd-link-btn" onclick="switchTab('agents')">手动配置 / 查看详情 →</button>
+          <button type="button" class="md-btn md-btn--text md-btn--compact" style="margin-left:auto;" data-tl-action="qs-open-agents">手动配置 / 查看详情 →</button>
         </div>
         ${clientsHtml}
         ${promptBoxHtml}
@@ -131,21 +131,21 @@ function renderQuickStartCard() {
           <span class="qs-badge-opt">全部选配 · 现在可跳过</span>
         </div>
         <div class="qs-opt-grid">
-          <button class="qs-opt-item" onclick="switchTab('channels', 'browser')">
+          <button type="button" class="qs-opt-item" data-tl-action="qs-open-channel" data-channel="browser">
             <div>
               <div class="qs-opt-title">浏览器阅读插件</div>
               <div class="qs-opt-desc">自动沉淀读过的网页重点</div>
             </div>
             <span style="color:var(--muted);font-size:12px;">→</span>
           </button>
-          <button class="qs-opt-item" onclick="switchTab('channels', 'clipboard')">
+          <button type="button" class="qs-opt-item" data-tl-action="qs-open-channel" data-channel="clipboard">
             <div>
               <div class="qs-opt-title">剪贴板伴侣 (⌘⇧C)</div>
               <div class="qs-opt-desc">Clip for Agent 本地归档</div>
             </div>
             <span style="color:var(--muted);font-size:12px;">→</span>
           </button>
-          <button class="qs-opt-item" onclick="switchTab('plugins'); STATE.pluginsSub='market'; renderPlugins();">
+          <button type="button" class="qs-opt-item" data-tl-action="qs-open-market">
             <div>
               <div class="qs-opt-title">连接器市场</div>
               <div class="qs-opt-desc">笔记 / 日历 / 代码 / 社区插件</div>
@@ -281,19 +281,23 @@ function renderFeedMemoryDiffsHtml() {
       const noteRowHtml = isEditing
         ? `<div class="fd-act-row">
             <input id="fd_note_${domKey}" class="fd-note-input" type="text" data-fd-input="${esc(it.id)}" value="${esc(it.user_annotation || "")}" ${busyMode ? "disabled" : ""} placeholder="输入批注（如：仅限某个项目 / 改一下口径…）" />
-            <button type="button" class="fd-btn" data-fd-action="annotate" data-diff-id="${esc(it.id)}" ${busyMode ? "disabled" : ""}>${busyMode === "annotate" ? "保存中…" : "保存"}</button>
-            <button type="button" class="fd-btn fd-btn-ghost" data-fd-action="toggle-note" data-diff-id="${esc(it.id)}" ${busyMode ? "disabled" : ""}>取消</button>
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-fd-action="annotate" data-diff-id="${esc(it.id)}" ${busyMode ? "disabled" : ""}>${busyMode === "annotate" ? "保存中…" : "保存"}</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-fd-action="toggle-note" data-diff-id="${esc(it.id)}" ${busyMode ? "disabled" : ""}>取消</button>
           </div>`
         : "";
+      const isRestore = revertLabel === "恢复";
+      const revertBtnCls = isRestore
+        ? "md-btn md-btn--tonal md-btn--compact fd-act-sep"
+        : "md-btn md-btn--danger md-btn--compact fd-act-danger";
       return `
         <div class="fd-item" data-diff-id="${esc(it.id)}">
           <div class="fd-item-top">
             <span class="fd-tag ${tm.cls}">${tm.label}</span>
             <strong class="fd-item-title">${esc(it.title || "")}</strong>
             <div class="fd-item-acts">
-              ${previews.length ? `<button type="button" class="fd-link-btn" data-fd-action="toggle-ev" data-diff-id="${esc(it.id)}">${showEv ? "收起证据" : `证据 (${previews.length})`}</button>` : ""}
-              <button type="button" class="fd-link-btn" data-fd-action="toggle-note" data-diff-id="${esc(it.id)}" ${busyMode ? "disabled" : ""}>${isEditing ? "收起" : (it.user_annotation ? "改批注" : "批注")}</button>
-              <button type="button" class="fd-link-btn danger" data-fd-action="revert" data-diff-id="${esc(it.id)}" ${busyMode ? "disabled" : ""}>${busyMode === "revert" ? "处理中…" : revertLabel}</button>
+              ${previews.length ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-fd-action="toggle-ev" data-diff-id="${esc(it.id)}">${showEv ? "收起证据" : `证据 (${previews.length})`}</button>` : ""}
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-fd-action="toggle-note" data-diff-id="${esc(it.id)}" ${busyMode ? "disabled" : ""}>${isEditing ? "收起" : (it.user_annotation ? "改批注" : "批注")}</button>
+              <button type="button" class="${revertBtnCls}" data-fd-action="revert" data-diff-id="${esc(it.id)}" ${busyMode ? "disabled" : ""}>${busyMode === "revert" ? "处理中…" : revertLabel}</button>
             </div>
           </div>
           ${it.summary ? `<div class="fd-item-sum">${esc(it.summary)}</div>` : ""}
@@ -311,7 +315,7 @@ function renderFeedMemoryDiffsHtml() {
             <div class="fd-title">周期记忆更新 · ${(batch.items || []).length} 条变化${tsLabel ? ` <span class="fd-ts">${esc(tsLabel)}</span>` : ""}</div>
             <div class="fd-sub">已自动生效，有误可批注或撤销</div>
           </div>
-          <button type="button" class="fd-link-btn" data-fd-action="toggle-batch" data-batch-key="${esc(rk)}">${collapsed ? "展开" : "收起"}</button>
+          <button type="button" class="md-btn md-btn--text md-btn--compact" data-fd-action="toggle-batch" data-batch-key="${esc(rk)}">${collapsed ? "展开" : "收起"}</button>
         </div>
         ${collapsed ? "" : `<div class="fd-list">${rowsHtml}</div>`}
       </section>
@@ -641,8 +645,8 @@ function renderDreamLifecycleSectionHtml() {
                 <span class="dc-lc-meta">剩余 ${Number(m.days_remaining || 0)} 天${m.project ? ` · ${esc(m.project)}` : ""}</span>
               </div>
               <div class="dc-lc-acts">
-                <button type="button" class="fd-link-btn" data-dc-action="lc-extend" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>延 7 天</button>
-                <button type="button" class="fd-link-btn" data-dc-action="lc-clear-ttl" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>转长期</button>
+                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-extend" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>延 7 天</button>
+                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-clear-ttl" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>转长期</button>
               </div>
             </div>`).join("")}
         </div>`);
@@ -659,7 +663,7 @@ function renderDreamLifecycleSectionHtml() {
                 <span class="dc-lc-meta">${m.decay_reason === "ttl_expired" ? "已到期" : "久未用"}${m.project ? ` · ${esc(m.project)}` : ""}</span>
               </div>
               <div class="dc-lc-acts">
-                <button type="button" class="fd-link-btn" data-dc-action="lc-restore" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>恢复</button>
+                <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="lc-restore" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>恢复</button>
               </div>
             </div>`).join("")}
         </div>`);
@@ -690,7 +694,7 @@ function renderDreamLifecycleSectionHtml() {
                 <span class="dc-lc-meta">${Number(c.distinct_days || 0)} 天 · ${Number(c.distinct_evidence_count || 0)} 条证据</span>
               </div>
               <div class="dc-lc-acts">
-                <button type="button" class="fd-link-btn" data-dc-action="lc-promote" data-mem-id="${esc(c.memory_id)}" ${busyId === c.memory_id ? "disabled" : ""}>晋升</button>
+                <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="lc-promote" data-mem-id="${esc(c.memory_id)}" ${busyId === c.memory_id ? "disabled" : ""}>晋升</button>
               </div>
             </div>`).join("")}
         </div>`);
@@ -707,7 +711,7 @@ function renderDreamLifecycleSectionHtml() {
                 <span class="dc-lc-meta">${p.project ? esc(p.project) : "全局"}</span>
               </div>
               <div class="dc-lc-acts">
-                <button type="button" class="fd-link-btn danger" data-dc-action="lc-demote" data-mem-id="${esc(p.memory_id || p.id)}" ${busyId === (p.memory_id || p.id) ? "disabled" : ""}>降级</button>
+                <button type="button" class="md-btn md-btn--danger md-btn--compact" data-dc-action="lc-demote" data-mem-id="${esc(p.memory_id || p.id)}" ${busyId === (p.memory_id || p.id) ? "disabled" : ""}>降级</button>
               </div>
             </div>`).join("")}
         </div>`);
@@ -836,8 +840,8 @@ function renderDreamStatusHtml() {
          <div class="dc-drawer-foot">
            <span class="dc-sched-note">${sched.launchagent_installed ? "✓ macOS 定时 LaunchAgent 已就绪" : "提示：执行 make deploy-local 后可启用原生 macOS 休眠唤醒定时"}</span>
            <div style="display:flex;gap:6px;">
-             <button type="button" class="fd-btn fd-btn-ghost" data-dc-action="toggle-settings">收起</button>
-             <button type="button" class="fd-btn" data-dc-action="save-settings" ${DREAM_CTRL_STATE.saving ? "disabled" : ""}>${DREAM_CTRL_STATE.saving ? "保存中…" : "保存设置"}</button>
+             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="toggle-settings">收起</button>
+             <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="save-settings" ${DREAM_CTRL_STATE.saving ? "disabled" : ""}>${DREAM_CTRL_STATE.saving ? "保存中…" : "保存设置"}</button>
            </div>
          </div>
          ${renderDreamLifecycleSectionHtml()}
@@ -854,8 +858,8 @@ function renderDreamStatusHtml() {
           ${hasAuto ? `<span class="dc-runner-pill">${esc(activeRunner)}</span>` : ""}
         </div>
         <div class="dc-actions">
-          <button type="button" class="fd-btn" data-dc-action="run-now" ${isRunning || !hasAuto ? "disabled" : ""}>${isRunning ? "整理中…" : "立即整理"}</button>
-          <button type="button" class="fd-btn fd-btn-ghost" data-dc-action="toggle-settings">${DREAM_CTRL_STATE.showSettings ? "收起设置" : "自动整理设置"}</button>
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="run-now" ${isRunning || !hasAuto ? "disabled" : ""}>${isRunning ? "整理中…" : "立即整理"}</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="toggle-settings">${DREAM_CTRL_STATE.showSettings ? "收起设置" : "自动整理设置"}</button>
         </div>
       </div>
       ${errHint}
@@ -1255,20 +1259,20 @@ function renderToday() {
       const chosen = STATE.timelineFeedbackChoice[it.id] || choices[0].v;
       const canJumpEdit = !isEp && (chosen === "over_extrapolated" || chosen === "wrong_scope");
       return `
-        <div class="mem-drawer" onclick="event.stopPropagation()">
+        <div class="mem-drawer">
           <div class="mem-drawer-title">
             <span>标注与反馈 · 将即时生效并反哺后续自动策展</span>
-            <button class="act-btn" onclick="toggleCardPanel('${esc(it.id)}', 'feedback')">收起</button>
+            <button type="button" class="md-btn md-btn--text md-btn--compact" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="feedback">收起</button>
           </div>
           <div class="fb-chip-row">
             ${choices.map(c => `
-              <button class="fb-chip ${c.cls} ${chosen === c.v ? "on" : ""}" onclick="selectFeedbackChoice('${esc(it.id)}', '${c.v}')">${c.label}</button>
+              <button type="button" class="md-chip fb-chip ${c.cls} ${chosen === c.v ? "on" : ""}" data-tl-action="select-fb" data-id="${esc(it.id)}" data-choice="${esc(c.v)}">${c.label}</button>
             `).join("")}
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             <input id="tl_fb_note_${k}" type="text" style="flex:1;min-width:200px;height:32px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);font:12.5px var(--font);" placeholder="补充一句原因或批注（可选，例如：只是随口讨论不算承诺）…" value="${esc((it.feedback && it.feedback.note) || "")}" />
-            ${canJumpEdit ? `<button class="pill sm outline" onclick="submitTimelineFeedback('${esc(it.id)}', '${esc(it.artifact_type)}', '${chosen}', undefined, true)">提交并直接修订</button>` : ""}
-            <button class="pill sm solid" onclick="submitTimelineFeedback('${esc(it.id)}', '${esc(it.artifact_type)}', '${chosen}', undefined, false)">提交反馈</button>
+            ${canJumpEdit ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="submit-fb" data-id="${esc(it.id)}" data-artifact-type="${esc(it.artifact_type)}" data-choice="${esc(chosen)}" data-jump-edit="1">提交并直接修订</button>` : ""}
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-tl-action="submit-fb" data-id="${esc(it.id)}" data-artifact-type="${esc(it.artifact_type)}" data-choice="${esc(chosen)}" data-jump-edit="0">提交反馈</button>
           </div>
         </div>
       `;
@@ -1280,10 +1284,10 @@ function renderToday() {
       const curExpDays = sc.expires_at ? Math.max(1, Math.round((Number(sc.expires_at) - Date.now()) / 86400000)) : 0;
       const expOpt = curExpDays === 0 ? "0" : (curExpDays <= 10 ? "7" : (curExpDays <= 45 ? "30" : "90"));
       return `
-        <div class="mem-drawer" onclick="event.stopPropagation()">
+        <div class="mem-drawer">
           <div class="mem-drawer-title">
             <span>${isMem ? "修订记忆内容、类型与生效范围" : "修订决策（修改结论将自动保留历史取代链）"}</span>
-            <button class="act-btn" onclick="toggleCardPanel('${esc(it.id)}', 'edit')">取消</button>
+            <button type="button" class="md-btn md-btn--text md-btn--compact" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="edit">取消</button>
           </div>
           <div class="edit-grid">
             <div class="edit-field full">
@@ -1343,8 +1347,8 @@ function renderToday() {
             </div>
           </div>
           <div style="display:flex;justify-content:flex-end;gap:8px;">
-            <button class="pill sm outline" onclick="toggleCardPanel('${esc(it.id)}', 'edit')">取消</button>
-            <button class="pill sm solid" onclick="saveCardAnnotation('${esc(it.id)}', '${esc(it.artifact_type)}')">保存并立即生效</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="edit">取消</button>
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-tl-action="save-edit" data-id="${esc(it.id)}" data-artifact-type="${esc(it.artifact_type)}">保存并立即生效</button>
           </div>
         </div>
       `;
@@ -1352,10 +1356,10 @@ function renderToday() {
 
     if (panel === "promote") {
       return `
-        <div class="mem-drawer" onclick="event.stopPropagation()">
+        <div class="mem-drawer">
           <div class="mem-drawer-title">
             <span>✦ 将该情景片段沉淀为正式记忆（自动挂接 ${fmtNum(it.evidence_count || 0)} 条原始证据）</span>
-            <button class="act-btn" onclick="toggleCardPanel('${esc(it.id)}', 'promote')">取消</button>
+            <button type="button" class="md-btn md-btn--text md-btn--compact" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="promote">取消</button>
           </div>
           <div class="edit-grid">
             <div class="edit-field full">
@@ -1400,8 +1404,8 @@ function renderToday() {
             </div>
           </div>
           <div style="display:flex;justify-content:flex-end;gap:8px;">
-            <button class="pill sm outline" onclick="toggleCardPanel('${esc(it.id)}', 'promote')">取消</button>
-            <button class="pill sm solid" onclick="promoteEpisodeSubmit('${esc(it.id)}')">确认沉淀为记忆</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="promote">取消</button>
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-tl-action="promote-submit" data-id="${esc(it.id)}">确认沉淀为记忆</button>
           </div>
         </div>
       `;
@@ -1446,11 +1450,11 @@ function renderToday() {
     }
 
     const samplesHtml = expanded ? `
-      <div class="mem-ev-drawer" onclick="event.stopPropagation()">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <div class="mem-ev-drawer">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <span style="font-size:11.5px;font-weight:600;color:var(--muted);">支撑来源证据（共 ${fmtNum(it.evidence_count || 0)} 条原始记录）</span>
           <div style="display:flex;gap:6px;">
-            ${srcs.slice(0, 2).map(s => `<button class="pill sm outline" onclick="event.stopPropagation(); switchTab('channels', '${esc(s.source)}')">前往${esc(s.label)} →</button>`).join("")}
+            ${srcs.slice(0, 2).map(s => `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="open-channel" data-channel="${esc(s.source)}">前往${esc(s.label)} →</button>`).join("")}
           </div>
         </div>
         ${srcs.flatMap(s => (s.samples || []).map(sp => `
@@ -1466,42 +1470,42 @@ function renderToday() {
 
     const actionBar = isDismissed
       ? `
-        <div class="mem-act-bar" onclick="event.stopPropagation()">
+        <div class="mem-act-bar">
           <div class="mem-act-left">
             <span class="scope-tag red">${esc(it.dismiss_reason || "已隐藏")}</span>
-            <button class="act-btn ok" onclick="restoreTimelineItem('${esc(it.id)}', '${esc(it.artifact_type)}')">↺ 恢复生效</button>
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-tl-action="restore-item" data-id="${esc(it.id)}" data-artifact-type="${esc(it.artifact_type)}">↺ 恢复生效</button>
           </div>
           <div class="mem-act-right">
-            <button class="act-btn" onclick="toggleTimelineCard('${esc(it.id)}')">${expanded ? "收起证据" : `证据 (${fmtNum(it.evidence_count || 0)})`}</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="toggle-card" data-id="${esc(it.id)}">${expanded ? "收起证据" : `证据 (${fmtNum(it.evidence_count || 0)})`}</button>
           </div>
         </div>
       `
       : (it.artifact_type === "episode"
         ? `
-          <div class="mem-act-bar" onclick="event.stopPropagation()">
+          <div class="mem-act-bar">
             <div class="mem-act-left">
-              <button class="act-btn accent ${activePanel === "promote" ? "on" : ""}" onclick="toggleCardPanel('${esc(it.id)}', 'promote')">✦ 沉淀为记忆</button>
-              <button class="act-btn ${fb && fb.verdict === "must_capture" ? "ok" : ""}" onclick="submitTimelineFeedback('${esc(it.id)}', 'episode', 'must_capture', '')">★ 必留</button>
-              <button class="act-btn ${activePanel === "feedback" ? "on" : ""}" onclick="toggleCardPanel('${esc(it.id)}', 'feedback')">✎ 批注</button>
-              <button class="act-btn danger" onclick="submitTimelineFeedback('${esc(it.id)}', 'episode', 'safe_to_skip', '')">跳过</button>
+              <button type="button" class="md-btn md-btn--tonal md-btn--compact ${activePanel === "promote" ? "on" : ""}" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="promote">✦ 沉淀为记忆</button>
+              <button type="button" class="md-btn md-btn--compact ${fb && fb.verdict === "must_capture" ? "md-btn--tonal" : "md-btn--outlined"}" data-tl-action="submit-fb" data-id="${esc(it.id)}" data-artifact-type="episode" data-choice="must_capture" data-note="">★ 必留</button>
+              <button type="button" class="md-btn md-btn--compact ${activePanel === "feedback" ? "md-btn--tonal" : "md-btn--outlined"}" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="feedback">✎ 批注</button>
             </div>
             <div class="mem-act-right">
-              <button class="act-btn" onclick="toggleTimelineCard('${esc(it.id)}')">${expanded ? "收起证据 ▴" : `证据 (${fmtNum(it.evidence_count || 0)}) ▾`}</button>
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="toggle-card" data-id="${esc(it.id)}">${expanded ? "收起证据 ▴" : `证据 (${fmtNum(it.evidence_count || 0)}) ▾`}</button>
+              <button type="button" class="md-btn md-btn--danger md-btn--compact mem-act-sep" data-tl-action="submit-fb" data-id="${esc(it.id)}" data-artifact-type="episode" data-choice="safe_to_skip" data-note="">跳过</button>
             </div>
           </div>
         `
         : `
-          <div class="mem-act-bar" onclick="event.stopPropagation()">
+          <div class="mem-act-bar">
             <div class="mem-act-left">
-              <button class="act-btn ${isAccurate ? "ok" : ""}" onclick="submitTimelineFeedback('${esc(it.id)}', '${esc(it.artifact_type)}', 'accurate', '')" title="确认这条记忆准确">✓ ${isAccurate ? "已确认" : "准确"}</button>
-              <button class="act-btn ${activePanel === "edit" ? "on" : ""}" onclick="toggleCardPanel('${esc(it.id)}', 'edit')" title="修改正文、类型、范围或标签">编辑</button>
-              <button class="act-btn danger ${activePanel === "feedback" ? "on" : ""}" onclick="toggleCardPanel('${esc(it.id)}', 'feedback')" title="标记不准确、过时或留批注">反馈</button>
+              <button type="button" class="md-btn md-btn--compact ${isAccurate ? "md-btn--tonal" : "md-btn--outlined"}" data-tl-action="submit-fb" data-id="${esc(it.id)}" data-artifact-type="${esc(it.artifact_type)}" data-choice="accurate" data-note="" title="确认这条记忆准确">✓ ${isAccurate ? "已确认" : "准确"}</button>
+              <button type="button" class="md-btn md-btn--compact ${activePanel === "edit" ? "md-btn--tonal" : "md-btn--outlined"}" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="edit" title="修改正文、类型、范围或标签">编辑</button>
             </div>
             <div class="mem-act-right">
-              <button class="act-btn" onclick="quickTogglePrivacy('${esc(it.id)}', '${esc(it.artifact_type)}', '${esc(sc.privacy_tier || "local_only")}')" title="切换 Agent 可见性">
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="toggle-privacy" data-id="${esc(it.id)}" data-artifact-type="${esc(it.artifact_type)}" data-privacy="${esc(sc.privacy_tier || "local_only")}" title="切换 Agent 可见性">
                 ${sc.privacy_tier === "shareable" ? "设为仅本机" : "开放给 Agent"}
               </button>
-              <button class="act-btn" onclick="toggleTimelineCard('${esc(it.id)}')">${expanded ? "收起证据 ▴" : `证据 (${fmtNum(it.evidence_count || 0)}) ▾`}</button>
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="toggle-card" data-id="${esc(it.id)}">${expanded ? "收起证据 ▴" : `证据 (${fmtNum(it.evidence_count || 0)}) ▾`}</button>
+              <button type="button" class="md-btn md-btn--compact mem-act-sep ${activePanel === "feedback" ? "md-btn--tonal" : "md-btn--danger"}" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="feedback" title="标记不准确、过时或留批注">反馈</button>
             </div>
           </div>
         `);
@@ -1510,7 +1514,7 @@ function renderToday() {
       <div class="tl-node">
         <span class="tl-pin ${tone}"></span>
         <article class="mem-card ${isDraft ? "is-draft" : ""} ${isDismissed ? "is-dismissed" : ""}">
-          <div class="mem-card-main" onclick="toggleTimelineCard('${esc(it.id)}')">
+          <div class="mem-card-main" data-tl-action="toggle-card" data-id="${esc(it.id)}">
             <div class="mem-card-top">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                 <span class="kind-pill ${tone}">${esc(it.kind_label)}</span>
@@ -1539,7 +1543,7 @@ function renderToday() {
             <div class="mem-meta-row">
               <span class="mem-meta-lbl">范围</span>
               <span class="scope-tag">${esc(sc.scope_label || "全局")}</span>
-              <span class="scope-tag ${privCls} ${it.artifact_type !== "episode" ? "clickable" : ""}" ${it.artifact_type !== "episode" ? `onclick="event.stopPropagation(); quickTogglePrivacy('${esc(it.id)}', '${esc(it.artifact_type)}', '${esc(sc.privacy_tier || "local_only")}')" title="点击切换 Agent 可见性"` : ""}>
+              <span class="scope-tag ${privCls} ${it.artifact_type !== "episode" ? "clickable" : ""}" ${it.artifact_type !== "episode" ? `data-tl-action="toggle-privacy" data-id="${esc(it.id)}" data-artifact-type="${esc(it.artifact_type)}" data-privacy="${esc(sc.privacy_tier || "local_only")}" title="点击切换 Agent 可见性"` : ""}>
                 <span class="dot ${privCls === "ok" ? "ok" : (privCls === "accent" ? "accent" : "amber")}"></span>${esc(sc.privacy_tier === "shareable" ? "Agent 可用" : (sc.privacy_tier === "local_only" ? "仅本机" : (sc.privacy_label || "仅本机")))}
               </span>
               <span class="scope-tag ${statusCls}">${esc(sc.status_label || "生效中")}</span>
@@ -1574,7 +1578,7 @@ function renderToday() {
     const open = Boolean(STATE.showEvergreenInToday);
     return `
       <div class="tl-evergreen-box">
-        <button type="button" class="tl-evergreen-toggle" onclick="STATE.showEvergreenInToday=!STATE.showEvergreenInToday; renderToday();">
+        <button type="button" class="tl-evergreen-toggle" data-tl-action="toggle-evergreen" aria-expanded="${open ? "true" : "false"}">
           <span>历史常驻生效记忆与决策（${evergreenItems.length}）</span>
           <span style="color:var(--muted);font-size:11.5px;">${open ? "收起 ▴" : "展开查看 ▾"}</span>
         </button>
@@ -1610,7 +1614,7 @@ function renderToday() {
 
   const renderMainRailHtml = () => {
     if (!items.length) {
-      return `<div class="list"><div class="empty"><strong>${STATE.timelineKind === "all" && STATE.timelinePrivacy === "all" ? "等待第一批记忆" : "暂无符合条件的记忆"}</strong>${STATE.timelineKind === "all" && STATE.timelinePrivacy === "all" ? "连上 AI 客户端后，对话与日常记录会自动汇总到这里；也可以点右上角「+ 记一条」。" : "切换其他类型或时间范围试试。"}</div></div>`;
+      return `<div class="empty md-surface-card"><strong>${STATE.timelineKind === "all" && STATE.timelinePrivacy === "all" ? "等待第一批记忆" : "暂无符合条件的记忆"}</strong>${STATE.timelineKind === "all" && STATE.timelinePrivacy === "all" ? "连上 AI 客户端后，对话与日常记录会自动汇总到这里；也可以点右上角「+ 记一条」。" : "切换其他类型或时间范围试试。"}</div>`;
     }
     if (isTodayView) {
       const todayDistilledHtml = periodDistilled.length
@@ -1653,16 +1657,15 @@ function renderToday() {
   ];
   const typeFilters = allTypeFilters.filter(f => f.key === "all" || f.cnt > 0 || STATE.timelineKind === f.key);
 
-  const activeQmMeta = MEMORY_TYPE_CATALOG.find(x => x.key === STATE.quickMemoryType) || MEMORY_TYPE_CATALOG[1];
   const quickComposeHtml = STATE.showQuickMemoryForm ? `
     <div class="quick-compose">
       <div class="mem-drawer-title">
         <span>记一条记忆</span>
-        <button class="act-btn" onclick="STATE.showQuickMemoryForm=false; renderToday();">收起</button>
+        <button type="button" class="md-btn md-btn--text md-btn--compact" data-tl-action="close-quick-form">收起</button>
       </div>
       <div class="fb-chip-row">
         ${MEMORY_TYPE_CATALOG.map(t => `
-          <button class="fb-chip ${STATE.quickMemoryType === t.key ? "on" : ""}" onclick="STATE.quickMemoryType='${t.key}'; renderToday();">
+          <button type="button" class="md-chip fb-chip ${STATE.quickMemoryType === t.key ? "on" : ""}" data-tl-action="set-qm-type" data-type="${esc(t.key)}">
             <span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${STATE.quickMemoryType === t.key ? "currentColor" : t.color};margin-right:4px;"></span>${t.label}
           </button>
         `).join("")}
@@ -1704,8 +1707,8 @@ function renderToday() {
         </div>
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;">
-        <button class="pill sm outline" onclick="STATE.showQuickMemoryForm=false; renderToday();">取消</button>
-        <button class="pill sm solid" onclick="createQuickMemory()">保存</button>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="close-quick-form">取消</button>
+        <button type="button" class="md-btn md-btn--filled md-btn--compact" data-tl-action="create-quick-memory">保存</button>
       </div>
     </div>
   ` : "";
@@ -1718,11 +1721,11 @@ function renderToday() {
         <h1 class="tl-title">${rangeLbl}</h1>
       </div>
       <div class="tl-head-actions">
-        <button class="pill sm solid" onclick="STATE.showQuickMemoryForm=!STATE.showQuickMemoryForm; renderToday();">+ 记一条</button>
-        <div class="sub-seg">
-          <button class="${STATE.timelineRange === "today" ? "on" : ""}" onclick="setTimelineRange('today')">今天</button>
-          <button class="${STATE.timelineRange === "7d" ? "on" : ""}" onclick="setTimelineRange('7d')">近 7 天</button>
-          <button class="${STATE.timelineRange === "all" ? "on" : ""}" onclick="setTimelineRange('all')">全部</button>
+        <button type="button" class="md-btn ${STATE.showQuickMemoryForm ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact" data-tl-action="toggle-quick-form">+ 记一条</button>
+        <div class="md-seg" role="tablist" aria-label="时间范围">
+          <button type="button" class="md-seg-btn ${STATE.timelineRange === "today" ? "on" : ""}" data-tl-action="set-range" data-range="today">今天</button>
+          <button type="button" class="md-seg-btn ${STATE.timelineRange === "7d" ? "on" : ""}" data-tl-action="set-range" data-range="7d">近 7 天</button>
+          <button type="button" class="md-seg-btn ${STATE.timelineRange === "all" ? "on" : ""}" data-tl-action="set-range" data-range="all">全部</button>
         </div>
       </div>
     </div>
@@ -1737,7 +1740,7 @@ function renderToday() {
 
     <div class="kind-ribbon">
       ${typeFilters.map(f => `
-        <button class="kind-flt ${STATE.timelineKind === f.key ? "on" : ""}" onclick="setTimelineKind('${f.key}')">
+        <button type="button" class="md-chip kind-flt ${STATE.timelineKind === f.key ? "on" : ""}" data-tl-action="set-kind" data-kind="${esc(f.key)}">
           <span class="kdot" style="background:${f.color};"></span>
           <span>${f.label}</span>
           ${f.cnt ? `<span class="kcnt">${f.cnt}</span>` : ""}
@@ -1746,19 +1749,20 @@ function renderToday() {
     </div>
 
     <div class="tl-filters">
-      <div class="sub-seg">
-        <button class="${STATE.timelinePrivacy === "all" ? "on" : ""}" onclick="setTimelinePrivacy('all')">全部</button>
-        <button class="${STATE.timelinePrivacy === "shareable" ? "on" : ""}" onclick="setTimelinePrivacy('shareable')">Agent 可用</button>
-        <button class="${STATE.timelinePrivacy === "local_only" ? "on" : ""}" onclick="setTimelinePrivacy('local_only')">仅本机</button>
+      <div class="md-seg" role="tablist" aria-label="Agent 可见性筛选">
+        <button type="button" class="md-seg-btn ${STATE.timelinePrivacy === "all" ? "on" : ""}" data-tl-action="set-privacy" data-privacy="all">全部</button>
+        <button type="button" class="md-seg-btn ${STATE.timelinePrivacy === "shareable" ? "on" : ""}" data-tl-action="set-privacy" data-privacy="shareable">Agent 可用</button>
+        <button type="button" class="md-seg-btn ${STATE.timelinePrivacy === "local_only" ? "on" : ""}" data-tl-action="set-privacy" data-privacy="local_only">仅本机</button>
       </div>
       ${(sum.dismissed_count || STATE.timelineIncludeDismissed) ? `
-      <button class="kind-flt ${STATE.timelineIncludeDismissed ? "on" : ""}" onclick="toggleTimelineIncludeDismissed()" title="显示或隐藏已忽略条目">
+      <button type="button" class="md-chip kind-flt ${STATE.timelineIncludeDismissed ? "on" : ""}" data-tl-action="toggle-dismissed" title="显示或隐藏已忽略条目">
         <span>${STATE.timelineIncludeDismissed ? "✓ 已忽略" : `已忽略 (${sum.dismissed_count || 0})`}</span>
       </button>` : ""}
     </div>
 
     ${renderMainRailHtml()}
   `;
+  _bindTodayActions(el);
   const dcHost = document.getElementById("dream-status-host");
   bindDreamStatusEvents(dcHost);
   if (!DREAM_CTRL_STATE.loaded) {
@@ -1769,5 +1773,82 @@ function renderToday() {
   if (!FEED_DIFF_STATE.loaded) {
     loadFeedMemoryDiffs(false);
   }
+}
+
+function _bindTodayActions(host) {
+  if (!host || host.dataset.tlBound === "1") return;
+  host.dataset.tlBound = "1";
+  host.addEventListener("click", (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest("[data-tl-action]") : null;
+    if (!btn || !host.contains(btn)) return;
+    const act = btn.dataset.tlAction;
+    if (act === "qs-install") {
+      quickStartInstallAgent(btn.dataset.clientId || "", btn.dataset.clientName || "");
+    } else if (act === "qs-report") {
+      const errMsg = (STATE.agentsTest && STATE.agentsTest.handshake && STATE.agentsTest.handshake.error) || "未知错误";
+      openFeedbackModal({ category: "bug", prefill: "新手引导 MCP 握手异常：" + errMsg });
+    } else if (act === "qs-copy-prompt") {
+      copyQuickStartPrompt();
+    } else if (act === "qs-test-handshake") {
+      runAgentHandshakeTest();
+    } else if (act === "qs-dismiss") {
+      dismissQuickStart();
+    } else if (act === "qs-open-agents") {
+      switchTab("agents");
+    } else if (act === "qs-open-channel") {
+      switchTab("channels", btn.dataset.channel || "");
+    } else if (act === "qs-open-market") {
+      STATE.pluginsSub = "market";
+      switchTab("plugins");
+      if (typeof renderPlugins === "function") renderPlugins();
+    } else if (act === "toggle-quick-form") {
+      STATE.showQuickMemoryForm = !STATE.showQuickMemoryForm;
+      renderToday();
+    } else if (act === "close-quick-form") {
+      STATE.showQuickMemoryForm = false;
+      renderToday();
+    } else if (act === "set-qm-type") {
+      STATE.quickMemoryType = btn.dataset.type || "preference";
+      renderToday();
+    } else if (act === "create-quick-memory") {
+      createQuickMemory();
+    } else if (act === "set-range") {
+      setTimelineRange(btn.dataset.range || "today");
+    } else if (act === "set-kind") {
+      setTimelineKind(btn.dataset.kind || "all");
+    } else if (act === "set-privacy") {
+      setTimelinePrivacy(btn.dataset.privacy || "all");
+    } else if (act === "toggle-dismissed") {
+      toggleTimelineIncludeDismissed();
+    } else if (act === "toggle-evergreen") {
+      STATE.showEvergreenInToday = !STATE.showEvergreenInToday;
+      renderToday();
+    } else if (act === "toggle-card") {
+      toggleTimelineCard(btn.dataset.id || "");
+    } else if (act === "toggle-panel") {
+      toggleCardPanel(btn.dataset.id || "", btn.dataset.panel || "");
+    } else if (act === "select-fb") {
+      selectFeedbackChoice(btn.dataset.id || "", btn.dataset.choice || "");
+    } else if (act === "submit-fb") {
+      const hasNote = Object.prototype.hasOwnProperty.call(btn.dataset, "note");
+      submitTimelineFeedback(
+        btn.dataset.id || "",
+        btn.dataset.artifactType || "",
+        btn.dataset.choice || "",
+        hasNote ? btn.dataset.note : undefined,
+        btn.dataset.jumpEdit === "1",
+      );
+    } else if (act === "save-edit") {
+      saveCardAnnotation(btn.dataset.id || "", btn.dataset.artifactType || "");
+    } else if (act === "promote-submit") {
+      promoteEpisodeSubmit(btn.dataset.id || "");
+    } else if (act === "restore-item") {
+      restoreTimelineItem(btn.dataset.id || "", btn.dataset.artifactType || "");
+    } else if (act === "toggle-privacy") {
+      quickTogglePrivacy(btn.dataset.id || "", btn.dataset.artifactType || "", btn.dataset.privacy || "local_only");
+    } else if (act === "open-channel") {
+      switchTab("channels", btn.dataset.channel || "");
+    }
+  });
 }
 

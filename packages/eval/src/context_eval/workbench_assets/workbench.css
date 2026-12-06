@@ -415,6 +415,7 @@
     transition: background-color 0.14s, color 0.14s;
   }
   .md-icon-btn:hover { background: var(--md-sys-color-surface-rail-hover); color: var(--md-sys-color-on-surface); }
+  .md-icon-btn.spin svg { animation: spin .75s linear infinite; }
 
   /* Single-layer M3 elevated surface utility (Z1 directly on Z0) */
   .md-surface-card {
@@ -423,6 +424,7 @@
     border-radius: var(--md-sys-shape-corner-md);
     box-shadow: var(--md-sys-card-highlight), var(--md-sys-elevation-1);
   }
+  .empty.md-surface-card { margin-bottom: 14px; }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { min-height: 100%; }
@@ -456,7 +458,7 @@
   .brand {
     display: inline-flex; align-items: center; gap: 8px;
     font-size: 13.5px; font-weight: 600; letter-spacing: -.015em; color: var(--fg);
-    user-select: none;
+    user-select: none; white-space: nowrap; flex-shrink: 0;
   }
   .brand-mark { width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; color: var(--fg); }
   .seg-nav {
@@ -473,7 +475,7 @@
   .seg-nav button.on {
     background: var(--seg-thumb); color: var(--fg); box-shadow: var(--seg-edge);
   }
-  .top-actions { display: flex; align-items: center; gap: 4px; }
+  .top-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
   .icon-btn {
     width: 28px; height: 28px; border-radius: 7px;
     display: inline-flex; align-items: center; justify-content: center;
@@ -1020,6 +1022,8 @@
     gap: 6px;
     flex: none;
   }
+  .sb-head .md-icon-btn { width: 28px; height: 28px; }
+  .sb-top { flex: none; }
   body.native-macos .sb-head {
     padding-top: 34px;
     -webkit-app-region: drag;
@@ -1102,6 +1106,52 @@
   .sb-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sb-cnt { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
   .sb-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); flex: none; }
+
+  /* Quiet Sidebar Primary Nav, Collapsible More Disclosure & Calm Project List (REC-146) */
+  .sb-primary { display: flex; flex-direction: column; gap: 1px; padding-top: 2px; }
+  .sb-more-btn .sb-chev {
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--muted); flex: none;
+    transition: transform .16s var(--ease), color .14s var(--ease);
+  }
+  .sb-more-btn.open .sb-chev { transform: rotate(180deg); color: var(--fg-2); }
+  .sb-more-panel {
+    margin: 2px 0 4px 14px;
+    padding-left: 8px;
+    border-left: 1px solid var(--md-sys-color-outline-variant);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .sb-sub-item { height: 31px; font-size: 12.5px; padding: 0 10px; }
+  .sb-muted-item { color: var(--muted); font-size: 12px; }
+  .sb-sub-sec {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 10.5px; font-weight: 600; letter-spacing: .04em;
+    color: var(--muted); padding: 8px 10px 3px;
+  }
+  .sb-proj-section {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--md-sys-color-outline-variant);
+  }
+  .sb-proj-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 10px 5px;
+  }
+  .sb-proj-clear {
+    font-size: 11px; font-weight: 500; color: var(--md-sys-color-primary);
+    padding: 1px 6px; border-radius: var(--md-sys-shape-corner-full);
+    transition: background-color .12s;
+  }
+  .sb-proj-clear:hover { background: color-mix(in srgb, var(--md-sys-color-primary) 10%, transparent); }
+  .sb-proj-list { display: flex; flex-direction: column; gap: 1px; }
+  .sb-proj-item { height: 31px; font-size: 12.5px; }
+  .sb-proj-empty { padding: 5px 11px; font-size: 11.5px; color: var(--muted); }
+  .sb-engine-status {
+    font-size: 11.5px; color: var(--muted);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
   .sb-foot {
     padding: 10px 10px 11px;
     border-top: 1px solid var(--md-sys-color-outline-variant);
@@ -1248,13 +1298,15 @@
   .tl-fb-stat:hover { border-color: var(--faint); color: var(--fg); }
 
   .mem-card {
-    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    background: var(--md-sys-color-surface-card);
+    border: 1px solid var(--md-sys-color-card-border);
+    border-radius: var(--md-sys-shape-corner-md);
     box-shadow: var(--card-shadow); overflow: hidden;
     transition: border-color .14s, opacity .14s;
   }
-  .mem-card.is-draft { border-style: dashed; background: color-mix(in srgb, var(--card) 92%, var(--bg)); }
+  .mem-card.is-draft { border-style: dashed; background: var(--md-sys-color-surface-card); }
   .mem-card.is-dismissed { opacity: .66; }
-  .mem-card:hover { border-color: var(--faint); }
+  .mem-card:hover { border-color: var(--md-sys-color-outline); }
   .mem-card-main { padding: 14px 17px 12px; cursor: pointer; }
   .mem-card-top {
     display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 7px; flex-wrap: wrap;
@@ -1285,8 +1337,8 @@
   .mem-fb-note.bad { background: var(--red-soft); border-color: transparent; color: var(--red); }
 
   .mem-meta-grid {
-    border-top: 1px solid var(--line-2);
-    background: var(--card-2);
+    border-top: 1px solid var(--md-sys-color-outline-variant);
+    background: transparent;
     padding: 9px 17px 9px;
     display: flex; flex-direction: column; gap: 6px;
   }
@@ -1321,6 +1373,7 @@
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
   }
   .mem-act-left, .mem-act-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .mem-act-sep, .fd-act-danger, .fd-act-sep { margin-left: 6px; }
   .act-btn {
     height: 28px; padding: 0 11px; border-radius: var(--md-sys-shape-corner-full);
     display: inline-flex; align-items: center; gap: 5px;
@@ -1356,8 +1409,8 @@
 
   /* Inline Annotation / Feedback / Promote / Quick-Create Drawers */
   .mem-drawer {
-    border-top: 1px solid var(--line);
-    background: var(--card-2);
+    border-top: 1px solid var(--md-sys-color-outline-variant);
+    background: transparent;
     padding: 13px 17px 14px;
     display: flex; flex-direction: column; gap: 10px;
     animation: view-in .12s var(--ease);
@@ -1396,20 +1449,24 @@
     outline: none; border-color: var(--accent);
   }
   .quick-compose {
-    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
-    padding: 15px 17px; margin-bottom: 16px; box-shadow: var(--card-shadow);
+    background: var(--md-sys-color-surface-card);
+    border: 1px solid var(--md-sys-color-card-border);
+    border-radius: var(--md-sys-shape-corner-md);
+    padding: 16px 18px; margin-bottom: 16px; box-shadow: var(--card-shadow);
     display: flex; flex-direction: column; gap: 11px;
     animation: view-in .14s var(--ease);
   }
   .mem-ev-drawer {
-    border-top: 1px solid var(--line-2);
+    border-top: 1px solid var(--md-sys-color-outline-variant);
     padding: 11px 17px 13px;
-    background: var(--card);
+    background: transparent;
     display: flex; flex-direction: column; gap: 7px;
   }
   .ev-sample {
-    padding: 7px 10px; border-radius: 8px; background: var(--card-2);
-    border: 1px solid var(--line-2); font-size: 12px;
+    padding: 8px 11px; border-radius: 6px;
+    background: var(--md-sys-color-surface-container);
+    border: 0; border-left: 2.5px solid var(--md-sys-color-outline);
+    font-size: 12px;
   }
 
   /* ---- Connect Agents Studio & Generic Connector Multi-Surface Reader ---- */
@@ -2169,8 +2226,10 @@
   .dc-lc-empty { font-size: 11.5px; color: var(--muted); padding: 4px 2px; }
 
   .tl-honest-empty {
-    margin: 2px 0 12px 16px; padding: 11px 14px; border-radius: 10px;
-    background: var(--card-2); border: 1px dashed var(--line);
+    margin: 2px 0 12px 0; padding: 13px 16px;
+    border-radius: var(--md-sys-shape-corner-md);
+    background: var(--md-sys-color-surface-card);
+    border: 1px dashed var(--md-sys-color-outline);
     font-size: 12.5px; color: var(--fg-2); line-height: 1.5;
   }
   .tl-noise-pill {
@@ -2181,12 +2240,15 @@
   .tl-evergreen-box { margin: 14px 0 6px; }
   .tl-evergreen-toggle {
     width: 100%; display: flex; align-items: center; justify-content: space-between;
-    padding: 9px 13px; border-radius: 10px;
-    background: var(--card-2); border: 1px solid var(--line);
+    padding: 11px 16px; border-radius: var(--md-sys-shape-corner-md);
+    background: var(--md-sys-color-surface-card);
+    border: 1px solid var(--md-sys-color-card-border);
+    box-shadow: var(--card-shadow);
     color: var(--fg); font-size: 12.5px; font-weight: 600; cursor: pointer;
+    transition: border-color .14s;
   }
-  .tl-evergreen-toggle:hover { border-color: var(--fg-2); }
-  .tl-evergreen-list { margin-top: 8px; }
+  .tl-evergreen-toggle:hover { border-color: var(--md-sys-color-outline); }
+  .tl-evergreen-list { margin-top: 10px; display: flex; flex-direction: column; gap: 12px; }
   .tl-day-divider {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     margin: 14px 0 8px; padding: 4px 2px; border-bottom: 1px solid var(--line-2);
@@ -3597,6 +3659,63 @@
     color: var(--muted);
   }
 
+  /* ==================== Vault Single-Layer M3 Surfaces & Tier Toggles (REC-146) ==================== */
+  .vault-card {
+    background: var(--md-sys-color-surface-card);
+    border: 1px solid var(--md-sys-color-card-border);
+    border-radius: var(--md-sys-shape-corner-md);
+    box-shadow: var(--card-shadow);
+    overflow: hidden;
+    margin-bottom: 14px;
+  }
+  .vault-card--warn {
+    border-color: color-mix(in srgb, var(--md-sys-color-warn) 42%, var(--md-sys-color-card-border));
+  }
+  .vault-card--accent {
+    border-color: color-mix(in srgb, var(--md-sys-color-primary) 42%, var(--md-sys-color-card-border));
+  }
+  .vault-card-item {
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  }
+  .vault-card-item:last-child { border-bottom: 0; }
+  .vault-auth-card {
+    max-width: 440px;
+    margin: 28px auto;
+    padding: 24px 22px;
+  }
+  .vault-form-card { padding: 16px 18px; }
+  .vault-file-btn { cursor: pointer; }
+  .vault-act-sep { margin-left: 4px; }
+  .v-tier-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: var(--md-sys-shape-corner-xs);
+    border: 1px solid transparent;
+    cursor: pointer;
+    flex: none;
+    transition: background-color 0.14s, border-color 0.14s, opacity 0.14s;
+  }
+  .v-tier-btn:hover { opacity: 0.85; }
+  .v-tier-btn.is-direct {
+    background: var(--md-sys-color-ok-container);
+    border-color: color-mix(in srgb, var(--md-sys-color-ok) 30%, transparent);
+    color: var(--md-sys-color-ok);
+  }
+  .v-tier-btn.is-confirm {
+    background: var(--md-sys-color-warn-container);
+    border-color: color-mix(in srgb, var(--md-sys-color-warn) 30%, transparent);
+    color: var(--md-sys-color-warn);
+  }
+  .v-tier-btn.is-secret {
+    background: var(--md-sys-color-error-container);
+    border-color: var(--md-sys-color-error-outline);
+    color: var(--md-sys-color-error);
+  }
+
   @media (max-width: 960px) {
     .ma-body, .ma-body.is-graph {
       grid-template-columns: 1fr;
@@ -3634,7 +3753,8 @@
       border-bottom: 1px solid var(--line);
     }
     .sb-scroll { display: flex; gap: 4px; overflow-x: auto; padding: 6px 10px; }
-    .sb-sec, .sb-foot { display: none; }
+    .sb-primary { flex-direction: row; align-items: center; gap: 4px; padding-top: 0; }
+    .sb-sec, .sb-foot, .sb-proj-section, .sb-more-panel { display: none; }
     .sb-item { width: auto; flex: none; }
     .app-main { height: auto; overflow: visible; }
     .split-pane { grid-template-columns: 1fr; height: auto; overflow: visible; column-gap: 0; }
