@@ -16,6 +16,7 @@ running browser):
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -548,6 +549,11 @@ def _parse_chromium_bookmarks(
             )
         )
     return events
+
+
+def _is_permission_error(exc: BaseException) -> bool:
+    """Detect macOS TCC / OS permission denials (EPERM / EACCES) separately from runtime corruption."""
+    return isinstance(exc, PermissionError) or getattr(exc, "errno", None) in (errno.EPERM, errno.EACCES)
 
 
 class BrowserHistoryCollector:
@@ -1104,13 +1110,19 @@ class BrowserHistoryCollector:
             json.dumps(policy, sort_keys=True).encode("utf-8")
         ).hexdigest()[:12]
 
+        permission_skipped: list[str] = []
+        readable_sources = 0
+
         for src in self._sources():
             report.sources_scanned += 1
             try:
                 sig = _db_freshness_signature(src.db_path)
             except OSError as exc:
-                report.skipped_errors += 1
-                report.errors.append(f"{src.browser}:{src.profile}: {exc}")
+                if _is_permission_error(exc):
+                    permission_skipped.append(f"{src.browser}:{src.profile}: {exc}")
+                else:
+                    report.skipped_errors += 1
+                    report.errors.append(f"{src.browser}:{src.profile}: {exc}")
                 continue
 
             cp = checkpoints.get(self.name, src.source_key)
@@ -1128,6 +1140,7 @@ class BrowserHistoryCollector:
             )
             if unchanged:
                 report.sources_unchanged += 1
+                readable_sources += 1
                 self._sync_bookmarks(src, sink, checkpoints, report, policy=policy)
                 continue
 
@@ -1149,8 +1162,11 @@ class BrowserHistoryCollector:
                         events, max_ms, has_more = self._read_safari(src, cur_since, policy=policy)
                 except (OSError, sqlite3.Error) as exc:
                     # e.g. macOS Full Disk Access not granted for Safari/History.db
-                    report.skipped_errors += 1
-                    report.errors.append(f"{src.browser}:{src.profile}: {exc}")
+                    if _is_permission_error(exc):
+                        permission_skipped.append(f"{src.browser}:{src.profile}: {exc}")
+                    else:
+                        report.skipped_errors += 1
+                        report.errors.append(f"{src.browser}:{src.profile}: {exc}")
                     profile_failed = True
                     break
 
@@ -1169,6 +1185,7 @@ class BrowserHistoryCollector:
             if profile_failed:
                 continue
 
+            readable_sources += 1
             latest_watermark_ms = max(latest_watermark_ms, cur_since)
             checkpoints.put(
                 self.name,
@@ -1185,6 +1202,10 @@ class BrowserHistoryCollector:
                 },
             )
             self._sync_bookmarks(src, sink, checkpoints, report, policy=policy)
+
+        if permission_skipped and readable_sources == 0:
+            report.skipped_errors += len(permission_skipped)
+            report.errors.extend(permission_skipped)
 
         if latest_watermark_ms > 0:
             report.watermark = str(latest_watermark_ms)

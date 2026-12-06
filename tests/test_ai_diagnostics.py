@@ -1405,6 +1405,183 @@ def test_rec138_timeline_batched_evidence_registry_ttl_cache_and_plugins_reuse(
     assert r_pl.status_code == 200
 
 
+def test_rec141_swr_cache_refresh_and_menubar_pulse_incremental_delta(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+
+    import context_eval.workbench_channels_vault as wcv
+    from context_hub.models import RawEventIn, now_ms
+
+    hub_dir = tmp_path / "hub_rec141"
+    store = HubStore(hub_dir)
+    t0 = now_ms()
+    store.ingest_event(
+        RawEventIn(
+            source="demo.im",
+            kind="message",
+            t_start=t0,
+            t_end=t0,
+            actor="peer",
+            context={"session_id": "room-1", "session_name": "Room One"},
+            content={"title": "Hello", "text": "Initial message"},
+            provenance={"connector": "demo-im-plugin", "source_id": "rec141-m1"},
+        )
+    )
+    ev_chat = store.ingest_event(
+        RawEventIn(
+            source="ai_chat",
+            kind="chat_turn",
+            t_start=t0 + 1000,
+            t_end=t0 + 1000,
+            actor="self",
+            context={"session_id": "chat-1", "provider": "codex", "role": "user"},
+            content={"title": "Prompt", "text": "Check incremental pulse"},
+            provenance={"connector": "codex", "source_id": "rec141-c1"},
+        )
+    )
+
+    db_path = hub_dir / "hub.sqlite3"
+    wcv._invalidate_im_sessions_cache(db_path)
+
+    # 1. Single probe per cold build (no double-probe inside build lock)
+    probe_calls = 0
+    orig_probe = wcv._probe_raw_events_state
+
+    def _counting_probe(conn):
+        nonlocal probe_calls
+        probe_calls += 1
+        return orig_probe(conn)
+
+    monkeypatch.setattr(wcv, "_probe_raw_events_state", _counting_probe)
+    by_key = wcv._get_im_sessions_by_key(db_path)
+    assert ("room-1", "demo.im") in by_key
+    assert probe_calls == 1
+
+    # 2. Stale TTL triggers non-blocking SWR background refresh instead of foreground full scan
+    cache_key = (str(db_path.resolve()), "")
+    with wcv._IM_SESSIONS_CACHE_LOCK:
+        wcv._IM_SESSIONS_CACHE[cache_key]["built_at"] = 0.0
+
+    scheduled: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        wcv,
+        "_schedule_im_sessions_refresh",
+        lambda _p, ck, _b: scheduled.append(ck),
+    )
+
+    probe_calls = 0
+    by_key_hit = wcv._get_im_sessions_by_key(db_path)
+    assert ("room-1", "demo.im") in by_key_hit
+    assert probe_calls == 1
+    assert scheduled == [cache_key]
+
+    # Delta append while TTL is stale merges incrementally + schedules background refresh (1 probe only)
+    store.ingest_event(
+        RawEventIn(
+            source="demo.im",
+            kind="message",
+            t_start=t0 + 2000,
+            t_end=t0 + 2000,
+            actor="peer",
+            context={"session_id": "room-2", "session_name": "Room Two"},
+            content={"title": "Hi", "text": "Second room message"},
+            provenance={"connector": "demo-im-plugin", "source_id": "rec141-m2"},
+        )
+    )
+    scheduled.clear()
+    probe_calls = 0
+    by_key_delta = wcv._get_im_sessions_by_key(db_path)
+    assert ("room-2", "demo.im") in by_key_delta
+    assert probe_calls == 1
+    assert scheduled == [cache_key]
+
+    # 3. /api/menubar/pulse incremental append fast-path + exact delete reconciliation
+    client = TestClient(create_workbench_app(hub_dir))
+    p1 = client.get("/api/menubar/pulse?mode=lite").json()
+    ch1 = {c["source"]: c["total"] for c in p1["channels"]}
+    assert ch1["ai_chat"] == 1
+    assert ch1["browser"] == 0
+    assert p1["mv3_connected"] is False
+
+    # Monotonic append updates counts + mv3_connected incrementally
+    store.ingest_event(
+        RawEventIn(
+            source="browser",
+            kind="page_visit",
+            t_start=t0 + 3000,
+            t_end=t0 + 3000,
+            content={"title": "Docs", "text": "https://example.test/docs"},
+            provenance={"connector": "browser-mv3", "source_id": "rec141-b1"},
+        )
+    )
+    p2 = client.get("/api/menubar/pulse?mode=lite").json()
+    ch2 = {c["source"]: c["total"] for c in p2["channels"]}
+    assert ch2["browser"] == 1
+    assert p2["mv3_connected"] is True
+
+    # Soft delete (cur_max_rowid == prev_max_rowid) triggers full reconcile immediately
+    with sqlite3.connect(db_path) as wconn:
+        wconn.execute("UPDATE raw_events SET deleted = 1 WHERE id = ?", (ev_chat["event"]["id"],))
+        wconn.commit()
+    p3 = client.get("/api/menubar/pulse?mode=lite").json()
+    ch3 = {c["source"]: c["total"] for c in p3["channels"]}
+    assert ch3["ai_chat"] == 0
+    assert ch3["browser"] == 1
+    store.close()
+
+
+def test_rec141_browser_collector_suppresses_safari_permission_error_when_other_browsers_ok(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import errno
+    import sqlite3
+
+    from context_collectors.browser import BrowserHistoryCollector, BrowserProfileSource
+    from context_collectors.runtime import DirectHubSink, HubCheckpointStore
+
+    chrome_db = tmp_path / "ChromeHistory"
+    with sqlite3.connect(chrome_db) as conn:
+        conn.execute(
+            "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER, transition INTEGER, visit_duration INTEGER)"
+        )
+        conn.commit()
+
+    safari_db = tmp_path / "SafariHistory.db"
+    safari_db.write_bytes(b"placeholder")
+
+    def _deny_safari(self, src, since_ms, *, policy):
+        raise PermissionError(errno.EPERM, "Operation not permitted", str(src.db_path))
+
+    monkeypatch.setattr(BrowserHistoryCollector, "_read_safari", _deny_safari)
+
+    hub_dir = tmp_path / "hub_browser"
+    store = HubStore(hub_dir)
+    sink = DirectHubSink(store)
+    checkpoints = HubCheckpointStore(store)
+
+    chrome_src = BrowserProfileSource(browser="chrome", engine="chromium", profile="Default", db_path=chrome_db)
+    safari_src = BrowserProfileSource(browser="safari", engine="safari", profile="Default", db_path=safari_db)
+
+    # Case A: Chrome readable + Safari TCC denied -> clean ok report with zero error spam
+    col_mixed = BrowserHistoryCollector(sources=[chrome_src, safari_src], data_dir=hub_dir)
+    rep_mixed = col_mixed.sync(sink, checkpoints)
+    assert rep_mixed.status == "ok"
+    assert rep_mixed.skipped_errors == 0
+    assert rep_mixed.errors == []
+
+    # Case B: Safari-only & TCC denied -> properly degraded with permission error surfaced
+    col_only_safari = BrowserHistoryCollector(sources=[safari_src], data_dir=hub_dir)
+    rep_safari_only = col_only_safari.sync(sink, checkpoints)
+    assert rep_safari_only.status == "degraded"
+    assert rep_safari_only.skipped_errors == 1
+    assert any("Operation not permitted" in e for e in rep_safari_only.errors)
+    store.close()
+
+
 
 
 
