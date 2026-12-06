@@ -609,8 +609,8 @@
           transform="translate(${n.x.toFixed(1)}, ${n.y.toFixed(1)})"
         >
           <title>${_esc(fullTip)}</title>
-          <rect class="mg-node-bg" x="0" y="0" width="${n.w}" height="${n.h}" rx="11" />
-          <rect class="mg-node-accent" x="0" y="9" width="3" height="${n.h - 18}" rx="1.5" />
+          <rect class="mg-node-bg" x="0" y="0" width="${n.w}" height="${n.h}" rx="12" />
+          <rect class="mg-node-accent" x="0" y="10" width="3" height="${n.h - 20}" rx="1.5" />
           <circle class="mg-priv-dot mg-dot-${dotCls}" cx="14" cy="14.5" r="3.1" />
           <text class="mg-node-badge" x="22" y="17.6">${_esc(badgeText)}</text>
           ${hubBadge}

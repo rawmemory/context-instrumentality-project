@@ -1,0 +1,591 @@
+"""Tests for REC-147: Memory Atlas/Graph, Raw Channels & Agents/Plugins Single-Layer M3 Alignment + Top-5 Sidebar Projects."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+from context_eval.workbench import _render_workbench_html
+
+_ASSETS_DIR = Path(__file__).resolve().parents[1] / "packages" / "eval" / "src" / "context_eval" / "workbench_assets"
+_CSS_PATH = _ASSETS_DIR / "workbench.css"
+_ATLAS_JS = _ASSETS_DIR / "memory_atlas.js"
+_GRAPH_JS = _ASSETS_DIR / "memory_graph.js"
+_AGENTS_JS = _ASSETS_DIR / "agents_plugins.js"
+_CORE_JS = _ASSETS_DIR / "core.js"
+
+
+def _find_jsdom_node_modules() -> Path | None:
+    repo_root = Path(__file__).resolve().parents[1]
+    direct = repo_root / "extensions" / "browser" / "node_modules"
+    if (direct / "jsdom").exists():
+        return direct
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            common_git = Path(res.stdout.strip())
+            if not common_git.is_absolute():
+                common_git = (repo_root / common_git).resolve()
+            cand = common_git.parent / "extensions" / "browser" / "node_modules"
+            if (cand / "jsdom").exists():
+                return cand
+    except Exception:
+        pass
+    return None
+
+
+def _extract_rule_block(css: str, selector: str) -> str:
+    pattern = re.compile(rf"(?:^|\n)\s*{re.escape(selector)}\s*\{{([^}}]*)\}}", re.MULTILINE)
+    matches = pattern.findall(css)
+    assert matches, f"CSS rule block not found for selector: {selector}"
+    return "\n".join(matches)
+
+
+def _run_jsdom_script(tmp_path: Path, name: str, script: str) -> dict:
+    node_bin = shutil.which("node")
+    jsdom_dir = _find_jsdom_node_modules()
+    assert node_bin, "node binary required for JSDOM UI test"
+    assert jsdom_dir is not None, "jsdom package required under extensions/browser/node_modules"
+
+    wb_html = _render_workbench_html()
+    payload_path = tmp_path / f"{name}_payload.json"
+    payload_path.write_text(json.dumps({"html": wb_html}), encoding="utf-8")
+
+    env = dict(os.environ)
+    env["NODE_PATH"] = str(jsdom_dir)
+    proc = subprocess.run(
+        [node_bin, "-e", script, str(payload_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30.0,
+    )
+    assert proc.returncode == 0, f"JSDOM {name} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+    assert lines, f"Expected JSON summary line from JSDOM {name}"
+    return json.loads(lines[-1])
+
+
+def test_rec147_static_hygiene_and_single_layer_css_rules() -> None:
+    node_bin = shutil.which("node")
+    assert node_bin, "node binary required for JS syntax checks"
+    for js_file in sorted(_ASSETS_DIR.glob("*.js")):
+        chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=10.0)
+        assert chk.returncode == 0, f"Syntax error in {js_file.name}: {chk.stderr}"
+
+    inline_re = re.compile(r"\bon(?:click|change|input|keydown|dblclick)\s*=", re.IGNORECASE)
+    for path in (_ATLAS_JS, _GRAPH_JS, _AGENTS_JS):
+        assert not inline_re.search(path.read_text(encoding="utf-8")), f"{path.name} must not contain inline DOM handlers"
+
+    core_src = _CORE_JS.read_text(encoding="utf-8")
+    rs_match = re.search(r"function renderSidebar\(\) \{[\s\S]*?\n\}", core_src)
+    assert rs_match is not None and not inline_re.search(rs_match.group(0))
+
+    css = _CSS_PATH.read_text(encoding="utf-8")
+    assert css.count("{") == css.count("}"), "Unbalanced CSS braces in workbench.css"
+    assert ".hidden { display: none !important; }" in css
+    assert "body.native-macos .ma-topbar { padding-top: 30px; }" in css
+    assert "body.native-macos .ma-detail-col .detail-head { padding-top: 13px; }" in css
+    assert not re.search(
+        r"https?://(?:fonts\.googleapis|fonts\.gstatic|cdn\.|unpkg\.com|cdn\.jsdelivr|cdnjs\.cloudflare|esm\.sh)",
+        css,
+        flags=re.IGNORECASE,
+    ), "External CDN URLs are forbidden"
+
+    # Single-layer Memory Atlas leaf stack & standalone .ma-leaf cards
+    leaf_stack = _extract_rule_block(css, ".ma-leaf-list.ma-leaf-stack")
+    assert "background: transparent" in leaf_stack and "border: 0" in leaf_stack and "box-shadow: none" in leaf_stack
+    assert "gap: 8px" in leaf_stack
+
+    leaf_card = _extract_rule_block(css, ".ma-leaf")
+    assert "--md-sys-color-surface-card" in leaf_card and "--md-sys-shape-corner-md" in leaf_card and "--card-shadow" in leaf_card
+
+    flat_row = _extract_rule_block(css, ".ma-flat-rows .ma-related-row")
+    assert "background: transparent" in flat_row and "border: 0" in flat_row
+
+    assert ".sb-proj-more" in css
+
+
+def test_rec147_memory_atlas_single_layer_and_m3_buttons_jsdom(tmp_path: Path) -> None:
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#memory',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    const now = Date.now();
+    win.fetch = async (url) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/memory/atlas')) {
+        return ok({
+          user_profile: { static_traits: ['偏好克制单层卡片'], dynamic_focus: [{ project: 'atlas-ui', text: '收官 Track A Phase 3' }] },
+          project_profiles: { 'atlas-ui': { summary: '工作台可视化与交互模块', repos: ['repo/atlas-ui'] } },
+          memories: [
+            {
+              id: 'mem_1',
+              kind: 'preference',
+              title: '每个主视图最多保留一个高饱和主按钮',
+              body: '保持按钮层级清晰：主动作 Filled，次动作 Tonal/Outlined，危险动作独立隔离。',
+              project: 'atlas-ui',
+              privacy_tier: 'shareable',
+              evidence_count: 2,
+              shared_evidence_count: 1,
+              updated_at: now - 300000,
+              evidence_sources: ['ai_chat'],
+              tags: ['M3', 'UI'],
+            },
+          ],
+          decisions: [
+            {
+              id: 'dec_1',
+              topic: '采用纯 SVG 确定性分层溯源图',
+              statement: '零外部 CDN 依赖，保持本地秒开与稳定布局。',
+              project: 'atlas-ui',
+              privacy_tier: 'shareable',
+              status: 'active',
+              evidence_count: 1,
+              updated_at: now - 600000,
+            },
+          ],
+          summary: { active_memories: 1, active_decisions: 1 },
+        });
+      }
+      if (u.startsWith('/api/memory/provenance/')) {
+        return ok({
+          target: { id: 'mem_1', artifact_type: 'memory', kind: 'preference', title: '每个主视图最多保留一个高饱和主按钮', body: '正文内容' },
+          episodes: [
+            {
+              id: 'ep_1',
+              title: '设计体系评审',
+              primary_source: 'ai_chat',
+              t_start: now - 500000,
+              t_end: now - 400000,
+              events: [
+                {
+                  id: 'raw_1',
+                  source: 'ai_chat',
+                  title: '按钮层级讨论',
+                  snippet: '主动作仅保留一个 Filled 按钮。',
+                  t_start: now - 450000,
+                  exchange_window: [
+                    { id: 'raw_0', role: 'prev_context', actor: 'user', text: '按钮样式有点太多了' },
+                    { id: 'raw_1', role: 'cited', actor: 'assistant', text: '主动作仅保留一个 Filled 按钮。' },
+                  ],
+                },
+              ],
+            },
+          ],
+          shared_artifacts: [{ id: 'dec_1', artifact_type: 'decision', kind: 'decision', title: '采用纯 SVG 确定性分层溯源图', shared_raw_count: 1 }],
+        });
+      }
+      if (u.startsWith('/api/memory/graph')) {
+        return ok({
+          mode: 'flow',
+          nodes: [
+            { id: 'ep_1', node_kind: 'episode', column: 0, label: '设计体系评审' },
+            { id: 'raw_1', node_kind: 'raw', column: 1, label: '按钮层级讨论', kind: 'ai_chat' },
+            { id: 'mem_1', node_kind: 'memory', column: 2, label: '每个主视图最多保留一个高饱和主按钮', kind: 'preference' },
+          ],
+          edges: [
+            { id: 'e1', src: 'ep_1', dst: 'raw_1', edge_kind: 'in_episode' },
+            { id: 'e2', src: 'raw_1', dst: 'mem_1', edge_kind: 'grounded_by' },
+          ],
+          stats: { total_nodes: 3, total_edges: 2 },
+        });
+      }
+      if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
+      if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
+      if (u.startsWith('/api/agents/status')) return ok({ clients: [], connected_count: 1, installed_count: 1 });
+      if (u.startsWith('/api/plugins')) return ok({ plugins: [] });
+      if (u.startsWith('/api/vault/status')) return ok({ initialized: true, unlocked: false, pending_requests: [], pending_requests_count: 0 });
+      if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
+      if (u.startsWith('/api/v1/feed/memory-diffs')) return ok({ batches: [] });
+      if (u.startsWith('/api/v1/dream/config')) return ok({ config: { enabled: true }, scheduler: {}, runners: {} });
+      if (u.startsWith('/api/v1/dream/runs')) return ok({ runs: [] });
+      return ok({});
+    };
+  },
+});
+
+async function run() {
+  const w = dom.window;
+  const doc = w.document;
+  await new Promise((r) => setTimeout(r, 260));
+  const tab = doc.getElementById('tab-memory');
+
+  const hasLeafStack = Boolean(tab.querySelector('.ma-leaf-list.ma-leaf-stack'));
+  const selectedLeaf = tab.querySelector('.ma-leaf.is-selected');
+  const filledTree = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
+  const redactSwitch = tab.querySelector('.md-switch[data-ma-action="toggle-redact"]');
+  const inactiveChip = tab.querySelector('.md-chip[data-ma-action="toggle-inactive"]');
+  const expandTextBtn = tab.querySelector('.md-btn--text[data-ma-action="expand-all"]');
+  const drawerGraphBtn = tab.querySelector('.ma-detail-actions [data-ma-action="open-graph-ego"]');
+  const drawerArchiveBtn = tab.querySelector('.ma-detail-actions [data-ma-action="archive-item"]');
+  const hasSummaryCard = Boolean(tab.querySelector('.ma-summary-card'));
+  const hasNestedCardedProse = Boolean(tab.querySelector('.ma-summary-card .md-prose.carded'));
+  const hasFlatSharedRows = Boolean(tab.querySelector('.ma-card .ma-flat-rows .ma-related-row'));
+
+  // Open compose drawer -> + 新建 flips to tonal, 保存并生效 becomes sole filled CTA
+  tab.querySelector('[data-ma-action="toggle-compose"]')?.click();
+  const filledCompose = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
+  tab.querySelector('[data-ma-action="close-compose"]')?.click();
+
+  // Switch to Graph view -> SVG canvas + .md-chip toggles + .md-btn--outlined zoom controls
+  tab.querySelector('[data-ma-action="set-view-mode"][data-value="graph"]')?.click();
+  await new Promise((r) => setTimeout(r, 120));
+  const hasGraphSvg = Boolean(tab.querySelector('#maGraphCanvas svg.mg-svg'));
+  const graphChipCount = tab.querySelectorAll('.mg-toolbar .md-chip').length;
+  const graphZoomOutlined = tab.querySelectorAll('.mg-zoom-group .md-btn--outlined').length;
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    hasLeafStack,
+    hasSelectedLeaf: Boolean(selectedLeaf),
+    filledTree,
+    hasRedactSwitch: Boolean(redactSwitch && redactSwitch.getAttribute('role') === 'switch'),
+    hasInactiveChip: Boolean(inactiveChip),
+    hasExpandTextBtn: Boolean(expandTextBtn),
+    drawerGraphIsTonal: Boolean(drawerGraphBtn?.classList.contains('md-btn--tonal')),
+    drawerArchiveIsDanger: Boolean(drawerArchiveBtn?.classList.contains('md-btn--danger')),
+    hasSummaryCard,
+    hasNestedCardedProse,
+    hasFlatSharedRows,
+    filledCompose,
+    hasGraphSvg,
+    graphChipCount,
+    graphZoomOutlined,
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+    out = _run_jsdom_script(tmp_path, "atlas_m3", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert out["hasLeafStack"] is True and out["hasSelectedLeaf"] is True
+    assert out["filledTree"] == ["+ 新建"]
+    assert out["hasRedactSwitch"] is True
+    assert out["hasInactiveChip"] is True
+    assert out["hasExpandTextBtn"] is True
+    assert out["drawerGraphIsTonal"] is True
+    assert out["drawerArchiveIsDanger"] is True
+    assert out["hasSummaryCard"] is True and out["hasNestedCardedProse"] is False
+    assert out["hasFlatSharedRows"] is True
+    assert out["filledCompose"] == ["保存并生效"]
+    assert out["hasGraphSvg"] is True
+    assert out["graphChipCount"] == 2
+    assert out["graphZoomOutlined"] == 3
+
+
+def test_rec147_channels_agents_plugins_m3_and_reverse_provenance_jsdom(tmp_path: Path) -> None:
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#agents',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    const now = Date.now();
+    win.fetch = async (url) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/agents/status')) {
+        return ok({
+          connected_count: 1,
+          installed_count: 2,
+          visibility: { decisions_shareable: 3, memories_shareable: 12, raw_shareable: 80, raw_local_only: 15 },
+          dream_status: { due: false, memory_index_lines: 42, memory_index_max_lines: 200, new_pending_episodes: 2 },
+          clients: [
+            { id: 'cli_a', name: 'CLI Client A', vendor: 'Local', desc: 'Connected agent', installed: true, connected: true, config_path: '~/.config/a.json', restart_hint: '重启生效' },
+            { id: 'cli_b', name: 'CLI Client B', vendor: 'Local', desc: 'Detected agent', installed: true, connected: false, config_path: '~/.config/b.json', restart_hint: '重启生效' },
+          ],
+          tools: [
+            { name: 'recall_memory', group: 'read', desc: '按需召回记忆' },
+            { name: 'remember', group: 'curate', desc: '写入新记忆' },
+          ],
+          universal_json: '{"mcpServers":{}}',
+          codex_toml: '[mcp]',
+        });
+      }
+      if (u.startsWith('/api/plugins')) {
+        return ok({
+          plugins: [
+            {
+              id: 'notes.sample',
+              name: '本地笔记连接器',
+              version: '1.0.0',
+              author: 'Community',
+              source_namespace: 'notes.sample',
+              description: '同步本地 Markdown 笔记',
+              enabled: true,
+              default_privacy: 'local_only',
+              counts_total: 24,
+            },
+          ],
+          registries: [],
+        });
+      }
+      if (u.startsWith('/api/channels/status')) {
+        return ok({
+          channels: [
+            { source: 'browser', label: '浏览器', collector_name: 'browser', counts: { total: 4 }, is_plugin: false, category: 'core' },
+            { source: 'ai_chat', label: 'AI 对话', collector_name: 'ai_chat', counts: { total: 3 }, is_plugin: false, category: 'core' },
+            { source: 'voice', label: '语音记录', collector_name: 'voice', counts: { total: 1 }, is_plugin: false, category: 'core' },
+          ],
+          im_sessions: [],
+          doctors: { browser: { readable_profiles: 1 } },
+        });
+      }
+      if (u.startsWith('/api/channels/ai_chat/sessions')) {
+        return ok({
+          total_sessions: 1,
+          total_turns: 2,
+          by_provider: { 'CLI A': 1 },
+          sessions: [{ session_id: 's1', title: '单层卡片设计讨论', provider: 'CLI A', turn_count: 2, user_turns: 1, last_t_start: now - 10000, privacy_tier: 'shareable', preview: '讨论 M3 规范' }],
+        });
+      }
+      if (u.startsWith('/api/channels/ai_chat/session/')) {
+        return ok({
+          turns: [
+            { id: 'raw_turn_1', role: 'user', provider: 'CLI A', body_text: '请统一为单层卡片', t_start: now - 20000, privacy_tier: 'shareable', derived_count: 2, derived_memory_count: 2 },
+          ],
+        });
+      }
+      if (u.startsWith('/api/channels/source/')) {
+        return ok({
+          total: 1,
+          shareable: 1,
+          local_only: 0,
+          by_kind: { voice_transcript: 1 },
+          by_sub: {},
+          stats: { total_duration_seconds: 95 },
+          items: [
+            {
+              id: 'raw_voice_1',
+              source: 'voice',
+              kind: 'voice_transcript',
+              title: '站会语音纪要',
+              body_text: '明确了本周只交付平台中立与单层卡片重构。',
+              t_start: now - 15000,
+              duration_seconds: 95,
+              privacy_tier: 'shareable',
+              derived_count: 1,
+              spans: [{ start: 0, text: '第一句纪要' }, { start: 12, text: '第二句纪要' }],
+            },
+          ],
+        });
+      }
+      if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
+      if (u.startsWith('/api/memory/graph')) return ok({ mode: 'ego', nodes: [], edges: [], stats: {} });
+      if (u.startsWith('/api/memory/provenance/')) return ok({ target: { id: 'raw_voice_1' }, derived_memories: [] });
+      if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
+      if (u.startsWith('/api/vault/status')) return ok({ initialized: true, unlocked: false, pending_requests: [], pending_requests_count: 0 });
+      if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
+      if (u.startsWith('/api/v1/feed/memory-diffs')) return ok({ batches: [] });
+      if (u.startsWith('/api/v1/dream/config')) return ok({ config: { enabled: true }, scheduler: {}, runners: {} });
+      if (u.startsWith('/api/v1/dream/runs')) return ok({ runs: [] });
+      return ok({});
+    };
+  },
+});
+
+async function run() {
+  const w = dom.window;
+  const doc = w.document;
+  await new Promise((r) => setTimeout(r, 240));
+
+  // 1. Agents tab: sole Filled CTA ('测试连接'), isolated danger ('断开'), delegated snippet switch
+  const agTab = doc.getElementById('tab-agents');
+  const agFilled = Array.from(agTab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
+  const agDanger = Array.from(agTab.querySelectorAll('.md-btn--danger')).map((b) => b.textContent.trim());
+  agTab.querySelector('[data-ag-action="set-snippet-tab"][data-tab="toml"]')?.click();
+  const agSnippetAfter = agTab.querySelector('.code-pre')?.textContent?.trim();
+
+  // 2. Plugins tab: .md-seg, .md-chip, .md-switch, detail view with isolated danger '卸载'
+  w.switchTab('plugins');
+  await new Promise((r) => setTimeout(r, 120));
+  const plTab = doc.getElementById('tab-plugins');
+  const plHasSeg = Boolean(plTab.querySelector('.md-seg .md-seg-btn'));
+  const plHasSwitch = Boolean(plTab.querySelector('.md-switch[data-pl-action="toggle-enabled"]'));
+  plTab.querySelector('[data-pl-action="select-detail"][data-plugin-id="notes.sample"]')?.click();
+  const plDetailDanger = Array.from(plTab.querySelectorAll('.md-btn--danger')).map((b) => b.textContent.trim());
+
+  // 3. Voice channel: sole Filled sync button, isolated danger delete, .md-switch, reverse provenance badge works
+  w.switchTab('channels', 'voice');
+  await new Promise((r) => setTimeout(r, 160));
+  const chTab = doc.getElementById('tab-channels');
+  const chVoiceFilled = Array.from(chTab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
+  const chVoiceDanger = Array.from(chTab.querySelectorAll('.md-btn--danger')).map((b) => b.textContent.trim());
+  const chHasDerivedBadge = Boolean(chTab.querySelector('[data-ch-action="open-memory-focus"][data-event-id="raw_voice_1"]'));
+
+  // Clicking reverse provenance badge jumps straight to Memory Atlas focus
+  chTab.querySelector('[data-ch-action="open-memory-focus"][data-event-id="raw_voice_1"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  const tabAfterDerivedClick = w.eval('STATE.tab');
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    agFilled,
+    agDanger,
+    agSnippetAfter,
+    plHasSeg,
+    plHasSwitch,
+    plDetailDanger,
+    chVoiceFilled,
+    chVoiceDanger,
+    chHasDerivedBadge,
+    tabAfterDerivedClick,
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+    out = _run_jsdom_script(tmp_path, "channels_agents_m3", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert out["agFilled"] == ["测试连接"]
+    assert out["agDanger"] == ["断开"]
+    assert out["agSnippetAfter"] == "[mcp]"
+    assert out["plHasSeg"] is True and out["plHasSwitch"] is True
+    assert out["plDetailDanger"] == ["卸载"]
+    assert out["chVoiceFilled"] == ["同步"]
+    assert out["chVoiceDanger"] == ["删除"]
+    assert out["chHasDerivedBadge"] is True
+    assert out["tabAfterDerivedClick"] == "memory"
+
+
+def test_rec147_sidebar_top5_projects_cap_and_expand_jsdom(tmp_path: Path) -> None:
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#today',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.fetch = async (url) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/debug/overview')) {
+        return ok({
+          projects: [
+            { project: 'ev-only-1', event_count: 500 },
+            { project: 'ev-only-2', event_count: 420 },
+            { project: 'ev-only-3', event_count: 300 },
+            { project: 'ev-only-4', event_count: 250 },
+            { project: 'ev-only-5', event_count: 200 },
+            { project: 'ev-only-6', event_count: 150 },
+            { project: 'profiled-beta', event_count: 40 },
+            { project: 'profiled-alpha', event_count: 30 },
+          ],
+        });
+      }
+      if (u.startsWith('/api/memory/atlas')) {
+        return ok({
+          user_profile: {},
+          project_profiles: { 'profiled-alpha': { summary: 'Alpha' }, 'profiled-beta': { summary: 'Beta' } },
+          memories: [
+            { id: 'm1', project: 'profiled-alpha', kind: 'fact', title: 'A1', body: 'B' },
+            { id: 'm2', project: 'profiled-alpha', kind: 'fact', title: 'A2', body: 'B' },
+            { id: 'm3', project: 'profiled-beta', kind: 'fact', title: 'B1', body: 'B' },
+          ],
+          decisions: [],
+          summary: { active_memories: 3, active_decisions: 0 },
+        });
+      }
+      if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
+      if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
+      if (u.startsWith('/api/agents/status')) return ok({ clients: [], connected_count: 1, installed_count: 1 });
+      if (u.startsWith('/api/plugins')) return ok({ plugins: [] });
+      if (u.startsWith('/api/vault/status')) return ok({ initialized: true, unlocked: false, pending_requests: [], pending_requests_count: 0 });
+      if (u.startsWith('/api/v1/feed/memory-diffs')) return ok({ batches: [] });
+      if (u.startsWith('/api/v1/dream/config')) return ok({ config: { enabled: true }, scheduler: {}, runners: {} });
+      if (u.startsWith('/api/v1/dream/runs')) return ok({ runs: [] });
+      return ok({});
+    };
+  },
+});
+
+async function run() {
+  const w = dom.window;
+  const doc = w.document;
+  await new Promise((r) => setTimeout(r, 260));
+  w.renderSidebar();
+
+  const collapsedList = Array.from(doc.querySelectorAll('.sb-proj-item')).map((b) => b.dataset.project);
+  const moreBtn0 = doc.querySelector('.sb-proj-more');
+  const moreText0 = moreBtn0?.textContent?.trim();
+  const moreExp0 = moreBtn0?.getAttribute('aria-expanded');
+
+  // Expand all projects
+  moreBtn0?.click();
+  const expandedList = Array.from(doc.querySelectorAll('.sb-proj-item')).map((b) => b.dataset.project);
+  const moreText1 = doc.querySelector('.sb-proj-more')?.textContent?.trim();
+  const moreExp1 = doc.querySelector('.sb-proj-more')?.getAttribute('aria-expanded');
+
+  // Select the 8th project ('ev-only-6'), then collapse -> active project stays visible in collapsed cap of 5
+  doc.querySelector('.sb-proj-item[data-project="ev-only-6"]')?.click();
+  doc.querySelector('.sb-proj-more')?.click();
+  const collapsedWithActive = Array.from(doc.querySelectorAll('.sb-proj-item')).map((b) => b.dataset.project);
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    collapsedList,
+    moreText0,
+    moreExp0,
+    expandedCount: expandedList.length,
+    moreText1,
+    moreExp1,
+    collapsedWithActive,
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+    out = _run_jsdom_script(tmp_path, "sidebar_top5", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert len(out["collapsedList"]) == 5
+    assert out["collapsedList"][:2] == ["profiled-alpha", "profiled-beta"], f"Expected profiled/memory projects first, got {out['collapsedList']}"
+    assert out["moreText0"] == "展开全部项目 (8)" and out["moreExp0"] == "false"
+    assert out["expandedCount"] == 8
+    assert out["moreText1"] == "收起项目" and out["moreExp1"] == "true"
+    assert len(out["collapsedWithActive"]) == 5
+    assert "ev-only-6" in out["collapsedWithActive"]
