@@ -1067,7 +1067,7 @@ function _maRenderLeaf(it, isSelected) {
 
   return `
     <div
-      class="ma-leaf ${isSelected ? "on" : ""} ${it.inactive ? "is-dim" : ""}"
+      class="ma-leaf ${isSelected ? "on is-selected" : ""} ${it.inactive ? "is-dim" : ""}"
       role="treeitem"
       tabindex="0"
       aria-selected="${isSelected ? "true" : "false"}"
@@ -1110,12 +1110,12 @@ function _maRenderBatchedLeafList(bucketId, items, selectedKey, totalFilteredCou
   const remaining = Math.max(0, list.length - slice.length);
 
   return `
-    <div class="ma-leaf-list">
+    <div class="ma-leaf-list ma-leaf-stack">
       ${slice.map((it) => _maRenderLeaf(it, !STATE.maShowCompose && !STATE.maReverseRawId && it.key === selectedKey)).join("")}
       ${remaining > 0 ? `
         <button
           type="button"
-          class="ma-show-more-btn"
+          class="md-btn md-btn--outlined md-btn--compact ma-show-more-btn"
           data-ma-action="show-more-group"
           data-bucket-id="${esc(bucketId)}"
           data-total="${list.length}"
@@ -1221,16 +1221,16 @@ function _maRenderComposeDrawer() {
         <div class="ma-detail-title">+ 新建长期记忆或决策</div>
         <div class="ma-detail-sub">手动记录默认标记为本人核验，保存后即时同步至本地记忆库</div>
       </div>
-      <button type="button" class="pill sm outline" data-ma-action="close-compose">取消</button>
+      <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="close-compose">取消</button>
     </div>
     <div class="detail-scroll ma-detail-scroll">
       <div class="ma-detail-inner">
-        <div class="list"><div class="list-pad ma-stack">
+        <div class="ma-card ma-card-pad ma-stack">
           <div>
             <div class="ma-field-lbl">选择记忆类型</div>
             <div class="fb-chip-row">
               ${ATLAS_KIND_CATALOG.map((t) => `
-                <button type="button" class="fb-chip ${STATE.maComposeType === t.key ? "on" : ""}" data-ma-action="set-compose-type" data-value="${esc(t.key)}">
+                <button type="button" class="md-chip fb-chip ${STATE.maComposeType === t.key ? "on" : ""}" data-ma-action="set-compose-type" data-value="${esc(t.key)}">
                   ${esc(t.label)}
                 </button>
               `).join("")}
@@ -1246,10 +1246,10 @@ function _maRenderComposeDrawer() {
             <div class="edit-field"><label for="ma_new_tags">标签（空格或逗号分隔）</label><input id="ma_new_tags" type="text" data-ma-draft="tags" value="${esc(dr.tags)}" placeholder="架构, 偏好, 规范" /></div>
           </div>
           <div class="ma-row-end">
-            <button type="button" class="pill sm outline" data-ma-action="close-compose">取消</button>
-            <button type="button" class="pill sm solid" data-ma-action="create-submit" ${STATE.maBusyAction ? "disabled" : ""}>${STATE.maBusyAction === "create" ? "保存中…" : "保存并生效"}</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="close-compose">取消</button>
+            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ma-action="create-submit" ${STATE.maBusyAction ? "disabled" : ""}>${STATE.maBusyAction === "create" ? "保存中…" : "保存并生效"}</button>
           </div>
-        </div></div>
+        </div>
       </div>
     </div>
   `;
@@ -1281,7 +1281,7 @@ function _maRenderReverseRawDrawer(rawId) {
     <div class="detail-head">
       <div class="ma-detail-head-main">
         <div class="ma-detail-title-row">
-          <button type="button" class="pill sm outline" data-ma-action="nav-back">← 返回记忆</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="nav-back">← 返回记忆</button>
           <span class="ma-kind-pill">原文反查</span>
           <span class="ma-detail-title">${esc((target && target.title) || rawId)}</span>
         </div>
@@ -1292,9 +1292,9 @@ function _maRenderReverseRawDrawer(rawId) {
         </div>
       </div>
       <div class="ma-detail-actions">
-        <button type="button" class="pill sm outline" data-ma-action="open-graph-ego" data-kind="raw" data-id="${esc(rawId)}" data-label="${esc((target && target.title) || rawId)}">${STATE.maViewMode === "graph" ? "设为中心" : "关系图"}</button>
-        ${!STATE.maRedactPreview && rawTruncated && !rawFullTxt ? `<button type="button" class="pill sm outline" data-ma-action="load-raw-full" data-raw-id="${esc(rawId)}" ${STATE.maFullTextLoading[rawId] ? "disabled" : ""}>${STATE.maFullTextLoading[rawId] ? "读取中…" : "展开全文"}</button>` : ""}
-        ${rawSrc ? `<button type="button" class="pill sm outline" data-action="jump-source" data-source="${esc(rawSrc)}" data-event-id="${esc(rawId)}">前往原始渠道 →</button>` : ""}
+        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="open-graph-ego" data-kind="raw" data-id="${esc(rawId)}" data-label="${esc((target && target.title) || rawId)}">${STATE.maViewMode === "graph" ? "设为中心" : "关系图"}</button>
+        ${!STATE.maRedactPreview && rawTruncated && !rawFullTxt ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="load-raw-full" data-raw-id="${esc(rawId)}" ${STATE.maFullTextLoading[rawId] ? "disabled" : ""}>${STATE.maFullTextLoading[rawId] ? "读取中…" : "展开全文"}</button>` : ""}
+        ${rawSrc ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="jump-source" data-source="${esc(rawSrc)}" data-event-id="${esc(rawId)}">前往原始渠道 →</button>` : ""}
       </div>
     </div>
     <div class="detail-scroll ma-detail-scroll">
@@ -1302,8 +1302,8 @@ function _maRenderReverseRawDrawer(rawId) {
         ${STATE.maProvenanceLoading && !prov ? `<div class="ma-loading-box">正在反查该原文衍生的记忆与决策…</div>` : ""}
         ${STATE.maProvenanceError ? `<div class="ma-err-box">反查失败：${esc(STATE.maProvenanceError)}</div>` : ""}
         ${target ? `
-          <div class="list"><div class="list-pad ma-stack-sm">
-            <div class="ma-sec-title">原始记录内容</div>
+          <div class="ma-z0-sec-head"><div class="ma-sec-title">原始记录内容</div></div>
+          <div class="ma-card ma-card-pad ma-stack-sm">
             ${rawWin.length > 1 ? `
               <div class="ma-exchange">
                 ${rawWin.map((t) => {
@@ -1323,12 +1323,12 @@ function _maRenderReverseRawDrawer(rawId) {
               </div>
             ` : `<div class="ma-raw-excerpt">${esc(rawFullTxt || target.body_preview || target.body_text || target.snippet || target.text || "（无正文摘录）")}</div>`}
             ${parentEp ? `<div class="ma-hint-sm">所属情景：<strong>${esc(parentEp.title || parentEp.episode_id || parentEp.id || "")}</strong></div>` : ""}
-          </div></div>
+          </div>
         ` : ""}
-        <div class="list"><div class="list-pad ma-stack-sm">
-          <div class="ma-sec-title">由此原文衍生出的记忆与决策（${derived.length}）</div>
+        <div class="ma-z0-sec-head"><div class="ma-sec-title">由此原文衍生出的记忆与决策（${derived.length}）</div></div>
+        <div class="ma-card">
           ${derived.length ? `
-            <div class="ma-related-list">
+            <div class="ma-related-list ma-flat-rows">
               ${derived.map((d) => {
                 const dk = (d.artifact_type === "decision" || d.target_kind === "decision" || d.kind === "decision") ? "decision" : "memory";
                 const kName = dk === "decision" ? "decision" : String(d.kind || "fact");
@@ -1343,12 +1343,12 @@ function _maRenderReverseRawDrawer(rawId) {
                 `;
               }).join("")}
             </div>
-          ` : `<div class="ma-hint-sm">当前隐私视角下暂无由此原文衍生的其它记忆。</div>`}
-        </div></div>
+          ` : `<div class="ma-card-pad"><div class="ma-hint-sm">当前隐私视角下暂无由此原文衍生的其它记忆。</div></div>`}
+        </div>
         ${l1Links.length ? `
-          <div class="list"><div class="list-pad ma-stack-sm">
-            <div class="ma-sec-title">相邻原始关联（L1 · ${l1Links.length}）</div>
-            <div class="ma-related-list">
+          <div class="ma-z0-sec-head"><div class="ma-sec-title">相邻原始关联（L1 · ${l1Links.length}）</div></div>
+          <div class="ma-card">
+            <div class="ma-related-list ma-flat-rows">
               ${l1Links.map((lk) => `
                 <button type="button" class="ma-related-row" data-ma-action="inspect-raw" data-raw-id="${esc(lk.peer_raw_id || "")}">
                   <span class="ma-pill-neutral">${esc(lk.peer_source_label || _maSourceLabel(lk.peer_source))}</span>
@@ -1358,7 +1358,7 @@ function _maRenderReverseRawDrawer(rawId) {
                 </button>
               `).join("")}
             </div>
-          </div></div>
+          </div>
         ` : ""}
       </div>
     </div>
@@ -1370,10 +1370,10 @@ function _maRenderReverseRawDrawer(rawId) {
 
 function _maRenderProvenanceSection(cur, prov) {
   if (STATE.maProvenanceLoading && !prov) {
-    return `<div class="list"><div class="list-pad"><div class="ma-loading-box">正在加载原文溯源与 ±1 问答上下文…</div></div></div>`;
+    return `<div class="ma-card ma-card-pad"><div class="ma-loading-box">正在加载原文溯源与 ±1 问答上下文…</div></div>`;
   }
   if (STATE.maProvenanceError && !prov) {
-    return `<div class="list"><div class="list-pad"><div class="ma-err-box">加载原文溯源失败：${esc(STATE.maProvenanceError)}</div></div></div>`;
+    return `<div class="ma-card ma-card-pad"><div class="ma-err-box">加载原文溯源失败：${esc(STATE.maProvenanceError)}</div></div>`;
   }
   const episodes = _maNormalizeEpisodes(prov);
   const totalEv = episodes.reduce((acc, ep) => acc + ep.events.length, 0) || cur.evidence_count;
@@ -1472,10 +1472,10 @@ function _maRenderSupersessionSection(cur, prov) {
   const chain = _maNormalizeSupersessionChain(prov, cur.id);
   if (chain.length <= 1 && !cur.superseded_by) return "";
   return `
-    <section class="list" aria-label="决策演进链">
-      <div class="list-pad ma-stack-sm">
-        <div class="ma-sec-title">决策演进链（${chain.length || 2} 个版本）</div>
-        <div class="ma-chain">
+    <section class="ma-z0-section" aria-label="决策演进链">
+      <div class="ma-z0-sec-head"><div class="ma-sec-title">决策演进链（${chain.length || 2} 个版本）</div></div>
+      <div class="ma-card">
+        <div class="ma-chain ma-flat-rows">
           ${chain.map((step, idx) => `
             <button
               type="button"
@@ -1505,10 +1505,10 @@ function _maRenderSharedArtifactsSection(prov) {
   const shared = _maNormalizeSharedArtifacts(prov);
   if (!shared.length) return "";
   return `
-    <section class="list" aria-label="共享原文的关联记忆">
-      <div class="list-pad ma-stack-sm">
-        <div class="ma-sec-title">共享原文的关联记忆（${shared.length}）</div>
-        <div class="ma-related-list">
+    <section class="ma-z0-section" aria-label="共享原文的关联记忆">
+      <div class="ma-z0-sec-head"><div class="ma-sec-title">共享原文的关联记忆（${shared.length}）</div></div>
+      <div class="ma-card">
+        <div class="ma-related-list ma-flat-rows">
           ${shared.map((it) => {
             const priv = _maPrivacyMeta(it.privacy_tier);
             const reasonTxt = it.shared_raw_count > 0
@@ -1552,7 +1552,7 @@ function _maRenderArtifactDrawer(cur) {
     <div class="detail-head">
       <div class="ma-detail-head-main">
         <div class="ma-detail-title-row">
-          ${canBack ? `<button type="button" class="pill sm outline" data-ma-action="nav-back" title="返回上一查看项">←</button>` : ""}
+          ${canBack ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="nav-back" title="返回上一查看项">←</button>` : ""}
           <span class="ma-kind-pill">
             <span class="ma-kind-ic" aria-hidden="true">${_maKindIconSvg(cur.kind)}</span>
             <span>${esc(cur.kind_label)}</span>
@@ -1572,14 +1572,14 @@ function _maRenderArtifactDrawer(cur) {
         </div>
       </div>
       <div class="ma-detail-actions">
-        <button type="button" class="pill sm outline" data-ma-action="open-graph-ego" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" data-label="${esc(cur.title)}">${STATE.maViewMode === "graph" ? "设为中心" : "关系图"}</button>
-        ${!isVerified && !cur.inactive ? `<button type="button" class="pill sm outline" data-ma-action="verify-accurate" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">✓ 确认准确</button>` : ""}
-        <button type="button" class="pill sm outline ${isEditing ? "selected" : ""}" data-ma-action="toggle-edit" data-id="${esc(cur.id)}">${isEditing ? "取消编辑" : "编辑"}</button>
-        <div class="ma-priv-switch-wrap">
+        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="open-graph-ego" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" data-label="${esc(cur.title)}">${STATE.maViewMode === "graph" ? "设为中心" : "关系图"}</button>
+        ${!isVerified && !cur.inactive ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="verify-accurate" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">✓ 确认准确</button>` : ""}
+        <button type="button" class="md-btn ${isEditing ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ma-action="toggle-edit" data-id="${esc(cur.id)}">${isEditing ? "取消编辑" : "编辑"}</button>
+        <label class="md-switch-wrap ma-priv-switch-wrap">
           <span class="ma-priv-switch-lbl">${esc(priv.label)}</span>
           <button
             type="button"
-            class="switch ${isAllow ? "on" : ""}"
+            class="md-switch ${isAllow ? "on" : ""}"
             role="switch"
             aria-checked="${isAllow ? "true" : "false"}"
             aria-label="切换 Agent 可见性"
@@ -1588,17 +1588,17 @@ function _maRenderArtifactDrawer(cur) {
             data-id="${esc(cur.id)}"
             data-tier="${esc(cur.privacy_tier)}"
           ></button>
-        </div>
+        </label>
         ${cur.inactive
-          ? `<button type="button" class="pill sm primary" data-ma-action="restore-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">恢复</button>`
-          : `<button type="button" class="pill sm danger" data-ma-action="archive-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">归档</button>`}
+          ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact ma-act-danger" data-ma-action="restore-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">恢复</button>`
+          : `<button type="button" class="md-btn md-btn--danger md-btn--compact ma-act-danger" data-ma-action="archive-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">归档</button>`}
       </div>
     </div>
 
     <div class="detail-scroll ma-detail-scroll">
       <div class="ma-detail-inner">
         ${isEditing ? `
-          <div class="list"><div class="list-pad ma-stack">
+          <div class="ma-card ma-card-pad ma-stack">
             <div class="ma-sec-title">编辑这条${cur.artifact_type === "decision" ? "决策（保存将自动生成新版本并保留取代链）" : "记忆"}</div>
             <div class="edit-grid">
               <div class="edit-field full"><label for="ma_ed_title">标题</label><input id="ma_ed_title" type="text" value="${esc(cur.title)}" /></div>
@@ -1612,37 +1612,39 @@ function _maRenderArtifactDrawer(cur) {
               <div class="edit-field"><label for="ma_ed_priv">可见性</label><select id="ma_ed_priv"><option value="shareable" ${isAllow ? "selected" : ""}>Agent 可用</option><option value="local_only" ${!isAllow ? "selected" : ""}>仅本机</option></select></div>
             </div>
             <div class="ma-row-end">
-              <button type="button" class="pill sm outline" data-ma-action="cancel-edit">取消</button>
-              <button type="button" class="pill sm solid" data-ma-action="save-edit" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" ${STATE.maBusyAction ? "disabled" : ""}>${STATE.maBusyAction === "save" ? "保存中…" : "保存修改"}</button>
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="cancel-edit">取消</button>
+              <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="save-edit" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" ${STATE.maBusyAction ? "disabled" : ""}>${STATE.maBusyAction === "save" ? "保存中…" : "保存修改"}</button>
             </div>
-          </div></div>
+          </div>
         ` : `
-          ${cur.tags.length || cur.evidence_sources.length ? `
-            <div class="ma-tags-bar">
-              ${cur.evidence_sources.map((src) => `<button type="button" class="ma-pill-neutral ma-clickable" data-action="jump-source" data-source="${esc(src)}" title="前往该原始数据源">来源：${esc(_maSourceLabel(src))} ↗</button>`).join("")}
-              ${cur.tags.map((t) => `<span class="ma-pill-neutral">#${esc(t)}</span>`).join("")}
-            </div>
-          ` : ""}
-          <div class="md-prose carded">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(cur.body || "（暂无详细正文）") : esc(cur.body || "（暂无详细正文）")}</div>
+          <article class="ma-card ma-summary-card">
+            ${cur.tags.length || cur.evidence_sources.length ? `
+              <div class="ma-tags-bar">
+                ${cur.evidence_sources.map((src) => `<button type="button" class="ma-pill-neutral ma-clickable" data-action="jump-source" data-source="${esc(src)}" title="前往该原始数据源">来源：${esc(_maSourceLabel(src))} ↗</button>`).join("")}
+                ${cur.tags.map((t) => `<span class="ma-pill-neutral">#${esc(t)}</span>`).join("")}
+              </div>
+            ` : ""}
+            <div class="md-prose">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(cur.body || "（暂无详细正文）") : esc(cur.body || "（暂无详细正文）")}</div>
+          </article>
         `}
 
         ${_maRenderSupersessionSection(cur, prov)}
         ${_maRenderProvenanceSection(cur, prov)}
         ${_maRenderSharedArtifactsSection(prov)}
 
-        <details class="list ma-fb-details">
+        <details class="ma-card ma-fb-details">
           <summary class="ma-fb-summary">
             <span>批注与纠偏</span>
             <span class="ma-chev">展开 ▾</span>
           </summary>
-          <div class="list-pad ma-fb-body">
+          <div class="ma-fb-body">
             <input id="ma_fb_note" type="text" class="ma-fb-input" placeholder="写下纠偏说明（如：已经过时、表述越权、应限定项目范围…）" />
             <div class="ma-fb-acts">
               <div class="ma-fb-btns">
-                <button type="button" class="pill sm outline" data-ma-action="feedback-submit" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" data-verdict="over_extrapolated">不准确 / 暂停注入</button>
-                <button type="button" class="pill sm outline" data-ma-action="feedback-submit" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" data-verdict="stale">标记过时</button>
+                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="feedback-submit" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" data-verdict="over_extrapolated">不准确 / 暂停注入</button>
+                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="feedback-submit" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" data-verdict="stale">标记过时</button>
               </div>
-              <button type="button" class="ma-link-subtle" data-ma-action="open-debug-fidelity">打开开发者忠实度账本 →</button>
+              <button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="open-debug-fidelity">打开开发者忠实度账本 →</button>
             </div>
           </div>
         </details>
@@ -1651,7 +1653,7 @@ function _maRenderArtifactDrawer(cur) {
 
     <div class="detail-foot">
       <span class="mono ma-foot-id">${esc(cur.artifact_type)} · ${esc(cur.id)}</span>
-      <button type="button" class="pill sm outline" data-ma-action="copy-artifact" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">复制给 Agent</button>
+      <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="copy-artifact" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">复制给 Agent</button>
     </div>
   `;
 }
@@ -1715,21 +1717,21 @@ function _maRenderEpisodeDrawer(epNode) {
         </div>
       </div>
       <div class="ma-detail-actions">
-        ${isSourceCluster ? "" : `<button type="button" class="pill sm outline" data-ma-action="open-graph-ego" data-kind="episode" data-id="${esc(epNode.id)}" data-label="${esc(epNode.label || epNode.id)}">设为中心</button>`}
+        ${isSourceCluster ? "" : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="open-graph-ego" data-kind="episode" data-id="${esc(epNode.id)}" data-label="${esc(epNode.label || epNode.id)}">设为中心</button>`}
       </div>
     </div>
     <div class="detail-scroll ma-detail-scroll">
       <div class="ma-detail-inner">
         ${meta.summary || epNode.sublabel ? `
-          <div class="list"><div class="list-pad ma-stack-sm">
-            <div class="ma-sec-title">情景摘要</div>
+          <div class="ma-z0-sec-head"><div class="ma-sec-title">情景摘要</div></div>
+          <div class="ma-card ma-card-pad">
             <div class="ma-raw-excerpt">${esc(meta.summary || epNode.sublabel || "")}</div>
-          </div></div>
+          </div>
         ` : ""}
-        <div class="list"><div class="list-pad ma-stack-sm">
-          <div class="ma-sec-title">该情景衍生的记忆与决策（${artPeers.length}）</div>
+        <div class="ma-z0-sec-head"><div class="ma-sec-title">该情景衍生的记忆与决策（${artPeers.length}）</div></div>
+        <div class="ma-card">
           ${artPeers.length ? `
-            <div class="ma-related-list">
+            <div class="ma-related-list ma-flat-rows">
               ${artPeers.map((a) => `
                 <button type="button" class="ma-related-row" data-ma-action="select-item" data-kind="${esc(a.node_kind === "decision" ? "decision" : "memory")}" data-id="${esc(a.id)}">
                   <span class="ma-kind-pill"><span class="ma-kind-ic">${_maKindIconSvg(a.kind || a.node_kind)}</span><span>${esc((ATLAS_KIND_MAP[a.kind] && ATLAS_KIND_MAP[a.kind].label) || (a.node_kind === "decision" ? "决策" : "记忆"))}</span></span>
@@ -1738,12 +1740,12 @@ function _maRenderEpisodeDrawer(epNode) {
                 </button>
               `).join("")}
             </div>
-          ` : `<div class="ma-hint-sm">当前图视图下暂无关联记忆。</div>`}
-        </div></div>
-        <div class="list"><div class="list-pad ma-stack-sm">
-          <div class="ma-sec-title">关联原始记录（${rawPeers.length}）</div>
+          ` : `<div class="ma-card-pad"><div class="ma-hint-sm">当前图视图下暂无关联记忆。</div></div>`}
+        </div>
+        <div class="ma-z0-sec-head"><div class="ma-sec-title">关联原始记录（${rawPeers.length}）</div></div>
+        <div class="ma-card">
           ${rawPeers.length ? `
-            <div class="ma-related-list">
+            <div class="ma-related-list ma-flat-rows">
               ${rawPeers.map((r) => `
                 <button type="button" class="ma-related-row" data-ma-action="inspect-raw" data-raw-id="${esc(r.id)}">
                   <span class="ma-pill-neutral">${esc((r.meta && r.meta.source_label) || _maSourceLabel(r.kind))}</span>
@@ -1752,8 +1754,8 @@ function _maRenderEpisodeDrawer(epNode) {
                 </button>
               `).join("")}
             </div>
-          ` : `<div class="ma-hint-sm">当前图视图下暂无原始记录节点。</div>`}
-        </div></div>
+          ` : `<div class="ma-card-pad"><div class="ma-hint-sm">当前图视图下暂无原始记录节点。</div></div>`}
+        </div>
       </div>
     </div>
     <div class="detail-foot">
@@ -1773,8 +1775,8 @@ function _maRenderGraphPane() {
   const leftToolbar = isEgo
     ? `
       <div class="mg-crumbs" aria-label="聚焦路径">
-        ${crumbs.length > 1 ? `<button type="button" class="pill sm outline" data-ma-action="graph-back">← 返回</button>` : ""}
-        <button type="button" class="pill sm outline" data-ma-action="graph-flow">回到全局流</button>
+        ${crumbs.length > 1 ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="graph-back">← 返回</button>` : ""}
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="graph-flow">回到全局流</button>
         <div class="mg-crumb-trail">
           ${crumbs.map((c, idx) => {
             const isLast = idx === crumbs.length - 1;
@@ -1807,8 +1809,8 @@ function _maRenderGraphPane() {
       <div class="mg-stage-empty">
         <div class="ma-err-box">${esc(STATE.maGraphError)}</div>
         <div class="ma-empty-acts">
-          ${isEgo ? `<button type="button" class="pill sm solid" data-ma-action="graph-flow">回到全局流</button>` : ""}
-          <button type="button" class="pill sm outline" data-ma-action="set-view-mode" data-value="tree">返回目录树</button>
+          ${isEgo ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="graph-flow">回到全局流</button>` : ""}
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="set-view-mode" data-value="tree">返回目录树</button>
         </div>
       </div>
     `;
@@ -1819,8 +1821,8 @@ function _maRenderGraphPane() {
           <strong>当前筛选下暂无可展示的关系节点</strong>
           可放宽项目、类型或隐私筛选，或切回目录树新建记忆。
           <div class="ma-empty-acts">
-            <button type="button" class="pill sm solid" data-ma-action="graph-reset-filters">重置筛选</button>
-            <button type="button" class="pill sm outline" data-ma-action="set-view-mode" data-value="tree">返回目录树</button>
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="graph-reset-filters">重置筛选</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="set-view-mode" data-value="tree">返回目录树</button>
           </div>
         </div>
       </div>
@@ -1834,17 +1836,17 @@ function _maRenderGraphPane() {
       <div class="mg-toolbar">
         <div class="mg-toolbar-left">${leftToolbar}</div>
         <div class="mg-toolbar-right">
-          <button type="button" class="pill sm ${STATE.maGraphEntities ? "selected" : "outline"}" data-ma-action="toggle-graph-entities" aria-pressed="${STATE.maGraphEntities ? "true" : "false"}" title="显示共享实体弱关联（默认关闭）">
+          <button type="button" class="md-chip ${STATE.maGraphEntities ? "on" : ""}" data-ma-action="toggle-graph-entities" aria-pressed="${STATE.maGraphEntities ? "true" : "false"}" title="显示共享实体弱关联（默认关闭）">
             ${STATE.maGraphEntities ? "✓ 共享实体" : "共享实体"}
           </button>
-          <button type="button" class="pill sm ${STATE.maGraphL1Links ? "selected" : "outline"}" data-ma-action="toggle-graph-l1" aria-pressed="${STATE.maGraphL1Links ? "true" : "false"}" title="显示原文间 L1 锚点/邻近关联（默认关闭）">
+          <button type="button" class="md-chip ${STATE.maGraphL1Links ? "on" : ""}" data-ma-action="toggle-graph-l1" aria-pressed="${STATE.maGraphL1Links ? "true" : "false"}" title="显示原文间 L1 锚点/邻近关联（默认关闭）">
             ${STATE.maGraphL1Links ? "✓ 原文锚点" : "原文锚点"}
           </button>
           <div class="mg-zoom-group" aria-label="画布缩放控制">
-            <button type="button" class="mg-zoom-btn" data-ma-action="graph-zoom-out" title="缩小">−</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact mg-zoom-btn" data-ma-action="graph-zoom-out" title="缩小">−</button>
             <span id="maGraphZoomReadout" class="mg-zoom-pct mono">${STATE.maGraphZoomPct || 100}%</span>
-            <button type="button" class="mg-zoom-btn" data-ma-action="graph-zoom-in" title="放大">+</button>
-            <button type="button" class="mg-zoom-btn mg-fit-btn" data-ma-action="graph-fit" title="适应画布">适应画布</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact mg-zoom-btn" data-ma-action="graph-zoom-in" title="放大">+</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact mg-fit-btn" data-ma-action="graph-fit" title="适应画布">适应画布</button>
           </div>
         </div>
       </div>
@@ -1948,7 +1950,7 @@ function renderMemory() {
       <div class="detail-head">
         <div class="ma-detail-head-main">
           <div class="ma-detail-title-row">
-            ${STATE.maHistory.length ? `<button type="button" class="pill sm outline" data-ma-action="nav-back">← 返回</button>` : ""}
+            ${STATE.maHistory.length ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="nav-back">← 返回</button>` : ""}
             <span class="ma-detail-title">正在加载关联条目…</span>
           </div>
         </div>
@@ -1960,12 +1962,12 @@ function renderMemory() {
   } else {
     rightHtml = `
       <div class="detail-scroll ma-detail-scroll">
-        <div class="empty ma-empty-detail">
+        <div class="empty md-surface-card ma-empty-detail">
           <strong>记忆全景 · 所有长期记忆与原文关系</strong>
           在「今天」或连接器中沉淀的记忆会自动汇聚在这里，点击左侧任意条目即可追溯其完整情景与 ±1 问答原文。
           <div class="ma-empty-acts">
-            <button type="button" class="pill sm solid" data-ma-action="open-compose">+ 新建记忆</button>
-            <button type="button" class="pill sm outline" data-ma-action="goto-today">返回今天 →</button>
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="open-compose">+ 新建记忆</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="goto-today">返回今天 →</button>
           </div>
         </div>
       </div>
@@ -1982,52 +1984,52 @@ function renderMemory() {
             ${STATE.maRedactPreview ? `<span class="chip accent">Agent 脱敏视角</span>` : ""}
           </div>
           <div class="ma-topbar-right">
-            <div class="sub-seg" role="tablist" aria-label="视图模式">
-              <button type="button" class="${STATE.maViewMode !== "graph" ? "on" : ""}" role="tab" aria-selected="${STATE.maViewMode !== "graph" ? "true" : "false"}" data-ma-action="set-view-mode" data-value="tree">目录树</button>
-              <button type="button" class="${STATE.maViewMode === "graph" ? "on" : ""}" role="tab" aria-selected="${STATE.maViewMode === "graph" ? "true" : "false"}" data-ma-action="set-view-mode" data-value="graph">溯源图</button>
+            <div class="md-seg" role="tablist" aria-label="视图模式">
+              <button type="button" class="md-seg-btn ${STATE.maViewMode !== "graph" ? "on" : ""}" role="tab" aria-selected="${STATE.maViewMode !== "graph" ? "true" : "false"}" data-ma-action="set-view-mode" data-value="tree">目录树</button>
+              <button type="button" class="md-seg-btn ${STATE.maViewMode === "graph" ? "on" : ""}" role="tab" aria-selected="${STATE.maViewMode === "graph" ? "true" : "false"}" data-ma-action="set-view-mode" data-value="graph">溯源图</button>
             </div>
-            <button type="button" class="pill sm solid" data-ma-action="toggle-compose">${STATE.maShowCompose ? "取消" : "+ 新建"}</button>
+            <button type="button" class="md-btn ${STATE.maShowCompose ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact" data-ma-action="toggle-compose">${STATE.maShowCompose ? "取消" : "+ 新建"}</button>
           </div>
         </div>
 
         <div class="ma-toolbar-row">
           ${STATE.maViewMode !== "graph" ? `
-            <div class="sub-seg" aria-label="分组维度">
-              <button type="button" class="${STATE.maGroupBy === "project" ? "on" : ""}" data-ma-action="set-groupby" data-value="project">按项目</button>
-              <button type="button" class="${STATE.maGroupBy === "kind" ? "on" : ""}" data-ma-action="set-groupby" data-value="kind">按类型</button>
-              <button type="button" class="${STATE.maGroupBy === "source" ? "on" : ""}" data-ma-action="set-groupby" data-value="source">按来源渠道</button>
+            <div class="md-seg" aria-label="分组维度">
+              <button type="button" class="md-seg-btn ${STATE.maGroupBy === "project" ? "on" : ""}" data-ma-action="set-groupby" data-value="project">按项目</button>
+              <button type="button" class="md-seg-btn ${STATE.maGroupBy === "kind" ? "on" : ""}" data-ma-action="set-groupby" data-value="kind">按类型</button>
+              <button type="button" class="md-seg-btn ${STATE.maGroupBy === "source" ? "on" : ""}" data-ma-action="set-groupby" data-value="source">按来源</button>
             </div>
           ` : ""}
 
-          <div class="sub-seg" aria-label="隐私边界">
-            <button type="button" class="${STATE.maPrivacy === "all" ? "on" : ""}" data-ma-action="set-privacy" data-value="all">全部 ${cntAgent + cntLocal}</button>
-            <button type="button" class="${STATE.maPrivacy === "agent" ? "on" : ""}" data-ma-action="set-privacy" data-value="agent">Agent 可见 ${cntAgent}</button>
-            <button type="button" class="${STATE.maPrivacy === "local_only" ? "on" : ""}" data-ma-action="set-privacy" data-value="local_only">仅本机 ${cntLocal}</button>
+          <div class="md-seg" aria-label="隐私边界">
+            <button type="button" class="md-seg-btn ${STATE.maPrivacy === "all" ? "on" : ""}" data-ma-action="set-privacy" data-value="all">全部 ${cntAgent + cntLocal}</button>
+            <button type="button" class="md-seg-btn ${STATE.maPrivacy === "agent" ? "on" : ""}" data-ma-action="set-privacy" data-value="agent">Agent 可见 ${cntAgent}</button>
+            <button type="button" class="md-seg-btn ${STATE.maPrivacy === "local_only" ? "on" : ""}" data-ma-action="set-privacy" data-value="local_only">仅本机 ${cntLocal}</button>
           </div>
 
-          <button type="button" class="pill sm ${STATE.maRedactPreview ? "selected" : "outline"}" data-ma-action="toggle-redact" aria-pressed="${STATE.maRedactPreview ? "true" : "false"}">
-            ${STATE.maRedactPreview ? "✓ Agent 脱敏视角" : "Agent 脱敏视角"}
-          </button>
+          <label class="md-switch-wrap ma-redact-switch">
+            <span>Agent 脱敏视角</span>
+            <button type="button" class="md-switch ${STATE.maRedactPreview ? "on" : ""}" role="switch" aria-checked="${STATE.maRedactPreview ? "true" : "false"}" aria-label="Agent 脱敏视角" data-ma-action="toggle-redact"></button>
+          </label>
 
           <input id="maSearchInput" class="ma-search-input" type="search" value="${esc(STATE.maQuery || "")}" placeholder="搜索标题、正文、项目或标签…" aria-label="搜索记忆" />
 
           <div class="ma-toolbar-utils">
-            <label class="ma-chk-lbl">
-              <input type="checkbox" data-ma-change="toggle-inactive" ${STATE.maIncludeInactive ? "checked" : ""} />
-              <span>含已停用/已取代</span>
-            </label>
+            <button type="button" class="md-chip ${STATE.maIncludeInactive ? "on" : ""}" data-ma-action="toggle-inactive" aria-pressed="${STATE.maIncludeInactive ? "true" : "false"}">
+              ${STATE.maIncludeInactive ? "✓ 含已停用/已取代" : "含已停用/已取代"}
+            </button>
             ${STATE.maViewMode !== "graph" ? `
-              <button type="button" class="ma-link-subtle" data-ma-action="expand-all">展开全部</button>
-              <button type="button" class="ma-link-subtle" data-ma-action="collapse-all">全部折叠</button>
+              <button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="expand-all">展开全部</button>
+              <button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="collapse-all">全部折叠</button>
             ` : ""}
           </div>
         </div>
 
         ${activeKinds.length ? `
           <div class="ma-kind-strip" aria-label="按类型筛选">
-            <button type="button" class="ma-filter-pill ${STATE.maKind === "all" ? "on" : ""}" data-ma-action="set-kind" data-value="all">全部类型</button>
+            <button type="button" class="md-chip ma-filter-pill ${STATE.maKind === "all" ? "on" : ""}" data-ma-action="set-kind" data-value="all">全部类型</button>
             ${activeKinds.map((t) => `
-              <button type="button" class="ma-filter-pill ${STATE.maKind === t.key ? "on" : ""}" data-ma-action="set-kind" data-value="${esc(t.key)}">
+              <button type="button" class="md-chip ma-filter-pill ${STATE.maKind === t.key ? "on" : ""}" data-ma-action="set-kind" data-value="${esc(t.key)}">
                 <span class="ma-kind-ic" aria-hidden="true">${_maKindIconSvg(t.key)}</span>
                 <span>${esc(t.label)}</span>
                 <span class="ma-filter-cnt">${byKind[t.key] || 0}</span>
@@ -2047,7 +2049,7 @@ function renderMemory() {
                ${atlas.pagination && atlas.pagination.has_more ? `
                  <div class="ma-load-more-bar">
                    <span class="ma-load-more-meta">已加载 ${fmtNum(allItems.length)} / ${fmtNum(atlas.pagination.total || allItems.length)} 条记忆与决策</span>
-                   <button type="button" class="pill sm outline" data-ma-action="load-more-atlas" ${STATE.maLoadingMore ? "disabled" : ""}>
+                   <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="load-more-atlas" ${STATE.maLoadingMore ? "disabled" : ""}>
                      ${STATE.maLoadingMore ? "加载中…" : "加载更多记忆"}
                    </button>
                  </div>
@@ -2434,6 +2436,10 @@ function _maBindEvents(host) {
         STATE.maGraphLoading = true;
         renderMemory();
       }
+      loadMemoryLibrary({ silent: true });
+    } else if (act === "toggle-inactive") {
+      STATE.maIncludeInactive = !STATE.maIncludeInactive;
+      STATE.maProvenanceCache = {};
       loadMemoryLibrary({ silent: true });
     } else if (act === "set-kind") {
       STATE.maKind = btn.dataset.value || "all";

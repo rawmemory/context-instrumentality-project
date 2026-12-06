@@ -482,11 +482,71 @@ function renderPluginSettingsDrawer(pluginCh) {
   `;
 }
 
+function _bindChannelsEvents(host) {
+  if (!host || host.dataset.chBound === "1") return;
+  host.dataset.chBound = "1";
+  host.addEventListener("click", (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest("[data-ch-action]") : null;
+    if (!btn || !host.contains(btn)) return;
+    const act = btn.dataset.chAction;
+    if (act === "open-memory-focus") return; // handled by document listener
+    if (act === "sync-first-party") {
+      triggerFirstPartyChannelSync(btn.dataset.collector || "", btn.dataset.source || "", btn);
+    } else if (act === "open-config") {
+      STATE.showChatConfig = true;
+      renderChannels();
+    } else if (act === "toggle-config") {
+      STATE.showChatConfig = !STATE.showChatConfig;
+      renderChannels();
+    } else if (act === "set-raw-days") {
+      setRawStreamDays(btn.dataset.source || "", Number(btn.dataset.days || 0));
+    } else if (act === "set-raw-kind") {
+      setRawStreamKind(btn.dataset.source || "", btn.dataset.kind || "all");
+    } else if (act === "set-raw-privacy") {
+      setRawStreamPrivacy(btn.dataset.source || "", btn.dataset.privacy || "all");
+    } else if (act === "set-raw-sub") {
+      setRawStreamSub(btn.dataset.source || "", btn.dataset.sub || "all");
+    } else if (act === "toggle-raw-expanded") {
+      toggleRawExpanded(btn.dataset.eventId || "");
+    } else if (act === "promote-raw") {
+      promoteRawStreamEvent(btn.dataset.eventId || "", btn.dataset.source || "");
+    } else if (act === "toggle-raw-privacy") {
+      toggleRawEventPrivacy(btn.dataset.eventId || "", btn.dataset.tier || "local_only", btn.dataset.source || "");
+    } else if (act === "delete-raw") {
+      deleteRawStreamEvent(btn.dataset.eventId || "", btn.dataset.source || "");
+    } else if (act === "promote-ai-turn") {
+      promoteAIChatTurn(btn.dataset.turnId || "");
+    } else if (act === "set-ai-privacy") {
+      setAIPrivacyFilter(btn.dataset.privacy || "all");
+    } else if (act === "pick-voice-upload") {
+      document.getElementById("voiceQuickUploadInput")?.click();
+    } else if (act === "open-native-settings") {
+      openNativeSystemSettings(btn.dataset.pane || "accessibility");
+    }
+  });
+  host.addEventListener("input", (ev) => {
+    const t = ev.target;
+    if (!(t instanceof Element) || !host.contains(t)) return;
+    if (t.id === "rawStreamSearchInput") {
+      setRawStreamQuery(t.dataset.source || STATE.selectedChannel || "", t.value || "");
+    } else if (t.id === "aiChatSearchInput") {
+      setAIQuery(t.value || "");
+    }
+  });
+  host.addEventListener("change", (ev) => {
+    const t = ev.target;
+    if (t instanceof Element && t.id === "voiceQuickUploadInput") {
+      uploadVoiceFile(t);
+    }
+  });
+}
+
 function renderChannels() {
   const el = document.getElementById("tab-channels");
   if (!el) return;
+  _bindChannelsEvents(el);
   const data = STATE.channels;
-  if (!data) { el.innerHTML = `<div class="canvas-pad"><div class="list"><div class="empty">加载来源状态中…</div></div></div>`; return; }
+  if (!data) { el.innerHTML = `<div class="canvas-pad"><div class="empty md-surface-card">加载来源状态中…</div></div>`; return; }
 
   const all = data.channels || [];
   const isReserved = c => c.category === "reserved" || c.category === "planned";
@@ -2039,18 +2099,19 @@ function _groupItemsByDay(items) {
   return groups;
 }
 
-function _buildSyncButtonHtml(ch, labelOverride) {
+function _buildSyncButtonHtml(ch, labelOverride, variant = "filled") {
   const isPlugin = Boolean(ch.is_plugin);
   const acts = ch.actions || [];
   const primaryAct = acts.find(a => a.id === "sync" || a.id === "sync_now") || acts[0] || null;
   const useNativeCal = ch.source === "calendar.local" && typeof hasNativeActionBridge === "function" && hasNativeActionBridge();
+  const btnTone = variant === "tonal" ? "md-btn--tonal" : (variant === "outlined" ? "md-btn--outlined" : "md-btn--filled");
   if (isPlugin) {
     if (!primaryAct) return "";
     const txt = labelOverride || (useNativeCal ? "原生同步" : "同步");
-    return `<button class="pill sm primary" data-action="plugin-action" data-plugin-id="${esc(ch.plugin_id)}" data-action-id="${esc(primaryAct.id)}" data-label="${esc(primaryAct.label)}" data-source="${esc(ch.source)}">${esc(txt)}</button>`;
+    return `<button type="button" class="md-btn ${btnTone} md-btn--compact" data-action="plugin-action" data-plugin-id="${esc(ch.plugin_id)}" data-action-id="${esc(primaryAct.id)}" data-label="${esc(primaryAct.label)}" data-source="${esc(ch.source)}">${esc(txt)}</button>`;
   }
   if (!ch.collector_name) return "";
-  return `<button class="pill sm primary" onclick="triggerFirstPartyChannelSync('${esc(ch.collector_name)}', '${esc(ch.source)}', this)">${esc(labelOverride || "同步")}</button>`;
+  return `<button type="button" class="md-btn ${btnTone} md-btn--compact" data-ch-action="sync-first-party" data-collector="${esc(ch.collector_name)}" data-source="${esc(ch.source)}">${esc(labelOverride || "同步")}</button>`;
 }
 
 function _renderFullCanvasSettings(ch) {
@@ -2091,13 +2152,13 @@ function renderWindowFocusWorkspace(ch) {
           <span style="font-size:12px;color:var(--muted);">前台应用停留时长与深度专注时间线</span>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <div class="sub-seg">
-            <button class="${curDays === 1 ? "on" : ""}" onclick="setRawStreamDays('window', 1)">24h</button>
-            <button class="${curDays === 7 ? "on" : ""}" onclick="setRawStreamDays('window', 7)">近 7 天</button>
-            <button class="${curDays === 30 ? "on" : ""}" onclick="setRawStreamDays('window', 30)">近 30 天</button>
-            <button class="${curDays === 0 ? "on" : ""}" onclick="setRawStreamDays('window', 0)">全部</button>
+          <div class="md-seg" role="tablist" aria-label="时间范围">
+            <button type="button" class="md-seg-btn ${curDays === 1 ? "on" : ""}" data-ch-action="set-raw-days" data-source="window" data-days="1">24h</button>
+            <button type="button" class="md-seg-btn ${curDays === 7 ? "on" : ""}" data-ch-action="set-raw-days" data-source="window" data-days="7">近 7 天</button>
+            <button type="button" class="md-seg-btn ${curDays === 30 ? "on" : ""}" data-ch-action="set-raw-days" data-source="window" data-days="30">近 30 天</button>
+            <button type="button" class="md-seg-btn ${curDays === 0 ? "on" : ""}" data-ch-action="set-raw-days" data-source="window" data-days="0">全部</button>
           </div>
-          <button class="pill sm outline" onclick="STATE.showChatConfig=true; renderChannels();">设置</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-config">设置</button>
           ${_buildSyncButtonHtml(ch)}
         </div>
       </div>
@@ -2131,46 +2192,44 @@ function renderWindowFocusWorkspace(ch) {
             <div class="hint-banner">
               <span>当前仅记录前台应用名称与停留时长；授予 macOS「辅助功能」权限后可同时采集具体窗口标题（自动过滤密码管理器与无痕窗口）。</span>
               ${typeof hasNativeActionBridge === "function" && hasNativeActionBridge()
-                ? `<button class="pill sm outline" onclick="openNativeSystemSettings('accessibility')">前往开启辅助功能</button>`
+                ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-native-settings" data-pane="accessibility">前往开启辅助功能</button>`
                 : ""}
             </div>
           ` : ""}
 
           ${byApp.length ? `
-            <div class="list" style="margin-bottom:0;">
-              <div class="list-pad">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
-                  <div style="font-size:12.5px;font-weight:650;">应用专注时长分布（点击应用可筛选下方记录）</div>
-                  ${activeAppFilter ? `<button class="pill sm selected" onclick="setRawStreamSub('window', 'all')">已筛选：${esc(activeAppFilter)} ✕</button>` : `<span style="font-size:11.5px;color:var(--muted);">按停留时长降序</span>`}
-                </div>
-                <div class="focus-bars">
-                  ${byApp.slice(0, 8).map(app => {
-                    const isOn = activeAppFilter === app.app_name;
-                    const pctW = Math.max(2, Math.round((Number(app.dwell_ms || 0) / maxAppDwell) * 100));
-                    const sharePct = totalDwell > 0 ? Math.round((Number(app.dwell_ms || 0) / totalDwell) * 100) : 0;
-                    const mostlyLocal = (app.local_only_count || 0) > (app.shareable_count || 0);
-                    return `
-                      <button class="focus-bar-btn ${isOn ? "on" : ""}" data-action="filter-sub" data-source="window" data-sub="${esc(isOn ? "all" : app.app_name)}">
-                        <span class="focus-app-lbl">
-                          <span class="dot ${mostlyLocal ? "amber" : "ok"}" title="${mostlyLocal ? "该应用默认仅本机私密" : "已放行 Agent"}"></span>
-                          <span class="focus-app-name">${esc(app.app_name)}</span>
-                        </span>
-                        <span class="focus-track"><span class="focus-fill" style="width:${pctW}%;"></span></span>
-                        <span class="focus-bar-meta">${esc(fmtDurationHuman(app.dwell_ms))} · ${sharePct}%</span>
-                      </button>`;
-                  }).join("")}
-                </div>
-              </div>
+            <div class="ma-z0-sec-head">
+              <span class="ma-sec-title">应用专注时长分布（点击应用可筛选下方记录）</span>
+              ${activeAppFilter ? `<button type="button" class="md-chip on" data-ch-action="set-raw-sub" data-source="window" data-sub="all">已筛选：${esc(activeAppFilter)} ✕</button>` : `<span style="font-size:11.5px;color:var(--muted);">按停留时长降序</span>`}
             </div>
+            <section class="md-surface-card ch-card">
+              <div class="focus-bars">
+                ${byApp.slice(0, 8).map(app => {
+                  const isOn = activeAppFilter === app.app_name;
+                  const pctW = Math.max(2, Math.round((Number(app.dwell_ms || 0) / maxAppDwell) * 100));
+                  const sharePct = totalDwell > 0 ? Math.round((Number(app.dwell_ms || 0) / totalDwell) * 100) : 0;
+                  const mostlyLocal = (app.local_only_count || 0) > (app.shareable_count || 0);
+                  return `
+                    <button type="button" class="focus-bar-btn ${isOn ? "on" : ""}" data-action="filter-sub" data-source="window" data-sub="${esc(isOn ? "all" : app.app_name)}">
+                      <span class="focus-app-lbl">
+                        <span class="dot ${mostlyLocal ? "amber" : "ok"}" title="${mostlyLocal ? "该应用默认仅本机私密" : "已放行 Agent"}"></span>
+                        <span class="focus-app-name">${esc(app.app_name)}</span>
+                      </span>
+                      <span class="focus-track"><span class="focus-fill" style="width:${pctW}%;"></span></span>
+                      <span class="focus-bar-meta">${esc(fmtDurationHuman(app.dwell_ms))} · ${sharePct}%</span>
+                    </button>`;
+                }).join("")}
+              </div>
+            </section>
           ` : ""}
 
           <div class="conn-toolbar">
             <div class="conn-toolbar-left">
-              <input id="rawStreamSearchInput" type="text" style="width:240px;height:30px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" oninput="setRawStreamQuery('window', this.value)" placeholder="搜索应用名或窗口标题…" />
-              <div class="sub-seg">
-                <button class="${STATE.rawStreamPrivacy === "all" ? "on" : ""}" onclick="setRawStreamPrivacy('window', 'all')">全部 ${fmtCompact(data.total || 0)}</button>
-                <button class="${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" onclick="setRawStreamPrivacy('window', 'shareable')">已放行 ${fmtCompact(data.shareable || 0)}</button>
-                <button class="${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" onclick="setRawStreamPrivacy('window', 'local_only')">仅本机 ${fmtCompact(data.local_only || 0)}</button>
+              <input id="rawStreamSearchInput" data-source="window" type="text" style="width:240px;height:32px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索应用名或窗口标题…" />
+              <div class="md-seg" role="tablist" aria-label="隐私边界">
+                <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "all" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="window" data-privacy="all">全部 ${fmtCompact(data.total || 0)}</button>
+                <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="window" data-privacy="shareable">已放行 ${fmtCompact(data.shareable || 0)}</button>
+                <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="window" data-privacy="local_only">仅本机 ${fmtCompact(data.local_only || 0)}</button>
               </div>
             </div>
             <span style="font-size:11.5px;color:var(--muted);">展示最近 ${items.length} 条片段</span>
@@ -2213,14 +2272,14 @@ function renderWindowFocusWorkspace(ch) {
                               <span class="mono" style="width:58px;text-align:right;font-size:11.5px;color:var(--fg-2);flex:none;">${esc(fmtDurationHuman(it.dwell_ms))}</span>
                               <div class="feed-acts">
                                 ${_renderDerivedMemoryBadge(it, { compact: true })}
-                                <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}" onclick="toggleRawEventPrivacy('${esc(it.id)}', '${nextTier}', 'window')"></button>
-                                <button class="pill sm outline" title="沉淀为记忆" onclick="promoteRawStreamEvent('${esc(it.id)}', 'window')">✦</button>
-                                <button class="pill sm danger" title="移除记录" onclick="deleteRawStreamEvent('${esc(it.id)}', 'window')">删</button>
+                                <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(it.id)}" data-tier="${esc(nextTier)}" data-source="window"></button>
+                                <button type="button" class="md-btn md-btn--outlined md-btn--compact" title="沉淀为记忆" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="window">✦</button>
+                                <button type="button" class="md-btn md-btn--danger md-btn--compact" title="移除记录" data-ch-action="delete-raw" data-event-id="${esc(it.id)}" data-source="window">删</button>
                               </div>
                             </div>`;
                         }).join("")}`;
                     }).join("")
-                  : `<div class="empty"><strong>当前筛选暂无焦点记录</strong>切换到「全部」或在电脑上正常使用应用 10 秒以上，Raw Memory 将自动零延迟记录。<div style="margin-top:10px;"><button class="pill sm outline" data-action="clear-raw-filters" data-source="window">清空筛选条件</button></div></div>`)}
+                  : `<div class="empty"><strong>当前筛选暂无焦点记录</strong>切换到「全部」或在电脑上正常使用应用 10 秒以上，Raw Memory 将自动零延迟记录。<div style="margin-top:10px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="window">清空筛选条件</button></div></div>`)}
           </div>
         </div>
       </div>
@@ -2250,18 +2309,18 @@ function renderBrowserWorkspace(ch) {
         <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
           <span class="mid-title">浏览器</span>
           <span class="origin-badge first-party">官方</span>
-          <button class="chip ${mv3Ok ? "ok" : "amber"}" style="cursor:pointer;" onclick="STATE.showChatConfig=true; renderChannels();">
+          <button type="button" class="chip ${mv3Ok ? "ok" : "amber"}" style="cursor:pointer;" data-ch-action="open-config">
             ${mv3Ok ? "✓ MV3 扩展已连入" : "MV3 扩展未连入 · 查看向导"}
           </button>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <div class="sub-seg">
-            <button class="${curDays === 1 ? "on" : ""}" onclick="setRawStreamDays('browser', 1)">24h</button>
-            <button class="${curDays === 7 ? "on" : ""}" onclick="setRawStreamDays('browser', 7)">近 7 天</button>
-            <button class="${curDays === 30 ? "on" : ""}" onclick="setRawStreamDays('browser', 30)">近 30 天</button>
-            <button class="${curDays === 0 ? "on" : ""}" onclick="setRawStreamDays('browser', 0)">全部</button>
+          <div class="md-seg" role="tablist" aria-label="时间范围">
+            <button type="button" class="md-seg-btn ${curDays === 1 ? "on" : ""}" data-ch-action="set-raw-days" data-source="browser" data-days="1">24h</button>
+            <button type="button" class="md-seg-btn ${curDays === 7 ? "on" : ""}" data-ch-action="set-raw-days" data-source="browser" data-days="7">近 7 天</button>
+            <button type="button" class="md-seg-btn ${curDays === 30 ? "on" : ""}" data-ch-action="set-raw-days" data-source="browser" data-days="30">近 30 天</button>
+            <button type="button" class="md-seg-btn ${curDays === 0 ? "on" : ""}" data-ch-action="set-raw-days" data-source="browser" data-days="0">全部</button>
           </div>
-          <button class="pill sm outline" onclick="STATE.showChatConfig=true; renderChannels();">${mv3Ok ? "设置" : "扩展向导"}</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-config">${mv3Ok ? "设置" : "扩展向导"}</button>
           ${_buildSyncButtonHtml(ch)}
         </div>
       </div>
@@ -2270,17 +2329,17 @@ function renderBrowserWorkspace(ch) {
         <div class="conn-inner">
           <div class="conn-toolbar">
             <div class="conn-toolbar-left">
-              <input id="rawStreamSearchInput" type="text" style="width:240px;height:30px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" oninput="setRawStreamQuery('browser', this.value)" placeholder="搜索网页标题、域名或关键词…" />
-              <div class="sub-seg">
-                <button class="${STATE.rawStreamKind === "all" ? "on" : ""}" onclick="setRawStreamKind('browser', 'all')">全部 ${fmtCompact(data.total || 0)}</button>
-                ${Object.entries(byKind).map(([k, cnt]) => `<button class="${STATE.rawStreamKind === k ? "on" : ""}" onclick="setRawStreamKind('browser', '${esc(k)}')">${esc(_rawKindLabel(k))} ${fmtCompact(cnt)}</button>`).join("")}
+              <input id="rawStreamSearchInput" data-source="browser" type="text" style="width:240px;height:32px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索网页标题、域名或关键词…" />
+              <div class="md-seg" role="tablist" aria-label="记录类型">
+                <button type="button" class="md-seg-btn ${STATE.rawStreamKind === "all" ? "on" : ""}" data-ch-action="set-raw-kind" data-source="browser" data-kind="all">全部 ${fmtCompact(data.total || 0)}</button>
+                ${Object.entries(byKind).map(([k, cnt]) => `<button type="button" class="md-seg-btn ${STATE.rawStreamKind === k ? "on" : ""}" data-ch-action="set-raw-kind" data-source="browser" data-kind="${esc(k)}">${esc(_rawKindLabel(k))} ${fmtCompact(cnt)}</button>`).join("")}
               </div>
             </div>
             <div class="conn-toolbar-right">
-              <div class="sub-seg">
-                <button class="${STATE.rawStreamPrivacy === "all" ? "on" : ""}" onclick="setRawStreamPrivacy('browser', 'all')">全部</button>
-                <button class="${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" onclick="setRawStreamPrivacy('browser', 'shareable')">已放行 ${fmtCompact(data.shareable || 0)}</button>
-                <button class="${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" onclick="setRawStreamPrivacy('browser', 'local_only')">仅本机 ${fmtCompact(data.local_only || 0)}</button>
+              <div class="md-seg" role="tablist" aria-label="隐私边界">
+                <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "all" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="browser" data-privacy="all">全部</button>
+                <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="browser" data-privacy="shareable">已放行 ${fmtCompact(data.shareable || 0)}</button>
+                <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="browser" data-privacy="local_only">仅本机 ${fmtCompact(data.local_only || 0)}</button>
               </div>
             </div>
           </div>
@@ -2288,15 +2347,15 @@ function renderBrowserWorkspace(ch) {
           ${(Object.keys(bySub).length > 1 || topDomains.length > 0 || STATE.rawStreamDomain) ? `
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               ${Object.keys(bySub).length > 1 ? `
-                <button class="chip ${STATE.rawStreamSub === "all" ? "accent" : ""}" style="cursor:pointer;" data-action="filter-sub" data-source="browser" data-sub="all">全部浏览器</button>
-                ${Object.entries(bySub).map(([b, cnt]) => `<button class="chip ${STATE.rawStreamSub === b ? "accent" : ""}" style="cursor:pointer;" data-action="filter-sub" data-source="browser" data-sub="${esc(b)}">${esc(b)} ${fmtCompact(cnt)}</button>`).join("")}
+                <button type="button" class="md-chip ${STATE.rawStreamSub === "all" ? "on" : ""}" data-action="filter-sub" data-source="browser" data-sub="all">全部浏览器</button>
+                ${Object.entries(bySub).map(([b, cnt]) => `<button type="button" class="md-chip ${STATE.rawStreamSub === b ? "on" : ""}" data-action="filter-sub" data-source="browser" data-sub="${esc(b)}">${esc(b)} ${fmtCompact(cnt)}</button>`).join("")}
               ` : ""}
               ${topDomains.length ? `<span style="color:var(--faint);font-size:11px;margin:0 2px;">|</span>` : ""}
               ${topDomains.slice(0, 6).map(d => {
                 const isDom = (STATE.rawStreamDomain || "") === d.domain;
-                return `<button class="chip mono ${isDom ? "accent" : ""}" style="cursor:pointer;" data-action="filter-domain" data-domain="${esc(d.domain)}">${esc(d.domain)} · ${fmtCompact(d.count)}</button>`;
+                return `<button type="button" class="md-chip mono ${isDom ? "on" : ""}" data-action="filter-domain" data-domain="${esc(d.domain)}">${esc(d.domain)} · ${fmtCompact(d.count)}</button>`;
               }).join("")}
-              ${STATE.rawStreamDomain ? `<button class="pill sm selected" data-action="filter-domain" data-domain="${esc(STATE.rawStreamDomain)}">域名：${esc(STATE.rawStreamDomain)} ✕</button>` : ""}
+              ${STATE.rawStreamDomain ? `<button type="button" class="md-chip on" data-action="filter-domain" data-domain="${esc(STATE.rawStreamDomain)}">域名：${esc(STATE.rawStreamDomain)} ✕</button>` : ""}
             </div>
           ` : ""}
 
@@ -2336,19 +2395,19 @@ function renderBrowserWorkspace(ch) {
                             </div>
                             <div class="feed-acts">
                               ${_renderDerivedMemoryBadge(it, { compact: true })}
-                              ${hasRichBody ? `<button class="pill sm outline ${isExp ? "selected" : ""}" onclick="toggleRawExpanded('${esc(it.id)}')">${isExp ? "收起正文" : "阅读正文"}</button>` : ""}
-                              ${it.url ? `<button class="pill sm outline" title="复制链接" data-action="copy-url" data-url="${esc(it.url)}">复制</button>` : ""}
-                              <button class="pill sm outline" title="沉淀为记忆" onclick="promoteRawStreamEvent('${esc(it.id)}', 'browser')">✦</button>
-                              <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" onclick="toggleRawEventPrivacy('${esc(it.id)}', '${nextTier}', 'browser')"></button>
-                              <button class="pill sm danger" title="删除" onclick="deleteRawStreamEvent('${esc(it.id)}', 'browser')">删</button>
+                              ${hasRichBody ? `<button type="button" class="md-btn ${isExp ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-raw-expanded" data-event-id="${esc(it.id)}">${isExp ? "收起正文" : "阅读正文"}</button>` : ""}
+                              ${it.url ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" title="复制链接" data-action="copy-url" data-url="${esc(it.url)}">复制</button>` : ""}
+                              <button type="button" class="md-btn md-btn--outlined md-btn--compact" title="沉淀为记忆" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="browser">✦</button>
+                              <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(it.id)}" data-tier="${esc(nextTier)}" data-source="browser"></button>
+                              <button type="button" class="md-btn md-btn--danger md-btn--compact" title="删除" data-ch-action="delete-raw" data-event-id="${esc(it.id)}" data-source="browser">删</button>
                             </div>
                           </div>
                           ${isExp ? `<div class="feed-expand">
-                            ${it.body_truncated && (STATE.rawFullTextCache || {})[it.id] === undefined ? `<div style="margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;"><span style="font-size:11.5px;color:var(--muted);">当前展示前段预览（全文共 ${fmtNum(it.body_char_len || 0)} 字）</span><button class="pill sm outline" data-action="load-full-text" data-event-id="${esc(it.id)}">${(STATE.rawFullTextLoading || {})[it.id] ? "加载中…" : "加载完整原文"}</button></div>` : ""}
-                            <div class="md-prose carded">${renderSafeMarkdown((STATE.rawFullTextCache || {})[it.id] !== undefined ? (STATE.rawFullTextCache || {})[it.id] : it.body_text)}</div>
+                            ${it.body_truncated && (STATE.rawFullTextCache || {})[it.id] === undefined ? `<div style="margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;"><span style="font-size:11.5px;color:var(--muted);">当前展示前段预览（全文共 ${fmtNum(it.body_char_len || 0)} 字）</span><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="load-full-text" data-event-id="${esc(it.id)}">${(STATE.rawFullTextLoading || {})[it.id] ? "加载中…" : "加载完整原文"}</button></div>` : ""}
+                            <div class="md-prose">${renderSafeMarkdown((STATE.rawFullTextCache || {})[it.id] !== undefined ? (STATE.rawFullTextCache || {})[it.id] : it.body_text)}</div>
                           </div>` : ""}`;
                       }).join("")}`).join("")
-                  : `<div class="empty"><strong>暂无匹配浏览器记录</strong>点击右上角「同步」拉取本地浏览历史与书签，或清空筛选条件。<div style="margin-top:10px;"><button class="pill sm outline" data-action="clear-raw-filters" data-source="browser">清空筛选条件</button></div></div>`)}
+                  : `<div class="empty"><strong>暂无匹配浏览器记录</strong>点击右上角「同步」拉取本地浏览历史与书签，或清空筛选条件。<div style="margin-top:10px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="browser">清空筛选条件</button></div></div>`)}
           </div>
         </div>
       </div>
@@ -2386,11 +2445,11 @@ function renderAIChatWorkspace(ch) {
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:none;">
-          <button class="pill sm outline" ${STATE.aiSessionLoading ? "disabled" : ""} data-action="copy-ai-thread" data-title="${esc(cur.title)}">${STATE.aiSessionLoading ? "加载中…" : "复制对话给 Agent"}</button>
-          <div style="display:inline-flex;align-items:center;gap:8px;padding:3px 6px 3px 10px;border-radius:999px;background:var(--pill);border:1px solid var(--line);">
-            <span style="font-size:11.5px;font-weight:500;">${isMixed ? "混合（点开关收口）" : (isAllow ? "整会话放行" : "仅本机")}</span>
-            <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-action="toggle-ai-session-privacy" data-session-id="${esc(cur.session_id)}" data-tier="${nextTier}"></button>
-          </div>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" ${STATE.aiSessionLoading ? "disabled" : ""} data-action="copy-ai-thread" data-title="${esc(cur.title)}">${STATE.aiSessionLoading ? "加载中…" : "复制对话给 Agent"}</button>
+          <label class="md-switch-wrap">
+            <span>${isMixed ? "混合（点开关收口）" : (isAllow ? "整会话放行" : "仅本机")}</span>
+            <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-action="toggle-ai-session-privacy" data-session-id="${esc(cur.session_id)}" data-tier="${nextTier}"></button>
+          </label>
         </div>
       </div>
       <div class="detail-scroll">
@@ -2404,7 +2463,7 @@ function renderAIChatWorkspace(ch) {
                     const fullBody = fullCache[t.id] !== undefined ? fullCache[t.id] : (t.body_text || "");
                     const needsFull = Boolean(t.body_truncated && fullCache[t.id] === undefined);
                     return `
-                      <div class="ai-turn ${isUser ? "user" : "assistant"}">
+                      <article class="ai-turn ${isUser ? "user" : "assistant"}">
                         <div class="ai-turn-head">
                           <span class="ai-turn-who">
                             <span>${isUser ? "我" : esc(t.provider || cur.provider || "AI")}</span>
@@ -2414,25 +2473,25 @@ function renderAIChatWorkspace(ch) {
                           </span>
                           <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
                             ${_renderDerivedMemoryBadge(t)}
-                            ${needsFull ? `<button class="pill sm outline" data-action="load-full-text" data-event-id="${esc(t.id)}">${fullLoading[t.id] ? "加载中…" : `完整原文 (${fmtCompact(t.body_char_len || 0)} 字)`}</button>` : ""}
-                            <button class="pill sm outline" onclick="promoteAIChatTurn('${esc(t.id)}')">✦ 沉淀</button>
-                            <button class="pill sm outline" data-action="copy-ai-turn" data-turn-id="${esc(t.id)}">复制</button>
+                            ${needsFull ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="load-full-text" data-event-id="${esc(t.id)}">${fullLoading[t.id] ? "加载中…" : `完整原文 (${fmtCompact(t.body_char_len || 0)} 字)`}</button>` : ""}
+                            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="promote-ai-turn" data-turn-id="${esc(t.id)}">✦ 沉淀</button>
+                            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="copy-ai-turn" data-turn-id="${esc(t.id)}">复制</button>
                           </div>
                         </div>
                         <div class="md-prose">${renderSafeMarkdown(fullBody)}</div>
-                      </div>`;
+                      </article>`;
                   }).join("")}
                 </div>`
               : `<div class="empty">该会话暂无可展示的对话消息</div>`)}
       </div>
     `;
   } else if (STATE.aiSessionLoading && !sessions.length) {
-    rightHtml = `<div class="detail-scroll"><div class="empty" style="max-width:520px;margin:36px auto;"><strong>正在整理 AI 对话会话…</strong>首次按会话分组可能需要数秒，完成后即可秒级浏览与搜索。</div></div>`;
+    rightHtml = `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>正在整理 AI 对话会话…</strong>首次按会话分组可能需要数秒，完成后即可秒级浏览与搜索。</div></div>`;
   } else {
     const hasAiFilters = Boolean((STATE.aiQuery || "").trim() || (STATE.aiProviderFilter && STATE.aiProviderFilter !== "all") || (STATE.aiPrivacyFilter && STATE.aiPrivacyFilter !== "all"));
     rightHtml = hasAiFilters
-      ? `<div class="detail-scroll"><div class="empty" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配 AI 会话</strong>尝试放宽关键词、工具或隐私边界条件。<div style="margin-top:14px;"><button class="pill sm outline" data-action="clear-ai-filters">清空筛选条件</button></div></div></div>`
-      : `<div class="detail-scroll"><div class="empty" style="max-width:520px;margin:36px auto;"><strong>AI 对话历史已就绪</strong>点击「同步」自动扫描本机 Codex、Claude Code、Cursor、Antigravity 等 AI 编码助手对话并按会话分组归档。<div style="margin-top:14px;">${_buildSyncButtonHtml(ch, "立即扫描对话")}</div></div></div>`;
+      ? `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配 AI 会话</strong>尝试放宽关键词、工具或隐私边界条件。<div style="margin-top:14px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-ai-filters">清空筛选条件</button></div></div></div>`
+      : `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>AI 对话历史已就绪</strong>点击「同步」自动扫描本机 AI 编码助手对话并按会话分组归档。<div style="margin-top:14px;">${_buildSyncButtonHtml(ch, "立即扫描对话", "tonal")}</div></div></div>`;
   }
 
   return `
@@ -2445,20 +2504,20 @@ function renderAIChatWorkspace(ch) {
               <span class="origin-badge first-party">官方</span>
             </div>
             <div style="display:flex;align-items:center;gap:5px;flex:none;">
-              <button class="pill sm outline ${STATE.showChatConfig ? "selected" : ""}" onclick="STATE.showChatConfig=!STATE.showChatConfig; renderChannels();">设置</button>
+              <button type="button" class="md-btn ${STATE.showChatConfig ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-config">设置</button>
               ${_buildSyncButtonHtml(ch)}
             </div>
           </div>
-          <input id="aiChatSearchInput" type="text" style="width:100%;height:29px;font-size:12px;" value="${esc(STATE.aiQuery || "")}" oninput="setAIQuery(this.value)" placeholder="搜索会话标题、项目或内容…" />
-          <div class="sub-seg" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
-            <button class="${STATE.aiPrivacyFilter === "all" ? "on" : ""}" onclick="setAIPrivacyFilter('all')">全部 ${STATE.aiSessionLoading && !sData.total_sessions && !sessions.length ? "…" : fmtCompact(sData.total_sessions || sessions.length)}</button>
-            <button class="${STATE.aiPrivacyFilter === "local_only" ? "on" : ""}" onclick="setAIPrivacyFilter('local_only')">仅本机</button>
-            <button class="${STATE.aiPrivacyFilter === "shareable" ? "on" : ""}" onclick="setAIPrivacyFilter('shareable')">已放行</button>
+          <input id="aiChatSearchInput" type="text" style="width:100%;height:30px;font-size:12px;" value="${esc(STATE.aiQuery || "")}" placeholder="搜索会话标题、项目或内容…" />
+          <div class="md-seg" role="tablist" aria-label="隐私边界" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
+            <button type="button" class="md-seg-btn ${STATE.aiPrivacyFilter === "all" ? "on" : ""}" data-ch-action="set-ai-privacy" data-privacy="all">全部 ${STATE.aiSessionLoading && !sData.total_sessions && !sessions.length ? "…" : fmtCompact(sData.total_sessions || sessions.length)}</button>
+            <button type="button" class="md-seg-btn ${STATE.aiPrivacyFilter === "local_only" ? "on" : ""}" data-ch-action="set-ai-privacy" data-privacy="local_only">仅本机</button>
+            <button type="button" class="md-seg-btn ${STATE.aiPrivacyFilter === "shareable" ? "on" : ""}" data-ch-action="set-ai-privacy" data-privacy="shareable">已放行</button>
           </div>
           ${Object.keys(byProv).length > 1 ? `
             <div style="display:flex;gap:5px;flex-wrap:wrap;">
-              <button class="chip ${STATE.aiProviderFilter === "all" ? "accent" : ""}" style="cursor:pointer;" data-action="filter-ai-provider" data-provider="all">全部工具</button>
-              ${Object.entries(byProv).map(([p, cnt]) => `<button class="chip ${STATE.aiProviderFilter === p ? "accent" : ""}" style="cursor:pointer;" data-action="filter-ai-provider" data-provider="${esc(p)}">${esc(p)} ${fmtCompact(cnt)}</button>`).join("")}
+              <button type="button" class="md-chip ${STATE.aiProviderFilter === "all" ? "on" : ""}" data-action="filter-ai-provider" data-provider="all">全部工具</button>
+              ${Object.entries(byProv).map(([p, cnt]) => `<button type="button" class="md-chip ${STATE.aiProviderFilter === p ? "on" : ""}" data-action="filter-ai-provider" data-provider="${esc(p)}">${esc(p)} ${fmtCompact(cnt)}</button>`).join("")}
             </div>
           ` : ""}
         </div>
@@ -2471,7 +2530,7 @@ function renderAIChatWorkspace(ch) {
                     const isMixed = s.privacy_state === "mixed" || ((s.shareable_count || 0) > 0 && (s.local_only_count || 0) > 0);
                     const isAllow = s.privacy_tier !== "local_only";
                     return `
-                      <button class="mid-item ${on ? "on" : ""}" style="flex-direction:column;align-items:flex-start;gap:4px;" data-action="open-ai-session" data-session-id="${esc(s.session_id)}">
+                      <button type="button" class="mid-item ${on ? "on" : ""}" style="flex-direction:column;align-items:flex-start;gap:4px;" data-action="open-ai-session" data-session-id="${esc(s.session_id)}">
                         <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
                           <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.title)}</span>
                           <span class="dot ${isMixed ? "amber" : (isAllow ? "ok" : "amber")}" title="${isMixed ? "混合隐私边界" : (isAllow ? "已放行 Agent" : "仅本机私密")}"></span>
@@ -2483,7 +2542,7 @@ function renderAIChatWorkspace(ch) {
                         </div>
                       </button>`;
                   }).join("")
-                : `<div class="empty" style="padding:36px 16px;"><strong>暂无匹配 AI 会话</strong>试试清空关键词或点击右上角「同步」。<div style="margin-top:8px;"><button class="pill sm outline" data-action="clear-ai-filters">清空筛选</button></div></div>`)}
+                : `<div class="empty" style="padding:36px 16px;"><strong>暂无匹配 AI 会话</strong>试试清空关键词或点击右上角「同步」。<div style="margin-top:8px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-ai-filters">清空筛选</button></div></div>`)}
         </div>
       </div>
       <div class="detail-col">${rightHtml}</div>
@@ -2763,14 +2822,14 @@ function renderRawStreamPluginWorkspace(ch) {
         </div>
         <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:none;">
           ${_renderDerivedMemoryBadge(cur)}
-          <button class="pill sm outline" onclick="promoteRawStreamEvent('${esc(cur.id)}', '${esc(ch.source)}')">✦ 沉淀为记忆</button>
-          ${(cur.source === "clipboard" || cur.source === "voice" || cur.source === "notes.obsidian") ? `<button class="pill sm outline" data-action="copy-raw-body" data-event-id="${esc(cur.id)}">复制原文</button>` : ""}
-          ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="pill sm outline" style="text-decoration:none;">${cur.source === "dev.github" ? "在 GitHub 打开 ↗" : "打开链接 ↗"}</a>` : ""}
-          <div style="display:inline-flex;align-items:center;gap:8px;padding:3px 6px 3px 10px;border-radius:999px;background:var(--pill);border:1px solid var(--line);">
-            <span style="font-size:11.5px;font-weight:500;">${isAllow ? "已放行" : "仅本机"}</span>
-            <button class="switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" onclick="toggleRawEventPrivacy('${esc(cur.id)}', '${nextTier}', '${esc(ch.source)}')"></button>
-          </div>
-          <button class="pill sm danger" onclick="deleteRawStreamEvent('${esc(cur.id)}', '${esc(ch.source)}')">删除</button>
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="promote-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">✦ 沉淀为记忆</button>
+          ${(cur.source === "clipboard" || cur.source === "voice" || cur.source === "notes.obsidian") ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="copy-raw-body" data-event-id="${esc(cur.id)}">复制原文</button>` : ""}
+          ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="md-btn md-btn--outlined md-btn--compact" style="text-decoration:none;">${cur.source === "dev.github" ? "在 GitHub 打开 ↗" : "打开链接 ↗"}</a>` : ""}
+          <label class="md-switch-wrap">
+            <span>${isAllow ? "已放行" : "仅本机"}</span>
+            <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(cur.id)}" data-tier="${esc(nextTier)}" data-source="${esc(ch.source)}"></button>
+          </label>
+          <button type="button" class="md-btn md-btn--danger md-btn--compact" data-ch-action="delete-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">删除</button>
         </div>
       </div>
       <div class="detail-scroll">
@@ -2780,39 +2839,37 @@ function renderRawStreamPluginWorkspace(ch) {
           ${cur.url ? `
             <div class="url-strip">
               <span class="mono" style="font-size:11.5px;color:var(--fg-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(cur.url)}</span>
-              <button class="pill sm outline" style="flex:none;" data-action="copy-url" data-url="${esc(cur.url)}">复制链接</button>
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" style="flex:none;" data-action="copy-url" data-url="${esc(cur.url)}">复制链接</button>
             </div>
           ` : ""}
           ${needsFullBody ? `
             <div class="hint-banner">
               <span>当前显示前段预览（原文共 ${fmtNum(cur.body_char_len || 0)} 字，已归档于本地 Blob 存储）。</span>
-              <button class="pill sm outline" data-action="load-full-text" data-event-id="${esc(cur.id)}">${fullLoading[cur.id] ? "加载中…" : "加载完整原文"}</button>
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="load-full-text" data-event-id="${esc(cur.id)}">${fullLoading[cur.id] ? "加载中…" : "加载完整原文"}</button>
             </div>
           ` : ""}
           ${bodySurfaceHtml}
           ${voiceSpans.length > 1 ? `
-            <div class="list" style="margin-bottom:0;">
-              <div class="list-pad">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
-                  <div style="font-size:12px;font-weight:650;color:var(--muted);">逐句时间轴（${showAllSpans ? `全部 ${voiceSpans.length}` : `显示前 ${visibleSpans.length} / 共 ${voiceSpans.length}`} 句）</div>
-                  ${!showAllSpans && voiceSpans.length > 80 ? `<button class="pill sm outline" data-action="expand-voice-spans" data-event-id="${esc(cur.id)}">展开全部 ${voiceSpans.length} 句</button>` : ""}
-                </div>
-                <div style="display:flex;flex-direction:column;gap:6px;">
-                  ${visibleSpans.map(sp => `
-                    <div style="display:flex;gap:10px;font-size:12.5px;line-height:1.55;">
-                      <span class="mono" style="color:var(--muted);flex:none;font-size:11px;padding-top:2px;">${esc(_fmtSpanTime(sp.start || sp.start_s || 0))}</span>
-                      <span>${esc(sp.text || "")}</span>
-                    </div>
-                  `).join("")}
-                </div>
-              </div>
+            <div class="ma-z0-sec-head">
+              <span class="ma-sec-title">逐句时间轴（${showAllSpans ? `全部 ${voiceSpans.length}` : `显示前 ${visibleSpans.length} / 共 ${voiceSpans.length}`} 句）</span>
+              ${!showAllSpans && voiceSpans.length > 80 ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="expand-voice-spans" data-event-id="${esc(cur.id)}">展开全部 ${voiceSpans.length} 句</button>` : ""}
             </div>
+            <section class="md-surface-card ch-card">
+              <div style="display:flex;flex-direction:column;gap:6px;">
+                ${visibleSpans.map(sp => `
+                  <div style="display:flex;gap:10px;font-size:12.5px;line-height:1.55;">
+                    <span class="mono" style="color:var(--muted);flex:none;font-size:11px;padding-top:2px;">${esc(_fmtSpanTime(sp.start || sp.start_s || 0))}</span>
+                    <span>${esc(sp.text || "")}</span>
+                  </div>
+                `).join("")}
+              </div>
+            </section>
           ` : ""}
         </div>
       </div>
       <div class="detail-foot">
         <span class="mono" style="font-size:10.5px;color:var(--faint);">evidence_id: ${esc(cur.id)} · source: ${esc(cur.source)}</span>
-        <button class="pill sm outline" data-action="copy-raw-agent" data-event-id="${esc(cur.id)}">复制给 Agent</button>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="copy-raw-agent" data-event-id="${esc(cur.id)}">复制给 Agent</button>
       </div>
     `;
   } else {
@@ -2823,22 +2880,20 @@ function renderRawStreamPluginWorkspace(ch) {
       || (STATE.rawStreamPrivacy && STATE.rawStreamPrivacy !== "all")
     );
     rightHtml = hasRawFilters
-      ? `<div class="detail-scroll"><div class="empty" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配记录</strong>尝试清空搜索词或切换分类/隐私边界。<div style="margin-top:12px;"><button class="pill sm outline" data-action="clear-raw-filters" data-source="${esc(ch.source)}">清空筛选条件</button></div></div></div>`
+      ? `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配记录</strong>尝试清空搜索词或切换分类/隐私边界。<div style="margin-top:12px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="${esc(ch.source)}">清空筛选条件</button></div></div></div>`
       : `
       <div class="detail-scroll">
-        <div class="list" style="max-width:600px;margin:28px auto;">
-          <div class="list-pad" style="padding:26px 24px;display:flex;flex-direction:column;gap:12px;">
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <strong style="font-size:15.5px;">${esc(channelDisplayName(ch))} 已就绪</strong>
-              <span class="chip ${ch.default_privacy === "local_only" ? "amber" : "ok"}">${ch.default_privacy === "local_only" ? "默认仅本机私密" : "默认可放行"}</span>
-            </div>
-            <div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">${esc(ch.description || "点击下方按钮立即拉取本地数据，或打开「设置」查看接入目录与授权说明。")}</div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
-              ${syncBtnHtml}
-              <button class="pill sm outline" onclick="STATE.showChatConfig=true; renderChannels();">打开设置与接入指南</button>
-            </div>
+        <section class="md-surface-card ch-empty-card">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:15.5px;">${esc(channelDisplayName(ch))} 已就绪</strong>
+            <span class="chip ${ch.default_privacy === "local_only" ? "amber" : "ok"}">${ch.default_privacy === "local_only" ? "默认仅本机私密" : "默认可放行"}</span>
           </div>
-        </div>
+          <div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">${esc(ch.description || "点击下方按钮立即拉取本地数据，或打开「设置」查看接入目录与授权说明。")}</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+            ${_buildSyncButtonHtml(ch, undefined, "tonal")}
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-config">打开设置与接入指南</button>
+          </div>
+        </section>
       </div>
     `;
   }
@@ -2871,7 +2926,7 @@ function renderRawStreamPluginWorkspace(ch) {
                   <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.title)}</span>
                   <div style="display:flex;align-items:center;gap:5px;flex:none;">
                     ${_renderDerivedMemoryBadge(it, { compact: true })}
-                    ${it.source === "clipboard" ? `<button class="mid-copy-btn" data-action="copy-raw-body" data-event-id="${esc(it.id)}">复制</button>` : ""}
+                    ${it.source === "clipboard" ? `<button type="button" class="mid-copy-btn" data-action="copy-raw-body" data-event-id="${esc(it.id)}">复制</button>` : ""}
                     <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
                   </div>
                 </div>
@@ -2882,7 +2937,7 @@ function renderRawStreamPluginWorkspace(ch) {
                 </div>
               </div>`;
           }).join("")
-        : `<div class="empty" style="padding:36px 16px;"><strong>暂无匹配记录</strong>点击上方「同步」拉取或清空筛选条件。<div style="margin-top:8px;"><button class="pill sm outline" data-action="clear-raw-filters" data-source="${esc(ch.source)}">清空筛选</button></div></div>`);
+        : `<div class="empty" style="padding:36px 16px;"><strong>暂无匹配记录</strong>点击上方「同步」拉取或清空筛选条件。<div style="margin-top:8px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="${esc(ch.source)}">清空筛选</button></div></div>`);
 
   const showKindPills = kindKeys.length > 1;
   const showSubPills = !showKindPills && subKeys.length > 1;
@@ -2901,28 +2956,28 @@ function renderRawStreamPluginWorkspace(ch) {
               ${ds.configured ? `<span class="dot ${ds.running ? "ok" : "amber"}" title="${ds.running ? "守护进程运行中" : "守护进程未启动"}"></span>` : ""}
             </div>
             <div style="display:flex;align-items:center;gap:5px;flex:none;">
-              ${ch.source === "voice" ? `<button class="pill sm outline" onclick="document.getElementById('voiceQuickUploadInput')?.click()">+ 导入</button><input id="voiceQuickUploadInput" type="file" accept=".m4a,.wav,.mp3,.caf,.ogg,.opus,.txt,.md" style="display:none;" onchange="uploadVoiceFile(this)" />` : ""}
-              <button class="pill sm outline ${STATE.showChatConfig ? "selected" : ""}" onclick="STATE.showChatConfig=!STATE.showChatConfig; renderChannels();">设置</button>
+              ${ch.source === "voice" ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="pick-voice-upload">+ 导入</button><input id="voiceQuickUploadInput" type="file" accept=".m4a,.wav,.mp3,.caf,.ogg,.opus,.txt,.md" style="display:none;" />` : ""}
+              <button type="button" class="md-btn ${STATE.showChatConfig ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-config">设置</button>
               ${syncBtnHtml}
             </div>
           </div>
           ${voiceDurTotal ? `<div style="font-size:11px;color:var(--muted);">共 ${fmtNum(data.total || 0)} 段录音 · 累计时长 ${esc(voiceDurTotal)}</div>` : ""}
-          <input id="rawStreamSearchInput" type="text" style="width:100%;height:29px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" oninput="setRawStreamQuery('${esc(ch.source)}', this.value)" placeholder="搜索标题、正文、项目或来源…" />
-          <div class="sub-seg" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
-            <button class="${STATE.rawStreamPrivacy === "all" ? "on" : ""}" onclick="setRawStreamPrivacy('${esc(ch.source)}', 'all')">全部 ${fmtCompact(data.total || 0)}</button>
-            <button class="${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" onclick="setRawStreamPrivacy('${esc(ch.source)}', 'local_only')">仅本机 ${fmtCompact(data.local_only || 0)}</button>
-            <button class="${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" onclick="setRawStreamPrivacy('${esc(ch.source)}', 'shareable')">已放行 ${fmtCompact(data.shareable || 0)}</button>
+          <input id="rawStreamSearchInput" data-source="${esc(ch.source)}" type="text" style="width:100%;height:30px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索标题、正文、项目或来源…" />
+          <div class="md-seg" role="tablist" aria-label="隐私边界" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
+            <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "all" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="all">全部 ${fmtCompact(data.total || 0)}</button>
+            <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="local_only">仅本机 ${fmtCompact(data.local_only || 0)}</button>
+            <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="shareable">已放行 ${fmtCompact(data.shareable || 0)}</button>
           </div>
           ${showKindPills ? `
             <div style="display:flex;gap:5px;flex-wrap:wrap;">
-              <button class="chip ${STATE.rawStreamKind === "all" ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamKind('${esc(ch.source)}', 'all')">全类型</button>
-              ${kindKeys.map(k => `<button class="chip ${STATE.rawStreamKind === k ? "accent" : ""}" style="cursor:pointer;" onclick="setRawStreamKind('${esc(ch.source)}', '${esc(k)}')">${esc(_rawKindLabel(k))} ${fmtCompact(byKind[k])}</button>`).join("")}
+              <button type="button" class="md-chip ${STATE.rawStreamKind === "all" ? "on" : ""}" data-ch-action="set-raw-kind" data-source="${esc(ch.source)}" data-kind="all">全类型</button>
+              ${kindKeys.map(k => `<button type="button" class="md-chip ${STATE.rawStreamKind === k ? "on" : ""}" data-ch-action="set-raw-kind" data-source="${esc(ch.source)}" data-kind="${esc(k)}">${esc(_rawKindLabel(k))} ${fmtCompact(byKind[k])}</button>`).join("")}
             </div>
           ` : ""}
           ${showSubPills ? `
             <div style="display:flex;gap:5px;flex-wrap:wrap;">
-              <button class="chip ${STATE.rawStreamSub === "all" ? "accent" : ""}" style="cursor:pointer;" data-action="filter-sub" data-source="${esc(ch.source)}" data-sub="all">全部</button>
-              ${subKeys.slice(0, 8).map(k => `<button class="chip ${STATE.rawStreamSub === k ? "accent" : ""}" style="cursor:pointer;" data-action="filter-sub" data-source="${esc(ch.source)}" data-sub="${esc(k)}">${esc(_subFacetLabel(k))} ${fmtCompact(bySub[k])}</button>`).join("")}
+              <button type="button" class="md-chip ${STATE.rawStreamSub === "all" ? "on" : ""}" data-action="filter-sub" data-source="${esc(ch.source)}" data-sub="all">全部</button>
+              ${subKeys.slice(0, 8).map(k => `<button type="button" class="md-chip ${STATE.rawStreamSub === k ? "on" : ""}" data-action="filter-sub" data-source="${esc(ch.source)}" data-sub="${esc(k)}">${esc(_subFacetLabel(k))} ${fmtCompact(bySub[k])}</button>`).join("")}
             </div>
           ` : ""}
         </div>

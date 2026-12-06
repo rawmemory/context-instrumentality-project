@@ -77,6 +77,7 @@ async function openNativePermissionsWindow() {
 const STATE = {
   tab: "today",
   sidebarMoreOpen: false,
+  sidebarProjectsExpanded: false,
   debugSub: "query",
   memSub: "fidelity",
   project: "",
@@ -1092,6 +1093,9 @@ function _bindSidebarEvents() {
       selectSidebarProject(btn.dataset.project || "");
     } else if (act === "clear-project") {
       selectSidebarProject("");
+    } else if (act === "toggle-projects") {
+      STATE.sidebarProjectsExpanded = !STATE.sidebarProjectsExpanded;
+      renderSidebar();
     } else if (act === "open-feedback") {
       openFeedbackModal();
     }
@@ -1165,10 +1169,80 @@ function renderSidebar() {
   };
 
   const ov = STATE.overview || {};
-  const rawProjs = (ov.projects || []).filter(p => p.project && p.project !== "unassigned").slice(0, 12);
-  const projNames = rawProjs.map(p => String(p.project));
+  const atlas = STATE.memAtlas || {};
+  const atlasProfiles = atlas.project_profiles && typeof atlas.project_profiles === "object"
+    ? atlas.project_profiles
+    : {};
+  const ovProfiles = ov.project_profiles && typeof ov.project_profiles === "object"
+    ? ov.project_profiles
+    : {};
+  const profiledSet = new Set();
+  if (Array.isArray(atlasProfiles)) {
+    atlasProfiles.forEach(p => { if (p && (p.project || p.slug)) profiledSet.add(String(p.project || p.slug)); });
+  } else {
+    Object.keys(atlasProfiles).forEach(k => { if (k && k !== "unassigned") profiledSet.add(k); });
+  }
+  if (Array.isArray(ovProfiles)) {
+    ovProfiles.forEach(p => { if (p && (p.project || p.slug)) profiledSet.add(String(p.project || p.slug)); });
+  } else {
+    Object.keys(ovProfiles).forEach(k => { if (k && k !== "unassigned") profiledSet.add(k); });
+  }
+  const artifactCounts = {};
+  [...(Array.isArray(atlas.memories) ? atlas.memories : []), ...(Array.isArray(atlas.decisions) ? atlas.decisions : [])]
+    .forEach(item => {
+      const p = String((item && (item.project || (item.effective_scope && item.effective_scope.project))) || "").trim();
+      if (p && p !== "unassigned") artifactCounts[p] = (artifactCounts[p] || 0) + 1;
+    });
+
+  const projMap = new Map();
+  (ov.projects || []).forEach((p, idx) => {
+    const name = String((p && p.project) || "").trim();
+    if (!name || name === "unassigned") return;
+    projMap.set(name, {
+      name,
+      idx,
+      events: Number(p.event_count || 0),
+      artifacts: Number(p.memory_count || 0) + Number(p.decision_count || 0) + Number(artifactCounts[name] || 0),
+      hasProfile: Boolean(p.has_profile || profiledSet.has(name)),
+    });
+  });
+  Object.keys(artifactCounts).forEach(name => {
+    if (!projMap.has(name)) {
+      projMap.set(name, {
+        name,
+        idx: projMap.size,
+        events: 0,
+        artifacts: artifactCounts[name],
+        hasProfile: profiledSet.has(name),
+      });
+    }
+  });
+  profiledSet.forEach(name => {
+    if (!projMap.has(name)) {
+      projMap.set(name, { name, idx: projMap.size, events: 0, artifacts: 0, hasProfile: true });
+    }
+  });
+
+  const projNames = Array.from(projMap.values())
+    .sort((a, b) => {
+      const aPri = (a.hasProfile || a.artifacts > 0) ? 1 : 0;
+      const bPri = (b.hasProfile || b.artifacts > 0) ? 1 : 0;
+      if (bPri !== aPri) return bPri - aPri;
+      if (b.artifacts !== a.artifacts) return b.artifacts - a.artifacts;
+      if (b.events !== a.events) return b.events - a.events;
+      return a.idx - b.idx;
+    })
+    .map(p => p.name);
+
   if (STATE.project && !projNames.includes(STATE.project)) {
     projNames.unshift(STATE.project);
+  }
+  const SB_TOP_PROJECTS_CAP = 5;
+  const projExpanded = Boolean(STATE.sidebarProjectsExpanded);
+  const hasMoreProjs = projNames.length > SB_TOP_PROJECTS_CAP;
+  let visibleProjs = projExpanded ? projNames : projNames.slice(0, SB_TOP_PROJECTS_CAP);
+  if (!projExpanded && STATE.project && !visibleProjs.includes(STATE.project)) {
+    visibleProjs = [...projNames.slice(0, SB_TOP_PROJECTS_CAP - 1), STATE.project];
   }
   const totalEvents = all.reduce((s, c) => s + ((c.counts || {}).total || 0), 0);
 
@@ -1222,8 +1296,8 @@ function renderSidebar() {
         ${STATE.project ? `<button type="button" class="sb-proj-clear" data-sb-action="clear-project" title="查看全部项目">全部</button>` : ""}
       </div>
       <div class="sb-proj-list" role="list">
-        ${projNames.length
-          ? projNames.map(proj => `
+        ${visibleProjs.length
+          ? visibleProjs.map(proj => `
               <button type="button" class="sb-item sb-proj-item ${STATE.project === proj ? "on" : ""}" data-sb-action="select-project" data-project="${esc(proj)}" title="在记忆全景中查看「${esc(proj)}」">
                 <span class="sb-ic" aria-hidden="true">
                   <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
@@ -1233,6 +1307,11 @@ function renderSidebar() {
             `).join("")
           : `<div class="sb-proj-empty">暂无归档项目</div>`}
       </div>
+      ${hasMoreProjs ? `
+        <button type="button" class="sb-proj-more" data-sb-action="toggle-projects" aria-expanded="${projExpanded ? "true" : "false"}">
+          <span>${projExpanded ? "收起项目" : `展开全部项目 (${projNames.length})`}</span>
+        </button>
+      ` : ""}
     </div>
   `;
   if (prevNavScroll) navEl.scrollTop = prevNavScroll;
