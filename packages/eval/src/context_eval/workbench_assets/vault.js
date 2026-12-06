@@ -442,7 +442,7 @@ function _renderLockedDirectPreview(v) {
   }
   if (!rows.length) return "";
   return `
-    <div class="sec-head" style="margin-top:20px;">
+    <div class="sec-head">
       <span class="sec-title">Agent 可直接读取（${rows.length}）</span>
     </div>
     <div class="vault-card">${rows.join("")}</div>
@@ -465,14 +465,20 @@ function renderVault() {
     const canTouchID = v.initialized && isNative && _VAULT_NATIVE_CAPS.hasKeychainPassphrase;
 
     el.innerHTML = `
+      <div class="tl-head">
+        <div>
+          <h1 class="tl-title">加密资料库</h1>
+          <div class="tl-sub">本地加密存储，密码与卡号永不发给 AI</div>
+        </div>
+      </div>
       ${pairingBannerHtml}
       ${pendingHtml}
       <section class="vault-card vault-auth-card">
-        <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;">
           <div class="row-ic accent">${channelIconSvg("vault")}</div>
           <div>
-            <div class="row-title">${v.initialized ? "解锁加密资料库" : "初始化 Vault"}</div>
-            <div class="row-sub">本地加密存储，密码与卡号永不发给 AI</div>
+            <div class="row-title">${v.initialized ? "解锁资料库" : "初始化加密资料库"}</div>
+            <div class="row-sub">${v.initialized ? "输入主口令或使用 Touch ID 查看与管理全部敏感资料" : "设置本地主口令，用于加密存储账号、证件与支付信息"}</div>
           </div>
         </div>
         ${canTouchID ? `
@@ -490,7 +496,7 @@ function renderVault() {
             <span>存入 macOS 钥匙串（支持 Touch ID 解锁）</span>
           </label>
         ` : ""}
-        <div id="vaultAuthErr" style="margin-top:8px;font-size:12px;color:var(--red);"></div>
+        <div id="vaultAuthErr" class="vault-auth-err"></div>
       </section>
       ${_renderLockedDirectPreview(v)}
     `;

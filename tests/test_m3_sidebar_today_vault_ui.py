@@ -104,7 +104,7 @@ def test_rec146_static_hygiene_and_zero_inline_handlers() -> None:
     css_src = _CSS_PATH.read_text(encoding="utf-8")
     assert css_src.count("{") == css_src.count("}"), "Unbalanced CSS braces in workbench.css"
     assert ".hidden { display: none !important; }" in css_src
-    assert "body.native-macos .ma-topbar { padding-top: 30px; }" in css_src
+    assert "body.native-macos .ma-topbar { padding-top: 22px; }" in css_src
     assert "padding-top: 44px;" in css_src and "-webkit-app-region: drag;" in css_src
     assert not re.search(
         r"https?://(?:fonts\.googleapis|fonts\.gstatic|cdn\.|unpkg\.com|cdn\.jsdelivr|cdnjs\.cloudflare|esm\.sh)",
@@ -553,7 +553,10 @@ async function run() {
   const tab = doc.getElementById('tab-vault');
   const stateObj = w.eval('STATE');
 
-  // 1. Locked state checks: single Filled button ('解锁'), Enter submits via delegated keydown
+  // 1. Locked state checks: consistent .tl-head baseline, single Filled button ('解锁'), Enter submits via delegated keydown
+  const lockedTlHeads = tab.querySelectorAll('.tl-head').length;
+  const lockedH1 = tab.querySelector('.tl-head .tl-title')?.textContent?.trim() || '';
+  const lockedSub = tab.querySelector('.tl-head .tl-sub')?.textContent?.trim() || '';
   const lockedFilled = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
   const hasVaultAuthCard = Boolean(tab.querySelector('.vault-auth-card'));
   const pwInput = doc.getElementById('vaultPw');
@@ -561,7 +564,9 @@ async function run() {
   pwInput.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
   await new Promise((r) => setTimeout(r, 140));
 
-  // 2. Unlocked state checks
+  // 2. Unlocked state checks (exactly one .tl-head, zero double headers)
+  const unlockedTlHeads = tab.querySelectorAll('.tl-head').length;
+  const unlockedH1 = tab.querySelector('.tl-head .tl-title')?.textContent?.trim() || '';
   const unlockedFilled = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
   const dangerLabels = Array.from(tab.querySelectorAll('.md-btn--danger')).map((b) => b.textContent.trim());
   const modeSegBtns = Array.from(tab.querySelectorAll('[data-v-action="set-blind-mode"]')).map((b) => b.textContent.trim());
@@ -600,8 +605,13 @@ async function run() {
   console.log(JSON.stringify({
     errs: w.__errs,
     xssTriggered: w.__xssTriggered,
+    lockedTlHeads,
+    lockedH1,
+    lockedSub,
     lockedFilled,
     hasVaultAuthCard,
+    unlockedTlHeads,
+    unlockedH1,
     unlockedFilled,
     dangerLabels,
     modeSegBtns,
@@ -623,6 +633,9 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
     assert out["xssTriggered"] is False
     assert out["hasVaultAuthCard"] is True
+    assert out["lockedTlHeads"] == 1 and out["lockedH1"] == "加密资料库"
+    assert "本地加密存储" in out["lockedSub"]
+    assert out["unlockedTlHeads"] == 1 and out["unlockedH1"] == "加密资料库"
     assert out["lockedFilled"] == ["解锁"]
     assert out["unlockedFilled"] == ["+ 添加"], f"Expected single Filled button '+ 添加', got {out['unlockedFilled']}"
     assert {"锁定", "拒绝", "解除", "删除"}.issubset(set(out["dangerLabels"])), f"Missing danger buttons: {out['dangerLabels']}"

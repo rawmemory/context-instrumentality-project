@@ -384,3 +384,63 @@ setTimeout(() => {
         timeout=25.0,
     )
     assert res.returncode == 0, f"M3 JSDOM test failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+
+
+def test_rec186_cross_tab_margin_and_responsive_spacing_rules() -> None:
+    """REC-186: Guard cross-tab top header baseline, 20px Atlas inset, 1280px Graph inspector, 2-col Profiles, AI Chat chip strip, sidebar fade & grid gaps."""
+    css = _CSS_PATH.read_text(encoding="utf-8")
+
+    # 1. Cross-tab top baseline (y=34px) & 20px Memory Atlas outer inline alignment
+    assert "body.native-macos .ma-topbar { padding-top: 22px; }" in css
+    ma_topbar = _extract_rule_block(css, ".ma-topbar")
+    assert "padding: 10px 20px 12px" in ma_topbar
+    ma_profile = _extract_rule_block(css, ".ma-profile-strip")
+    assert "margin: 10px 20px 0" in ma_profile
+    ma_tree_scroll = _extract_rule_block(css, ".ma-tree-scroll")
+    assert "padding: 14px 14px 28px 20px" in ma_tree_scroll
+    ma_graph_col = _extract_rule_block(css, ".ma-graph-col")
+    assert "margin: 12px 0 0 20px" in ma_graph_col
+
+    # 2. Memory Atlas right sheet 28px inline axis parity + <= 1280px responsive inspector rules
+    sheet_head = _extract_rule_block(css, ".ma-sheet-head")
+    detail_scroll = _extract_rule_block(css, ".ma-detail-scroll")
+    assert "padding: 10px 28px" in sheet_head
+    assert "padding: 22px 28px 48px" in detail_scroll
+
+    mq_1280 = re.search(r"@media\s*\(max-width:\s*1280px\)\s*\{([\s\S]*?)\n  \}", css)
+    assert mq_1280 is not None, "Missing @media (max-width: 1280px) responsive Memory Atlas block"
+    mq_body = mq_1280.group(1)
+    assert "minmax(430px, 1.22fr) minmax(390px, 1fr)" in mq_body
+    assert "padding: 10px 20px" in mq_body
+    assert "padding: 18px 20px 36px" in mq_body
+    assert "font-size: 16.5px" in mq_body and "overflow-wrap: anywhere" in mq_body
+    assert css.index("@media (max-width: 1280px)") < css.index("@media (max-width: 960px)"), (
+        "@media (max-width: 1280px) must precede @media (max-width: 960px)"
+    )
+
+    # 3. Vault auth card tightened padding & full-column alignment (no dead 440px max-width)
+    vault_auth = _extract_rule_block(css, ".vault-auth-card")
+    assert "margin: 0 auto 20px" in vault_auth
+    assert "padding: 16px 20px" in vault_auth
+    assert "max-width: 440px" not in vault_auth
+    assert ".vault-auth-err:empty { display: none; }" in css
+
+    # 4. Profiles 2-column spacious grid & harmonized 12px multi-column card grid gaps
+    prof_grid = _extract_rule_block(css, ".prof-grid")
+    assert "minmax(360px, 1fr)" in prof_grid and "gap: 12px" in prof_grid
+    agent_stat_grid = _extract_rule_block(css, ".agent-stat-grid")
+    assert "gap: 12px" in agent_stat_grid
+    agent_grid = _extract_rule_block(css, ".agent-grid")
+    assert "gap: 12px" in agent_grid
+
+    # 5. AI Chat single-line horizontally scrollable provider chip strip
+    mid_chips = _extract_rule_block(css, ".mid-head > div:has(> .md-chip)")
+    assert "flex-wrap: nowrap !important" in mid_chips
+    assert "overflow-x: auto" in mid_chips
+    assert "scrollbar-width: none" in mid_chips
+    assert ".mid-head > div:has(> .md-chip) > .md-chip { flex: none; }" in css
+
+    # 6. Sidebar expanded bottom fade mask & 18px bottom padding
+    sb_scroll = _extract_rule_block(css, ".sb-scroll")
+    assert "padding: 2px 10px 18px" in sb_scroll
+    assert "mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent)" in sb_scroll
