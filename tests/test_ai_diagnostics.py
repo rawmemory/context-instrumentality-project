@@ -1262,6 +1262,150 @@ def test_rec136_unified_im_cache_plugin_counts_tail_log_and_pulse_plan(
     assert r_st2.status_code == 200
 
 
+def test_rec138_timeline_batched_evidence_registry_ttl_cache_and_plugins_reuse(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """REC-138: verify batched timeline evidence + exact >30 episode counts, registry TTL/fallback, and /api/plugins reuse."""
+    import io
+    import urllib.error
+    import urllib.request
+
+    from context_eval.plugin_manager import PluginManager
+    from context_hub.models import (
+        CurationBatchIn,
+        DecisionCurationIn,
+        MemoryCurationIn,
+        RawEventIn,
+        now_ms,
+    )
+
+    hub_dir = tmp_path / "hub_rec138"
+    store = HubStore(hub_dir)
+    base_t = now_ms() - 60_000
+
+    # Create 35 raw events in one episode to verify window COUNT(*) returns exact 35 while samples cap at 30
+    raw_ids: list[str] = []
+    for i in range(35):
+        res = store.ingest_event(
+            RawEventIn(
+                source="browser",
+                kind="page_visit",
+                t_start=base_t + i * 1000,
+                t_end=base_t + i * 1000,
+                actor="self",
+                privacy={"tier": "shareable"},
+                content={"title": f"Doc {i}", "text": f"Long body #{i} " + ("abc " * 200)},
+                provenance={"connector": "browser-history", "source_id": f"rec138-ev-{i}"},
+            ),
+            write_l0=False,
+        )
+        raw_ids.append(str(res["event"]["id"]))
+
+    with store._tx(True) as conn:
+        conn.execute(
+            """INSERT INTO episodes (id, title, summary, overview, primary_source, privacy_tier,
+                                     status, t_start, t_end, created_at, updated_at)
+               VALUES ('ep_rec138', 'Big Episode', 'Summary', 'Overview', 'browser', 'shareable',
+                       'pending_curation', ?, ?, ?, ?)""",
+            (base_t, base_t + 34_000, base_t, base_t + 34_000),
+        )
+        conn.executemany(
+            "INSERT INTO episode_events (episode_id, raw_id) VALUES ('ep_rec138', ?)",
+            [(rid,) for rid in raw_ids],
+        )
+
+    store.commit_curation_batch(
+        CurationBatchIn(
+            curator_agent="owner",
+            memories=[
+                MemoryCurationIn(
+                    kind="preference",
+                    title="Pref A",
+                    body="Prefer concise answers",
+                    scope="global",
+                    privacy_tier="shareable",
+                    evidence_ids=[raw_ids[0], raw_ids[1]],
+                )
+            ],
+            decisions=[
+                DecisionCurationIn(
+                    project="proj-rec138",
+                    topic="dec_rec138",
+                    statement="Batch evidence queries cleanly",
+                    privacy_tier="shareable",
+                    evidence_ids=[raw_ids[2]],
+                    valid_at=base_t,
+                )
+            ],
+        )
+    )
+
+    client = TestClient(create_workbench_app(hub_dir))
+    r_tl = client.get("/api/timeline/memory?range=all&kind=all&limit=80")
+    assert r_tl.status_code == 200
+    items = r_tl.json()["items"]
+    by_id = {it["id"]: it for it in items}
+    assert "ep_rec138" in by_id
+    assert by_id["ep_rec138"]["evidence_count"] == 35
+    assert len(by_id["ep_rec138"]["evidence_ids"]) == 24
+    dec_item = next(it for it in items if it["artifact_type"] == "decision")
+    mem_item = next(it for it in items if it["artifact_type"] == "memory")
+    assert dec_item["evidence_count"] == 1
+    assert mem_item["evidence_count"] == 2
+
+    # 2. Registry catalog HTTP TTL cache + refresh=true bypass + stale fallback on network outage
+    with PluginManager._REGISTRY_CACHE_LOCK:
+        PluginManager._REGISTRY_CACHE.clear()
+    fetch_calls = 0
+    fail_mode = {"fail": False}
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    def _fake_urlopen(req, timeout=15.0):
+        nonlocal fetch_calls
+        fetch_calls += 1
+        if fail_mode["fail"]:
+            raise urllib.error.URLError("offline")
+        payload = json.dumps({"name": "Demo", "plugins": [{"id": f"p-{fetch_calls}"}]}).encode("utf-8")
+        return _FakeResp(payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    reg_url = "https://registry.example.test/rec138/registry.json"
+    c1 = client.get(f"/api/plugins/registries/catalog?url={reg_url}")
+    c2 = client.get(f"/api/plugins/registries/catalog?url={reg_url}")
+    assert c1.status_code == 200 and c2.status_code == 200
+    assert fetch_calls == 1
+    assert c2.json()["plugins"][0]["id"] == "p-1"
+
+    # Explicit refresh=true bypasses TTL cache
+    c3 = client.get(f"/api/plugins/registries/catalog?url={reg_url}&refresh=true")
+    assert c3.status_code == 200
+    assert fetch_calls == 2
+    assert c3.json()["plugins"][0]["id"] == "p-2"
+
+    # Network error during refresh gracefully serves cached catalog instead of failing 400
+    fail_mode["fail"] = True
+    c4 = client.get(f"/api/plugins/registries/catalog?url={reg_url}&refresh=true")
+    assert c4.status_code == 200
+    assert c4.json()["plugins"][0]["id"] == "p-2"
+
+    # 3. GET /api/plugins reuses cached channels_ro_db inventory without calling _source_event_counts
+    assert client.get("/api/channels/status").status_code == 200
+
+    def _forbid_plugin_counts(self):
+        raise AssertionError("PluginManager._source_event_counts should not run when channels_ro_db cache is warm")
+
+    monkeypatch.setattr(PluginManager, "_source_event_counts", _forbid_plugin_counts)
+    r_pl = client.get("/api/plugins")
+    assert r_pl.status_code == 200
+
+
+
 
 
 

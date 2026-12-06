@@ -5674,6 +5674,53 @@ def build_channels_and_vault_router(
             ).fetchall()
             available_projects = [str(r[0]) for r in proj_rows if r[0]]
 
+            def _batch_fetch_evidence(
+                link_table: str,
+                owner_col: str,
+                owner_ids: list[str],
+                *,
+                per_owner_limit: int,
+                with_total: bool = False,
+                cross_join: bool = False,
+            ) -> tuple[dict[str, list[sqlite3.Row]], dict[str, int]]:
+                ev_map: dict[str, list[sqlite3.Row]] = {}
+                total_map: dict[str, int] = {}
+                if not owner_ids:
+                    return ev_map, total_map
+                join_kw = "CROSS JOIN" if cross_join else "JOIN"
+                total_expr = (
+                    f", COUNT(*) OVER (PARTITION BY lnk.{owner_col}) AS total_ev"
+                    if with_total
+                    else ""
+                )
+                idx = 0
+                while idx < len(owner_ids):
+                    chunk = owner_ids[idx : idx + 400]
+                    idx += 400
+                    ph = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"""WITH ranked AS (
+                              SELECT lnk.{owner_col} AS owner_id,
+                                     r.id, r.source, r.connector, r.title,
+                                     substr(r.body_text, 1, 240) AS body_text,
+                                     r.actor, r.t_start, r.privacy_tier,
+                                     ROW_NUMBER() OVER (PARTITION BY lnk.{owner_col} ORDER BY r.t_start DESC) AS rn
+                                     {total_expr}
+                              FROM {link_table} lnk
+                              {join_kw} raw_events r ON r.id = lnk.raw_id
+                              WHERE lnk.{owner_col} IN ({ph}) AND r.deleted = 0
+                            )
+                            SELECT * FROM ranked WHERE rn <= ?
+                            ORDER BY owner_id, rn""",
+                        [*chunk, per_owner_limit],
+                    ).fetchall()
+                    for row in rows:
+                        oid = str(row["owner_id"])
+                        ev_map.setdefault(oid, []).append(row)
+                        if with_total and oid not in total_map:
+                            total_map[oid] = int(row["total_ev"] or 0)
+                return ev_map, total_map
+
             # 1. Decisions
             want_decisions = kind in {"all", "artifacts", "decision"}
             if want_decisions:
@@ -5684,6 +5731,7 @@ def build_channels_and_vault_router(
                     dec_params.append(proj_filter)
                 dec_limit = 300 if is_artifacts_library else 60
                 dec_sql += f" ORDER BY COALESCE(updated_at, created_at, valid_at, 0) DESC LIMIT {dec_limit}"
+                kept_decs: list[tuple[sqlite3.Row, str, dict[str, Any] | None, bool, int]] = []
                 for d in conn.execute(dec_sql, dec_params).fetchall():
                     st = str(d["status"] or "active")
                     fb = _format_feedback_record(adjs.get(f"decision:{d['id']}"))
@@ -5697,14 +5745,16 @@ def build_channels_and_vault_router(
                     ts = int(d["updated_at"] or d["created_at"] or d["valid_at"] or 0)
                     if range == "7d" and st != "active" and not is_dismissed and ts < since_ms:
                         continue
-                    ev_rows = conn.execute(
-                        """SELECT r.id, r.source, r.connector, r.title, r.body_text, r.actor, r.t_start, r.privacy_tier
-                           FROM decision_evidence de
-                           JOIN raw_events r ON r.id = de.raw_id
-                           WHERE de.decision_id = ? AND r.deleted = 0
-                           ORDER BY r.t_start DESC LIMIT 20""",
-                        (d["id"],),
-                    ).fetchall()
+                    kept_decs.append((d, st, fb, is_dismissed, ts))
+
+                dec_ev_map, _ = _batch_fetch_evidence(
+                    "decision_evidence",
+                    "decision_id",
+                    [str(d["id"]) for d, *_ in kept_decs],
+                    per_owner_limit=20,
+                )
+                for d, st, fb, is_dismissed, ts in kept_decs:
+                    ev_rows = dec_ev_map.get(str(d["id"]), [])
                     srcs = _group_evidence_sources(ev_rows)
                     dec_in_window = since_ms == 0 or ts >= since_ms
                     items.append(
@@ -5765,6 +5815,7 @@ def build_channels_and_vault_router(
                     mem_params.append(proj_filter)
                 mem_limit = 500 if is_artifacts_library else 80
                 mem_sql += f" ORDER BY COALESCE(updated_at, created_at, 0) DESC LIMIT {mem_limit}"
+                kept_mems: list[tuple[sqlite3.Row, dict[str, Any] | None, bool, bool, bool, int]] = []
                 for m in conn.execute(mem_sql, mem_params).fetchall():
                     fb = _format_feedback_record(adjs.get(f"memory:{m['id']}"))
                     is_deleted = bool(m["deleted"])
@@ -5775,14 +5826,16 @@ def build_channels_and_vault_router(
                         if not include_dismissed:
                             continue
                     ts = int(m["updated_at"] or m["created_at"] or 0)
-                    ev_rows = conn.execute(
-                        """SELECT r.id, r.source, r.connector, r.title, r.body_text, r.actor, r.t_start, r.privacy_tier
-                           FROM memory_evidence me
-                           JOIN raw_events r ON r.id = me.raw_id
-                           WHERE me.memory_id = ? AND r.deleted = 0
-                           ORDER BY r.t_start DESC LIMIT 20""",
-                        (m["id"],),
-                    ).fetchall()
+                    kept_mems.append((m, fb, is_deleted, is_expired, is_dismissed, ts))
+
+                mem_ev_map, _ = _batch_fetch_evidence(
+                    "memory_evidence",
+                    "memory_id",
+                    [str(m["id"]) for m, *_ in kept_mems],
+                    per_owner_limit=20,
+                )
+                for m, fb, is_deleted, is_expired, is_dismissed, ts in kept_mems:
+                    ev_rows = mem_ev_map.get(str(m["id"]), [])
                     srcs = _group_evidence_sources(ev_rows)
                     mk = str(m["kind"] or "fact")
                     meta = _MEM_KIND_META.get(mk, {"label": mk, "tone": "slate"})
@@ -5842,6 +5895,7 @@ def build_channels_and_vault_router(
                     ep_params.append(proj_filter)
                 ep_sql += " ORDER BY CASE WHEN status='curated' THEN 0 ELSE 1 END, COALESCE(t_end, t_start, 0) DESC LIMIT ?"
                 ep_params.append(capped)
+                kept_eps: list[tuple[sqlite3.Row, str, dict[str, Any] | None, bool]] = []
                 for ep in conn.execute(ep_sql, ep_params).fetchall():
                     st_raw = str(ep["status"] or "pending_curation")
                     fb = _format_feedback_record(adjs.get(f"episode:{ep['id']}"))
@@ -5851,26 +5905,24 @@ def build_channels_and_vault_router(
                         dismissed_count += 1
                         if not include_dismissed:
                             continue
-                    ev_rows = conn.execute(
-                        """SELECT r.id, r.source, r.connector, r.title, r.body_text, r.actor, r.t_start, r.privacy_tier
-                           FROM episode_events ee
-                           CROSS JOIN raw_events r ON r.id = ee.raw_id
-                           WHERE ee.episode_id = ? AND r.deleted = 0
-                           ORDER BY +r.t_start DESC LIMIT 30""",
-                        (ep["id"],),
-                    ).fetchall()
+                    kept_eps.append((ep, st_raw, fb, is_dismissed))
+
+                ep_ev_map, ep_total_map = _batch_fetch_evidence(
+                    "episode_events",
+                    "episode_id",
+                    [str(ep["id"]) for ep, *_ in kept_eps],
+                    per_owner_limit=30,
+                    with_total=True,
+                    cross_join=True,
+                )
+                for ep, st_raw, fb, is_dismissed in kept_eps:
+                    ep_id = str(ep["id"])
+                    ev_rows = ep_ev_map.get(ep_id, [])
                     if not ev_rows:
                         continue
                     srcs = _group_evidence_sources(ev_rows)
-                    total_ev = int(
-                        conn.execute(
-                            """SELECT COUNT(*) FROM episode_events ee
-                               CROSS JOIN raw_events r ON r.id = ee.raw_id
-                               WHERE ee.episode_id = ? AND r.deleted = 0""",
-                            (ep["id"],),
-                        ).fetchone()[0]
-                    )
-                    st = str(ep["status"] or "pending_curation")
+                    total_ev = ep_total_map.get(ep_id, len(ev_rows))
+                    st = st_raw
                     ep_title = str(ep["title"] or "").strip()
                     ep_body = str(ep["overview"] or ep["summary"] or "").strip()
                     if not ep_body and srcs and srcs[0]["samples"]:
@@ -5888,7 +5940,7 @@ def build_channels_and_vault_router(
                         ep_day_key = _day_key(ep_end_ms)
                     items.append(
                         {
-                            "id": str(ep["id"]),
+                            "id": ep_id,
                             "artifact_type": "episode",
                             "memory_kind": "episode",
                             "bucket": ep_bucket,
@@ -6931,11 +6983,33 @@ def build_channels_and_vault_router(
     # ---------------- Community Connector Plugins API (Install / Manage / Author / Pack / Community Registry) ----------------
     @router.get("/api/plugins")
     def plugins_list(request: Request) -> dict[str, Any]:
+        counts_map: dict[str, dict[str, int]] | None = None
+        db_path = root / "hub.sqlite3"
+        cached_inv: dict[str, dict[str, Any]] | None = None
+        with channels_ro_db["state_lock"]:
+            if channels_ro_db["recomputing"] and channels_ro_db["cache_data"] is not None:
+                cached_inv = channels_ro_db["cache_data"].get("inv")
+        if cached_inv is None:
+            with channels_ro_db["lock"]:
+                _, db_sig = _get_ro_conn_locked(channels_ro_db, db_path)
+                if db_sig is not None:
+                    with channels_ro_db["state_lock"]:
+                        if channels_ro_db["cache_key"] == db_sig and channels_ro_db["cache_data"] is not None:
+                            cached_inv = channels_ro_db["cache_data"].get("inv")
+        if cached_inv is not None:
+            counts_map = {
+                src: {
+                    "total": int(c.get("total") or 0),
+                    "shareable": int(c.get("shareable") or 0),
+                    "local_only": int(c.get("local_only") or 0),
+                }
+                for src, c in cached_inv.items()
+            }
         return {
             "plugins_dir": str(plugin_mgr.plugins_dir),
             "workbench_url": _resolve_workbench_url(request),
             "ingest_endpoint": f"{_resolve_workbench_url(request)}/api/v2/events/batch",
-            "plugins": plugin_mgr.list_plugins(),
+            "plugins": plugin_mgr.list_plugins(counts_map=counts_map),
             "registries": plugin_mgr.list_registries(),
         }
 
@@ -7716,9 +7790,9 @@ def build_channels_and_vault_router(
         return plugin_mgr.remove_registry(url)
 
     @router.get("/api/plugins/registries/catalog")
-    def plugins_registry_catalog(url: str) -> dict[str, Any]:
+    def plugins_registry_catalog(url: str, refresh: bool = False) -> dict[str, Any]:
         try:
-            return plugin_mgr.fetch_registry_catalog(url)
+            return plugin_mgr.fetch_registry_catalog(url, force_refresh=refresh)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

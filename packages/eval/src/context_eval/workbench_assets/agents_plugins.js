@@ -421,7 +421,8 @@ async function prefetchSubscribedRegistries(forceRefresh) {
   await Promise.allSettled(
     targets.map(async r => {
       try {
-        const res = await fetch("/api/plugins/registries/catalog?url=" + encodeURIComponent(r.url));
+        const qs = "url=" + encodeURIComponent(r.url) + (forceRefresh ? "&refresh=true" : "");
+        const res = await fetch("/api/plugins/registries/catalog?" + qs);
         const data = await res.json().catch(() => ({}));
         if (res.ok && data) STATE.pluginRegistryCatalogs[r.url] = data;
       } catch (_) {}
@@ -710,7 +711,7 @@ async function addPluginRegistry() {
 
 async function fetchPluginRegistryCatalog(url) {
   try {
-    const res = await fetch("/api/plugins/registries/catalog?url=" + encodeURIComponent(url));
+    const res = await fetch("/api/plugins/registries/catalog?url=" + encodeURIComponent(url) + "&refresh=true");
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || "拉取失败");
     STATE.pluginRegistryCatalogs[url] = data;

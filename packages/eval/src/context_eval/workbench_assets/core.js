@@ -959,9 +959,11 @@ async function reloadAll(announce) {
     });
     const pPl = fetch("/api/plugins").then(r => r.json()).then(pl => {
       STATE.plugins = pl;
-      if (STATE.tab === "plugins") safeRender(renderPlugins, "tab-plugins");
+      if (STATE.tab === "plugins") {
+        safeRender(renderPlugins, "tab-plugins");
+        if (typeof prefetchSubscribedRegistries === "function") prefetchSubscribedRegistries(false);
+      }
       scheduleSidebarRender();
-      if (typeof prefetchSubscribedRegistries === "function") prefetchSubscribedRegistries(false);
     });
     const pMem = loadMemoryLibrary();
     const pWf = fetch("/api/channels/chat/feeds?surface=all&limit=100").then(r => r.json()).then(wf => {

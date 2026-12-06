@@ -24,7 +24,9 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -895,15 +897,42 @@ class PluginManager:
         self._save_state(state)
         return {"ok": True, "registries": state["registries"]}
 
-    def fetch_registry_catalog(self, url: str) -> dict[str, Any]:
+    _REGISTRY_CACHE_LOCK = threading.Lock()
+    _REGISTRY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+    _REGISTRY_CACHE_TTL_SEC = 300.0
+
+    def fetch_registry_catalog(self, url: str, *, force_refresh: bool = False) -> dict[str, Any]:
         u = url.strip()
         p = Path(u).expanduser()
         if p.is_file():
             obj = json.loads(p.read_text(encoding="utf-8"))
         elif u.startswith("https://") or u.startswith("http://"):
+            now_mono = time.monotonic()
+            cached_entry: tuple[float, dict[str, Any]] | None = None
+            with self._REGISTRY_CACHE_LOCK:
+                cached_entry = self._REGISTRY_CACHE.get(u)
+                if (
+                    cached_entry is not None
+                    and not force_refresh
+                    and (now_mono - cached_entry[0]) < self._REGISTRY_CACHE_TTL_SEC
+                ):
+                    return cached_entry[1]
             req = urllib.request.Request(u, headers={"User-Agent": "RawMemory-PluginHost/1.0"})
-            with urllib.request.urlopen(req, timeout=15.0) as resp:
-                obj = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
+            try:
+                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                    obj = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
+            except (OSError, urllib.error.URLError, TimeoutError):
+                if cached_entry is not None:
+                    return cached_entry[1]
+                raise
+            if not isinstance(obj, dict) or not isinstance(obj.get("plugins"), list):
+                raise ValueError("Invalid community registry JSON: expected object with 'plugins' array")
+            with self._REGISTRY_CACHE_LOCK:
+                if len(self._REGISTRY_CACHE) >= 32 and u not in self._REGISTRY_CACHE:
+                    oldest_key = min(self._REGISTRY_CACHE, key=lambda k: self._REGISTRY_CACHE[k][0])
+                    self._REGISTRY_CACHE.pop(oldest_key, None)
+                self._REGISTRY_CACHE[u] = (time.monotonic(), obj)
+            return obj
         else:
             raise ValueError("Registry must be an https://, http://, or local JSON file path")
         if not isinstance(obj, dict) or not isinstance(obj.get("plugins"), list):
