@@ -500,34 +500,48 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   const tabEl = doc.getElementById('tab-memory');
   const html = tabEl.innerHTML;
 
-  // Verify User Profile strip, inline Project Profile summary, neutral kind pills, shared badge
-  if (!html.includes('用户画像与当前焦点')) throw new Error('Missing User Profile strip');
-  if (!html.includes('Local-first architecture preference')) throw new Error('Missing static trait');
-  if (!html.includes('Ship Memory Atlas phase 1')) throw new Error('Missing dynamic focus');
-  if (!html.includes('Alpha Core Engine')) throw new Error('Missing inline project display_name');
-  if (!html.includes('Core local memory engine')) throw new Error('Missing inline project summary');
-  if (!html.includes('org/alpha-core')) throw new Error('Missing inline project repo');
-  if (!html.includes('常驻原则')) throw new Error('Missing procedure kind label');
-  if (!html.includes('共享证据')) throw new Error('Missing shared evidence pill');
+  // Verify collapsed-by-default User Profile strip, then expand it to verify flat traits & dynamic focus
+  if (!html.includes('个人长期画像')) throw new Error('Missing User Profile strip');
+  if (dom.window.eval('STATE.maProfileOpen') !== false) throw new Error('Expected User Profile collapsed by default');
+  if (html.includes('Local-first architecture preference')) throw new Error('Traits should be hidden while profile is collapsed');
+  tabEl.querySelector('[data-ma-action="toggle-profile"]').click();
+  await tick(30);
+  const expandedHtml = tabEl.innerHTML;
+  if (!expandedHtml.includes('Local-first architecture preference')) throw new Error('Missing static trait after profile expand');
+  if (!expandedHtml.includes('Ship Memory Atlas phase 1')) throw new Error('Missing dynamic focus after profile expand');
+  if (!expandedHtml.includes('Alpha Core Engine')) throw new Error('Missing inline project display_name');
+  if (!expandedHtml.includes('Core local memory engine')) throw new Error('Missing inline project summary');
+  if (!expandedHtml.includes('org/alpha-core')) throw new Error('Missing inline project repo');
+  if (!expandedHtml.includes('常驻原则')) throw new Error('Missing procedure kind label');
+  if (!expandedHtml.includes('共享')) throw new Error('Missing quiet shared evidence indicator');
   if (!tabEl.querySelector('[role="tree"]')) throw new Error('Missing ARIA role=tree');
+  if (tabEl.querySelector('.ma-foot-id')) throw new Error('Raw DB UUID footer must not be rendered');
 
   // Verify XSS payloads were escaped (zero executed script, zero injected img/script inside #tab-memory)
   if (dom.window.__xss !== undefined) throw new Error('XSS executed!');
   if (tabEl.querySelectorAll('script').length > 0) throw new Error('Injected <script> found in #tab-memory');
   if (tabEl.querySelectorAll('img[onerror]').length > 0) throw new Error('Injected <img onerror> found in #tab-memory');
 
-  // 2. Select mem_pref_1 and inspect Deep Provenance Drawer (±1 context + shared artifact)
+  // 2. Select mem_pref_1 and inspect editorial Provenance Sheet (±1 collapsed by default, then expand + shared artifact)
   const memLeaf = tabEl.querySelector('[data-ma-action="select-item"][data-id="mem_pref_1"]');
   if (!memLeaf) throw new Error('mem_pref_1 treeitem not found');
   memLeaf.click();
   await tick(100);
 
+  const drawerHtmlCollapsed = tabEl.querySelector('.ma-detail-col').innerHTML;
+  if (!drawerHtmlCollapsed.includes('Design architecture review')) throw new Error('Missing grouped Episode title');
+  if (!drawerHtmlCollapsed.includes('查看关联 (1)')) throw new Error('Missing shared_by_count=1 inline link');
+  if (!drawerHtmlCollapsed.includes('共享同一原文的记忆')) throw new Error('Missing shared artifacts section');
+  if (tabEl.querySelector('.ma-detail-col [data-ma-action="nav-back"]')) {
+    throw new Error('Orphan ← 返回 button must not appear after normal tree click');
+  }
+  const winToggleBtn = tabEl.querySelector('[data-ma-action="toggle-window"][data-raw-id="ev_raw_1"]');
+  if (!winToggleBtn) throw new Error('Expected 展开上下文 toggle button for ±1 window');
+  winToggleBtn.click();
+  await tick(30);
   const drawerHtml = tabEl.querySelector('.ma-detail-col').innerHTML;
-  if (!drawerHtml.includes('Design architecture review')) throw new Error('Missing grouped Episode title');
-  if (!drawerHtml.includes('另有 1 条记忆共同引用')) throw new Error('Missing shared_by_count=1 badge');
-  if (!drawerHtml.includes('Should categories use colored badges?')) throw new Error('Missing prev_context ±1 turn');
-  if (!drawerHtml.includes('Understood, reserving status colors for privacy only.')) throw new Error('Missing next_context ±1 turn');
-  if (!drawerHtml.includes('共享原文的关联记忆')) throw new Error('Missing shared artifacts section');
+  if (!drawerHtml.includes('Should categories use colored badges?')) throw new Error('Missing prev_context ±1 turn after expand');
+  if (!drawerHtml.includes('Understood, reserving status colors for privacy only.')) throw new Error('Missing next_context ±1 turn after expand');
 
   // 2b. Expand raw full text in normal mode, then verify redact_preview hides/clears it and blocks /full
   const fullBtn = tabEl.querySelector('[data-ma-action="load-raw-full"][data-raw-id="ev_raw_1"]');
@@ -583,15 +597,20 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   tabEl.querySelector('[data-ma-action="nav-back"]').click();
   await tick(60);
 
-  // 6. Switch group-by to kind and source, and toggle Agent redact_preview
+  // 6. Switch group-by to kind and source, and toggle Agent redact_preview via filter popover
   tabEl.querySelector('[data-ma-action="set-groupby"][data-value="kind"]').click();
   await tick(30);
   tabEl.querySelector('[data-ma-action="set-groupby"][data-value="source"]').click();
   await tick(30);
   if (!tabEl.innerHTML.includes('语音记录')) throw new Error('Source grouping missing voice channel');
   const fullFetchCountBeforeRedact = fetchLog.filter((x) => x.url.endsWith('/full')).length;
+  tabEl.querySelector('[data-ma-action="toggle-filter-popover"]').click();
+  await tick(20);
   tabEl.querySelector('[data-ma-action="toggle-redact"]').click();
   await tick(100);
+  if (!tabEl.querySelector('.ma-active-chip[data-filter="redact"]')) {
+    throw new Error('Expected active inline chip for Agent 脱敏视角');
+  }
   const sawRedactFetch = fetchLog.some((x) => x.url.includes('/api/memory/atlas') && x.url.includes('redact_preview=true'));
   if (!sawRedactFetch) throw new Error('Expected redact_preview=true fetch on toggle');
   const redactDrawerHtml = tabEl.querySelector('.ma-detail-col').innerHTML;

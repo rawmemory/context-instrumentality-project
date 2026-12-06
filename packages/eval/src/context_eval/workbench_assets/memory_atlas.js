@@ -23,7 +23,10 @@ function _maStateInit() {
   if (typeof STATE.maIncludeInactive !== "boolean") STATE.maIncludeInactive = false;
   if (!STATE.maKind) STATE.maKind = "all";
   if (typeof STATE.maQuery !== "string") STATE.maQuery = "";
-  if (typeof STATE.maProfileCollapsed !== "boolean") STATE.maProfileCollapsed = false;
+  if (typeof STATE.maProfileOpen !== "boolean") STATE.maProfileOpen = false;
+  STATE.maProfileCollapsed = !STATE.maProfileOpen;
+  if (typeof STATE.maFilterPopoverOpen !== "boolean") STATE.maFilterPopoverOpen = false;
+  if (typeof STATE.maMoreMenuOpen !== "boolean") STATE.maMoreMenuOpen = false;
   if (!STATE.maCollapsedGroups || typeof STATE.maCollapsedGroups !== "object") STATE.maCollapsedGroups = {};
   if (!STATE.maGroupVisibleLimits || typeof STATE.maGroupVisibleLimits !== "object") STATE.maGroupVisibleLimits = {};
   if (typeof STATE.maLoadingMore !== "boolean") STATE.maLoadingMore = false;
@@ -742,18 +745,6 @@ async function loadMemoryProvenance(targetKind, targetId, opts) {
     STATE.maProvenanceCache[cacheKey] = data;
     STATE.maProvenanceLoading = false;
     STATE.maProvenanceError = "";
-
-    // Auto-expand the first evidence item that actually has ±1 exchange turns so users immediately see context
-    const eps = _maNormalizeEpisodes(data);
-    let autoOpened = false;
-    for (const ep of eps) {
-      for (const ev of ep.events) {
-        if (!autoOpened && ev.exchange_window.length > 1 && STATE.maExpandedWindows[ev.id] === undefined) {
-          STATE.maExpandedWindows[ev.id] = true;
-          autoOpened = true;
-        }
-      }
-    }
     renderMemory();
   } catch (err) {
     if (seq !== _maProvReqSeq) return;
@@ -1009,39 +1000,42 @@ function _maRenderUserProfileStrip(userProfile) {
   const traits = Array.isArray(userProfile.static_traits) ? userProfile.static_traits.filter(Boolean) : [];
   const focus = Array.isArray(userProfile.dynamic_focus) ? userProfile.dynamic_focus.filter((f) => f && f.text) : [];
   if (!traits.length && !focus.length) return "";
-  const collapsed = Boolean(STATE.maProfileCollapsed);
+  const open = Boolean(STATE.maProfileOpen);
+  const summaryParts = [];
+  if (traits.length) summaryParts.push(`${traits.length} 项特征`);
+  if (focus.length) summaryParts.push(`${focus.length} 项当前焦点`);
 
   return `
-    <section class="ma-profile-strip ${collapsed ? "is-collapsed" : ""}" aria-label="用户画像与当前焦点">
-      <button type="button" class="ma-profile-head" data-ma-action="toggle-profile" aria-expanded="${!collapsed}">
+    <section class="ma-profile-strip ${open ? "is-open" : "is-collapsed"}" aria-label="个人长期画像">
+      <button type="button" class="ma-profile-head" data-ma-action="toggle-profile" aria-expanded="${open ? "true" : "false"}">
         <span class="ma-profile-head-left">
           <span class="ma-profile-ic" aria-hidden="true">${_maKindIconSvg("person")}</span>
-          <span class="ma-profile-title">用户画像与当前焦点</span>
-          <span class="ma-pill-neutral">${traits.length} 项长期特征 · ${focus.length} 项近期焦点</span>
+          <span class="ma-profile-title">个人长期画像</span>
+          <span class="ma-profile-summary">· ${esc(summaryParts.join(" · "))}</span>
         </span>
-        <span class="ma-chev">${collapsed ? "展开 ▸" : "收起 ▾"}</span>
+        <span class="ma-chev">${open ? "收起 ▾" : "展开 ▸"}</span>
       </button>
-      ${collapsed ? "" : `
+      ${open ? `
         <div class="ma-profile-body">
           ${traits.length ? `
-            <div class="ma-profile-row">
-              <span class="ma-profile-lbl">长期特征</span>
-              <div class="ma-profile-chips">
-                ${traits.map((t) => `<span class="ma-trait-pill">${esc(t)}</span>`).join("")}
+            <div class="ma-profile-section">
+              <div class="ma-profile-lbl">长期特征</div>
+              <div class="ma-profile-list">
+                ${traits.map((t) => `<div class="ma-profile-item">${esc(t)}</div>`).join("")}
               </div>
             </div>
           ` : ""}
           ${focus.length ? `
-            <div class="ma-profile-row">
-              <span class="ma-profile-lbl">当前焦点</span>
-              <div class="ma-profile-focus-list">
+            <div class="ma-profile-section">
+              <div class="ma-profile-lbl">当前焦点</div>
+              <div class="ma-profile-list">
                 ${focus.map((f) => {
                   const exp = _maExpiryLabel(f.expires_at);
                   return `
-                    <div class="ma-focus-item">
-                      ${f.project ? `<span class="ma-pill-neutral mono">${esc(f.project)}</span>` : ""}
+                    <div class="ma-profile-item ma-focus-row">
+                      ${f.project ? `<span class="ma-focus-proj mono">${esc(f.project)}</span>` : ""}
                       <span class="ma-focus-txt">${esc(f.text)}</span>
-                      ${exp ? `<span class="ma-pill-neutral">${esc(exp)}</span>` : ""}
+                      ${exp ? `<span class="ma-focus-exp">${esc(exp)}</span>` : ""}
                     </div>
                   `;
                 }).join("")}
@@ -1049,21 +1043,28 @@ function _maRenderUserProfileStrip(userProfile) {
             </div>
           ` : ""}
         </div>
-      `}
+      ` : ""}
     </section>
   `;
 }
 
 function _maRenderLeaf(it, isSelected) {
-  const priv = _maPrivacyMeta(it.privacy_tier);
-  const expLbl = _maExpiryLabel(it.expires_at);
   const srcCount = it.evidence_count;
   const showShared = it.shared_evidence_count > 0;
-  const statusTag = it.status === "superseded"
-    ? `<span class="ma-pill-neutral">已取代</span>`
+  const nonDefaultDot = it.privacy_tier === "local_only"
+    ? `<span class="dot amber" title="仅本机私密"></span>`
+    : (it.needs_review
+        ? `<span class="dot amber" title="待复核"></span>`
+        : (it.inactive ? `<span class="dot" title="已停用或已取代"></span>` : ""));
+  const statusNote = it.status === "superseded"
+    ? "已取代"
     : (it.status === "retracted"
-        ? `<span class="ma-pill-neutral">已撤回</span>`
-        : (it.decayed ? `<span class="ma-pill-neutral">已降权</span>` : ""));
+        ? "已撤回"
+        : (it.needs_review ? "待复核" : ""));
+  const leftMeta = [
+    srcCount > 0 ? `${fmtNum(srcCount)} 条原文` : "手动记录",
+    fmtTimeShort(it.updated_at),
+  ].filter(Boolean).join(" · ");
 
   return `
     <div
@@ -1072,29 +1073,20 @@ function _maRenderLeaf(it, isSelected) {
       tabindex="0"
       aria-selected="${isSelected ? "true" : "false"}"
       data-ma-action="select-item"
+      data-from-tree="1"
       data-kind="${esc(it.artifact_type)}"
       data-id="${esc(it.id)}"
     >
       <div class="ma-leaf-top">
-        <span class="ma-kind-pill" title="${esc(it.kind_label)}">
-          <span class="ma-kind-ic" aria-hidden="true">${_maKindIconSvg(it.kind)}</span>
-          <span>${esc(it.kind_label)}</span>
-        </span>
         <span class="ma-leaf-title">${esc(it.title)}</span>
-        <span class="dot ${priv.dotCls}" title="${esc(priv.label)}"></span>
+        <span class="ma-leaf-kind">${esc(it.kind_label)}</span>
+        ${nonDefaultDot}
       </div>
       ${it.body ? `<div class="ma-leaf-preview">${esc(it.body.slice(0, 120))}</div>` : ""}
       <div class="ma-leaf-meta">
-        <span class="ma-meta-pill">${srcCount > 0 ? `${fmtNum(srcCount)} 条原文` : "手动记录"}</span>
-        ${showShared ? `<span class="ma-meta-pill is-shared" title="与其它记忆或决策共享同一底层原文">共享证据</span>` : ""}
-        ${it.procedural ? `<span class="ma-meta-pill is-accent">规则</span>` : ""}
-        ${it.needs_review ? `<span class="ma-meta-pill is-amber">待复核</span>` : ""}
-        ${expLbl ? `<span class="ma-meta-pill">${esc(expLbl)}</span>` : ""}
-        ${statusTag}
-        ${STATE.maGroupBy !== "project" && it.project ? `<span class="ma-meta-pill mono">${esc(it.project)}</span>` : ""}
-        ${it.usage_count > 0 ? `<span class="ma-leaf-stat">用过 ${fmtNum(it.usage_count)} 次</span>` : ""}
-        <button type="button" class="ma-leaf-graph-btn" data-ma-action="open-graph-ego" data-kind="${esc(it.artifact_type)}" data-id="${esc(it.id)}" data-label="${esc(it.title)}" title="以该条目为中心查看交互式溯源图">关系图</button>
-        <span class="ma-leaf-time mono">${esc(fmtTimeShort(it.updated_at))}</span>
+        <span class="ma-leaf-foot-left">${esc(leftMeta)}</span>
+        ${showShared ? `<span class="ma-leaf-shared" title="与其它记忆共享同一底层原文">共享</span>` : ""}
+        ${statusNote ? `<span class="ma-leaf-status">${esc(statusNote)}</span>` : ""}
       </div>
     </div>
   `;
@@ -1278,55 +1270,57 @@ function _maRenderReverseRawDrawer(rawId) {
   const priv = _maPrivacyMeta(String((target && target.privacy_tier) || "shareable"));
 
   return `
-    <div class="detail-head">
-      <div class="ma-detail-head-main">
-        <div class="ma-detail-title-row">
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="nav-back">← 返回记忆</button>
-          <span class="ma-kind-pill">原文反查</span>
-          <span class="ma-detail-title">${esc((target && target.title) || rawId)}</span>
-        </div>
-        <div class="ma-detail-sub">
-          ${rawSrc ? `<span>${esc(rawSrcLabel)}</span><span>·</span>` : ""}
-          <span class="chip ${priv.chipCls}">${esc(priv.label)}</span>
-          ${target && target.t_start ? `<span>·</span><span class="mono">${esc(fmtTimeShort(target.t_start))}</span>` : ""}
-        </div>
+    <div class="detail-head ma-sheet-head">
+      <div class="ma-sheet-bar-left">
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="nav-back">← 返回</button>
+        <span class="ma-sheet-kind">原文反查</span>
+        <span class="chip ${priv.chipCls}">${esc(priv.label)}</span>
       </div>
       <div class="ma-detail-actions">
         <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="open-graph-ego" data-kind="raw" data-id="${esc(rawId)}" data-label="${esc((target && target.title) || rawId)}">${STATE.maViewMode === "graph" ? "设为中心" : "关系图"}</button>
         ${!STATE.maRedactPreview && rawTruncated && !rawFullTxt ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="load-raw-full" data-raw-id="${esc(rawId)}" ${STATE.maFullTextLoading[rawId] ? "disabled" : ""}>${STATE.maFullTextLoading[rawId] ? "读取中…" : "展开全文"}</button>` : ""}
-        ${rawSrc ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="jump-source" data-source="${esc(rawSrc)}" data-event-id="${esc(rawId)}">前往原始渠道 →</button>` : ""}
+        ${rawSrc ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="jump-source" data-source="${esc(rawSrc)}" data-event-id="${esc(rawId)}">打开来源 →</button>` : ""}
       </div>
     </div>
     <div class="detail-scroll ma-detail-scroll">
-      <div class="ma-detail-inner">
-        ${STATE.maProvenanceLoading && !prov ? `<div class="ma-loading-box">正在反查该原文衍生的记忆与决策…</div>` : ""}
+      <div class="ma-detail-inner ma-sheet">
+        <div class="ma-sheet-hero">
+          <h2 class="ma-sheet-title">${esc((target && target.title) || rawId)}</h2>
+          <div class="ma-sheet-meta">
+            ${rawSrc ? `<span>${esc(rawSrcLabel)}</span>` : ""}
+            ${target && target.t_start ? `<span class="mono">${esc(fmtTimeShort(target.t_start))}</span>` : ""}
+            ${parentEp ? `<span>所属情景：${esc(parentEp.title || parentEp.episode_id || parentEp.id || "")}</span>` : ""}
+          </div>
+        </div>
+        ${STATE.maProvenanceLoading && !prov ? `<div class="ma-hint-sm">正在反查该原文衍生的记忆与决策…</div>` : ""}
         ${STATE.maProvenanceError ? `<div class="ma-err-box">反查失败：${esc(STATE.maProvenanceError)}</div>` : ""}
         ${target ? `
-          <div class="ma-z0-sec-head"><div class="ma-sec-title">原始记录内容</div></div>
-          <div class="ma-card ma-card-pad ma-stack-sm">
-            ${rawWin.length > 1 ? `
-              <div class="ma-exchange">
-                ${rawWin.map((t) => {
-                  const isCited = t.role === "cited" || String(t.raw_id || "") === rawId;
-                  const roleLbl = isCited ? "当前原文" : (t.role === "prev_context" ? "上文" : "下文");
-                  return `
-                    <div class="ma-turn ${isCited ? "is-cited" : ""}">
-                      <div class="ma-turn-meta">
-                        <span class="ma-turn-role">${esc(roleLbl)}</span>
-                        ${t.actor ? `<span>· ${esc(t.actor)}</span>` : ""}
-                        ${t.t_start ? `<span class="mono">· ${esc(fmtTimeShort(t.t_start))}</span>` : ""}
+          <section class="ma-sheet-section">
+            <div class="ma-sec-title">原始记录内容</div>
+            <div class="ma-ev-quote">
+              ${rawWin.length > 1 ? `
+                <div class="ma-exchange">
+                  ${rawWin.map((t) => {
+                    const isCited = t.role === "cited" || String(t.raw_id || "") === rawId;
+                    const roleLbl = isCited ? "当前原文" : (t.role === "prev_context" ? "上文" : "下文");
+                    return `
+                      <div class="ma-turn ${isCited ? "is-cited" : ""}">
+                        <div class="ma-turn-meta">
+                          <span class="ma-turn-role">${esc(roleLbl)}</span>
+                          ${t.actor ? `<span>· ${esc(t.actor)}</span>` : ""}
+                          ${t.t_start ? `<span class="mono">· ${esc(fmtTimeShort(t.t_start))}</span>` : ""}
+                        </div>
+                        <div class="ma-turn-body">${esc(isCited && rawFullTxt ? rawFullTxt : (t.quote || ""))}</div>
                       </div>
-                      <div class="ma-turn-body">${esc(isCited && rawFullTxt ? rawFullTxt : (t.quote || ""))}</div>
-                    </div>
-                  `;
-                }).join("")}
-              </div>
-            ` : `<div class="ma-raw-excerpt">${esc(rawFullTxt || target.body_preview || target.body_text || target.snippet || target.text || "（无正文摘录）")}</div>`}
-            ${parentEp ? `<div class="ma-hint-sm">所属情景：<strong>${esc(parentEp.title || parentEp.episode_id || parentEp.id || "")}</strong></div>` : ""}
-          </div>
+                    `;
+                  }).join("")}
+                </div>
+              ` : `<div class="ma-ev-body">${esc(rawFullTxt || target.body_preview || target.body_text || target.snippet || target.text || "（无正文摘录）")}</div>`}
+            </div>
+          </section>
         ` : ""}
-        <div class="ma-z0-sec-head"><div class="ma-sec-title">由此原文衍生出的记忆与决策（${derived.length}）</div></div>
-        <div class="ma-card">
+        <section class="ma-sheet-section">
+          <div class="ma-sec-title">由此原文衍生出的记忆与决策（${derived.length}）</div>
           ${derived.length ? `
             <div class="ma-related-list ma-flat-rows">
               ${derived.map((d) => {
@@ -1335,134 +1329,128 @@ function _maRenderReverseRawDrawer(rawId) {
                 const kLbl = String((ATLAS_KIND_MAP[kName] && ATLAS_KIND_MAP[kName].label) || d.kind_label || kName);
                 return `
                   <button type="button" class="ma-related-row" data-ma-action="select-item" data-kind="${esc(dk)}" data-id="${esc(d.id || d.target_id || "")}">
-                    <span class="ma-kind-pill"><span class="ma-kind-ic">${_maKindIconSvg(kName)}</span><span>${esc(kLbl)}</span></span>
+                    <span class="ma-leaf-kind">${esc(kLbl)}</span>
                     <span class="ma-related-title">${esc(d.title || d.topic || d.id)}</span>
-                    ${d.project ? `<span class="ma-pill-neutral mono">${esc(d.project)}</span>` : ""}
+                    ${d.project ? `<span class="ma-ev-time mono">${esc(d.project)}</span>` : ""}
                     <span class="ma-chev">→</span>
                   </button>
                 `;
               }).join("")}
             </div>
-          ` : `<div class="ma-card-pad"><div class="ma-hint-sm">当前隐私视角下暂无由此原文衍生的其它记忆。</div></div>`}
-        </div>
+          ` : `<div class="ma-hint-sm">当前隐私视角下暂无由此原文衍生的其它记忆。</div>`}
+        </section>
         ${l1Links.length ? `
-          <div class="ma-z0-sec-head"><div class="ma-sec-title">相邻原始关联（L1 · ${l1Links.length}）</div></div>
-          <div class="ma-card">
+          <section class="ma-sheet-section">
+            <div class="ma-sec-title">相邻原始关联（${l1Links.length}）</div>
             <div class="ma-related-list ma-flat-rows">
               ${l1Links.map((lk) => `
                 <button type="button" class="ma-related-row" data-ma-action="inspect-raw" data-raw-id="${esc(lk.peer_raw_id || "")}">
-                  <span class="ma-pill-neutral">${esc(lk.peer_source_label || _maSourceLabel(lk.peer_source))}</span>
+                  <span class="ma-leaf-kind">${esc(lk.peer_source_label || _maSourceLabel(lk.peer_source))}</span>
                   <span class="ma-related-title">${esc(lk.peer_title || lk.peer_snippet || lk.peer_raw_id || "")}</span>
-                  <span class="ma-pill-neutral mono">${esc(lk.relation || "related")}</span>
                   <span class="ma-chev">→</span>
                 </button>
               `).join("")}
             </div>
-          </div>
+          </section>
         ` : ""}
       </div>
-    </div>
-    <div class="detail-foot">
-      <span class="mono ma-foot-id">raw · ${esc(rawId)}</span>
     </div>
   `;
 }
 
 function _maRenderProvenanceSection(cur, prov) {
   if (STATE.maProvenanceLoading && !prov) {
-    return `<div class="ma-card ma-card-pad"><div class="ma-loading-box">正在加载原文溯源与 ±1 问答上下文…</div></div>`;
+    return `<section class="ma-sheet-section" aria-label="原文溯源"><div class="ma-hint-sm">正在加载原文出处…</div></section>`;
   }
   if (STATE.maProvenanceError && !prov) {
-    return `<div class="ma-card ma-card-pad"><div class="ma-err-box">加载原文溯源失败：${esc(STATE.maProvenanceError)}</div></div>`;
+    return `<section class="ma-sheet-section" aria-label="原文溯源"><div class="ma-err-box">加载原文出处失败：${esc(STATE.maProvenanceError)}</div></section>`;
   }
   const episodes = _maNormalizeEpisodes(prov);
   const totalEv = episodes.reduce((acc, ep) => acc + ep.events.length, 0) || cur.evidence_count;
 
   return `
-    <section class="list" aria-label="原文溯源">
-      <div class="list-pad ma-stack-sm">
-        <div class="ma-sec-head">
-          <div class="ma-sec-title">原文溯源 · 按情景分组（${fmtNum(totalEv)} 条）</div>
-          ${STATE.maRedactPreview ? `<span class="chip accent">已启用脱敏预览</span>` : ""}
-        </div>
-        ${episodes.length ? `
-          <div class="ma-ep-stack">
-            ${episodes.map((ep) => {
-              const epRange = _maFmtDateRange(ep.t_start, ep.t_end);
-              return `
-                <div class="ma-ep-card">
-                  <div class="ma-ep-head">
-                    <div class="ma-ep-title-row">
-                      <span class="ma-ep-badge">${esc(ep.primary_source_label || _maSourceLabel(ep.primary_source))}</span>
-                      <strong class="ma-ep-title">${esc(ep.title)}</strong>
-                      ${ep.status_label ? `<span class="ma-pill-neutral">${esc(ep.status_label)}</span>` : (ep.status === "curated" ? `<span class="ma-pill-neutral">已沉淀情景</span>` : "")}
-                    </div>
-                    ${epRange ? `<span class="mono ma-ep-time">${esc(epRange)}</span>` : ""}
-                  </div>
-                  ${ep.summary ? `<div class="ma-ep-summary">${esc(ep.summary)}</div>` : ""}
-                  <div class="ma-ev-list">
-                    ${ep.events.map((ev) => {
-                      const hasWin = ev.exchange_window.length > 1;
-                      const winOpen = Boolean(STATE.maExpandedWindows[ev.id]);
-                      const fullTxt = STATE.maRedactPreview ? null : STATE.maFullTextCache[ev.id];
-                      const fullBusy = Boolean(STATE.maFullTextLoading[ev.id]);
-                      return `
-                        <div class="ma-ev-card">
-                          <div class="ma-ev-top">
-                            <div class="ma-ev-meta">
-                              <span class="ma-pill-neutral">${esc(ev.source_label || _maSourceLabel(ev.source))}</span>
-                              ${ev.actor ? `<span class="ma-ev-actor">${esc(ev.actor)}</span>` : ""}
-                              ${ev.shared_by_count > 0 ? `<span class="ma-meta-pill is-shared">另有 ${fmtNum(ev.shared_by_count)} 条记忆共同引用</span>` : ""}
-                              ${ev.privacy_tier === "local_only" ? `<span class="chip amber">仅本机</span>` : (ev.privacy_tier === "redacted" ? `<span class="chip accent">脱敏指针</span>` : "")}
-                              ${ev.t_start ? `<span class="mono ma-ev-time">${esc(fmtTimeShort(ev.t_start))}</span>` : ""}
-                            </div>
-                            <div class="ma-ev-acts">
-                              ${hasWin ? `
-                                <button type="button" class="ma-link-subtle" data-ma-action="toggle-window" data-raw-id="${esc(ev.id)}">
-                                  ${winOpen ? "收起 ±1 上下文 ▴" : `展开 ±1 上下文 (${ev.exchange_window.length}) ▾`}
-                                </button>
-                              ` : ""}
-                              <button type="button" class="ma-link-subtle" data-ma-action="inspect-raw" data-raw-id="${esc(ev.id)}" title="查看由这条原文衍生出的所有记忆与决策">反查衍生</button>
-                              <button type="button" class="ma-link-subtle" data-ma-action="open-graph-ego" data-kind="raw" data-id="${esc(ev.id)}" data-label="${esc(ev.title || ev.id)}" title="以该原文为中心查看溯源图">关系图</button>
-                              ${!STATE.maRedactPreview && ev.body_truncated && !fullTxt ? `
-                                <button type="button" class="ma-link-subtle" data-ma-action="load-raw-full" data-raw-id="${esc(ev.id)}" ${fullBusy ? "disabled" : ""}>${fullBusy ? "读取中…" : "展开全文"}</button>
-                              ` : ""}
-                              ${ev.source ? `<button type="button" class="ma-link-subtle" data-action="jump-source" data-source="${esc(ev.source)}" data-event-id="${esc(ev.id)}">打开来源 →</button>` : ""}
-                            </div>
-                          </div>
-                          ${ev.title && ev.title !== ev.snippet ? `<div class="ma-ev-title">${esc(ev.title)}</div>` : ""}
-                          ${winOpen && hasWin ? `
-                            <div class="ma-exchange">
-                              ${ev.exchange_window.map((t) => {
-                                const isCited = t.role === "cited" || t.id === ev.id;
-                                const roleLbl = isCited ? "命中证据" : (t.role === "prev_context" || t.role === "prev" ? "上文" : "下文");
-                                return `
-                                  <div class="ma-turn ${isCited ? "is-cited" : ""}">
-                                    <div class="ma-turn-meta">
-                                      <span class="ma-turn-role">${esc(roleLbl)}</span>
-                                      ${t.actor ? `<span>· ${esc(t.actor)}</span>` : ""}
-                                      ${t.t_start ? `<span class="mono">· ${esc(fmtTimeShort(t.t_start))}</span>` : ""}
-                                    </div>
-                                    <div class="ma-turn-body">${esc(isCited && fullTxt ? fullTxt : t.text)}</div>
-                                  </div>
-                                `;
-                              }).join("")}
-                            </div>
-                          ` : `
-                            <div class="ma-ev-body">${esc(fullTxt || ev.snippet || "（无正文摘录）")}</div>
-                          `}
-                        </div>
-                      `;
-                    }).join("")}
-                  </div>
-                </div>
-              `;
-            }).join("")}
-          </div>
-        ` : (totalEv > 0
-            ? `<div class="ma-hint-sm">已绑定 ${fmtNum(totalEv)} 条底层原文（当前隐私过滤视角下暂不可见，切换为「全部」可查看本机私密原文）。</div>`
-            : `<div class="ma-hint-sm">该条目由用户手动创建，尚未绑定底层原始记录。</div>`)}
+    <section class="ma-sheet-section" aria-label="原文溯源">
+      <div class="ma-sec-head">
+        <div class="ma-sec-title">原文出处（${fmtNum(totalEv)} 条）</div>
+        ${STATE.maRedactPreview ? `<span class="chip accent">已启用脱敏预览</span>` : ""}
       </div>
+      ${episodes.length ? `
+        <div class="ma-ep-stack">
+          ${episodes.map((ep) => {
+            const epRange = _maFmtDateRange(ep.t_start, ep.t_end);
+            const epMeta = [
+              ep.primary_source_label || _maSourceLabel(ep.primary_source),
+              epRange,
+            ].filter(Boolean).join(" · ");
+            return `
+              <div class="ma-ep-block">
+                <div class="ma-ep-head">
+                  <strong class="ma-ep-title">${esc(ep.title)}</strong>
+                  ${epMeta ? `<span class="ma-ep-time">${esc(epMeta)}</span>` : ""}
+                </div>
+                ${ep.summary ? `<div class="ma-ep-summary">${esc(ep.summary)}</div>` : ""}
+                <div class="ma-ev-list">
+                  ${ep.events.map((ev) => {
+                    const hasWin = ev.exchange_window.length > 1;
+                    const winOpen = Boolean(STATE.maExpandedWindows[ev.id]);
+                    const fullTxt = STATE.maRedactPreview ? null : STATE.maFullTextCache[ev.id];
+                    const fullBusy = Boolean(STATE.maFullTextLoading[ev.id]);
+                    const evMeta = [
+                      ev.actor,
+                      ev.t_start ? fmtTimeShort(ev.t_start) : "",
+                    ].filter(Boolean).join(" · ");
+                    return `
+                      <div class="ma-ev-quote">
+                        ${ev.title && ev.title !== ev.snippet ? `<div class="ma-ev-title">${esc(ev.title)}</div>` : ""}
+                        ${winOpen && hasWin ? `
+                          <div class="ma-exchange">
+                            ${ev.exchange_window.map((t) => {
+                              const isCited = t.role === "cited" || t.id === ev.id;
+                              const roleLbl = isCited ? "命中证据" : (t.role === "prev_context" || t.role === "prev" ? "上文" : "下文");
+                              return `
+                                <div class="ma-turn ${isCited ? "is-cited" : ""}">
+                                  <div class="ma-turn-meta">
+                                    <span class="ma-turn-role">${esc(roleLbl)}</span>
+                                    ${t.actor ? `<span>· ${esc(t.actor)}</span>` : ""}
+                                    ${t.t_start ? `<span class="mono">· ${esc(fmtTimeShort(t.t_start))}</span>` : ""}
+                                  </div>
+                                  <div class="ma-turn-body">${esc(isCited && fullTxt ? fullTxt : t.text)}</div>
+                                </div>
+                              `;
+                            }).join("")}
+                          </div>
+                        ` : `
+                          <div class="ma-ev-body">${esc(fullTxt || ev.snippet || "（无正文摘录）")}</div>
+                        `}
+                        <div class="ma-ev-foot">
+                          <div class="ma-ev-meta">
+                            ${evMeta ? `<span class="ma-ev-time">${esc(evMeta)}</span>` : ""}
+                            ${ev.privacy_tier === "local_only" ? `<span class="ma-ev-priv-amber">仅本机</span>` : (ev.privacy_tier === "redacted" ? `<span class="ma-ev-time">脱敏指针</span>` : "")}
+                          </div>
+                          <div class="ma-ev-acts">
+                            ${hasWin ? `
+                              <button type="button" class="ma-link-subtle" data-ma-action="toggle-window" data-raw-id="${esc(ev.id)}">
+                                ${winOpen ? "收起上下文 ▴" : "展开上下文 ▾"}
+                              </button>
+                            ` : ""}
+                            <button type="button" class="ma-link-subtle" data-ma-action="inspect-raw" data-raw-id="${esc(ev.id)}" title="查看由这条原文衍生出的所有记忆与决策">${ev.shared_by_count > 0 ? `查看关联 (${fmtNum(ev.shared_by_count)})` : "反查衍生"}</button>
+                            ${!STATE.maRedactPreview && ev.body_truncated && !fullTxt ? `
+                              <button type="button" class="ma-link-subtle" data-ma-action="load-raw-full" data-raw-id="${esc(ev.id)}" ${fullBusy ? "disabled" : ""}>${fullBusy ? "读取中…" : "展开全文"}</button>
+                            ` : ""}
+                            ${ev.source ? `<button type="button" class="ma-link-subtle" data-action="jump-source" data-source="${esc(ev.source)}" data-event-id="${esc(ev.id)}">打开来源 →</button>` : ""}
+                          </div>
+                        </div>
+                      </div>
+                    `;
+                  }).join("")}
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      ` : (totalEv > 0
+          ? `<div class="ma-hint-sm">已绑定 ${fmtNum(totalEv)} 条底层原文（当前可见范围下暂不可见，切换为「全部」可查看本机私密原文）。</div>`
+          : `<div class="ma-hint-sm">该条目由你手动记录，暂无关联原始对话或文档。</div>`)}
     </section>
   `;
 }
@@ -1472,30 +1460,28 @@ function _maRenderSupersessionSection(cur, prov) {
   const chain = _maNormalizeSupersessionChain(prov, cur.id);
   if (chain.length <= 1 && !cur.superseded_by) return "";
   return `
-    <section class="ma-z0-section" aria-label="决策演进链">
-      <div class="ma-z0-sec-head"><div class="ma-sec-title">决策演进链（${chain.length || 2} 个版本）</div></div>
-      <div class="ma-card">
-        <div class="ma-chain ma-flat-rows">
-          ${chain.map((step, idx) => `
-            <button
-              type="button"
-              class="ma-chain-step ${step.is_current ? "on" : ""}"
-              data-ma-action="select-item"
-              data-kind="decision"
-              data-id="${esc(step.id)}"
-            >
-              <span class="ma-chain-idx">${idx + 1}</span>
-              <span class="ma-chain-body">
-                <span class="ma-chain-top">
-                  <strong>${esc(step.title)}</strong>
-                  <span class="ma-pill-neutral">${step.is_current ? "当前查看" : (step.status === "active" ? "生效中" : (step.status === "superseded" ? "已被取代" : esc(step.status)))}</span>
-                  ${step.valid_at ? `<span class="mono ma-ev-time">${esc(fmtTimeShort(step.valid_at))}</span>` : ""}
-                </span>
-                ${step.body ? `<span class="ma-chain-excerpt">${esc(step.body.slice(0, 140))}</span>` : ""}
+    <section class="ma-sheet-section" aria-label="决策演进链">
+      <div class="ma-sec-title">决策演进链（${chain.length || 2} 个版本）</div>
+      <div class="ma-chain ma-flat-rows">
+        ${chain.map((step, idx) => `
+          <button
+            type="button"
+            class="ma-chain-step ${step.is_current ? "on" : ""}"
+            data-ma-action="select-item"
+            data-kind="decision"
+            data-id="${esc(step.id)}"
+          >
+            <span class="ma-chain-idx">${idx + 1}</span>
+            <span class="ma-chain-body">
+              <span class="ma-chain-top">
+                <strong>${esc(step.title)}</strong>
+                <span class="ma-leaf-kind">${step.is_current ? "当前查看" : (step.status === "active" ? "生效中" : (step.status === "superseded" ? "已被取代" : esc(step.status)))}</span>
+                ${step.valid_at ? `<span class="mono ma-ev-time">${esc(fmtTimeShort(step.valid_at))}</span>` : ""}
               </span>
-            </button>
-          `).join("")}
-        </div>
+              ${step.body ? `<span class="ma-chain-excerpt">${esc(step.body.slice(0, 140))}</span>` : ""}
+            </span>
+          </button>
+        `).join("")}
       </div>
     </section>
   `;
@@ -1505,35 +1491,28 @@ function _maRenderSharedArtifactsSection(prov) {
   const shared = _maNormalizeSharedArtifacts(prov);
   if (!shared.length) return "";
   return `
-    <section class="ma-z0-section" aria-label="共享原文的关联记忆">
-      <div class="ma-z0-sec-head"><div class="ma-sec-title">共享原文的关联记忆（${shared.length}）</div></div>
-      <div class="ma-card">
-        <div class="ma-related-list ma-flat-rows">
-          ${shared.map((it) => {
-            const priv = _maPrivacyMeta(it.privacy_tier);
-            const reasonTxt = it.shared_raw_count > 0
-              ? `共享 ${it.shared_raw_count} 条原文`
-              : (it.shared_episode_count > 0 ? `同属 ${it.shared_episode_count} 个情景` : (it.reason || "同源关联"));
-            return `
-              <button
-                type="button"
-                class="ma-related-row"
-                data-ma-action="select-item"
-                data-kind="${esc(it.artifact_type)}"
-                data-id="${esc(it.id)}"
-              >
-                <span class="ma-kind-pill">
-                  <span class="ma-kind-ic" aria-hidden="true">${_maKindIconSvg(it.kind)}</span>
-                  <span>${esc(it.kind_label)}</span>
-                </span>
-                <span class="ma-related-title">${esc(it.title)}</span>
-                <span class="ma-pill-neutral">${esc(reasonTxt)}</span>
-                <span class="dot ${priv.dotCls}" title="${esc(priv.label)}"></span>
-                <span class="ma-chev">→</span>
-              </button>
-            `;
-          }).join("")}
-        </div>
+    <section class="ma-sheet-section" aria-label="共享同一原文的记忆">
+      <div class="ma-sec-title">共享同一原文的记忆（${shared.length}）</div>
+      <div class="ma-related-list ma-flat-rows">
+        ${shared.map((it) => {
+          const reasonTxt = it.shared_raw_count > 0
+            ? `共享 ${it.shared_raw_count} 条原文`
+            : (it.shared_episode_count > 0 ? `同属 ${it.shared_episode_count} 个情景` : (it.reason || "同源关联"));
+          return `
+            <button
+              type="button"
+              class="ma-related-row"
+              data-ma-action="select-item"
+              data-kind="${esc(it.artifact_type)}"
+              data-id="${esc(it.id)}"
+            >
+              <span class="ma-leaf-kind">${esc(it.kind_label)}</span>
+              <span class="ma-related-title">${esc(it.title)}</span>
+              <span class="ma-ev-time">${esc(reasonTxt)}</span>
+              <span class="ma-chev">→</span>
+            </button>
+          `;
+        }).join("")}
       </div>
     </section>
   `;
@@ -1547,33 +1526,20 @@ function _maRenderArtifactDrawer(cur) {
   const cacheKey = _maProvCacheKey(cur.artifact_type, cur.id);
   const prov = STATE.maProvenanceCache[cacheKey] || null;
   const canBack = STATE.maHistory.length > 0;
+  const moreOpen = Boolean(STATE.maMoreMenuOpen);
 
   return `
-    <div class="detail-head">
-      <div class="ma-detail-head-main">
-        <div class="ma-detail-title-row">
-          ${canBack ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="nav-back" title="返回上一查看项">←</button>` : ""}
-          <span class="ma-kind-pill">
-            <span class="ma-kind-ic" aria-hidden="true">${_maKindIconSvg(cur.kind)}</span>
-            <span>${esc(cur.kind_label)}</span>
-          </span>
-          <span class="ma-detail-title">${esc(cur.title)}</span>
-          ${isVerified ? `<span class="chip ok">✓ 本人核验</span>` : ""}
-          ${cur.procedural ? `<span class="chip accent">常驻记忆</span>` : ""}
-          ${cur.needs_review ? `<span class="chip amber">⚠ 待复核</span>` : ""}
-          ${cur.status === "superseded" ? `<span class="ma-pill-neutral">已被新版取代</span>` : ""}
-        </div>
-        <div class="ma-detail-sub">
-          <span>${esc(_maScopeLabel(cur))}</span>
-          <span>·</span>
-          <span>${cur.inactive ? (cur.dismiss_reason || (cur.status === "superseded" ? "已取代" : "已停用")) : "生效中"}</span>
-          ${cur.usage_count > 0 ? `<span>·</span><span>Agent 调用 ${fmtNum(cur.usage_count)} 次</span>` : ""}
-          ${cur.updated_at ? `<span>·</span><span class="mono">${esc(fmtTimeShort(cur.updated_at))}</span>` : ""}
-        </div>
+    <div class="detail-head ma-sheet-head">
+      <div class="ma-sheet-bar-left">
+        ${canBack ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="nav-back" title="返回上一查看项">← 返回</button>` : ""}
+        <span class="ma-sheet-kind">${esc(cur.kind_label)}</span>
+        ${isVerified ? `<span class="chip ok">✓ 已核验</span>` : ""}
+        ${cur.procedural ? `<span class="chip accent">常驻记忆</span>` : ""}
+        ${cur.needs_review ? `<span class="chip amber">⚠ 待复核</span>` : ""}
+        ${cur.status === "superseded" ? `<span class="ma-leaf-kind">已被新版取代</span>` : ""}
       </div>
       <div class="ma-detail-actions">
         <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="open-graph-ego" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" data-label="${esc(cur.title)}">${STATE.maViewMode === "graph" ? "设为中心" : "关系图"}</button>
-        ${!isVerified && !cur.inactive ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="verify-accurate" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">✓ 确认准确</button>` : ""}
         <button type="button" class="md-btn ${isEditing ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ma-action="toggle-edit" data-id="${esc(cur.id)}">${isEditing ? "取消编辑" : "编辑"}</button>
         <label class="md-switch-wrap ma-priv-switch-wrap">
           <span class="ma-priv-switch-lbl">${esc(priv.label)}</span>
@@ -1589,16 +1555,36 @@ function _maRenderArtifactDrawer(cur) {
             data-tier="${esc(cur.privacy_tier)}"
           ></button>
         </label>
-        ${cur.inactive
-          ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact ma-act-danger" data-ma-action="restore-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">恢复</button>`
-          : `<button type="button" class="md-btn md-btn--danger md-btn--compact ma-act-danger" data-ma-action="archive-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">归档</button>`}
+        <div class="pop-wrap">
+          <button
+            type="button"
+            class="md-icon-btn ma-more-btn"
+            data-ma-action="toggle-more-menu"
+            aria-haspopup="menu"
+            aria-expanded="${moreOpen ? "true" : "false"}"
+            aria-label="更多操作"
+            title="更多操作"
+          >⋯</button>
+          ${moreOpen ? `
+            <div class="pop-menu ma-more-pop" role="menu">
+              ${!isVerified && !cur.inactive ? `<button type="button" class="pop-item" role="menuitem" data-ma-action="verify-accurate" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">✓ 确认准确</button>` : ""}
+              <button type="button" class="pop-item" role="menuitem" data-ma-action="copy-artifact" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">复制给 Agent</button>
+              <div class="pop-sep"></div>
+              <div class="ma-pop-danger-wrap">
+                ${cur.inactive
+                  ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact ma-pop-full-btn" data-ma-action="restore-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">恢复生效</button>`
+                  : `<button type="button" class="md-btn md-btn--danger md-btn--compact ma-pop-full-btn" data-ma-action="archive-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">归档</button>`}
+              </div>
+            </div>
+          ` : ""}
+        </div>
       </div>
     </div>
 
     <div class="detail-scroll ma-detail-scroll">
-      <div class="ma-detail-inner">
+      <div class="ma-detail-inner ma-sheet">
         ${isEditing ? `
-          <div class="ma-card ma-card-pad ma-stack">
+          <div class="ma-edit-panel ma-stack">
             <div class="ma-sec-title">编辑这条${cur.artifact_type === "decision" ? "决策（保存将自动生成新版本并保留取代链）" : "记忆"}</div>
             <div class="edit-grid">
               <div class="edit-field full"><label for="ma_ed_title">标题</label><input id="ma_ed_title" type="text" value="${esc(cur.title)}" /></div>
@@ -1617,14 +1603,16 @@ function _maRenderArtifactDrawer(cur) {
             </div>
           </div>
         ` : `
-          <article class="ma-card ma-summary-card">
-            ${cur.tags.length || cur.evidence_sources.length ? `
-              <div class="ma-tags-bar">
-                ${cur.evidence_sources.map((src) => `<button type="button" class="ma-pill-neutral ma-clickable" data-action="jump-source" data-source="${esc(src)}" title="前往该原始数据源">来源：${esc(_maSourceLabel(src))} ↗</button>`).join("")}
-                ${cur.tags.map((t) => `<span class="ma-pill-neutral">#${esc(t)}</span>`).join("")}
-              </div>
-            ` : ""}
-            <div class="md-prose">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(cur.body || "（暂无详细正文）") : esc(cur.body || "（暂无详细正文）")}</div>
+          <article class="ma-sheet-hero">
+            <h2 class="ma-sheet-title">${esc(cur.title)}</h2>
+            <div class="ma-sheet-meta">
+              <span>${esc(_maScopeLabel(cur))}</span>
+              ${cur.inactive ? `<span>· ${esc(cur.dismiss_reason || (cur.status === "superseded" ? "已取代" : "已停用"))}</span>` : ""}
+              ${cur.updated_at ? `<span>· ${esc(fmtTimeShort(cur.updated_at))}</span>` : ""}
+              ${cur.evidence_sources.map((src) => `<span>·</span><button type="button" class="ma-link-subtle" data-action="jump-source" data-source="${esc(src)}" title="前往该原始数据源">${esc(_maSourceLabel(src))} ↗</button>`).join("")}
+              ${cur.tags.map((t) => `<span class="ma-sheet-tag">#${esc(t)}</span>`).join("")}
+            </div>
+            <div class="ma-sheet-body md-prose">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(cur.body || "（暂无详细正文）") : esc(cur.body || "（暂无详细正文）")}</div>
           </article>
         `}
 
@@ -1632,12 +1620,12 @@ function _maRenderArtifactDrawer(cur) {
         ${_maRenderProvenanceSection(cur, prov)}
         ${_maRenderSharedArtifactsSection(prov)}
 
-        <details class="ma-card ma-fb-details">
-          <summary class="ma-fb-summary">
+        <details class="ma-sheet-section ma-sheet-details">
+          <summary class="ma-sheet-details-sum">
             <span>批注与纠偏</span>
             <span class="ma-chev">展开 ▾</span>
           </summary>
-          <div class="ma-fb-body">
+          <div class="ma-sheet-details-body">
             <input id="ma_fb_note" type="text" class="ma-fb-input" placeholder="写下纠偏说明（如：已经过时、表述越权、应限定项目范围…）" />
             <div class="ma-fb-acts">
               <div class="ma-fb-btns">
@@ -1649,11 +1637,6 @@ function _maRenderArtifactDrawer(cur) {
           </div>
         </details>
       </div>
-    </div>
-
-    <div class="detail-foot">
-      <span class="mono ma-foot-id">${esc(cur.artifact_type)} · ${esc(cur.id)}</span>
-      <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="copy-artifact" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">复制给 Agent</button>
     </div>
   `;
 }
@@ -1704,62 +1687,54 @@ function _maRenderEpisodeDrawer(epNode) {
   const rangeTxt = _maFmtDateRange(meta.t_start, meta.t_end);
 
   return `
-    <div class="detail-head">
-      <div class="ma-detail-head-main">
-        <div class="ma-detail-title-row">
-          <span class="ma-kind-pill">${isSourceCluster ? "来源聚类" : "情景节点"}</span>
-          <span class="ma-detail-title">${esc(epNode.label || epNode.id)}</span>
-        </div>
-        <div class="ma-detail-sub">
-          ${epNode.project ? `<span class="mono">${esc(epNode.project)}</span><span>·</span>` : ""}
-          <span class="chip ${priv.chipCls}">${esc(priv.label)}</span>
-          ${rangeTxt ? `<span>·</span><span class="mono">${esc(rangeTxt)}</span>` : ""}
-        </div>
+    <div class="detail-head ma-sheet-head">
+      <div class="ma-sheet-bar-left">
+        <span class="ma-sheet-kind">${isSourceCluster ? "来源聚类" : "情景节点"}</span>
+        <span class="chip ${priv.chipCls}">${esc(priv.label)}</span>
       </div>
       <div class="ma-detail-actions">
         ${isSourceCluster ? "" : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="open-graph-ego" data-kind="episode" data-id="${esc(epNode.id)}" data-label="${esc(epNode.label || epNode.id)}">设为中心</button>`}
       </div>
     </div>
     <div class="detail-scroll ma-detail-scroll">
-      <div class="ma-detail-inner">
-        ${meta.summary || epNode.sublabel ? `
-          <div class="ma-z0-sec-head"><div class="ma-sec-title">情景摘要</div></div>
-          <div class="ma-card ma-card-pad">
-            <div class="ma-raw-excerpt">${esc(meta.summary || epNode.sublabel || "")}</div>
+      <div class="ma-detail-inner ma-sheet">
+        <div class="ma-sheet-hero">
+          <h2 class="ma-sheet-title">${esc(epNode.label || epNode.id)}</h2>
+          <div class="ma-sheet-meta">
+            ${epNode.project ? `<span class="mono">${esc(epNode.project)}</span>` : ""}
+            ${rangeTxt ? `<span class="mono">${esc(rangeTxt)}</span>` : ""}
           </div>
-        ` : ""}
-        <div class="ma-z0-sec-head"><div class="ma-sec-title">该情景衍生的记忆与决策（${artPeers.length}）</div></div>
-        <div class="ma-card">
+          ${meta.summary || epNode.sublabel ? `<div class="ma-sheet-body">${esc(meta.summary || epNode.sublabel || "")}</div>` : ""}
+        </div>
+        <section class="ma-sheet-section">
+          <div class="ma-sec-title">该情景衍生的记忆与决策（${artPeers.length}）</div>
           ${artPeers.length ? `
             <div class="ma-related-list ma-flat-rows">
               ${artPeers.map((a) => `
                 <button type="button" class="ma-related-row" data-ma-action="select-item" data-kind="${esc(a.node_kind === "decision" ? "decision" : "memory")}" data-id="${esc(a.id)}">
-                  <span class="ma-kind-pill"><span class="ma-kind-ic">${_maKindIconSvg(a.kind || a.node_kind)}</span><span>${esc((ATLAS_KIND_MAP[a.kind] && ATLAS_KIND_MAP[a.kind].label) || (a.node_kind === "decision" ? "决策" : "记忆"))}</span></span>
+                  <span class="ma-leaf-kind">${esc((ATLAS_KIND_MAP[a.kind] && ATLAS_KIND_MAP[a.kind].label) || (a.node_kind === "decision" ? "决策" : "记忆"))}</span>
                   <span class="ma-related-title">${esc(a.label)}</span>
                   <span class="ma-chev">→</span>
                 </button>
               `).join("")}
             </div>
-          ` : `<div class="ma-card-pad"><div class="ma-hint-sm">当前图视图下暂无关联记忆。</div></div>`}
-        </div>
-        <div class="ma-z0-sec-head"><div class="ma-sec-title">关联原始记录（${rawPeers.length}）</div></div>
-        <div class="ma-card">
+          ` : `<div class="ma-hint-sm">当前图视图下暂无关联记忆。</div>`}
+        </section>
+        <section class="ma-sheet-section">
+          <div class="ma-sec-title">关联原始记录（${rawPeers.length}）</div>
           ${rawPeers.length ? `
             <div class="ma-related-list ma-flat-rows">
               ${rawPeers.map((r) => `
                 <button type="button" class="ma-related-row" data-ma-action="inspect-raw" data-raw-id="${esc(r.id)}">
-                  <span class="ma-pill-neutral">${esc((r.meta && r.meta.source_label) || _maSourceLabel(r.kind))}</span>
+                  <span class="ma-leaf-kind">${esc((r.meta && r.meta.source_label) || _maSourceLabel(r.kind))}</span>
                   <span class="ma-related-title">${esc(r.label)}</span>
                   <span class="ma-chev">→</span>
                 </button>
               `).join("")}
             </div>
-          ` : `<div class="ma-card-pad"><div class="ma-hint-sm">当前图视图下暂无原始记录节点。</div></div>`}
-        </div>
+          ` : `<div class="ma-hint-sm">当前图视图下暂无原始记录节点。</div>`}
+        </section>
       </div>
-    </div>
-    <div class="detail-foot">
-      <span class="mono ma-foot-id">episode · ${esc(epNode.id)}</span>
     </div>
   `;
 }
@@ -1974,14 +1949,33 @@ function renderMemory() {
     `;
   }
 
+  const activeTotal = memCnt + decCnt;
+  const activeFilterTags = [];
+  if (STATE.maKind && STATE.maKind !== "all") {
+    const km = ATLAS_KIND_MAP[STATE.maKind];
+    activeFilterTags.push({ key: "kind", label: (km && km.label) || STATE.maKind });
+  }
+  if (STATE.maPrivacy === "agent") {
+    activeFilterTags.push({ key: "privacy", label: "Agent 可见" });
+  } else if (STATE.maPrivacy === "local_only") {
+    activeFilterTags.push({ key: "privacy", label: "仅本机" });
+  }
+  if (STATE.maRedactPreview) {
+    activeFilterTags.push({ key: "redact", label: "Agent 脱敏视角" });
+  }
+  if (STATE.maIncludeInactive) {
+    activeFilterTags.push({ key: "inactive", label: "含已停用/已取代" });
+  }
+  const activeFilterCount = activeFilterTags.length;
+  const filterOpen = Boolean(STATE.maFilterPopoverOpen);
+
   const html = `
     <div class="ma-shell">
       <header class="ma-topbar">
         <div class="ma-topbar-row">
           <div class="ma-title-group">
             <h1 class="ma-page-title">记忆全景</h1>
-            <span class="ma-pill-neutral">${fmtNum(memCnt)} 条记忆 · ${fmtNum(decCnt)} 条决策</span>
-            ${STATE.maRedactPreview ? `<span class="chip accent">Agent 脱敏视角</span>` : ""}
+            <span class="ma-title-count">· ${fmtNum(activeTotal)} 条生效</span>
           </div>
           <div class="ma-topbar-right">
             <div class="md-seg" role="tablist" aria-label="视图模式">
@@ -1993,6 +1987,8 @@ function renderMemory() {
         </div>
 
         <div class="ma-toolbar-row">
+          <input id="maSearchInput" class="ma-search-input" type="search" value="${esc(STATE.maQuery || "")}" placeholder="搜索记忆、项目或标签…" aria-label="搜索记忆" />
+
           ${STATE.maViewMode !== "graph" ? `
             <div class="md-seg" aria-label="分组维度">
               <button type="button" class="md-seg-btn ${STATE.maGroupBy === "project" ? "on" : ""}" data-ma-action="set-groupby" data-value="project">按项目</button>
@@ -2001,42 +1997,74 @@ function renderMemory() {
             </div>
           ` : ""}
 
-          <div class="md-seg" aria-label="隐私边界">
-            <button type="button" class="md-seg-btn ${STATE.maPrivacy === "all" ? "on" : ""}" data-ma-action="set-privacy" data-value="all">全部 ${cntAgent + cntLocal}</button>
-            <button type="button" class="md-seg-btn ${STATE.maPrivacy === "agent" ? "on" : ""}" data-ma-action="set-privacy" data-value="agent">Agent 可见 ${cntAgent}</button>
-            <button type="button" class="md-seg-btn ${STATE.maPrivacy === "local_only" ? "on" : ""}" data-ma-action="set-privacy" data-value="local_only">仅本机 ${cntLocal}</button>
-          </div>
+          ${activeFilterCount ? `
+            <div class="ma-active-filters" aria-label="已启用筛选">
+              ${activeFilterTags.map((ft) => `
+                <button type="button" class="ma-active-chip" data-ma-action="clear-filter" data-filter="${esc(ft.key)}" title="移除该筛选">
+                  <span>${esc(ft.label)}</span>
+                  <span aria-hidden="true">×</span>
+                </button>
+              `).join("")}
+            </div>
+          ` : ""}
 
-          <label class="md-switch-wrap ma-redact-switch">
-            <span>Agent 脱敏视角</span>
-            <button type="button" class="md-switch ${STATE.maRedactPreview ? "on" : ""}" role="switch" aria-checked="${STATE.maRedactPreview ? "true" : "false"}" aria-label="Agent 脱敏视角" data-ma-action="toggle-redact"></button>
-          </label>
-
-          <input id="maSearchInput" class="ma-search-input" type="search" value="${esc(STATE.maQuery || "")}" placeholder="搜索标题、正文、项目或标签…" aria-label="搜索记忆" />
-
-          <div class="ma-toolbar-utils">
-            <button type="button" class="md-chip ${STATE.maIncludeInactive ? "on" : ""}" data-ma-action="toggle-inactive" aria-pressed="${STATE.maIncludeInactive ? "true" : "false"}">
-              ${STATE.maIncludeInactive ? "✓ 含已停用/已取代" : "含已停用/已取代"}
-            </button>
-            ${STATE.maViewMode !== "graph" ? `
-              <button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="expand-all">展开全部</button>
-              <button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="collapse-all">全部折叠</button>
+          <div class="pop-wrap ma-filter-wrap">
+            <button
+              type="button"
+              class="md-btn ${activeFilterCount || filterOpen ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact ma-filter-btn"
+              data-ma-action="toggle-filter-popover"
+              aria-haspopup="dialog"
+              aria-expanded="${filterOpen ? "true" : "false"}"
+            >筛选${activeFilterCount ? ` · ${activeFilterCount}` : ""} ▾</button>
+            ${filterOpen ? `
+              <div class="pop-menu ma-filter-pop" role="dialog" aria-label="筛选与显示选项">
+                ${activeKinds.length ? `
+                  <div class="ma-pop-sec">
+                    <div class="ma-pop-lbl">类型</div>
+                    <div class="md-chip-row">
+                      <button type="button" class="md-chip ma-filter-pill ${STATE.maKind === "all" ? "on" : ""}" data-ma-action="set-kind" data-value="all">全部类型</button>
+                      ${activeKinds.map((t) => `
+                        <button type="button" class="md-chip ma-filter-pill ${STATE.maKind === t.key ? "on" : ""}" data-ma-action="set-kind" data-value="${esc(t.key)}">
+                          <span>${esc(t.label)}</span>
+                          <span class="ma-filter-cnt">${byKind[t.key] || 0}</span>
+                        </button>
+                      `).join("")}
+                    </div>
+                  </div>
+                ` : ""}
+                <div class="ma-pop-sec">
+                  <div class="ma-pop-lbl">可见范围</div>
+                  <div class="md-seg ma-pop-seg" aria-label="隐私边界">
+                    <button type="button" class="md-seg-btn ${STATE.maPrivacy === "all" ? "on" : ""}" data-ma-action="set-privacy" data-value="all">全部 ${cntAgent + cntLocal}</button>
+                    <button type="button" class="md-seg-btn ${STATE.maPrivacy === "agent" ? "on" : ""}" data-ma-action="set-privacy" data-value="agent">Agent 可见 ${cntAgent}</button>
+                    <button type="button" class="md-seg-btn ${STATE.maPrivacy === "local_only" ? "on" : ""}" data-ma-action="set-privacy" data-value="local_only">仅本机 ${cntLocal}</button>
+                  </div>
+                </div>
+                <div class="ma-pop-sec">
+                  <div class="ma-pop-lbl">视角与状态</div>
+                  <div class="ma-pop-row">
+                    <span>Agent 脱敏视角</span>
+                    <button type="button" class="md-switch ${STATE.maRedactPreview ? "on" : ""}" role="switch" aria-checked="${STATE.maRedactPreview ? "true" : "false"}" aria-label="Agent 脱敏视角" data-ma-action="toggle-redact"></button>
+                  </div>
+                  <div class="ma-pop-row">
+                    <button type="button" class="md-chip ${STATE.maIncludeInactive ? "on" : ""}" data-ma-action="toggle-inactive" aria-pressed="${STATE.maIncludeInactive ? "true" : "false"}">
+                      ${STATE.maIncludeInactive ? "✓ 含已停用/已取代" : "含已停用/已取代"}
+                    </button>
+                  </div>
+                </div>
+                <div class="ma-pop-foot">
+                  <div class="ma-pop-foot-left">
+                    ${STATE.maViewMode !== "graph" ? `
+                      <button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="expand-all">展开全部</button>
+                      <button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="collapse-all">全部折叠</button>
+                    ` : ""}
+                  </div>
+                  ${activeFilterCount ? `<button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="reset-filters">重置筛选</button>` : ""}
+                </div>
+              </div>
             ` : ""}
           </div>
         </div>
-
-        ${activeKinds.length ? `
-          <div class="ma-kind-strip" aria-label="按类型筛选">
-            <button type="button" class="md-chip ma-filter-pill ${STATE.maKind === "all" ? "on" : ""}" data-ma-action="set-kind" data-value="all">全部类型</button>
-            ${activeKinds.map((t) => `
-              <button type="button" class="md-chip ma-filter-pill ${STATE.maKind === t.key ? "on" : ""}" data-ma-action="set-kind" data-value="${esc(t.key)}">
-                <span class="ma-kind-ic" aria-hidden="true">${_maKindIconSvg(t.key)}</span>
-                <span>${esc(t.label)}</span>
-                <span class="ma-filter-cnt">${byKind[t.key] || 0}</span>
-              </button>
-            `).join("")}
-          </div>
-        ` : ""}
       </header>
 
       ${STATE.maViewMode === "graph" ? "" : _maRenderUserProfileStrip(atlas.user_profile)}
@@ -2084,8 +2112,11 @@ function _maCaptureComposeDraft() {
 
 function _maSelectItem(kind, id, opts) {
   if (!id) return;
-  const pushHist = !(opts && opts.skipHistory);
-  if (pushHist) {
+  const fromTree = Boolean(opts && opts.fromTree);
+  const pushHist = !(opts && opts.skipHistory) && !fromTree;
+  if (fromTree) {
+    STATE.maHistory = [];
+  } else if (pushHist) {
     if (STATE.maReverseRawId) {
       STATE.maHistory.push({ kind: "raw", id: STATE.maReverseRawId });
     } else if (STATE.maSelectedKey) {
@@ -2100,6 +2131,7 @@ function _maSelectItem(kind, id, opts) {
   STATE.maSelectedEpisodeNode = null;
   STATE.maShowCompose = false;
   STATE.maEditingId = null;
+  STATE.maMoreMenuOpen = false;
   STATE.maSelectedKey = `${kind}:${id}`;
   STATE.memSelectedId = id;
   STATE.maExplicitSelection = true;
@@ -2316,16 +2348,67 @@ function _maBindEvents(host) {
 
   host.addEventListener("click", (ev) => {
     const btn = ev.target && ev.target.closest ? ev.target.closest("[data-ma-action]") : null;
-    if (!btn) return;
+    if (!btn) {
+      if ((STATE.maFilterPopoverOpen || STATE.maMoreMenuOpen) && !(ev.target && ev.target.closest && ev.target.closest(".pop-wrap"))) {
+        STATE.maFilterPopoverOpen = false;
+        STATE.maMoreMenuOpen = false;
+        renderMemory();
+      }
+      return;
+    }
     const act = btn.dataset.maAction || "";
 
     if (act === "toggle-profile") {
-      STATE.maProfileCollapsed = !STATE.maProfileCollapsed;
+      STATE.maProfileOpen = !STATE.maProfileOpen;
+      STATE.maProfileCollapsed = !STATE.maProfileOpen;
       renderMemory();
+    } else if (act === "toggle-filter-popover") {
+      STATE.maFilterPopoverOpen = !STATE.maFilterPopoverOpen;
+      STATE.maMoreMenuOpen = false;
+      renderMemory();
+    } else if (act === "toggle-more-menu") {
+      STATE.maMoreMenuOpen = !STATE.maMoreMenuOpen;
+      STATE.maFilterPopoverOpen = false;
+      renderMemory();
+    } else if (act === "clear-filter") {
+      const fk = btn.dataset.filter || "";
+      if (fk === "kind") {
+        STATE.maKind = "all";
+        STATE.maGroupVisibleLimits = {};
+        renderMemory();
+        if (STATE.maViewMode === "graph") loadMemoryGraph();
+      } else if (fk === "privacy") {
+        STATE.maPrivacy = "all";
+        STATE.maProvenanceCache = {};
+        STATE.maGraphData = null;
+        loadMemoryLibrary({ silent: true });
+      } else if (fk === "redact") {
+        STATE.maRedactPreview = false;
+        STATE.maProvenanceCache = {};
+        STATE.maFullTextCache = {};
+        STATE.maGraphData = null;
+        loadMemoryLibrary({ silent: true });
+      } else if (fk === "inactive") {
+        STATE.maIncludeInactive = false;
+        STATE.maProvenanceCache = {};
+        loadMemoryLibrary({ silent: true });
+      }
+    } else if (act === "reset-filters") {
+      STATE.maKind = "all";
+      STATE.maPrivacy = "all";
+      STATE.maRedactPreview = false;
+      STATE.maIncludeInactive = false;
+      STATE.maFilterPopoverOpen = false;
+      STATE.maProvenanceCache = {};
+      STATE.maFullTextCache = {};
+      STATE.maGraphData = null;
+      loadMemoryLibrary({ silent: true });
     } else if (act === "set-view-mode") {
       const nextMode = btn.dataset.value === "graph" ? "graph" : "tree";
       if (STATE.maViewMode !== nextMode) {
         STATE.maViewMode = nextMode;
+        STATE.maFilterPopoverOpen = false;
+        STATE.maMoreMenuOpen = false;
         if (nextMode === "tree") {
           STATE.maSelectedEpisodeNode = null;
         }
@@ -2337,6 +2420,8 @@ function _maBindEvents(host) {
       }
     } else if (act === "open-graph-ego") {
       ev.stopPropagation();
+      STATE.maFilterPopoverOpen = false;
+      STATE.maMoreMenuOpen = false;
       _maOpenGraphEgo(btn.dataset.id || "", btn.dataset.kind || "", btn.dataset.label || "");
     } else if (act === "graph-flow") {
       STATE.maViewMode = "graph";
@@ -2464,7 +2549,7 @@ function _maBindEvents(host) {
         renderMemory();
       }
     } else if (act === "select-item") {
-      _maSelectItem(btn.dataset.kind || "memory", btn.dataset.id || "");
+      _maSelectItem(btn.dataset.kind || "memory", btn.dataset.id || "", { fromTree: btn.dataset.fromTree === "1" });
     } else if (act === "inspect-raw") {
       const rid = btn.dataset.rawId || "";
       if (rid) {
@@ -2525,6 +2610,7 @@ function _maBindEvents(host) {
       _maCreateStudioItem();
     } else if (act === "toggle-edit") {
       const id = btn.dataset.id || "";
+      STATE.maMoreMenuOpen = false;
       STATE.maEditingId = STATE.maEditingId === id ? null : id;
       renderMemory();
     } else if (act === "cancel-edit") {
@@ -2535,15 +2621,20 @@ function _maBindEvents(host) {
     } else if (act === "toggle-privacy") {
       _maTogglePrivacy(btn.dataset.id || "", btn.dataset.kind || "memory", btn.dataset.tier || "local_only");
     } else if (act === "verify-accurate") {
+      STATE.maMoreMenuOpen = false;
       _maSubmitFeedback(btn.dataset.id || "", btn.dataset.kind || "memory", "accurate", "");
     } else if (act === "archive-item") {
+      STATE.maMoreMenuOpen = false;
       _maSubmitFeedback(btn.dataset.id || "", btn.dataset.kind || "memory", "noise", "");
     } else if (act === "restore-item") {
+      STATE.maMoreMenuOpen = false;
       _maRestoreItem(btn.dataset.id || "", btn.dataset.kind || "memory");
     } else if (act === "feedback-submit") {
       const note = (document.getElementById("ma_fb_note")?.value || "").trim();
       _maSubmitFeedback(btn.dataset.id || "", btn.dataset.kind || "memory", btn.dataset.verdict || "annotated", note);
     } else if (act === "copy-artifact") {
+      STATE.maMoreMenuOpen = false;
+      renderMemory();
       const id = btn.dataset.id || "";
       const kind = btn.dataset.kind || "memory";
       const allItems = _maAllItemsFromAtlas(STATE.memAtlas);
@@ -2596,6 +2687,12 @@ function _maBindEvents(host) {
   });
 
   host.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && (STATE.maFilterPopoverOpen || STATE.maMoreMenuOpen)) {
+      STATE.maFilterPopoverOpen = false;
+      STATE.maMoreMenuOpen = false;
+      renderMemory();
+      return;
+    }
     const leaf = ev.target && ev.target.closest ? ev.target.closest(".ma-leaf[role='treeitem']") : null;
     if (!leaf) return;
     if (ev.key === "Enter" || ev.key === " ") {
