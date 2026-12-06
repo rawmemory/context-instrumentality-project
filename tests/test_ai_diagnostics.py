@@ -1409,6 +1409,7 @@ def test_rec141_swr_cache_refresh_and_menubar_pulse_incremental_delta(
     tmp_path: Path, monkeypatch
 ) -> None:
     import sqlite3
+    import time
 
     import context_eval.workbench_channels_vault as wcv
     from context_hub.models import RawEventIn, now_ms
@@ -1459,9 +1460,12 @@ def test_rec141_swr_cache_refresh_and_menubar_pulse_incremental_delta(
     assert probe_calls == 1
 
     # 2. Stale TTL triggers non-blocking SWR background refresh instead of foreground full scan
+    # Compute relative to time.monotonic() so freshly-booted Linux CI VMs (uptime < 1800s) still trip TTL.
     cache_key = (str(db_path.resolve()), "")
     with wcv._IM_SESSIONS_CACHE_LOCK:
-        wcv._IM_SESSIONS_CACHE[cache_key]["built_at"] = 0.0
+        wcv._IM_SESSIONS_CACHE[cache_key]["built_at"] = (
+            time.monotonic() - wcv._IM_SESSIONS_CACHE_TTL_SEC - 10.0
+        )
 
     scheduled: list[tuple[str, str]] = []
     monkeypatch.setattr(

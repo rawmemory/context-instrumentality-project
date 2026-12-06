@@ -128,10 +128,12 @@ def test_t1_agent_readable_projection_policy_and_hard_blind_invariants(tmp_path:
     assert rf["emails"][0]["address"] == "sample@example.com"
 
     # Privacy & secret plaintext MUST NOT appear in direct-read output OR raw SQLite bytes!
-    # Strip millisecond timestamps before substring checks so 3-digit CVV ("731") cannot collide with epoch ms.
+    # Strip millisecond timestamps and random ULIDs before substring checks so 3-digit CVV ("731")
+    # cannot randomly collide with epoch ms or generated record IDs.
     import re
 
     dumped = re.sub(r'"(?:updated_at|created_at|ts_ms)":\s*\d+', '"ts":0', json.dumps(res, ensure_ascii=False))
+    dumped = re.sub(r'"record_id":\s*"vault_[0-9A-Z]+"', '"record_id":"vault_ID"', dumped)
     raw_db_bytes = vault.db_path.read_bytes()
     for forbidden in (
         "44030119930415123X",
