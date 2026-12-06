@@ -18,6 +18,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from context_hub.models import RawEventIn
 
@@ -122,8 +123,16 @@ def _build_voice_event(
     loc = manifest.get("location")
 
     snippet = text.strip().splitlines()[0][:80] if text.strip() else "录音片段"
+    rec_tz: datetime.tzinfo | None = None
+    if isinstance(tz_id, str) and tz_id.strip():
+        try:
+            rec_tz = ZoneInfo(tz_id.strip())
+        except (ZoneInfoNotFoundError, ValueError, KeyError):
+            rec_tz = None
+    if rec_tz is None:
+        rec_tz = datetime.datetime.now().astimezone().tzinfo or datetime.UTC
     dt_label = (
-        datetime.datetime.fromtimestamp(t_start / 1000.0, tz=datetime.UTC).strftime("%m-%d %H:%M")
+        datetime.datetime.fromtimestamp(t_start / 1000.0, tz=rec_tz).strftime("%m-%d %H:%M")
         if t_start > 0
         else ""
     )

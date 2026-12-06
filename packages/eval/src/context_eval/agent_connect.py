@@ -482,16 +482,53 @@ def _load_bundled_skills() -> dict[str, str]:
     }
 
 
-def _inspect_skills(spec: AgentClientSpec, *, home_dir: Path) -> dict[str, Any]:
+def _inspect_skills(
+    spec: AgentClientSpec,
+    *,
+    home_dir: Path,
+    bundled_skills: dict[str, str] | None = None,
+) -> dict[str, Any]:
     if not spec.rel_skills_dir:
-        return {"supported": False, "installed": False, "path": "", "installed_names": []}
+        return {
+            "supported": False,
+            "installed": False,
+            "up_to_date": False,
+            "path": "",
+            "expected_count": 0,
+            "installed_names": [],
+            "missing_names": [],
+            "outdated_names": [],
+        }
     base_dir = home_dir / spec.rel_skills_dir
-    present = [name for name in SKILL_NAMES if (base_dir / name / "SKILL.md").is_file()]
+    expected = bundled_skills if bundled_skills is not None else _load_bundled_skills()
+    present: list[str] = []
+    missing: list[str] = []
+    outdated: list[str] = []
+    for name in SKILL_NAMES:
+        skill_path = base_dir / name / "SKILL.md"
+        if not skill_path.is_file():
+            missing.append(name)
+            continue
+        present.append(name)
+        exp_text = expected.get(name)
+        if exp_text is not None:
+            try:
+                cur_text = skill_path.read_text(encoding="utf-8")
+            except OSError:
+                outdated.append(name)
+                continue
+            if cur_text.strip() != exp_text.strip():
+                outdated.append(name)
+    all_present = len(present) == len(SKILL_NAMES)
     return {
         "supported": True,
-        "installed": len(present) == len(SKILL_NAMES),
+        "installed": all_present,
+        "up_to_date": all_present and len(outdated) == 0,
         "path": str(base_dir),
+        "expected_count": len(SKILL_NAMES),
         "installed_names": present,
+        "missing_names": missing,
+        "outdated_names": outdated,
     }
 
 
@@ -689,6 +726,7 @@ def _inspect_client_config(
     home_dir: Path,
     data_dir: Path,
     expected_entry: dict[str, Any],
+    bundled_skills: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     cfg_path = home_dir / spec.rel_config_path
     parent_exists = cfg_path.parent.is_dir()
@@ -742,7 +780,7 @@ def _inspect_client_config(
             parse_error = str(exc)
 
     rule_info = _inspect_rule(spec, home_dir=home_dir)
-    skills_info = _inspect_skills(spec, home_dir=home_dir)
+    skills_info = _inspect_skills(spec, home_dir=home_dir, bundled_skills=bundled_skills)
     hook_info = _inspect_hook(spec, home_dir=home_dir, data_dir=data_dir)
 
     return {
@@ -768,6 +806,7 @@ def _inspect_client_config(
         },
         "rule_installed": bool(rule_info["installed"]),
         "skills_installed": bool(skills_info["installed"]),
+        "skills_up_to_date": bool(skills_info["up_to_date"]),
         "hook_installed": bool(hook_info["installed"]),
     }
 
@@ -975,8 +1014,15 @@ def get_agents_connect_status(
     prof = profile if profile in {"compact", "full", "curator"} else DEFAULT_MCP_PROFILE
     cmd, args, ready = resolve_mcp_command(data_dir, profile=prof)
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=prof)
+    bundled_skills = _load_bundled_skills()
     clients = [
-        _inspect_client_config(s, home_dir=home, data_dir=data_dir, expected_entry=entry)
+        _inspect_client_config(
+            s,
+            home_dir=home,
+            data_dir=data_dir,
+            expected_entry=entry,
+            bundled_skills=bundled_skills,
+        )
         for s in DEFAULT_AGENT_CLIENTS
     ]
     connected_count = sum(1 for c in clients if c["connected"])

@@ -124,17 +124,53 @@ function _renderLayerBadges(c) {
   const badges = [];
   const prof = (layers.mcp && layers.mcp.profile) || c.existing_profile || "";
   if (c.connected) {
-    badges.push(`<span class="chip ok">MCP${prof ? " · " + esc(prof) : ""}</span>`);
+    if (c.up_to_date === false) {
+      badges.push(`<span class="chip amber" title="MCP 启动命令或环境变量已更新，点击升级配置即可同步">MCP${prof ? " · " + esc(prof) : ""} · 可更新</span>`);
+    } else {
+      badges.push(`<span class="chip ok">MCP${prof ? " · " + esc(prof) : ""}</span>`);
+    }
   }
   if (layers.rule && layers.rule.supported) {
-    badges.push(layers.rule.installed ? `<span class="chip ok">常驻规则</span>` : `<span class="chip" style="opacity:.6;">待装规则</span>`);
+    if (layers.rule.installed) {
+      badges.push(
+        layers.rule.up_to_date === false
+          ? `<span class="chip amber" title="常驻规则模板已更新，点击升级配置即可同步">常驻规则 · 可更新</span>`
+          : `<span class="chip ok">常驻规则</span>`
+      );
+    } else {
+      badges.push(`<span class="chip" style="opacity:.6;">待装规则</span>`);
+    }
   }
   if (layers.skills && layers.skills.supported) {
-    const skCnt = (layers.skills.installed_names || []).length || 3;
-    badges.push(layers.skills.installed ? `<span class="chip ok">Skills (${skCnt})</span>` : `<span class="chip" style="opacity:.6;">待装 Skills</span>`);
+    const installedNames = Array.isArray(layers.skills.installed_names) ? layers.skills.installed_names : [];
+    const missingNames = Array.isArray(layers.skills.missing_names) ? layers.skills.missing_names : [];
+    const outdatedNames = Array.isArray(layers.skills.outdated_names) ? layers.skills.outdated_names : [];
+    const expectedCnt = Number(layers.skills.expected_count || (installedNames.length + missingNames.length) || 3);
+    const isUpToDate = layers.skills.installed && layers.skills.up_to_date !== false;
+    if (isUpToDate) {
+      badges.push(`<span class="chip ok" title="${esc(installedNames.join(", "))}">Skills (${installedNames.length || expectedCnt})</span>`);
+    } else if (installedNames.length > 0) {
+      const tipParts = [];
+      if (missingNames.length) tipParts.push("缺失: " + missingNames.join(", "));
+      if (outdatedNames.length) tipParts.push("可更新: " + outdatedNames.join(", "));
+      const lbl = missingNames.length
+        ? `Skills ${installedNames.length}/${expectedCnt} · 缺 ${missingNames.length} 项`
+        : `Skills ${installedNames.length}/${expectedCnt} · 可更新`;
+      badges.push(`<span class="chip amber" title="${esc(tipParts.join(" · "))}">${esc(lbl)}</span>`);
+    } else {
+      badges.push(`<span class="chip" style="opacity:.6;">待装 Skills</span>`);
+    }
   }
   if (layers.hook && layers.hook.supported) {
-    badges.push(layers.hook.installed ? `<span class="chip ok">SessionStart Hook</span>` : `<span class="chip" style="opacity:.6;">待装 Hook</span>`);
+    if (layers.hook.installed) {
+      badges.push(
+        layers.hook.up_to_date === false
+          ? `<span class="chip amber" title="SessionStart Hook 命令已更新，点击升级配置即可同步">Hook · 可更新</span>`
+          : `<span class="chip ok">SessionStart Hook</span>`
+      );
+    } else {
+      badges.push(`<span class="chip" style="opacity:.6;">待装 Hook</span>`);
+    }
   }
   return badges.length ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">${badges.join("")}</div>` : "";
 }
@@ -144,7 +180,7 @@ function _needsClientUpgrade(c) {
   if (!c.up_to_date) return true;
   const l = c.layers || {};
   if (l.rule && l.rule.supported && !l.rule.up_to_date) return true;
-  if (l.skills && l.skills.supported && !l.skills.installed) return true;
+  if (l.skills && l.skills.supported && (!l.skills.installed || l.skills.up_to_date === false)) return true;
   if (l.hook && l.hook.supported && !l.hook.up_to_date) return true;
   return false;
 }

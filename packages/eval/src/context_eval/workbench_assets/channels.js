@@ -2614,10 +2614,20 @@ function _buildStructuredContextCards(cur) {
     if (cur.kind) pairs.push(["事件类型", _rawKindLabel(cur.kind)]);
     if (cur.project) pairs.push(["项目", cur.project]);
   } else if (cur.source === "voice") {
+    const _asrLabel = (raw) => {
+      const s = String(raw || "").trim();
+      const low = s.toLowerCase();
+      if (low.includes("apple-speech")) return "Apple Speech";
+      if (low.includes("sensevoice")) return "SenseVoice";
+      if (low.includes("whisper")) return "Whisper";
+      return s;
+    };
     if (cur.duration_seconds) pairs.push(["时长", _fmtDurationSec(cur.duration_seconds)]);
-    if (cur.asr_engine) pairs.push(["转写引擎", cur.asr_engine]);
-    if (ctx.audio_format) pairs.push(["格式", String(ctx.audio_format).toUpperCase()]);
-    if (ctx.audio_bytes) pairs.push(["音频大小", `${(Number(ctx.audio_bytes) / 1024 / 1024).toFixed(2)} MB`]);
+    if (cur.asr_engine) pairs.push(["转写引擎", _asrLabel(cur.asr_engine), String(cur.asr_engine)]);
+    const fileParts = [];
+    if (ctx.audio_format) fileParts.push(String(ctx.audio_format).toUpperCase());
+    if (ctx.audio_bytes) fileParts.push(`${(Number(ctx.audio_bytes) / 1024 / 1024).toFixed(2)} MB`);
+    if (fileParts.length) pairs.push(["音频文件", fileParts.join(" · ")]);
     if (ctx.locale) pairs.push(["语言", ctx.locale]);
   } else if (cur.source === "clipboard") {
     pairs.push(["类型", _subFacetLabel(cur.clip_type) || "文本"]);
@@ -2632,7 +2642,7 @@ function _buildStructuredContextCards(cur) {
     if (ctx.due) pairs.push(["截止时间", ctx.due]);
   }
   if (!pairs.length) return "";
-  return `<div class="ctx-kv-grid">${pairs.map(([k, v]) => `<div class="ctx-kv"><div class="ctx-kv-k">${esc(k)}</div><div class="ctx-kv-v" title="${esc(String(v))}">${esc(String(v))}</div></div>`).join("")}</div>`;
+  return `<div class="ctx-kv-grid">${pairs.map(([k, v, tip]) => `<div class="ctx-kv"><div class="ctx-kv-k">${esc(k)}</div><div class="ctx-kv-v" title="${esc(String(tip || v))}">${esc(String(v))}</div></div>`).join("")}</div>`;
 }
 
 function renderRawStreamPluginWorkspace(ch) {

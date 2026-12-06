@@ -358,6 +358,10 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     by_id = {c["id"]: c for c in st["clients"]}
     assert by_id["antigravity"]["rule_installed"] is True
     assert by_id["antigravity"]["skills_installed"] is True
+    assert by_id["antigravity"]["skills_up_to_date"] is True
+    assert by_id["antigravity"]["layers"]["skills"]["expected_count"] == 3
+    assert by_id["antigravity"]["layers"]["skills"]["missing_names"] == []
+    assert by_id["antigravity"]["layers"]["skills"]["outdated_names"] == []
     assert by_id["antigravity"]["hook_installed"] is True
     assert by_id["claude_code"]["rule_installed"] is True
     assert by_id["claude_code"]["skills_installed"] is True
@@ -366,6 +370,28 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     assert by_id["codex"]["skills_installed"] is True
     assert by_id["cursor"]["skills_installed"] is True
     assert by_id["windsurf"]["rule_installed"] is True
+
+    # REC-137: partial missing skills & stale SKILL.md content are accurately reported
+    fb_skill = fake_home / ".gemini" / "config" / "skills" / "raw-memory-feedback" / "SKILL.md"
+    fb_skill.unlink()
+    st_missing = {c["id"]: c for c in get_agents_connect_status(hub_dir, home_dir=fake_home)["clients"]}
+    agy_sk_m = st_missing["antigravity"]["layers"]["skills"]
+    assert agy_sk_m["installed"] is False
+    assert agy_sk_m["up_to_date"] is False
+    assert agy_sk_m["missing_names"] == ["raw-memory-feedback"]
+    assert len(agy_sk_m["installed_names"]) == 2
+    install_agent_mcp("antigravity", data_dir=hub_dir, home_dir=fake_home)
+
+    recall_skill = fake_home / ".codex" / "skills" / "raw-memory-recall" / "SKILL.md"
+    recall_skill.write_text("---\nname: raw-memory-recall\n---\nstale version\n", encoding="utf-8")
+    st_stale = {c["id"]: c for c in get_agents_connect_status(hub_dir, home_dir=fake_home)["clients"]}
+    codex_sk_s = st_stale["codex"]["layers"]["skills"]
+    assert codex_sk_s["installed"] is True
+    assert codex_sk_s["up_to_date"] is False
+    assert codex_sk_s["outdated_names"] == ["raw-memory-recall"]
+    install_agent_mcp("codex", data_dir=hub_dir, home_dir=fake_home)
+    st_healed = {c["id"]: c for c in get_agents_connect_status(hub_dir, home_dir=fake_home)["clients"]}
+    assert st_healed["codex"]["skills_up_to_date"] is True
 
     # Surgical uninstall removes ONLY Raw Memory layers and leaves every user line/hook intact
     for cid in ("antigravity", "claude_code", "codex", "cursor", "windsurf"):

@@ -360,3 +360,60 @@ def test_audio_soak_report_checks_integrity_ratio_latency_and_gaps(tmp_path: Pat
     assert rep["inbox"]["sequence_gaps"][0]["missing_sequences"] == [2]
     assert rep["inbox"]["delivery_latency_seconds"]["samples"] == 2
     assert rep["inbox"]["delivery_latency_seconds"]["p50"] >= 10.0
+
+
+def test_rec137_voice_event_title_respects_recording_timezone() -> None:
+    from context_collectors.audio.collector import _build_voice_event
+
+    ev_sh = _build_voice_event(
+        recording_id="rec-tz-sh",
+        manifest={
+            "startedAt": "2026-11-11T05:45:00Z",
+            "endedAt": "2026-11-11T05:46:00Z",
+            "timeZoneIdentifier": "Asia/Shanghai",
+        },
+        text="测试本地时区标题",
+        spans=[],
+        asr_engine="apple-speech-transcriber",
+        locale="zh_CN",
+        connector="record-for-agent",
+        locator="audio://rec-tz-sh",
+        device_id="watch-test",
+    )
+    assert ev_sh.content["title"].startswith("[语音 11-11 13:45] ")
+
+    ev_ny = _build_voice_event(
+        recording_id="rec-tz-ny",
+        manifest={
+            "startedAt": "2026-11-11T05:45:00Z",
+            "endedAt": "2026-11-11T05:46:00Z",
+            "timeZoneIdentifier": "America/New_York",
+        },
+        text="New York local time check",
+        spans=[],
+        asr_engine="sensevoice-small",
+        locale="en_US",
+        connector="record-for-agent",
+        locator="audio://rec-tz-ny",
+        device_id="watch-test",
+    )
+    assert ev_ny.content["title"].startswith("[语音 11-11 00:45] ")
+
+    # Invalid timezone identifier degrades gracefully without raising
+    ev_bad = _build_voice_event(
+        recording_id="rec-tz-bad",
+        manifest={
+            "startedAt": "2026-11-11T05:45:00Z",
+            "endedAt": "2026-11-11T05:46:00Z",
+            "timeZoneIdentifier": "Not/A_Real_Zone",
+        },
+        text="Fallback check",
+        spans=[],
+        asr_engine="sensevoice-small",
+        locale="zh_CN",
+        connector="record-for-agent",
+        locator="audio://rec-tz-bad",
+        device_id="watch-test",
+    )
+    assert ev_bad.content["title"].startswith("[语音 11-11 ")
+
