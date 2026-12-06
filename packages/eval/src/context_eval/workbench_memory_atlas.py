@@ -148,6 +148,15 @@ def _maybe_redact(text: str, *, redact_preview: bool) -> tuple[str, bool]:
     return out, bool(matched)
 
 
+def _maybe_redact_opt(raw: Any, *, redact_preview: bool) -> tuple[str | None, bool]:
+    if raw is None:
+        return None, False
+    text = str(raw)
+    if not text:
+        return None, False
+    return _maybe_redact(text, redact_preview=redact_preview)
+
+
 def _scope_display(
     *,
     scope: str,
@@ -532,7 +541,12 @@ def _serialize_memory_item(
     redacted_any = ch_t or ch_b or ch_d or ch_fb
 
     ev_sources, ev_source_counts, sources_list = _summarize_evidence_sources(ev_rows)
-    tags = _parse_tags_json(row["tags_json"])
+    raw_tags = _parse_tags_json(row["tags_json"])
+    tags: list[str] = []
+    for tag in raw_tags:
+        r_tag, ch_tag = _maybe_redact(tag, redact_preview=redact_preview)
+        redacted_any = redacted_any or ch_tag
+        tags.append(r_tag)
     privacy_tier = str(row["privacy_tier"] or "local_only")
     trust_level = str(_row_val(row, m_keys, "trust_level", "user_direct") or "user_direct")
     procedural = bool(_row_val(row, m_keys, "procedural", 0)) or kind == "procedure"
@@ -930,6 +944,19 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 if ep_id not in raw_to_episodes[rid]:
                     raw_to_episodes[rid].append(ep_id)
 
+            if enforce_agent_privacy and raw_to_episodes:
+                cand_eps = sorted({ep_id for eps in raw_to_episodes.values() for ep_id in eps})
+                allowed_ep_rows = _batched_fetch(
+                    conn,
+                    "SELECT id FROM episodes WHERE id IN ({ph}) AND privacy_tier != 'local_only'",
+                    cand_eps,
+                )
+                allowed_ep_set = {str(r["id"]) for r in allowed_ep_rows}
+                for rid in list(raw_to_episodes.keys()):
+                    raw_to_episodes[rid] = [
+                        ep_id for ep_id in raw_to_episodes[rid] if ep_id in allowed_ep_set
+                    ]
+
         # In-memory O(E) shared-evidence & shared-episode maps across all kept visible artifacts
         raw_to_owners: dict[str, set[tuple[str, str]]] = defaultdict(set)
         ep_to_owners: dict[str, set[tuple[str, str]]] = defaultdict(set)
@@ -1137,6 +1164,13 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         now = now_ms()
+        if privacy == "local_only" and redact_preview:
+            detail = (
+                "Raw event not found"
+                if target_kind == "raw"
+                else ("Decision not found" if target_kind == "decision" else "Memory not found")
+            )
+            raise HTTPException(status_code=404, detail=detail)
         enforce_agent_privacy = privacy == "agent" or bool(redact_preview)
         adjs = _load_adjudications(root_path)
 
@@ -1190,6 +1224,8 @@ def _provenance_for_artifact(
             raise HTTPException(status_code=404, detail="Memory not found")
         if enforce_agent_privacy and (row["privacy_tier"] == "local_only" or bool(row["needs_review"])):
             raise HTTPException(status_code=404, detail="Memory not found")
+        if privacy == "local_only" and row["privacy_tier"] != "local_only":
+            raise HTTPException(status_code=404, detail="Memory not found")
         ev_table, owner_col = "memory_evidence", "memory_id"
         row_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
     else:
@@ -1197,6 +1233,8 @@ def _provenance_for_artifact(
         if row is None:
             raise HTTPException(status_code=404, detail="Decision not found")
         if enforce_agent_privacy and row["privacy_tier"] == "local_only":
+            raise HTTPException(status_code=404, detail="Decision not found")
+        if privacy == "local_only" and row["privacy_tier"] != "local_only":
             raise HTTPException(status_code=404, detail="Decision not found")
         ev_table, owner_col = "decision_evidence", "decision_id"
         row_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
@@ -1264,6 +1302,11 @@ def _provenance_for_artifact(
         all_ep_ids_ordered,
     )
     ep_meta_map: dict[str, sqlite3.Row] = {str(e["id"]): e for e in ep_rows}
+    visible_ep_ids: list[str] = (
+        [ep_id for ep_id in all_ep_ids_ordered if ep_id in ep_meta_map]
+        if enforce_agent_privacy
+        else all_ep_ids_ordered
+    )
 
     # Fetch bounded sibling turns in a single batched query for ±context_window
     displayed_ep_ids = list(
@@ -1311,7 +1354,7 @@ def _provenance_for_artifact(
                 shared_raw_by_sibling[sib].append(rid)
             raw_shared_siblings[rid].add(sib)
 
-    if all_ep_ids_ordered:
+    if visible_ep_ids:
         for r in _batched_fetch(
             conn,
             f"""SELECT DISTINCT me.memory_id AS sib_id, ee.episode_id
@@ -1319,7 +1362,7 @@ def _provenance_for_artifact(
                 JOIN raw_events r ON r.id = ee.raw_id
                 JOIN memory_evidence me ON me.raw_id = ee.raw_id
                 WHERE ee.episode_id IN ({{ph}}) AND r.deleted = 0 {priv_sql}""",
-            all_ep_ids_ordered,
+            visible_ep_ids,
         ):
             sib = ("memory", str(r["sib_id"]))
             if sib == (target_kind, target_id):
@@ -1335,7 +1378,7 @@ def _provenance_for_artifact(
                 JOIN raw_events r ON r.id = ee.raw_id
                 JOIN decision_evidence de ON de.raw_id = ee.raw_id
                 WHERE ee.episode_id IN ({{ph}}) AND r.deleted = 0 {priv_sql}""",
-            all_ep_ids_ordered,
+            visible_ep_ids,
         ):
             sib = ("decision", str(r["sib_id"]))
             if sib == (target_kind, target_id):
@@ -1443,13 +1486,19 @@ def _provenance_for_artifact(
     grouped_events: dict[str | None, list[dict[str, Any]]] = defaultdict(list)
     for r in ev_rows:
         rid = str(r["raw_id"])
-        ep_id = raw_primary_ep.get(rid)
+        raw_ep_id = raw_primary_ep.get(rid)
+        public_ep_id = (
+            raw_ep_id if (not enforce_agent_privacy or raw_ep_id in ep_meta_map) else None
+        )
         src = str(r["source"] or "unknown")
         body_prev_raw = str(r["body_preview"] or "")
         body_prev, ch_b = _maybe_redact(body_prev_raw, redact_preview=redact_preview)
         snip_raw = body_prev_raw.replace("\n", " ").strip()[:480]
         snip, ch_s = _maybe_redact(snip_raw, redact_preview=redact_preview)
         title, ch_t = _maybe_redact(str(r["title"] or ""), redact_preview=redact_preview)
+        sess_name, ch_sn = _maybe_redact_opt(r["session_name"], redact_preview=redact_preview)
+        locator, ch_loc = _maybe_redact_opt(r["locator"], redact_preview=redact_preview)
+        url_val, ch_url = _maybe_redact_opt(r["url"], redact_preview=redact_preview)
         body_char_len = int(r["body_char_len"] or len(body_prev_raw))
         has_blob = bool(r["has_blob"])
         priv_tier = str(r["privacy_tier"] or "local_only")
@@ -1457,12 +1506,12 @@ def _provenance_for_artifact(
 
         ex_win = _build_exchange_window(
             r,
-            ep_siblings_map.get(ep_id, []) if ep_id else [],
+            ep_siblings_map.get(raw_ep_id, []) if raw_ep_id else [],
             context_window=context_window,
             redact_preview=redact_preview,
         )
 
-        grouped_events[ep_id].append(
+        grouped_events[public_ep_id].append(
             {
                 "raw_id": rid,
                 "id": rid,
@@ -1473,9 +1522,9 @@ def _provenance_for_artifact(
                 "actor": str(r["actor"] or "unknown"),
                 "turn_role": str(r["turn_role"] or ""),
                 "project": _norm_project(r["project"]),
-                "episode_id": ep_id,
+                "episode_id": public_ep_id,
                 "session_id": str(r["session_id"]) if r["session_id"] else None,
-                "session_name": str(r["session_name"]) if r["session_name"] else None,
+                "session_name": sess_name,
                 "provider": str(r["provider"]) if r["provider"] else None,
                 "t_start": int(r["t_start"] or 0),
                 "t_end": int(r["t_end"] or r["t_start"] or 0),
@@ -1487,11 +1536,11 @@ def _provenance_for_artifact(
                 "body_char_len": body_char_len,
                 "has_blob": has_blob,
                 "truncated": has_blob or body_char_len > len(body_prev_raw),
-                "locator": str(r["locator"]) if r["locator"] else None,
-                "url": str(r["url"]) if r["url"] else None,
+                "locator": locator,
+                "url": url_val,
                 "shared_by_count": len(visible_other_owners),
                 "exchange_window": ex_win,
-                "redacted": ch_b or ch_s or ch_t,
+                "redacted": ch_b or ch_s or ch_t or ch_sn or ch_loc or ch_url,
             }
         )
 
@@ -1549,7 +1598,7 @@ def _provenance_for_artifact(
             row_cols,
             now=now,
             ev_rows=all_ev_rows,
-            episode_ids=all_ep_ids_ordered,
+            episode_ids=visible_ep_ids,
             shared_evidence_count=shared_ev_cnt,
             shared_artifact_count=len(shared_artifacts),
             feedback=adjs.get(f"memory:{target_id}"),
@@ -1571,7 +1620,7 @@ def _provenance_for_artifact(
             row_cols,
             now=now,
             ev_rows=all_ev_rows,
-            episode_ids=all_ep_ids_ordered,
+            episode_ids=visible_ep_ids,
             shared_evidence_count=shared_ev_cnt,
             shared_artifact_count=len(shared_artifacts),
             supersedes=supersedes_ids,
@@ -1626,6 +1675,8 @@ def _provenance_for_raw(
     if raw_row is None:
         raise HTTPException(status_code=404, detail="Raw event not found")
     if enforce_agent_privacy and raw_row["privacy_tier"] == "local_only":
+        raise HTTPException(status_code=404, detail="Raw event not found")
+    if privacy == "local_only" and raw_row["privacy_tier"] != "local_only":
         raise HTTPException(status_code=404, detail="Raw event not found")
 
     ep_id = str(raw_row["episode_id"]) if raw_row["episode_id"] else None
@@ -1827,9 +1878,13 @@ def _provenance_for_raw(
     body_prev, ch_b = _maybe_redact(body_prev_raw, redact_preview=redact_preview)
     snip, ch_s = _maybe_redact(body_prev_raw.replace("\n", " ").strip()[:480], redact_preview=redact_preview)
     title, ch_t = _maybe_redact(str(raw_row["title"] or ""), redact_preview=redact_preview)
+    sess_name, ch_sn = _maybe_redact_opt(raw_row["session_name"], redact_preview=redact_preview)
+    locator, ch_loc = _maybe_redact_opt(raw_row["locator"], redact_preview=redact_preview)
+    url_val, ch_url = _maybe_redact_opt(raw_row["url"], redact_preview=redact_preview)
     body_char_len = int(raw_row["body_char_len"] or len(body_prev_raw))
     has_blob = bool(raw_row["has_blob"])
     priv_tier = str(raw_row["privacy_tier"] or "local_only")
+    public_ep_id = ep_id if (not enforce_agent_privacy or episode_out is not None) else None
 
     target_raw = {
         "raw_id": target_id,
@@ -1842,9 +1897,9 @@ def _provenance_for_raw(
         "actor": str(raw_row["actor"] or "unknown"),
         "turn_role": str(raw_row["turn_role"] or ""),
         "project": _norm_project(raw_row["project"]),
-        "episode_id": ep_id,
+        "episode_id": public_ep_id,
         "session_id": str(raw_row["session_id"]) if raw_row["session_id"] else None,
-        "session_name": str(raw_row["session_name"]) if raw_row["session_name"] else None,
+        "session_name": sess_name,
         "provider": str(raw_row["provider"]) if raw_row["provider"] else None,
         "t_start": int(raw_row["t_start"] or 0),
         "t_end": int(raw_row["t_end"] or raw_row["t_start"] or 0),
@@ -1856,9 +1911,9 @@ def _provenance_for_raw(
         "body_char_len": body_char_len,
         "has_blob": has_blob,
         "truncated": has_blob or body_char_len > len(body_prev_raw),
-        "locator": str(raw_row["locator"]) if raw_row["locator"] else None,
-        "url": str(raw_row["url"]) if raw_row["url"] else None,
-        "redacted": ch_b or ch_s or ch_t,
+        "locator": locator,
+        "url": url_val,
+        "redacted": ch_b or ch_s or ch_t or ch_sn or ch_loc or ch_url,
     }
 
     return {

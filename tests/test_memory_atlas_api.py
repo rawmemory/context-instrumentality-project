@@ -1077,3 +1077,165 @@ def test_empty_hub_and_adjudication_feedback_redaction(tmp_path: Path) -> None:
     ).json()
     assert "reviewer@example.com" not in p_red["target"]["feedback"]["note"]
     assert "[REDACTED:email]" in p_red["target"]["feedback"]["note"]
+
+
+def test_review_hardening_redaction_local_only_and_episode_masking(tmp_path: Path) -> None:
+    """Targeted regression tests for review items:
+    1. Redaction of memory tags, session_name, locator, and url under redact_preview=true.
+    2. Consistent 404 on /api/memory/provenance/{id}?privacy=local_only for non-local_only or redact_preview=true.
+    3. Zero leakage of suppressed local_only episode IDs under privacy=agent / redact_preview=true.
+    """
+    fx = _seed_rich_atlas_fixture(tmp_path)
+    store = HubStore(tmp_path)
+    ev_meta = store.ingest_event(
+        RawEventIn(
+            source="ai_chat",
+            kind="chat_turn",
+            t_start=now_ms() - 5_000,
+            t_end=now_ms() - 4_500,
+            actor="self",
+            project="proj-meta",
+            episode_id="ep_meta_shareable",
+            content={
+                "title": "Clean metadata title",
+                "text": "Clean metadata body without inline PII.",
+                "url": "https://docs.example.org/view?owner=url.leak@example.com&host=10.8.7.6",
+            },
+            context={
+                "session_id": "sess-meta",
+                "session_name": "Sync with sess.owner@example.com",
+                "role": "user",
+            },
+            provenance=Provenance(
+                connector="test-ai",
+                source_id="meta-ev-1",
+                locator="file:///srv/192.168.42.10/export.json",
+            ),
+            privacy=Privacy(tier="shareable"),
+        )
+    )["event"]
+    mem_meta = store.save_manual_memory(
+        MemoryCurationIn(
+            title="Clean title",
+            body="Clean body",
+            kind="fact",
+            project="proj-meta",
+            scope="project",
+            tags=["clean-tag", "tag.secret@example.com"],
+            evidence_ids=[ev_meta["id"]],
+        )
+    )
+    store.close()
+
+    client = TestClient(create_workbench_app(tmp_path))
+
+    # 1. Tags, session_name, locator, and url are redacted under redact_preview=true
+    r_atlas_red = client.get(
+        "/api/memory/atlas",
+        params={"privacy": "agent", "redact_preview": "true", "project": "proj-meta"},
+    )
+    assert r_atlas_red.status_code == 200
+    m_meta = next(m for m in r_atlas_red.json()["memories"] if m["id"] == mem_meta["id"])
+    assert "tag.secret@example.com" not in r_atlas_red.text
+    assert "[REDACTED:email]" in m_meta["tags"]
+    assert m_meta["redacted"] is True
+
+    # Search oracle guard on redacted tag
+    r_tag_oracle = client.get(
+        "/api/memory/atlas",
+        params={"privacy": "agent", "redact_preview": "true", "q": "tag.secret@example.com"},
+    )
+    assert r_tag_oracle.status_code == 200
+    assert r_tag_oracle.json()["memories"] == []
+
+    # Forward provenance redacts session_name, locator, url & tags and sets redacted=True
+    r_prov_meta = client.get(
+        f"/api/memory/provenance/{mem_meta['id']}",
+        params={"target_kind": "memory", "privacy": "agent", "redact_preview": "true"},
+    )
+    assert r_prov_meta.status_code == 200
+    for leaked in ("tag.secret@example.com", "sess.owner@example.com", "192.168.42.10", "url.leak@example.com", "10.8.7.6"):
+        assert leaked not in r_prov_meta.text
+    ev_out = r_prov_meta.json()["evidence_groups"][0]["events"][0]
+    assert "[REDACTED:email]" in (ev_out["session_name"] or "")
+    assert "[REDACTED:private_ip]" in (ev_out["locator"] or "")
+    assert "[REDACTED:email]" in (ev_out["url"] or "")
+    assert "[REDACTED:private_ip]" in (ev_out["url"] or "")
+    assert ev_out["redacted"] is True
+
+    # Reverse provenance (target_kind=raw) also redacts session_name, locator, url & sets redacted=True
+    r_raw_meta = client.get(
+        f"/api/memory/provenance/{ev_meta['id']}",
+        params={"target_kind": "raw", "privacy": "agent", "redact_preview": "true"},
+    )
+    assert r_raw_meta.status_code == 200
+    for leaked in ("sess.owner@example.com", "192.168.42.10", "url.leak@example.com", "10.8.7.6"):
+        assert leaked not in r_raw_meta.text
+    raw_target = r_raw_meta.json()["target"]
+    assert "[REDACTED:email]" in (raw_target["session_name"] or "")
+    assert "[REDACTED:private_ip]" in (raw_target["locator"] or "")
+    assert "[REDACTED:email]" in (raw_target["url"] or "")
+    assert raw_target["redacted"] is True
+
+    # 2. Consistent 404 for privacy=local_only on non-local_only targets OR combined with redact_preview=true
+    for tid, tkind in (
+        (fx["mem_pref"], "memory"),
+        (fx["dec_v3"], "decision"),
+        (fx["ev_q_cited"], "raw"),
+    ):
+        assert (
+            client.get(
+                f"/api/memory/provenance/{tid}",
+                params={"target_kind": tkind, "privacy": "local_only"},
+            ).status_code
+            == 404
+        )
+    for tid, tkind in (
+        (fx["mem_local"], "memory"),
+        (fx["dec_local"], "decision"),
+        (fx["ev_local"], "raw"),
+    ):
+        assert (
+            client.get(
+                f"/api/memory/provenance/{tid}",
+                params={"target_kind": tkind, "privacy": "local_only", "redact_preview": "true"},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.get(
+                f"/api/memory/provenance/{tid}",
+                params={"target_kind": tkind, "privacy": "local_only", "redact_preview": "false"},
+            ).status_code
+            == 200
+        )
+
+    # 3. Suppressed local_only episode ID (ep1) MUST NOT leak under privacy=agent / redact_preview=true
+    r_atlas_agent = client.get("/api/memory/atlas", params={"privacy": "agent"})
+    assert r_atlas_agent.status_code == 200
+    assert fx["ep1"] not in r_atlas_agent.text
+    m_typo = next(m for m in r_atlas_agent.json()["memories"] if m["id"] == fx["mem_typo"])
+    assert fx["ep4"] in m_typo["episode_ids"]
+
+    r_prov_agent = client.get(
+        f"/api/memory/provenance/{fx['mem_pref']}",
+        params={"target_kind": "memory", "privacy": "agent"},
+    )
+    assert r_prov_agent.status_code == 200
+    assert fx["ep1"] not in r_prov_agent.text
+    pa = r_prov_agent.json()
+    assert pa["target"]["episode_ids"] == []
+    assert all(g["episode_id"] is None for g in pa["evidence_groups"])
+    assert all(e["episode_id"] is None for g in pa["evidence_groups"] for e in g["events"])
+    assert all(fx["ep1"] not in s["shared_episode_ids"] for s in pa["shared_artifacts"])
+    # mem_proc only shared suppressed ep1, so it must not leak as a shared-episode sibling under Agent privacy
+    assert fx["mem_proc"] not in {s["id"] for s in pa["shared_artifacts"]}
+
+    r_raw_agent = client.get(
+        f"/api/memory/provenance/{fx['ev_q_cited']}",
+        params={"target_kind": "raw", "privacy": "agent"},
+    )
+    assert r_raw_agent.status_code == 200
+    assert fx["ep1"] not in r_raw_agent.text
+    assert r_raw_agent.json()["episode"] is None
+    assert r_raw_agent.json()["target"]["episode_id"] is None
