@@ -71,7 +71,7 @@ def test_memory_atlas_module_registered_syntax_and_hygiene(tmp_path: Path) -> No
     assert ".ma-shell {" in css_src
     assert ".ma-tree {" in css_src
     assert ".ma-exchange {" in css_src
-    assert "body.native-macos .ma-topbar { padding-top: 30px; }" in css_src
+    assert "body.native-macos .ma-topbar { padding-top: 22px; }" in css_src
     assert "body.native-macos .ma-detail-col .detail-head { padding-top: 13px; }" in css_src
 
     # Node syntax check across all modular workbench JS assets

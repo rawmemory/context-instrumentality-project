@@ -94,7 +94,7 @@ def test_rec147_static_hygiene_and_single_layer_css_rules() -> None:
     css = _CSS_PATH.read_text(encoding="utf-8")
     assert css.count("{") == css.count("}"), "Unbalanced CSS braces in workbench.css"
     assert ".hidden { display: none !important; }" in css
-    assert "body.native-macos .ma-topbar { padding-top: 30px; }" in css
+    assert "body.native-macos .ma-topbar { padding-top: 22px; }" in css
     assert "body.native-macos .ma-detail-col .detail-head { padding-top: 13px; }" in css
     assert not re.search(
         r"https?://(?:fonts\.googleapis|fonts\.gstatic|cdn\.|unpkg\.com|cdn\.jsdelivr|cdnjs\.cloudflare|esm\.sh)",
