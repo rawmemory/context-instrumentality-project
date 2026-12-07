@@ -325,6 +325,11 @@ def build_mcp_server(
             prof = ProjectProfileIn(
                 project=str(project_profile["project"]),
                 display_name=str(project_profile.get("display_name") or ""),
+                parent_project=(
+                    str(project_profile["parent_project"]).strip() or None
+                    if project_profile.get("parent_project") is not None
+                    else None
+                ),
                 summary=str(project_profile.get("summary") or ""),
                 repos=list(project_profile.get("repos") or []),
                 domains=list(project_profile.get("domains") or []),
@@ -804,6 +809,7 @@ def build_mcp_server(
     def upsert_project_profile(
         project: str,
         display_name: str = "",
+        parent_project: str | None = None,
         summary: str = "",
         repos: list[str] | None = None,
         domains: list[str] | None = None,
@@ -811,10 +817,11 @@ def build_mcp_server(
         tech_notes: list[str] | None = None,
         evidence_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Create or update static Project Profile metadata & live status pointers (never put volatile build/PR snapshots into L3 memory)."""
+        """Create or update static Project Profile metadata, optional parent_project hierarchy & live status pointers (never put volatile build/PR snapshots into L3 memory)."""
         prof = ProjectProfileIn(
             project=project,
             display_name=display_name,
+            parent_project=parent_project,
             summary=summary,
             repos=repos or [],
             domains=domains or [],

@@ -185,6 +185,7 @@ class StatusPointerIn(BaseModel):
 class ProjectProfileIn(BaseModel):
     project: str = Field(..., min_length=1, max_length=160)
     display_name: str = Field(default="", max_length=200)
+    parent_project: str | None = Field(default=None, max_length=160)
     summary: str = Field(default="", max_length=2000)
     repos: list[str] = Field(default_factory=list)
     domains: list[str] = Field(default_factory=list)

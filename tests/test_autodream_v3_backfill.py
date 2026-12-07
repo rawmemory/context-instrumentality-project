@@ -7,6 +7,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from context_hub.dream_backfill import (
     call_vertex_ai_json,
     classify_episode_outcome,
@@ -599,3 +601,354 @@ def test_historical_map_reduce_backfill_privacy_manual_preservation_and_shadow_c
     assert "Use GraphQL v2 for proj-alpha" not in live_titles
     live_check.close()
     shadow_store.close()
+
+
+def test_project_hierarchy_resolver_store_mcp_and_markdown(tmp_path: Path) -> None:
+    """Verify parent_project hierarchy across aliases.json, HubStore, get_project_state & Markdown."""
+    from context_hub.models import ProjectProfileIn
+    from context_hub.store import HubStoreError
+
+    data_dir = tmp_path / "hier_hub"
+    data_dir.mkdir()
+    (data_dir / "project_aliases.json").write_text(
+        json.dumps(
+            {
+                "aliases": {"context-补全计划": "raw-memory", "手表录音-app": "record-for-agent"},
+                "hierarchy": {
+                    "record-for-agent": "raw-memory",
+                    "clip-for-agent": "raw-memory",
+                    "cycle-a": "cycle-b",
+                    "cycle-b": "cycle-a",
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    store = HubStore(data_dir)
+    try:
+        # Cycle in hierarchy file is defensively broken; valid edges loaded
+        assert store.project_resolver.parent_of("record-for-agent") == "raw-memory"
+        assert store.project_resolver.parent_of("手表录音-app") == "raw-memory"
+        assert store.project_resolver.children_of("raw-memory") == ["clip-for-agent", "record-for-agent"]
+        assert store.project_resolver.parent_of("cycle-a") is None
+
+        base_t = 1_774_000_000_000
+        ev_p = _ingest(
+            store,
+            source="ai_chat",
+            kind="chat_turn",
+            actor="self",
+            title="Raw Memory core",
+            text="Keep brand family formula Raw Memory + X for Agent.",
+            project="raw-memory",
+            t_start=base_t,
+            sid="h-parent-1",
+            session_id="sess-hp",
+        )["event"]["id"]
+        ev_c = _ingest(
+            store,
+            source="ai_chat",
+            kind="chat_turn",
+            actor="self",
+            title="Record for Agent watch",
+            text="Watch syncs directly to private iCloud Drive.",
+            project="record-for-agent",
+            t_start=base_t + 3_600_000,
+            sid="h-child-1",
+            session_id="sess-hc",
+        )["event"]["id"]
+
+        store.upsert_project_profile(
+            ProjectProfileIn(
+                project="raw-memory",
+                display_name="Raw Memory (Context 补全计划)",
+                summary="Local-first personal context engine.",
+                evidence_ids=[ev_p],
+            )
+        )
+        # Child inherits parent_project automatically from hierarchy config even when omitted
+        child_prof = store.upsert_project_profile(
+            ProjectProfileIn(
+                project="record-for-agent",
+                display_name="Record for Agent",
+                summary="Apple Watch + iPhone voice pipeline.",
+                evidence_ids=[ev_c],
+            )
+        )
+        assert child_prof["parent_project"] == "raw-memory"
+
+        # Cycle attempt via upsert_project_profile is rejected cleanly
+        with pytest.raises(HubStoreError):
+            store.upsert_project_profile(
+                ProjectProfileIn(
+                    project="raw-memory",
+                    display_name="Raw Memory",
+                    parent_project="record-for-agent",
+                    evidence_ids=[ev_p],
+                )
+            )
+
+        store.commit_curation_batch(
+            CurationBatchIn(
+                curator_agent="test",
+                decisions=[
+                    DecisionCurationIn(
+                        project="raw-memory",
+                        topic="brand_family",
+                        statement="Use X for Agent naming for all edge collectors.",
+                        evidence_ids=[ev_p],
+                    ),
+                    DecisionCurationIn(
+                        project="record-for-agent",
+                        topic="direct_sync",
+                        statement="Upload directly to user cloud drive without relay.",
+                        evidence_ids=[ev_c],
+                    ),
+                ],
+            )
+        )
+
+        # Parent state exposes sub-projects; child state inherits parent top decisions
+        p_state = store.get_project_state("raw-memory")
+        assert any(c["project"] == "record-for-agent" for c in p_state["children_projects"])
+
+        c_state = store.get_project_state("record-for-agent")
+        assert c_state["parent_project"] == "raw-memory"
+        assert c_state["inherited_parent_context"] is not None
+        assert c_state["inherited_parent_context"]["project"] == "raw-memory"
+        assert any(d["topic"] == "brand_family" for d in c_state["inherited_parent_context"]["active_decisions"])
+
+        # Markdown renders hierarchy tree in MEMORY.md + Sub-projects on parent + Parent link on child
+        store.sync_markdown_memory_layer(refresh_projects=True)
+        mem_md = (data_dir / "markdown" / "MEMORY.md").read_text(encoding="utf-8")
+        parent_md = (data_dir / "markdown" / "projects" / "raw-memory.md").read_text(encoding="utf-8")
+        child_md = (data_dir / "markdown" / "projects" / "record-for-agent.md").read_text(encoding="utf-8")
+        assert "└ `record-for-agent`" in mem_md
+        assert "## 子项目（Sub-projects）" in parent_md
+        assert "record-for-agent" in parent_md
+        assert "所属父项目：`raw-memory`" in child_md
+    finally:
+        store.close()
+
+
+def test_episode_privacy_isolation_voice_isolation_and_tainted_split(tmp_path: Path) -> None:
+    """Verify automatic episode matching never taints shareable episodes or swallows voice, and repair splits legacy mixed rows."""
+    store = HubStore(tmp_path / "iso_hub")
+    try:
+        t0 = 1_775_000_000_000
+        # 1. Shareable ai_chat + local_only IM notification within 30 seconds -> MUST NOT merge or taint!
+        r_chat = _ingest(
+            store,
+            source="ai_chat",
+            kind="chat_turn",
+            actor="self",
+            title="Architecture discussion",
+            text="Let us keep episode privacy strict.",
+            project=None,
+            t_start=t0,
+            sid="iso-1",
+            session_id="sess-iso-chat",
+        )
+        r_lo = _ingest(
+            store,
+            source="im.personal",
+            kind="notification_message",
+            actor="peer_a",
+            title="Peer A",
+            text="Private notification text",
+            project=None,
+            t_start=t0 + 15_000,
+            privacy_tier="local_only",
+            sid="iso-2",
+        )
+        # 2. Shareable voice recording within 30 seconds of ai_chat -> MUST stay in its own voice episode!
+        r_voice = _ingest(
+            store,
+            source="voice",
+            kind="transcript_segment",
+            actor="self",
+            title="Voice reflection",
+            text="Spoken note about investment risk management.",
+            project=None,
+            t_start=t0 + 25_000,
+            sid="iso-3",
+        )
+        assert r_chat["episode_id"] != r_lo["episode_id"]
+        assert r_voice["episode_id"] != r_chat["episode_id"]
+        assert r_voice["episode_id"] != r_lo["episode_id"]
+
+        with store._tx(False) as conn:
+            chat_ep = conn.execute("SELECT privacy_tier, primary_source FROM episodes WHERE id=?", (r_chat["episode_id"],)).fetchone()
+            lo_ep = conn.execute("SELECT privacy_tier, primary_source FROM episodes WHERE id=?", (r_lo["episode_id"],)).fetchone()
+            voice_ep = conn.execute("SELECT privacy_tier, primary_source FROM episodes WHERE id=?", (r_voice["episode_id"],)).fetchone()
+        assert chat_ep["privacy_tier"] == "shareable"
+        assert lo_ep["privacy_tier"] == "local_only"
+        assert voice_ep["primary_source"] == "voice" and voice_ep["privacy_tier"] == "shareable"
+
+        # 3. Simulate a legacy tainted mixed episode (explicitly forcing local_only + shareable voice + shareable browser into one ep)
+        legacy_ep = "ep_legacy_mixed_taint"
+        for idx, (src, tier, txt) in enumerate(
+            [
+                ("im.personal", "local_only", "Private local message"),
+                ("voice", "shareable", "Rescued spoken transcript segment"),
+                ("browser", "shareable", "Rescued shareable reading page"),
+            ]
+        ):
+            store.ingest_event(
+                RawEventIn(
+                    source=src,
+                    kind="message" if src == "im.personal" else ("transcript_segment" if src == "voice" else "page_visit"),
+                    t_start=t0 + 7_200_000 + idx * 1000,
+                    t_end=t0 + 7_200_000 + idx * 1000 + 500,
+                    actor="self",
+                    privacy={"tier": tier},
+                    episode_id=legacy_ep,
+                    content={"title": f"Legacy {src}", "text": txt},
+                    provenance={"connector": f"test/{src}", "source_id": f"leg-{idx}"},
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+
+        dry = store.split_privacy_tainted_episodes(dry_run=True)
+        assert dry["tainted_episodes_found"] == 1
+        assert dry["rescued_voice_events"] == 1
+        assert dry["rescued_shareable_events"] == 1
+
+        repaired = store.split_privacy_tainted_episodes(dry_run=False)
+        assert repaired["created_episodes"] == 2
+
+        with store._tx(False) as conn:
+            leg_tier = conn.execute("SELECT privacy_tier FROM episodes WHERE id=?", (legacy_ep,)).fetchone()[0]
+            leg_cnt = conn.execute("SELECT COUNT(*) FROM episode_events WHERE episode_id=?", (legacy_ep,)).fetchone()[0]
+            voice_rescued = conn.execute(
+                """SELECT e.primary_source, e.privacy_tier FROM raw_events r
+                   JOIN episodes e ON e.id = r.episode_id
+                   WHERE r.source_id = 'leg-1'"""
+            ).fetchone()
+            browser_rescued = conn.execute(
+                """SELECT e.primary_source, e.privacy_tier FROM raw_events r
+                   JOIN episodes e ON e.id = r.episode_id
+                   WHERE r.source_id = 'leg-2'"""
+            ).fetchone()
+        assert leg_tier == "local_only" and leg_cnt == 1
+        assert voice_rescued["primary_source"] == "voice" and voice_rescued["privacy_tier"] == "shareable"
+        assert browser_rescued["primary_source"] == "browser" and browser_rescued["privacy_tier"] == "shareable"
+    finally:
+        store.close()
+
+
+def test_personal_multichannel_lane_local_guard_and_chat_triage(tmp_path: Path) -> None:
+    """Verify personal_voice_chat dedicated lane, hard local-only cloud block, and deterministic chat triage."""
+    from context_hub.dream_backfill import (
+        PERSONAL_MULTICHANNEL_CLUSTER,
+        _assert_local_only_runner_safe,
+        _build_project_clusters,
+        triage_chat_conversations,
+    )
+
+    # 1. Dedicated personal_voice_chat clustering separates voice & IM from coding `global`
+    clusters = _build_project_clusters(
+        [
+            {"id": "ep_code", "project": "proj-a", "primary_source": "ai_chat", "t_start": 1},
+            {"id": "ep_voice", "project": "", "primary_source": "voice", "t_start": 2},
+            {"id": "ep_im", "project": "", "primary_source": "im.personal", "t_start": 3},
+            {"id": "ep_note", "project": "", "primary_source": "notes.obsidian", "t_start": 4},
+        ],
+        qualified_projects={"proj-a"},
+        existing_profile_slugs=set(),
+        resolver_apply_alias=lambda s: s,
+    )
+    assert PERSONAL_MULTICHANNEL_CLUSTER in clusters
+    assert {e["id"] for e in clusters[PERSONAL_MULTICHANNEL_CLUSTER]} == {"ep_voice", "ep_im", "ep_note"}
+    assert "global" not in clusters
+
+    # 2. Hard security guard: local_only FORBIDDEN on vertex_ai and remote openai_compat, ALLOWED on local runners
+    with pytest.raises(ValueError, match="vertex_ai"):
+        _assert_local_only_runner_safe("vertex_ai", {})
+    with pytest.raises(ValueError, match="non-loopback"):
+        _assert_local_only_runner_safe("openai_compat", {"openai_compat": {"base_url": "https://api.example.com/v1"}})
+    _assert_local_only_runner_safe("openai_compat", {"openai_compat": {"base_url": "http://127.0.0.1:11434/v1"}})
+    _assert_local_only_runner_safe("codex", {})
+
+    # 3. Deterministic chat/group value triage separates high_value, medium_review, low_signal_lurker, system_noise
+    store = HubStore(tmp_path / "triage_hub")
+    try:
+        base_t = 1_775_100_000_000
+        # High-value active chat (6 self turns + 6 peer turns across 3 days)
+        for i in range(12):
+            store.ingest_event(
+                RawEventIn(
+                    source="im.personal",
+                    kind="visible_message",
+                    t_start=base_t + (i // 4) * 86_400_000 + i * 1000,
+                    t_end=base_t + (i // 4) * 86_400_000 + i * 1000 + 100,
+                    actor="self" if i % 2 == 0 else "Partner A",
+                    privacy={"tier": "local_only"},
+                    context={"chat_name": "Core Work Group"},
+                    content={"title": "Core Work Group", "text": f"Substantive discussion message number {i} on architecture"},
+                    provenance={"connector": "test/im", "source_id": f"hv-{i}"},
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+        # Medium review group (16 peer turns across 2 days, 0 self turns)
+        for i in range(16):
+            store.ingest_event(
+                RawEventIn(
+                    source="im.personal",
+                    kind="visible_message",
+                    t_start=base_t + (i // 8) * 86_400_000 + i * 1000,
+                    t_end=base_t + (i // 8) * 86_400_000 + i * 1000 + 100,
+                    actor="Member B",
+                    privacy={"tier": "local_only"},
+                    context={"chat_name": "Industry Alpha Group"},
+                    content={"title": "Industry Alpha Group", "text": f"Detailed research update message {i} about AI agents"},
+                    provenance={"connector": "test/im", "source_id": f"mr-{i}"},
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+        # Low-signal lurker (2 short msgs)
+        for i in range(2):
+            store.ingest_event(
+                RawEventIn(
+                    source="im.personal",
+                    kind="visible_message",
+                    t_start=base_t + i * 1000,
+                    t_end=base_t + i * 1000 + 100,
+                    actor="Random Promo",
+                    privacy={"tier": "local_only"},
+                    context={"chat_name": "Coupon Blast"},
+                    content={"title": "Coupon Blast", "text": "Flash sale coupon link today"},
+                    provenance={"connector": "test/im", "source_id": f"ls-{i}"},
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+        # System notification bleed
+        store.ingest_event(
+            RawEventIn(
+                source="im.personal",
+                kind="notification_message",
+                t_start=base_t + 5000,
+                t_end=base_t + 5100,
+                actor="www.pinterest.com",
+                privacy={"tier": "local_only"},
+                content={"title": "www.pinterest.com", "text": "New pin recommendation"},
+                provenance={"connector": "test/notif", "source_id": "sn-1"},
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+
+        res = triage_chat_conversations(store, source="im.personal")
+        assert res["ok"] is True
+        by_name = {c["conversation"]: c for c in res["conversations"]}
+        assert by_name["Core Work Group"]["tier"] == "high_value"
+        assert by_name["Industry Alpha Group"]["tier"] == "medium_review"
+        assert by_name["Coupon Blast"]["tier"] == "low_signal_lurker"
+        assert by_name["www.pinterest.com"]["tier"] == "system_noise"
+    finally:
+        store.close()

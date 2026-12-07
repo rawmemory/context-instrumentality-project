@@ -488,9 +488,32 @@ function _maPartitionData(atlas, allItems, projectProfiles) {
     projMap.get(it.project).items.push(it);
   });
 
-  const projects = Array.from(projMap.values()).sort(
+  const sortedBuckets = Array.from(projMap.values()).sort(
     (a, b) => b.allItems.length - a.allItems.length || b.maxUpdatedAt - a.maxUpdatedAt || a.slug.localeCompare(b.slug),
   );
+  const presentSlugs = new Set(sortedBuckets.map((b) => b.slug));
+  const childByParent = new Map();
+  const rootBuckets = [];
+  sortedBuckets.forEach((b) => {
+    const parentSlug = b.profile && b.profile.parent_project ? String(b.profile.parent_project) : "";
+    b.parentProject = parentSlug || null;
+    if (parentSlug && parentSlug !== b.slug && presentSlugs.has(parentSlug)) {
+      if (!childByParent.has(parentSlug)) childByParent.set(parentSlug, []);
+      childByParent.get(parentSlug).push(b);
+    } else {
+      rootBuckets.push(b);
+    }
+  });
+  const projects = [];
+  rootBuckets.forEach((b) => {
+    projects.push(b);
+    const children = childByParent.get(b.slug) || [];
+    children.forEach((cb) => {
+      cb.isChildProject = true;
+      cb.parentDisplayName = b.displayName;
+      projects.push(cb);
+    });
+  });
 
   const hasAnyAboutUnfiltered = Boolean(aboutHabitsAll.length || aboutEphemeralAll.length || rawTraits.length || rawFocus.length);
 

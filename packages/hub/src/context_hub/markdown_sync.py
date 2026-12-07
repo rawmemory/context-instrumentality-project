@@ -185,12 +185,29 @@ def render_hot_memory_index(
 
     if proj_names:
         lines += ["", "## Active Projects (use `recall_memory(project=...)` for full state)"]
-        for name in proj_names[:18]:
+        shown = proj_names[:18]
+        shown_set = set(shown)
+        children_by_parent: dict[str, list[str]] = {}
+        roots: list[str] = []
+        for name in shown:
+            pp = prof_by_proj.get(name) or {}
+            parent = str(pp.get("parent_project") or "").strip()
+            if parent and parent != name and parent in shown_set:
+                children_by_parent.setdefault(parent, []).append(name)
+            else:
+                roots.append(name)
+        for name in roots:
             pp = prof_by_proj.get(name) or {}
             disp = str(pp.get("display_name") or "").strip()
             summary = _compact_one_line(str(pp.get("summary") or ""), 110)
             label = f"`{name}`" + (f" ({disp})" if disp and disp != name else "")
             lines.append(f"- {label}" + (f" — {summary}" if summary else ""))
+            for child in children_by_parent.get(name, []):
+                cpp = prof_by_proj.get(child) or {}
+                cdisp = str(cpp.get("display_name") or "").strip()
+                csum = _compact_one_line(str(cpp.get("summary") or ""), 95)
+                clabel = f"`{child}`" + (f" ({cdisp})" if cdisp and cdisp != child else "")
+                lines.append(f"  - └ {clabel}" + (f" — {csum}" if csum else ""))
 
     if visible_decs:
         lines += ["", "## Active Decisions"]
@@ -307,6 +324,7 @@ class MarkdownSync:
         memories: list[dict[str, Any]],
         *,
         profile: dict[str, Any] | None = None,
+        children_profiles: list[dict[str, Any]] | None = None,
     ) -> str:
         rel_path = Path("projects") / f"{_slug(project, 64)}.md"
         active = [d for d in decisions if d["status"] == "active"]
@@ -322,13 +340,18 @@ class MarkdownSync:
             )
         ]
 
-        fm = {
+        parent_proj = str((profile or {}).get("parent_project") or "").strip() or None
+        fm: dict[str, Any] = {
             "type": "project",
             "project": project,
             "active_decisions": len(active),
             "episodes": len(episodes),
             "memories": len(memories),
         }
+        if parent_proj:
+            fm["parent_project"] = parent_proj
+        if children_profiles:
+            fm["children_projects"] = [str(cp.get("project") or "") for cp in children_profiles if cp.get("project")]
 
         title_label = (profile or {}).get("display_name") or project
         lines = [f"# 项目档案 · {title_label}", ""]
@@ -336,12 +359,28 @@ class MarkdownSync:
             if profile.get("summary"):
                 lines += [str(profile["summary"]).strip(), ""]
             meta_bits: list[str] = []
+            if parent_proj:
+                meta_bits.append(f"所属父项目：`{parent_proj}`（`projects/{_slug(parent_proj, 64)}.md`）")
             if profile.get("repos"):
                 meta_bits.append("仓库：" + ", ".join(f"`{r}`" for r in profile["repos"][:6]))
             if profile.get("domains"):
                 meta_bits.append("域名：" + ", ".join(f"`{d}`" for d in profile["domains"][:6]))
             if meta_bits:
                 lines += ["> " + " · ".join(meta_bits), ""]
+            if children_profiles:
+                lines += ["## 子项目（Sub-projects）", ""]
+                for cp in children_profiles:
+                    cslug = str(cp.get("project") or "").strip()
+                    if not cslug:
+                        continue
+                    cdisp = str(cp.get("display_name") or cslug).strip()
+                    csum = _compact_one_line(str(cp.get("summary") or ""), 140)
+                    label = f"**{cdisp}** (`{cslug}`)" if cdisp != cslug else f"**`{cslug}`**"
+                    lines.append(
+                        f"- {label}（`projects/{_slug(cslug, 64)}.md`）"
+                        + (f"：{csum}" if csum else "")
+                    )
+                lines.append("")
             if profile.get("tech_notes"):
                 lines += ["## 工程规范与踩坑要点（Playbook）", ""]
                 for note in profile["tech_notes"][:12]:
@@ -484,6 +523,7 @@ class MarkdownSync:
         pending_curation: int,
         generated_at_ms: int,
         user_profile: dict[str, Any] | None = None,
+        project_profiles: list[dict[str, Any]] | None = None,
         max_lines: int = MEMORY_INDEX_MAX_LINES,
         max_bytes: int = MEMORY_INDEX_MAX_BYTES,
     ) -> str:
@@ -514,15 +554,40 @@ class MarkdownSync:
 
         lines += ["## 活跃项目总览", ""]
         if projects:
+            prof_map = {
+                str(pp.get("project") or "").strip(): pp
+                for pp in (project_profiles or [])
+                if str(pp.get("project") or "").strip()
+            }
+            top_projs = projects[:20]
+            top_names = {str(p.get("project") or "").strip() for p in top_projs}
+            children_map: dict[str, list[dict[str, Any]]] = {}
+            root_projs: list[dict[str, Any]] = []
+            for p in top_projs:
+                pname = str(p.get("project") or "").strip()
+                par = str((prof_map.get(pname) or {}).get("parent_project") or "").strip()
+                if par and par != pname and par in top_names:
+                    children_map.setdefault(par, []).append(p)
+                else:
+                    root_projs.append(p)
             lines.append("| 项目 | 事件数 | 情景数 | 待整理 | 生效决策 | 项目档案 |")
             lines.append("| :--- | ---: | ---: | ---: | ---: | :--- |")
-            for p in projects[:20]:
-                slug = _slug(p["project"], 64)
+            for p in root_projs:
+                pname = str(p["project"])
+                slug = _slug(pname, 64)
                 proj_rel = f"projects/{slug}.md"
                 proj_cell = f"`{proj_rel}`" if (self.root / proj_rel).is_file() else "—"
                 lines.append(
-                    f"| `{p['project']}` | {p['event_count']} | {p['episode_count']} | {p['pending_curation']} | {p['active_decisions']} | {proj_cell} |"
+                    f"| `{pname}` | {p['event_count']} | {p['episode_count']} | {p['pending_curation']} | {p['active_decisions']} | {proj_cell} |"
                 )
+                for cp in children_map.get(pname, []):
+                    cname = str(cp["project"])
+                    cslug = _slug(cname, 64)
+                    c_rel = f"projects/{cslug}.md"
+                    c_cell = f"`{c_rel}`" if (self.root / c_rel).is_file() else "—"
+                    lines.append(
+                        f"| └ `{cname}` | {cp['event_count']} | {cp['episode_count']} | {cp['pending_curation']} | {cp['active_decisions']} | {c_cell} |"
+                    )
         else:
             lines.append("_暂无项目记录。_")
 

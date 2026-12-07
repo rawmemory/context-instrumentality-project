@@ -20,6 +20,7 @@ from .api import create_app, seed_demo_data
 from .atomic_io import atomic_write_json, atomic_write_text
 from .curation_rules import build_curator_prompt, build_dream_prompt
 from .diagnostics_log import package_version
+from .dream_backfill import triage_chat_conversations
 from .dream_runner import (
     clone_hub_for_shadow_dream,
     compute_next_scheduled_run_ms,
@@ -312,9 +313,26 @@ def main(argv: list[str] | None = None) -> int:
     dream_bf.add_argument("--resume", default=None, help="Resume an interrupted backfill run_key using saved shard checkpoints")
     dream_bf.add_argument("--max-shards", type=int, default=None, help="Optional cap on number of shards (for smoke runs)")
     dream_bf.add_argument("--no-reconcile-projects", action="store_true", help="Skip ProjectResolver normalization pre-pass")
+    dream_bf.add_argument("--no-repair-tainted", action="store_true", help="Skip splitting legacy privacy-tainted or voice-swallowed episodes")
     dream_bf.add_argument("--no-triage-noise", action="store_true", help="Skip deterministic ambient noise triage pre-pass")
-    dream_bf.add_argument("--allow-local-only", action="store_true", help="Include local_only records (NOT recommended for external runners)")
+    dream_bf.add_argument("--allow-local-only", action="store_true", help="Include local_only records (ONLY permitted on local runners; blocked on remote cloud runners)")
     dream_bf.add_argument("--dry-run", action="store_true", help="Preview shard plan without calling any model or mutating DB")
+
+    dream_triage = dream_sub.add_parser(
+        "triage-chats",
+        help="Locally score IM/chat conversations by user participation & signal value (zero external API calls)",
+    )
+    dream_triage.add_argument("--source", default=None, help="Optional specific chat source namespace to triage")
+    dream_triage.add_argument("--min-review", type=int, default=15, help="Min substantive messages for medium_review tier")
+    dream_triage.add_argument("--sample-limit", type=int, default=20, help="Max redacted local sample messages per thread")
+    dream_triage.add_argument("--top", type=int, default=40, help="Limit printed conversations (0 = all)")
+    dream_triage.add_argument("--include-samples", action="store_true", help="Include redacted sample messages in JSON output")
+
+    dream_repair = dream_sub.add_parser(
+        "repair-episodes",
+        help="Split legacy episodes where local_only events tainted shareable events or swallowed voice transcripts",
+    )
+    dream_repair.add_argument("--dry-run", action="store_true", help="Report counts without mutating episodes")
 
     dream_hist = dream_sub.add_parser("history", help="Show recent AutoDream run ledger")
     dream_hist.add_argument("--limit", type=int, default=15)
@@ -730,6 +748,7 @@ def main(argv: list[str] | None = None) -> int:
                         concurrency=args.concurrency,
                         auto_triage_noise=not bool(args.no_triage_noise),
                         reconcile_projects=not bool(args.no_reconcile_projects),
+                        repair_tainted_episodes=not bool(args.no_repair_tainted),
                         allow_local_only=bool(args.allow_local_only),
                         dry_run=bool(args.dry_run),
                         resume_run_key=args.resume,
@@ -742,6 +761,30 @@ def main(argv: list[str] | None = None) -> int:
                 finally:
                     if target_store is not store:
                         target_store.close()
+            if action == "triage-chats":
+                res = triage_chat_conversations(
+                    store,
+                    source=args.source,
+                    min_messages_review=args.min_review,
+                    sample_limit=args.sample_limit,
+                )
+                convs = list(res.get("conversations") or [])
+                if not args.include_samples:
+                    convs = [{k: v for k, v in c.items() if k != "sample_messages"} for c in convs]
+                if args.top and args.top > 0:
+                    convs = convs[: args.top]
+                res["conversations"] = convs
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+            if action == "repair-episodes":
+                print(
+                    json.dumps(
+                        store.split_privacy_tainted_episodes(dry_run=bool(args.dry_run)),
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
         finally:
             store.close()
         return 0

@@ -321,18 +321,20 @@ class ProjectResolver:
         self.alias_file = alias_file
         self._aliases: dict[str, str] = {}
         self._patterns: list[tuple[re.Pattern[str], str]] = []
+        self._hierarchy: dict[str, str] = {}
         self.reload_aliases()
 
     def reload_aliases(self) -> None:
         self._aliases = {}
         self._patterns = []
+        self._hierarchy = {}
         if self.alias_file and self.alias_file.is_file():
             try:
                 data = json.loads(self.alias_file.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     raw_aliases = data.get("aliases") if isinstance(data.get("aliases"), dict) else data
                     for k, v in raw_aliases.items():
-                        if k == "patterns":
+                        if k in {"patterns", "hierarchy"}:
                             continue
                         if isinstance(k, str) and isinstance(v, str):
                             nk = normalize_project_slug(k, allow_home_username=True) or k.strip().lower()
@@ -353,8 +355,69 @@ class ProjectResolver:
                                         self._patterns.append((re.compile(pat, re.I), nt))
                                     except re.error:
                                         continue
+                    raw_hierarchy = data.get("hierarchy")
+                    if isinstance(raw_hierarchy, dict):
+                        pending_edges: dict[str, str] = {}
+                        for child_raw, parent_raw in raw_hierarchy.items():
+                            if not isinstance(child_raw, str) or not isinstance(parent_raw, str):
+                                continue
+                            c_norm = self.apply_alias(normalize_project_slug(child_raw) or child_raw.strip().lower())
+                            p_norm = self.apply_alias(normalize_project_slug(parent_raw) or parent_raw.strip().lower())
+                            if c_norm and p_norm and c_norm != p_norm:
+                                pending_edges[c_norm] = p_norm
+                        # Break any cycles defensively
+                        for c_slug, p_slug in pending_edges.items():
+                            seen = {c_slug}
+                            curr: str | None = p_slug
+                            acyclic = True
+                            while curr:
+                                if curr in seen:
+                                    acyclic = False
+                                    break
+                                seen.add(curr)
+                                curr = pending_edges.get(curr)
+                            if acyclic:
+                                self._hierarchy[c_slug] = p_slug
             except (OSError, ValueError):
                 pass
+
+    def parent_of(self, slug: str | None) -> str | None:
+        """Return configured canonical parent project slug (if any)."""
+        if not slug:
+            return None
+        norm = self.apply_alias(normalize_project_slug(slug) or slug.strip().lower())
+        if not norm:
+            return None
+        return self._hierarchy.get(norm)
+
+    def children_of(self, slug: str | None) -> list[str]:
+        """Return sorted direct child project slugs configured under `slug`."""
+        if not slug:
+            return []
+        norm = self.apply_alias(normalize_project_slug(slug) or slug.strip().lower())
+        if not norm:
+            return []
+        return sorted(c for c, p in self._hierarchy.items() if p == norm)
+
+    def ancestors_of(self, slug: str | None) -> list[str]:
+        """Return cycle-safe ancestor chain `[parent, grandparent, ...]`."""
+        out: list[str] = []
+        seen: set[str] = set()
+        curr = self.apply_alias(normalize_project_slug(slug) or (slug or "").strip().lower()) if slug else None
+        if curr:
+            seen.add(curr)
+        while curr:
+            parent = self._hierarchy.get(curr)
+            if not parent or parent in seen:
+                break
+            out.append(parent)
+            seen.add(parent)
+            curr = parent
+        return out
+
+    def hierarchy_map(self) -> dict[str, str]:
+        """Return a copy of `{child_slug: parent_slug}` mappings."""
+        return dict(self._hierarchy)
 
     def apply_alias(self, slug: str | None) -> str | None:
         if not slug:

@@ -452,9 +452,15 @@ def _load_profiles(
             if safe_raw_ids is not None
             else proj_ev_map[slug]
         )
+        parent_proj = (
+            str(pr["parent_project"]).strip() or None
+            if "parent_project" in set(pr.keys()) and pr["parent_project"]
+            else None
+        )
         project_profiles[slug] = {
             "project": slug,
             "display_name": dname,
+            "parent_project": parent_proj,
             "summary": summary,
             "repos": [str(r) for r in _parse_json_list(pr["repos_json"]) if str(r).strip()],
             "domains": [str(d) for d in _parse_json_list(pr["domains_json"]) if str(d).strip()],
@@ -465,6 +471,14 @@ def _load_profiles(
             "updated_at": int(pr["updated_at"] or 0),
             "redacted": redacted_p,
         }
+
+    children_by_parent: dict[str, list[str]] = {}
+    for slug, pdict in project_profiles.items():
+        par = pdict.get("parent_project")
+        if par and par != slug:
+            children_by_parent.setdefault(str(par), []).append(slug)
+    for slug, pdict in project_profiles.items():
+        pdict["children"] = sorted(children_by_parent.get(slug, []))
 
     return user_profile, project_profiles
 

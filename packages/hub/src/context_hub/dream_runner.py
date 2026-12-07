@@ -513,7 +513,15 @@ def prepare_daily_dream_brief(
         )
         triaged_noise = int(triage_res.get("triaged_count") or 0)
 
-    priv_clause = "" if allow_local_only else "AND privacy_tier != 'local_only'"
+    priv_clause = (
+        ""
+        if allow_local_only
+        else (
+            "AND (privacy_tier != 'local_only' OR EXISTS ("
+            "SELECT 1 FROM episode_events ee JOIN raw_events r ON r.id = ee.raw_id "
+            "WHERE ee.episode_id = episodes.id AND r.deleted = 0 AND r.privacy_tier != 'local_only'))"
+        )
+    )
     episodes_packed: list[dict[str, Any]] = []
     all_evidence_ids: set[str] = set()
     vault_receipts: list[dict[str, Any]] = []
@@ -578,7 +586,21 @@ def prepare_daily_dream_brief(
                 (ep["id"],),
             ).fetchall()
 
-            samples, outcome = pack_episode_samples(raw_rows, max_samples=10, max_snippet_len=340)
+            is_voice_or_im = str(ep["primary_source"] or "").lower() not in {
+                "ai_chat",
+                "browser",
+                "clipboard",
+                "window",
+                "vault",
+                "notes.manual",
+                "calendar.local",
+                "location",
+            } and not str(ep["primary_source"] or "").lower().startswith(("dev.", "notes."))
+            samples, outcome = pack_episode_samples(
+                raw_rows,
+                max_samples=16 if is_voice_or_im else 10,
+                max_snippet_len=420 if is_voice_or_im else 340,
+            )
             if not samples:
                 continue
             for sp in samples:
@@ -1268,6 +1290,8 @@ def _execute_openai_compat_runner(
         return False, "runner_missing", "未配置 openai_compat.base_url 或 model", ""
     if not _is_loopback_url(base_url) and not base_url.startswith("https://"):
         return False, "invalid_config", "非本机 OpenAI 兼容端点必须使用 HTTPS", ""
+    if allow_local_only and not _is_loopback_url(base_url):
+        return False, "privacy_blocked", "安全门禁：禁止将 local_only 隐私数据发送到非本机 OpenAI 兼容端点", ""
 
     headers = {"Content-Type": "application/json"}
     if api_key_env:
@@ -1344,6 +1368,8 @@ def _execute_vertex_ai_runner(
     allow_local_only: bool,
 ) -> tuple[bool, str, str, str]:
     """Execute structured daily distillation via opt-in Vertex AI ADC endpoint."""
+    if allow_local_only:
+        return False, "privacy_blocked", "安全门禁：禁止将 local_only 隐私数据发送到云端 Vertex AI，请改用本机 Agent 或本机回环模型", ""
     vcfg = resolve_vertex_config(config, allow_adc_auto_project=True)
     log_path = run_dir / "runner_vertex_ai.log"
     if not vcfg["project"]:

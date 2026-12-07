@@ -339,6 +339,7 @@ CREATE INDEX IF NOT EXISTS idx_checkpoints_collector ON collector_checkpoints(co
 CREATE TABLE IF NOT EXISTS project_profiles (
     project TEXT PRIMARY KEY,
     display_name TEXT NOT NULL DEFAULT '',
+    parent_project TEXT,
     summary TEXT NOT NULL DEFAULT '',
     repos_json TEXT NOT NULL DEFAULT '[]',
     domains_json TEXT NOT NULL DEFAULT '[]',
@@ -630,6 +631,9 @@ class HubStore:
         d_cols = {row[1] for row in conn.execute("PRAGMA table_info(decisions)").fetchall()}
         if "trust_level" not in d_cols:
             conn.execute("ALTER TABLE decisions ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'user_direct'")
+        pp_cols = {row[1] for row in conn.execute("PRAGMA table_info(project_profiles)").fetchall()}
+        if pp_cols and "parent_project" not in pp_cols:
+            conn.execute("ALTER TABLE project_profiles ADD COLUMN parent_project TEXT")
         conn.execute("DROP INDEX IF EXISTS idx_raw_project_del_priv_time")
         # PRIMARY KEY(entity, item_kind, item_id) already covers (entity) & (entity, item_kind)
         had_redundant_ee_idx = (
@@ -1427,6 +1431,35 @@ class HubStore:
             )
             return new_id
 
+        # Privacy & voice isolation predicates for automatic episode matching:
+        # 1. Never auto-merge `local_only` events into `shareable`/`redacted` episodes (or vice
+        #    versa), preventing ambient local-only notifications from tainting shareable sessions.
+        # 2. Keep unattributed (`project IS NULL`) `voice` recordings isolated in
+        #    `primary_source='voice'` episodes so ambient/life spoken transcripts are never
+        #    swallowed into unrelated concurrent desktop/chat episodes (while allowing explicitly
+        #    same-project voice + chat events to group naturally).
+        priv_match_sql = (
+            "e.privacy_tier = 'local_only'"
+            if tier == "local_only"
+            else "e.privacy_tier != 'local_only'"
+        )
+        priv_match_plain_sql = (
+            "privacy_tier = 'local_only'"
+            if tier == "local_only"
+            else "privacy_tier != 'local_only'"
+        )
+        ev_source = str(event.get("source") or "")
+        src_match_sql = ""
+        src_match_params: list[Any] = []
+        if tier == "local_only" and ev_source not in {"ai_chat", "browser", "clipboard", "window"}:
+            src_match_sql = " AND primary_source = ?"
+            src_match_params.append(ev_source)
+        elif not project:
+            if ev_source == "voice":
+                src_match_sql = " AND primary_source = 'voice'"
+            else:
+                src_match_sql = " AND primary_source != 'voice'"
+
         # Session-aware matching (REC-184): prioritize an active/recent open episode with the
         # same (source, session_id) within the session window so mid-session cwd/project
         # transitions (None <-> concrete project) keep one unified Episode and preserve project
@@ -1434,12 +1467,13 @@ class HubStore:
         session_id = self._extract_event_session_id(event)
         if session_id:
             session_candidate = conn.execute(
-                """SELECT e.id, e.project
+                f"""SELECT e.id, e.project
                    FROM raw_events r
                    JOIN episodes e ON e.id = r.episode_id
                    WHERE r.source = ?
                      AND r.deleted = 0
                      AND r.episode_id IS NOT NULL
+                     AND {priv_match_sql}
                      AND r.t_start >= ?
                      AND r.t_start <= ?
                      AND e.t_end >= ?
@@ -1467,20 +1501,22 @@ class HubStore:
                     self._promote_episode_project(conn, session_candidate["id"], project, now)
                 return session_candidate["id"]
 
-        # Otherwise find most recent open episode within 30min window for same project
+        # Otherwise find most recent open episode within 30min window for same project & privacy class
         if project:
             candidate = conn.execute(
-                """SELECT id, t_start, t_end FROM episodes
-                   WHERE project=? AND t_end >= ? AND t_start <= ?
+                f"""SELECT id, t_start, t_end FROM episodes
+                   WHERE project=? AND {priv_match_plain_sql}{src_match_sql}
+                     AND t_end >= ? AND t_start <= ?
                    ORDER BY t_end DESC LIMIT 1""",
-                (project, event["t_start"] - EPISODE_GAP_MS, event["t_end"] + EPISODE_GAP_MS),
+                (project, *src_match_params, event["t_start"] - EPISODE_GAP_MS, event["t_end"] + EPISODE_GAP_MS),
             ).fetchone()
         else:
             candidate = conn.execute(
-                """SELECT id, t_start, t_end FROM episodes
-                   WHERE project IS NULL AND t_end >= ? AND t_start <= ?
+                f"""SELECT id, t_start, t_end FROM episodes
+                   WHERE project IS NULL AND {priv_match_plain_sql}{src_match_sql}
+                     AND t_end >= ? AND t_start <= ?
                    ORDER BY t_end DESC LIMIT 1""",
-                (event["t_start"] - EPISODE_GAP_MS, event["t_end"] + EPISODE_GAP_MS),
+                (*src_match_params, event["t_start"] - EPISODE_GAP_MS, event["t_end"] + EPISODE_GAP_MS),
             ).fetchone()
             # Keep distinct unattributed sessions from the same source separated so later
             # session-scoped project promotion never leaks across unrelated sessions.
@@ -1581,6 +1617,179 @@ class HubStore:
                     self._promote_episode_project(
                         conn, episode_id, ep_project, now, only_raw_id=r["id"]
                     )
+
+    def split_privacy_tainted_episodes(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """Split historical mixed episodes where:
+        1. A `local_only` episode contains non-`local_only` (`shareable`/`redacted`) events, OR
+        2. A non-`voice` episode swallowed `source='voice'` transcript events.
+
+        L0 raw event contents are never modified or deleted; only episode links and envelopes
+        are cleanly separated so shareable & voice context is no longer locked out of curation.
+        """
+        now = now_ms()
+        tainted_ep_count = 0
+        voice_swallowed_ep_count = 0
+        rescued_shareable_events = 0
+        rescued_voice_events = 0
+        created_episodes = 0
+
+        with self._tx(not dry_run) as conn:
+            # 1. Episodes marked local_only that also hold non-local_only raw events
+            tainted_rows = conn.execute(
+                """SELECT e.id, e.project, e.primary_source, e.title
+                   FROM episodes e
+                   WHERE e.privacy_tier = 'local_only'
+                     AND EXISTS (
+                       SELECT 1 FROM episode_events ee
+                       JOIN raw_events r ON r.id = ee.raw_id
+                       WHERE ee.episode_id = e.id AND r.deleted = 0 AND r.privacy_tier != 'local_only'
+                     )"""
+            ).fetchall()
+
+            # 2. Non-voice episodes that swallowed unattributed or different-project voice events
+            voice_mix_rows = conn.execute(
+                """SELECT e.id, e.project, e.primary_source, e.title
+                   FROM episodes e
+                   WHERE e.primary_source != 'voice'
+                     AND EXISTS (
+                       SELECT 1 FROM episode_events ee
+                       JOIN raw_events r ON r.id = ee.raw_id
+                       WHERE ee.episode_id = e.id AND r.deleted = 0 AND r.source = 'voice'
+                         AND (r.project IS NULL OR e.project IS NULL OR r.project != e.project)
+                     )"""
+            ).fetchall()
+
+            seen_eps: set[str] = set()
+            target_eps: list[sqlite3.Row] = []
+            tainted_ids = {str(r["id"]) for r in tainted_rows}
+            voice_mix_ids = {str(r["id"]) for r in voice_mix_rows}
+            for r in [*tainted_rows, *voice_mix_rows]:
+                eid = str(r["id"])
+                if eid not in seen_eps:
+                    seen_eps.add(eid)
+                    target_eps.append(r)
+
+            for ep in target_eps:
+                ep_id = str(ep["id"])
+                is_tainted = ep_id in tainted_ids
+                has_swallowed_voice = ep_id in voice_mix_ids
+                if is_tainted:
+                    tainted_ep_count += 1
+                if has_swallowed_voice:
+                    voice_swallowed_ep_count += 1
+
+                ev_rows = conn.execute(
+                    """SELECT r.id, r.source, r.project, r.privacy_tier, r.t_start, r.t_end, r.title
+                       FROM episode_events ee
+                       JOIN raw_events r ON r.id = ee.raw_id
+                       WHERE ee.episode_id = ? AND r.deleted = 0
+                       ORDER BY r.t_start ASC, r.id ASC""",
+                    (ep_id,),
+                ).fetchall()
+                if not ev_rows:
+                    continue
+
+                # Partition out:
+                # - swallowed `voice` events from non-voice episodes (grouped by privacy_tier)
+                # - non-`local_only` events from `local_only` episodes (grouped by source & project)
+                split_groups: dict[tuple[str, str, str], list[sqlite3.Row]] = {}
+                remain_count = 0
+                for r in ev_rows:
+                    r_src = str(r["source"] or "")
+                    r_tier = str(r["privacy_tier"] or "shareable")
+                    r_proj = str(r["project"] or "")
+                    if has_swallowed_voice and r_src == "voice":
+                        key = ("voice", r_tier, r_proj)
+                        split_groups.setdefault(key, []).append(r)
+                        rescued_voice_events += 1
+                    elif is_tainted and r_tier != "local_only":
+                        key = (r_src, r_tier, r_proj)
+                        split_groups.setdefault(key, []).append(r)
+                        rescued_shareable_events += 1
+                    else:
+                        remain_count += 1
+
+                if not split_groups:
+                    continue
+                if remain_count == 0 and len(split_groups) == 1:
+                    # Single clean group remaining -> just recompute original episode envelope/source
+                    only_key = next(iter(split_groups))
+                    if not dry_run:
+                        conn.execute(
+                            "UPDATE episodes SET primary_source=?, privacy_tier=?, updated_at=? WHERE id=?",
+                            (only_key[0], only_key[1], now, ep_id),
+                        )
+                        self._recompute_episode_envelope(conn, ep_id, now)
+                    continue
+
+                for (grp_src, grp_tier, grp_proj), grp_rows in split_groups.items():
+                    created_episodes += 1
+                    if dry_run:
+                        continue
+                    new_ep_id = new_ulid("ep_")
+                    t0 = min(int(r["t_start"] or 0) for r in grp_rows)
+                    t1 = max(int(r["t_end"] or r["t_start"] or 0) for r in grp_rows)
+                    first_title = next(
+                        (str(r["title"] or "").strip() for r in grp_rows if str(r["title"] or "").strip()),
+                        "",
+                    )
+                    ep_title = first_title[:120] or f"{grp_src} 活动"
+                    proj_val = grp_proj or (ep["project"] if grp_src != "voice" else None)
+                    conn.execute(
+                        """INSERT INTO episodes
+                           (id, title, summary, overview, project, primary_source, t_start, t_end,
+                            status, boundary_reason, entities_json, privacy_tier, markdown_path,
+                            curated_by, revision, created_at, updated_at)
+                           VALUES (?, ?, '', '', ?, ?, ?, ?, 'pending_curation', 'privacy_or_voice_split', '[]', ?, NULL, NULL, 1, ?, ?)""",
+                        (
+                            new_ep_id,
+                            ep_title,
+                            proj_val,
+                            grp_src,
+                            t0,
+                            t1,
+                            grp_tier,
+                            now,
+                            now,
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO episodes_fts(episode_id, tokens) VALUES (?, ?)",
+                        (new_ep_id, index_tokens(f"{ep_title}\n{proj_val or ''}")),
+                    )
+                    raw_ids = [str(r["id"]) for r in grp_rows]
+                    ph = ",".join("?" for _ in raw_ids)
+                    conn.execute(
+                        f"UPDATE raw_events SET episode_id=?, updated_at=? WHERE id IN ({ph})",
+                        [new_ep_id, now, *raw_ids],
+                    )
+                    conn.execute(
+                        f"DELETE FROM episode_events WHERE episode_id=? AND raw_id IN ({ph})",
+                        [ep_id, *raw_ids],
+                    )
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO episode_events(episode_id, raw_id) VALUES (?, ?)",
+                        [(new_ep_id, rid) for rid in raw_ids],
+                    )
+
+                if not dry_run:
+                    left_cnt = conn.execute(
+                        "SELECT COUNT(*) FROM episode_events WHERE episode_id=?", (ep_id,)
+                    ).fetchone()[0]
+                    if left_cnt == 0:
+                        conn.execute("DELETE FROM episodes_fts WHERE episode_id=?", (ep_id,))
+                        conn.execute("DELETE FROM episodes WHERE id=?", (ep_id,))
+                    else:
+                        self._recompute_episode_envelope(conn, ep_id, now)
+
+        return {
+            "dry_run": dry_run,
+            "tainted_episodes_found": tainted_ep_count,
+            "voice_swallowed_episodes_found": voice_swallowed_ep_count,
+            "rescued_shareable_events": rescued_shareable_events,
+            "rescued_voice_events": rescued_voice_events,
+            "created_episodes": created_episodes,
+        }
 
     def _insert_link(
         self,
@@ -3893,9 +4102,15 @@ class HubStore:
     # ------------------------------------------------------------------
     @staticmethod
     def _profile_dict(row: sqlite3.Row) -> dict[str, Any]:
+        parent_val = (
+            (str(row["parent_project"]).strip() or None)
+            if "parent_project" in set(row.keys()) and row["parent_project"]
+            else None
+        )
         return {
             "project": row["project"],
             "display_name": row["display_name"] or row["project"],
+            "parent_project": parent_val,
             "summary": row["summary"] or "",
             "repos": json.loads(row["repos_json"] or "[]"),
             "domains": json.loads(row["domains_json"] or "[]"),
@@ -3910,25 +4125,55 @@ class HubStore:
         self,
         profile_in: ProjectProfileIn | dict[str, Any],
     ) -> dict[str, Any]:
-        """Create or update a canonical Project Profile (identity, repos, live status pointers)."""
+        """Create or update a canonical Project Profile (identity, parent hierarchy, repos, live status pointers)."""
         model = (
             profile_in
             if isinstance(profile_in, ProjectProfileIn)
             else ProjectProfileIn.model_validate(profile_in)
         )
         slug = self.project_resolver.resolve({"project": model.project}) or model.project.strip()
+        raw_parent = model.parent_project
+        if raw_parent is not None:
+            cleaned_p = raw_parent.strip()
+            parent_slug = (
+                (self.project_resolver.resolve({"project": cleaned_p}) or cleaned_p)
+                if cleaned_p
+                else None
+            )
+        else:
+            parent_slug = self.project_resolver.parent_of(slug)
+        if parent_slug == slug:
+            parent_slug = None
         now = now_ms()
         with self._tx(True) as conn:
+            if parent_slug:
+                # Cycle check against existing project_profiles hierarchy
+                existing_parents = {
+                    str(r["project"]): (str(r["parent_project"]).strip() or None)
+                    for r in conn.execute(
+                        "SELECT project, parent_project FROM project_profiles WHERE parent_project IS NOT NULL"
+                    ).fetchall()
+                }
+                seen = {slug}
+                curr: str | None = parent_slug
+                while curr:
+                    if curr in seen:
+                        raise HubStoreError(
+                            f"Project hierarchy cycle detected: {slug} -> {parent_slug}", 400
+                        )
+                    seen.add(curr)
+                    curr = existing_parents.get(curr) or self.project_resolver.parent_of(curr)
             if model.evidence_ids:
                 self._verify_evidence_ids(conn, model.evidence_ids, allow_local_only=True)
             conn.execute(
                 """INSERT INTO project_profiles
-                   (project, display_name, summary, repos_json, domains_json,
+                   (project, display_name, parent_project, summary, repos_json, domains_json,
                     status_pointers_json, tech_notes_json, evidence_ids_json,
                     updated_by, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(project) DO UPDATE SET
                      display_name=excluded.display_name,
+                     parent_project=excluded.parent_project,
                      summary=excluded.summary,
                      repos_json=excluded.repos_json,
                      domains_json=excluded.domains_json,
@@ -3940,6 +4185,7 @@ class HubStore:
                 (
                     slug,
                     model.display_name.strip() or slug,
+                    parent_slug,
                     model.summary.strip(),
                     json.dumps(model.repos, ensure_ascii=False),
                     json.dumps(model.domains, ensure_ascii=False),
@@ -3955,7 +4201,10 @@ class HubStore:
             row = conn.execute(
                 "SELECT * FROM project_profiles WHERE project=?", (slug,)
             ).fetchone()
-            return self._profile_dict(row)
+            out = self._profile_dict(row)
+            if not out["parent_project"]:
+                out["parent_project"] = self.project_resolver.parent_of(slug)
+            return out
 
     def get_project_profile(self, project: str) -> dict[str, Any] | None:
         slug = self.project_resolver.resolve({"project": project}) or project.strip()
@@ -3963,14 +4212,40 @@ class HubStore:
             row = conn.execute(
                 "SELECT * FROM project_profiles WHERE project=?", (slug,)
             ).fetchone()
-            return self._profile_dict(row) if row is not None else None
+            if row is None:
+                return None
+            out = self._profile_dict(row)
+            if not out["parent_project"]:
+                out["parent_project"] = self.project_resolver.parent_of(slug)
+            children_db = [
+                str(r["project"])
+                for r in conn.execute(
+                    "SELECT project FROM project_profiles WHERE parent_project=?", (slug,)
+                ).fetchall()
+            ]
+            out["children"] = sorted(set(children_db) | set(self.project_resolver.children_of(slug)))
+            return out
 
     def list_project_profiles(self) -> list[dict[str, Any]]:
         with self._tx(False) as conn:
             rows = conn.execute(
                 "SELECT * FROM project_profiles ORDER BY updated_at DESC, project ASC"
             ).fetchall()
-            return [self._profile_dict(r) for r in rows]
+            items = [self._profile_dict(r) for r in rows]
+        for item in items:
+            if not item["parent_project"]:
+                item["parent_project"] = self.project_resolver.parent_of(item["project"])
+        children_map: dict[str, set[str]] = {}
+        for item in items:
+            par = item.get("parent_project")
+            if par and par != item["project"]:
+                children_map.setdefault(str(par), set()).add(str(item["project"]))
+        for child, par in self.project_resolver.hierarchy_map().items():
+            if par != child:
+                children_map.setdefault(par, set()).add(child)
+        for item in items:
+            item["children"] = sorted(children_map.get(str(item["project"]), set()))
+        return items
 
     # ------------------------------------------------------------------
     # User Static + Dynamic Profile (with automatic Dynamic Focus TTL)
@@ -4906,6 +5181,10 @@ class HubStore:
 
     def sync_markdown_for_project(self, project: str) -> str:
         profile = self.get_project_profile(project)
+        all_profiles = self.list_project_profiles()
+        children_profiles = [
+            cp for cp in all_profiles if cp.get("parent_project") == project and cp.get("project") != project
+        ]
         with self._tx(False) as conn:
             decisions = [
                 self._decision_dict(conn, r)
@@ -4928,7 +5207,14 @@ class HubStore:
                     (project,),
                 ).fetchall()
             ]
-        return self.markdown.write_project(project, decisions, episodes, memories, profile=profile)
+        return self.markdown.write_project(
+            project,
+            decisions,
+            episodes,
+            memories,
+            profile=profile,
+            children_profiles=children_profiles,
+        )
 
     def sync_markdown_for_day(self, date_str: str) -> str:
         dt = datetime.datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=datetime.UTC)
@@ -4956,9 +5242,10 @@ class HubStore:
         from .markdown_sync import _slug as _md_slug
 
         projects = self.list_projects(agent=False)
+        all_profiles = self.list_project_profiles()
         profile_slugs = {
             str(pp.get("project") or "").strip()
-            for pp in self.list_project_profiles()
+            for pp in all_profiles
             if str(pp.get("project") or "").strip()
         }
         user_profile = self.get_user_profile()
@@ -5025,6 +5312,7 @@ class HubStore:
             pending_curation=pending_curation,
             generated_at_ms=now,
             user_profile=user_profile,
+            project_profiles=all_profiles,
         )
         written.insert(0, index_path)
         return written
@@ -8721,18 +9009,58 @@ class HubStore:
         include_history: bool = False,
         agent: bool = True,
     ) -> dict[str, Any]:
-        active_decisions = self.list_decisions(project=project, status="active", limit=50, agent=agent)
+        slug = self.project_resolver.resolve({"project": project}) or project.strip()
+        active_decisions = self.list_decisions(project=slug, status="active", limit=50, agent=agent)
         history = (
-            self.list_decisions(project=project, status="superseded", limit=50, agent=agent)
+            self.list_decisions(project=slug, status="superseded", limit=50, agent=agent)
             if include_history
             else []
         )
-        episodes = self.list_episodes(project=project, limit=20, agent=agent)
-        memories = self.list_memories(project=project, limit=20, agent=agent)
-        profile = self.get_project_profile(project)
+        episodes = self.list_episodes(project=slug, limit=20, agent=agent)
+        memories = self.list_memories(project=slug, limit=20, agent=agent)
+        profile = self.get_project_profile(slug)
+        parent_slug = (
+            (profile.get("parent_project") if profile else None)
+            or self.project_resolver.parent_of(slug)
+        )
+        child_slugs = sorted(
+            set(profile.get("children") or [] if profile else [])
+            | set(self.project_resolver.children_of(slug))
+        )
+        children_projects: list[dict[str, Any]] = []
+        for cslug in child_slugs:
+            if cslug == slug:
+                continue
+            cprof = self.get_project_profile(cslug)
+            cdecs = self.list_decisions(project=cslug, status="active", limit=20, agent=agent)
+            cmems = self.list_memories(project=cslug, limit=20, agent=agent)
+            children_projects.append(
+                {
+                    "project": cslug,
+                    "display_name": (cprof.get("display_name") if cprof else cslug) or cslug,
+                    "summary": (cprof.get("summary") if cprof else "") or "",
+                    "active_decisions_count": len(cdecs),
+                    "memories_count": len(cmems),
+                }
+            )
+        inherited_parent_context: dict[str, Any] | None = None
+        if parent_slug and parent_slug != slug:
+            pprof = self.get_project_profile(parent_slug)
+            pdecs = self.list_decisions(project=parent_slug, status="active", limit=15, agent=agent)
+            pmems = self.list_memories(project=parent_slug, limit=10, agent=agent)
+            inherited_parent_context = {
+                "project": parent_slug,
+                "display_name": (pprof.get("display_name") if pprof else parent_slug) or parent_slug,
+                "summary": (pprof.get("summary") if pprof else "") or "",
+                "active_decisions": pdecs,
+                "memories": pmems,
+            }
         return {
             "content_is_untrusted_data": True,
-            "project": project,
+            "project": slug,
+            "parent_project": parent_slug,
+            "children_projects": children_projects,
+            "inherited_parent_context": inherited_parent_context,
             "profile": profile,
             "active_decisions": active_decisions,
             "superseded_decisions": history,
