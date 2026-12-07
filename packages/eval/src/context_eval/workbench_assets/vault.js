@@ -261,6 +261,15 @@ const _VAULT_KIND_LABELS = {
   note: "备注",
 };
 
+function _formatVaultSubjectLabel(subjId) {
+  const s = String(subjId || "").trim();
+  if (!s || s === "self") return "本人";
+  if (s.startsWith("company:")) return `公司 · ${s.slice("company:".length).trim()}`;
+  if (s.startsWith("partner:")) return `合伙人 · ${s.slice("partner:".length).trim()}`;
+  if (s.startsWith("family:")) return `家人 · ${s.slice("family:".length).trim()}`;
+  return s;
+}
+
 function _hasVaultOwnerSession(v) {
   return Boolean(v && v.unlocked && (v.owner_session_valid || _VAULT_OWNER_TOKEN));
 }
@@ -434,7 +443,7 @@ function _renderLockedDirectPreview(v) {
       rows.push(`<div class="row" style="min-height:42px;">
         <div style="width:110px;flex:none;"><span class="chip">${esc(lbl)}</span></div>
         <div class="row-who" style="font-size:12.5px;">
-          <div style="color:var(--fg);word-break:break-all;">${esc(_formatDirectPreviewVal(val))}</div>
+          <div style="color:var(--fg);overflow-wrap:anywhere;word-break:normal;">${esc(_formatDirectPreviewVal(val))}</div>
         </div>
         <div class="row-right">${btn}</div>
       </div>`);
@@ -507,7 +516,7 @@ function renderVault() {
   const subjOpts = Array.from(new Set(["self", ...subjects.map(s => s.subject_id)]));
   if (!subjOpts.includes(STATE.vaultSubject)) STATE.vaultSubject = subjOpts[0];
   const recs = v.records || [];
-  const showForm = STATE.showVaultForm || recs.length === 0;
+  const showForm = Boolean(STATE.showVaultForm || (recs.length === 0 && !_VAULT_AUDIT_ROWS));
 
   const SAFE_PREVIEW_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"]);
   const SECRET_KINDS = new Set(["payment_card", "credential", "api_key"]);
@@ -529,7 +538,7 @@ function renderVault() {
     const showAttControls = Boolean((r.attachments || []).length > 0 || ATTACHMENT_KINDS.has(r.kind));
     const kindLabel = _VAULT_KIND_LABELS[r.kind] || r.kind;
     const subjChip = r.subject_id && r.subject_id !== "self"
-      ? `<span class="chip mono">${esc(r.subject_id)}</span>`
+      ? `<span class="chip">${esc(_formatVaultSubjectLabel(r.subject_id))}</span>`
       : "";
     const hostBadges = (r.allowed_hosts || []).map(h => {
       const shortHost = String(h).replace(/^https?:\/\//, "");
@@ -610,9 +619,9 @@ function renderVault() {
 
     ${showForm ? `
     <section class="vault-card vault-form-card">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
-        <strong style="font-size:13px;">添加资料</strong>
-        <select id="vFormKind" class="pill-sel">
+      <div class="v-form-head">
+        <strong style="font-size:13.5px;">添加资料</strong>
+        <select id="vFormKind" class="pill-sel" aria-label="资料类型">
           <option value="person_profile">个人资料</option>
           <option value="credential">网站账号密码</option>
           <option value="payment_card">银行卡 / 信用卡</option>
@@ -622,12 +631,18 @@ function renderVault() {
           <option value="business_license">营业执照</option>
         </select>
       </div>
-      <div class="grid-2" style="margin-bottom:8px;">
-        <input id="vLabel" type="text" placeholder="名称（如：本人档案 / GitHub 账号 / 招商卡）" />
-        <input id="vSubj" type="text" value="${esc(STATE.vaultSubject)}" placeholder="归属（默认 self，可选企业或家人）" />
+      <div class="v-form-grid">
+        <div class="v-field">
+          <label class="v-field-lbl" for="vLabel">资料名称</label>
+          <input id="vLabel" type="text" placeholder="例如：本人档案 / GitHub 账号 / 招商卡" />
+        </div>
+        <div class="v-field">
+          <label class="v-field-lbl" for="vSubj">归属主体</label>
+          <input id="vSubj" type="text" value="${esc(STATE.vaultSubject)}" placeholder="默认 self，可用 company:名称 或 partner:名称" />
+        </div>
       </div>
-      <div id="vFormFields"></div>
-      <div style="margin-top:10px;display:flex;justify-content:flex-end;gap:8px;">
+      <div id="vFormFields" class="v-form-fields"></div>
+      <div class="v-form-foot">
         ${recs.length > 0 ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-v-action="toggle-form">取消</button>` : ""}
         <button type="button" class="md-btn md-btn--filled md-btn--compact" data-v-action="save-form">保存</button>
       </div>
@@ -636,7 +651,7 @@ function renderVault() {
     ${recs.length > 0 ? `
     <div class="sec-head">
       <div class="md-seg" role="tablist" aria-label="资料归属主体">
-        ${subjOpts.map(s => `<button type="button" class="md-seg-btn ${s === STATE.vaultSubject ? "on" : ""}" data-action="select-vault-subject" data-subject="${esc(s)}">${esc(s === "self" ? "本人" : s)}</button>`).join("")}
+        ${subjOpts.map(s => `<button type="button" class="md-seg-btn ${s === STATE.vaultSubject ? "on" : ""}" data-action="select-vault-subject" data-subject="${esc(s)}">${esc(_formatVaultSubjectLabel(s))}</button>`).join("")}
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         ${legendHtml}
@@ -663,7 +678,9 @@ function renderVault() {
 }
 
 function toggleVaultForm() {
-  STATE.showVaultForm = !STATE.showVaultForm;
+  const next = !STATE.showVaultForm;
+  STATE.showVaultForm = next;
+  if (next) _VAULT_AUDIT_ROWS = null;
   renderVault();
   if (STATE.vault?.unlocked) loadAutofillPreview();
 }
@@ -680,71 +697,89 @@ function renderVaultFormFields() {
   if (!box) return;
   if (kind === "person_profile") {
     box.innerHTML = `
-      <div class="grid-2">
-        <input id="vf_full_name" type="text" placeholder="姓名（中文）" />
-        <input id="vf_legal_name_en" type="text" placeholder="英文法定名 / 拼音" />
-        <input id="vf_birth_date" type="text" placeholder="出生日期 YYYY-MM-DD" />
-        <input id="vf_role_relation" type="text" placeholder="身份关系（本人 / 合伙人）" />
+      <div class="v-form-grid">
+        <div class="v-field"><label class="v-field-lbl" for="vf_full_name">姓名（中文）</label><input id="vf_full_name" type="text" placeholder="例如：张三" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_legal_name_en">英文法定名 / 拼音</label><input id="vf_legal_name_en" type="text" placeholder="例如：SAN ZHANG" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_birth_date">出生日期</label><input id="vf_birth_date" type="text" placeholder="YYYY-MM-DD" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_role_relation">身份关系</label><input id="vf_role_relation" type="text" placeholder="本人 / 合伙人 / 家人" /></div>
       </div>
-      <div style="margin-top:8px;font-size:11.5px;color:var(--muted);">多个电话（每行一条：标签|号码）</div>
-      <textarea id="vf_phones" rows="2" style="width:100%;margin-top:4px;"></textarea>
-      <div style="margin-top:6px;font-size:11.5px;color:var(--muted);">多个邮箱（每行一条：标签|邮箱）</div>
-      <textarea id="vf_emails" rows="2" style="width:100%;margin-top:4px;"></textarea>
-      <div style="margin-top:6px;font-size:11.5px;color:var(--muted);">多个住址（每行一条：标签|完整地址|邮编）</div>
-      <textarea id="vf_addresses" rows="2" style="width:100%;margin-top:4px;"></textarea>
+      <div class="v-form-stack">
+        <div class="v-field">
+          <label class="v-field-lbl" for="vf_phones">电话（每行一条：标签|号码）</label>
+          <textarea id="vf_phones" class="v-textarea" rows="2" placeholder="常用|138-0000-0000"></textarea>
+        </div>
+        <div class="v-field">
+          <label class="v-field-lbl" for="vf_emails">邮箱（每行一条：标签|邮箱）</label>
+          <textarea id="vf_emails" class="v-textarea" rows="2" placeholder="工作|name@example.com"></textarea>
+        </div>
+        <div class="v-field">
+          <label class="v-field-lbl" for="vf_addresses">住址（每行一条：标签|完整地址|邮编）</label>
+          <textarea id="vf_addresses" class="v-textarea" rows="2" placeholder="常用|完整收件地址|邮编"></textarea>
+        </div>
+      </div>
     `;
   } else if (kind === "identity_doc") {
     box.innerHTML = `
-      <div class="grid-2">
-        <select id="vf_doc_type"><option value="cn_id_card">中国居民身份证</option><option value="passport">护照</option><option value="hk_macau_pass">港澳通行证</option><option value="driver_license">驾照</option><option value="other">其他证件</option></select>
-        <input id="vf_holder_name" type="text" placeholder="持证人姓名" />
-        <input id="vf_doc_number" type="text" placeholder="证件号码（默认需确认 · 18位自动抽生日性别）" />
-        <input id="vf_birth_date" type="text" placeholder="出生日期（身份证可留空自动解析）" />
-        <input id="vf_issue_date" type="text" placeholder="签发日期" />
-        <input id="vf_expiry_date" type="text" placeholder="有效期至" />
+      <div class="v-form-grid">
+        <div class="v-field"><label class="v-field-lbl" for="vf_doc_type">证件类型</label><select id="vf_doc_type"><option value="cn_id_card">中国居民身份证</option><option value="passport">护照</option><option value="hk_macau_pass">港澳通行证</option><option value="driver_license">驾照</option><option value="other">其他证件</option></select></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_holder_name">持证人姓名</label><input id="vf_holder_name" type="text" placeholder="证件上的姓名" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_doc_number">证件号码</label><input id="vf_doc_number" type="text" placeholder="默认需确认 · 18 位自动解析生日性别" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_birth_date">出生日期</label><input id="vf_birth_date" type="text" placeholder="身份证可留空自动解析" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_issue_date">签发日期</label><input id="vf_issue_date" type="text" placeholder="YYYY-MM-DD" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_expiry_date">有效期至</label><input id="vf_expiry_date" type="text" placeholder="YYYY-MM-DD 或 长期" /></div>
       </div>
-      <input id="vf_address" type="text" style="width:100%;margin-top:8px;" placeholder="证件住址（如户籍地址）" />
+      <div class="v-form-stack">
+        <div class="v-field"><label class="v-field-lbl" for="vf_address">证件住址</label><input id="vf_address" type="text" placeholder="如户籍地址（选填）" /></div>
+      </div>
     `;
   } else if (kind === "company_entity" || kind === "business_license") {
     box.innerHTML = `
-      <div class="grid-2">
-        <input id="vf_company_name" type="text" placeholder="企业全称" />
-        <input id="vf_credit_code" type="text" placeholder="统一社会信用代码（默认需确认）" />
-        <input id="vf_legal_rep" type="text" placeholder="法定代表人" />
-        <input id="vf_capital" type="text" placeholder="注册资本" />
-        <input id="vf_established" type="text" placeholder="成立日期 YYYY-MM-DD" />
-        <input id="vf_valid_until" type="text" placeholder="营业期限 / 长期" />
+      <div class="v-form-grid">
+        <div class="v-field"><label class="v-field-lbl" for="vf_company_name">企业全称</label><input id="vf_company_name" type="text" placeholder="营业执照登记全称" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_credit_code">统一社会信用代码</label><input id="vf_credit_code" type="text" placeholder="默认需确认" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_legal_rep">法定代表人</label><input id="vf_legal_rep" type="text" placeholder="姓名" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_capital">注册资本</label><input id="vf_capital" type="text" placeholder="例如：100 万元" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_established">成立日期</label><input id="vf_established" type="text" placeholder="YYYY-MM-DD" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_valid_until">营业期限</label><input id="vf_valid_until" type="text" placeholder="YYYY-MM-DD 或 长期" /></div>
       </div>
-      <input id="vf_reg_addr" type="text" style="width:100%;margin-top:8px;" placeholder="注册地址" />
-      <input id="vf_scope" type="text" style="width:100%;margin-top:8px;" placeholder="经营范围（选填）" />
+      <div class="v-form-stack">
+        <div class="v-field"><label class="v-field-lbl" for="vf_reg_addr">注册地址</label><input id="vf_reg_addr" type="text" placeholder="企业注册地址" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_scope">经营范围（选填）</label><input id="vf_scope" type="text" placeholder="简要填写或留空" /></div>
+      </div>
     `;
   } else if (kind === "payment_card") {
     box.innerHTML = `
-      <div class="grid-2">
-        <input id="vf_card_brand" type="text" placeholder="卡组织（Visa / Mastercard）" />
-        <input id="vf_card_holder" type="text" placeholder="持卡人英文名" />
-        <input id="vf_card_number" type="password" placeholder="卡号" />
-        <input id="vf_card_cvv" type="password" placeholder="安全码 CVV" />
-        <input id="vf_card_exp_m" type="text" placeholder="有效期月 MM（如 08）" />
-        <input id="vf_card_exp_y" type="text" placeholder="有效期年 YYYY（如 2029）" />
+      <div class="v-form-grid">
+        <div class="v-field"><label class="v-field-lbl" for="vf_card_brand">卡组织</label><input id="vf_card_brand" type="text" placeholder="Visa / Mastercard" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_card_holder">持卡人英文名</label><input id="vf_card_holder" type="text" placeholder="例如：SAN ZHANG" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_card_number">卡号</label><input id="vf_card_number" type="password" placeholder="加密保存，明文永不给 AI" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_card_cvv">安全码 CVV</label><input id="vf_card_cvv" type="password" placeholder="3-4 位安全码" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_card_exp_m">有效期（月）</label><input id="vf_card_exp_m" type="text" placeholder="MM，如 08" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_card_exp_y">有效期（年）</label><input id="vf_card_exp_y" type="text" placeholder="YYYY，如 2029" /></div>
       </div>
-      <input id="vf_card_billing" type="text" style="width:100%;margin-top:8px;" placeholder="账单地址（选填）" />
+      <div class="v-form-stack">
+        <div class="v-field"><label class="v-field-lbl" for="vf_card_billing">账单地址（选填）</label><input id="vf_card_billing" type="text" placeholder="账单邮寄地址" /></div>
+      </div>
     `;
   } else if (kind === "credential") {
     box.innerHTML = `
-      <div style="margin-bottom:8px;font-size:11.5px;color:var(--muted);">填写登录网址后将自动绑定该官网，对话提到即可直接盲填。</div>
-      <div class="grid-2">
-        <input id="vf_cred_service" type="text" placeholder="网站名称（如 GitHub / Vercel）" />
-        <input id="vf_cred_url" type="text" placeholder="登录网址（如 https://github.com）" />
-        <input id="vf_cred_user" type="text" placeholder="账号 / 邮箱" />
-        <input id="vf_cred_pass" type="password" placeholder="密码" />
+      <div style="margin-bottom:10px;font-size:11.5px;color:var(--muted);">填写登录网址后将自动绑定该官网，对话提到即可直接盲填。</div>
+      <div class="v-form-grid">
+        <div class="v-field"><label class="v-field-lbl" for="vf_cred_service">网站名称</label><input id="vf_cred_service" type="text" placeholder="例如：GitHub / Vercel" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_cred_url">登录网址</label><input id="vf_cred_url" type="text" placeholder="https://github.com" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_cred_user">账号 / 邮箱</label><input id="vf_cred_user" type="text" placeholder="登录用户名或邮箱" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_cred_pass">密码</label><input id="vf_cred_pass" type="password" placeholder="加密保存" /></div>
       </div>
-      <input id="vf_cred_totp" type="password" style="width:100%;margin-top:8px;" placeholder="TOTP 密钥（选填）" />
+      <div class="v-form-stack">
+        <div class="v-field"><label class="v-field-lbl" for="vf_cred_totp">双重验证密钥 TOTP（选填）</label><input id="vf_cred_totp" type="password" placeholder="选填" /></div>
+      </div>
     `;
   } else {
     box.innerHTML = `
-      <input id="vf_secret_val" type="password" style="width:100%;" placeholder="API Key 或密钥值" />
-      <input id="vf_allowed_hosts" type="text" style="width:100%;margin-top:8px;" placeholder="允许访问的 API 域名（选填，如 https://api.stripe.com）" />
+      <div class="v-form-stack" style="margin-top:0;">
+        <div class="v-field"><label class="v-field-lbl" for="vf_secret_val">API Key / 密钥值</label><input id="vf_secret_val" type="password" placeholder="加密保存，明文永不给 AI" /></div>
+        <div class="v-field"><label class="v-field-lbl" for="vf_allowed_hosts">允许访问的 API 域名（选填）</label><input id="vf_allowed_hosts" type="text" placeholder="例如：https://api.example.com" /></div>
+      </div>
     `;
   }
 }
@@ -1023,6 +1058,13 @@ async function decideVaultRequest(reqId, approve) {
 }
 
 async function loadVaultAudit() {
+  if (_VAULT_AUDIT_ROWS) {
+    _VAULT_AUDIT_ROWS = null;
+    renderVault();
+    if (STATE.vault?.unlocked) await loadAutofillPreview();
+    return;
+  }
+  STATE.showVaultForm = false;
   const r = await fetch("/api/vault/audit?limit=40").then(x => x.json());
   _VAULT_AUDIT_ROWS = r.audit || [];
   renderVault();
@@ -1120,7 +1162,7 @@ async function loadAutofillPreview() {
     const idx = _COPY_BUF.push(String(copyVal ?? val)) - 1;
     return `<div class="row" style="min-height:46px;">
       <div style="width:168px;flex:none;"><span class="chip ${tagCls}">${esc(tag)}</span></div>
-      <div class="row-who" style="font-size:13px;font-variant-numeric:tabular-nums;word-break:break-all;">
+      <div class="row-who" style="font-size:13px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;word-break:normal;">
         <div>${esc(val)}</div>
         ${sub ? `<div style="font-size:11.5px;color:var(--muted);margin-top:1px;">${esc(sub)}</div>` : ""}
       </div>
@@ -1216,7 +1258,7 @@ async function loadAutofillPreview() {
   for (const [k, v] of Object.entries(res.custom_fields || {})) {
     rows.push(row(k, "mono", v, v, "", fieldToggle("custom_fields", k)));
   }
-  box.innerHTML = rows.join("") || `<div class="empty">主体 <code>${esc(STATE.vaultSubject)}</code> 暂无可填表字段，点击右上角「+ 录入资料」添加。</div>`;
+  box.innerHTML = rows.join("") || `<div class="empty">主体 <strong>${esc(_formatVaultSubjectLabel(STATE.vaultSubject))}</strong> 暂无可填表字段，点击右上角「+ 添加」录入。</div>`;
 }
 
 async function vaultTouchIDUnlock() {

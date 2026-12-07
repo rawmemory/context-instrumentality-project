@@ -497,6 +497,10 @@ function renderPluginSettingsDrawer(pluginCh) {
   `;
 }
 
+function _cleanDisplayTitle(raw) {
+  return String(raw || "").replace(/`+/g, "").replace(/\s+/g, " ").trim() || "未命名对话";
+}
+
 function _bindChannelsEvents(host) {
   if (!host || host.dataset.chBound === "1") return;
   host.dataset.chBound = "1";
@@ -510,9 +514,20 @@ function _bindChannelsEvents(host) {
     } else if (act === "open-config") {
       STATE.showChatConfig = true;
       renderChannels();
+    } else if (act === "close-config") {
+      STATE.showChatConfig = false;
+      renderChannels();
     } else if (act === "toggle-config") {
       STATE.showChatConfig = !STATE.showChatConfig;
       renderChannels();
+    } else if (act === "reload-all") {
+      reloadAll(true);
+    } else if (act === "reveal-path") {
+      revealChannelPath(btn.dataset.target || "");
+    } else if (act === "copy-text") {
+      copyTextVal(btn.dataset.text || "", btn.dataset.toast || "已复制");
+    } else if (act === "save-browser-config") {
+      saveBrowserConfig();
     } else if (act === "set-raw-days") {
       setRawStreamDays(btn.dataset.source || "", Number(btn.dataset.days || 0));
     } else if (act === "set-raw-kind") {
@@ -1838,9 +1853,9 @@ function renderFirstPartySettingsDrawer(ch) {
       <div class="detail-head">
         <div>
           <div style="font-size:15px;font-weight:650;">Read for Agent · 浏览器采集与扩展向导</div>
-          <div style="font-size:12px;color:var(--muted);margin-top:2px;">第一方内置连接器 · 历史书签自动无锁同步 + 可选 MV3 扩展抓取正文</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px;">内置连接器 · 历史书签自动同步 + 可选浏览器扩展抓取正文</div>
         </div>
-        <button class="pill sm outline" onclick="STATE.showChatConfig=false; renderChannels();">返回阅读</button>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="close-config">返回阅读</button>
       </div>
       <div class="detail-scroll">
         <div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
@@ -1855,40 +1870,40 @@ function renderFirstPartySettingsDrawer(ch) {
             <div class="list-pad">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
                 <div style="display:flex;align-items:center;gap:8px;">
-                  <strong style="font-size:13.5px;">浏览器 MV3 扩展（捕获网页正文、划词高亮与一键 Pin）</strong>
+                  <strong style="font-size:13.5px;">浏览器扩展（捕获网页正文、划词高亮与一键收藏）</strong>
                   <span class="chip ${mv3Ok ? "ok" : "amber"}">${mv3Ok ? "✓ 扩展已连入" : "尚未连入（可选升级）"}</span>
                 </div>
-                <button class="pill sm outline" onclick="reloadAll(true)">重新检测连通性</button>
+                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="reload-all">重新检测连通性</button>
               </div>
-              <div style="font-size:12px;color:var(--fg-2);line-height:1.65;margin-bottom:12px;">
-                即使不装扩展，Raw Memory 也已自动无锁同步本机浏览器历史、书签与搜索词（共 <strong>${fmtNum((ch.counts || {}).total || 0)}</strong> 条）。安装 MV3 扩展后，你在浏览器阅读长文（停留 &gt;5 秒）、划词高亮或点击扩展 Pin 时，会自动抽取干净的 Markdown 正文直传本机。
+              <div style="font-size:12px;color:var(--fg-2);line-height:1.65;margin-bottom:14px;">
+                即使不装扩展，Raw Memory 也已自动同步本机浏览器历史、书签与搜索词（共 <strong>${fmtNum((ch.counts || {}).total || 0)}</strong> 条）。安装扩展后，阅读长文（停留 &gt;5 秒）、划词高亮或手动收藏时会自动保存干净正文到本机。
               </div>
               <div class="setup-steps">
                 <div class="setup-step">
                   <div class="setup-step-num">1</div>
                   <div class="setup-step-body">
-                    <div class="setup-step-title">获取本地已构建的扩展目录（<code>dist/</code>）</div>
+                    <div class="setup-step-title">获取本地扩展目录（<code>dist/</code>）</div>
                     <div class="setup-step-desc">点击右侧按钮直接在 Finder 打开扩展目录，或复制目录路径。</div>
-                    ${extPath ? `<div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px;word-break:break-all;">${esc(extPath)}</div>` : `<div style="font-size:11.5px;color:var(--amber);margin-top:4px;">未检测到已构建的 dist 目录，请运行 <code>make deploy-local</code>。</div>`}
+                    ${extPath ? `<div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px;overflow-wrap:anywhere;word-break:normal;">${esc(extPath)}</div>` : `<div style="font-size:11.5px;color:var(--amber);margin-top:4px;">未检测到已构建的扩展目录。</div>`}
                   </div>
                   <div style="display:flex;gap:6px;flex:none;flex-wrap:wrap;">
-                    ${extPath ? `<button class="pill sm primary" onclick="revealChannelPath('browser_ext')">在 Finder 打开</button>` : ""}
-                    ${extPath ? `<button class="pill sm outline" onclick="copyTextVal(${esc(JSON.stringify(extPath))}, '已复制扩展目录路径')">复制路径</button>` : ""}
+                    ${extPath ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="reveal-path" data-target="browser_ext">在 Finder 打开</button>` : ""}
+                    ${extPath ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="copy-text" data-text="${esc(extPath)}" data-toast="已复制扩展目录路径">复制路径</button>` : ""}
                   </div>
                 </div>
                 <div class="setup-step">
                   <div class="setup-step-num">2</div>
                   <div class="setup-step-body">
                     <div class="setup-step-title">打开浏览器扩展管理页并开启「开发者模式」</div>
-                    <div class="setup-step-desc">在 Chrome / Arc / Ego Lite / Edge / Brave 地址栏粘贴 <code>chrome://extensions</code> 回车，打开右上角「开发者模式」开关。</div>
+                    <div class="setup-step-desc">在 Chrome / Arc / Edge / Brave 地址栏粘贴 <code>chrome://extensions</code> 回车，打开右上角「开发者模式」开关。</div>
                   </div>
-                  <button class="pill sm outline" style="flex:none;" onclick="copyTextVal('chrome://extensions', '已复制 chrome://extensions')">复制地址</button>
+                  <button type="button" class="md-btn md-btn--outlined md-btn--compact" style="flex:none;" data-ch-action="copy-text" data-text="chrome://extensions" data-toast="已复制 chrome://extensions">复制地址</button>
                 </div>
                 <div class="setup-step">
                   <div class="setup-step-num">3</div>
                   <div class="setup-step-body">
                     <div class="setup-step-title">加载已解压的扩展程序并测试</div>
-                    <div class="setup-step-desc">点击左上角「加载已解压的扩展程序」，选中第 1 步打开的 <code>dist</code> 文件夹（或直接拖进页面）。随后打开任意网页停留几秒，扩展会自动连上本机 <code>127.0.0.1:8765</code>（隐身窗口永不采集）。</div>
+                    <div class="setup-step-desc">点击左上角「加载已解压的扩展程序」，选中第 1 步打开的 <code>dist</code> 文件夹（或直接拖进页面）。随后打开任意网页停留几秒，扩展会自动连上本机服务（隐身窗口永不采集）。</div>
                   </div>
                 </div>
               </div>
@@ -1904,7 +1919,7 @@ function renderFirstPartySettingsDrawer(ch) {
                   <input id="brBlocked" type="text" style="width:100%;" value="${esc((bCfg.blocked_domains || []).join(", "))}" placeholder="bank.example.com, internal.corp" />
                 </div>
                 <div>
-                  <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">仅本机域名（默认 local_only）</div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">仅本机域名（默认仅本机保存）</div>
                   <input id="brLocalOnly" type="text" style="width:100%;" value="${esc((bCfg.local_only_domains || []).join(", "))}" placeholder="mail.company.com" />
                 </div>
               </div>
@@ -1913,7 +1928,7 @@ function renderFirstPartySettingsDrawer(ch) {
                   <label style="display:flex;align-items:center;gap:5px;"><input id="brSyncBm" type="checkbox" ${bCfg.sync_bookmarks !== false ? "checked" : ""} /> 同步书签</label>
                   <label style="display:flex;align-items:center;gap:5px;"><input id="brSyncSearch" type="checkbox" ${bCfg.sync_search_queries !== false ? "checked" : ""} /> 抽取搜索词</label>
                 </div>
-                <button class="pill sm primary" onclick="saveBrowserConfig()">保存规则</button>
+                <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ch-action="save-browser-config">保存规则</button>
               </div>
             </div>
           </div>
@@ -2318,7 +2333,8 @@ function renderBrowserWorkspace(ch) {
   const mv3Ok = Boolean((chData.browser_breakdown || {}).mv3_connected);
   const byKind = data.by_kind || {};
   const bySub = data.by_sub || {};
-  const topDomains = ((data.stats || {}).top_domains || []).slice(0, 8);
+  const topDomains = ((data.stats || {}).top_domains || []).slice(0, 6);
+  const activeDomInTop = Boolean(STATE.rawStreamDomain && topDomains.some(d => d.domain === STATE.rawStreamDomain));
   const items = data.items || [];
   const grouped = _groupItemsByDay(items);
   const curDays = Number(STATE.rawStreamDays || 0);
@@ -2366,17 +2382,17 @@ function renderBrowserWorkspace(ch) {
           </div>
 
           ${(Object.keys(bySub).length > 1 || topDomains.length > 0 || STATE.rawStreamDomain) ? `
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <div class="browser-filter-strip">
               ${Object.keys(bySub).length > 1 ? `
                 <button type="button" class="md-chip ${STATE.rawStreamSub === "all" ? "on" : ""}" data-action="filter-sub" data-source="browser" data-sub="all">全部浏览器</button>
                 ${Object.entries(bySub).map(([b, cnt]) => `<button type="button" class="md-chip ${STATE.rawStreamSub === b ? "on" : ""}" data-action="filter-sub" data-source="browser" data-sub="${esc(b)}">${esc(b)} ${fmtCompact(cnt)}</button>`).join("")}
               ` : ""}
-              ${topDomains.length ? `<span style="color:var(--faint);font-size:11px;margin:0 2px;">|</span>` : ""}
-              ${topDomains.slice(0, 6).map(d => {
+              ${Object.keys(bySub).length > 1 && topDomains.length ? `<span style="color:var(--faint);font-size:11px;margin:0 2px;">|</span>` : ""}
+              ${topDomains.map(d => {
                 const isDom = (STATE.rawStreamDomain || "") === d.domain;
-                return `<button type="button" class="md-chip mono ${isDom ? "on" : ""}" data-action="filter-domain" data-domain="${esc(d.domain)}">${esc(d.domain)} · ${fmtCompact(d.count)}</button>`;
+                return `<button type="button" class="md-chip mono ${isDom ? "on" : ""}" data-action="filter-domain" data-domain="${esc(d.domain)}">${esc(d.domain)} · ${fmtCompact(d.count)}${isDom ? " ✕" : ""}</button>`;
               }).join("")}
-              ${STATE.rawStreamDomain ? `<button type="button" class="md-chip on" data-action="filter-domain" data-domain="${esc(STATE.rawStreamDomain)}">域名：${esc(STATE.rawStreamDomain)} ✕</button>` : ""}
+              ${STATE.rawStreamDomain && !activeDomInTop ? `<button type="button" class="md-chip on" data-action="filter-domain" data-domain="${esc(STATE.rawStreamDomain)}">域名：${esc(STATE.rawStreamDomain)} ✕</button>` : ""}
             </div>
           ` : ""}
 
@@ -2457,7 +2473,7 @@ function renderAIChatWorkspace(ch) {
         <div style="min-width:0;">
           <div style="font-size:15px;font-weight:650;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
             <span class="kind-pill violet">${esc(cur.provider || "AI")}</span>
-            <span style="word-break:break-word;">${esc(cur.title)}</span>
+            <span style="overflow-wrap:anywhere;word-break:normal;">${esc(_cleanDisplayTitle(cur.title))}</span>
             ${cur.project ? `<span class="chip accent">${esc(cur.project)}</span>` : ""}
             ${isMixed ? `<span class="chip amber">混合边界（已放行 ${fmtNum(cur.shareable_count || 0)} / 仅本机 ${fmtNum(cur.local_only_count || 0)}）</span>` : ""}
           </div>
@@ -2518,7 +2534,7 @@ function renderAIChatWorkspace(ch) {
   return `
     <div class="split-pane">
       <div class="mid-col">
-        <div class="mid-head">
+        <div class="mid-head mid-head--compact">
           <div class="mid-head-top">
             <div style="display:flex;align-items:center;gap:6px;min-width:0;">
               <span class="mid-title">AI 对话</span>
@@ -2553,7 +2569,7 @@ function renderAIChatWorkspace(ch) {
                     return `
                       <button type="button" class="mid-item ${on ? "on" : ""}" style="flex-direction:column;align-items:flex-start;gap:4px;" data-action="open-ai-session" data-session-id="${esc(s.session_id)}">
                         <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                          <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.title)}</span>
+                          <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(_cleanDisplayTitle(s.title))}</span>
                           <span class="dot ${isMixed ? "amber" : (isAllow ? "ok" : "amber")}" title="${isMixed ? "混合隐私边界" : (isAllow ? "已放行 Agent" : "仅本机私密")}"></span>
                         </div>
                         <div style="font-size:11.5px;color:var(--fg-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(s.preview)}</div>
@@ -2969,7 +2985,7 @@ function renderRawStreamPluginWorkspace(ch) {
   return `
     <div class="split-pane">
       <div class="mid-col">
-        <div class="mid-head">
+        <div class="mid-head mid-head--compact">
           <div class="mid-head-top">
             <div style="display:flex;align-items:center;gap:6px;min-width:0;">
               <span class="mid-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(channelDisplayName(ch))}</span>

@@ -794,6 +794,31 @@ function renderDreamHeaderPillHtml() {
   `;
 }
 
+function _humanizeDreamRunnerLabel(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "本地 AI 工具";
+  const lower = s.toLowerCase();
+  if (lower === "manual") return "手动触发";
+  if (lower === "openai_compat") return "自定义模型";
+  if (lower === "agy" || lower === "antigravity" || lower === "local-runner" || lower === "local_runner" || lower === "local-ai") {
+    return "本地 AI 工具";
+  }
+  if (/runner/i.test(s)) {
+    const cleaned = s.replace(/\bcli\s*runner\b|\brunner\b/gi, "").replace(/[-_\s]+$/g, "").trim();
+    return cleaned || "本地 AI 工具";
+  }
+  return s;
+}
+
+function _sanitizeDreamRunText(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  return s
+    .replace(/\bCLI\s*Runner\b/gi, "本地 AI 工具")
+    .replace(/\bRunner\b/gi, "本地 AI 工具")
+    .replace(/\bagy\b/gi, "本地 AI");
+}
+
 function renderDreamStatusHtml() {
   if (!DREAM_CTRL_STATE.showSettings) return "";
   const d = DREAM_CTRL_STATE.data;
@@ -807,14 +832,15 @@ function renderDreamStatusHtml() {
   const latest = d.latest_run || null;
   const latestOk = d.latest_succeeded_run || null;
   const isRunning = Boolean(d.running_now || DREAM_CTRL_STATE.triggering);
-  const activeRunner = runnersInfo.active_runner || "manual";
+  const activeRunnerLabel = _humanizeDreamRunnerLabel(runnersInfo.active_runner || "manual");
+  const recommendedRunnerLabel = _humanizeDreamRunnerLabel(runnersInfo.recommended_runner || "manual");
   const hasAuto = Boolean(runnersInfo.has_automated_runner);
 
   let dotCls = cfg.enabled && hasAuto ? "ok" : "amber";
   let statusLine = "";
   if (isRunning) {
     dotCls = "accent";
-    statusLine = `正在整理记忆（${esc(activeRunner)}）…`;
+    statusLine = `正在整理记忆（${esc(activeRunnerLabel)}）…`;
   } else if (sched.privacy_paused) {
     dotCls = "amber";
     statusLine = "采集处于隐私暂停态，自动整理已顺延";
@@ -834,7 +860,7 @@ function renderDreamStatusHtml() {
 
   const errHint =
     !isRunning && latest && ["failed", "timeout", "auth_required", "rate_limited", "runner_missing"].includes(latest.status)
-      ? `<div class="dc-err-banner">最近一次整理异常（${esc(latest.status)}）：${esc(latest.error_message || "请检查 AI 工具登录状态")}</div>`
+      ? `<div class="dc-err-banner">最近一次整理异常：${esc(_sanitizeDreamRunText(latest.error_message) || "请检查 AI 工具登录状态")}</div>`
       : "";
 
   const timeVal = `${String(cfg.schedule_hour ?? 23).padStart(2, "0")}:${String(cfg.schedule_minute ?? 30).padStart(2, "0")}`;
@@ -859,11 +885,12 @@ function renderDreamStatusHtml() {
            const delta =
              r.status === "succeeded"
                ? `+${r.memories_added || 0} 记忆 / +${r.decisions_added || 0} 决策`
-               : (r.error_message || r.summary || "");
+               : _sanitizeDreamRunText(r.error_message || r.summary || "");
+           const runnerLbl = _humanizeDreamRunnerLabel(r.runner_kind || "");
            return `<div class="dc-run-row">
              <span class="mono">${esc(_fmtDreamTs(r.started_at))}</span>
              <span class="dc-run-tag ${r.status === "succeeded" ? "ok" : (r.status === "skipped_empty" ? "" : "warn")}">${esc(stLbl)}</span>
-             <span class="dc-run-runner">${esc(r.runner_kind || "")}</span>
+             <span class="dc-run-runner">${esc(runnerLbl)}</span>
              <span class="dc-run-desc">${esc(delta)}</span>
            </div>`;
          }).join("")}
@@ -887,8 +914,8 @@ function renderDreamStatusHtml() {
          <div class="dc-field">
            <label for="dc_runner_mode">整理使用的 AI 工具</label>
            <select id="dc_runner_mode" data-dc-select="runner">
-             <option value="auto" ${cfg.runner_mode === "auto" ? "selected" : ""}>自动选择本机已登录的 AI（当前：${esc(runnersInfo.recommended_runner || "manual")}）</option>
-             ${runners.map((r) => `<option value="${esc(r.kind)}" ${cfg.runner_mode === r.kind ? "selected" : ""}>${esc(r.label)}${r.ready ? " ✓" : "（未就绪）"}</option>`).join("")}
+             <option value="auto" ${cfg.runner_mode === "auto" ? "selected" : ""}>自动选择本机已登录的 AI（当前：${esc(recommendedRunnerLabel)}）</option>
+             ${runners.map((r) => `<option value="${esc(r.kind)}" ${cfg.runner_mode === r.kind ? "selected" : ""}>${esc(_sanitizeDreamRunText(r.label || _humanizeDreamRunnerLabel(r.kind)))}${r.ready ? " ✓" : "（未就绪）"}</option>`).join("")}
            </select>
          </div>
          <div class="dc-field dc-oai-row" style="${showOai ? "" : "display:none;"}">
@@ -906,7 +933,6 @@ function renderDreamStatusHtml() {
        <div class="dc-drawer-foot">
          <span class="dc-sched-note">${sched.launchagent_installed ? "✓ 每日后台定时已生效" : "后台定时未开启，安装桌面客户端后自动启用"}</span>
          <div style="display:flex;gap:6px;">
-           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="toggle-settings">收起</button>
            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="save-settings" ${DREAM_CTRL_STATE.saving ? "disabled" : ""}>${DREAM_CTRL_STATE.saving ? "保存中…" : "保存设置"}</button>
          </div>
        </div>
@@ -920,7 +946,7 @@ function renderDreamStatusHtml() {
         <div class="dc-status">
           <span class="dot ${dotCls}"></span>
           <span class="dc-status-txt">${statusLine}</span>
-          ${hasAuto ? `<span class="dc-runner-pill">${esc(activeRunner)}</span>` : ""}
+          ${hasAuto ? `<span class="dc-runner-pill">${esc(activeRunnerLabel)}</span>` : ""}
         </div>
         <div class="dc-actions">
           <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="run-now" ${isRunning || !hasAuto ? "disabled" : ""}>${isRunning ? "整理中…" : "立即整理"}</button>

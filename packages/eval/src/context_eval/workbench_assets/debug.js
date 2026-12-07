@@ -157,8 +157,38 @@ async function submitVerdict(kind, id, verdict, noteId, project, summary) {
 }
 
 // ==================== View 4: Project Profiles ====================
+function _bindProfilesEvents(host) {
+  if (!host || host.dataset.profBound === "1") return;
+  host.dataset.profBound = "1";
+  host.addEventListener("click", (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest("[data-prof-action]") : null;
+    if (!btn || !host.contains(btn)) return;
+    if (btn.dataset.profAction === "toggle-list") {
+      const key = btn.dataset.profKey || "";
+      if (!key) return;
+      if (!STATE.profileListExpanded) STATE.profileListExpanded = {};
+      STATE.profileListExpanded[key] = !STATE.profileListExpanded[key];
+      renderProfiles();
+    }
+  });
+}
+
+function _renderClampedProfileList(title, itemsHtml, expandKey) {
+  if (!itemsHtml.length) return "";
+  const cap = 3;
+  const expanded = Boolean((STATE.profileListExpanded || {})[expandKey]);
+  const visible = expanded ? itemsHtml : itemsHtml.slice(0, cap);
+  const hiddenCount = Math.max(0, itemsHtml.length - cap);
+  const toggleHtml = hiddenCount > 0
+    ? `<button type="button" class="md-btn md-btn--text md-btn--compact prof-more-btn" data-prof-action="toggle-list" data-prof-key="${esc(expandKey)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起 ▴" : `展开更多 (${hiddenCount}) ▾`}</button>`
+    : "";
+  return `<div class="prof-sec"><div class="pane-h">${esc(title)}</div><ul class="pts">${visible.join("")}</ul>${toggleHtml}</div>`;
+}
+
 function renderProfiles() {
   const el = document.getElementById("tab-profiles");
+  if (!el) return;
+  _bindProfilesEvents(el);
   const profs = (STATE.overview || {}).project_profiles || [];
   const headHtml = `
     <div class="tl-head">
@@ -176,20 +206,22 @@ function renderProfiles() {
     ${headHtml}
     <div class="prof-grid">
       ${profs.map(p => {
-        const ptrs = (p.status_pointers || []).map(sp => `<li><strong>${esc(sp.label)}</strong> — ${_mdInline(esc(sp.how_to_check))}</li>`).join("");
-        const notes = (p.tech_notes || []).map(n => `<li>${_mdInline(esc(n))}</li>`).join("");
+        const ptrItems = (p.status_pointers || []).map(sp => `<li><strong>${esc(sp.label)}</strong> — ${_mdInline(esc(sp.how_to_check))}</li>`);
+        const noteItems = (p.tech_notes || []).map(n => `<li>${_mdInline(esc(n))}</li>`);
+        const ptrSec = _renderClampedProfileList("状态入口", ptrItems, `${p.project}:ptrs`);
+        const noteSec = _renderClampedProfileList("技术备忘", noteItems, `${p.project}:notes`);
         return `<div class="prof-card">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
             <strong style="font-size:14px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.display_name)}</strong>
             <span class="chip mono accent" style="flex:none;">${esc(p.project)}</span>
           </div>
-          <div style="font-size:12.5px;color:var(--fg-2);margin-bottom:10px;">${_mdInline(esc(p.summary))}</div>
+          <div style="font-size:12.5px;color:var(--fg-2);margin-bottom:10px;line-height:1.55;">${_mdInline(esc(p.summary))}</div>
           <div class="pill-row">
             ${(p.domains || []).map(d => `<span class="chip accent" title="${esc(d)}">${esc(d)}</span>`).join("")}
             ${(p.repos || []).map(r => `<span class="chip mono" title="${esc(r)}">${esc(r)}</span>`).join("")}
           </div>
-          ${ptrs ? `<div style="margin-top:12px;"><div class="pane-h">状态入口</div><ul class="pts">${ptrs}</ul></div>` : ""}
-          ${notes ? `<div style="margin-top:12px;"><div class="pane-h">技术备忘</div><ul class="pts">${notes}</ul></div>` : ""}
+          ${ptrSec}
+          ${noteSec}
         </div>`;
       }).join("")}
     </div>

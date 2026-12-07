@@ -663,22 +663,24 @@ async function run() {
   const placedAboveKpis = Boolean(
     howCard && statGrid && (howCard.compareDocumentPosition(statGrid) & w.Node.DOCUMENT_POSITION_FOLLOWING)
   );
-  const stepTitles = Array.from(tab.querySelectorAll('.ag-how-step-title')).map((el) => el.textContent.trim());
-  const howText = howCard ? howCard.textContent : '';
-  const howHtml = howCard ? howCard.innerHTML : '';
   const toggleBtn0 = tab.querySelector('[data-ag-action="toggle-how"]');
   const exp0 = toggleBtn0?.getAttribute('aria-expanded');
+  const initialHasGrid = Boolean(tab.querySelector('.ag-how-grid'));
 
-  // Collapse via delegated action and check localStorage persistence
+  // Connected users see collapsed card by default; 1 click expands it and persists '0' in localStorage
   toggleBtn0?.click();
-  const collapsedHasGrid = Boolean(tab.querySelector('.ag-how-grid'));
+  const expandedHasGrid = Boolean(tab.querySelector('.ag-how-grid'));
   const exp1 = tab.querySelector('[data-ag-action="toggle-how"]')?.getAttribute('aria-expanded');
-  const lsCollapsed = w.localStorage.getItem('rm_agents_how_collapsed');
-
-  // Re-expand via delegated action
-  tab.querySelector('[data-ag-action="toggle-how"]')?.click();
-  const reExpandedHasGrid = Boolean(tab.querySelector('.ag-how-grid'));
   const lsExpanded = w.localStorage.getItem('rm_agents_how_collapsed');
+  const stepTitles = Array.from(tab.querySelectorAll('.ag-how-step-title')).map((el) => el.textContent.trim());
+  const howCardNow = tab.querySelector('.ag-how-card');
+  const howText = howCardNow ? howCardNow.textContent : '';
+  const howHtml = howCardNow ? howCardNow.innerHTML : '';
+
+  // Collapse again via delegated action and verify localStorage persistence ('1')
+  tab.querySelector('[data-ag-action="toggle-how"]')?.click();
+  const reCollapsedHasGrid = Boolean(tab.querySelector('.ag-how-grid'));
+  const lsCollapsed = w.localStorage.getItem('rm_agents_how_collapsed');
 
   console.log(JSON.stringify({
     errs: w.__errs,
@@ -686,13 +688,14 @@ async function run() {
     stepTitles,
     howText,
     hasInlineHandlers: /\bon(?:click|change|input|keydown)\s*=/i.test(howHtml),
-    hasNestedCards: Boolean(howCard && howCard.querySelector('.md-surface-card, .ap-sub-block')),
+    hasNestedCards: Boolean(howCardNow && howCardNow.querySelector('.md-surface-card, .ap-sub-block')),
     exp0,
-    collapsedHasGrid,
+    initialHasGrid,
+    expandedHasGrid,
     exp1,
-    lsCollapsed,
-    reExpandedHasGrid,
     lsExpanded,
+    reCollapsedHasGrid,
+    lsCollapsed,
   }));
   process.exit(0);
 }
@@ -708,9 +711,9 @@ run().catch((e) => { console.error(e); process.exit(1); });
         assert jargon not in out["howText"], f"Forbidden jargon {jargon!r} in .ag-how-card"
     assert out["hasInlineHandlers"] is False
     assert out["hasNestedCards"] is False
-    assert out["exp0"] == "true"
-    assert out["collapsedHasGrid"] is False and out["exp1"] == "false" and out["lsCollapsed"] == "1"
-    assert out["reExpandedHasGrid"] is True and out["lsExpanded"] == "0"
+    assert out["exp0"] == "false" and out["initialHasGrid"] is False
+    assert out["expandedHasGrid"] is True and out["exp1"] == "true" and out["lsExpanded"] == "0"
+    assert out["reCollapsedHasGrid"] is False and out["lsCollapsed"] == "1"
 
 
 def test_rec190_plugin_workbench_sha256_telemetry_alerts_and_settings_jsdom(tmp_path: Path) -> None:
@@ -1003,3 +1006,358 @@ run().catch((e) => { console.error(e); process.exit(1); });
             }
         }
     ]
+
+
+def test_ui_walkthrough_agents_vault_channels_plugins_profiles_jsdom(tmp_path: Path) -> None:
+    """Verify UI walkthrough fixes across Agents, Vault, Browser/AI Chat channels, Plugins, Profiles, and CmdK."""
+    css = _CSS_PATH.read_text(encoding="utf-8")
+    prof_code_css = _extract_rule_block(css, ".prof-card code, .ev-sample code")
+    assert "overflow-wrap: anywhere" in prof_code_css and "word-break: normal" in prof_code_css
+    assert "word-break: break-all" not in prof_code_css
+
+    setup_step_css = _extract_rule_block(css, ".setup-step")
+    assert "background: transparent" in setup_step_css and "border-top: 1px solid var(--line)" in setup_step_css
+    assert "border-radius: 0" in setup_step_css
+
+    browser_strip_css = _extract_rule_block(css, ".browser-filter-strip")
+    assert "flex-wrap: nowrap" in browser_strip_css
+
+    ai_pre_css = _extract_rule_block(css, ".ai-turn .md-prose pre")
+    assert "overflow-x: auto" in ai_pre_css
+
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#agents',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    const now = Date.now();
+    win.fetch = async (url) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/agents/status')) {
+        return ok({
+          connected_count: 1,
+          installed_count: 2,
+          visibility: { decisions_shareable: 3, memories_shareable: 12, raw_shareable: 80, raw_local_only: 15 },
+          dream_status: {
+            due: true,
+            memory_index_lines: 42,
+            memory_index_max_lines: 200,
+            new_pending_episodes: 7,
+            reasons: ['待整理情景已达巩固阈值 (≥5)'],
+          },
+          clients: [
+            {
+              id: 'cli_a',
+              name: 'CLI Client A',
+              vendor: 'Local',
+              desc: 'Connected desktop coding client',
+              installed: true,
+              connected: true,
+              up_to_date: true,
+              config_path: '~/.config/client-a/settings.json',
+              restart_hint: '重启生效',
+              layers: {
+                mcp: { profile: 'compact' },
+                rule: { supported: true, installed: true, up_to_date: true },
+                hook: { supported: true, installed: true, up_to_date: true },
+              },
+            },
+            {
+              id: 'cli_b',
+              name: 'CLI Client B',
+              vendor: 'Local',
+              desc: 'Not connected yet',
+              installed: true,
+              connected: false,
+              config_path: '~/.config/client-b/settings.json',
+              restart_hint: '一键接入后重启',
+              layers: { hook: { supported: true, installed: false } },
+            },
+          ],
+          tools: [],
+        });
+      }
+      if (u.startsWith('/api/vault/status')) {
+        return ok({
+          initialized: true,
+          unlocked: true,
+          owner_session_valid: true,
+          blind_settings: { blind_approval_mode: 'natural_language' },
+          extension_pairing: { paired: false, pending: [] },
+          pending_requests: [],
+          pending_requests_count: 0,
+          subjects: [
+            { subject_id: 'self' },
+            { subject_id: 'company:acme' },
+            { subject_id: 'partner:alex' },
+          ],
+          records: [
+            { id: 'rec1', kind: 'person_profile', subject_id: 'self', label: '本人档案', field_catalog: [] },
+            { id: 'rec2', kind: 'company_entity', subject_id: 'company:acme', label: '公司档案', field_catalog: [] },
+          ],
+        });
+      }
+      if (u.startsWith('/api/vault/autofill/')) return ok({ basic_fields: {}, tier_policy: {} });
+      if (u.startsWith('/api/vault/audit')) {
+        return ok({ audit: [{ action: 'read', detail: '读取基础资料', actor: 'agent', created_at: now }] });
+      }
+      if (u.startsWith('/api/plugins')) {
+        return ok({
+          plugins: [
+            {
+              id: 'notes.sample',
+              name: '社区笔记',
+              version: '1.0.0',
+              author: 'Community',
+              source_namespace: 'notes.sample',
+              description: '同步笔记并默认 local_only 保存于本机。',
+              enabled: true,
+              default_privacy: 'local_only',
+              counts: { total: 10 },
+            },
+          ],
+          registries: [{ name: 'Main Catalog', url: 'https://registry.example/registry.json' }],
+        });
+      }
+      if (u.startsWith('/api/channels/status')) {
+        return ok({
+          browser_ext_dist_path: '/opt/rawmemory/extensions/browser/dist',
+          browser_breakdown: { mv3_connected: false, by_kind: { page_visit: 12 } },
+          browser_config: { blocked_domains: [], local_only_domains: [], sync_bookmarks: true, sync_search_queries: true },
+          channels: [
+            { source: 'browser', label: '浏览器', collector_name: 'browser', counts: { total: 12 }, is_plugin: false, category: 'core' },
+            { source: 'ai_chat', label: 'AI 对话', collector_name: 'ai_chat', counts: { total: 5 }, is_plugin: false, category: 'core' },
+          ],
+          im_sessions: [],
+          doctors: { browser: { profiles: [] } },
+        });
+      }
+      if (u.startsWith('/api/channels/source/browser')) {
+        return ok({
+          total: 12,
+          shareable: 12,
+          local_only: 0,
+          by_kind: { page_visit: 12 },
+          by_sub: { Chrome: 8, Safari: 4 },
+          stats: {
+            top_domains: [
+              { domain: 'd1.example', count: 10 },
+              { domain: 'd2.example', count: 9 },
+              { domain: 'd3.example', count: 8 },
+              { domain: 'd4.example', count: 7 },
+              { domain: 'd5.example', count: 6 },
+              { domain: 'd6.example', count: 5 },
+              { domain: 'd7.example', count: 4 },
+              { domain: 'd8.example', count: 3 },
+            ],
+          },
+          items: [],
+        });
+      }
+      if (u.startsWith('/api/channels/ai_chat/sessions')) {
+        return ok({
+          total_sessions: 1,
+          total_turns: 2,
+          by_provider: { 'CLI A': 1 },
+          sessions: [
+            {
+              session_id: 's1',
+              title: '修复 `workbench.css` 和 `debug.js` 换行',
+              provider: 'CLI A',
+              turn_count: 2,
+              user_turns: 1,
+              last_t_start: now - 10000,
+              privacy_tier: 'shareable',
+              preview: '测试预览',
+            },
+          ],
+        });
+      }
+      if (u.startsWith('/api/channels/ai_chat/session/')) {
+        return ok({
+          turns: [{ id: 't1', role: 'assistant', provider: 'CLI A', body_text: '```bash\nvery_long_command_line\n```', t_start: now - 5000, privacy_tier: 'shareable' }],
+        });
+      }
+      if (u.startsWith('/api/debug/overview')) {
+        return ok({
+          projects: [],
+          project_profiles: [
+            {
+              project: 'alpha-proj',
+              display_name: 'Alpha Project',
+              summary: 'Main workspace profile',
+              domains: ['alpha.example.com'],
+              repos: ['org/alpha'],
+              status_pointers: [
+                { label: 'P1', how_to_check: 'check 1' },
+                { label: 'P2', how_to_check: 'check 2' },
+                { label: 'P3', how_to_check: 'check 3' },
+                { label: 'P4', how_to_check: 'check 4' },
+                { label: 'P5', how_to_check: 'check 5' },
+              ],
+              tech_notes: ['N1', 'N2', 'N3', 'N4'],
+            },
+          ],
+        });
+      }
+      if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
+      if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
+      if (u.startsWith('/api/v1/feed/memory-diffs')) return ok({ batches: [] });
+      if (u.startsWith('/api/v1/dream/config')) return ok({ config: { enabled: true }, scheduler: {}, runners: {} });
+      if (u.startsWith('/api/v1/dream/runs')) return ok({ runs: [] });
+      return ok({});
+    };
+  },
+});
+
+async function run() {
+  const w = dom.window;
+  const doc = w.document;
+  await new Promise((r) => setTimeout(r, 240));
+
+  // 1. Agents checks: de-jargoned memory status, default-collapsed client details, expandable details
+  const agTab = doc.getElementById('tab-agents');
+  const agText = agTab.textContent || '';
+  const agHasFastDir = agText.includes('快速记忆目录') && !agText.includes('热目录');
+  const agHasPlainReason = agText.includes('有 7 段新对话待整理') && !agText.includes('巩固阈值');
+  const agInitialClientDetails = agTab.querySelectorAll('.ag-client-detail').length;
+  const agInitialHasTechPills = agText.includes('MCP · compact') || agText.includes('SessionStart Hook') || agText.includes('待装 Hook');
+  agTab.querySelector('[data-ag-action="toggle-client-detail"][data-client-id="cli_a"]')?.click();
+  const agExpandedClientDetails = agTab.querySelectorAll('.ag-client-detail').length;
+
+  // 2. Vault checks: mutual exclusion (+ 添加 vs 使用记录), explicit field labels, humanized subject pills
+  w.switchTab('vault');
+  await new Promise((r) => setTimeout(r, 160));
+  const vTab = doc.getElementById('tab-vault');
+  const vSubjLabels = Array.from(vTab.querySelectorAll('[data-action="select-vault-subject"]')).map((b) => b.textContent.trim());
+  vTab.querySelector('[data-v-action="toggle-form"]')?.click();
+  const vFormOpen = Boolean(vTab.querySelector('.vault-form-card'));
+  const vFieldLabelsCount = vTab.querySelectorAll('.vault-form-card label.v-field-lbl').length;
+  const vTextareaRows = Array.from(vTab.querySelectorAll('.vault-form-card textarea')).map((t) => t.getAttribute('rows'));
+  // Click 使用记录 -> MUST close + 添加 form
+  vTab.querySelector('[data-v-action="load-audit"]')?.click();
+  await new Promise((r) => setTimeout(r, 120));
+  const vFormClosedWhenAuditOpen = !vTab.querySelector('.vault-form-card') && vTab.textContent.includes('使用记录（1）');
+  // Click + 添加 -> MUST close 使用记录
+  vTab.querySelector('[data-v-action="toggle-form"]')?.click();
+  const vAuditClosedWhenFormOpen = Boolean(vTab.querySelector('.vault-form-card')) && !vTab.textContent.includes('使用记录（1）');
+
+  // 3. Browser domain cap <= 6 & MV3 flat setup steps without inline onclick
+  w.switchTab('channels', 'browser');
+  await new Promise((r) => setTimeout(r, 160));
+  const chTab = doc.getElementById('tab-channels');
+  const browserDomainChipCount = chTab.querySelectorAll('.browser-filter-strip [data-action="filter-domain"]').length;
+  chTab.querySelector('[data-ch-action="open-config"]')?.click();
+  const mv3StepCount = chTab.querySelectorAll('.setup-steps .setup-step').length;
+  const mv3GuideHtml = chTab.innerHTML;
+  const mv3HasInlineHandlers = /\bonclick\s*=/i.test(mv3GuideHtml);
+  const mv3HasRawLocalOnly = chTab.textContent.includes('local_only');
+  chTab.querySelector('[data-ch-action="close-config"]')?.click();
+
+  // 4. AI Chat channel: backticks stripped from title & compact mid-head
+  w.switchTab('channels', 'ai_chat');
+  await new Promise((r) => setTimeout(r, 160));
+  const aiCompactHead = Boolean(chTab.querySelector('.mid-head.mid-head--compact'));
+  const aiTitleText = chTab.querySelector('.detail-head')?.textContent || '';
+  const aiTitleClean = aiTitleText.includes('修复 workbench.css 和 debug.js 换行') && !aiTitleText.includes('`');
+
+  // 5. Plugins market: community card has direct 设置 button, local_only cleaned, manual drawer structured
+  w.switchTab('plugins');
+  await new Promise((r) => setTimeout(r, 160));
+  const plTab = doc.getElementById('tab-plugins');
+  const plNotesCard = plTab.querySelector('.market-card [data-pl-action="open-channel"][data-namespace="notes.sample"]')?.closest('.market-card');
+  const plCardDescText = plNotesCard?.querySelector('.pl-card-desc')?.textContent || '';
+  const plDescCleaned = plCardDescText.includes('仅本机') && !plCardDescText.includes('local_only');
+  const plCommunitySettingsBtn = Boolean(
+    plTab.querySelector('.market-card [data-pl-action="open-channel"][data-namespace="notes.sample"][data-open-config="1"]')
+  );
+  plTab.querySelector('[data-pl-action="toggle-manual"]')?.click();
+  const plHasManualSecs = plTab.querySelectorAll('.pl-manual-drawer .pl-manual-sec').length === 2;
+  const plHasRegRow = Boolean(plTab.querySelector('.pl-manual-drawer .pl-reg-row'));
+
+  // 6. Profiles: clamped to 3 items with working 展开更多 toggle
+  w.switchTab('profiles');
+  await new Promise((r) => setTimeout(r, 120));
+  const profTab = doc.getElementById('tab-profiles');
+  const ptrsCollapsed = profTab.querySelectorAll('.prof-sec')[0]?.querySelectorAll('li').length || 0;
+  const notesCollapsed = profTab.querySelectorAll('.prof-sec')[1]?.querySelectorAll('li').length || 0;
+  profTab.querySelector('[data-prof-action="toggle-list"][data-prof-key="alpha-proj:ptrs"]')?.click();
+  const ptrsExpanded = profTab.querySelectorAll('.prof-sec')[0]?.querySelectorAll('li').length || 0;
+
+  // 7. CmdK calls formatReadableTitle when present
+  w.formatReadableTitle = (raw, body) => raw === 'raw_snake_title' ? '人性化标题' : raw;
+  w.eval("STATE.cmdkItems = [{ title: 'raw_snake_title', body: '正文', kind: '决策', group: '记忆', subtitle: 'alpha', privacy_tier: 'shareable', t_ms: Date.now() }]; STATE.cmdkSelectedIdx = 0; renderCmdK();");
+  const cmdkText = doc.getElementById('cmdkBody')?.textContent || '';
+  const cmdkHumanized = cmdkText.includes('人性化标题') && !cmdkText.includes('raw_snake_title');
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    agHasFastDir,
+    agHasPlainReason,
+    agInitialClientDetails,
+    agInitialHasTechPills,
+    agExpandedClientDetails,
+    vSubjLabels,
+    vFormOpen,
+    vFieldLabelsCount,
+    vTextareaRows,
+    vFormClosedWhenAuditOpen,
+    vAuditClosedWhenFormOpen,
+    browserDomainChipCount,
+    mv3StepCount,
+    mv3HasInlineHandlers,
+    mv3HasRawLocalOnly,
+    aiCompactHead,
+    aiTitleClean,
+    plDescCleaned,
+    plCommunitySettingsBtn,
+    plHasManualSecs,
+    plHasRegRow,
+    ptrsCollapsed,
+    notesCollapsed,
+    ptrsExpanded,
+    cmdkHumanized,
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+    out = _run_jsdom_script(tmp_path, "ui_walkthrough_issue2", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert out["agHasFastDir"] is True
+    assert out["agHasPlainReason"] is True
+    assert out["agInitialClientDetails"] == 0
+    assert out["agInitialHasTechPills"] is False
+    assert out["agExpandedClientDetails"] == 1
+    assert out["vSubjLabels"] == ["本人", "公司 · acme", "合伙人 · alex"]
+    assert out["vFormOpen"] is True
+    assert out["vFieldLabelsCount"] >= 9
+    assert out["vTextareaRows"] == ["2", "2", "2"]
+    assert out["vFormClosedWhenAuditOpen"] is True
+    assert out["vAuditClosedWhenFormOpen"] is True
+    assert out["browserDomainChipCount"] == 6
+    assert out["mv3StepCount"] == 3
+    assert out["mv3HasInlineHandlers"] is False
+    assert out["mv3HasRawLocalOnly"] is False
+    assert out["aiCompactHead"] is True
+    assert out["aiTitleClean"] is True
+    assert out["plDescCleaned"] is True
+    assert out["plCommunitySettingsBtn"] is True
+    assert out["plHasManualSecs"] is True
+    assert out["plHasRegRow"] is True
+    assert out["ptrsCollapsed"] == 3 and out["notesCollapsed"] == 3 and out["ptrsExpanded"] == 5
+    assert out["cmdkHumanized"] is True
+

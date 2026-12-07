@@ -882,3 +882,279 @@ def test_rec179_product_copy_dejargon_and_flat_lifecycle_drawer() -> None:
     assert toggle_match and "background: transparent" in toggle_match.group(1) and "border: 0" in toggle_match.group(1)
     assert row_match and "background: transparent" in row_match.group(1)
     assert ".dc-lc-hint" in css_src
+
+
+def test_rec199_memory_atlas_walkthrough_and_today_drawer_polish_jsdom(tmp_path: Path) -> None:
+    """REC-199: Verify snake_case title humanization, markdown cleanup, evidence clamping, flat forms, Escape popover close, Today drawer polish, and emoji-free feedback modal."""
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#today',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.__xss = false;
+    win.localStorage.setItem('rawmemory_quickstart_dismissed_v1', '1');
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    const nowMs = Date.now();
+    win.fetch = async (url) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/v1/today/pulse')) return ok({ recall: {}, rhythm: { days: [] }, echoes: [], recent_memories: [] });
+      if (u.startsWith('/api/v1/dream/config')) {
+        return ok({
+          config: { enabled: true, auto_triage_noise: true, schedule_hour: 23, schedule_minute: 30, runner_mode: 'auto' },
+          scheduler: { schedule_label: '23:30', launchagent_installed: true },
+          runners: {
+            has_automated_runner: true,
+            active_runner: 'agy',
+            recommended_runner: 'agy',
+            runners: [{ kind: 'agy', label: 'agy CLI Runner', ready: true }],
+          },
+        });
+      }
+      if (u.startsWith('/api/v1/dream/runs')) {
+        return ok({
+          runs: [
+            { started_at: nowMs - 3600000, status: 'failed', runner_kind: 'agy', error_message: 'agy Runner timeout' },
+          ],
+        });
+      }
+      if (u.startsWith('/api/v1/dream/lifecycle')) return ok({ summary: {}, expiring_soon: [], expired_or_decayed: [], conflicts: [], procedural_candidates: [], active_procedural: [] });
+      if (u.startsWith('/api/v1/feed/memory-diffs')) return ok({ batches: [] });
+      if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
+      if (u.startsWith('/api/memory/atlas')) {
+        return ok({
+          user_profile: { static_traits: ['偏好清爽单层卡片'], dynamic_focus: [{ project: 'workspace-ui', text: '走查展开态间距' }] },
+          project_profiles: {
+            'workspace-ui': { project: 'workspace-ui', display_name: 'Workspace UI', summary: '很长的项目摘要不该堆在目录树里', repos: ['org/workspace-ui'] },
+          },
+          memories: [
+            {
+              id: 'mem_priv',
+              artifact_type: 'memory',
+              kind: 'preference',
+              title: '仅本机记录偏好',
+              body: '### 标题\n**重要规则**：私密内容仅保存在本地。',
+              project: '',
+              scope: 'global',
+              privacy_tier: 'local_only',
+              status: 'active',
+              evidence_count: 1,
+              shared_evidence_count: 2,
+              updated_at: nowMs - 5000,
+            },
+          ],
+          decisions: [
+            {
+              id: 'dec_snake',
+              artifact_type: 'decision',
+              kind: 'decision',
+              topic: 'local_first_storage_policy',
+              statement: '所有原始记录保存在本地数据库，不经云端中转。补充细节用于验证截断与展示。',
+              project: 'workspace-ui',
+              scope: 'project',
+              privacy_tier: 'shareable',
+              status: 'active',
+              evidence_count: 4,
+              shared_evidence_count: 2,
+              updated_at: nowMs,
+            },
+          ],
+          summary: { total_memories: 1, total_decisions: 1 },
+        });
+      }
+      if (u.startsWith('/api/memory/provenance/dec_snake')) {
+        return ok({
+          target_kind: 'decision',
+          target_id: 'dec_snake',
+          evidence_groups: [
+            {
+              episode_id: 'ep_1',
+              title: '存储边界评审',
+              primary_source: 'ai_chat',
+              primary_source_label: 'AI 对话',
+              events: [
+                {
+                  raw_id: 'ev_1',
+                  source: 'ai_chat',
+                  title: '[agent] 确认所有原始记录仅存本机',
+                  body_preview: '### 结论\n**确认所有原始记录仅存本机**，并且绝不经云端中转。' + '补充说明文字。'.repeat(18) + '<img src=x onerror="window.__xss=true">',
+                  privacy_tier: 'shareable',
+                  shared_by_count: 1,
+                  exchange_window: [
+                    { raw_id: 'ev_0', role: 'prev_context', actor: 'user', quote: '### 问题\n数据存在哪里？' },
+                    { raw_id: 'ev_1', role: 'cited', actor: 'assistant', quote: '**确认所有原始记录仅存本机**，不经云端中转。' },
+                    { raw_id: 'ev_2', role: 'next_context', actor: 'user', quote: '好的，就按这个方案执行。' },
+                  ],
+                },
+                { raw_id: 'ev_2', source: 'ai_chat', title: '第二条出处', body_preview: '第二条原文内容', privacy_tier: 'shareable', exchange_window: [] },
+                { raw_id: 'ev_3', source: 'ai_chat', title: '第三条出处', body_preview: '第三条原文内容', privacy_tier: 'shareable', exchange_window: [] },
+                { raw_id: 'ev_4', source: 'ai_chat', title: '第四条出处', body_preview: '第四条原文内容', privacy_tier: 'shareable', exchange_window: [] },
+              ],
+            },
+          ],
+          shared_artifacts: [],
+          supersession_chain: [],
+        });
+      }
+      if (u.startsWith('/api/agents/status')) return ok({ clients: [], connected_count: 1, installed_count: 1 });
+      if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
+      if (u.startsWith('/api/plugins')) return ok({ plugins: [] });
+      if (u.startsWith('/api/vault/status')) return ok({ initialized: true, unlocked: false, pending_requests: [], pending_requests_count: 0 });
+      if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
+      if (u.startsWith('/api/feedback/')) return ok({ text: '', items: [] });
+      return ok({});
+    };
+  },
+});
+
+async function run() {
+  const w = dom.window;
+  const doc = w.document;
+  await new Promise((r) => setTimeout(r, 260));
+
+  // 1. Today drawer polish: no redundant 收起 button, no raw Runner / agy leak
+  const todayTab = doc.getElementById('tab-today');
+  todayTab.querySelector('.hb-sched-pill')?.click();
+  await new Promise((r) => setTimeout(r, 40));
+  const dcDrawer = todayTab.querySelector('.dc-drawer');
+  const dcText = todayTab.querySelector('.hb-settings-card')?.textContent || '';
+  const hasRedundantCollapse = Array.from(dcDrawer.querySelectorAll('.dc-drawer-foot button')).some((b) => b.textContent.trim() === '收起');
+  const hasRawRunnerLeak = /\bRunner\b|\bagy\b/i.test(dcText);
+
+  // 2. Feedback modal: zero emojis on 3 category pills
+  w.openFeedbackModal();
+  await new Promise((r) => setTimeout(r, 40));
+  const fbCats = Array.from(doc.querySelectorAll('#feedbackModalBody .fb-cat-btn')).map((b) => b.textContent.trim());
+  w.closeFeedbackModal();
+
+  // 3. Switch to Memory Atlas
+  w.switchTab('memory');
+  await new Promise((r) => setTimeout(r, 200));
+  const memTab = doc.getElementById('tab-memory');
+  const treeHtml = memTab.querySelector('.ma-tree')?.innerHTML || '';
+  const detailHtml = memTab.querySelector('.ma-detail-col')?.innerHTML || '';
+
+  const humanizedLeafTitle = memTab.querySelector('.ma-leaf[data-id="dec_snake"] .ma-leaf-title')?.textContent?.trim() || '';
+  const humanizedSheetTitle = memTab.querySelector('.ma-sheet-title')?.textContent?.trim() || '';
+  const treeHasVerboseGlobalSub = treeHtml.includes('跨所有项目与 Agent 自动生效');
+  const treeHasRepoPill = treeHtml.includes('org/workspace-ui');
+  const treeHasNoisyShared = Boolean(memTab.querySelector('.ma-tree .ma-leaf-shared'));
+  const privLeafHasAmber = Boolean(memTab.querySelector('.ma-leaf[data-id="mem_priv"] .ma-ev-priv-amber'));
+  const treePreviewHasRawMd = (memTab.querySelector('.ma-leaf[data-id="mem_priv"] .ma-leaf-preview')?.textContent || '').includes('**');
+
+  // Evidence deduplication, markdown cleaning, 3-line clamp + 3-item cap
+  const evQuotesBefore = memTab.querySelectorAll('.ma-ev-quote').length;
+  const firstEvQuote = memTab.querySelectorAll('.ma-ev-quote')[0];
+  const firstEvHasDupTitle = Boolean(firstEvQuote?.querySelector('.ma-ev-title'));
+  const firstEvBodyEl = firstEvQuote?.querySelector('.ma-ev-body');
+  const firstEvClamped = Boolean(firstEvBodyEl?.classList.contains('is-clamped'));
+  const firstEvHasRawMd = (firstEvBodyEl?.textContent || '').includes('**') || (firstEvBodyEl?.textContent || '').includes('###');
+  const moreEvBtnTxt = memTab.querySelector('[data-ma-action="toggle-all-evidence"]')?.textContent?.trim() || '';
+  memTab.querySelector('[data-ma-action="toggle-all-evidence"]')?.click();
+  const evQuotesAfter = memTab.querySelectorAll('.ma-ev-quote').length;
+
+  // Toggle excerpt expand/collapse
+  memTab.querySelector('[data-ma-action="toggle-excerpt"][data-raw-id="ev_1"]')?.click();
+  const clampedAfterExpand = Boolean(memTab.querySelector('.ma-ev-quote .ma-ev-body')?.classList.contains('is-clamped'));
+
+  // Toggle context window & verify markdown cleaned
+  memTab.querySelector('[data-ma-action="toggle-window"][data-raw-id="ev_1"]')?.click();
+  const ctxText = memTab.querySelector('.ma-exchange')?.textContent || '';
+  const ctxHasRawMd = ctxText.includes('**') || ctxText.includes('###');
+
+  // Edit form: zero nested .ma-card, strictly 1 取消 button, raw snake_case preserved in #ma_ed_title, concise heading
+  memTab.querySelector('[data-ma-action="toggle-edit"]')?.click();
+  const editCancelCount = Array.from(memTab.querySelectorAll('.ma-detail-col button')).filter((b) => b.textContent.trim().includes('取消')).length;
+  const editRawTitleVal = doc.getElementById('ma_ed_title')?.value || '';
+  const editHasVerboseChainHint = (memTab.querySelector('.ma-edit-panel')?.textContent || '').includes('保留取代链');
+  memTab.querySelector('[data-ma-action="cancel-edit"]')?.click();
+
+  // Compose form: zero nested .ma-card, strictly 1 取消 button across entire #tab-memory
+  memTab.querySelector('[data-ma-action="toggle-compose"]')?.click();
+  const composeNestedCards = memTab.querySelectorAll('.ma-detail-col .ma-card').length;
+  const composeCancelCount = Array.from(memTab.querySelectorAll('button')).filter((b) => b.textContent.trim().includes('取消')).length;
+  memTab.querySelector('[data-ma-action="close-compose"]')?.click();
+
+  // Filter popover Escape key close (dispatched on document when focus is on body!)
+  memTab.querySelector('[data-ma-action="toggle-filter-popover"]')?.click();
+  const filterOpened = Boolean(memTab.querySelector('.ma-filter-pop'));
+  doc.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  const filterClosedByEsc = !memTab.querySelector('.ma-filter-pop');
+
+  // Filter popover outside click close
+  memTab.querySelector('[data-ma-action="toggle-filter-popover"]')?.click();
+  doc.body.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+  const filterClosedByOutsideClick = !memTab.querySelector('.ma-filter-pop');
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    xss: w.__xss,
+    hasRedundantCollapse,
+    hasRawRunnerLeak,
+    fbCats,
+    humanizedLeafTitle,
+    humanizedSheetTitle,
+    treeHasVerboseGlobalSub,
+    treeHasRepoPill,
+    treeHasNoisyShared,
+    privLeafHasAmber,
+    treePreviewHasRawMd,
+    evQuotesBefore,
+    evQuotesAfter,
+    firstEvHasDupTitle,
+    firstEvClamped,
+    firstEvHasRawMd,
+    moreEvBtnTxt,
+    clampedAfterExpand,
+    ctxHasRawMd,
+    editCancelCount,
+    editRawTitleVal,
+    editHasVerboseChainHint,
+    composeNestedCards,
+    composeCancelCount,
+    filterOpened,
+    filterClosedByEsc,
+    filterClosedByOutsideClick,
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+    out = _run_jsdom_script(tmp_path, "rec199", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert out["xss"] is False
+    assert out["hasRedundantCollapse"] is False
+    assert out["hasRawRunnerLeak"] is False
+    assert out["fbCats"] == ["遇到 Bug / 报错", "没看懂 / 体验卡顿", "功能建议"]
+    assert out["humanizedLeafTitle"] == "所有原始记录保存在本地数据库，不经云端中转"
+    assert out["humanizedSheetTitle"] == "所有原始记录保存在本地数据库，不经云端中转"
+    assert out["treeHasVerboseGlobalSub"] is False
+    assert out["treeHasRepoPill"] is False
+    assert out["treeHasNoisyShared"] is False
+    assert out["privLeafHasAmber"] is True
+    assert out["treePreviewHasRawMd"] is False
+    assert out["evQuotesBefore"] == 3 and out["evQuotesAfter"] == 4
+    assert out["firstEvHasDupTitle"] is False
+    assert out["firstEvClamped"] is True and out["clampedAfterExpand"] is False
+    assert out["firstEvHasRawMd"] is False
+    assert "查看其余 1 条出处" in out["moreEvBtnTxt"]
+    assert out["ctxHasRawMd"] is False
+    assert out["editCancelCount"] == 1
+    assert out["editRawTitleVal"] == "local_first_storage_policy"
+    assert out["editHasVerboseChainHint"] is False
+    assert out["composeNestedCards"] == 0
+    assert out["composeCancelCount"] == 1
+    assert out["filterOpened"] is True
+    assert out["filterClosedByEsc"] is True
+    assert out["filterClosedByOutsideClick"] is True

@@ -345,6 +345,31 @@ if (typeof document !== "undefined" && !document.__rmToastDiagBound) {
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+
+const _SNAKE_CASE_TITLE_RE = /^[a-z0-9]+(?:_[a-z0-9]+)+$/;
+function formatReadableTitle(rawTitle, body) {
+  const raw = String(rawTitle || "").trim();
+  if (!raw || !_SNAKE_CASE_TITLE_RE.test(raw)) return raw;
+  const bodyClean = String(body || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^\s*(?:[-*•>]|(?:\d+\.))\s+/gm, "")
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/__(.+?)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .trim();
+  if (!bodyClean) return raw;
+  const firstLine = bodyClean.split("\n").map((ln) => ln.trim()).find(Boolean) || "";
+  if (!firstLine) return raw;
+  const firstClause = firstLine.split(/[。！？!?；;]/)[0].trim() || firstLine;
+  const trimmed = firstClause.replace(/[，,、：:\s]+$/g, "").trim();
+  if (!trimmed) return raw;
+  return trimmed.length > 36 ? trimmed.slice(0, 35).trimEnd() + "…" : trimmed;
+}
+if (typeof window !== "undefined") {
+  window.formatReadableTitle = formatReadableTitle;
+}
 function safeExternalUrl(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
@@ -1538,9 +1563,9 @@ function renderFeedbackModal() {
   const body = document.getElementById("feedbackModalBody");
   if (!body) return;
   const cats = [
-    { key: "bug", label: "🐛 遇到 Bug / 报错" },
-    { key: "ux", label: "😕 没看懂 / 体验卡顿" },
-    { key: "feature", label: "💡 功能建议" },
+    { key: "bug", label: "遇到 Bug / 报错" },
+    { key: "ux", label: "没看懂 / 体验卡顿" },
+    { key: "feature", label: "功能建议" },
   ];
   const res = FEEDBACK_UI.result;
   const resultHtml = res
@@ -1568,7 +1593,7 @@ function renderFeedbackModal() {
       <textarea
         id="fbMessageInput"
         class="fb-textarea"
-        placeholder="一句话告诉我们发生了什么（例如：点一键接入没反应、哪一步看晕了、想要什么功能…）"
+        placeholder="简述遇到的问题或想要的改进…"
         oninput="FEEDBACK_UI.message=this.value"
       >${esc(FEEDBACK_UI.message)}</textarea>
 
@@ -1577,7 +1602,7 @@ function renderFeedbackModal() {
         class="fb-input"
         type="text"
         value="${esc(FEEDBACK_UI.contact)}"
-        placeholder="联系方式（选填，如邮箱 / GitHub 账号，仅用于回复你，绝不会公开展示）"
+        placeholder="联系方式（选填，邮箱或 GitHub 账号，仅用于回复）"
         oninput="FEEDBACK_UI.contact=this.value"
       />
 

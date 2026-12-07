@@ -510,10 +510,14 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   if (!expandedHtml.includes('Local-first architecture preference')) throw new Error('Missing static trait after profile expand');
   if (!expandedHtml.includes('Ship Memory Atlas phase 1')) throw new Error('Missing dynamic focus after profile expand');
   if (!expandedHtml.includes('Alpha Core Engine')) throw new Error('Missing inline project display_name');
-  if (!expandedHtml.includes('Core local memory engine')) throw new Error('Missing inline project summary');
-  if (!expandedHtml.includes('org/alpha-core')) throw new Error('Missing inline project repo');
+  if (!expandedHtml.includes('档案 →')) throw new Error('Missing quiet project profile link in tree header');
+  if (tabEl.querySelector('.ma-tree .ma-branch-sub') || tabEl.querySelector('.ma-tree .ma-proj-inline-meta')) {
+    throw new Error('Tree headers must stay slim without verbose project summary or repo pills');
+  }
   if (!expandedHtml.includes('常驻原则')) throw new Error('Missing procedure kind label');
-  if (!expandedHtml.includes('共享')) throw new Error('Missing quiet shared evidence indicator');
+  if (tabEl.querySelector('.ma-tree .ma-leaf-shared')) {
+    throw new Error('Default shareable tree cards must not show noisy 共享 badge');
+  }
   if (!tabEl.querySelector('[role="tree"]')) throw new Error('Missing ARIA role=tree');
   if (tabEl.querySelector('.ma-foot-id')) throw new Error('Raw DB UUID footer must not be rendered');
 

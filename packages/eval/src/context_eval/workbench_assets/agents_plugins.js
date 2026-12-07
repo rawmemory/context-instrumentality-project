@@ -56,7 +56,7 @@ async function runAgentDreamReindex() {
     if (!res.ok) throw new Error(data.detail || "重建失败");
     await loadAgents();
     const lines = (data.dream_status && data.dream_status.memory_index_lines) || 0;
-    showToast(`已重建热记忆目录 MEMORY.md（当前 ${lines} / 200 行）`);
+    showToast(`已重建快速记忆目录（当前 ${lines} / 200 行）`);
   } catch (err) {
     showToast("重建失败：" + String(err.message || err));
   }
@@ -119,60 +119,62 @@ async function copyAgentSnippet(kind) {
   }
 }
 
-function _renderLayerBadges(c) {
-  const layers = c.layers || {};
-  const badges = [];
-  const prof = (layers.mcp && layers.mcp.profile) || c.existing_profile || "";
-  if (c.connected) {
-    if (c.up_to_date === false) {
-      badges.push(`<span class="chip amber" title="MCP 启动命令或环境变量已更新，点击升级配置即可同步">MCP${prof ? " · " + esc(prof) : ""} · 可更新</span>`);
+function _humanizeDreamReasons(reasons, newPending) {
+  const out = [];
+  for (const raw of Array.isArray(reasons) ? reasons : []) {
+    let txt = String(raw || "").trim();
+    if (!txt) continue;
+    if (/巩固阈值|待整理情景/.test(txt)) {
+      txt = newPending > 0 ? `有 ${fmtNum(newPending)} 段新对话待整理` : "有新对话待整理";
     } else {
-      badges.push(`<span class="chip ok">MCP${prof ? " · " + esc(prof) : ""}</span>`);
+      txt = txt
+        .replace(/MEMORY\.md/gi, "快速记忆目录")
+        .replace(new RegExp("auto" + "dream", "gi"), "自动整理");
     }
+    if (txt && !out.includes(txt)) out.push(txt);
+  }
+  return out;
+}
+
+function _renderClientDetailBlock(c) {
+  const layers = c.layers || {};
+  const items = [];
+  if (c.connected) {
+    items.push(c.up_to_date === false
+      ? `<span class="chip amber">记忆连接 · 可更新</span>`
+      : `<span class="chip ok">记忆连接 · 正常</span>`);
   }
   if (layers.rule && layers.rule.supported) {
-    if (layers.rule.installed) {
-      badges.push(
-        layers.rule.up_to_date === false
-          ? `<span class="chip amber" title="常驻规则模板已更新，点击升级配置即可同步">常驻规则 · 可更新</span>`
-          : `<span class="chip ok">常驻规则</span>`
-      );
-    } else {
-      badges.push(`<span class="chip" style="opacity:.6;">待装规则</span>`);
-    }
+    items.push(layers.rule.installed
+      ? (layers.rule.up_to_date === false ? `<span class="chip amber">常驻规则 · 可更新</span>` : `<span class="chip ok">常驻规则</span>`)
+      : `<span class="chip">未启用规则</span>`);
   }
   if (layers.skills && layers.skills.supported) {
     const installedNames = Array.isArray(layers.skills.installed_names) ? layers.skills.installed_names : [];
-    const missingNames = Array.isArray(layers.skills.missing_names) ? layers.skills.missing_names : [];
-    const outdatedNames = Array.isArray(layers.skills.outdated_names) ? layers.skills.outdated_names : [];
-    const expectedCnt = Number(layers.skills.expected_count || (installedNames.length + missingNames.length) || 3);
+    const expectedCnt = Number(layers.skills.expected_count || installedNames.length || 3);
     const isUpToDate = layers.skills.installed && layers.skills.up_to_date !== false;
     if (isUpToDate) {
-      badges.push(`<span class="chip ok" title="${esc(installedNames.join(", "))}">Skills (${installedNames.length || expectedCnt})</span>`);
+      items.push(`<span class="chip ok">快捷技能 (${installedNames.length || expectedCnt})</span>`);
     } else if (installedNames.length > 0) {
-      const tipParts = [];
-      if (missingNames.length) tipParts.push("缺失: " + missingNames.join(", "));
-      if (outdatedNames.length) tipParts.push("可更新: " + outdatedNames.join(", "));
-      const lbl = missingNames.length
-        ? `Skills ${installedNames.length}/${expectedCnt} · 缺 ${missingNames.length} 项`
-        : `Skills ${installedNames.length}/${expectedCnt} · 可更新`;
-      badges.push(`<span class="chip amber" title="${esc(tipParts.join(" · "))}">${esc(lbl)}</span>`);
+      items.push(`<span class="chip amber">快捷技能 ${installedNames.length}/${expectedCnt}</span>`);
     } else {
-      badges.push(`<span class="chip" style="opacity:.6;">待装 Skills</span>`);
+      items.push(`<span class="chip">未启用快捷技能</span>`);
     }
   }
   if (layers.hook && layers.hook.supported) {
-    if (layers.hook.installed) {
-      badges.push(
-        layers.hook.up_to_date === false
-          ? `<span class="chip amber" title="SessionStart Hook 命令已更新，点击升级配置即可同步">Hook · 可更新</span>`
-          : `<span class="chip ok">SessionStart Hook</span>`
-      );
-    } else {
-      badges.push(`<span class="chip" style="opacity:.6;">待装 Hook</span>`);
-    }
+    items.push(layers.hook.installed
+      ? (layers.hook.up_to_date === false ? `<span class="chip amber">开场摘要 · 可更新</span>` : `<span class="chip ok">开场摘要</span>`)
+      : `<span class="chip">未启用开场摘要</span>`);
   }
-  return badges.length ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">${badges.join("")}</div>` : "";
+  const pathHtml = c.config_path
+    ? `<div class="ag-client-path mono" title="${esc(c.config_path)}">${esc(c.config_path)}</div>`
+    : "";
+  return `
+    <div class="ag-client-detail">
+      ${items.length ? `<div class="ag-client-chips">${items.join("")}</div>` : ""}
+      ${pathHtml}
+    </div>
+  `;
 }
 
 function _needsClientUpgrade(c) {
@@ -187,14 +189,20 @@ function _needsClientUpgrade(c) {
 
 const _AG_HOW_STORAGE_KEY = "rm_agents_how_collapsed";
 
-function _isAgentsHowCollapsed() {
+function _isAgentsHowCollapsed(connectedCount) {
   if (typeof STATE.agentsHowCollapsed === "boolean") return STATE.agentsHowCollapsed;
   try {
-    STATE.agentsHowCollapsed = localStorage.getItem(_AG_HOW_STORAGE_KEY) === "1";
-  } catch (_) {
-    STATE.agentsHowCollapsed = false;
-  }
-  return STATE.agentsHowCollapsed;
+    const stored = localStorage.getItem(_AG_HOW_STORAGE_KEY);
+    if (stored === "1") {
+      STATE.agentsHowCollapsed = true;
+      return true;
+    }
+    if (stored === "0") {
+      STATE.agentsHowCollapsed = false;
+      return false;
+    }
+  } catch (_) {}
+  return Number(connectedCount || 0) > 0;
 }
 
 function _setAgentsHowCollapsed(collapsed) {
@@ -212,7 +220,14 @@ function _bindAgentsEvents(host) {
     if (!btn || !host.contains(btn)) return;
     const act = btn.dataset.agAction;
     if (act === "toggle-how") {
-      _setAgentsHowCollapsed(!_isAgentsHowCollapsed());
+      const connCnt = Number((STATE.agents && STATE.agents.connected_count) || 0);
+      _setAgentsHowCollapsed(!_isAgentsHowCollapsed(connCnt));
+      renderAgents();
+    } else if (act === "toggle-client-detail") {
+      const cid = btn.dataset.clientId || "";
+      if (!cid) return;
+      if (!STATE.agentsClientDetailOpen) STATE.agentsClientDetailOpen = {};
+      STATE.agentsClientDetailOpen[cid] = !STATE.agentsClientDetailOpen[cid];
       renderAgents();
     } else if (act === "run-handshake") {
       runAgentHandshakeTest();
@@ -305,7 +320,7 @@ function renderAgents() {
       ${pack ? `
         <div class="ap-sub-block">
           <div style="font-size:12px;font-weight:650;margin-bottom:6px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-            <span>Agent 实时收到的上下文包（≤1000 tokens · 严格过滤 local_only）</span>
+            <span>Agent 实时收到的上下文包（≤1000 tokens · 已自动过滤仅本机内容）</span>
             <span class="mono" style="font-size:11px;color:var(--muted);">决策 ${(pack.active_decisions || []).length} · 记忆 ${(pack.memories || []).length} · 情景 ${(pack.episodes || []).length}</span>
           </div>
           ${(pack.active_decisions || []).slice(0, 3).map(d => `
@@ -324,7 +339,7 @@ function renderAgents() {
       ${hotPreview ? `
         <div class="ap-sub-block">
           <div style="font-size:12px;font-weight:650;margin-bottom:6px;display:flex;justify-content:space-between;gap:8px;">
-            <span>SessionStart 热目录预览（Prompt Cache 零破坏）</span>
+            <span>快速记忆目录预览</span>
             <span class="mono" style="font-size:11px;color:var(--muted);">${fmtNum(packPrev.hot_index_lines || 0)} / 200 行</span>
           </div>
           <pre class="code-pre" style="max-height:180px;overflow:auto;">${esc(hotPreview)}</pre>
@@ -333,7 +348,10 @@ function renderAgents() {
     </div>
   ` : "";
 
-  const howCollapsed = _isAgentsHowCollapsed();
+  const connectedCount = Number(ag.connected_count || 0);
+  const howCollapsed = _isAgentsHowCollapsed(connectedCount);
+  const dreamReasonLabels = _humanizeDreamReasons(dreamReasons, newPending);
+  const detailOpenMap = STATE.agentsClientDetailOpen || {};
   const howCardHtml = `
     <section class="md-surface-card ap-card ag-how-card ${howCollapsed ? "is-collapsed" : ""}" aria-label="AI 如何按需使用你的记忆">
       <div class="ag-how-head">
@@ -415,9 +433,9 @@ function renderAgents() {
             <span class="chip ${dream.due ? "amber" : "ok"}">${dream.due ? "建议整理" : "✓ 正常"}</span>
           </div>
           <div style="font-size:11.5px;color:var(--muted);margin-top:3px;">
-            热目录 <strong>${fmtNum(mdLines)} / ${fmtNum(mdMax)}</strong> 行 · ${hasLastDream ? "新增待整理" : "待整理"} <strong>${fmtNum(newPending)}</strong> 条${histPending ? ` · 历史未整理 <strong>${fmtNum(histPending)}</strong> 条` : ""}${lastDreamLabel ? ` · 上次整理 ${esc(lastDreamLabel)}` : ""}${dupCount ? ` · 重复候选 <strong>${fmtNum(dupCount)}</strong>` : ""}${relCount ? ` · 相对时间 <strong>${fmtNum(relCount)}</strong>` : ""}
+            快速记忆目录 <strong>${fmtNum(mdLines)} / ${fmtNum(mdMax)}</strong> 行 · ${hasLastDream ? "新增待整理" : "待整理"} <strong>${fmtNum(newPending)}</strong> 条${histPending ? ` · 历史未整理 <strong>${fmtNum(histPending)}</strong> 条` : ""}${lastDreamLabel ? ` · 上次整理 ${esc(lastDreamLabel)}` : ""}${dupCount ? ` · 重复候选 <strong>${fmtNum(dupCount)}</strong>` : ""}${relCount ? ` · 相对时间 <strong>${fmtNum(relCount)}</strong>` : ""}
           </div>
-          ${dreamReasons.length ? `<div style="font-size:11.5px;color:var(--amber);margin-top:4px;">${dreamReasons.map(r => esc(r)).join(" · ")}</div>` : ""}
+          ${dreamReasonLabels.length ? `<div style="font-size:11.5px;color:var(--amber);margin-top:4px;">${dreamReasonLabels.map(r => esc(r)).join(" · ")}</div>` : ""}
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="dream-reindex">刷新目录</button>
@@ -430,32 +448,36 @@ function renderAgents() {
     <div class="agent-grid">
       ${clients.map(c => {
         const needsUp = _needsClientUpgrade(c);
+        const isDetailOpen = Boolean(detailOpenMap[c.id]);
         const stPill = c.connected
-          ? (!needsUp ? `<span class="chip ok">✓ 已接入</span>` : `<span class="chip amber">可升级配置</span>`)
-          : (c.installed ? `<span class="chip">已安装 · 未接入</span>` : `<span class="chip" style="opacity:.6;">未检测到</span>`);
+          ? (!needsUp ? `<span class="chip ok">已接入</span>` : `<span class="chip amber">可升级</span>`)
+          : `<span class="chip"${c.installed ? "" : ' style="opacity:.68;"'}>未接入</span>`;
         const btnHtml = c.connected
           ? `
             ${needsUp ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">升级配置</button>` : ""}
             <button type="button" class="md-btn md-btn--danger md-btn--compact" data-ag-action="uninstall-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">断开</button>
           `
           : `<button type="button" class="md-btn ${c.installed ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">一键接入</button>`;
+        const hasDetail = Boolean(c.connected || c.config_path);
         return `
           <article class="agent-card ${c.connected ? "connected" : ""}">
             <div>
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                <div style="display:flex;align-items:center;gap:7px;">
+              <div class="ag-client-head">
+                <div class="ag-client-title">
                   <strong style="font-size:14px;">${esc(c.name)}</strong>
                   <span style="font-size:11px;color:var(--muted);">${esc(c.vendor)}</span>
                 </div>
                 ${stPill}
               </div>
-              <div style="font-size:12px;color:var(--fg-2);margin-top:5px;">${esc(c.desc)}</div>
-              ${_renderLayerBadges(c)}
-              <div class="mono" style="font-size:10.5px;color:var(--muted);margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(c.config_path)}">${esc(c.config_path)}</div>
-              ${c.parse_error ? `<div style="font-size:11px;color:var(--red);margin-top:4px;">配置解析提示：${esc(c.parse_error)}</div>` : ""}
+              <div class="ag-client-desc">${esc(c.desc || "")}</div>
+              ${c.parse_error ? `<div style="font-size:11px;color:var(--red);margin-top:5px;">配置解析提示：${esc(c.parse_error)}</div>` : ""}
+              ${isDetailOpen ? _renderClientDetailBlock(c) : ""}
             </div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:8px;border-top:1px solid var(--md-sys-color-outline-variant);">
-              <span style="font-size:11px;color:var(--muted);">${esc(c.restart_hint)}</span>
+            <div class="ag-client-foot">
+              <div class="ag-client-foot-meta">
+                <span>${esc(c.restart_hint || "")}</span>
+                ${hasDetail ? `<button type="button" class="ag-detail-toggle" data-ag-action="toggle-client-detail" data-client-id="${esc(c.id)}" aria-expanded="${isDetailOpen ? "true" : "false"}">${isDetailOpen ? "收起详情 ▴" : "查看详情 ▾"}</button>` : ""}
+              </div>
               <div style="display:flex;gap:6px;flex:none;">${btnHtml}</div>
             </div>
           </article>
@@ -1053,6 +1075,14 @@ function _bindPluginsEvents(host) {
   });
 }
 
+function _cleanPluginDesc(raw) {
+  return String(raw || "")
+    .replace(/\blocal_only\b/gi, "仅本机")
+    .replace(/\bshareable\b/gi, "Agent 可用")
+    .replace(/\bredacted\b/gi, "脱敏共享")
+    .trim();
+}
+
 function renderPlugins() {
   const el = document.getElementById("tab-plugins");
   if (!el) return;
@@ -1123,7 +1153,7 @@ function renderPlugins() {
           </div>
           ${regErrors.map(([rUrl, rErr]) => `
             <div class="pl-alert-row">
-              <span class="mono" style="font-size:11.5px;color:var(--fg);word-break:break-all;">${esc(rUrl)}</span>
+              <span class="mono" style="font-size:11.5px;color:var(--fg);overflow-wrap:anywhere;word-break:normal;">${esc(rUrl)}</span>
               <span style="color:var(--fg-2);">${esc(rErr)}</span>
             </div>
           `).join("")}
@@ -1132,41 +1162,41 @@ function renderPlugins() {
     ` : "";
 
     const manualDrawerHtml = STATE.pluginShowManual ? `
-      <section class="md-surface-card ap-card" style="display:flex;flex-direction:column;gap:14px;">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <section class="md-surface-card ap-card pl-manual-drawer">
+        <div class="pl-manual-head">
           <strong style="font-size:13.5px;">管理社区目录源与手动安装</strong>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="close-manual">收起</button>
         </div>
-        <div>
-          <div style="font-size:12px;font-weight:600;margin-bottom:6px;">已订阅的社区目录源（<code>registry.json</code>）</div>
-          <div style="display:flex;gap:7px;flex-wrap:wrap;margin-bottom:8px;">
+        <div class="pl-manual-sec">
+          <div class="pl-manual-lbl">已订阅的社区目录源（<code>registry.json</code>）</div>
+          <div class="pl-manual-form-row">
             <input id="pluginRegUrl" type="text" style="flex:2;min-width:220px;" placeholder="粘贴社区 registry.json 地址（HTTPS 或本地路径）" />
             <input id="pluginRegName" type="text" style="flex:1;min-width:130px;" placeholder="目录名称（选填）" />
             <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="add-registry">订阅目录</button>
           </div>
-          ${regs.length ? regs.map(r => `
-            <div class="ap-inline-row">
-              <div style="min-width:0;">
-                <strong style="font-size:12px;">${esc(r.name || "社区目录")}</strong>
-                <div class="mono" style="font-size:10.5px;color:var(--muted);word-break:break-all;">${esc(r.url)}</div>
+          ${regs.length ? `<div class="pl-reg-list">${regs.map(r => `
+            <div class="pl-reg-row">
+              <div class="pl-reg-info">
+                <strong style="font-size:12.5px;">${esc(r.name || "社区目录")}</strong>
+                <div class="pl-reg-url mono">${esc(r.url)}</div>
               </div>
-              <div style="display:flex;gap:6px;">
+              <div class="pl-reg-acts">
                 <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="fetch-registry" data-url="${esc(r.url)}">刷新</button>
                 <button type="button" class="md-btn md-btn--danger md-btn--compact" data-action="remove-registry" data-url="${esc(r.url)}">移除</button>
               </div>
             </div>
-          `).join("") : `<div style="font-size:12px;color:var(--muted);">当前还没有订阅社区源。添加后社区连接器会自动合并进上方目录。</div>`}
+          `).join("")}</div>` : `<div style="font-size:12px;color:var(--muted);">当前还没有订阅社区源。添加后社区连接器会自动合并进上方目录。</div>`}
         </div>
-        <div class="grid-2" style="padding-top:10px;border-top:1px solid var(--md-sys-color-outline-variant);">
+        <div class="pl-manual-sec grid-2">
           <div>
-            <div style="font-size:12px;font-weight:600;margin-bottom:5px;">安装离线 <code>.rmplugin</code> / <code>.zip</code> 包</div>
+            <div class="pl-manual-lbl">安装离线 <code>.rmplugin</code> / <code>.zip</code> 包</div>
             <input id="pluginZipUpload" type="file" accept=".rmplugin,.zip" style="display:none;" />
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="pick-zip">选择本地插件包…</button>
           </div>
           <div>
-            <div style="font-size:12px;font-weight:600;margin-bottom:5px;">从 URL / Git 仓库 / 本地目录直接安装</div>
-            <div style="display:flex;gap:6px;">
-              <input id="pluginInstallUrl" type="text" style="flex:1;" placeholder="https://.../xxx.rmplugin 或 /path/to/dir" />
+            <div class="pl-manual-lbl">从 URL / Git 仓库 / 本地目录直接安装</div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input id="pluginInstallUrl" type="text" style="flex:1;" placeholder="https://.../xxx.rmplugin 或本地路径" />
               <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-url-input">安装</button>
             </div>
           </div>
@@ -1191,6 +1221,7 @@ function renderPlugins() {
               ` : (detailItem.installed ? `
                 ${detailItem.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}" data-sha256="${esc(detailItem.market_sha256 || "")}">升级至 v${esc(detailItem.latest_version)} ↑</button>` : ""}
                 ${detailItem.enabled ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">打开视图 →</button>` : ""}
+                ${detailItem.enabled ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置</button>` : ""}
                 ${detailItem.enabled && syncAct ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="plugin-action" data-plugin-id="${esc(detailItem.id)}" data-action-id="${esc(syncAct.id)}" data-label="${esc(syncAct.label)}">同步</button>` : ""}
                 ${ds.configured ? (ds.running
                   ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="toggle-daemon" data-plugin-id="${esc(detailItem.id)}" data-start="0">停止进程</button>`
@@ -1208,7 +1239,7 @@ function renderPlugins() {
                 <span class="chip mono">${isOff ? "内置" : `v${esc(detailItem.version)}`}</span>
                 <span class="chip">${esc(detailItem.author)}</span>
               </div>
-              <div style="font-size:13px;color:var(--fg-2);margin-top:6px;line-height:1.6;">${esc(detailItem.description || "")}</div>
+              <div style="font-size:13px;color:var(--fg-2);margin-top:6px;line-height:1.6;">${esc(_cleanPluginDesc(detailItem.description || ""))}</div>
             </div>
           </div>
           <div style="display:flex;gap:7px;flex-wrap:wrap;">
@@ -1271,7 +1302,7 @@ function renderPlugins() {
                       </div>
                     </div>
                     <div style="font-size:11px;color:var(--muted);margin-top:4px;">${esc(item.author)} · <span class="mono">${esc(item.source_namespace)}</span>${item.installed && item.counts_total ? ` · ${fmtNum(item.counts_total)} 条` : ""}${ds.configured ? (ds.running ? ` · 运行中` : ` · 进程已停`) : ""}</div>
-                    <div style="font-size:12px;color:var(--fg-2);margin-top:7px;line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(item.description || "")}</div>
+                    <div class="pl-card-desc">${esc(_cleanPluginDesc(item.description || ""))}</div>
                     ${item.installed && item.last_run ? _renderPluginLastRunHtml(item.last_run, true) : ""}
                   </div>
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid var(--md-sys-color-outline-variant);flex-wrap:wrap;">
@@ -1282,7 +1313,7 @@ function renderPlugins() {
                         <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>
                       ` : (item.installed ? `
                         ${item.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}" data-sha256="${esc(item.market_sha256 || "")}">升级 ↑</button>` : ""}
-                        ${item.enabled ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>` : `<span class="chip">已停用</span>`}
+                        ${item.enabled ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}" data-open-config="1">设置</button><button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>` : `<span class="chip">已停用</span>`}
                       ` : `
                         <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}" data-sha256="${esc(item.market_sha256 || "")}">一键安装</button>
                       `)}
@@ -1585,6 +1616,15 @@ function _bindCmdKEvents(box) {
   });
 }
 
+function _cmdkDisplayTitle(it) {
+  const raw = String((it && it.title) || "");
+  const body = String((it && (it.snippet || it.body)) || "");
+  if (typeof formatReadableTitle === "function") {
+    return formatReadableTitle(raw, body);
+  }
+  return raw;
+}
+
 function renderCmdK() {
   const box = document.getElementById("cmdkBody");
   if (!box) return;
@@ -1600,7 +1640,7 @@ function renderCmdK() {
       ${items.map((it, i) => `
         <button type="button" class="cmdk-row ${i === STATE.cmdkSelectedIdx ? "on" : ""}" data-cmdk-action="select" data-idx="${i}">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-            <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.title)}</span>
+            <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(_cmdkDisplayTitle(it))}</span>
             <span class="chip" style="height:19px;font-size:10.5px;">${esc(it.kind)}</span>
           </div>
           <div style="font-size:11.5px;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.subtitle)}</div>
@@ -1613,7 +1653,7 @@ function renderCmdK() {
           <span class="chip ${sel.privacy_tier === "shareable" ? "ok" : "amber"}">${esc(sel.group)} · ${esc(privacyLabel(sel.privacy_tier))}</span>
           <span class="mono" style="font-size:11px;color:var(--muted);">${esc(fmtTimeShort(sel.t_ms))}</span>
         </div>
-        <div style="font-size:14px;font-weight:650;margin-bottom:8px;">${esc(sel.title)}</div>
+        <div style="font-size:14px;font-weight:650;margin-bottom:8px;">${esc(_cmdkDisplayTitle(sel))}</div>
         <div style="font-size:12.5px;color:var(--fg-2);line-height:1.6;white-space:pre-wrap;word-break:break-word;">${esc(sel.body)}</div>
       </div>
       <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:16px;padding-top:10px;border-top:1px solid var(--md-sys-color-outline-variant);">
