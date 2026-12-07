@@ -14,11 +14,13 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-brightgreen.svg" alt="MIT License" /></a>
   <a href="https://github.com/rawmemory/context-instrumentality-project/releases"><img src="https://img.shields.io/github/v/release/rawmemory/context-instrumentality-project?include_prereleases&label=release" alt="Release" /></a>
   <a href="https://rawmemory.app"><img src="https://img.shields.io/badge/website-rawmemory.app-111111.svg" alt="Website" /></a>
-  <a href="benchmarks/README.md"><img src="https://img.shields.io/badge/LongMemEval--S-96.6%25%20@%201.93ms-blue.svg" alt="LongMemEval-S" /></a>
+  <a href="https://rawmemory.app/benchmarks"><img src="https://img.shields.io/badge/LongMemEval--S_E2E-89.6%25_($0_cloud)-16a34a.svg" alt="LongMemEval-S 89.6% E2E" /></a>
+  <a href="https://rawmemory.app/benchmarks"><img src="https://img.shields.io/badge/LoCoMo_E2E-76.9%25_(All--5_80.6%25)-2563eb.svg" alt="LoCoMo 76.9% E2E" /></a>
+  <a href="https://rawmemory.app/mcp"><img src="https://img.shields.io/badge/SQLite_FTS5-1.93ms_p50-0f172a.svg" alt="1.93ms SQLite FTS5" /></a>
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://rawmemory.app/beta">Beta Trial Portal</a> · <a href="benchmarks/README.md">Benchmarks</a> · <a href="docs/PLUGIN_SDK.md">Plugin SDK</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> (<a href="https://rawmemory.app/zh/">中文官网</a>) · <a href="https://rawmemory.app/mcp">7-Tool MCP</a> · <a href="https://rawmemory.app/benchmarks">Benchmarks</a> · <a href="https://rawmemory.app/compare/">Compare</a> · <a href="https://rawmemory.app/beta">Beta Portal</a> · <a href="docs/PLUGIN_SDK.md">Plugin SDK</a>
 </p>
 
 ---
@@ -32,6 +34,16 @@ Most AI memory tools upload your life into an opaque cloud vector database and f
 3. **Zero Built-in Cloud LLM Keys**: Raw Memory never bundles paid LLM APIs. Through **7-tool Compact MCP + 4-layer reliability** (MCP + Prompt-Cache-safe Always-On rules + Skills + `<=200`-line `SessionStart` Hook), your existing Agent (Claude Code, Cursor, Codex, Antigravity, Windsurf, Claude Desktop) curates and recalls memory directly.
 4. **Tiered Local Vault + Touch ID + Browser Blind Fill**: Sensitive personal data lives in an isolated per-record **AES-256-GCM** local Vault (`vault.sqlite3`): **T1** non-sensitive profile fields are directly readable, **T2** fields require native macOS Touch ID / Workbench approval, and **T3** credentials (cards, passwords, API keys) **never enter AI chat plaintext** — delivered strictly via single-use, origin-bound Blind Fill or redacted subprocess execution.
 5. **Platform-Neutral Core + Open Connector Ecosystem**: Inspired by Magpie/Obsidian, third-party sources run out-of-process as isolated `.rmplugin` community connectors pushing to the local open bus (`POST /api/v2/events/batch`).
+
+### Verified End-to-End Benchmarks (100% Local CPU · Official `openai/gpt-4o` Judge · `$0` Ingestion)
+
+| Benchmark Suite | **Raw Memory (Local CPU · `$0` Cloud Ingestion)** | Published Baselines | Prompt Tokens |
+| :--- | :--- | :--- | :---: |
+| **[LongMemEval-S E2E](https://rawmemory.app/benchmarks)** (ICLR 2025 · 500 QA) | **`89.6%` (`448/500`)** (`abstention` `100%`, `knowledge-update` `95.8%`) | Supermemory v4 `81.6%` · Zep/Graphiti `71.2%` · Full-Context GPT-4o `~60.6–64.0%` | **`-92.3%`** (`9,630` vs `124,792`) |
+| **[LoCoMo Curated E2E](https://rawmemory.app/benchmarks)** (ACL 2024 · 4-Cat) | **`76.9%`** (`gemini-2.5-flash`) / **`76.0%`** (`gpt-4o-mini`) · All-5 **`80.6%`** | Zep `75.1%` · Full-Context GPT-4o `72.9%` · Mem0g `68.4%` · Mem0 `66.9%` | **`-94.7%`** (`1,395` vs `26,537`) |
+| **Pure SQLite FTS5 Hybrid BM25+RRF** | **LongMemEval-S Sess R@5 `96.6%`** · **Stale Leakage `0.0%`** (RFC-0003) | Zero GPU · Zero cloud vector DB · Zero cloud embedding APIs | **`1.93 ms` p50** |
+
+> Full per-pillar results, honest limitation disclosure (LoCoMo multi-hop is currently `48.0%`), and 2-command reproduction: **[rawmemory.app/benchmarks](https://rawmemory.app/benchmarks)** · **[`benchmarks/README.md`](benchmarks/README.md)** · **[Compare vs Mem0 / Zep / Supermemory / Limitless / Screenpipe](https://rawmemory.app/compare/)**.
 
 ---
 
@@ -103,13 +115,13 @@ Raw Memory Engine:
 | **Read for Agent** | [`extensions/browser/`](extensions/browser/README.md) + `browser.py` | ✅ Active | WAL lock-free browser history + MV3 v0.5.0 Defuddle reader, 3-layer dwell tracker, banking/incognito firewall & origin-bound Blind Fill |
 | **AI Sessions & Focus** | [`packages/collectors/`](packages/collectors/src/context_collectors/) | ✅ Active | 11-client incremental AI chat collector (No-Echo) + native macOS 0ms foreground focus sensor + Clip & Audio collectors |
 | **Connector Plugins** | [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md) | ✅ Active | Open `.rmplugin` protocol, Zip-Slip hardened installer, optional community `registry.json` catalogs, `scaffold`/`validate`/`pack` CLI |
-| **Companion Apps** | [`Record for Agent`](https://apps.apple.com/us/app/record-for-agent/id6831018336) · [`record-for-agent-skill`](https://github.com/rawmemory/record-for-agent-skill) | ✅ Live | Apple Watch/iPhone voice capture + open-source zero-API SenseVoice-Small & 3D-Speaker diarization skill |
+| **Companion Apps** | [`Record for Agent`](https://apps.apple.com/us/app/record-for-agent/id6831018336) · [`record-for-agent-skill`](https://github.com/rawmemory/record-for-agent-skill) | ✅ Live (`v1.1.3`) | Free Apple Watch/iPhone voice capture (native iCloud Drive sync + Watch-side AAC) + MIT zero-API SenseVoice-Small & 3D-Speaker diarization skill |
 
 ---
 
 ## Public Memory Benchmarks (Pure Local SQLite FTS5 — Zero GPU, Zero Embedding API)
 
-Full methodology, per-category breakdowns, and one-command reproduction in **[`benchmarks/README.md`](benchmarks/README.md)**:
+Full E2E + retrieval methodology, per-category breakdowns, and architecture deep dive in **[rawmemory.app/benchmarks](https://rawmemory.app/benchmarks)**, **[SQLite Architecture Guide](https://rawmemory.app/guides/local-sqlite-ai-memory-architecture)**, and **[`benchmarks/README.md`](benchmarks/README.md)**:
 
 | Benchmark Suite | Scale | `v0.2.0` Baseline | **`v0.3.0+` Hybrid BM25 + RRF** | p50 Latency |
 | :--- | :--- | ---: | ---: | ---: |
@@ -140,7 +152,7 @@ Open **Workbench → Connect Agents (`http://127.0.0.1:8765/`)** to atomically c
 }
 ```
 
-Compact profile exposes **7 high-signal tools** designed to prevent context rot:
+Compact profile exposes **7 high-signal tools** designed to prevent context rot ([full MCP guide & client configs](https://rawmemory.app/mcp)):
 `recall_memory` · `remember` · `expand_evidence` · `find_related` · `consolidate_memory` · `vault_read` · `vault_request`
 
 ---

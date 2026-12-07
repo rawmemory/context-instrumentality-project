@@ -8,12 +8,14 @@
   <a href="https://github.com/rawmemory/context-instrumentality-project/actions/workflows/ci.yml"><img src="https://github.com/rawmemory/context-instrumentality-project/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-brightgreen.svg" alt="MIT License" /></a>
   <a href="https://github.com/rawmemory/context-instrumentality-project/releases"><img src="https://img.shields.io/github/v/release/rawmemory/context-instrumentality-project?include_prereleases&label=release" alt="Release" /></a>
-  <a href="https://rawmemory.app"><img src="https://img.shields.io/badge/website-rawmemory.app-111111.svg" alt="Website" /></a>
-  <a href="benchmarks/README.md"><img src="https://img.shields.io/badge/LongMemEval--S-96.6%25%20@%201.93ms-blue.svg" alt="LongMemEval-S" /></a>
+  <a href="https://rawmemory.app/zh/"><img src="https://img.shields.io/badge/website-rawmemory.app%2Fzh-111111.svg" alt="中文官网" /></a>
+  <a href="https://rawmemory.app/zh/benchmarks"><img src="https://img.shields.io/badge/LongMemEval--S_E2E-89.6%25_($0_cloud)-16a34a.svg" alt="LongMemEval-S 89.6% E2E" /></a>
+  <a href="https://rawmemory.app/zh/benchmarks"><img src="https://img.shields.io/badge/LoCoMo_E2E-76.9%25_(All--5_80.6%25)-2563eb.svg" alt="LoCoMo 76.9% E2E" /></a>
+  <a href="https://rawmemory.app/zh/mcp"><img src="https://img.shields.io/badge/SQLite_FTS5-1.93ms_p50-0f172a.svg" alt="1.93ms SQLite FTS5" /></a>
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://rawmemory.app/beta">核心内测页</a> · <a href="benchmarks/README.md">公开评测</a> · <a href="docs/PLUGIN_SDK.md">插件 SDK</a>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://rawmemory.app/zh/">中文官网</a> · <a href="https://rawmemory.app/zh/mcp">7 工具 MCP</a> · <a href="https://rawmemory.app/zh/benchmarks">公开评测</a> · <a href="https://rawmemory.app/compare/">竞品对比</a> · <a href="https://rawmemory.app/beta">核心内测页</a> · <a href="docs/PLUGIN_SDK.md">插件 SDK</a>
 </p>
 
 ---
@@ -25,6 +27,16 @@
 > 2. **存“真相指针”，不存“瞬时外部状态”**：项目静态身份、仓库与实时状态查询入口归入 `Project Profile`，瞬时 Build/PR 快照绝不污染长期个人记忆。
 > 3. **一问一答强溯源**：每条决策与记忆都绑定真实 `evidence_ids`，Agent 对话证据自动带出 `±1` 轮问答上下文窗口，并经过 Claim-to-Evidence 忠实度与 Anti-Noise 门禁校验。
 > 4. **分级加密私密库（Vault for Agent）**：独立逐条 **AES-256-GCM** 加密存储；T1 基础资料免密直读、T2 敏感字段触发原生 macOS Touch ID 审批、T3 凭据明文永不进入 AI 对话，仅限域名绑定单次 Blind Fill 或脱敏盲执行。
+
+### 公开端到端基准实测（纯本地 CPU · 官方 `openai/gpt-4o` 裁判 · `$0` 入库费）
+
+| 权威基准 | **Raw Memory（纯本地 CPU · `$0` 云端入库）** | 公开竞品参照 | Prompt Token 节省 |
+| :--- | :--- | :--- | :---: |
+| **[LongMemEval-S 端到端](https://rawmemory.app/zh/benchmarks)** (ICLR 2025 · 500 题) | **`89.6%` (`448/500`)**（`abstention` `100%`、`knowledge-update` `95.8%`） | Supermemory v4 `81.6%` · Zep/Graphiti `71.2%` · Full-Context GPT-4o `~60.6–64.0%` | **`-92.3%`** (`9,630` vs `124,792`) |
+| **[LoCoMo Curated 端到端](https://rawmemory.app/zh/benchmarks)** (ACL 2024 · 4 类) | **`76.9%`** (`gemini-2.5-flash`) / **`76.0%`** (`gpt-4o-mini`) · 全 5 类 **`80.6%`** | Zep `75.1%` · Full-Context GPT-4o `72.9%` · Mem0g `68.4%` · Mem0 `66.9%` | **`-94.7%`** (`1,395` vs `26,537`) |
+| **纯 SQLite FTS5 Hybrid BM25+RRF** | **LongMemEval-S Sess R@5 `96.6%`** · **过期决策泄漏 `0.0%`** (RFC-0003) | 零 GPU · 零云端向量库 · 零云端 Embedding API | **`1.93 ms` p50** |
+
+> 完整分维度评测、诚实短板披露（LoCoMo Multi-hop 目前为 `48.0%`）与两行复现命令见 **[rawmemory.app/zh/benchmarks](https://rawmemory.app/zh/benchmarks)** · **[`benchmarks/README.md`](benchmarks/README.md)** · **[竞品横评](https://rawmemory.app/compare/)**。
 
 ---
 
@@ -72,7 +84,7 @@ Raw Memory 引擎: L0 raw/ (不可变原档) + L0.5 blobs/
 | 🌐 浏览器 | **`Read for Agent`** | [`extensions/browser/`](extensions/browser/README.md) + `browser.py` | ✅ 已落地 | WAL 无锁浏览历史 + MV3 v0.5.0 Defuddle 正文提纯、3 层有效停留、隐私防火墙与 Vault Blind Fill |
 | 🤖 AI 会话 & 焦点 | **`ai_chat` & `Focus`** | [`packages/collectors/`](packages/collectors/src/context_collectors/) | ✅ 已落地 | 11 端 AI 会话断点续传（No-Echo）+ 0ms 原生前台窗口焦点采集 + 剪贴板/音频采集器 |
 | 🔌 社区连接器 | **`Connector Plugins`** | [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md) | ✅ 已落地 | 类似 Magpie 的开放 `.rmplugin` 协议、Zip-Slip 校验、社区 `registry.json` 目录订阅与脚手架工具链 |
-| 🎙️ 语音配套 | **[`Record for Agent`](https://apps.apple.com/us/app/record-for-agent/id6831018336)** | iOS/watchOS + [`record-for-agent-skill`](https://github.com/rawmemory/record-for-agent-skill) | ✅ 已上线 | Watch/iPhone 随手录音 + 开源零 API SenseVoice-Small / 3D-Speaker 离线声纹分轨 Skill |
+| 🎙️ 语音配套 | **[`Record for Agent`](https://apps.apple.com/us/app/record-for-agent/id6831018336)** | iOS/watchOS + [`record-for-agent-skill`](https://github.com/rawmemory/record-for-agent-skill) | ✅ 已上线 (`v1.1.3`) | Watch/iPhone 免费录音（原生 iCloud Drive 直存 + 手表后台 AAC）+ 开源零 API SenseVoice-Small / 3D-Speaker 离线声纹分轨 Skill |
 
 ---
 
