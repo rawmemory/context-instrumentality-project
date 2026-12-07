@@ -48,6 +48,7 @@ from .workbench_channels_vault import build_channels_and_vault_router
 from .workbench_diagnostics import WorkbenchDiagnosticsMiddleware, build_diagnostics_router
 from .workbench_dream import build_dream_router
 from .workbench_feed_diffs import build_feed_diffs_router
+from .workbench_knowledge import build_knowledge_router
 from .workbench_memory_atlas import register_memory_atlas_routes
 
 VerdictType = Literal[
@@ -232,6 +233,9 @@ def create_workbench_app(
     root = Path(data_dir).expanduser()
     store = HubStore(root)
     plugin_mgr = PluginManager(root)
+    knowledge_router, knowledge_store, knowledge_scheduler = build_knowledge_router(
+        store=store, root=root
+    )
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -247,13 +251,16 @@ def create_workbench_app(
                 or "http://127.0.0.1:8765"
             )
             plugin_mgr.start_background_scheduler(workbench_url=wb_url)
+            knowledge_scheduler.start()
         try:
             yield
         finally:
+            knowledge_scheduler.stop()
             plugin_mgr.stop_background_scheduler()
 
     app = FastAPI(title="Raw Memory — Human-in-the-Loop Debug Workbench", lifespan=_lifespan)
     app.state.plugin_mgr = plugin_mgr
+    app.state.knowledge_store = knowledge_store
     app.add_middleware(WorkbenchDiagnosticsMiddleware, data_dir=root)
     app.add_middleware(LocalhostSecurityMiddleware)
     app.add_middleware(
@@ -282,6 +289,7 @@ def create_workbench_app(
     app.include_router(build_feed_diffs_router(store))
     app.include_router(build_diagnostics_router(root))
     app.include_router(build_dream_router(store))
+    app.include_router(knowledge_router)
     register_memory_atlas_routes(app, store=store, root=root)
 
     @app.get("/", response_class=HTMLResponse)
@@ -427,6 +435,8 @@ def create_workbench_app(
 _ASSETS_DIR = Path(__file__).resolve().parent / "workbench_assets"
 _WORKBENCH_JS_MODULES: tuple[str, ...] = (
     "core.js",
+    "knowledge_diagram.js",
+    "knowledge.js",
     "today.js",
     "memory_graph.js",
     "memory_atlas.js",

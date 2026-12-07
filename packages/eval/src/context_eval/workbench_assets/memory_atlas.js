@@ -2542,6 +2542,7 @@ function renderMemory() {
           ${!isGraph ? `
             <div class="md-seg mv2-lens-seg" role="tablist" aria-label="记忆层级">
               <button type="button" class="md-seg-btn ${effectiveLens === "about" ? "on" : ""}" role="tab" aria-selected="${effectiveLens === "about" ? "true" : "false"}" data-ma-action="set-lens" data-value="about">关于我</button>
+              <button type="button" class="md-seg-btn" role="tab" aria-selected="false" data-ma-action="set-lens" data-value="knowledge">知识</button>
               <button type="button" class="md-seg-btn ${effectiveLens === "projects" ? "on" : ""}" role="tab" aria-selected="${effectiveLens === "projects" ? "true" : "false"}" data-ma-action="set-lens" data-value="projects">活跃项目</button>
               <button type="button" class="md-seg-btn ${effectiveLens === "history" ? "on" : ""}" role="tab" aria-selected="${effectiveLens === "history" ? "true" : "false"}" data-ma-action="set-lens" data-value="history">历史</button>
             </div>
@@ -2967,6 +2968,10 @@ function _maBindEvents(host) {
 
     if (act === "set-lens") {
       const nextLens = btn.dataset.value || "about";
+      if (nextLens === "knowledge") {
+        if (typeof switchTab === "function") switchTab("knowledge");
+        return;
+      }
       const prevLens = STATE.maLens;
       STATE.maLens = nextLens;
       STATE.maLensExplicit = true;

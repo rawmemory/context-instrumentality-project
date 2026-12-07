@@ -1,0 +1,393 @@
+"""Backend engine & API tests for Human-Facing Multi-Context Knowledge Cards (`REC-207` / `REC-208`)."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from context_eval.workbench import create_workbench_app
+from context_hub.knowledge_cards import KnowledgeCardStore
+from context_hub.models import Privacy, Provenance, RawEventIn, now_ms
+from context_hub.store import HubStore
+
+
+def _ev(
+    *,
+    source: str,
+    connector: str,
+    source_id: str,
+    kind: str,
+    t_start: int,
+    t_end: int | None = None,
+    actor: str = "self",
+    project: str | None = None,
+    title: str = "",
+    body_text: str = "",
+    context: dict | None = None,
+    tier: str = "shareable",
+) -> RawEventIn:
+    return RawEventIn(
+        source=source,
+        kind=kind,
+        t_start=t_start,
+        t_end=t_end if t_end is not None else t_start,
+        actor=actor,
+        project=project,
+        content={"title": title, "text": body_text},
+        context=context or {},
+        provenance=Provenance(connector=connector, source_id=source_id),
+        privacy=Privacy(tier=tier),  # type: ignore[arg-type]
+    )
+
+
+def _ingest_multi_context_fixture(store: HubStore, *, base_ts: int) -> dict[str, str]:
+    """Ingest realistic multi-source contexts (AI chat + voice + browser + noise) into `HubStore`."""
+    # Episode 1 (old, 120 min ago, project='alpha-core'): AI chat + voice discussing memory architecture
+    e1 = store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="claude_code",
+            source_id="kc_e1_1",
+            kind="turn",
+            t_start=base_ts - 125 * 60_000,
+            t_end=base_ts - 125 * 60_000,
+            actor="self",
+            project="alpha-core",
+            title="面向人的知识图卡讨论",
+            body_text="痛点：为什么每次和 AI 聊完一大坨文字拍脸上，结束后根本记不住核心重点？",
+            context={"session_id": "sess_alpha_1", "provider": "claude", "turn_index": 1, "role": "user"},
+        )
+    )
+    store.ingest_event(
+        _ev(
+            source="voice",
+            connector="watch_audio",
+            source_id="kc_e1_2",
+            kind="transcript",
+            t_start=base_ts - 122 * 60_000,
+            t_end=base_ts - 120 * 60_000,
+            actor="self",
+            project="alpha-core",
+            title="手表录音复盘",
+            body_text="核心结论：把知识做成独立的纯矢量重点图卡，先勾选去噪再归档成独立 Markdown 文件。顺便备选讨论了手动写脚本先不做。",
+        )
+    )
+    # Pseudo-self noise inside the same window must be ignored cleanly
+    store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="claude_code",
+            source_id="kc_e1_noise",
+            kind="turn",
+            t_start=base_ts - 121 * 60_000,
+            t_end=base_ts - 121 * 60_000,
+            actor="self",
+            project="alpha-core",
+            title="system",
+            body_text="<system-reminder>internal runtime instruction</system-reminder>",
+            context={"session_id": "sess_alpha_1", "provider": "claude", "turn_index": 2, "role": "user"},
+        )
+    )
+
+    # Episode 2 (30 min ago, same project='alpha-core'): revises Episode 1 with 1-Hop ego view instead of whiteboard
+    e2 = store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="codex",
+            source_id="kc_e2_1",
+            kind="turn",
+            t_start=base_ts - 35 * 60_000,
+            t_end=base_ts - 35 * 60_000,
+            actor="self",
+            project="alpha-core",
+            title="知识图卡白板性能修正",
+            body_text="问题：担心做无限白板在节点多的时候会有前端性能卡顿问题？",
+            context={"session_id": "sess_alpha_2", "provider": "codex", "turn_index": 1, "role": "user"},
+        )
+    )
+    store.ingest_event(
+        _ev(
+            source="browser",
+            connector="mv3",
+            source_id="kc_e2_2",
+            kind="article",
+            t_start=base_ts - 32 * 60_000,
+            t_end=base_ts - 30 * 60_000,
+            actor="self",
+            project="alpha-core",
+            title="矢量信息图与 1-Hop 焦点图方案",
+            body_text="最终结论：放弃重型白板，改为纯 SVG 贝塞尔思维脉络图加 1-Hop 焦点演化图，保证知识图卡恒定毫秒级渲染。",
+        )
+    )
+
+    # Episode 3 (28 min ago, different project='beta-design'): weak cross-topic resonance sharing 矢量/可视化/图卡
+    e3 = store.ingest_event(
+        _ev(
+            source="browser",
+            connector="mv3",
+            source_id="kc_e3_1",
+            kind="article",
+            t_start=base_ts - 29 * 60_000,
+            t_end=base_ts - 28 * 60_000,
+            actor="self",
+            project="beta-design",
+            title="单屏可视化评审台笔记",
+            body_text="洞察：单屏可视化快捷键评审台与纯矢量信息图在低认知负荷排版上高度一致，适合快速勾选核验。",
+        )
+    )
+    store.ingest_event(
+        _ev(
+            source="clipboard",
+            connector="clipcontext",
+            source_id="kc_e3_2",
+            kind="clip",
+            t_start=base_ts - 28 * 60_000,
+            t_end=base_ts - 28 * 60_000,
+            actor="self",
+            project="beta-design",
+            title="排版摘录",
+            body_text="原则：每屏只保留一个核心视觉图表与清晰的勾选确认流。",
+        )
+    )
+
+    # Episode 4 (active: 3 min ago — MUST be skipped by 20m idle scan, caught by nightly fallback)
+    e4 = store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="claude_code",
+            source_id="kc_e4_1",
+            kind="turn",
+            t_start=base_ts - 4 * 60_000,
+            t_end=base_ts - 3 * 60_000,
+            actor="self",
+            project="gamma-active",
+            title="刚刚开始的活跃讨论",
+            body_text="正在讨论一个新的活跃议题，还没聊完，先不要提前打断收口。",
+            context={"session_id": "sess_gamma_active", "provider": "claude", "turn_index": 1, "role": "user"},
+        )
+    )
+    store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="claude_code",
+            source_id="kc_e4_2",
+            kind="turn",
+            t_start=base_ts - 3 * 60_000,
+            t_end=base_ts - 3 * 60_000,
+            actor="assistant",
+            project="gamma-active",
+            title="活跃回复",
+            body_text="结论：先收集需求边界，等静默 20 分钟或每晚兜底再整理成知识图卡。",
+            context={"session_id": "sess_gamma_active", "provider": "claude", "turn_index": 2, "role": "assistant"},
+        )
+    )
+
+    return {
+        "ep1": str(e1["episode_id"]),
+        "ep2": str(e2["episode_id"]),
+        "ep3": str(e3["episode_id"]),
+        "ep4": str(e4["episode_id"]),
+    }
+
+
+def test_knowledge_idle_and_nightly_scan_and_incremental_checkbox_preservation(tmp_path: Path) -> None:
+    hub_dir = tmp_path / "hub_kc"
+    store = HubStore(hub_dir)
+    base_ts = now_ms()
+    eps = _ingest_multi_context_fixture(store, base_ts=base_ts)
+
+    kstore = KnowledgeCardStore(hub_dir, hub_store=store)
+
+    # 1. 20m idle scan drafts ep1/ep2/ep3 (all >= 28m idle) and skips ep4 (3m ago active!)
+    idle_res = kstore.scan_closed_contexts(trigger_reason="idle_timeout", now_ts_ms=base_ts)
+    assert idle_res["ok"] is True
+    assert len(idle_res["created"]) == 3
+    assert idle_res["skipped_active"] >= 1
+
+    # Confirm ep4 was NOT drafted yet
+    search_drafts = kstore.search_cards(status="draft")
+    assert search_drafts["draft_count"] == 3
+    ep_ids_drafted = {kstore.get_card(it["id"])["episode_id"] for it in search_drafts["items"]}
+    assert eps["ep4"] not in ep_ids_drafted
+    assert {eps["ep1"], eps["ep2"], eps["ep3"]}.issubset(ep_ids_drafted)
+
+    # 2. Customize checkbox state & note on ep1 card, then add a new turn to ep1 -> incremental refresh preserves checkboxes!
+    c1_id = next(it["id"] for it in search_drafts["items"] if kstore.get_card(it["id"])["episode_id"] == eps["ep1"])
+    c1 = kstore.get_card(c1_id)
+    assert c1 is not None
+    assert len(c1["items"]) >= 2
+    assert "ai_chat" in c1["sources"] and "voice" in c1["sources"]
+    # Pseudo-self runtime instruction MUST be filtered out
+    assert all("system-reminder" not in it["title"] for it in c1["items"])
+
+    dismissed_id = c1["items"][-1]["id"]
+    kept_id = c1["items"][0]["id"]
+    kstore.update_card_items(
+        c1_id,
+        item_states={kept_id: "accepted", dismissed_id: "dismissed"},
+        item_notes={kept_id: "这条非常关键"},
+        user_note="我的个人复盘批注",
+    )
+
+    # Simulate user continuing the same episode later (within 30m window of ep1)
+    store.ingest_event(
+        _ev(
+            source="voice",
+            connector="watch_audio",
+            source_id="kc_e1_cont",
+            kind="transcript",
+            t_start=base_ts - 115 * 60_000,
+            t_end=base_ts - 115 * 60_000,
+            actor="self",
+            project="alpha-core",
+            title="补充想法",
+            body_text="补充结论：导出的图片要支持高分屏清晰阅读，方便随时翻看。",
+        )
+    )
+    refreshed = kstore.generate_card_for_source(episode_id=eps["ep1"], trigger_reason="idle_timeout")
+    assert refreshed["ok"] is True and refreshed["was_existing"] is True
+    c1_after = refreshed["card"]
+    items_by_id = {it["id"]: it for it in c1_after["items"]}
+    assert items_by_id[kept_id]["state"] == "accepted"
+    assert items_by_id[kept_id]["user_note"] == "这条非常关键"
+    assert items_by_id[dismissed_id]["state"] == "dismissed"
+    assert c1_after["user_note"] == "我的个人复盘批注"
+
+    # 3. Nightly fallback scan catches ep4 even while recent
+    nightly_res = kstore.scan_closed_contexts(trigger_reason="nightly", now_ts_ms=base_ts)
+    assert nightly_res["ok"] is True
+    assert len(nightly_res["created"]) == 1
+    assert kstore.search_cards(status="draft")["draft_count"] == 4
+
+
+def test_knowledge_archive_noise_isolation_markdown_git_and_strong_weak_links(tmp_path: Path) -> None:
+    hub_dir = tmp_path / "hub_kc_arch"
+    store = HubStore(hub_dir)
+    base_ts = now_ms()
+    eps = _ingest_multi_context_fixture(store, base_ts=base_ts)
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # Generate all 3 closed cards via API
+    r1 = client.post("/api/v1/knowledge/generate", json={"episode_id": eps["ep1"]})
+    r2 = client.post("/api/v1/knowledge/generate", json={"episode_id": eps["ep2"]})
+    r3 = client.post("/api/v1/knowledge/generate", json={"episode_id": eps["ep3"]})
+    assert r1.status_code == 200 and r2.status_code == 200 and r3.status_code == 200
+
+    c1 = r1.json()["card"]
+    c2 = r2.json()["card"]
+    c3 = r3.json()["card"]
+
+    # Pick explicit accepted vs dismissed items on c1 (add a synthetic unique noise token on the dismissed item)
+    acc_item = c1["items"][0]
+    dis_item = c1["items"][-1]
+    assert acc_item["id"] != dis_item["id"]
+    client.post(
+        f"/api/v1/knowledge/cards/{c1['id']}/items",
+        json={"item_titles": {dis_item["id"]: "独一无二噪音标记XYZ999绝不能入库"}},
+    )
+
+    # Archive c1 WITHOUT sync_to_ai -> must NOT touch hub.sqlite3 memories/decisions
+    arch1 = client.post(
+        f"/api/v1/knowledge/cards/{c1['id']}/archive",
+        json={
+            "accepted_item_ids": [acc_item["id"]],
+            "dismissed_item_ids": [dis_item["id"]],
+            "user_note": "首版确认沉淀",
+            "sync_to_ai": False,
+        },
+    )
+    assert arch1.status_code == 200
+    a1_data = arch1.json()
+    assert a1_data["markdown"]["written"] is True
+    assert a1_data["synced_artifact_ids"] == []
+
+    # Verify hub.sqlite3 remained clean (For 人 != For AI by default!)
+    assert store.list_decisions() == []
+    assert store.list_memories() == []
+
+    # Verify independent Markdown file exists, excludes dismissed noise, and has Git commit
+    md_path = Path(a1_data["markdown"]["absolute_path"])
+    assert md_path.is_file()
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "独一无二噪音标记XYZ999绝不能入库" not in md_text
+    assert acc_item["title"] in md_text
+    assert "首版确认沉淀" in md_text
+
+    git_log = subprocess.run(
+        ["git", "log", "--oneline"],
+        cwd=str(hub_dir / "knowledge"),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "archive(knowledge):" in git_log.stdout
+
+    # Verify Search Back NEVER matches dismissed item text!
+    s_noise = client.get("/api/v1/knowledge/search", params={"q": "XYZ999", "status": "archived"})
+    assert s_noise.status_code == 200
+    assert s_noise.json()["total"] == 0
+
+    # Verify Obsidian external-edit conflict protection (`base_sha256`)
+    md_path.write_text(md_text + "\n## 我在 Obsidian 手动补充的一段感悟\n", encoding="utf-8")
+    rearch = client.post(
+        f"/api/v1/knowledge/cards/{c1['id']}/archive",
+        json={"accepted_item_ids": [acc_item["id"]], "dismissed_item_ids": [dis_item["id"]]},
+    )
+    assert rearch.status_code == 200
+    assert rearch.json()["markdown"]["conflict_preserved"] is True
+    assert "我在 Obsidian 手动补充的一段感悟" in md_path.read_text(encoding="utf-8")
+
+    # Archive c2 WITH sync_to_ai=True -> creates strong link (revises c1) AND promotes decision to hub.sqlite3
+    arch2 = client.post(
+        f"/api/v1/knowledge/cards/{c2['id']}/archive",
+        json={
+            "accepted_item_ids": [it["id"] for it in c2["items"]],
+            "sync_to_ai": True,
+        },
+    )
+    assert arch2.status_code == 200
+    a2_data = arch2.json()
+    assert len(a2_data["synced_artifact_ids"]) == 1
+    assert len(store.list_decisions(project="alpha-core")) == 1
+
+    # Archive c3 (beta-design) -> creates cross-topic weak link with c2
+    arch3 = client.post(
+        f"/api/v1/knowledge/cards/{c3['id']}/archive",
+        json={"accepted_item_ids": [it["id"] for it in c3["items"]]},
+    )
+    assert arch3.status_code == 200
+
+    # Verify c2 bounded 1-Hop Ego API has strong link to c1 with revision & before/after summaries
+    ego2 = client.get(f"/api/v1/knowledge/cards/{c2['id']}/ego")
+    assert ego2.status_code == 200
+    ego_json = ego2.json()
+    assert ego_json["total_nodes"] <= 9
+    strong_peers = {lk["peer_card_id"]: lk for lk in ego_json["strong"]}
+    assert c1["id"] in strong_peers
+    assert strong_peers[c1["id"]]["relation"] == "revises"
+    assert strong_peers[c1["id"]]["before_summary"]
+    assert strong_peers[c1["id"]]["after_summary"]
+
+    # Search Back by keyword + strength filter
+    sb_strong = client.get("/api/v1/knowledge/search", params={"q": "白板", "status": "archived", "strength": "strong"})
+    assert sb_strong.status_code == 200
+    assert any(it["id"] == c2["id"] for it in sb_strong.json()["items"])
+
+    # On-demand raw evidence lookup
+    ev_res = client.get(f"/api/v1/knowledge/cards/{c1['id']}/evidence/{acc_item['id']}")
+    assert ev_res.status_code == 200
+    assert len(ev_res.json()["records"]) >= 1
+
+    # Security guard: external origin and browser extension MUST be blocked on /api/v1/knowledge/*
+    assert client.get("/api/v1/knowledge/status", headers={"Origin": "https://evil.com"}).status_code == 403
+    assert (
+        client.get(
+            "/api/v1/knowledge/search",
+            headers={"Origin": "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        ).status_code
+        == 403
+    )
+    # Loopback works cleanly
+    assert client.get("/api/v1/knowledge/status", headers={"Origin": "http://127.0.0.1:8765"}).status_code == 200

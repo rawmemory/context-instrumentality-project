@@ -2071,6 +2071,8 @@ function renderToday() {
 
       <div id="dream-status-host">${renderDreamStatusHtml()}</div>
 
+      <div id="hb-pillars-host">${typeof renderMemoryPillarsBarHtml === "function" ? renderMemoryPillarsBarHtml("", { compact: false }) : ""}</div>
+
       ${renderQuickStartCard()}
 
       <div class="hb-omni">
@@ -2117,6 +2119,9 @@ function renderToday() {
   if (!FEED_DIFF_STATE.loaded) {
     loadFeedMemoryDiffs(false);
   }
+  if (typeof loadKnowledgeStatusBadge === "function" && (!KN_STATE || !KN_STATE.status)) {
+    loadKnowledgeStatusBadge();
+  }
 }
 
 function _bindTodayActions(host) {
@@ -2155,6 +2160,13 @@ function _bindTodayActions(host) {
   });
 
   host.addEventListener("click", (ev) => {
+    const pillarBtn = ev.target instanceof Element ? ev.target.closest("[data-pillar-jump]") : null;
+    if (pillarBtn && host.contains(pillarBtn)) {
+      if (typeof _knOpenPillar === "function") {
+        _knOpenPillar(pillarBtn.dataset.pillarJump || "knowledge");
+      }
+      return;
+    }
     const homeBtn = ev.target instanceof Element ? ev.target.closest("[data-home-action]") : null;
     if (homeBtn && host.contains(homeBtn)) {
       const hAct = homeBtn.dataset.homeAction;

@@ -261,8 +261,8 @@ setTimeout(() => {
 """
     out = _run_jsdom_script(tmp_path, "sidebar", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
-    assert out["primaryTabs"] == ["today", "memory", "agents", "vault"]
-    assert out["primaryLabels"] == ["今天", "记忆全景", "接入 Agent", "加密资料库"]
+    assert out["primaryTabs"] == ["today", "knowledge", "memory", "agents", "vault"]
+    assert out["primaryLabels"] == ["今天", "知识", "记忆全景", "接入 Agent", "加密资料库"]
     assert out["cntBadges"] == 0, "Sidebar must not display noisy numeric counter badges"
     assert out["greenDots"] == 0, "Sidebar must not display noisy green indicator dots"
     assert out["cmdkBefore"] is True and out["cmdkAfter"] is False

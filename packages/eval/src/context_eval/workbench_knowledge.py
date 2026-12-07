@@ -1,0 +1,304 @@
+"""Workbench FastAPI Router & Lightweight Background Idle/Nightly Closing Scheduler for Knowledge Cards (`REC-207` / `REC-208` / `REC-209`).
+
+Route ordering obeys `LESSONS.md` L3 strictly: every static path (`/status`, `/config`, `/search`,
+`/candidates`, `/scan`, `/generate`) is registered BEFORE parameterized `/cards/{card_id}` routes.
+"""
+
+from __future__ import annotations
+
+import datetime
+import threading
+import time
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from context_hub.dream_runner import detect_dream_runners, load_dream_config
+from context_hub.knowledge_cards import (
+    KnowledgeCardStore,
+    load_knowledge_config,
+    save_knowledge_config,
+)
+from context_hub.store import HubStore
+
+
+class KnowledgeConfigPatchIn(BaseModel):
+    enabled: bool | None = None
+    idle_minutes: int | None = Field(default=None, ge=5, le=180)
+    nightly_hour: int | None = Field(default=None, ge=0, le=23)
+    nightly_minute: int | None = Field(default=None, ge=0, le=59)
+    min_events_to_draft: int | None = Field(default=None, ge=1, le=10)
+    lookback_hours: int | None = Field(default=None, ge=6, le=720)
+    max_cards_per_scan: int | None = Field(default=None, ge=1, le=40)
+    runner_mode: str | None = None
+    git_auto_commit: bool | None = None
+    allow_local_only: bool | None = None
+
+
+class KnowledgeScanIn(BaseModel):
+    trigger_reason: Literal["idle_timeout", "nightly", "manual"] = "idle_timeout"
+    use_runner: bool = False
+    max_cards: int | None = Field(default=None, ge=1, le=40)
+    allow_local_only: bool | None = None
+
+
+class KnowledgeGenerateIn(BaseModel):
+    episode_id: str | None = None
+    session_id: str | None = None
+    trigger_reason: Literal["idle_timeout", "nightly", "manual"] = "manual"
+    use_runner: bool = False
+    allow_local_only: bool | None = None
+
+
+class KnowledgeItemsPatchIn(BaseModel):
+    item_states: dict[str, Literal["accepted", "dismissed", "pending"]] | None = None
+    item_notes: dict[str, str] | None = None
+    item_titles: dict[str, str] | None = None
+    title: str | None = None
+    conclusion: str | None = None
+    user_note: str | None = None
+    project: str | None = None
+
+
+class KnowledgeArchiveIn(BaseModel):
+    accepted_item_ids: list[str] | None = None
+    dismissed_item_ids: list[str] | None = None
+    title: str | None = None
+    conclusion: str | None = None
+    user_note: str | None = None
+    project: str | None = None
+    sync_to_ai: bool = False
+    force_overwrite_md: bool = False
+
+
+class KnowledgeBackgroundScheduler:
+    """Lightweight daemon thread checking 20m idle closures & nightly fallback (disabled in pytest)."""
+
+    def __init__(self, kstore: KnowledgeCardStore, *, poll_interval_seconds: int = 180):
+        self.kstore = kstore
+        self.poll_interval_seconds = max(30, int(poll_interval_seconds))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last_nightly_day: str = ""
+        self._last_sweep_at: int = 0
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._loop,
+            name="rawmemory-knowledge-closing",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+
+    def _loop(self) -> None:
+        # Short initial delay so workbench startup stays instant
+        if self._stop.wait(12.0):
+            return
+        while not self._stop.is_set():
+            try:
+                cfg = load_knowledge_config(self.kstore.root)
+                if cfg.get("enabled", True):
+                    now_dt = datetime.datetime.now().astimezone()
+                    day_key = now_dt.strftime("%Y-%m-%d")
+                    nightly_due = (
+                        self._last_nightly_day != day_key
+                        and (now_dt.hour > int(cfg["nightly_hour"])
+                             or (now_dt.hour == int(cfg["nightly_hour"]) and now_dt.minute >= int(cfg["nightly_minute"])))
+                    )
+                    if nightly_due:
+                        self._last_nightly_day = day_key
+                        self.kstore.scan_closed_contexts(trigger_reason="nightly", use_runner=False)
+                    else:
+                        self.kstore.scan_closed_contexts(trigger_reason="idle_timeout", use_runner=False)
+                    self._last_sweep_at = int(time.time() * 1000)
+            except Exception:
+                pass
+            if self._stop.wait(float(self.poll_interval_seconds)):
+                break
+
+
+def build_knowledge_router(
+    *,
+    store: HubStore,
+    root: Path,
+) -> tuple[APIRouter, KnowledgeCardStore, KnowledgeBackgroundScheduler]:
+    """Create the `/api/v1/knowledge/*` FastAPI APIRouter and scheduler."""
+    router = APIRouter(tags=["knowledge-cards"])
+    kstore = KnowledgeCardStore(root, hub_store=store)
+    scheduler = KnowledgeBackgroundScheduler(kstore)
+
+    # ---- Static routes MUST stay above parameterized `/cards/{card_id}` routes (LESSONS L3) ----
+
+    @router.get("/api/v1/knowledge/status")
+    def get_knowledge_status() -> dict[str, Any]:
+        st = kstore.get_status()
+        dream_cfg = load_dream_config(root)
+        runners = detect_dream_runners(root, config=dream_cfg)
+        st["runners"] = {
+            "has_automated_runner": bool(runners.get("has_automated_runner")),
+            "active_runner": runners.get("active_runner"),
+        }
+        return st
+
+    @router.get("/api/v1/knowledge/config")
+    def get_knowledge_config() -> dict[str, Any]:
+        return {"config": load_knowledge_config(root)}
+
+    @router.post("/api/v1/knowledge/config")
+    def post_knowledge_config(body: KnowledgeConfigPatchIn) -> dict[str, Any]:
+        patch = {k: v for k, v in body.model_dump().items() if v is not None}
+        cfg = save_knowledge_config(root, patch)
+        return {"ok": True, "config": cfg}
+
+    @router.get("/api/v1/knowledge/search")
+    def search_knowledge_cards(
+        q: str = Query(default=""),
+        status: Literal["all", "draft", "archived"] = Query(default="all"),
+        project: str | None = Query(default=None),
+        source: str | None = Query(default=None),
+        strength: Literal["strong", "weak"] | None = Query(default=None),
+        days: int | None = Query(default=None, ge=1, le=3650),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        return kstore.search_cards(
+            q=q,
+            status=status,
+            project=project,
+            source=source,
+            strength=strength,
+            days=days,
+            limit=limit,
+            offset=offset,
+        )
+
+    @router.get("/api/v1/knowledge/candidates")
+    def list_knowledge_candidates(
+        limit: int = Query(default=24, ge=1, le=80),
+        lookback_hours: int | None = Query(default=None, ge=1, le=720),
+        include_drafted: bool = Query(default=False),
+        allow_local_only: bool | None = Query(default=None),
+    ) -> dict[str, Any]:
+        items = kstore.list_candidate_contexts(
+            limit=limit,
+            lookback_hours=lookback_hours,
+            include_drafted=include_drafted,
+            allow_local_only=allow_local_only,
+        )
+        return {"total": len(items), "items": items}
+
+    @router.post("/api/v1/knowledge/scan")
+    def scan_knowledge_contexts(body: KnowledgeScanIn | None = None) -> dict[str, Any]:
+        req = body or KnowledgeScanIn()
+        return kstore.scan_closed_contexts(
+            trigger_reason=req.trigger_reason,
+            use_runner=req.use_runner,
+            max_cards=req.max_cards,
+            allow_local_only=req.allow_local_only,
+        )
+
+    @router.post("/api/v1/knowledge/generate")
+    def generate_knowledge_card(body: KnowledgeGenerateIn) -> dict[str, Any]:
+        if not body.episode_id and not body.session_id:
+            raise HTTPException(status_code=400, detail="episode_id or session_id is required")
+        res = kstore.generate_card_for_source(
+            episode_id=body.episode_id,
+            session_id=body.session_id,
+            trigger_reason=body.trigger_reason,
+            use_runner=body.use_runner,
+            allow_local_only=body.allow_local_only,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=str(res.get("error") or "No eligible context found"))
+        return res
+
+    # ---- Parameterized card routes ----
+
+    @router.get("/api/v1/knowledge/cards/{card_id}")
+    def get_knowledge_card(card_id: str) -> dict[str, Any]:
+        card = kstore.get_card(card_id)
+        if card is None:
+            raise HTTPException(status_code=404, detail=f"Knowledge card not found: {card_id}")
+        return {"card": card}
+
+    @router.get("/api/v1/knowledge/cards/{card_id}/ego")
+    def get_knowledge_card_ego(
+        card_id: str,
+        max_per_side: int = Query(default=4, ge=1, le=5),
+    ) -> dict[str, Any]:
+        ego = kstore.get_ego_graph(card_id, max_per_side=max_per_side)
+        if ego is None:
+            raise HTTPException(status_code=404, detail=f"Knowledge card not found: {card_id}")
+        return ego
+
+    @router.get("/api/v1/knowledge/cards/{card_id}/evidence/{item_id}")
+    def get_knowledge_item_evidence(card_id: str, item_id: str) -> dict[str, Any]:
+        try:
+            return kstore.get_item_evidence(card_id, item_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+    @router.post("/api/v1/knowledge/cards/{card_id}/items")
+    def patch_knowledge_card_items(card_id: str, body: KnowledgeItemsPatchIn) -> dict[str, Any]:
+        try:
+            card = kstore.update_card_items(
+                card_id,
+                item_states=body.item_states,
+                item_notes=body.item_notes,
+                item_titles=body.item_titles,
+                title=body.title,
+                conclusion=body.conclusion,
+                user_note=body.user_note,
+                project=body.project,
+            )
+            return {"ok": True, "card": card}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+    @router.post("/api/v1/knowledge/cards/{card_id}/archive")
+    def archive_knowledge_card(card_id: str, body: KnowledgeArchiveIn | None = None) -> dict[str, Any]:
+        req = body or KnowledgeArchiveIn()
+        try:
+            return kstore.archive_card(
+                card_id,
+                accepted_item_ids=req.accepted_item_ids,
+                dismissed_item_ids=req.dismissed_item_ids,
+                title=req.title,
+                conclusion=req.conclusion,
+                user_note=req.user_note,
+                project=req.project,
+                sync_to_ai=req.sync_to_ai,
+                force_overwrite_md=req.force_overwrite_md,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/v1/knowledge/cards/{card_id}/reopen")
+    def reopen_knowledge_card(card_id: str) -> dict[str, Any]:
+        try:
+            card = kstore.reopen_card(card_id)
+            return {"ok": True, "card": card}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+    @router.delete("/api/v1/knowledge/cards/{card_id}")
+    def delete_knowledge_card(card_id: str) -> dict[str, Any]:
+        try:
+            return kstore.dismiss_card(card_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+    return router, kstore, scheduler

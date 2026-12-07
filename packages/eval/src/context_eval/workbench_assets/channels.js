@@ -546,6 +546,8 @@ function _bindChannelsEvents(host) {
       deleteRawStreamEvent(btn.dataset.eventId || "", btn.dataset.source || "");
     } else if (act === "promote-ai-turn") {
       promoteAIChatTurn(btn.dataset.turnId || "");
+    } else if (act === "open-ai-knowledge") {
+      if (typeof openKnowledgeForSession === "function") openKnowledgeForSession(btn.dataset.sessionId || "");
     } else if (act === "set-ai-privacy") {
       setAIPrivacyFilter(btn.dataset.privacy || "all");
     } else if (act === "pick-voice-upload") {
@@ -2482,6 +2484,7 @@ function renderAIChatWorkspace(ch) {
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:none;">
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="open-ai-knowledge" data-session-id="${esc(cur.session_id)}">生成知识图卡</button>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" ${STATE.aiSessionLoading ? "disabled" : ""} data-action="copy-ai-thread" data-title="${esc(cur.title)}">${STATE.aiSessionLoading ? "加载中…" : "复制对话给 Agent"}</button>
           <label class="md-switch-wrap">
             <span>${isMixed ? "混合（点开关收口）" : (isAllow ? "整会话放行" : "仅本机")}</span>

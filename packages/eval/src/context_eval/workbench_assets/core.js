@@ -834,13 +834,13 @@ function restoreRouteFromHash() {
       setTimeout(() => openFeedbackModal(fbOpts), 120);
       return;
     }
-    const valid = new Set(["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
+    const valid = new Set(["today", "knowledge", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
     if (!valid.has(tab)) return;
     STATE.tab = tab;
     if (tab === "channels" && parts[1]) {
       STATE.selectedChannel = decodeURIComponent(parts.slice(1).join("/"));
     }
-    ["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
+    ["today", "knowledge", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
       const el = document.getElementById("tab-" + t);
       if (el) el.classList.toggle("hidden", t !== STATE.tab);
     });
@@ -858,7 +858,7 @@ window.addEventListener("hashchange", () => {
       openFeedbackModal(_parseFeedbackHashOpts(raw));
       return;
     }
-    const valid = new Set(["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
+    const valid = new Set(["today", "knowledge", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
     if (!valid.has(tab)) return;
     const chSrc = tab === "channels" && parts[1] ? decodeURIComponent(parts.slice(1).join("/")) : undefined;
     if (STATE.tab === tab && (!chSrc || STATE.selectedChannel === chSrc)) return;
@@ -890,12 +890,13 @@ function switchTab(name, channelSource) {
     STATE.sidebarMoreOpen = true;
   }
   _syncRouteHash();
-  ["today", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
+  ["today", "knowledge", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
     const el = document.getElementById("tab-" + t);
     if (el) el.classList.toggle("hidden", t !== STATE.tab);
   });
   renderSidebar();
   if (STATE.tab === "today") loadTimeline();
+  if (STATE.tab === "knowledge" && typeof loadKnowledge === "function") loadKnowledge();
   if (STATE.tab === "memory") loadMemoryLibrary();
   if (STATE.tab === "agents") loadAgents();
   if (STATE.tab === "plugins") loadPlugins();
@@ -964,6 +965,8 @@ function selectSidebarProject(proj) {
   renderSidebar();
   if (STATE.tab === "memory" && typeof loadMemoryLibrary === "function") {
     loadMemoryLibrary();
+  } else if (STATE.tab === "knowledge" && typeof loadKnowledge === "function") {
+    loadKnowledge({ silent: true });
   } else if (STATE.tab === "today") {
     loadTimeline();
   } else {
@@ -1157,6 +1160,11 @@ function renderSidebar() {
       tab: "today",
       label: "今天",
       ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`,
+    },
+    {
+      tab: "knowledge",
+      label: "知识",
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 11.2 16.5 6.8"/><path d="M7.5 12.8 16.5 17.2"/></svg>`,
     },
     {
       tab: "memory",
