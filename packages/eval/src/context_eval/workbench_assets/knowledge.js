@@ -781,7 +781,7 @@ function renderKnowledge() {
           <div class="kn-stage-acts">
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="toggle-markdown">本地 .md</button>
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="export-svg">SVG</button>
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="export-png">PNG</button>
+            ${isDraft ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="export-png">PNG</button>` : ""}
             ${!isDraft ? `<button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="reopen-card" data-card-id="${esc(card.id)}">调整勾选</button>` : ""}
           </div>
         </div>

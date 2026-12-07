@@ -6051,7 +6051,12 @@
   .kn-chip-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 5px;
+    gap: 4px;
+  }
+  .kn-chip-row .md-chip {
+    height: 24px;
+    padding: 0 7px;
+    font-size: 11px;
   }
   .kn-rail-scroll {
     flex: 1;

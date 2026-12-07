@@ -22,32 +22,75 @@
     }[c]));
   }
 
+  function _tokenizeForWrap(str) {
+    const tokens = [];
+    const re = /[（(\[]?[A-Za-z0-9]+(?:[./%:-][A-Za-z0-9]+)*%?[）)\]]?|./gu;
+    let m;
+    while ((m = re.exec(str)) !== null) {
+      tokens.push(m[0]);
+    }
+    return tokens;
+  }
+
+  function _measureUnits(str) {
+    let u = 0;
+    for (let i = 0; i < str.length; i++) {
+      u += str.charCodeAt(i) > 0x2e7f ? 1.85 : 1.0;
+    }
+    return u;
+  }
+
   function _wrapText(text, maxUnits, maxLines) {
     const str = String(text || "").replace(/\s+/g, " ").trim();
     if (!str) return [""];
     const limit = Math.max(1, Number(maxLines || 3));
+    const tokens = _tokenizeForWrap(str);
     const lines = [];
     let cur = "";
     let units = 0;
-    for (let i = 0; i < str.length; i++) {
-      const ch = str[i];
-      const code = ch.charCodeAt(0);
-      const w = code > 0x2e7f ? 1.85 : 1.0;
-      if (units + w > maxUnits && cur.length > 0) {
-        lines.push(cur);
-        if (lines.length >= limit) {
-          lines[limit - 1] = lines[limit - 1].slice(0, Math.max(1, lines[limit - 1].length - 1)) + "…";
-          return lines;
+
+    function pushLine(nextChunk) {
+      lines.push(cur.trimEnd());
+      if (lines.length >= limit) {
+        let last = lines[limit - 1];
+        while (last.length > 1 && _measureUnits(last + "…") > maxUnits) {
+          last = last.slice(0, -1).trimEnd();
         }
-        cur = ch;
-        units = w;
+        lines[limit - 1] = (last.replace(/[.,;:\-_/\\(（\s]+$/, "") || last) + "…";
+        return false;
+      }
+      cur = nextChunk.replace(/^\s+/, "");
+      units = _measureUnits(cur);
+      return true;
+    }
+
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!cur && tok === " ") continue;
+      const w = _measureUnits(tok);
+      if (w > maxUnits) {
+        if (cur.trim() && !pushLine("")) return lines;
+        for (let j = 0; j < tok.length; j++) {
+          const ch = tok[j];
+          const cw = _measureUnits(ch);
+          if (units + cw > maxUnits && cur.length > 0) {
+            if (!pushLine(ch)) return lines;
+          } else {
+            cur += ch;
+            units += cw;
+          }
+        }
+        continue;
+      }
+      if (units + w > maxUnits && cur.length > 0) {
+        if (!pushLine(tok)) return lines;
       } else {
-        cur += ch;
+        cur += tok;
         units += w;
       }
     }
-    if (cur) lines.push(cur);
-    return lines;
+    if (cur.trim()) lines.push(cur.trimEnd());
+    return lines.length ? lines : [""];
   }
 
   function _renderLines(lines, x, yStart, lineH, attrs) {
@@ -124,7 +167,7 @@
 
     const rootText = (card && (card.conclusion || card.title)) || "阶段性知识总结";
     const rootLines = _wrapText(rootText, 22, 4);
-    const rootH = Math.max(114, 54 + rootLines.length * 20);
+    const rootH = Math.max(128, 76 + rootLines.length * 21);
 
     let curY = padY;
     const laidBranches = activeBranches.map((b) => {
@@ -176,8 +219,8 @@
         <rect x="${rootX}" y="${rootY}" width="${rootW}" height="${rootH}" rx="14" fill="var(--card)" stroke="var(--accent)" stroke-width="2" />
         <rect x="${rootX}" y="${rootY + 14}" width="4" height="${rootH - 28}" rx="2" fill="var(--accent)" />
         <text x="${rootX + 16}" y="${rootY + 26}" font-size="12" font-weight="600" fill="var(--accent)">核心结论${dateLabel ? " · " + _esc(dateLabel) : ""}</text>
-        ${_renderLines(rootLines, rootX + 16, rootY + 50, 20, 'font-size="13" font-weight="600" fill="var(--fg)"')}
-        <text x="${rootX + 16}" y="${rootY + rootH - 12}" font-size="12" fill="var(--muted)">${srcCnt > 1 ? `${srcCnt} 类来源聚合` : "重点脉络"}</text>
+        ${_renderLines(rootLines, rootX + 16, rootY + 52, 21, 'font-size="13" font-weight="600" fill="var(--fg)"')}
+        <text x="${rootX + 16}" y="${rootY + rootH - 14}" font-size="12" fill="var(--muted)">${srcCnt > 1 ? `${srcCnt} 类来源聚合` : "重点脉络"}</text>
       </g>
     `;
 
@@ -529,9 +572,12 @@
       });
     }
     const bgVal = (cs && (cs.getPropertyValue("--card") || "").trim()) || "Canvas";
+    const fontVal = (cs && (cs.getPropertyValue("--font") || "").trim()) ||
+      "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', sans-serif";
+    const safeFont = fontVal.replace(/"/g, "'");
     const w = Number(svgEl.getAttribute("width") || 940);
     const h = Number(svgEl.getAttribute("height") || 420);
-    xml = xml.replace(/(<svg[^>]*>)/, `$1<rect width="${w}" height="${h}" fill="${bgVal}" />`);
+    xml = xml.replace(/(<svg[^>]*)>/, `$1 font-family="${safeFont}"><rect width="${w}" height="${h}" fill="${bgVal}" />`);
     return { xml, width: w, height: h };
   }
 

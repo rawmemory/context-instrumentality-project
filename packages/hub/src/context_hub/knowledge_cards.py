@@ -146,6 +146,149 @@ _CODE_FENCE_RE = re.compile(r"```[\s\S]*?```", re.M)
 _MD_LINK_CLEAN_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _WHITESPACE_RE = re.compile(r"\s+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;])\s+|\n+")
+_PROVIDER_PREFIX_RE = re.compile(
+    r"^(?:\[(?:antigravity|claude|codex|gemini|cursor|opencode|workbuddy|qclaw|deepseek|assistant|user|ai|model)\]\s*)+",
+    re.I,
+)
+_LOW_SIGNAL_ACK_RE = re.compile(
+    r"^(?:"
+    r"(?:好的|好吧|好嘞|可以|收到|行|行吧|明白|知道了|谢谢|感谢|不错|挺好|听起来|可以做吧|你先测试一下|继续|开始吧|没问题|"
+    r"先这样|先看看|太好了|辛苦了|再见|拜拜|你好|hi|hello|hey|cool|nice|great|awesome|perfect|"
+    r"ok|okay|sure|thanks|thank you|got it|sounds good|looks good|lgtm|yes|yeah|yep|nope|done)"
+    r"(?:[\s，,。.!！~～？?]*(?:是|不错|挺好|还不错|是的|的嘞|嘞|吧|呀|啊|哦|噢|呢|的|请你改动|改一下|做吧|看看|试试|一下|可以)*)?$"
+    r"|(?:standing by|running live|starting server|checking|loading|waiting for)\b"
+    r"|https?://\S+$"
+    r")",
+    re.I,
+)
+_GENERIC_LINK_STOPWORDS = frozenset(
+    {
+        "antigravity",
+        "claude",
+        "codex",
+        "gemini",
+        "cursor",
+        "opencode",
+        "workbuddy",
+        "qclaw",
+        "deepseek",
+        "chatgpt",
+        "openai",
+        "anthropic",
+        "assistant",
+        "user",
+        "session",
+        "turn",
+        "context",
+        "http",
+        "https",
+        "www",
+        "com",
+        "org",
+        "net",
+        "html",
+        "json",
+        "png",
+        "svg",
+        "md",
+        "localhost",
+        "preview",
+        "live",
+        "test",
+        "qa",
+        "true",
+        "false",
+        "none",
+        "null",
+        "default",
+        "untitled",
+        "conclusion",
+        "summary",
+        "insight",
+        "problem",
+        "issue",
+        "question",
+        "solution",
+        "overview",
+        "update",
+        "note",
+        "notes",
+        "todo",
+        "plan",
+        "draft",
+        "final",
+        "core",
+        "main",
+        "key",
+        "item",
+        "items",
+        "核心结论",
+        "最终结论",
+        "补充结论",
+        "结论",
+        "核心",
+        "总结",
+        "痛点",
+        "问题",
+        "洞察",
+        "观点",
+        "原则",
+        "建议",
+        "方案",
+        "思路",
+        "发现",
+        "补充",
+        "待定",
+        "发散",
+        "以下",
+        "本次",
+        "目前",
+        "当前",
+        "主要",
+        "部分",
+        "内容",
+        "信息",
+        "进行",
+        "可以",
+        "需要",
+        "应该",
+        "通过",
+        "使用",
+        "一个",
+        "这个",
+        "那个",
+        "我们",
+        "自己",
+        "如果",
+        "因为",
+        "所以",
+        "但是",
+        "不过",
+        "而且",
+        "或者",
+        "还是",
+        "已经",
+        "没有",
+        "不是",
+        "就是",
+        "觉得",
+        "感觉",
+        "可能",
+        "比较",
+        "非常",
+        "特别",
+        "其实",
+        "然后",
+        "另外",
+        "此外",
+        "同时",
+        "以及",
+        "关于",
+        "针对",
+        "基于",
+        "对于",
+    }
+)
 
 
 _KNOWLEDGE_SCHEMA_SQL = """
@@ -298,11 +441,32 @@ def _source_label(source: str) -> str:
 def _clean_plain(text: str, max_len: int = 240) -> str:
     s = _CODE_FENCE_RE.sub(" ", text or "")
     s = _MD_LINK_CLEAN_RE.sub(r"\1", s)
+    s = _PROVIDER_PREFIX_RE.sub("", s.strip())
     s = re.sub(r"[#>*`_~]+", " ", s)
     s = _WHITESPACE_RE.sub(" ", s).strip()
+    s = _PROVIDER_PREFIX_RE.sub("", s).strip()
     if max_len > 0 and len(s) > max_len:
         return s[: max(1, max_len - 1)].rstrip() + "…"
     return s
+
+
+def _strip_trailing_colon(text: str) -> str:
+    return re.sub(r"[:：]\s*$", "", (text or "").strip()).strip()
+
+
+def _clean_entities(raw_entities: list[str], limit: int = 12) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for ent in raw_entities:
+        val = _PROVIDER_PREFIX_RE.sub("", str(ent or "").strip()).strip("[]()<>\"'.,:; ")
+        low = val.casefold()
+        if len(low) < 2 or low in _GENERIC_LINK_STOPWORDS or low.isdigit() or low in seen:
+            continue
+        seen.add(low)
+        out.append(val)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _item_fingerprint(title: str, evidence_ids: list[str]) -> str:
@@ -330,10 +494,14 @@ def _extract_sentences(text: str) -> list[str]:
     cleaned = _MD_LINK_CLEAN_RE.sub(r"\1", cleaned)
     parts: list[str] = []
     for raw_seg in _SENTENCE_SPLIT_RE.split(cleaned):
-        seg = re.sub(r"^[\s\-*•\d.)、]+", "", raw_seg).strip()
+        seg = _PROVIDER_PREFIX_RE.sub("", raw_seg.strip())
+        seg = re.sub(r"^[\s\-*•\d.)、]+", "", seg).strip()
+        seg = _PROVIDER_PREFIX_RE.sub("", seg).strip()
         seg = re.sub(r"[#>*`~]+", "", seg).strip()
         seg = _WHITESPACE_RE.sub(" ", seg)
         if len(seg) < 10:
+            continue
+        if _LOW_SIGNAL_ACK_RE.match(seg):
             continue
         if len(seg) > 220:
             seg = seg[:219].rstrip() + "…"
@@ -369,14 +537,16 @@ def _extract_json_block(text: str) -> dict[str, Any] | None:
 
 def _salient_terms(text: str, limit: int = 40) -> set[str]:
     out: set[str] = set()
-    for kind, tok, extra in extract_salient_query_units(text):
+    cleaned = _PROVIDER_PREFIX_RE.sub("", text or "")
+    for kind, tok, extra in extract_salient_query_units(cleaned):
         t = str(tok or "").strip().casefold()
-        if len(t) >= 2:
+        if len(t) >= 2 and t not in _GENERIC_LINK_STOPWORDS and not t.isdigit():
             out.add(t)
         if kind == "zh" and isinstance(extra, tuple):
             for bg in extra:
-                if len(bg) >= 2:
-                    out.add(str(bg).casefold())
+                b = str(bg).casefold()
+                if len(b) >= 2 and b not in _GENERIC_LINK_STOPWORDS:
+                    out.add(b)
         if len(out) >= limit:
             break
     return out
@@ -800,19 +970,44 @@ class KnowledgeCardStore:
         events: list[dict[str, Any]],
     ) -> dict[str, Any]:
         """Fast zero-LLM deterministic extractor producing multi-branch diagram structure with raw provenance."""
-        sources = sorted({str(e["source"]) for e in events if e.get("source")})
-        providers = sorted({str(e["provider"]) for e in events if e.get("provider")})
+        # Drop unrelated thin browser tab-title visits when an episode is anchored by substantive non-browser context
+        non_browser_events = [e for e in events if str(e.get("source") or "") != "browser"]
+        non_browser_chars = sum(len(_clean_plain(str(e.get("body_text") or ""), 400)) for e in non_browser_events)
+        filtered_events = events
+        if non_browser_events and non_browser_chars >= 60:
+            primary_corpus = "\n".join(
+                _clean_plain(f"{e.get('title') or ''} {e.get('body_text') or ''}", 500)
+                for e in non_browser_events
+            )
+            primary_terms = _salient_terms(primary_corpus, limit=36)
+            kept: list[dict[str, Any]] = []
+            for e in events:
+                if str(e.get("source") or "") != "browser":
+                    kept.append(e)
+                    continue
+                b_body = _clean_plain(str(e.get("body_text") or ""), 400)
+                b_all = _clean_plain(f"{e.get('title') or ''} {b_body}", 400)
+                b_terms = _salient_terms(b_all, limit=18)
+                has_overlap = bool(primary_terms & b_terms)
+                if len(b_body) >= 80 or has_overlap:
+                    kept.append(e)
+            if kept:
+                filtered_events = kept
+
+        sources = sorted({str(e["source"]) for e in filtered_events if e.get("source")})
+        providers = sorted({str(e["provider"]) for e in filtered_events if e.get("provider")})
         full_corpus = "\n".join(
-            f"{e.get('title') or ''} {e.get('body_text') or ''}" for e in events
+            _clean_plain(f"{e.get('title') or ''} {e.get('body_text') or ''}", 600)
+            for e in filtered_events
         )
         salient_terms = _salient_terms(full_corpus, limit=32)
-        anchor_pairs = extract_anchors(full_corpus, max_anchors=16)
-        entities = [ent for ent, _ in anchor_pairs[:12]]
+        anchor_pairs = extract_anchors(full_corpus, max_anchors=24)
+        entities = _clean_entities([ent for ent, _ in anchor_pairs], limit=12)
 
         scored_candidates: list[dict[str, Any]] = []
         seen_norm: set[str] = set()
 
-        for ev in events:
+        for ev in filtered_events:
             raw_id = str(ev["id"])
             src = str(ev["source"] or "mixed")
             role = str(ev.get("role") or "user")
@@ -828,7 +1023,9 @@ class KnowledgeCardStore:
 
             sentences = _extract_sentences(str(ev.get("body_text") or ""))
             if not sentences and ev.get("title"):
-                sentences = [_clean_plain(str(ev["title"]), 160)]
+                clean_title_sent = _clean_plain(str(ev["title"]), 160)
+                if clean_title_sent and not _LOW_SIGNAL_ACK_RE.match(clean_title_sent):
+                    sentences = [clean_title_sent]
 
             for s_idx, sent in enumerate(sentences[:14]):
                 norm = re.sub(r"\W+", "", sent.casefold())
@@ -847,6 +1044,8 @@ class KnowledgeCardStore:
                     score += 0.06
                 if 18 <= len(sent) <= 110:
                     score += 0.08
+                if sent.endswith((":", "：")):
+                    score -= 0.18
                 sent_low = sent.casefold()
                 term_hits = sum(1 for t in salient_terms if len(t) >= 2 and t in sent_low)
                 score += min(0.24, term_hits * 0.06)
@@ -923,21 +1122,29 @@ class KnowledgeCardStore:
                 lowest["role"] = "发散"
                 lowest["default_selected"] = False
 
-        # Hero conclusion: highest-confidence core/accepted sentence
+        # Hero conclusion: highest-confidence core/accepted sentence (prefer non-lead-in sentences)
         core_sorted = sorted(
             [it for it in selected_items if it["branch_id"] == "core" and it["default_selected"]],
-            key=lambda x: (-float(x["confidence"]), -int(x["t_start"])),
+            key=lambda x: (1 if str(x["title"]).endswith((":", "：")) else 0, -float(x["confidence"]), -int(x["t_start"])),
         )
         if core_sorted:
-            conclusion = core_sorted[0]["title"]
+            conclusion = _strip_trailing_colon(core_sorted[0]["title"])
         elif selected_items:
-            conclusion = selected_items[0]["title"]
+            non_colon = [it for it in selected_items if not str(it["title"]).endswith((":", "："))]
+            conclusion = _strip_trailing_colon((non_colon[0] if non_colon else selected_items[0])["title"])
         else:
-            conclusion = _clean_plain(str(meta.get("summary") or meta.get("title") or "阶段性思考复盘"), 110)
+            conclusion = _strip_trailing_colon(
+                _clean_plain(str(meta.get("summary") or meta.get("title") or "阶段性思考复盘"), 110)
+            )
 
-        raw_title = _clean_plain(str(meta.get("title") or ""), 64)
-        if not raw_title or len(raw_title) < 4 or raw_title.lower() in {"ai_chat 活动", "session", "untitled"}:
-            raw_title = _clean_plain(conclusion, 44)
+        raw_title = _strip_trailing_colon(_clean_plain(str(meta.get("title") or ""), 64))
+        if (
+            not raw_title
+            or len(raw_title) < 4
+            or _LOW_SIGNAL_ACK_RE.match(raw_title)
+            or raw_title.lower() in {"ai_chat 活动", "session", "untitled"}
+        ):
+            raw_title = _strip_trailing_colon(_clean_plain(conclusion, 44))
 
         tags = list(dict.fromkeys([t for t in entities[:5] if len(t) >= 2]))
         branches = [dict(b) for b in _BRANCH_DEFAULTS]
@@ -1138,6 +1345,9 @@ class KnowledgeCardStore:
             )
             if upgraded is not None:
                 extracted = upgraded
+
+        if not extracted["items"]:
+            return {"ok": False, "error": "no_substantive_items"}
 
         now = now_ms()
         t_start = min(int(e["t_start"]) for e in events)
@@ -1438,12 +1648,13 @@ class KnowledgeCardStore:
                 else (str(card_row["project"]).strip() if card_row["project"] else None)
             )
 
-            # Recompute entities strictly from accepted content ONLY (never dismissed noise!)
+            # Recompute entities strictly from accepted content ONLY (never dismissed noise or generic tool names!)
             accepted_text = "\n".join(
                 [final_title, final_conclusion, final_note, *(str(r["title"]) for r in accepted_rows)]
             )
-            entities = [ent for ent, _ in extract_anchors(accepted_text, max_anchors=14)]
-            tags = list(dict.fromkeys([*(_safe_json_list(card_row["tags_json"])[:4]), *entities[:4]]))[:8]
+            entities = _clean_entities([ent for ent, _ in extract_anchors(accepted_text, max_anchors=24)], limit=14)
+            prev_tags = _clean_entities([str(t) for t in _safe_json_list(card_row["tags_json"])], limit=6)
+            tags = list(dict.fromkeys([*prev_tags[:4], *entities[:4]]))[:8]
 
             conn.execute(
                 """UPDATE knowledge_cards
@@ -1804,9 +2015,15 @@ class KnowledgeCardStore:
                 *(f"{r['title']} {r['detail']}" for r in acc_rows),
             ]
         )
-        entities = {str(e).casefold() for e in _safe_json_list(card_row["entities_json"]) if str(e).strip()}
+        entities = {
+            e.casefold()
+            for e in _clean_entities([str(x) for x in _safe_json_list(card_row["entities_json"])], limit=14)
+        }
         if not entities:
-            entities = {ent.casefold() for ent, _ in extract_anchors(text, max_anchors=14)}
+            entities = {
+                e.casefold()
+                for e in _clean_entities([ent for ent, _ in extract_anchors(text, max_anchors=24)], limit=14)
+            }
         tokens = _salient_terms(text, limit=48)
         return entities, tokens, text
 

@@ -391,3 +391,103 @@ def test_knowledge_archive_noise_isolation_markdown_git_and_strong_weak_links(tm
     )
     # Loopback works cleanly
     assert client.get("/api/v1/knowledge/status", headers={"Origin": "http://127.0.0.1:8765"}).status_code == 200
+
+
+def test_knowledge_real_data_hygiene_strips_prefixes_blocks_tool_links_and_drops_thin_tabs(tmp_path: Path) -> None:
+    hub_dir = tmp_path / "hub_kc_hygiene"
+    store = HubStore(hub_dir)
+    base_ts = now_ms()
+
+    # Episode A: prefixed ai_chat with low-signal acks, lead-in colon, substantive conclusion, and unrelated thin browser tab
+    ea = store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="antigravity",
+            source_id="hyg_a1",
+            kind="turn",
+            t_start=base_ts - 90 * 60_000,
+            actor="self",
+            project="proj-a",
+            title="[antigravity] 听起来是还不错的嘞",
+            body_text="[antigravity] 听起来是还不错的嘞\n[antigravity] 好的 请你改动\nhttps://example.invalid/raw",
+            context={"session_id": "sess_hyg_a", "provider": "antigravity", "turn_index": 1, "role": "user"},
+        )
+    )
+    store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="antigravity",
+            source_id="hyg_a2",
+            kind="turn",
+            t_start=base_ts - 89 * 60_000,
+            actor="assistant",
+            project="proj-a",
+            title="[antigravity] SQLite WAL 架构总结",
+            body_text=(
+                "[antigravity] 以下是本次排查的核心发现：\n"
+                "[antigravity] 核心结论：把索引扫描从全表改为前缀覆盖查询，可将读取延迟从数秒降到十毫秒以内。"
+            ),
+            context={"session_id": "sess_hyg_a", "provider": "antigravity", "turn_index": 2, "role": "assistant"},
+        )
+    )
+    # Unrelated thin browser tab opened during the same window must not pollute the knowledge card
+    store.ingest_event(
+        _ev(
+            source="browser",
+            connector="mv3",
+            source_id="hyg_a3_tab",
+            kind="visit",
+            t_start=base_ts - 88 * 60_000,
+            actor="self",
+            project="proj-a",
+            title="随机休闲视频推荐页",
+            body_text="随机休闲视频推荐页",
+        )
+    )
+
+    # Episode B: completely unrelated topic in another project that ALSO carries [antigravity] prefix
+    eb = store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="antigravity",
+            source_id="hyg_b1",
+            kind="turn",
+            t_start=base_ts - 40 * 60_000,
+            actor="self",
+            project="proj-b",
+            title="[antigravity] 手冲咖啡研磨参数笔记",
+            body_text=(
+                "[antigravity] 核心结论：浅烘埃塞豆采用九十二度水温配合中细研磨，能显著提升柑橘风味与甜感。"
+            ),
+            context={"session_id": "sess_hyg_b", "provider": "antigravity", "turn_index": 1, "role": "user"},
+        )
+    )
+
+    kstore = KnowledgeCardStore(hub_dir, hub_store=store)
+    ra = kstore.generate_card_for_source(episode_id=str(ea["episode_id"]), trigger_reason="manual")
+    rb = kstore.generate_card_for_source(episode_id=str(eb["episode_id"]), trigger_reason="manual")
+    assert ra["ok"] is True and rb["ok"] is True
+
+    ca = ra["card"]
+    cb = rb["card"]
+
+    # 1. No [antigravity] prefix leaks in titles, conclusions, or items
+    assert "[antigravity]" not in ca["title"].lower()
+    assert "[antigravity]" not in ca["conclusion"].lower()
+    assert all("[antigravity]" not in it["title"].lower() for it in ca["items"])
+    # 2. Low-signal ack title was replaced by substantive conclusion & no trailing colon on conclusion
+    assert "听起来" not in ca["title"]
+    assert not ca["conclusion"].endswith(("：", ":"))
+    assert "覆盖查询" in ca["conclusion"]
+    # 3. Unrelated thin browser tab was excluded
+    assert all("休闲视频" not in it["title"] for it in ca["items"])
+    assert "browser" not in ca["sources"]
+    # 4. Tool/provider names never enter entities or cause fake cross-card links!
+    assert "antigravity" not in [e.casefold() for e in ca["entities"]]
+    assert "antigravity" not in [e.casefold() for e in cb["entities"]]
+
+    kstore.archive_card(ca["id"], accepted_item_ids=[it["id"] for it in ca["items"]])
+    kstore.archive_card(cb["id"], accepted_item_ids=[it["id"] for it in cb["items"]])
+    cb_after = kstore.get_card(cb["id"])
+    assert cb_after is not None
+    assert cb_after["links"] == [], f"Unrelated cards must not link via tool/provider name: {cb_after['links']}"

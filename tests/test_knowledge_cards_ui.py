@@ -301,9 +301,15 @@ async function run() {
   await new Promise((r) => setTimeout(r, 120));
   const recenteredToOld = w.eval('KN_STATE').selectedCardId === 'kc_old';
 
-  // 5. SVG token serialization helper returns valid XML
+  // 5. SVG token serialization helper returns valid XML & ASCII word-boundary wrapping preserves words/numbers
   const serialized = w.RawKnowledgeDiagram.serializeResolvedSvg(tab.querySelector('#knSvgViewport svg'));
   const exportXmlOk = Boolean(serialized && serialized.xml.startsWith('<svg'));
+  const wrappedMixed = w.RawKnowledgeDiagram._wrapText('27 条问题里 70% (19/27) 集中在 Memory v2 architecture 模块', 22, 4);
+  const wrapKeepsAsciiWordsIntact =
+    wrappedMixed.some((ln) => ln.includes('(19/27)')) &&
+    wrappedMixed.some((ln) => ln.includes('Memory')) &&
+    wrappedMixed.some((ln) => ln.includes('architecture')) &&
+    !wrappedMixed.some((ln) => ln.endsWith('Mem') || ln.endsWith('19/2'));
 
   // 6. Clicking '关于我' in 3-pillar header jumps back to Memory Atlas cleanly
   tab.querySelector('[data-pillar-jump="about"]')?.click();
@@ -327,6 +333,7 @@ async function run() {
     hasEvolutionCompare,
     recenteredToOld,
     exportXmlOk,
+    wrapKeepsAsciiWordsIntact,
     backToMemoryAbout,
   }));
   process.exit(0);
@@ -363,4 +370,5 @@ run().catch((err) => { console.error(err); process.exit(1); });
     assert out["hasEvolutionCompare"] is True
     assert out["recenteredToOld"] is True
     assert out["exportXmlOk"] is True
+    assert out["wrapKeepsAsciiWordsIntact"] is True
     assert out["backToMemoryAbout"] is True
