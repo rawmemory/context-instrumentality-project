@@ -45,7 +45,7 @@ function renderQuickStartCard() {
   const ag = STATE.agents;
   const connectedCount = (ag && ag.connected_count) || 0;
   const justConnected = Boolean(STATE.quickStartJustConnected && connectedCount > 0);
-  if (ag && connectedCount > 0 && !justConnected) return "";
+  if (!ag || (connectedCount > 0 && !justConnected)) return "";
 
   const allClients = (ag && Array.isArray(ag.clients)) ? ag.clients : [];
   const installedClients = allClients.filter(c => c.installed || c.connected);
@@ -235,7 +235,11 @@ async function revertFeedDiff(diffId) {
       demoted_procedural_memory: "已取消常驻，恢复为普通记忆",
     };
     showToast(toastMap[data.action_taken] || "已撤销该变更");
-    await Promise.all([loadFeedMemoryDiffs(true), refreshTimelineAndOverview()]);
+    await Promise.all([
+      loadFeedMemoryDiffs(true),
+      typeof loadTodayPulse === "function" ? loadTodayPulse(true) : Promise.resolve(),
+      refreshTimelineAndOverview(),
+    ]);
   } catch (err) {
     showToast("撤销失败：" + String(err.message || err));
   } finally {
@@ -367,6 +371,10 @@ function bindFeedDiffEvents(host) {
 }
 
 function renderFeedDiffSlot() {
+  if (typeof renderHomeLearnedSlot === "function") {
+    renderHomeLearnedSlot();
+    return;
+  }
   const host = document.getElementById("feed-diff-host");
   if (!host) return;
   host.innerHTML = renderFeedMemoryDiffsHtml();
@@ -425,7 +433,11 @@ async function extendDreamLifecycleMemory(memoryId, opts) {
     if (!res.ok) throw new Error(data.detail || "更新有效期失败");
     if (data.lifecycle) DREAM_CTRL_STATE.lifecycle = data.lifecycle;
     showToast(opts.clear_ttl ? "已转为长期记忆" : (opts.extend_days ? `已顺延 ${opts.extend_days} 天` : "已恢复该记忆"));
-    await Promise.all([loadFeedMemoryDiffs(true), refreshTimelineAndOverview()]);
+    await Promise.all([
+      loadFeedMemoryDiffs(true),
+      typeof loadTodayPulse === "function" ? loadTodayPulse(true) : Promise.resolve(),
+      refreshTimelineAndOverview(),
+    ]);
   } catch (err) {
     showToast("操作失败：" + String(err.message || err));
   } finally {
@@ -448,7 +460,11 @@ async function promoteDreamLifecycleMemory(memoryId, promote) {
     if (!res.ok) throw new Error(data.detail || "操作失败");
     if (data.lifecycle) DREAM_CTRL_STATE.lifecycle = data.lifecycle;
     showToast(promote ? "已设为常驻记忆，新对话将自动优先带给 AI" : "已取消常驻，保留为普通记忆按需检索");
-    await Promise.all([loadFeedMemoryDiffs(true), refreshTimelineAndOverview()]);
+    await Promise.all([
+      loadFeedMemoryDiffs(true),
+      typeof loadTodayPulse === "function" ? loadTodayPulse(true) : Promise.resolve(),
+      refreshTimelineAndOverview(),
+    ]);
   } catch (err) {
     showToast("操作失败：" + String(err.message || err));
   } finally {
@@ -487,6 +503,7 @@ function _startDreamPoll() {
           loadDreamControlStatus(true),
           loadDreamLifecycle(true),
           loadFeedMemoryDiffs(true),
+          typeof loadTodayPulse === "function" ? loadTodayPulse(true) : Promise.resolve(),
           refreshTimelineAndOverview(),
         ]);
       } else {
@@ -497,6 +514,12 @@ function _startDreamPoll() {
 }
 
 async function loadDreamControlStatus(force) {
+  if (force && typeof loadTodayPulse === "function") {
+    loadTodayPulse(true);
+  }
+  if (force && typeof loadDreamLifecycle === "function") {
+    loadDreamLifecycle(true);
+  }
   if (DREAM_CTRL_STATE.loading) return;
   if (DREAM_CTRL_STATE.loaded && !force) return;
   DREAM_CTRL_STATE.loading = true;
@@ -731,9 +754,52 @@ function renderDreamLifecycleSectionHtml() {
     </div>`;
 }
 
-function renderDreamStatusHtml() {
+function renderDreamHeaderPillHtml() {
   const d = DREAM_CTRL_STATE.data;
-  if (!d || !d.config) return "";
+  const cfg = (d && d.config) || { enabled: true, schedule_hour: 23, schedule_minute: 30 };
+  const sched = (d && d.scheduler) || {};
+  const runnersInfo = (d && d.runners) || {};
+  const latest = (d && d.latest_run) || null;
+  const isRunning = Boolean((d && d.running_now) || DREAM_CTRL_STATE.triggering);
+  const hasAuto = d ? Boolean(runnersInfo.has_automated_runner) : true;
+  const timeVal = sched.schedule_label || `${String(cfg.schedule_hour ?? 23).padStart(2, "0")}:${String(cfg.schedule_minute ?? 30).padStart(2, "0")}`;
+  const hasErr = Boolean(!isRunning && latest && ["failed", "timeout", "auth_required", "rate_limited", "runner_missing"].includes(latest.status));
+
+  let dotCls = cfg.enabled && hasAuto && !sched.privacy_paused && !hasErr ? "ok" : "amber";
+  let label = `${timeVal} 自动整理`;
+  if (isRunning) {
+    dotCls = "accent";
+    label = "整理中…";
+  } else if (sched.privacy_paused) {
+    label = "自动整理已顺延";
+  } else if (!cfg.enabled) {
+    label = "自动整理已暂停";
+  }
+
+  return `
+    <button
+      type="button"
+      class="hb-sched-pill"
+      data-dc-action="toggle-settings"
+      aria-expanded="${DREAM_CTRL_STATE.showSettings ? "true" : "false"}"
+      title="自动整理与维护设置"
+    >
+      <span class="hb-dot ${dotCls}"></span>
+      <span class="tnum">${esc(label)}</span>
+      <svg class="hb-gear-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="3"></circle>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+      </svg>
+    </button>
+  `;
+}
+
+function renderDreamStatusHtml() {
+  if (!DREAM_CTRL_STATE.showSettings) return "";
+  const d = DREAM_CTRL_STATE.data;
+  if (!d || !d.config) {
+    return `<section class="dream-strip hb-settings-card"><div class="dc-drawer"><div style="font-size:12.5px;color:var(--muted);">正在加载整理设置…</div></div></section>`;
+  }
   const cfg = d.config;
   const sched = d.scheduler || {};
   const runnersInfo = d.runners || {};
@@ -748,21 +814,21 @@ function renderDreamStatusHtml() {
   let statusLine = "";
   if (isRunning) {
     dotCls = "accent";
-    statusLine = `正在自动整理记忆（${esc(activeRunner)}）…`;
+    statusLine = `正在整理记忆（${esc(activeRunner)}）…`;
   } else if (sched.privacy_paused) {
     dotCls = "amber";
     statusLine = "采集处于隐私暂停态，自动整理已顺延";
   } else if (!cfg.enabled) {
     dotCls = "amber";
-    statusLine = "每日自动整理已关闭（仅手动或对话内整理）";
+    statusLine = "每日自动整理已暂停";
   } else if (!hasAuto) {
     dotCls = "amber";
-    statusLine = "未检测到可用的本机 AI 工具 · 点右侧「自动整理设置」配置";
+    statusLine = "未检测到可用的本机 AI 工具";
   } else {
     const lastPart = latestOk
-      ? `上次整理 ${_fmtDreamTs(latestOk.finished_at || latestOk.started_at)}（${esc(latestOk.runner_kind || activeRunner)}）`
+      ? `上次整理 ${_fmtDreamTs(latestOk.finished_at || latestOk.started_at)}`
       : "尚未运行自动整理";
-    const nextPart = `每日 ${esc(sched.schedule_label || "23:30")} 自动整理（休眠唤醒自动补跑）`;
+    const nextPart = `每日 ${esc(sched.schedule_label || "23:30")} 自动整理`;
     statusLine = `${lastPart} · ${nextPart}`;
   }
 
@@ -792,7 +858,7 @@ function renderDreamStatusHtml() {
            const stLbl = stMap[r.status] || r.status;
            const delta =
              r.status === "succeeded"
-               ? `+${r.memories_added || 0} 记忆 / +${r.decisions_added || 0} 决策 / 过滤 ${r.episodes_triaged_noise || 0} 条低价值记录`
+               ? `+${r.memories_added || 0} 记忆 / +${r.decisions_added || 0} 决策`
                : (r.error_message || r.summary || "");
            return `<div class="dc-run-row">
              <span class="mono">${esc(_fmtDreamTs(r.started_at))}</span>
@@ -804,54 +870,52 @@ function renderDreamStatusHtml() {
        </div>`
     : "";
 
-  const drawerHtml = DREAM_CTRL_STATE.showSettings
-    ? `<div class="dc-drawer">
-         <div class="dc-form-grid">
-           <label class="dc-chk-row">
-             <input id="dc_enabled" type="checkbox" ${cfg.enabled ? "checked" : ""} />
-             <span>开启每日定时整理（电脑休眠错过时，唤醒后自动补跑）</span>
-           </label>
-           <label class="dc-chk-row">
-             <input id="dc_auto_triage" type="checkbox" ${cfg.auto_triage_noise ? "checked" : ""} />
-             <span>自动忽略无意义切屏与随手浏览（原始记录仍保留可搜）</span>
-           </label>
-           <div class="dc-field">
-             <label for="dc_time">每日运行时间</label>
-             <input id="dc_time" type="time" value="${esc(timeVal)}" />
-           </div>
-           <div class="dc-field">
-             <label for="dc_runner_mode">整理使用的 AI 工具</label>
-             <select id="dc_runner_mode" data-dc-select="runner">
-               <option value="auto" ${cfg.runner_mode === "auto" ? "selected" : ""}>自动选择本机已登录的 AI（当前：${esc(runnersInfo.recommended_runner || "manual")}）</option>
-               ${runners.map((r) => `<option value="${esc(r.kind)}" ${cfg.runner_mode === r.kind ? "selected" : ""}>${esc(r.label)}${r.ready ? " ✓" : "（未就绪）"}</option>`).join("")}
-             </select>
-           </div>
-           <div class="dc-field dc-oai-row" style="${showOai ? "" : "display:none;"}">
-             <label for="dc_oai_url">自定义模型接口地址（兼容 OpenAI）</label>
-             <input id="dc_oai_url" type="text" value="${esc(oai.base_url || "")}" placeholder="如 http://127.0.0.1:11434/v1（Ollama）" />
-           </div>
-           <div class="dc-field dc-oai-row" style="${showOai ? "" : "display:none;"}">
-             <label for="dc_oai_model">模型名称与环境变量 Key（不保存明文密钥）</label>
-             <div style="display:flex;gap:6px;">
-               <input id="dc_oai_model" type="text" style="flex:1;" value="${esc(oai.model || "")}" placeholder="如 qwen2.5:14b" />
-               <input id="dc_oai_env" type="text" style="width:155px;" value="${esc(oai.api_key_env || "")}" placeholder="ENV 名（本机可留空）" />
-             </div>
-           </div>
+  const drawerHtml = `<div class="dc-drawer">
+       <div class="dc-form-grid">
+         <label class="dc-chk-row">
+           <input id="dc_enabled" type="checkbox" ${cfg.enabled ? "checked" : ""} />
+           <span>开启每日定时整理（电脑休眠错过时，唤醒后自动补跑）</span>
+         </label>
+         <label class="dc-chk-row">
+           <input id="dc_auto_triage" type="checkbox" ${cfg.auto_triage_noise ? "checked" : ""} />
+           <span>自动忽略无意义切屏与随手浏览（原始记录仍保留可搜）</span>
+         </label>
+         <div class="dc-field">
+           <label for="dc_time">每日运行时间</label>
+           <input id="dc_time" type="time" value="${esc(timeVal)}" />
          </div>
-         <div class="dc-drawer-foot">
-           <span class="dc-sched-note">${sched.launchagent_installed ? "✓ 每日后台定时已生效" : "后台定时未开启，安装桌面客户端后自动启用"}</span>
+         <div class="dc-field">
+           <label for="dc_runner_mode">整理使用的 AI 工具</label>
+           <select id="dc_runner_mode" data-dc-select="runner">
+             <option value="auto" ${cfg.runner_mode === "auto" ? "selected" : ""}>自动选择本机已登录的 AI（当前：${esc(runnersInfo.recommended_runner || "manual")}）</option>
+             ${runners.map((r) => `<option value="${esc(r.kind)}" ${cfg.runner_mode === r.kind ? "selected" : ""}>${esc(r.label)}${r.ready ? " ✓" : "（未就绪）"}</option>`).join("")}
+           </select>
+         </div>
+         <div class="dc-field dc-oai-row" style="${showOai ? "" : "display:none;"}">
+           <label for="dc_oai_url">自定义模型接口地址（兼容 OpenAI）</label>
+           <input id="dc_oai_url" type="text" value="${esc(oai.base_url || "")}" placeholder="如 http://127.0.0.1:11434/v1（Ollama）" />
+         </div>
+         <div class="dc-field dc-oai-row" style="${showOai ? "" : "display:none;"}">
+           <label for="dc_oai_model">模型名称与环境变量 Key（不保存明文密钥）</label>
            <div style="display:flex;gap:6px;">
-             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="toggle-settings">收起</button>
-             <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="save-settings" ${DREAM_CTRL_STATE.saving ? "disabled" : ""}>${DREAM_CTRL_STATE.saving ? "保存中…" : "保存设置"}</button>
+             <input id="dc_oai_model" type="text" style="flex:1;" value="${esc(oai.model || "")}" placeholder="如 qwen2.5:14b" />
+             <input id="dc_oai_env" type="text" style="width:155px;" value="${esc(oai.api_key_env || "")}" placeholder="ENV 名（本机可留空）" />
            </div>
          </div>
-         ${renderDreamLifecycleSectionHtml()}
-         ${runsHtml}
-       </div>`
-    : "";
+       </div>
+       <div class="dc-drawer-foot">
+         <span class="dc-sched-note">${sched.launchagent_installed ? "✓ 每日后台定时已生效" : "后台定时未开启，安装桌面客户端后自动启用"}</span>
+         <div style="display:flex;gap:6px;">
+           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="toggle-settings">收起</button>
+           <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="save-settings" ${DREAM_CTRL_STATE.saving ? "disabled" : ""}>${DREAM_CTRL_STATE.saving ? "保存中…" : "保存设置"}</button>
+         </div>
+       </div>
+       ${renderDreamLifecycleSectionHtml()}
+       ${runsHtml}
+     </div>`;
 
   return `
-    <section class="dream-strip">
+    <section class="dream-strip hb-settings-card">
       <div class="dc-top">
         <div class="dc-status">
           <span class="dot ${dotCls}"></span>
@@ -860,7 +924,6 @@ function renderDreamStatusHtml() {
         </div>
         <div class="dc-actions">
           <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="run-now" ${isRunning || !hasAuto ? "disabled" : ""}>${isRunning ? "整理中…" : "立即整理"}</button>
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="toggle-settings">${DREAM_CTRL_STATE.showSettings ? "收起设置" : "自动整理设置"}</button>
         </div>
       </div>
       ${errHint}
@@ -911,10 +974,23 @@ function bindDreamStatusEvents(host) {
 }
 
 function renderDreamStatusSlot() {
+  const pillHost = document.getElementById("hb-header-sched-host");
+  if (pillHost) {
+    pillHost.innerHTML = renderDreamHeaderPillHtml();
+  }
   const host = document.getElementById("dream-status-host");
-  if (!host) return;
-  host.innerHTML = renderDreamStatusHtml();
-  bindDreamStatusEvents(host);
+  if (host) {
+    host.innerHTML = renderDreamStatusHtml();
+  }
+  const tab = document.getElementById("tab-today");
+  if (tab) {
+    bindDreamStatusEvents(tab);
+  } else if (host) {
+    bindDreamStatusEvents(host);
+  }
+  if (typeof renderHomeFlywheelSlot === "function") {
+    renderHomeFlywheelSlot();
+  }
 }
 
 function formatCalendarDayHeading(dayKey, todayKey) {
@@ -1212,565 +1288,662 @@ async function restoreTimelineItem(id, artifactType) {
   }
 }
 
+// ==================== Homepage Plan B v2: 记忆复利 · 轻便当 (REC-192) ====================
+const TODAY_PULSE_STATE = {
+  loaded: false,
+  loading: false,
+  data: null,
+  echoIdx: 0,
+  omniText: "",
+  submittingOmni: false,
+  expandedRowKey: "",
+  editingRowKey: "",
+  editDraft: "",
+  busyRowKey: "",
+  dismissedCandidates: {},
+};
+
+const _HOME_KIND_LABELS = {
+  preference: "偏好",
+  decision: "决策",
+  fact: "事实",
+  commitment: "承诺",
+  workflow: "流程",
+  procedural: "规则",
+  person: "人物",
+  episode_note: "要点",
+  manual: "备忘",
+};
+
+function _homeGreeting() {
+  const h = new Date().getHours();
+  if (h < 12) return "早上好";
+  if (h < 18) return "下午好";
+  return "晚上好";
+}
+
+function _homeShortDate() {
+  const d = new Date();
+  const weekdays = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+  return `${d.getMonth() + 1} 月 ${d.getDate()} 日 · ${weekdays[d.getDay()]}`;
+}
+
+function _homeRelTime(tsMs) {
+  const n = Number(tsMs || 0);
+  if (!n) return "已记住";
+  const diff = Math.max(0, Date.now() - n);
+  const mins = Math.floor(diff / 60000);
+  if (mins < 5) return "刚刚用过";
+  if (mins < 60) return `${mins} 分钟前用过`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs} 小时前用过`;
+  const days = Math.floor(hrs / 24);
+  if (days === 1) return "昨天用过";
+  if (days < 30) return `${days} 天前用过`;
+  const dt = new Date(n);
+  return `${dt.getMonth() + 1} 月 ${dt.getDate()} 日用过`;
+}
+
+function _homeRowTime(tsMs) {
+  const n = Number(tsMs || 0);
+  if (!n) return "";
+  const dt = new Date(n);
+  const now = new Date();
+  const pad = (x) => String(x).padStart(2, "0");
+  const hhmm = `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const itemDayStart = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
+  const dayDiff = Math.round((todayStart - itemDayStart) / 86400000);
+  if (dayDiff === 0) return hhmm;
+  if (dayDiff === 1) return dt.getHours() >= 18 ? `昨晚 ${hhmm}` : `昨天 ${hhmm}`;
+  return `${pad(dt.getMonth() + 1)}/${pad(dt.getDate())}`;
+}
+
+function _homeKindLabel(kind, changeType) {
+  const k = String(kind || "").toLowerCase();
+  if (_HOME_KIND_LABELS[k]) return _HOME_KIND_LABELS[k];
+  if (changeType === "promoted") return "规则";
+  if (changeType === "decayed") return "降权";
+  return "记忆";
+}
+
+function _defaultSevenDays() {
+  const wk = ["日", "一", "二", "三", "四", "五", "六"];
+  const now = new Date();
+  const out = [];
+  for (let offset = 6; offset >= 0; offset--) {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset);
+    const pad = (x) => String(x).padStart(2, "0");
+    out.push({
+      day_key: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`,
+      label: offset === 0 ? "今" : wk[d.getDay()],
+      count: 0,
+      level: 0,
+      is_today: offset === 0,
+    });
+  }
+  return out;
+}
+
+async function loadTodayPulse(force) {
+  if (TODAY_PULSE_STATE.loading) return;
+  if (TODAY_PULSE_STATE.loaded && !force) return;
+  TODAY_PULSE_STATE.loading = true;
+  try {
+    const res = await fetch("/api/v1/today/pulse");
+    if (res.ok) {
+      TODAY_PULSE_STATE.data = await res.json();
+      TODAY_PULSE_STATE.loaded = true;
+      renderHomeBentoSlot();
+      renderHomeLearnedSlot();
+    }
+  } catch (_) {
+    // Non-blocking: homepage cards stay graceful if pulse is unavailable.
+  } finally {
+    TODAY_PULSE_STATE.loading = false;
+  }
+}
+
+function _collectHomeRecentRows() {
+  const rows = [];
+  const seenMem = new Set();
+  const seenTitles = new Set();
+
+  const batches = Array.isArray(FEED_DIFF_STATE.batches) ? FEED_DIFF_STATE.batches : [];
+  for (const batch of batches) {
+    const items = Array.isArray(batch && batch.items) ? batch.items : [];
+    for (const it of items) {
+      if (!it || it.reverted) continue;
+      if (it.change_type === "decayed") continue;
+      const memId = String(it.memory_id || it.target_id || "");
+      const title = String(it.title || "").trim() || "未命名记忆";
+      if (memId && seenMem.has(memId)) continue;
+      if (seenTitles.has(title)) continue;
+      if (memId) seenMem.add(memId);
+      seenTitles.add(title);
+      rows.push({
+        rowKey: `diff:${it.id}`,
+        source: "diff",
+        diffId: String(it.id),
+        memoryId: memId,
+        artifactType: it.artifact_type || "memory",
+        kindLabel: _homeKindLabel(it.memory_kind || it.kind, it.change_type),
+        title,
+        body: String(it.summary || it.body || "").trim(),
+        note: String(it.user_annotation || "").trim(),
+        tsMs: Number(it.created_at || (batch && batch.created_at) || 0),
+        evidenceCount: Number(it.evidence_count || (Array.isArray(it.evidence_previews) ? it.evidence_previews.length : 0) || 0),
+        usageCount: Number(it.usage_count || 0),
+      });
+      if (rows.length >= 3) return rows;
+    }
+  }
+
+  const pulseRecent = Array.isArray(TODAY_PULSE_STATE.data && TODAY_PULSE_STATE.data.recent_memories)
+    ? TODAY_PULSE_STATE.data.recent_memories
+    : [];
+  for (const m of pulseRecent) {
+    if (!m || !m.id) continue;
+    const memId = String(m.id);
+    const title = String(m.title || "").trim() || "未命名记忆";
+    if (seenMem.has(memId) || seenTitles.has(title)) continue;
+    seenMem.add(memId);
+    seenTitles.add(title);
+    rows.push({
+      rowKey: `mem:${memId}`,
+      source: "memory",
+      diffId: "",
+      memoryId: memId,
+      artifactType: "memory",
+      kindLabel: _homeKindLabel(m.kind, ""),
+      title,
+      body: String(m.body || "").trim(),
+      note: "",
+      tsMs: Number(m.created_at || m.updated_at || 0),
+      evidenceCount: Number(m.evidence_count || 0),
+      usageCount: Number(m.usage_count || 0),
+    });
+    if (rows.length >= 3) return rows;
+  }
+
+  const tlItems = Array.isArray(STATE.timeline && STATE.timeline.items) ? STATE.timeline.items : [];
+  for (const it of tlItems) {
+    if (!it || it.dismissed) continue;
+    if (it.artifact_type !== "memory" && it.artifact_type !== "decision") continue;
+    const memId = String(it.id || "");
+    const title = String(it.title || "").trim() || "未命名记忆";
+    if (!memId || seenMem.has(memId) || seenTitles.has(title)) continue;
+    seenMem.add(memId);
+    seenTitles.add(title);
+    rows.push({
+      rowKey: `mem:${memId}`,
+      source: "memory",
+      diffId: "",
+      memoryId: memId,
+      artifactType: it.artifact_type,
+      kindLabel: it.kind_label || _homeKindLabel(it.memory_kind, ""),
+      title,
+      body: String(it.body || "").trim(),
+      note: String((it.feedback && it.feedback.note) || "").trim(),
+      tsMs: Number(it.t_end_ms || it.t_ms || 0),
+      evidenceCount: Number(it.evidence_count || 0),
+      usageCount: Number(it.usage_count || 0),
+    });
+    if (rows.length >= 3) return rows;
+  }
+
+  return rows;
+}
+
+function renderHomeBentoHtml() {
+  const pulse = TODAY_PULSE_STATE.data || {};
+  const rec = pulse.recall || {};
+  const rhy = pulse.rhythm || {};
+  const echoes = Array.isArray(pulse.echoes) ? pulse.echoes : [];
+
+  const totalRecalls = Number(rec.total_recalls || 0);
+  const usedWeek = Number(rec.used_this_week_memories ?? rec.used_this_week ?? 0);
+  const activeMemories = Number(rec.active_memories || 0);
+  const topMem = rec.top_memory && rec.top_memory.id ? rec.top_memory : null;
+
+  const days = Array.isArray(rhy.days) && rhy.days.length === 7 ? rhy.days : _defaultSevenDays();
+  const streakDays = Number(rhy.streak_days || 0);
+  const linksTotal = Number(rhy.links_total || 0);
+  const activeSources = Number(rhy.active_sources_count || 0);
+
+  const safeEchoIdx = echoes.length ? ((TODAY_PULSE_STATE.echoIdx % echoes.length) + echoes.length) % echoes.length : 0;
+  const echo = echoes.length ? echoes[safeEchoIdx] : null;
+  const echoQuote = echo ? String(echo.body || echo.title || "").trim() : "";
+
+  const dotColsHtml = days.map((d) => {
+    const lv = Math.max(0, Math.min(5, Number(d.level || 0)));
+    const isToday = Boolean(d.is_today);
+    const tip = `${d.day_key || ""} · ${fmtNum(d.count || 0)} 条`;
+    const dots = [];
+    for (let row = 5; row >= 1; row--) {
+      const active = row <= lv;
+      const isCrest = isToday && active && row === lv;
+      let cls = "hb-dot-p";
+      if (isCrest) {
+        cls += " is-now";
+      } else if (active) {
+        cls += ` is-on lv-${lv}`;
+      }
+      dots.push(`<span class="${cls}"></span>`);
+    }
+    return `
+      <div class="hb-dot-col ${isToday ? "is-today" : ""}" title="${esc(tip)}" aria-label="${esc(tip)}">
+        ${dots.join("")}
+        <span class="hb-dot-lbl">${esc(d.label || "")}</span>
+      </div>
+    `;
+  }).join("");
+
+  const card1Footer = topMem
+    ? `<button type="button" class="hb-top-link" data-home-action="open-memory" data-id="${esc(topMem.id)}" data-kind="${esc(topMem.kind || "memory")}" data-title="${esc(topMem.title || "")}" title="${esc(topMem.title || "")}">
+         <span class="hb-foot-trunc">最常想起 · <span class="hb-foot-em">${esc(topMem.title || "未命名记忆")}</span></span>
+         ${topMem.usage_count > 0 ? `<span class="hb-top-cnt tnum">${fmtNum(topMem.usage_count)} 次</span>` : ""}
+       </button>`
+    : `<span class="hb-foot-muted">尚无调用记录</span>`;
+
+  const card3Body = echo
+    ? `<div class="hb-echo-ctx">${esc(_homeRelTime(echo.last_used_at))}</div>
+       <button type="button" class="hb-echo-quote" data-home-action="open-memory" data-id="${esc(echo.id)}" data-kind="${esc(echo.kind || "memory")}" data-title="${esc(echo.title || "")}" title="${esc(echoQuote)}">${esc(echoQuote)}</button>`
+    : `<div class="hb-echo-ctx">等待第一条记忆</div>
+       <div class="hb-echo-empty">在上方记一条偏好或结论，AI 会在下次对话自动想起。</div>`;
+
+  const card3FootLeft = echo
+    ? (echo.usage_count > 0
+      ? `<span class="tnum">用过 ${fmtNum(echo.usage_count)} 次</span>`
+      : (echo.evidence_count > 0 ? `<span class="tnum">${fmtNum(echo.evidence_count)} 条对话</span>` : `<span>已生效</span>`))
+    : `<span>尚无记忆</span>`;
+
+  return `
+    <div class="hb-bento">
+      <article class="hb-card hb-card--recall">
+        <div class="hb-card-head">
+          <span class="hb-eyebrow">AI 自动想起你</span>
+          ${usedWeek > 0 ? `<span class="hb-delta-pill tnum">本周 ${fmtNum(usedWeek)} 条</span>` : ""}
+        </div>
+        <div class="hb-recall-body">
+          <div class="hb-hero-metric">
+            <span class="hb-hero-num tnum">${fmtNum(totalRecalls)}</span>
+            <span class="hb-hero-unit">次</span>
+          </div>
+          <div class="hb-hero-sub tnum">${fmtNum(activeMemories)} 条生效记忆</div>
+        </div>
+        <div class="hb-card-foot">${card1Footer}</div>
+      </article>
+
+      <article class="hb-card hb-card--rhythm">
+        <div class="hb-card-head">
+          <span class="hb-eyebrow">7 日节律</span>
+          <span class="hb-meta-r tnum">连续 ${fmtNum(streakDays)} 天</span>
+        </div>
+        <div class="hb-rhythm-body">
+          <div class="hb-dot-matrix" role="img" aria-label="近 7 日活跃节律">${dotColsHtml}</div>
+        </div>
+        <div class="hb-card-foot">
+          <span class="tnum">${fmtNum(linksTotal)} 条关联</span>
+          <span class="tnum">${fmtNum(activeSources)} 个来源</span>
+        </div>
+      </article>
+
+      <article class="hb-card hb-card--echo">
+        <div class="hb-card-head">
+          <span class="hb-eyebrow"><span class="hb-spark" aria-hidden="true">✦</span>记忆回响</span>
+          <button type="button" class="hb-inline-act" data-home-action="next-echo" ${echoes.length <= 1 ? "disabled" : ""}>换一条 ↻</button>
+        </div>
+        <div class="hb-echo-body">${card3Body}</div>
+        <div class="hb-card-foot">
+          ${card3FootLeft}
+          ${echo ? `<button type="button" class="hb-inline-act" data-home-action="copy-echo">复制 ↗</button>` : ""}
+        </div>
+      </article>
+    </div>
+  `;
+}
+
+function renderHomeBentoSlot() {
+  const host = document.getElementById("hb-bento-host");
+  if (!host) return;
+  host.innerHTML = renderHomeBentoHtml();
+}
+
+function renderHomeFlywheelHtml() {
+  const lc = DREAM_CTRL_STATE.lifecycle;
+  const cands = Array.isArray(lc && lc.procedural_candidates) ? lc.procedural_candidates : [];
+  const cand = cands.find((c) => {
+    const id = String((c && (c.memory_id || c.id)) || "");
+    return id && !TODAY_PULSE_STATE.dismissedCandidates[id];
+  });
+  if (!cand) return "";
+  const candId = String(cand.memory_id || cand.id || "");
+  const isBusy = DREAM_CTRL_STATE.lifecycleBusyId === candId;
+  return `
+    <div class="hb-flywheel" data-cand-id="${esc(candId)}">
+      <div class="hb-flywheel-left">
+        <span class="hb-spark" aria-hidden="true">✦</span>
+        <span class="hb-flywheel-text">发现新默契 · <strong class="hb-flywheel-rule">「${esc(cand.title || "未命名记忆")}」</strong></span>
+      </div>
+      <div class="hb-flywheel-acts">
+        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-home-action="promote-cand" data-mem-id="${esc(candId)}" ${isBusy ? "disabled" : ""}>${isBusy ? "处理中…" : "设为常驻"}</button>
+        <button type="button" class="hb-icon-x" data-home-action="dismiss-cand" data-mem-id="${esc(candId)}" title="暂不提醒" aria-label="暂不提醒">×</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderHomeFlywheelSlot() {
+  const host = document.getElementById("hb-flywheel-host");
+  if (!host) return;
+  host.innerHTML = renderHomeFlywheelHtml();
+}
+
+function renderHomeLearnedHtml() {
+  const rows = _collectHomeRecentRows();
+  const bodyHtml = rows.length
+    ? `<div class="hb-list">
+        ${rows.map((row) => {
+          const isOpen = TODAY_PULSE_STATE.expandedRowKey === row.rowKey;
+          const isEditing = TODAY_PULSE_STATE.editingRowKey === row.rowKey;
+          const isBusy = TODAY_PULSE_STATE.busyRowKey === row.rowKey;
+          const timeText = _homeRowTime(row.tsMs);
+          const metaParts = [];
+          if (row.evidenceCount > 0) metaParts.push(`${fmtNum(row.evidenceCount)} 条对话`);
+          if (row.usageCount > 0) metaParts.push(`用过 ${fmtNum(row.usageCount)} 次`);
+          const metaLine = metaParts.join(" · ");
+          const showBody = row.body && row.body !== row.title;
+
+          const expandHtml = isOpen
+            ? `<div class="hb-row-expand">
+                 ${showBody ? `<div class="hb-row-body">${esc(row.body)}</div>` : ""}
+                 ${row.note ? `<div class="hb-row-note">批注 · ${esc(row.note)}</div>` : ""}
+                 ${isEditing
+                   ? `<div class="hb-edit-row">
+                        <input
+                          class="hb-edit-input"
+                          type="text"
+                          data-home-edit-key="${esc(row.rowKey)}"
+                          value="${esc(TODAY_PULSE_STATE.editDraft)}"
+                          placeholder="写一句补充或纠正，回车保存…"
+                          aria-label="批注内容"
+                        />
+                        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-home-action="save-edit" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>${isBusy ? "保存中…" : "保存"}</button>
+                        <button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="cancel-edit">取消</button>
+                      </div>`
+                   : `<div class="hb-row-foot">
+                        <span class="hb-row-meta tnum">${esc(metaLine)}</span>
+                        <div class="hb-row-acts">
+                          <button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="start-edit" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>批注</button>
+                          <button type="button" class="md-btn md-btn--danger md-btn--compact" data-home-action="forget-row" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>${isBusy ? "处理中…" : "忘掉"}</button>
+                        </div>
+                      </div>`}
+               </div>`
+            : "";
+
+          return `
+            <div class="hb-row ${isOpen ? "is-open" : ""}" data-row-key="${esc(row.rowKey)}">
+              <button type="button" class="hb-row-head" data-home-action="toggle-row" data-row-key="${esc(row.rowKey)}" aria-expanded="${isOpen ? "true" : "false"}">
+                <span class="hb-row-l">
+                  <span class="hb-kind-tag">${esc(row.kindLabel)}</span>
+                  <span class="hb-row-title">${esc(row.title)}</span>
+                </span>
+                <span class="hb-row-r">
+                  ${timeText ? `<span class="tnum">${esc(timeText)}</span>` : ""}
+                  <span class="hb-chev" aria-hidden="true">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                  </span>
+                </span>
+              </button>
+              ${expandHtml}
+            </div>
+          `;
+        }).join("")}
+      </div>`
+    : `<div class="hb-list hb-list--empty">在上方记一条偏好或决定，或等今晚自动整理后，新记住的内容会出现在这里。</div>`;
+
+  return `
+    <section class="hb-learned">
+      <div class="hb-sec-head">
+        <h2 class="hb-sec-title">最近记住</h2>
+        <button type="button" class="hb-sec-more" data-home-action="open-all-memories">全部 →</button>
+      </div>
+      ${bodyHtml}
+    </section>
+  `;
+}
+
+function renderHomeLearnedSlot() {
+  const host = document.getElementById("hb-learned-host");
+  if (!host) return;
+  host.innerHTML = renderHomeLearnedHtml();
+}
+
+async function submitHomeOmniCapture() {
+  const inputEl = document.getElementById("hbOmniInput");
+  const raw = inputEl ? inputEl.value : TODAY_PULSE_STATE.omniText;
+  const text = String(raw || "").trim();
+  if (!text) {
+    if (inputEl) inputEl.focus();
+    return;
+  }
+  if (TODAY_PULSE_STATE.submittingOmni) return;
+  TODAY_PULSE_STATE.submittingOmni = true;
+  TODAY_PULSE_STATE.omniText = text;
+  const btn = document.querySelector("#tab-today [data-home-action='omni-submit']");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "记住中…";
+  }
+  const firstLine = text.split(/\r?\n/)[0].trim();
+  const title = firstLine.length > 42 ? firstLine.slice(0, 42) + "…" : firstLine;
+  try {
+    const res = await fetch("/api/timeline/memory/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target_type: "fact",
+        title,
+        body: text,
+        scope: STATE.project ? "project" : "global",
+        project: STATE.project || null,
+        privacy_tier: "shareable",
+        tags: [],
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "保存失败");
+    TODAY_PULSE_STATE.omniText = "";
+    if (inputEl) inputEl.value = "";
+    showToast("已记住");
+    await Promise.all([
+      loadTodayPulse(true),
+      loadFeedMemoryDiffs(true),
+      typeof loadMemoryLibrary === "function" ? loadMemoryLibrary({ silent: true }) : Promise.resolve(),
+    ]);
+    if (typeof renderSidebar === "function") renderSidebar();
+  } catch (err) {
+    showToast("保存失败：" + String(err.message || err));
+  } finally {
+    TODAY_PULSE_STATE.submittingOmni = false;
+    const submitBtn = document.querySelector("#tab-today [data-home-action='omni-submit']");
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "记住";
+    }
+  }
+}
+
+async function submitHomeRowAnnotation(rowKey) {
+  const rows = _collectHomeRecentRows();
+  const row = rows.find((r) => r.rowKey === rowKey);
+  if (!row || TODAY_PULSE_STATE.busyRowKey) return;
+  const tabEl = document.getElementById("tab-today");
+  const editInputs = tabEl ? Array.from(tabEl.querySelectorAll("[data-home-edit-key]")) : [];
+  const inputEl = editInputs.find((n) => n.getAttribute("data-home-edit-key") === rowKey) || null;
+  const note = String(inputEl ? inputEl.value : TODAY_PULSE_STATE.editDraft).trim();
+  if (!note) {
+    showToast("请输入批注内容");
+    if (inputEl) inputEl.focus();
+    return;
+  }
+  TODAY_PULSE_STATE.busyRowKey = rowKey;
+  renderHomeLearnedSlot();
+  try {
+    if (row.source === "diff") {
+      const res = await fetch(`/api/v1/feed/memory-diffs/${encodeURIComponent(row.diffId)}/annotate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ annotation: note }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "保存失败");
+    } else {
+      const mergedBody = row.body ? `${row.body}\n\n[批注] ${note}` : note;
+      const res = await fetch("/api/timeline/memory/annotate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          artifact_type: row.artifactType || "memory",
+          target_id: row.memoryId,
+          body: mergedBody,
+          note,
+          trust_level: "user_direct",
+          needs_review: false,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "保存失败");
+    }
+    TODAY_PULSE_STATE.editingRowKey = "";
+    TODAY_PULSE_STATE.editDraft = "";
+    showToast("已保存批注");
+    await Promise.all([loadFeedMemoryDiffs(true), loadTodayPulse(true)]);
+  } catch (err) {
+    showToast("保存失败：" + String(err.message || err));
+  } finally {
+    TODAY_PULSE_STATE.busyRowKey = "";
+    renderHomeLearnedSlot();
+  }
+}
+
+async function forgetHomeRow(rowKey) {
+  const rows = _collectHomeRecentRows();
+  const row = rows.find((r) => r.rowKey === rowKey);
+  if (!row || TODAY_PULSE_STATE.busyRowKey) return;
+  TODAY_PULSE_STATE.busyRowKey = rowKey;
+  renderHomeLearnedSlot();
+  try {
+    if (row.source === "diff") {
+      const res = await fetch(`/api/v1/feed/memory-diffs/${encodeURIComponent(row.diffId)}/revert`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "操作失败");
+    } else {
+      const res = await fetch("/api/timeline/memory/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          artifact_type: row.artifactType || "memory",
+          target_id: row.memoryId,
+          verdict: "noise",
+          note: "",
+          apply_action: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "操作失败");
+    }
+    if (TODAY_PULSE_STATE.expandedRowKey === rowKey) TODAY_PULSE_STATE.expandedRowKey = "";
+    if (TODAY_PULSE_STATE.editingRowKey === rowKey) {
+      TODAY_PULSE_STATE.editingRowKey = "";
+      TODAY_PULSE_STATE.editDraft = "";
+    }
+    showToast("已忘掉");
+    await Promise.all([
+      loadFeedMemoryDiffs(true),
+      loadTodayPulse(true),
+      typeof loadMemoryLibrary === "function" ? loadMemoryLibrary({ silent: true }) : Promise.resolve(),
+    ]);
+    if (typeof renderSidebar === "function") renderSidebar();
+  } catch (err) {
+    showToast("操作失败：" + String(err.message || err));
+  } finally {
+    TODAY_PULSE_STATE.busyRowKey = "";
+    renderHomeLearnedSlot();
+  }
+}
+
 function renderToday() {
   const el = document.getElementById("tab-today");
   if (!el) return;
-  const data = STATE.timeline;
-  if (!data) {
-    el.innerHTML = `<div class="list"><div class="empty">正在加载今日 Memory 时间流…</div></div>`;
-    return;
+
+  const prevInput = document.getElementById("hbOmniInput");
+  if (prevInput) {
+    TODAY_PULSE_STATE.omniText = prevInput.value;
   }
 
-  const sum = data.summary || {};
-  const kindCounts = sum.kind_counts || {};
-  const fbSum = sum.feedback || {};
-  const projects = sum.available_projects || [];
-  const rawItems = data.items || [];
-  const items = rawItems.filter(it => {
-    const tier = (it.effective_scope || {}).privacy_tier || "local_only";
-    if (STATE.timelinePrivacy === "shareable") return tier === "shareable" || tier === "redacted";
-    if (STATE.timelinePrivacy === "local_only") return tier === "local_only";
-    return true;
-  });
-
-  const projDatalist = `<datalist id="tlProjectsList">${projects.map(p => `<option value="${esc(p)}"></option>`).join("")}</datalist>`;
-
-  const renderInlinePanel = (it) => {
-    const panel = STATE.timelineCardPanel[it.id];
-    if (!panel) return "";
-    const sc = it.effective_scope || {};
-    const k = safeDomId(it.id);
-
-    if (panel === "feedback") {
-      const isEp = it.artifact_type === "episode";
-      const choices = isEp
-        ? [
-            { v: "annotated", label: "✎ 仅添加批注", cls: "" },
-            { v: "must_capture", label: "★ 重点必留", cls: "" },
-            { v: "safe_to_skip", label: "跳过忽略", cls: "warn" },
-            { v: "noise", label: "无用噪点", cls: "bad" },
-          ]
-        : [
-            { v: "over_extrapolated", label: "不准确 / 过度推断", cls: "warn" },
-            { v: "stale", label: "已过时（撤回）", cls: "warn" },
-            { v: "noise", label: "无用噪点（隐藏）", cls: "bad" },
-            { v: "wrong_scope", label: "类型 / 范围不对", cls: "warn" },
-            { v: "annotated", label: "✎ 仅写批注", cls: "" },
-          ];
-      const chosen = STATE.timelineFeedbackChoice[it.id] || choices[0].v;
-      const canJumpEdit = !isEp && (chosen === "over_extrapolated" || chosen === "wrong_scope");
-      return `
-        <div class="mem-drawer">
-          <div class="mem-drawer-title">
-            <span>标注与反馈 · 将即时生效并反哺后续自动策展</span>
-            <button type="button" class="md-btn md-btn--text md-btn--compact" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="feedback">收起</button>
-          </div>
-          <div class="fb-chip-row">
-            ${choices.map(c => `
-              <button type="button" class="md-chip fb-chip ${c.cls} ${chosen === c.v ? "on" : ""}" data-tl-action="select-fb" data-id="${esc(it.id)}" data-choice="${esc(c.v)}">${c.label}</button>
-            `).join("")}
-          </div>
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            <input id="tl_fb_note_${k}" type="text" style="flex:1;min-width:200px;height:32px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);font:12.5px var(--font);" placeholder="补充一句原因或批注（可选，例如：只是随口讨论不算承诺）…" value="${esc((it.feedback && it.feedback.note) || "")}" />
-            ${canJumpEdit ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="submit-fb" data-id="${esc(it.id)}" data-artifact-type="${esc(it.artifact_type)}" data-choice="${esc(chosen)}" data-jump-edit="1">提交并直接修订</button>` : ""}
-            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-tl-action="submit-fb" data-id="${esc(it.id)}" data-artifact-type="${esc(it.artifact_type)}" data-choice="${esc(chosen)}" data-jump-edit="0">提交反馈</button>
-          </div>
+  const html = `
+    <div class="hb-shell">
+      <header class="hb-head">
+        <div class="hb-head-left">
+          <div class="hb-date">${esc(_homeShortDate())}</div>
+          <h1 class="hb-greeting">${esc(_homeGreeting())}</h1>
         </div>
-      `;
-    }
+        <div id="hb-header-sched-host" class="hb-head-right">${renderDreamHeaderPillHtml()}</div>
+      </header>
 
-    if (panel === "edit") {
-      const isMem = it.artifact_type === "memory";
-      const curScope = sc.scope_type === "ephemeral" ? "ephemeral" : (sc.scope_type === "global" ? "global" : "project");
-      const curExpDays = sc.expires_at ? Math.max(1, Math.round((Number(sc.expires_at) - Date.now()) / 86400000)) : 0;
-      const expOpt = curExpDays === 0 ? "0" : (curExpDays <= 10 ? "7" : (curExpDays <= 45 ? "30" : "90"));
-      return `
-        <div class="mem-drawer">
-          <div class="mem-drawer-title">
-            <span>${isMem ? "修订记忆内容、类型与生效范围" : "修订决策（修改结论将自动保留历史取代链）"}</span>
-            <button type="button" class="md-btn md-btn--text md-btn--compact" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="edit">取消</button>
-          </div>
-          <div class="edit-grid">
-            <div class="edit-field full">
-              <label>${isMem ? "标题" : "决策主题"}</label>
-              <input id="tl_ed_title_${k}" type="text" value="${esc(it.title)}" />
-            </div>
-            <div class="edit-field full">
-              <label>${isMem ? "记忆正文" : "决策结论"}</label>
-              <textarea id="tl_ed_body_${k}">${esc(it.body)}</textarea>
-            </div>
-            ${isMem ? `
-              <div class="edit-field">
-                <label>记忆类型</label>
-                <select id="tl_ed_kind_${k}">
-                  ${MEMORY_TYPE_CATALOG.filter(x => x.key !== "decision").map(t => `<option value="${t.key}" ${it.memory_kind === t.key ? "selected" : ""}>${t.label} — ${t.desc}</option>`).join("")}
-                </select>
-              </div>
-              <div class="edit-field">
-                <label>有效期</label>
-                <select id="tl_ed_exp_${k}">
-                  <option value="0" ${expOpt === "0" ? "selected" : ""}>长期有效（不过期）</option>
-                  <option value="7" ${expOpt === "7" ? "selected" : ""}>短期 · 7 天后失效</option>
-                  <option value="30" ${expOpt === "30" ? "selected" : ""}>中期 · 30 天后失效</option>
-                  <option value="90" ${expOpt === "90" ? "selected" : ""}>季度 · 90 天后失效</option>
-                </select>
-              </div>
-            ` : ""}
-            <div class="edit-field">
-              <label>生效范围</label>
-              <select id="tl_ed_scope_${k}">
-                <option value="global" ${curScope === "global" ? "selected" : ""}>全局生效（跨所有项目）</option>
-                <option value="project" ${curScope === "project" ? "selected" : ""}>仅指定项目生效</option>
-                ${isMem ? `<option value="ephemeral" ${curScope === "ephemeral" ? "selected" : ""}>短期生效（到期自动退出）</option>` : ""}
-              </select>
-            </div>
-            <div class="edit-field">
-              <label>归属项目（选指定项目时填写）</label>
-              <input id="tl_ed_proj_${k}" list="tlProjectsList" type="text" value="${esc(sc.project || "")}" placeholder="如 context-hub / 留空则全局" />
-            </div>
-            <div class="edit-field">
-              <label>Agent 可见边界</label>
-              <select id="tl_ed_priv_${k}">
-                <option value="shareable" ${sc.privacy_tier === "shareable" ? "selected" : ""}>已对 Agent 生效（放行）</option>
-                <option value="redacted" ${sc.privacy_tier === "redacted" ? "selected" : ""}>脱敏引用</option>
-                <option value="local_only" ${sc.privacy_tier === "local_only" ? "selected" : ""}>仅本机私密（绝不外泄）</option>
-              </select>
-            </div>
-            ${isMem ? `
-              <div class="edit-field">
-                <label>自定义标签（逗号或空格分隔）</label>
-                <input id="tl_ed_tags_${k}" type="text" value="${esc((it.tags || []).join(", "))}" placeholder="如 审美, UI规则, 高优" />
-              </div>
-            ` : ""}
-            <div class="edit-field full">
-              <label>本次修订批注（可选，会记入你的反馈账本）</label>
-              <input id="tl_ed_note_${k}" type="text" placeholder="记录为什么修改，帮助后续自动策展更准…" value="" />
-            </div>
-          </div>
-          <div style="display:flex;justify-content:flex-end;gap:8px;">
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="edit">取消</button>
-            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-tl-action="save-edit" data-id="${esc(it.id)}" data-artifact-type="${esc(it.artifact_type)}">保存并立即生效</button>
-          </div>
-        </div>
-      `;
-    }
+      <div id="dream-status-host">${renderDreamStatusHtml()}</div>
 
-    if (panel === "promote") {
-      return `
-        <div class="mem-drawer">
-          <div class="mem-drawer-title">
-            <span>✦ 将该情景片段沉淀为正式记忆（自动挂接 ${fmtNum(it.evidence_count || 0)} 条原始证据）</span>
-            <button type="button" class="md-btn md-btn--text md-btn--compact" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="promote">取消</button>
-          </div>
-          <div class="edit-grid">
-            <div class="edit-field full">
-              <label>沉淀为哪种记忆类型？</label>
-              <select id="tl_pr_kind_${k}">
-                ${MEMORY_TYPE_CATALOG.map(t => `<option value="${t.key}" ${t.key === "fact" ? "selected" : ""}>${t.label} — ${t.desc}</option>`).join("")}
-              </select>
-            </div>
-            <div class="edit-field full">
-              <label>记忆标题</label>
-              <input id="tl_pr_title_${k}" type="text" value="${esc(it.title)}" />
-            </div>
-            <div class="edit-field full">
-              <label>提炼后的记忆内容</label>
-              <textarea id="tl_pr_body_${k}">${esc(it.body)}</textarea>
-            </div>
-            <div class="edit-field">
-              <label>生效范围</label>
-              <select id="tl_pr_scope_${k}">
-                <option value="global" ${!sc.project ? "selected" : ""}>全局生效</option>
-                <option value="project" ${sc.project ? "selected" : ""}>仅指定项目</option>
-                <option value="ephemeral">短期生效（7天）</option>
-              </select>
-            </div>
-            <div class="edit-field">
-              <label>归属项目（可选）</label>
-              <input id="tl_pr_proj_${k}" list="tlProjectsList" type="text" value="${esc(sc.project || "")}" placeholder="如 workspace-name" />
-            </div>
-            <div class="edit-field">
-              <label>Agent 可见边界</label>
-              <select id="tl_pr_priv_${k}">
-                <option value="shareable" selected>已对 Agent 生效（放行）</option>
-                <option value="local_only">仅本机私密</option>
-              </select>
-            </div>
-            <div class="edit-field">
-              <label>标签 / 有效期（天，留空长期）</label>
-              <div style="display:flex;gap:6px;">
-                <input id="tl_pr_tags_${k}" type="text" style="flex:1;" placeholder="标签（逗号分隔）" />
-                <input id="tl_pr_exp_${k}" type="number" min="0" max="3650" style="width:76px;" placeholder="天数" />
-              </div>
-            </div>
-          </div>
-          <div style="display:flex;justify-content:flex-end;gap:8px;">
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="promote">取消</button>
-            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-tl-action="promote-submit" data-id="${esc(it.id)}">确认沉淀为记忆</button>
-          </div>
-        </div>
-      `;
-    }
-    return "";
-  };
+      ${renderQuickStartCard()}
 
-  const renderCard = (it) => {
-    const sc = it.effective_scope || {};
-    const srcs = it.sources || [];
-    const fb = it.feedback || null;
-    const expanded = Boolean(STATE.expandedTimelineIds[it.id]);
-    const activePanel = STATE.timelineCardPanel[it.id] || "";
-    const tone = it.kind_tone || "slate";
-    const isDraft = it.artifact_type === "episode" && sc.status !== "curated";
-    const isDismissed = Boolean(it.dismissed);
-
-    const privCls = sc.privacy_tier === "shareable" ? "ok" : (sc.privacy_tier === "redacted" ? "accent" : "amber");
-    const statusCls = sc.status === "active" || sc.status === "curated" ? "ok" : (sc.status === "pending_curation" ? "" : (isDismissed ? "red" : "amber"));
-    const isVerified = sc.trust_level === "user_direct" || sc.trust_level === "verified";
-    const isAccurate = Boolean(fb && fb.verdict === "accurate");
-
-    const timeLabel = it.t_end_ms && it.t_ms && Math.abs(it.t_end_ms - it.t_ms) > 120000
-      ? `${fmtTimeShort(it.t_ms)} – ${fmtTimeShort(it.t_end_ms)}`
-      : fmtTimeShort(it.t_end_ms || it.t_ms);
-
-    const srcPills = srcs.length
-      ? srcs.map(s => `<span class="src-pill"><span>${esc(s.label)}</span>${s.count ? `<span class="mono" style="color:var(--muted);">${fmtNum(s.count)}</span>` : ""}</span>`).join("")
-      : `<span class="src-pill" style="color:var(--muted);">手动记录</span>`;
-
-    let fbBanner = "";
-    if (fb && (fb.note || fb.verdict !== "accurate")) {
-      const fbCls = fb.verdict === "accurate" || fb.verdict === "must_capture"
-        ? "ok"
-        : (fb.verdict === "noise" ? "bad" : (fb.verdict === "annotated" ? "" : "warn"));
-      fbBanner = `
-        <div class="mem-fb-note ${fbCls}">
-          <strong>${esc(fb.verdict_label || fb.verdict)}</strong>
-          ${fb.note ? `<span>· ${esc(fb.note)}</span>` : ""}
-        </div>
-      `;
-    }
-
-    const samplesHtml = expanded ? `
-      <div class="mem-ev-drawer">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-          <span style="font-size:11.5px;font-weight:600;color:var(--muted);">支撑来源证据（共 ${fmtNum(it.evidence_count || 0)} 条原始记录）</span>
-          <div style="display:flex;gap:6px;">
-            ${srcs.slice(0, 2).map(s => `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="open-channel" data-channel="${esc(s.source)}">前往${esc(s.label)} →</button>`).join("")}
-          </div>
-        </div>
-        ${srcs.flatMap(s => (s.samples || []).map(sp => `
-          <div class="ev-sample">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:2px;">
-              <span style="font-weight:600;">${esc(s.label)} · ${esc(sp.title)}</span>
-              <span class="mono" style="font-size:11px;color:var(--muted);">${esc(fmtTimeShort(sp.t_start))}</span>
-            </div>
-            ${sp.snippet ? `<div style="color:var(--fg-2);">${esc(sp.snippet)}</div>` : ""}
-          </div>
-        `)).slice(0, 6).join("") || `<div style="font-size:12px;color:var(--muted);">暂无关联原始摘录</div>`}
-      </div>` : "";
-
-    const actionBar = isDismissed
-      ? `
-        <div class="mem-act-bar">
-          <div class="mem-act-left">
-            <span class="scope-tag red">${esc(it.dismiss_reason || "已隐藏")}</span>
-            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-tl-action="restore-item" data-id="${esc(it.id)}" data-artifact-type="${esc(it.artifact_type)}">↺ 恢复生效</button>
-          </div>
-          <div class="mem-act-right">
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="toggle-card" data-id="${esc(it.id)}">${expanded ? "收起证据" : `证据 (${fmtNum(it.evidence_count || 0)})`}</button>
-          </div>
-        </div>
-      `
-      : (it.artifact_type === "episode"
-        ? `
-          <div class="mem-act-bar">
-            <div class="mem-act-left">
-              <button type="button" class="md-btn md-btn--tonal md-btn--compact ${activePanel === "promote" ? "on" : ""}" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="promote">✦ 沉淀为记忆</button>
-              <button type="button" class="md-btn md-btn--compact ${fb && fb.verdict === "must_capture" ? "md-btn--tonal" : "md-btn--outlined"}" data-tl-action="submit-fb" data-id="${esc(it.id)}" data-artifact-type="episode" data-choice="must_capture" data-note="">★ 必留</button>
-              <button type="button" class="md-btn md-btn--compact ${activePanel === "feedback" ? "md-btn--tonal" : "md-btn--outlined"}" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="feedback">✎ 批注</button>
-            </div>
-            <div class="mem-act-right">
-              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="toggle-card" data-id="${esc(it.id)}">${expanded ? "收起证据 ▴" : `证据 (${fmtNum(it.evidence_count || 0)}) ▾`}</button>
-              <button type="button" class="md-btn md-btn--danger md-btn--compact mem-act-sep" data-tl-action="submit-fb" data-id="${esc(it.id)}" data-artifact-type="episode" data-choice="safe_to_skip" data-note="">跳过</button>
-            </div>
-          </div>
-        `
-        : `
-          <div class="mem-act-bar">
-            <div class="mem-act-left">
-              <button type="button" class="md-btn md-btn--compact ${isAccurate ? "md-btn--tonal" : "md-btn--outlined"}" data-tl-action="submit-fb" data-id="${esc(it.id)}" data-artifact-type="${esc(it.artifact_type)}" data-choice="accurate" data-note="" title="确认这条记忆准确">✓ ${isAccurate ? "已确认" : "准确"}</button>
-              <button type="button" class="md-btn md-btn--compact ${activePanel === "edit" ? "md-btn--tonal" : "md-btn--outlined"}" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="edit" title="修改正文、类型、范围或标签">编辑</button>
-            </div>
-            <div class="mem-act-right">
-              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="toggle-privacy" data-id="${esc(it.id)}" data-artifact-type="${esc(it.artifact_type)}" data-privacy="${esc(sc.privacy_tier || "local_only")}" title="切换 Agent 可见性">
-                ${sc.privacy_tier === "shareable" ? "设为仅本机" : "开放给 Agent"}
-              </button>
-              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="toggle-card" data-id="${esc(it.id)}">${expanded ? "收起证据 ▴" : `证据 (${fmtNum(it.evidence_count || 0)}) ▾`}</button>
-              <button type="button" class="md-btn md-btn--compact mem-act-sep ${activePanel === "feedback" ? "md-btn--tonal" : "md-btn--danger"}" data-tl-action="toggle-panel" data-id="${esc(it.id)}" data-panel="feedback" title="标记不准确、过时或留批注">反馈</button>
-            </div>
-          </div>
-        `);
-
-    return `
-      <div class="tl-node">
-        <span class="tl-pin ${tone}"></span>
-        <article class="mem-card ${isDraft ? "is-draft" : ""} ${isDismissed ? "is-dismissed" : ""}">
-          <div class="mem-card-main" data-tl-action="toggle-card" data-id="${esc(it.id)}">
-            <div class="mem-card-top">
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                <span class="kind-pill ${tone}">${esc(it.kind_label)}</span>
-                ${isVerified ? `<span class="chip ok">✓ 本人核验</span>` : ""}
-                ${it.needs_review ? `<span class="chip amber">⚠ 待复核 · 已暂停注入</span>` : ""}
-                ${sc.trust_level === "untrusted_external" ? `<span class="chip">外部来源</span>` : ""}
-                ${it.superseded_by ? `<span class="chip">已被新版取代</span>` : ""}
-              </div>
-              <div style="display:flex;align-items:center;gap:8px;">
-                <span class="mono" style="font-size:11.5px;color:var(--muted);">${esc(timeLabel)}</span>
-                <span style="font-size:11px;color:var(--faint);">${expanded ? "▴" : "▾"}</span>
-              </div>
-            </div>
-            <div class="mem-card-title">${esc(it.title)}</div>
-            ${it.body ? `<div class="mem-card-body ${expanded ? "" : "clamp"}">${esc(it.body)}</div>` : ""}
-            ${(it.tags || []).length ? `<div class="mem-tags">${it.tags.map(t => `<span class="mem-tag">#${esc(t)}</span>`).join("")}</div>` : ""}
-            ${fbBanner}
-          </div>
-
-          <div class="mem-meta-grid">
-            <div class="mem-meta-row">
-              <span class="mem-meta-lbl">来源</span>
-              ${srcPills}
-              ${it.evidence_count ? `<span style="font-size:11px;color:var(--muted);margin-left:auto;">共 ${fmtNum(it.evidence_count)} 条证据</span>` : ""}
-            </div>
-            <div class="mem-meta-row">
-              <span class="mem-meta-lbl">范围</span>
-              <span class="scope-tag">${esc(sc.scope_label || "全局")}</span>
-              <span class="scope-tag ${privCls} ${it.artifact_type !== "episode" ? "clickable" : ""}" ${it.artifact_type !== "episode" ? `data-tl-action="toggle-privacy" data-id="${esc(it.id)}" data-artifact-type="${esc(it.artifact_type)}" data-privacy="${esc(sc.privacy_tier || "local_only")}" title="点击切换 Agent 可见性"` : ""}>
-                <span class="dot ${privCls === "ok" ? "ok" : (privCls === "accent" ? "accent" : "amber")}"></span>${esc(sc.privacy_tier === "shareable" ? "Agent 可用" : (sc.privacy_tier === "local_only" ? "仅本机" : (sc.privacy_label || "仅本机")))}
-              </span>
-              <span class="scope-tag ${statusCls}">${esc(sc.status_label || "生效中")}</span>
-            </div>
-          </div>
-          ${actionBar}
-          ${renderInlinePanel(it)}
-          ${samplesHtml}
-        </article>
+      <div class="hb-omni">
+        <svg class="hb-omni-ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 20h9"></path>
+          <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
+        </svg>
+        <input
+          id="hbOmniInput"
+          class="hb-omni-input"
+          type="text"
+          value="${esc(TODAY_PULSE_STATE.omniText)}"
+          placeholder="记一条给 AI，或搜一下…"
+          autocomplete="off"
+          aria-label="记一条给 AI，或搜一下"
+        />
+        <button type="button" class="hb-omni-kbd" data-home-action="open-cmdk" title="全局搜索 (⌘K)" aria-label="全局搜索">⌘K</button>
+        <button type="button" class="md-btn md-btn--filled md-btn--compact hb-omni-btn" data-home-action="omni-submit" ${TODAY_PULSE_STATE.submittingOmni ? "disabled" : ""}>${TODAY_PULSE_STATE.submittingOmni ? "记住中…" : "记住"}</button>
       </div>
-    `;
-  };
 
-  // Truthful daily bucketing (REC-123): separate current-period distilled output, pending signals, and evergreen history
-  const activeItems = items.filter(x => !x.dismissed);
-  const dismissedItems = items.filter(x => x.dismissed);
-  const isTodayView = STATE.timelineRange === "today";
-  const isSevenDayView = STATE.timelineRange === "7d";
-  const periodDistilled = activeItems.filter(x =>
-    x.bucket ? x.bucket === "period_distilled" : (x.artifact_type === "decision" || x.artifact_type === "memory" || (x.effective_scope || {}).status === "curated")
-  );
-  const evergreenItems = activeItems.filter(x => x.bucket === "evergreen");
-  const recentEps = activeItems.filter(x =>
-    x.bucket ? x.bucket === "pending_signal" : (x.artifact_type === "episode" && (x.effective_scope || {}).status !== "curated")
-  );
-  const todayKey = sum.today_day_key || "";
-  const noiseTriagedCnt = Number(sum.episodes_noise_triaged || 0);
-  const schedLbl = ((DREAM_CTRL_STATE.data || {}).scheduler || {}).schedule_label || "23:30";
+      <div id="hb-bento-host">${renderHomeBentoHtml()}</div>
 
-  const renderEvergreenDrawerHtml = () => {
-    if (!evergreenItems.length) return "";
-    const open = Boolean(STATE.showEvergreenInToday);
-    return `
-      <div class="tl-evergreen-box">
-        <button type="button" class="tl-evergreen-toggle" data-tl-action="toggle-evergreen" aria-expanded="${open ? "true" : "false"}">
-          <span>历史常驻生效记忆与决策（${evergreenItems.length}）</span>
-          <span style="color:var(--muted);font-size:11.5px;">${open ? "收起 ▴" : "展开查看 ▾"}</span>
-        </button>
-        ${open ? `<div class="tl-evergreen-list">${evergreenItems.map(renderCard).join("")}</div>` : ""}
-      </div>
-    `;
-  };
+      <div id="hb-flywheel-host">${renderHomeFlywheelHtml()}</div>
 
-  const renderByDayHtml = () => {
-    const dayItems = [...periodDistilled, ...recentEps];
-    if (!dayItems.length && !evergreenItems.length && !dismissedItems.length) return "";
-    const groups = new Map();
-    for (const it of dayItems) {
-      const k = it.day_key || "unknown";
-      if (!groups.has(k)) groups.set(k, []);
-      groups.get(k).push(it);
-    }
-    const keys = Array.from(groups.keys()).sort((a, b) => (a < b ? 1 : -1));
-    const sections = keys.map((dk) => {
-      const arr = groups.get(dk) || [];
-      const dCnt = arr.filter(x => x.bucket === "period_distilled").length;
-      const pCnt = arr.filter(x => x.bucket === "pending_signal").length;
-      return `
-        <div class="tl-day-divider">
-          <span class="tl-day-title">${esc(formatCalendarDayHeading(dk, todayKey))}</span>
-          <span class="tl-day-meta">${dCnt} 条沉淀${pCnt ? ` · ${pCnt} 条待整理` : ""}</span>
-        </div>
-        ${arr.map(renderCard).join("")}
-      `;
-    }).join("");
-    return `${sections}${renderEvergreenDrawerHtml()}`;
-  };
-
-  const renderMainRailHtml = () => {
-    if (!items.length) {
-      return `<div class="empty md-surface-card"><strong>${STATE.timelineKind === "all" && STATE.timelinePrivacy === "all" ? "等待第一批记忆" : "暂无符合条件的记忆"}</strong>${STATE.timelineKind === "all" && STATE.timelinePrivacy === "all" ? "连上 AI 客户端后，对话与日常记录会自动汇总到这里；也可以点右上角「+ 记一条」。" : "切换其他类型或时间范围试试。"}</div>`;
-    }
-    if (isTodayView) {
-      const todayDistilledHtml = periodDistilled.length
-        ? `<div class="tl-group-lbl">今日新增 / 变更的记忆（${periodDistilled.length}）</div>${periodDistilled.map(renderCard).join("")}`
-        : (STATE.timelineKind === "pending" ? "" : `
-            <div class="tl-group-lbl">今日新增 / 变更的记忆（0）</div>
-            <div class="tl-honest-empty">
-              今天尚未生成新的记忆${recentEps.length ? `（已采集 <strong>${recentEps.length}</strong> 条高信号待整理片段，将在今晚 <strong>${esc(schedLbl)}</strong> 自动沉淀，也可点上方「立即整理」马上提炼）` : "（今天尚无新增高信号上下文）"}。
-            </div>
-          `);
-      const pendingHtml = recentEps.length
-        ? `<div class="tl-group-lbl">今日待整理片段（${recentEps.length}）${noiseTriagedCnt ? `<span class="tl-noise-pill">已过滤 ${fmtNum(noiseTriagedCnt)} 条低价值记录</span>` : ""}</div>${recentEps.map(renderCard).join("")}`
-        : "";
-      const dismissedHtml = dismissedItems.length
-        ? `<div class="tl-group-lbl">已忽略 / 已收纳（${dismissedItems.length}）</div>${dismissedItems.map(renderCard).join("")}`
-        : "";
-      return `<div class="tl-rail">${todayDistilledHtml}${pendingHtml}${renderEvergreenDrawerHtml()}${dismissedHtml}</div>`;
-    }
-    if (isSevenDayView) {
-      const dismissedHtml = dismissedItems.length
-        ? `<div class="tl-group-lbl">已忽略 / 已收纳（${dismissedItems.length}）</div>${dismissedItems.map(renderCard).join("")}`
-        : "";
-      return `<div class="tl-rail">${renderByDayHtml()}${dismissedHtml}</div>`;
-    }
-    const allDistilled = [...periodDistilled, ...evergreenItems];
-    return `
-      <div class="tl-rail">
-        ${allDistilled.length ? `<div class="tl-group-lbl">已生效记忆（${allDistilled.length}）</div>${allDistilled.map(renderCard).join("")}` : ""}
-        ${recentEps.length ? `<div class="tl-group-lbl">待整理片段（${recentEps.length}）${noiseTriagedCnt ? `<span class="tl-noise-pill">已过滤 ${fmtNum(noiseTriagedCnt)} 条低价值记录</span>` : ""}</div>${recentEps.map(renderCard).join("")}` : ""}
-        ${dismissedItems.length ? `<div class="tl-group-lbl">已忽略（${dismissedItems.length}）</div>${dismissedItems.map(renderCard).join("")}` : ""}
-      </div>
-    `;
-  };
-
-  const rangeLbl = isTodayView ? "今天" : (isSevenDayView ? "近 7 天" : "全部记忆");
-  const allTypeFilters = [
-    { key: "all", label: "全部", color: "var(--fg)", cnt: (sum.decisions_active || 0) + (sum.memories_active || 0) + (STATE.timelineRange === "today" ? (sum.episodes_today || 0) : (sum.episodes_curated || 0)) },
-    ...MEMORY_TYPE_CATALOG.map(t => ({ key: t.key, label: t.label, color: t.color, cnt: kindCounts[t.key] || 0 })),
-    { key: "pending", label: "待整理", color: "var(--faint)", cnt: kindCounts.episode_pending || 0 },
-  ];
-  const typeFilters = allTypeFilters.filter(f => f.key === "all" || f.cnt > 0 || STATE.timelineKind === f.key);
-
-  const quickComposeHtml = STATE.showQuickMemoryForm ? `
-    <div class="quick-compose">
-      <div class="mem-drawer-title">
-        <span>记一条记忆</span>
-        <button type="button" class="md-btn md-btn--text md-btn--compact" data-tl-action="close-quick-form">收起</button>
-      </div>
-      <div class="fb-chip-row">
-        ${MEMORY_TYPE_CATALOG.map(t => `
-          <button type="button" class="md-chip fb-chip ${STATE.quickMemoryType === t.key ? "on" : ""}" data-tl-action="set-qm-type" data-type="${esc(t.key)}">
-            <span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${STATE.quickMemoryType === t.key ? "currentColor" : t.color};margin-right:4px;"></span>${t.label}
-          </button>
-        `).join("")}
-      </div>
-      <div class="edit-grid">
-        <div class="edit-field full">
-          <label>标题</label>
-          <input id="qm_title" type="text" placeholder="一句话概括这条记忆…" />
-        </div>
-        <div class="edit-field full">
-          <label>内容</label>
-          <textarea id="qm_body" placeholder="写明偏好、事实、约定或决策…"></textarea>
-        </div>
-        <div class="edit-field">
-          <label>生效范围</label>
-          <select id="qm_scope">
-            <option value="global">全局</option>
-            <option value="project">仅指定项目</option>
-            <option value="ephemeral">短期（7 天）</option>
-          </select>
-        </div>
-        <div class="edit-field">
-          <label>所属项目</label>
-          <input id="qm_proj" list="tlProjectsList" type="text" value="${esc(STATE.project || "")}" placeholder="留空则全局" />
-        </div>
-        <div class="edit-field">
-          <label>可见性</label>
-          <select id="qm_priv">
-            <option value="shareable">Agent 可用</option>
-            <option value="local_only">仅本机</option>
-          </select>
-        </div>
-        <div class="edit-field">
-          <label>标签与有效期（选填）</label>
-          <div style="display:flex;gap:6px;">
-            <input id="qm_tags" type="text" style="flex:1;" placeholder="如 UI偏好, 协作" />
-            <input id="qm_exp" type="number" min="0" max="3650" style="width:74px;" placeholder="天数" />
-          </div>
-        </div>
-      </div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;">
-        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="close-quick-form">取消</button>
-        <button type="button" class="md-btn md-btn--filled md-btn--compact" data-tl-action="create-quick-memory">保存</button>
-      </div>
+      <div id="hb-learned-host">${renderHomeLearnedHtml()}</div>
     </div>
-  ` : "";
-
-  el.innerHTML = `
-    ${projDatalist}
-    <div class="tl-head">
-      <div>
-        <div class="tl-date">${esc(fmtTodayDateBanner())}</div>
-        <h1 class="tl-title">${rangeLbl}</h1>
-      </div>
-      <div class="tl-head-actions">
-        <button type="button" class="md-btn ${STATE.showQuickMemoryForm ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact" data-tl-action="toggle-quick-form">+ 记一条</button>
-        <div class="md-seg" role="tablist" aria-label="时间范围">
-          <button type="button" class="md-seg-btn ${STATE.timelineRange === "today" ? "on" : ""}" data-tl-action="set-range" data-range="today">今天</button>
-          <button type="button" class="md-seg-btn ${STATE.timelineRange === "7d" ? "on" : ""}" data-tl-action="set-range" data-range="7d">近 7 天</button>
-          <button type="button" class="md-seg-btn ${STATE.timelineRange === "all" ? "on" : ""}" data-tl-action="set-range" data-range="all">全部</button>
-        </div>
-      </div>
-    </div>
-
-    ${renderQuickStartCard()}
-
-    ${quickComposeHtml}
-
-    <div id="dream-status-host">${renderDreamStatusHtml()}</div>
-
-    <div id="feed-diff-host">${renderFeedMemoryDiffsHtml()}</div>
-
-    <div class="kind-ribbon">
-      ${typeFilters.map(f => `
-        <button type="button" class="md-chip kind-flt ${STATE.timelineKind === f.key ? "on" : ""}" data-tl-action="set-kind" data-kind="${esc(f.key)}">
-          <span class="kdot" style="background:${f.color};"></span>
-          <span>${f.label}</span>
-          ${f.cnt ? `<span class="kcnt">${f.cnt}</span>` : ""}
-        </button>
-      `).join("")}
-    </div>
-
-    <div class="tl-filters">
-      <div class="md-seg" role="tablist" aria-label="Agent 可见性筛选">
-        <button type="button" class="md-seg-btn ${STATE.timelinePrivacy === "all" ? "on" : ""}" data-tl-action="set-privacy" data-privacy="all">全部</button>
-        <button type="button" class="md-seg-btn ${STATE.timelinePrivacy === "shareable" ? "on" : ""}" data-tl-action="set-privacy" data-privacy="shareable">Agent 可用</button>
-        <button type="button" class="md-seg-btn ${STATE.timelinePrivacy === "local_only" ? "on" : ""}" data-tl-action="set-privacy" data-privacy="local_only">仅本机</button>
-      </div>
-      ${(sum.dismissed_count || STATE.timelineIncludeDismissed) ? `
-      <button type="button" class="md-chip kind-flt ${STATE.timelineIncludeDismissed ? "on" : ""}" data-tl-action="toggle-dismissed" title="显示或隐藏已忽略条目">
-        <span>${STATE.timelineIncludeDismissed ? "✓ 已忽略" : `已忽略 (${sum.dismissed_count || 0})`}</span>
-      </button>` : ""}
-    </div>
-
-    ${renderMainRailHtml()}
   `;
+
+  if (typeof patchInnerHtmlPreservingState === "function") {
+    patchInnerHtmlPreservingState(el, html);
+  } else {
+    el.innerHTML = html;
+  }
+
   _bindTodayActions(el);
-  const dcHost = document.getElementById("dream-status-host");
-  bindDreamStatusEvents(dcHost);
+  bindDreamStatusEvents(el);
+  if (!TODAY_PULSE_STATE.loaded) {
+    loadTodayPulse(false);
+  }
   if (!DREAM_CTRL_STATE.loaded) {
     loadDreamControlStatus(false);
   }
-  const fdHost = document.getElementById("feed-diff-host");
-  bindFeedDiffEvents(fdHost);
+  if (!DREAM_CTRL_STATE.lifecycle) {
+    loadDreamLifecycle(false);
+  }
   if (!FEED_DIFF_STATE.loaded) {
     loadFeedMemoryDiffs(false);
   }
@@ -1779,7 +1952,120 @@ function renderToday() {
 function _bindTodayActions(host) {
   if (!host || host.dataset.tlBound === "1") return;
   host.dataset.tlBound = "1";
+
+  host.addEventListener("input", (ev) => {
+    const t = ev.target;
+    if (!(t instanceof Element)) return;
+    if (t.id === "hbOmniInput") {
+      TODAY_PULSE_STATE.omniText = t.value;
+    } else if (t.hasAttribute("data-home-edit-key")) {
+      TODAY_PULSE_STATE.editDraft = t.value;
+    }
+  });
+
+  host.addEventListener("keydown", (ev) => {
+    const t = ev.target;
+    if (!(t instanceof Element)) return;
+    if (ev.isComposing || ev.keyCode === 229) return;
+    if (t.id === "hbOmniInput" && ev.key === "Enter") {
+      ev.preventDefault();
+      submitHomeOmniCapture();
+    } else if (t.hasAttribute("data-home-edit-key")) {
+      const rk = t.getAttribute("data-home-edit-key") || "";
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        submitHomeRowAnnotation(rk);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        TODAY_PULSE_STATE.editingRowKey = "";
+        TODAY_PULSE_STATE.editDraft = "";
+        renderHomeLearnedSlot();
+      }
+    }
+  });
+
   host.addEventListener("click", (ev) => {
+    const homeBtn = ev.target instanceof Element ? ev.target.closest("[data-home-action]") : null;
+    if (homeBtn && host.contains(homeBtn)) {
+      const hAct = homeBtn.dataset.homeAction;
+      if (hAct === "omni-submit") {
+        submitHomeOmniCapture();
+      } else if (hAct === "open-cmdk") {
+        if (typeof openCmdK === "function") openCmdK();
+      } else if (hAct === "open-all-memories") {
+        switchTab("memory");
+      } else if (hAct === "open-memory") {
+        const mid = homeBtn.dataset.id || "";
+        const mkind = homeBtn.dataset.kind || "memory";
+        const mtitle = homeBtn.dataset.title || "";
+        if (mid && typeof navigateToMemoryFocus === "function") {
+          navigateToMemoryFocus(mid, mkind, mtitle);
+        } else {
+          switchTab("memory");
+        }
+      } else if (hAct === "next-echo") {
+        const echoes = Array.isArray(TODAY_PULSE_STATE.data && TODAY_PULSE_STATE.data.echoes)
+          ? TODAY_PULSE_STATE.data.echoes
+          : [];
+        if (echoes.length > 1) {
+          TODAY_PULSE_STATE.echoIdx = (TODAY_PULSE_STATE.echoIdx + 1) % echoes.length;
+          renderHomeBentoSlot();
+        }
+      } else if (hAct === "copy-echo") {
+        const echoes = Array.isArray(TODAY_PULSE_STATE.data && TODAY_PULSE_STATE.data.echoes)
+          ? TODAY_PULSE_STATE.data.echoes
+          : [];
+        const echo = echoes.length ? echoes[TODAY_PULSE_STATE.echoIdx % echoes.length] : null;
+        const txt = echo ? String(echo.body || echo.title || "").trim() : "";
+        if (txt) {
+          if (typeof copyTextVal === "function") {
+            copyTextVal(txt, "已复制");
+          } else if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            navigator.clipboard.writeText(txt).then(() => showToast("已复制")).catch(() => {});
+          }
+        }
+      } else if (hAct === "promote-cand") {
+        const mid = homeBtn.dataset.memId || "";
+        if (mid) promoteDreamLifecycleMemory(mid, true);
+      } else if (hAct === "dismiss-cand") {
+        const mid = homeBtn.dataset.memId || "";
+        if (mid) {
+          TODAY_PULSE_STATE.dismissedCandidates[mid] = true;
+          renderHomeFlywheelSlot();
+        }
+      } else if (hAct === "toggle-row") {
+        const rk = homeBtn.dataset.rowKey || "";
+        if (TODAY_PULSE_STATE.expandedRowKey === rk) {
+          TODAY_PULSE_STATE.expandedRowKey = "";
+          if (TODAY_PULSE_STATE.editingRowKey === rk) {
+            TODAY_PULSE_STATE.editingRowKey = "";
+            TODAY_PULSE_STATE.editDraft = "";
+          }
+        } else {
+          TODAY_PULSE_STATE.expandedRowKey = rk;
+        }
+        renderHomeLearnedSlot();
+      } else if (hAct === "start-edit") {
+        const rk = homeBtn.dataset.rowKey || "";
+        const row = _collectHomeRecentRows().find((r) => r.rowKey === rk);
+        TODAY_PULSE_STATE.expandedRowKey = rk;
+        TODAY_PULSE_STATE.editingRowKey = rk;
+        TODAY_PULSE_STATE.editDraft = (row && row.note) || "";
+        renderHomeLearnedSlot();
+        const inp = host.querySelector("[data-home-edit-key]");
+        if (inp && typeof inp.focus === "function") inp.focus();
+      } else if (hAct === "cancel-edit") {
+        TODAY_PULSE_STATE.editingRowKey = "";
+        TODAY_PULSE_STATE.editDraft = "";
+        renderHomeLearnedSlot();
+      } else if (hAct === "save-edit") {
+        submitHomeRowAnnotation(homeBtn.dataset.rowKey || "");
+      } else if (hAct === "forget-row") {
+        forgetHomeRow(homeBtn.dataset.rowKey || "");
+      }
+      return;
+    }
+
     const btn = ev.target instanceof Element ? ev.target.closest("[data-tl-action]") : null;
     if (!btn || !host.contains(btn)) return;
     const act = btn.dataset.tlAction;

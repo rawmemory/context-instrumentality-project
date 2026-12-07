@@ -285,6 +285,7 @@ setTimeout(() => {
 
 
 def test_rec146_today_single_layer_and_m3_button_hierarchy_jsdom(tmp_path: Path) -> None:
+    """REC-192 / REC-146: Plan B v2 minimalist Bento homepage, single Filled CTA, and delegated interactions."""
     script = r"""
 const fs = require('fs');
 const { JSDOM } = require('jsdom');
@@ -296,59 +297,132 @@ const dom = new JSDOM(data.html, {
   pretendToBeVisual: true,
   beforeParse(win) {
     win.__errs = [];
+    win.__xssTriggered = false;
+    win.__copied = [];
+    win.__posts = [];
     win.localStorage.setItem('rawmemory_quickstart_dismissed_v1', '1');
     win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
     win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
     win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
     win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
     win.cancelAnimationFrame = (id) => clearTimeout(id);
-    win.navigator.clipboard = { writeText: async () => {} };
-    win.fetch = async (url) => {
+    win.navigator.clipboard = { writeText: async (t) => { win.__copied.push(String(t)); } };
+    win.fetch = async (url, init) => {
       const u = String(url);
+      const method = (init && init.method) ? String(init.method).toUpperCase() : 'GET';
+      const body = (init && init.body) ? JSON.parse(String(init.body)) : null;
+      if (method === 'POST') win.__posts.push({ url: u, body });
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
-      if (u.startsWith('/api/timeline/memory')) {
+
+      if (u.startsWith('/api/v1/today/pulse')) {
         return ok({
-          items: [
+          recall: {
+            total_recalls: 461,
+            used_this_week: 16,
+            used_this_week_memories: 16,
+            new_this_week_memories: 3,
+            active_memories: 27,
+            memories_count: 23,
+            decisions_count: 4,
+            top_memory: {
+              id: 'mem_top',
+              title: '偏好深色极简界面',
+              kind: 'preference',
+              usage_count: 48,
+              last_used_at: Date.now() - 3600000,
+            },
+          },
+          rhythm: {
+            streak_days: 212,
+            days: [
+              { day_key: '2026-12-01', label: '二', count: 40, level: 2, is_today: false },
+              { day_key: '2026-12-02', label: '三', count: 95, level: 4, is_today: false },
+              { day_key: '2026-12-03', label: '四', count: 120, level: 5, is_today: false },
+              { day_key: '2026-12-04', label: '五', count: 70, level: 3, is_today: false },
+              { day_key: '2026-12-05', label: '六', count: 30, level: 1, is_today: false },
+              { day_key: '2026-12-06', label: '日', count: 80, level: 3, is_today: false },
+              { day_key: '2026-12-07', label: '今', count: 90, level: 4, is_today: true },
+            ],
+            links_total: 102866,
+            active_sources_count: 8,
+          },
+          echoes: [
             {
-              id: 'mem_1',
-              artifact_type: 'memory',
-              bucket: 'period_distilled',
-              kind_label: '偏好',
-              kind_tone: 'indigo',
-              memory_kind: 'preference',
-              title: '优先使用单层卡片与高对比度按钮',
-              body: '保持界面清爽克制，每屏仅保留一个高饱和主按钮。',
-              t_ms: Date.now() - 600000,
-              evidence_count: 2,
-              effective_scope: { scope_type: 'global', scope_label: '全局', privacy_tier: 'shareable', status: 'active', status_label: '生效中' },
-              sources: [{ source: 'ai_chat', label: 'AI 对话', count: 2, samples: [{ title: '设计评审', snippet: '减少视觉噪音', t_start: Date.now() - 700000 }] }],
+              id: 'mem_e1',
+              title: '技术评审先给结论',
+              body: '写架构方案时先给结论和取舍表格，再展开实现细节。',
+              kind: 'preference',
+              usage_count: 19,
+              last_used_at: Date.now() - 7200000,
+              created_at: Date.now() - 864000000,
+              project: null,
+              evidence_count: 5,
             },
             {
-              id: 'ep_1',
-              artifact_type: 'episode',
-              bucket: 'pending_signal',
-              kind_label: '待整理片段',
-              kind_tone: 'draft',
-              title: '工作区布局讨论记录',
-              body: '讨论了侧边栏折叠与项目列表切换。',
-              t_ms: Date.now() - 300000,
-              evidence_count: 1,
-              effective_scope: { scope_type: 'project', project: 'alpha-core', scope_label: 'alpha-core', privacy_tier: 'local_only', status: 'pending_curation', status_label: '待整理' },
-              sources: [{ source: 'browser', label: '浏览器', count: 1, samples: [] }],
+              id: 'mem_e2',
+              title: 'XSS Guard <img src=x onerror="window.__xssTriggered=true">',
+              body: '优先复用单层表面与克制中性灰阶。',
+              kind: 'workflow',
+              usage_count: 7,
+              last_used_at: Date.now() - 172800000,
+              created_at: Date.now() - 1728000000,
+              project: 'alpha-core',
+              evidence_count: 2,
             },
           ],
-          summary: { returned: 2, memories_active: 1, episodes_today: 1, today_day_key: '2026-12-06' },
+          recent_memories: [
+            {
+              id: 'mem_r1',
+              title: '默认采用本地优先存储',
+              body: '所有原始记录留在本地数据库，不经云端中转。',
+              kind: 'decision',
+              usage_count: 5,
+              last_used_at: Date.now() - 1800000,
+              created_at: Date.now() - 3600000,
+              updated_at: Date.now() - 3600000,
+              project: null,
+              evidence_count: 3,
+            },
+          ],
         });
+      }
+      if (u.startsWith('/api/timeline/memory/create')) {
+        return ok({ ok: true, id: 'mem_created_1' });
+      }
+      if (u.startsWith('/api/timeline/memory')) {
+        return ok({ items: [], summary: { returned: 0, memories_active: 27, today_day_key: '2026-12-07' } });
+      }
+      if (u.startsWith('/api/v1/feed/memory-diffs/') && u.endsWith('/annotate')) {
+        return ok({ ok: true, id: 'diff_add', user_annotation: body?.annotation || '' });
+      }
+      if (u.startsWith('/api/v1/feed/memory-diffs/') && u.endsWith('/revert')) {
+        return ok({ ok: true, id: 'diff_add', reverted: true });
       }
       if (u.startsWith('/api/v1/feed/memory-diffs')) {
         return ok({
           batches: [
             {
-              dream_run_key: 'run_20261206',
+              dream_run_key: 'run_20261207',
               created_at: Date.now() - 120000,
               items: [
-                { id: 'diff_add', change_type: 'added', title: '新增偏好规则', summary: '已沉淀到长期记忆', evidence_previews: [{ source: 'ai_chat', snippet: '原文摘录' }] },
-                { id: 'diff_dec', change_type: 'decayed', title: '旧规则降权', summary: '30 天未命中', evidence_previews: [] },
+                {
+                  id: 'diff_add',
+                  memory_id: 'mem_d1',
+                  memory_kind: 'preference',
+                  change_type: 'added',
+                  title: '优先使用单层卡片与高对比度按钮',
+                  summary: '每屏只保留一个高饱和主按钮，避免嵌套边框。',
+                  evidence_count: 3,
+                  usage_count: 4,
+                  evidence_previews: [{ source: 'ai_chat', snippet: '减少视觉噪音' }],
+                },
+                {
+                  id: 'diff_dec',
+                  change_type: 'decayed',
+                  title: '旧规则降权',
+                  summary: '30 天未命中',
+                  evidence_previews: [],
+                },
               ],
             },
           ],
@@ -361,7 +435,18 @@ const dom = new JSDOM(data.html, {
           runners: { has_automated_runner: true, active_runner: 'local-runner', recommended_runner: 'local-runner', runners: [] },
         });
       }
-      if (u.startsWith('/api/v1/dream/lifecycle')) return ok({ summary: {}, expiring_soon: [], expired_or_decayed: [], conflicts: [], procedural_candidates: [], active_procedural: [] });
+      if (u.startsWith('/api/v1/dream/lifecycle')) {
+        return ok({
+          summary: { procedural_candidates: 1 },
+          expiring_soon: [],
+          expired_or_decayed: [],
+          conflicts: [],
+          procedural_candidates: [
+            { memory_id: 'mem_cand_1', title: '优先用表格对比多个方案', distinct_days: 4, usage_count: 9 },
+          ],
+          active_procedural: [],
+        });
+      }
       if (u.startsWith('/api/v1/dream/runs')) return ok({ runs: [] });
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
       if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
@@ -374,76 +459,170 @@ const dom = new JSDOM(data.html, {
   },
 });
 
-setTimeout(() => {
+async function run() {
   const w = dom.window;
   const doc = w.document;
+  await new Promise((r) => setTimeout(r, 320));
   const tab = doc.getElementById('tab-today');
 
-  const filledClosed = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
+  // 1. Minimalist Header + Schedule Pill
+  const dateTxt = tab.querySelector('.hb-date')?.textContent?.trim() || '';
+  const greetingTxt = tab.querySelector('.hb-greeting')?.textContent?.trim() || '';
+  const hasVerboseSub = tab.textContent.includes('越来越懂你');
+  const schedPillTxt = tab.querySelector('.hb-sched-pill')?.textContent?.trim() || '';
+  const drawerInitiallyClosed = !tab.querySelector('.dc-drawer');
+
+  // Click schedule pill -> opens .dc-drawer; run-now button inside is tonal (not filled)
+  tab.querySelector('.hb-sched-pill')?.click();
+  const drawerOpened = Boolean(tab.querySelector('.dc-drawer'));
   const runNowBtn = tab.querySelector('[data-dc-action="run-now"]');
-  const settingsBtn = tab.querySelector('[data-dc-action="toggle-settings"]');
-  const rangeSegBtns = Array.from(tab.querySelectorAll('.tl-head-actions .md-seg .md-seg-btn')).map((b) => b.textContent.trim());
-  const privacySegBtns = Array.from(tab.querySelectorAll('.tl-filters .md-seg .md-seg-btn')).map((b) => b.textContent.trim());
+  const runNowIsTonal = Boolean(runNowBtn?.classList.contains('md-btn--tonal'));
+  const runNowIsFilled = Boolean(runNowBtn?.classList.contains('md-btn--filled'));
+  // Close drawer again
+  tab.querySelector('.hb-sched-pill')?.click();
+  const drawerClosedAgain = !tab.querySelector('.dc-drawer');
 
-  const diffRevertBtn = tab.querySelector('[data-diff-id="diff_add"] [data-fd-action="revert"]');
-  const diffRestoreBtn = tab.querySelector('[data-diff-id="diff_dec"] [data-fd-action="revert"]');
-  const memFeedbackBtn = tab.querySelector('[data-tl-action="toggle-panel"][data-id="mem_1"][data-panel="feedback"]');
-  const epSkipBtn = tab.querySelector('[data-tl-action="submit-fb"][data-id="ep_1"][data-choice="safe_to_skip"]');
+  // 2. Sole Filled Primary CTA ('记住') + Omni-Capture Enter submission + CmdK button
+  const filledLabels = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
+  const omniInput = doc.getElementById('hbOmniInput');
+  const omniPlaceholder = omniInput?.getAttribute('placeholder') || '';
+  tab.querySelector('[data-home-action="open-cmdk"]')?.click();
+  const cmdkOpened = !doc.getElementById('cmdkModal')?.classList.contains('hidden');
+  if (typeof w.closeCmdK === 'function') w.closeCmdK();
 
-  // Open Quick Capture form via delegated click -> + 记一条 becomes tonal, 保存 becomes the sole filled CTA
-  tab.querySelector('[data-tl-action="toggle-quick-form"]')?.click();
-  const filledOpen = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
-  const quickFormExists = Boolean(tab.querySelector('.quick-compose'));
+  omniInput.value = '汇报进展时先写结果，再列下一步';
+  omniInput.dispatchEvent(new w.Event('input', { bubbles: true }));
+  omniInput.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await new Promise((r) => setTimeout(r, 80));
+  const omniClearedAfterPost = doc.getElementById('hbOmniInput')?.value === '';
+  const omniPost = w.__posts.find((p) => p.url === '/api/timeline/memory/create');
 
-  // Toggle AutoDream settings drawer via delegated click
-  tab.querySelector('[data-dc-action="toggle-settings"]')?.click();
-  const dreamDrawerExists = Boolean(tab.querySelector('.dc-drawer'));
+  // 3. 3-Card Bento checks
+  const bentoCardCount = tab.querySelectorAll('.hb-bento .hb-card').length;
+  const recallHero = tab.querySelector('.hb-hero-num')?.textContent?.trim() || '';
+  const recallDelta = tab.querySelector('.hb-delta-pill')?.textContent?.trim() || '';
+  const recallSub = tab.querySelector('.hb-hero-sub')?.textContent?.trim() || '';
+  const dotCols = Array.from(tab.querySelectorAll('.hb-dot-col'));
+  const dotLabels = dotCols.map((c) => c.querySelector('.hb-dot-lbl')?.textContent?.trim() || '');
+  const activeCrestDots = tab.querySelectorAll('.hb-dot-p.is-now').length;
+  const echoBefore = tab.querySelector('.hb-echo-quote')?.textContent?.trim() || '';
+  tab.querySelector('[data-home-action="next-echo"]')?.click();
+  const echoAfter = tab.querySelector('.hb-echo-quote')?.textContent?.trim() || '';
+  tab.querySelector('[data-home-action="copy-echo"]')?.click();
+  await new Promise((r) => setTimeout(r, 40));
 
-  // Toggle memory edit drawer via delegated click
-  tab.querySelector('[data-tl-action="toggle-panel"][data-id="mem_1"][data-panel="edit"]')?.click();
-  const memEditDrawerExists = Boolean(tab.querySelector('.mem-drawer'));
+  // 4. Quiet Flywheel Nudge + dismiss
+  const flywheelBefore = tab.querySelector('.hb-flywheel')?.textContent?.trim() || '';
+  const flywheelPromoteTonal = Boolean(tab.querySelector('[data-home-action="promote-cand"]')?.classList.contains('md-btn--tonal'));
+  tab.querySelector('[data-home-action="dismiss-cand"]')?.click();
+  const flywheelAfterDismiss = Boolean(tab.querySelector('.hb-flywheel'));
 
-  // Expand evidence via delegated click
-  tab.querySelector('[data-tl-action="toggle-card"][data-id="mem_1"]')?.click();
-  const evDrawerExists = Boolean(tab.querySelector('.mem-ev-drawer'));
+  // 5. Bottom '最近记住' list: single-layer in-place expand, annotate, forget
+  const secTitle = tab.querySelector('.hb-sec-title')?.textContent?.trim() || '';
+  const rowCount = tab.querySelectorAll('.hb-list .hb-row').length;
+  tab.querySelector('.hb-row[data-row-key="diff:diff_add"] .hb-row-head')?.click();
+  const expandedEl = tab.querySelector('.hb-row[data-row-key="diff:diff_add"] .hb-row-expand');
+  const rowExpanded = Boolean(expandedEl);
+  const forgetBtn = expandedEl?.querySelector('[data-home-action="forget-row"]');
+  const forgetIsDanger = Boolean(forgetBtn?.classList.contains('md-btn--danger'));
+
+  // Inline annotation submit via Enter
+  expandedEl?.querySelector('[data-home-action="start-edit"]')?.click();
+  const editInp = tab.querySelector('[data-home-edit-key="diff:diff_add"]');
+  editInp.value = '已确认，长期生效';
+  editInp.dispatchEvent(new w.Event('input', { bubbles: true }));
+  editInp.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await new Promise((r) => setTimeout(r, 80));
+  const annotatePost = w.__posts.find((p) => p.url.includes('/api/v1/feed/memory-diffs/diff_add/annotate'));
+
+  // Forget row via danger button
+  tab.querySelector('.hb-row[data-row-key="diff:diff_add"] [data-home-action="forget-row"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  const revertPost = w.__posts.find((p) => p.url.includes('/api/v1/feed/memory-diffs/diff_add/revert'));
+
+  // Click top memory link -> jumps to memory tab
+  tab.querySelector('[data-home-action="open-memory"]')?.click();
+  const tabAfterJump = w.eval('STATE').tab;
 
   console.log(JSON.stringify({
     errs: w.__errs,
-    filledClosed,
-    runNowIsTonal: Boolean(runNowBtn?.classList.contains('md-btn--tonal')),
-    runNowIsFilled: Boolean(runNowBtn?.classList.contains('md-btn--filled')),
-    settingsIsOutlined: Boolean(settingsBtn?.classList.contains('md-btn--outlined')),
-    rangeSegBtns,
-    privacySegBtns,
-    diffRevertIsDanger: Boolean(diffRevertBtn?.classList.contains('md-btn--danger')),
-    diffRestoreIsTonal: Boolean(diffRestoreBtn?.classList.contains('md-btn--tonal')),
-    memFeedbackIsDanger: Boolean(memFeedbackBtn?.classList.contains('md-btn--danger')),
-    epSkipIsDanger: Boolean(epSkipBtn?.classList.contains('md-btn--danger')),
-    filledOpen,
-    quickFormExists,
-    dreamDrawerExists,
-    memEditDrawerExists,
-    evDrawerExists,
+    xssTriggered: w.__xssTriggered,
+    dateTxt,
+    greetingTxt,
+    hasVerboseSub,
+    schedPillTxt,
+    drawerInitiallyClosed,
+    drawerOpened,
+    runNowIsTonal,
+    runNowIsFilled,
+    drawerClosedAgain,
+    filledLabels,
+    omniPlaceholder,
+    cmdkOpened,
+    omniClearedAfterPost,
+    omniPostTargetType: omniPost?.body?.target_type || '',
+    omniPostBody: omniPost?.body?.body || '',
+    bentoCardCount,
+    recallHero,
+    recallDelta,
+    recallSub,
+    dotColCount: dotCols.length,
+    lastDotLabel: dotLabels[dotLabels.length - 1] || '',
+    activeCrestDots,
+    echoBefore,
+    echoAfter,
+    copiedEchoCount: w.__copied.length,
+    flywheelBefore,
+    flywheelPromoteTonal,
+    flywheelAfterDismiss,
+    secTitle,
+    rowCount,
+    rowExpanded,
+    forgetIsDanger,
+    annotateNote: annotatePost?.body?.annotation || '',
+    revertCalled: Boolean(revertPost),
+    tabAfterJump,
   }));
   process.exit(0);
-}, 280);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
 """
     out = _run_jsdom_script(tmp_path, "today", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
-    assert out["filledClosed"] == ["+ 记一条"], f"Expected single Filled button '+ 记一条', got {out['filledClosed']}"
+    assert out["xssTriggered"] is False
+    assert out["greetingTxt"] in {"早上好", "下午好", "晚上好"}
+    assert out["hasVerboseSub"] is False
+    assert not re.search(r"\b20\d{2}\b", out["dateTxt"]), f"Date banner should omit year: {out['dateTxt']}"
+    assert "23:30 自动整理" in out["schedPillTxt"]
+    assert out["drawerInitiallyClosed"] is True
+    assert out["drawerOpened"] is True
     assert out["runNowIsTonal"] is True and out["runNowIsFilled"] is False
-    assert out["settingsIsOutlined"] is True
-    assert out["rangeSegBtns"] == ["今天", "近 7 天", "全部"]
-    assert out["privacySegBtns"] == ["全部", "Agent 可用", "仅本机"]
-    assert out["diffRevertIsDanger"] is True
-    assert out["diffRestoreIsTonal"] is True
-    assert out["memFeedbackIsDanger"] is True
-    assert out["epSkipIsDanger"] is True
-    assert out["filledOpen"] == ["保存"], f"Expected single Filled button '保存' while compose open, got {out['filledOpen']}"
-    assert out["quickFormExists"] is True
-    assert out["dreamDrawerExists"] is True
-    assert out["memEditDrawerExists"] is True
-    assert out["evDrawerExists"] is True
+    assert out["drawerClosedAgain"] is True
+    assert out["filledLabels"] == ["记住"], f"Expected sole Filled button ['记住'], got {out['filledLabels']}"
+    assert out["omniPlaceholder"] == "记一条给 AI，或搜一下…"
+    assert out["cmdkOpened"] is True
+    assert out["omniClearedAfterPost"] is True
+    assert out["omniPostTargetType"] == "fact"
+    assert out["omniPostBody"] == "汇报进展时先写结果，再列下一步"
+    assert out["bentoCardCount"] == 3
+    assert out["recallHero"] == "461"
+    assert out["recallDelta"] == "本周 16 条"
+    assert out["recallSub"] == "27 条生效记忆"
+    assert out["dotColCount"] == 7 and out["lastDotLabel"] == "今"
+    assert out["activeCrestDots"] == 1
+    assert "先给结论" in out["echoBefore"]
+    assert "单层表面" in out["echoAfter"] and out["echoAfter"] != out["echoBefore"]
+    assert out["copiedEchoCount"] == 1
+    assert "发现新默契" in out["flywheelBefore"] and "优先用表格对比多个方案" in out["flywheelBefore"]
+    assert out["flywheelPromoteTonal"] is True
+    assert out["flywheelAfterDismiss"] is False
+    assert out["secTitle"] == "最近记住"
+    assert 1 <= out["rowCount"] <= 3
+    assert out["rowExpanded"] is True
+    assert out["forgetIsDanger"] is True
+    assert out["annotateNote"] == "已确认，长期生效"
+    assert out["revertCalled"] is True
+    assert out["tabAfterJump"] == "memory"
 
 
 def test_rec146_vault_single_layer_m3_buttons_and_delegated_flows_jsdom(tmp_path: Path) -> None:

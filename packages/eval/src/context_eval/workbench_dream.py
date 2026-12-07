@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
+import math
 import platform
+import sqlite3
 import threading
 from pathlib import Path
 from typing import Any
@@ -107,11 +110,419 @@ def _try_sync_launchagent(data_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]
         return None
 
 
+_WEEKDAY_LABELS_ZH: tuple[str, ...] = ("一", "二", "三", "四", "五", "六", "日")
+
+
+def _local_day_bounds_ms(day: datetime.date, tz: datetime.tzinfo | None) -> tuple[int, int]:
+    start_dt = datetime.datetime(day.year, day.month, day.day, tzinfo=tz)
+    next_day = day + datetime.timedelta(days=1)
+    end_dt = datetime.datetime(next_day.year, next_day.month, next_day.day, tzinfo=tz)
+    return int(start_dt.timestamp() * 1000), int(end_dt.timestamp() * 1000)
+
+
+def _empty_today_pulse(now_dt: datetime.datetime | None = None) -> dict[str, Any]:
+    now_local = (now_dt or datetime.datetime.now().astimezone()).astimezone()
+    today = now_local.date()
+    days: list[dict[str, Any]] = []
+    for offset in range(6, -1, -1):
+        d = today - datetime.timedelta(days=offset)
+        is_today = offset == 0
+        days.append(
+            {
+                "day_key": d.isoformat(),
+                "label": "今" if is_today else _WEEKDAY_LABELS_ZH[d.weekday()],
+                "count": 0,
+                "level": 0,
+                "is_today": is_today,
+            }
+        )
+    return {
+        "recall": {
+            "total_recalls": 0,
+            "used_this_week": 0,
+            "used_this_week_memories": 0,
+            "new_this_week_memories": 0,
+            "active_memories": 0,
+            "memories_count": 0,
+            "decisions_count": 0,
+            "top_memory": None,
+        },
+        "rhythm": {
+            "streak_days": 0,
+            "days": days,
+            "links_total": 0,
+            "active_sources_count": 0,
+        },
+        "echoes": [],
+        "recent_memories": [],
+    }
+
+
+def compute_today_pulse(
+    conn: sqlite3.Connection,
+    *,
+    now_dt: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Compute Plan B v2 Homepage pulse payload on a single read-only SQLite connection (zero N+1)."""
+    now_local = (now_dt or datetime.datetime.now().astimezone()).astimezone()
+    now_ts_ms = int(now_local.timestamp() * 1000)
+    week_ago_ms = now_ts_ms - 7 * 86_400_000
+    today = now_local.date()
+    tz = now_local.tzinfo
+
+    tables = {
+        str(r[0])
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+
+    # ---------------- 1. Recall, Echoes & Recent Memories ----------------
+    total_recalls = 0
+    used_this_week = 0
+    new_this_week = 0
+    memories_count = 0
+    decisions_count = 0
+    top_memory: dict[str, Any] | None = None
+    echo_rows: list[sqlite3.Row] = []
+    recent_rows: list[sqlite3.Row] = []
+
+    if "memories" in tables:
+        m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+        where_parts: list[str] = []
+        where_params: list[Any] = []
+        if "deleted" in m_cols:
+            where_parts.append("deleted = 0")
+        if "decayed" in m_cols:
+            where_parts.append("COALESCE(decayed, 0) = 0")
+        if "expires_at" in m_cols:
+            where_parts.append("(expires_at IS NULL OR expires_at > ?)")
+            where_params.append(now_ts_ms)
+        where_sql = " AND ".join(where_parts) if where_parts else "1=1"
+
+        # Use CAST(0 AS INTEGER) (never bare literal 0) so SQLite ORDER BY never treats it as a column ordinal.
+        usage_expr = "COALESCE(usage_count, 0)" if "usage_count" in m_cols else "CAST(0 AS INTEGER)"
+        last_used_expr = "last_used_at" if "last_used_at" in m_cols else "NULL"
+        created_expr = "COALESCE(created_at, 0)" if "created_at" in m_cols else "CAST(0 AS INTEGER)"
+        updated_expr = "COALESCE(updated_at, 0)" if "updated_at" in m_cols else "CAST(0 AS INTEGER)"
+        project_expr = "project" if "project" in m_cols else "NULL"
+        kind_expr = "COALESCE(kind, 'fact')" if "kind" in m_cols else "'fact'"
+        title_expr = "COALESCE(title, '')" if "title" in m_cols else "''"
+        body_expr = "COALESCE(body, '')" if "body" in m_cols else "''"
+
+        agg_row = conn.execute(
+            f"""SELECT COUNT(*) AS cnt,
+                       COALESCE(SUM({usage_expr}), 0) AS total_recalls,
+                       COALESCE(SUM(CASE WHEN {last_used_expr} IS NOT NULL AND {last_used_expr} >= ? THEN 1 ELSE 0 END), 0) AS used_week,
+                       COALESCE(SUM(CASE WHEN {created_expr} >= ? THEN 1 ELSE 0 END), 0) AS new_week
+                FROM memories
+                WHERE {where_sql}""",
+            [week_ago_ms, week_ago_ms, *where_params],
+        ).fetchone()
+        if agg_row is not None:
+            memories_count = int(agg_row["cnt"] or 0)
+            total_recalls = int(agg_row["total_recalls"] or 0)
+            used_this_week = int(agg_row["used_week"] or 0)
+            new_this_week = int(agg_row["new_week"] or 0)
+
+        top_row = conn.execute(
+            f"""SELECT id,
+                       {title_expr} AS title,
+                       {kind_expr} AS kind,
+                       {usage_expr} AS usage_count,
+                       {last_used_expr} AS last_used_at
+                FROM memories
+                WHERE {where_sql}
+                ORDER BY (CASE WHEN {usage_expr} > 0 THEN 0 ELSE 1 END) ASC,
+                         {usage_expr} DESC,
+                         COALESCE({last_used_expr}, 0) DESC,
+                         {updated_expr} DESC,
+                         {created_expr} DESC,
+                         id ASC
+                LIMIT 1""",
+            where_params,
+        ).fetchone()
+        if top_row is not None:
+            top_memory = {
+                "id": str(top_row["id"]),
+                "title": str(top_row["title"] or ""),
+                "kind": str(top_row["kind"] or "fact"),
+                "usage_count": int(top_row["usage_count"] or 0),
+                "last_used_at": int(top_row["last_used_at"]) if top_row["last_used_at"] is not None else None,
+            }
+
+        echo_rows = conn.execute(
+            f"""SELECT id,
+                       {title_expr} AS title,
+                       {body_expr} AS body,
+                       {kind_expr} AS kind,
+                       {usage_expr} AS usage_count,
+                       {last_used_expr} AS last_used_at,
+                       {created_expr} AS created_at,
+                       {project_expr} AS project
+                FROM memories
+                WHERE {where_sql}
+                  AND (TRIM({title_expr}) != '' OR TRIM({body_expr}) != '')
+                ORDER BY (CASE WHEN {usage_expr} > 0 THEN 0 ELSE 1 END) ASC,
+                         COALESCE({last_used_expr}, 0) DESC,
+                         {usage_expr} DESC,
+                         {updated_expr} DESC,
+                         {created_expr} DESC,
+                         id ASC
+                LIMIT 8""",
+            where_params,
+        ).fetchall()
+
+        recent_rows = conn.execute(
+            f"""SELECT id,
+                       {title_expr} AS title,
+                       {body_expr} AS body,
+                       {kind_expr} AS kind,
+                       {usage_expr} AS usage_count,
+                       {last_used_expr} AS last_used_at,
+                       {created_expr} AS created_at,
+                       {updated_expr} AS updated_at,
+                       {project_expr} AS project
+                FROM memories
+                WHERE {where_sql}
+                ORDER BY {created_expr} DESC, {updated_expr} DESC, id DESC
+                LIMIT 5""",
+            where_params,
+        ).fetchall()
+
+    if "decisions" in tables:
+        d_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
+        if "status" in d_cols:
+            decisions_count = int(
+                conn.execute("SELECT COUNT(*) FROM decisions WHERE status = 'active'").fetchone()[0] or 0
+            )
+        else:
+            decisions_count = int(conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] or 0)
+
+    ev_counts: dict[str, int] = {}
+    mem_ids = sorted({str(r["id"]) for r in [*echo_rows, *recent_rows]})
+    if mem_ids and "memory_evidence" in tables:
+        ph = ",".join("?" for _ in mem_ids)
+        for er in conn.execute(
+            f"SELECT memory_id, COUNT(*) AS cnt FROM memory_evidence WHERE memory_id IN ({ph}) GROUP BY memory_id",
+            mem_ids,
+        ).fetchall():
+            ev_counts[str(er["memory_id"])] = int(er["cnt"] or 0)
+
+    echoes = [
+        {
+            "id": str(r["id"]),
+            "title": str(r["title"] or ""),
+            "body": str(r["body"] or ""),
+            "kind": str(r["kind"] or "fact"),
+            "usage_count": int(r["usage_count"] or 0),
+            "last_used_at": int(r["last_used_at"]) if r["last_used_at"] is not None else None,
+            "created_at": int(r["created_at"] or 0),
+            "project": str(r["project"]) if r["project"] is not None else None,
+            "evidence_count": ev_counts.get(str(r["id"]), 0),
+        }
+        for r in echo_rows
+    ]
+
+    recent_memories = [
+        {
+            "id": str(r["id"]),
+            "title": str(r["title"] or ""),
+            "body": str(r["body"] or ""),
+            "kind": str(r["kind"] or "fact"),
+            "usage_count": int(r["usage_count"] or 0),
+            "last_used_at": int(r["last_used_at"]) if r["last_used_at"] is not None else None,
+            "created_at": int(r["created_at"] or 0),
+            "updated_at": int(r["updated_at"] or 0),
+            "project": str(r["project"]) if r["project"] is not None else None,
+            "evidence_count": ev_counts.get(str(r["id"]), 0),
+        }
+        for r in recent_rows
+    ]
+
+    # ---------------- 2. 7-Day Rhythm, Streak, Links & Active Sources ----------------
+    day_specs: list[tuple[datetime.date, int, int, bool]] = []
+    for offset in range(6, -1, -1):
+        d = today - datetime.timedelta(days=offset)
+        ds, de = _local_day_bounds_ms(d, tz)
+        day_specs.append((d, ds, de, offset == 0))
+
+    raw_counts = [0] * 7
+    streak_days = 0
+    active_sources_count = 0
+
+    if "raw_events" in tables:
+        r_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(raw_events)").fetchall()}
+        if "t_start" in r_cols:
+            del_cond = "deleted = 0 AND " if "deleted" in r_cols else ""
+            for idx, (_, ds, de, _) in enumerate(day_specs):
+                row = conn.execute(
+                    f"SELECT COUNT(*) FROM raw_events WHERE {del_cond}t_start >= ? AND t_start < ?",
+                    (ds, de),
+                ).fetchone()
+                raw_counts[idx] = int(row[0] or 0) if row is not None else 0
+
+            if "source" in r_cols:
+                win7_start_ms = day_specs[0][1]
+                win7_end_ms = day_specs[-1][2]
+                src_row = conn.execute(
+                    f"""SELECT COUNT(DISTINCT source)
+                        FROM raw_events
+                        WHERE {del_cond}t_start >= ? AND t_start < ?
+                          AND source IS NOT NULL AND TRIM(source) != ''""",
+                    (win7_start_ms, win7_end_ms),
+                ).fetchone()
+                active_sources_count = int(src_row[0] or 0) if src_row is not None else 0
+
+            # Compute consecutive local calendar days up through today (with yesterday grace if today == 0)
+            streak_broken = False
+            for back in range(7):
+                cnt = raw_counts[6 - back]
+                if cnt > 0:
+                    streak_days += 1
+                elif back == 0:
+                    continue
+                else:
+                    streak_broken = True
+                    break
+
+            if not streak_broken:
+                for back in range(7, 366):
+                    d = today - datetime.timedelta(days=back)
+                    ds, de = _local_day_bounds_ms(d, tz)
+                    hit = conn.execute(
+                        f"SELECT 1 FROM raw_events WHERE {del_cond}t_start >= ? AND t_start < ? LIMIT 1",
+                        (ds, de),
+                    ).fetchone()
+                    if hit is not None:
+                        streak_days += 1
+                    else:
+                        break
+
+    max_day_cnt = max(raw_counts) if raw_counts else 0
+    days: list[dict[str, Any]] = []
+    for (d, _, _, is_today), cnt in zip(day_specs, raw_counts, strict=True):
+        level = 0 if (cnt <= 0 or max_day_cnt <= 0) else max(1, min(5, math.ceil((cnt / max_day_cnt) * 5)))
+        days.append(
+            {
+                "day_key": d.isoformat(),
+                "label": "今" if is_today else _WEEKDAY_LABELS_ZH[d.weekday()],
+                "count": cnt,
+                "level": level,
+                "is_today": is_today,
+            }
+        )
+
+    links_total = 0
+    if "links" in tables:
+        link_row = conn.execute("SELECT COUNT(*) FROM links").fetchone()
+        links_total = int(link_row[0] or 0) if link_row is not None else 0
+
+    return {
+        "recall": {
+            "total_recalls": total_recalls,
+            "used_this_week": used_this_week,
+            "used_this_week_memories": used_this_week,
+            "new_this_week_memories": new_this_week,
+            "active_memories": memories_count + decisions_count,
+            "memories_count": memories_count,
+            "decisions_count": decisions_count,
+            "top_memory": top_memory,
+        },
+        "rhythm": {
+            "streak_days": streak_days,
+            "days": days,
+            "links_total": links_total,
+            "active_sources_count": active_sources_count,
+        },
+        "echoes": echoes,
+        "recent_memories": recent_memories,
+    }
+
+
 def build_dream_router(store: HubStore) -> APIRouter:
-    """Expose `/api/v1/dream/*` control & telemetry endpoints cleanly decoupled from legacy routes."""
+    """Expose `/api/v1/dream/*` and `/api/v1/today/pulse` endpoints cleanly decoupled from legacy routes."""
     router = APIRouter()
     run_lock = threading.Lock()
     state: dict[str, Any] = {"running": False, "last_result": None}
+    pulse_ro: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "conn": None,
+        "inode": None,
+        "cache_key": None,
+        "cache_data": None,
+    }
+
+    def _close_pulse_ro_locked() -> None:
+        old = pulse_ro["conn"]
+        pulse_ro["conn"] = None
+        pulse_ro["inode"] = None
+        pulse_ro["cache_key"] = None
+        pulse_ro["cache_data"] = None
+        if old is not None:
+            with contextlib.suppress(Exception):
+                old.close()
+
+    @router.get("/api/v1/today/pulse")
+    def get_today_pulse() -> dict[str, Any]:
+        if getattr(store, "in_memory", False):
+            with store._tx(False) as conn:
+                return compute_today_pulse(conn)
+
+        db_path = store.data_dir / "hub.sqlite3"
+        now_local = datetime.datetime.now().astimezone()
+        with pulse_ro["lock"]:
+            try:
+                st = db_path.stat()
+            except OSError:
+                _close_pulse_ro_locked()
+                return _empty_today_pulse(now_local)
+
+            inode = (int(st.st_dev), int(st.st_ino))
+            for attempt in range(2):
+                try:
+                    if pulse_ro["conn"] is None or pulse_ro["inode"] != inode:
+                        _close_pulse_ro_locked()
+                        conn = sqlite3.connect(
+                            f"file:{db_path}?mode=ro",
+                            uri=True,
+                            check_same_thread=False,
+                            timeout=1.0,
+                        )
+                        conn.row_factory = sqlite3.Row
+                        conn.execute("PRAGMA query_only = ON")
+                        conn.execute("PRAGMA temp_store = MEMORY")
+                        conn.execute("PRAGMA cache_size = -16000")
+                        pulse_ro["conn"] = conn
+                        pulse_ro["inode"] = inode
+
+                    conn = pulse_ro["conn"]
+                    dv_row = conn.execute("PRAGMA data_version").fetchone()
+                    dv = int(dv_row[0]) if dv_row is not None else 0
+                    day_key = now_local.date().isoformat()
+                    cache_key = (inode, dv, day_key, now_local.hour)
+                    if pulse_ro["cache_key"] == cache_key and pulse_ro["cache_data"] is not None:
+                        return pulse_ro["cache_data"]
+
+                    in_tx = False
+                    dv_snap = dv
+                    try:
+                        conn.execute("BEGIN")
+                        in_tx = True
+                        dv_snap_row = conn.execute("PRAGMA data_version").fetchone()
+                        if dv_snap_row is not None:
+                            dv_snap = int(dv_snap_row[0])
+                        data = compute_today_pulse(conn, now_dt=now_local)
+                    finally:
+                        if in_tx:
+                            with contextlib.suppress(sqlite3.Error):
+                                conn.execute("COMMIT")
+                    pulse_ro["cache_key"] = (inode, dv_snap, day_key, now_local.hour)
+                    pulse_ro["cache_data"] = data
+                    return data
+                except sqlite3.Error:
+                    _close_pulse_ro_locked()
+                    if attempt == 1:
+                        return _empty_today_pulse(now_local)
+            return _empty_today_pulse(now_local)
 
     @router.get("/api/v1/dream/config")
     def get_dream_config() -> dict[str, Any]:
