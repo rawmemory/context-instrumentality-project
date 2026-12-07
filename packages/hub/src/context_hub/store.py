@@ -8,7 +8,7 @@ import json
 import re
 import sqlite3
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +103,7 @@ CREATE INDEX IF NOT EXISTS idx_raw_project_active_priv_time ON raw_events(projec
 CREATE INDEX IF NOT EXISTS idx_raw_episode_time ON raw_events(episode_id, t_start ASC);
 CREATE INDEX IF NOT EXISTS idx_raw_privacy_time ON raw_events(privacy_tier, deleted, t_start DESC);
 CREATE INDEX IF NOT EXISTS idx_raw_device_interval ON raw_events(device_id, source, t_start, t_end);
+CREATE INDEX IF NOT EXISTS idx_raw_source_session ON raw_events(source, json_extract(event_json, '$.context.session_id'), t_end DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS raw_fts USING fts5(
     raw_id UNINDEXED,
@@ -509,6 +510,8 @@ class HubStore:
         self.in_memory = in_memory
         self.read_only = read_only
         self._mem_conn: sqlite3.Connection | None = None
+        self._batch_conn: sqlite3.Connection | None = None
+        self._batch_privacy_rules: list[dict[str, Any]] | None = None
         self._mem_cols_cache: set[str] | None = None
         self._has_raw_chunks_fts_cache: bool | None = None
         self._migration_dropped_indexes: list[str] = []
@@ -543,9 +546,56 @@ class HubStore:
                 self._seed_default_privacy_rules(conn)
 
     def close(self) -> None:
+        if self._batch_conn is not None and self._batch_conn is not self._mem_conn:
+            with suppress(Exception):
+                self._batch_conn.close()
+            self._batch_conn = None
+            self._batch_privacy_rules = None
         if self._mem_conn is not None:
             self._mem_conn.close()
             self._mem_conn = None
+
+    @contextmanager
+    def batch_write(self):
+        """Reuse a single SQLite connection & transaction across high-volume batch writes."""
+        if self.read_only:
+            raise HubStoreError("HubStore is open in read-only mode", status=403)
+        if self._batch_conn is not None:
+            yield self
+            return
+        if self._mem_conn is not None:
+            conn = self._mem_conn
+            conn.execute("BEGIN IMMEDIATE")
+            self._batch_conn = conn
+            self._batch_privacy_rules = None
+            try:
+                yield self
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                self._batch_conn = None
+                self._batch_privacy_rules = None
+            return
+        conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN IMMEDIATE")
+        self._batch_conn = conn
+        self._batch_privacy_rules = None
+        try:
+            yield self
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            self._batch_conn = None
+            self._batch_privacy_rules = None
+            conn.close()
 
     @staticmethod
     def _migrate_schema(conn: sqlite3.Connection) -> list[str]:
@@ -600,10 +650,17 @@ class HubStore:
             "CREATE INDEX IF NOT EXISTS idx_decisions_superseded "
             "ON decisions(superseded_by) WHERE superseded_by IS NOT NULL"
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_source_session "
+            "ON raw_events(source, json_extract(event_json, '$.context.session_id'), t_end DESC)"
+        )
         return dropped_redundant
 
     @contextmanager
     def _tx(self, write: bool = False):
+        if self._batch_conn is not None:
+            yield self._batch_conn
+            return
         if self._mem_conn is not None:
             conn = self._mem_conn
             try:
@@ -785,12 +842,17 @@ class HubStore:
             if project and f"project:{project}" not in anchors:
                 anchors.append(f"project:{project}")
 
-            rules = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM privacy_rules ORDER BY priority ASC, id ASC"
-                ).fetchall()
-            ]
+            if self._batch_conn is not None and self._batch_privacy_rules is not None:
+                rules = self._batch_privacy_rules
+            else:
+                rules = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM privacy_rules ORDER BY priority ASC, id ASC"
+                    ).fetchall()
+                ]
+                if self._batch_conn is not None:
+                    self._batch_privacy_rules = rules
             tier, pii_tags = resolve_privacy_tier(event, rules)
             event["privacy"] = {"tier": tier, "pii_tags": pii_tags}
 
@@ -3205,6 +3267,7 @@ class HubStore:
         *,
         allow_local_only: bool = False,
         enforce_trust_gate: bool = True,
+        sync_md: bool = True,
     ) -> dict[str, Any]:
         model = batch if isinstance(batch, CurationBatchIn) else CurationBatchIn.model_validate(batch)
         now = now_ms()
@@ -3411,15 +3474,16 @@ class HubStore:
 
         # Sync L2 Markdown artifacts outside the SQLite write lock
         written_md: list[str] = []
-        for ep_id in touched_episodes:
-            p = self.sync_markdown_for_episode(ep_id)
-            if p:
-                written_md.append(p)
-        for proj in touched_projects:
-            written_md.append(self.sync_markdown_for_project(proj))
-        for d_str in touched_dates:
-            written_md.append(self.sync_markdown_for_day(d_str))
-        written_md.extend(self.sync_markdown_memory_layer())
+        if sync_md:
+            for ep_id in touched_episodes:
+                p = self.sync_markdown_for_episode(ep_id)
+                if p:
+                    written_md.append(p)
+            for proj in touched_projects:
+                written_md.append(self.sync_markdown_for_project(proj))
+            for d_str in touched_dates:
+                written_md.append(self.sync_markdown_for_day(d_str))
+            written_md.extend(self.sync_markdown_memory_layer())
 
         return {
             "run_id": run_id,
@@ -3718,6 +3782,7 @@ class HubStore:
         *,
         author: str = "owner",
         allow_local_only: bool = True,
+        sync_md: bool = True,
     ) -> dict[str, Any]:
         model = mem_in if isinstance(mem_in, MemoryCurationIn) else MemoryCurationIn.model_validate(mem_in)
         now = now_ms()
@@ -3732,9 +3797,10 @@ class HubStore:
             )
             row = conn.execute("SELECT * FROM memories WHERE id=?", (mem_id,)).fetchone()
             result = self._memory_dict(conn, row)
-        if result.get("project"):
-            self.sync_markdown_for_project(result["project"])
-        self.sync_markdown_memory_layer()
+        if sync_md:
+            if result.get("project"):
+                self.sync_markdown_for_project(result["project"])
+            self.sync_markdown_memory_layer()
         return result
 
     def correct_decision(
@@ -4889,6 +4955,11 @@ class HubStore:
         from .markdown_sync import _slug as _md_slug
 
         projects = self.list_projects(agent=False)
+        profile_slugs = {
+            str(pp.get("project") or "").strip()
+            for pp in self.list_project_profiles()
+            if str(pp.get("project") or "").strip()
+        }
         user_profile = self.get_user_profile()
         now = now_ms()
         with self._tx(False) as conn:
@@ -4917,6 +4988,22 @@ class HubStore:
             pending_curation = conn.execute(
                 "SELECT COUNT(*) FROM episodes WHERE status='pending_curation'"
             ).fetchone()[0]
+        mem_counts_by_proj = Counter(
+            str(m.get("project") or "").strip()
+            for m in memories
+            if str(m.get("project") or "").strip()
+        )
+        projects.sort(
+            key=lambda p: (
+                1 if str(p.get("project") or "") in profile_slugs else 0,
+                1 if int(p.get("active_decisions") or 0) > 0 else 0,
+                1 if mem_counts_by_proj.get(str(p.get("project") or ""), 0) > 0 else 0,
+                1 if int(p.get("episode_count") or 0) >= 5 else 0,
+                int(p.get("episode_count") or 0),
+                int(p.get("event_count") or 0),
+            ),
+            reverse=True,
+        )
         written = self.markdown.write_memory_views(memories)
         seen_proj_slugs: set[str] = set()
         for p in projects[:20]:

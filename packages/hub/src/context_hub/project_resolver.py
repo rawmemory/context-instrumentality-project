@@ -60,6 +60,27 @@ _GENERIC_DIRS = {
     "growth",
     "node_modules",
     "application",
+    "app",
+    "root",
+    "testbed",
+    "solution",
+    "output",
+    "outputs",
+    "out",
+    "input",
+    "inputs",
+    "img",
+    "images",
+    "assets",
+    "artifacts",
+    "tests",
+    "test",
+    "scripts",
+    "docs",
+    "config",
+    "configs",
+    "temp",
+    "cache",
     "post",
     "posts",
     "reviews",
@@ -263,15 +284,17 @@ def project_from_path(raw_path: str | None) -> str | None:
         part = parts[idx]
         if idx == 1 and parts[0].lower() in ("users", "home"):
             continue
-        # Skip filenames with extensions when a parent folder exists (except meaningful stems)
+        # Skip filenames with extensions when a parent folder exists (except meaningful document stems)
         if "." in part and len(parts) > 1 and not part.startswith("."):
+            suffix = Path(part).suffix.lower()
             stem = Path(part).stem
             # Keep meaningful project-like document stems only if parent is generic (e.g. Growth/fatesense-seo-playbook.md)
-            parent_slug = normalize_project_slug(parts[idx - 1]) if idx > 0 else None
-            if parent_slug is None:
-                stem_slug = normalize_project_slug(stem)
-                if stem_slug:
-                    return stem_slug
+            if suffix in {".md", ".markdown", ".pdf", ".doc", ".docx", ".txt"} and len(stem) >= 6:
+                parent_slug = normalize_project_slug(parts[idx - 1]) if idx > 0 else None
+                if parent_slug is None:
+                    stem_slug = normalize_project_slug(stem)
+                    if stem_slug:
+                        return stem_slug
             continue
         if part.strip().lower() == home_name and idx > 1 and parts[idx - 1].lower() == "obsidian":
             return "obsidian"

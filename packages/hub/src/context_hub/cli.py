@@ -21,11 +21,13 @@ from .atomic_io import atomic_write_json, atomic_write_text
 from .curation_rules import build_curator_prompt, build_dream_prompt
 from .diagnostics_log import package_version
 from .dream_runner import (
+    clone_hub_for_shadow_dream,
     compute_next_scheduled_run_ms,
     detect_dream_runners,
     load_dream_config,
     prepare_daily_dream_brief,
     run_daily_dream,
+    run_historical_dream_backfill,
     save_dream_config,
 )
 from .markdown_sync import MEMORY_INDEX_MAX_LINES
@@ -288,8 +290,31 @@ def main(argv: list[str] | None = None) -> int:
     dream_run.add_argument("--force", action="store_true", help="Bypass schedule/empty gates")
     dream_run.add_argument("--dry-run", action="store_true", help="Prepare brief & show selected runner without invoking model")
     dream_run.add_argument("--date", default=None, help="Target local calendar date YYYY-MM-DD")
-    dream_run.add_argument("--runner", default=None, help="Override runner: auto|claude|codex|gemini|agy|openai_compat|manual")
+    dream_run.add_argument("--runner", default=None, help="Override runner: auto|claude|codex|gemini|agy|openai_compat|vertex_ai|manual")
     dream_run.add_argument("--trigger", default="manual", choices=("manual", "scheduled", "mcp_agent"))
+
+    dream_bf = dream_sub.add_parser(
+        "backfill",
+        help="Run FrontierMemory v3 Chronological Map-Reduce AutoDream across full historical episodes",
+    )
+    dream_bf.add_argument("--mode", default="rebuild", choices=("rebuild", "incremental"))
+    dream_bf.add_argument("--no-preserve-manual", action="store_true", help="Also replace manual_edited memories during rebuild")
+    dream_bf.add_argument("--since", default=None, help="Optional inclusive start date YYYY-MM-DD")
+    dream_bf.add_argument("--until", default=None, help="Optional inclusive end date YYYY-MM-DD")
+    dream_bf.add_argument("--runner", default=None, help="Runner: vertex_ai|openai_compat|agy|claude|codex|gemini")
+    dream_bf.add_argument("--vertex-project", default=None, help="Optional GCP project ID for vertex_ai runner")
+    dream_bf.add_argument("--vertex-location", default=None, help="Optional Vertex AI location (default: global)")
+    dream_bf.add_argument("--vertex-model", default=None, help="Optional Vertex AI model (default: gemini-3.8-flash)")
+    dream_bf.add_argument("--concurrency", type=int, default=6, help="Parallel shards for vertex_ai / openai_compat")
+    dream_bf.add_argument("--shard-episodes", type=int, default=32, help="Max episodes per chronological Map shard")
+    dream_bf.add_argument("--shard-chars", type=int, default=46000, help="Max character budget per Map shard")
+    dream_bf.add_argument("--shadow-clone", type=Path, default=None, help="Clone live DB via SQLite Online Backup into this directory and run there safely")
+    dream_bf.add_argument("--resume", default=None, help="Resume an interrupted backfill run_key using saved shard checkpoints")
+    dream_bf.add_argument("--max-shards", type=int, default=None, help="Optional cap on number of shards (for smoke runs)")
+    dream_bf.add_argument("--no-reconcile-projects", action="store_true", help="Skip ProjectResolver normalization pre-pass")
+    dream_bf.add_argument("--no-triage-noise", action="store_true", help="Skip deterministic ambient noise triage pre-pass")
+    dream_bf.add_argument("--allow-local-only", action="store_true", help="Include local_only records (NOT recommended for external runners)")
+    dream_bf.add_argument("--dry-run", action="store_true", help="Preview shard plan without calling any model or mutating DB")
 
     dream_hist = dream_sub.add_parser("history", help="Show recent AutoDream run ledger")
     dream_hist.add_argument("--limit", type=int, default=15)
@@ -303,6 +328,9 @@ def main(argv: list[str] | None = None) -> int:
     dream_cfg.add_argument("--openai-base-url", default=None)
     dream_cfg.add_argument("--openai-model", default=None)
     dream_cfg.add_argument("--openai-api-key-env", default=None)
+    dream_cfg.add_argument("--vertex-project", default=None)
+    dream_cfg.add_argument("--vertex-location", default=None)
+    dream_cfg.add_argument("--vertex-model", default=None)
 
     open_cmd = sub.add_parser("open", help="Open Context Workbench in your default browser")
     open_cmd.add_argument("--port", type=int, default=8765)
@@ -619,6 +647,15 @@ def main(argv: list[str] | None = None) -> int:
                 oai_patch["api_key_env"] = args.openai_api_key_env
             if oai_patch:
                 patch["openai_compat"] = oai_patch
+            vtx_patch: dict[str, object] = {}
+            if args.vertex_project is not None:
+                vtx_patch["project"] = args.vertex_project
+            if args.vertex_location is not None:
+                vtx_patch["location"] = args.vertex_location
+            if args.vertex_model is not None:
+                vtx_patch["model"] = args.vertex_model
+            if vtx_patch:
+                patch["vertex_ai"] = vtx_patch
             cfg = save_dream_config(args.data_dir, patch) if patch else load_dream_config(args.data_dir)
             print(
                 json.dumps(
@@ -671,6 +708,40 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0 if res.get("ok") else 1
+            if action == "backfill":
+                target_store = store
+                clone_info: dict[str, Any] | None = None
+                if args.shadow_clone is not None:
+                    clone_info = clone_hub_for_shadow_dream(args.data_dir, args.shadow_clone)
+                    target_store = HubStore(args.shadow_clone)
+                try:
+                    res = run_historical_dream_backfill(
+                        target_store,
+                        mode=args.mode,
+                        preserve_manual=not bool(args.no_preserve_manual),
+                        since_date=args.since,
+                        until_date=args.until,
+                        runner_override=args.runner,
+                        vertex_project=args.vertex_project,
+                        vertex_location=args.vertex_location,
+                        vertex_model=args.vertex_model,
+                        shard_max_episodes=args.shard_episodes,
+                        shard_max_chars=args.shard_chars,
+                        concurrency=args.concurrency,
+                        auto_triage_noise=not bool(args.no_triage_noise),
+                        reconcile_projects=not bool(args.no_reconcile_projects),
+                        allow_local_only=bool(args.allow_local_only),
+                        dry_run=bool(args.dry_run),
+                        resume_run_key=args.resume,
+                        max_shards=args.max_shards,
+                    )
+                    if clone_info is not None:
+                        res["shadow_clone"] = clone_info
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    return 0 if res.get("ok") else 1
+                finally:
+                    if target_store is not store:
+                        target_store.close()
         finally:
             store.close()
         return 0
