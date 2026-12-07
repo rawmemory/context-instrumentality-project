@@ -47,7 +47,7 @@
 直接把下面这段话粘贴给 **Claude Code、Cursor、Codex、Antigravity 或 Windsurf**，Agent 会自动完成下载、引擎检查、首次安全增量同步并接入 7 工具 Compact MCP：
 
 ```text
-请帮我下载、安装并初始化 Raw Memory：先读取 https://rawmemory.app/agent-install.md（如无法联网读取，则按 macOS Apple Silicon 运行 `curl -fsSL https://rawmemory.app/install | bash`，或克隆 https://github.com/rawmemory/context-instrumentality-project 用 `uv sync` 安装），完成本地引擎检查、首次安全增量同步（如 AI 对话记录），并把 Raw Memory 的 7 工具 Compact MCP 自动接入你当前所在的 Agent，最后告诉我工作台地址和接下来还需我手动开启的可选权限。
+请帮我下载、安装并初始化 Raw Memory：先读取 https://rawmemory.app/agent-install.md（如无法联网读取，则按 macOS Apple Silicon 运行 `curl -fsSL https://rawmemory.app/install | bash`，或克隆 https://github.com/rawmemory/context-instrumentality-project 用 `uv sync` 安装），完成本地引擎检查、首次安全同步并自动接入当前 Agent 的 7 工具 Compact MCP，然后用两三个简单问题引导我生成首批记忆、配置后续每日维护方式，并告诉我工作台地址。
 ```
 
 > 审查完整的非破坏性执行步骤：**[`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)** · **[`rawmemory.app/agent-install.md`](https://rawmemory.app/agent-install.md)**

@@ -54,7 +54,7 @@ Most AI memory tools upload your life into an opaque cloud vector database and f
 Copy and paste this single paragraph into **Claude Code, Cursor, Codex, Antigravity, or Windsurf** — your agent downloads Raw Memory, verifies the local engine, runs a safe initial sync, and auto-connects the 7-tool Compact MCP:
 
 ```text
-Please download, install, and initialize Raw Memory for me: follow https://rawmemory.app/agent-install.md (or if web fetch is unavailable, run `curl -fsSL https://rawmemory.app/install | bash` on Apple Silicon macOS, or clone https://github.com/rawmemory/context-instrumentality-project and run `uv sync`), verify the local engine, run a safe initial incremental sync (starting with local AI chat history), auto-connect Raw Memory's 7-tool Compact MCP to your current agent client, and summarize the local Workbench URL plus any optional macOS permissions left for me.
+Please download, install, and initialize Raw Memory for me: follow https://rawmemory.app/agent-install.md (or if web fetch is unavailable, run `curl -fsSL https://rawmemory.app/install | bash` on Apple Silicon macOS, or clone https://github.com/rawmemory/context-instrumentality-project and run `uv sync`), verify the local engine, run a safe initial sync, auto-connect Raw Memory's 7-tool Compact MCP to your current agent, and then guide me with 2–3 quick questions to generate my first memories, set up ongoing maintenance, and open the local Workbench.
 ```
 
 > Inspect the exact non-destructive step-by-step runbook: **[`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)** · **[`rawmemory.app/agent-install.md`](https://rawmemory.app/agent-install.md)**
