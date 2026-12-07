@@ -225,6 +225,29 @@ const xssKindSvg = MG.buildSvgMarkup(xssKindLayout, {});
 if (xssKindSvg.includes('onclick="alert(1)"')) {
   throw new Error('Unescaped node_kind leaked into class attribute');
 }
+
+// 6. Readable minimum zoom floor & clean framing (REC-194)
+const egoFit = MG.computeFitTransform(lEgo, 540, 480, { selectedId: 'mem_1' });
+if (egoFit.k < 0.80 || egoFit.k > 1.05) {
+  throw new Error('Expected compact ego zoom floor >= 0.80, got ' + egoFit.k);
+}
+const bigNodes = [];
+const bigEdges = [];
+for (let i = 0; i < 30; i++) {
+  bigNodes.push({ id: `ep_${i}`, node_kind: 'episode', column: 0, label: `Episode ${i}`, degree: 1 });
+  bigNodes.push({ id: `ev_${i}`, node_kind: 'raw', column: 1, label: `Raw ${i}`, degree: 2 });
+  bigNodes.push({ id: `mem_${i}`, node_kind: 'memory', column: 2, label: `Memory ${i}`, degree: 1 });
+  bigEdges.push({ id: `be1_${i}`, src: `ev_${i}`, dst: `ep_${i}`, edge_kind: 'in_episode' });
+  bigEdges.push({ id: `be2_${i}`, src: `mem_${i}`, dst: `ev_${i}`, edge_kind: 'grounded_by' });
+}
+const lBigFlow = MG.computeLayout({ mode: 'flow', nodes: bigNodes, edges: bigEdges });
+const bigFit = MG.computeFitTransform(lBigFlow, 520, 520);
+if (bigFit.k < 0.72) {
+  throw new Error('Expected flow zoom floor >= 0.72 (never unreadable 35%-42%), got ' + bigFit.k);
+}
+if (bigFit.y !== 18) {
+  throw new Error('Expected tall flow layout to anchor cleanly near top (y=18), got ' + bigFit.y);
+}
 """
 
     res = subprocess.run([node_bin, "-e", script, graph_js_path], capture_output=True, text=True, timeout=15.0)
@@ -572,29 +595,54 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   const doc = dom.window.document;
   const tabEl = doc.getElementById('tab-memory');
 
-  // 1. Open memory tab and switch to Graph View
+  // 1. Open memory tab (dec_1 auto-selected in Tree) and switch to Graph View -> MUST default to focused Ego on dec_1!
   dom.window.eval('switchTab("memory");');
   await tick(120);
 
+  const initialSelId = dom.window.eval('STATE.memSelectedId');
   const graphTabBtn = tabEl.querySelector('[data-ma-action="set-view-mode"][data-value="graph"]');
   if (!graphTabBtn) throw new Error('Missing enabled 溯源图 tab button');
   graphTabBtn.click();
   await tick(120);
 
+  if (!graphFetches.some((u) => u.includes('mode=ego') && u.includes('focus_id=' + encodeURIComponent(initialSelId)) && u.includes('include_entities=false') && u.includes('include_l1_links=false'))) {
+    throw new Error('Expected default graph open to auto-focus active Tree item (' + initialSelId + ') in ego mode: ' + JSON.stringify(graphFetches));
+  }
+  if (dom.window.eval('STATE.maGraphMode') !== 'ego' || dom.window.eval('STATE.maGraphFocusId') !== initialSelId) {
+    throw new Error('Expected STATE to default to ego focused on ' + initialSelId);
+  }
+  if (tabEl.querySelector('.mg-banner') || tabEl.querySelector('.mg-hint-txt')) {
+    throw new Error('Verbose .mg-banner or .mg-hint-txt must not be rendered');
+  }
+  if (!tabEl.querySelector('.mg-mode-seg [data-ma-action="graph-focus-ego"].on')) {
+    throw new Error('Expected 聚焦 segmented button active on initial graph load');
+  }
+  if (!tabEl.querySelector('.ma-center-tag')) {
+    throw new Error('Expected subtle 当前中心 indicator in right pane when selected item is already graph center');
+  }
+
+  // 2. Explicitly switch to 全局 (flow) mode -> mounts all 6 flow nodes, zero verbose banners
+  const flowBtn = tabEl.querySelector('[data-ma-action="graph-flow"]');
+  if (!flowBtn) throw new Error('Missing 全局 segmented button in graph toolbar');
+  flowBtn.click();
+  await tick(120);
+
   if (!graphFetches.some((u) => u.includes('mode=flow') && u.includes('include_entities=false') && u.includes('include_l1_links=false'))) {
-    throw new Error('Expected initial flow graph fetch with semantic edges OFF by default: ' + JSON.stringify(graphFetches));
+    throw new Error('Expected flow graph fetch after clicking 全局: ' + JSON.stringify(graphFetches));
   }
   const svg = tabEl.querySelector('svg.mg-svg');
   if (!svg) throw new Error('Inline SVG graph did not mount');
-  if (svg.querySelectorAll('.mg-node').length !== 6) throw new Error('Expected 6 SVG nodes');
-  if (!tabEl.innerHTML.includes('已聚焦核心')) throw new Error('Missing truncated graph banner');
+  if (svg.querySelectorAll('.mg-node').length !== 6) throw new Error('Expected 6 SVG nodes in flow mode');
+  if (tabEl.querySelector('.mg-banner') || tabEl.innerHTML.includes('已聚焦核心')) {
+    throw new Error('Truncated verbose banner must be removed in REC-194');
+  }
   if (!svg.innerHTML.includes('共享×2')) throw new Error('Missing shared hub badge on ev_hub');
 
   // XSS check
   if (dom.window.__graphXss !== undefined) throw new Error('Graph XSS executed!');
   if (tabEl.querySelectorAll('img[onerror]').length > 0) throw new Error('Injected img[onerror] inside #tab-memory');
 
-  // 2. Hover path dimming
+  // 3. Hover path dimming
   const mem1Node = svg.querySelector('.mg-node[data-node-id="mem_1"]');
   mem1Node.dispatchEvent(new dom.window.MouseEvent('mouseover', { bubbles: true }));
   const isoNode = svg.querySelector('.mg-node[data-node-id="mem_iso"]');
@@ -605,7 +653,7 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   mem1Node.dispatchEvent(new dom.window.MouseEvent('mouseout', { bubbles: true }));
   if (isoNode.classList.contains('is-dimmed')) throw new Error('Mouseout did not clear dimming');
 
-  // 3. Single-click episode & raw SVG nodes -> right drawer syncs
+  // 4. Single-click episode & raw SVG nodes -> right drawer syncs
   svg.querySelector('.mg-node[data-node-id="ep_1"]').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
   await tick(50);
   if (!tabEl.querySelector('.ma-detail-col').innerHTML.includes('该情景衍生的记忆与决策')) {
@@ -617,37 +665,41 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
     throw new Error('Reverse provenance drawer did not sync on raw SVG node click');
   }
 
-  // 4. Double-click SVG node -> Ego-Graph + breadcrumb + hash #memory/focus/mem_1
+  // 5. Double-click SVG node -> Ego-Graph + breadcrumb + hash #memory/focus/mem_1
   tabEl.querySelector('svg.mg-svg .mg-node[data-node-id="mem_1"]').dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true }));
   await tick(100);
-  if (!graphFetches.some((u) => u.includes('mode=ego') && u.includes('focus_id=mem_1'))) {
-    throw new Error('Expected ego graph fetch for mem_1');
-  }
   if (dom.window.location.hash !== '#memory/focus/mem_1') {
     throw new Error('Expected hash #memory/focus/mem_1, got ' + dom.window.location.hash);
   }
   if (!tabEl.querySelector('[data-ma-action="graph-flow"]')) {
-    throw new Error('Missing 回到全局流 breadcrumb button in ego mode');
+    throw new Error('Missing 全局 button in ego mode');
   }
 
-  // Pivot to dec_1 -> verify breadcrumb ← 返回 works
+  // Pivot to dec_1 -> verify compact ← 返回 pill appears and returns to mem_1
   tabEl.querySelector('svg.mg-svg .mg-node[data-node-id="dec_1"]').dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true }));
   await tick(100);
   if (dom.window.location.hash !== '#memory/focus/dec_1') {
     throw new Error('Expected hash #memory/focus/dec_1, got ' + dom.window.location.hash);
   }
   const backBtn = tabEl.querySelector('[data-ma-action="graph-back"]');
-  if (!backBtn) throw new Error('Missing ← 返回 breadcrumb button after pivoting');
+  if (!backBtn) throw new Error('Missing ← 返回 pill after pivoting to secondary node');
   backBtn.click();
   await tick(100);
   if (dom.window.location.hash !== '#memory/focus/mem_1') {
     throw new Error('Breadcrumb back did not return to mem_1: ' + dom.window.location.hash);
   }
 
-  // 5. Opt-in semantic toggles & zoom controls
-  tabEl.querySelector('[data-ma-action="toggle-graph-entities"]').click();
+  // 6. Opt-in semantic toggles inside compact 连线 ▾ popover & zoom controls
+  const edgePopBtn = tabEl.querySelector('[data-ma-action="toggle-graph-edge-pop"]');
+  if (!edgePopBtn) throw new Error('Missing compact 连线 ▾ popover button');
+  edgePopBtn.click();
+  const entToggle = tabEl.querySelector('.mg-edge-pop [data-ma-action="toggle-graph-entities"]');
+  if (!entToggle) throw new Error('Missing 共享实体 toggle inside 连线 popover');
+  entToggle.click();
   await tick(80);
-  tabEl.querySelector('[data-ma-action="toggle-graph-l1"]').click();
+  const l1Toggle = tabEl.querySelector('.mg-edge-pop [data-ma-action="toggle-graph-l1"]');
+  if (!l1Toggle) throw new Error('Missing 原文锚点 toggle inside 连线 popover');
+  l1Toggle.click();
   await tick(80);
   if (!graphFetches.some((u) => u.includes('include_entities=true') && u.includes('include_l1_links=true'))) {
     throw new Error('Semantic toggles did not pass include_entities=true & include_l1_links=true');
@@ -661,19 +713,29 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   if (vpBefore === vpAfter) throw new Error('Zoom-in button did not update SVG viewport transform');
   tabEl.querySelector('[data-ma-action="graph-fit"]').click();
 
-  // 6. Switch back to Tree and test selecting dec_1 -> detail header 关系图 Ego-Graph pivot
+  // 7. Switch back to Tree, select dec_1, and switch directly to 溯源图 -> MUST follow dec_1 into ego mode!
   tabEl.querySelector('[data-ma-action="set-view-mode"][data-value="tree"]').click();
   await tick(60);
   const decLeaf = tabEl.querySelector('.ma-leaf[data-id="dec_1"]');
   if (!decLeaf) throw new Error('Missing dec_1 leaf in Tree');
   decLeaf.click();
   await tick(60);
-  const detailGraphBtn = tabEl.querySelector('.ma-detail-actions [data-ma-action="open-graph-ego"][data-id="dec_1"]');
-  if (!detailGraphBtn) throw new Error('Missing 关系图 pivot button in detail header for dec_1');
+  tabEl.querySelector('[data-ma-action="set-view-mode"][data-value="graph"]').click();
+  await tick(100);
+  if (dom.window.eval('STATE.maGraphMode') !== 'ego' || dom.window.eval('STATE.maGraphFocusId') !== 'dec_1') {
+    throw new Error('Switching to 溯源图 from Tree did not follow newly selected dec_1 into ego mode');
+  }
+  // Also verify Tree detail header 关系图 pivot button still works on mem_1
+  tabEl.querySelector('[data-ma-action="set-view-mode"][data-value="tree"]').click();
+  await tick(60);
+  tabEl.querySelector('.ma-leaf[data-id="mem_1"]').click();
+  await tick(60);
+  const detailGraphBtn = tabEl.querySelector('.ma-detail-actions [data-ma-action="open-graph-ego"][data-id="mem_1"]');
+  if (!detailGraphBtn) throw new Error('Missing 关系图 pivot button in detail header for mem_1');
   detailGraphBtn.click();
   await tick(100);
-  if (dom.window.eval('STATE.maViewMode') !== 'graph' || dom.window.eval('STATE.maGraphFocusId') !== 'dec_1') {
-    throw new Error('Detail header 关系图 button did not open Ego-Graph on dec_1');
+  if (dom.window.eval('STATE.maViewMode') !== 'graph' || dom.window.eval('STATE.maGraphFocusId') !== 'mem_1') {
+    throw new Error('Detail header 关系图 button did not open Ego-Graph on mem_1');
   }
 
   // 7. Hash deep-link #memory/focus/mem_1 from another tab

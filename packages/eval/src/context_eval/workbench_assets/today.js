@@ -988,9 +988,6 @@ function renderDreamStatusSlot() {
   } else if (host) {
     bindDreamStatusEvents(host);
   }
-  if (typeof renderHomeFlywheelSlot === "function") {
-    renderHomeFlywheelSlot();
-  }
 }
 
 function formatCalendarDayHeading(dayKey, todayKey) {
@@ -1300,7 +1297,6 @@ const TODAY_PULSE_STATE = {
   editingRowKey: "",
   editDraft: "",
   busyRowKey: "",
-  dismissedCandidates: {},
 };
 
 const _HOME_KIND_LABELS = {
@@ -1610,36 +1606,6 @@ function renderHomeBentoSlot() {
   host.innerHTML = renderHomeBentoHtml();
 }
 
-function renderHomeFlywheelHtml() {
-  const lc = DREAM_CTRL_STATE.lifecycle;
-  const cands = Array.isArray(lc && lc.procedural_candidates) ? lc.procedural_candidates : [];
-  const cand = cands.find((c) => {
-    const id = String((c && (c.memory_id || c.id)) || "");
-    return id && !TODAY_PULSE_STATE.dismissedCandidates[id];
-  });
-  if (!cand) return "";
-  const candId = String(cand.memory_id || cand.id || "");
-  const isBusy = DREAM_CTRL_STATE.lifecycleBusyId === candId;
-  return `
-    <div class="hb-flywheel" data-cand-id="${esc(candId)}">
-      <div class="hb-flywheel-left">
-        <span class="hb-spark" aria-hidden="true">✦</span>
-        <span class="hb-flywheel-text">发现新默契 · <strong class="hb-flywheel-rule">「${esc(cand.title || "未命名记忆")}」</strong></span>
-      </div>
-      <div class="hb-flywheel-acts">
-        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-home-action="promote-cand" data-mem-id="${esc(candId)}" ${isBusy ? "disabled" : ""}>${isBusy ? "处理中…" : "设为常驻"}</button>
-        <button type="button" class="hb-icon-x" data-home-action="dismiss-cand" data-mem-id="${esc(candId)}" title="暂不提醒" aria-label="暂不提醒">×</button>
-      </div>
-    </div>
-  `;
-}
-
-function renderHomeFlywheelSlot() {
-  const host = document.getElementById("hb-flywheel-host");
-  if (!host) return;
-  host.innerHTML = renderHomeFlywheelHtml();
-}
-
 function renderHomeLearnedHtml() {
   const rows = _collectHomeRecentRows();
   const bodyHtml = rows.length
@@ -1921,8 +1887,6 @@ function renderToday() {
 
       <div id="hb-bento-host">${renderHomeBentoHtml()}</div>
 
-      <div id="hb-flywheel-host">${renderHomeFlywheelHtml()}</div>
-
       <div id="hb-learned-host">${renderHomeLearnedHtml()}</div>
     </div>
   `;
@@ -2023,15 +1987,6 @@ function _bindTodayActions(host) {
           } else if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
             navigator.clipboard.writeText(txt).then(() => showToast("已复制")).catch(() => {});
           }
-        }
-      } else if (hAct === "promote-cand") {
-        const mid = homeBtn.dataset.memId || "";
-        if (mid) promoteDreamLifecycleMemory(mid, true);
-      } else if (hAct === "dismiss-cand") {
-        const mid = homeBtn.dataset.memId || "";
-        if (mid) {
-          TODAY_PULSE_STATE.dismissedCandidates[mid] = true;
-          renderHomeFlywheelSlot();
         }
       } else if (hAct === "toggle-row") {
         const rk = homeBtn.dataset.rowKey || "";

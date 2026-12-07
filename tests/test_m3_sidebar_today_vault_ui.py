@@ -472,9 +472,10 @@ async function run() {
   const schedPillTxt = tab.querySelector('.hb-sched-pill')?.textContent?.trim() || '';
   const drawerInitiallyClosed = !tab.querySelector('.dc-drawer');
 
-  // Click schedule pill -> opens .dc-drawer; run-now button inside is tonal (not filled)
+  // Click schedule pill -> opens .dc-drawer; run-now button inside is tonal (not filled); lifecycle drawer lives inside
   tab.querySelector('.hb-sched-pill')?.click();
   const drawerOpened = Boolean(tab.querySelector('.dc-drawer'));
+  const drawerHasLifecycleToggle = Boolean(tab.querySelector('.dc-drawer .dc-lc-toggle'));
   const runNowBtn = tab.querySelector('[data-dc-action="run-now"]');
   const runNowIsTonal = Boolean(runNowBtn?.classList.contains('md-btn--tonal'));
   const runNowIsFilled = Boolean(runNowBtn?.classList.contains('md-btn--filled'));
@@ -511,11 +512,12 @@ async function run() {
   tab.querySelector('[data-home-action="copy-echo"]')?.click();
   await new Promise((r) => setTimeout(r, 40));
 
-  // 4. Quiet Flywheel Nudge + dismiss
-  const flywheelBefore = tab.querySelector('.hb-flywheel')?.textContent?.trim() || '';
-  const flywheelPromoteTonal = Boolean(tab.querySelector('[data-home-action="promote-cand"]')?.classList.contains('md-btn--tonal'));
-  tab.querySelector('[data-home-action="dismiss-cand"]')?.click();
-  const flywheelAfterDismiss = Boolean(tab.querySelector('.hb-flywheel'));
+  // 4. REC-194: Extra middle flywheel/nudge bar must NOT be rendered on default Homepage
+  const hasMiddleNudgeBar = Boolean(
+    tab.querySelector('.hb-flywheel')
+    || tab.querySelector('.hb-nudge')
+    || tab.textContent.includes('发现新默契'),
+  );
 
   // 5. Bottom '最近记住' list: single-layer in-place expand, annotate, forget
   const secTitle = tab.querySelector('.hb-sec-title')?.textContent?.trim() || '';
@@ -553,6 +555,7 @@ async function run() {
     schedPillTxt,
     drawerInitiallyClosed,
     drawerOpened,
+    drawerHasLifecycleToggle,
     runNowIsTonal,
     runNowIsFilled,
     drawerClosedAgain,
@@ -572,9 +575,7 @@ async function run() {
     echoBefore,
     echoAfter,
     copiedEchoCount: w.__copied.length,
-    flywheelBefore,
-    flywheelPromoteTonal,
-    flywheelAfterDismiss,
+    hasMiddleNudgeBar,
     secTitle,
     rowCount,
     rowExpanded,
@@ -596,6 +597,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert "23:30 自动整理" in out["schedPillTxt"]
     assert out["drawerInitiallyClosed"] is True
     assert out["drawerOpened"] is True
+    assert out["drawerHasLifecycleToggle"] is True
     assert out["runNowIsTonal"] is True and out["runNowIsFilled"] is False
     assert out["drawerClosedAgain"] is True
     assert out["filledLabels"] == ["记住"], f"Expected sole Filled button ['记住'], got {out['filledLabels']}"
@@ -613,9 +615,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert "先给结论" in out["echoBefore"]
     assert "单层表面" in out["echoAfter"] and out["echoAfter"] != out["echoBefore"]
     assert out["copiedEchoCount"] == 1
-    assert "发现新默契" in out["flywheelBefore"] and "优先用表格对比多个方案" in out["flywheelBefore"]
-    assert out["flywheelPromoteTonal"] is True
-    assert out["flywheelAfterDismiss"] is False
+    assert out["hasMiddleNudgeBar"] is False, "Default Homepage must not render extra middle nudge/flywheel bar"
     assert out["secTitle"] == "最近记住"
     assert 1 <= out["rowCount"] <= 3
     assert out["rowExpanded"] is True

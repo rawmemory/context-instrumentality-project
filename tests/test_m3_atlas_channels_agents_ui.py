@@ -262,11 +262,15 @@ async function run() {
   const filledCompose = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
   tab.querySelector('[data-ma-action="close-compose"]')?.click();
 
-  // Switch to Graph view -> SVG canvas + .md-chip toggles + .md-btn--outlined zoom controls
+  // Switch to Graph view -> single-row 44px toolbar with 聚焦/全局 seg, 连线 ▾ popover, & .md-btn--outlined zoom controls
   tab.querySelector('[data-ma-action="set-view-mode"][data-value="graph"]')?.click();
   await new Promise((r) => setTimeout(r, 120));
   const hasGraphSvg = Boolean(tab.querySelector('#maGraphCanvas svg.mg-svg'));
-  const graphChipCount = tab.querySelectorAll('.mg-toolbar .md-chip').length;
+  const graphModeSegCount = tab.querySelectorAll('.mg-toolbar .mg-mode-seg .md-seg-btn').length;
+  const hasGraphBanner = Boolean(tab.querySelector('.mg-banner') || tab.querySelector('.mg-hint-txt'));
+  tab.querySelector('[data-ma-action="toggle-graph-edge-pop"]')?.click();
+  const graphEdgeOptCount = tab.querySelectorAll('.mg-edge-pop .mg-edge-opt').length;
+  tab.querySelector('[data-ma-action="toggle-graph-edge-pop"]')?.click();
   const graphZoomOutlined = tab.querySelectorAll('.mg-zoom-group .md-btn--outlined').length;
 
   console.log(JSON.stringify({
@@ -286,7 +290,9 @@ async function run() {
     hasFlatSharedRows,
     filledCompose,
     hasGraphSvg,
-    graphChipCount,
+    graphModeSegCount,
+    hasGraphBanner,
+    graphEdgeOptCount,
     graphZoomOutlined,
   }));
   process.exit(0);
@@ -309,7 +315,9 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["hasFlatSharedRows"] is True
     assert out["filledCompose"] == ["保存并生效"]
     assert out["hasGraphSvg"] is True
-    assert out["graphChipCount"] == 2
+    assert out["graphModeSegCount"] == 2
+    assert out["hasGraphBanner"] is False
+    assert out["graphEdgeOptCount"] == 2
     assert out["graphZoomOutlined"] == 3
 
 

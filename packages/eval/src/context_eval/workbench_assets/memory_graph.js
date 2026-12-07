@@ -20,12 +20,12 @@
   };
 
   const COMPACT_EGO_DIMS = {
-    episode: { w: 156, h: 50 },
-    source: { w: 156, h: 50 },
-    raw: { w: 162, h: 52 },
-    memory: { w: 172, h: 54 },
-    decision: { w: 172, h: 54 },
-    default: { w: 164, h: 52 },
+    episode: { w: 162, h: 54 },
+    source: { w: 162, h: 54 },
+    raw: { w: 168, h: 56 },
+    memory: { w: 178, h: 58 },
+    decision: { w: 178, h: 58 },
+    default: { w: 170, h: 56 },
   };
 
   const COL_GAP = 108;
@@ -36,12 +36,12 @@
   const ARC_MARGIN = 96;
 
   const COMPACT_EGO_MAX_NODES = 18;
-  const COMPACT_EGO_COL_GAP = 38;
-  const COMPACT_EGO_ROW_GAP = 12;
+  const COMPACT_EGO_COL_GAP = 36;
+  const COMPACT_EGO_ROW_GAP = 14;
   const COMPACT_EGO_PAD_X = 14;
-  const COMPACT_EGO_PAD_TOP = 44;
-  const COMPACT_EGO_PAD_BOTTOM = 30;
-  const COMPACT_EGO_ARC_MARGIN = 32;
+  const COMPACT_EGO_PAD_TOP = 46;
+  const COMPACT_EGO_PAD_BOTTOM = 32;
+  const COMPACT_EGO_ARC_MARGIN = 34;
 
   function _esc(s) {
     return String(s ?? "").replace(/[&<>"']/g, (c) => ({
@@ -644,21 +644,50 @@
   }
 
   /**
-   * Compute crisp viewport-fit transform (exposed for deterministic unit tests).
+   * Compute crisp viewport-fit transform with readable minimum zoom floor (exposed for deterministic unit tests).
    */
-  function computeFitTransform(layout, vw, vh) {
+  function computeFitTransform(layout, vw, vh, opts) {
     const cw = Math.max(240, Number(vw || 820));
     const ch = Math.max(200, Number(vh || 520));
     const isCompact = Boolean(layout && layout.isCompactEgo);
     const margin = isCompact ? 16 : 24;
-    const sx = (cw - margin) / Math.max(1, Number((layout && layout.width) || 1));
-    const sy = (ch - margin) / Math.max(1, Number((layout && layout.height) || 1));
+    const lw = Math.max(1, Number((layout && layout.width) || 1));
+    const lh = Math.max(1, Number((layout && layout.height) || 1));
+    const sx = (cw - margin) / lw;
+    const sy = (ch - margin) / lh;
     const rawFit = Math.min(sx, sy);
-    const minK = isCompact ? 0.58 : 0.42;
+    const minK = isCompact ? 0.80 : 0.72;
     const maxK = 1.05;
     const k = Math.max(minK, Math.min(maxK, rawFit));
-    const x = Math.round((cw - ((layout && layout.width) || 0) * k) / 2);
-    const y = Math.round(Math.max(isCompact ? 8 : 12, (ch - ((layout && layout.height) || 0) * k) / 2));
+
+    const scaledW = lw * k;
+    const scaledH = lh * k;
+    const nodeMap = layout && layout.nodeMap instanceof Map ? layout.nodeMap : null;
+    const selId = opts && opts.selectedId ? String(opts.selectedId) : "";
+    const focusId = layout && layout.focus_id ? String(layout.focus_id) : "";
+    const anchorNode = nodeMap
+      ? (nodeMap.get(focusId) || nodeMap.get(selId) || null)
+      : null;
+
+    let x;
+    if (scaledW <= cw) {
+      x = Math.round((cw - scaledW) / 2);
+    } else if (anchorNode) {
+      const targetX = Math.round(cw / 2 - anchorNode.cx * k);
+      x = Math.max(Math.round(cw - scaledW - 14), Math.min(14, targetX));
+    } else {
+      x = 14;
+    }
+
+    let y;
+    if (scaledH <= ch) {
+      y = Math.round(Math.max(isCompact ? 8 : 12, (ch - scaledH) / 2));
+    } else if (anchorNode && layout && layout.mode === "flow") {
+      const targetY = Math.round(ch / 2 - anchorNode.cy * k);
+      y = Math.max(Math.round(ch - scaledH - 18), Math.min(18, targetY));
+    } else {
+      y = 18;
+    }
     return { x, y, k };
   }
 
@@ -683,7 +712,7 @@
         : { width: vw, height: vh };
       const cw = box.width > 120 ? box.width : vw;
       const ch = box.height > 120 ? box.height : vh;
-      return computeFitTransform(layout, cw, ch);
+      return computeFitTransform(layout, cw, ch, { selectedId: cb.selectedId || layout.focus_id || "" });
     };
 
     const initTf = cb.initialTransform && typeof cb.initialTransform === "object"

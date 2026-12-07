@@ -38,8 +38,10 @@ function _maStateInit() {
   if (!Array.isArray(STATE.maHistory)) STATE.maHistory = [];
   if (!STATE.maComposeType) STATE.maComposeType = "preference";
   if (!STATE.maViewMode) STATE.maViewMode = "tree";
-  if (!STATE.maGraphMode) STATE.maGraphMode = "flow";
+  if (!STATE.maGraphMode) STATE.maGraphMode = "ego";
   if (STATE.maGraphFocusId === undefined) STATE.maGraphFocusId = null;
+  if (typeof STATE.maGraphPinnedGlobal !== "boolean") STATE.maGraphPinnedGlobal = false;
+  if (typeof STATE.maGraphEdgePopOpen !== "boolean") STATE.maGraphEdgePopOpen = false;
   if (!Array.isArray(STATE.maGraphBreadcrumbs)) STATE.maGraphBreadcrumbs = [];
   if (typeof STATE.maGraphEntities !== "boolean") STATE.maGraphEntities = false;
   if (typeof STATE.maGraphL1Links !== "boolean") STATE.maGraphL1Links = false;
@@ -271,14 +273,92 @@ function _maSyncFocusHash() {
   } catch (_) {}
 }
 
+function _maResolveActiveFocusTarget() {
+  if (STATE.maReverseRawId) {
+    const rid = String(STATE.maReverseRawId);
+    const cached = STATE.maProvenanceCache[_maProvCacheKey("raw", rid)];
+    const title = (cached && cached.target && cached.target.title) || rid;
+    return { id: rid, kind: "raw", label: String(title) };
+  }
+  if (STATE.maSelectedEpisodeNode && STATE.maSelectedEpisodeNode.id) {
+    const ep = STATE.maSelectedEpisodeNode;
+    const isSynthetic = ep.node_kind === "source" || Boolean(ep.meta && ep.meta.synthetic);
+    if (!isSynthetic) {
+      return { id: String(ep.id), kind: String(ep.node_kind || "episode"), label: String(ep.label || ep.id) };
+    }
+  }
+  const allItems = _maAllItemsFromAtlas(STATE.memAtlas);
+  const visible = _maFilterItems(allItems);
+  const selected = _maResolveSelectedItem(allItems, visible);
+  if (selected && selected.id) {
+    return { id: String(selected.id), kind: String(selected.artifact_type || "memory"), label: String(selected.title || selected.id) };
+  }
+  if (STATE.memSelectedId) {
+    const sid = String(STATE.memSelectedId);
+    const hit = allItems.find((x) => x.id === sid);
+    if (hit) {
+      return { id: hit.id, kind: String(hit.artifact_type || "memory"), label: String(hit.title || hit.id) };
+    }
+    return { id: sid, kind: _maInferKindFromId(sid), label: sid };
+  }
+  const first = visible[0] || allItems[0] || null;
+  if (first && first.id) {
+    return { id: String(first.id), kind: String(first.artifact_type || "memory"), label: String(first.title || first.id) };
+  }
+  return null;
+}
+
+function _maApplyPreferredGraphFocus(opts) {
+  _maStateInit();
+  if (STATE.maGraphPinnedGlobal === true) {
+    STATE.maGraphMode = "flow";
+    STATE.maGraphFocusId = null;
+    return false;
+  }
+  const target = _maResolveActiveFocusTarget();
+  if (!target || !target.id) {
+    STATE.maGraphMode = "flow";
+    STATE.maGraphFocusId = null;
+    STATE.maGraphBreadcrumbs = [];
+    return false;
+  }
+  const changed = STATE.maGraphMode !== "ego" || String(STATE.maGraphFocusId || "") !== String(target.id);
+  STATE.maGraphMode = "ego";
+  STATE.maGraphFocusId = String(target.id);
+  const preserveCrumbs = Boolean(opts && opts.preserveBreadcrumbs);
+  if (!preserveCrumbs || !STATE.maGraphBreadcrumbs.length || STATE.maGraphBreadcrumbs[STATE.maGraphBreadcrumbs.length - 1].id !== target.id) {
+    STATE.maGraphBreadcrumbs = [target];
+  }
+  if (changed) {
+    _maGraphSavedTransform = null;
+    _maGraphMountKey = "";
+  }
+  return true;
+}
+
+function _maRenderCenterActionBtn(kind, id, label) {
+  const isAlreadyCenter = Boolean(
+    STATE.maViewMode === "graph"
+    && STATE.maGraphMode === "ego"
+    && STATE.maGraphFocusId
+    && String(STATE.maGraphFocusId) === String(id),
+  );
+  if (isAlreadyCenter) {
+    return `<span class="ma-center-tag" aria-current="true">当前中心</span>`;
+  }
+  return `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="open-graph-ego" data-kind="${esc(kind)}" data-id="${esc(id)}" data-label="${esc(label)}">${STATE.maViewMode === "graph" ? "设为中心" : "关系图"}</button>`;
+}
+
 function _maOpenGraphEgo(focusId, nodeKind, label, opts) {
   _maStateInit();
   if (!focusId) return;
   const kind = nodeKind || _maInferKindFromId(focusId);
   const keepCrumbs = Boolean(opts && opts.fromBreadcrumb);
   STATE.maViewMode = "graph";
+  STATE.maGraphPinnedGlobal = false;
   STATE.maGraphMode = "ego";
   STATE.maGraphFocusId = String(focusId);
+  STATE.maGraphEdgePopOpen = false;
   STATE.maShowCompose = false;
   STATE.maEditingId = null;
 
@@ -479,8 +559,10 @@ function navigateToMemoryFocus(focusId, nodeKind, label) {
 
   _maPendingFocusHashId = null;
   STATE.maViewMode = "graph";
+  STATE.maGraphPinnedGlobal = false;
   STATE.maGraphMode = "ego";
   STATE.maGraphFocusId = fid;
+  STATE.maGraphEdgePopOpen = false;
   STATE.maShowCompose = false;
   STATE.maEditingId = null;
   STATE.maGraphData = null;
@@ -691,8 +773,19 @@ async function loadMemoryLibrary(opts) {
     }
 
     if (STATE.tab === "memory") {
-      renderMemory();
       const skipDupFocus = Boolean(skipFocusId && STATE.maGraphFocusId === skipFocusId);
+      if (STATE.maViewMode === "graph" && !skipDupFocus && !STATE.maGraphPinnedGlobal) {
+        const focusStillVisible = STATE.maGraphFocusId && (
+          STATE.maReverseRawId === STATE.maGraphFocusId
+          || (STATE.maSelectedEpisodeNode && STATE.maSelectedEpisodeNode.id === STATE.maGraphFocusId)
+          || visible.some((x) => x.id === STATE.maGraphFocusId)
+        );
+        if (!focusStillVisible) {
+          _maApplyPreferredGraphFocus();
+          _maSyncFocusHash();
+        }
+      }
+      renderMemory();
       if (STATE.maViewMode === "graph" && !skipDupFocus) {
         loadMemoryGraph({ silent: Boolean(STATE.maGraphData) });
       }
@@ -1277,7 +1370,7 @@ function _maRenderReverseRawDrawer(rawId) {
         <span class="chip ${priv.chipCls}">${esc(priv.label)}</span>
       </div>
       <div class="ma-detail-actions">
-        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="open-graph-ego" data-kind="raw" data-id="${esc(rawId)}" data-label="${esc((target && target.title) || rawId)}">${STATE.maViewMode === "graph" ? "设为中心" : "关系图"}</button>
+        ${_maRenderCenterActionBtn("raw", rawId, (target && target.title) || rawId)}
         ${!STATE.maRedactPreview && rawTruncated && !rawFullTxt ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="load-raw-full" data-raw-id="${esc(rawId)}" ${STATE.maFullTextLoading[rawId] ? "disabled" : ""}>${STATE.maFullTextLoading[rawId] ? "读取中…" : "展开全文"}</button>` : ""}
         ${rawSrc ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="jump-source" data-source="${esc(rawSrc)}" data-event-id="${esc(rawId)}">打开来源 →</button>` : ""}
       </div>
@@ -1539,7 +1632,7 @@ function _maRenderArtifactDrawer(cur) {
         ${cur.status === "superseded" ? `<span class="ma-leaf-kind">已被新版取代</span>` : ""}
       </div>
       <div class="ma-detail-actions">
-        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="open-graph-ego" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" data-label="${esc(cur.title)}">${STATE.maViewMode === "graph" ? "设为中心" : "关系图"}</button>
+        ${_maRenderCenterActionBtn(cur.artifact_type, cur.id, cur.title)}
         <button type="button" class="md-btn ${isEditing ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ma-action="toggle-edit" data-id="${esc(cur.id)}">${isEditing ? "取消编辑" : "编辑"}</button>
         <label class="md-switch-wrap ma-priv-switch-wrap">
           <span class="ma-priv-switch-lbl">${esc(priv.label)}</span>
@@ -1693,7 +1786,7 @@ function _maRenderEpisodeDrawer(epNode) {
         <span class="chip ${priv.chipCls}">${esc(priv.label)}</span>
       </div>
       <div class="ma-detail-actions">
-        ${isSourceCluster ? "" : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="open-graph-ego" data-kind="episode" data-id="${esc(epNode.id)}" data-label="${esc(epNode.label || epNode.id)}">设为中心</button>`}
+        ${isSourceCluster ? "" : _maRenderCenterActionBtn("episode", epNode.id, epNode.label || epNode.id)}
       </div>
     </div>
     <div class="detail-scroll ma-detail-scroll">
@@ -1746,35 +1839,12 @@ function _maRenderGraphPane() {
   const nodes = (gData && Array.isArray(gData.nodes)) ? gData.nodes : [];
   const edges = (gData && Array.isArray(gData.edges)) ? gData.edges : [];
   const crumbs = STATE.maGraphBreadcrumbs || [];
+  const edgePopOpen = Boolean(STATE.maGraphEdgePopOpen);
+  const extraEdgeCount = (STATE.maGraphEntities ? 1 : 0) + (STATE.maGraphL1Links ? 1 : 0);
 
-  const leftToolbar = isEgo
-    ? `
-      <div class="mg-crumbs" aria-label="聚焦路径">
-        ${crumbs.length > 1 ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="graph-back">← 返回</button>` : ""}
-        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="graph-flow">回到全局流</button>
-        <div class="mg-crumb-trail">
-          ${crumbs.map((c, idx) => {
-            const isLast = idx === crumbs.length - 1;
-            const sep = idx > 0 ? `<span class="mg-crumb-sep">›</span>` : "";
-            return `${sep}<button type="button" class="mg-crumb-chip ${isLast ? "on" : ""}" data-ma-action="graph-crumb" data-index="${idx}" title="${esc(c.label)}">${esc(c.label.length > 16 ? c.label.slice(0, 15) + "…" : c.label)}</button>`;
-          }).join("")}
-        </div>
-      </div>
-    `
-    : `
-      <div class="mg-flow-meta">
-        <span class="ma-pill-neutral">${fmtNum(stats.total_nodes || nodes.length)} 节点 · ${fmtNum(stats.total_edges || edges.length)} 连线${stats.shared_raw_hubs ? ` · ${fmtNum(stats.shared_raw_hubs)} 共享原文枢纽` : ""}</span>
-        <span class="mg-hint-txt">悬停追踪链路 · 单击查看溯源 · 双击节点聚焦</span>
-      </div>
-    `;
-
-  const truncatedBanner = (gData && gData.truncated)
-    ? `
-      <div class="mg-banner" role="status">
-        <span>已聚焦核心 <strong>${fmtNum(stats.total_nodes || nodes.length)}</strong> 个节点，可筛选项目/类型或点击任意节点进入单点聚焦。</span>
-      </div>
-    `
-    : "";
+  const nodeCount = Number(stats.total_nodes || nodes.length || 0);
+  const edgeCount = Number(stats.total_edges || edges.length || 0);
+  const statLabel = (nodeCount || edgeCount) ? `${fmtNum(nodeCount)} 节点 · ${fmtNum(edgeCount)} 连线` : "";
 
   let stageHtml = "";
   if (STATE.maGraphLoading && !nodes.length) {
@@ -1784,7 +1854,7 @@ function _maRenderGraphPane() {
       <div class="mg-stage-empty">
         <div class="ma-err-box">${esc(STATE.maGraphError)}</div>
         <div class="ma-empty-acts">
-          ${isEgo ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="graph-flow">回到全局流</button>` : ""}
+          ${isEgo ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="graph-flow">切换全局</button>` : ""}
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="set-view-mode" data-value="tree">返回目录树</button>
         </div>
       </div>
@@ -1809,23 +1879,45 @@ function _maRenderGraphPane() {
   return `
     <div class="ma-graph-col">
       <div class="mg-toolbar">
-        <div class="mg-toolbar-left">${leftToolbar}</div>
+        <div class="mg-toolbar-left">
+          <div class="md-seg mg-mode-seg" role="tablist" aria-label="关系图模式">
+            <button type="button" class="md-seg-btn ${isEgo ? "on" : ""}" role="tab" aria-selected="${isEgo ? "true" : "false"}" data-ma-action="graph-focus-ego">聚焦</button>
+            <button type="button" class="md-seg-btn ${!isEgo ? "on" : ""}" role="tab" aria-selected="${!isEgo ? "true" : "false"}" data-ma-action="graph-flow">全局</button>
+          </div>
+          ${isEgo && crumbs.length > 1 ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact mg-back-btn" data-ma-action="graph-back" title="返回上一个聚焦节点">← 返回</button>` : ""}
+          ${statLabel ? `<span class="mg-stat-txt tnum">${esc(statLabel)}</span>` : ""}
+        </div>
         <div class="mg-toolbar-right">
-          <button type="button" class="md-chip ${STATE.maGraphEntities ? "on" : ""}" data-ma-action="toggle-graph-entities" aria-pressed="${STATE.maGraphEntities ? "true" : "false"}" title="显示共享实体弱关联（默认关闭）">
-            ${STATE.maGraphEntities ? "✓ 共享实体" : "共享实体"}
-          </button>
-          <button type="button" class="md-chip ${STATE.maGraphL1Links ? "on" : ""}" data-ma-action="toggle-graph-l1" aria-pressed="${STATE.maGraphL1Links ? "true" : "false"}" title="显示原文间 L1 锚点/邻近关联（默认关闭）">
-            ${STATE.maGraphL1Links ? "✓ 原文锚点" : "原文锚点"}
-          </button>
+          <div class="pop-wrap mg-edge-pop-wrap">
+            <button
+              type="button"
+              class="md-btn ${extraEdgeCount ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact mg-edge-pop-btn"
+              data-ma-action="toggle-graph-edge-pop"
+              aria-haspopup="menu"
+              aria-expanded="${edgePopOpen ? "true" : "false"}"
+              title="切换扩展关联连线"
+            >连线${extraEdgeCount ? ` (${extraEdgeCount})` : ""} ▾</button>
+            ${edgePopOpen ? `
+              <div class="pop-menu mg-edge-pop" role="menu" aria-label="扩展连线选项">
+                <button type="button" class="pop-item mg-edge-opt ${STATE.maGraphEntities ? "on" : ""}" role="menuitemcheckbox" aria-checked="${STATE.maGraphEntities ? "true" : "false"}" data-ma-action="toggle-graph-entities">
+                  <span>共享实体</span>
+                  <span class="mg-opt-chk">${STATE.maGraphEntities ? "✓" : ""}</span>
+                </button>
+                <button type="button" class="pop-item mg-edge-opt ${STATE.maGraphL1Links ? "on" : ""}" role="menuitemcheckbox" aria-checked="${STATE.maGraphL1Links ? "true" : "false"}" data-ma-action="toggle-graph-l1">
+                  <span>原文锚点</span>
+                  <span class="mg-opt-chk">${STATE.maGraphL1Links ? "✓" : ""}</span>
+                </button>
+              </div>
+            ` : ""}
+          </div>
           <div class="mg-zoom-group" aria-label="画布缩放控制">
             <button type="button" class="md-btn md-btn--outlined md-btn--compact mg-zoom-btn" data-ma-action="graph-zoom-out" title="缩小">−</button>
             <span id="maGraphZoomReadout" class="mg-zoom-pct mono">${STATE.maGraphZoomPct || 100}%</span>
             <button type="button" class="md-btn md-btn--outlined md-btn--compact mg-zoom-btn" data-ma-action="graph-zoom-in" title="放大">+</button>
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact mg-fit-btn" data-ma-action="graph-fit" title="适应画布">适应画布</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact mg-fit-btn" data-ma-action="graph-fit" title="适应画布">适应</button>
           </div>
         </div>
       </div>
-      ${truncatedBanner}
       <div class="mg-stage">${stageHtml}</div>
       <div class="mg-legend" aria-label="连线图例">
         <span class="mg-leg-item"><span class="mg-leg-line is-grounded"></span>原文支撑</span>
@@ -2349,9 +2441,10 @@ function _maBindEvents(host) {
   host.addEventListener("click", (ev) => {
     const btn = ev.target && ev.target.closest ? ev.target.closest("[data-ma-action]") : null;
     if (!btn) {
-      if ((STATE.maFilterPopoverOpen || STATE.maMoreMenuOpen) && !(ev.target && ev.target.closest && ev.target.closest(".pop-wrap"))) {
+      if ((STATE.maFilterPopoverOpen || STATE.maMoreMenuOpen || STATE.maGraphEdgePopOpen) && !(ev.target && ev.target.closest && ev.target.closest(".pop-wrap"))) {
         STATE.maFilterPopoverOpen = false;
         STATE.maMoreMenuOpen = false;
+        STATE.maGraphEdgePopOpen = false;
         renderMemory();
       }
       return;
@@ -2365,10 +2458,17 @@ function _maBindEvents(host) {
     } else if (act === "toggle-filter-popover") {
       STATE.maFilterPopoverOpen = !STATE.maFilterPopoverOpen;
       STATE.maMoreMenuOpen = false;
+      STATE.maGraphEdgePopOpen = false;
       renderMemory();
     } else if (act === "toggle-more-menu") {
       STATE.maMoreMenuOpen = !STATE.maMoreMenuOpen;
       STATE.maFilterPopoverOpen = false;
+      STATE.maGraphEdgePopOpen = false;
+      renderMemory();
+    } else if (act === "toggle-graph-edge-pop") {
+      STATE.maGraphEdgePopOpen = !STATE.maGraphEdgePopOpen;
+      STATE.maFilterPopoverOpen = false;
+      STATE.maMoreMenuOpen = false;
       renderMemory();
     } else if (act === "clear-filter") {
       const fk = btn.dataset.filter || "";
@@ -2409,8 +2509,11 @@ function _maBindEvents(host) {
         STATE.maViewMode = nextMode;
         STATE.maFilterPopoverOpen = false;
         STATE.maMoreMenuOpen = false;
+        STATE.maGraphEdgePopOpen = false;
         if (nextMode === "tree") {
           STATE.maSelectedEpisodeNode = null;
+        } else {
+          _maApplyPreferredGraphFocus();
         }
         _maSyncFocusHash();
         renderMemory();
@@ -2422,13 +2525,30 @@ function _maBindEvents(host) {
       ev.stopPropagation();
       STATE.maFilterPopoverOpen = false;
       STATE.maMoreMenuOpen = false;
+      STATE.maGraphEdgePopOpen = false;
       _maOpenGraphEgo(btn.dataset.id || "", btn.dataset.kind || "", btn.dataset.label || "");
+    } else if (act === "graph-focus-ego") {
+      STATE.maViewMode = "graph";
+      STATE.maGraphPinnedGlobal = false;
+      STATE.maGraphEdgePopOpen = false;
+      const focused = _maApplyPreferredGraphFocus();
+      _maSyncFocusHash();
+      renderMemory();
+      if (focused) {
+        loadMemoryGraph();
+      } else if (typeof showToast === "function") {
+        showToast("暂无可聚焦的记忆节点");
+      }
     } else if (act === "graph-flow") {
       STATE.maViewMode = "graph";
+      STATE.maGraphPinnedGlobal = true;
       STATE.maGraphMode = "flow";
       STATE.maGraphFocusId = null;
       STATE.maGraphBreadcrumbs = [];
+      STATE.maGraphEdgePopOpen = false;
       STATE.maSelectedEpisodeNode = null;
+      _maGraphSavedTransform = null;
+      _maGraphMountKey = "";
       _maSyncFocusHash();
       renderMemory();
       loadMemoryGraph();
@@ -2464,9 +2584,11 @@ function _maBindEvents(host) {
       STATE.maQuery = "";
       STATE.maPrivacy = "all";
       STATE.maRedactPreview = false;
-      STATE.maGraphMode = "flow";
+      STATE.maGraphPinnedGlobal = false;
+      STATE.maGraphMode = "ego";
       STATE.maGraphFocusId = null;
       STATE.maGraphBreadcrumbs = [];
+      STATE.maGraphEdgePopOpen = false;
       STATE.maSelectedEpisodeNode = null;
       _maSyncFocusHash();
       loadMemoryLibrary({ silent: true });
@@ -2529,6 +2651,13 @@ function _maBindEvents(host) {
     } else if (act === "set-kind") {
       STATE.maKind = btn.dataset.value || "all";
       STATE.maGroupVisibleLimits = {};
+      if (STATE.maViewMode === "graph" && !STATE.maGraphPinnedGlobal) {
+        const vis = _maFilterItems(_maAllItemsFromAtlas(STATE.memAtlas));
+        if (!STATE.maGraphFocusId || !vis.some((x) => x.id === STATE.maGraphFocusId)) {
+          _maApplyPreferredGraphFocus();
+          _maSyncFocusHash();
+        }
+      }
       renderMemory();
       if (STATE.maViewMode === "graph") loadMemoryGraph();
     } else if (act === "expand-all") {
@@ -2687,9 +2816,10 @@ function _maBindEvents(host) {
   });
 
   host.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && (STATE.maFilterPopoverOpen || STATE.maMoreMenuOpen)) {
+    if (ev.key === "Escape" && (STATE.maFilterPopoverOpen || STATE.maMoreMenuOpen || STATE.maGraphEdgePopOpen)) {
       STATE.maFilterPopoverOpen = false;
       STATE.maMoreMenuOpen = false;
+      STATE.maGraphEdgePopOpen = false;
       renderMemory();
       return;
     }
