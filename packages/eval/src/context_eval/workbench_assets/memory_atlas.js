@@ -109,6 +109,8 @@ function _maCleanMarkdownPlain(text) {
   return String(text || "")
     .replace(/\r\n?/g, "\n")
     .replace(/^#{1,6}\s+/gm, "")
+    .replace(/\s+(?:-{3,}|\*{3,})\s+(?:#{1,6}\s+)?/g, " · ")
+    .replace(/(?:^|\s)#{1,6}\s+/g, " ")
     .replace(/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/gm, "")
     .replace(/^\s*>\s?/gm, "")
     .replace(/\*\*(.+?)\*\*/g, "$1")
@@ -122,6 +124,8 @@ function _maCleanMarkdownHtml(text) {
   const escaped = esc(String(text || "").replace(/\r\n?/g, "\n"));
   return escaped
     .replace(/^#{1,6}\s+/gm, "")
+    .replace(/\s+(?:-{3,}|\*{3,})\s+(?:#{1,6}\s+)?/g, " · ")
+    .replace(/(?:^|\s)#{1,6}\s+/g, " ")
     .replace(/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/gm, "")
     .replace(/^\s*&gt;\s?/gm, "")
     .replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>")

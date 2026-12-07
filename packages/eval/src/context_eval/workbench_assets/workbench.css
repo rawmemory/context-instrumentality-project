@@ -2810,7 +2810,7 @@
   .ma-profile-body {
     border-top: 1px solid var(--md-sys-color-outline-variant);
     padding: 16px 20px;
-    max-height: 260px;
+    max-height: min(44vh, 380px);
     overflow-y: auto;
     display: flex;
     flex-direction: column;
