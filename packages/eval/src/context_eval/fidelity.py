@@ -69,6 +69,9 @@ _GENERIC_CLAIM_WORDS = {
     "memory.md",
     "v1",
     "v2",
+    "why",
+    "how",
+    "apply",
 }
 
 

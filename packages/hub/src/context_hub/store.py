@@ -4905,6 +4905,7 @@ class HubStore:
         return rel_path
 
     def sync_markdown_for_project(self, project: str) -> str:
+        profile = self.get_project_profile(project)
         with self._tx(False) as conn:
             decisions = [
                 self._decision_dict(conn, r)
@@ -4916,7 +4917,7 @@ class HubStore:
             episodes = [
                 self._episode_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM episodes WHERE project=? ORDER BY t_end DESC LIMIT 50",
+                    "SELECT * FROM episodes WHERE project=? AND status != 'skipped_low_signal' ORDER BY t_end DESC LIMIT 50",
                     (project,),
                 ).fetchall()
             ]
@@ -4927,7 +4928,7 @@ class HubStore:
                     (project,),
                 ).fetchall()
             ]
-        return self.markdown.write_project(project, decisions, episodes, memories)
+        return self.markdown.write_project(project, decisions, episodes, memories, profile=profile)
 
     def sync_markdown_for_day(self, date_str: str) -> str:
         dt = datetime.datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=datetime.UTC)

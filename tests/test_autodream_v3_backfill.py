@@ -11,6 +11,7 @@ from context_hub.dream_backfill import (
     call_vertex_ai_json,
     classify_episode_outcome,
     clone_hub_for_shadow_dream,
+    is_automation_or_heartbeat_episode,
     pack_episode_samples,
     run_historical_dream_backfill,
 )
@@ -20,7 +21,13 @@ from context_hub.dream_runner import (
     run_daily_dream,
     save_dream_config,
 )
-from context_hub.models import MemoryCurationIn, RawEventIn, now_ms
+from context_hub.models import (
+    CurationBatchIn,
+    DecisionCurationIn,
+    MemoryCurationIn,
+    RawEventIn,
+    now_ms,
+)
 from context_hub.project_resolver import project_from_path
 from context_hub.store import HubStore
 
@@ -303,11 +310,52 @@ def test_historical_map_reduce_backfill_privacy_manual_preservation_and_shadow_c
         t_start=base_t + 10 * 86_400_000,
         sid="h-noise",
     )
+    # 5. Pure automation/heartbeat ai_chat session (only Automation: self prompt + assistant reply) -> whole-session triaged!
+    ev_auto = _ingest(
+        live_store,
+        source="ai_chat",
+        kind="chat_turn",
+        actor="self",
+        title="[codex] Automation: 每日巡检",
+        text="Automation: 每日巡检\nAutomation ID: daily",
+        project="proj-alpha",
+        t_start=base_t + 12 * 86_400_000,
+        sid="h-auto-1",
+        session_id="sess-auto",
+    )
+    _ingest(
+        live_store,
+        source="ai_chat",
+        kind="chat_turn",
+        actor="assistant",
+        title="[codex] Automation: 每日巡检",
+        text="系统心跳正常，无新增缺陷工单。",
+        project="proj-alpha",
+        t_start=base_t + 12 * 86_400_000 + 5000,
+        sid="h-auto-2",
+        session_id="sess-auto",
+    )
 
     ev1_id = ev1["event"]["id"]
     ev2_id = ev2["event"]["id"]
     ep1_id = ev1["episode_id"]
     ep2_id = ev2["episode_id"]
+    ep_auto_id = ev_auto["episode_id"]
+
+    # Seed an existing active decision with same (project, topic) to verify IN-PLACE rebuild update (ZERO phantom retracted!)
+    live_store.commit_curation_batch(
+        CurationBatchIn(
+            curator_agent="seed",
+            decisions=[
+                DecisionCurationIn(
+                    project="proj-alpha",
+                    topic="api_protocol",
+                    statement="Initial api protocol statement before rebuild.",
+                    evidence_ids=[ev1_id],
+                )
+            ],
+        )
+    )
 
     # Seed one manual memory (MUST be preserved!) and one old auto-curated memory (MUST be replaced in rebuild)
     manual_mem = live_store.save_manual_memory(
@@ -349,7 +397,9 @@ def test_historical_map_reduce_backfill_privacy_manual_preservation_and_shadow_c
         assert "TOP_SECRET_LOCAL_ONLY_TOKEN_999" not in usr_prompt
         assert "alice.test@example.com" not in usr_prompt
 
-        if "Stage-1 Chronological AutoDream Distiller" in sys_prompt:
+        if "Stage-1 Cluster AutoDream Distiller" in sys_prompt:
+            # Verify 3-pane FrontierMemory layout (Directives timeline + PASS pane)
+            assert "=== VERIFIED PASS" in usr_prompt or "=== OTHER SUBSTANTIVE EPISODES" in usr_prompt
             return {
                 "episodes": [
                     {
@@ -367,41 +417,45 @@ def test_historical_map_reduce_backfill_privacy_manual_preservation_and_shadow_c
                         "evidence_ids": [ev2_id, "ev_hallucinated_999"],
                     },
                 ],
-                "candidate_memories": [
+                "standing_rules": [
                     {
                         "date": "2025-11-10",
                         "kind": "workflow",
-                        "scope": "project",
-                        "project": "proj-alpha",
+                        "confidence": "confirmed",
                         "title": "Use GraphQL v2 for proj-alpha",
                         "body": "Switch proj-alpha exclusively to GraphQL v2.",
+                        "why": "Unified typed schema.",
+                        "how_to_apply": "Generate GraphQL v2 queries for all new endpoints.",
                         "evidence_ids": [ev2_id, "ev_hallucinated_999"],
                     }
                 ],
+                "verified_workflows": [
+                    {"date": "2025-11-10", "title": "GraphQL v2 migration test", "steps": "Run full test suite.", "evidence_ids": [ev2_id]}
+                ],
+                "pitfalls_and_fixes": [],
                 "candidate_decisions": [
                     {
                         "date": "2025-11-10",
-                        "project": "proj-alpha",
                         "topic": "api_protocol",
                         "statement": "Use GraphQL v2 exclusively for proj-alpha.",
                         "evidence_ids": [ev2_id],
                     }
                 ],
-                "project_signals": [
-                    {
-                        "project": "proj-alpha",
-                        "display_name": "Project Alpha",
-                        "summary_hint": "Core API project migrated to GraphQL v2.",
-                        "evidence_ids": [ev2_id],
-                    }
+                "superseded_history": [
+                    {"date": "2025-10-10", "topic": "api_protocol", "summary": "REST v1 replaced by GraphQL v2"}
                 ],
-                "user_profile_signals": {
-                    "static_traits": [{"text": "Prefers clean protocol migrations.", "evidence_ids": [ev2_id]}],
-                    "dynamic_focus": [{"date": "2025-11-10", "project": "proj-alpha", "text": "GraphQL v2 rollout", "evidence_ids": [ev2_id]}],
+                "project_signal": {
+                    "display_name": "Project Alpha",
+                    "summary_hint": "Core API project migrated to GraphQL v2.",
+                    "evidence_ids": [ev2_id],
                 },
+                "global_spillover": [],
+                "user_focus_hints": [
+                    {"date": "2025-11-10", "text": "GraphQL v2 rollout", "evidence_ids": [ev2_id]}
+                ],
             }, {"prompt_tokens": 500, "completion_tokens": 200, "thoughts_tokens": 0, "cached_tokens": 0}
 
-        # Final Global Reduce
+        # Stage-3 Global Bi-Temporal Reduce & Wiki-v6 Synthesis
         return {
             "summary": "Rebuilt full historical memory cleanly with GraphQL v2 active.",
             "memories": [
@@ -410,11 +464,11 @@ def test_historical_map_reduce_backfill_privacy_manual_preservation_and_shadow_c
                     "kind": "workflow",
                     "scope": "project",
                     "project": "proj-alpha",
+                    "confidence": "confirmed",
                     "title": "Use GraphQL v2 for proj-alpha",
                     "body": "Use GraphQL v2 exclusively for proj-alpha (effective 2025-11-10).",
                     "evidence_ids": [ev2_id],
                 },
-                # Hallucinated memory with fake evidence ID -> MUST be dropped!
                 {
                     "date": "2025-11-10",
                     "kind": "fact",
@@ -434,7 +488,7 @@ def test_historical_map_reduce_backfill_privacy_manual_preservation_and_shadow_c
                 }
             ],
             "superseded_decisions": [
-                {"date": "2025-10-10", "project": "proj-alpha", "topic": "api_protocol", "summary": "REST v1 superseded by GraphQL v2"}
+                {"date": "2025-10-10", "project": "proj-alpha", "topic": "legacy_rest_v1", "summary": "REST v1 superseded by GraphQL v2"}
             ],
             "project_profiles": [
                 {
@@ -450,6 +504,19 @@ def test_historical_map_reduce_backfill_privacy_manual_preservation_and_shadow_c
                 "dynamic_focus": [{"project": "proj-alpha", "text": "GraphQL v2 migration", "ttl_days": 30}],
                 "evidence_ids": [ev2_id],
             },
+            "wiki_cards": [
+                {
+                    "slug": "proj_alpha",
+                    "type": "project",
+                    "name": "Project Alpha",
+                    "description": "Core API service migrated exclusively to GraphQL v2.",
+                    "status": "active",
+                    "body": "Project Alpha runs exclusively on GraphQL v2 as of 2025-11-10.",
+                    "why": "Typed API contract.",
+                    "how_to_apply": "Use GraphQL v2 endpoints only.",
+                    "evidence_ids": [ev2_id],
+                }
+            ],
         }, {"prompt_tokens": 400, "completion_tokens": 250, "thoughts_tokens": 0, "cached_tokens": 0}
 
     # Dry run first
@@ -472,12 +539,30 @@ def test_historical_map_reduce_backfill_privacy_manual_preservation_and_shadow_c
         llm_caller=_mock_llm,
     )
     assert rep["ok"] is True and rep["status"] == "succeeded"
+    assert rep["automation_sessions_triaged"] == 1
     assert rep["committed"]["episodes"] == 2
     assert rep["committed"]["memories"] == 1  # Hallucinated memory dropped!
     assert rep["committed"]["decisions"] == 1
+    assert rep["replaced"]["decisions"]["updated"] == 1  # In-place update -> ZERO phantom retracted!
     assert rep["committed"]["project_profiles"] == 1
     assert rep["committed"]["user_profile_updated"] is True
+    assert rep["wiki_v6_bundle"]["cards_count"] == 1
+    assert (shadow_dir / "markdown" / "wiki" / "MEMORY.md").is_file()
     assert Path(rep["report_path"]).is_file()
+
+    # Verify automation/heartbeat session was cleanly marked skipped_low_signal and omitted from project md
+    with shadow_store._tx(False) as conn:
+        auto_status = conn.execute("SELECT status FROM episodes WHERE id=?", (ep_auto_id,)).fetchone()[0]
+        retracted_cnt = conn.execute(
+            "SELECT COUNT(*) FROM decisions WHERE project='proj-alpha' AND status='retracted'"
+        ).fetchone()[0]
+    assert auto_status == "skipped_low_signal"
+    assert retracted_cnt == 0
+    proj_md = (shadow_dir / "markdown" / "projects" / "proj-alpha.md").read_text(encoding="utf-8")
+    assert "Project Alpha" in proj_md
+    assert "GraphQL v2 only" in proj_md
+    assert "每日巡检" not in proj_md
+    assert "历史变更记录" not in proj_md
 
     # Verify manual memory preserved, old auto memory replaced, hallucinated dropped
     active_mems = shadow_store.list_memories(limit=50, agent=True)
@@ -486,6 +571,20 @@ def test_historical_map_reduce_backfill_privacy_manual_preservation_and_shadow_c
     assert "Use GraphQL v2 for proj-alpha" in titles
     assert "Old stale auto memory" not in titles
     assert "Hallucinated item" not in titles
+
+    # Verify helper directly
+    auto_ok, _ = is_automation_or_heartbeat_episode(
+        ep_title="[codex] Automation: 每日巡检",
+        primary_source="ai_chat",
+        raw_rows=[{"source": "ai_chat", "actor": "self", "body_text": "Automation: 每日巡检"}],
+    )
+    assert auto_ok is True
+    human_ok, _ = is_automation_or_heartbeat_episode(
+        ep_title="[codex] Fix bug",
+        primary_source="ai_chat",
+        raw_rows=[{"source": "ai_chat", "actor": "self", "body_text": "Please fix login bug"}],
+    )
+    assert human_ok is False
 
     # Verify user profile & project profile materialized
     up = shadow_store.get_user_profile("self")

@@ -305,10 +305,22 @@ class MarkdownSync:
         decisions: list[dict[str, Any]],
         episodes: list[dict[str, Any]],
         memories: list[dict[str, Any]],
+        *,
+        profile: dict[str, Any] | None = None,
     ) -> str:
         rel_path = Path("projects") / f"{_slug(project, 64)}.md"
         active = [d for d in decisions if d["status"] == "active"]
-        history = [d for d in decisions if d["status"] != "active"]
+        active_topics = {str(d.get("topic") or "").strip().lower() for d in active}
+        # Only display genuine superseded/historical entries (never duplicate retracted echoes of an active topic)
+        history = [
+            d
+            for d in decisions
+            if d["status"] != "active"
+            and (
+                d["status"] == "superseded"
+                or str(d.get("topic") or "").strip().lower() not in active_topics
+            )
+        ]
 
         fm = {
             "type": "project",
@@ -318,7 +330,30 @@ class MarkdownSync:
             "memories": len(memories),
         }
 
-        lines = [f"# 项目档案 · {project}", "", "## 当前生效决策", ""]
+        title_label = (profile or {}).get("display_name") or project
+        lines = [f"# 项目档案 · {title_label}", ""]
+        if profile:
+            if profile.get("summary"):
+                lines += [str(profile["summary"]).strip(), ""]
+            meta_bits: list[str] = []
+            if profile.get("repos"):
+                meta_bits.append("仓库：" + ", ".join(f"`{r}`" for r in profile["repos"][:6]))
+            if profile.get("domains"):
+                meta_bits.append("域名：" + ", ".join(f"`{d}`" for d in profile["domains"][:6]))
+            if meta_bits:
+                lines += ["> " + " · ".join(meta_bits), ""]
+            if profile.get("tech_notes"):
+                lines += ["## 工程规范与踩坑要点（Playbook）", ""]
+                for note in profile["tech_notes"][:12]:
+                    lines.append(f"- {note}")
+                lines.append("")
+            if profile.get("status_pointers"):
+                lines += ["## 实时状态查证入口", ""]
+                for sp in profile["status_pointers"][:6]:
+                    lines.append(f"- **{sp.get('label', '')}**：{sp.get('how_to_check', '')}")
+                lines.append("")
+
+        lines += ["## 当前生效决策", ""]
         if active:
             for d in active:
                 ev_str = ", ".join(f"`{eid}`" for eid in d.get("evidence_ids", [])[:5])
