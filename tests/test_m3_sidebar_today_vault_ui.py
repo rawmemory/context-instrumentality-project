@@ -307,6 +307,7 @@ const dom = new JSDOM(data.html, {
     win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
     win.cancelAnimationFrame = (id) => clearTimeout(id);
     win.navigator.clipboard = { writeText: async (t) => { win.__copied.push(String(t)); } };
+    const diffCreatedAt = Date.now() - 120000;
     win.fetch = async (url, init) => {
       const u = String(url);
       const method = (init && init.method) ? String(init.method).toUpperCase() : 'GET';
@@ -392,6 +393,17 @@ const dom = new JSDOM(data.html, {
       if (u.startsWith('/api/timeline/memory')) {
         return ok({ items: [], summary: { returned: 0, memories_active: 27, today_day_key: '2026-12-07' } });
       }
+      if (u.startsWith('/api/v1/feed/memory-diffs/ack')) {
+        if (body && body.reset) {
+          win.__ackThrough = Number(body.previous_through_ms || 0);
+          win.__ackIds = Array.isArray(body.previous_ids) ? body.previous_ids : [];
+          return ok({ ok: true, acknowledged_through_ms: win.__ackThrough, acknowledged_ids: win.__ackIds, previous_through_ms: 0, previous_ids: [] });
+        }
+        const prevT = Number(win.__ackThrough || 0);
+        const prevI = Array.isArray(win.__ackIds) ? win.__ackIds.slice() : [];
+        win.__ackThrough = Number((body && body.through_ms) || Date.now());
+        return ok({ ok: true, acknowledged_through_ms: win.__ackThrough, acknowledged_ids: win.__ackIds || [], previous_through_ms: prevT, previous_ids: prevI });
+      }
       if (u.startsWith('/api/v1/feed/memory-diffs/') && u.endsWith('/annotate')) {
         return ok({ ok: true, id: 'diff_add', user_annotation: body?.annotation || '' });
       }
@@ -399,11 +411,16 @@ const dom = new JSDOM(data.html, {
         return ok({ ok: true, id: 'diff_add', reverted: true });
       }
       if (u.startsWith('/api/v1/feed/memory-diffs')) {
+        const ackThrough = Number(win.__ackThrough || 0);
+        const reviewedAdd = ackThrough > 0 && diffCreatedAt <= ackThrough;
         return ok({
+          acknowledged_through_ms: ackThrough,
+          acknowledged_ids: win.__ackIds || [],
+          unread_count: reviewedAdd ? 0 : 1,
           batches: [
             {
               dream_run_key: 'run_20261207',
-              created_at: Date.now() - 120000,
+              created_at: diffCreatedAt,
               items: [
                 {
                   id: 'diff_add',
@@ -412,6 +429,8 @@ const dom = new JSDOM(data.html, {
                   change_type: 'added',
                   title: '优先使用单层卡片与高对比度按钮',
                   summary: '每屏只保留一个高饱和主按钮，避免嵌套边框。',
+                  created_at: diffCreatedAt,
+                  reviewed: reviewedAdd,
                   evidence_count: 3,
                   usage_count: 4,
                   evidence_previews: [{ source: 'ai_chat', snippet: '减少视觉噪音' }],
@@ -421,6 +440,8 @@ const dom = new JSDOM(data.html, {
                   change_type: 'decayed',
                   title: '旧规则降权',
                   summary: '30 天未命中',
+                  created_at: diffCreatedAt,
+                  reviewed: false,
                   evidence_previews: [],
                 },
               ],
@@ -519,8 +540,10 @@ async function run() {
     || tab.textContent.includes('发现新默契'),
   );
 
-  // 5. Bottom '最近记住' list: single-layer in-place expand, annotate, forget
+  // 5. Bottom '新记住' 30-second daily review inbox: unread pill, inline 改一句/忘掉, 全部没问题 ✓ + 撤销 + 查看最近已看
   const secTitle = tab.querySelector('.hb-sec-title')?.textContent?.trim() || '';
+  const unreadPillTxt = tab.querySelector('.hb-unread-pill')?.textContent?.trim() || '';
+  const ackBtnTxt = tab.querySelector('[data-home-action="ack-all-diffs"]')?.textContent?.trim() || '';
   const rowCount = tab.querySelectorAll('.hb-list .hb-row').length;
   tab.querySelector('.hb-row[data-row-key="diff:diff_add"] .hb-row-head')?.click();
   const expandedEl = tab.querySelector('.hb-row[data-row-key="diff:diff_add"] .hb-row-expand');
@@ -537,7 +560,22 @@ async function run() {
   await new Promise((r) => setTimeout(r, 80));
   const annotatePost = w.__posts.find((p) => p.url.includes('/api/v1/feed/memory-diffs/diff_add/annotate'));
 
-  // Forget row via danger button
+  // Click '全部没问题 ✓' -> transitions to calm zero state with 撤销 & 查看最近已看 ▾
+  tab.querySelector('[data-home-action="ack-all-diffs"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  const ackPost = w.__posts.find((p) => p.url === '/api/v1/feed/memory-diffs/ack' && !(p.body && p.body.reset));
+  const zeroStateVisible = Boolean(tab.querySelector('[data-inbox-state="zero"]'));
+  const zeroStateText = tab.querySelector('[data-inbox-state="zero"]')?.textContent?.trim() || '';
+  tab.querySelector('[data-home-action="toggle-reviewed-peek"]')?.click();
+  const reviewedPeekCount = tab.querySelectorAll('.hb-reviewed-peek .hb-row').length;
+
+  // Click '撤销' -> resets watermark and restores unread row
+  tab.querySelector('[data-home-action="undo-ack-diffs"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  const undoAckPost = w.__posts.find((p) => p.url === '/api/v1/feed/memory-diffs/ack' && p.body && p.body.reset === true);
+  const restoredUnreadCount = tab.querySelectorAll('.hb-list .hb-inbox-row').length;
+
+  // Forget row via danger/inline forget button
   tab.querySelector('.hb-row[data-row-key="diff:diff_add"] [data-home-action="forget-row"]')?.click();
   await new Promise((r) => setTimeout(r, 80));
   const revertPost = w.__posts.find((p) => p.url.includes('/api/v1/feed/memory-diffs/diff_add/revert'));
@@ -577,10 +615,18 @@ async function run() {
     copiedEchoCount: w.__copied.length,
     hasMiddleNudgeBar,
     secTitle,
+    unreadPillTxt,
+    ackBtnTxt,
     rowCount,
     rowExpanded,
     forgetIsDanger,
     annotateNote: annotatePost?.body?.annotation || '',
+    ackCalled: Boolean(ackPost),
+    zeroStateVisible,
+    zeroStateText,
+    reviewedPeekCount,
+    undoAckCalled: Boolean(undoAckPost),
+    restoredUnreadCount,
     revertCalled: Boolean(revertPost),
     tabAfterJump,
   }));
@@ -616,11 +662,19 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert "单层表面" in out["echoAfter"] and out["echoAfter"] != out["echoBefore"]
     assert out["copiedEchoCount"] == 1
     assert out["hasMiddleNudgeBar"] is False, "Default Homepage must not render extra middle nudge/flywheel bar"
-    assert out["secTitle"] == "最近记住"
-    assert 1 <= out["rowCount"] <= 3
+    assert out["secTitle"] == "新记住"
+    assert out["unreadPillTxt"] == "1 条未看"
+    assert out["ackBtnTxt"] == "全部没问题 ✓"
+    assert 1 <= out["rowCount"] <= 10
     assert out["rowExpanded"] is True
     assert out["forgetIsDanger"] is True
     assert out["annotateNote"] == "已确认，长期生效"
+    assert out["ackCalled"] is True
+    assert out["zeroStateVisible"] is True
+    assert "近期新记忆都看过啦" in out["zeroStateText"]
+    assert out["reviewedPeekCount"] >= 1
+    assert out["undoAckCalled"] is True
+    assert out["restoredUnreadCount"] == 1
     assert out["revertCalled"] is True
     assert out["tabAfterJump"] == "memory"
 
@@ -1038,22 +1092,28 @@ async function run() {
   const fbCats = Array.from(doc.querySelectorAll('#feedbackModalBody .fb-cat-btn')).map((b) => b.textContent.trim());
   w.closeFeedbackModal();
 
-  // 3. Switch to Memory Atlas
+  // 3. Switch to Memory v2 -> starts on 关于我 with mem_priv
   w.switchTab('memory');
   await new Promise((r) => setTimeout(r, 200));
   const memTab = doc.getElementById('tab-memory');
-  const treeHtml = memTab.querySelector('.ma-tree')?.innerHTML || '';
-  const detailHtml = memTab.querySelector('.ma-detail-col')?.innerHTML || '';
+  const aboutRailHtml = memTab.querySelector('.mv2-rail')?.innerHTML || '';
+  const privLeafHasAmber = Boolean(memTab.querySelector('.mv2-rail-item[data-id="mem_priv"] .ma-ev-priv-amber'));
+  const railHasPreviewBlurb = Boolean(memTab.querySelector('.mv2-rail .ma-leaf-preview'));
 
-  const humanizedLeafTitle = memTab.querySelector('.ma-leaf[data-id="dec_snake"] .ma-leaf-title')?.textContent?.trim() || '';
+  // Switch to 活跃项目 -> dec_snake humanized title & flat 1-line rail
+  memTab.querySelector('[data-ma-action="set-lens"][data-value="projects"]')?.click();
+  await new Promise((r) => setTimeout(r, 120));
+  const projRailHtml = memTab.querySelector('.mv2-rail')?.innerHTML || '';
+  const humanizedLeafTitle = memTab.querySelector('.mv2-rail-item[data-id="dec_snake"] .mv2-rail-title')?.textContent?.trim() || '';
   const humanizedSheetTitle = memTab.querySelector('.ma-sheet-title')?.textContent?.trim() || '';
-  const treeHasVerboseGlobalSub = treeHtml.includes('跨所有项目与 Agent 自动生效');
-  const treeHasRepoPill = treeHtml.includes('org/workspace-ui');
-  const treeHasNoisyShared = Boolean(memTab.querySelector('.ma-tree .ma-leaf-shared'));
-  const privLeafHasAmber = Boolean(memTab.querySelector('.ma-leaf[data-id="mem_priv"] .ma-ev-priv-amber'));
-  const treePreviewHasRawMd = (memTab.querySelector('.ma-leaf[data-id="mem_priv"] .ma-leaf-preview')?.textContent || '').includes('**');
+  const treeHasVerboseGlobalSub = aboutRailHtml.includes('跨所有项目与 Agent 自动生效');
+  const treeHasRepoPill = projRailHtml.includes('org/workspace-ui');
+  const treeHasNoisyShared = Boolean(memTab.querySelector('.mv2-rail .ma-leaf-shared'));
 
-  // Evidence deduplication, markdown cleaning, 3-line clamp + 3-item cap
+  // Evidence collapsed by default -> click toggle -> deduplication, markdown cleaning, 3-line clamp + 3-item cap
+  const evQuotesCollapsed = memTab.querySelectorAll('.ma-ev-quote').length;
+  memTab.querySelector('[data-ma-action="toggle-evidence"][data-item-id="dec_snake"]')?.click();
+  await new Promise((r) => setTimeout(r, 60));
   const evQuotesBefore = memTab.querySelectorAll('.ma-ev-quote').length;
   const firstEvQuote = memTab.querySelectorAll('.ma-ev-quote')[0];
   const firstEvHasDupTitle = Boolean(firstEvQuote?.querySelector('.ma-ev-title'));
@@ -1086,16 +1146,15 @@ async function run() {
   const composeCancelCount = Array.from(memTab.querySelectorAll('button')).filter((b) => b.textContent.trim().includes('取消')).length;
   memTab.querySelector('[data-ma-action="close-compose"]')?.click();
 
-  // Filter popover Escape key close (dispatched on document when focus is on body!)
-  memTab.querySelector('[data-ma-action="toggle-filter-popover"]')?.click();
-  const filterOpened = Boolean(memTab.querySelector('.ma-filter-pop'));
+  // Overflow menu Escape key & outside-click close (dispatched on document when focus is on body!)
+  memTab.querySelector('[data-ma-action="toggle-more-menu"]')?.click();
+  const popOpened = Boolean(memTab.querySelector('.ma-more-pop'));
   doc.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-  const filterClosedByEsc = !memTab.querySelector('.ma-filter-pop');
+  const popClosedByEsc = !memTab.querySelector('.ma-more-pop');
 
-  // Filter popover outside click close
-  memTab.querySelector('[data-ma-action="toggle-filter-popover"]')?.click();
+  memTab.querySelector('[data-ma-action="toggle-more-menu"]')?.click();
   doc.body.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
-  const filterClosedByOutsideClick = !memTab.querySelector('.ma-filter-pop');
+  const popClosedByOutsideClick = !memTab.querySelector('.ma-more-pop');
 
   console.log(JSON.stringify({
     errs: w.__errs,
@@ -1109,7 +1168,8 @@ async function run() {
     treeHasRepoPill,
     treeHasNoisyShared,
     privLeafHasAmber,
-    treePreviewHasRawMd,
+    railHasPreviewBlurb,
+    evQuotesCollapsed,
     evQuotesBefore,
     evQuotesAfter,
     firstEvHasDupTitle,
@@ -1123,9 +1183,9 @@ async function run() {
     editHasVerboseChainHint,
     composeNestedCards,
     composeCancelCount,
-    filterOpened,
-    filterClosedByEsc,
-    filterClosedByOutsideClick,
+    popOpened,
+    popClosedByEsc,
+    popClosedByOutsideClick,
   }));
   process.exit(0);
 }
@@ -1143,7 +1203,8 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["treeHasRepoPill"] is False
     assert out["treeHasNoisyShared"] is False
     assert out["privLeafHasAmber"] is True
-    assert out["treePreviewHasRawMd"] is False
+    assert out["railHasPreviewBlurb"] is False
+    assert out["evQuotesCollapsed"] == 0
     assert out["evQuotesBefore"] == 3 and out["evQuotesAfter"] == 4
     assert out["firstEvHasDupTitle"] is False
     assert out["firstEvClamped"] is True and out["clampedAfterExpand"] is False
@@ -1155,6 +1216,6 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["editHasVerboseChainHint"] is False
     assert out["composeNestedCards"] == 0
     assert out["composeCancelCount"] == 1
-    assert out["filterOpened"] is True
-    assert out["filterClosedByEsc"] is True
-    assert out["filterClosedByOutsideClick"] is True
+    assert out["popOpened"] is True
+    assert out["popClosedByEsc"] is True
+    assert out["popClosedByOutsideClick"] is True

@@ -170,6 +170,28 @@ def test_memory_atlas_jsdom_tree_provenance_interactions_and_xss_escape(tmp_path
                 "manual_edited": False,
                 "updated_at": now_ms - 2_000,
             },
+            {
+                "id": "mem_dormant_3",
+                "kind": "fact",
+                "title": "Legacy cold cache note",
+                "body": "Old configuration note unused for 45 days.",
+                "project": "alpha-core",
+                "scope": "project",
+                "privacy_tier": "shareable",
+                "trust_level": "curated_verified",
+                "tags": ["legacy"],
+                "evidence_count": 0,
+                "evidence_sources": [],
+                "usage_count": 0,
+                "days_unused": 45,
+                "is_dormant": True,
+                "expires_at": None,
+                "decayed": False,
+                "procedural": False,
+                "needs_review": False,
+                "manual_edited": False,
+                "updated_at": now_ms - 45 * 86_400_000,
+            },
         ],
         "decisions": [
             {
@@ -457,6 +479,7 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   const errs = [];
   const fetchLog = [];
   const annotatePayloads = [];
+  const wakeCalls = [];
 
   const dom = new JSDOM(fixture.html, {
     url: 'http://127.0.0.1:8765/',
@@ -475,6 +498,10 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
           const data = fixture.provenance[id] || { target: null, episodes: [], shared_artifacts: [], supersession_chain: [] };
           return { ok: true, status: 200, json: async () => data };
         }
+        if (u.startsWith('/api/memory/') && u.endsWith('/wake')) {
+          wakeCalls.push(u);
+          return { ok: true, status: 200, json: async () => ({ ok: true, id: 'mem_dormant_3', last_used_at: Date.now() }) };
+        }
         if (u.startsWith('/api/timeline/memory/annotate')) {
           annotatePayloads.push(JSON.parse((init && init.body) || '{}'));
           return { ok: true, status: 200, json: async () => ({ ok: true }) };
@@ -492,7 +519,7 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
   await tick(120);
 
-  // 1. Switch to Memory Atlas tab
+  // 1. Switch to Memory tab -> defaults to Lens 1 (关于我) merging user_profile + active global memories
   dom.window.eval('switchTab("memory");');
   await tick(120);
 
@@ -500,24 +527,25 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   const tabEl = doc.getElementById('tab-memory');
   const html = tabEl.innerHTML;
 
-  // Verify collapsed-by-default User Profile strip, then expand it to verify flat traits & dynamic focus
-  if (!html.includes('个人长期画像')) throw new Error('Missing User Profile strip');
-  if (dom.window.eval('STATE.maProfileOpen') !== false) throw new Error('Expected User Profile collapsed by default');
-  if (html.includes('Local-first architecture preference')) throw new Error('Traits should be hidden while profile is collapsed');
-  tabEl.querySelector('[data-ma-action="toggle-profile"]').click();
-  await tick(30);
-  const expandedHtml = tabEl.innerHTML;
-  if (!expandedHtml.includes('Local-first architecture preference')) throw new Error('Missing static trait after profile expand');
-  if (!expandedHtml.includes('Ship Memory Atlas phase 1')) throw new Error('Missing dynamic focus after profile expand');
-  if (!expandedHtml.includes('Alpha Core Engine')) throw new Error('Missing inline project display_name');
-  if (!expandedHtml.includes('档案 →')) throw new Error('Missing quiet project profile link in tree header');
-  if (tabEl.querySelector('.ma-tree .ma-branch-sub') || tabEl.querySelector('.ma-tree .ma-proj-inline-meta')) {
-    throw new Error('Tree headers must stay slim without verbose project summary or repo pills');
+  if (tabEl.querySelector('.ma-profile-strip')) {
+    throw new Error('Legacy stacked .ma-profile-strip banner must not render in Memory v2');
   }
-  if (!expandedHtml.includes('常驻原则')) throw new Error('Missing procedure kind label');
-  if (tabEl.querySelector('.ma-tree .ma-leaf-shared')) {
-    throw new Error('Default shareable tree cards must not show noisy 共享 badge');
+  if (!tabEl.querySelector('[data-ma-action="set-lens"][data-value="about"].on')) {
+    throw new Error('Expected 关于我 lens active by default');
   }
+  if (!html.includes('长期习惯与偏好') || !html.includes('近期焦点')) {
+    throw new Error('Missing merged personal rail groups in 关于我 lens');
+  }
+  if (!html.includes('Local-first architecture preference')) {
+    throw new Error('Missing static_traits merged into 关于我 rail');
+  }
+  if (!html.includes('Ship Memory Atlas phase 1')) {
+    throw new Error('Missing dynamic_focus merged into 关于我 rail');
+  }
+  if (!html.includes('Run full guard suite before merge')) {
+    throw new Error('Missing global memory in 关于我 rail');
+  }
+  if (!html.includes('常驻原则')) throw new Error('Missing procedure kind label');
   if (!tabEl.querySelector('[role="tree"]')) throw new Error('Missing ARIA role=tree');
   if (tabEl.querySelector('.ma-foot-id')) throw new Error('Raw DB UUID footer must not be rendered');
 
@@ -526,19 +554,44 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   if (tabEl.querySelectorAll('script').length > 0) throw new Error('Injected <script> found in #tab-memory');
   if (tabEl.querySelectorAll('img[onerror]').length > 0) throw new Error('Injected <img onerror> found in #tab-memory');
 
-  // 2. Select mem_pref_1 and inspect editorial Provenance Sheet (±1 collapsed by default, then expand + shared artifact)
+  // 2. Switch to Lens 2 (活跃项目) -> single horizontal project pill strip + flat 1-line rail
+  tabEl.querySelector('[data-ma-action="set-lens"][data-value="projects"]').click();
+  await tick(80);
+  if (!tabEl.innerHTML.includes('Alpha Core Engine')) {
+    throw new Error('Missing project display_name pill in 活跃项目 lens');
+  }
+  if (tabEl.querySelector('.mv2-rail .ma-subbranch')) {
+    throw new Error('Active project rail must stay flat with zero nested sub-folders');
+  }
+  if (tabEl.querySelector('[data-id="mem_dormant_3"]')) {
+    throw new Error('Dormant memory must stay out of 活跃项目 active rail');
+  }
+
+  // Select mem_pref_1 -> evidence MUST be collapsed by default!
   const memLeaf = tabEl.querySelector('[data-ma-action="select-item"][data-id="mem_pref_1"]');
-  if (!memLeaf) throw new Error('mem_pref_1 treeitem not found');
+  if (!memLeaf) throw new Error('mem_pref_1 rail item not found');
   memLeaf.click();
   await tick(100);
 
-  const drawerHtmlCollapsed = tabEl.querySelector('.ma-detail-col').innerHTML;
-  if (!drawerHtmlCollapsed.includes('Design architecture review')) throw new Error('Missing grouped Episode title');
-  if (!drawerHtmlCollapsed.includes('查看关联 (1)')) throw new Error('Missing shared_by_count=1 inline link');
-  if (!drawerHtmlCollapsed.includes('共享同一原文的记忆')) throw new Error('Missing shared artifacts section');
   if (tabEl.querySelector('.ma-detail-col [data-ma-action="nav-back"]')) {
-    throw new Error('Orphan ← 返回 button must not appear after normal tree click');
+    throw new Error('Orphan ← 返回 button must not appear after normal rail click');
   }
+  if (tabEl.querySelector('.ma-detail-col .ma-ev-quote')) {
+    throw new Error('Evidence quotes must stay collapsed by default before user clicks toggle');
+  }
+  const evToggle = tabEl.querySelector('[data-ma-action="toggle-evidence"][data-item-id="mem_pref_1"]');
+  if (!evToggle || !evToggle.textContent.includes('查看 1 条对话原话')) {
+    throw new Error('Expected collapsed-by-default 查看 N 条对话原话 toggle button');
+  }
+
+  // Expand evidence disclosure -> inspect grouped episode, ±1 context window, shared artifact, and /full
+  evToggle.click();
+  await tick(40);
+  const drawerHtmlExpanded = tabEl.querySelector('.ma-detail-col').innerHTML;
+  if (!drawerHtmlExpanded.includes('Design architecture review')) throw new Error('Missing grouped Episode title');
+  if (!drawerHtmlExpanded.includes('查看关联 (1)')) throw new Error('Missing shared_by_count=1 inline link');
+  if (!drawerHtmlExpanded.includes('共享同一原文的记忆')) throw new Error('Missing shared artifacts section');
+
   const winToggleBtn = tabEl.querySelector('[data-ma-action="toggle-window"][data-raw-id="ev_raw_1"]');
   if (!winToggleBtn) throw new Error('Expected 展开上下文 toggle button for ±1 window');
   winToggleBtn.click();
@@ -547,7 +600,7 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   if (!drawerHtml.includes('Should categories use colored badges?')) throw new Error('Missing prev_context ±1 turn after expand');
   if (!drawerHtml.includes('Understood, reserving status colors for privacy only.')) throw new Error('Missing next_context ±1 turn after expand');
 
-  // 2b. Expand raw full text in normal mode, then verify redact_preview hides/clears it and blocks /full
+  // 2b. Expand raw full text in normal mode
   const fullBtn = tabEl.querySelector('[data-ma-action="load-raw-full"][data-raw-id="ev_raw_1"]');
   if (!fullBtn) throw new Error('Expected 展开全文 button for truncated evidence in normal mode');
   fullBtn.click();
@@ -577,7 +630,7 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   if (!decHtml.includes('决策演进链')) throw new Error('Missing supersession chain for decision');
   if (!decHtml.includes('Initial flat list view.')) throw new Error('Missing superseded decision predecessor');
 
-  // 4b. Click superseded dec_arch_0 (not in active filtered list) -> must NOT snap back to filtered[0]
+  // 4b. Click superseded dec_arch_0 -> must NOT snap back
   const supBtn = tabEl.querySelector('.ma-chain-step[data-id="dec_arch_0"]');
   if (!supBtn) throw new Error('Superseded chain step dec_arch_0 not found');
   supBtn.click();
@@ -591,7 +644,9 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
     throw new Error('Superseded decision drawer did not render dec_arch_0 target');
   }
 
-  // 5. Inspect reverse provenance on raw event ev_raw_1 and navigate back
+  // 5. Expand dec_arch_0 evidence, inspect reverse provenance on ev_raw_1, and navigate back
+  tabEl.querySelector('[data-ma-action="toggle-evidence"][data-item-id="dec_arch_0"]').click();
+  await tick(40);
   const revBtn = tabEl.querySelector('[data-ma-action="inspect-raw"][data-raw-id="ev_raw_1"]');
   if (!revBtn) throw new Error('Reverse provenance button not found');
   revBtn.click();
@@ -601,22 +656,34 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   tabEl.querySelector('[data-ma-action="nav-back"]').click();
   await tick(60);
 
-  // 6. Switch group-by to kind and source, and toggle Agent redact_preview via filter popover
-  tabEl.querySelector('[data-ma-action="set-groupby"][data-value="kind"]').click();
-  await tick(30);
-  tabEl.querySelector('[data-ma-action="set-groupby"][data-value="source"]').click();
-  await tick(30);
-  if (!tabEl.innerHTML.includes('语音记录')) throw new Error('Source grouping missing voice channel');
+  // 6. Switch to Lens 3 (历史) -> verify dormant memory, 1-click wake POST /api/memory/{id}/wake, and redact_preview guard
+  tabEl.querySelector('[data-ma-action="set-lens"][data-value="history"]').click();
+  await tick(100);
+  if (!tabEl.innerHTML.includes('Legacy cold cache note') || !tabEl.innerHTML.includes('45 天未用')) {
+    throw new Error('Expected dormant item mem_dormant_3 with 45 天未用 label in 历史 lens');
+  }
+  const wakeBtn = tabEl.querySelector('[data-ma-action="wake-item"][data-id="mem_dormant_3"]');
+  if (!wakeBtn) throw new Error('Missing 1-click 恢复 wake button in 历史 lens');
+  wakeBtn.click();
+  await tick(80);
+  if (!wakeCalls.some((u) => u.includes('/api/memory/mem_dormant_3/wake'))) {
+    throw new Error('Expected POST /api/memory/mem_dormant_3/wake call, got: ' + JSON.stringify(wakeCalls));
+  }
+
+  // Toggle Agent redact_preview in 历史 -> switch back to 活跃项目 -> verify cached unredacted /full text is purged & blocked
   const fullFetchCountBeforeRedact = fetchLog.filter((x) => x.url.endsWith('/full')).length;
-  tabEl.querySelector('[data-ma-action="toggle-filter-popover"]').click();
-  await tick(20);
   tabEl.querySelector('[data-ma-action="toggle-redact"]').click();
   await tick(100);
+  const sawRedactFetch = fetchLog.some((x) => x.url.includes('/api/memory/atlas') && x.url.includes('redact_preview=true'));
+  if (!sawRedactFetch) throw new Error('Expected redact_preview=true fetch on toggle');
+
+  tabEl.querySelector('[data-ma-action="set-lens"][data-value="projects"]').click();
+  await tick(80);
   if (!tabEl.querySelector('.ma-active-chip[data-filter="redact"]')) {
     throw new Error('Expected active inline chip for Agent 脱敏视角');
   }
-  const sawRedactFetch = fetchLog.some((x) => x.url.includes('/api/memory/atlas') && x.url.includes('redact_preview=true'));
-  if (!sawRedactFetch) throw new Error('Expected redact_preview=true fetch on toggle');
+  tabEl.querySelector('[data-ma-action="select-item"][data-id="mem_pref_1"]').click();
+  await tick(80);
   const redactDrawerHtml = tabEl.querySelector('.ma-detail-col').innerHTML;
   if (redactDrawerHtml.includes('UNREDACTED_RAW_SECRET_PAYLOAD_999')) {
     throw new Error('Privacy leak: cached unredacted full text rendered under redact_preview!');

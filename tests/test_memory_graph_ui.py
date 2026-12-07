@@ -595,14 +595,16 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   const doc = dom.window.document;
   const tabEl = doc.getElementById('tab-memory');
 
-  // 1. Open memory tab (dec_1 auto-selected in Tree) and switch to Graph View -> MUST default to focused Ego on dec_1!
+  // 1. Open memory tab -> switch to 活跃项目 (dec_1 auto-selected) -> open Graph via right sheet 关系图 button -> MUST focus dec_1 in ego mode!
   dom.window.eval('switchTab("memory");');
   await tick(120);
+  tabEl.querySelector('[data-ma-action="set-lens"][data-value="projects"]')?.click();
+  await tick(60);
 
   const initialSelId = dom.window.eval('STATE.memSelectedId');
-  const graphTabBtn = tabEl.querySelector('[data-ma-action="set-view-mode"][data-value="graph"]');
-  if (!graphTabBtn) throw new Error('Missing enabled 溯源图 tab button');
-  graphTabBtn.click();
+  const graphPivotBtn = tabEl.querySelector('.ma-detail-actions [data-ma-action="open-graph-ego"]');
+  if (!graphPivotBtn) throw new Error('Missing enabled 关系图 button on right editorial sheet');
+  graphPivotBtn.click();
   await tick(120);
 
   if (!graphFetches.some((u) => u.includes('mode=ego') && u.includes('focus_id=' + encodeURIComponent(initialSelId)) && u.includes('include_entities=false') && u.includes('include_l1_links=false'))) {
@@ -713,19 +715,21 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   if (vpBefore === vpAfter) throw new Error('Zoom-in button did not update SVG viewport transform');
   tabEl.querySelector('[data-ma-action="graph-fit"]').click();
 
-  // 7. Switch back to Tree, select dec_1, and switch directly to 溯源图 -> MUST follow dec_1 into ego mode!
+  // 7. Return to memory lenses, select dec_1, and open 关系图 -> MUST follow dec_1 into ego mode!
   tabEl.querySelector('[data-ma-action="set-view-mode"][data-value="tree"]').click();
   await tick(60);
+  tabEl.querySelector('[data-ma-action="set-lens"][data-value="projects"]')?.click();
+  await tick(40);
   const decLeaf = tabEl.querySelector('.ma-leaf[data-id="dec_1"]');
-  if (!decLeaf) throw new Error('Missing dec_1 leaf in Tree');
+  if (!decLeaf) throw new Error('Missing dec_1 leaf in 活跃项目 rail');
   decLeaf.click();
   await tick(60);
-  tabEl.querySelector('[data-ma-action="set-view-mode"][data-value="graph"]').click();
+  tabEl.querySelector('.ma-detail-actions [data-ma-action="open-graph-ego"][data-id="dec_1"]').click();
   await tick(100);
   if (dom.window.eval('STATE.maGraphMode') !== 'ego' || dom.window.eval('STATE.maGraphFocusId') !== 'dec_1') {
-    throw new Error('Switching to 溯源图 from Tree did not follow newly selected dec_1 into ego mode');
+    throw new Error('Opening 关系图 from dec_1 did not enter ego mode on dec_1');
   }
-  // Also verify Tree detail header 关系图 pivot button still works on mem_1
+  // Also verify mem_1 关系图 pivot button works cleanly
   tabEl.querySelector('[data-ma-action="set-view-mode"][data-value="tree"]').click();
   await tick(60);
   tabEl.querySelector('.ma-leaf[data-id="mem_1"]').click();

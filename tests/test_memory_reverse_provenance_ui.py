@@ -578,9 +578,13 @@ const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
     throw new Error('Expected focused AI turn node ev_turn_derived in Ego-Graph');
   }
 
-  // Test Scale Windowing on 260 synthetic memories (Tree mode) + server pagination.has_more
+  // Test Scale Windowing on 260 synthetic memories (活跃项目 -> alpha-core rail) + server pagination.has_more
   memEl.querySelector('[data-ma-action="set-view-mode"][data-value="tree"]').click();
-  await tick(80);
+  await tick(60);
+  memEl.querySelector('[data-ma-action="set-lens"][data-value="projects"]')?.click();
+  await tick(40);
+  memEl.querySelector('[data-ma-action="select-project"][data-project="alpha-core"]')?.click();
+  await tick(60);
 
   const showMoreBtns = Array.from(memEl.querySelectorAll('[data-ma-action="show-more-group"]'));
   if (!showMoreBtns.length) {

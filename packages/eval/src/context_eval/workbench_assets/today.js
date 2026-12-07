@@ -163,6 +163,10 @@ const FEED_DIFF_STATE = {
   loaded: false,
   loading: false,
   batches: [],
+  acknowledgedThroughMs: 0,
+  acknowledgedIds: [],
+  unreadCount: 0,
+  hasReviewMeta: false,
   expandedEvidence: {},
   editingNote: {},
   collapsedBatches: {},
@@ -178,6 +182,14 @@ async function loadFeedMemoryDiffs(force) {
     if (!res.ok) return;
     const data = await res.json();
     FEED_DIFF_STATE.batches = Array.isArray(data.batches) ? data.batches : [];
+    FEED_DIFF_STATE.acknowledgedThroughMs = Number(data.acknowledged_through_ms || 0);
+    FEED_DIFF_STATE.acknowledgedIds = Array.isArray(data.acknowledged_ids) ? data.acknowledged_ids.map(String) : [];
+    FEED_DIFF_STATE.hasReviewMeta = (
+      typeof data.unread_count === "number"
+      || typeof data.acknowledged_through_ms === "number"
+      || Array.isArray(data.acknowledged_ids)
+    );
+    FEED_DIFF_STATE.unreadCount = typeof data.unread_count === "number" ? Number(data.unread_count) : -1;
     FEED_DIFF_STATE.loaded = true;
     renderFeedDiffSlot();
   } catch (_) {
@@ -1323,6 +1335,9 @@ const TODAY_PULSE_STATE = {
   editingRowKey: "",
   editDraft: "",
   busyRowKey: "",
+  showReviewedPeek: false,
+  lastAckUndo: null,
+  ackingAll: false,
 };
 
 const _HOME_KIND_LABELS = {
@@ -1331,6 +1346,7 @@ const _HOME_KIND_LABELS = {
   fact: "事实",
   commitment: "承诺",
   workflow: "流程",
+  procedure: "原则",
   procedural: "规则",
   person: "人物",
   episode_note: "要点",
@@ -1426,10 +1442,21 @@ async function loadTodayPulse(force) {
   }
 }
 
-function _collectHomeRecentRows() {
-  const rows = [];
+function _homeHumanTitle(rawTitle, body) {
+  const s = String(rawTitle || "").trim();
+  if (typeof formatReadableTitle === "function") {
+    return formatReadableTitle(s, body) || "未命名记忆";
+  }
+  return s || "未命名记忆";
+}
+
+function _collectHomeInboxState() {
+  const unreadRows = [];
+  const reviewedRows = [];
   const seenMem = new Set();
   const seenTitles = new Set();
+  const ackThrough = Number(FEED_DIFF_STATE.acknowledgedThroughMs || 0);
+  const ackIds = new Set(Array.isArray(FEED_DIFF_STATE.acknowledgedIds) ? FEED_DIFF_STATE.acknowledgedIds.map(String) : []);
 
   const batches = Array.isArray(FEED_DIFF_STATE.batches) ? FEED_DIFF_STATE.batches : [];
   for (const batch of batches) {
@@ -1437,27 +1464,41 @@ function _collectHomeRecentRows() {
     for (const it of items) {
       if (!it || it.reverted) continue;
       if (it.change_type === "decayed") continue;
+      const diffId = String(it.id || "");
       const memId = String(it.memory_id || it.target_id || "");
-      const title = String(it.title || "").trim() || "未命名记忆";
+      const body = String(it.summary || it.body || "").trim();
+      const title = _homeHumanTitle(it.title, body);
       if (memId && seenMem.has(memId)) continue;
       if (seenTitles.has(title)) continue;
       if (memId) seenMem.add(memId);
       seenTitles.add(title);
-      rows.push({
-        rowKey: `diff:${it.id}`,
+
+      const tsMs = Number(it.created_at || (batch && batch.created_at) || 0);
+      const isReviewed = Boolean(
+        it.reviewed === true
+        || (diffId && ackIds.has(diffId))
+        || (ackThrough > 0 && tsMs > 0 && tsMs <= ackThrough),
+      );
+      const row = {
+        rowKey: `diff:${diffId}`,
         source: "diff",
-        diffId: String(it.id),
+        diffId,
         memoryId: memId,
         artifactType: it.artifact_type || "memory",
         kindLabel: _homeKindLabel(it.memory_kind || it.kind, it.change_type),
         title,
-        body: String(it.summary || it.body || "").trim(),
+        body,
         note: String(it.user_annotation || "").trim(),
-        tsMs: Number(it.created_at || (batch && batch.created_at) || 0),
+        tsMs,
         evidenceCount: Number(it.evidence_count || (Array.isArray(it.evidence_previews) ? it.evidence_previews.length : 0) || 0),
         usageCount: Number(it.usage_count || 0),
-      });
-      if (rows.length >= 3) return rows;
+        reviewed: isReviewed,
+      };
+      if (isReviewed) {
+        if (reviewedRows.length < 3) reviewedRows.push(row);
+      } else if (unreadRows.length < 10) {
+        unreadRows.push(row);
+      }
     }
   }
 
@@ -1465,13 +1506,15 @@ function _collectHomeRecentRows() {
     ? TODAY_PULSE_STATE.data.recent_memories
     : [];
   for (const m of pulseRecent) {
+    if (reviewedRows.length >= 3) break;
     if (!m || !m.id) continue;
     const memId = String(m.id);
-    const title = String(m.title || "").trim() || "未命名记忆";
+    const body = String(m.body || "").trim();
+    const title = _homeHumanTitle(m.title, body);
     if (seenMem.has(memId) || seenTitles.has(title)) continue;
     seenMem.add(memId);
     seenTitles.add(title);
-    rows.push({
+    reviewedRows.push({
       rowKey: `mem:${memId}`,
       source: "memory",
       diffId: "",
@@ -1479,25 +1522,27 @@ function _collectHomeRecentRows() {
       artifactType: "memory",
       kindLabel: _homeKindLabel(m.kind, ""),
       title,
-      body: String(m.body || "").trim(),
+      body,
       note: "",
       tsMs: Number(m.created_at || m.updated_at || 0),
       evidenceCount: Number(m.evidence_count || 0),
       usageCount: Number(m.usage_count || 0),
+      reviewed: true,
     });
-    if (rows.length >= 3) return rows;
   }
 
   const tlItems = Array.isArray(STATE.timeline && STATE.timeline.items) ? STATE.timeline.items : [];
   for (const it of tlItems) {
+    if (reviewedRows.length >= 3) break;
     if (!it || it.dismissed) continue;
     if (it.artifact_type !== "memory" && it.artifact_type !== "decision") continue;
     const memId = String(it.id || "");
-    const title = String(it.title || "").trim() || "未命名记忆";
+    const body = String(it.body || "").trim();
+    const title = _homeHumanTitle(it.title, body);
     if (!memId || seenMem.has(memId) || seenTitles.has(title)) continue;
     seenMem.add(memId);
     seenTitles.add(title);
-    rows.push({
+    reviewedRows.push({
       rowKey: `mem:${memId}`,
       source: "memory",
       diffId: "",
@@ -1505,16 +1550,21 @@ function _collectHomeRecentRows() {
       artifactType: it.artifact_type,
       kindLabel: it.kind_label || _homeKindLabel(it.memory_kind, ""),
       title,
-      body: String(it.body || "").trim(),
+      body,
       note: String((it.feedback && it.feedback.note) || "").trim(),
       tsMs: Number(it.t_end_ms || it.t_ms || 0),
       evidenceCount: Number(it.evidence_count || 0),
       usageCount: Number(it.usage_count || 0),
+      reviewed: true,
     });
-    if (rows.length >= 3) return rows;
   }
 
-  return rows;
+  return { unreadRows, reviewedRows };
+}
+
+function _collectHomeRecentRows() {
+  const { unreadRows, reviewedRows } = _collectHomeInboxState();
+  return [...unreadRows, ...reviewedRows];
 }
 
 function renderHomeBentoHtml() {
@@ -1632,78 +1682,208 @@ function renderHomeBentoSlot() {
   host.innerHTML = renderHomeBentoHtml();
 }
 
-function renderHomeLearnedHtml() {
-  const rows = _collectHomeRecentRows();
-  const bodyHtml = rows.length
-    ? `<div class="hb-list">
-        ${rows.map((row) => {
-          const isOpen = TODAY_PULSE_STATE.expandedRowKey === row.rowKey;
-          const isEditing = TODAY_PULSE_STATE.editingRowKey === row.rowKey;
-          const isBusy = TODAY_PULSE_STATE.busyRowKey === row.rowKey;
-          const timeText = _homeRowTime(row.tsMs);
-          const metaParts = [];
-          if (row.evidenceCount > 0) metaParts.push(`${fmtNum(row.evidenceCount)} 条对话`);
-          if (row.usageCount > 0) metaParts.push(`用过 ${fmtNum(row.usageCount)} 次`);
-          const metaLine = metaParts.join(" · ");
-          const showBody = row.body && row.body !== row.title;
+function _renderHomeInboxRow(row, opts) {
+  const inlineActions = Boolean(opts && opts.inlineActions);
+  const isOpen = TODAY_PULSE_STATE.expandedRowKey === row.rowKey;
+  const isEditing = TODAY_PULSE_STATE.editingRowKey === row.rowKey;
+  const isBusy = TODAY_PULSE_STATE.busyRowKey === row.rowKey;
+  const timeText = _homeRowTime(row.tsMs);
+  const metaParts = [];
+  if (row.evidenceCount > 0) metaParts.push(`${fmtNum(row.evidenceCount)} 条对话`);
+  if (row.usageCount > 0) metaParts.push(`用过 ${fmtNum(row.usageCount)} 次`);
+  if (timeText) metaParts.push(timeText);
+  const metaLine = metaParts.join(" · ");
+  const showBody = row.body && row.body !== row.title;
 
-          const expandHtml = isOpen
-            ? `<div class="hb-row-expand">
-                 ${showBody ? `<div class="hb-row-body">${esc(row.body)}</div>` : ""}
-                 ${row.note ? `<div class="hb-row-note">批注 · ${esc(row.note)}</div>` : ""}
-                 ${isEditing
-                   ? `<div class="hb-edit-row">
-                        <input
-                          class="hb-edit-input"
-                          type="text"
-                          data-home-edit-key="${esc(row.rowKey)}"
-                          value="${esc(TODAY_PULSE_STATE.editDraft)}"
-                          placeholder="写一句补充或纠正，回车保存…"
-                          aria-label="批注内容"
-                        />
-                        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-home-action="save-edit" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>${isBusy ? "保存中…" : "保存"}</button>
-                        <button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="cancel-edit">取消</button>
-                      </div>`
-                   : `<div class="hb-row-foot">
-                        <span class="hb-row-meta tnum">${esc(metaLine)}</span>
-                        <div class="hb-row-acts">
-                          <button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="start-edit" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>批注</button>
-                          <button type="button" class="md-btn md-btn--danger md-btn--compact" data-home-action="forget-row" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>${isBusy ? "处理中…" : "忘掉"}</button>
-                        </div>
-                      </div>`}
-               </div>`
-            : "";
+  const expandHtml = isOpen
+    ? `<div class="hb-row-expand">
+         ${showBody ? `<div class="hb-row-body">${esc(row.body)}</div>` : ""}
+         ${row.note ? `<div class="hb-row-note">批注 · ${esc(row.note)}</div>` : ""}
+         ${isEditing
+           ? `<div class="hb-edit-row">
+                <input
+                  class="hb-edit-input"
+                  type="text"
+                  data-home-edit-key="${esc(row.rowKey)}"
+                  value="${esc(TODAY_PULSE_STATE.editDraft)}"
+                  placeholder="写一句补充或纠正，回车保存…"
+                  aria-label="批注内容"
+                />
+                <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-home-action="save-edit" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>${isBusy ? "保存中…" : "保存"}</button>
+                <button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="cancel-edit">取消</button>
+              </div>`
+           : `<div class="hb-row-foot">
+                <span class="hb-row-meta tnum">${esc(metaLine)}</span>
+                <div class="hb-row-acts">
+                  <button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="start-edit" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>改一句</button>
+                  <button type="button" class="md-btn md-btn--danger md-btn--compact" data-home-action="forget-row" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>${isBusy ? "处理中…" : "忘掉"}</button>
+                </div>
+              </div>`}
+       </div>`
+    : "";
 
-          return `
-            <div class="hb-row ${isOpen ? "is-open" : ""}" data-row-key="${esc(row.rowKey)}">
-              <button type="button" class="hb-row-head" data-home-action="toggle-row" data-row-key="${esc(row.rowKey)}" aria-expanded="${isOpen ? "true" : "false"}">
-                <span class="hb-row-l">
-                  <span class="hb-kind-tag">${esc(row.kindLabel)}</span>
-                  <span class="hb-row-title">${esc(row.title)}</span>
-                </span>
-                <span class="hb-row-r">
-                  ${timeText ? `<span class="tnum">${esc(timeText)}</span>` : ""}
-                  <span class="hb-chev" aria-hidden="true">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
-                  </span>
-                </span>
-              </button>
-              ${expandHtml}
-            </div>
-          `;
-        }).join("")}
-      </div>`
-    : `<div class="hb-list hb-list--empty">在上方记一条偏好或决定，或等今晚自动整理后，新记住的内容会出现在这里。</div>`;
+  if (inlineActions) {
+    return `
+      <div class="hb-row hb-inbox-row ${isOpen ? "is-open" : ""}" data-row-key="${esc(row.rowKey)}">
+        <div class="hb-inbox-top">
+          <button type="button" class="hb-row-head hb-inbox-main" data-home-action="toggle-row" data-row-key="${esc(row.rowKey)}" aria-expanded="${isOpen ? "true" : "false"}">
+            <span class="hb-row-l">
+              <span class="hb-kind-tag">${esc(row.kindLabel)}</span>
+              <span class="hb-row-title">${esc(row.title)}</span>
+            </span>
+          </button>
+          <div class="hb-inbox-acts">
+            <button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="start-edit" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>改一句</button>
+            <button type="button" class="md-btn md-btn--text md-btn--compact hb-inbox-forget" data-home-action="forget-row" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>${isBusy ? "处理中…" : "忘掉"}</button>
+          </div>
+        </div>
+        ${expandHtml}
+      </div>
+    `;
+  }
 
   return `
-    <section class="hb-learned">
+    <div class="hb-row hb-reviewed-row ${isOpen ? "is-open" : ""}" data-row-key="${esc(row.rowKey)}">
+      <button type="button" class="hb-row-head" data-home-action="toggle-row" data-row-key="${esc(row.rowKey)}" aria-expanded="${isOpen ? "true" : "false"}">
+        <span class="hb-row-l">
+          <span class="hb-kind-tag">${esc(row.kindLabel)}</span>
+          <span class="hb-row-title">${esc(row.title)}</span>
+        </span>
+        <span class="hb-row-r">
+          ${timeText ? `<span class="tnum">${esc(timeText)}</span>` : ""}
+          <span class="hb-chev" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+          </span>
+        </span>
+      </button>
+      ${expandHtml}
+    </div>
+  `;
+}
+
+function renderHomeLearnedHtml() {
+  const { unreadRows, reviewedRows } = _collectHomeInboxState();
+  const unreadCnt = unreadRows.length;
+  const checkSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
+
+  let bodyHtml = "";
+  if (unreadCnt > 0) {
+    bodyHtml = `
+      <div class="hb-list">
+        ${unreadRows.map((row) => _renderHomeInboxRow(row, { inlineActions: true })).join("")}
+      </div>
+    `;
+  } else if (reviewedRows.length === 0 && !TODAY_PULSE_STATE.lastAckUndo) {
+    bodyHtml = `<div class="hb-list hb-list--empty">在上方记一条偏好或决定，或等今晚自动整理后，新记住的内容会出现在这里。</div>`;
+  } else {
+    bodyHtml = `
+      <div class="hb-list">
+        <div class="hb-inbox-zero" data-inbox-state="zero">
+          <div class="hb-inbox-zero-l">
+            <span class="hb-zero-check">${checkSvg}</span>
+            <span>近期新记忆都看过啦</span>
+          </div>
+          <div class="hb-inbox-zero-acts">
+            ${TODAY_PULSE_STATE.lastAckUndo ? `<button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="undo-ack-diffs" ${TODAY_PULSE_STATE.ackingAll ? "disabled" : ""}>撤销</button>` : ""}
+            ${reviewedRows.length > 0 ? `<button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="toggle-reviewed-peek" aria-expanded="${TODAY_PULSE_STATE.showReviewedPeek ? "true" : "false"}">${TODAY_PULSE_STATE.showReviewedPeek ? "收起已看 ▴" : "查看最近已看 ▾"}</button>` : ""}
+          </div>
+        </div>
+        ${TODAY_PULSE_STATE.showReviewedPeek && reviewedRows.length > 0 ? `
+          <div class="hb-reviewed-peek">
+            ${reviewedRows.map((row) => _renderHomeInboxRow(row, { inlineActions: false })).join("")}
+          </div>
+        ` : ""}
+      </div>
+    `;
+  }
+
+  return `
+    <section class="hb-learned" aria-label="每日新记住">
       <div class="hb-sec-head">
-        <h2 class="hb-sec-title">最近记住</h2>
-        <button type="button" class="hb-sec-more" data-home-action="open-all-memories">全部 →</button>
+        <div class="hb-sec-head-l">
+          <h2 class="hb-sec-title">新记住</h2>
+          ${unreadCnt > 0 ? `<span class="hb-unread-pill tnum">${fmtNum(unreadCnt)} 条未看</span>` : ""}
+        </div>
+        <div class="hb-sec-head-r">
+          ${unreadCnt > 0 ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-home-action="ack-all-diffs" ${TODAY_PULSE_STATE.ackingAll ? "disabled" : ""}>${TODAY_PULSE_STATE.ackingAll ? "处理中…" : "全部没问题 ✓"}</button>` : ""}
+          <button type="button" class="hb-sec-more" data-home-action="open-all-memories">全部 →</button>
+        </div>
       </div>
       ${bodyHtml}
     </section>
   `;
+}
+
+async function ackAllHomeDiffs() {
+  if (TODAY_PULSE_STATE.ackingAll) return;
+  const { unreadRows } = _collectHomeInboxState();
+  const maxTs = Math.max(unreadRows.reduce((m, r) => Math.max(m, Number(r.tsMs || 0)), 0), Date.now());
+  const prevThrough = Number(FEED_DIFF_STATE.acknowledgedThroughMs || 0);
+  const prevIds = Array.isArray(FEED_DIFF_STATE.acknowledgedIds) ? FEED_DIFF_STATE.acknowledgedIds.slice() : [];
+
+  TODAY_PULSE_STATE.ackingAll = true;
+  renderHomeLearnedSlot();
+  try {
+    const res = await fetch("/api/v1/feed/memory-diffs/ack", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ through_ms: maxTs }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "确认失败");
+    TODAY_PULSE_STATE.lastAckUndo = {
+      previous_through_ms: typeof data.previous_through_ms === "number" ? data.previous_through_ms : prevThrough,
+      previous_ids: Array.isArray(data.previous_ids) ? data.previous_ids : prevIds,
+    };
+    FEED_DIFF_STATE.acknowledgedThroughMs = typeof data.acknowledged_through_ms === "number" ? data.acknowledged_through_ms : maxTs;
+    if (Array.isArray(data.acknowledged_ids)) {
+      FEED_DIFF_STATE.acknowledgedIds = data.acknowledged_ids.map(String);
+    }
+    TODAY_PULSE_STATE.expandedRowKey = "";
+    TODAY_PULSE_STATE.editingRowKey = "";
+    TODAY_PULSE_STATE.editDraft = "";
+    showToast("近期新记忆都已确认");
+    await loadFeedMemoryDiffs(true);
+  } catch (err) {
+    showToast("操作失败：" + String((err && err.message) || err));
+  } finally {
+    TODAY_PULSE_STATE.ackingAll = false;
+    renderHomeLearnedSlot();
+  }
+}
+
+async function undoAckHomeDiffs() {
+  const undo = TODAY_PULSE_STATE.lastAckUndo;
+  if (!undo || TODAY_PULSE_STATE.ackingAll) return;
+  TODAY_PULSE_STATE.ackingAll = true;
+  renderHomeLearnedSlot();
+  try {
+    const res = await fetch("/api/v1/feed/memory-diffs/ack", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        reset: true,
+        previous_through_ms: Number(undo.previous_through_ms || 0),
+        previous_ids: Array.isArray(undo.previous_ids) ? undo.previous_ids : [],
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "撤销失败");
+    FEED_DIFF_STATE.acknowledgedThroughMs = typeof data.acknowledged_through_ms === "number"
+      ? data.acknowledged_through_ms
+      : Number(undo.previous_through_ms || 0);
+    FEED_DIFF_STATE.acknowledgedIds = Array.isArray(data.acknowledged_ids)
+      ? data.acknowledged_ids.map(String)
+      : (Array.isArray(undo.previous_ids) ? undo.previous_ids.slice() : []);
+    TODAY_PULSE_STATE.lastAckUndo = null;
+    showToast("已撤销，恢复未看列表");
+    await loadFeedMemoryDiffs(true);
+  } catch (err) {
+    showToast("撤销失败：" + String((err && err.message) || err));
+  } finally {
+    TODAY_PULSE_STATE.ackingAll = false;
+    renderHomeLearnedSlot();
+  }
 }
 
 function renderHomeLearnedSlot() {
@@ -1988,11 +2168,20 @@ function _bindTodayActions(host) {
         const mid = homeBtn.dataset.id || "";
         const mkind = homeBtn.dataset.kind || "memory";
         const mtitle = homeBtn.dataset.title || "";
-        if (mid && typeof navigateToMemoryFocus === "function") {
+        if (mid && typeof navigateToMemoryItem === "function") {
+          navigateToMemoryItem(mid, mkind);
+        } else if (mid && typeof navigateToMemoryFocus === "function") {
           navigateToMemoryFocus(mid, mkind, mtitle);
         } else {
           switchTab("memory");
         }
+      } else if (hAct === "ack-all-diffs") {
+        ackAllHomeDiffs();
+      } else if (hAct === "undo-ack-diffs") {
+        undoAckHomeDiffs();
+      } else if (hAct === "toggle-reviewed-peek") {
+        TODAY_PULSE_STATE.showReviewedPeek = !TODAY_PULSE_STATE.showReviewedPeek;
+        renderHomeLearnedSlot();
       } else if (hAct === "next-echo") {
         const echoes = Array.isArray(TODAY_PULSE_STATE.data && TODAY_PULSE_STATE.data.echoes)
           ? TODAY_PULSE_STATE.data.echoes

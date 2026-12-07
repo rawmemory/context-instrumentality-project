@@ -235,35 +235,44 @@ async function run() {
   await new Promise((r) => setTimeout(r, 260));
   const tab = doc.getElementById('tab-memory');
 
-  const hasLeafStack = Boolean(tab.querySelector('.ma-leaf-list.ma-leaf-stack'));
-  const selectedLeaf = tab.querySelector('.ma-leaf.is-selected');
+  // 1. Memory v2 starts cleanly on 关于我 with merged user_profile (no stacked .ma-profile-strip) and sole Filled CTA '+ 记一条'
+  const lensTabs = Array.from(tab.querySelectorAll('.mv2-lens-seg .md-seg-btn')).map((b) => b.textContent.trim());
+  const noStackedProfileBanner = !tab.querySelector('.ma-profile-strip');
   const filledTree = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
-  const profileCollapsedDefault = w.eval('STATE.maProfileOpen') === false;
-  const hasEditorialSheet = Boolean(tab.querySelector('.ma-sheet')) && !tab.querySelector('.ma-summary-card') && !tab.querySelector('.ma-foot-id');
+
+  // 2. Switch to 活跃项目 -> single-layer borderless 1-line rail + calm Editorial Index Card with collapsed-by-default evidence
+  tab.querySelector('[data-ma-action="set-lens"][data-value="projects"]')?.click();
+  await new Promise((r) => setTimeout(r, 120));
+  const hasCalmRail = Boolean(tab.querySelector('.mv2-rail-list.ma-leaf-list'));
+  const selectedLeaf = tab.querySelector('.mv2-rail-item.is-selected');
+  const hasEditorialSheet = Boolean(tab.querySelector('.mv2-sheet.ma-sheet')) && !tab.querySelector('.ma-summary-card') && !tab.querySelector('.ma-foot-id');
+  const evCollapsedByDefault = !tab.querySelector('.ma-ev-quote');
+  tab.querySelector('[data-ma-action="toggle-evidence"]')?.click();
+  await new Promise((r) => setTimeout(r, 40));
   const hasFlatSharedRows = Boolean(tab.querySelector('.ma-sheet-section .ma-flat-rows .ma-related-row'));
   const hasEvQuoteRail = Boolean(tab.querySelector('.ma-ev-quote')) && !tab.querySelector('.ma-ev-card');
   const drawerGraphBtn = tab.querySelector('.ma-detail-actions [data-ma-action="open-graph-ego"]');
 
-  // Open filter popover -> verify redact switch, inactive chip, expand-all text button
-  tab.querySelector('[data-ma-action="toggle-filter-popover"]')?.click();
-  const redactSwitch = tab.querySelector('.ma-filter-pop .md-switch[data-ma-action="toggle-redact"]');
-  const inactiveChip = tab.querySelector('.ma-filter-pop .md-chip[data-ma-action="toggle-inactive"]');
-  const expandTextBtn = tab.querySelector('.ma-filter-pop .md-btn--text[data-ma-action="expand-all"]');
-  tab.querySelector('[data-ma-action="toggle-filter-popover"]')?.click();
-
-  // Open right sheet ⋯ overflow menu -> verify archive danger button & copy-artifact item
+  // 3. Open right sheet ⋯ overflow menu -> verify archive danger button & copy-artifact item
   tab.querySelector('[data-ma-action="toggle-more-menu"]')?.click();
   const drawerArchiveBtn = tab.querySelector('.ma-more-pop [data-ma-action="archive-item"]');
   const drawerCopyBtn = tab.querySelector('.ma-more-pop [data-ma-action="copy-artifact"]');
   tab.querySelector('[data-ma-action="toggle-more-menu"]')?.click();
 
-  // Open compose drawer -> + 新建 flips to tonal, 保存并生效 becomes sole filled CTA
+  // 4. Open compose drawer -> + 记一条 flips to tonal, 保存并生效 becomes sole filled CTA
   tab.querySelector('[data-ma-action="toggle-compose"]')?.click();
   const filledCompose = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
   tab.querySelector('[data-ma-action="close-compose"]')?.click();
 
-  // Switch to Graph view -> single-row 44px toolbar with 聚焦/全局 seg, 连线 ▾ popover, & .md-btn--outlined zoom controls
-  tab.querySelector('[data-ma-action="set-view-mode"][data-value="graph"]')?.click();
+  // 5. Switch to 历史 -> verify Agent redact switch & calm history controls
+  tab.querySelector('[data-ma-action="set-lens"][data-value="history"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  const redactSwitch = tab.querySelector('.mv2-history-bar .md-switch[data-ma-action="toggle-redact"]');
+  tab.querySelector('[data-ma-action="set-lens"][data-value="projects"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+
+  // 6. Open Graph view from right sheet 关系图 button -> single-row 44px toolbar with 聚焦/全局 seg, 连线 ▾ popover, & .md-btn--outlined zoom controls
+  tab.querySelector('.ma-detail-actions [data-ma-action="open-graph-ego"]')?.click();
   await new Promise((r) => setTimeout(r, 120));
   const hasGraphSvg = Boolean(tab.querySelector('#maGraphCanvas svg.mg-svg'));
   const graphModeSegCount = tab.querySelectorAll('.mg-toolbar .mg-mode-seg .md-seg-btn').length;
@@ -275,16 +284,16 @@ async function run() {
 
   console.log(JSON.stringify({
     errs: w.__errs,
-    hasLeafStack,
+    lensTabs,
+    noStackedProfileBanner,
+    hasCalmRail,
     hasSelectedLeaf: Boolean(selectedLeaf),
     filledTree,
-    profileCollapsedDefault,
     hasEditorialSheet,
+    evCollapsedByDefault,
     hasEvQuoteRail,
     hasRedactSwitch: Boolean(redactSwitch && redactSwitch.getAttribute('role') === 'switch'),
-    hasInactiveChip: Boolean(inactiveChip),
-    hasExpandTextBtn: Boolean(expandTextBtn),
-    drawerGraphIsTonal: Boolean(drawerGraphBtn?.classList.contains('md-btn--tonal')),
+    drawerGraphIsTextBtn: Boolean(drawerGraphBtn?.classList.contains('md-btn--text')),
     drawerArchiveIsDanger: Boolean(drawerArchiveBtn?.classList.contains('md-btn--danger')),
     hasDrawerCopyBtn: Boolean(drawerCopyBtn),
     hasFlatSharedRows,
@@ -301,15 +310,15 @@ run().catch((e) => { console.error(e); process.exit(1); });
 """
     out = _run_jsdom_script(tmp_path, "atlas_m3", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
-    assert out["hasLeafStack"] is True and out["hasSelectedLeaf"] is True
-    assert out["filledTree"] == ["+ 新建"]
-    assert out["profileCollapsedDefault"] is True
+    assert out["lensTabs"] == ["关于我", "活跃项目", "历史"]
+    assert out["noStackedProfileBanner"] is True
+    assert out["hasCalmRail"] is True and out["hasSelectedLeaf"] is True
+    assert out["filledTree"] == ["+ 记一条"]
     assert out["hasEditorialSheet"] is True
+    assert out["evCollapsedByDefault"] is True
     assert out["hasEvQuoteRail"] is True
     assert out["hasRedactSwitch"] is True
-    assert out["hasInactiveChip"] is True
-    assert out["hasExpandTextBtn"] is True
-    assert out["drawerGraphIsTonal"] is True
+    assert out["drawerGraphIsTextBtn"] is True
     assert out["drawerArchiveIsDanger"] is True
     assert out["hasDrawerCopyBtn"] is True
     assert out["hasFlatSharedRows"] is True

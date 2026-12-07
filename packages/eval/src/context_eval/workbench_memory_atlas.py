@@ -31,6 +31,7 @@ Performance & Security Red Lines:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import time
@@ -43,8 +44,11 @@ from fastapi import APIRouter, FastAPI, HTTPException, Query
 from context_hub.models import now_ms
 from context_hub.privacy import redact_sensitive_text
 from context_hub.store import HubStore
+from context_hub.tokenizer import index_tokens
 
 _BATCH_CHUNK = 400
+_DORMANT_THRESHOLD_DAYS = 30
+_MS_PER_DAY = 86_400_000
 _MAX_L1_LINKS = 12
 _MAX_CHAIN_HOPS = 20
 _GRAPH_MAX_NODES_HARD_CAP = 120
@@ -565,6 +569,67 @@ def _fetch_episode_siblings_batched(
     return grouped
 
 
+def _compute_dormancy_fields(
+    *,
+    active: bool,
+    procedural: bool,
+    created_at: int,
+    updated_at: int,
+    last_used_at: int | None,
+    has_last_used_col: bool,
+    now: int,
+) -> tuple[int, bool]:
+    """Compute `(days_unused, is_dormant)` for a serialized memory or decision item."""
+    last_activity = max(int(last_used_at or 0), int(updated_at or 0), int(created_at or 0))
+    if last_activity > 0 and now > last_activity:
+        days_unused = int((now - last_activity) // _MS_PER_DAY)
+    else:
+        days_unused = 0
+
+    threshold_ms = _DORMANT_THRESHOLD_DAYS * _MS_PER_DAY
+    created_old_enough = created_at > 0 and (now - created_at) >= threshold_ms
+    if has_last_used_col:
+        effective_last_used = last_used_at
+    else:
+        effective_last_used = (
+            updated_at
+            if (updated_at > 0 and created_at > 0 and (updated_at - created_at) > 1000)
+            else None
+        )
+    last_used_stale = effective_last_used is None or (now - effective_last_used) >= threshold_ms
+    is_dormant = bool(active and not procedural and created_old_enough and last_used_stale)
+    return days_unused, is_dormant
+
+
+def _clear_dismiss_adjudication_if_needed(
+    root: Path,
+    *,
+    target_kind: str,
+    target_id: str,
+    project: str | None,
+    ts: int,
+) -> bool:
+    """Append a non-dismiss adjudication when waking an item previously archived via feedback."""
+    adjs = _load_adjudications(root)
+    fb = adjs.get(f"{target_kind}:{target_id}")
+    if not fb or fb["verdict"] not in _DISMISS_VERDICTS:
+        return False
+    path = Path(root).expanduser() / "eval" / "human_adjudications.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "target_kind": target_kind,
+        "target_id": target_id,
+        "verdict": "accurate",
+        "note": "restored",
+        "project": project,
+        "snapshot_summary": "",
+        "recorded_at_ms": ts,
+    }
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return True
+
+
 def _serialize_memory_item(
     row: sqlite3.Row,
     m_keys: set[str],
@@ -636,6 +701,19 @@ def _serialize_memory_item(
         [title, body, proj or "global", kind, kind_meta["label"], " ".join(tags), " ".join(ev_sources), *ev_snippets]
     ).casefold()
 
+    created_at_val = int(row["created_at"] or 0)
+    updated_at_val = int(row["updated_at"] or row["created_at"] or 0)
+    last_used_val = int(last_used_raw) if last_used_raw is not None else None
+    days_unused, is_dormant = _compute_dormancy_fields(
+        active=is_active,
+        procedural=procedural,
+        created_at=created_at_val,
+        updated_at=updated_at_val,
+        last_used_at=last_used_val,
+        has_last_used_col="last_used_at" in m_keys,
+        now=now,
+    )
+
     item = {
         "id": mem_id,
         "artifact_type": "memory",
@@ -654,10 +732,12 @@ def _serialize_memory_item(
         "tags": tags,
         "curated_by": str(row["curated_by"] or ""),
         "revision": int(row["revision"] or 1),
-        "created_at": int(row["created_at"] or 0),
-        "updated_at": int(row["updated_at"] or row["created_at"] or 0),
+        "created_at": created_at_val,
+        "updated_at": updated_at_val,
         "usage_count": int(_row_val(row, m_keys, "usage_count", 0) or 0),
-        "last_used_at": int(last_used_raw) if last_used_raw is not None else None,
+        "last_used_at": last_used_val,
+        "days_unused": days_unused,
+        "is_dormant": is_dormant,
         "expires_at": expires_at,
         "expired": is_expired,
         "decayed": is_decayed,
@@ -725,6 +805,21 @@ def _serialize_decision_item(
         [topic, statement, proj or "global", "decision", "决策", " ".join(ev_sources), *ev_snippets]
     ).casefold()
 
+    created_at_val = int(row["created_at"] or 0)
+    updated_at_val = int(row["updated_at"] or row["created_at"] or row["valid_at"] or 0)
+    dec_usage_count = int(_row_val(row, d_keys, "usage_count", 0) or 0)
+    dec_last_used_raw = _row_val(row, d_keys, "last_used_at")
+    dec_last_used_val = int(dec_last_used_raw) if dec_last_used_raw is not None else None
+    dec_days_unused, dec_is_dormant = _compute_dormancy_fields(
+        active=is_active,
+        procedural=False,
+        created_at=created_at_val,
+        updated_at=updated_at_val,
+        last_used_at=dec_last_used_val,
+        has_last_used_col="last_used_at" in d_keys,
+        now=now,
+    )
+
     item = {
         "id": dec_id,
         "artifact_type": "decision",
@@ -751,8 +846,12 @@ def _serialize_decision_item(
         "trust_level": trust_level,
         "curated_by": str(row["curated_by"] or ""),
         "revision": int(row["revision"] or 1),
-        "created_at": int(row["created_at"] or 0),
-        "updated_at": int(row["updated_at"] or row["created_at"] or row["valid_at"] or 0),
+        "created_at": created_at_val,
+        "updated_at": updated_at_val,
+        "usage_count": dec_usage_count,
+        "last_used_at": dec_last_used_val,
+        "days_unused": dec_days_unused,
+        "is_dormant": dec_is_dormant,
         "evidence_count": len(ev_rows),
         "evidence_ids": [str(r["raw_id"]) for r in ev_rows],
         "evidence_sources": ev_sources,
@@ -917,6 +1016,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
             # Partition active vs inactive within the privacy-allowed scope
             active_mem_count = 0
             inactive_mem_count = 0
+            dormant_mem_count = 0
             kept_mem_rows: list[tuple[sqlite3.Row, bool]] = []
             for m in mem_rows_all:
                 fb = adjs.get(f"memory:{m['id']}")
@@ -933,11 +1033,25 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                         continue
                 else:
                     active_mem_count += 1
+                    m_proc = bool(_row_val(m, m_cols, "procedural", 0)) or str(m["kind"] or "") == "procedure"
+                    m_lu_raw = _row_val(m, m_cols, "last_used_at")
+                    _, m_dormant = _compute_dormancy_fields(
+                        active=True,
+                        procedural=m_proc,
+                        created_at=int(m["created_at"] or 0),
+                        updated_at=int(m["updated_at"] or m["created_at"] or 0),
+                        last_used_at=int(m_lu_raw) if m_lu_raw is not None else None,
+                        has_last_used_col="last_used_at" in m_cols,
+                        now=now,
+                    )
+                    if m_dormant:
+                        dormant_mem_count += 1
                 kept_mem_rows.append((m, not is_inactive))
 
             supersedes_map: dict[str, list[str]] = defaultdict(list)
             active_dec_count = 0
             inactive_dec_count = 0
+            dormant_dec_count = 0
             kept_dec_rows: list[tuple[sqlite3.Row, bool]] = []
             for d in dec_rows_all:
                 sup_by = str(d["superseded_by"] or "").strip()
@@ -952,6 +1066,18 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                         continue
                 else:
                     active_dec_count += 1
+                    d_lu_raw = _row_val(d, d_cols, "last_used_at")
+                    _, d_dormant = _compute_dormancy_fields(
+                        active=True,
+                        procedural=False,
+                        created_at=int(d["created_at"] or 0),
+                        updated_at=int(d["updated_at"] or d["created_at"] or d["valid_at"] or 0),
+                        last_used_at=int(d_lu_raw) if d_lu_raw is not None else None,
+                        has_last_used_col="last_used_at" in d_cols,
+                        now=now,
+                    )
+                    if d_dormant:
+                        dormant_dec_count += 1
                 kept_dec_rows.append((d, not is_inactive))
 
             def _pre_matches_row(art_type: str, row: sqlite3.Row) -> bool:
@@ -1500,8 +1626,11 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 "truncated": truncated,
                 "active_memories": active_mem_count,
                 "inactive_memories": inactive_mem_count,
+                "dormant_memories": dormant_mem_count,
                 "active_decisions": active_dec_count,
                 "inactive_decisions": inactive_dec_count,
+                "dormant_decisions": dormant_dec_count,
+                "dormant_artifacts": dormant_mem_count + dormant_dec_count,
                 "shared_evidence_artifacts": shared_art_total,
                 "unique_evidence_count": len(uniq_ev),
                 "unique_episode_count": len(uniq_ep),
@@ -1629,6 +1758,135 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 t0=t0,
                 now=now,
             )
+
+    @router.post("/api/memory/{item_id}/wake")
+    def wake_memory_or_decision(item_id: str) -> dict[str, Any]:
+        """Wake a dormant active item or restore a decayed/expired/deleted/archived item."""
+        ts = now_ms()
+        artifact_type: str | None = None
+        was_inactive = False
+        project: str | None = None
+
+        with store._tx(True) as conn:
+            mem_row = conn.execute(
+                "SELECT * FROM memories WHERE id = ?",
+                (item_id,),
+            ).fetchone()
+            if mem_row is not None:
+                artifact_type = "memory"
+                project = _norm_project(mem_row["project"])
+                m_cols = {
+                    str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()
+                }
+                was_deleted = bool(mem_row["deleted"])
+                was_decayed = bool(_row_val(mem_row, m_cols, "decayed", 0))
+                exp_val = _row_val(mem_row, m_cols, "expires_at")
+                was_expired = bool(exp_val is not None and int(exp_val) <= ts)
+                was_inactive = was_deleted or was_decayed or was_expired
+
+                if was_inactive:
+                    sets: list[str] = ["deleted = 0", "updated_at = ?"]
+                    params: list[Any] = [ts]
+                    if "decayed" in m_cols:
+                        sets.append("decayed = 0")
+                    if "decay_reason" in m_cols:
+                        sets.append("decay_reason = ''")
+                    if "decayed_at" in m_cols:
+                        sets.append("decayed_at = NULL")
+                    if "expires_at" in m_cols:
+                        sets.append("expires_at = NULL")
+                    if "scope" in m_cols and str(mem_row["scope"] or "") == "ephemeral":
+                        sets.append("scope = ?")
+                        params.append("project" if project else "global")
+                    if "last_used_at" in m_cols:
+                        sets.append("last_used_at = ?")
+                        params.append(ts)
+                    params.append(item_id)
+                    conn.execute(
+                        f"UPDATE memories SET {', '.join(sets)} WHERE id = ?",
+                        params,
+                    )
+                    if was_deleted and not bool(mem_row["needs_review"]):
+                        tags = _parse_tags_json(mem_row["tags_json"])
+                        conn.execute(
+                            "DELETE FROM memories_fts WHERE memory_id = ?",
+                            (item_id,),
+                        )
+                        conn.execute(
+                            "INSERT INTO memories_fts(memory_id, tokens) VALUES (?, ?)",
+                            (
+                                item_id,
+                                index_tokens(
+                                    f"{mem_row['title']}\n{mem_row['body']}\n{project or ''}\n{' '.join(tags)}"
+                                ),
+                            ),
+                        )
+                else:
+                    if "last_used_at" in m_cols:
+                        conn.execute(
+                            "UPDATE memories SET last_used_at = ?, updated_at = ? WHERE id = ?",
+                            (ts, ts, item_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE memories SET updated_at = ? WHERE id = ?",
+                            (ts, item_id),
+                        )
+            else:
+                dec_row = conn.execute(
+                    "SELECT * FROM decisions WHERE id = ?",
+                    (item_id,),
+                ).fetchone()
+                if dec_row is None:
+                    raise HTTPException(status_code=404, detail="Memory or decision not found")
+                artifact_type = "decision"
+                project = _norm_project(dec_row["project"])
+                cur_status = str(dec_row["status"] or "active")
+                was_inactive = cur_status != "active"
+                if was_inactive:
+                    conn.execute(
+                        "UPDATE decisions SET status = 'active', invalid_at = NULL, updated_at = ? WHERE id = ?",
+                        (ts, item_id),
+                    )
+                    conn.execute(
+                        "DELETE FROM decisions_fts WHERE decision_id = ?",
+                        (item_id,),
+                    )
+                    conn.execute(
+                        "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
+                        (
+                            item_id,
+                            index_tokens(
+                                f"{dec_row['project']}\n{dec_row['topic']}\n{dec_row['statement']}"
+                            ),
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE decisions SET updated_at = ? WHERE id = ?",
+                        (ts, item_id),
+                    )
+
+        cleared_dismiss = _clear_dismiss_adjudication_if_needed(
+            root_path,
+            target_kind=artifact_type,
+            target_id=item_id,
+            project=project,
+            ts=ts,
+        )
+        if was_inactive or cleared_dismiss:
+            with contextlib.suppress(OSError):
+                if project:
+                    store.sync_markdown_for_project(project)
+                store.sync_markdown_memory_layer()
+
+        return {
+            "ok": True,
+            "id": item_id,
+            "artifact_type": artifact_type,
+            "restored": bool(was_inactive or cleared_dismiss),
+            "last_used_at": ts,
+        }
 
     return router
 
