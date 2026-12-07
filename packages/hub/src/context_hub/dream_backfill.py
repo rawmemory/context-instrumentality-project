@@ -1545,7 +1545,6 @@ def _make_generic_json_caller(
             raise RuntimeError("Vertex AI project could not be resolved; pass --vertex-project or configure vertex_ai.project")
 
         def _call_vertex(sys_p: str, usr_p: str, max_tok: int) -> tuple[dict[str, Any], dict[str, int]]:
-            t_lvl = "MEDIUM" if "Stage-3 Global Bi-Temporal Consolidator" in sys_p else "LOW"
             return call_vertex_ai_json(
                 system_prompt=sys_p,
                 user_prompt=usr_p,
@@ -1553,7 +1552,7 @@ def _make_generic_json_caller(
                 location=vcfg["location"],
                 model=vcfg["model"],
                 max_output_tokens=max_tok,
-                thinking_level=t_lvl,
+                thinking_level="LOW",
                 timeout_seconds=float(config.get("timeout_seconds") or 240),
             )
 
@@ -3007,7 +3006,7 @@ def run_historical_dream_backfill(
             final_raw, u_fin = caller(
                 _GLOBAL_REDUCE_SYSTEM_PROMPT,
                 json.dumps(global_reduce_payload, ensure_ascii=False),
-                32768,
+                65536,
             )
             _add_usage(u_fin)
             atomic_write_json(final_ckpt, final_raw, mode=0o600)
