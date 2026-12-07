@@ -23,12 +23,17 @@ def test_agent_install_runbook_matches_real_clients_and_compact_tools() -> None:
     assert "Never delete or overwrite" in runbook
 
     # First-time memory generation, ongoing maintenance & friendly guided onboarding
+    assert "dream --help" in runbook
     assert "dream detect" in runbook
     assert "dream run --force" in runbook
     assert "dream-prompt" in runbook
     assert "dream config --enable" in runbook
     assert "dream config --disable --runner manual" in runbook
     assert "dream-status" in runbook
+    assert "/api/timeline/memory/create" in runbook
+    assert "/api/agents/dream/reindex" in runbook
+    assert "--since-days 180" in runbook
+    assert "~/.gemini/settings.json" in runbook
     assert "Friendly Guided Onboarding Check-In" in runbook
 
     # Every documented client_id matches real agent_connect.DEFAULT_AGENT_CLIENTS

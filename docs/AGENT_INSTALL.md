@@ -63,7 +63,7 @@ RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
 "$RM_BIN/raw-collectors" doctor --collector all --since-days 7
 ```
 
-Check whether the local Workbench is reachable:
+Check whether the local Workbench is reachable (confirm `"status": "ok"`):
 
 ```bash
 curl -fsS --max-time 3 http://127.0.0.1:8765/api/v2/health
@@ -85,7 +85,11 @@ RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
 "$RM_BIN/raw-memory" status
 ```
 
-- `ai_chat` reads local AI session transcripts incrementally (with No-Echo protection).
+- **Smart history widening**: If `ai_chat` emitted `0` events with `--since-days 30` **and** Step 2's `doctor` showed any local AI provider with `total_files > 0` (for example on a secondary laptop whose recent sessions are older than 30 days), run once with a wider window:
+  ```bash
+  "$RM_BIN/raw-collectors" sync --collector ai_chat --since-days 180
+  "$RM_BIN/raw-memory" status
+  ```
 - `browser` gracefully skips any browser database gated by macOS Full Disk Access without failing.
 
 ---
@@ -134,9 +138,10 @@ print(res)
 '
 ```
 
-### Option 4C · Other MCP-Compatible Clients (e.g., OpenCode / Custom Client)
+### Option 4C · Gemini CLI, OpenCode, or Other MCP-Compatible Clients
 
-Merge the following stdio MCP server block into the client's MCP config file (expanding `<HOME>` to the user's actual home directory):
+- **Gemini CLI**: Read `~/.gemini/settings.json` and **merge** (never overwrite existing keys such as `security`) the `raw-memory` entry under `mcpServers`.
+- **OpenCode / Other Clients**: Merge the same stdio MCP server entry into the client's MCP config file (expanding `<HOME>` to the user's actual home directory):
 
 ```json
 {
@@ -151,17 +156,21 @@ Merge the following stdio MCP server block into the client's MCP config file (ex
 
 ---
 
-## Step 5 · Verify Live MCP Handshake & Detect AutoDream Runners
+## Step 5 · Verify Live MCP Handshake & Check AutoDream Capability
 
-Verify the stdio MCP server exposes all 7 compact tools (`recall_memory`, `remember`, `expand_evidence`, `find_related`, `consolidate_memory`, `vault_read`, `vault_request`), and inspect available local AutoDream runners (`claude`, `codex`, `gemini`, `agy`, `openai_compat`, `manual`):
+Verify the stdio MCP server exposes all 7 compact tools (`recall_memory`, `remember`, `expand_evidence`, `find_related`, `consolidate_memory`, `vault_read`, `vault_request`), check consolidation status, and detect whether the installed version supports the headless `raw-memory dream` scheduler CLI:
 
 ```bash
 RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
 curl -fsS -X POST http://127.0.0.1:8765/api/agents/test \
   -H "Content-Type: application/json" \
   -d '{"profile":"compact","include_pack":false}'
-"$RM_BIN/raw-memory" dream detect
 "$RM_BIN/raw-memory" dream-status
+if "$RM_BIN/raw-memory" dream --help >/dev/null 2>&1; then
+  "$RM_BIN/raw-memory" dream detect
+else
+  echo "HEADLESS_DREAM_CLI=unavailable (use interactive MCP consolidate_memory)"
+fi
 ```
 
 Headless MCP handshake fallback (if Workbench is not running):
@@ -183,17 +192,18 @@ Confirm `"ok": true` and `tool_count: 7`.
 **Pause and talk warmly to the user** before running heavy curation or changing schedules. Share a clean 4-line status summary first:
 
 - Installed & running (`Raw Memory.app` / Workbench at `http://127.0.0.1:8765/`)
-- Synced `<N>` recent local AI conversations across `<top 2–3 detected projects>`
+- Synced `<N>` local records & `<E>` pending episodes (mention top detected sources/projects naturally)
 - Connected `<current Agent>` with 7-tool Compact MCP (`PASS`)
 - Current memory count (e.g., `0` memories yet on a fresh install, or `<M>` existing memories)
 
 Then ask **at most 3 short, low-pressure, skippable questions** in the user's language:
 
 1. **Generate your first memories now?**
-   - *"I found `<N>` recent local AI conversations (covering `<projects>`). Would you like me to generate your first batch of personal memories & project summaries right now (~1–2 min locally, zero cloud upload), or would you prefer to share 2–3 quick preferences/active projects first so I remember them immediately?"*
+   - *"I found `<E>` recent local activity episodes ready to organize. Would you like me to generate your first batch of personal memories & project summaries right now (100% local, zero cloud upload), or would you prefer to share 2–3 quick preferences/active projects first so I save them immediately?"*
    - *(If they already have existing memories, ask whether they'd like a quick refresh of recent sessions instead.)*
 2. **How should we keep your memory updated going forward?**
-   - *"For ongoing maintenance, want me to turn on quiet nightly AutoDream (default `23:30`, using your local `<recommended_runner>` at `$0` extra cost), or keep it manual only when you ask?"*
+   - If `raw-memory dream detect` found a ready local CLI runner: *"For ongoing maintenance, want me to turn on quiet nightly AutoDream (default `23:30`, using your local `<recommended_runner>` at `$0` extra cost), or keep it manual whenever you ask?"*
+   - Otherwise: *"Going forward, whenever you want to organize recent sessions, just tell me '整理一下我的记忆 / organize my memory' — or tell me '记住 / remember' anytime in chat."*
 3. **Any optional extra sources you'd like to explore later? (pick 0 or more — totally optional)**
    - Browser reading (`Read for Agent` Chrome/Arc/Edge extension)
    - Mac clipboard archive (`Clip for Agent`)
@@ -208,9 +218,7 @@ Wait for the user's reply (if the user already asked you to do everything end-to
 
 Turn synced raw history and/or onboarding answers into grounded memories so the user's Workbench (`Today` & `Memory`) immediately feels alive and useful.
 
-### Path 7A · Automated Local CLI Runner Ready (`has_automated_runner: true`)
-
-If `raw-memory dream detect` reports a ready local runner (`claude`, `codex`, `gemini`, or `agy`):
+### Path 7A · Headless Local CLI Runner Ready (`raw-memory dream` available AND `has_automated_runner: true`)
 
 ```bash
 RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
@@ -220,28 +228,34 @@ RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
 "$RM_BIN/raw-memory" dream run --force
 ```
 
-*(Equivalent Workbench API when `:8765` is running: `curl -fsS -X POST http://127.0.0.1:8765/api/v1/dream/run-now`)*
+*(Note: if a detected local CLI runner is unauthenticated or times out, do not stall — fall back cleanly to Path 7B below.)*
 
-This distills recent synced sessions into personal memories, project decisions, user profile traits, and a concise `<=200`-line `MEMORY.md` index — all linked to verbatim source quotes.
+### Path 7B · Interactive Agent Curation (Works on ALL Versions Including `v0.5.0-beta.4` & GUI Clients)
 
-### Path 7B · Interactive Current Agent (No CLI Runner Installed — e.g., Cursor / Windsurf / Claude Desktop — or User Shared Preferences Directly)
+- **Save onboarding preferences immediately (even before MCP reload)**:
+  - If `raw-memory` MCP tools are already loaded in this session, call `remember(title=..., body=..., source_quote="<user's verbatim words>")` directly.
+  - If MCP tools require a window reload first and Workbench `:8765` is running, you can save the user's confirmed preferences immediately via the local Workbench API and rebuild `MEMORY.md`:
+    ```bash
+    curl -fsS -X POST http://127.0.0.1:8765/api/timeline/memory/create \
+      -H "Content-Type: application/json" \
+      -d '{"target_type":"memory","title":"<short title>","body":"<user confirmed preference>","scope":"global","privacy_tier":"agent_visible","tags":["onboarding"]}'
+    curl -fsS -X POST http://127.0.0.1:8765/api/agents/dream/reindex
+    ```
+- **Distill synced raw episodes via 4-Phase AutoDream**:
+  - Run `"$RM_BIN/raw-memory" dream-prompt --agent <CLIENT_ID> --limit 15` to view the exact 4-phase curation workflow (`consolidate_memory` actions: `status` → `rules` → `queue` → `commit` → `finish_dream`).
+  - If MCP tools are loaded now, execute those 4 phases immediately; if the client needs a session reload to load the new MCP server, tell the user to open a fresh chat and say **"帮我生成首批记忆 / generate my first memories"** and you will run it right away.
 
-- **Seed from the user's onboarding answers**: Once MCP is loaded, call `remember(title=..., body=..., source_quote="<user's verbatim words>")` for each preference, rule, or current focus they shared (or guide them to click **`+ 记一条`** in `http://127.0.0.1:8765/#memory`).
-- **Curate recent raw sessions interactively**: Generate a privacy-filtered digest with:
-  ```bash
-  "$HOME/.local/share/context-hub-v2/runtime/bin/raw-memory" dream-prompt --limit 20
-  ```
-  (or `curate-prompt --limit 20`), then review and commit grounded memories via `consolidate_memory` once MCP is active in the refreshed session.
-
-Check `"$RM_BIN/raw-memory" status` afterward to confirm the new memory & decision counts, and invite the user to inspect them in **`http://127.0.0.1:8765/#today`** (`新记住`) and **`http://127.0.0.1:8765/#memory`** (`关于我` / `活跃项目`).
+Check `"$RM_BIN/raw-memory" status` afterward to confirm the new memory & decision counts, and invite the user to inspect them in **`http://127.0.0.1:8765/#today`** and **`http://127.0.0.1:8765/#memory`**.
 
 ---
 
 ## Step 8 · Configure Ongoing Memory Maintenance (AutoDream + Everyday Habits)
 
+### If Headless `raw-memory dream` CLI Is Available (`$RM_BIN/raw-memory dream --help` succeeds)
+
 Apply the user's preference from Step 6:
 
-- **Enable quiet nightly AutoDream (recommended when a local CLI runner is available)**:
+- **Enable quiet nightly AutoDream (recommended when a local CLI runner is ready)**:
   ```bash
   "$HOME/.local/share/context-hub-v2/runtime/bin/raw-memory" dream config --enable --hour 23 --minute 30 --runner auto
   ```
@@ -249,22 +263,18 @@ Apply the user's preference from Step 6:
   ```bash
   "$HOME/.local/share/context-hub-v2/runtime/bin/raw-memory" dream config --enable --runner openai_compat --openai-base-url http://127.0.0.1:11434/v1 --openai-model <MODEL_NAME>
   ```
-- **Or keep manual-only maintenance** (curate only when the user says `"整理一下我的记忆"` / `"consolidate my memory"` or clicks `立即整理` in Workbench):
+- **Or keep manual-only maintenance**:
   ```bash
   "$HOME/.local/share/context-hub-v2/runtime/bin/raw-memory" dream config --disable --runner manual
   ```
 
-Check maintenance health and past runs anytime:
+### On All Versions (Always Available)
 
-```bash
-"$HOME/.local/share/context-hub-v2/runtime/bin/raw-memory" dream-status
-"$HOME/.local/share/context-hub-v2/runtime/bin/raw-memory" dream history
-```
+Check consolidation health anytime via `"$RM_BIN/raw-memory" dream-status`, and explain the **3 effortless ongoing habits** to the user in plain language:
 
-Explain the **3 effortless ongoing habits** to the user in plain language:
 1. **In everyday chats**: Just say *"remember this / 记住"* for lasting habits or decisions, or *"what did we decide last time / 上次我们怎么定的"* — your Agent recalls and updates memory automatically.
-2. **30-second daily review (`Today` / `今天 → 新记住`)**: Glance at newly remembered items in `Raw Memory.app`, click **`全部没问题 ✓`** (Looks Good), or tweak/remove any item in 1 click (`改一句` / `忘掉`).
-3. **Zero clutter over time**: Newer decisions cleanly supersede outdated ones, and unused items (>30 days) quietly archive into **`Memory → History` (`记忆 → 历史`)**, always searchable and 1-click restorable.
+2. **30-second daily review (`Today` / `今天`)**: Glance at newly remembered items in `Raw Memory.app` (`http://127.0.0.1:8765/`), approve with 1 click, or edit/forget anything inline.
+3. **Zero clutter over time**: Newer decisions cleanly supersede outdated ones, and you can say **"整理一下我的记忆 / consolidate my memory"** anytime to prune duplicates and keep `MEMORY.md` under 200 lines.
 
 ---
 
@@ -277,8 +287,8 @@ Finish with a crisp, welcoming handoff in the user's language:
    - *"What projects have I been focusing on recently, and what habits should you keep in mind?"* / *"我最近主要在忙哪些项目？你平时和我协作要注意哪些习惯？"*
    - *"Remember that I prefer concise replies and always verify changes with tests."* / *"记住：以后回复尽量简洁直接，改完代码前都要先跑测试验证。"*
 3. **Workbench Quick Links**:
-   - Daily review & pulse: `http://127.0.0.1:8765/#today`
-   - Personal & project memory (`关于我` / `活跃项目` / `历史`): `http://127.0.0.1:8765/#memory`
+   - Daily overview & review: `http://127.0.0.1:8765/#today`
+   - Personal & project memory: `http://127.0.0.1:8765/#memory`
    - Menu bar shortcut on macOS: top-right **Raw Memory** icon.
 4. **Only For Optional Extras They Picked in Step 6** (keep brief):
    - **macOS Permissions**: Accessibility (window focus / clipboard), Full Disk Access (Safari / local Mail), Calendar & Reminders.
