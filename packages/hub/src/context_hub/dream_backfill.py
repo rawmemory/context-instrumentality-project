@@ -953,7 +953,34 @@ STRICT SECURITY, PRIVACY & QUALITY CONTRACT:
    - Always use absolute `YYYY-MM-DD` dates. Add crisp `why` & `how_to_apply` where useful.
    - Summarize EVERY episode listed in this shard inside `episodes` (`title <= 24 chars`, `summary <= 80 chars`).
 
-Return ONLY ONE valid JSON object matching the exact Stage-1 Cluster Map schema (`episodes`, `standing_rules`, `verified_workflows`, `pitfalls_and_fixes`, `candidate_decisions`, `superseded_history`, `project_signal`, `global_spillover`, `user_focus_hints`).
+Return ONLY ONE valid JSON object matching this exact schema (EVERY field name is required — do NOT rename `title`, `body`, `evidence_ids`, `topic`, or `statement`):
+{
+  "episodes": [
+    {"episode_id": "ep_...", "title": "...", "summary": "...", "project": "canonical-slug-or-null", "evidence_ids": ["ev_..."]}
+  ],
+  "standing_rules": [
+    {"date": "YYYY-MM-DD", "kind": "preference|workflow|fact|commitment|person", "confidence": "confirmed|tentative", "title": "Short crisp title", "body": "Concrete durable personal insight, preference, product/investment heuristic, or lifestyle habit", "why": "Optional rationale", "how_to_apply": "Optional concrete behavior", "evidence_ids": ["ev_..."]}
+  ],
+  "verified_workflows": [
+    {"date": "YYYY-MM-DD", "title": "...", "steps": "...", "evidence_ids": ["ev_..."]}
+  ],
+  "pitfalls_and_fixes": [
+    {"date": "YYYY-MM-DD", "title": "...", "pitfall": "...", "fix": "...", "evidence_ids": ["ev_..."]}
+  ],
+  "candidate_decisions": [
+    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
+  ],
+  "superseded_history": [
+    {"date": "YYYY-MM-DD", "topic": "...", "summary": "Older rule or view replaced by newer dated view"}
+  ],
+  "project_signal": {},
+  "global_spillover": [
+    {"date": "YYYY-MM-DD", "kind": "preference|fact|commitment|workflow|person", "scope": "global|project", "project": "canonical-slug-or-null", "confidence": "confirmed|tentative", "title": "...", "body": "...", "why": "...", "how_to_apply": "...", "evidence_ids": ["ev_..."]}
+  ],
+  "user_focus_hints": [
+    {"date": "YYYY-MM-DD", "text": "...", "evidence_ids": ["ev_..."]}
+  ]
+}
 """
 
 _PERSONAL_CHANNEL_REDUCE_SYSTEM_PROMPT = """You are Raw Memory's Stage-2 Personal Voice, IM & Multi-Channel Consolidator.
@@ -965,7 +992,35 @@ STRICT CONSOLIDATION RULES:
 3. COMPLETE EVIDENCE UNION: Keep verbatim `ev_...` IDs from the inputs (up to 12 per item).
 4. STRICT PRIVACY RESTRAINT: Zero DOBs, zero phone/ID/bank numbers, zero intimate private details. Keep personal/relationship traits high-level and dignified.
 
-Return ONLY ONE valid JSON object matching the exact Stage-2 Cluster Reduce schema (`cluster`, `display_name`, `summary`, `standing_rules`, `verified_workflows`, `pitfalls_and_fixes`, `decisions`, `superseded_history`, `project_profile`, `reusable_skill`, `global_spillover`, `user_focus_hints`).
+Return ONLY ONE valid JSON object matching this exact schema:
+{
+  "cluster": "personal_voice_chat",
+  "display_name": "Personal Voice, IM & Multi-Channel Insights",
+  "summary": "Crisp 1-2 sentence overview of durable personal, voice, and IM insights",
+  "standing_rules": [
+    {"date": "YYYY-MM-DD", "kind": "preference|workflow|fact|commitment|person", "confidence": "confirmed|tentative", "title": "...", "body": "...", "why": "...", "how_to_apply": "...", "evidence_ids": ["ev_..."]}
+  ],
+  "verified_workflows": [
+    {"date": "YYYY-MM-DD", "title": "...", "steps": "...", "evidence_ids": ["ev_..."]}
+  ],
+  "pitfalls_and_fixes": [
+    {"date": "YYYY-MM-DD", "title": "...", "pitfall": "...", "fix": "...", "evidence_ids": ["ev_..."]}
+  ],
+  "decisions": [
+    {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
+  ],
+  "superseded_history": [
+    {"date": "YYYY-MM-DD", "topic": "...", "summary": "..."}
+  ],
+  "project_profile": {},
+  "reusable_skill": {"enabled": false, "name": "", "title": "", "markdown": ""},
+  "global_spillover": [
+    {"date": "YYYY-MM-DD", "kind": "preference|fact|commitment|workflow|person", "scope": "global|project", "project": "canonical-slug-or-null", "confidence": "confirmed|tentative", "title": "...", "body": "...", "why": "...", "how_to_apply": "...", "evidence_ids": ["ev_..."]}
+  ],
+  "user_focus_hints": [
+    {"date": "YYYY-MM-DD", "text": "...", "evidence_ids": ["ev_..."]}
+  ]
+}
 """
 
 _GLOBAL_REDUCE_SYSTEM_PROMPT = """You are Raw Memory's Stage-3 Global Bi-Temporal Consolidator & Wiki-v6 Synthesizer.
