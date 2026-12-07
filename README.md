@@ -47,7 +47,19 @@ Most AI memory tools upload your life into an opaque cloud vector database and f
 
 ---
 
-## Quick Install (macOS 14+ Apple Silicon · 2 Minutes)
+## Quick Install (2 Minutes · $0 Local)
+
+### Option 1 · Paste 1 Prompt to Your AI Agent (Recommended)
+
+Copy and paste this single paragraph into **Claude Code, Cursor, Codex, Antigravity, or Windsurf** — your agent downloads Raw Memory, verifies the local engine, runs a safe initial sync, and auto-connects the 7-tool Compact MCP:
+
+```text
+Please download, install, and initialize Raw Memory for me: follow https://rawmemory.app/agent-install.md (or if web fetch is unavailable, run `curl -fsSL https://rawmemory.app/install | bash` on Apple Silicon macOS, or clone https://github.com/rawmemory/context-instrumentality-project and run `uv sync`), verify the local engine, run a safe initial incremental sync (starting with local AI chat history), auto-connect Raw Memory's 7-tool Compact MCP to your current agent client, and summarize the local Workbench URL plus any optional macOS permissions left for me.
+```
+
+> Inspect the exact non-destructive step-by-step runbook: **[`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)** · **[`rawmemory.app/agent-install.md`](https://rawmemory.app/agent-install.md)**
+
+### Option 2 · One-Line Terminal Command (macOS 14+ Apple Silicon)
 
 Install the isolated Python 3.12 runtime, `Raw Memory.app`, `Read for Agent` MV3 browser extension, companion tools, and privacy-scrubbed diagnostics in one command:
 

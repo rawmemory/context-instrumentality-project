@@ -40,7 +40,19 @@
 
 ---
 
-## 一行命令快速安装（macOS 14+ Apple Silicon · 2 分钟开箱）
+## 快速安装（2 分钟开箱 · 本地永久 $0）
+
+### 方式 1 · 复制一段话给你的 AI Agent 自动安装并初始化（推荐）
+
+直接把下面这段话粘贴给 **Claude Code、Cursor、Codex、Antigravity 或 Windsurf**，Agent 会自动完成下载、引擎检查、首次安全增量同步并接入 7 工具 Compact MCP：
+
+```text
+请帮我下载、安装并初始化 Raw Memory：先读取 https://rawmemory.app/agent-install.md（如无法联网读取，则按 macOS Apple Silicon 运行 `curl -fsSL https://rawmemory.app/install | bash`，或克隆 https://github.com/rawmemory/context-instrumentality-project 用 `uv sync` 安装），完成本地引擎检查、首次安全增量同步（如 AI 对话记录），并把 Raw Memory 的 7 工具 Compact MCP 自动接入你当前所在的 Agent，最后告诉我工作台地址和接下来还需我手动开启的可选权限。
+```
+
+> 审查完整的非破坏性执行步骤：**[`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)** · **[`rawmemory.app/agent-install.md`](https://rawmemory.app/agent-install.md)**
+
+### 方式 2 · 终端一行命令安装（macOS 14+ Apple Silicon）
 
 ```bash
 curl -fsSL https://rawmemory.app/install | bash
