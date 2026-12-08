@@ -1578,7 +1578,7 @@ async function submitInAppFeedback() {
   const payload = {
     source: "in-app",
     category: catLabel,
-    releaseTag: FEEDBACK_UI.diagVersion ? `v${FEEDBACK_UI.diagVersion}` : "v0.5.0-beta.5",
+    releaseTag: FEEDBACK_UI.diagVersion ? `v${FEEDBACK_UI.diagVersion}` : "v0.5.0-beta.6",
     lang: "zh",
     currentTab: STATE.tab || "today",
     contact: (FEEDBACK_UI.contact || "").trim(),

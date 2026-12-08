@@ -126,11 +126,11 @@ def main() -> int:
     dmg_rel = (
         macos_artifacts[0]["path"]
         if macos_artifacts
-        else "macos-app/RawMemory-v0.5.0-beta.5-darwin-arm64.dmg"
+        else "macos-app/RawMemory-v0.5.0-beta.6-darwin-arm64.dmg"
     )
 
     manifest: dict[str, Any] = {
-        "release_version": "0.5.0-beta.5",
+        "release_version": "0.5.0-beta.6",
         "platform": platform.system(),
         "arch": platform.machine(),
         "python": platform.python_version(),
