@@ -229,8 +229,14 @@ def _fetch_remote_release_info(
         if parsed:
             return parsed
 
-    g_url = (github_url or os.environ.get("RAWMEMORY_UPDATE_GITHUB_URL") or DEFAULT_GITHUB_LATEST_URL).strip()
-    if g_url and not os.environ.get("RAWMEMORY_UPDATE_MANIFEST_URL"):
+    if github_url is not None:
+        g_url = github_url.strip()
+    elif manifest_url or os.environ.get("RAWMEMORY_UPDATE_MANIFEST_URL"):
+        g_url = (os.environ.get("RAWMEMORY_UPDATE_GITHUB_URL") or "").strip()
+    else:
+        g_url = (os.environ.get("RAWMEMORY_UPDATE_GITHUB_URL") or DEFAULT_GITHUB_LATEST_URL).strip()
+
+    if g_url:
         gh_doc = _http_get_json(g_url, timeout_s=timeout_s)
         if gh_doc:
             parsed = _extract_from_github(gh_doc)
