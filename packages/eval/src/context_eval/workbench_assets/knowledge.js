@@ -2239,6 +2239,17 @@ function _knAtlasBindCanvas() {
   }
 }
 
+if (typeof window !== "undefined" && !window.__rmKnThemeListenerBound) {
+  window.__rmKnThemeListenerBound = true;
+  window.addEventListener("rm:themechange", () => {
+    if (STATE.tab === "knowledge" && KN_STATE.vaultViewMode === "graph") {
+      requestAnimationFrame(() => {
+        if (_knAtlasDrawFrame()) _knAtlasStartLoop();
+      });
+    }
+  });
+}
+
 function renderKnowledgeVaultView(el) {
   const ov = KN_STATE.vaultOverview || { configured: false, counts: {}, pages: [], graph: { edges: [] }, logs: [], pending_vault_files: [], raw_candidates: [], trigger_runs: [] };
   const vcfg = ov.config || { trigger_mode: "manual", schedule_hour: 23, schedule_minute: 30, schedule_weekday: 6, idle_min_items: 3, runner_mode: "auto", daily_llm_budget: 3, mcp_recall_enabled: true, open_mode: "default" };
@@ -2433,7 +2444,7 @@ function renderKnowledgeVaultView(el) {
                 </label>
                 <label class="kn-pop-check">
                   <input id="knVaultCfgMcp" type="checkbox" ${mcpDraft ? "checked" : ""} />
-                  <span><strong>允许本地 Agent 想起此知识库</strong>（通过 MCP 全库按需召回）</span>
+                  <span><strong>允许本地 Agent 想起此知识库</strong>（通过 CLI / MCP 全库按需召回）</span>
                 </label>
                 <div class="kn-pop-row2">
                   <label class="kn-pop-field">
@@ -2559,7 +2570,7 @@ function renderKnowledgeVaultView(el) {
                             <div class="kn-lint-item">
                               <span class="kn-lint-detail">${esc(iss.detail || "")}</span>
                               ${iss.page && iss.kind !== "pending_inbox" ? `
-                                <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-open" data-rel-path="${esc(iss.page)}" data-open-mode="auto">${esc(iss.page)}</button>
+                                <button type="button" class="md-btn md-btn--text md-btn--compact kn-lint-open-btn" title="${esc(iss.page)}" data-kn-action="vault-open" data-rel-path="${esc(iss.page)}" data-open-mode="auto">${esc(iss.page)}</button>
                               ` : ""}
                             </div>
                           `).join("")}
@@ -2597,7 +2608,7 @@ function renderKnowledgeVaultView(el) {
       <div class="kn-main-scroll">
         <div class="kn-v-onboard">
           <h2 class="kn-atlas-serif">绑定你的本地知识库</h2>
-          <p>存储完全归你（GitHub 仓库、iCloud 或任意本地文件夹）。Raw Memory 帮你持续采集高信号 Context、按手动或定时节奏触发本机 Agent 整理，并通过 MCP 让你的本地 Agent 自动想起这些沉淀。</p>
+          <p>存储完全归你（GitHub 仓库、iCloud 或任意本地文件夹）。Raw Memory 帮你持续采集高信号 Context、按手动或定时节奏触发本机 Agent 整理，并通过 CLI / MCP 让你的本地 Agent 自动想起这些沉淀。</p>
           <div class="kn-v-path-row">
             <input id="knVaultPathOnboard" class="kn-v-path-input" type="text" value="${esc(KN_STATE.vaultPathDraft || "")}" placeholder="输入本地目录路径，例如 ~/Documents/MyVault" />
           </div>

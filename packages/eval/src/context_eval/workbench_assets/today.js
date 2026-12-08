@@ -43,6 +43,12 @@ async function copyQuickStartPrompt() {
 function renderQuickStartCard() {
   if (isQuickStartDismissed()) return "";
   const ag = STATE.agents;
+  const connectPaused = Boolean(
+    (ag && ag.paused)
+    || (typeof CONNECT_HUB_STATE !== "undefined" && CONNECT_HUB_STATE && CONNECT_HUB_STATE.overview && CONNECT_HUB_STATE.overview.local && CONNECT_HUB_STATE.overview.local.paused)
+    || (STATE.connectOverview && STATE.connectOverview.local && STATE.connectOverview.local.paused)
+  );
+  if (connectPaused) return "";
   const connectedCount = (ag && ag.connected_count) || 0;
   const justConnected = Boolean(STATE.quickStartJustConnected && connectedCount > 0);
   if (!ag || (connectedCount > 0 && !justConnected)) return "";
@@ -2140,6 +2146,9 @@ async function loadConnectOverview(force) {
         }
       }
       renderConnectTopologyStripSlot();
+      if (data.local && data.local.paused && typeof STATE !== "undefined" && STATE.tab === "today" && document.getElementById("quickStartCard")) {
+        renderToday();
+      }
       if (typeof STATE !== "undefined" && STATE.tab === "agents" && typeof renderAgents === "function") {
         renderAgents();
       }

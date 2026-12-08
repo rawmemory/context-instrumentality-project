@@ -1272,7 +1272,7 @@ function _renderRemoteAgentsTabHtml(chub) {
       ${running && endpointUrl ? `
         <div class="chub-endpoint-bar">
           <div class="chub-endpoint-main">
-            <span class="chub-endpoint-lbl">HTTPS /mcp 入口地址</span>
+            <span class="chub-endpoint-lbl">${((remote.tunnel_mode || tunnelMode) === "none") ? "本机 /mcp 入口地址（仅调试）" : "HTTPS /mcp 入口地址"}</span>
             <code class="chub-endpoint-url mono">${esc(endpointUrl)}</code>
           </div>
           <button
@@ -1566,7 +1566,7 @@ function renderAgents() {
               <span class="ag-how-num" aria-hidden="true">1</span>
               <span class="ag-how-step-title">开场先带轻量目录</span>
             </div>
-            <div class="ag-how-step-desc">新开对话时只自动带上常驻原则和近期摘要目录，不会把十几万条原始记录全塞给 AI。</div>
+            <div class="ag-how-step-desc">默认仅装 1 个极简本地技能（约 50 tokens，不写常驻规则、不挂重型工具清单）；无终端桌面端仅开 3 个极简按需能力，也可按项目自选轻量开场摘要。</div>
           </div>
           <div class="ag-how-step">
             <div class="ag-how-step-head">

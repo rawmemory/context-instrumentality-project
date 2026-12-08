@@ -1676,6 +1676,7 @@
   .agent-stat-lbl { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
   .agent-grid {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px;
+    align-items: start;
   }
   .agent-card {
     background: var(--md-sys-color-surface-card);
@@ -1874,8 +1875,9 @@
     padding: 13px 20px;
     border-bottom: 1px solid var(--md-sys-color-outline-variant);
     background: transparent;
-    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap;
     flex: none;
+    min-width: 0;
   }
   .detail-scroll { flex: 1 1 auto; overflow-y: auto; padding: 16px 20px 28px; }
   .detail-foot {
@@ -6716,7 +6718,7 @@
   }
   .kn-settings-pop {
     width: 320px;
-    max-height: min(84vh, 680px);
+    max-height: min(calc(100vh - 80px), 640px);
     overflow-y: auto;
     padding: 11px 12px;
     display: flex;
@@ -6865,6 +6867,12 @@
     display: flex;
     justify-content: flex-end;
     gap: 6px;
+    flex-shrink: 0;
+    position: sticky;
+    bottom: -11px;
+    padding: 8px 0 2px;
+    background: var(--md-sys-color-surface-overlay, var(--card));
+    border-top: 1px solid var(--md-sys-color-outline-variant);
   }
   /* ---- Lightweight Vault Overview & Agent Trigger Console ---- */
   /* ---- Editorial Monochrome Knowledge Atlas & Vault Stage ---- */
@@ -7468,6 +7476,7 @@
     color: var(--md-sys-color-on-surface-variant);
   }
   .kn-lint-box {
+    flex-shrink: 0;
     padding: 9px 10px;
     border-radius: var(--md-sys-shape-corner-sm);
     border: 1px solid var(--md-sys-color-outline-variant);
@@ -7495,21 +7504,35 @@
   .kn-lint-list {
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    max-height: 140px;
+    gap: 6px;
+    max-height: 180px;
     overflow-y: auto;
   }
   .kn-lint-item {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
     font-size: 11px;
-    line-height: 1.4;
+    line-height: 1.45;
   }
   .kn-lint-detail {
+    width: 100%;
     min-width: 0;
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
+    word-break: normal;
+  }
+  .kn-lint-item > button,
+  .kn-lint-open-btn {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    justify-content: flex-start;
+    padding-left: 0;
+    padding-right: 0;
+    height: auto;
+    min-height: 22px;
   }
   .kn-log-card {
     padding: 12px 14px;

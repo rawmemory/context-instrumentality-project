@@ -2604,7 +2604,7 @@ function renderAIChatWorkspace(ch) {
     const fullLoading = STATE.rawFullTextLoading || {};
     rightHtml = `
       <div class="detail-head">
-        <div style="min-width:0;">
+        <div style="min-width:0;flex:1 1 220px;">
           <div style="font-size:15px;font-weight:650;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
             <span class="kind-pill violet">${esc(cur.provider || "AI")}</span>
             <span style="overflow-wrap:anywhere;word-break:normal;">${esc(_cleanDisplayTitle(cur.title))}</span>
@@ -2615,7 +2615,7 @@ function renderAIChatWorkspace(ch) {
             共 ${fmtNum(cur.turn_count)} 条消息（${fmtNum(cur.user_turns)} 次提问） · 最近活跃 ${esc(fmtTimeShort(cur.last_t_start))} · ${isMixed ? "部分消息已放行给 Agent" : (isAllow ? "已对 Agent 生效" : "仅本机私密隔离")}
           </div>
         </div>
-        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:none;">
+        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:0 1 auto;max-width:100%;min-width:0;justify-content:flex-end;">
           <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="open-ai-knowledge" data-session-id="${esc(cur.session_id)}">生成知识图卡</button>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" ${STATE.aiSessionLoading ? "disabled" : ""} data-action="copy-ai-thread" data-title="${esc(cur.title)}">${STATE.aiSessionLoading ? "加载中…" : "复制对话给 Agent"}</button>
           <label class="md-switch-wrap">
@@ -2991,7 +2991,7 @@ function renderRawStreamPluginWorkspace(ch) {
 
     rightHtml = `
       <div class="detail-head">
-        <div style="min-width:0;">
+        <div style="min-width:0;flex:1 1 220px;">
           <div style="font-size:15px;font-weight:650;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
             <span class="kind-pill sky">${esc(kindTag)}</span>
             ${voiceMeta ? `<span class="chip ${voiceMeta.chipCls}" data-voice-status="${esc(voiceMeta.status)}">${esc(voiceMeta.pillText)}</span>` : ""}
@@ -3003,7 +3003,7 @@ function renderRawStreamPluginWorkspace(ch) {
             <span>${isAllow ? "已对 Agent 生效" : "仅本机私密隔离"}</span>
           </div>
         </div>
-        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:none;">
+        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:0 1 auto;max-width:100%;min-width:0;justify-content:flex-end;">
           ${_renderDerivedMemoryBadge(cur)}
           ${voiceMeta ? (voiceMeta.isVerified
             ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="toggle-voice-edit" data-event-id="${esc(cur.id)}">${isEditingVoice ? "收起编辑" : "编辑校对稿"}</button><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="unverify-voice" data-event-id="${esc(cur.id)}">标回机器转写</button>`
