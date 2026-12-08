@@ -90,6 +90,7 @@ DEFAULT_KNOWLEDGE_CONFIG: dict[str, Any] = {
     "max_pending_drafts": 10,
     "daily_llm_budget": 4,
     "batch_size": 4,
+    "include_ai_chat": True,
     "include_voice_clusters": True,
     "include_browser_reads": True,
     "browser_min_chars": 500,
@@ -523,6 +524,8 @@ def _sanitize_knowledge_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         cfg["daily_llm_budget"] = max(1, min(30, int(raw.get("daily_llm_budget", cfg["daily_llm_budget"]))))
     with contextlib.suppress(TypeError, ValueError):
         cfg["batch_size"] = max(1, min(6, int(raw.get("batch_size", cfg["batch_size"]))))
+    if "include_ai_chat" in raw:
+        cfg["include_ai_chat"] = bool(raw["include_ai_chat"])
     if "include_voice_clusters" in raw:
         cfg["include_voice_clusters"] = bool(raw["include_voice_clusters"])
     if "include_browser_reads" in raw:
@@ -1522,6 +1525,8 @@ class KnowledgeCardStore:
             # Channel 3: Standard Multi-Source Episodes (ai_chat / notes / clipboard / etc.)
             priv_sql = "" if allow_lo else "AND e.privacy_tier != 'local_only'"
             excl_set = set(_AUTO_SCAN_EXCLUDED_SOURCES if for_auto_scan else _EXCLUDED_SOURCES)
+            if not cfg.get("include_ai_chat", True):
+                excl_set.add("ai_chat")
             if not cfg.get("include_voice_clusters", True):
                 excl_set.update({"voice", "audio"})
             if not cfg.get("include_browser_reads", True):
@@ -2994,8 +2999,9 @@ class KnowledgeCardStore:
         *,
         drop_deterministic_drafts: bool = False,
         drop_all_untouched_drafts: bool = False,
+        drop_all_drafts: bool = False,
     ) -> dict[str, Any]:
-        """Remove automated/low-value draft cards (and optionally untouched drafts) without touching archived cards."""
+        """Remove automated/low-value draft cards (or all pending drafts) without touching archived cards."""
         removed_ids: list[str] = []
         now = now_ms()
         with self._tx(True) as conn:
@@ -3008,14 +3014,14 @@ class KnowledgeCardStore:
                 title = str(r["title"] or "")
                 conc = str(r["conclusion"] or "")
                 user_note = str(r["user_note"] or "").strip()
-                if user_note:
+                if user_note and not drop_all_drafts:
                     continue
                 is_bot = bool(_AUTOMATED_BOT_RE.search(title) or _AUTOMATED_BOT_RE.search(conc))
                 is_browser_noise = str(r["primary_source"] or "") == "browser" and bool(
                     _BROWSER_NAV_NOISE_RE.search(title) or _BROWSER_NAV_NOISE_RE.search(conc)
                 )
                 is_raw_det = drop_deterministic_drafts and str(r["extractor"] or "deterministic") == "deterministic"
-                if not (is_bot or is_browser_noise or is_raw_det or drop_all_untouched_drafts):
+                if not (is_bot or is_browser_noise or is_raw_det or drop_all_untouched_drafts or drop_all_drafts):
                     continue
                 removed_ids.append(cid)
                 if is_bot or is_browser_noise:

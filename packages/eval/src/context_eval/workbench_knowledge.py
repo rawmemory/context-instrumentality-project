@@ -35,6 +35,7 @@ class KnowledgeConfigPatchIn(BaseModel):
     max_pending_drafts: int | None = Field(default=None, ge=3, le=50)
     daily_llm_budget: int | None = Field(default=None, ge=1, le=30)
     batch_size: int | None = Field(default=None, ge=1, le=6)
+    include_ai_chat: bool | None = None
     include_voice_clusters: bool | None = None
     include_browser_reads: bool | None = None
     browser_min_chars: int | None = Field(default=None, ge=200, le=3000)
@@ -65,6 +66,7 @@ class KnowledgeGenerateIn(BaseModel):
 class KnowledgePruneIn(BaseModel):
     drop_deterministic_drafts: bool = False
     drop_all_untouched_drafts: bool = False
+    drop_all_drafts: bool = False
 
 
 class KnowledgeItemsPatchIn(BaseModel):
@@ -265,6 +267,7 @@ def build_knowledge_router(
         return kstore.prune_noisy_drafts(
             drop_deterministic_drafts=req.drop_deterministic_drafts,
             drop_all_untouched_drafts=req.drop_all_untouched_drafts,
+            drop_all_drafts=req.drop_all_drafts,
         )
 
     # ---- Parameterized card routes ----

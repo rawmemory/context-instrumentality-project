@@ -24,6 +24,7 @@ const KN_STATE = {
   inspectorMode: "guide",  // guide | evidence | evolution | markdown
   showCandidates: false,
   showSettings: false,
+  confirmClearDrafts: false,
   settingsDraftPrivateEnabled: null,
   settingsDraftAllowlist: null,
   settingsDraftExtraKeywords: "",
@@ -292,6 +293,10 @@ async function triggerKnowledgeScan(reason) {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "扫描失败");
     if (KN_STATE.status && data.budget) KN_STATE.status.budget = data.budget;
+    if (data.skipped && data.reason === "disabled") {
+      showToast("自动提炼已暂停，可在「收口设置」开启，或点「+ 选取上下文」手动生成");
+      return;
+    }
     if (data.skipped && data.reason === "daily_budget_reached") {
       showToast("今日 AI 提炼次数已达上限，可在「收口设置」调整每日配额");
       return;
@@ -484,12 +489,42 @@ async function dismissActiveKnowledgeCard(cardId) {
   }
 }
 
+async function clearAllKnowledgeDrafts() {
+  if (KN_STATE.busyAction) return;
+  KN_STATE.busyAction = "clear-drafts";
+  KN_STATE.confirmClearDrafts = false;
+  renderKnowledge();
+  try {
+    const res = await fetch("/api/v1/knowledge/prune-drafts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ drop_all_drafts: true }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "清空失败");
+    KN_STATE.cardCache = {};
+    KN_STATE.egoCache = {};
+    KN_STATE.selectedCardId = null;
+    KN_STATE.showSettings = false;
+    showToast(`已清空 ${fmtNum(data.removed_count || 0)} 张待收口草稿（已收纳图卡不受影响）`);
+    await loadKnowledge({ silent: true });
+    loadKnowledgeStatusBadge();
+  } catch (err) {
+    showToast("清空失败：" + String((err && err.message) || err));
+  } finally {
+    KN_STATE.busyAction = "";
+    renderKnowledge();
+  }
+}
+
 async function saveKnowledgeSettingsForm() {
+  const enabledEl = document.getElementById("knCfgEnabled");
   const idleEl = document.getElementById("knCfgIdle");
   const hourEl = document.getElementById("knCfgHour");
   const minEl = document.getElementById("knCfgMin");
   const budgetEl = document.getElementById("knCfgDailyBudget");
   const batchEl = document.getElementById("knCfgBatchSize");
+  const aiChatEl = document.getElementById("knCfgAiChat");
   const voiceEl = document.getElementById("knCfgVoice");
   const browserEl = document.getElementById("knCfgBrowser");
   const privEl = document.getElementById("knCfgPrivateEnabled");
@@ -532,11 +567,13 @@ async function saveKnowledgeSettingsForm() {
     });
 
   const patch = {
+    enabled: enabledEl ? Boolean(enabledEl.checked) : true,
     idle_minutes: idleEl ? Number(idleEl.value || 20) : 20,
     nightly_hour: hourEl ? Number(hourEl.value || 23) : 23,
     nightly_minute: minEl ? Number(minEl.value || 30) : 30,
     daily_llm_budget: budgetEl ? Number(budgetEl.value || 4) : 4,
     batch_size: batchEl ? Number(batchEl.value || 4) : 4,
+    include_ai_chat: aiChatEl ? Boolean(aiChatEl.checked) : true,
     include_voice_clusters: voiceEl ? Boolean(voiceEl.checked) : true,
     include_browser_reads: browserEl ? Boolean(browserEl.checked) : true,
     local_only_channels_enabled: privEl ? Boolean(privEl.checked) : Boolean(KN_STATE.settingsDraftPrivateEnabled),
@@ -817,10 +854,14 @@ function renderKnowledge() {
           </div>
           <button type="button" class="md-btn ${KN_STATE.showCandidates ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="toggle-candidates">+ 选取上下文</button>
           <div class="pop-wrap">
-            <button type="button" class="md-btn ${KN_STATE.showSettings ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="toggle-settings">收口 · ${fmtNum(cfg.idle_minutes || 20)}m</button>
+            <button type="button" class="md-btn ${KN_STATE.showSettings ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="toggle-settings">${cfg.enabled === false ? "收口 · 已暂停" : `收口 · ${fmtNum(cfg.idle_minutes || 20)}m`}</button>
             ${KN_STATE.showSettings ? `
               <div class="pop-menu kn-settings-pop" role="dialog" aria-label="知识自动收口设置">
                 <div class="kn-pop-title">自动收口、省流合批与输入范围</div>
+                <label class="kn-pop-check">
+                  <input id="knCfgEnabled" type="checkbox" ${cfg.enabled !== false ? "checked" : ""} />
+                  <span><strong>开启自动后台提炼</strong>（关闭后仅手动触发）</span>
+                </label>
                 <div class="kn-budget-pill tnum">
                   <span>今日 AI 合批：<strong>${fmtNum(budget.used_today || 0)} / ${fmtNum(budget.daily_limit || cfg.daily_llm_budget || 4)}</strong> 次</span>
                   <span>剩余 ${fmtNum(budget.remaining ?? 0)} 次</span>
@@ -850,6 +891,10 @@ function renderKnowledge() {
                   </label>
                 </div>
                 <div class="kn-pop-sec">输入渠道范围</div>
+                <label class="kn-pop-check">
+                  <input id="knCfgAiChat" type="checkbox" ${cfg.include_ai_chat !== false ? "checked" : ""} />
+                  <span>AI 对话（含编程/任务会话）</span>
+                </label>
                 <label class="kn-pop-check">
                   <input id="knCfgVoice" type="checkbox" ${cfg.include_voice_clusters !== false ? "checked" : ""} />
                   <span>语音录音独立成卡（15 分钟聚类）</span>
@@ -899,7 +944,10 @@ function renderKnowledge() {
                   </button>
                 ` : ""}
                 <div class="kn-pop-acts">
-                  <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="scan-now" ${KN_STATE.busyAction ? "disabled" : ""}>立即扫描静默</button>
+                  ${Number(listData.draft_count || 0) > 0 ? `
+                    <button type="button" class="md-btn md-btn--danger md-btn--compact" data-kn-action="clear-drafts" ${KN_STATE.busyAction ? "disabled" : ""}>${KN_STATE.confirmClearDrafts ? `确认清空 ${fmtNum(listData.draft_count)} 张草稿` : `清空草稿 (${fmtNum(listData.draft_count)})`}</button>
+                  ` : ""}
+                  <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="scan-now" ${KN_STATE.busyAction ? "disabled" : ""}>立即扫描</button>
                   <button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="save-settings">保存</button>
                 </div>
               </div>
@@ -1265,6 +1313,7 @@ function _knBindEvents(host) {
       }
     } else if (act === "toggle-settings") {
       KN_STATE.showSettings = !KN_STATE.showSettings;
+      KN_STATE.confirmClearDrafts = false;
       if (KN_STATE.showSettings) {
         const curCfg = (KN_STATE.status && KN_STATE.status.config) || {};
         KN_STATE.settingsDraftPrivateEnabled = Boolean(curCfg.local_only_channels_enabled);
@@ -1283,6 +1332,13 @@ function _knBindEvents(host) {
       renderKnowledge();
     } else if (act === "save-settings") {
       saveKnowledgeSettingsForm();
+    } else if (act === "clear-drafts") {
+      if (!KN_STATE.confirmClearDrafts) {
+        KN_STATE.confirmClearDrafts = true;
+        renderKnowledge();
+      } else {
+        clearAllKnowledgeDrafts();
+      }
     } else if (act === "scan-now") {
       triggerKnowledgeScan("idle_timeout");
     } else if (act === "gen-candidate") {

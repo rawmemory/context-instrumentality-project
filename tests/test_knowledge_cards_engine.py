@@ -1283,3 +1283,61 @@ def test_knowledge_skill_hot_override_card_type_and_ai_tone_cleanup(tmp_path: Pa
     kc_mod._LAST_GOOD_RUNNER = None
 
 
+def test_stop_loss_controls_disable_scan_ai_chat_toggle_and_drop_all_drafts(tmp_path: Path) -> None:
+    from context_hub.knowledge_cards import save_knowledge_config
+
+    store = HubStore(tmp_path)
+    base = now_ms() - 90 * 60_000
+    e_ai = store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="claude_code",
+            source_id="sl_ai_1",
+            kind="turn",
+            t_start=base,
+            t_end=base,
+            title="日常改代码讨论",
+            body_text="我们先改一下配置和字段命名，然后跑一遍测试确认无误。",
+            context={"session_id": "sess_sl_ai", "provider": "claude", "turn_index": 1, "role": "user"},
+        )
+    )
+    v1 = store.ingest_event(
+        _ev(
+            source="voice",
+            connector="watch_audio",
+            source_id="sl_v1",
+            kind="transcript",
+            t_start=base - 180 * 60_000,
+            t_end=base - 179 * 60_000,
+            title="语音随想",
+            body_text="这是一段独立的语音思考，用于验证关掉 AI 对话开关后语音候选仍然保留不受影响，并且字数超过一百八十字阈值方便测试。" * 4,
+        )
+    )
+
+    kstore = KnowledgeCardStore(tmp_path, hub_store=store)
+
+    # 1. Disabling include_ai_chat excludes ai_chat episodes while keeping voice clusters
+    save_knowledge_config(tmp_path, {"include_ai_chat": False})
+    cands = kstore.list_candidate_contexts(limit=20, for_auto_scan=True)
+    assert all(c["primary_source"] != "ai_chat" for c in cands)
+    assert any(c["source_key"] == f"voice:{v1['event']['id']}" for c in cands)
+
+    # 2. Disabling enabled skips auto scans immediately
+    save_knowledge_config(tmp_path, {"enabled": False, "include_ai_chat": True})
+    res_off = kstore.scan_closed_contexts(trigger_reason="idle_timeout", use_runner=False)
+    assert res_off["skipped"] is True and res_off["reason"] == "disabled"
+
+    # 3. drop_all_drafts clears ALL drafts (even with user_note) while preserving archived cards
+    c_draft = kstore.generate_card_for_source(episode_id=e_ai["episode_id"], use_runner=False)["card"]
+    kstore.update_card_items(c_draft["id"], user_note="带批注的草稿也要能一键清掉")
+    c_arch = kstore.generate_card_for_source(voice_cluster_id=v1["event"]["id"], use_runner=False)["card"]
+    kstore.archive_card(c_arch["id"], accepted_item_ids=[c_arch["items"][0]["id"]])
+
+    pruned = kstore.prune_noisy_drafts(drop_all_drafts=True)
+    assert pruned["removed_count"] == 1
+    assert pruned["removed_ids"] == [c_draft["id"]]
+    st = kstore.get_status()
+    assert st["draft_count"] == 0
+    assert st["archived_count"] == 1
+
+
