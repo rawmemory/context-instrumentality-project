@@ -242,13 +242,14 @@ def test_sleep_time_autodream_runs_deterministic_lifecycle_sweep_without_llm_run
     now = now_ms()
     save_dream_config(tmp_path, {"enabled": True, "runner_mode": "manual"})
 
-    ev_pub = _seed_raw(store, text="Overdue nightly task memory", sid="dream-lc-1", t_start=now - 5 * DAY_MS)
+    # Seed historical provenance older than the 180-day first-dream lookback window so no pending episode qualifies
+    ev_pub = _seed_raw(store, text="Overdue nightly task memory", sid="dream-lc-1", t_start=now - 200 * DAY_MS)
     ev_priv = _seed_raw(
         store,
         text="Private overdue note",
         privacy_tier="local_only",
         sid="dream-lc-2",
-        t_start=now - 5 * DAY_MS,
+        t_start=now - 200 * DAY_MS,
     )
     m_pub = store.save_manual_memory(
         MemoryCurationIn(
