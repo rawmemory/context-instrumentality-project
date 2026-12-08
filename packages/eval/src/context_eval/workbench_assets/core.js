@@ -1107,6 +1107,22 @@ async function reloadAll(announce) {
           STATE.appUpdate = u;
           scheduleSidebarRender();
           if (STATE.updateModalOpen) renderUpdateModal();
+          // Cold-start update check is non-blocking; if background refresh just started, quietly hydrate once.
+          if (!u.checked && !STATE._appUpdateHydrateScheduled) {
+            STATE._appUpdateHydrateScheduled = true;
+            setTimeout(() => {
+              fetch("/api/v1/app/update")
+                .then(r2 => (r2 && r2.ok ? r2.json() : null))
+                .then(u2 => {
+                  if (u2 && u2.ok && typeof u2.update_available === "boolean") {
+                    STATE.appUpdate = u2;
+                    scheduleSidebarRender();
+                    if (STATE.updateModalOpen) renderUpdateModal();
+                  }
+                })
+                .catch(() => {});
+            }, 5000);
+          }
         }
       })
       .catch(() => {});

@@ -173,6 +173,40 @@ function _bindVaultEvents(host) {
   });
 }
 
+function _maskVaultText(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.includes("@")) {
+    const [local, domain] = s.split("@", 2);
+    const lMask = local.length <= 2 ? `${local.slice(0, 1)}***` : `${local.slice(0, 2)}***`;
+    return `${lMask}@${domain}`;
+  }
+  const chars = Array.from(s);
+  if (chars.length <= 2) return `${chars[0] || "*"}***`;
+  if (chars.length <= 4) return `${chars[0]}***${chars[chars.length - 1]}`;
+  return `${chars.slice(0, 2).join("")}***${chars[chars.length - 1]}`;
+}
+
+function _maskDirectPreviewVal(val) {
+  if (val === null || val === undefined) return "";
+  if (typeof val === "string") return _maskVaultText(val);
+  if (Array.isArray(val)) {
+    return val.map(item => {
+      if (typeof item === "string") return _maskVaultText(item);
+      if (item && typeof item === "object") {
+        const lbl = item.label ? `[${item.label}] ` : "";
+        const main = item.full_address || item.address || item.number || item.account_number || item.email || item.phone || "";
+        return main ? `${lbl}${_maskVaultText(main)}` : `${lbl}***`;
+      }
+      return _maskVaultText(String(item));
+    }).join(" · ");
+  }
+  if (typeof val === "object") {
+    return Object.entries(val).map(([k, v]) => `${k}: ${_maskVaultText(v)}`).join(" · ");
+  }
+  return _maskVaultText(String(val));
+}
+
 function _formatDirectPreviewVal(val) {
   if (val === null || val === undefined) return "";
   if (typeof val === "string") return val;
@@ -429,10 +463,12 @@ function _renderVaultModeAndPairingCard(v) {
 function _renderLockedDirectPreview(v) {
   const byRec = (v.agent_readable && v.agent_readable.by_record) || [];
   if (!byRec.length) return "";
+  const masked = STATE.vaultMasked !== false;
   const rows = [];
   for (const rec of byRec) {
     for (const [fk, val] of Object.entries(rec.fields || {})) {
       const lbl = _VAULT_FIELD_LABELS[fk] || fk;
+      const displayVal = masked ? _maskDirectPreviewVal(val) : _formatDirectPreviewVal(val);
       const btn = _vaultToggleBtnHtml({
         directUse: true,
         isSecret: false,
@@ -443,7 +479,7 @@ function _renderLockedDirectPreview(v) {
       rows.push(`<div class="row" style="min-height:42px;">
         <div style="width:110px;flex:none;"><span class="chip">${esc(lbl)}</span></div>
         <div class="row-who" style="font-size:12.5px;">
-          <div style="color:var(--fg);overflow-wrap:anywhere;word-break:normal;">${esc(_formatDirectPreviewVal(val))}</div>
+          <div style="color:var(--fg);overflow-wrap:anywhere;word-break:normal;">${esc(displayVal)}</div>
         </div>
         <div class="row-right">${btn}</div>
       </div>`);
@@ -453,6 +489,7 @@ function _renderLockedDirectPreview(v) {
   return `
     <div class="sec-head">
       <span class="sec-title">Agent 可直接读取（${rows.length}）</span>
+      <span style="font-size:11.5px;color:var(--muted);">已脱敏 · 解锁后可查看明文</span>
     </div>
     <div class="vault-card">${rows.join("")}</div>
   `;

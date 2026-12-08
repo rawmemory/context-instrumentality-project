@@ -1634,6 +1634,15 @@ function _maRenderEvidenceDisclosure(cur, prov) {
     }
   }
 
+  const allManualEv = episodes.length > 0 && episodes.every((ep) => {
+    const epManual = String(ep.primary_source || "") === "notes.manual";
+    const evManual = !ep.events.length || ep.events.every((ev) => String(ev.source || "") === "notes.manual");
+    return epManual && evManual;
+  });
+  const toggleEvLabel = allManualEv
+    ? (totalEv > 1 ? `查看 ${fmtNum(totalEv)} 条手动记录` : "查看手动记录")
+    : `查看 ${fmtNum(totalEv)} 条对话原话`;
+
   return `
     <div class="mv2-evidence-sec" aria-label="原文溯源">
       <div class="mv2-ev-bar">
@@ -1646,7 +1655,7 @@ function _maRenderEvidenceDisclosure(cur, prov) {
           aria-expanded="${isOpen ? "true" : "false"}"
         >
           <span class="mv2-ev-chev ${isOpen ? "open" : ""}">${_MA_SVG.chevronRight}</span>
-          <span>查看 ${fmtNum(totalEv)} 条对话原话</span>
+          <span>${toggleEvLabel}</span>
         </button>
         ${STATE.maRedactPreview ? `<span class="chip accent">已启用脱敏预览</span>` : ""}
       </div>

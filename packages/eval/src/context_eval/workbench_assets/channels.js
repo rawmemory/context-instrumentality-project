@@ -12,7 +12,51 @@ const CHANNEL_LABELS = {
   location: "位置轨迹",
 };
 
+const CHANNEL_DESCRIPTIONS_ZH = {
+  browser: "无锁同步 Chrome / Arc / Safari / Brave / Edge 浏览历史、搜索词与书签，搭配 Read for Agent 扩展记录网页摘录与高亮。",
+  ai_chat: "自动扫描本机 AI 编码与对话工具历史（Antigravity、Claude Code、Codex、Cursor 等），按会话归档并去除回声噪音。",
+  clipboard: "通过 Clip for Agent 伴侣同步本机剪贴板文本、代码、链接与图片元信息，自动拦截密码管理器敏感字段。",
+  window: "低功耗记录 macOS 前台窗口切换与停留时长，自动过滤密码输入框与无痕浏览窗口。",
+  voice: "同步 Apple Watch / iPhone 伴随录音库，或直接导入本地音频与转写稿，本机离线 SenseVoice-Small 转写不上云。",
+  vault: "本机 AES-256-GCM 加密保存个人档案、证件、银行卡与 API 密钥，默认仅向 AI 暴露脱敏指针。",
+};
+
 const CHANNEL_ORDER = ["browser", "ai_chat", "clipboard", "window", "voice", "vault"];
+
+function _channelReadinessInfo(ch) {
+  const docs = (STATE.channels && STATE.channels.doctors) || {};
+  const src = String((ch && ch.source) || "");
+  if (src === "voice") {
+    const aDoc = docs.audio || {};
+    const lib = aDoc.library || {};
+    const inbox = aDoc.inbox || {};
+    const asr = aDoc.asr || {};
+    const asrReady = Boolean(asr.sherpa_onnx_installed && asr.sensevoice_ready);
+    const hasInbox = Number(inbox.file_count || 0) > 0;
+    const ready = Boolean(aDoc.available || lib.available || asrReady || hasInbox);
+    return {
+      ready,
+      statusLabel: ready ? "已就绪" : "待配置",
+      hint: ready
+        ? ""
+        : "尚未检测到伴随录音库或离线语音模型。可直接点左上角「+ 导入」上传 .txt/.md 纪要，或在「设置」查看离线转写与录音库接入步骤。",
+    };
+  }
+  if (src === "clipboard") {
+    const cDoc = docs.clipcontext || {};
+    const snap = cDoc.snapshot || {};
+    const rawM = cDoc.raw_manifest || {};
+    const ready = Boolean(cDoc.available || snap.available || rawM.available);
+    return {
+      ready,
+      statusLabel: ready ? "已就绪" : "待配置",
+      hint: ready
+        ? ""
+        : "未检测到 Clip for Agent 实时快照。请先在「应用程序」启动 Clip for Agent.app 并授予 macOS 辅助功能权限后再点击同步。",
+    };
+  }
+  return { ready: true, statusLabel: "已就绪", hint: "" };
+}
 
 function channelDisplayName(c) {
   if (c && c.is_plugin) return c.product_name || c.source;
@@ -1433,7 +1477,17 @@ async function triggerFirstPartyChannelSync(collector, source, btnEl) {
     await loadChannels();
     if (source === "ai_chat") await loadAIChatSessions();
     else await loadSourceRawStream(source);
-    showToast(`同步完成 · 新增 ${rep.created || 0} 条，已有 ${rep.existing || 0} 条`);
+    const createdN = Number(rep.created || 0);
+    const existingN = Number(rep.existing || 0);
+    if (source === "clipboard" && createdN === 0 && existingN === 0) {
+      const cDoc = ((STATE.channels || {}).doctors || {}).clipcontext || {};
+      const snapAvail = Boolean((cDoc.snapshot || {}).available || cDoc.available);
+      if (!snapAvail) {
+        showToast("未检测到 Clip for Agent 快照，请先启动 Clip for Agent.app 并授予辅助功能权限");
+        return;
+      }
+    }
+    showToast(`同步完成 · 新增 ${createdN} 条，已有 ${existingN} 条`);
   } catch (e) {
     showToast(`同步失败：${String(e.message || e)}`);
   } finally {
@@ -2919,19 +2973,23 @@ function renderRawStreamPluginWorkspace(ch) {
       || (STATE.rawStreamSub && STATE.rawStreamSub !== "all")
       || (STATE.rawStreamPrivacy && STATE.rawStreamPrivacy !== "all")
     );
+    const readiness = _channelReadinessInfo(ch);
+    const zhDesc = (!ch.is_plugin && CHANNEL_DESCRIPTIONS_ZH[ch.source]) || ch.description || "点击下方按钮立即拉取本地数据，或打开「设置」查看接入目录与授权说明。";
     rightHtml = hasRawFilters
       ? `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配记录</strong>尝试清空搜索词或切换分类/隐私边界。<div style="margin-top:12px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="${esc(ch.source)}">清空筛选条件</button></div></div></div>`
       : `
       <div class="detail-scroll">
         <section class="md-surface-card ch-empty-card">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <strong style="font-size:15.5px;">${esc(channelDisplayName(ch))} 已就绪</strong>
+            <strong style="font-size:15.5px;">${esc(channelDisplayName(ch))} ${esc(readiness.statusLabel)}</strong>
+            ${!readiness.ready ? `<span class="chip amber">待配置</span>` : ""}
             <span class="chip ${ch.default_privacy === "local_only" ? "amber" : "ok"}">${ch.default_privacy === "local_only" ? "默认仅本机私密" : "默认可放行"}</span>
           </div>
-          <div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">${esc(ch.description || "点击下方按钮立即拉取本地数据，或打开「设置」查看接入目录与授权说明。")}</div>
+          <div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">${esc(zhDesc)}</div>
+          ${readiness.hint ? `<div style="font-size:12px;color:var(--muted);line-height:1.6;">${esc(readiness.hint)}</div>` : ""}
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
-            ${_buildSyncButtonHtml(ch, undefined, "tonal")}
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-config">打开设置与接入指南</button>
+            ${_buildSyncButtonHtml(ch, undefined, readiness.ready ? "tonal" : "outlined")}
+            <button type="button" class="md-btn ${readiness.ready ? "md-btn--outlined" : "md-btn--tonal"} md-btn--compact" data-ch-action="open-config">打开设置与接入指南</button>
           </div>
         </section>
       </div>

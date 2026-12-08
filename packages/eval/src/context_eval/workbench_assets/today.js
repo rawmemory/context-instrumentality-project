@@ -943,7 +943,13 @@ function renderDreamStatusHtml() {
          </div>
        </div>
        <div class="dc-drawer-foot">
-         <span class="dc-sched-note">${sched.launchagent_installed ? "✓ 每日后台定时已生效" : "后台定时未开启，安装桌面客户端后自动启用"}</span>
+         <span class="dc-sched-note">${sched.launchagent_installed && cfg.enabled
+           ? "✓ 每日后台定时已生效"
+           : (!cfg.enabled
+             ? "每日定时整理已暂停（勾选上方开关并保存即可启用）"
+             : (sched.engine_host_mode === "app-owned"
+               ? "点击「保存设置」立即启用后台每日定时"
+               : "点击「保存设置」启用 macOS 后台每日定时"))}</span>
          <div style="display:flex;gap:6px;">
            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="save-settings" ${DREAM_CTRL_STATE.saving ? "disabled" : ""}>${DREAM_CTRL_STATE.saving ? "保存中…" : "保存设置"}</button>
          </div>
@@ -1355,6 +1361,7 @@ const _HOME_KIND_LABELS = {
 
 function _homeGreeting() {
   const h = new Date().getHours();
+  if (h < 5) return "凌晨好";
   if (h < 12) return "早上好";
   if (h < 18) return "下午好";
   return "晚上好";
@@ -1505,8 +1512,11 @@ function _collectHomeInboxState() {
   const pulseRecent = Array.isArray(TODAY_PULSE_STATE.data && TODAY_PULSE_STATE.data.recent_memories)
     ? TODAY_PULSE_STATE.data.recent_memories
     : [];
+  const justRemSet = TODAY_PULSE_STATE.justRememberedIds instanceof Set
+    ? TODAY_PULSE_STATE.justRememberedIds
+    : new Set();
+  const nowEpochMs = Date.now();
   for (const m of pulseRecent) {
-    if (reviewedRows.length >= 3) break;
     if (!m || !m.id) continue;
     const memId = String(m.id);
     const body = String(m.body || "").trim();
@@ -1514,7 +1524,14 @@ function _collectHomeInboxState() {
     if (seenMem.has(memId) || seenTitles.has(title)) continue;
     seenMem.add(memId);
     seenTitles.add(title);
-    reviewedRows.push({
+    const tsMs = Number(m.created_at || m.updated_at || 0);
+    const isManualOnly = Boolean(m.is_manual_only);
+    const isRecentManualUnread = (
+      (justRemSet.has(memId) || (isManualOnly && tsMs > 0 && (nowEpochMs - tsMs) < 24 * 3600 * 1000))
+      && !ackIds.has(memId)
+      && !(ackThrough > 0 && tsMs > 0 && tsMs <= ackThrough)
+    );
+    const row = {
       rowKey: `mem:${memId}`,
       source: "memory",
       diffId: "",
@@ -1524,11 +1541,17 @@ function _collectHomeInboxState() {
       title,
       body,
       note: "",
-      tsMs: Number(m.created_at || m.updated_at || 0),
+      tsMs,
       evidenceCount: Number(m.evidence_count || 0),
+      isManualOnly,
       usageCount: Number(m.usage_count || 0),
-      reviewed: true,
-    });
+      reviewed: !isRecentManualUnread,
+    };
+    if (isRecentManualUnread && unreadRows.length < 10) {
+      unreadRows.push(row);
+    } else if (reviewedRows.length < 3) {
+      reviewedRows.push(row);
+    }
   }
 
   const tlItems = Array.isArray(STATE.timeline && STATE.timeline.items) ? STATE.timeline.items : [];
@@ -1627,7 +1650,9 @@ function renderHomeBentoHtml() {
   const card3FootLeft = echo
     ? (echo.usage_count > 0
       ? `<span class="tnum">用过 ${fmtNum(echo.usage_count)} 次</span>`
-      : (echo.evidence_count > 0 ? `<span class="tnum">${fmtNum(echo.evidence_count)} 条对话</span>` : `<span>已生效</span>`))
+      : (echo.is_manual_only
+        ? `<span>手动记录</span>`
+        : (echo.evidence_count > 0 ? `<span class="tnum">${fmtNum(echo.evidence_count)} 条对话</span>` : `<span>已生效</span>`)))
     : `<span>尚无记忆</span>`;
 
   return `
@@ -1689,7 +1714,8 @@ function _renderHomeInboxRow(row, opts) {
   const isBusy = TODAY_PULSE_STATE.busyRowKey === row.rowKey;
   const timeText = _homeRowTime(row.tsMs);
   const metaParts = [];
-  if (row.evidenceCount > 0) metaParts.push(`${fmtNum(row.evidenceCount)} 条对话`);
+  if (row.isManualOnly) metaParts.push("手动记录");
+  else if (row.evidenceCount > 0) metaParts.push(`${fmtNum(row.evidenceCount)} 条对话`);
   if (row.usageCount > 0) metaParts.push(`用过 ${fmtNum(row.usageCount)} 次`);
   if (timeText) metaParts.push(timeText);
   const metaLine = metaParts.join(" · ");
@@ -1839,6 +1865,9 @@ async function ackAllHomeDiffs() {
     if (Array.isArray(data.acknowledged_ids)) {
       FEED_DIFF_STATE.acknowledgedIds = data.acknowledged_ids.map(String);
     }
+    if (TODAY_PULSE_STATE.justRememberedIds instanceof Set) {
+      TODAY_PULSE_STATE.justRememberedIds.clear();
+    }
     TODAY_PULSE_STATE.expandedRowKey = "";
     TODAY_PULSE_STATE.editingRowKey = "";
     TODAY_PULSE_STATE.editDraft = "";
@@ -1926,6 +1955,12 @@ async function submitHomeOmniCapture() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "保存失败");
+    if (data && data.id) {
+      if (!(TODAY_PULSE_STATE.justRememberedIds instanceof Set)) {
+        TODAY_PULSE_STATE.justRememberedIds = new Set();
+      }
+      TODAY_PULSE_STATE.justRememberedIds.add(String(data.id));
+    }
     TODAY_PULSE_STATE.omniText = "";
     if (inputEl) inputEl.value = "";
     showToast("已记住");

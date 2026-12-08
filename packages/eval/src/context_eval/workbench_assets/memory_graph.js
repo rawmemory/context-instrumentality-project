@@ -36,7 +36,7 @@
   const ARC_MARGIN = 96;
 
   const COMPACT_EGO_MAX_NODES = 18;
-  const COMPACT_EGO_COL_GAP = 36;
+  const COMPACT_EGO_COL_GAP = 28;
   const COMPACT_EGO_ROW_GAP = 14;
   const COMPACT_EGO_PAD_X = 14;
   const COMPACT_EGO_PAD_TOP = 46;
@@ -663,20 +663,32 @@
     const scaledW = lw * k;
     const scaledH = lh * k;
     const nodeMap = layout && layout.nodeMap instanceof Map ? layout.nodeMap : null;
+    const cols = Array.isArray(layout && layout.columns) ? layout.columns : [];
     const selId = opts && opts.selectedId ? String(opts.selectedId) : "";
     const focusId = layout && layout.focus_id ? String(layout.focus_id) : "";
     const anchorNode = nodeMap
       ? (nodeMap.get(focusId) || nodeMap.get(selId) || null)
       : null;
 
+    const firstColX = cols.length ? Number(cols[0].x || 0) : 0;
+    const lastCol = cols.length ? cols[cols.length - 1] : null;
+    const contentRight = lastCol ? (Number(lastCol.x || 0) + Number(lastCol.width || 0)) : lw;
+    const contentSpanScaled = Math.max(0, (contentRight - firstColX) * k);
+    const minLeftPad = isCompact ? 10 : 14;
+    const minUnclippedX = Math.ceil(minLeftPad - firstColX * k);
+
     let x;
     if (scaledW <= cw) {
       x = Math.round((cw - scaledW) / 2);
+    } else if (contentSpanScaled > 0 && contentSpanScaled <= cw - minLeftPad * 2) {
+      // Total layout width only exceeded `cw` due to outer padding/arc margins; center the actual columns cleanly.
+      x = Math.round((cw - (firstColX + contentRight) * k) / 2);
     } else if (anchorNode) {
       const targetX = Math.round(cw / 2 - anchorNode.cx * k);
-      x = Math.max(Math.round(cw - scaledW - 14), Math.min(14, targetX));
+      const rightBoundX = Math.round(cw - contentRight * k - minLeftPad);
+      x = Math.max(minUnclippedX, Math.max(rightBoundX, Math.min(minUnclippedX, targetX)));
     } else {
-      x = 14;
+      x = minUnclippedX;
     }
 
     let y;

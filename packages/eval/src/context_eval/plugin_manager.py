@@ -43,6 +43,8 @@ PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
 SOURCE_NS_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 ENV_KEY_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+DEFAULT_OFFICIAL_REGISTRY_URL = "https://rawmemory.app/registry.json"
+REGISTRY_FETCH_TIMEOUT_SEC = 5.0
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_ARCHIVE_FILES = 2000
 MAX_UNCOMPRESSED_BYTES = 150 * 1024 * 1024  # 150 MB
@@ -1754,6 +1756,16 @@ class PluginManager:
     def list_registries(self) -> list[dict[str, Any]]:
         return list(self._load_state().get("registries") or [])
 
+    @staticmethod
+    def suggested_registries() -> list[dict[str, str]]:
+        return [
+            {
+                "name": "Raw Memory 官方社区目录",
+                "url": DEFAULT_OFFICIAL_REGISTRY_URL,
+                "description": "官方维护的开源社区连接器目录",
+            }
+        ]
+
     def add_registry(self, url: str, name: str = "") -> dict[str, Any]:
         u = url.strip()
         if not u:
@@ -1824,12 +1836,27 @@ class PluginManager:
                     return cached_entry[1]
             req = urllib.request.Request(u, headers={"User-Agent": "RawMemory-PluginHost/1.0"})
             try:
-                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                with urllib.request.urlopen(req, timeout=REGISTRY_FETCH_TIMEOUT_SEC) as resp:
                     obj = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
-            except (OSError, urllib.error.URLError, TimeoutError):
+            except TimeoutError as exc:
                 if cached_entry is not None:
                     return cached_entry[1]
-                raise
+                raise ValueError(
+                    f"社区目录请求超时（>{int(REGISTRY_FETCH_TIMEOUT_SEC)} 秒），请检查网络连接或稍后重试"
+                ) from exc
+            except urllib.error.URLError as exc:
+                if cached_entry is not None:
+                    return cached_entry[1]
+                reason = exc.reason
+                if isinstance(reason, TimeoutError):
+                    raise ValueError(
+                        f"社区目录请求超时（>{int(REGISTRY_FETCH_TIMEOUT_SEC)} 秒），请检查网络连接或稍后重试"
+                    ) from exc
+                raise ValueError(f"无法获取社区目录（{reason}），请检查网络或地址是否正确") from exc
+            except OSError as exc:
+                if cached_entry is not None:
+                    return cached_entry[1]
+                raise ValueError(f"获取社区目录失败：{exc}") from exc
             if not isinstance(obj, dict) or not isinstance(obj.get("plugins"), list):
                 raise ValueError("Invalid community registry JSON: expected object with 'plugins' array")
             with self._REGISTRY_CACHE_LOCK:

@@ -637,7 +637,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     out = _run_jsdom_script(tmp_path, "today", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
     assert out["xssTriggered"] is False
-    assert out["greetingTxt"] in {"早上好", "下午好", "晚上好"}
+    assert out["greetingTxt"] in {"凌晨好", "早上好", "下午好", "晚上好"}
     assert out["hasVerboseSub"] is False
     assert not re.search(r"\b20\d{2}\b", out["dateTxt"]), f"Date banner should omit year: {out['dateTxt']}"
     assert "23:30 自动整理" in out["schedPillTxt"]

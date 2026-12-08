@@ -884,9 +884,9 @@ async function runPluginAction(pluginId, actionId, label) {
   }
 }
 
-async function addPluginRegistry() {
-  const url = (document.getElementById("pluginRegUrl")?.value || "").trim();
-  const name = (document.getElementById("pluginRegName")?.value || "").trim();
+async function addPluginRegistry(overrideUrl = "", overrideName = "") {
+  const url = String(overrideUrl || (document.getElementById("pluginRegUrl")?.value || "")).trim();
+  const name = String(overrideName || (document.getElementById("pluginRegName")?.value || "")).trim();
   if (!url) { showToast("请输入社区插件源 registry.json 地址"); return; }
   try {
     const res = await fetch("/api/plugins/registries", {
@@ -1018,6 +1018,8 @@ function _bindPluginsEvents(host) {
       renderPlugins();
     } else if (act === "add-registry") {
       addPluginRegistry();
+    } else if (act === "add-suggested-registry") {
+      addPluginRegistry(btn.dataset.url || "", btn.dataset.name || "");
     } else if (act === "pick-zip") {
       document.getElementById("pluginZipUpload")?.click();
     } else if (act === "install-url-input") {
@@ -1161,6 +1163,15 @@ function renderPlugins() {
       </section>
     ` : "";
 
+    const suggestedRegs = Array.isArray(data.suggested_registries) ? data.suggested_registries : [];
+    const suggestedBtnsHtml = (!regs.length && suggestedRegs.length)
+      ? `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;">
+           ${suggestedRegs.map(sr => `
+             <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="add-suggested-registry" data-url="${esc(sr.url)}" data-name="${esc(sr.name || "")}">+ 订阅${esc(sr.name || "官方社区目录")}</button>
+             <span class="mono" style="font-size:11px;color:var(--muted);">${esc(sr.url)}</span>
+           `).join("")}
+         </div>`
+      : "";
     const manualDrawerHtml = STATE.pluginShowManual ? `
       <section class="md-surface-card ap-card pl-manual-drawer">
         <div class="pl-manual-head">
@@ -1185,7 +1196,7 @@ function renderPlugins() {
                 <button type="button" class="md-btn md-btn--danger md-btn--compact" data-action="remove-registry" data-url="${esc(r.url)}">移除</button>
               </div>
             </div>
-          `).join("")}</div>` : `<div style="font-size:12px;color:var(--muted);">当前还没有订阅社区源。添加后社区连接器会自动合并进上方目录。</div>`}
+          `).join("")}</div>` : `<div style="font-size:12px;color:var(--muted);">当前还没有订阅社区源。添加后社区连接器会自动合并进上方目录。${suggestedBtnsHtml}</div>`}
         </div>
         <div class="pl-manual-sec grid-2">
           <div>
@@ -1323,7 +1334,7 @@ function renderPlugins() {
               `;
             }).join("")}
           </div>
-        ` : `<div class="empty md-surface-card">没有找到匹配的连接器，试试切换「全部 / 官方 / 社区」筛选或清空关键词。</div>`}
+        ` : `<div class="empty md-surface-card"><div>${originFlt === "community" && !regs.length ? "当前尚未订阅社区连接器目录源。" : "没有找到匹配的连接器，试试切换「全部 / 官方 / 社区」筛选或清空关键词。"}</div>${originFlt === "community" && !regs.length && suggestedBtnsHtml ? `<div style="display:flex;justify-content:center;margin-top:8px;">${suggestedBtnsHtml}</div>` : ""}</div>`}
       `;
     }
   } else {

@@ -346,6 +346,7 @@ def create_workbench_app(
             project=body.project or None,
             max_tokens=body.max_tokens,
             agent=True,
+            record_usage=False,
             _debug_out=debug_search,
             _search_limit=body.limit,
         )

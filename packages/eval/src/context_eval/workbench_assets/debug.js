@@ -233,7 +233,7 @@ function renderQuery() {
   const el = document.getElementById("tab-query");
   const projs = (STATE.overview || {}).projects || [];
   const res = STATE.lastQuery;
-  const samples = ["手表录音界面怎么改？", "App Store 状态去哪查？", "品牌怎么命名的？"];
+  const samples = ["我最近在忙哪些项目？", "我有哪些工作习惯和偏好？", "上次我们定了什么方案？"];
 
   let resultHtml = "";
   if (res) {

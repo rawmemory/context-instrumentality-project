@@ -2601,6 +2601,7 @@ def build_channels_and_vault_router(
             "ai_chat": "AI 对话",
             "voice": "语音记录",
             "vault": "加密资料库",
+            "notes.manual": "手动记录",
         }
         plugin_labels, enabled_plugins, daemon_specs = _get_plugin_meta_cached()
 
@@ -2778,9 +2779,10 @@ def build_channels_and_vault_router(
                 }
             )
 
-        plugin_today = sum(v for k, v in today_by_src.items() if k not in core_sources and k != "vault")
-        plugin_total = sum(v for k, v in total_by_src.items() if k not in core_sources and k != "vault")
-        plugin_last = max((v for k, v in last_by_src.items() if k not in core_sources and k != "vault"), default=0)
+        non_plugin_sources = core_sources | {"vault", "notes.manual"}
+        plugin_today = sum(v for k, v in today_by_src.items() if k not in non_plugin_sources)
+        plugin_total = sum(v for k, v in total_by_src.items() if k not in non_plugin_sources)
+        plugin_last = max((v for k, v in last_by_src.items() if k not in non_plugin_sources), default=0)
 
         channels = [
             {
@@ -3213,12 +3215,13 @@ def build_channels_and_vault_router(
 
     @router.get("/api/v1/app/update")
     def app_update_status(force: bool = False) -> dict[str, Any]:
-        """Check whether a newer Raw Memory release is available (6h local cache; plain GET)."""
+        """Check whether a newer Raw Memory release is available (6h local cache; non-blocking unless force=true)."""
         return check_app_update(
             root,
             _resolve_package_version(),
             force=bool(force),
-            non_blocking=False,
+            non_blocking=not bool(force),
+            timeout_s=4.0,
         )
 
     @router.post("/api/v1/app/update/dismiss")
@@ -3280,7 +3283,7 @@ def build_channels_and_vault_router(
                 s = re.sub(rf"(?<![A-Za-z0-9]){re.escape(cur_user)}(?![A-Za-z0-9])", "<USER>", s, flags=re.IGNORECASE)
             s = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "<EMAIL>", s)
             s = re.sub(
-                r"\b(?:sk|pk|rk|ak|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxr|AIza)[A-Za-z0-9_-]{10,}\b",
+                r"\b(?:(?:sk|pk|rk|ak)[-_][A-Za-z0-9_-]{12,}|(?:ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxr|AIza|lin_api)[A-Za-z0-9_-]{10,})\b",
                 "<REDACTED_TOKEN>",
                 s,
             )
@@ -7261,6 +7264,7 @@ def build_channels_and_vault_router(
             "broken_plugins": detailed["broken_plugins"],
             "scheduler": plugin_mgr.scheduler_status(),
             "registries": plugin_mgr.list_registries(),
+            "suggested_registries": plugin_mgr.suggested_registries(),
         }
 
     @router.post("/api/plugins/install/upload")
@@ -8058,7 +8062,10 @@ def build_channels_and_vault_router(
 
     @router.get("/api/plugins/registries")
     def plugins_list_registries() -> dict[str, Any]:
-        return {"registries": plugin_mgr.list_registries()}
+        return {
+            "registries": plugin_mgr.list_registries(),
+            "suggested_registries": plugin_mgr.suggested_registries(),
+        }
 
     @router.post("/api/plugins/registries")
     def plugins_add_registry(body: PluginRegistryIn) -> dict[str, Any]:

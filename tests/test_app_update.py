@@ -273,13 +273,24 @@ def test_workbench_app_update_api_and_menubar_pulse(tmp_path: Path, monkeypatch:
         app = create_workbench_app(tmp_path)
         client = TestClient(app)
 
-        r1 = client.get("/api/v1/app/update")
+        # Cold GET /api/v1/app/update is non-blocking (never stalls cold start),
+        # while ?force=true performs a synchronous refresh and populates the cache.
+        r0 = client.get("/api/v1/app/update")
+        assert r0.status_code == 200
+        assert r0.json()["ok"] is True
+
+        r1 = client.get("/api/v1/app/update?force=true")
         assert r1.status_code == 200
         d1 = r1.json()
         assert d1["ok"] is True
         assert d1["update_available"] is True
         assert d1["latest_version"] == "v9.9.9"
         assert d1["dismissed"] is False
+
+        # Subsequent non-forced GET hits the warm cache immediately
+        r1_cached = client.get("/api/v1/app/update")
+        assert r1_cached.status_code == 200
+        assert r1_cached.json()["latest_version"] == "v9.9.9"
 
         # Menu Bar pulse carries the cached update block without blocking
         p1 = client.get("/api/menubar/pulse?mode=lite&recent_limit=0")

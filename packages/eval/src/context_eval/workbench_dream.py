@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import datetime
 import math
+import os
 import platform
 import sqlite3
 import threading
@@ -75,8 +76,10 @@ class DreamLifecycleSweepIn(BaseModel):
 
 def _scheduler_snapshot(data_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     plist_path = Path.home() / "Library" / "LaunchAgents" / "app.rawmemory.dream.plist"
+    host_mode = "app-owned" if os.environ.get("RAW_MEMORY_NATIVE_HOST") == "1" else "standalone"
     return {
         "platform": platform.system(),
+        "engine_host_mode": host_mode,
         "launchagent_installed": plist_path.is_file(),
         "launchagent_plist": str(plist_path),
         "enabled": bool(cfg.get("enabled", True)),
@@ -96,11 +99,7 @@ def _try_sync_launchagent(data_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]
     except OSError:
         return None
     agents_dir = Path.home() / "Library" / "LaunchAgents"
-    has_any_rm = any(
-        (agents_dir / f"{lbl}.plist").is_file()
-        for lbl in ("app.rawmemory.dream", "app.rawmemory.collectors", "app.rawmemory.workbench")
-    )
-    if not has_any_rm:
+    if not bool(cfg.get("enabled", True)) and not (agents_dir / "app.rawmemory.dream.plist").is_file():
         return None
     try:
         from context_collectors.service import sync_dream_launchagent
@@ -298,14 +297,33 @@ def compute_today_pulse(
             decisions_count = int(conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] or 0)
 
     ev_counts: dict[str, int] = {}
+    ev_non_manual_counts: dict[str, int] = {}
     mem_ids = sorted({str(r["id"]) for r in [*echo_rows, *recent_rows]})
     if mem_ids and "memory_evidence" in tables:
         ph = ",".join("?" for _ in mem_ids)
-        for er in conn.execute(
-            f"SELECT memory_id, COUNT(*) AS cnt FROM memory_evidence WHERE memory_id IN ({ph}) GROUP BY memory_id",
-            mem_ids,
-        ).fetchall():
-            ev_counts[str(er["memory_id"])] = int(er["cnt"] or 0)
+        if "raw_events" in tables:
+            for er in conn.execute(
+                f"""SELECT me.memory_id,
+                           COUNT(*) AS cnt,
+                           SUM(CASE WHEN COALESCE(r.source, '') != 'notes.manual' THEN 1 ELSE 0 END) AS non_manual_cnt
+                    FROM memory_evidence me
+                    LEFT JOIN raw_events r ON r.id = me.raw_id
+                    WHERE me.memory_id IN ({ph})
+                    GROUP BY me.memory_id""",
+                mem_ids,
+            ).fetchall():
+                mid = str(er["memory_id"])
+                ev_counts[mid] = int(er["cnt"] or 0)
+                ev_non_manual_counts[mid] = int(er["non_manual_cnt"] or 0)
+        else:
+            for er in conn.execute(
+                f"SELECT memory_id, COUNT(*) AS cnt FROM memory_evidence WHERE memory_id IN ({ph}) GROUP BY memory_id",
+                mem_ids,
+            ).fetchall():
+                mid = str(er["memory_id"])
+                cnt = int(er["cnt"] or 0)
+                ev_counts[mid] = cnt
+                ev_non_manual_counts[mid] = cnt
 
     echoes = [
         {
@@ -318,6 +336,9 @@ def compute_today_pulse(
             "created_at": int(r["created_at"] or 0),
             "project": str(r["project"]) if r["project"] is not None else None,
             "evidence_count": ev_counts.get(str(r["id"]), 0),
+            "is_manual_only": bool(
+                ev_counts.get(str(r["id"]), 0) > 0 and ev_non_manual_counts.get(str(r["id"]), 0) == 0
+            ),
         }
         for r in echo_rows
     ]
@@ -334,6 +355,9 @@ def compute_today_pulse(
             "updated_at": int(r["updated_at"] or 0),
             "project": str(r["project"]) if r["project"] is not None else None,
             "evidence_count": ev_counts.get(str(r["id"]), 0),
+            "is_manual_only": bool(
+                ev_counts.get(str(r["id"]), 0) > 0 and ev_non_manual_counts.get(str(r["id"]), 0) == 0
+            ),
         }
         for r in recent_rows
     ]
@@ -460,6 +484,26 @@ def build_dream_router(store: HubStore) -> APIRouter:
         if old is not None:
             with contextlib.suppress(Exception):
                 old.close()
+
+    # Auto-install `app.rawmemory.dream.plist` once on macOS startup when enabled=True so fresh
+    # app-owned desktop installs activate nightly AutoDream scheduling out of the box.
+    if (
+        platform.system() == "Darwin"
+        and os.environ.get("RAW_MEMORY_DISABLE_WARMUP") != "1"
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        def _auto_sync_dream_plist() -> None:
+            with contextlib.suppress(Exception):
+                cfg_now = load_dream_config(store.data_dir)
+                if not bool(cfg_now.get("enabled", True)):
+                    return
+                plist_path = Path.home() / "Library" / "LaunchAgents" / "app.rawmemory.dream.plist"
+                if not plist_path.is_file():
+                    _try_sync_launchagent(store.data_dir, cfg_now)
+
+        threading.Thread(
+            target=_auto_sync_dream_plist, name="raw-memory-dream-plist-sync", daemon=True
+        ).start()
 
     @router.get("/api/v1/today/pulse")
     def get_today_pulse() -> dict[str, Any]:

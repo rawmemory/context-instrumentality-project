@@ -144,8 +144,14 @@ def _http_get_json(url: str, timeout_s: float = 5.0) -> dict[str, Any] | None:
 
 def _summarize_release_notes(text: str, max_chars: int = 240) -> str:
     lines: list[str] = []
+    in_fence = False
     for ln in str(text or "").splitlines():
         clean = ln.strip()
+        if clean.startswith("```") or clean.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
         if not clean or clean.startswith("#") or clean.startswith("---"):
             continue
         clean = re.sub(r"^[-*•]\s*", "", clean)

@@ -71,7 +71,7 @@ DEFAULT_AGENT_CLIENTS: tuple[AgentClientSpec, ...] = (
         format="json",
         rel_config_path=".gemini/antigravity/mcp_config.json",
         restart_hint="刷新 MCP 配置或新开 Antigravity 会话即可生效",
-        desc="在 Antigravity 中启用热目录启动注入、常驻召回规则、Skills 与 5 工具精简 MCP",
+        desc="在 Antigravity 中启用热目录启动注入、常驻召回规则、Skills 与 7 工具精简 MCP",
         rel_rule_path=".gemini/GEMINI.md",
         rel_skills_dir=".gemini/config/skills",
         rel_hook_path=".gemini/config/hooks.json",
@@ -128,7 +128,7 @@ DEFAULT_AGENT_CLIENTS: tuple[AgentClientSpec, ...] = (
         format="json",
         rel_config_path="Library/Application Support/Claude/claude_desktop_config.json",
         restart_hint="完全退出并重启 Claude Desktop 即可生效",
-        desc="在桌面日常对话中调用 5 工具精简 MCP 与个人放行上下文",
+        desc="在桌面日常对话中调用 7 工具精简 MCP 与个人放行上下文",
     ),
 )
 
@@ -1205,6 +1205,7 @@ def preview_agent_context_pack(
         minutes=240,
         max_tokens=1000,
         agent=True,
+        record_usage=False,
         workbench_base_url=workbench_url.rstrip("/"),
     )
     hot_index = store.render_hot_memory_index(agent=True, include_dream_hint=True)
