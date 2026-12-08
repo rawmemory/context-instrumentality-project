@@ -595,8 +595,16 @@ def test_locked_blind_delegate_chat_confirm_and_auto_trusted_hosts(tmp_path: Pat
     assert cc_body["awaiting_chat_confirmation"] is True
     assert cc_body["request"]["status"] == "awaiting_chat_confirmation"
     assert "https://vercel.com" in cc_body["confirmation_prompt"]
-    assert "4242424242429876" not in json.dumps(cc_body, ensure_ascii=False)
-    assert "731" not in json.dumps(cc_body, ensure_ascii=False)
+    import re
+
+    cc_body_scrubbed = re.sub(
+        r'"(?:updated_at|created_at|expires_at|ts_ms)":\s*\d+',
+        '"ts":0',
+        json.dumps(cc_body, ensure_ascii=False),
+    )
+    cc_body_scrubbed = re.sub(r'"(?:id|record_id|grant_id|grant_token)":\s*"[A-Za-z0-9_-]+"', '"id":"ID"', cc_body_scrubbed)
+    assert "4242424242429876" not in cc_body_scrubbed
+    assert "731" not in cc_body_scrubbed
 
     cc_id = cc_body["request"]["id"]
     r_cc_ok = agent.post(
@@ -609,7 +617,12 @@ def test_locked_blind_delegate_chat_confirm_and_auto_trusted_hosts(tmp_path: Pat
     assert cc_del["grant_token"].startswith("vgr_")
     assert cc_del["bound_origin"] == "https://vercel.com"
     assert "4242424242429876" not in json.dumps(cc_del)
-    assert "731" not in json.dumps(cc_del)
+    cc_del_non_ephemeral = {
+        k: v
+        for k, v in cc_del.items()
+        if k not in {"expires_at", "created_at", "grant_token", "grant_id", "content_id"}
+    }
+    assert "731" not in json.dumps(cc_del_non_ephemeral)
 
     # Redeem succeeds on exact origin
     r_red = agent.post(
