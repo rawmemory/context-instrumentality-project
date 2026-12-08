@@ -423,20 +423,60 @@ final class EngineManager {
         return await ensureRunning(preferAppOwned: true)
     }
 
+    private func nvmNodeBinPaths(home: String) -> [String] {
+        let nvmRoot = URL(fileURLWithPath: "\(home)/.nvm/versions/node", isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: nvmRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        func versionTuple(_ name: String) -> [Int] {
+            let trimmed = name.hasPrefix("v") ? String(name.dropFirst()) : name
+            return trimmed.split(separator: ".").map { Int($0) ?? 0 }
+        }
+        let sorted = entries.sorted { a, b in
+            let va = versionTuple(a.lastPathComponent)
+            let vb = versionTuple(b.lastPathComponent)
+            for idx in 0..<max(va.count, vb.count) {
+                let da = idx < va.count ? va[idx] : 0
+                let db = idx < vb.count ? vb[idx] : 0
+                if da != db { return da > db }
+            }
+            return a.lastPathComponent > b.lastPathComponent
+        }
+        return sorted.compactMap { dir in
+            let bin = dir.appendingPathComponent("bin").path
+            return FileManager.default.fileExists(atPath: bin) ? bin : nil
+        }
+    }
+
     private func buildChildEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let runtimeBinDir = dataDir.appendingPathComponent("runtime/bin").path
-        let requiredPaths = [
+        var requiredPaths: [String] = [
             runtimeBinDir,
             "\(home)/.local/bin",
+        ]
+        requiredPaths.append(contentsOf: nvmNodeBinPaths(home: home))
+        requiredPaths.append(contentsOf: [
+            "\(home)/.volta/bin",
+            "\(home)/.fnm/current/bin",
+            "\(home)/.local/share/fnm/aliases/default/bin",
+            "\(home)/Library/pnpm",
+            "\(home)/.local/share/pnpm",
+            "\(home)/.bun/bin",
+            "/Applications/Antigravity.app/Contents/Resources/app/bin",
+            "\(home)/Applications/Antigravity.app/Contents/Resources/app/bin",
             "/opt/homebrew/bin",
             "/usr/local/bin",
             "/usr/bin",
             "/bin",
             "/usr/sbin",
             "/sbin",
-        ]
+        ])
         let existing = (env["PATH"] ?? "").split(separator: ":").map(String.init)
         var merged: [String] = []
         for entry in requiredPaths + existing where !entry.isEmpty && !merged.contains(entry) {

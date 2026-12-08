@@ -1352,10 +1352,10 @@ _SKIP_META_FILENAMES = frozenset({"chat_allowlist.json", "browser_config.json", 
 
 
 class ChatInboxCollector:
-    """Chat for Agent dropbox collector syncing exported WeFlow/ChatLab/WeChat/IM archives."""
+    """Chat for Agent dropbox collector syncing exported multi-format IM chat archives."""
 
     name = "chat"
-    source = "wechat"
+    source = "chat"
 
     def __init__(
         self,

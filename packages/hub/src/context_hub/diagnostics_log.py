@@ -46,7 +46,7 @@ _HOME_PATH_RE = re.compile(r"/home/[^/\s\"':,;)\]]+")
 _WIN_PATH_RE = re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"':,;)\]]+")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _TOKEN_RE = re.compile(
-    r"\b(?:sk|pk|rk|ak|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxr|AIza|lin_api)[A-Za-z0-9_-]{10,}\b"
+    r"\b(?:(?:sk|pk|rk|ak)[-_][A-Za-z0-9_-]{12,}|(?:ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxr|AIza|lin_api)[A-Za-z0-9_-]{10,})\b"
 )
 _BEARER_RE = re.compile(r"(authorization\s*[:=]\s*bearer\s+)[^\s\"']+", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(

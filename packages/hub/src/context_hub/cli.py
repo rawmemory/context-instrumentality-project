@@ -5,7 +5,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import io
 import json
+import os
+import select
 import sys
 import webbrowser
 from pathlib import Path
@@ -16,6 +19,7 @@ import uvicorn
 from .api import create_app, seed_demo_data
 from .atomic_io import atomic_write_json, atomic_write_text
 from .curation_rules import build_curator_prompt, build_dream_prompt
+from .diagnostics_log import package_version
 from .dream_runner import (
     compute_next_scheduled_run_ms,
     detect_dream_runners,
@@ -159,10 +163,54 @@ def _render_hook_context_output(
     return hot_md
 
 
+def _drain_stdin_nonblocking(timeout_s: float = 0.05, max_bytes: int = 65_536) -> str:
+    """Drain piped hook stdin without ever hanging on open non-TTY pipes (e.g. SSH / subprocess)."""
+    stream = sys.stdin
+    if stream is None:
+        return ""
+    try:
+        if stream.isatty():
+            return ""
+    except Exception:
+        return ""
+    try:
+        fd = stream.fileno()
+    except (AttributeError, ValueError, OSError, io.UnsupportedOperation):
+        with contextlib.suppress(Exception):
+            return str(stream.read(max_bytes) or "")
+        return ""
+    chunks: list[bytes] = []
+    total = 0
+    wait_s = max(0.0, float(timeout_s))
+    while total < max_bytes:
+        try:
+            ready, _, _ = select.select([fd], [], [], wait_s)
+        except (ValueError, OSError):
+            break
+        if not ready:
+            break
+        try:
+            chunk = os.read(fd, min(8192, max_bytes - total))
+        except (BlockingIOError, OSError):
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        wait_s = 0.005
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="raw-memory",
         description="Raw Memory — Local-first personal raw data store, evidence-gated Memory engine & Agent-as-Curator MCP",
+    )
+    parser.add_argument(
+        "--version",
+        "-V",
+        action="version",
+        version=f"%(prog)s {package_version()}",
     )
     parser.add_argument(
         "--data-dir",
@@ -181,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
         "--profile",
         choices=("compact", "full", "curator"),
         default="compact",
-        help="Tool exposure profile: compact (5 Cache-friendly JIT tools, default), full (16 legacy tools), or curator (3 curation tools)",
+        help="Tool exposure profile: compact (7 Cache-friendly JIT tools, default), full (16 legacy tools), or curator (3 curation tools)",
     )
     mcp.add_argument(
         "--allow-local-only-curation",
@@ -427,10 +475,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "hook-context":
-        # Drain stdin if piped by Claude Code / Antigravity hooks without failing on non-JSON
-        if not sys.stdin.isatty():
-            with contextlib.suppress(Exception):
-                sys.stdin.read()
+        # Non-blocking drain if piped by Claude Code / Antigravity hooks; never hang on open non-TTY stdin
+        with contextlib.suppress(Exception):
+            _drain_stdin_nonblocking(timeout_s=0.05)
         out = _render_hook_context_output(
             args.data_dir,
             fmt=args.format,

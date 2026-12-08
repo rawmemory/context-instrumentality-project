@@ -63,6 +63,39 @@ _GENERIC_DIRS = {
     "post",
     "posts",
     "reviews",
+    "agent",
+    "agents",
+    "launchagents",
+    "launchdaemons",
+    "sessions",
+    "session",
+    "new-chat",
+    "chat",
+    "chats",
+    "hi",
+    "hello",
+    "cl",
+    "trash",
+    ".trash",
+    "sleepimage",
+    "caches",
+    "cache",
+    "preferences",
+    "containers",
+    "macbook",
+    "macbook-air",
+    "macbook-pro",
+    "imac",
+    "mac-mini",
+    "mac-studio",
+    "localhost",
+    "temp",
+    "default",
+    "untitled",
+    "unassigned",
+    "null",
+    "none",
+    "undefined",
 }
 
 _IGNORED_PATH_MARKERS = (
@@ -84,6 +117,36 @@ _GITHUB_REPO_RE = re.compile(
 )
 _OPAQUE_PROJECT_RE = re.compile(r"^(?:workspace|unassigned|project)/[0-9a-f-]{16,}$", re.I)
 _HEX_FRAGMENT_RE = re.compile(r"^(?:[0-9a-f]{2,12}|[0-9a-f]{6,8}-[0-9a-f]{1,6})$", re.I)
+_LONG_HEX_OR_UUID_RE = re.compile(
+    r"^(?:[0-9a-f]{12,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+    re.I,
+)
+_DARWIN_TEMP_SLUG_RE = re.compile(r"^_[a-z0-9_]{10,}$|^[a-z0-9_]*_c0000gn$", re.I)
+_NOISE_FILE_EXT_RE = re.compile(
+    r"\.(?:err|log|out|tmp|plist|sqlite|sqlite3|db|sock|pid|lock|bak|swp)$",
+    re.I,
+)
+
+
+def is_noise_project_slug(value: str | None) -> bool:
+    """Return True when a slug is an OS/toolchain/temp/chat-placeholder artifact rather than a real project."""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return True
+    cleaned = re.sub(r"[^\w\u4e00-\u9fff.-]+", "-", raw).strip("-.")
+    if not cleaned or cleaned in _GENERIC_DIRS:
+        return True
+    if len(cleaned) == 1 and cleaned.isascii():
+        return True
+    if _OPAQUE_PROJECT_RE.match(raw):
+        return True
+    if _NOISE_FILE_EXT_RE.search(cleaned):
+        return True
+    if _DARWIN_TEMP_SLUG_RE.match(cleaned):
+        return True
+    if _LONG_HEX_OR_UUID_RE.match(cleaned) and any(ch.isdigit() for ch in cleaned):
+        return True
+    return bool(_HEX_FRAGMENT_RE.match(cleaned) and any(ch.isdigit() for ch in cleaned))
 
 
 def _is_user_home_dir(path: Path) -> bool:
@@ -143,12 +206,7 @@ def normalize_project_slug(value: str, *, allow_home_username: bool = False) -> 
     if raw.endswith(".git"):
         raw = raw[:-4]
     cleaned = re.sub(r"[^\w\u4e00-\u9fff.-]+", "-", raw).strip("-.").lower()
-    if not cleaned or cleaned in _GENERIC_DIRS:
-        return None
-    # Reject 1-char ASCII slugs (e.g. "b") and truncated hex/UUID fragments (e.g. "2f5", "2f56fc3b-0e")
-    if len(cleaned) == 1 and cleaned.isascii():
-        return None
-    if _HEX_FRAGMENT_RE.match(cleaned) and any(ch.isdigit() for ch in cleaned):
+    if not cleaned or is_noise_project_slug(cleaned):
         return None
     if not allow_home_username and cleaned == _local_home_username():
         return None

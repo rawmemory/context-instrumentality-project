@@ -238,7 +238,7 @@ RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
     ```bash
     curl -fsS -X POST http://127.0.0.1:8765/api/timeline/memory/create \
       -H "Content-Type: application/json" \
-      -d '{"target_type":"memory","title":"<short title>","body":"<user confirmed preference>","scope":"global","privacy_tier":"agent_visible","tags":["onboarding"]}'
+      -d '{"target_type":"fact","title":"<short title>","body":"<user confirmed preference>","scope":"global","privacy_tier":"shareable","tags":["onboarding"]}'
     curl -fsS -X POST http://127.0.0.1:8765/api/agents/dream/reindex
     ```
 - **Distill synced raw episodes via 4-Phase AutoDream**:
@@ -293,4 +293,4 @@ Finish with a crisp, welcoming handoff in the user's language:
 4. **Only For Optional Extras They Picked in Step 6** (keep brief):
    - **macOS Permissions**: Accessibility (window focus / clipboard), Full Disk Access (Safari / local Mail), Calendar & Reminders.
    - **Browser Reader (`Read for Agent` MV3)**: Load unpacked from `~/.local/share/context-hub-v2/extensions/browser/dist` in Chrome / Arc / Edge / Brave.
-   - **Diagnostics**: Run `rawmemory-diagnostics` anytime for a privacy-scrubbed diagnostic snapshot.
+   - **Diagnostics**: Run `"$HOME/.local/bin/rawmemory-diagnostics"` anytime for a privacy-scrubbed diagnostic snapshot.

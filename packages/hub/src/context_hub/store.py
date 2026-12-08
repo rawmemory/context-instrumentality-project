@@ -49,7 +49,7 @@ from .models import (
     strictest_tier,
 )
 from .privacy import DEFAULT_CHANNEL_POLICIES, redact_sensitive_text, resolve_privacy_tier
-from .project_resolver import ProjectResolver
+from .project_resolver import ProjectResolver, is_noise_project_slug
 from .raw_log import RawLog
 from .tokenizer import (
     extract_salient_query_units,
@@ -1307,12 +1307,15 @@ class HubStore:
                     self._promote_episode_project(conn, row["id"], project, now)
                 return row["id"]
             ep_title = title[:120] or f"{event['source']} 会话"
+            is_manual_note = event["source"] == "notes.manual"
+            ep_status = "curated" if is_manual_note else "pending_curation"
+            ep_curator = "owner" if is_manual_note else None
             conn.execute(
                 """INSERT INTO episodes
                    (id, title, summary, overview, project, primary_source, t_start, t_end,
                     status, boundary_reason, entities_json, privacy_tier, markdown_path,
                     curated_by, revision, created_at, updated_at)
-                   VALUES (?, ?, '', '', ?, ?, ?, ?, 'pending_curation', 'explicit_session', '[]', ?, NULL, NULL, 1, ?, ?)""",
+                   VALUES (?, ?, '', '', ?, ?, ?, ?, ?, 'explicit_session', '[]', ?, NULL, ?, 1, ?, ?)""",
                 (
                     explicit_ep,
                     ep_title,
@@ -1320,7 +1323,9 @@ class HubStore:
                     event["source"],
                     event["t_start"],
                     event["t_end"],
+                    ep_status,
                     tier,
+                    ep_curator,
                     now,
                     now,
                 ),
@@ -1330,6 +1335,35 @@ class HubStore:
                 (explicit_ep, index_tokens(f"{ep_title}\n{project or ''}")),
             )
             return explicit_ep
+
+        # Manual memory provenance notes (`notes.manual`) are already distilled by the user/Agent;
+        # isolate them into a curated standalone episode so they never inflate pending curation queues
+        # or attach onto unrelated background channel episodes.
+        if event["source"] == "notes.manual":
+            new_id = new_ulid("ep_")
+            ep_title = title[:120] or "手动记录"
+            conn.execute(
+                """INSERT INTO episodes
+                   (id, title, summary, overview, project, primary_source, t_start, t_end,
+                    status, boundary_reason, entities_json, privacy_tier, markdown_path,
+                    curated_by, revision, created_at, updated_at)
+                   VALUES (?, ?, '', '', ?, 'notes.manual', ?, ?, 'curated', 'manual_memory', '[]', ?, NULL, 'owner', 1, ?, ?)""",
+                (
+                    new_id,
+                    ep_title,
+                    project,
+                    event["t_start"],
+                    event["t_end"],
+                    tier,
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO episodes_fts(episode_id, tokens) VALUES (?, ?)",
+                (new_id, index_tokens(f"{ep_title}\n{project or ''}")),
+            )
+            return new_id
 
         # Session-aware matching (REC-184): prioritize an active/recent open episode with the
         # same (source, session_id) within the session window so mid-session cwd/project
@@ -1458,7 +1492,12 @@ class HubStore:
         ep = conn.execute(
             "SELECT status, project FROM episodes WHERE id=?", (episode_id,)
         ).fetchone()
-        new_status = ep["status"] if ep and ep["status"] == "manual" else "pending_curation"
+        if ep and ep["status"] == "manual":
+            new_status = "manual"
+        elif ep and ep["status"] == "curated" and all(r["source"] == "notes.manual" for r in rows):
+            new_status = "curated"
+        else:
+            new_status = "pending_curation"
         conn.execute(
             """UPDATE episodes
                SET t_start=?, t_end=?, privacy_tier=?, status=?, updated_at=?
@@ -7240,6 +7279,7 @@ class HubStore:
         minutes: int = 240,
         max_tokens: int = 2500,
         agent: bool = True,
+        record_usage: bool = True,
         workbench_base_url: str = "http://127.0.0.1:8741",
         _debug_out: dict[str, Any] | None = None,
         _search_limit: int = 10,
@@ -7289,9 +7329,15 @@ class HubStore:
                 covered_by_active = {
                     eid for d in active_decisions for eid in (d.get("evidence_ids") or [])
                 }
-                if covered_by_active:
+                covered_by_memories = {
+                    eid for m in memories for eid in (m.get("evidence_ids") or [])
+                }
+                if covered_by_active or covered_by_memories:
                     raw_snippets = [
-                        r for r in raw_snippets if r.get("id") not in covered_by_active
+                        r
+                        for r in raw_snippets
+                        if r.get("id") not in covered_by_active
+                        and not (r.get("source") == "notes.manual" and r.get("id") in covered_by_memories)
                     ]
             if raw_snippets:
                 with self._tx(False) as conn:
@@ -7362,6 +7408,24 @@ class HubStore:
         if not episodes:
             recent = self.what_was_i_doing(minutes=minutes, agent=agent, max_tokens=max_tokens // 2)
             episodes = recent["episodes"]
+
+        # Suppress redundant `notes.manual` supporting episodes whose backing events are already
+        # represented by active memories/decisions in this pack (prevents 3x manual-memory echoes).
+        if episodes and (memories or active_decisions):
+            covered_manual_ev = {
+                eid for m in memories for eid in (m.get("evidence_ids") or [])
+            } | {
+                eid for d in active_decisions for eid in (d.get("evidence_ids") or [])
+            }
+            if covered_manual_ev:
+                episodes = [
+                    ep
+                    for ep in episodes
+                    if not (
+                        ep.get("primary_source") == "notes.manual"
+                        and any(eid in covered_manual_ev for eid in (ep.get("event_ids") or []))
+                    )
+                ]
 
         # Load User Static/Dynamic Profile + Project Profile for Prompt-Cache-friendly Stable Prefix
         user_profile = self.get_user_profile("self")
@@ -7538,7 +7602,11 @@ class HubStore:
                 "t_start": ep.get("t_start", 0),
                 "t_end": ep.get("t_end", 0),
                 "summary": (ep.get("summary") or "")[:360],
-                "evidence_count": ep.get("evidence_count", 0),
+                "evidence_count": (
+                    int(ep["evidence_count"])
+                    if ep.get("evidence_count") is not None
+                    else int(ep.get("event_count", len(ep.get("event_ids") or [])))
+                ),
                 "workbench_url": f"{base}/#/episodes/{ep['id']}",
             }
             cost = _approx_tokens(f"{item['title']} ({item['id']} · {item['primary_source']}): {item['summary']}")
@@ -7644,7 +7712,7 @@ class HubStore:
         if pack_episodes:
             workbench_urls["latest_episode"] = f"{base}/#/episodes/{pack_episodes[0]['id']}"
 
-        if agent and pack_memories and not self.read_only:
+        if agent and record_usage and pack_memories and not self.read_only:
             self.record_memory_usage([m["id"] for m in pack_memories if m.get("id")])
 
         return {
@@ -8816,9 +8884,26 @@ class HubStore:
                 dec_projects.add(pname)
                 dec_stats[pname] = int(r[1] or 0)
 
+            mem_projects: set[str] = set()
+            for r in conn.execute(
+                f"""SELECT DISTINCT project
+                    FROM memories
+                    WHERE deleted = 0 AND project IS NOT NULL {priv_clause}"""
+            ).fetchall():
+                mem_projects.add(str(r[0]))
+
+            profiled_projects: set[str] = set()
+            for r in conn.execute(
+                "SELECT DISTINCT project FROM project_profiles WHERE project IS NOT NULL"
+            ).fetchall():
+                profiled_projects.add(str(r[0]))
+
+            curated_projects = dec_projects | mem_projects | profiled_projects
             names = set(raw_stats.keys()) | dec_projects
             out: list[dict[str, Any]] = []
             for name in sorted(names):
+                if name not in curated_projects and is_noise_project_slug(name):
+                    continue
                 ev_count, last_ms = raw_stats.get(name, (0, 0))
                 ep_count, pending_count = ep_stats.get(name, (0, 0))
                 out.append(

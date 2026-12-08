@@ -86,10 +86,37 @@ DEFAULT_DREAM_CONFIG: dict[str, Any] = {
 }
 
 
+def _nvm_node_bin_dirs(home: Path) -> list[str]:
+    nvm_root = home / ".nvm" / "versions" / "node"
+    if not nvm_root.is_dir():
+        return []
+
+    def _ver_key(p: Path) -> tuple[int, ...]:
+        nums = [int(x) for x in re.findall(r"\d+", p.name)]
+        return tuple(nums) if nums else (0,)
+
+    try:
+        bins = [p / "bin" for p in nvm_root.iterdir() if p.is_dir() and (p / "bin").is_dir()]
+    except OSError:
+        return []
+    bins.sort(key=lambda b: _ver_key(b.parent), reverse=True)
+    return [str(b) for b in bins]
+
+
 def _extended_search_path() -> str:
+    home = Path.home()
     parts = [
         os.environ.get("PATH", ""),
-        str(Path.home() / ".local" / "bin"),
+        str(home / ".local" / "bin"),
+        *_nvm_node_bin_dirs(home),
+        str(home / ".volta" / "bin"),
+        str(home / ".fnm" / "current" / "bin"),
+        str(home / ".local" / "share" / "fnm" / "aliases" / "default" / "bin"),
+        str(home / "Library" / "pnpm"),
+        str(home / ".local" / "share" / "pnpm"),
+        str(home / ".bun" / "bin"),
+        "/Applications/Antigravity.app/Contents/Resources/app/bin",
+        str(home / "Applications" / "Antigravity.app" / "Contents" / "Resources" / "app" / "bin"),
         "/opt/homebrew/bin",
         "/usr/local/bin",
         "/usr/bin",
@@ -189,19 +216,33 @@ def save_dream_config(data_dir: Path, patch: dict[str, Any]) -> dict[str, Any]:
 
 
 def is_capture_privacy_paused(data_dir: Path) -> bool:
-    """Check `<data_dir>/privacy_pause.json` (shared with collectors & Raw Memory.app)."""
+    """Check `<data_dir>/privacy_pause.json` (shared with collectors & Raw Memory.app).
+
+    Supports both schemas:
+    - Raw Memory.app Menu Bar schema: `{"paused_until_ms": <epoch_ms>, "updated_at_ms": <epoch_ms>}`
+    - Explicit boolean schema: `{"paused": true, "until_ms": <epoch_ms | null>}`
+    """
     path = Path(data_dir).expanduser() / "privacy_pause.json"
     if not path.is_file():
         return False
     data, corrupt = read_json_dict_safe(path)
     if corrupt:
         return True  # fail closed on corrupt pause flag
-    if not isinstance(data, dict) or not bool(data.get("paused")):
+    if not isinstance(data, dict):
+        return False
+    if "paused" in data and not bool(data.get("paused")):
+        return False
+    now = now_ms()
+    if data.get("paused_until_ms") is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            return int(data["paused_until_ms"]) > now
+        return False
+    if not bool(data.get("paused")):
         return False
     until_ms = data.get("until_ms")
     if until_ms is not None:
         with contextlib.suppress(TypeError, ValueError):
-            if int(until_ms) <= now_ms():
+            if int(until_ms) <= now:
                 return False
     return True
 
@@ -381,10 +422,12 @@ def prepare_daily_dream_brief(
     auto_triage_noise: bool = True,
     allow_local_only: bool = False,
     run_key: str | None = None,
+    expand_on_empty: bool | None = None,
 ) -> dict[str, Any]:
     """Deterministically package a redacted, high-signal Daily Dream Brief (zero LLM)."""
     now = now_ms()
     today_str, day_start_ms, day_end_ms = local_calendar_day_bounds_ms(target_date)
+    last_run: dict[str, Any] | None = None
     if target_date:
         window_start_ms = day_start_ms
         window_end_ms = min(now, day_end_ms)
@@ -413,20 +456,46 @@ def prepare_daily_dream_brief(
     episodes_packed: list[dict[str, Any]] = []
     all_evidence_ids: set[str] = set()
     vault_receipts: list[dict[str, Any]] = []
+    lookback_expanded = False
 
-    with store._tx(False) as conn:
-        ep_rows = conn.execute(
-            f"""SELECT * FROM episodes
+    ep_query_sql = f"""SELECT * FROM episodes
                 WHERE status = 'pending_curation'
                   AND primary_source NOT IN ('notes.manual', 'vault')
                   AND COALESCE(t_end, created_at) >= ?
                   AND COALESCE(t_end, created_at) <= ?
                   {priv_clause}
                 ORDER BY COALESCE(t_end, created_at) DESC
-                LIMIT 200""",
-            (window_start_ms, window_end_ms),
-        ).fetchall()
+                LIMIT 200"""
 
+    with store._tx(False) as conn:
+        ep_rows = conn.execute(ep_query_sql, (window_start_ms, window_end_ms)).fetchall()
+
+    # On first-ever Dream (run_count == 0) or explicit `--force`, widen lookback up to 180 days
+    # when the default 72h window has 0 episodes so fresh installs with historical AI chats work.
+    if target_date is None and not ep_rows:
+        should_expand = expand_on_empty
+        if should_expand is None:
+            dream_st_check = store.get_dream_status(agent=not allow_local_only)
+            should_expand = last_run is None and int(dream_st_check.get("run_count") or 0) == 0
+        if should_expand:
+            expanded_start_ms = now - 180 * 86_400_000
+            if expanded_start_ms < window_start_ms:
+                if auto_triage_noise:
+                    extra_triage = store.triage_low_signal_episodes(
+                        min_age_minutes=15,
+                        since_ms=expanded_start_ms,
+                        until_ms=window_start_ms,
+                    )
+                    triaged_noise += int(extra_triage.get("triaged_count") or 0)
+                with store._tx(False) as conn:
+                    expanded_rows = conn.execute(ep_query_sql, (expanded_start_ms, window_end_ms)).fetchall()
+                if expanded_rows:
+                    ep_rows = expanded_rows
+                    window_start_ms = expanded_start_ms
+                    vault_since_ms = min(vault_since_ms, expanded_start_ms)
+                    lookback_expanded = True
+
+    with store._tx(False) as conn:
         scored_eps: list[tuple[tuple[int, int], Any]] = []
         for ep in ep_rows:
             src = str(ep["primary_source"] or "")
@@ -622,6 +691,7 @@ def prepare_daily_dream_brief(
         "date": today_str,
         "window_start_ms": window_start_ms,
         "window_end_ms": window_end_ms,
+        "lookback_expanded": lookback_expanded,
         "has_work": has_work,
         "episodes_count": len(episodes_packed),
         "triaged_noise_count": triaged_noise,
@@ -1274,6 +1344,8 @@ def run_daily_dream(
         }
 
     try:
+        dream_st_now = store.get_dream_status(agent=not bool(cfg["allow_local_only"]))
+        is_first_dream = int(dream_st_now.get("run_count") or 0) == 0 and latest_ok_run is None
         brief = prepare_daily_dream_brief(
             store,
             target_date=target_date,
@@ -1282,6 +1354,7 @@ def run_daily_dream(
             auto_triage_noise=bool(cfg["auto_triage_noise"]),
             allow_local_only=bool(cfg["allow_local_only"]),
             run_key=run_key,
+            expand_on_empty=(bool(force) or is_first_dream),
         )
 
         if dry_run:

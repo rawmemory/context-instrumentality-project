@@ -25,9 +25,27 @@ WHEEL_FILE="context_instrumentality-0.5.0b5-py3-none-any.whl"
 MV3_FILE="read-for-agent-mv3-v0.5.0.zip"
 DMG_FILE="RawMemory-v0.5.0-beta.5-darwin-arm64.dmg"
 CLIP_FILE="Clip-for-Agent-v0.1.5-darwin-arm64.zip"
+CLIP_EXPECTED_VERSION="0.1.5"
+CLIP_EXPECTED_BUILD="7"
 SKILL_FILE="record-for-agent-skill-v0.2.1-beta.1.zip"
 DIAG_FILE="diagnostics.sh"
-COMMUNITY_REGISTRY_URL="https://raw.githubusercontent.com/BENZEMA216/rawmemory-connectors-registry/main/registry.json"
+COMMUNITY_REGISTRY_URL="https://rawmemory.app/registry.json"
+
+derive_release_filenames() {
+  local tag="$1"
+  local clean="${tag#v}"
+  local pep440="$clean"
+  if [[ "$clean" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-beta\.([0-9]+)$ ]]; then
+    pep440="${BASH_REMATCH[1]}b${BASH_REMATCH[2]}"
+  elif [[ "$clean" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-alpha\.([0-9]+)$ ]]; then
+    pep440="${BASH_REMATCH[1]}a${BASH_REMATCH[2]}"
+  elif [[ "$clean" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-rc\.([0-9]+)$ ]]; then
+    pep440="${BASH_REMATCH[1]}rc${BASH_REMATCH[2]}"
+  fi
+  WHEEL_FILE="context_instrumentality-${pep440}-py3-none-any.whl"
+  DMG_FILE="RawMemory-${tag}-darwin-arm64.dmg"
+}
+derive_release_filenames "$RELEASE_TAG"
 
 usage() {
   cat <<'EOF'
@@ -53,6 +71,7 @@ while [ $# -gt 0 ]; do
     --tag)
       RELEASE_TAG="$2"
       BASE_URL="https://github.com/rawmemory/context-instrumentality-project/releases/download/${RELEASE_TAG}"
+      derive_release_filenames "$RELEASE_TAG"
       shift 2
       ;;
     --base-url)
@@ -186,9 +205,9 @@ ensure_uv() {
   fi
   log "Installing uv (manages isolated Python 3.12 runtime cleanly without Homebrew)..."
   # Prefer GitHub Releases directly to avoid Cloudflare 403 on shared VPN/proxy IPs; fall back to astral.sh or Homebrew.
-  if curl --http1.1 -fsSL --retry 2 --connect-timeout 15 "https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh" | sh >/dev/null 2>&1; then
+  if curl --http1.1 -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 "https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh" | sh >/dev/null 2>&1; then
     :
-  elif curl --http1.1 -fsSL --retry 2 --connect-timeout 15 "https://astral.sh/uv/install.sh" | sh >/dev/null 2>&1; then
+  elif curl --http1.1 -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 "https://astral.sh/uv/install.sh" | sh >/dev/null 2>&1; then
     :
   elif command -v brew >/dev/null 2>&1; then
     log "Installer download blocked; installing uv via Homebrew..."
@@ -242,10 +261,10 @@ fetch_asset() {
   fi
 
   log "Downloading ${filename}..."
-  if ! curl --http1.1 -fL --retry 2 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "${BASE_URL}/${filename}"; then
+  if ! curl --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "${BASE_URL}/${filename}"; then
     if [ -n "${FALLBACK_BASE_URL:-}" ] && [ "$FALLBACK_BASE_URL" != "$BASE_URL" ]; then
       warn "Primary download failed for ${filename}; retrying via rawmemory.app edge mirror..."
-      if ! curl --http1.1 -fL --retry 2 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "${FALLBACK_BASE_URL}/${filename}"; then
+      if ! curl --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "${FALLBACK_BASE_URL}/${filename}"; then
         if [ "$required" -eq 1 ]; then
           fail "Failed to download required asset: ${filename}"
         fi
@@ -258,8 +277,8 @@ fetch_asset() {
       return 1
     fi
   fi
-  if curl --http1.1 -fsL --retry 2 --connect-timeout 10 --max-time 20 -o "$sha_dst" "${BASE_URL}/${filename}.sha256" 2>/dev/null \
-    || curl --http1.1 -fsL --retry 2 --connect-timeout 10 --max-time 20 -o "$sha_dst" "${FALLBACK_BASE_URL}/${filename}.sha256" 2>/dev/null; then
+  if curl --http1.1 -fsL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 20 -o "$sha_dst" "${BASE_URL}/${filename}.sha256" 2>/dev/null \
+    || curl --http1.1 -fsL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 20 -o "$sha_dst" "${FALLBACK_BASE_URL}/${filename}.sha256" 2>/dev/null; then
     verify_sha256_if_available "$dst" "$sha_dst"
   fi
   printf '%s\n' "$dst"
@@ -361,30 +380,46 @@ if [ "$ARCH" = "arm64" ]; then
   codesign --verify --deep --strict "$APPS_DIR/Raw Memory.app"
   ok "Installed & verified: $APPS_DIR/Raw Memory.app"
 else
-  warn "Skipping Raw Memory.app DMG install (beta desktop binary is arm64; detected $ARCH). CLI & Workbench remain fully available via: raw-memory-eval workbench"
+  warn "Skipping Raw Memory.app DMG install (beta desktop binary is arm64; detected $ARCH). CLI & Workbench remain fully available via: ${BIN_DIR}/raw-memory-eval workbench"
 fi
 
 # 5. Install Clip for Agent.app (optional companion, enabled by default)
 if [ "$SKIP_CLIP" -eq 0 ] && [ "$ARCH" = "arm64" ]; then
-  if CLIP_ZIP="$(fetch_asset "$CLIP_FILE" 0)"; then
-    CLIP_STAGE="$WORK_DIR/clip-stage"
-    mkdir -p "$CLIP_STAGE"
-    unzip -q -o "$CLIP_ZIP" -d "$CLIP_STAGE"
-    if [ -d "$CLIP_STAGE/Clip for Agent.app" ]; then
-      if [ "$APPS_DIR_CUSTOM" -eq 0 ]; then
-        osascript -e 'quit app "Clip for Agent"' 2>/dev/null || true
-        sleep 0.8
-      fi
-      rm -rf "$APPS_DIR/Clip for Agent.app"
-      ditto --noextattr --norsrc "$CLIP_STAGE/Clip for Agent.app" "$APPS_DIR/Clip for Agent.app"
-      xattr -cr "$APPS_DIR/Clip for Agent.app" 2>/dev/null || true
-      codesign --verify --deep --strict "$APPS_DIR/Clip for Agent.app"
-      ok "Installed & verified: $APPS_DIR/Clip for Agent.app"
-    else
-      warn "Clip for Agent.app not found inside ${CLIP_FILE}; skipping."
+  CLIP_APP_DST="$APPS_DIR/Clip for Agent.app"
+  CLIP_UP_TO_DATE=0
+  if [ -d "$CLIP_APP_DST" ] && [ -f "$CLIP_APP_DST/Contents/Info.plist" ]; then
+    CUR_CLIP_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$CLIP_APP_DST/Contents/Info.plist" 2>/dev/null || true)"
+    CUR_CLIP_BLD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$CLIP_APP_DST/Contents/Info.plist" 2>/dev/null || true)"
+    if [ "$CUR_CLIP_VER" = "$CLIP_EXPECTED_VERSION" ] && [ "$CUR_CLIP_BLD" = "$CLIP_EXPECTED_BUILD" ] && codesign --verify --deep --strict "$CLIP_APP_DST" 2>/dev/null; then
+      CLIP_UP_TO_DATE=1
+      ok "Clip for Agent.app already up to date (v${CUR_CLIP_VER} build ${CUR_CLIP_BLD}); skipping re-download"
     fi
-  else
-    warn "Optional asset ${CLIP_FILE} unavailable; skipping Clip for Agent."
+  fi
+  if [ "$CLIP_UP_TO_DATE" -eq 0 ]; then
+    if CLIP_ZIP="$(fetch_asset "$CLIP_FILE" 0)"; then
+      CLIP_STAGE="$WORK_DIR/clip-stage"
+      mkdir -p "$CLIP_STAGE"
+      if unzip -q -o "$CLIP_ZIP" -d "$CLIP_STAGE" && [ -d "$CLIP_STAGE/Clip for Agent.app" ]; then
+        if [ "$APPS_DIR_CUSTOM" -eq 0 ]; then
+          osascript -e 'quit app "Clip for Agent"' 2>/dev/null || true
+          sleep 0.8
+          killall ClipContext 2>/dev/null || true
+          killall "Clip for Agent" 2>/dev/null || true
+        fi
+        if rm -rf "$CLIP_APP_DST" 2>/dev/null \
+          && ditto --noextattr --norsrc "$CLIP_STAGE/Clip for Agent.app" "$CLIP_APP_DST" \
+          && { xattr -cr "$CLIP_APP_DST" 2>/dev/null || true; } \
+          && codesign --verify --deep --strict "$CLIP_APP_DST"; then
+          ok "Installed & verified: $CLIP_APP_DST"
+        else
+          warn "Could not replace optional $CLIP_APP_DST (check permissions or quit Clip for Agent); continuing Raw Memory install."
+        fi
+      else
+        warn "Clip for Agent.app not found inside ${CLIP_FILE}; skipping."
+      fi
+    else
+      warn "Optional asset ${CLIP_FILE} unavailable; skipping Clip for Agent."
+    fi
   fi
 fi
 
@@ -417,6 +452,13 @@ fi
 "$RUNTIME_DIR/bin/raw-vault" --help >/dev/null
 "$RUNTIME_DIR/bin/raw-collectors" --help >/dev/null
 ok "Verified isolated CLI binaries (raw-memory / raw-collectors / raw-vault)"
+
+# 8b. Install nightly AutoDream LaunchAgent on live default macOS installs (non-fatal)
+if [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ "$DATA_DIR" = "$HOME/.local/share/context-hub-v2" ]; then
+  if "$RUNTIME_PY" -c "from pathlib import Path; from context_collectors.service import sync_dream_launchagent; sync_dream_launchagent(data_dir=Path('$DATA_DIR'), load=True)" >/dev/null 2>&1; then
+    ok "Configured nightly AutoDream schedule (app.rawmemory.dream.plist)"
+  fi
+fi
 
 # 9. Launch Raw Memory.app (auto-opens native Workbench window), wait up to 20s for cold-start Workbench
 WORKBENCH_LIVE=0
@@ -470,8 +512,16 @@ echo "============================================================"
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *)
-    echo ""
-    echo "提示：如需在终端直接运行 raw-memory 命令，可将以下一行加入 ~/.zshrc："
-    echo "  export PATH=\"${BIN_DIR}:\$PATH\""
+    ZSHRC_HAS_BIN=0
+    if [ -f "$HOME/.zshrc" ] && grep -qsF "$BIN_DIR" "$HOME/.zshrc"; then
+      ZSHRC_HAS_BIN=1
+    elif [ -f "$HOME/.zshrc" ] && [ "$BIN_DIR" = "$HOME/.local/bin" ] && grep -qsE '(\$HOME|~)/\.local/bin' "$HOME/.zshrc"; then
+      ZSHRC_HAS_BIN=1
+    fi
+    if [ "$ZSHRC_HAS_BIN" -eq 0 ]; then
+      echo ""
+      echo "提示：如需在终端直接运行 raw-memory 命令，可将以下一行加入 ~/.zshrc："
+      echo "  export PATH=\"${BIN_DIR}:\$PATH\""
+    fi
     ;;
 esac

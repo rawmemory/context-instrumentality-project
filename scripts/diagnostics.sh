@@ -79,7 +79,7 @@ REDACT_PATTERNS = [
     (re.compile(re.escape(home_str)), "/Users/<USER>"),
     (re.compile(r"/Users/[^/\s\"':]+"), "/Users/<USER>"),
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "<REDACTED_EMAIL>"),
-    (re.compile(r"\b(?:sk|pk|rk|ak|ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxr|AIza)[A-Za-z0-9_\-]{10,}\b"), "<REDACTED_TOKEN>"),
+    (re.compile(r"\b(?:(?:sk|pk|rk|ak)[-_][A-Za-z0-9_\-]{12,}|(?:ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxr|AIza|lin_api)[A-Za-z0-9_\-]{10,})\b"), "<REDACTED_TOKEN>"),
     (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s\"']+"), r"\1<REDACTED_TOKEN>"),
     (re.compile(r"(?i)((?:api[_-]?key|token|secret|password|passwd|cookie|session[_-]?id)\s*[:=]\s*)[^\s&\"',;]+"), r"\1<REDACTED_SECRET>"),
     (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "<REDACTED_PHONE>"),
@@ -87,7 +87,7 @@ REDACT_PATTERNS = [
 ]
 
 if user_name and len(user_name) >= 3:
-    REDACT_PATTERNS.append((re.compile(r"\b" + re.escape(user_name) + r"\b"), "<USER>"))
+    REDACT_PATTERNS.append((re.compile(r"(?<![A-Za-z0-9])" + re.escape(user_name) + r"(?![A-Za-z0-9])", re.IGNORECASE), "<USER>"))
 
 
 def scrub(text: str) -> str:
@@ -95,6 +95,16 @@ def scrub(text: str) -> str:
     for pat, repl in REDACT_PATTERNS:
         s = pat.sub(repl, s)
     return s
+
+
+def scrub_obj(val):
+    if isinstance(val, str):
+        return scrub(val)
+    if isinstance(val, list):
+        return [scrub_obj(item) for item in val]
+    if isinstance(val, dict):
+        return {scrub(k) if isinstance(k, str) else k: scrub_obj(v) for k, v in val.items()}
+    return val
 
 
 def run_cmd(args, timeout=5.0):
@@ -125,9 +135,9 @@ def inspect_app(app_name: str):
             try:
                 with info_plist.open("rb") as fh:
                     pl = plistlib.load(fh)
-                meta["bundle_id"] = pl.get("CFBundleIdentifier", "")
-                meta["version"] = pl.get("CFBundleShortVersionString", "")
-                meta["build"] = pl.get("CFBundleVersion", "")
+                meta["bundle_id"] = scrub(pl.get("CFBundleIdentifier", ""))
+                meta["version"] = scrub(pl.get("CFBundleShortVersionString", ""))
+                meta["build"] = scrub(pl.get("CFBundleVersion", ""))
             except Exception as exc:
                 meta["plist_error"] = scrub(str(exc))
         rc, _, err = run_cmd(["codesign", "--verify", "--deep", "--strict", str(p)], timeout=6.0)
@@ -160,7 +170,7 @@ def tail_scrubbed(path: Path, max_lines: int = 35):
                         s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
                 except Exception:
                     pass
-            out.append(scrub(s[:240]))
+            out.append(scrub(s[:800] if is_jsonl else s[:400]))
         return out or ["(empty)"]
     except Exception as exc:
         return [f"(unreadable: {scrub(str(exc))})"]
@@ -283,6 +293,7 @@ report["error_logs_scrubbed"] = {
     "ai_diagnostics.jsonl": tail_scrubbed(data_dir / "logs" / "ai_diagnostics.jsonl", 30),
 }
 
+report = scrub_obj(report)
 text_out = (
     "=== RAW MEMORY BETA DIAGNOSTICS (PRIVACY-SCRUBBED) ===\n"
     + json.dumps(report, ensure_ascii=False, indent=2)

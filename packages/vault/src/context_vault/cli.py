@@ -9,6 +9,7 @@ import os
 import sys
 from pathlib import Path
 
+from context_hub.diagnostics_log import package_version
 from context_hub.mcp_server import default_data_dir
 from context_hub.store import HubStore
 
@@ -33,6 +34,12 @@ def main(argv: list[str] | None = None) -> int:
         prog="raw-vault",
         description="Vault for Agent — Per-record AES-256-GCM personal secret store, 3-tier Agent consumption & blind injector",
     )
+    parser.add_argument(
+        "--version",
+        "-V",
+        action="version",
+        version=f"%(prog)s {package_version()}",
+    )
     parser.add_argument("--vault-dir", type=Path, default=None)
     parser.add_argument("--data-dir", type=Path, default=None)
     parser.add_argument(
@@ -44,6 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("init", help="Initialize a new AES-256-GCM encrypted vault")
+    sub.add_parser("status", help="Show Vault initialization, record count & access tier status (no plaintext)")
 
     set_p = sub.add_parser("set", help="Store or update an encrypted secret/entity/document/card/credential record")
     set_p.add_argument(
@@ -199,6 +207,33 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "init":
             pw = _resolve_passphrase(args)
             print(json.dumps(vault.init_vault(pw), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "status":
+            initialized = vault.is_initialized()
+            records = vault.list_records() if initialized else []
+            subjects = vault.list_subjects() if initialized else []
+            blind = vault.get_blind_settings() if initialized else {}
+            t1_preview = vault.read_agent_readable(actor="cli_status") if initialized else {}
+            t1_count = sum(
+                len(rec.get("fields") or {})
+                for rec in (t1_preview.get("by_record") or [])
+                if isinstance(rec, dict)
+            )
+            print(
+                json.dumps(
+                    {
+                        "initialized": initialized,
+                        "vault_dir": str(vdir),
+                        "record_count": len(records),
+                        "subject_count": len(subjects),
+                        "t1_field_count": t1_count,
+                        "blind_approval_mode": blind.get("blind_approval_mode", "natural_language"),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
             return 0
 
         if args.command == "list":
