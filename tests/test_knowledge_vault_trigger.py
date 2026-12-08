@@ -964,17 +964,18 @@ async function run() {
   statusPayload = { ...statusPayload, vault: { configured: true, vault_path: '/tmp/my-vault', trigger_mode: 'daily', page_count: 0, pending_vault_total: 1 } };
   overviewPayload = { ...overviewPayload, configured: true, pages: [], counts: { concepts: 0, maps: 0, connections: 0, total: 0 }, days_since_update: 0 };
 
-  // 2. U1 + P2 #10: Configured 0-page Vault renders empty-state CTA, HUD says "刚初始化", and 0 RAF frames scheduled
+  // 2. U1 + P2 #10: Configured 0-page Vault renders empty-state CTA (single Filled CTA only), HUD says "刚初始化", and 0 RAF frames scheduled
   w.__rafCalls = 0;
   w.__rafQueue = [];
   w.switchTab('knowledge');
   await new Promise((r) => setTimeout(r, 140));
   const tab = w.document.getElementById('tab-knowledge');
   const hasEmptyAtlasCta = Boolean(tab.querySelector('.kn-atlas-empty-card'));
+  const emptyVaultFilledCount = tab.querySelectorAll('.md-btn--filled').length;
   const hudTextZeroPages = tab.querySelector('.kn-atlas-meta')?.textContent || '';
   const rafCallsZeroPages = w.__rafCalls;
 
-  // 3. P2 #10 + U1: Non-empty Vault with days_since_update=0 -> "今日已整理", 0 idle RAF after immediate fit, finite RAF on wheel zoom
+  // 3. P2 #10 + U1: Non-empty Vault with days_since_update=0 -> "今日已整理", unified pending badges (vault + raw), List header + #knVaultSearchInput
   overviewPayload = {
     ...overviewPayload,
     counts: { concepts: 2, maps: 0, connections: 0, total: 2 },
@@ -983,12 +984,22 @@ async function run() {
       { rel_path: 'Notes/b.md', slug: 'b', category: 'concept', category_label: '概念', title: 'Beta', summary: 'B', bullets: [], links: ['a'], link_count: 1, degree: 1, updated_date: '2026-12-08' },
     ],
     graph: { edges: [[0, 1]] },
+    raw_candidates: [{ source_key: 'ep_raw_1', episode_id: 'ep_raw_1', source_label: 'AI 对话', title: 'Raw candidate 1', event_count: 3 }],
   };
   w.__rafCalls = 0;
   w.__rafQueue = [];
   await w.loadKnowledgeVaultOverview();
   const hudTextTodayUpdated = tab.querySelector('.kn-atlas-meta')?.textContent || '';
   const rafCallsAfterSettledMount = w.__rafCalls;
+  const pillarBadgeText = tab.querySelector('.rm-pillar-dot')?.textContent?.trim() || '';
+  const inboxBtnText = tab.querySelector('[data-kn-action="vault-toggle-inbox"]')?.textContent?.trim() || '';
+
+  // Switch to List view -> verify Vault title, freshness HUD, and #knVaultSearchInput are visible
+  tab.querySelector('[data-kn-action="vault-mode"][data-view-mode="list"]')?.click();
+  const listHasTitleHud = Boolean(tab.querySelector('.kn-atlas-list-head .kn-atlas-name')?.textContent?.includes('MyVault'));
+  const listHasSearchInput = Boolean(tab.querySelector('#knVaultSearchInput'));
+  // Switch back to Graph view for wheel RAF test
+  tab.querySelector('[data-kn-action="vault-mode"][data-view-mode="graph"]')?.click();
 
   // Trigger wheel zoom -> wakes RAF, then draining frames converges and stops cleanly (< 80 frames)
   const canvas = tab.querySelector('#knAtlasCanvas');
@@ -1044,10 +1055,27 @@ async function run() {
   tab.querySelector('[data-kn-action="vault-toggle-lint"]')?.click();
   const lintBoxCollapsed = !tab.querySelector('.kn-lint-box');
 
+  // 2-step destructive confirmation on "解除绑定": 1st click arms without posting; 2nd click unbinds & clears badge synchronously
   w.__posts = [];
+  tab.querySelector('[data-kn-action="vault-unbind"]')?.click();
+  const unbindFirstClickPosts = w.__posts.length;
+  const unbindArmedLabel = tab.querySelector('[data-kn-action="vault-unbind"]')?.textContent?.trim() || '';
   tab.querySelector('[data-kn-action="vault-unbind"]')?.click();
   await new Promise((r) => setTimeout(r, 80));
   const unbindBtnPost = w.__posts.find((p) => p.url === '/api/v1/knowledge/vault/config');
+
+  // Verify knowledge_diagram.js renders method-only cards cleanly without blank middle void
+  const methodOnlyInf = w.RawKnowledgeDiagram.renderInfographic({
+    id: 'kc_method_only',
+    title: 'Method-only card',
+    conclusion: 'Practical method steps',
+    date: '2026-12-08',
+    status: 'archived',
+    items: [
+      { id: 'ki_m1', branch_id: 'method', role: '做法', title: 'Run syntax and guard tests before commit', state: 'accepted', source_label: 'AI 对话' },
+    ],
+  }, { mode: 'final' });
+  const methodOnlyHasColumn = Boolean(methodOnlyInf && methodOnlyInf.svg.includes('方法原则与延伸') && methodOnlyInf.svg.includes('Run syntax'));
 
   // P2 #8: Organizing on CLI-less Mac maps no_cli_runner_available -> Chinese message + copy prompt button
   tab.querySelector('[data-kn-action="vault-toggle-inbox"]')?.click();
@@ -1073,10 +1101,15 @@ async function run() {
     todayPillarTextConfigured,
     todayPillarTextUnconfigured,
     hasEmptyAtlasCta,
+    emptyVaultFilledCount,
     hudTextZeroPages,
     rafCallsZeroPages,
     hudTextTodayUpdated,
     rafCallsAfterSettledMount,
+    pillarBadgeText,
+    inboxBtnText,
+    listHasTitleHud,
+    listHasSearchInput,
     rafStoppedAfterWheel,
     wheelSteps,
     pathPreservedAfterToggles,
@@ -1086,7 +1119,10 @@ async function run() {
     fastLintBody: fastLintPost ? fastLintPost.body : null,
     lintBoxVisible,
     lintBoxCollapsed,
+    unbindFirstClickPosts,
+    unbindArmedLabel,
     unbindBtnBody: unbindBtnPost ? unbindBtnPost.body : null,
+    methodOnlyHasColumn,
     noCliBanner,
     hasCopyPromptBtn,
     copiedPromptHasVaultPath,
@@ -1110,14 +1146,19 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert "5 待收口" not in out["todayPillarTextConfigured"]
     assert "绑定本地知识库" in out["todayPillarTextUnconfigured"]
     assert "5 待收口" not in out["todayPillarTextUnconfigured"]
-    # U1 + P2 #10
+    # U1 + P2 #10 + Track B audit fixes
     assert out["hasEmptyAtlasCta"] is True
+    assert out["emptyVaultFilledCount"] == 1
     assert "刚初始化" in out["hudTextZeroPages"]
     assert "0 天未整理" not in out["hudTextZeroPages"]
     assert out["rafCallsZeroPages"] == 0
     assert "今日已整理" in out["hudTextTodayUpdated"]
     assert "0 天未整理" not in out["hudTextTodayUpdated"]
     assert out["rafCallsAfterSettledMount"] == 0
+    assert out["pillarBadgeText"] == "3"
+    assert out["inboxBtnText"] == "待整理 3"
+    assert out["listHasTitleHud"] is True
+    assert out["listHasSearchInput"] is True
     assert out["rafStoppedAfterWheel"] is True
     # P2 #7
     assert out["pathPreservedAfterToggles"] == "/tmp/my-vault-edited"
@@ -1130,7 +1171,10 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["saveVaultBody"]["schedule_weekday"] == 2
     assert out["saveVaultBody"]["vault_path"] == "/tmp/my-vault-edited"
     assert out["unbindViaEmptyBody"]["vault_path"] == ""
+    assert out["unbindFirstClickPosts"] == 0
+    assert out["unbindArmedLabel"] == "确认解除绑定"
     assert out["unbindBtnBody"] == {"vault_path": ""}
+    assert out["methodOnlyHasColumn"] is True
     # P2 #8
     assert out["fastLintBody"]["action"] == "lint"
     assert out["fastLintBody"]["dry_run"] is True

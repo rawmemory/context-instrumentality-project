@@ -25,6 +25,7 @@ const KN_STATE = {
   showCandidates: false,
   showSettings: false,
   confirmClearDrafts: false,
+  confirmUnbindVault: false,
   settingsDraftPrivateEnabled: null,
   settingsDraftAllowlist: null,
   settingsDraftExtraKeywords: "",
@@ -78,6 +79,33 @@ let _knSearchTimer = null;
 let _knOrgTickTimer = null;
 let _knOrgPollTimer = null;
 let _knAtlasResizeBound = false;
+
+const _KN_SVG = {
+  close: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
+  search: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7.5"/><path d="m20 20-3.8-3.8"/></svg>`,
+};
+
+function _knActorLabel(actor) {
+  const raw = String(actor || "").trim();
+  if (!raw) return "";
+  const low = raw.toLowerCase();
+  if (low === "self" || low === "owner" || low === "user" || low === "me") return "我";
+  if (low === "assistant" || low === "ai" || low === "model" || low === "agent" || low === "bot") return "AI";
+  if (low === "system") return "系统";
+  return raw;
+}
+
+function _knTotalPendingCount(ov, stVault) {
+  if (ov !== null && ov !== undefined) {
+    if (!ov.configured) return 0;
+    const rawLen = Array.isArray(ov.raw_candidates) ? ov.raw_candidates.length : 0;
+    return Number(ov.pending_vault_total || 0) + rawLen;
+  }
+  if (stVault && stVault.configured) {
+    return Number(stVault.pending_vault_total || 0) + Number(stVault.raw_candidates_count || 0);
+  }
+  return 0;
+}
 
 function _knFormatElapsedSec(startedAtMs) {
   const sec = Math.max(0, Math.floor((Date.now() - Number(startedAtMs || Date.now())) / 1000));
@@ -180,20 +208,20 @@ function renderMemoryPillarsBarHtml(activePillar, opts) {
   const ov = KN_STATE.vaultOverview || null;
   const stVault = (st && st.vault && typeof st.vault === "object") ? st.vault : null;
   const isVaultMode = Boolean(KN_STATE.vaultAvailable || stVault !== null);
-  const vaultConfigured = Boolean((ov && ov.configured) || (stVault && stVault.configured));
+  const vaultConfigured = ov !== null
+    ? Boolean(ov.configured)
+    : Boolean(stVault && stVault.configured);
   const pageCnt = (ov && ov.configured)
     ? Number((ov.counts && ov.counts.total) || 0)
-    : (stVault && stVault.configured ? Number(stVault.page_count || 0) : 0);
-  const pendingVaultCnt = (ov && ov.configured)
-    ? Number(ov.pending_vault_total || 0)
-    : (stVault && stVault.configured ? Number(stVault.pending_vault_total || 0) : 0);
+    : (vaultConfigured && stVault ? Number(stVault.page_count || 0) : 0);
+  const pendingVaultCnt = vaultConfigured ? _knTotalPendingCount(ov, stVault) : 0;
   const draftCnt = vaultConfigured
     ? pendingVaultCnt
     : (isVaultMode ? 0 : Number(st.draft_count || 0));
   const compact = Boolean(options.compact);
   const knSub = vaultConfigured
     ? (pendingVaultCnt > 0 ? `${fmtNum(pendingVaultCnt)} 篇待收录` : `${fmtNum(pageCnt)} 篇知识`)
-    : (isVaultMode ? "绑定本地知识库" : (draftCnt > 0 ? `${draftCnt} 待收口` : "Vault 与触发器"));
+    : (isVaultMode ? "绑定本地知识库" : (draftCnt > 0 ? `${draftCnt} 待收口` : "本地知识库"));
   const items = [
     { key: "about", label: "关于我", sub: "我是谁与偏好" },
     { key: "knowledge", label: "知识", sub: knSub, badge: draftCnt },
@@ -330,7 +358,7 @@ function copyVaultOrganizePrompt(explicitTargets) {
     : pendingFiles.map((pf) => pf.rel_path).filter((rp) => rp && KN_STATE.vaultSelectedTargets[rp]);
   const targets = selected.length ? selected : pendingFiles.slice(0, 5).map((pf) => pf.rel_path).filter(Boolean);
   const lines = [
-    `请帮我整理本地知识库（目录：${rootPath || "我的本地 Vault"}）。`,
+    `请帮我整理本地知识库（目录：${rootPath || "我的本地知识库"}）。`,
     "先阅读目录内的 AGENTS.md（如存在），严格遵循增量合并、保留原文来源引用、不修改 raw/ 原文的规则。",
     targets.length
       ? `请优先收录并编入以下待整理素材：\n${targets.map((p) => `- ${p}`).join("\n")}`
@@ -379,6 +407,7 @@ function _knCaptureVaultSettingsDraft() {
 
 async function unbindVault() {
   if (KN_STATE.busyAction) return;
+  KN_STATE.confirmUnbindVault = false;
   KN_STATE.busyAction = "vault-unbind";
   renderKnowledge();
   try {
@@ -399,11 +428,33 @@ async function unbindVault() {
     KN_STATE.vaultTriggerModeDraft = "";
     KN_STATE.vaultSettingsDraft = null;
     KN_STATE.vaultPathDraft = "";
+    KN_STATE.vaultQuery = "";
+    if (KN_STATE.status && KN_STATE.status.vault) {
+      KN_STATE.status.vault = {
+        ...KN_STATE.status.vault,
+        configured: false,
+        vault_path: "",
+        page_count: 0,
+        pending_vault_total: 0,
+        raw_candidates_count: 0,
+      };
+    }
+    if (KN_STATE.vaultOverview) {
+      KN_STATE.vaultOverview = {
+        ...KN_STATE.vaultOverview,
+        configured: false,
+        counts: { concepts: 0, maps: 0, connections: 0, total: 0 },
+        pages: [],
+        pending_vault_total: 0,
+        pending_vault_files: [],
+        raw_candidates: [],
+      };
+    }
     _KN_ATLAS.dataKey = "";
     _KN_ATLAS.nodes = [];
     _KN_ATLAS.pages = [];
     _KN_ATLAS.edges = [];
-    showToast("已解除知识库目录绑定（本地文件未受影响）");
+    showToast("已解除本地知识库目录绑定（本地文件未受影响）");
     await loadKnowledgeVaultOverview();
     loadKnowledgeStatusBadge();
   } catch (err) {
@@ -438,11 +489,11 @@ async function runVaultFastLint() {
       const bl = Number(lint.broken_links_count || 0);
       const op = Number(lint.orphan_pages_count || 0);
       const summary = bl === 0 && op === 0
-        ? "0-token 检查通过：未发现断链或未索引孤儿页"
-        : `0-token 检查完成：发现 ${fmtNum(bl)} 条断链、${fmtNum(op)} 篇未索引页`;
+        ? "本地快速检查通过（不消耗 AI 额度）：未发现断链或未索引页面"
+        : `本地快速检查完成（不消耗 AI 额度）：发现 ${fmtNum(bl)} 条断链、${fmtNum(op)} 篇未索引页`;
       showToast(summary);
     } else {
-      showToast("0-token 检查完成：暂无异常");
+      showToast("本地快速检查完成（不消耗 AI 额度）：暂无异常");
     }
   } catch (err) {
     showToast("断链检查失败：" + String((err && err.message) || err));
@@ -455,7 +506,7 @@ async function runVaultFastLint() {
 async function bindOrInitVault(pathStr, isInit) {
   const clean = String(pathStr || "").trim();
   if (!clean) {
-    showToast("请输入本地 Vault 目录路径（支持 GitHub / iCloud / Obsidian 目录）");
+    showToast("请输入本地知识库目录路径（支持 GitHub / iCloud / Obsidian 目录）");
     return;
   }
   KN_STATE.busyAction = isInit ? "vault-init" : "vault-bind";
@@ -472,7 +523,7 @@ async function bindOrInitVault(pathStr, isInit) {
     if (!res.ok) throw new Error(data.detail || "配置失败");
     KN_STATE.vaultPathDraft = "";
     KN_STATE.showSettings = false;
-    showToast(isInit ? "已初始化标准 Karpathy Wiki 骨架并绑定" : "已绑定你的本地 Vault 目录");
+    showToast(isInit ? "已创建标准知识库结构并绑定" : "已绑定你的本地知识库目录");
     await loadKnowledgeVaultOverview();
     loadKnowledgeStatusBadge();
   } catch (err) {
@@ -506,7 +557,7 @@ async function stageRawCandidateToVault(opts) {
     runner: "",
   };
   renderKnowledge();
-  showToast(options.triggerIngest ? "正在投递素材并触发本机 Agent 收录编译…" : "正在将高信号 Context 投递到 Vault raw/rawmemory/…");
+  showToast(options.triggerIngest ? "正在写入素材并调用本机 Agent 整理归档…" : "正在将素材保存到本地知识库 raw/rawmemory/…");
   try {
     const res = await fetch("/api/v1/knowledge/vault/stage", {
       method: "POST",
@@ -673,7 +724,7 @@ async function runVaultAgentTrigger(action, explicitTargets) {
   const selected = Array.isArray(explicitTargets)
     ? explicitTargets
     : Object.keys(KN_STATE.vaultSelectedTargets || {}).filter((k) => KN_STATE.vaultSelectedTargets[k]);
-  const labelMap = { ingest: "收录编译 (kb-ingest)", compile: "增量编译 (kb-compile)", lint: "只读质量巡检 (kb-lint)" };
+  const labelMap = { ingest: "收录新素材", compile: "增量更新索引", lint: "检查断链与未索引页面" };
   const phaseMap = { ingest: "正在调用本机 Agent 整理归档…", compile: "正在刷新知识库索引…", lint: "正在检查断链与质量…" };
   KN_STATE.vaultLastResult = null;
   KN_STATE.busyAction = `trigger-${action}`;
@@ -723,8 +774,8 @@ async function runVaultAgentTrigger(action, explicitTargets) {
       const bl = Number(data.lint.broken_links_count || 0);
       const op = Number(data.lint.orphan_pages_count || 0);
       const msg = bl === 0 && op === 0
-        ? "0-token 检查通过：未发现断链或未索引孤儿页"
-        : `0-token 检查完成：发现 ${fmtNum(bl)} 条断链、${fmtNum(op)} 篇未索引页`;
+        ? "本地快速检查通过（不消耗 AI 额度）：未发现断链或未索引页面"
+        : `本地快速检查完成（不消耗 AI 额度）：发现 ${fmtNum(bl)} 条断链、${fmtNum(op)} 篇未索引页`;
       KN_STATE.vaultLastResult = { ok: true, message: msg, canCopyPrompt: false, at: Date.now() };
       showToast(msg);
     } else {
@@ -861,9 +912,10 @@ async function saveVaultTriggerAndContextSettings() {
       }),
     ]);
     const vData = await vRes.json();
-    if (!vRes.ok) throw new Error(vData.detail || "Vault 设置保存失败");
-    if (!cRes.ok) throw new Error("Context 渠道设置保存失败");
+    if (!vRes.ok) throw new Error(vData.detail || "本地知识库设置保存失败");
+    if (!cRes.ok) throw new Error("采集来源设置保存失败");
     KN_STATE.showSettings = false;
+    KN_STATE.confirmUnbindVault = false;
     KN_STATE.vaultTriggerModeDraft = "";
     KN_STATE.vaultSettingsDraft = null;
     KN_STATE.settingsDraftPrivateEnabled = null;
@@ -876,12 +928,34 @@ async function saveVaultTriggerAndContextSettings() {
       KN_STATE.vaultShowInbox = false;
       KN_STATE.vaultShowLintDetails = false;
       KN_STATE.vaultLintReport = null;
+      KN_STATE.vaultQuery = "";
+      if (KN_STATE.status && KN_STATE.status.vault) {
+        KN_STATE.status.vault = {
+          ...KN_STATE.status.vault,
+          configured: false,
+          vault_path: "",
+          page_count: 0,
+          pending_vault_total: 0,
+          raw_candidates_count: 0,
+        };
+      }
+      if (KN_STATE.vaultOverview) {
+        KN_STATE.vaultOverview = {
+          ...KN_STATE.vaultOverview,
+          configured: false,
+          counts: { concepts: 0, maps: 0, connections: 0, total: 0 },
+          pages: [],
+          pending_vault_total: 0,
+          pending_vault_files: [],
+          raw_candidates: [],
+        };
+      }
       _KN_ATLAS.dataKey = "";
       _KN_ATLAS.nodes = [];
       _KN_ATLAS.pages = [];
       _KN_ATLAS.edges = [];
     }
-    showToast(isUnbinding ? "已解除知识库目录绑定（本地文件未受影响）" : "已保存 Vault 存储、定时 Trigger 与采集范围设置");
+    showToast(isUnbinding ? "已解除本地知识库目录绑定（本地文件未受影响）" : "已保存本地知识库、定时整理与采集来源设置");
     await loadKnowledgeVaultOverview();
     loadKnowledgeStatusBadge();
   } catch (err) {
@@ -1126,7 +1200,7 @@ async function triggerKnowledgeScan(reason) {
   if (KN_STATE.busyAction) return;
   KN_STATE.busyAction = "scan";
   renderKnowledge();
-  showToast("正在执行 0-token 漏斗筛选并单次合批提炼重点图…");
+  showToast("正在执行本地快速筛选（不消耗 AI 额度）并合批提炼重点图…");
   try {
     const cfg = (KN_STATE.status && KN_STATE.status.config) || {};
     const batchMax = Math.max(1, Math.min(6, Number(cfg.batch_size || 4)));
@@ -1457,13 +1531,13 @@ function _knRenderOverlayDrawerHtml(card) {
     const ev = KN_STATE.evidenceCache[evKey] || null;
     const records = (ev && Array.isArray(ev.records)) ? ev.records : [];
     return `
-      <section class="kn-inspector is-drawer" aria-label="原始 Context 溯源">
+      <section class="kn-inspector is-drawer" aria-label="原始来源溯源">
         <div class="kn-insp-head">
           <div class="kn-insp-title-row">
             <span class="kn-pill-tag">${esc((item && item.source_label) || "原始溯源")}</span>
             <strong>${esc((item && item.title) || "原话摘录")}</strong>
           </div>
-          <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="close-inspector">收起</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="close-inspector">收起</button>
         </div>
         <div class="kn-insp-body">
           ${item && item.detail ? `
@@ -1474,7 +1548,7 @@ function _knRenderOverlayDrawerHtml(card) {
           ` : ""}
           ${records.length ? records.map((r) => `
             <div class="kn-ev-card">
-              <div class="kn-ev-meta">${esc(r.source_label || r.source)} · ${esc(r.actor || "")} · ${esc(r.date || "")} ${esc(r.time || "")}</div>
+              <div class="kn-ev-meta">${esc(r.source_label || r.source)}${r.actor ? ` · ${esc(_knActorLabel(r.actor))}` : ""} · ${esc(r.date || "")} ${esc(r.time || "")}</div>
               <div class="kn-ev-text">${esc(r.body_text || r.title || "")}</div>
             </div>
           `).join("") : `
@@ -1998,11 +2072,13 @@ function _knAtlasDrawFrame() {
     return { p, i, sx: pt[0], sy: pt[1], isFocus, isNb, pri };
   }).sort((a, b) => b.pri - a.pri);
 
+  const isSmallOrMediumVault = pages.length <= 24;
   const serifFont = 'Georgia, "Songti SC", "STSong", "Noto Serif SC", serif';
   order.forEach((c) => {
     if (c.sx < -40 || c.sx > W + 40 || c.sy < 54 || c.sy > H - 62) return;
     const must = c.isFocus || c.isNb;
     const restShow =
+      isSmallOrMediumVault ||
       _KN_ATLAS.scale >= 1.38 ||
       (_KN_ATLAS.scale >= 1.05 && ((c.p._deg || 0) >= 9 || c.p.category === "map")) ||
       ((c.p._deg || 0) >= 12 || (c.p.category === "map" && (c.p._deg || 0) >= 4));
@@ -2089,7 +2165,7 @@ function _knAtlasRenderInspectorHtml(ov) {
             <div class="kn-atlas-inspector-meta tnum">${esc(pg.category_label || "笔记")} · ${fmtNum(deg)} 条关联${pg.updated_date ? ` · ${esc(pg.updated_date)}` : ""}</div>
             <h2 class="kn-atlas-serif kn-atlas-inspector-title">${esc(pg.title)}</h2>
           </div>
-          <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-close-inspector" aria-label="关闭预览">✕</button>
+          <button type="button" class="md-icon-btn" data-kn-action="vault-close-inspector" aria-label="关闭预览">${_KN_SVG.close}</button>
         </div>
 
         ${pg.summary ? `<p class="kn-atlas-inspector-summary">${esc(pg.summary)}</p>` : ""}
@@ -2260,7 +2336,7 @@ function renderKnowledgeVaultView(el) {
   const rawCands = Array.isArray(ov.raw_candidates) ? ov.raw_candidates : [];
   const pages = Array.isArray(ov.pages) ? ov.pages : [];
   const logs = Array.isArray(ov.logs) ? ov.logs : [];
-  const totalPending = Number(ov.pending_vault_total || 0) + rawCands.length;
+  const totalPending = _knTotalPendingCount(ov, null);
   const selectedTargets = pendingFiles
     .map((pf) => pf.rel_path)
     .filter((rp) => rp && KN_STATE.vaultSelectedTargets[rp]);
@@ -2371,7 +2447,7 @@ function renderKnowledgeVaultView(el) {
                           </div>
                         ` : ""}
                       </div>
-                      <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-dismiss-result" aria-label="关闭提示">✕</button>
+                      <button type="button" class="md-icon-btn" data-kn-action="vault-dismiss-result" aria-label="关闭提示">${_KN_SVG.close}</button>
                     </div>
                   ` : "")}
                   <div class="kn-staging-list">
@@ -2419,7 +2495,7 @@ function renderKnowledgeVaultView(el) {
                           <div class="kn-stage-item-sub">${rc.project ? `${esc(rc.project)} · ` : ""}${fmtNum(rc.event_count)} 条记录</div>
                           <div class="kn-stage-item-acts">
                             <span></span>
-                            <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-stage-raw" data-source-key="${esc(rk)}" data-episode-id="${esc(rc.episode_id || "")}" data-voice-cluster-id="${esc(rc.voice_cluster_id || "")}" data-raw-id="${esc(rc.raw_id || "")}" data-allow-local-only="${rc.allow_local_only_override ? "1" : ""}" data-trigger-ingest="0" ${isOrg || KN_STATE.busyAction ? "disabled" : ""}>仅存 raw/</button>
+                            <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-stage-raw" data-source-key="${esc(rk)}" data-episode-id="${esc(rc.episode_id || "")}" data-voice-cluster-id="${esc(rc.voice_cluster_id || "")}" data-raw-id="${esc(rc.raw_id || "")}" data-allow-local-only="${rc.allow_local_only_override ? "1" : ""}" data-trigger-ingest="0" ${isOrg || KN_STATE.busyAction ? "disabled" : ""}>仅保存原文素材</button>
                           </div>
                         </div>
                       `;
@@ -2436,15 +2512,15 @@ function renderKnowledgeVaultView(el) {
           <div class="pop-wrap">
             <button type="button" class="md-btn ${KN_STATE.showSettings ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="toggle-settings">设置</button>
             ${KN_STATE.showSettings ? `
-              <div class="pop-menu kn-settings-pop" role="dialog" aria-label="知识库、触发与 Agent 接入设置">
-                <div class="kn-pop-title">知识库与触发设置</div>
+              <div class="pop-menu kn-settings-pop" role="dialog" aria-label="知识库与定时整理设置">
+                <div class="kn-pop-title">知识库与定时整理设置</div>
                 <label class="kn-pop-field">
-                  <span>本地目录（GitHub / iCloud / 本地，留空保存可解除绑定）</span>
-                  <input id="knVaultCfgPath" type="text" value="${esc(pathValDraft)}" placeholder="/Users/.../MyVault" />
+                  <span>本地目录（支持 GitHub / iCloud / 本地文件夹）</span>
+                  <input id="knVaultCfgPath" type="text" value="${esc(pathValDraft)}" placeholder="/Users/.../MyKnowledge" />
                 </label>
                 <label class="kn-pop-check">
                   <input id="knVaultCfgMcp" type="checkbox" ${mcpDraft ? "checked" : ""} />
-                  <span><strong>允许本地 Agent 想起此知识库</strong>（通过 CLI / MCP 全库按需召回）</span>
+                  <span><strong>允许本地 Agent 想起此知识库</strong>（自动按需检索此知识库内容）</span>
                 </label>
                 <div class="kn-pop-row2">
                   <label class="kn-pop-field">
@@ -2508,16 +2584,16 @@ function renderKnowledgeVaultView(el) {
                   </div>
                 ` : "")}
                 <label class="kn-pop-field">
-                  <span>执行 Agent CLI</span>
+                  <span>整理使用的 AI 工具</span>
                   <select id="knVaultCfgRunner">
-                    <option value="auto" ${runnerDraft === "auto" ? "selected" : ""}>自动选择就绪 CLI</option>
+                    <option value="auto" ${runnerDraft === "auto" ? "selected" : ""}>自动选择可用 AI 工具</option>
                     <option value="agy" ${runnerDraft === "agy" ? "selected" : ""}>Antigravity (agy)</option>
                     <option value="claude" ${runnerDraft === "claude" ? "selected" : ""}>Claude Code</option>
                     <option value="codex" ${runnerDraft === "codex" ? "selected" : ""}>Codex CLI</option>
                     <option value="gemini" ${runnerDraft === "gemini" ? "selected" : ""}>Gemini CLI</option>
                   </select>
                 </label>
-                <div class="kn-pop-sec">Context 采集来源</div>
+                <div class="kn-pop-sec">采集来源</div>
                 <label class="kn-pop-check">
                   <input id="knCfgVoice" type="checkbox" ${voiceDraft ? "checked" : ""} />
                   <span>语音录音聚类（15 分钟分段）</span>
@@ -2536,7 +2612,7 @@ function renderKnowledgeVaultView(el) {
                 </label>
                 ${privEnabledDraft ? `
                   <div class="kn-allowlist-wrap">
-                    <div class="kn-allowlist-hint">仅勾选的会话进入 0-token 长对话筛选</div>
+                    <div class="kn-allowlist-hint">仅勾选的会话进入本地快速筛选（不消耗 AI 额度）</div>
                     <div class="kn-allowlist-box">
                       ${mergedPrivateChannels.length ? mergedPrivateChannels.map((ch) => `
                         <label class="kn-allowlist-item">
@@ -2551,18 +2627,17 @@ function renderKnowledgeVaultView(el) {
                 ` : ""}
                 ${ov.configured ? `
                   <div class="kn-pop-maint">
-                    <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-open" data-rel-path="" data-open-mode="reveal">Finder 目录</button>
+                    <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-open" data-rel-path="" data-open-mode="reveal">打开目录</button>
                     <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-trigger" data-trigger-action="compile" ${isOrg || KN_STATE.busyAction ? "disabled" : ""}>刷新索引</button>
                     <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-fast-lint" ${isOrg || KN_STATE.busyAction ? "disabled" : ""}>${KN_STATE.busyAction === "trigger-lint" ? "检查中…" : "检查断链"}</button>
-                    <button type="button" class="md-btn md-btn--danger md-btn--compact" data-kn-action="vault-unbind" ${isOrg || KN_STATE.busyAction ? "disabled" : ""}>解除绑定</button>
                   </div>
                   ${KN_STATE.vaultShowLintDetails && lintReport ? `
                     <div class="kn-lint-box ${lintReport.status === "healthy" ? "is-ok" : "is-warn"}" role="status">
                       <div class="kn-lint-head">
                         <span class="tnum">${Number(lintReport.broken_links_count || 0) === 0 && Number(lintReport.orphan_pages_count || 0) === 0
-                          ? "0-token 断链检查通过（0 断链 · 0 孤儿页）"
+                          ? "本地快速检查通过（不消耗 AI 额度 · 0 断链 · 0 未索引页）"
                           : `发现 ${fmtNum(lintReport.broken_links_count || 0)} 条断链 · ${fmtNum(lintReport.orphan_pages_count || 0)} 篇未索引`}</span>
-                        <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-toggle-lint" aria-label="收起断链报告">收起</button>
+                        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-toggle-lint" aria-label="收起断链报告">收起</button>
                       </div>
                       ${(lintReport.issues || []).length ? `
                         <div class="kn-lint-list">
@@ -2586,11 +2661,14 @@ function renderKnowledgeVaultView(el) {
                           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-copy-organize-prompt">复制整理指令给 Agent</button>
                         </div>
                       </div>
-                      <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-dismiss-result" aria-label="关闭提示">✕</button>
+                      <button type="button" class="md-icon-btn" data-kn-action="vault-dismiss-result" aria-label="关闭提示">${_KN_SVG.close}</button>
                     </div>
                   ` : ""}
                 ` : ""}
                 <div class="kn-pop-acts">
+                  ${ov.configured ? `
+                    <button type="button" class="md-btn md-btn--danger md-btn--compact" style="margin-right:auto;" data-kn-action="vault-unbind" ${isOrg || KN_STATE.busyAction ? "disabled" : ""}>${KN_STATE.confirmUnbindVault ? "确认解除绑定" : "解除绑定"}</button>
+                  ` : ""}
                   <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-refresh">刷新</button>
                   <button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="vault-save-settings">保存</button>
                 </div>
@@ -2608,13 +2686,13 @@ function renderKnowledgeVaultView(el) {
       <div class="kn-main-scroll">
         <div class="kn-v-onboard">
           <h2 class="kn-atlas-serif">绑定你的本地知识库</h2>
-          <p>存储完全归你（GitHub 仓库、iCloud 或任意本地文件夹）。Raw Memory 帮你持续采集高信号 Context、按手动或定时节奏触发本机 Agent 整理，并通过 CLI / MCP 让你的本地 Agent 自动想起这些沉淀。</p>
+          <p>存储完全归你（GitHub 仓库、iCloud 或任意本地文件夹）。Raw Memory 帮你持续采集高价值记录、按手动或定时节奏触发本机 Agent 整理，并让你的本地 Agent 自动想起这些沉淀。</p>
           <div class="kn-v-path-row">
-            <input id="knVaultPathOnboard" class="kn-v-path-input" type="text" value="${esc(KN_STATE.vaultPathDraft || "")}" placeholder="输入本地目录路径，例如 ~/Documents/MyVault" />
+            <input id="knVaultPathOnboard" class="kn-v-path-input" type="text" value="${esc(KN_STATE.vaultPathDraft || "")}" placeholder="输入本地目录路径，例如 ~/Documents/MyKnowledge" />
           </div>
           <div class="kn-empty-acts">
             <button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="vault-bind-onboard" ${KN_STATE.busyAction ? "disabled" : ""}>绑定已有目录</button>
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-init-onboard" ${KN_STATE.busyAction ? "disabled" : ""}>初始化 Karpathy Wiki 骨架</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-init-onboard" ${KN_STATE.busyAction ? "disabled" : ""}>创建标准知识库结构</button>
           </div>
         </div>
       </div>
@@ -2622,6 +2700,15 @@ function renderKnowledgeVaultView(el) {
   } else {
     const dataChanged = _knAtlasSyncData(ov);
     const edgeCount = _KN_ATLAS.edges.length;
+    const vaultTitle = (storage && storage.name) || "本地知识库";
+    const totalPagesCnt = Number(counts.total || pages.length || 0);
+    const freshnessLabel = (() => {
+      if (ov.days_since_update == null) return "";
+      const d = Number(ov.days_since_update);
+      if (d <= 0) return totalPagesCnt === 0 ? " · 刚初始化" : " · 今日已整理";
+      return ` · ${fmtNum(d)} 天未整理`;
+    })();
+    const hudMetaHtml = `${fmtNum(totalPagesCnt)} 篇知识 · ${fmtNum(edgeCount)} 条关联${freshnessLabel}${vcfg.mcp_recall_enabled !== false ? " · Agent 已接入" : ""}${isOrg ? ` · <span class="kn-atlas-meta-live"><span class="kn-live-dot" aria-hidden="true"></span>正在整理</span>` : ""}`;
     const listFiltered = KN_STATE.vaultCategory === "logs"
       ? []
       : _KN_ATLAS.pages.filter((p) => KN_STATE.vaultCategory === "all" || p.category === KN_STATE.vaultCategory)
@@ -2631,6 +2718,24 @@ function renderKnowledgeVaultView(el) {
     const listStageHtml = !isGraphMode ? `
       <div class="kn-atlas-list-stage" aria-label="知识列表">
         <div class="kn-atlas-list-inner">
+          <div class="kn-atlas-list-head" style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:14px;">
+            <div class="kn-atlas-title-row">
+              <h1 class="kn-atlas-serif kn-atlas-name">${esc(vaultTitle)}</h1>
+              <span class="kn-atlas-meta tnum">${hudMetaHtml}</span>
+            </div>
+            <div class="mv2-search-pill kn-search-pill" style="min-width:210px;max-width:280px;flex:0 1 240px;">
+              <span class="mv2-search-ic">${_KN_SVG.search}</span>
+              <input
+                id="knVaultSearchInput"
+                class="mv2-search-input"
+                type="search"
+                value="${esc(KN_STATE.vaultQuery || "")}"
+                placeholder="搜索本地知识库…"
+                aria-label="搜索本地知识库"
+              />
+              ${KN_STATE.vaultQuery ? `<button type="button" class="mv2-search-clear" data-kn-action="vault-clear-search" aria-label="清空搜索">×</button>` : ""}
+            </div>
+          </div>
           <div class="kn-atlas-list-tabs" role="tablist">
             <button type="button" class="kn-atlas-dock-btn ${KN_STATE.vaultCategory === "all" ? "on" : ""}" data-kn-action="vault-cat" data-cat="all">全部 ${fmtNum(counts.total || pages.length)}</button>
             <button type="button" class="kn-atlas-dock-btn ${KN_STATE.vaultCategory === "map" ? "on" : ""}" data-kn-action="vault-cat" data-cat="map">主题地图 ${fmtNum(counts.maps || 0)}</button>
@@ -2663,33 +2768,35 @@ function renderKnowledgeVaultView(el) {
                   <span>${fmtNum(pg._deg || 0)} 链</span>
                 </div>
               </div>
-            `).join("") : `<div class="kn-rail-empty">当前分类暂无知识笔记。</div>`
+            `).join("") : `<div class="kn-rail-empty">
+              <div>${KN_STATE.vaultQuery ? `没有找到与「${esc(KN_STATE.vaultQuery)}」匹配的知识笔记。` : "当前分类暂无知识笔记。"}</div>
+              ${KN_STATE.vaultQuery ? `<div style="margin-top:10px;"><button type="button" class="md-btn md-btn--tonal md-btn--compact" data-kn-action="vault-clear-search">清空搜索</button></div>` : ""}
+            </div>`
           )}
         </div>
       </div>
     ` : "";
 
-    const totalPagesCnt = Number(counts.total || pages.length || 0);
-    const freshnessLabel = (() => {
-      if (ov.days_since_update == null) return "";
-      const d = Number(ov.days_since_update);
-      if (d <= 0) return totalPagesCnt === 0 ? " · 刚初始化" : " · 今日已整理";
-      return ` · ${fmtNum(d)} 天未整理`;
-    })();
     const emptyAtlasCtaHtml = (isGraphMode && pages.length === 0) ? `
       <div class="kn-atlas-empty-wrap">
         <div class="kn-atlas-empty-card">
-          <h2 class="kn-atlas-serif">知识库已就绪，还没有知识笔记</h2>
-          <p>${totalPending > 0
-            ? `已检测到 ${fmtNum(totalPending)} 项待整理新素材，可一键整理编入知识库，或直接在本地目录写入 Markdown 笔记。`
-            : "把笔记放进本地目录（支持标准 Obsidian / Markdown 目录结构），或等待语音与网页精读自动采集后在右上角「待整理」中编入。"}</p>
+          <h2 class="kn-atlas-serif">${KN_STATE.vaultQuery ? `没有找到与「${esc(KN_STATE.vaultQuery)}」匹配的知识笔记` : "知识库已就绪，还没有知识笔记"}</h2>
+          <p>${KN_STATE.vaultQuery
+            ? "试试换个关键词，或清空当前搜索词查看完整知识星图。"
+            : (totalPending > 0
+                ? `已检测到 ${fmtNum(totalPending)} 项待整理新素材，可一键整理编入知识库，或直接在本地目录写入 Markdown 笔记。`
+                : "把笔记放进本地目录（支持标准 Obsidian / Markdown 目录结构），或等待语音与网页精读自动采集后在右上角「待整理」中编入。")}</p>
           <div class="kn-empty-acts">
-            ${totalPending > 0
-              ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="vault-toggle-inbox">查看待整理 (${fmtNum(totalPending)})</button>`
-              : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="vault-open" data-rel-path="" data-open-mode="reveal">打开本地目录</button>`}
-            ${totalPending > 0
-              ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-open" data-rel-path="" data-open-mode="reveal">打开本地目录</button>`
-              : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-refresh">重新扫描</button>`}
+            ${KN_STATE.vaultQuery
+              ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-kn-action="vault-clear-search">清空搜索</button>`
+              : (totalPending > 0
+                  ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-kn-action="vault-toggle-inbox">查看待整理 (${fmtNum(totalPending)})</button>`
+                  : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="vault-open" data-rel-path="" data-open-mode="reveal">打开本地目录</button>`)}
+            ${KN_STATE.vaultQuery
+              ? ""
+              : (totalPending > 0
+                  ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-open" data-rel-path="" data-open-mode="reveal">打开本地目录</button>`
+                  : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-refresh">重新扫描</button>`)}
           </div>
         </div>
       </div>
@@ -2701,12 +2808,15 @@ function renderKnowledgeVaultView(el) {
         ${emptyAtlasCtaHtml}
         ${listStageHtml}
 
-        <div class="kn-atlas-title-hud">
-          <div class="kn-atlas-title-row">
-            <h1 class="kn-atlas-serif kn-atlas-name">${esc((storage && storage.name) || "知识库")}</h1>
-            <span class="kn-atlas-meta tnum">${fmtNum(totalPagesCnt)} 篇知识 · ${fmtNum(edgeCount)} 条关联${freshnessLabel}${vcfg.mcp_recall_enabled !== false ? " · Agent 已接入" : ""}${isOrg ? ` · <span class="kn-atlas-meta-live"><span class="kn-live-dot" aria-hidden="true"></span>正在整理</span>` : ""}</span>
+        ${isGraphMode ? `
+          <div class="kn-atlas-title-hud">
+            <div class="kn-atlas-title-row">
+              <h1 class="kn-atlas-serif kn-atlas-name">${esc(vaultTitle)}</h1>
+              <span class="kn-atlas-meta tnum">${hudMetaHtml}</span>
+              ${KN_STATE.vaultQuery ? `<button type="button" class="ma-active-chip" style="pointer-events:auto;" data-kn-action="vault-clear-search" title="清空知识库搜索筛选"><span>筛选：${esc(KN_STATE.vaultQuery)}</span><span aria-hidden="true">×</span></button>` : ""}
+            </div>
           </div>
-        </div>
+        ` : ""}
 
         ${isGraphMode && pages.length > 0 ? `
           <div class="kn-atlas-legend" aria-hidden="true">
@@ -2823,11 +2933,9 @@ function renderKnowledge() {
   const card = KN_STATE.selectedCardId ? (KN_STATE.cardCache[KN_STATE.selectedCardId] || null) : null;
   const isDraft = Boolean(card && card.status === "draft");
 
-  // Render active pure-SVG diagram + measure O(1) render time
+  // Render active pure-SVG diagram
   let diagramRes = { svg: "", nodeCount: 0 };
-  let renderMs = "0.2";
   if (card && window.RawKnowledgeDiagram) {
-    const t0 = typeof performance !== "undefined" ? performance.now() : 0;
     if (KN_STATE.diagramView === "infographic") {
       diagramRes = window.RawKnowledgeDiagram.renderInfographic(card, {
         mode: isDraft ? "draft" : "final",
@@ -2852,9 +2960,6 @@ function renderKnowledge() {
         selectedItemId: KN_STATE.selectedItemId,
       });
     }
-    if (typeof performance !== "undefined") {
-      renderMs = Math.max(0.1, performance.now() - t0).toFixed(1);
-    }
   }
 
   const headerHtml = `
@@ -2865,25 +2970,26 @@ function renderKnowledge() {
           <div class="md-seg kn-view-seg" role="tablist" aria-label="知识图视图">
             <button type="button" class="md-seg-btn ${KN_STATE.diagramView === "mindtree" ? "on" : ""}" role="tab" aria-selected="${KN_STATE.diagramView === "mindtree"}" data-kn-action="set-diagram" data-diagram="mindtree">思维脉络图</button>
             <button type="button" class="md-seg-btn ${KN_STATE.diagramView === "infographic" ? "on" : ""}" role="tab" aria-selected="${KN_STATE.diagramView === "infographic"}" data-kn-action="set-diagram" data-diagram="infographic">因果信息图</button>
-            <button type="button" class="md-seg-btn ${KN_STATE.diagramView === "ego" ? "on" : ""}" role="tab" aria-selected="${KN_STATE.diagramView === "ego"}" data-kn-action="set-diagram" data-diagram="ego">1-Hop 演化</button>
+            <button type="button" class="md-seg-btn ${KN_STATE.diagramView === "ego" ? "on" : ""}" role="tab" aria-selected="${KN_STATE.diagramView === "ego"}" data-kn-action="set-diagram" data-diagram="ego">关联演化</button>
           </div>
         </div>
 
         <div class="kn-header-r">
           <div class="mv2-search-pill kn-search-pill">
+            <span class="mv2-search-ic">${_KN_SVG.search}</span>
             <input
               id="knSearchInput"
               class="mv2-search-input"
               type="search"
               value="${esc(KN_STATE.query || "")}"
-              placeholder="Search Back 搜结论、课题、观点…"
-              aria-label="Search Back 检索知识图卡"
+              placeholder="搜索知识结论、课题或观点…"
+              aria-label="搜索知识图卡"
             />
             ${KN_STATE.query ? `<button type="button" class="mv2-search-clear" data-kn-action="clear-search" aria-label="清空搜索">×</button>` : ""}
           </div>
           <button type="button" class="md-btn ${KN_STATE.showCandidates ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="toggle-candidates">+ 选取上下文</button>
           <div class="pop-wrap">
-            <button type="button" class="md-btn ${KN_STATE.showSettings ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="toggle-settings">${cfg.enabled === false ? "收口 · 已暂停" : `收口 · ${fmtNum(cfg.idle_minutes || 20)}m`}</button>
+            <button type="button" class="md-btn ${KN_STATE.showSettings ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="toggle-settings">${cfg.enabled === false ? "自动整理 · 已暂停" : `自动整理 · ${fmtNum(cfg.idle_minutes || 20)} 分钟`}</button>
             ${KN_STATE.showSettings ? `
               <div class="pop-menu kn-settings-pop" role="dialog" aria-label="知识自动收口设置">
                 <div class="kn-pop-title">自动收口、省流合批与输入范围</div>
@@ -2938,7 +3044,7 @@ function renderKnowledge() {
                 </label>
                 ${privEnabledDraft ? `
                   <div class="kn-allowlist-wrap">
-                    <div class="kn-allowlist-hint">仅勾选的会话进入 0-token 长对话筛选（≥600 字且单条 ≥120 字）</div>
+                    <div class="kn-allowlist-hint">仅勾选的会话进入本地快速筛选（不消耗 AI 额度，≥600 字且单条 ≥120 字）</div>
                     <div class="kn-allowlist-box">
                       ${mergedPrivateChannels.length ? mergedPrivateChannels.map((ch) => `
                         <label class="kn-allowlist-item">
@@ -2954,17 +3060,17 @@ function renderKnowledge() {
                 <label class="kn-pop-field">
                   <span>提炼模式</span>
                   <select id="knCfgRunner">
-                    <option value="auto" ${cfg.runner_mode === "auto" ? "selected" : ""}>自动（本机 CLI 合批省流）</option>
-                    <option value="deterministic" ${cfg.runner_mode === "deterministic" ? "selected" : ""}>纯本地确定性 0-token 抽取</option>
-                    <option value="claude" ${cfg.runner_mode === "claude" ? "selected" : ""}>Claude CLI 无头沙箱</option>
-                    <option value="codex" ${cfg.runner_mode === "codex" ? "selected" : ""}>Codex CLI 无头沙箱</option>
-                    <option value="gemini" ${cfg.runner_mode === "gemini" ? "selected" : ""}>Gemini CLI 无头沙箱</option>
-                    <option value="agy" ${cfg.runner_mode === "agy" ? "selected" : ""}>Antigravity CLI 无头沙箱</option>
+                    <option value="auto" ${cfg.runner_mode === "auto" ? "selected" : ""}>自动（本机 AI 工具合批省流）</option>
+                    <option value="deterministic" ${cfg.runner_mode === "deterministic" ? "selected" : ""}>本地快速规则提取（不消耗 AI 额度）</option>
+                    <option value="claude" ${cfg.runner_mode === "claude" ? "selected" : ""}>Claude 后台静默整理</option>
+                    <option value="codex" ${cfg.runner_mode === "codex" ? "selected" : ""}>Codex 后台静默整理</option>
+                    <option value="gemini" ${cfg.runner_mode === "gemini" ? "selected" : ""}>Gemini 后台静默整理</option>
+                    <option value="agy" ${cfg.runner_mode === "agy" ? "selected" : ""}>Antigravity 后台静默整理</option>
                   </select>
                 </label>
                 <label class="kn-pop-check">
                   <input id="knCfgGit" type="checkbox" ${cfg.git_auto_commit ? "checked" : ""} />
-                  <span>收纳后自动 Git commit 独立档案</span>
+                  <span>归档后自动提交 Git 记录</span>
                 </label>
                 ${st.skill && st.skill.source_path ? `
                   <button type="button" class="kn-skill-row" data-kn-action="copy-skill-path" data-skill-path="${esc(st.skill.source_path)}" title="点击复制本地 SKILL.md 路径，可直接编辑自定义提炼口味">
@@ -3044,7 +3150,7 @@ function renderKnowledge() {
       <div class="kn-stage-card kn-cand-panel">
         <div class="kn-stage-head">
           <div>
-            <h2 class="kn-stage-title">从全量 Context 选取生成知识图卡</h2>
+            <h2 class="kn-stage-title">从全部采集来源选取生成知识图卡</h2>
             <div class="kn-stage-sub">覆盖 AI 对话、语音录音、网页阅读、剪贴板与连接器上下文 · 默认静默 20 分钟自动生成，也可随时手动触发</div>
           </div>
           <div class="kn-stage-acts">
@@ -3088,7 +3194,7 @@ function renderKnowledge() {
               ${(card.source_labels || []).map((s) => `<span class="kn-pill-tag">${esc(s)}</span>`).join("")}
             </div>
             <div class="kn-stage-sub tnum">
-              ${esc(card.date)} · 已选 ${fmtNum(accCnt)}/${fmtNum((card.items || []).length)} 条要点 · ${card.extractor && card.extractor !== "deterministic" ? `AI 提炼 (${esc(card.extractor)})` : "基础抽取"} · SVG ${esc(renderMs)} ms
+              ${esc(card.date)} · 已选 ${fmtNum(accCnt)}/${fmtNum((card.items || []).length)} 条要点 · ${card.extractor && card.extractor !== "deterministic" ? `AI 提炼 (${esc(card.extractor)})` : "本地规则提取"}
             </div>
           </div>
           <div class="kn-stage-acts">
@@ -3131,8 +3237,8 @@ function renderKnowledge() {
   } else {
     mainStageHtml = `
       <div class="kn-stage-card kn-empty-hero">
-        <h2>「知识」—— 面向你的认知沉淀与 Search Back</h2>
-        <p>自动剥离杂乱的项目流水账与工程日志，把分散在 AI 讨论、语音思考和深度阅读里的概念、底层机理、可复用原则与个人感受，提炼成清晰可勾选的纯矢量知识图卡，沉淀进本地独立 Markdown 与 1-Hop 认知演化网。</p>
+        <h2>「知识」—— 面向你的认知沉淀与检索回顾</h2>
+        <p>自动剥离杂乱的项目流水账与工程日志，把分散在 AI 讨论、语音思考和深度阅读里的概念、底层机理、可复用原则与个人感受，提炼成清晰可勾选的纯矢量知识图卡，沉淀进本地独立 Markdown 与关联认知演化网。</p>
         <div class="kn-empty-acts">
           <button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="scan-now" ${KN_STATE.busyAction ? "disabled" : ""}>扫描并生成近期图卡</button>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="toggle-candidates">手动选取上下文</button>
@@ -3384,6 +3490,7 @@ function _knBindEvents(host) {
       KN_STATE.showSettings = !KN_STATE.showSettings;
       if (KN_STATE.showSettings) KN_STATE.vaultShowInbox = false;
       KN_STATE.confirmClearDrafts = false;
+      KN_STATE.confirmUnbindVault = false;
       if (KN_STATE.showSettings) {
         const curCfg = (KN_STATE.vaultOverview && KN_STATE.vaultOverview.context_config) || (KN_STATE.status && KN_STATE.status.config) || {};
         KN_STATE.vaultSettingsDraft = null;
@@ -3457,7 +3564,13 @@ function _knBindEvents(host) {
     } else if (act === "vault-fast-lint") {
       runVaultFastLint();
     } else if (act === "vault-unbind") {
-      unbindVault();
+      _knCaptureVaultSettingsDraft();
+      if (!KN_STATE.confirmUnbindVault) {
+        KN_STATE.confirmUnbindVault = true;
+        renderKnowledge();
+      } else {
+        unbindVault();
+      }
     } else if (act === "vault-cat") {
       KN_STATE.vaultCategory = actEl.dataset.cat || "all";
       renderKnowledge();

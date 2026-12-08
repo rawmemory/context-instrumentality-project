@@ -318,7 +318,7 @@
       colsRaw.push({ id: "core", num: String(colsRaw.length + 1).padStart(2, "0"), title: "核心认知与洞见", sub: "本质与新理解", list: cores.length ? cores : items, accent: true });
     }
     const rightItems = methods.length ? [...methods, ...tail] : tail;
-    if (rightItems.length && (cores.length || whys.length)) {
+    if (rightItems.length && (methods.length || cores.length || whys.length)) {
       colsRaw.push({
         id: "method",
         num: String(colsRaw.length + 1).padStart(2, "0"),
@@ -327,6 +327,9 @@
         list: rightItems,
         accent: !cores.length,
       });
+    }
+    if (!colsRaw.length && items.length) {
+      colsRaw.push({ id: "core", num: "01", title: "核心认知与洞见", sub: "本质与新理解", list: items, accent: true });
     }
 
     const W = 820;
@@ -432,7 +435,7 @@
       <path d="M ${W / 2} ${stageTopY + maxColH} L ${W / 2} ${impactY - 4}" fill="none" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#kn-inf-arrow)" />
       <g class="kn-svg-btn" data-kn-action="set-diagram" data-diagram="ego">
         <rect class="kn-svg-box" x="20" y="${impactY}" width="${W - 40}" height="${impactH}" rx="12" fill="var(--card)" stroke="var(--md-sys-color-outline-variant)" stroke-width="1.2" />
-        <text x="38" y="${impactY + 25}" font-size="12" font-weight="600" fill="var(--accent)">知识库动态影响（点击切至 1-Hop 强弱演化图 →）</text>
+        <text x="38" y="${impactY + 25}" font-size="12" font-weight="600" fill="var(--accent)">知识库动态影响（查看直接关联的知识演化 →）</text>
         ${_renderLines(headlineLines, 38, impactY + 47, 18, 'font-size="12.5" fill="var(--fg)"')}
       </g>
     `;

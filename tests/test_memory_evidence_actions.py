@@ -957,3 +957,382 @@ const dom = new JSDOM(data.html, {
     summary = json.loads(proc.stdout.strip().splitlines()[-1])
     assert summary["ok"] is True
     assert summary["execCopyCount"] == 1
+
+
+def test_memory_atlas_and_graph_audit_fixes_jsdom(tmp_path: Path) -> None:
+    """Verify Track B Memory & Graph audit fixes: SVG preservation on click/dblclick, 422 array error formatting,
+    superseded 查看新版 → routing, legend classes, actor/project humanization, search clear, History single search,
+    Edit mode privacy hiding, procedure badge dedupe, annotated feedback, mixed-source evidence toggle, and narrow/Flow fit."""
+    node_bin = shutil.which("node")
+    jsdom_dir = _find_jsdom_node_modules()
+    assert node_bin, "node binary required for JSDOM test"
+    assert jsdom_dir is not None, "jsdom package required under extensions/browser/node_modules"
+
+    wb_html = _render_workbench_html()
+    payload_path = tmp_path / "audit_memory_fixes_payload.json"
+    payload_path.write_text(json.dumps({"html": wb_html}), encoding="utf-8")
+
+    dom_script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const now = Date.now();
+const toasts = [];
+const postCalls = [];
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#memory',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    win.fetch = async (url, init) => {
+      const u = String(url);
+      const method = (init && init.method) || 'GET';
+      const body = init && init.body ? JSON.parse(init.body) : null;
+      if (method === 'POST') postCalls.push({ url: u, body });
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+
+      if (u === '/api/timeline/memory/annotate') {
+        return {
+          ok: false,
+          status: 422,
+          json: async () => ({ detail: [{ loc: ['body', 'kind'], msg: 'Input should be valid kind' }] }),
+        };
+      }
+      if (u === '/api/timeline/memory/feedback') {
+        return ok({ ok: true });
+      }
+      if (u.startsWith('/api/memory/atlas')) {
+        const sp = new win.URLSearchParams(u.split('?')[1] || '');
+        const q = (sp.get('q') || '').trim();
+        const mems = q === 'nomatchxyz' ? [] : [
+          {
+            id: 'mem_proc_1',
+            kind: 'procedure',
+            title: 'Always verify both themes',
+            body: 'Check light and dark mode before shipping.',
+            project: null,
+            scope: 'global',
+            privacy_tier: 'shareable',
+            trust_level: 'user_direct',
+            procedural: true,
+            evidence_count: 2,
+            evidence_sources: ['ai_chat', 'voice'],
+            updated_at: now - 5000,
+          },
+        ];
+        const decs = q === 'nomatchxyz' ? [] : [
+          {
+            id: 'dec_new_2',
+            topic: 'Hybrid search recall',
+            statement: 'Use BM25 + semantic RRF.',
+            project: 'atlas-engine',
+            scope: 'project',
+            status: 'active',
+            privacy_tier: 'shareable',
+            evidence_count: 1,
+            updated_at: now - 2000,
+          },
+          {
+            id: 'dec_old_1',
+            topic: 'Hybrid search recall',
+            statement: 'FTS5 only.',
+            project: 'atlas-engine',
+            scope: 'project',
+            status: 'superseded',
+            superseded_by: 'dec_new_2',
+            privacy_tier: 'shareable',
+            evidence_count: 1,
+            updated_at: now - 90000,
+          },
+        ];
+        return ok({
+          user_profile: {
+            static_traits: ['Calm visual craft'],
+            dynamic_focus: [{ project: 'atlas-engine', text: 'Polish search ranking' }],
+          },
+          project_profiles: {
+            'atlas-engine': { project: 'atlas-engine', display_name: 'Atlas 核心引擎', summary: 'Core' },
+          },
+          memories: mems,
+          decisions: decs,
+          summary: { active_memories: mems.length, active_decisions: decs.filter((d) => d.status === 'active').length },
+        });
+      }
+      if (u.startsWith('/api/memory/provenance/mem_proc_1')) {
+        return ok({
+          target: { id: 'mem_proc_1', artifact_type: 'memory', kind: 'procedure', title: 'Always verify both themes', body: 'Check light and dark mode.' },
+          evidence_groups: [
+            {
+              episode_id: 'ep_mix',
+              title: 'Voice verification memo',
+              primary_source: 'voice',
+              t_start: now - 30000,
+              events: [
+                {
+                  raw_id: 'ev_v1',
+                  source: 'voice',
+                  source_label: '语音记录',
+                  actor: 'self',
+                  title: 'Voice verification memo',
+                  snippet: 'Check both themes before merge.',
+                  t_start: now - 30000,
+                  shared_by_count: 1,
+                  exchange_window: [
+                    { raw_id: 'ev_v0', role: 'prev_context', actor: 'assistant', quote: 'Should we check dark mode?' },
+                    { raw_id: 'ev_v1', role: 'cited', actor: 'self', quote: 'Check both themes before merge.' },
+                  ],
+                },
+              ],
+            },
+          ],
+          shared_artifacts: [],
+        });
+      }
+      if (u.startsWith('/api/memory/provenance/ev_v1')) {
+        return ok({
+          target: { id: 'ev_v1', source: 'voice', source_label: '语音记录', title: 'Voice verification memo', body_preview: 'Check both themes.' },
+          episode: { episode_id: 'ep_mix', title: 'Voice verification memo' },
+          derived_memories: [
+            { id: 'mem_proc_1', kind: 'procedure', title: 'Always verify both themes', project: 'atlas-engine' },
+          ],
+          derived_decisions: [],
+          exchange_window: [
+            { raw_id: 'ev_v0', role: 'prev_context', actor: 'assistant', quote: 'Prev' },
+            { raw_id: 'ev_v1', role: 'cited', actor: 'self', quote: 'Cited' },
+          ],
+        });
+      }
+      if (u.startsWith('/api/memory/graph')) {
+        const sp = new win.URLSearchParams(u.split('?')[1] || '');
+        const mode = sp.get('mode') || 'flow';
+        const focusId = sp.get('focus_id') || null;
+        return ok({
+          mode,
+          focus_id: focusId,
+          nodes: [
+            { id: 'ep_mix', node_kind: 'episode', column: 0, label: 'Voice verification memo', sublabel: '语音记录 · 1 条原文' },
+            { id: 'ev_v1', node_kind: 'raw', column: 1, label: 'Check both themes', sublabel: '语音记录 · self', kind: 'voice' },
+            { id: 'mem_proc_1', node_kind: 'memory', column: 2, label: 'Always verify both themes', sublabel: '规则 · atlas-engine', kind: 'procedure', project: 'atlas-engine', is_focus: focusId === 'mem_proc_1' },
+            { id: 'dec_new_2', node_kind: 'decision', column: mode === 'ego' ? 3 : 2, label: 'Hybrid search recall', sublabel: '决策 · atlas-engine', kind: 'decision', project: 'atlas-engine', is_focus: focusId === 'dec_new_2' },
+          ],
+          edges: [
+            { id: 'e1', src: 'ev_v1', dst: 'ep_mix', edge_kind: 'in_episode' },
+            { id: 'e2', src: 'mem_proc_1', dst: 'ev_v1', edge_kind: 'grounded_by' },
+            { id: 'e3', src: 'dec_new_2', dst: 'ev_v1', edge_kind: 'grounded_by' },
+            { id: 'e4', src: 'mem_proc_1', dst: 'dec_new_2', edge_kind: 'shared_evidence' },
+          ],
+          stats: { total_nodes: 4, total_edges: 4 },
+        });
+      }
+      return ok({ items: [], channels: [], im_sessions: [], doctors: {}, summary: {}, projects: [], clients: [], plugins: [] });
+    };
+  },
+});
+
+(async () => {
+  const w = dom.window;
+  const doc = w.document;
+  const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+  const origShowToast = w.showToast;
+  w.showToast = (msg) => {
+    toasts.push(String(msg));
+    if (typeof origShowToast === 'function') origShowToast(msg);
+  };
+  await tick(200);
+
+  const tab = doc.getElementById('tab-memory');
+
+  // 1. Procedure badge dedupe (常驻原则 without redundant 常驻记忆)
+  const utilLeftText = tab.querySelector('.mv2-sheet-util-l')?.textContent || '';
+  if (!utilLeftText.includes('常驻原则') || utilLeftText.includes('常驻记忆')) {
+    throw new Error('Expected 常驻原则 without duplicate 常驻记忆 pill, got: ' + utilLeftText);
+  }
+
+  // 2. Evidence toggle reflects mixed sources + open/closed label + actor humanization + deduped ev.title
+  const evToggleCollapsed = tab.querySelector('[data-ma-action="toggle-evidence"]')?.textContent?.trim() || '';
+  if (!evToggleCollapsed.includes('查看 1 条来源原话')) {
+    throw new Error('Expected 查看 1 条来源原话 for voice evidence, got: ' + evToggleCollapsed);
+  }
+  tab.querySelector('[data-ma-action="toggle-evidence"]').click();
+  await tick(60);
+  const evToggleExpanded = tab.querySelector('[data-ma-action="toggle-evidence"]')?.textContent?.trim() || '';
+  if (!evToggleExpanded.includes('收起 1 条来源原话')) {
+    throw new Error('Expected 收起 1 条来源原话 when expanded, got: ' + evToggleExpanded);
+  }
+  const evText = tab.querySelector('.mv2-ev-body')?.textContent || '';
+  if (evText.includes(' · self') || !evText.includes('语音记录 · 我')) {
+    throw new Error('Raw actor self leaked in evidence meta: ' + evText);
+  }
+  if (tab.querySelector('.ma-ev-title')) {
+    throw new Error('Duplicate ev.title matching ep.title should be suppressed');
+  }
+
+  // Reverse provenance pill + humanized project display name + deduped parent episode
+  tab.querySelector('[data-ma-action="inspect-raw"][data-raw-id="ev_v1"]').click();
+  await tick(80);
+  const revHtml = tab.querySelector('.ma-detail-col').innerHTML;
+  if (!revHtml.includes('原话与关联记忆') || revHtml.includes('原文反查')) {
+    throw new Error('Expected 原话与关联记忆 pill in reverse provenance');
+  }
+  if (!revHtml.includes('Atlas 核心引擎') || revHtml.includes('>atlas-engine<')) {
+    throw new Error('Expected humanized project name Atlas 核心引擎 in reverse provenance');
+  }
+  if (revHtml.includes('所属情景：Voice verification memo')) {
+    throw new Error('Duplicate parent episode title should be suppressed in reverse provenance meta');
+  }
+  tab.querySelector('[data-ma-action="nav-back"]').click();
+  await tick(60);
+
+  // 3. Edit mode hides header privacy switch & formats FastAPI 422 array detail without [object Object]
+  tab.querySelector('[data-ma-action="toggle-edit"]').click();
+  await tick(30);
+  if (tab.querySelector('.mv2-priv-toggle')) {
+    throw new Error('Header privacy switch must be hidden while editing');
+  }
+  tab.querySelector('[data-ma-action="save-edit"]').click();
+  await tick(80);
+  const lastToast = toasts[toasts.length - 1] || '';
+  if (lastToast.includes('[object Object]') || !lastToast.includes('kind: Input should be valid kind')) {
+    throw new Error('Expected formatted 422 error toast, got: ' + lastToast);
+  }
+  tab.querySelector('[data-ma-action="cancel-edit"]').click();
+  await tick(30);
+
+  // 4. Inline feedback box exposes explicit 保存批注 (verdict="annotated")
+  tab.querySelector('[data-ma-action="toggle-more-menu"]').click();
+  await tick(20);
+  tab.querySelector('[data-ma-action="toggle-feedback-box"]').click();
+  await tick(40);
+  const fbInput = doc.getElementById('ma_fb_note');
+  fbInput.value = 'Remember to also check narrow viewports.';
+  const annotateBtn = tab.querySelector('[data-ma-action="feedback-submit"][data-verdict="annotated"]');
+  if (!annotateBtn || !annotateBtn.textContent.includes('保存批注')) {
+    throw new Error('Missing 保存批注 button in inline feedback box');
+  }
+  annotateBtn.click();
+  await tick(80);
+  if (!postCalls.some((c) => c.url === '/api/timeline/memory/feedback' && c.body?.verdict === 'annotated')) {
+    throw new Error('Expected POST feedback with verdict="annotated"');
+  }
+
+  // 5. Empty search shows search-empty card with 清空搜索; clear-search resets profile selection cleanly
+  const searchInp = doc.getElementById('maSearchInput');
+  searchInp.value = 'nomatchxyz';
+  searchInp.dispatchEvent(new w.Event('input', { bubbles: true }));
+  await tick(320);
+  const emptyRight = tab.querySelector('.mv2-sheet-empty')?.textContent || '';
+  if (!emptyRight.includes('没有找到与「nomatchxyz」匹配的记忆') || emptyRight.includes('点击左侧任意条目')) {
+    throw new Error('Expected clean search-empty card without contradictory copy, got: ' + emptyRight);
+  }
+  tab.querySelector('.mv2-sheet-empty [data-ma-action="clear-search"]').click();
+  await tick(120);
+  if (w.eval('STATE.maSelectedProfileKey') !== null || w.eval('STATE.memSelectedId') !== 'mem_proc_1') {
+    throw new Error('clear-search stranded on profile instead of restoring mem_proc_1');
+  }
+
+  // 6. History lens hides topbar #maSearchInput & replaces 恢复 with 查看新版 → on superseded decisions
+  tab.querySelector('[data-ma-action="set-lens"][data-value="history"]').click();
+  await tick(100);
+  if (doc.getElementById('maSearchInput')) {
+    throw new Error('Topbar #maSearchInput must be hidden when active lens is 历史');
+  }
+  const supRow = tab.querySelector('.mv2-history-item[data-history-id="dec_old_1"]');
+  if (!supRow || supRow.querySelector('[data-ma-action="wake-item"]')) {
+    throw new Error('Superseded decision must NOT render wake-item 恢复 button');
+  }
+  const jumpNewBtn = supRow.querySelector('[data-ma-action="jump-superseded-by"][data-id="dec_new_2"]');
+  if (!jumpNewBtn || !jumpNewBtn.textContent.includes('查看新版 →')) {
+    throw new Error('Superseded decision must render 查看新版 → jumping to dec_new_2');
+  }
+  jumpNewBtn.click();
+  await tick(100);
+  if (w.eval('STATE.memSelectedId') !== 'dec_new_2' || w.eval('STATE.maLens') !== 'projects') {
+    throw new Error('查看新版 → did not jump cleanly to active dec_new_2 in projects lens');
+  }
+
+  // 7. Graph view: legend classes + humanized sublabels + SVG DOM preserved across single-click so dblclick works!
+  tab.querySelector('[data-ma-action="open-graph-ego"][data-id="dec_new_2"]').click();
+  await tick(120);
+  tab.querySelector('[data-ma-action="graph-flow"]').click();
+  await tick(120);
+
+  const legend = tab.querySelector('.mg-legend');
+  if (!legend.querySelector('.mg-leg-line.is-grounded') || !legend.querySelector('.mg-leg-line.is-shared') || !legend.querySelector('.mg-leg-dot.amber')) {
+    throw new Error('Expected aligned .mg-legend classes (is-grounded/is-shared/mg-leg-dot.amber)');
+  }
+  const svgBefore = tab.querySelector('#maGraphCanvas svg.mg-svg');
+  if (!svgBefore) throw new Error('Expected mounted SVG in flow mode');
+  if (svgBefore.innerHTML.includes('语音记录 · self') || !svgBefore.innerHTML.includes('Atlas 核心引擎')) {
+    throw new Error('Expected humanized actor & project names inside graph SVG');
+  }
+  const nodeBefore = svgBefore.querySelector('.mg-node[data-node-id="mem_proc_1"]');
+  nodeBefore.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+  await tick(80);
+  const svgAfter = tab.querySelector('#maGraphCanvas svg.mg-svg');
+  if (svgBefore !== svgAfter) {
+    throw new Error('Single-click destroyed & replaced svg.mg-svg (breaks native browser dblclick!)');
+  }
+  nodeBefore.dispatchEvent(new w.MouseEvent('dblclick', { bubbles: true }));
+  await tick(120);
+  if (w.eval('STATE.maGraphMode') !== 'ego' || w.eval('STATE.maGraphFocusId') !== 'mem_proc_1') {
+    throw new Error('Double-click on preserved SVG node did not enter ego mode on mem_proc_1');
+  }
+
+  // 8. Narrow compact Ego fit transform (<520px and responsiveCompact <620px) + sticky Flow header offset
+  const MG = w.RawMemoryGraph;
+  const egoLayout = MG.computeLayout({
+    mode: 'ego',
+    focus_id: 'mem_proc_1',
+    nodes: [
+      { id: 'ep_1', node_kind: 'episode', column: 0, label: 'Ep 1' },
+      { id: 'ev_1', node_kind: 'raw', column: 1, label: 'Raw 1' },
+      { id: 'mem_proc_1', node_kind: 'memory', column: 2, label: 'Focus', is_focus: true },
+      { id: 'dec_1', node_kind: 'decision', column: 3, label: 'Sibling' },
+    ],
+    edges: [
+      { id: 'a1', src: 'ev_1', dst: 'ep_1', edge_kind: 'in_episode' },
+      { id: 'a2', src: 'mem_proc_1', dst: 'ev_1', edge_kind: 'grounded_by' },
+      { id: 'a3', src: 'mem_proc_1', dst: 'dec_1', edge_kind: 'shared_evidence' },
+    ],
+  });
+  const narrowFit = MG.computeFitTransform(egoLayout, 490, 620, { selectedId: 'mem_proc_1', responsiveCompact: true });
+  if (narrowFit.k < 0.62 || narrowFit.k > 0.70) {
+    throw new Error('Expected narrow 490px compact Ego k in [0.62, 0.70], got ' + narrowFit.k);
+  }
+  const flowMarkupScrolled = MG.buildSvgMarkup(egoLayout, { selectedId: 'mem_proc_1', transform: { x: 10, y: -180, k: 0.75 } });
+  if (flowMarkupScrolled.includes('class="mg-col-layer" transform="translate(0, 0.0)"')) {
+    throw new Error('Expected sticky non-zero vertical offset on .mg-col-layer when viewport scrolled down');
+  }
+
+  if (w.__errs.length) {
+    throw new Error('JSDOM runtime errors: ' + JSON.stringify(w.__errs));
+  }
+  console.log(JSON.stringify({ ok: true, narrowK: narrowFit.k }));
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+
+    env = dict(os.environ)
+    env["NODE_PATH"] = str(jsdom_dir)
+    proc = subprocess.run(
+        [node_bin, "-e", dom_script, str(payload_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30.0,
+    )
+    assert proc.returncode == 0, f"Audit regression JSDOM test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    summary = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert summary["ok"] is True
+

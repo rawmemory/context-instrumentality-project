@@ -94,6 +94,76 @@ function _maSourceLabel(src) {
   return s;
 }
 
+function _maActorLabel(actor) {
+  const raw = String(actor || "").trim();
+  if (!raw) return "";
+  const low = raw.toLowerCase();
+  if (low === "self" || low === "owner" || low === "user" || low === "me") return "我";
+  if (low === "assistant" || low === "ai" || low === "model" || low === "agent" || low === "bot") return "AI";
+  if (low === "system") return "系统";
+  return raw;
+}
+
+function _maFormatApiError(detail, fallback) {
+  const fb = fallback || "操作失败";
+  if (!detail) return fb;
+  if (typeof detail === "string") return detail.trim() || fb;
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        if (item && typeof item === "object") {
+          const msg = String(item.msg || item.message || "").trim();
+          const loc = Array.isArray(item.loc)
+            ? item.loc.filter((x) => x !== "body" && x !== "query").join(".")
+            : "";
+          return loc && msg ? `${loc}: ${msg}` : msg;
+        }
+        return "";
+      })
+      .filter(Boolean);
+    return parts.length ? parts.join("；") : fb;
+  }
+  if (typeof detail === "object") {
+    return String(detail.message || detail.error || detail.msg || "").trim() || fb;
+  }
+  return String(detail).trim() || fb;
+}
+
+function _maComputeGraphMountKey(gData) {
+  if (!gData || !Array.isArray(gData.nodes) || !gData.nodes.length) return "";
+  return JSON.stringify([
+    gData.mode,
+    gData.focus_id,
+    gData.nodes.length,
+    (gData.edges || []).length,
+    gData.nodes.map((n) => n.id).join(","),
+  ]);
+}
+
+function _maHumanizeGraphSublabel(node, projectProfiles) {
+  if (!node || typeof node !== "object") return "";
+  const rawSub = String(node.sublabel || "").trim();
+  const projSlug = String(node.project || "").trim();
+  const projDisplay = projSlug ? _maProjectDisplayName(projSlug, projectProfiles) : "";
+  if (!rawSub) return projDisplay;
+  const parts = rawSub.split(/\s*·\s*/).map((seg, idx) => {
+    const s = String(seg || "").trim();
+    if (!s) return "";
+    if (idx === 0 && node.node_kind === "memory" && node.kind === "procedure") {
+      return (ATLAS_KIND_MAP.procedure && ATLAS_KIND_MAP.procedure.label) || "常驻原则";
+    }
+    if (projSlug && s === projSlug) return projDisplay;
+    const mappedActor = _maActorLabel(s);
+    if (mappedActor !== s) return mappedActor;
+    if (projectProfiles && projectProfiles[s] && projectProfiles[s].display_name) {
+      return String(projectProfiles[s].display_name);
+    }
+    return s;
+  }).filter(Boolean);
+  return parts.join(" · ");
+}
+
 function _maFmtDateRange(startMs, endMs) {
   const a = startMs ? fmtTimeShort(startMs) : "";
   const b = endMs ? fmtTimeShort(endMs) : "";
@@ -324,7 +394,7 @@ function _maScopeLabel(item, projectProfiles) {
 
 function _maPrivacyMeta(tier) {
   if (tier === "local_only") return { label: "仅本机", dotCls: "amber", chipCls: "amber" };
-  if (tier === "redacted") return { label: "脱敏指针", dotCls: "accent", chipCls: "accent" };
+  if (tier === "redacted") return { label: "脱敏可见", dotCls: "accent", chipCls: "accent" };
   return { label: "Agent 可用", dotCls: "ok", chipCls: "ok" };
 }
 
@@ -333,6 +403,7 @@ function _maProvCacheKey(targetKind, targetId) {
 }
 
 let _maSearchTimer = null;
+let _maSearchReloading = false;
 let _maAtlasReqSeq = 0;
 let _maProvReqSeq = 0;
 let _maGraphReqSeq = 0;
@@ -752,6 +823,7 @@ async function loadMemoryGraph(opts) {
     if (seq !== _maGraphReqSeq) return;
     if (data && Array.isArray(data.nodes)) {
       const atlasById = new Map(_maAllItemsFromAtlas(STATE.memAtlas).map((x) => [x.id, x]));
+      const projectProfiles = _maNormalizeProjectProfiles(STATE.memAtlas && STATE.memAtlas.project_profiles);
       data.nodes.forEach((n) => {
         if (!n || !n.id) return;
         const art = atlasById.get(String(n.id));
@@ -760,6 +832,10 @@ async function loadMemoryGraph(opts) {
         } else if (n.label) {
           n.label = _maReadableTitle(n.label, n.sublabel || (n.meta && n.meta.summary) || "");
         }
+        if (n.project) {
+          n.project_display = _maProjectDisplayName(n.project, projectProfiles);
+        }
+        n.sublabel = _maHumanizeGraphSublabel(n, projectProfiles);
       });
     }
     STATE.maGraphData = data;
@@ -814,25 +890,27 @@ function _maMountGraphCanvas() {
   }
   if (typeof window === "undefined" || !window.RawMemoryGraph) return;
 
-  const newKey = JSON.stringify([
-    gData.mode,
-    gData.focus_id,
-    gData.nodes.length,
-    (gData.edges || []).length,
-    gData.nodes.map((n) => n.id).join(","),
-  ]);
+  const newKey = _maComputeGraphMountKey(gData);
+  const currentSelId = STATE.maReverseRawId
+    || (STATE.maSelectedEpisodeNode && STATE.maSelectedEpisodeNode.id)
+    || (STATE.maSelectedKey ? STATE.maSelectedKey.slice(STATE.maSelectedKey.indexOf(":") + 1) : "")
+    || gData.focus_id
+    || "";
+
+  // Preserve the mounted SVG DOM across selection changes so native browser dblclick fires reliably.
+  if (newKey && newKey === _maGraphMountKey && _maGraphController && host.querySelector("svg.mg-svg")) {
+    if (typeof _maGraphController.setSelected === "function") {
+      _maGraphController.setSelected(currentSelId);
+    }
+    return;
+  }
+
   const reuseTf = newKey === _maGraphMountKey ? _maGraphSavedTransform : null;
 
   if (_maGraphController) {
     _maGraphController.destroy();
     _maGraphController = null;
   }
-
-  const currentSelId = STATE.maReverseRawId
-    || (STATE.maSelectedEpisodeNode && STATE.maSelectedEpisodeNode.id)
-    || (STATE.maSelectedKey ? STATE.maSelectedKey.slice(STATE.maSelectedKey.indexOf(":") + 1) : "")
-    || gData.focus_id
-    || "";
 
   _maGraphController = window.RawMemoryGraph.mount(host, gData, {
     selectedId: currentSelId,
@@ -1105,6 +1183,7 @@ async function loadMemoryLibrary(opts) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     if (seq !== _maAtlasReqSeq) return;
+    _maSearchReloading = false;
     STATE.memAtlas = data;
     STATE.memLibrary = data;
     STATE.maLoading = false;
@@ -1147,7 +1226,8 @@ async function loadMemoryLibrary(opts) {
       STATE.maExplicitSelection
       && STATE.maSelectedKey
       && !STATE.maRedactPreview
-      && STATE.maPrivacy === "all",
+      && STATE.maPrivacy === "all"
+      && !(STATE.maQuery && STATE.maQuery.trim()),
     );
     if (
       !STATE.maReverseRawId
@@ -1197,6 +1277,7 @@ async function loadMemoryLibrary(opts) {
     else if (typeof renderSidebar === "function") renderSidebar();
   } catch (err) {
     if (seq !== _maAtlasReqSeq) return;
+    _maSearchReloading = false;
     STATE.maLoading = false;
     console.error("loadMemoryLibrary failed:", err);
     if (STATE.tab === "memory") renderMemory();
@@ -1331,7 +1412,7 @@ function _maVoiceVerificationChip(item) {
     return `<span class="chip ok" data-ma-voice-status="human_verified" style="height:18px;padding:0 6px;font-size:10.5px;">✓ 已人工校对</span>`;
   }
   const tip = eng ? `机器语音转写（${eng}），可能存在同音误识` : "未经人工校对的机器语音转写";
-  return `<span class="chip amber" data-ma-voice-status="machine_asr" style="height:18px;padding:0 6px;font-size:10.5px;" title="${esc(tip)}">ASR 机器转写</span>`;
+  return `<span class="chip amber" data-ma-voice-status="machine_asr" style="height:18px;padding:0 6px;font-size:10.5px;" title="${esc(tip)}">机器转写 · ASR</span>`;
 }
 
 function _maNormalizeSharedArtifacts(provData) {
@@ -1488,7 +1569,7 @@ function _maRenderComposeDrawer(defaultLens, activeProject) {
         <div class="edit-field full"><label for="ma_new_body">详细说明</label><textarea id="ma_new_body" style="min-height:112px;" data-ma-draft="body" placeholder="写明约束条件、理由、偏好细节或操作步骤…">${esc(dr.body)}</textarea></div>
         <div class="edit-field"><label for="ma_new_scope">生效范围</label><select id="ma_new_scope" data-ma-draft="scope"><option value="global" ${dr.scope === "global" ? "selected" : ""}>全局生效</option><option value="project" ${dr.scope === "project" ? "selected" : ""}>仅指定项目</option><option value="ephemeral" ${dr.scope === "ephemeral" ? "selected" : ""}>短期生效（7 天）</option></select></div>
         <div class="edit-field"><label for="ma_new_proj">归属项目</label><input id="ma_new_proj" type="text" data-ma-draft="project" value="${esc(dr.project)}" placeholder="留空则全局" /></div>
-        <div class="edit-field"><label for="ma_new_priv">可见性</label><select id="ma_new_priv" data-ma-draft="privacy_tier"><option value="shareable" ${dr.privacy_tier !== "local_only" ? "selected" : ""}>Agent 可用</option><option value="local_only" ${dr.privacy_tier === "local_only" ? "selected" : ""}>仅本机私密</option></select></div>
+        <div class="edit-field"><label for="ma_new_priv">可见性</label><select id="ma_new_priv" data-ma-draft="privacy_tier"><option value="shareable" ${dr.privacy_tier !== "local_only" ? "selected" : ""}>Agent 可用</option><option value="local_only" ${dr.privacy_tier === "local_only" ? "selected" : ""}>仅本机</option></select></div>
         <div class="edit-field"><label for="ma_new_tags">标签</label><input id="ma_new_tags" type="text" data-ma-draft="tags" value="${esc(dr.tags)}" placeholder="空格或逗号分隔" /></div>
       </div>
       <div class="ma-row-end ma-form-actions">
@@ -1502,6 +1583,15 @@ function _maRenderComposeDrawer(defaultLens, activeProject) {
 function _maRenderProfileCard(profItem) {
   if (!profItem) return "";
   const isFocus = profItem.profile_kind === "focus";
+  const displayTitle = isFocus && profItem.body ? profItem.body : profItem.title;
+  const metaLine = isFocus && profItem.project_display
+    ? `${profItem.project_display} · ${profItem.scope}`
+    : profItem.scope;
+  const showBody = Boolean(
+    profItem.body
+    && !_maIsDuplicateTitleBody(displayTitle, profItem.body)
+    && !_maIsDuplicateTitleBody(profItem.body, displayTitle),
+  );
   return `
     <section class="mv2-sheet ma-sheet" aria-label="个人画像详情">
       <div class="mv2-sheet-util">
@@ -1515,9 +1605,9 @@ function _maRenderProfileCard(profItem) {
           ` : ""}
         </div>
       </div>
-      <h2 class="ma-sheet-title mv2-sheet-title">${esc(profItem.title)}</h2>
-      <div class="mv2-sheet-meta">${esc(profItem.scope)}</div>
-      <div class="ma-sheet-body mv2-sheet-body md-prose"><p>${esc(profItem.body)}</p></div>
+      <h2 class="ma-sheet-title mv2-sheet-title">${esc(displayTitle)}</h2>
+      <div class="mv2-sheet-meta">${esc(metaLine)}</div>
+      ${showBody ? `<div class="ma-sheet-body mv2-sheet-body md-prose"><p>${esc(profItem.body)}</p></div>` : ""}
       <div class="mv2-evidence-sec">
         <div class="mv2-ev-static">${isFocus ? "近期焦点由日常对话自动汇总，到期后自动衰减，无需手动维护。" : "来自你的长期个人画像，AI 协作时会自动参考。"}</div>
       </div>
@@ -1543,7 +1633,7 @@ function _maRenderEvidenceDisclosure(cur, prov) {
   let bodyHtml = "";
   if (isOpen) {
     if (STATE.maProvenanceLoading && !prov) {
-      bodyHtml = `<div class="mv2-ev-body"><div class="ma-hint-sm">正在加载对话原话…</div></div>`;
+      bodyHtml = `<div class="mv2-ev-body"><div class="ma-hint-sm">正在加载来源原话…</div></div>`;
     } else if (STATE.maProvenanceError && !prov) {
       bodyHtml = `<div class="mv2-ev-body"><div class="ma-err-box">加载原文失败：${esc(STATE.maProvenanceError)}</div></div>`;
     } else {
@@ -1587,13 +1677,18 @@ function _maRenderEvidenceDisclosure(cur, prov) {
                       const fullBusy = Boolean(STATE.maFullTextLoading[ev.id]);
                       const rawBody = fullTxt || ev.snippet || "（无正文摘录）";
                       const cleanPlain = _maCleanMarkdownPlain(rawBody);
-                      const showTitle = Boolean(ev.title && !_maIsDuplicateTitleBody(ev.title, rawBody));
+                      const showTitle = Boolean(
+                        ev.title
+                        && !_maIsDuplicateTitleBody(ev.title, rawBody)
+                        && !_maIsDuplicateTitleBody(ev.title, ep.title)
+                        && !_maIsDuplicateTitleBody(ep.title, ev.title),
+                      );
                       const isExpanded = Boolean(STATE.maExpandedExcerpts && STATE.maExpandedExcerpts[ev.id]);
                       const isLong = cleanPlain.length > 110 || cleanPlain.split("\n").length > 3;
                       const canFetchFull = !STATE.maRedactPreview && ev.body_truncated && !fullTxt;
                       const evMeta = [
                         ev.source_label || _maSourceLabel(ev.source),
-                        ev.actor,
+                        _maActorLabel(ev.actor),
                         ev.t_start ? fmtTimeShort(ev.t_start) : "",
                       ].filter(Boolean).join(" · ");
                       return `
@@ -1605,11 +1700,12 @@ function _maRenderEvidenceDisclosure(cur, prov) {
                                 const isCited = t.role === "cited" || t.id === ev.id;
                                 const roleLbl = isCited ? "命中" : (t.role === "prev_context" || t.role === "prev" ? "上文" : "下文");
                                 const turnRaw = isCited && fullTxt ? fullTxt : t.text;
+                                const turnActor = _maActorLabel(t.actor);
                                 return `
                                   <div class="ma-turn ${isCited ? "is-cited" : ""}">
                                     <div class="ma-turn-meta">
                                       <span class="ma-turn-role">${esc(roleLbl)}</span>
-                                      ${t.actor ? `<span>· ${esc(t.actor)}</span>` : ""}
+                                      ${turnActor ? `<span>· ${esc(turnActor)}</span>` : ""}
                                       ${t.t_start ? `<span class="mono">· ${esc(fmtTimeShort(t.t_start))}</span>` : ""}
                                     </div>
                                     <div class="ma-turn-body ${isCited ? "" : "is-ctx-clamped"}">${_maCleanMarkdownHtml(turnRaw)}</div>
@@ -1624,7 +1720,7 @@ function _maRenderEvidenceDisclosure(cur, prov) {
                             <div class="ma-ev-meta">
                               ${evMeta ? `<span class="ma-ev-time">${esc(evMeta)}</span>` : ""}
                               ${_maVoiceVerificationChip(ev)}
-                              ${ev.privacy_tier === "local_only" ? `<span class="ma-ev-priv-amber">仅本机</span>` : (ev.privacy_tier === "redacted" ? `<span class="ma-ev-time">脱敏指针</span>` : "")}
+                              ${ev.privacy_tier === "local_only" ? `<span class="ma-ev-priv-amber">仅本机</span>` : (ev.privacy_tier === "redacted" ? `<span class="ma-ev-time">脱敏可见</span>` : "")}
                             </div>
                             <div class="ma-ev-acts">
                               ${canFetchFull ? `
@@ -1695,14 +1791,18 @@ function _maRenderEvidenceDisclosure(cur, prov) {
     }
   }
 
-  const allManualEv = episodes.length > 0 && episodes.every((ep) => {
-    const epManual = String(ep.primary_source || "") === "notes.manual";
-    const evManual = !ep.events.length || ep.events.every((ev) => String(ev.source || "") === "notes.manual");
-    return epManual && evManual;
-  });
+  const allLoadedEvents = episodes.flatMap((ep) => ep.events || []);
+  const evSources = allLoadedEvents.length
+    ? Array.from(new Set(allLoadedEvents.map((ev) => String(ev.source || "").trim()).filter(Boolean)))
+    : (Array.isArray(cur.evidence_sources) ? cur.evidence_sources.filter(Boolean) : []);
+  const allManualEv = evSources.length > 0 && evSources.every((s) => s === "notes.manual" || s === "manual");
+  const allChatEv = evSources.length > 0 && evSources.every((s) => s === "ai_chat" || s === "chat" || s.startsWith("im."));
+  const verb = isOpen ? "收起" : "查看";
   const toggleEvLabel = allManualEv
-    ? (totalEv > 1 ? `查看 ${fmtNum(totalEv)} 条手动记录` : "查看手动记录")
-    : `查看 ${fmtNum(totalEv)} 条对话原话`;
+    ? (totalEv > 1 ? `${verb} ${fmtNum(totalEv)} 条手动记录` : `${verb}手动记录`)
+    : (allChatEv
+        ? `${verb} ${fmtNum(totalEv)} 条对话原话`
+        : `${verb} ${fmtNum(totalEv)} 条来源原话`);
 
   return `
     <div class="mv2-evidence-sec" aria-label="原文溯源">
@@ -1781,7 +1881,7 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
           <span class="mv2-kind-pill">${esc(cur.kind_label)}</span>
           ${cur.usage_count > 0 ? `<span class="mv2-util-muted tnum">用过 ${fmtNum(cur.usage_count)} 次</span>` : ""}
           ${isVerified ? `<span class="chip ok">✓ 已核验</span>` : ""}
-          ${cur.procedural ? `<span class="chip accent">常驻记忆</span>` : ""}
+          ${cur.procedural && cur.kind !== "procedure" ? `<span class="chip accent">常驻记忆</span>` : ""}
           ${cur.needs_review ? `<span class="chip amber">⚠ 待复核</span>` : ""}
           ${cur.status === "superseded" ? `<span class="ma-leaf-kind">已被新版取代</span>` : ""}
         </div>
@@ -1790,21 +1890,21 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
           ${isEditing ? "" : `
             ${_maRenderCenterActionBtn(cur.artifact_type, cur.id, cur.title)}
             <button type="button" class="md-btn md-btn--text md-btn--compact mv2-util-btn" data-ma-action="toggle-edit" data-id="${esc(cur.id)}">编辑</button>
+            <label class="md-switch-wrap mv2-priv-toggle">
+              <span class="mv2-priv-lbl">${esc(priv.label)}</span>
+              <button
+                type="button"
+                class="md-switch ${isAllow ? "on" : ""}"
+                role="switch"
+                aria-checked="${isAllow ? "true" : "false"}"
+                aria-label="切换 Agent 可见性"
+                data-ma-action="toggle-privacy"
+                data-kind="${esc(cur.artifact_type)}"
+                data-id="${esc(cur.id)}"
+                data-tier="${esc(cur.privacy_tier)}"
+              ></button>
+            </label>
           `}
-          <label class="md-switch-wrap mv2-priv-toggle">
-            <span class="mv2-priv-lbl">${esc(priv.label)}</span>
-            <button
-              type="button"
-              class="md-switch ${isAllow ? "on" : ""}"
-              role="switch"
-              aria-checked="${isAllow ? "true" : "false"}"
-              aria-label="切换 Agent 可见性"
-              data-ma-action="toggle-privacy"
-              data-kind="${esc(cur.artifact_type)}"
-              data-id="${esc(cur.id)}"
-              data-tier="${esc(cur.privacy_tier)}"
-            ></button>
-          </label>
           <div class="pop-wrap">
             <button
               type="button"
@@ -1821,9 +1921,11 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
                 <button type="button" class="pop-item" role="menuitem" data-ma-action="copy-artifact" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">${_MA_SVG.copy}<span>复制给 AI</span></button>
                 <button type="button" class="pop-item" role="menuitem" data-ma-action="toggle-feedback-box" data-id="${esc(cur.id)}">${_MA_SVG.flag}<span>批注或标记过时</span></button>
                 <div class="pop-sep" role="separator"></div>
-                ${cur.inactive || cur.is_dormant
-                  ? `<button type="button" class="pop-item ma-pop-restore-item" role="menuitem" data-ma-action="wake-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">${_MA_SVG.restore}<span>恢复生效</span></button>`
-                  : `<button type="button" class="pop-item md-btn--danger ma-pop-danger-item" role="menuitem" data-ma-action="archive-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">${_MA_SVG.archive}<span>归档</span></button>`}
+                ${cur.status === "superseded" && cur.superseded_by
+                  ? `<button type="button" class="pop-item" role="menuitem" data-ma-action="jump-superseded-by" data-id="${esc(cur.superseded_by)}">${_MA_SVG.evArrowRight}<span>查看新版 →</span></button>`
+                  : (cur.inactive || cur.is_dormant
+                      ? `<button type="button" class="pop-item ma-pop-restore-item" role="menuitem" data-ma-action="wake-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">${_MA_SVG.restore}<span>恢复生效</span></button>`
+                      : `<button type="button" class="pop-item md-btn--danger ma-pop-danger-item" role="menuitem" data-ma-action="archive-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">${_MA_SVG.archive}<span>归档</span></button>`)}
               </div>
             ` : ""}
           </div>
@@ -1835,14 +1937,18 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
           <div class="ma-sec-title">编辑${cur.artifact_type === "decision" ? "决策" : "记忆"}</div>
           <div class="edit-grid ma-form-grid">
             <div class="edit-field full"><label for="ma_ed_title">标题</label><input id="ma_ed_title" type="text" value="${esc(cur.raw_title || cur.title)}" /></div>
-            <div class="edit-field full"><label for="ma_ed_body">正文</label><textarea id="ma_ed_body" style="min-height:120px;">${esc(cur.body)}</textarea></div>
+            <div class="edit-field full"><label for="ma_ed_body">详细说明</label><textarea id="ma_ed_body" style="min-height:120px;">${esc(cur.body)}</textarea></div>
             ${cur.artifact_type === "memory" ? `
               <div class="edit-field"><label for="ma_ed_kind">记忆类型</label><select id="ma_ed_kind">${ATLAS_KIND_CATALOG.filter((t) => t.key !== "decision").map((t) => `<option value="${esc(t.key)}" ${cur.kind === t.key ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select></div>
-              <div class="edit-field"><label for="ma_ed_tags">标签</label><input id="ma_ed_tags" type="text" value="${esc(cur.tags.join(", "))}" /></div>
-            ` : ""}
-            <div class="edit-field"><label for="ma_ed_scope">范围</label><select id="ma_ed_scope"><option value="global" ${cur.scope === "global" ? "selected" : ""}>全局</option><option value="project" ${cur.scope === "project" ? "selected" : ""}>指定项目</option><option value="ephemeral" ${cur.scope === "ephemeral" ? "selected" : ""}>短期</option></select></div>
-            <div class="edit-field"><label for="ma_ed_proj">归属项目</label><input id="ma_ed_proj" type="text" value="${esc(cur.project)}" placeholder="留空则全局" /></div>
-            <div class="edit-field ${cur.artifact_type === "decision" ? "full" : ""}"><label for="ma_ed_priv">可见性</label><select id="ma_ed_priv"><option value="shareable" ${isAllow ? "selected" : ""}>Agent 可用</option><option value="local_only" ${!isAllow ? "selected" : ""}>仅本机</option></select></div>
+              <div class="edit-field"><label for="ma_ed_priv">可见性</label><select id="ma_ed_priv"><option value="shareable" ${isAllow ? "selected" : ""}>Agent 可用</option><option value="local_only" ${!isAllow ? "selected" : ""}>仅本机</option></select></div>
+              <div class="edit-field"><label for="ma_ed_scope">生效范围</label><select id="ma_ed_scope"><option value="global" ${cur.scope === "global" ? "selected" : ""}>全局生效</option><option value="project" ${cur.scope === "project" ? "selected" : ""}>仅指定项目</option><option value="ephemeral" ${cur.scope === "ephemeral" ? "selected" : ""}>短期生效（7 天）</option></select></div>
+              <div class="edit-field"><label for="ma_ed_proj">归属项目</label><input id="ma_ed_proj" type="text" value="${esc(cur.project)}" placeholder="留空则全局" /></div>
+              <div class="edit-field full"><label for="ma_ed_tags">标签</label><input id="ma_ed_tags" type="text" value="${esc(cur.tags.join(", "))}" placeholder="空格或逗号分隔" /></div>
+            ` : `
+              <div class="edit-field"><label for="ma_ed_scope">生效范围</label><select id="ma_ed_scope"><option value="global" ${cur.scope === "global" ? "selected" : ""}>全局生效</option><option value="project" ${cur.scope === "project" ? "selected" : ""}>仅指定项目</option><option value="ephemeral" ${cur.scope === "ephemeral" ? "selected" : ""}>短期生效（7 天）</option></select></div>
+              <div class="edit-field"><label for="ma_ed_proj">归属项目</label><input id="ma_ed_proj" type="text" value="${esc(cur.project)}" placeholder="留空则全局" /></div>
+              <div class="edit-field full"><label for="ma_ed_priv">可见性</label><select id="ma_ed_priv"><option value="shareable" ${isAllow ? "selected" : ""}>Agent 可用</option><option value="local_only" ${!isAllow ? "selected" : ""}>仅本机</option></select></div>
+            `}
           </div>
           <div class="ma-row-end ma-form-actions">
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="cancel-edit">取消</button>
@@ -1859,13 +1965,14 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
 
       ${fbOpen ? `
         <div class="mv2-fb-inline">
-          <input id="ma_fb_note" type="text" class="ma-fb-input" placeholder="写下纠偏说明（如：已经过时、应限定某个项目…）" />
+          <input id="ma_fb_note" type="text" class="ma-fb-input" placeholder="写下批注或纠偏说明（如：补充边界条件、已经过时、限定某个项目…）" />
           <div class="ma-fb-acts">
             <div class="ma-fb-btns">
+              <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="feedback-submit" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" data-verdict="annotated">保存批注</button>
               <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="feedback-submit" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" data-verdict="over_extrapolated">不准确 / 暂停给 AI</button>
               <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="feedback-submit" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" data-verdict="stale">标记过时</button>
             </div>
-            <button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="toggle-feedback-box" data-id="${esc(cur.id)}">收起</button>
+            <button type="button" class="ma-ev-btn" data-ma-action="toggle-feedback-box" data-id="${esc(cur.id)}">收起</button>
           </div>
         </div>
       ` : ""}
@@ -1898,34 +2005,42 @@ function _maRenderReverseRawDrawer(rawId) {
   const rawTruncated = Boolean(target && (target.truncated || target.has_blob));
   const rawFullTxt = STATE.maRedactPreview ? null : STATE.maFullTextCache[rawId];
   const priv = _maPrivacyMeta(String((target && target.privacy_tier) || "shareable"));
+  const projectProfiles = _maNormalizeProjectProfiles(STATE.memAtlas && STATE.memAtlas.project_profiles);
+  const rawTitle = (target && target.title) || rawId;
+  const parentEpTitle = parentEp ? String(parentEp.title || parentEp.episode_id || parentEp.id || "").trim() : "";
+  const showParentEp = Boolean(
+    parentEpTitle
+    && !_maIsDuplicateTitleBody(parentEpTitle, rawTitle)
+    && !_maIsDuplicateTitleBody(rawTitle, parentEpTitle),
+  );
 
   return `
-    <section class="mv2-sheet ma-sheet" aria-label="原文反查">
+    <section class="mv2-sheet ma-sheet" aria-label="原话与关联记忆">
       <div class="mv2-sheet-util">
         <div class="mv2-sheet-util-l">
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="nav-back">← 返回</button>
-          <span class="mv2-kind-pill">原文反查</span>
+          <span class="mv2-kind-pill">原话与关联记忆</span>
           <span class="chip ${priv.chipCls}">${esc(priv.label)}</span>
         </div>
         <div class="ma-detail-actions">
-          ${_maRenderCenterActionBtn("raw", rawId, (target && target.title) || rawId)}
+          ${_maRenderCenterActionBtn("raw", rawId, rawTitle)}
           ${!STATE.maRedactPreview && rawTruncated && !rawFullTxt ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="load-raw-full" data-raw-id="${esc(rawId)}" ${STATE.maFullTextLoading[rawId] ? "disabled" : ""}>${STATE.maFullTextLoading[rawId] ? "读取中…" : "展开全文"}</button>` : ""}
           ${rawSrc ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="jump-source" data-source="${esc(rawSrc)}" data-event-id="${esc(rawId)}" data-session-id="${esc(rawSessionId)}"><span>打开来源</span>${_MA_SVG.evArrowRight}</button>` : ""}
         </div>
       </div>
 
       <div class="mv2-sheet-hero">
-        <h2 class="ma-sheet-title mv2-sheet-title">${esc((target && target.title) || rawId)}</h2>
+        <h2 class="ma-sheet-title mv2-sheet-title">${esc(rawTitle)}</h2>
         <div class="mv2-sheet-meta" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           ${rawSrc ? `<span>${esc(rawSrcLabel)}</span>` : ""}
           ${target && rawSrc === "voice" ? _maVoiceVerificationChip(target) : ""}
           ${target && target.t_start ? `<span>·</span><span>${esc(fmtTimeShort(target.t_start))}</span>` : ""}
-          ${parentEp ? `<span>·</span><span>${esc(`所属情景：${parentEp.title || parentEp.episode_id || parentEp.id || ""}`)}</span>` : ""}
+          ${showParentEp ? `<span>·</span><span>${esc(`所属情景：${parentEpTitle}`)}</span>` : ""}
         </div>
       </div>
 
-      ${STATE.maProvenanceLoading && !prov ? `<div class="ma-hint-sm" style="margin-top:16px;">正在反查该原文衍生的记忆与决策…</div>` : ""}
-      ${STATE.maProvenanceError ? `<div class="ma-err-box" style="margin-top:16px;">反查失败：${esc(STATE.maProvenanceError)}</div>` : ""}
+      ${STATE.maProvenanceLoading && !prov ? `<div class="ma-hint-sm" style="margin-top:16px;">正在查询该原文衍生的记忆与决策…</div>` : ""}
+      ${STATE.maProvenanceError ? `<div class="ma-err-box" style="margin-top:16px;">查询失败：${esc(STATE.maProvenanceError)}</div>` : ""}
       ${target ? `
         <section class="ma-sheet-section">
           <div class="ma-sec-title">原始记录内容</div>
@@ -1935,11 +2050,12 @@ function _maRenderReverseRawDrawer(rawId) {
                 ${rawWin.map((t) => {
                   const isCited = t.role === "cited" || String(t.raw_id || "") === rawId;
                   const roleLbl = isCited ? "当前原文" : (t.role === "prev_context" ? "上文" : "下文");
+                  const turnActor = _maActorLabel(t.actor);
                   return `
                     <div class="ma-turn ${isCited ? "is-cited" : ""}">
                       <div class="ma-turn-meta">
                         <span class="ma-turn-role">${esc(roleLbl)}</span>
-                        ${t.actor ? `<span>· ${esc(t.actor)}</span>` : ""}
+                        ${turnActor ? `<span>· ${esc(turnActor)}</span>` : ""}
                         ${t.t_start ? `<span class="mono">· ${esc(fmtTimeShort(t.t_start))}</span>` : ""}
                       </div>
                       <div class="ma-turn-body">${_maCleanMarkdownHtml(isCited && rawFullTxt ? rawFullTxt : (t.quote || ""))}</div>
@@ -1959,11 +2075,12 @@ function _maRenderReverseRawDrawer(rawId) {
               const dk = (d.artifact_type === "decision" || d.target_kind === "decision" || d.kind === "decision") ? "decision" : "memory";
               const kName = dk === "decision" ? "decision" : String(d.kind || "fact");
               const kLbl = String((ATLAS_KIND_MAP[kName] && ATLAS_KIND_MAP[kName].label) || d.kind_label || kName);
+              const projName = d.project ? _maProjectDisplayName(d.project, projectProfiles) : "";
               return `
                 <button type="button" class="ma-related-row" data-ma-action="select-item" data-kind="${esc(dk)}" data-id="${esc(d.id || d.target_id || "")}">
                   <span class="ma-leaf-kind">${esc(kLbl)}</span>
                   <span class="ma-related-title">${esc(_maReadableTitle(d.title || d.topic || d.id, d.body || d.statement || ""))}</span>
-                  ${d.project ? `<span class="ma-ev-time mono">${esc(d.project)}</span>` : ""}
+                  ${projName ? `<span class="ma-ev-time">${esc(projName)}</span>` : ""}
                   <span class="ma-chev">→</span>
                 </button>
               `;
@@ -2083,7 +2200,7 @@ function _maRenderEpisodeDrawer(epNode) {
 
 // ==================== Provenance Graph Pane (REC-150 / REC-194) ====================
 
-function _maRenderGraphPane() {
+function _maRenderGraphToolbarHtml() {
   const gData = STATE.maGraphData;
   const isEgo = STATE.maGraphMode === "ego" && Boolean(STATE.maGraphFocusId);
   const stats = (gData && gData.stats) || {};
@@ -2096,6 +2213,69 @@ function _maRenderGraphPane() {
   const nodeCount = Number(stats.total_nodes || nodes.length || 0);
   const edgeCount = Number(stats.total_edges || edges.length || 0);
   const statLabel = (nodeCount || edgeCount) ? `${fmtNum(nodeCount)} 节点 · ${fmtNum(edgeCount)} 连线` : "";
+
+  return `
+    <div class="mg-toolbar">
+      <div class="mg-toolbar-left">
+        <div class="md-seg mg-mode-seg" role="tablist" aria-label="关系图模式">
+          <button type="button" class="md-seg-btn ${isEgo ? "on" : ""}" role="tab" aria-selected="${isEgo ? "true" : "false"}" data-ma-action="graph-focus-ego">聚焦</button>
+          <button type="button" class="md-seg-btn ${!isEgo ? "on" : ""}" role="tab" aria-selected="${!isEgo ? "true" : "false"}" data-ma-action="graph-flow">全局</button>
+        </div>
+        ${isEgo && crumbs.length > 1 ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact mg-back-btn" data-ma-action="graph-back" title="返回上一个聚焦节点">← 返回</button>` : ""}
+        ${statLabel ? `<span class="mg-stat-pill">${esc(statLabel)}</span>` : ""}
+      </div>
+
+      <div class="mg-toolbar-right">
+        <div class="pop-wrap">
+          <button
+            type="button"
+            class="md-btn ${extraEdgeCount || edgePopOpen ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact"
+            data-ma-action="toggle-graph-edge-pop"
+            aria-haspopup="dialog"
+            aria-expanded="${edgePopOpen ? "true" : "false"}"
+          ><span>连线${extraEdgeCount ? ` · ${extraEdgeCount}` : ""}</span>${_MA_SVG.chevronDown}</button>
+          ${edgePopOpen ? `
+            <div class="pop-menu mg-edge-pop" role="dialog" aria-label="关系连线层">
+              <div class="ma-pop-lbl">扩展连线层</div>
+              <div class="ma-pop-row mg-edge-opt">
+                <span>共享实体</span>
+                <button type="button" class="md-switch ${STATE.maGraphEntities ? "on" : ""}" role="switch" aria-checked="${STATE.maGraphEntities ? "true" : "false"}" aria-label="显示共享实体连线" data-ma-action="toggle-graph-entities"></button>
+              </div>
+              <div class="ma-pop-row mg-edge-opt">
+                <span>原文锚点</span>
+                <button type="button" class="md-switch ${STATE.maGraphL1Links ? "on" : ""}" role="switch" aria-checked="${STATE.maGraphL1Links ? "true" : "false"}" aria-label="显示原文锚点连线" data-ma-action="toggle-graph-l1"></button>
+              </div>
+            </div>
+          ` : ""}
+        </div>
+        <div class="mg-zoom-group" aria-label="缩放控制">
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact mg-zoom-btn" data-ma-action="graph-zoom-out" title="缩小">−</button>
+          <span id="maGraphZoomReadout" class="mg-zoom-readout">${Math.round(STATE.maGraphZoomPct || 100)}%</span>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact mg-zoom-btn" data-ma-action="graph-zoom-in" title="放大">+</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact mg-zoom-btn" data-ma-action="graph-fit" title="重置视图">适应</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function _maRenderGraphLegendHtml() {
+  return `
+    <div class="mg-legend" aria-label="图例说明">
+      <span class="mg-leg-item"><span class="mg-leg-line is-grounded solid"></span>引自原文</span>
+      <span class="mg-leg-item"><span class="mg-leg-line is-shared dashed"></span>同源记忆</span>
+      <span class="mg-leg-item"><span class="mg-leg-line is-supersedes supersedes"></span>决策取代</span>
+      ${STATE.maGraphEntities ? `<span class="mg-leg-item"><span class="mg-leg-line is-entity entity"></span>共享实体</span>` : ""}
+      ${STATE.maGraphL1Links ? `<span class="mg-leg-item"><span class="mg-leg-line is-l1 l1"></span>原文锚点</span>` : ""}
+      <span class="mg-leg-item"><span class="mg-leg-dot amber"></span>仅本机</span>
+    </div>
+  `;
+}
+
+function _maRenderGraphPane() {
+  const gData = STATE.maGraphData;
+  const isEgo = STATE.maGraphMode === "ego" && Boolean(STATE.maGraphFocusId);
+  const nodes = (gData && Array.isArray(gData.nodes)) ? gData.nodes : [];
 
   let stageHtml = "";
   if (STATE.maGraphLoading && !nodes.length) {
@@ -2129,58 +2309,9 @@ function _maRenderGraphPane() {
 
   return `
     <div class="ma-graph-col">
-      <div class="mg-toolbar">
-        <div class="mg-toolbar-left">
-          <div class="md-seg mg-mode-seg" role="tablist" aria-label="关系图模式">
-            <button type="button" class="md-seg-btn ${isEgo ? "on" : ""}" role="tab" aria-selected="${isEgo ? "true" : "false"}" data-ma-action="graph-focus-ego">聚焦</button>
-            <button type="button" class="md-seg-btn ${!isEgo ? "on" : ""}" role="tab" aria-selected="${!isEgo ? "true" : "false"}" data-ma-action="graph-flow">全局</button>
-          </div>
-          ${isEgo && crumbs.length > 1 ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact mg-back-btn" data-ma-action="graph-back" title="返回上一个聚焦节点">← 返回</button>` : ""}
-          ${statLabel ? `<span class="mg-stat-pill">${esc(statLabel)}</span>` : ""}
-        </div>
-
-        <div class="mg-toolbar-right">
-          <div class="pop-wrap">
-            <button
-              type="button"
-              class="md-btn ${extraEdgeCount || edgePopOpen ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact"
-              data-ma-action="toggle-graph-edge-pop"
-              aria-haspopup="dialog"
-              aria-expanded="${edgePopOpen ? "true" : "false"}"
-            >连线${extraEdgeCount ? ` · ${extraEdgeCount}` : ""} ▾</button>
-            ${edgePopOpen ? `
-              <div class="pop-menu mg-edge-pop" role="dialog" aria-label="关系连线层">
-                <div class="ma-pop-lbl">扩展连线层</div>
-                <div class="ma-pop-row mg-edge-opt">
-                  <span>共享实体</span>
-                  <button type="button" class="md-switch ${STATE.maGraphEntities ? "on" : ""}" role="switch" aria-checked="${STATE.maGraphEntities ? "true" : "false"}" aria-label="显示共享实体连线" data-ma-action="toggle-graph-entities"></button>
-                </div>
-                <div class="ma-pop-row mg-edge-opt">
-                  <span>原文锚点</span>
-                  <button type="button" class="md-switch ${STATE.maGraphL1Links ? "on" : ""}" role="switch" aria-checked="${STATE.maGraphL1Links ? "true" : "false"}" aria-label="显示原文锚点连线" data-ma-action="toggle-graph-l1"></button>
-                </div>
-              </div>
-            ` : ""}
-          </div>
-          <div class="mg-zoom-group" aria-label="缩放控制">
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact mg-zoom-btn" data-ma-action="graph-zoom-out" title="缩小">−</button>
-            <span id="maGraphZoomReadout" class="mg-zoom-readout">${Math.round(STATE.maGraphZoomPct || 100)}%</span>
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact mg-zoom-btn" data-ma-action="graph-zoom-in" title="放大">+</button>
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact mg-zoom-btn" data-ma-action="graph-fit" title="重置视图">适应</button>
-          </div>
-        </div>
-      </div>
-
+      ${_maRenderGraphToolbarHtml()}
       ${stageHtml}
-
-      <div class="mg-legend" aria-label="图例说明">
-        <span class="mg-leg-item"><span class="mg-leg-line solid"></span>引自原文</span>
-        <span class="mg-leg-item"><span class="mg-leg-line dashed"></span>同源记忆</span>
-        <span class="mg-leg-item"><span class="mg-leg-line supersedes"></span>决策取代</span>
-        ${STATE.maGraphEntities ? `<span class="mg-leg-item"><span class="mg-leg-line entity"></span>共享实体</span>` : ""}
-        ${STATE.maGraphL1Links ? `<span class="mg-leg-item"><span class="mg-leg-line l1"></span>原文锚点</span>` : ""}
-        <span class="mg-leg-item"><span class="mg-leg-dot amber"></span>仅本机</span>
-      </div>
+      ${_maRenderGraphLegendHtml()}
     </div>
   `;
 }
@@ -2200,7 +2331,9 @@ function _maRenderAboutView(atlas, part, allItems, projectProfiles, rightHtml, s
             <div class="mv2-rail-empty">
               <div class="mv2-rail-empty-title">${STATE.maQuery ? "没有找到匹配的个人记忆" : "还没有个人全局记忆"}</div>
               <div class="mv2-rail-empty-sub">${STATE.maQuery ? "试试换个关键词，或切到「活跃项目」或「历史」查看。" : "点击右上角「+ 记一条」，或先去「活跃项目」看看。"}</div>
-              ${part.projects.length ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="set-lens" data-value="projects">查看活跃项目 →</button>` : ""}
+              ${STATE.maQuery
+                ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="clear-search">清空搜索</button>`
+                : (part.projects.length ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="set-lens" data-value="projects">查看活跃项目 →</button>` : "")}
             </div>
           ` : `
             ${habitsTotal > 0 ? `
@@ -2356,6 +2489,7 @@ function _maRenderProjectsView(atlas, part, allItems, rightHtml, selectedKey) {
             : `<div class="mv2-rail-empty">
                  <div class="mv2-rail-empty-title">当前项目下没有匹配记忆</div>
                  <div class="mv2-rail-empty-sub">试试清空搜索关键词，或切换到其他项目查看。</div>
+                 ${STATE.maQuery ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="clear-search">清空搜索</button>` : ""}
                </div>`}
           ${_maRenderPaginationFooter(atlas, allItems.length)}
         </nav>
@@ -2454,14 +2588,18 @@ function _maRenderHistoryView(atlas, part, projectProfiles) {
                   </button>
                   <div class="mv2-history-row-r">
                     <span class="mv2-history-age tnum">${esc(statusText)}</span>
-                    <button
-                      type="button"
-                      class="md-btn md-btn--tonal md-btn--compact"
-                      data-ma-action="wake-item"
-                      data-kind="${esc(it.artifact_type)}"
-                      data-id="${esc(it.id)}"
-                      ${isWaking ? "disabled" : ""}
-                    >${isWaking ? "恢复中…" : "恢复"}</button>
+                    ${it.status === "superseded"
+                      ? (it.superseded_by
+                          ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="jump-superseded-by" data-id="${esc(it.superseded_by)}">查看新版 →</button>`
+                          : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="toggle-history-row" data-kind="${esc(it.artifact_type)}" data-id="${esc(it.id)}">查看详情</button>`)
+                      : `<button
+                          type="button"
+                          class="md-btn md-btn--tonal md-btn--compact"
+                          data-ma-action="wake-item"
+                          data-kind="${esc(it.artifact_type)}"
+                          data-id="${esc(it.id)}"
+                          ${isWaking ? "disabled" : ""}
+                        >${isWaking ? "恢复中…" : "恢复"}</button>`}
                   </div>
                 </div>
                 ${isExpanded ? `
@@ -2557,7 +2695,7 @@ function renderMemory() {
       STATE.memSelectedId = first.id;
       STATE.maExplicitSelection = false;
       cur = first;
-    } else if (!isGraph && effectiveLens === "about" && allProfileItems.length) {
+    } else if (!isGraph && effectiveLens === "about" && !_maSearchReloading && allProfileItems.length) {
       selectedProfile = allProfileItems[0];
       STATE.maSelectedProfileKey = selectedProfile.key;
     }
@@ -2578,17 +2716,28 @@ function renderMemory() {
     rightHtml = _maRenderProfileCard(selectedProfile);
   } else if (cur) {
     rightHtml = _maRenderArtifactDrawer(cur, projectProfiles);
-  } else if (waitingExplicitTarget) {
+  } else if (waitingExplicitTarget || _maSearchReloading) {
     rightHtml = `
       <section class="mv2-sheet ma-sheet">
-        <div class="ma-loading-box">正在加载记忆详情…</div>
+        <div class="ma-loading-box">${_maSearchReloading ? "正在刷新记忆列表…" : "正在加载记忆详情…"}</div>
+      </section>
+    `;
+  } else if (STATE.maQuery) {
+    rightHtml = `
+      <section class="mv2-sheet ma-sheet mv2-sheet-empty">
+        <strong>没有找到与「${esc(STATE.maQuery)}」匹配的记忆</strong>
+        <p>试试换个关键词、清空当前搜索，或切换到「活跃项目」「历史」继续查找。</p>
+        <div class="ma-empty-acts">
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="clear-search">清空搜索</button>
+          ${effectiveLens !== "projects" && part.projects.length ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="set-lens" data-value="projects">查看活跃项目</button>` : ""}
+        </div>
       </section>
     `;
   } else {
     rightHtml = `
       <section class="mv2-sheet ma-sheet mv2-sheet-empty">
-        <strong>还没有选中的记忆</strong>
-        <p>点击左侧任意条目即可阅读完整内容，或按需展开关联对话原话。</p>
+        <strong>当前分类还没有记忆</strong>
+        <p>在日常对话中沉淀的习惯与决策会自动出现在这里，也可以随时手动记下。</p>
         <div class="ma-empty-acts">
           <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="open-compose">+ 记一条</button>
         </div>
@@ -2636,7 +2785,7 @@ function renderMemory() {
                 data-ma-action="toggle-filter-popover"
                 aria-haspopup="dialog"
                 aria-expanded="${graphFilterOpen ? "true" : "false"}"
-              >视角${graphFilterCnt ? ` · ${graphFilterCnt}` : ""} ▾</button>
+              ><span>视角${graphFilterCnt ? ` · ${graphFilterCnt}` : ""}</span>${_MA_SVG.chevronDown}</button>
               ${graphFilterOpen ? `
                 <div class="pop-menu ma-filter-pop" role="dialog" aria-label="隐私与视角筛选">
                   <div class="ma-pop-sec">
@@ -2657,20 +2806,22 @@ function renderMemory() {
               ` : ""}
             </div>
           ` : ""}
-          <div class="mv2-search-pill">
-            <span class="mv2-search-ic">${_MA_SVG.search}</span>
-            <input
-              id="maSearchInput"
-              class="mv2-search-input"
-              type="search"
-              value="${esc(STATE.maQuery || "")}"
-              placeholder="搜记忆…"
-              aria-label="搜记忆"
-            />
-            ${STATE.maQuery
-              ? `<button type="button" class="mv2-search-clear" data-ma-action="clear-search" aria-label="清空搜索">×</button>`
-              : `<span class="mv2-kbd">⌘K</span>`}
-          </div>
+          ${(isGraph || effectiveLens !== "history") ? `
+            <div class="mv2-search-pill">
+              <span class="mv2-search-ic">${_MA_SVG.search}</span>
+              <input
+                id="maSearchInput"
+                class="mv2-search-input"
+                type="search"
+                value="${esc(STATE.maQuery || "")}"
+                placeholder="搜记忆…"
+                aria-label="搜记忆"
+              />
+              ${STATE.maQuery
+                ? `<button type="button" class="mv2-search-clear" data-ma-action="clear-search" aria-label="清空搜索">×</button>`
+                : `<span class="mv2-kbd">⌘K</span>`}
+            </div>
+          ` : ""}
           <button
             type="button"
             class="md-btn ${STATE.maShowCompose || STATE.maEditingId ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact"
@@ -2681,6 +2832,59 @@ function renderMemory() {
       </div>
     </header>
   `;
+
+  // Fast-path in-place patch when Graph SVG is already mounted for the same graph key:
+  // keeps #maGraphCanvas + <svg class="mg-svg"> connected in the live DOM so double-click works reliably.
+  const canPreserveGraphSvg = Boolean(
+    isGraph
+    && !STATE.maGraphError
+    && STATE.maGraphData
+    && Array.isArray(STATE.maGraphData.nodes)
+    && STATE.maGraphData.nodes.length
+    && _maGraphController
+    && _maGraphMountKey
+    && _maComputeGraphMountKey(STATE.maGraphData) === _maGraphMountKey
+    && el.querySelector(".ma-shell.is-graph #maGraphCanvas svg.mg-svg"),
+  );
+
+  if (canPreserveGraphSvg) {
+    const curHeader = el.querySelector(".ma-shell.is-graph > .ma-topbar");
+    const curToolbar = el.querySelector(".ma-graph-col > .mg-toolbar");
+    const curLegend = el.querySelector(".ma-graph-col > .mg-legend");
+    const curDetail = el.querySelector(".mv2-graph-detail-scroll");
+    if (curHeader && curToolbar && curLegend && curDetail) {
+      const replaceNode = (oldNode, markup) => {
+        const tpl = document.createElement("template");
+        tpl.innerHTML = markup.trim();
+        const nextNode = tpl.content.firstElementChild;
+        if (nextNode && oldNode.parentNode) oldNode.parentNode.replaceChild(nextNode, oldNode);
+      };
+      const activeEl = document.activeElement;
+      const keepSearchFocus = Boolean(activeEl && activeEl.id === "maSearchInput");
+      const selStart = keepSearchFocus && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
+      const selEnd = keepSearchFocus && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
+      replaceNode(curHeader, headerHtml);
+      replaceNode(curToolbar, _maRenderGraphToolbarHtml());
+      replaceNode(curLegend, _maRenderGraphLegendHtml());
+      if (typeof patchInnerHtmlPreservingState === "function") {
+        patchInnerHtmlPreservingState(curDetail, rightHtml);
+      } else {
+        curDetail.innerHTML = rightHtml;
+      }
+      if (keepSearchFocus) {
+        const nextSearch = document.getElementById("maSearchInput");
+        if (nextSearch && typeof nextSearch.focus === "function") {
+          nextSearch.focus();
+          if (selStart != null && selEnd != null && typeof nextSearch.setSelectionRange === "function") {
+            try { nextSearch.setSelectionRange(selStart, selEnd); } catch (_) {}
+          }
+        }
+      }
+      _maBindEvents(el);
+      _maMountGraphCanvas();
+      return;
+    }
+  }
 
   let bodyHtml = "";
   if (isGraph) {
@@ -2829,7 +3033,7 @@ async function _maSaveStudioEdit(id, artifactType) {
     });
     const d = await res.json().catch(() => ({}));
     if (!res.ok) {
-      showToast(d.detail || "保存失败");
+      showToast(_maFormatApiError(d.detail || d.error, "保存失败"));
       return;
     }
     STATE.maEditingId = null;
@@ -2877,7 +3081,7 @@ async function _maCreateStudioItem() {
     });
     const d = await res.json().catch(() => ({}));
     if (!res.ok) {
-      showToast(d.detail || "创建失败");
+      showToast(_maFormatApiError(d.detail || d.error, "创建失败"));
       return;
     }
     STATE.maShowCompose = false;
@@ -2915,7 +3119,8 @@ async function _maTogglePrivacy(id, artifactType, currentTier) {
     body: JSON.stringify({ artifact_type: artifactType, target_id: id, privacy_tier: nextTier }),
   });
   if (!res.ok) {
-    showToast("切换可见性失败");
+    const errData = await res.json().catch(() => ({}));
+    showToast(_maFormatApiError(errData.detail || errData.error, "切换可见性失败"));
     return;
   }
   STATE.maProvenanceCache = {};
@@ -2925,6 +3130,13 @@ async function _maTogglePrivacy(id, artifactType, currentTier) {
 }
 
 async function _maSubmitFeedback(id, artifactType, verdict, note) {
+  const cleanNote = String(note || "").trim();
+  if (verdict === "annotated" && !cleanNote) {
+    showToast("请先输入批注内容");
+    const inp = document.getElementById("ma_fb_note");
+    if (inp && typeof inp.focus === "function") inp.focus();
+    return;
+  }
   const res = await fetch("/api/timeline/memory/feedback", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -2932,18 +3144,20 @@ async function _maSubmitFeedback(id, artifactType, verdict, note) {
       artifact_type: artifactType,
       target_id: id,
       verdict,
-      note: note || "",
+      note: cleanNote,
       apply_action: true,
     }),
   });
   if (!res.ok) {
-    showToast("操作失败");
+    const errData = await res.json().catch(() => ({}));
+    showToast(_maFormatApiError(errData.detail || errData.error, "操作失败"));
     return;
   }
   STATE.maProvenanceCache = {};
   if (STATE.maFeedbackOpen) delete STATE.maFeedbackOpen[id];
   const labels = {
     accurate: "已确认准确",
+    annotated: "已保存批注",
     over_extrapolated: "已暂停给 AI 参考",
     stale: "已标记过时并移入历史",
     noise: "已归档到历史",
@@ -2971,7 +3185,8 @@ async function _maWakeItem(id, artifactType) {
       });
     }
     if (!res.ok) {
-      showToast("恢复失败");
+      const errData = await res.json().catch(() => ({}));
+      showToast(_maFormatApiError(errData.detail || errData.error, "恢复失败"));
       return;
     }
     STATE.maProvenanceCache = {};
@@ -3156,9 +3371,26 @@ function _maBindEvents(host) {
       ev.stopPropagation();
       STATE.maMoreMenuOpen = false;
       _maWakeItem(btn.dataset.id || "", btn.dataset.kind || "memory");
+    } else if (act === "jump-superseded-by") {
+      ev.stopPropagation();
+      const nextId = btn.dataset.id || "";
+      STATE.maMoreMenuOpen = false;
+      if (nextId) {
+        if (STATE.maViewMode === "graph") {
+          _maSelectItem("decision", nextId);
+        } else {
+          navigateToMemoryItem(nextId, "decision");
+        }
+      }
     } else if (act === "clear-search") {
+      clearTimeout(_maSearchTimer);
       STATE.maQuery = "";
+      STATE.maSelectedProfileKey = null;
+      STATE.maSelectedKey = null;
+      STATE.memSelectedId = null;
+      STATE.maExplicitSelection = false;
       STATE.maGroupVisibleLimits = {};
+      _maSearchReloading = true;
       renderMemory();
       loadMemoryLibrary({ silent: true });
     } else if (act === "toggle-feedback-box") {
@@ -3506,6 +3738,15 @@ function _maBindEvents(host) {
     if (t.id === "maSearchInput" || t.id === "maHistorySearchInput") {
       STATE.maQuery = t.value || "";
       STATE.maGroupVisibleLimits = {};
+      STATE.maExplicitSelection = false;
+      STATE.maSelectedProfileKey = null;
+      STATE.maReverseRawId = null;
+      STATE.maSelectedEpisodeNode = null;
+      if (!STATE.maQuery) {
+        STATE.maSelectedKey = null;
+        STATE.memSelectedId = null;
+        _maSearchReloading = true;
+      }
       renderMemory();
       clearTimeout(_maSearchTimer);
       _maSearchTimer = setTimeout(() => {

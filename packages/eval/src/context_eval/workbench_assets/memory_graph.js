@@ -36,9 +36,9 @@
   const ARC_MARGIN = 96;
 
   const COMPACT_EGO_MAX_NODES = 18;
-  const COMPACT_EGO_COL_GAP = 28;
+  const COMPACT_EGO_COL_GAP = 24;
   const COMPACT_EGO_ROW_GAP = 14;
-  const COMPACT_EGO_PAD_X = 14;
+  const COMPACT_EGO_PAD_X = 12;
   const COMPACT_EGO_PAD_TOP = 46;
   const COMPACT_EGO_PAD_BOTTOM = 32;
   const COMPACT_EGO_ARC_MARGIN = 34;
@@ -121,6 +121,7 @@
         label: String(n.label || id),
         sublabel: String(n.sublabel || ""),
         project: String(n.project || ""),
+        project_display: String(n.project_display || ""),
         kind: String(n.kind || nodeKind),
         privacy_tier: String(n.privacy_tier || "shareable"),
         status: String(n.status || "active"),
@@ -359,12 +360,13 @@
       curX += cw + colGap;
     });
 
-    const totalWidth = Math.max(isCompactEgo ? 380 : 640, curX - colGap + padX + (hasRightArc ? arcMargin : 0));
     const totalHeight = Math.max(isCompactEgo ? 240 : 320, padTop + maxColHeight + padBottom);
 
     // Compute smooth SVG path strings for all edges (sorted so strong edges render cleanly above weak edges)
     const sortedEdges = [...g.edges].sort((a, b) => _edgePriority(b.edge_kind) - _edgePriority(a.edge_kind));
     const sameColLaneCounter = new Map();
+    let maxRightBulge = 0;
+    let maxLeftBulge = 0;
     const layoutEdges = sortedEdges.map((e) => {
       const s = nodeMap.get(e.src);
       const d = nodeMap.get(e.dst);
@@ -382,6 +384,10 @@
         const bulge = isCompactEgo
           ? Math.min(arcMargin - 4, 15 + Math.min(18, spanY * 0.1) + (lane % 3) * 5)
           : (26 + Math.min(68, spanY * 0.16) + (lane % 4) * 14);
+        // Cubic Bezier horizontal excursion at t=0.5 is 0.75 * bulge; add stroke/arrow headroom.
+        const excursion = Math.ceil(bulge * 0.75) + 12;
+        if (goLeft) maxLeftBulge = Math.max(maxLeftBulge, excursion);
+        else maxRightBulge = Math.max(maxRightBulge, excursion);
         const ctrlX = goLeft ? (anchorX - bulge) : (anchorX + bulge);
         // Slight vertical offset when multiple arcs share endpoints
         const y1 = s.cy;
@@ -411,6 +417,10 @@
       };
     });
 
+    const rightArcPad = hasRightArc ? Math.max(arcMargin, maxRightBulge) : 0;
+    const leftArcPad = hasLeftArc ? Math.max(Math.ceil(arcMargin * 0.75), maxLeftBulge) : 0;
+    const totalWidth = Math.max(isCompactEgo ? 380 : 640, curX - colGap + padX + rightArcPad);
+
     // Compute aggregate crossing metric (diagnostic / unit-testable)
     let totalCrossings = 0;
     for (let i = 0; i < columns.length - 1; i++) {
@@ -425,6 +435,8 @@
       stats: g.stats,
       width: totalWidth,
       height: totalHeight,
+      rightArcPad,
+      leftArcPad,
       columns,
       nodes: g.nodes,
       nodeMap,
@@ -505,7 +517,7 @@
       preference: "偏好",
       fact: "事实",
       workflow: "工作流",
-      procedure: "规则",
+      procedure: "常驻原则",
       commitment: "承诺",
       person: "人物",
       episode_note: "要点",
@@ -535,15 +547,25 @@
     return `${base}${extra}`;
   }
 
+  function _stickyColOffsetY(tf) {
+    const k = Number((tf && tf.k) || 1);
+    const y = Number((tf && tf.y) || 0);
+    if (!Number.isFinite(k) || k <= 0) return 0;
+    const screenTop = y + 18 * k;
+    return screenTop < 8 ? ((8 - y) / k - 18) : 0;
+  }
+
   /**
    * Build crisp pure inline SVG markup (zero external libraries, zero inline event handlers).
    */
   function buildSvgMarkup(layout, opts) {
     const selectedId = opts && opts.selectedId ? String(opts.selectedId) : "";
     const transform = (opts && opts.transform) || { x: 0, y: 0, k: 1 };
+    const colStickyDy = _stickyColOffsetY(transform);
 
     const colHeaders = layout.columns.map((c) => `
       <g class="mg-col-head" transform="translate(${c.x}, 18)">
+        <rect x="-6" y="-8" width="${c.width + 12}" height="31" rx="6" fill="var(--md-sys-color-surface-container)" fill-opacity="0.94" />
         <text class="mg-col-title" x="2" y="12">${_esc(c.title)}</text>
         <text class="mg-col-cnt" x="${c.width - 2}" y="12" text-anchor="end">${c.count}</text>
         <line class="mg-col-rule" x1="0" y1="21" x2="${c.width}" y2="21" />
@@ -574,7 +596,8 @@
       const subMaxUnits = Math.max(14, Math.min(27, Math.floor((n.w - 24) / 6.8)));
       const badgeText = _truncateLabel(_nodeKindBadge(n), badgeMaxUnits);
       const titleText = _truncateLabel(n.label, titleMaxUnits);
-      const subRaw = n.sublabel || (n.project ? n.project : "");
+      const projLabel = n.project_display || n.project || "";
+      const subRaw = n.sublabel || projLabel;
       const subText = _truncateLabel(subRaw, subMaxUnits);
       const dotCls = _privacyDotClass(n.privacy_tier);
       const isDimStatus = n.status === "superseded" || n.status === "retracted" || n.status === "decayed" || n.status === "expired";
@@ -596,7 +619,7 @@
 
       const titleY = n.h <= 50 ? 31.5 : (n.h <= 54 ? 33.0 : 34.5);
       const subY = n.h <= 50 ? 44.0 : (n.h <= 54 ? 45.8 : 48.0);
-      const fullTip = [n.label, n.sublabel, n.project ? `项目: ${n.project}` : ""].filter(Boolean).join(" · ");
+      const fullTip = [n.label, n.sublabel, projLabel ? `项目: ${projLabel}` : ""].filter(Boolean).join(" · ");
 
       return `
         <g
@@ -635,9 +658,9 @@
           </marker>
         </defs>
         <g class="mg-viewport" transform="translate(${transform.x.toFixed(1)}, ${transform.y.toFixed(1)}) scale(${transform.k.toFixed(3)})">
-          <g class="mg-col-layer">${colHeaders}</g>
           <g class="mg-edge-layer">${edgesHtml}</g>
           <g class="mg-node-layer">${nodesHtml}</g>
+          <g class="mg-col-layer" transform="translate(0, ${colStickyDy.toFixed(1)})">${colHeaders}</g>
         </g>
       </svg>
     `;
@@ -656,7 +679,8 @@
     const sx = (cw - margin) / lw;
     const sy = (ch - margin) / lh;
     const rawFit = Math.min(sx, sy);
-    const minK = isCompact ? 0.80 : 0.72;
+    const allowNarrowCompact = isCompact && Boolean(opts && opts.responsiveCompact) && cw < 620;
+    const minK = isCompact ? (allowNarrowCompact ? 0.62 : 0.80) : 0.72;
     const maxK = 1.05;
     const k = Math.max(minK, Math.min(maxK, rawFit));
 
@@ -670,9 +694,11 @@
       ? (nodeMap.get(focusId) || nodeMap.get(selId) || null)
       : null;
 
-    const firstColX = cols.length ? Number(cols[0].x || 0) : 0;
+    const leftArcExtra = Number((layout && layout.leftArcPad) || 0);
+    const rightArcExtra = Number((layout && layout.rightArcPad) || 0);
+    const firstColX = cols.length ? Math.max(0, Number(cols[0].x || 0) - leftArcExtra) : 0;
     const lastCol = cols.length ? cols[cols.length - 1] : null;
-    const contentRight = lastCol ? (Number(lastCol.x || 0) + Number(lastCol.width || 0)) : lw;
+    const contentRight = lastCol ? (Number(lastCol.x || 0) + Number(lastCol.width || 0) + rightArcExtra) : lw;
     const contentSpanScaled = Math.max(0, (contentRight - firstColX) * k);
     const minLeftPad = isCompact ? 10 : 14;
     const minUnclippedX = Math.ceil(minLeftPad - firstColX * k);
@@ -681,12 +707,8 @@
     if (scaledW <= cw) {
       x = Math.round((cw - scaledW) / 2);
     } else if (contentSpanScaled > 0 && contentSpanScaled <= cw - minLeftPad * 2) {
-      // Total layout width only exceeded `cw` due to outer padding/arc margins; center the actual columns cleanly.
+      // Total layout width only exceeded `cw` due to outer padding; center the actual columns + arcs cleanly.
       x = Math.round((cw - (firstColX + contentRight) * k) / 2);
-    } else if (anchorNode) {
-      const targetX = Math.round(cw / 2 - anchorNode.cx * k);
-      const rightBoundX = Math.round(cw - contentRight * k - minLeftPad);
-      x = Math.max(minUnclippedX, Math.max(rightBoundX, Math.min(minUnclippedX, targetX)));
     } else {
       x = minUnclippedX;
     }
@@ -724,7 +746,10 @@
         : { width: vw, height: vh };
       const cw = box.width > 120 ? box.width : vw;
       const ch = box.height > 120 ? box.height : vh;
-      return computeFitTransform(layout, cw, ch, { selectedId: cb.selectedId || layout.focus_id || "" });
+      return computeFitTransform(layout, cw, ch, {
+        selectedId: cb.selectedId || layout.focus_id || "",
+        responsiveCompact: true,
+      });
     };
 
     const initTf = cb.initialTransform && typeof cb.initialTransform === "object"
@@ -741,6 +766,7 @@
 
     const svgEl = containerEl.querySelector(".mg-svg");
     const viewportEl = containerEl.querySelector(".mg-viewport");
+    const colLayerEl = containerEl.querySelector(".mg-col-layer");
     if (!svgEl || !viewportEl) {
       return { layout, fitToView() {}, zoomBy() {}, setSelected() {}, destroy() {} };
     }
@@ -750,6 +776,10 @@
         "transform",
         `translate(${tf.x.toFixed(1)}, ${tf.y.toFixed(1)}) scale(${tf.k.toFixed(3)})`,
       );
+      if (colLayerEl) {
+        const dy = _stickyColOffsetY(tf);
+        colLayerEl.setAttribute("transform", `translate(0, ${dy.toFixed(1)})`);
+      }
       if (typeof cb.onZoomChange === "function") cb.onZoomChange(Math.round(tf.k * 100));
     };
 

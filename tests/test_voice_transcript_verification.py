@@ -729,9 +729,9 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["verifyPosts"] == [{"verified": True, "verified_text": "蓝鲸把周三的会议改到九点"}]
     assert out["hasAsrBackupDetails"] is True
     assert [c["status"] for c in out["atlasEvChips"]] == ["machine_asr", "human_verified"]
-    assert out["atlasEvChips"][0]["text"] == "ASR 机器转写"
+    assert out["atlasEvChips"][0]["text"] == "机器转写 · ASR"
     assert out["atlasEvChips"][1]["text"] == "✓ 已人工校对"
-    assert out["reverseChipText"] == "ASR 机器转写"
+    assert out["reverseChipText"] == "机器转写 · ASR"
     assert out["reverseChipStatus"] == "machine_asr"
     assert out["reverseMetaHasVoiceLabel"] is True
 
