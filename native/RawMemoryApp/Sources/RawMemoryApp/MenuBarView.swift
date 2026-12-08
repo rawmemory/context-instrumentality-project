@@ -140,8 +140,9 @@ struct MenuBarView: View {
         let ag = state.pulse.agents
         if !state.engineOnline { return ("离线", palette.danger) }
         if state.pulse.loaded && !ag.binaryReady { return ("二进制异常", palette.danger) }
-        if ag.liveSessionCount > 0 { return ("\(ag.liveSessionCount) 会话在线", palette.emerald) }
-        if ag.connectedCount > 0 { return ("\(ag.connectedCount) 已接入", palette.emerald) }
+        if ag.connectedCount > 0 { return ("本机已连 \(ag.connectedCount) 个", palette.emerald) }
+        if ag.liveSessionCount > 0 { return ("本机已连 \(ag.liveSessionCount) 个", palette.emerald) }
+        if ag.remoteEnabled { return ("云端在线", palette.accent) }
         return ("未接入", palette.inkMuted)
     }
 
@@ -657,6 +658,20 @@ struct MenuBarView: View {
                     .frame(height: 0.5)
 
                 let ag = state.pulse.agents
+                if ag.remoteEnabled {
+                    RemoteAgentHealthRow(
+                        activeGrants: ag.remoteActiveGrants,
+                        publicUrl: ag.remotePublicUrl,
+                        palette: palette
+                    ) {
+                        openWorkbench(route: "agents")
+                    }
+                    Rectangle()
+                        .fill(palette.hairline)
+                        .frame(height: 0.5)
+                        .padding(.leading, 26)
+                }
+
                 if state.pulse.loaded && !ag.binaryReady {
                     AgentEmptyStatusRow(
                         dotColor: palette.danger,
@@ -667,22 +682,34 @@ struct MenuBarView: View {
                         openWorkbench(route: "agents")
                     }
                 } else if ag.clients.isEmpty {
-                    AgentEmptyStatusRow(
-                        dotColor: palette.inkMuted,
-                        text: ag.installedCount > 0
-                            ? "发现 \(ag.installedCount) 个本机 AI 客户端可一键接入"
-                            : "暂未检测到已接入的 AI 客户端",
-                        cta: "去接入",
-                        palette: palette
-                    ) {
-                        openWorkbench(route: "agents")
+                    if !ag.connectedNames.isEmpty {
+                        AgentEmptyStatusRow(
+                            dotColor: palette.emerald,
+                            text: "本机已连 \(max(ag.connectedCount, ag.connectedNames.count)) 个 · \(ag.connectedNames.prefix(3).joined(separator: "、"))",
+                            cta: "管理",
+                            palette: palette
+                        ) {
+                            openWorkbench(route: "agents")
+                        }
+                    } else {
+                        AgentEmptyStatusRow(
+                            dotColor: palette.inkMuted,
+                            text: ag.installedCount > 0
+                                ? "发现 \(ag.installedCount) 个本机 AI 客户端可一键接入"
+                                : "暂未检测到已接入的 AI 客户端",
+                            cta: "去接入",
+                            palette: palette
+                        ) {
+                            openWorkbench(route: "agents")
+                        }
                     }
                 } else {
-                    ForEach(Array(ag.clients.prefix(4).enumerated()), id: \.element.id) { idx, cl in
+                    let maxLocalRows = ag.remoteEnabled ? 3 : 4
+                    ForEach(Array(ag.clients.prefix(maxLocalRows).enumerated()), id: \.element.id) { idx, cl in
                         AgentClientHealthRow(client: cl, palette: palette) {
                             openWorkbench(route: "agents")
                         }
-                        if idx < min(ag.clients.count, 4) - 1 {
+                        if idx < min(ag.clients.count, maxLocalRows) - 1 {
                             Rectangle()
                                 .fill(palette.hairline)
                                 .frame(height: 0.5)
@@ -1322,6 +1349,59 @@ private struct AgentClientHealthRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
+    }
+}
+
+private struct RemoteAgentHealthRow: View {
+    let activeGrants: Int
+    let publicUrl: String
+    let palette: MenuBarPalette
+    let action: () -> Void
+    @State private var hovered = false
+
+    private var shortHost: String {
+        guard !publicUrl.isEmpty, let url = URL(string: publicUrl), let host = url.host, !host.isEmpty else {
+            return "Remote MCP"
+        }
+        return host
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: "globe")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .frame(width: 10)
+
+                Text("云端在线 · \(activeGrants) 授权")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 1.5)
+                    .background(palette.accent.opacity(0.12), in: Capsule())
+
+                Spacer(minLength: 4)
+
+                Text(shortHost)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(palette.inkSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(palette.inkMuted)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(hovered ? palette.hover : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help(publicUrl.isEmpty ? "管理云端 Remote MCP 连接与授权" : publicUrl)
     }
 }
 

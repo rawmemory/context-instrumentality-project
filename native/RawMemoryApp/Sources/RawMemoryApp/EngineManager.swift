@@ -74,6 +74,10 @@ struct PulseAgentsHealth: Sendable {
     var connectedCount: Int = 0
     var installedCount: Int = 0
     var liveSessionCount: Int = 0
+    var connectedNames: [String] = []
+    var remoteEnabled: Bool = false
+    var remoteActiveGrants: Int = 0
+    var remotePublicUrl: String = ""
     var clients: [PulseAgentClient] = []
     var shareableMemories: Int = 0
     var shareableDecisions: Int = 0
@@ -938,6 +942,10 @@ final class EngineManager {
                 ah.connectedCount = ag["connected_count"] as? Int ?? 0
                 ah.installedCount = ag["installed_count"] as? Int ?? 0
                 ah.liveSessionCount = ag["live_session_count"] as? Int ?? 0
+                ah.connectedNames = ag["connected_names"] as? [String] ?? []
+                ah.remoteEnabled = ag["remote_enabled"] as? Bool ?? false
+                ah.remoteActiveGrants = ag["remote_active_grants"] as? Int ?? 0
+                ah.remotePublicUrl = ag["remote_public_url"] as? String ?? ""
                 ah.shareableMemories = ag["shareable_memories"] as? Int ?? 0
                 ah.shareableDecisions = ag["shareable_decisions"] as? Int ?? 0
                 if let cArr = ag["clients"] as? [[String: Any]] {

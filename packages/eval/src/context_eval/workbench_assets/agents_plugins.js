@@ -1,13 +1,390 @@
-// ==================== Connect Agents Studio (4-Layer Setup: Compact MCP + Always-On Rule + Skills + SessionStart Hook) ====================
+// ==================== Connect Agents Studio & Unified Connect Hub (REC-213) ====================
+function _getChubState() {
+  if (typeof CONNECT_HUB_STATE !== "undefined" && CONNECT_HUB_STATE) {
+    return CONNECT_HUB_STATE;
+  }
+  if (!window.__RM_CONNECT_HUB_STATE) {
+    window.__RM_CONNECT_HUB_STATE = {
+      loaded: false,
+      loading: false,
+      overview: null,
+      tab: "local",
+      installingAll: false,
+      remoteBusy: false,
+      tunnelMode: "cloudflared",
+      tunnelModeDirty: false,
+      customPublicUrl: "",
+      customTokenLabel: "",
+      customTokenScopes: {
+        "memories:read": true,
+        "knowledge:read": true,
+        "memories:write": false,
+      },
+      mintingPresetId: "",
+      revokingGrantId: "",
+      lastMintedToken: null,
+      briefTarget: "instinct",
+      briefPreset: "compact",
+      briefProject: "",
+      briefLoading: false,
+      briefResult: null,
+    };
+  }
+  return window.__RM_CONNECT_HUB_STATE;
+}
+
+const _CHUB_CLOUD_PRESET_DEFAULTS = [
+  {
+    id: "grok",
+    name: "Grok / Grok Bot",
+    vendor: "xAI",
+    protocol: "Remote MCP · OAuth 2.1 / Bearer",
+    setup_url: "https://grok.com/connectors",
+    steps: [
+      "打开 grok.com/connectors 添加 Custom Remote MCP 连接器。",
+      "粘贴上方 HTTPS /mcp 入口地址，并填入右侧一键生成的专属 Token。",
+    ],
+  },
+  {
+    id: "meta_muse",
+    name: "Meta Muse",
+    vendor: "Meta",
+    protocol: "Remote MCP · OAuth 2.1 / Bearer",
+    setup_url: "",
+    steps: [
+      "在 Meta Muse 连接器或 MCP 扩展设置中新增远程 MCP 服务器。",
+      "填写上方 HTTPS /mcp 入口地址，使用 OAuth 2.1 授权或专属 Bearer Token。",
+    ],
+  },
+  {
+    id: "claude_ai",
+    name: "Claude.ai (Web / iOS)",
+    vendor: "Anthropic",
+    protocol: "Remote MCP · OAuth 2.1",
+    setup_url: "https://claude.ai/settings/connectors",
+    steps: [
+      "在 claude.ai/settings/connectors 点击 Add custom connector。",
+      "填入上方 HTTPS /mcp 地址，按引导完成本机 OAuth 2.1 一键同意或填入 Token。",
+    ],
+  },
+  {
+    id: "chatgpt",
+    name: "ChatGPT Connectors",
+    vendor: "OpenAI",
+    protocol: "Remote MCP · OAuth 2.1",
+    setup_url: "https://chatgpt.com/#settings/Connectors",
+    steps: [
+      "进入 ChatGPT Settings → Connectors 添加自定义 MCP 连接器。",
+      "粘贴上方 HTTPS /mcp 地址并完成 OAuth 2.1 授权或配置 Bearer Token。",
+    ],
+  },
+];
+
+const _CHUB_SCOPE_LABELS = {
+  "memories:read": "记忆读取",
+  "knowledge:read": "知识库读取",
+  "memories:write": "记忆写入",
+};
+
+function _formatScopeSummary(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "记忆 · 知识库 · Vault T1";
+  return s.replace(/\s*\+\s*/g, " · ");
+}
+
+async function _chubCopyText(text, successMsg) {
+  const val = String(text || "");
+  if (!val) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(val);
+      showToast(successMsg || "已复制到剪贴板");
+      return true;
+    }
+  } catch (_) {}
+  showToast("浏览器限制剪贴板权限，请手动复制");
+  return false;
+}
+
 async function loadAgents() {
   try {
     STATE.agents = await fetch("/api/agents/status").then(r => r.json());
+    if (typeof loadConnectOverview === "function") {
+      loadConnectOverview(true);
+    }
     renderAgents();
     if (STATE.tab === "today" && typeof renderToday === "function") renderToday();
     renderSidebar();
   } catch (err) {
     console.error(err);
   }
+}
+
+async function installAllDetectedAgents() {
+  const chub = _getChubState();
+  if (chub.installingAll) return;
+  chub.installingAll = true;
+  renderAgents();
+  try {
+    const res = await fetch("/api/v1/connect/local/install-all", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "批量接入失败");
+    const cnt = Number(data.installed_count || 0);
+    const errs = Array.isArray(data.errors) ? data.errors : [];
+    await Promise.all([
+      loadAgents(),
+      typeof loadConnectOverview === "function" ? loadConnectOverview(true) : Promise.resolve(),
+    ]);
+    if (cnt > 0) {
+      showToast(`已一键接入 ${cnt} 个本机 Agent（重启对应客户端即可生效）`);
+    } else if (errs.length > 0) {
+      showToast("部分 Agent 接入异常：" + String(errs[0]));
+    } else {
+      showToast("已检测到的本机 Agent 均已处于最新接入状态");
+    }
+  } catch (err) {
+    showToast("批量接入失败：" + String(err.message || err));
+  } finally {
+    chub.installingAll = false;
+    renderAgents();
+  }
+}
+
+async function startRemoteMcpServer() {
+  const chub = _getChubState();
+  if (chub.remoteBusy) return;
+  const tunnelMode = chub.tunnelMode || "cloudflared";
+  const customUrl = String(chub.customPublicUrl || "").trim();
+  if (tunnelMode === "custom" && !/^https:\/\//i.test(customUrl)) {
+    showToast("请输入以 https:// 开头的自定义公网域名");
+    return;
+  }
+  chub.remoteBusy = true;
+  renderAgents();
+  try {
+    const res = await fetch("/api/v1/connect/remote/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tunnel_mode: tunnelMode,
+        custom_public_url: tunnelMode === "custom" ? customUrl : "",
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.detail || data.error || (data.status && data.status.last_error) || "启动云端入口失败");
+    }
+    if (data.status && chub.overview) {
+      chub.overview.remote = { ...(chub.overview.remote || {}), ...data.status };
+    }
+    if (typeof loadConnectOverview === "function") {
+      await loadConnectOverview(true);
+    }
+    showToast("云端 MCP 入口已启动（仅开放 shareable 记忆与知识库）");
+  } catch (err) {
+    showToast("启动失败：" + String(err.message || err));
+  } finally {
+    chub.remoteBusy = false;
+    renderAgents();
+  }
+}
+
+async function stopRemoteMcpServer() {
+  const chub = _getChubState();
+  if (chub.remoteBusy) return;
+  chub.remoteBusy = true;
+  renderAgents();
+  try {
+    const res = await fetch("/api/v1/connect/remote/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "停止失败");
+    if (data.status && chub.overview) {
+      chub.overview.remote = { ...(chub.overview.remote || {}), ...data.status };
+    }
+    if (typeof loadConnectOverview === "function") {
+      await loadConnectOverview(true);
+    }
+    showToast("已停止云端 MCP 入口");
+  } catch (err) {
+    showToast("停止失败：" + String(err.message || err));
+  } finally {
+    chub.remoteBusy = false;
+    renderAgents();
+  }
+}
+
+async function mintRemoteMcpToken(presetId, presetName, scopesOverride) {
+  const chub = _getChubState();
+  if (chub.mintingPresetId) return;
+  const pid = String(presetId || "custom").trim() || "custom";
+  const label = String(presetName || "").trim() || (pid === "custom" ? "自定义云端 Agent" : pid);
+  const scopes = Array.isArray(scopesOverride) && scopesOverride.length
+    ? scopesOverride
+    : ["memories:read", "knowledge:read", "memories:write"];
+
+  chub.mintingPresetId = pid;
+  renderAgents();
+  try {
+    const res = await fetch("/api/v1/connect/remote/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        label,
+        client_preset: pid,
+        scopes,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.token) {
+      throw new Error(data.detail || "生成 Token 失败");
+    }
+    const rem = (chub.overview && chub.overview.remote) || {};
+    chub.lastMintedToken = {
+      id: (data.grant && data.grant.id) || "",
+      token: String(data.token),
+      label: (data.grant && data.grant.label) || label,
+      client_preset: (data.grant && data.grant.client_preset) || pid,
+      mcp_endpoint_url: data.mcp_endpoint_url || rem.mcp_endpoint_url || (rem.public_url ? `${rem.public_url.replace(/\/$/, "")}/mcp` : ""),
+    };
+    if (pid === "custom") {
+      chub.customTokenLabel = "";
+    }
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(String(data.token));
+      }
+    } catch (_) {}
+    if (typeof loadConnectOverview === "function") {
+      await loadConnectOverview(true);
+    }
+    showToast(`已为 ${chub.lastMintedToken.label} 生成专属 Token 并复制（仅展示一次）`);
+  } catch (err) {
+    showToast("生成 Token 失败：" + String(err.message || err));
+  } finally {
+    chub.mintingPresetId = "";
+    renderAgents();
+  }
+}
+
+async function revokeRemoteMcpGrant(grantId, label) {
+  const chub = _getChubState();
+  if (!grantId || chub.revokingGrantId) return;
+  chub.revokingGrantId = grantId;
+  renderAgents();
+  try {
+    const res = await fetch(`/api/v1/connect/remote/grants/${encodeURIComponent(grantId)}`, {
+      method: "DELETE",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "吊销失败");
+    if (chub.lastMintedToken && chub.lastMintedToken.id === grantId) {
+      chub.lastMintedToken = null;
+    }
+    if (typeof loadConnectOverview === "function") {
+      await loadConnectOverview(true);
+    }
+    showToast(`已立即吊销「${label || grantId}」的云端访问授权`);
+  } catch (err) {
+    showToast("吊销失败：" + String(err.message || err));
+  } finally {
+    chub.revokingGrantId = "";
+    renderAgents();
+  }
+}
+
+async function exportPortableContextBrief() {
+  const chub = _getChubState();
+  if (chub.briefLoading) return;
+  const target = chub.briefTarget || "instinct";
+  const preset = chub.briefPreset || "compact";
+  const maxTokens = preset === "full" ? 4000 : 1500;
+  const format = target === "agents_md" ? "agents_md" : "markdown";
+  const project = String(chub.briefProject || "").trim() || null;
+
+  chub.briefLoading = true;
+  renderAgents();
+  try {
+    const res = await fetch("/api/v1/connect/brief/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        preset,
+        max_tokens: maxTokens,
+        project,
+        target_agent: target,
+        format,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "生成上下文包失败");
+    chub.briefResult = data;
+    const md = String(data.markdown || "");
+    if (md) {
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(md);
+        }
+      } catch (_) {}
+    }
+    showToast("已生成并复制脱敏上下文包，可直接粘贴给目标 AI");
+  } catch (err) {
+    showToast("生成失败：" + String(err.message || err));
+  } finally {
+    chub.briefLoading = false;
+    renderAgents();
+  }
+}
+
+function _resolveCloudPresets(overview) {
+  const serverList = (overview && Array.isArray(overview.cloud_presets)) ? overview.cloud_presets : [];
+  const normKey = (raw) => String(raw || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  const aliasMap = {
+    grok: ["grok", "grokbot", "xai"],
+    meta_muse: ["metamuse", "muse"],
+    claude_ai: ["claudeai", "claude", "claudeweb"],
+    chatgpt: ["chatgpt", "chatgptconnectors", "openai"],
+  };
+  return _CHUB_CLOUD_PRESET_DEFAULTS.map((def) => {
+    const keys = aliasMap[def.id] || [normKey(def.id)];
+    const hit = serverList.find((p) => p && keys.includes(normKey(p.id || p.name)));
+    if (!hit) return def;
+    const steps = Array.isArray(hit.steps) && hit.steps.length ? hit.steps.slice(0, 3) : def.steps;
+    return {
+      id: String(hit.id || def.id),
+      name: String(hit.name || def.name),
+      vendor: String(hit.vendor || def.vendor),
+      protocol: String(hit.protocol || def.protocol),
+      setup_url: String(hit.setup_url || def.setup_url || ""),
+      steps,
+    };
+  });
+}
+
+function _collectBriefProjects() {
+  const names = new Set();
+  if (typeof STATE !== "undefined" && STATE.project) names.add(String(STATE.project));
+  const ovProjs = (typeof STATE !== "undefined" && STATE.overview && Array.isArray(STATE.overview.projects))
+    ? STATE.overview.projects
+    : [];
+  ovProjs.forEach((p) => {
+    const name = typeof p === "string" ? p : (p && p.project);
+    if (name && name !== "unassigned") names.add(String(name));
+  });
+  const profs = (typeof STATE !== "undefined" && STATE.memAtlas && STATE.memAtlas.project_profiles)
+    ? STATE.memAtlas.project_profiles
+    : {};
+  Object.keys(profs || {}).forEach((k) => {
+    if (k && k !== "unassigned") names.add(String(k));
+  });
+  return Array.from(names).slice(0, 40);
 }
 
 async function installAgentClient(clientId, name) {
@@ -216,6 +593,63 @@ function _bindAgentsEvents(host) {
   if (!host || host.dataset.agBound === "1") return;
   host.dataset.agBound = "1";
   host.addEventListener("click", (ev) => {
+    const chubBtn = ev.target instanceof Element ? ev.target.closest("[data-chub-action]") : null;
+    if (chubBtn && host.contains(chubBtn)) {
+      const cAct = chubBtn.dataset.chubAction;
+      const chub = _getChubState();
+      if (cAct === "set-tab") {
+        const nextTab = chubBtn.dataset.chubTab || "local";
+        if (["local", "remote", "portable"].includes(nextTab)) {
+          chub.tab = nextTab;
+          if (!chub.loaded && typeof loadConnectOverview === "function") {
+            loadConnectOverview(false);
+          }
+          renderAgents();
+        }
+      } else if (cAct === "refresh-overview") {
+        if (typeof loadConnectOverview === "function") loadConnectOverview(true);
+        loadAgents();
+      } else if (cAct === "install-all-local") {
+        installAllDetectedAgents();
+      } else if (cAct === "remote-start") {
+        startRemoteMcpServer();
+      } else if (cAct === "remote-stop") {
+        stopRemoteMcpServer();
+      } else if (cAct === "mint-token") {
+        mintRemoteMcpToken(chubBtn.dataset.presetId || "custom", chubBtn.dataset.presetName || "");
+      } else if (cAct === "mint-custom-token") {
+        const scopes = Object.entries(chub.customTokenScopes || {})
+          .filter(([, enabled]) => Boolean(enabled))
+          .map(([k]) => k);
+        mintRemoteMcpToken("custom", chub.customTokenLabel || "自定义云端 Agent", scopes.length ? scopes : ["memories:read"]);
+      } else if (cAct === "dismiss-minted-token") {
+        chub.lastMintedToken = null;
+        renderAgents();
+      } else if (cAct === "revoke-grant") {
+        revokeRemoteMcpGrant(chubBtn.dataset.grantId || "", chubBtn.dataset.grantLabel || "");
+      } else if (cAct === "copy-text") {
+        _chubCopyText(chubBtn.dataset.copyValue || "", chubBtn.dataset.copyLabel || "已复制");
+      } else if (cAct === "set-brief-target") {
+        const nextTarget = chubBtn.dataset.briefTarget || "instinct";
+        if (["instinct", "generic_cloud", "agents_md"].includes(nextTarget)) {
+          chub.briefTarget = nextTarget;
+          renderAgents();
+        }
+      } else if (cAct === "set-brief-preset") {
+        const nextPreset = chubBtn.dataset.briefPreset || "compact";
+        if (["compact", "full"].includes(nextPreset)) {
+          chub.briefPreset = nextPreset;
+          renderAgents();
+        }
+      } else if (cAct === "export-brief") {
+        exportPortableContextBrief();
+      } else if (cAct === "copy-brief") {
+        const md = (chub.briefResult && chub.briefResult.markdown) || "";
+        _chubCopyText(md, "已复制脱敏上下文包");
+      }
+      return;
+    }
+
     const btn = ev.target instanceof Element ? ev.target.closest("[data-ag-action]") : null;
     if (!btn || !host.contains(btn)) return;
     const act = btn.dataset.agAction;
@@ -247,13 +681,390 @@ function _bindAgentsEvents(host) {
       uninstallAgentClient(btn.dataset.clientId || "", btn.dataset.clientName || "");
     }
   });
+  host.addEventListener("change", (ev) => {
+    const t = ev.target;
+    if (!(t instanceof Element)) return;
+    const chub = _getChubState();
+    const kind = t.getAttribute("data-chub-change");
+    if (kind === "tunnel-mode") {
+      chub.tunnelMode = t.value || "cloudflared";
+      chub.tunnelModeDirty = true;
+      renderAgents();
+    } else if (kind === "brief-project") {
+      chub.briefProject = t.value || "";
+      renderAgents();
+    } else if (kind === "custom-scope") {
+      const sc = t.getAttribute("data-scope") || "";
+      if (sc) {
+        chub.customTokenScopes = { ...(chub.customTokenScopes || {}), [sc]: Boolean(t.checked) };
+      }
+    }
+  });
+  host.addEventListener("input", (ev) => {
+    const t = ev.target;
+    if (!(t instanceof Element)) return;
+    const chub = _getChubState();
+    const kind = t.getAttribute("data-chub-input");
+    if (kind === "custom-url") {
+      chub.customPublicUrl = t.value || "";
+    } else if (kind === "custom-token-label") {
+      chub.customTokenLabel = t.value || "";
+    }
+  });
   host.addEventListener("keydown", (ev) => {
     const t = ev.target;
     if (t instanceof Element && t.id === "agentPreviewQuery" && ev.key === "Enter") {
       ev.preventDefault();
       runAgentHandshakeTest();
+    } else if (t instanceof Element && t.getAttribute("data-chub-input") === "custom-token-label" && ev.key === "Enter") {
+      ev.preventDefault();
+      const chub = _getChubState();
+      const scopes = Object.entries(chub.customTokenScopes || {})
+        .filter(([, enabled]) => Boolean(enabled))
+        .map(([k]) => k);
+      mintRemoteMcpToken("custom", chub.customTokenLabel || "自定义云端 Agent", scopes.length ? scopes : ["memories:read"]);
     }
   });
+}
+
+function _renderRemoteAgentsTabHtml(chub) {
+  const ov = chub.overview || {};
+  const remote = (ov && ov.remote && typeof ov.remote === "object") ? ov.remote : {};
+  const running = Boolean(remote.running);
+  const port = Number(remote.port || 8766);
+  const tunnelMode = chub.tunnelMode || remote.tunnel_mode || "cloudflared";
+  const endpointUrl = String(
+    remote.mcp_endpoint_url
+    || (remote.public_url ? `${String(remote.public_url).replace(/\/$/, "")}/mcp` : "")
+    || (running ? `http://127.0.0.1:${port}/mcp` : ""),
+  );
+  const grants = (Array.isArray(remote.grants) ? remote.grants : []).filter((g) => g && !g.revoked);
+  const auditRows = Array.isArray(remote.recent_audit) ? remote.recent_audit : [];
+  const cloudPresets = _resolveCloudPresets(ov);
+  const minted = chub.lastMintedToken;
+  const scopesMap = chub.customTokenScopes || {};
+
+  const mintedBannerHtml = minted ? `
+    <section class="chub-token-banner" aria-label="新生成的专属 Token">
+      <div class="chub-token-banner-head">
+        <div>
+          <strong class="chub-token-title">✓ 已生成「${esc(minted.label)}」专属 Bearer Token</strong>
+          <div class="chub-token-warn">此 Token 仅展示一次，本机磁盘仅存 SHA-256 哈希；如遗失请直接吊销后重新生成。</div>
+        </div>
+        <button type="button" class="md-btn md-btn--text md-btn--compact" data-chub-action="dismiss-minted-token">收起</button>
+      </div>
+      <div class="chub-token-code-row">
+        <code class="mono chub-token-val">${esc(minted.token)}</code>
+        <button
+          type="button"
+          class="md-btn md-btn--tonal md-btn--compact"
+          data-chub-action="copy-text"
+          data-copy-value="${esc(minted.token)}"
+          data-copy-label="已复制专属 Bearer Token"
+        >复制 Token</button>
+      </div>
+      ${minted.mcp_endpoint_url ? `
+        <div class="chub-token-ep">
+          <span>入口地址：</span>
+          <code class="mono">${esc(minted.mcp_endpoint_url)}</code>
+          <button
+            type="button"
+            class="md-btn md-btn--outlined md-btn--compact"
+            data-chub-action="copy-text"
+            data-copy-value="${esc(minted.mcp_endpoint_url)}"
+            data-copy-label="已复制云端 MCP 入口地址"
+          >复制地址</button>
+        </div>
+      ` : ""}
+    </section>
+  ` : "";
+
+  const grantsHtml = grants.length
+    ? `<div class="chub-grant-list">
+        ${grants.map((g) => {
+          const gid = String(g.id || "");
+          const glbl = String(g.label || g.client_preset || gid);
+          const scList = Array.isArray(g.scopes) ? g.scopes : [];
+          const lastUsedTxt = g.last_used_ms ? `最近使用 ${fmtTimeShort(g.last_used_ms)}` : "尚未调用";
+          const createdTxt = g.created_at_ms ? `签发于 ${fmtTimeShort(g.created_at_ms)}` : "";
+          const metaParts = [createdTxt, lastUsedTxt].filter(Boolean).join(" · ");
+          const revoking = chub.revokingGrantId === gid;
+          return `
+            <div class="chub-grant-row" data-grant-id="${esc(gid)}">
+              <div class="chub-grant-main">
+                <div class="chub-grant-top">
+                  <strong class="chub-grant-label">${esc(glbl)}</strong>
+                  ${g.client_preset ? `<span class="chip">${esc(g.client_preset)}</span>` : ""}
+                  ${scList.map((sc) => `<span class="chub-scope-pill">${esc(_CHUB_SCOPE_LABELS[sc] || sc)}</span>`).join("")}
+                </div>
+                ${metaParts ? `<div class="chub-grant-meta tnum">${esc(metaParts)}</div>` : ""}
+              </div>
+              <button
+                type="button"
+                class="md-btn md-btn--danger md-btn--compact"
+                data-chub-action="revoke-grant"
+                data-grant-id="${esc(gid)}"
+                data-grant-label="${esc(glbl)}"
+                ${revoking ? "disabled" : ""}
+              >${revoking ? "吊销中…" : "立即吊销"}</button>
+            </div>
+          `;
+        }).join("")}
+      </div>`
+    : `<div class="chub-empty-note">尚未签发云端连接授权。点击上方任一云端 Agent 卡片即可生成单 Agent 专属 Token。</div>`;
+
+  const auditHtml = auditRows.length
+    ? `<div class="chub-audit-list">
+        ${auditRows.slice(0, 12).map((a) => {
+          const isOk = String(a.status || "ok").toLowerCase() === "ok";
+          return `
+            <div class="chub-audit-row">
+              <span class="chub-audit-ts mono tnum">${esc(fmtTimeShort(a.ts_ms) || "刚刚")}</span>
+              <span class="chub-audit-agent">${esc(a.agent_label || "Cloud Agent")}</span>
+              <code class="chub-audit-tool mono">${esc(a.tool || "")}</code>
+              <span class="chip ${isOk ? "ok" : "amber"}">${esc(a.status || "ok")}</span>
+              <span class="chub-audit-lat mono tnum">${fmtNum(Math.round(Number(a.latency_ms || 0)))} ms</span>
+            </div>
+          `;
+        }).join("")}
+      </div>`
+    : `<div class="chub-empty-note">暂无云端 Agent 召回审计记录。</div>`;
+
+  return `
+    <div class="chub-privacy-banner" role="note" aria-label="云端安全隔离声明">
+      <svg class="chub-privacy-ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+      </svg>
+      <span>云端安全隔离：仅开放 shareable 记忆与知识库，默认严禁 local_only 原文与 Vault T2/T3 密钥，单 Agent 独立 Token 可随时一键吊销</span>
+    </div>
+
+    <section class="md-surface-card ap-card chub-remote-card">
+      <div class="chub-remote-head">
+        <div class="chub-remote-title-wrap">
+          <strong class="chub-card-title">Remote MCP 独立服务与隧道</strong>
+          <span class="chip ${running ? "ok" : ""}">${running ? `运行中 · :${port}` : "未启动"}</span>
+          <span class="chub-scope-pill">OAuth 2.1 · 4 个安全工具</span>
+        </div>
+        <div class="chub-remote-head-acts">
+          ${running
+            ? `<button type="button" class="md-btn md-btn--danger md-btn--compact" data-chub-action="remote-stop" ${chub.remoteBusy ? "disabled" : ""}>${chub.remoteBusy ? "停止中…" : "停止"}</button>`
+            : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-chub-action="remote-start" ${chub.remoteBusy ? "disabled" : ""}>${chub.remoteBusy ? "启动中…" : "启动云端入口"}</button>`}
+        </div>
+      </div>
+
+      <div class="chub-remote-controls">
+        <div class="chub-field">
+          <label class="chub-field-lbl" for="chubTunnelMode">公网隧道模式</label>
+          <select id="chubTunnelMode" class="chub-select" data-chub-change="tunnel-mode" ${running || chub.remoteBusy ? "disabled" : ""}>
+            <option value="cloudflared" ${tunnelMode === "cloudflared" ? "selected" : ""}>Cloudflare Tunnel (cloudflared)${remote.cloudflared_available === false ? "（未安装）" : ""}</option>
+            <option value="tailscale" ${tunnelMode === "tailscale" ? "selected" : ""}>Tailscale Funnel${remote.tailscale_available === false ? "（未安装）" : ""}</option>
+            <option value="custom" ${tunnelMode === "custom" ? "selected" : ""}>自定义 HTTPS 域名</option>
+            <option value="none" ${tunnelMode === "none" ? "selected" : ""}>仅本机调试 :${port}</option>
+          </select>
+        </div>
+        ${tunnelMode === "custom" ? `
+          <div class="chub-field">
+            <label class="chub-field-lbl" for="chubCustomPublicUrl">自定义 HTTPS 公网地址</label>
+            <input
+              id="chubCustomPublicUrl"
+              class="chub-input"
+              type="url"
+              data-chub-input="custom-url"
+              value="${esc(chub.customPublicUrl || "")}"
+              placeholder="https://mcp.example.com"
+              ${running || chub.remoteBusy ? "disabled" : ""}
+            />
+          </div>
+        ` : ""}
+      </div>
+
+      <div class="chub-env-hints">
+        <span>cloudflared：${remote.cloudflared_available ? "✓ 已就绪" : "未检测到（可通过 brew install cloudflared 安装）"}</span>
+        <span>tailscale：${remote.tailscale_available ? "✓ 已就绪" : "未检测到"}</span>
+      </div>
+
+      ${remote.last_error ? `<div class="chub-err-note">${esc(remote.last_error)}</div>` : ""}
+
+      ${running && endpointUrl ? `
+        <div class="chub-endpoint-bar">
+          <div class="chub-endpoint-main">
+            <span class="chub-endpoint-lbl">HTTPS /mcp 入口地址</span>
+            <code class="chub-endpoint-url mono">${esc(endpointUrl)}</code>
+          </div>
+          <button
+            type="button"
+            class="md-btn md-btn--tonal md-btn--compact"
+            data-chub-action="copy-text"
+            data-copy-value="${esc(endpointUrl)}"
+            data-copy-label="已复制云端 MCP 入口地址"
+          >复制地址</button>
+        </div>
+      ` : ""}
+    </section>
+
+    ${mintedBannerHtml}
+
+    <div class="tl-group-lbl">主流云端 Agent 引导接入</div>
+    <div class="chub-cloud-grid">
+      ${cloudPresets.map((p) => {
+        const safeUrl = typeof safeExternalUrl === "function" ? safeExternalUrl(p.setup_url) : "";
+        const busy = chub.mintingPresetId === p.id;
+        return `
+          <article class="chub-cloud-card" data-cloud-preset="${esc(p.id)}">
+            <div class="chub-cloud-head">
+              <div class="chub-cloud-title-row">
+                <strong class="chub-cloud-name">${esc(p.name)}</strong>
+                <span class="chub-cloud-vendor">${esc(p.vendor)}</span>
+              </div>
+              <span class="chub-scope-pill">${esc(p.protocol || "Remote MCP")}</span>
+            </div>
+            <ol class="chub-step-list">
+              ${(p.steps || []).slice(0, 2).map((step) => `<li>${esc(step)}</li>`).join("")}
+            </ol>
+            <div class="chub-cloud-foot">
+              ${safeUrl
+                ? `<a class="chub-ext-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">打开连接器设置 ↗</a>`
+                : `<span class="chub-cloud-hint">支持 OAuth 2.1 / Bearer</span>`}
+              <button
+                type="button"
+                class="md-btn md-btn--tonal md-btn--compact"
+                data-chub-action="mint-token"
+                data-preset-id="${esc(p.id)}"
+                data-preset-name="${esc(p.name)}"
+                ${busy ? "disabled" : ""}
+              >${busy ? "生成中…" : "生成专属 Token 并复制"}</button>
+            </div>
+          </article>
+        `;
+      }).join("")}
+    </div>
+
+    <section class="md-surface-card ap-card chub-custom-token-card">
+      <div class="chub-custom-token-row">
+        <input
+          id="chubCustomTokenLabel"
+          class="chub-input"
+          type="text"
+          data-chub-input="custom-token-label"
+          value="${esc(chub.customTokenLabel || "")}"
+          placeholder="自定义云端 Agent 名称（如：手机助手 / 私有工作流）…"
+        />
+        <div class="chub-scope-checks">
+          ${Object.entries(_CHUB_SCOPE_LABELS).map(([k, lbl]) => `
+            <label class="chub-chk-pill">
+              <input type="checkbox" data-chub-change="custom-scope" data-scope="${esc(k)}" ${scopesMap[k] ? "checked" : ""} />
+              <span>${esc(lbl)}</span>
+            </label>
+          `).join("")}
+        </div>
+        <button
+          type="button"
+          class="md-btn md-btn--outlined md-btn--compact"
+          data-chub-action="mint-custom-token"
+          ${chub.mintingPresetId === "custom" ? "disabled" : ""}
+        >${chub.mintingPresetId === "custom" ? "生成中…" : "生成自定义 Token"}</button>
+      </div>
+    </section>
+
+    <div class="tl-group-lbl">已授权云端连接（${fmtNum(grants.length)}）</div>
+    <section class="md-surface-card ap-card">
+      ${grantsHtml}
+    </section>
+
+    <div class="tl-group-lbl">云端召回审计日志</div>
+    <section class="md-surface-card ap-card">
+      ${auditHtml}
+    </section>
+  `;
+}
+
+function _renderPortableBriefTabHtml(chub) {
+  const target = chub.briefTarget || "instinct";
+  const preset = chub.briefPreset || "compact";
+  const projects = _collectBriefProjects();
+  const res = chub.briefResult;
+  const stats = (res && res.stats && typeof res.stats === "object") ? res.stats : {};
+  const memCnt = Number(stats.memories ?? stats.memories_count ?? 0);
+  const decCnt = Number(stats.decisions ?? stats.decisions_count ?? 0);
+  const knCnt = Number(stats.knowledge ?? stats.knowledge_pages ?? stats.knowledge_count ?? 0);
+  const approxTokens = Number((res && res.approx_tokens) || 0);
+  const scrubbed = res ? (res.scrubbed !== false) : true;
+  const mdText = (res && res.markdown) || "";
+
+  const targets = [
+    { id: "instinct", title: "Instinct", desc: "极简自然语言个人上下文投喂包" },
+    { id: "generic_cloud", title: "通用云端 Bot", desc: "适配任意不支持 MCP 的网页 / 移动端 AI" },
+    { id: "agents_md", title: "Interoperable Context (AGENTS.md)", desc: "跨工具标准项目与偏好说明文档" },
+  ];
+
+  return `
+    <div class="chub-privacy-banner" role="note" aria-label="便携投喂脱敏说明">
+      <svg class="chub-privacy-ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+      </svg>
+      <span>便携脱敏投喂：仅导出 shareable 记忆、活跃决策与知识库摘要，自动剥离 local_only 原文、Vault T2/T3 密钥与敏感字段。</span>
+    </div>
+
+    <section class="md-surface-card ap-card chub-brief-card">
+      <div class="chub-field-lbl">1. 选择目标 AI / 格式</div>
+      <div class="chub-target-grid">
+        ${targets.map((t) => `
+          <button
+            type="button"
+            class="chub-target-btn ${target === t.id ? "is-selected" : ""}"
+            data-chub-action="set-brief-target"
+            data-brief-target="${esc(t.id)}"
+            aria-pressed="${target === t.id ? "true" : "false"}"
+          >
+            <strong class="chub-target-title">${esc(t.title)}</strong>
+            <span class="chub-target-desc">${esc(t.desc)}</span>
+          </button>
+        `).join("")}
+      </div>
+
+      <div class="chub-brief-controls">
+        <div class="chub-brief-ctrl-group">
+          <span class="chub-field-lbl">2. 篇幅预算</span>
+          <div class="md-seg" role="tablist" aria-label="上下文篇幅预算">
+            <button type="button" class="md-seg-btn ${preset === "compact" ? "on" : ""}" data-chub-action="set-brief-preset" data-brief-preset="compact">精简 1.5k</button>
+            <button type="button" class="md-seg-btn ${preset === "full" ? "on" : ""}" data-chub-action="set-brief-preset" data-brief-preset="full">完整 4k</button>
+          </div>
+        </div>
+
+        <div class="chub-brief-ctrl-group chub-brief-proj-group">
+          <label class="chub-field-lbl" for="chubBriefProject">3. 项目筛选（可选）</label>
+          <select id="chubBriefProject" class="chub-select" data-chub-change="brief-project">
+            <option value="" ${!chub.briefProject ? "selected" : ""}>全部项目（全局画像 + 活跃项目）</option>
+            ${projects.map((p) => `<option value="${esc(p)}" ${chub.briefProject === p ? "selected" : ""}>${esc(p)}</option>`).join("")}
+          </select>
+        </div>
+
+        <button
+          type="button"
+          class="md-btn md-btn--filled md-btn--compact chub-brief-export-btn"
+          data-chub-action="export-brief"
+          ${chub.briefLoading ? "disabled" : ""}
+        >${chub.briefLoading ? "生成中…" : "生成并复制上下文包"}</button>
+      </div>
+    </section>
+
+    <div class="tl-group-lbl">实时脱敏预览</div>
+    <section class="md-surface-card ap-card chub-brief-preview">
+      ${res ? `
+        <div class="chub-brief-stats-bar">
+          <div class="chub-brief-stats tnum">
+            <span>${fmtNum(memCnt)} 条记忆 · ${fmtNum(decCnt)} 条决策 · ${fmtNum(knCnt)} 篇知识</span>
+            ${approxTokens ? `<span>· ~${fmtNum(approxTokens)} tokens</span>` : ""}
+            <span class="chip ok">${scrubbed ? "已脱敏" : "仅 shareable"}</span>
+          </div>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="copy-brief">复制全文</button>
+        </div>
+        <pre class="code-pre chub-brief-pre">${esc(mdText)}</pre>
+      ` : `
+        <div class="chub-empty-note">点击上方「生成并复制上下文包」，即可预览脱敏后的 Markdown 上下文并一键复制到剪贴板。</div>
+      `}
+    </section>
+  `;
 }
 
 function renderAgents() {
@@ -391,19 +1202,43 @@ function renderAgents() {
     </section>
   `;
 
-  el.innerHTML = `
-    <div class="tl-head">
-      <div>
-        <h1 class="tl-title">接入 Agent</h1>
-        <div class="tl-sub">把本地记忆和资料库接到常用 AI 客户端，私密数据始终留在你的电脑。</div>
-      </div>
-      <div class="tl-head-actions">
-        <button type="button" class="md-btn md-btn--filled md-btn--compact" ${STATE.agentsTesting ? "disabled" : ""} data-ag-action="run-handshake">
-          ${STATE.agentsTesting ? "测试中…" : "测试连接"}
+  const chub = _getChubState();
+  const activeSubTab = chub.tab || "local";
+  const ovLocal = (chub.overview && chub.overview.local) || null;
+  const ovRemote = (chub.overview && chub.overview.remote) || null;
+  const effectiveClients = clients.length ? clients : ((ovLocal && Array.isArray(ovLocal.clients)) ? ovLocal.clients : []);
+  const detectedCount = Number(
+    ag.installed_count
+    ?? (ovLocal && ovLocal.detected_count)
+    ?? effectiveClients.filter(c => c && (c.installed || c.detected)).length
+    ?? 0,
+  );
+  const remoteRunning = Boolean(ovRemote && ovRemote.running);
+  const remoteGrantsCnt = Number((ovRemote && ovRemote.active_grants_count) || 0);
+
+  const headActionHtml = activeSubTab === "local"
+    ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" ${STATE.agentsTesting ? "disabled" : ""} data-ag-action="run-handshake">
+         ${STATE.agentsTesting ? "测试中…" : "测试连接"}
+       </button>`
+    : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="refresh-overview">刷新状态</button>`;
+
+  const tabBarHtml = `
+    <div class="chub-tab-bar">
+      <div class="md-seg" role="tablist" aria-label="Agent 接入通道">
+        <button type="button" class="md-seg-btn ${activeSubTab === "local" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "local" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="local">
+          本机 Agent
+        </button>
+        <button type="button" class="md-seg-btn ${activeSubTab === "remote" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "remote" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="remote">
+          云端 Agent (Remote MCP)${remoteRunning ? ` · ${fmtNum(remoteGrantsCnt)}` : ""}
+        </button>
+        <button type="button" class="md-seg-btn ${activeSubTab === "portable" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "portable" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="portable">
+          便携投喂 (Instinct / 无 MCP)
         </button>
       </div>
     </div>
+  `;
 
+  const localTabBodyHtml = `
     ${howCardHtml}
 
     <div class="agent-stat-grid">
@@ -444,32 +1279,52 @@ function renderAgents() {
       </div>
     </section>
 
-    <div class="tl-group-lbl">本机 AI 客户端（已接入 ${ag.connected_count || 0} / ${ag.installed_count || 0}）</div>
+    <div class="chub-local-bar">
+      <div class="tl-group-lbl chub-local-lbl">本机 AI 客户端（已接入 ${fmtNum(ag.connected_count || 0)} / ${fmtNum(detectedCount)}${effectiveClients.length ? ` · 共 ${fmtNum(effectiveClients.length)} 款` : ""}）</div>
+      <div class="chub-local-acts">
+        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-chub-action="install-all-local" ${chub.installingAll ? "disabled" : ""}>
+          ${chub.installingAll ? "批量接入中…" : "一键接入全部已检测 Agent"}
+        </button>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" ${STATE.agentsTesting ? "disabled" : ""} data-ag-action="run-handshake">
+          ${STATE.agentsTesting ? "测试中…" : "测试 MCP 握手"}
+        </button>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="dream-reindex">重建目录</button>
+      </div>
+    </div>
+
     <div class="agent-grid">
-      ${clients.map(c => {
-        const needsUp = _needsClientUpgrade(c);
+      ${effectiveClients.map(c => {
+        const isDetected = Boolean(c.installed || c.detected);
+        const needsUp = typeof c.needs_upgrade === "boolean" ? c.needs_upgrade : _needsClientUpgrade(c);
         const isDetailOpen = Boolean(detailOpenMap[c.id]);
+        const detectPill = isDetected
+          ? `<span class="chip chub-detect-chip">已安装</span>`
+          : `<span class="chip chub-detect-chip is-muted">未安装</span>`;
         const stPill = c.connected
           ? (!needsUp ? `<span class="chip ok">已接入</span>` : `<span class="chip amber">可升级</span>`)
-          : `<span class="chip"${c.installed ? "" : ' style="opacity:.68;"'}>未接入</span>`;
+          : `<span class="chip"${isDetected ? "" : ' style="opacity:.68;"'}>未接入</span>`;
+        const scopeLabel = _formatScopeSummary(c.scope_summary);
         const btnHtml = c.connected
           ? `
             ${needsUp ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">升级配置</button>` : ""}
             <button type="button" class="md-btn md-btn--danger md-btn--compact" data-ag-action="uninstall-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">断开</button>
           `
-          : `<button type="button" class="md-btn ${c.installed ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">一键接入</button>`;
+          : `<button type="button" class="md-btn ${isDetected ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">一键接入</button>`;
         const hasDetail = Boolean(c.connected || c.config_path);
         return `
-          <article class="agent-card ${c.connected ? "connected" : ""}">
+          <article class="agent-card ${c.connected ? "connected" : ""}" data-client-id="${esc(c.id)}">
             <div>
               <div class="ag-client-head">
                 <div class="ag-client-title">
                   <strong style="font-size:14px;">${esc(c.name)}</strong>
                   <span style="font-size:11px;color:var(--muted);">${esc(c.vendor)}</span>
                 </div>
-                ${stPill}
+                <div class="chub-client-badges">${detectPill}${stPill}</div>
               </div>
               <div class="ag-client-desc">${esc(c.desc || "")}</div>
+              <div class="chub-scope-row">
+                <span class="chub-scope-pill">${esc(scopeLabel)}</span>
+              </div>
               ${c.parse_error ? `<div style="font-size:11px;color:var(--red);margin-top:5px;">配置解析提示：${esc(c.parse_error)}</div>` : ""}
               ${isDetailOpen ? _renderClientDetailBlock(c) : ""}
             </div>
@@ -521,6 +1376,26 @@ function renderAgents() {
         ${curateTools.map(t => `<div class="tool-card"><div class="mono" style="font-size:11.5px;font-weight:600;color:var(--fg);">${esc(t.name)}</div><div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">${esc(t.desc)}</div></div>`).join("")}
       </div>
     </section>
+  `;
+
+  const tabBodyHtml = activeSubTab === "remote"
+    ? _renderRemoteAgentsTabHtml(chub)
+    : (activeSubTab === "portable" ? _renderPortableBriefTabHtml(chub) : localTabBodyHtml);
+
+  el.innerHTML = `
+    <div class="tl-head">
+      <div>
+        <h1 class="tl-title">接入 Agent</h1>
+        <div class="tl-sub">把本地记忆和资料库接到本机客户端、云端 Remote MCP 或无 MCP 助手，私密数据始终留在你的电脑。</div>
+      </div>
+      <div class="tl-head-actions">
+        ${headActionHtml}
+      </div>
+    </div>
+
+    ${tabBarHtml}
+
+    ${tabBodyHtml}
   `;
 }
 

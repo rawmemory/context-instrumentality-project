@@ -1441,6 +1441,7 @@ async function loadTodayPulse(force) {
       TODAY_PULSE_STATE.loaded = true;
       renderHomeBentoSlot();
       renderHomeLearnedSlot();
+      renderConnectTopologyStripSlot();
     }
   } catch (_) {
     // Non-blocking: homepage cards stay graceful if pulse is unavailable.
@@ -2085,6 +2086,231 @@ async function forgetHomeRow(rowKey) {
   }
 }
 
+// ==================== Context ↔ Agent Connect Hub Shared State & Today Topology Strip (REC-213) ====================
+const CONNECT_HUB_STATE = {
+  loaded: false,
+  loading: false,
+  overview: null,
+  tab: "local",
+  installingAll: false,
+  remoteBusy: false,
+  tunnelMode: "cloudflared",
+  tunnelModeDirty: false,
+  customPublicUrl: "",
+  customTokenLabel: "",
+  customTokenScopes: {
+    "memories:read": true,
+    "knowledge:read": true,
+    "memories:write": false,
+  },
+  mintingPresetId: "",
+  revokingGrantId: "",
+  lastMintedToken: null,
+  briefTarget: "instinct",
+  briefPreset: "compact",
+  briefProject: "",
+  briefLoading: false,
+  briefResult: null,
+};
+
+async function loadConnectOverview(force) {
+  if (CONNECT_HUB_STATE.loading) return CONNECT_HUB_STATE.overview;
+  if (CONNECT_HUB_STATE.loaded && !force) return CONNECT_HUB_STATE.overview;
+  CONNECT_HUB_STATE.loading = true;
+  try {
+    const res = await fetch("/api/v1/connect/overview");
+    if (!res || !res.ok) return CONNECT_HUB_STATE.overview;
+    const data = await res.json().catch(() => null);
+    if (data && (data.ok === true || data.sources || data.local || data.remote)) {
+      CONNECT_HUB_STATE.overview = data;
+      CONNECT_HUB_STATE.loaded = true;
+      const rem = data.remote || null;
+      if (rem && !CONNECT_HUB_STATE.tunnelModeDirty) {
+        if (rem.tunnel_mode && ["cloudflared", "tailscale", "custom", "none"].includes(rem.tunnel_mode)) {
+          CONNECT_HUB_STATE.tunnelMode = rem.tunnel_mode;
+        } else if (rem.cloudflared_available) {
+          CONNECT_HUB_STATE.tunnelMode = "cloudflared";
+        } else if (rem.tailscale_available) {
+          CONNECT_HUB_STATE.tunnelMode = "tailscale";
+        } else {
+          CONNECT_HUB_STATE.tunnelMode = "none";
+        }
+        if (rem.tunnel_mode === "custom" && rem.public_url && !CONNECT_HUB_STATE.customPublicUrl) {
+          CONNECT_HUB_STATE.customPublicUrl = String(rem.public_url);
+        }
+      }
+      renderConnectTopologyStripSlot();
+      if (typeof STATE !== "undefined" && STATE.tab === "agents" && typeof renderAgents === "function") {
+        renderAgents();
+      }
+    }
+  } catch (_) {
+    // Non-blocking: legacy mocks or older backends gracefully fall back to STATE.channels & STATE.agents.
+  } finally {
+    CONNECT_HUB_STATE.loading = false;
+  }
+  return CONNECT_HUB_STATE.overview;
+}
+
+function _resolveConnectTopologyModel() {
+  const ov = CONNECT_HUB_STATE.overview;
+  const ovSources = (ov && ov.sources && typeof ov.sources === "object") ? ov.sources : null;
+  const ovLocal = (ov && ov.local && typeof ov.local === "object") ? ov.local : null;
+  const ovRemote = (ov && ov.remote && typeof ov.remote === "object") ? ov.remote : null;
+
+  let sourceItems = [];
+  if (ovSources && Array.isArray(ovSources.items) && ovSources.items.length) {
+    sourceItems = ovSources.items.map((it) => ({
+      id: String(it.id || ""),
+      label: String(it.label || it.id || ""),
+      active: Boolean(it.active),
+      count: Number(it.count || 0),
+    })).filter((it) => it.id && it.label);
+  } else {
+    const chList = ((typeof STATE !== "undefined" && STATE.channels && Array.isArray(STATE.channels.channels))
+      ? STATE.channels.channels
+      : []);
+    chList
+      .filter((c) => c && c.category !== "reserved" && c.category !== "planned" && c.source !== "vault")
+      .forEach((c) => {
+        const cnt = Number((c.counts && c.counts.total) || 0);
+        const lbl = typeof channelDisplayName === "function" ? channelDisplayName(c) : (c.label || c.source);
+        sourceItems.push({
+          id: String(c.source || ""),
+          label: String(lbl || c.source || ""),
+          active: cnt > 0,
+          count: cnt,
+        });
+      });
+    const knSt = (typeof KN_STATE !== "undefined" && KN_STATE && KN_STATE.status) ? KN_STATE.status : null;
+    const knVault = knSt && knSt.vault;
+    if (knVault && knVault.configured) {
+      sourceItems.push({
+        id: "knowledge",
+        label: "知识库",
+        active: true,
+        count: Number(knVault.page_count || 0),
+      });
+    }
+  }
+
+  const activeItems = sourceItems.filter((it) => it.active);
+  const pulseSourcesCnt = Number(
+    (TODAY_PULSE_STATE.data && TODAY_PULSE_STATE.data.rhythm && TODAY_PULSE_STATE.data.rhythm.active_sources_count) || 0,
+  );
+  const activeSourceCount = (ovSources && typeof ovSources.active_count === "number")
+    ? Number(ovSources.active_count)
+    : (activeItems.length || pulseSourcesCnt);
+
+  const orderedPills = (activeItems.length ? activeItems : sourceItems).slice(0, 4);
+
+  let connectedNames = [];
+  if (ovLocal && Array.isArray(ovLocal.connected_names) && ovLocal.connected_names.length) {
+    connectedNames = ovLocal.connected_names.map((n) => String(n || "").trim()).filter(Boolean);
+  } else {
+    const agClients = (ovLocal && Array.isArray(ovLocal.clients))
+      ? ovLocal.clients
+      : ((typeof STATE !== "undefined" && STATE.agents && Array.isArray(STATE.agents.clients)) ? STATE.agents.clients : []);
+    connectedNames = agClients
+      .filter((c) => c && c.connected)
+      .map((c) => String(c.name || c.id || "").trim())
+      .filter(Boolean);
+  }
+
+  const localConnectedCount = (ovLocal && typeof ovLocal.connected_count === "number")
+    ? Number(ovLocal.connected_count)
+    : Number((typeof STATE !== "undefined" && STATE.agents && STATE.agents.connected_count) || connectedNames.length || 0);
+
+  const remoteRunning = Boolean(ovRemote && ovRemote.running);
+  const remoteActiveGrants = Number((ovRemote && ovRemote.active_grants_count) || 0);
+
+  return {
+    activeSourceCount,
+    sourcePills: orderedPills,
+    localConnectedCount,
+    connectedNames,
+    remoteRunning,
+    remoteActiveGrants,
+  };
+}
+
+function renderConnectTopologyStripHtml() {
+  const m = _resolveConnectTopologyModel();
+  const sourcePillsHtml = m.sourcePills.length
+    ? m.sourcePills.map((src) => `
+        <button
+          type="button"
+          class="chub-src-pill ${src.active ? "is-active" : ""}"
+          data-home-action="chub-jump-source"
+          data-source-id="${esc(src.id)}"
+          title="查看 ${esc(src.label)}"
+        >${esc(src.label)}</button>
+      `).join("")
+    : `
+      <button type="button" class="chub-src-pill" data-home-action="chub-jump-source" data-source-id="__channels__">数据源</button>
+      <button type="button" class="chub-src-pill" data-home-action="chub-jump-source" data-source-id="knowledge">知识库</button>
+    `;
+
+  const agentChips = [];
+  if (m.connectedNames.length) {
+    m.connectedNames.slice(0, 3).forEach((name) => {
+      agentChips.push(
+        `<button type="button" class="chub-agent-chip is-connected" data-home-action="chub-open-agents" data-chub-tab="local">${esc(name)}</button>`,
+      );
+    });
+    const extraLocal = Math.max(0, Math.max(m.localConnectedCount, m.connectedNames.length) - 3);
+    if (extraLocal > 0) {
+      agentChips.push(
+        `<button type="button" class="chub-agent-chip" data-home-action="chub-open-agents" data-chub-tab="local">+${fmtNum(extraLocal)}</button>`,
+      );
+    }
+  } else if (m.localConnectedCount > 0) {
+    agentChips.push(
+      `<button type="button" class="chub-agent-chip is-connected" data-home-action="chub-open-agents" data-chub-tab="local">本机 ${fmtNum(m.localConnectedCount)} 个</button>`,
+    );
+  }
+
+  if (m.remoteRunning || m.remoteActiveGrants > 0) {
+    const cloudTxt = m.remoteActiveGrants > 0 ? `云端: ${fmtNum(m.remoteActiveGrants)}` : "云端在线";
+    agentChips.push(
+      `<button type="button" class="chub-agent-chip is-cloud" data-home-action="chub-open-agents" data-chub-tab="remote">${esc(cloudTxt)}</button>`,
+    );
+  }
+
+  if (!agentChips.length) {
+    agentChips.push(`<span class="chub-agent-chip is-empty">尚未接入 Agent</span>`);
+  }
+
+  return `
+    <section class="chub-strip" aria-label="Context 与 Agent 连接总览">
+      <div class="chub-strip-side chub-strip-sources">
+        <div class="chub-strip-meta">
+          <span class="chub-strip-lbl">全部 Context 来源</span>
+          <span class="chub-strip-cnt tnum">${fmtNum(m.activeSourceCount)} 个活跃来源</span>
+        </div>
+        <div class="chub-strip-pills">${sourcePillsHtml}</div>
+      </div>
+
+      <span class="chub-strip-arrow" aria-hidden="true">→</span>
+
+      <div class="chub-strip-side chub-strip-agents">
+        <div class="chub-strip-meta">
+          <span class="chub-strip-lbl">已连接 Agent</span>
+        </div>
+        <div class="chub-strip-pills">${agentChips.join("")}</div>
+      </div>
+
+      <button type="button" class="md-btn md-btn--outlined md-btn--compact chub-strip-cta" data-home-action="chub-open-agents" data-chub-tab="local">+ 连接 Agent</button>
+    </section>
+  `;
+}
+
+function renderConnectTopologyStripSlot() {
+  const host = document.getElementById("hb-connect-strip-host");
+  if (!host) return;
+  host.innerHTML = renderConnectTopologyStripHtml();
+}
+
 function renderToday() {
   const el = document.getElementById("tab-today");
   if (!el) return;
@@ -2107,6 +2333,8 @@ function renderToday() {
       <div id="dream-status-host">${renderDreamStatusHtml()}</div>
 
       <div id="hb-pillars-host">${typeof renderMemoryPillarsBarHtml === "function" ? renderMemoryPillarsBarHtml("", { compact: false }) : ""}</div>
+
+      <div id="hb-connect-strip-host">${renderConnectTopologyStripHtml()}</div>
 
       ${renderQuickStartCard()}
 
@@ -2153,6 +2381,9 @@ function renderToday() {
   }
   if (!FEED_DIFF_STATE.loaded) {
     loadFeedMemoryDiffs(false);
+  }
+  if (!CONNECT_HUB_STATE.loaded) {
+    loadConnectOverview(false);
   }
   if (typeof loadKnowledgeStatusBadge === "function" && (!KN_STATE || !KN_STATE.status)) {
     loadKnowledgeStatusBadge();
@@ -2279,6 +2510,23 @@ function _bindTodayActions(host) {
         submitHomeRowAnnotation(homeBtn.dataset.rowKey || "");
       } else if (hAct === "forget-row") {
         forgetHomeRow(homeBtn.dataset.rowKey || "");
+      } else if (hAct === "chub-jump-source") {
+        const srcId = homeBtn.dataset.sourceId || "";
+        if (srcId === "knowledge" || srcId === "knowledge_vault") {
+          switchTab("knowledge");
+        } else if (srcId === "vault") {
+          switchTab("vault");
+        } else if (srcId === "__channels__" || !srcId) {
+          switchTab("channels");
+        } else {
+          switchTab("channels", srcId);
+        }
+      } else if (hAct === "chub-open-agents") {
+        const targetTab = homeBtn.dataset.chubTab || "";
+        if (targetTab && ["local", "remote", "portable"].includes(targetTab)) {
+          CONNECT_HUB_STATE.tab = targetTab;
+        }
+        switchTab("agents");
       }
       return;
     }
