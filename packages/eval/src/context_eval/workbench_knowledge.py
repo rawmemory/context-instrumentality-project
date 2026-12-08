@@ -21,6 +21,7 @@ from context_hub.knowledge_cards import (
     load_knowledge_config,
     save_knowledge_config,
 )
+from context_hub.knowledge_vault import KnowledgeVaultManager
 from context_hub.store import HubStore
 
 
@@ -69,6 +70,43 @@ class KnowledgePruneIn(BaseModel):
     drop_all_drafts: bool = False
 
 
+class VaultConfigPatchIn(BaseModel):
+    vault_path: str | None = None
+    trigger_mode: Literal["manual", "daily", "weekly", "idle"] | None = None
+    schedule_hour: int | None = Field(default=None, ge=0, le=23)
+    schedule_minute: int | None = Field(default=None, ge=0, le=59)
+    schedule_weekday: int | None = Field(default=None, ge=0, le=6)
+    idle_min_items: int | None = Field(default=None, ge=1, le=30)
+    runner_mode: str | None = None
+    daily_llm_budget: int | None = Field(default=None, ge=1, le=20)
+    auto_git_commit: bool | None = None
+
+
+class VaultInitIn(BaseModel):
+    target_dir: str
+
+
+class VaultStageIn(BaseModel):
+    episode_id: str | None = None
+    session_id: str | None = None
+    voice_cluster_id: str | None = None
+    raw_id: str | None = None
+    allow_local_only: bool = False
+    trigger_ingest: bool = False
+
+
+class VaultTriggerIn(BaseModel):
+    action: Literal["ingest", "compile", "lint"] = "ingest"
+    target_paths: list[str] | None = None
+    trigger_source: Literal["manual", "scheduled", "idle"] = "manual"
+    dry_run: bool = False
+
+
+class VaultOpenIn(BaseModel):
+    rel_path: str = ""
+    mode: Literal["obsidian", "default", "reveal"] = "obsidian"
+
+
 class KnowledgeItemsPatchIn(BaseModel):
     item_states: dict[str, Literal["accepted", "dismissed", "pending"]] | None = None
     item_notes: dict[str, str] | None = None
@@ -91,15 +129,25 @@ class KnowledgeArchiveIn(BaseModel):
 
 
 class KnowledgeBackgroundScheduler:
-    """Lightweight daemon thread checking 20m idle closures & nightly fallback (disabled in pytest)."""
+    """Lightweight daemon thread checking idle/nightly closing & scheduled Vault Agent triggers (disabled in pytest)."""
 
-    def __init__(self, kstore: KnowledgeCardStore, *, poll_interval_seconds: int = 180):
+    def __init__(
+        self,
+        kstore: KnowledgeCardStore,
+        *,
+        vault_manager: KnowledgeVaultManager | None = None,
+        poll_interval_seconds: int = 180,
+    ):
         self.kstore = kstore
+        self.vault_manager = vault_manager
         self.poll_interval_seconds = max(30, int(poll_interval_seconds))
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_nightly_day: str = ""
         self._last_sweep_at: int = 0
+        self._last_vault_daily_day: str = ""
+        self._last_vault_weekly_key: str = ""
+        self._last_vault_idle_at: float = 0.0
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -117,6 +165,39 @@ class KnowledgeBackgroundScheduler:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         self._thread = None
+
+    def _tick_vault_trigger(self) -> None:
+        if self.vault_manager is None:
+            return
+        vcfg = self.vault_manager.get_config()
+        mode = str(vcfg.get("trigger_mode") or "manual")
+        if mode == "manual" or not str(vcfg.get("vault_path") or "").strip():
+            return
+        budget = self.vault_manager.get_daily_trigger_budget()
+        if budget["remaining"] <= 0:
+            return
+        now_dt = datetime.datetime.now().astimezone()
+        day_key = now_dt.strftime("%Y-%m-%d")
+        due_time = now_dt.hour > int(vcfg["schedule_hour"]) or (
+            now_dt.hour == int(vcfg["schedule_hour"]) and now_dt.minute >= int(vcfg["schedule_minute"])
+        )
+        if mode == "daily" and due_time and self._last_vault_daily_day != day_key:
+            ov = self.vault_manager.get_overview()
+            self._last_vault_daily_day = day_key
+            if ov.get("configured") and int(ov.get("pending_vault_total") or 0) > 0:
+                self.vault_manager.trigger_vault_agent(action="ingest", trigger_source="scheduled")
+        elif mode == "weekly" and now_dt.weekday() == int(vcfg["schedule_weekday"]) and due_time:
+            week_key = now_dt.strftime("%Y-W%W")
+            if self._last_vault_weekly_key != week_key:
+                ov = self.vault_manager.get_overview()
+                self._last_vault_weekly_key = week_key
+                if ov.get("configured") and int(ov.get("pending_vault_total") or 0) > 0:
+                    self.vault_manager.trigger_vault_agent(action="compile", trigger_source="scheduled")
+        elif mode == "idle" and (time.monotonic() - self._last_vault_idle_at) >= 1800.0:
+            ov = self.vault_manager.get_overview()
+            if ov.get("configured") and int(ov.get("pending_vault_total") or 0) >= int(vcfg.get("idle_min_items", 3)):
+                self._last_vault_idle_at = time.monotonic()
+                self.vault_manager.trigger_vault_agent(action="ingest", trigger_source="idle")
 
     def _loop(self) -> None:
         # Short initial delay so workbench startup stays instant
@@ -147,6 +228,7 @@ class KnowledgeBackgroundScheduler:
                             max_cards=min(3, int(cfg.get("max_cards_per_scan", 6))),
                         )
                     self._last_sweep_at = int(time.time() * 1000)
+                self._tick_vault_trigger()
             except Exception:
                 pass
             if self._stop.wait(float(self.poll_interval_seconds)):
@@ -161,7 +243,8 @@ def build_knowledge_router(
     """Create the `/api/v1/knowledge/*` FastAPI APIRouter and scheduler."""
     router = APIRouter(tags=["knowledge-cards"])
     kstore = KnowledgeCardStore(root, hub_store=store)
-    scheduler = KnowledgeBackgroundScheduler(kstore)
+    vault_mgr = KnowledgeVaultManager(root, kstore=kstore)
+    scheduler = KnowledgeBackgroundScheduler(kstore, vault_manager=vault_mgr)
 
     # ---- Static routes MUST stay above parameterized `/cards/{card_id}` routes (LESSONS L3) ----
 
@@ -170,9 +253,15 @@ def build_knowledge_router(
         st = kstore.get_status()
         dream_cfg = load_dream_config(root)
         runners = detect_dream_runners(root, config=dream_cfg)
+        vcfg = vault_mgr.get_config()
         st["runners"] = {
             "has_automated_runner": bool(runners.get("has_automated_runner")),
             "active_runner": runners.get("active_runner"),
+        }
+        st["vault"] = {
+            "configured": bool(str(vcfg.get("vault_path") or "").strip() and Path(str(vcfg["vault_path"])).is_dir()),
+            "vault_path": str(vcfg.get("vault_path") or ""),
+            "trigger_mode": str(vcfg.get("trigger_mode") or "manual"),
         }
         return st
 
@@ -269,6 +358,84 @@ def build_knowledge_router(
             drop_all_untouched_drafts=req.drop_all_untouched_drafts,
             drop_all_drafts=req.drop_all_drafts,
         )
+
+    # ---- User-Owned Wiki Vault & Agent Trigger Routes (static, strictly above `/cards/{card_id}`) ----
+
+    @router.get("/api/v1/knowledge/vault/overview")
+    def get_knowledge_vault_overview(
+        q: str = Query(default=""),
+        category: Literal["all", "concept", "map", "connection"] = Query(default="all"),
+    ) -> dict[str, Any]:
+        return vault_mgr.get_overview(query=q, category=category)
+
+    @router.get("/api/v1/knowledge/vault/page")
+    def get_knowledge_vault_page(path: str = Query(min_length=1)) -> dict[str, Any]:
+        try:
+            return vault_mgr.get_page_summary(path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+    @router.post("/api/v1/knowledge/vault/config")
+    def post_knowledge_vault_config(body: VaultConfigPatchIn) -> dict[str, Any]:
+        patch = {k: v for k, v in body.model_dump().items() if v is not None}
+        try:
+            cfg = vault_mgr.update_config(patch)
+            return {"ok": True, "config": cfg}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/v1/knowledge/vault/init")
+    def post_knowledge_vault_init(body: VaultInitIn) -> dict[str, Any]:
+        try:
+            return vault_mgr.init_vault_skeleton(body.target_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/v1/knowledge/vault/stage")
+    def post_knowledge_vault_stage(body: VaultStageIn) -> dict[str, Any]:
+        try:
+            staged = vault_mgr.stage_context_to_vault(
+                episode_id=body.episode_id,
+                session_id=body.session_id,
+                voice_cluster_id=body.voice_cluster_id,
+                raw_id=body.raw_id,
+                allow_local_only=body.allow_local_only,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        if body.trigger_ingest and staged.get("rel_path"):
+            trig = vault_mgr.trigger_vault_agent(
+                action="ingest",
+                target_paths=[str(staged["rel_path"])],
+                trigger_source="manual",
+            )
+            return {"ok": True, "staged": staged, "trigger": trig}
+        return {"ok": True, "staged": staged}
+
+    @router.post("/api/v1/knowledge/vault/trigger")
+    def post_knowledge_vault_trigger(body: VaultTriggerIn | None = None) -> dict[str, Any]:
+        req = body or VaultTriggerIn()
+        try:
+            return vault_mgr.trigger_vault_agent(
+                action=req.action,
+                target_paths=req.target_paths,
+                trigger_source=req.trigger_source,
+                dry_run=req.dry_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/v1/knowledge/vault/open")
+    def post_knowledge_vault_open(body: VaultOpenIn | None = None) -> dict[str, Any]:
+        req = body or VaultOpenIn()
+        try:
+            return vault_mgr.open_vault_file(rel_path=req.rel_path, mode=req.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
 
     # ---- Parameterized card routes ----
 

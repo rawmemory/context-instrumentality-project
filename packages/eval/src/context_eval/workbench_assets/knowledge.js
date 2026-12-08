@@ -31,6 +31,17 @@ const KN_STATE = {
   syncToAiDraft: false,
   noteDraft: "",
   busyAction: "",
+  // User-owned Wiki Vault & Agent Trigger state
+  vaultAvailable: false,
+  vaultOverview: null,
+  vaultCategory: "all",       // all | concept | map | connection | logs
+  vaultQuery: "",
+  vaultStagingTab: "vault",   // vault | raw
+  vaultSelectedTargets: {},
+  vaultExpandedPages: {},
+  vaultShowLintDetails: false,
+  vaultPathDraft: "",
+  vaultTriggerModeDraft: "",
 };
 
 let _knSearchTimer = null;
@@ -53,11 +64,17 @@ function _knOpenPillar(pillar) {
 function renderMemoryPillarsBarHtml(activePillar, opts) {
   const options = opts || {};
   const st = KN_STATE.status || {};
-  const draftCnt = Number(st.draft_count || 0);
+  const ov = KN_STATE.vaultOverview || null;
+  const draftCnt = ov && ov.configured
+    ? Number(ov.pending_vault_total || 0)
+    : Number(st.draft_count || 0);
   const compact = Boolean(options.compact);
+  const knSub = ov && ov.configured
+    ? (draftCnt > 0 ? `${draftCnt} 篇待收录` : `${fmtNum((ov.counts && ov.counts.total) || 0)} 篇 Wiki`)
+    : (draftCnt > 0 ? `${draftCnt} 待收口` : "Vault 与触发器");
   const items = [
     { key: "about", label: "关于我", sub: "我是谁与偏好" },
-    { key: "knowledge", label: "知识", sub: draftCnt > 0 ? `${draftCnt} 待收口` : "学到与讨论", badge: draftCnt },
+    { key: "knowledge", label: "知识", sub: knSub, badge: draftCnt },
     { key: "projects", label: "活跃项目", sub: "推进进度" },
   ];
   return `
@@ -89,11 +106,271 @@ async function loadKnowledgeStatusBadge() {
   } catch (_) {}
 }
 
+async function loadKnowledgeVaultOverview(opts) {
+  const options = opts || {};
+  try {
+    const params = new URLSearchParams();
+    const cat = KN_STATE.vaultCategory === "logs" ? "all" : (KN_STATE.vaultCategory || "all");
+    params.set("category", cat);
+    if (KN_STATE.vaultQuery && KN_STATE.vaultQuery.trim()) params.set("q", KN_STATE.vaultQuery.trim());
+    const res = await fetch("/api/v1/knowledge/vault/overview?" + params.toString());
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (!data || typeof data.configured !== "boolean") return false;
+    KN_STATE.vaultAvailable = true;
+    KN_STATE.vaultOverview = data;
+    if (KN_STATE.status && data.context_config) KN_STATE.status.config = data.context_config;
+    if (!options.skipRender && STATE.tab === "knowledge") renderKnowledge();
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function openVaultInApp(relPath, mode) {
+  try {
+    const res = await fetch("/api/v1/knowledge/vault/open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rel_path: relPath || "", mode: mode || "obsidian" }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "打开失败");
+    const lbl = mode === "reveal" ? "已在 Finder 中定位" : (mode === "default" ? "已用默认应用打开原文件" : "已在 Obsidian 打开");
+    showToast(lbl);
+  } catch (err) {
+    showToast("打开失败：" + String((err && err.message) || err));
+  }
+}
+
+async function bindOrInitVault(pathStr, isInit) {
+  const clean = String(pathStr || "").trim();
+  if (!clean) {
+    showToast("请输入本地 Vault 目录路径（支持 GitHub / iCloud / Obsidian 目录）");
+    return;
+  }
+  KN_STATE.busyAction = isInit ? "vault-init" : "vault-bind";
+  renderKnowledge();
+  try {
+    const endpoint = isInit ? "/api/v1/knowledge/vault/init" : "/api/v1/knowledge/vault/config";
+    const body = isInit ? { target_dir: clean } : { vault_path: clean };
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "配置失败");
+    KN_STATE.vaultPathDraft = "";
+    KN_STATE.showSettings = false;
+    showToast(isInit ? "已初始化标准 Karpathy Wiki 骨架并绑定" : "已绑定你的本地 Vault 目录");
+    await loadKnowledgeVaultOverview();
+    loadKnowledgeStatusBadge();
+  } catch (err) {
+    showToast("操作失败：" + String((err && err.message) || err));
+  } finally {
+    KN_STATE.busyAction = "";
+    renderKnowledge();
+  }
+}
+
+async function stageRawCandidateToVault(opts) {
+  if (KN_STATE.busyAction) return;
+  const options = opts || {};
+  const payload = { trigger_ingest: Boolean(options.triggerIngest) };
+  if (options.voiceClusterId) payload.voice_cluster_id = options.voiceClusterId;
+  else if (options.rawId) payload.raw_id = options.rawId;
+  else if (options.episodeId) payload.episode_id = options.episodeId;
+  else return;
+  if (options.allowLocalOnly) payload.allow_local_only = true;
+
+  KN_STATE.busyAction = options.triggerIngest ? "trigger-ingest" : "vault-stage";
+  renderKnowledge();
+  showToast(options.triggerIngest ? "正在投递素材并触发本机 Agent 收录编译…" : "正在将高信号 Context 投递到 Vault raw/rawmemory/…");
+  try {
+    const res = await fetch("/api/v1/knowledge/vault/stage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "投递失败");
+    if (options.triggerIngest && data.trigger) {
+      const tr = data.trigger;
+      const changed = (tr.files_added || []).length + (tr.files_modified || []).length;
+      showToast(tr.ok ? `收录编译完成（${tr.runner || "Agent"}，改动 ${fmtNum(changed)} 个文件）` : (tr.summary || "Agent 执行未完成"));
+    } else {
+      showToast(`已投递至 ${data.staged && data.staged.rel_path ? data.staged.rel_path : "raw/rawmemory/"}`);
+    }
+    await loadKnowledgeVaultOverview();
+  } catch (err) {
+    showToast("投递失败：" + String((err && err.message) || err));
+  } finally {
+    KN_STATE.busyAction = "";
+    renderKnowledge();
+  }
+}
+
+async function runVaultAgentTrigger(action, explicitTargets) {
+  if (KN_STATE.busyAction) return;
+  const selected = Array.isArray(explicitTargets)
+    ? explicitTargets
+    : Object.keys(KN_STATE.vaultSelectedTargets || {}).filter((k) => KN_STATE.vaultSelectedTargets[k]);
+  KN_STATE.busyAction = `trigger-${action}`;
+  renderKnowledge();
+  const labelMap = { ingest: "收录编译 (kb-ingest)", compile: "增量编译 (kb-compile)", lint: "只读质量巡检 (kb-lint)" };
+  showToast(`正在调用本机 Agent 执行 ${labelMap[action] || action}…`);
+  try {
+    const res = await fetch("/api/v1/knowledge/vault/trigger", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action,
+        target_paths: action === "ingest" && selected.length ? selected : null,
+        trigger_source: "manual",
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "触发失败");
+    if (data.skipped) {
+      showToast(data.reason === "daily_budget_reached" ? "今日 Agent 触发配额已用完" : "已跳过触发");
+    } else if (data.ok) {
+      const added = (data.files_added || []).length;
+      const mod = (data.files_modified || []).length;
+      KN_STATE.vaultSelectedTargets = {};
+      showToast(
+        action === "lint"
+          ? `质量巡检完成：${data.summary || "未发现严重问题"}`
+          : `${labelMap[action]} 完成（+${fmtNum(added)} / ~${fmtNum(mod)} 文件）`,
+      );
+    } else {
+      showToast(data.summary || data.error || "本机 CLI 执行未成功");
+    }
+    await loadKnowledgeVaultOverview();
+  } catch (err) {
+    showToast("触发失败：" + String((err && err.message) || err));
+  } finally {
+    KN_STATE.busyAction = "";
+    renderKnowledge();
+  }
+}
+
+async function saveVaultTriggerAndContextSettings() {
+  const pathEl = document.getElementById("knVaultCfgPath");
+  const modeEl = document.getElementById("knVaultCfgMode");
+  const hourEl = document.getElementById("knVaultCfgHour");
+  const minEl = document.getElementById("knVaultCfgMin");
+  const wkEl = document.getElementById("knVaultCfgWeekday");
+  const idleMinEl = document.getElementById("knVaultCfgIdleMin");
+  const runnerEl = document.getElementById("knVaultCfgRunner");
+  const budgetEl = document.getElementById("knVaultCfgBudget");
+
+  const aiChatEl = document.getElementById("knCfgAiChat");
+  const voiceEl = document.getElementById("knCfgVoice");
+  const browserEl = document.getElementById("knCfgBrowser");
+  const privEl = document.getElementById("knCfgPrivateEnabled");
+  const extraEl = document.getElementById("knCfgAllowlistExtra");
+
+  const allowSet = new Set();
+  const allowMap = new Map();
+  const checkedBoxes = document.querySelectorAll("[data-kn-allowlist-title]");
+  if (checkedBoxes.length) {
+    checkedBoxes.forEach((box) => {
+      if (box instanceof HTMLInputElement && box.checked) {
+        const val = String(box.dataset.knAllowlistTitle || "").trim();
+        if (val && !allowSet.has(val.toLowerCase())) {
+          allowSet.add(val.toLowerCase());
+          allowMap.set(val.toLowerCase(), val);
+        }
+      }
+    });
+  } else if (Array.isArray(KN_STATE.settingsDraftAllowlist)) {
+    KN_STATE.settingsDraftAllowlist.forEach((raw) => {
+      const val = String(raw || "").trim();
+      if (val && !allowSet.has(val.toLowerCase())) {
+        allowSet.add(val.toLowerCase());
+        allowMap.set(val.toLowerCase(), val);
+      }
+    });
+  }
+  const extraRaw = extraEl ? String(extraEl.value || "") : String(KN_STATE.settingsDraftExtraKeywords || "");
+  extraRaw
+    .split(/[,，\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .forEach((val) => {
+      if (!allowSet.has(val.toLowerCase())) {
+        allowSet.add(val.toLowerCase());
+        allowMap.set(val.toLowerCase(), val);
+      }
+    });
+
+  const vaultPatch = {
+    trigger_mode: modeEl ? String(modeEl.value || "manual") : "manual",
+    schedule_hour: hourEl ? Number(hourEl.value || 23) : 23,
+    schedule_minute: minEl ? Number(minEl.value || 30) : 30,
+    schedule_weekday: wkEl ? Number(wkEl.value ?? 6) : 6,
+    idle_min_items: idleMinEl ? Number(idleMinEl.value || 3) : 3,
+    runner_mode: runnerEl ? String(runnerEl.value || "auto") : "auto",
+    daily_llm_budget: budgetEl ? Number(budgetEl.value || 3) : 3,
+  };
+  if (pathEl && pathEl.value.trim()) {
+    vaultPatch.vault_path = pathEl.value.trim();
+  }
+  const ctxPatch = {
+    include_ai_chat: aiChatEl ? Boolean(aiChatEl.checked) : false,
+    include_voice_clusters: voiceEl ? Boolean(voiceEl.checked) : true,
+    include_browser_reads: browserEl ? Boolean(browserEl.checked) : true,
+    local_only_channels_enabled: privEl ? Boolean(privEl.checked) : Boolean(KN_STATE.settingsDraftPrivateEnabled),
+    local_only_title_allowlist: Array.from(allowMap.values()),
+  };
+
+  try {
+    const [vRes, cRes] = await Promise.all([
+      fetch("/api/v1/knowledge/vault/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(vaultPatch),
+      }),
+      fetch("/api/v1/knowledge/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(ctxPatch),
+      }),
+    ]);
+    const vData = await vRes.json();
+    if (!vRes.ok) throw new Error(vData.detail || "Vault 设置保存失败");
+    if (!cRes.ok) throw new Error("Context 渠道设置保存失败");
+    KN_STATE.showSettings = false;
+    KN_STATE.vaultTriggerModeDraft = "";
+    KN_STATE.settingsDraftPrivateEnabled = null;
+    KN_STATE.settingsDraftAllowlist = null;
+    KN_STATE.settingsDraftExtraKeywords = "";
+    showToast("已保存 Vault 存储、定时 Trigger 与采集范围设置");
+    await loadKnowledgeVaultOverview();
+    loadKnowledgeStatusBadge();
+  } catch (err) {
+    showToast("保存失败：" + String((err && err.message) || err));
+  }
+}
+
 async function loadKnowledge(opts) {
   const options = opts || {};
   if (!options.silent) KN_STATE.loading = true;
   if (STATE.tab === "knowledge") renderKnowledge();
   try {
+    const [stRes, vaultOk] = await Promise.all([
+      fetch("/api/v1/knowledge/status"),
+      loadKnowledgeVaultOverview({ skipRender: true }),
+    ]);
+    if (stRes.ok) KN_STATE.status = await stRes.json();
+    if (vaultOk) {
+      KN_STATE.loaded = true;
+      KN_STATE.loading = false;
+      if (STATE.tab === "knowledge") renderKnowledge();
+      return;
+    }
+
     const params = new URLSearchParams({
       status: KN_STATE.statusFilter || "all",
       limit: "80",
@@ -103,11 +380,7 @@ async function loadKnowledge(opts) {
     if (KN_STATE.sourceFilter) params.set("source", KN_STATE.sourceFilter);
     if (KN_STATE.strengthFilter) params.set("strength", KN_STATE.strengthFilter);
 
-    const [stRes, listRes] = await Promise.all([
-      fetch("/api/v1/knowledge/status"),
-      fetch("/api/v1/knowledge/search?" + params.toString()),
-    ]);
-    if (stRes.ok) KN_STATE.status = await stRes.json();
+    const listRes = await fetch("/api/v1/knowledge/search?" + params.toString());
     if (listRes.ok) KN_STATE.listData = await listRes.json();
     KN_STATE.loaded = true;
     KN_STATE.loading = false;
@@ -131,7 +404,7 @@ async function loadKnowledge(opts) {
   } catch (err) {
     KN_STATE.loading = false;
     if (STATE.tab === "knowledge") renderKnowledge();
-    showToast("加载知识图卡失败：" + String((err && err.message) || err));
+    showToast("加载知识页失败：" + String((err && err.message) || err));
   }
 }
 
@@ -740,9 +1013,425 @@ function _knRenderQuietFooterHtml(card) {
   `;
 }
 
+function _knVaultTriggerLabel(vcfg) {
+  const m = String((vcfg && vcfg.trigger_mode) || "manual");
+  const hh = String((vcfg && vcfg.schedule_hour) ?? 23).padStart(2, "0");
+  const mm = String((vcfg && vcfg.schedule_minute) ?? 30).padStart(2, "0");
+  const wkNames = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+  if (m === "daily") return `定时 · 每日 ${hh}:${mm}`;
+  if (m === "weekly") return `定时 · 每${wkNames[Number((vcfg && vcfg.schedule_weekday) ?? 6)] || "周日"} ${hh}:${mm}`;
+  if (m === "idle") return `定时 · 满 ${fmtNum((vcfg && vcfg.idle_min_items) || 3)} 条触发`;
+  return "Trigger · 手动";
+}
+
+function renderKnowledgeVaultView(el) {
+  const ov = KN_STATE.vaultOverview || { configured: false, counts: {}, pages: [], logs: [], pending_vault_files: [], raw_candidates: [], trigger_runs: [] };
+  const vcfg = ov.config || { trigger_mode: "manual", schedule_hour: 23, schedule_minute: 30, schedule_weekday: 6, idle_min_items: 3, runner_mode: "auto", daily_llm_budget: 3 };
+  const ccfg = ov.context_config || {};
+  const storage = ov.storage || null;
+  const counts = ov.counts || { concepts: 0, maps: 0, connections: 0, total: 0 };
+  const budget = ov.budget || { used_today: 0, daily_limit: Number(vcfg.daily_llm_budget || 3), remaining: 3 };
+  const lint = ov.lint || null;
+  const pendingFiles = Array.isArray(ov.pending_vault_files) ? ov.pending_vault_files : [];
+  const rawCands = Array.isArray(ov.raw_candidates) ? ov.raw_candidates : [];
+  const pages = Array.isArray(ov.pages) ? ov.pages : [];
+  const logs = Array.isArray(ov.logs) ? ov.logs : [];
+  const runs = Array.isArray(ov.trigger_runs) ? ov.trigger_runs : [];
+  const selectedTargets = Object.keys(KN_STATE.vaultSelectedTargets || {}).filter((k) => KN_STATE.vaultSelectedTargets[k]);
+
+  const trigModeDraft = KN_STATE.vaultTriggerModeDraft || String(vcfg.trigger_mode || "manual");
+  const privEnabledDraft = KN_STATE.settingsDraftPrivateEnabled !== null
+    ? Boolean(KN_STATE.settingsDraftPrivateEnabled)
+    : Boolean(ccfg.local_only_channels_enabled);
+  const allowlistDraft = Array.isArray(KN_STATE.settingsDraftAllowlist)
+    ? KN_STATE.settingsDraftAllowlist
+    : (Array.isArray(ccfg.local_only_title_allowlist) ? ccfg.local_only_title_allowlist : []);
+  const allowLowerSet = new Set(allowlistDraft.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean));
+  const mergedPrivateChannels = (() => {
+    const seen = new Set();
+    const out = [];
+    (KN_STATE.privateChannels || []).forEach((ch) => {
+      const t = String((ch && ch.title) || "").trim();
+      if (!t || seen.has(t.toLowerCase())) return;
+      seen.add(t.toLowerCase());
+      out.push({ title: t, episode_count: Number(ch.episode_count || 0) });
+    });
+    allowlistDraft.forEach((raw) => {
+      const t = String(raw || "").trim();
+      if (!t || seen.has(t.toLowerCase())) return;
+      seen.add(t.toLowerCase());
+      out.push({ title: t, episode_count: 0 });
+    });
+    return out;
+  })();
+
+  const headerHtml = `
+    <header class="ma-topbar kn-topbar">
+      <div class="kn-header-inner">
+        <div class="kn-header-l">
+          ${renderMemoryPillarsBarHtml("knowledge", { compact: true })}
+          ${ov.configured ? `
+            <div class="md-seg kn-view-seg" role="tablist" aria-label="知识库概览分类">
+              <button type="button" class="md-seg-btn ${KN_STATE.vaultCategory === "all" ? "on" : ""}" data-kn-action="vault-cat" data-cat="all">全部 ${fmtNum(counts.total || 0)}</button>
+              <button type="button" class="md-seg-btn ${KN_STATE.vaultCategory === "concept" ? "on" : ""}" data-kn-action="vault-cat" data-cat="concept">概念 ${fmtNum(counts.concepts || 0)}</button>
+              <button type="button" class="md-seg-btn ${KN_STATE.vaultCategory === "map" ? "on" : ""}" data-kn-action="vault-cat" data-cat="map">地图 ${fmtNum(counts.maps || 0)}</button>
+              <button type="button" class="md-seg-btn ${KN_STATE.vaultCategory === "connection" ? "on" : ""}" data-kn-action="vault-cat" data-cat="connection">关联 ${fmtNum(counts.connections || 0)}</button>
+              <button type="button" class="md-seg-btn ${KN_STATE.vaultCategory === "logs" ? "on" : ""}" data-kn-action="vault-cat" data-cat="logs">日志</button>
+            </div>
+          ` : ""}
+        </div>
+        <div class="kn-header-r">
+          ${ov.configured ? `
+            <div class="mv2-search-pill kn-search-pill">
+              <input
+                id="knVaultSearchInput"
+                class="mv2-search-input"
+                type="search"
+                value="${esc(KN_STATE.vaultQuery || "")}"
+                placeholder="搜概念、摘要、[[关联]]…"
+                aria-label="检索知识库摘要"
+              />
+              ${KN_STATE.vaultQuery ? `<button type="button" class="mv2-search-clear" data-kn-action="vault-clear-search" aria-label="清空搜索">×</button>` : ""}
+            </div>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-open" data-rel-path="" data-open-mode="obsidian">${storage && storage.has_obsidian ? "在 Obsidian 打开" : "打开 Vault 目录"}</button>
+          ` : ""}
+          <div class="pop-wrap">
+            <button type="button" class="md-btn ${KN_STATE.showSettings ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="toggle-settings">${esc(_knVaultTriggerLabel(vcfg))}</button>
+            ${KN_STATE.showSettings ? `
+              <div class="pop-menu kn-settings-pop" role="dialog" aria-label="Vault 存储与 Agent Trigger 设置">
+                <div class="kn-pop-title">Vault 存储、定时 Trigger 与采集范围</div>
+                <label class="kn-pop-field">
+                  <span>本地 Vault 目录（GitHub / iCloud / 本地）</span>
+                  <input id="knVaultCfgPath" type="text" value="${esc(vcfg.vault_path || "")}" placeholder="/Users/.../OBSIDIAN/MyVault" />
+                </label>
+                <div class="kn-pop-row2">
+                  <label class="kn-pop-field">
+                    <span>Trigger 触发方式</span>
+                    <select id="knVaultCfgMode">
+                      <option value="manual" ${trigModeDraft === "manual" ? "selected" : ""}>仅手动触发</option>
+                      <option value="daily" ${trigModeDraft === "daily" ? "selected" : ""}>每日定时触发</option>
+                      <option value="weekly" ${trigModeDraft === "weekly" ? "selected" : ""}>每周定时触发</option>
+                      <option value="idle" ${trigModeDraft === "idle" ? "selected" : ""}>累计素材自动触发</option>
+                    </select>
+                  </label>
+                  <label class="kn-pop-field">
+                    <span>执行 Agent CLI</span>
+                    <select id="knVaultCfgRunner">
+                      <option value="auto" ${vcfg.runner_mode === "auto" ? "selected" : ""}>自动选择就绪 CLI</option>
+                      <option value="agy" ${vcfg.runner_mode === "agy" ? "selected" : ""}>Antigravity (agy)</option>
+                      <option value="claude" ${vcfg.runner_mode === "claude" ? "selected" : ""}>Claude Code</option>
+                      <option value="codex" ${vcfg.runner_mode === "codex" ? "selected" : ""}>Codex CLI</option>
+                      <option value="gemini" ${vcfg.runner_mode === "gemini" ? "selected" : ""}>Gemini CLI</option>
+                    </select>
+                  </label>
+                </div>
+                ${trigModeDraft === "daily" || trigModeDraft === "weekly" ? `
+                  <div class="kn-pop-row3">
+                    <label class="kn-pop-field">
+                      <span>时</span>
+                      <input id="knVaultCfgHour" type="number" min="0" max="23" value="${esc(vcfg.schedule_hour ?? 23)}" />
+                    </label>
+                    <label class="kn-pop-field">
+                      <span>分</span>
+                      <input id="knVaultCfgMin" type="number" min="0" max="59" value="${esc(vcfg.schedule_minute ?? 30)}" />
+                    </label>
+                    ${trigModeDraft === "weekly" ? `
+                      <label class="kn-pop-field">
+                        <span>星期</span>
+                        <select id="knVaultCfgWeekday">
+                          <option value="0" ${Number(vcfg.schedule_weekday) === 0 ? "selected" : ""}>周一</option>
+                          <option value="1" ${Number(vcfg.schedule_weekday) === 1 ? "selected" : ""}>周二</option>
+                          <option value="2" ${Number(vcfg.schedule_weekday) === 2 ? "selected" : ""}>周三</option>
+                          <option value="3" ${Number(vcfg.schedule_weekday) === 3 ? "selected" : ""}>周四</option>
+                          <option value="4" ${Number(vcfg.schedule_weekday) === 4 ? "selected" : ""}>周五</option>
+                          <option value="5" ${Number(vcfg.schedule_weekday) === 5 ? "selected" : ""}>周六</option>
+                          <option value="6" ${Number(vcfg.schedule_weekday ?? 6) === 6 ? "selected" : ""}>周日</option>
+                        </select>
+                      </label>
+                    ` : `
+                      <label class="kn-pop-field">
+                        <span>每日上限</span>
+                        <input id="knVaultCfgBudget" type="number" min="1" max="20" value="${esc(vcfg.daily_llm_budget ?? 3)}" />
+                      </label>
+                    `}
+                  </div>
+                ` : `
+                  <div class="kn-pop-row2">
+                    <label class="kn-pop-field">
+                      <span>每日自动上限（次）</span>
+                      <input id="knVaultCfgBudget" type="number" min="1" max="20" value="${esc(vcfg.daily_llm_budget ?? 3)}" />
+                    </label>
+                    <label class="kn-pop-field">
+                      <span>累计触发门槛（篇）</span>
+                      <input id="knVaultCfgIdleMin" type="number" min="1" max="30" value="${esc(vcfg.idle_min_items ?? 3)}" />
+                    </label>
+                  </div>
+                `}
+                <div class="kn-pop-sec">Raw Memory Context 采集范围</div>
+                <label class="kn-pop-check">
+                  <input id="knCfgVoice" type="checkbox" ${ccfg.include_voice_clusters !== false ? "checked" : ""} />
+                  <span>语音录音聚类（15 分钟独立成段）</span>
+                </label>
+                <label class="kn-pop-check">
+                  <input id="knCfgBrowser" type="checkbox" ${ccfg.include_browser_reads !== false ? "checked" : ""} />
+                  <span>网页精读长文（≥${fmtNum(ccfg.browser_min_chars || 500)} 字）</span>
+                </label>
+                <label class="kn-pop-check">
+                  <input id="knCfgAiChat" type="checkbox" ${ccfg.include_ai_chat !== false ? "checked" : ""} />
+                  <span>AI 对话（含编程/研究会话）</span>
+                </label>
+                <label class="kn-pop-check">
+                  <input id="knCfgPrivateEnabled" type="checkbox" ${privEnabledDraft ? "checked" : ""} />
+                  <span>私密/社交会话按白名单纳入</span>
+                </label>
+                ${privEnabledDraft ? `
+                  <div class="kn-allowlist-wrap">
+                    <div class="kn-allowlist-hint">仅勾选的会话进入 0-token 长对话筛选（≥600 字且单条 ≥120 字）</div>
+                    <div class="kn-allowlist-box">
+                      ${mergedPrivateChannels.length ? mergedPrivateChannels.map((ch) => `
+                        <label class="kn-allowlist-item">
+                          <input type="checkbox" data-kn-allowlist-title="${esc(ch.title)}" ${allowLowerSet.has(ch.title.toLowerCase()) ? "checked" : ""} />
+                          <span class="kn-allowlist-name" title="${esc(ch.title)}">${esc(ch.title)}</span>
+                          ${ch.episode_count > 0 ? `<span class="kn-allowlist-cnt tnum">${fmtNum(ch.episode_count)}</span>` : ""}
+                        </label>
+                      `).join("") : `<div class="kn-allowlist-empty">${KN_STATE.privateChannelsLoaded ? "近 14 天暂无本地私密会话" : "读取可选会话…"}</div>`}
+                    </div>
+                    <input id="knCfgAllowlistExtra" class="kn-allowlist-extra" type="text" value="${esc(KN_STATE.settingsDraftExtraKeywords || "")}" placeholder="手动追加关键词（逗号分隔）" />
+                  </div>
+                ` : ""}
+                <div class="kn-pop-acts">
+                  <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-refresh">刷新监控</button>
+                  <button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="vault-save-settings">保存</button>
+                </div>
+              </div>
+            ` : ""}
+          </div>
+          ${ov.configured ? `
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-kn-action="vault-refresh" ${KN_STATE.busyAction ? "disabled" : ""}>刷新</button>
+          ` : ""}
+        </div>
+      </div>
+    </header>
+  `;
+
+  let bodyHtml = "";
+  if (!ov.configured) {
+    bodyHtml = `
+      <div class="kn-main-scroll">
+        <div class="kn-v-onboard">
+          <h2>绑定你的个人知识 Vault（存储完全归你）</h2>
+          <p>Raw Memory 专注做好 <strong>全渠道 Context 获取 + 基础质量监控 + 手动/定时 Agent 触发器</strong>。你可以绑定任意本地目录（GitHub 仓库、iCloud Obsidian 目录或普通文件夹），原文件随时用 Obsidian / 编辑器消费，零锁定。</p>
+          <div class="kn-v-path-row">
+            <input id="knVaultPathOnboard" class="kn-v-path-input" type="text" value="${esc(KN_STATE.vaultPathDraft || "")}" placeholder="输入本地 Vault 路径，例如 ~/Documents/MyVault 或 GitHub 克隆目录" />
+          </div>
+          <div class="kn-empty-acts">
+            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="vault-bind-onboard" ${KN_STATE.busyAction ? "disabled" : ""}>绑定已有 Vault</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-init-onboard" ${KN_STATE.busyAction ? "disabled" : ""}>在此目录初始化 Karpathy Wiki 骨架</button>
+          </div>
+        </div>
+      </div>
+    `;
+  } else {
+    const lintOk = !lint || lint.status === "healthy";
+    const leftHtml = `
+      <aside class="kn-vault-left" aria-label="Vault 存储监控与 Agent 触发器">
+        <section class="kn-v-panel">
+          <div class="kn-v-panel-head">
+            <span class="kn-v-panel-title">
+              <span>${esc((storage && storage.name) || "Wiki Vault")}</span>
+              <span class="kn-pill-tag is-accent">${esc((storage && storage.storage_label) || "本地目录")}</span>
+            </span>
+            <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-open" data-rel-path="" data-open-mode="reveal">Finder</button>
+          </div>
+          <div class="kn-v-stat-grid tnum">
+            <div class="kn-v-stat"><span class="kn-v-stat-val">${fmtNum(counts.concepts || 0)}</span><span class="kn-v-stat-lbl">概念 Concepts</span></div>
+            <div class="kn-v-stat"><span class="kn-v-stat-val">${fmtNum(counts.maps || 0)}</span><span class="kn-v-stat-lbl">地图 Maps</span></div>
+            <div class="kn-v-stat"><span class="kn-v-stat-val">${fmtNum(counts.connections || 0)}</span><span class="kn-v-stat-lbl">关联 Links</span></div>
+          </div>
+          <div class="kn-v-meta-line tnum">
+            <span>上次更新：${esc(ov.last_updated_date || "暂无")}${ov.days_since_update != null ? `（${fmtNum(ov.days_since_update)} 天前）` : ""}</span>
+            ${storage && storage.git_branch ? `<span>${esc(storage.git_branch)}${storage.git_dirty ? ` · ${fmtNum(storage.git_dirty)} 修改` : ""}</span>` : ""}
+          </div>
+          ${lint ? `
+            <div class="kn-v-lint-box">
+              <button type="button" class="kn-v-lint-head" data-kn-action="vault-toggle-lint">
+                <span>基础质量：<strong class="${lintOk ? "" : "is-warn"}">${lintOk ? "健康" : "需留意"}</strong> · ${fmtNum(lint.broken_links_count)} 断链 · ${fmtNum(lint.orphan_pages_count)} 孤儿 · ${fmtNum(ov.pending_vault_total || 0)} 待收录</span>
+                <span>${KN_STATE.vaultShowLintDetails ? "收起" : "详情"}</span>
+              </button>
+              ${KN_STATE.vaultShowLintDetails ? (
+                (lint.issues || []).length
+                  ? (lint.issues || []).map((iss) => `<div class="kn-v-lint-item"><strong>${esc(iss.page)}</strong> · ${esc(iss.detail)}</div>`).join("")
+                  : `<div class="kn-v-lint-item">所有 Wiki 链接、索引覆盖与来源标注均正常。</div>`
+              ) : ""}
+            </div>
+          ` : ""}
+          <div class="kn-v-meta-line tnum">
+            <span>${esc(_knVaultTriggerLabel(vcfg))}${storage && (storage.kb_skills || []).length ? ` · 已识别 ${esc(storage.kb_skills.join("/"))}` : ""}</span>
+            <span>今日配额 ${fmtNum(budget.used_today || 0)}/${fmtNum(budget.daily_limit || 3)}</span>
+          </div>
+          <div class="kn-v-trigger-row">
+            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="vault-trigger" data-trigger-action="ingest" ${KN_STATE.busyAction ? "disabled" : ""}>${KN_STATE.busyAction === "trigger-ingest" ? "收录中…" : "触发 Ingest"}</button>
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-kn-action="vault-trigger" data-trigger-action="compile" ${KN_STATE.busyAction ? "disabled" : ""}>${KN_STATE.busyAction === "trigger-compile" ? "编译中…" : "增量 Compile"}</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-trigger" data-trigger-action="lint" ${KN_STATE.busyAction ? "disabled" : ""}>${KN_STATE.busyAction === "trigger-lint" ? "巡检中…" : "只读 Lint"}</button>
+          </div>
+        </section>
+
+        <section class="kn-v-panel">
+          <div class="kn-v-panel-head">
+            <span class="kn-v-panel-title">待收录与 Context 采集队列</span>
+          </div>
+          <div class="md-seg" role="tablist">
+            <button type="button" class="md-seg-btn ${KN_STATE.vaultStagingTab === "vault" ? "on" : ""}" data-kn-action="vault-staging-tab" data-tab-name="vault">Vault 待收录 (${fmtNum(ov.pending_vault_total || 0)})</button>
+            <button type="button" class="md-seg-btn ${KN_STATE.vaultStagingTab === "raw" ? "on" : ""}" data-kn-action="vault-staging-tab" data-tab-name="raw">Raw Memory (${fmtNum(rawCands.length)})</button>
+          </div>
+          ${KN_STATE.vaultStagingTab === "vault" ? `
+            ${selectedTargets.length ? `
+              <button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="vault-trigger" data-trigger-action="ingest" ${KN_STATE.busyAction ? "disabled" : ""}>交给 Agent 收录已选 (${fmtNum(selectedTargets.length)})</button>
+            ` : ""}
+            <div class="kn-staging-list">
+              ${pendingFiles.length ? pendingFiles.map((pf) => `
+                <div class="kn-stage-item">
+                  <div class="kn-stage-item-top">
+                    <input type="checkbox" data-kn-vault-target="${esc(pf.rel_path)}" ${KN_STATE.vaultSelectedTargets[pf.rel_path] ? "checked" : ""} aria-label="选择 ${esc(pf.title)}" />
+                    <div class="kn-stage-item-title">${esc(pf.title)}</div>
+                  </div>
+                  <div class="kn-stage-item-sub">${esc(pf.folder)} · ${esc(pf.date)} · ${fmtNum(pf.char_len)} 字</div>
+                  ${pf.excerpt ? `<div class="kn-stage-item-sub">${esc(pf.excerpt)}</div>` : ""}
+                  <div class="kn-stage-item-acts">
+                    <div class="kn-match-row">
+                      ${(pf.matched_concepts || []).map((mc) => `<button type="button" class="kn-pill-tag is-accent" data-kn-action="vault-jump-term" data-term="${esc(mc.slug)}">→ ${esc(mc.slug)}</button>`).join("")}
+                    </div>
+                    <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-open" data-rel-path="${esc(pf.rel_path)}" data-open-mode="obsidian">打开</button>
+                  </div>
+                </div>
+              `).join("") : `<div class="kn-rail-empty">Vault 本地 Clippings 与 Inbox 均已编入索引。</div>`}
+            </div>
+          ` : `
+            <div class="kn-staging-list">
+              ${rawCands.length ? rawCands.map((rc) => `
+                <div class="kn-stage-item">
+                  <div class="kn-stage-item-top">
+                    <span class="kn-pill-tag">${esc(rc.source_label)}</span>
+                    <div class="kn-stage-item-title">${esc(rc.title)}</div>
+                  </div>
+                  <div class="kn-stage-item-sub">${rc.project ? `${esc(rc.project)} · ` : ""}${fmtNum(rc.event_count)} 条记录 · ${rc.idle_ready ? `静默 ${fmtNum(rc.idle_minutes_ago)} 分钟` : "近期活跃"}</div>
+                  <div class="kn-stage-item-acts">
+                    <div class="kn-match-row">
+                      ${(rc.matched_concepts || []).map((mc) => `<button type="button" class="kn-pill-tag is-accent" data-kn-action="vault-jump-term" data-term="${esc(mc.slug)}">→ ${esc(mc.slug)}</button>`).join("")}
+                    </div>
+                    <div>
+                      <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-stage-raw" data-episode-id="${esc(rc.episode_id || "")}" data-voice-cluster-id="${esc(rc.voice_cluster_id || "")}" data-raw-id="${esc(rc.raw_id || "")}" data-allow-local-only="${rc.allow_local_only_override ? "1" : ""}" data-trigger-ingest="0" ${KN_STATE.busyAction ? "disabled" : ""}>存到 raw/</button>
+                      <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-kn-action="vault-stage-raw" data-episode-id="${esc(rc.episode_id || "")}" data-voice-cluster-id="${esc(rc.voice_cluster_id || "")}" data-raw-id="${esc(rc.raw_id || "")}" data-allow-local-only="${rc.allow_local_only_override ? "1" : ""}" data-trigger-ingest="1" ${KN_STATE.busyAction ? "disabled" : ""}>投递并收录</button>
+                    </div>
+                  </div>
+                </div>
+              `).join("") : `<div class="kn-rail-empty">当前筛选条件下暂无新的 Raw Memory 高信号采集素材，可在右上角设置中调整渠道范围。</div>`}
+            </div>
+          `}
+        </section>
+
+        ${runs.length ? `
+          <section class="kn-v-panel">
+            <div class="kn-v-panel-head">
+              <span class="kn-v-panel-title">最近 Trigger 运行记录</span>
+            </div>
+            ${runs.slice(0, 5).map((r) => `
+              <div class="kn-run-item">
+                <div class="kn-run-top tnum">
+                  <span><strong>${esc(r.action)}</strong> · ${esc(r.trigger_source)} · ${esc(r.runner || "")}</span>
+                  <span>${esc(r.time_label || r.day || "")} · ${r.ok ? "成功" : "异常"}</span>
+                </div>
+                <div class="kn-run-sum">${esc(r.summary || "")}${(r.files_added || []).length || (r.files_modified || []).length ? `（+${fmtNum((r.files_added || []).length)} / ~${fmtNum((r.files_modified || []).length)} 文件）` : ""}</div>
+              </div>
+            `).join("")}
+          </section>
+        ` : ""}
+      </aside>
+    `;
+
+    const rightHtml = `
+      <section class="kn-vault-right" aria-label="知识库概览摘要">
+        ${KN_STATE.vaultCategory === "logs" ? `
+          <div class="kn-wiki-grid">
+            ${logs.length ? logs.map((lg) => `
+              <article class="kn-log-card">
+                <div class="kn-wiki-card-title-row">
+                  <span class="kn-pill-tag is-accent">${esc(lg.action)}</span>
+                  <strong class="kn-wiki-card-title">${esc(lg.title)}</strong>
+                  <span class="kn-stage-item-sub tnum">${esc(lg.date)}</span>
+                </div>
+                ${lg.finding ? `<p class="kn-wiki-summary">${esc(lg.finding)}</p>` : ""}
+                ${lg.pages ? `<div class="kn-stage-item-sub">变更：${esc(lg.pages)}</div>` : ""}
+                ${lg.source ? `<div class="kn-stage-item-sub">来源：${esc(lg.source)}</div>` : ""}
+              </article>
+            `).join("") : `<div class="kn-rail-empty">wiki/log.md 暂无操作日志。</div>`}
+          </div>
+        ` : `
+          <div class="kn-wiki-grid">
+            ${pages.length ? pages.map((pg) => {
+              const expanded = Boolean(KN_STATE.vaultExpandedPages[pg.rel_path]);
+              const showBullets = expanded ? (pg.bullets || []) : (pg.bullets || []).slice(0, 2);
+              return `
+                <article class="kn-wiki-card">
+                  <div class="kn-wiki-card-head">
+                    <div class="kn-wiki-card-title-row">
+                      <span class="kn-pill-tag ${pg.category === "map" ? "is-ok" : (pg.category === "connection" ? "is-warn" : "is-accent")}">${esc(pg.category_label)}</span>
+                      <h3 class="kn-wiki-card-title">${esc(pg.title)}</h3>
+                    </div>
+                    <div class="kn-wiki-card-acts">
+                      <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-kn-action="vault-open" data-rel-path="${esc(pg.rel_path)}" data-open-mode="obsidian">${storage && storage.has_obsidian ? "Obsidian" : "打开"}</button>
+                      <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-open" data-rel-path="${esc(pg.rel_path)}" data-open-mode="default">原文件</button>
+                    </div>
+                  </div>
+                  ${pg.summary ? `<p class="kn-wiki-summary">${esc(pg.summary)}</p>` : ""}
+                  ${showBullets.length ? `
+                    <ul class="kn-wiki-bullets">
+                      ${showBullets.map((b) => `<li>${esc(b)}</li>`).join("")}
+                    </ul>
+                  ` : ""}
+                  ${expanded && (pg.links || []).length ? `
+                    <div class="kn-wiki-links">
+                      ${(pg.links || []).slice(0, 12).map((lk) => `
+                        <button type="button" class="kn-pill-tag" data-kn-action="vault-jump-term" data-term="${esc(lk.split("/").pop() || lk)}">[[${esc(lk)}]]</button>
+                      `).join("")}
+                    </div>
+                  ` : ""}
+                  <div class="kn-wiki-foot tnum">
+                    <span>${fmtNum(pg.source_count || 0)} 条来源 · ${fmtNum(pg.link_count || 0)} 个关联 · 更新于 ${esc(pg.updated_date || "")}</span>
+                    <div>
+                      ${((pg.bullets || []).length > 2 || (pg.links || []).length > 0) ? `
+                        <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-toggle-expand" data-rel-path="${esc(pg.rel_path)}">${expanded ? "收起" : "展开要点与关联"}</button>
+                      ` : ""}
+                      <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-open" data-rel-path="${esc(pg.rel_path)}" data-open-mode="reveal">Finder</button>
+                    </div>
+                  </div>
+                </article>
+              `;
+            }).join("") : `<div class="kn-rail-empty"><strong>${KN_STATE.vaultQuery ? "没有匹配的 Wiki 页面" : "当前分类还没有 Wiki 页面"}</strong><p>${KN_STATE.vaultQuery ? "换个关键词试试，或清空搜索条件。" : "从左侧选择素材触发 Agent Ingest / Compile 即可增量生成。"}</p></div>`}
+          </div>
+        `}
+      </section>
+    `;
+
+    bodyHtml = `<div class="kn-vault-body">${leftHtml}${rightHtml}</div>`;
+  }
+
+  const html = `<div class="kn-shell">${headerHtml}${bodyHtml}</div>`;
+  if (typeof patchInnerHtmlPreservingState === "function") {
+    patchInnerHtmlPreservingState(el, html);
+  } else {
+    el.innerHTML = html;
+  }
+  _knBindEvents(el);
+}
+
 function renderKnowledge() {
   const el = document.getElementById("tab-knowledge");
   if (!el) return;
+  if (KN_STATE.vaultAvailable && KN_STATE.vaultOverview) {
+    renderKnowledgeVaultView(el);
+    return;
+  }
 
   const st = KN_STATE.status || {};
   const cfg = st.config || {
@@ -1143,6 +1832,12 @@ function _knBindEvents(host) {
       KN_STATE.query = t.value;
       clearTimeout(_knSearchTimer);
       _knSearchTimer = setTimeout(() => loadKnowledge({ silent: true }), 180);
+    } else if (t.id === "knVaultSearchInput") {
+      KN_STATE.vaultQuery = t.value;
+      clearTimeout(_knSearchTimer);
+      _knSearchTimer = setTimeout(() => loadKnowledgeVaultOverview(), 160);
+    } else if (t.id === "knVaultPathOnboard") {
+      KN_STATE.vaultPathDraft = t.value;
     } else if (t.id === "knNoteInput") {
       KN_STATE.noteDraft = t.value;
     } else if (t.id === "knCfgAllowlistExtra") {
@@ -1155,6 +1850,15 @@ function _knBindEvents(host) {
     if (!(t instanceof Element)) return;
     if (t.id === "knSyncAiCheck") {
       KN_STATE.syncToAiDraft = Boolean(t.checked);
+    } else if (t.id === "knVaultCfgMode") {
+      KN_STATE.vaultTriggerModeDraft = String(t.value || "manual");
+      renderKnowledge();
+    } else if (t.hasAttribute("data-kn-vault-target")) {
+      const rp = String(t.getAttribute("data-kn-vault-target") || "");
+      if (rp) {
+        KN_STATE.vaultSelectedTargets[rp] = Boolean(t.checked);
+        renderKnowledge();
+      }
     } else if (t.id === "knCfgPrivateEnabled") {
       KN_STATE.settingsDraftPrivateEnabled = Boolean(t.checked);
       if (KN_STATE.settingsDraftPrivateEnabled && !KN_STATE.privateChannelsLoaded) {
@@ -1330,6 +2034,51 @@ function _knBindEvents(host) {
         KN_STATE.settingsDraftExtraKeywords = "";
       }
       renderKnowledge();
+    } else if (act === "vault-cat") {
+      KN_STATE.vaultCategory = actEl.dataset.cat || "all";
+      if (KN_STATE.vaultCategory === "logs") renderKnowledge();
+      else loadKnowledgeVaultOverview();
+    } else if (act === "vault-clear-search") {
+      KN_STATE.vaultQuery = "";
+      loadKnowledgeVaultOverview();
+    } else if (act === "vault-jump-term") {
+      KN_STATE.vaultCategory = "all";
+      KN_STATE.vaultQuery = actEl.dataset.term || "";
+      loadKnowledgeVaultOverview();
+    } else if (act === "vault-open") {
+      openVaultInApp(actEl.dataset.relPath || "", actEl.dataset.openMode || "obsidian");
+    } else if (act === "vault-bind-onboard") {
+      const inp = document.getElementById("knVaultPathOnboard");
+      bindOrInitVault(inp ? inp.value : KN_STATE.vaultPathDraft, false);
+    } else if (act === "vault-init-onboard") {
+      const inp = document.getElementById("knVaultPathOnboard");
+      bindOrInitVault(inp ? inp.value : KN_STATE.vaultPathDraft, true);
+    } else if (act === "vault-toggle-lint") {
+      KN_STATE.vaultShowLintDetails = !KN_STATE.vaultShowLintDetails;
+      renderKnowledge();
+    } else if (act === "vault-toggle-expand") {
+      const rp = actEl.dataset.relPath || "";
+      if (rp) {
+        KN_STATE.vaultExpandedPages[rp] = !KN_STATE.vaultExpandedPages[rp];
+        renderKnowledge();
+      }
+    } else if (act === "vault-staging-tab") {
+      KN_STATE.vaultStagingTab = actEl.dataset.tabName || "vault";
+      renderKnowledge();
+    } else if (act === "vault-stage-raw") {
+      stageRawCandidateToVault({
+        episodeId: actEl.dataset.episodeId || "",
+        voiceClusterId: actEl.dataset.voiceClusterId || "",
+        rawId: actEl.dataset.rawId || "",
+        allowLocalOnly: actEl.dataset.allowLocalOnly === "1",
+        triggerIngest: actEl.dataset.triggerIngest === "1",
+      });
+    } else if (act === "vault-trigger") {
+      runVaultAgentTrigger(actEl.dataset.triggerAction || "ingest");
+    } else if (act === "vault-save-settings") {
+      saveVaultTriggerAndContextSettings();
+    } else if (act === "vault-refresh") {
+      loadKnowledgeVaultOverview();
     } else if (act === "save-settings") {
       saveKnowledgeSettingsForm();
     } else if (act === "clear-drafts") {
