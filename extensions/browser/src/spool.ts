@@ -39,6 +39,17 @@ export class EventSpool {
     return trimmed.length;
   }
 
+  async removeBySourceId(sourceId: string): Promise<boolean> {
+    if (!sourceId) return false;
+    const items = await this.list();
+    const filtered = items.filter((it) => it.provenance.source_id !== sourceId);
+    if (filtered.length === items.length) {
+      return false;
+    }
+    await this.storage.set(SPOOL_STORAGE_KEY, filtered);
+    return true;
+  }
+
   async flush(
     sender: (batch: BrowserRawEvent[]) => Promise<boolean>,
     batchSize = 25,

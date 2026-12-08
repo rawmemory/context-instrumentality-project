@@ -9,11 +9,19 @@
  *   the toolbar badge with match counts.
  */
 
-import { canonicalizeUrl, extractDomain, isDomainBlocked } from './sanitizer';
+import {
+  canonicalizeUrl,
+  extractDomain,
+  isDomainBlocked,
+  redactInlineSecrets,
+  stableShortHash,
+} from './sanitizer';
 import { chromeLocalStorageAdapter, EventSpool } from './spool';
 import {
   DEFAULT_SETTINGS,
+  type BatchPostResult,
   type BrowserRawEvent,
+  type ClipPrivacySetting,
   type ExtensionSettings,
   type RelatedResponse,
 } from './types';
@@ -22,6 +30,7 @@ import { VaultPairingStore } from './vault_pairing';
 const SETTINGS_KEY = 'context_hub_settings_v1';
 const FLUSH_ALARM = 'context_hub_spool_flush';
 const PAIR_CLAIM_ALARM = 'context_hub_vault_pair_claim';
+const CONTEXT_MENU_CLIP_ID = 'raw-memory-clip-selection';
 const FALLBACK_URLS = ['http://127.0.0.1:8765', 'http://127.0.0.1:8741'];
 const storageAdapter = chromeLocalStorageAdapter();
 const spool = new EventSpool(storageAdapter);
@@ -159,34 +168,266 @@ async function resolveActiveHubUrl(settings: ExtensionSettings): Promise<string 
   return null;
 }
 
-async function postBatchToHub(
+export async function postBatchToHub(
   settings: ExtensionSettings,
   events: BrowserRawEvent[],
-): Promise<boolean> {
+  fetchFn: typeof fetch = fetch,
+): Promise<BatchPostResult> {
   const endpoints = Array.from(
-    new Set([settings.hubUrl.replace(/\/$/, ''), ...FALLBACK_URLS]),
+    new Set([settings.hubUrl.replace(/\/$/, ''), ...FALLBACK_URLS].filter(Boolean)),
   );
   for (const base of endpoints) {
     try {
-      const resp = await fetch(`${base}/api/v2/events/batch`, {
+      const resp = await fetchFn(`${base}/api/v2/events/batch`, {
         method: 'POST',
         headers: authHeaders(settings),
         body: JSON.stringify({ events }),
       });
       if (resp.ok) {
-        return true;
+        const data = (await resp.json().catch(() => ({}))) as {
+          event_id?: string;
+          event_ids?: string[];
+          event?: { id?: string };
+          created?: number;
+          existing?: number;
+          deleted_skipped?: number;
+          status?: string;
+        };
+        const eventId =
+          data.event_id ||
+          (Array.isArray(data.event_ids) && data.event_ids[0]) ||
+          data.event?.id ||
+          undefined;
+        const status =
+          data.status ||
+          (typeof data.created === 'number' && data.created > 0
+            ? 'created'
+            : typeof data.existing === 'number' && data.existing > 0
+              ? 'existing'
+              : typeof data.deleted_skipped === 'number' && data.deleted_skipped > 0
+                ? 'deleted_skipped'
+                : 'ok');
+        return { ok: true, eventId, status, activeHubUrl: base };
       }
     } catch {
       // Try next local endpoint
     }
   }
-  return false;
+  return { ok: false };
+}
+
+export interface RevokeEventResult {
+  ok: boolean;
+  deleted: boolean;
+  removedFromSpool: boolean;
+  revokedOnHub: boolean;
+  activeHubUrl?: string;
+  rawId?: string;
+  error?: string;
+}
+
+export async function revokeEventFromHub(params: {
+  settings: ExtensionSettings;
+  spool: EventSpool;
+  sourceId: string;
+  source?: string;
+  connector?: string;
+  activeHubUrl?: string;
+  fetchFn?: typeof fetch;
+}): Promise<RevokeEventResult> {
+  const sourceId = (params.sourceId || '').trim();
+  if (!sourceId) {
+    return {
+      ok: false,
+      deleted: false,
+      removedFromSpool: false,
+      revokedOnHub: false,
+      error: 'sourceId is required',
+    };
+  }
+  const removedFromSpool = await params.spool.removeBySourceId(sourceId);
+  const fetchFn = params.fetchFn || fetch;
+  const endpoints = Array.from(
+    new Set(
+      [
+        (params.activeHubUrl || '').trim().replace(/\/$/, ''),
+        (params.settings.hubUrl || '').trim().replace(/\/$/, ''),
+        ...FALLBACK_URLS,
+      ].filter(Boolean),
+    ),
+  );
+  const payload = {
+    source: params.source || 'browser',
+    connector: params.connector || 'browser-mv3',
+    source_id: sourceId,
+  };
+  let hubReachable = false;
+  for (const base of endpoints) {
+    try {
+      const resp = await fetchFn(`${base}/api/v2/events/revoke`, {
+        method: 'POST',
+        headers: authHeaders(params.settings),
+        body: JSON.stringify(payload),
+      });
+      if (resp.ok) {
+        hubReachable = true;
+        const data = (await resp.json().catch(() => ({}))) as {
+          deleted?: boolean;
+          id?: string;
+          raw_id?: string;
+        };
+        const revokedOnHub = Boolean(data.deleted);
+        if (revokedOnHub || endpoints.length === 1) {
+          return {
+            ok: true,
+            deleted: revokedOnHub || removedFromSpool,
+            removedFromSpool,
+            revokedOnHub,
+            activeHubUrl: base,
+            rawId: data.id || data.raw_id,
+          };
+        }
+      }
+    } catch {
+      // Try next local endpoint
+    }
+  }
+  if (hubReachable || removedFromSpool) {
+    return {
+      ok: true,
+      deleted: removedFromSpool,
+      removedFromSpool,
+      revokedOnHub: false,
+    };
+  }
+  return {
+    ok: false,
+    deleted: false,
+    removedFromSpool: false,
+    revokedOnHub: false,
+    error: 'Local Raw Memory hub is unreachable',
+  };
+}
+
+export function buildFallbackActiveClipEvent(params: {
+  url: string;
+  title?: string;
+  selectionText: string;
+  capturedAt?: number;
+  privacyTier?: ClipPrivacySetting;
+}): BrowserRawEvent {
+  const normUrl = canonicalizeUrl(params.url);
+  const cleanedText = redactInlineSecrets(params.selectionText.trim()).slice(0, 12_000);
+  const capturedAt = params.capturedAt ?? Date.now();
+  const exHash = stableShortHash(`active_selection:${cleanedText}`);
+  const titleBase = (params.title || normUrl).trim().slice(0, 180);
+  const event: BrowserRawEvent = {
+    source: 'browser',
+    kind: 'excerpt',
+    t_start: capturedAt,
+    t_end: capturedAt,
+    actor: 'self',
+    attention: 1.0,
+    content: {
+      title: `${titleBase} · 主动剪藏`.slice(0, 220),
+      url: normUrl,
+      url_norm: normUrl,
+      text: `> ${cleanedText}`,
+      summary: cleanedText.slice(0, 260),
+      excerpts: [
+        {
+          text: cleanedText,
+          kind: 'selection',
+          captured_at: capturedAt,
+        },
+      ],
+    },
+    context: {
+      dwell_ms: 0,
+      scroll_depth: 0,
+      curation_tier: 'pinned',
+      extractor: 'dom_fallback',
+      word_count: cleanedText.length,
+      capture_trigger: 'active_selection',
+    },
+    provenance: {
+      connector: 'browser-mv3',
+      source_id: `${normUrl}#bg#clip-${exHash}`,
+      locator: normUrl,
+    },
+  };
+  if (params.privacyTier === 'local_only' || params.privacyTier === 'shareable') {
+    event.privacy = { tier: params.privacyTier };
+  }
+  return event;
 }
 
 async function flushSpool(): Promise<{ sent: number; remaining: number }> {
   const settings = await loadSettings();
-  const res = await spool.flush((batch) => postBatchToHub(settings, batch));
+  const res = await spool.flush(async (batch) => (await postBatchToHub(settings, batch)).ok);
   return res;
+}
+
+function registerContextMenus(): void {
+  if (typeof chrome === 'undefined' || !chrome.contextMenus) return;
+  chrome.contextMenus.removeAll(() => {
+    void chrome.runtime.lastError;
+    chrome.contextMenus.create(
+      {
+        id: CONTEXT_MENU_CLIP_ID,
+        title: '剪藏选中内容到 Raw Memory',
+        contexts: ['selection'],
+      },
+      () => {
+        void chrome.runtime.lastError;
+      },
+    );
+  });
+}
+
+async function flashClipBadge(tabId: number | undefined, ok: boolean): Promise<void> {
+  if (tabId === undefined || typeof chrome === 'undefined' || !chrome.action) return;
+  await chrome.action.setBadgeText({ tabId, text: ok ? '✓' : '!' }).catch(() => {});
+  await chrome.action
+    .setBadgeBackgroundColor({ tabId, color: ok ? '#16a34a' : '#dc2626' })
+    .catch(() => {});
+  setTimeout(() => {
+    void chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
+  }, 2500);
+}
+
+async function handleActiveSelectionClipCommand(
+  tab: chrome.tabs.Tab | undefined,
+  selectionTextOverride?: string,
+): Promise<void> {
+  if (!tab || tab.incognito || tab.id === undefined) return;
+  const contentRes = await chrome.tabs
+    .sendMessage(tab.id, {
+      type: 'CLIP_SELECTION',
+      selectionText: selectionTextOverride,
+    })
+    .catch(() => null);
+  if (contentRes && (contentRes.ok || contentRes.reason)) {
+    return;
+  }
+  // Graceful fallback when content script is not loaded on the tab
+  const fallbackText = (selectionTextOverride || '').trim();
+  if (!fallbackText || !tab.url) return;
+  const settings = await loadSettings();
+  if (!settings.enabled || isDomainBlocked(tab.url, settings.blockedDomains)) return;
+  const ev = buildFallbackActiveClipEvent({
+    url: tab.url,
+    title: tab.title,
+    selectionText: fallbackText,
+    privacyTier: settings.clipPrivacyTier || 'auto',
+  });
+  const postRes = await postBatchToHub(settings, [ev]);
+  if (!postRes.ok) {
+    await spool.enqueue(ev);
+  } else {
+    void flushSpool();
+  }
+  await flashClipBadge(tab.id, true);
 }
 
 async function fetchRelated(url: string, tabId?: number): Promise<RelatedResponse> {
@@ -236,33 +477,64 @@ async function broadcastSignalState(): Promise<void> {
   }
 }
 
-chrome.runtime.onInstalled.addListener(() => {
-  void ensureAlarm();
-});
+if (typeof chrome !== 'undefined' && chrome.runtime?.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    void ensureAlarm();
+    registerContextMenus();
+  });
+}
 
-chrome.runtime.onStartup.addListener(() => {
-  void ensureAlarm();
-  void tryClaimPendingPair();
-});
-
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === FLUSH_ALARM) {
-    void flushSpool();
+if (typeof chrome !== 'undefined' && chrome.runtime?.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    void ensureAlarm();
+    registerContextMenus();
     void tryClaimPendingPair();
-  } else if (alarm.name === PAIR_CLAIM_ALARM) {
-    void tryClaimPendingPair();
-  }
-});
+  });
+}
 
-chrome.windows.onFocusChanged.addListener((windowId) => {
-  windowFocused = windowId !== chrome.windows.WINDOW_ID_NONE;
-  void broadcastSignalState();
-});
+if (typeof chrome !== 'undefined' && chrome.contextMenus?.onClicked) {
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
+    if (info.menuItemId === CONTEXT_MENU_CLIP_ID) {
+      void handleActiveSelectionClipCommand(tab, info.selectionText);
+    }
+  });
+}
 
-chrome.idle.onStateChanged.addListener((state) => {
-  userActive = state === 'active';
-  void broadcastSignalState();
-});
+if (typeof chrome !== 'undefined' && chrome.commands?.onCommand) {
+  chrome.commands.onCommand.addListener((command) => {
+    if (command === 'clip-selection') {
+      void chrome.tabs
+        .query({ active: true, currentWindow: true })
+        .then(([tab]) => handleActiveSelectionClipCommand(tab))
+        .catch(() => {});
+    }
+  });
+}
+
+if (typeof chrome !== 'undefined' && chrome.alarms?.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === FLUSH_ALARM) {
+      void flushSpool();
+      void tryClaimPendingPair();
+    } else if (alarm.name === PAIR_CLAIM_ALARM) {
+      void tryClaimPendingPair();
+    }
+  });
+}
+
+if (typeof chrome !== 'undefined' && chrome.windows?.onFocusChanged) {
+  chrome.windows.onFocusChanged.addListener((windowId) => {
+    windowFocused = windowId !== chrome.windows.WINDOW_ID_NONE;
+    void broadcastSignalState();
+  });
+}
+
+if (typeof chrome !== 'undefined' && chrome.idle?.onStateChanged) {
+  chrome.idle.onStateChanged.addListener((state) => {
+    userActive = state === 'active';
+    void broadcastSignalState();
+  });
+}
 
 function extractHttpOrigin(rawUrl?: string): string {
   if (!rawUrl) return '';
@@ -383,20 +655,23 @@ async function pollAndApplyPendingBlindFill(
   };
 }
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.status !== 'complete' || !tab.active || tab.incognito || !tab.url) {
-    return;
-  }
-  if (extractHttpOrigin(tab.url)) {
-    void loadSettings().then((s) => {
-      if ((s.vaultExtensionToken || '').trim()) {
-        void pollAndApplyPendingBlindFill(tabId, tab.url!);
-      }
-    });
-  }
-});
+if (typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (changeInfo.status !== 'complete' || !tab.active || tab.incognito || !tab.url) {
+      return;
+    }
+    if (extractHttpOrigin(tab.url)) {
+      void loadSettings().then((s) => {
+        if ((s.vaultExtensionToken || '').trim()) {
+          void pollAndApplyPendingBlindFill(tabId, tab.url!);
+        }
+      });
+    }
+  });
+}
 
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   void (async () => {
     void ensureAlarm();
     const isIncognito = Boolean(sender.tab?.incognito);
@@ -449,14 +724,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, reason: 'blocked_domain' });
           return;
         }
-        const ok = await postBatchToHub(settings, [ev]);
-        if (!ok) {
+        const postRes = await postBatchToHub(settings, [ev]);
+        if (!postRes.ok) {
           const queued = await spool.enqueue(ev);
-          sendResponse({ ok: false, spooled: true, queued });
+          sendResponse({
+            ok: false,
+            spooled: true,
+            queued,
+            sourceId: ev.provenance.source_id,
+          });
           return;
         }
         void flushSpool();
-        sendResponse({ ok: true, spooled: false });
+        sendResponse({
+          ok: true,
+          spooled: false,
+          eventId: postRes.eventId,
+          status: postRes.status,
+          activeHubUrl: postRes.activeHubUrl,
+          sourceId: ev.provenance.source_id,
+        });
+        return;
+      }
+      case 'REVOKE_EVENT': {
+        const settings = await loadSettings();
+        const result = await revokeEventFromHub({
+          settings,
+          spool,
+          sourceId: String(msg.sourceId || msg.source_id || ''),
+          source: typeof msg.source === 'string' ? msg.source : 'browser',
+          connector: typeof msg.connector === 'string' ? msg.connector : 'browser-mv3',
+          activeHubUrl: typeof msg.activeHubUrl === 'string' ? msg.activeHubUrl : undefined,
+        });
+        sendResponse(result);
         return;
       }
       case 'GET_RELATED': {
@@ -684,3 +984,4 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   })();
   return true;
 });
+}

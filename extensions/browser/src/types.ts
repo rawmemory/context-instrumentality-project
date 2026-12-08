@@ -30,6 +30,7 @@ export interface BrowserRawEvent {
     curation_tier: 'raw' | 'auto_curated' | 'pinned';
     extractor: 'defuddle' | 'readability' | 'dom_fallback';
     word_count: number;
+    capture_trigger?: 'implicit_dwell' | 'implicit_selection' | 'implicit_copy' | 'manual_pin' | 'active_selection';
     parent_source_id?: string;
     interactions?: {
       selection_count: number;
@@ -42,7 +43,13 @@ export interface BrowserRawEvent {
     source_id: string;
     locator: string;
   };
+  privacy?: {
+    tier?: 'local_only' | 'redacted' | 'shareable';
+    pii_tags?: string[];
+  };
 }
+
+export type ClipPrivacySetting = 'auto' | 'shareable' | 'local_only';
 
 export interface ExtensionSettings {
   hubUrl: string;
@@ -52,6 +59,7 @@ export interface ExtensionSettings {
   sidebarEnabled: boolean;
   minDwellMs: number;
   blockedDomains: string[];
+  clipPrivacyTier?: ClipPrivacySetting;
 }
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
@@ -62,7 +70,27 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   sidebarEnabled: true,
   minDwellMs: 30_000,
   blockedDomains: [],
+  clipPrivacyTier: 'auto',
 };
+
+export interface BatchPostResult {
+  ok: boolean;
+  eventId?: string;
+  status?: string;
+  activeHubUrl?: string;
+}
+
+export interface ClipSelectionResult {
+  ok: boolean;
+  spooled?: boolean;
+  sourceId?: string;
+  eventId?: string;
+  status?: string;
+  activeHubUrl?: string;
+  textPreview?: string;
+  reason?: string;
+  error?: string;
+}
 
 export interface RelatedItem {
   id: string;
@@ -90,4 +118,6 @@ export interface PageLiveStatus {
   excerptCount: number;
   blocked: boolean;
   relatedCount: number;
+  hasSelection?: boolean;
+  selectionPreview?: string;
 }

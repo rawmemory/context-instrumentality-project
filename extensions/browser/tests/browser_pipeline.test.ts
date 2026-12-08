@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
+import {
+  buildFallbackActiveClipEvent,
+  postBatchToHub,
+  revokeEventFromHub,
+} from '../src/background';
 import { fillFieldsInDocument } from '../src/blind_fill';
-import { buildExcerptEvent } from '../src/content';
+import { buildActiveClipEvent, buildExcerptEvent, clipActiveSelection } from '../src/content';
 import { EffectiveDwellTracker } from '../src/dwell';
 import { extractPageArticle } from '../src/extractor';
 import {
@@ -11,7 +16,7 @@ import {
   stableShortHash,
 } from '../src/sanitizer';
 import { EventSpool, type KeyValueStorage } from '../src/spool';
-import type { BrowserRawEvent } from '../src/types';
+import { DEFAULT_SETTINGS, type BrowserRawEvent } from '../src/types';
 import { VaultPairingStore } from '../src/vault_pairing';
 
 function memoryStorage(): KeyValueStorage {
@@ -407,5 +412,313 @@ describe('MV3 VaultPairingStore persistence across Service Worker restarts (REC-
     });
     expect(res.status).toBe('expired');
     expect(await store.load(2_000)).toBeNull();
+  });
+});
+
+describe('REC-64 Active Selection Clip, URL Sanitization, Spool Revoke & Undo', () => {
+  it('strips sensitive auth/signing query params, secret values, userinfo, and OAuth fragments', () => {
+    const dirty =
+      'https://user:superpass@www.docs.example.org/arch/spec/?page=2&lang=en&access_token=tok_abc&id_token=id_1&client_secret=cs_1&x-amz-signature=aws_sig&custom_auth_token=xyz&val=sk-proj-abcdefghijklmnopqrstuvwxyz123456&utm_campaign=launch#access_token=frag_secret';
+    const clean = canonicalizeUrl(dirty);
+    expect(clean).toBe('https://docs.example.org/arch/spec?lang=en&page=2');
+    expect(clean).not.toContain('superpass');
+    expect(clean).not.toContain('tok_abc');
+    expect(clean).not.toContain('cs_1');
+    expect(clean).not.toContain('aws_sig');
+    expect(clean).not.toContain('custom_auth_token');
+    expect(clean).not.toContain('sk-proj-');
+    expect(clean).not.toContain('frag_secret');
+  });
+
+  it('builds immediate pinned active-selection excerpt with zero dwell wait, deterministic source_id, and privacy honoring user setting', () => {
+    const dirtyUrl =
+      'https://docs.example.org/guide?section=4&token=secret_tok&api_key=abc#access_token=frag';
+    const ev1 = buildActiveClipEvent({
+      url: dirtyUrl,
+      title: 'Architecture Guide',
+      sessionKey: 'sess-active-1',
+      text: '  Hybrid RRF combines BM25 lexical precision with semantic recall.  ',
+      capturedAt: 1764300000000,
+      note: 'Key retrieval insight',
+      dwellMs: 0,
+      scrollDepth: 0,
+      privacyTier: 'shareable',
+    });
+    const ev2 = buildActiveClipEvent({
+      url: dirtyUrl,
+      title: 'Architecture Guide',
+      sessionKey: 'sess-active-1',
+      text: 'Hybrid RRF combines BM25 lexical precision with semantic recall.',
+      capturedAt: 1764300001000,
+      note: 'Key retrieval insight',
+      dwellMs: 0,
+      scrollDepth: 0,
+      privacyTier: 'shareable',
+    });
+    expect(ev1.kind).toBe('excerpt');
+    expect(ev1.attention).toBe(1.0);
+    expect(ev1.context.curation_tier).toBe('pinned');
+    expect(ev1.context.capture_trigger).toBe('active_selection');
+    expect(ev1.context.dwell_ms).toBe(0);
+    expect(ev1.content.url).toBe('https://docs.example.org/guide?section=4');
+    expect(ev1.content.url_norm).toBe('https://docs.example.org/guide?section=4');
+    expect(ev1.provenance.locator).toBe('https://docs.example.org/guide?section=4');
+    expect(ev1.provenance.connector).toBe('browser-mv3');
+    expect(ev1.provenance.source_id).toBe(ev2.provenance.source_id);
+    expect(ev1.privacy).toEqual({ tier: 'shareable' });
+
+    const localEv = buildActiveClipEvent({
+      url: dirtyUrl,
+      title: 'Private Note',
+      sessionKey: 'sess-active-2',
+      text: 'Local only private snippet with sk-proj-abcdefghijklmnopqrstuvwxyz123456',
+      dwellMs: 0,
+      scrollDepth: 0,
+      privacyTier: 'local_only',
+    });
+    expect(localEv.privacy).toEqual({ tier: 'local_only' });
+    expect(localEv.content.text).toContain('[REDACTED_SECRET]');
+    expect(localEv.content.text).not.toContain('sk-proj-');
+
+    const fallbackEv = buildFallbackActiveClipEvent({
+      url: dirtyUrl,
+      title: 'Fallback Tab',
+      selectionText: 'Selected via context menu without content script',
+      privacyTier: 'auto',
+    });
+    expect(fallbackEv.kind).toBe('excerpt');
+    expect(fallbackEv.context.curation_tier).toBe('pinned');
+    expect(fallbackEv.context.capture_trigger).toBe('active_selection');
+    expect(fallbackEv.attention).toBe(1.0);
+    expect(fallbackEv.content.url).toBe('https://docs.example.org/guide?section=4');
+    expect(fallbackEv.privacy).toBeUndefined();
+  });
+
+  it('removes queued events by source_id from EventSpool without affecting siblings', async () => {
+    const spool = new EventSpool(memoryStorage(), 10);
+    const evA = buildFallbackActiveClipEvent({
+      url: 'https://example.org/a',
+      selectionText: 'Clip A',
+    });
+    const evB = buildFallbackActiveClipEvent({
+      url: 'https://example.org/b',
+      selectionText: 'Clip B',
+    });
+    await spool.enqueue(evA);
+    await spool.enqueue(evB);
+    expect(await spool.removeBySourceId(evA.provenance.source_id)).toBe(true);
+    expect(await spool.removeBySourceId(evA.provenance.source_id)).toBe(false);
+    const remaining = await spool.list();
+    expect(remaining.map((e) => e.provenance.source_id)).toEqual([evB.provenance.source_id]);
+  });
+
+  it('postBatchToHub parses JSON event_id/status and falls back cleanly from :8765 to :8741', async () => {
+    const ev = buildFallbackActiveClipEvent({
+      url: 'https://example.org/post',
+      selectionText: 'Immediate clip payload',
+    });
+    const calls: string[] = [];
+    const resWb = await postBatchToHub(
+      { ...DEFAULT_SETTINGS, hubUrl: 'http://127.0.0.1:8765' },
+      [ev],
+      (async (url: string) => {
+        calls.push(url);
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({ created: 1, existing: 0, event_id: 'ev_wb_123', event_ids: ['ev_wb_123'] }),
+        } as unknown as Response;
+      }) as unknown as typeof fetch,
+    );
+    expect(resWb).toEqual({
+      ok: true,
+      eventId: 'ev_wb_123',
+      status: 'created',
+      activeHubUrl: 'http://127.0.0.1:8765',
+    });
+    expect(calls).toEqual(['http://127.0.0.1:8765/api/v2/events/batch']);
+
+    const fallbackCalls: string[] = [];
+    const resHub = await postBatchToHub(
+      { ...DEFAULT_SETTINGS, hubUrl: 'http://127.0.0.1:8765' },
+      [ev],
+      (async (url: string) => {
+        fallbackCalls.push(url);
+        if (url.includes(':8765')) {
+          throw new Error('ECONNREFUSED');
+        }
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({ created: 0, existing: 1, deleted_skipped: 0 }),
+        } as unknown as Response;
+      }) as unknown as typeof fetch,
+    );
+    expect(resHub).toEqual({
+      ok: true,
+      eventId: undefined,
+      status: 'existing',
+      activeHubUrl: 'http://127.0.0.1:8741',
+    });
+    expect(fallbackCalls).toEqual([
+      'http://127.0.0.1:8765/api/v2/events/batch',
+      'http://127.0.0.1:8741/api/v2/events/batch',
+    ]);
+  });
+
+  it('revokeEventFromHub purges spooled event and POSTs /api/v2/events/revoke to active hub', async () => {
+    const spool = new EventSpool(memoryStorage(), 10);
+    const ev = buildFallbackActiveClipEvent({
+      url: 'https://example.org/revoke',
+      selectionText: 'Undo me right away',
+    });
+    await spool.enqueue(ev);
+
+    const revokeBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const res = await revokeEventFromHub({
+      settings: { ...DEFAULT_SETTINGS, hubUrl: 'http://127.0.0.1:8765' },
+      spool,
+      sourceId: ev.provenance.source_id,
+      activeHubUrl: 'http://127.0.0.1:8765',
+      fetchFn: (async (url: string, init?: RequestInit) => {
+        revokeBodies.push({
+          url,
+          body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>,
+        });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, deleted: true, id: 'ev_revoked_1' }),
+        } as unknown as Response;
+      }) as unknown as typeof fetch,
+    });
+
+    expect(res).toEqual({
+      ok: true,
+      deleted: true,
+      removedFromSpool: true,
+      revokedOnHub: true,
+      activeHubUrl: 'http://127.0.0.1:8765',
+      rawId: 'ev_revoked_1',
+    });
+    expect(await spool.list()).toEqual([]);
+    expect(revokeBodies).toEqual([
+      {
+        url: 'http://127.0.0.1:8765/api/v2/events/revoke',
+        body: {
+          source: 'browser',
+          connector: 'browser-mv3',
+          source_id: ev.provenance.source_id,
+        },
+      },
+    ]);
+
+    // When hub is offline, revoking a spooled-only event still succeeds cleanly
+    await spool.enqueue(ev);
+    const offlineRes = await revokeEventFromHub({
+      settings: DEFAULT_SETTINGS,
+      spool,
+      sourceId: ev.provenance.source_id,
+      fetchFn: (async () => {
+        throw new Error('ECONNREFUSED');
+      }) as unknown as typeof fetch,
+    });
+    expect(offlineRes).toEqual({
+      ok: true,
+      deleted: true,
+      removedFromSpool: true,
+      revokedOnHub: false,
+    });
+    expect(await spool.list()).toEqual([]);
+  });
+
+  it('clipActiveSelection dispatches INGEST_EVENT immediately, mounts Shadow-DOM Undo toast, and revokes cleanly on click', async () => {
+    const sentMessages: Array<Record<string, unknown>> = [];
+    const origChrome = (globalThis as Record<string, unknown>).chrome;
+    (globalThis as Record<string, unknown>).chrome = {
+      runtime: {
+        sendMessage: async (msg: Record<string, unknown>) => {
+          sentMessages.push(msg);
+          if (msg.type === 'GET_CONFIG') {
+            return {
+              settings: { ...DEFAULT_SETTINGS, clipPrivacyTier: 'shareable' },
+              windowFocused: true,
+              userActive: true,
+              incognito: false,
+            };
+          }
+          if (msg.type === 'INGEST_EVENT') {
+            return {
+              ok: true,
+              spooled: false,
+              eventId: 'ev_clip_toast_1',
+              status: 'created',
+              activeHubUrl: 'http://127.0.0.1:8765',
+            };
+          }
+          if (msg.type === 'REVOKE_EVENT') {
+            return { ok: true, deleted: true, revokedOnHub: true, removedFromSpool: false };
+          }
+          return { ok: false };
+        },
+      },
+    };
+    try {
+      document.title = 'Live Clip Doc';
+      const first = await clipActiveSelection(
+        'Immediate clip without waiting for dwell timer.',
+        'Important spec',
+        'https://docs.example.org/spec?page=1&token=secret_should_strip#access_token=frag',
+      );
+      expect(first.ok).toBe(true);
+      expect(first.eventId).toBe('ev_clip_toast_1');
+      expect(first.sourceId).toBeTruthy();
+
+      const ingestMsg = sentMessages.find((m) => m.type === 'INGEST_EVENT');
+      const ingestedEvent = ingestMsg?.event as BrowserRawEvent;
+      expect(ingestedEvent.kind).toBe('excerpt');
+      expect(ingestedEvent.attention).toBe(1.0);
+      expect(ingestedEvent.context.curation_tier).toBe('pinned');
+      expect(ingestedEvent.context.capture_trigger).toBe('active_selection');
+      expect(ingestedEvent.content.url).toBe('https://docs.example.org/spec?page=1');
+      expect(ingestedEvent.privacy).toEqual({ tier: 'shareable' });
+
+      const host = document.getElementById('context-hub-clip-toast-host');
+      expect(host).not.toBeNull();
+      const shadow = host!.shadowRoot!;
+      expect(shadow.innerHTML).not.toMatch(/\son[a-z]+\s*=/i);
+      expect(shadow.textContent).toContain('已剪藏到 Raw Memory');
+      const undoBtn = shadow.querySelector('button.undo-btn') as HTMLButtonElement;
+      expect(undoBtn).not.toBeNull();
+
+      undoBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const revokeMsg = sentMessages.find((m) => m.type === 'REVOKE_EVENT');
+      expect(revokeMsg).toEqual({
+        type: 'REVOKE_EVENT',
+        sourceId: first.sourceId,
+        activeHubUrl: 'http://127.0.0.1:8765',
+      });
+      expect(shadow.textContent).toContain('已撤销剪藏');
+
+      // Re-clipping the exact same text after explicit Undo bumps epoch suffix to bypass 410 tombstone
+      const second = await clipActiveSelection(
+        'Immediate clip without waiting for dwell timer.',
+        undefined,
+        'https://docs.example.org/spec?page=1',
+      );
+      expect(second.ok).toBe(true);
+      expect(second.sourceId).not.toBe(first.sourceId);
+      expect(second.sourceId).toContain('-r1');
+      host?.remove();
+    } finally {
+      if (origChrome === undefined) {
+        delete (globalThis as Record<string, unknown>).chrome;
+      } else {
+        (globalThis as Record<string, unknown>).chrome = origChrome;
+      }
+    }
   });
 });

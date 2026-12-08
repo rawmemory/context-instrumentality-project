@@ -13,8 +13,18 @@
     "tabs",
     "storage",
     "idle",
-    "alarms"
+    "alarms",
+    "contextMenus"
   ],
+  "commands": {
+    "clip-selection": {
+      "suggested_key": {
+        "default": "Alt+Shift+S",
+        "mac": "Alt+Shift+S"
+      },
+      "description": "剪藏当前选中内容到 Raw Memory"
+    }
+  },
   "host_permissions": [
     "http://127.0.0.1:8741/*",
     "http://localhost:8741/*",

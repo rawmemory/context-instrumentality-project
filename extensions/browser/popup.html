@@ -79,6 +79,10 @@
         <button id="blockDomainBtn" class="chip-btn" title="屏蔽或恢复当前域名">屏蔽域名</button>
       </div>
       <div id="pageMeta" class="meta" style="margin-top:4px;">停留 0s · 滚动 0% · 划词 0 条</div>
+      <div id="selectionClipBox" style="display:none;margin-top:8px;padding:8px 9px;border-radius:7px;background:#f4f4f5;border:1px solid #e4e4e7;">
+        <div id="selectionPreview" class="meta" style="color:#27272a;margin-bottom:6px;word-break:break-word;"></div>
+        <button id="clipSelectionBtn" type="button" class="primary" style="width:100%;">剪藏当前选中文本</button>
+      </div>
       <input id="pinNote" type="text" placeholder="可选：给本页加一句批注再收藏 (Pin)…" />
       <div class="row">
         <button id="captureBtn" class="primary">立即收藏本页 (Pin)</button>
@@ -101,7 +105,10 @@
           </div>
         </details>
       </div>
-      <div id="feedback" class="hint"></div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;">
+        <div id="feedback" class="hint" style="margin-top:0;flex:1;"></div>
+        <button id="undoClipBtn" type="button" class="chip-btn danger" style="display:none;white-space:nowrap;">撤销</button>
+      </div>
     </div>
 
     <div class="card">
@@ -114,6 +121,14 @@
           <option value="15000">15 秒（快速浏览也入库）</option>
           <option value="30000" selected>30 秒（推荐 · 过滤扫一眼）</option>
           <option value="60000">60 秒（仅精读长文）</option>
+        </select>
+      </div>
+      <div style="margin-top:6px;">
+        <div style="font-size:11.5px;color:#52525b;">主动剪藏默认隐私</div>
+        <select id="clipPrivacyTier">
+          <option value="auto" selected>跟随 Hub 策略（默认可被 Agent 召回）</option>
+          <option value="shareable">允许 Agent 召回 (shareable)</option>
+          <option value="local_only">仅本机可见 (local_only)</option>
         </select>
       </div>
       <div style="margin-top:8px;">

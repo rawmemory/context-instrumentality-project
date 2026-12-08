@@ -24,12 +24,15 @@ _ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver", "test
 _EXTENSION_ORIGIN_RE = re.compile(r"^(?:chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$", re.I)
 # Minimal MV3 browser extension capability allowlist: (HTTP method, exact path).
 # Explicitly excludes `/api/channels/browser/recent` (local_only history), `/api/vault/status`,
-# `/api/vault/requests`, and config write endpoints. `/api/vault/grants/redeem` requires a
-# server-minted, single-use, origin-bound 256-bit `grant_token` approved by the owner.
+# `/api/vault/requests`, `DELETE /api/v2/events/{raw_id}`, and config write endpoints.
+# `/api/v2/events/revoke` is further restricted in the handler to `source=="browser"` and
+# `connector=="browser-mv3"` when called from an extension Origin. `/api/vault/grants/redeem`
+# requires a server-minted, single-use, origin-bound 256-bit `grant_token` approved by the owner.
 _EXTENSION_ALLOWED_ENDPOINTS: frozenset[tuple[str, str]] = frozenset(
     {
         ("GET", "/api/v2/health"),
         ("POST", "/api/v2/events/batch"),
+        ("POST", "/api/v2/events/revoke"),
         ("GET", "/api/v2/related"),
         ("GET", "/api/channels/browser/config"),
         ("POST", "/api/vault/grants/redeem"),

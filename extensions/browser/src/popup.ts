@@ -1,13 +1,29 @@
 import { extractDomain } from './sanitizer';
-import type { ExtensionSettings, PageLiveStatus } from './types';
+import type { ClipPrivacySetting, ClipSelectionResult, ExtensionSettings, PageLiveStatus } from './types';
 
 let activeDomain = '';
 let activeTabUrl = '';
 let isDomainUserBlocked = false;
+let lastClippedSourceId = '';
+let lastClippedHubUrl = '';
 
-function setFeedback(text: string): void {
+function setFeedback(text: string, undoOpts?: { sourceId: string; activeHubUrl?: string }): void {
   const el = document.getElementById('feedback');
   if (el) el.textContent = text;
+  const undoBtn = document.getElementById('undoClipBtn') as HTMLButtonElement | null;
+  if (undoBtn) {
+    if (undoOpts?.sourceId) {
+      lastClippedSourceId = undoOpts.sourceId;
+      lastClippedHubUrl = undoOpts.activeHubUrl || '';
+      undoBtn.style.display = '';
+      undoBtn.disabled = false;
+      undoBtn.textContent = '撤销';
+    } else {
+      lastClippedSourceId = '';
+      lastClippedHubUrl = '';
+      undoBtn.style.display = 'none';
+    }
+  }
 }
 
 async function refresh(): Promise<void> {
@@ -16,11 +32,14 @@ async function refresh(): Promise<void> {
   const hubInput = document.getElementById('hubUrl') as HTMLInputElement;
   const tokenInput = document.getElementById('ownerToken') as HTMLInputElement;
   const minDwellSel = document.getElementById('minDwell') as HTMLSelectElement;
+  const clipPrivacySel = document.getElementById('clipPrivacyTier') as HTMLSelectElement | null;
   const enabledInput = document.getElementById('enabled') as HTMLInputElement;
   const sidebarInput = document.getElementById('sidebar') as HTMLInputElement;
   const domainEl = document.getElementById('curDomain')!;
   const pageMetaEl = document.getElementById('pageMeta')!;
   const blockBtn = document.getElementById('blockDomainBtn') as HTMLButtonElement;
+  const selectionBox = document.getElementById('selectionClipBox');
+  const selectionPreviewEl = document.getElementById('selectionPreview');
   const pairBadgeEl = document.getElementById('vaultPairBadge');
   const pairBtn = document.getElementById('pairVaultBtn') as HTMLButtonElement | null;
 
@@ -57,6 +76,9 @@ async function refresh(): Promise<void> {
   hubInput.value = settings.hubUrl;
   tokenInput.value = settings.ownerToken || '';
   minDwellSel.value = String(settings.minDwellMs || 30_000);
+  if (clipPrivacySel) {
+    clipPrivacySel.value = settings.clipPrivacyTier || 'auto';
+  }
   enabledInput.checked = settings.enabled;
   sidebarInput.checked = settings.sidebarEnabled;
 
@@ -73,6 +95,7 @@ async function refresh(): Promise<void> {
 
   if (tab?.incognito) {
     pageMetaEl.textContent = '无痕模式已自动防火墙隔离，绝不采集';
+    if (selectionBox) selectionBox.style.display = 'none';
     return;
   }
 
@@ -89,11 +112,21 @@ async function refresh(): Promise<void> {
           ? '已采集'
           : '监测中';
       pageMetaEl.textContent = `${stateTag} · 停留 ${sec}s · 滚动 ${scrollPct}% · 划词 ${pageStatus.excerptCount} · 关联 ${pageStatus.relatedCount}`;
+      if (selectionBox && selectionPreviewEl) {
+        if (pageStatus.hasSelection && !pageStatus.blocked && settings.enabled) {
+          selectionPreviewEl.textContent = `已选：「${pageStatus.selectionPreview || ''}」`;
+          selectionBox.style.display = '';
+        } else {
+          selectionBox.style.display = 'none';
+        }
+      }
     } else {
       pageMetaEl.textContent = '刷新页面后即可启用实时正文与划词采集';
+      if (selectionBox) selectionBox.style.display = 'none';
     }
   } else {
     pageMetaEl.textContent = '浏览器内置页 / 非 HTTP 页面不采集';
+    if (selectionBox) selectionBox.style.display = 'none';
   }
 }
 
@@ -111,11 +144,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const hubUrl = (document.getElementById('hubUrl') as HTMLInputElement).value.trim();
     const ownerToken = (document.getElementById('ownerToken') as HTMLInputElement).value.trim();
     const minDwellMs = Number((document.getElementById('minDwell') as HTMLSelectElement).value) || 30_000;
+    const clipPrivacyTier = ((document.getElementById('clipPrivacyTier') as HTMLSelectElement | null)?.value ||
+      'auto') as ClipPrivacySetting;
     const enabled = (document.getElementById('enabled') as HTMLInputElement).checked;
     const sidebarEnabled = (document.getElementById('sidebar') as HTMLInputElement).checked;
     await chrome.runtime.sendMessage({
       type: 'SAVE_CONFIG',
-      patch: { hubUrl, ownerToken, minDwellMs, enabled, sidebarEnabled },
+      patch: { hubUrl, ownerToken, minDwellMs, clipPrivacyTier, enabled, sidebarEnabled },
     });
     setFeedback('设置已保存');
     await refresh();
@@ -130,6 +165,55 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     setFeedback(isDomainUserBlocked ? `已恢复采集 ${activeDomain}` : `已屏蔽 ${activeDomain}`);
     await refresh();
+  });
+
+  document.getElementById('clipSelectionBtn')?.addEventListener('click', async () => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const noteInput = document.getElementById('pinNote') as HTMLInputElement;
+    if (tab?.id === undefined) {
+      setFeedback('未检测到可剪藏标签页');
+      return;
+    }
+    const res = (await chrome.tabs
+      .sendMessage(tab.id, { type: 'CLIP_SELECTION', note: noteInput.value.trim() })
+      .catch(() => null)) as ClipSelectionResult | null;
+    if (res?.ok && res.sourceId) {
+      noteInput.value = '';
+      setFeedback(
+        res.spooled ? '已暂存离线队列' : '已剪藏到 Raw Memory',
+        { sourceId: res.sourceId, activeHubUrl: res.activeHubUrl },
+      );
+    } else {
+      setFeedback(res?.error || '未能剪藏当前选中文本（请刷新页面后重试）');
+    }
+    await refresh();
+  });
+
+  document.getElementById('undoClipBtn')?.addEventListener('click', async () => {
+    if (!lastClippedSourceId) return;
+    const undoBtn = document.getElementById('undoClipBtn') as HTMLButtonElement | null;
+    if (undoBtn) {
+      undoBtn.disabled = true;
+      undoBtn.textContent = '撤销中…';
+    }
+    const res = await chrome.runtime
+      .sendMessage({
+        type: 'REVOKE_EVENT',
+        sourceId: lastClippedSourceId,
+        activeHubUrl: lastClippedHubUrl || undefined,
+      })
+      .catch(() => null);
+    if (res?.ok) {
+      setFeedback('已撤销剪藏');
+      await refresh();
+    } else {
+      if (undoBtn) {
+        undoBtn.disabled = false;
+        undoBtn.textContent = '撤销';
+      }
+      const el = document.getElementById('feedback');
+      if (el) el.textContent = `撤销失败：${res?.error || '服务离线'}`;
+    }
   });
 
   document.getElementById('captureBtn')?.addEventListener('click', async () => {

@@ -23,6 +23,8 @@ import {
 } from './sanitizer';
 import type {
   BrowserRawEvent,
+  ClipPrivacySetting,
+  ClipSelectionResult,
   Excerpt,
   ExtensionSettings,
   PageLiveStatus,
@@ -30,6 +32,9 @@ import type {
 } from './types';
 
 const SIDEBAR_HOST_ID = 'context-hub-contextual-sidebar-host';
+const CLIP_TOAST_HOST_ID = 'context-hub-clip-toast-host';
+const CLIP_TOAST_DURATION_MS = 8_000;
+const MAX_ACTIVE_CLIP_CHARS = 12_000;
 
 let settings: ExtensionSettings | null = null;
 let incognito = false;
@@ -45,6 +50,8 @@ let copyCount = 0;
 let selectionTimer: number | null = null;
 let lastSelectionText = '';
 let relatedItems: RelatedItem[] = [];
+let clipToastTimer: number | null = null;
+const revokedClipEpochs = new Map<string, number>();
 
 function updateScrollDepth(): void {
   const docEl = document.documentElement;
@@ -97,6 +104,7 @@ export function buildExcerptEvent(params: {
       curation_tier: 'auto_curated',
       extractor: 'dom_fallback',
       word_count: params.excerpt.text.length,
+      capture_trigger: params.excerpt.kind === 'copy' ? 'implicit_copy' : 'implicit_selection',
       parent_source_id: parentSourceId,
     },
     provenance: {
@@ -105,6 +113,303 @@ export function buildExcerptEvent(params: {
       locator: normUrl,
     },
   };
+}
+
+export function buildActiveClipEvent(params: {
+  url: string;
+  title: string;
+  sessionKey: string;
+  text: string;
+  capturedAt?: number;
+  contextSnippet?: string;
+  note?: string;
+  dwellMs: number;
+  scrollDepth: number;
+  privacyTier?: ClipPrivacySetting;
+  reclipEpoch?: number;
+}): BrowserRawEvent {
+  const normUrl = canonicalizeUrl(params.url);
+  const cleanedText = redactInlineSecrets(params.text.trim()).slice(0, MAX_ACTIVE_CLIP_CHARS);
+  const cleanNote = params.note ? redactInlineSecrets(params.note.trim()).slice(0, 1000) : undefined;
+  const cleanContext = params.contextSnippet
+    ? redactInlineSecrets(params.contextSnippet.trim()).slice(0, 320)
+    : undefined;
+  const capturedAt = params.capturedAt ?? Date.now();
+  const parentSourceId = `${normUrl}#${params.sessionKey}`;
+  const exHash = stableShortHash(`active_selection:${cleanedText}`);
+  const epochSuffix = params.reclipEpoch && params.reclipEpoch > 0 ? `-r${params.reclipEpoch}` : '';
+  const excerpt: Excerpt = {
+    text: cleanedText,
+    kind: 'selection',
+    captured_at: capturedAt,
+    context: cleanContext,
+  };
+  const parts: string[] = [];
+  if (cleanNote) {
+    parts.push(`[用户批注] ${cleanNote}`);
+  }
+  parts.push(`> ${cleanedText}`);
+  if (cleanContext && cleanContext !== cleanedText) {
+    parts.push(`上下文：${cleanContext}`);
+  }
+  const event: BrowserRawEvent = {
+    source: 'browser',
+    kind: 'excerpt',
+    t_start: capturedAt,
+    t_end: capturedAt,
+    actor: 'self',
+    attention: 1.0,
+    content: {
+      title: `${(params.title || normUrl).trim().slice(0, 180)} · 主动剪藏`.slice(0, 220),
+      url: normUrl,
+      url_norm: normUrl,
+      text: parts.join('\n\n'),
+      summary: (cleanNote || cleanedText).slice(0, 260),
+      note: cleanNote,
+      excerpts: [excerpt],
+    },
+    context: {
+      dwell_ms: Math.round(params.dwellMs),
+      scroll_depth: params.scrollDepth,
+      curation_tier: 'pinned',
+      extractor: 'dom_fallback',
+      word_count: cleanedText.length,
+      capture_trigger: 'active_selection',
+      parent_source_id: parentSourceId,
+    },
+    provenance: {
+      connector: 'browser-mv3',
+      source_id: `${parentSourceId}#clip-${exHash}${epochSuffix}`,
+      locator: normUrl,
+    },
+  };
+  if (params.privacyTier === 'local_only' || params.privacyTier === 'shareable') {
+    event.privacy = { tier: params.privacyTier };
+  }
+  return event;
+}
+
+function removeClipToast(): void {
+  if (clipToastTimer !== null) {
+    window.clearTimeout(clipToastTimer);
+    clipToastTimer = null;
+  }
+  document.getElementById(CLIP_TOAST_HOST_ID)?.remove();
+}
+
+function showClipToast(opts: {
+  sourceId: string;
+  spooled?: boolean;
+  activeHubUrl?: string;
+  exHash: string;
+  clippedText: string;
+}): void {
+  removeClipToast();
+  const host = document.createElement('div');
+  host.id = CLIP_TOAST_HOST_ID;
+  host.style.position = 'fixed';
+  host.style.right = '16px';
+  host.style.bottom = '64px';
+  host.style.zIndex = '2147483645';
+  document.documentElement.appendChild(host);
+
+  const shadow = host.attachShadow({ mode: 'open' });
+  const style = document.createElement('style');
+  style.textContent = `
+    .toast {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: #141413;
+      color: #faf9f6;
+      border: 1px solid rgba(255,255,255,0.16);
+      border-radius: 999px;
+      padding: 8px 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 12.5px;
+      font-weight: 500;
+      box-shadow: 0 10px 28px rgba(0,0,0,0.28);
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: ${opts.spooled ? '#f59e0b' : '#22c55e'};
+      flex: 0 0 auto;
+    }
+    .sep {
+      opacity: 0.45;
+    }
+    .undo-btn {
+      background: transparent;
+      border: none;
+      color: #93c5fd;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 0 2px;
+      font-family: inherit;
+    }
+    .undo-btn:hover {
+      color: #bfdbfe;
+      text-decoration: underline;
+    }
+    .undo-btn:disabled {
+      opacity: 0.55;
+      cursor: default;
+      text-decoration: none;
+    }
+  `;
+
+  const toast = document.createElement('div');
+  toast.className = 'toast';
+  const dot = document.createElement('span');
+  dot.className = 'dot';
+  const msgSpan = document.createElement('span');
+  msgSpan.textContent = opts.spooled ? '已暂存离线队列' : '已剪藏到 Raw Memory';
+  const sep = document.createElement('span');
+  sep.className = 'sep';
+  sep.textContent = '·';
+  const undoBtn = document.createElement('button');
+  undoBtn.type = 'button';
+  undoBtn.className = 'undo-btn';
+  undoBtn.textContent = '撤销';
+
+  undoBtn.addEventListener('click', () => {
+    undoBtn.disabled = true;
+    undoBtn.textContent = '撤销中…';
+    void chrome.runtime
+      .sendMessage({
+        type: 'REVOKE_EVENT',
+        sourceId: opts.sourceId,
+        activeHubUrl: opts.activeHubUrl,
+      })
+      .then((res) => {
+        if (res?.ok) {
+          const prevEpoch = revokedClipEpochs.get(opts.exHash) || 0;
+          revokedClipEpochs.set(opts.exHash, prevEpoch + 1);
+          excerpts = excerpts.filter((e) => e.text !== opts.clippedText);
+          dot.style.background = '#a1a1aa';
+          msgSpan.textContent = '已撤销剪藏';
+          sep.remove();
+          undoBtn.remove();
+          if (clipToastTimer !== null) window.clearTimeout(clipToastTimer);
+          clipToastTimer = window.setTimeout(() => removeClipToast(), 2_000);
+        } else {
+          undoBtn.disabled = false;
+          undoBtn.textContent = '撤销失败 · 重试';
+        }
+      })
+      .catch(() => {
+        undoBtn.disabled = false;
+        undoBtn.textContent = '撤销失败 · 重试';
+      });
+  });
+
+  toast.append(dot, msgSpan, sep, undoBtn);
+  shadow.append(style, toast);
+  clipToastTimer = window.setTimeout(() => removeClipToast(), CLIP_TOAST_DURATION_MS);
+}
+
+async function refreshSettingsFromBackground(): Promise<boolean> {
+  const cfg = await chrome.runtime.sendMessage({ type: 'GET_CONFIG' }).catch(() => null);
+  if (cfg?.settings) {
+    incognito = Boolean(cfg.incognito);
+    if (incognito) return false;
+    settings = cfg.settings as ExtensionSettings;
+    lastWindowFocused = Boolean(cfg.windowFocused);
+    lastUserActive = Boolean(cfg.userActive);
+    return true;
+  }
+  return Boolean(settings && !incognito);
+}
+
+export async function clipActiveSelection(
+  selectionOverride?: string,
+  note?: string,
+  urlOverride?: string,
+): Promise<ClipSelectionResult> {
+  if (!urlOverride && window.location.href && window.location.href !== currentUrl) {
+    handleRouteChange(window.location.href);
+  }
+  const targetUrl = urlOverride || currentUrl;
+  const ready = await refreshSettingsFromBackground();
+  if (incognito) {
+    return { ok: false, reason: 'incognito_blocked', error: '无痕模式已禁止采集' };
+  }
+  if (!ready || !settings) {
+    return { ok: false, reason: 'unavailable', error: '插件尚未就绪，请刷新页面重试' };
+  }
+  if (!settings.enabled) {
+    return { ok: false, reason: 'disabled', error: '采集已暂停' };
+  }
+  if (isDomainBlocked(targetUrl, settings.blockedDomains)) {
+    return { ok: false, reason: 'blocked_domain', error: '当前域名受隐私防火墙保护' };
+  }
+
+  const domSel = window.getSelection();
+  const rawSelected =
+    typeof selectionOverride === 'string' && selectionOverride.trim().length > 0
+      ? selectionOverride.trim()
+      : (domSel?.toString() || '').trim();
+  if (!rawSelected) {
+    return { ok: false, reason: 'empty_selection', error: '当前页面没有选中的文本' };
+  }
+
+  const cleanedText = redactInlineSecrets(rawSelected).slice(0, MAX_ACTIVE_CLIP_CHARS);
+  const exHash = stableShortHash(`active_selection:${cleanedText}`);
+  const reclipEpoch = revokedClipEpochs.get(exHash) || 0;
+  const event = buildActiveClipEvent({
+    url: targetUrl,
+    title: (document.title || targetUrl).trim().slice(0, 180),
+    sessionKey,
+    text: rawSelected,
+    contextSnippet: getSelectionContextSnippet(domSel),
+    note,
+    dwellMs: tracker.getDwellMs(),
+    scrollDepth: tracker.getScrollDepth(),
+    privacyTier: settings.clipPrivacyTier || 'auto',
+    reclipEpoch,
+  });
+
+  selectionCount += 1;
+  if (!excerpts.some((e) => e.text === cleanedText)) {
+    excerpts.push({
+      text: cleanedText,
+      kind: 'selection',
+      captured_at: event.t_start,
+      context: event.content.excerpts?.[0]?.context,
+    });
+    if (excerpts.length > 20) {
+      excerpts = excerpts.slice(-20);
+    }
+  }
+
+  try {
+    const resp = await chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event });
+    const ok = Boolean(resp?.ok || resp?.spooled);
+    if (ok) {
+      showClipToast({
+        sourceId: event.provenance.source_id,
+        spooled: Boolean(resp?.spooled),
+        activeHubUrl: typeof resp?.activeHubUrl === 'string' ? resp.activeHubUrl : undefined,
+        exHash,
+        clippedText: cleanedText,
+      });
+    }
+    return {
+      ok,
+      spooled: Boolean(resp?.spooled),
+      sourceId: event.provenance.source_id,
+      eventId: typeof resp?.eventId === 'string' ? resp.eventId : undefined,
+      status: typeof resp?.status === 'string' ? resp.status : undefined,
+      activeHubUrl: typeof resp?.activeHubUrl === 'string' ? resp.activeHubUrl : undefined,
+      textPreview: cleanedText.slice(0, 120),
+      reason: typeof resp?.reason === 'string' ? resp.reason : undefined,
+    };
+  } catch {
+    return { ok: false, error: '与扩展后台通信失败' };
+  }
 }
 
 function captureExcerpt(rawText: string, kind: 'selection' | 'copy'): void {
@@ -244,13 +549,15 @@ function sourceLabel(src?: string): string {
     clipboard: '剪贴板',
     voice: '录音',
     browser: '浏览器',
-    wechat: '微信',
-    'im.lark': '飞书',
-    'im.telegram': 'Telegram',
     window: '窗口',
     vault: 'Vault',
+    notes: '笔记',
+    calendar: '日程',
   };
-  return (src && map[src]) || src || 'context';
+  if (src && map[src]) return map[src];
+  if (src?.startsWith('im.')) return '聊天消息';
+  if (src?.startsWith('notes.')) return '笔记';
+  return src || 'context';
 }
 
 function mountSidebar(items: RelatedItem[], hubUrl: string): void {
@@ -414,6 +721,8 @@ function handleRouteChange(nextUrl: string): void {
   selectionCount = 0;
   copyCount = 0;
   lastSelectionText = '';
+  revokedClipEpochs.clear();
+  removeClipToast();
   tracker = new EffectiveDwellTracker({
     pageVisible: document.visibilityState === 'visible',
     windowFocused: lastWindowFocused,
@@ -517,6 +826,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
       return true;
     }
     if (msg?.type === 'GET_PAGE_STATUS') {
+      const selPreview = (window.getSelection()?.toString() || '').replace(/\s+/g, ' ').trim();
       const status: PageLiveStatus = {
         url: currentUrl,
         domain: extractDomain(currentUrl),
@@ -526,8 +836,17 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         excerptCount: excerpts.length,
         blocked: Boolean(incognito || (settings && isDomainBlocked(currentUrl, settings.blockedDomains))),
         relatedCount: relatedItems.length,
+        hasSelection: selPreview.length > 0,
+        selectionPreview: selPreview.slice(0, 120),
       };
       sendResponse(status);
+      return true;
+    }
+    if (msg?.type === 'CLIP_SELECTION') {
+      void clipActiveSelection(
+        typeof msg.selectionText === 'string' ? msg.selectionText : undefined,
+        typeof msg.note === 'string' ? msg.note : undefined,
+      ).then((res) => sendResponse(res));
       return true;
     }
     if (msg?.type === 'CAPTURE_NOW') {

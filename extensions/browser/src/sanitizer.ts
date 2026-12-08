@@ -27,10 +27,24 @@ const STRIP_PARAM_EXACT = new Set([
   'refresh_token',
   'id_token',
   'auth',
+  'auth_token',
+  'oauth_token',
+  'private_token',
+  'client_secret',
+  'authorization',
+  'bearer',
+  'jwt',
+  'csrf_token',
+  'xsrf_token',
+  'nonce',
+  'ticket',
   'code',
   'state',
   'session',
   'session_id',
+  'sid',
+  'jsessionid',
+  'phpsessid',
   'sig',
   'signature',
   'key',
@@ -40,7 +54,15 @@ const STRIP_PARAM_EXACT = new Set([
   'password',
   'passwd',
   'pwd',
+  'x-amz-signature',
+  'x-amz-credential',
+  'x-amz-security-token',
+  'x-goog-signature',
+  'x-goog-credential',
 ]);
+
+const SENSITIVE_PARAM_PATTERN =
+  /^(?:x-amz-|x-goog-|oauth_)|(?:^|[_-])(?:token|secret|password|passwd|apikey|api_key|signature|credential|auth_key|access_key|private_key)$/i;
 
 const DEFAULT_BLOCKED_DOMAINS = [
   'localhost',
@@ -71,6 +93,17 @@ const DEFAULT_BLOCKED_DOMAINS = [
 const SECRET_RE =
   /(?:sk-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g;
 
+const SECRET_TEST_RE =
+  /(?:sk-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/;
+
+export function isSensitiveQueryParam(key: string, value: string): boolean {
+  const kl = key.toLowerCase();
+  if (kl.startsWith('utm_') || STRIP_PARAM_EXACT.has(kl) || SENSITIVE_PARAM_PATTERN.test(kl)) {
+    return true;
+  }
+  return SECRET_TEST_RE.test(value);
+}
+
 export function extractDomain(rawUrl: string): string {
   try {
     const host = new URL(rawUrl).hostname.toLowerCase();
@@ -91,8 +124,7 @@ export function canonicalizeUrl(rawUrl: string): string {
   }
   const kept: Array<[string, string]> = [];
   for (const [k, v] of parsed.searchParams.entries()) {
-    const kl = k.toLowerCase();
-    if (!v || kl.startsWith('utm_') || STRIP_PARAM_EXACT.has(kl)) {
+    if (!v || isSensitiveQueryParam(k, v)) {
       continue;
     }
     kept.push([k, v]);

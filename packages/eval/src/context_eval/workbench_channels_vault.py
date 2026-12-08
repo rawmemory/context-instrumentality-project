@@ -23,7 +23,7 @@ import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
@@ -48,6 +48,7 @@ from context_collectors.clipcontext import ClipContextCollector
 from context_collectors.registry import list_channel_specs
 from context_collectors.runtime import DirectHubSink, HubCheckpointStore, run_collector
 from context_collectors.window import WindowFocusCollector
+from context_hub.anchors import canonicalize_url
 from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.models import (
     CurationBatchIn,
@@ -59,7 +60,8 @@ from context_hub.models import (
     new_ulid,
     now_ms,
 )
-from context_hub.store import HubStore
+from context_hub.privacy import detect_secrets
+from context_hub.store import HubStore, HubStoreError
 from context_hub.tokenizer import index_tokens
 from context_vault import VaultApprovalBroker, VaultAuthError, VaultStore, default_vault_dir
 
@@ -397,6 +399,113 @@ def _make_candidate_title(clean_text: str, session_name: str, target_type: str) 
 
 class BatchIngestV2In(BaseModel):
     events: list[RawEventIn]
+
+
+class RevokeSourceV2In(BaseModel):
+    source: str = Field(..., min_length=1, max_length=100)
+    connector: str = Field(..., min_length=1, max_length=256)
+    source_id: str = Field(..., min_length=1, max_length=512)
+
+
+_EXTRA_SENSITIVE_URL_QUERY_KEYS = frozenset(
+    {
+        "id_token",
+        "auth_token",
+        "client_secret",
+        "oauth_token",
+        "private_token",
+        "bearer",
+        "jwt",
+        "authorization",
+        "pwd",
+        "state",
+        "nonce",
+        "csrf_token",
+        "xsrf_token",
+        "ticket",
+        "sid",
+        "jsessionid",
+        "phpsessid",
+        "x-amz-signature",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-goog-signature",
+        "x-goog-credential",
+    }
+)
+_SENSITIVE_URL_KEY_RE = re.compile(
+    r"(?:^(?:x-amz-|x-goog-|oauth_)|(?:^|[_-])(?:token|secret|password|passwd|apikey|api_key|signature|credential|auth_key|access_key|private_key)$)",
+    re.I,
+)
+_EXT_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://")
+
+
+def _sanitize_v2_url(raw_url: str) -> str:
+    """Canonicalize HTTP(S) URLs and strip userinfo, fragments, tracking & sensitive auth params."""
+    stripped = raw_url.strip()
+    if not stripped:
+        return raw_url
+    try:
+        initial = urlsplit(stripped)
+    except ValueError:
+        return raw_url
+    if initial.scheme.lower() not in ("http", "https") or not initial.hostname:
+        return raw_url
+    norm = canonicalize_url(stripped)
+    try:
+        parts = urlsplit(norm)
+    except ValueError:
+        return norm
+    if not parts.query:
+        return norm
+    kept: list[tuple[str, str]] = []
+    for k, v in parse_qsl(parts.query, keep_blank_values=False):
+        kl = k.lower()
+        if kl in _EXTRA_SENSITIVE_URL_QUERY_KEYS or _SENSITIVE_URL_KEY_RE.search(kl):
+            continue
+        if detect_secrets(v):
+            continue
+        kept.append((k, v))
+    kept.sort()
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), ""))
+
+
+def _sanitize_v2_event(ev: RawEventIn) -> RawEventIn:
+    """Strip sensitive query params/userinfo/fragments from HTTP(S) URLs before storing."""
+    content = dict(ev.content)
+    changed_content = False
+    for key in ("url", "url_norm", "source_url"):
+        val = content.get(key)
+        if isinstance(val, str) and val.strip().lower().startswith(("http://", "https://")):
+            cleaned = _sanitize_v2_url(val)
+            if cleaned != val:
+                content[key] = cleaned
+                changed_content = True
+    if isinstance(content.get("url"), str) and not content.get("url_norm"):
+        content["url_norm"] = _sanitize_v2_url(content["url"])
+        changed_content = True
+
+    context = dict(ev.context)
+    changed_context = False
+    ctx_url = context.get("source_url")
+    if isinstance(ctx_url, str) and ctx_url.strip().lower().startswith(("http://", "https://")):
+        cleaned_ctx = _sanitize_v2_url(ctx_url)
+        if cleaned_ctx != ctx_url:
+            context["source_url"] = cleaned_ctx
+            changed_context = True
+
+    provenance = ev.provenance
+    if (
+        isinstance(provenance.locator, str)
+        and provenance.locator.strip().lower().startswith(("http://", "https://"))
+    ):
+        cleaned_loc = _sanitize_v2_url(provenance.locator)
+        if cleaned_loc != provenance.locator:
+            provenance = provenance.model_copy(update={"locator": cleaned_loc})
+
+    if not changed_content and not changed_context and provenance is ev.provenance:
+        return ev
+    return ev.model_copy(update={"content": content, "context": context, "provenance": provenance})
 
 
 class VaultPassphraseIn(BaseModel):
@@ -3546,9 +3655,82 @@ def build_channels_and_vault_router(
             atomic_write_json(feedback_history_path, {"items": items})
         return {"ok": True, "item": entry, "count": len(items)}
 
+    def _invalidate_event_caches() -> None:
+        db_path = root / "hub.sqlite3"
+        _invalidate_im_sessions_cache(db_path)
+        _invalidate_ai_chat_cache(db_path)
+        _invalidate_connector_feeds_cache(db_path)
+        with channels_ro_db["state_lock"]:
+            channels_ro_db["cache_key"] = None
+            channels_ro_db["cache_data"] = None
+            channels_ro_db["im_by_key_sig"] = None
+        with pulse_ro_db["lock"]:
+            pulse_ro_db["cache_key"] = None
+            pulse_ro_db["cache_data"] = None
+
     @router.post("/api/v2/events/batch", status_code=201)
     def v2_ingest_batch(body: BatchIngestV2In) -> dict[str, Any]:
-        return store.ingest_batch(body.events)
+        counts = {"created": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
+        touched_episodes: set[str] = set()
+        event_ids: list[str] = []
+        for raw_item in body.events:
+            sanitized = _sanitize_v2_event(raw_item)
+            try:
+                res = store.ingest_event(sanitized, write_l0=True, sync_md=False)
+            except HubStoreError as exc:
+                if exc.status == 410:
+                    counts["deleted_skipped"] += 1
+                    continue
+                raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+            counts[res["status"]] += 1
+            counts["links_created"] += res.get("links_created", 0)
+            if res.get("episode_id"):
+                touched_episodes.add(res["episode_id"])
+            ev_obj = res.get("event")
+            if isinstance(ev_obj, dict) and ev_obj.get("id"):
+                event_ids.append(str(ev_obj["id"]))
+        if counts["created"] > 0:
+            _invalidate_event_caches()
+        payload: dict[str, Any] = {
+            **counts,
+            "episodes_touched": len(touched_episodes),
+            "event_ids": event_ids,
+        }
+        if len(event_ids) == 1:
+            payload["event_id"] = event_ids[0]
+        return payload
+
+    @router.post("/api/v2/events/revoke")
+    def v2_revoke_event_by_source(body: RevokeSourceV2In, request: Request) -> dict[str, Any]:
+        origin = (request.headers.get("origin") or "").strip().lower()
+        if origin.startswith(_EXT_ORIGIN_PREFIXES) and (
+            body.source != "browser" or body.connector != "browser-mv3"
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Browser extension origin may only revoke browser-mv3 events",
+            )
+        try:
+            res = store.delete_raw_by_source(body.source, body.connector, body.source_id)
+        except HubStoreError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+        if res.get("deleted"):
+            _invalidate_event_caches()
+        return {"ok": True, **res}
+
+    @router.delete("/api/v2/events/{raw_id}")
+    def v2_delete_event(raw_id: str) -> dict[str, Any]:
+        try:
+            res = store.delete_raw(raw_id)
+        except HubStoreError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+        _invalidate_event_caches()
+        return {
+            "ok": True,
+            "deleted": True,
+            "raw_id": raw_id,
+            **res,
+        }
 
     @router.get("/api/v2/related")
     def v2_related(
