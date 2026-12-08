@@ -1,7 +1,7 @@
 """In-app Agent MCP & 4-Layer Memory Reliability Manager.
 
 Manages 4 atomic, backup-protected integration layers across AI Agent clients:
-  1. Compact MCP Server (`raw-memory mcp --profile compact`, 5 high-signal JIT tools)
+  1. Compact MCP Server (`raw-memory mcp --profile compact`, 7 high-signal JIT + Vault tools)
   2. Always-On Static Rule (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md` / `global_rules.md`) — 100% Prompt-Cache safe
   3. On-Demand Skills (`raw-memory-recall` + `raw-memory-curator` v2.2 AutoDream SOP)
   4. Deterministic `SessionStart` Hook (Claude Code `settings.json` / Antigravity `hooks.json`) injecting <=200-line `MEMORY.md` TOC
@@ -45,6 +45,7 @@ RULE_END_MARK = "<!-- <<< raw-memory rule <<< -->"
 AGY_HOOK_KEY = "raw-memory-session-index"
 CLAUDE_HOOK_MARKER = "hook-context --format claude"
 DEFAULT_MCP_PROFILE = "compact"
+DEFAULT_SCOPE_SUMMARY = "记忆 + 知识库 + Vault T1"
 SKILL_NAMES = ("raw-memory-recall", "raw-memory-curator", "raw-memory-knowledge", "raw-memory-feedback")
 
 
@@ -61,6 +62,11 @@ class AgentClientSpec:
     rel_skills_dir: str | None = None
     rel_hook_path: str | None = None
     hook_kind: str | None = None  # "claude" | "antigravity" | None
+    config_schema: str = "mcpServers"  # "mcpServers" | "toml_mcp_servers" | "opencode_mcp" | "zed_context_servers"
+    detect_rel_paths: tuple[str, ...] = ()
+    detect_bins: tuple[str, ...] = ()
+    detect_app_paths: tuple[str, ...] = ()
+    scope_summary: str = DEFAULT_SCOPE_SUMMARY
 
 
 DEFAULT_AGENT_CLIENTS: tuple[AgentClientSpec, ...] = (
@@ -76,6 +82,8 @@ DEFAULT_AGENT_CLIENTS: tuple[AgentClientSpec, ...] = (
         rel_skills_dir=".gemini/config/skills",
         rel_hook_path=".gemini/config/hooks.json",
         hook_kind="antigravity",
+        detect_rel_paths=(".gemini/antigravity", ".gemini/antigravity/mcp_config.json"),
+        detect_app_paths=("/Applications/Antigravity.app",),
     ),
     AgentClientSpec(
         id="claude_code",
@@ -89,6 +97,8 @@ DEFAULT_AGENT_CLIENTS: tuple[AgentClientSpec, ...] = (
         rel_skills_dir=".claude/skills",
         rel_hook_path=".claude/settings.json",
         hook_kind="claude",
+        detect_rel_paths=(".claude.json", ".claude"),
+        detect_bins=("claude",),
     ),
     AgentClientSpec(
         id="codex",
@@ -100,6 +110,9 @@ DEFAULT_AGENT_CLIENTS: tuple[AgentClientSpec, ...] = (
         desc="为 Codex 写入 AGENTS.md 常驻召回规则、Skills 与跨会话证据溯源 MCP",
         rel_rule_path=".codex/AGENTS.md",
         rel_skills_dir=".codex/skills",
+        config_schema="toml_mcp_servers",
+        detect_rel_paths=(".codex", ".codex/config.toml"),
+        detect_bins=("codex",),
     ),
     AgentClientSpec(
         id="cursor",
@@ -110,6 +123,8 @@ DEFAULT_AGENT_CLIENTS: tuple[AgentClientSpec, ...] = (
         restart_hint="打开 Cursor Settings → MCP 刷新即可生效",
         desc="写代码时通过精简 MCP 与 Skills 自动回忆项目决策、偏好与历史上下文",
         rel_skills_dir=".cursor/skills",
+        detect_rel_paths=(".cursor", ".cursor/mcp.json"),
+        detect_app_paths=("/Applications/Cursor.app",),
     ),
     AgentClientSpec(
         id="windsurf",
@@ -120,6 +135,8 @@ DEFAULT_AGENT_CLIENTS: tuple[AgentClientSpec, ...] = (
         restart_hint="在 Windsurf Cascade MCP 面板刷新即可生效",
         desc="在 Windsurf IDE 中同步全局常驻规则与精简 MCP 长期记忆",
         rel_rule_path=".codeium/windsurf/memories/global_rules.md",
+        detect_rel_paths=(".codeium/windsurf", ".codeium/windsurf/mcp_config.json"),
+        detect_app_paths=("/Applications/Windsurf.app",),
     ),
     AgentClientSpec(
         id="claude_desktop",
@@ -129,6 +146,56 @@ DEFAULT_AGENT_CLIENTS: tuple[AgentClientSpec, ...] = (
         rel_config_path="Library/Application Support/Claude/claude_desktop_config.json",
         restart_hint="完全退出并重启 Claude Desktop 即可生效",
         desc="在桌面日常对话中调用 7 工具精简 MCP 与个人放行上下文",
+        detect_rel_paths=(
+            "Library/Application Support/Claude",
+            "Library/Application Support/Claude/claude_desktop_config.json",
+        ),
+        detect_app_paths=("/Applications/Claude.app",),
+    ),
+    AgentClientSpec(
+        id="gemini_cli",
+        name="Gemini CLI",
+        vendor="Google",
+        format="json",
+        rel_config_path=".gemini/settings.json",
+        restart_hint="新开一个 Gemini CLI 终端会话即可生效",
+        desc="为 Gemini CLI 写入 mcpServers、GEMINI.md 常驻规则与 Skills，自动接入 7 工具精简 MCP",
+        rel_rule_path=".gemini/GEMINI.md",
+        rel_skills_dir=".gemini/skills",
+        config_schema="mcpServers",
+        detect_rel_paths=(
+            ".gemini/settings.json",
+            ".gemini/skills",
+            ".gemini/oauth_creds.json",
+            ".gemini/google_accounts.json",
+        ),
+        detect_bins=("gemini",),
+    ),
+    AgentClientSpec(
+        id="opencode",
+        name="OpenCode",
+        vendor="SST",
+        format="json",
+        rel_config_path=".config/opencode/opencode.json",
+        restart_hint="新开 OpenCode 会话即可生效",
+        desc="为 OpenCode 写入本地 MCP 配置与 AGENTS.md 常驻召回规则，共享跨会话长期记忆",
+        rel_rule_path=".config/opencode/AGENTS.md",
+        config_schema="opencode_mcp",
+        detect_rel_paths=(".config/opencode", ".config/opencode/opencode.json"),
+        detect_bins=("opencode",),
+    ),
+    AgentClientSpec(
+        id="zed",
+        name="Zed",
+        vendor="Zed Industries",
+        format="json",
+        rel_config_path=".config/zed/settings.json",
+        restart_hint="重启 Zed 或在 Agent Panel 刷新 Context Servers 即可生效",
+        desc="在 Zed 编辑器中通过 context_servers 接入 7 工具精简 MCP，写代码时自动回忆项目决策与偏好",
+        config_schema="zed_context_servers",
+        detect_rel_paths=(".config/zed", ".config/zed/settings.json"),
+        detect_bins=("zed",),
+        detect_app_paths=("/Applications/Zed.app",),
     ),
 )
 
@@ -290,6 +357,37 @@ def build_mcp_server_entry(
             "CONTEXT_HUB_DATA_DIR": str(Path(data_dir).expanduser()),
             "CONTEXT_HUB_WORKBENCH_URL": workbench_url.rstrip("/"),
         },
+    }
+
+
+def build_opencode_mcp_entry(
+    data_dir: Path,
+    workbench_url: str = "http://127.0.0.1:8765",
+    *,
+    profile: str = DEFAULT_MCP_PROFILE,
+) -> dict[str, Any]:
+    entry = build_mcp_server_entry(data_dir, workbench_url, profile=profile)
+    return {
+        "type": "local",
+        "command": [entry["command"], *entry["args"]],
+        "environment": dict(entry["env"]),
+        "enabled": True,
+    }
+
+
+def build_zed_context_server_entry(
+    data_dir: Path,
+    workbench_url: str = "http://127.0.0.1:8765",
+    *,
+    profile: str = DEFAULT_MCP_PROFILE,
+) -> dict[str, Any]:
+    entry = build_mcp_server_entry(data_dir, workbench_url, profile=profile)
+    return {
+        "command": {
+            "path": entry["command"],
+            "args": list(entry["args"]),
+            "env": dict(entry["env"]),
+        }
     }
 
 
@@ -729,6 +827,122 @@ def _uninstall_hook(spec: AgentClientSpec, *, home_dir: Path) -> bool:
     return True
 
 
+def _strip_jsonc(raw: str) -> str:
+    """Strip `//` & `/* */` comments and trailing commas outside JSON string literals."""
+    no_comments: list[str] = []
+    n = len(raw)
+    i = 0
+    in_str = False
+    escaped = False
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            no_comments.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            no_comments.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            i += 2
+            while i < n and raw[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            continue
+        no_comments.append(ch)
+        i += 1
+
+    stage1 = "".join(no_comments)
+    out: list[str] = []
+    m = len(stage1)
+    j = 0
+    in_str = False
+    escaped = False
+    while j < m:
+        ch = stage1[j]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            j += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            j += 1
+            continue
+        if ch == ",":
+            k = j + 1
+            while k < m and stage1[k] in " \t\r\n":
+                k += 1
+            if k < m and stage1[k] in "}]":
+                j += 1
+                continue
+        out.append(ch)
+        j += 1
+    return "".join(out)
+
+
+def _load_json_config_object(
+    raw: str, *, allow_jsonc: bool = False, path: Path | None = None
+) -> dict[str, Any]:
+    text = raw.strip()
+    if not text:
+        return {}
+    try:
+        loaded = json.loads(text)
+    except json.JSONDecodeError:
+        if not allow_jsonc:
+            raise
+        loaded = json.loads(_strip_jsonc(text))
+    if not isinstance(loaded, dict):
+        label = f"Config {path}" if path is not None else "Config"
+        raise ValueError(f"{label} root is not a JSON object")
+    return loaded
+
+
+def _detect_client_installed(
+    spec: AgentClientSpec,
+    *,
+    home_dir: Path,
+    allow_host_probe: bool = False,
+) -> bool:
+    cfg_path = home_dir / spec.rel_config_path
+    if cfg_path.is_file():
+        return True
+    if spec.detect_rel_paths:
+        for rel in spec.detect_rel_paths:
+            if (home_dir / rel).exists():
+                return True
+    elif cfg_path.parent != home_dir and cfg_path.parent.is_dir():
+        return True
+    if allow_host_probe:
+        for bin_name in spec.detect_bins:
+            if shutil.which(bin_name):
+                return True
+        for app_path in spec.detect_app_paths:
+            if Path(app_path).exists():
+                return True
+    return False
+
+
 def _detect_profile_from_args(args_list: list[Any]) -> str:
     str_args = [str(a) for a in args_list]
     if "--profile" in str_args:
@@ -745,11 +959,11 @@ def _inspect_client_config(
     data_dir: Path,
     expected_entry: dict[str, Any],
     bundled_skills: dict[str, str] | None = None,
+    allow_host_probe: bool = False,
 ) -> dict[str, Any]:
     cfg_path = home_dir / spec.rel_config_path
-    parent_exists = cfg_path.parent.is_dir()
     file_exists = cfg_path.is_file()
-    installed = parent_exists or file_exists
+    detected = _detect_client_installed(spec, home_dir=home_dir, allow_host_probe=allow_host_probe)
     connected = False
     up_to_date = False
     existing_command = ""
@@ -760,22 +974,86 @@ def _inspect_client_config(
         try:
             raw = cfg_path.read_text(encoding="utf-8")
             if spec.format == "json":
-                obj = json.loads(raw) if raw.strip() else {}
-                servers = obj.get("mcpServers") if isinstance(obj, dict) else None
-                entry = servers.get(MCP_SERVER_NAME) if isinstance(servers, dict) else None
-                if isinstance(entry, dict):
-                    connected = True
-                    existing_command = str(entry.get("command") or "")
-                    existing_args = list(entry.get("args") or [])
-                    existing_profile = _detect_profile_from_args(existing_args)
-                    up_to_date = (
-                        existing_command == expected_entry["command"]
-                        and existing_args == expected_entry["args"]
-                        and (entry.get("env") or {}).get("CONTEXT_HUB_DATA_DIR")
-                        == expected_entry["env"]["CONTEXT_HUB_DATA_DIR"]
-                        and (entry.get("env") or {}).get("CONTEXT_HUB_WORKBENCH_URL")
-                        == expected_entry["env"]["CONTEXT_HUB_WORKBENCH_URL"]
-                    )
+                allow_jsonc = spec.config_schema in {"opencode_mcp", "zed_context_servers"}
+                obj = _load_json_config_object(raw, allow_jsonc=allow_jsonc)
+                if spec.config_schema == "opencode_mcp":
+                    mcp_map = obj.get("mcp")
+                    entry = mcp_map.get(MCP_SERVER_NAME) if isinstance(mcp_map, dict) else None
+                    if isinstance(entry, dict):
+                        cmd_val = entry.get("command")
+                        if isinstance(cmd_val, list) and cmd_val:
+                            is_enabled = entry.get("enabled", True) is not False
+                            connected = is_enabled
+                            existing_command = str(cmd_val[0] or "")
+                            existing_args = [str(a) for a in cmd_val[1:]]
+                            existing_profile = _detect_profile_from_args(existing_args)
+                            env_tbl = (
+                                entry.get("environment")
+                                if isinstance(entry.get("environment"), dict)
+                                else (entry.get("env") if isinstance(entry.get("env"), dict) else {})
+                            )
+                            up_to_date = (
+                                connected
+                                and entry.get("type") == "local"
+                                and entry.get("enabled") is True
+                                and existing_command == expected_entry["command"]
+                                and existing_args == expected_entry["args"]
+                                and env_tbl.get("CONTEXT_HUB_DATA_DIR")
+                                == expected_entry["env"]["CONTEXT_HUB_DATA_DIR"]
+                                and env_tbl.get("CONTEXT_HUB_WORKBENCH_URL")
+                                == expected_entry["env"]["CONTEXT_HUB_WORKBENCH_URL"]
+                            )
+                    else:
+                        servers = obj.get("mcpServers")
+                        legacy = servers.get(MCP_SERVER_NAME) if isinstance(servers, dict) else None
+                        if isinstance(legacy, dict):
+                            connected = True
+                            existing_command = str(legacy.get("command") or "")
+                            existing_args = [str(a) for a in (legacy.get("args") or [])]
+                            existing_profile = _detect_profile_from_args(existing_args)
+                            up_to_date = False
+                elif spec.config_schema == "zed_context_servers":
+                    ctx_map = obj.get("context_servers")
+                    entry = ctx_map.get(MCP_SERVER_NAME) if isinstance(ctx_map, dict) else None
+                    if isinstance(entry, dict):
+                        cmd_val = entry.get("command")
+                        if isinstance(cmd_val, dict):
+                            existing_command = str(cmd_val.get("path") or "")
+                            existing_args = [str(a) for a in (cmd_val.get("args") or [])]
+                            existing_profile = _detect_profile_from_args(existing_args)
+                            env_tbl = cmd_val.get("env") if isinstance(cmd_val.get("env"), dict) else {}
+                            connected = bool(existing_command)
+                            up_to_date = (
+                                connected
+                                and existing_command == expected_entry["command"]
+                                and existing_args == expected_entry["args"]
+                                and env_tbl.get("CONTEXT_HUB_DATA_DIR")
+                                == expected_entry["env"]["CONTEXT_HUB_DATA_DIR"]
+                                and env_tbl.get("CONTEXT_HUB_WORKBENCH_URL")
+                                == expected_entry["env"]["CONTEXT_HUB_WORKBENCH_URL"]
+                            )
+                        elif isinstance(cmd_val, str) and cmd_val:
+                            connected = True
+                            existing_command = cmd_val
+                            existing_args = [str(a) for a in (entry.get("args") or [])]
+                            existing_profile = _detect_profile_from_args(existing_args)
+                            up_to_date = False
+                else:
+                    servers = obj.get("mcpServers")
+                    entry = servers.get(MCP_SERVER_NAME) if isinstance(servers, dict) else None
+                    if isinstance(entry, dict):
+                        connected = True
+                        existing_command = str(entry.get("command") or "")
+                        existing_args = list(entry.get("args") or [])
+                        existing_profile = _detect_profile_from_args(existing_args)
+                        up_to_date = (
+                            existing_command == expected_entry["command"]
+                            and existing_args == expected_entry["args"]
+                            and (entry.get("env") or {}).get("CONTEXT_HUB_DATA_DIR")
+                            == expected_entry["env"]["CONTEXT_HUB_DATA_DIR"]
+                            and (entry.get("env") or {}).get("CONTEXT_HUB_WORKBENCH_URL")
+                            == expected_entry["env"]["CONTEXT_HUB_WORKBENCH_URL"]
+                        )
             else:
                 obj = tomllib.loads(raw) if raw.strip() else {}
                 servers = obj.get("mcp_servers") if isinstance(obj, dict) else None
@@ -801,16 +1079,32 @@ def _inspect_client_config(
     skills_info = _inspect_skills(spec, home_dir=home_dir, bundled_skills=bundled_skills)
     hook_info = _inspect_hook(spec, home_dir=home_dir, data_dir=data_dir)
 
+    needs_upgrade = bool(
+        connected
+        and (
+            not up_to_date
+            or (rule_info["supported"] and not rule_info["up_to_date"])
+            or (
+                skills_info["supported"]
+                and (not skills_info["installed"] or not skills_info["up_to_date"])
+            )
+            or (hook_info["supported"] and not hook_info["up_to_date"])
+        )
+    )
+
     return {
         "id": spec.id,
         "name": spec.name,
         "vendor": spec.vendor,
         "format": spec.format,
         "config_path": str(cfg_path),
-        "installed": installed,
+        "installed": detected,
+        "detected": detected,
         "file_exists": file_exists,
         "connected": connected,
         "up_to_date": up_to_date,
+        "needs_upgrade": needs_upgrade,
+        "scope_summary": spec.scope_summary,
         "existing_command": existing_command,
         "existing_profile": existing_profile,
         "restart_hint": spec.restart_hint,
@@ -848,6 +1142,7 @@ def install_agent_mcp(
     install_hook: bool = True,
 ) -> dict[str, Any]:
     spec = _find_client_spec(client_id)
+    allow_host_probe = home_dir is None
     home = Path(home_dir).expanduser() if home_dir else Path.home()
     cfg_path = home / spec.rel_config_path
     prof = profile if profile in {"compact", "full", "curator"} else DEFAULT_MCP_PROFILE
@@ -855,19 +1150,34 @@ def install_agent_mcp(
 
     # Layer 1: MCP config
     if spec.format == "json":
+        allow_jsonc = spec.config_schema in {"opencode_mcp", "zed_context_servers"}
         obj: dict[str, Any] = {}
         if cfg_path.is_file():
-            raw = cfg_path.read_text(encoding="utf-8").strip()
-            if raw:
-                loaded = json.loads(raw)
-                if not isinstance(loaded, dict):
-                    raise ValueError(f"Config {cfg_path} root is not a JSON object")
-                obj = loaded
-        servers = obj.get("mcpServers")
-        if not isinstance(servers, dict):
-            servers = {}
-            obj["mcpServers"] = servers
-        servers[MCP_SERVER_NAME] = entry
+            raw = cfg_path.read_text(encoding="utf-8")
+            if raw.strip():
+                obj = _load_json_config_object(raw, allow_jsonc=allow_jsonc, path=cfg_path)
+        if spec.config_schema == "opencode_mcp":
+            mcp_map = obj.get("mcp")
+            if not isinstance(mcp_map, dict):
+                mcp_map = {}
+                obj["mcp"] = mcp_map
+            mcp_map[MCP_SERVER_NAME] = build_opencode_mcp_entry(data_dir, workbench_url, profile=prof)
+            if isinstance(obj.get("mcpServers"), dict) and MCP_SERVER_NAME in obj["mcpServers"]:
+                obj["mcpServers"].pop(MCP_SERVER_NAME, None)
+        elif spec.config_schema == "zed_context_servers":
+            ctx_map = obj.get("context_servers")
+            if not isinstance(ctx_map, dict):
+                ctx_map = {}
+                obj["context_servers"] = ctx_map
+            ctx_map[MCP_SERVER_NAME] = build_zed_context_server_entry(
+                data_dir, workbench_url, profile=prof
+            )
+        else:
+            servers = obj.get("mcpServers")
+            if not isinstance(servers, dict):
+                servers = {}
+                obj["mcpServers"] = servers
+            servers[MCP_SERVER_NAME] = entry
         _atomic_write_text(cfg_path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
     else:
         existing = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
@@ -894,7 +1204,11 @@ def install_agent_mcp(
         "profile": prof,
         "installed_layers": installed_layers,
         "client": _inspect_client_config(
-            spec, home_dir=home, data_dir=data_dir, expected_entry=entry
+            spec,
+            home_dir=home,
+            data_dir=data_dir,
+            expected_entry=entry,
+            allow_host_probe=allow_host_probe,
         ),
     }
 
@@ -908,6 +1222,7 @@ def uninstall_agent_mcp(
     profile: str = DEFAULT_MCP_PROFILE,
 ) -> dict[str, Any]:
     spec = _find_client_spec(client_id)
+    allow_host_probe = home_dir is None
     home = Path(home_dir).expanduser() if home_dir else Path.home()
     cfg_path = home / spec.rel_config_path
     prof = profile if profile in {"compact", "full", "curator"} else DEFAULT_MCP_PROFILE
@@ -916,15 +1231,32 @@ def uninstall_agent_mcp(
     removed_layers: list[str] = []
     if cfg_path.is_file():
         if spec.format == "json":
-            raw = cfg_path.read_text(encoding="utf-8").strip()
-            if raw:
-                obj = json.loads(raw)
-                if (
-                    isinstance(obj, dict)
-                    and isinstance(obj.get("mcpServers"), dict)
+            raw = cfg_path.read_text(encoding="utf-8")
+            if raw.strip():
+                allow_jsonc = spec.config_schema in {"opencode_mcp", "zed_context_servers"}
+                obj = _load_json_config_object(raw, allow_jsonc=allow_jsonc)
+                removed_mcp = False
+                if spec.config_schema == "opencode_mcp":
+                    if isinstance(obj.get("mcp"), dict) and MCP_SERVER_NAME in obj["mcp"]:
+                        obj["mcp"].pop(MCP_SERVER_NAME, None)
+                        removed_mcp = True
+                    if isinstance(obj.get("mcpServers"), dict) and MCP_SERVER_NAME in obj["mcpServers"]:
+                        obj["mcpServers"].pop(MCP_SERVER_NAME, None)
+                        removed_mcp = True
+                elif spec.config_schema == "zed_context_servers":
+                    if (
+                        isinstance(obj.get("context_servers"), dict)
+                        and MCP_SERVER_NAME in obj["context_servers"]
+                    ):
+                        obj["context_servers"].pop(MCP_SERVER_NAME, None)
+                        removed_mcp = True
+                elif (
+                    isinstance(obj.get("mcpServers"), dict)
                     and MCP_SERVER_NAME in obj["mcpServers"]
                 ):
                     obj["mcpServers"].pop(MCP_SERVER_NAME, None)
+                    removed_mcp = True
+                if removed_mcp:
                     _atomic_write_text(
                         cfg_path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
                     )
@@ -950,8 +1282,65 @@ def uninstall_agent_mcp(
         "action": "uninstalled",
         "removed_layers": removed_layers,
         "client": _inspect_client_config(
-            spec, home_dir=home, data_dir=data_dir, expected_entry=entry
+            spec,
+            home_dir=home,
+            data_dir=data_dir,
+            expected_entry=entry,
+            allow_host_probe=allow_host_probe,
         ),
+    }
+
+
+def install_all_detected_agents(
+    data_dir: Path,
+    home_dir: Path | None = None,
+    profile: str = DEFAULT_MCP_PROFILE,
+    *,
+    workbench_url: str = "http://127.0.0.1:8765",
+    install_rule: bool = True,
+    install_skills: bool = True,
+    install_hook: bool = True,
+) -> dict[str, Any]:
+    """Install or upgrade Raw Memory across every locally detected AI Agent client."""
+    prof = profile if profile in {"compact", "full", "curator"} else DEFAULT_MCP_PROFILE
+    status = get_agents_connect_status(
+        data_dir,
+        workbench_url=workbench_url,
+        home_dir=home_dir,
+        profile=prof,
+    )
+    installed_ids: list[str] = []
+    skipped_ids: list[str] = []
+    errors: list[dict[str, str]] = []
+
+    for client in status.get("clients") or []:
+        cid = str(client.get("id") or "")
+        if not cid or not client.get("detected"):
+            continue
+        if client.get("connected") and not client.get("needs_upgrade"):
+            skipped_ids.append(cid)
+            continue
+        try:
+            install_agent_mcp(
+                cid,
+                data_dir=data_dir,
+                workbench_url=workbench_url,
+                home_dir=home_dir,
+                profile=prof,
+                install_rule=install_rule,
+                install_skills=install_skills,
+                install_hook=install_hook,
+            )
+            installed_ids.append(cid)
+        except Exception as exc:
+            errors.append({"client_id": cid, "error": str(exc)})
+
+    return {
+        "ok": len(errors) == 0,
+        "installed_count": len(installed_ids),
+        "installed_ids": installed_ids,
+        "skipped_ids": skipped_ids,
+        "errors": errors,
     }
 
 
@@ -1028,6 +1417,7 @@ def get_agents_connect_status(
     profile: str = DEFAULT_MCP_PROFILE,
     store: HubStore | None = None,
 ) -> dict[str, Any]:
+    allow_host_probe = home_dir is None
     home = Path(home_dir).expanduser() if home_dir else Path.home()
     prof = profile if profile in {"compact", "full", "curator"} else DEFAULT_MCP_PROFILE
     cmd, args, ready = resolve_mcp_command(data_dir, profile=prof)
@@ -1040,11 +1430,13 @@ def get_agents_connect_status(
             data_dir=data_dir,
             expected_entry=entry,
             bundled_skills=bundled_skills,
+            allow_host_probe=allow_host_probe,
         )
         for s in DEFAULT_AGENT_CLIENTS
     ]
     connected_count = sum(1 for c in clients if c["connected"])
-    installed_count = sum(1 for c in clients if c["installed"])
+    installed_count = sum(1 for c in clients if c["detected"])
+    connected_names = [str(c["name"]) for c in clients if c["connected"]]
 
     dream_status: dict[str, Any] = {}
     if store is not None:
@@ -1066,6 +1458,9 @@ def get_agents_connect_status(
         "workbench_url": workbench_url.rstrip("/"),
         "connected_count": connected_count,
         "installed_count": installed_count,
+        "detected_count": installed_count,
+        "total_count": len(clients),
+        "connected_names": connected_names,
         "clients": clients,
         "universal_json": build_universal_json_snippet(data_dir, workbench_url, profile=prof),
         "codex_toml": build_codex_toml_block(data_dir, workbench_url, profile=prof),

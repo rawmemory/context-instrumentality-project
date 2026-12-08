@@ -1969,6 +1969,13 @@ def build_channels_and_vault_router(
         "workbench_url": None,
         "data": None,
     }
+    remote_mcp_pulse_cache: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "state_sig": None,
+        "state": {},
+        "grants_sig": None,
+        "grants": [],
+    }
     proc_topo_cache: dict[str, Any] = {
         "lock": threading.Lock(),
         "ts": 0.0,
@@ -2204,6 +2211,87 @@ def build_channels_and_vault_router(
             with agents_status_cache["lock"]:
                 agents_status_cache["refreshing"] = False
         return cached
+
+    def _read_remote_mcp_pulse_fast(now_ms_val: int) -> tuple[bool, int, str]:
+        """Non-blocking stat-cached read of `remote_mcp_state.json` & `remote_mcp_grants.json` (<1ms)."""
+        state_path = root / "remote_mcp_state.json"
+        grants_path = root / "remote_mcp_grants.json"
+
+        try:
+            st = state_path.stat()
+            state_sig: tuple[int, int] | None = (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            state_sig = None
+
+        try:
+            gst = grants_path.stat()
+            grants_sig: tuple[int, int] | None = (int(gst.st_mtime_ns), int(gst.st_size))
+        except OSError:
+            grants_sig = None
+
+        with remote_mcp_pulse_cache["lock"]:
+            state_hit = remote_mcp_pulse_cache["state_sig"] == state_sig
+            state_obj: dict[str, Any] = remote_mcp_pulse_cache["state"] if state_hit else {}
+            grants_hit = remote_mcp_pulse_cache["grants_sig"] == grants_sig
+            grants_list: list[dict[str, Any]] = remote_mcp_pulse_cache["grants"] if grants_hit else []
+
+        if not state_hit:
+            parsed_state: dict[str, Any] = {}
+            if state_sig is not None:
+                try:
+                    raw_s = state_path.read_text(encoding="utf-8").strip()
+                    loaded_s = json.loads(raw_s) if raw_s else {}
+                    if isinstance(loaded_s, dict):
+                        parsed_state = loaded_s
+                except Exception:
+                    parsed_state = {}
+            state_obj = parsed_state
+            with remote_mcp_pulse_cache["lock"]:
+                remote_mcp_pulse_cache["state_sig"] = state_sig
+                remote_mcp_pulse_cache["state"] = state_obj
+
+        if not grants_hit:
+            parsed_grants: list[dict[str, Any]] = []
+            if grants_sig is not None:
+                try:
+                    raw_g = grants_path.read_text(encoding="utf-8").strip()
+                    loaded_g = json.loads(raw_g) if raw_g else {}
+                    if isinstance(loaded_g, dict):
+                        items = loaded_g.get("grants")
+                        if isinstance(items, list):
+                            parsed_grants = [g for g in items if isinstance(g, dict)]
+                        elif isinstance(items, dict):
+                            parsed_grants = [g for g in items.values() if isinstance(g, dict)]
+                    elif isinstance(loaded_g, list):
+                        parsed_grants = [g for g in loaded_g if isinstance(g, dict)]
+                except Exception:
+                    parsed_grants = []
+            grants_list = parsed_grants
+            with remote_mcp_pulse_cache["lock"]:
+                remote_mcp_pulse_cache["grants_sig"] = grants_sig
+                remote_mcp_pulse_cache["grants"] = grants_list
+
+        remote_enabled = (
+            bool(state_obj.get("running"))
+            if "running" in state_obj
+            else bool(state_obj.get("enabled"))
+        )
+        remote_public_url = (
+            str(state_obj.get("public_url") or "").strip() if remote_enabled else ""
+        )
+        remote_active_grants = 0
+        for g in grants_list:
+            if g.get("revoked"):
+                continue
+            exp = g.get("expires_at_ms")
+            if exp is not None:
+                try:
+                    if int(exp) <= now_ms_val:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            remote_active_grants += 1
+        return remote_enabled, remote_active_grants, remote_public_url
 
     def _dir_bytes(path: Path) -> int:
         if not path.exists():
@@ -2903,6 +2991,15 @@ def build_channels_and_vault_router(
                     if "claude" in pcmd:
                         matched = "claude_code"
                         break
+                    if "opencode" in pcmd:
+                        matched = "opencode"
+                        break
+                    if "zed.app" in pcmd or "/zed" in pcmd or pcmd.startswith("zed"):
+                        matched = "zed"
+                        break
+                    if "gemini" in pcmd:
+                        matched = "gemini_cli"
+                        break
                     cur = pid_to_ppid.get(cur, 0)
                 mcp_by_client.setdefault(matched, []).append(mp)
 
@@ -3126,12 +3223,17 @@ def build_channels_and_vault_router(
         res_summary["disk"] = _get_disk_usage(allow_scan=not is_lite)
 
         # Cached Agent MCP health summary (30s TTL in full mode; non-blocking in lite mode)
+        remote_enabled, remote_active_grants, remote_public_url = _read_remote_mcp_pulse_fast(now)
         agents_summary: dict[str, Any] = {
             "binary_ready": True,
             "connected_count": 0,
             "installed_count": 0,
             "live_session_count": live_total,
             "clients": [],
+            "connected_names": [],
+            "remote_enabled": remote_enabled,
+            "remote_active_grants": remote_active_grants,
+            "remote_public_url": remote_public_url,
             "shareable_memories": 0,
             "shareable_decisions": 0,
         }
@@ -3139,10 +3241,14 @@ def build_channels_and_vault_router(
         if isinstance(ag_st, dict):
             vis = ag_st.get("visibility") if isinstance(ag_st.get("visibility"), dict) else {}
             ag_clients: list[dict[str, Any]] = []
+            connected_names: list[str] = []
             seen_live: set[str] = set()
             for cl in ag_st.get("clients") or []:
                 cid = str(cl.get("id") or "")
+                cname = str(cl.get("name") or cid)
                 is_conn = bool(cl.get("connected"))
+                if is_conn and cname and len(connected_names) < 6:
+                    connected_names.append(cname)
                 sess_cnt = int(live_by_client.get(cid, 0))
                 if sess_cnt > 0:
                     seen_live.add(cid)
@@ -3150,7 +3256,7 @@ def build_channels_and_vault_router(
                     ag_clients.append(
                         {
                             "id": cid,
-                            "name": str(cl.get("name") or cid),
+                            "name": cname,
                             "connected": is_conn,
                             "live": sess_cnt > 0,
                             "sessions": sess_cnt,
@@ -3174,6 +3280,10 @@ def build_channels_and_vault_router(
                 "installed_count": int(ag_st.get("installed_count") or 0),
                 "live_session_count": live_total,
                 "clients": ag_clients,
+                "connected_names": connected_names,
+                "remote_enabled": remote_enabled,
+                "remote_active_grants": remote_active_grants,
+                "remote_public_url": remote_public_url,
                 "shareable_memories": int(vis.get("memories_shareable") or 0),
                 "shareable_decisions": int(vis.get("decisions_shareable") or 0),
             }

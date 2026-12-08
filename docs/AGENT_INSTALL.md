@@ -106,6 +106,9 @@ Determine which client you are currently running inside and pick its `client_id`
 | Cursor | `cursor` |
 | Windsurf | `windsurf` |
 | Claude Desktop | `claude_desktop` |
+| Gemini CLI | `gemini_cli` |
+| OpenCode | `opencode` |
+| Zed | `zed` |
 
 ### Option 4A · Workbench `:8765` Is Running (Preferred)
 

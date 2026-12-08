@@ -51,6 +51,11 @@ from .workbench_feed_diffs import build_feed_diffs_router
 from .workbench_knowledge import build_knowledge_router
 from .workbench_memory_atlas import register_memory_atlas_routes
 
+try:
+    from .workbench_connect import build_connect_router
+except ImportError:
+    build_connect_router = None  # type: ignore[assignment]
+
 VerdictType = Literal[
     "accurate",
     "over_extrapolated",
@@ -290,6 +295,8 @@ def create_workbench_app(
     app.include_router(build_diagnostics_router(root))
     app.include_router(build_dream_router(store))
     app.include_router(knowledge_router)
+    if build_connect_router is not None:
+        app.include_router(build_connect_router(root))
     register_memory_atlas_routes(app, store=store, root=root)
 
     @app.get("/", response_class=HTMLResponse)
