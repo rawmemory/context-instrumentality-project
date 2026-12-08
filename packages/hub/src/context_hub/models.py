@@ -28,12 +28,81 @@ MemoryKind = Literal[
 MemoryScope = Literal["global", "project", "ephemeral"]
 TrustLevel = Literal["user_direct", "curated_verified", "untrusted_external"]
 RuleScope = Literal["source", "connector", "project", "domain"]
+TranscriptStatus = Literal["machine_asr", "human_verified"]
 
 PRIVACY_RANK: dict[PrivacyTier, int] = {
     "local_only": 0,
     "redacted": 1,
     "shareable": 2,
 }
+
+_HUMAN_VERIFIED_ENGINES = frozenset({"manual_import", "human", "human_verified"})
+_MANUAL_VOICE_CONNECTORS = frozenset({"record-for-agent/manual-import"})
+
+
+def classify_transcript_verification(
+    source: str,
+    context: dict[str, Any] | None,
+    provenance: dict[str, Any] | None = None,
+    kind: str = "",
+) -> dict[str, Any] | None:
+    """Classify a voice/transcript record as `machine_asr` vs `human_verified`.
+
+    Returns `None` for non-voice / non-transcript events.
+    Explicit `context["transcript_status"]` or `context["verification_status"]` takes precedence;
+    historical records without explicit status are inferred backward-compatibly with zero schema migration.
+    """
+    src = str(source or "").strip()
+    k = str(kind or "").strip()
+    if src != "voice" and k != "transcript_segment":
+        return None
+
+    ctx = context if isinstance(context, dict) else {}
+    prov = provenance if isinstance(provenance, dict) else {}
+    asr_engine = str(ctx.get("asr_engine") or "").strip()
+    connector = str(prov.get("connector") or "").strip()
+    explicit = str(
+        ctx.get("transcript_status") or ctx.get("verification_status") or ""
+    ).strip().lower()
+
+    raw_verified_at = ctx.get("verified_at_ms")
+    verified_at_ms = (
+        int(raw_verified_at)
+        if isinstance(raw_verified_at, (int, float)) and not isinstance(raw_verified_at, bool)
+        else None
+    )
+    has_raw_asr_backup = bool(str(ctx.get("raw_asr_transcript") or "").strip())
+
+    if explicit in {"human_verified", "machine_asr"}:
+        status: TranscriptStatus = "human_verified" if explicit == "human_verified" else "machine_asr"
+    elif (
+        asr_engine.lower() in _HUMAN_VERIFIED_ENGINES
+        or connector in _MANUAL_VOICE_CONNECTORS
+        or ctx.get("human_verified") is True
+    ):
+        status = "human_verified"
+    else:
+        status = "machine_asr"
+
+    if status == "human_verified":
+        resolved_engine = asr_engine or (
+            "manual_import" if connector in _MANUAL_VOICE_CONNECTORS else "human_verified"
+        )
+        return {
+            "status": "human_verified",
+            "label": "已人工校对",
+            "asr_engine": resolved_engine,
+            "verified_at_ms": verified_at_ms,
+            "has_raw_asr_backup": has_raw_asr_backup,
+        }
+
+    return {
+        "status": "machine_asr",
+        "label": "机器转写 (ASR)",
+        "asr_engine": asr_engine or "unknown",
+        "verified_at_ms": verified_at_ms,
+        "has_raw_asr_backup": has_raw_asr_backup,
+    }
 
 
 def now_ms() -> int:

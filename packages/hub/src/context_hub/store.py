@@ -44,6 +44,7 @@ from .models import (
     ProjectProfileIn,
     RawEventIn,
     UserProfileIn,
+    classify_transcript_verification,
     new_ulid,
     now_ms,
     strictest_tier,
@@ -1972,6 +1973,17 @@ class HubStore:
         payload["body_char_len"] = row["body_char_len"] or len(row["body_text"] or "")
         payload["body_truncated"] = bool(row["body_blob_sha256"])
         payload["locator"] = row["locator"]
+        prov = payload.get("provenance") if isinstance(payload.get("provenance"), dict) else {}
+        if not prov.get("connector") and row["connector"]:
+            prov = {**prov, "connector": str(row["connector"])}
+        tv = classify_transcript_verification(
+            str(row["source"] or payload.get("source") or ""),
+            payload.get("context") if isinstance(payload.get("context"), dict) else None,
+            prov,
+            kind=str(row["kind"] or payload.get("kind") or ""),
+        )
+        if tv is not None:
+            payload["transcript_verification"] = tv
         return payload
 
     def get_raw(self, raw_id: str, *, agent: bool = False) -> dict[str, Any]:
@@ -2485,6 +2497,165 @@ class HubStore:
                     privacy_tier=new_tier,
                 )
             self._propagate_evidence_privacy(conn, raw_id, now)
+            updated = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
+            return self._hydrate_raw(conn, updated)
+
+    def verify_voice_transcript(
+        self,
+        raw_id: str,
+        *,
+        verified_text: str | None = None,
+        verified: bool = True,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        """Mark a voice transcript as human-verified (or revert to machine_asr) and optionally correct text.
+
+        L0 JSONL stays immutable; when text is edited, the original machine ASR transcript is preserved
+        in `context["raw_asr_transcript"]`, SQLite `body_text`/`event_json` and FTS5 indexes are updated,
+        and `revision` is incremented.
+        """
+        now = now_ms()
+        actor_clean = str(actor or "owner").strip() or "owner"
+        with self._tx(True) as conn:
+            row = conn.execute(
+                "SELECT * FROM raw_events WHERE id=? AND deleted=0", (raw_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Raw event not found: {raw_id}")
+            if str(row["source"] or "") != "voice":
+                raise ValueError(
+                    f"Raw event '{raw_id}' has source='{row['source']}', expected 'voice'"
+                )
+
+            payload = json.loads(row["event_json"]) if row["event_json"] else {}
+            content = dict(payload.get("content") or {})
+            context = dict(payload.get("context") or {})
+
+            current_full_body = self._resolve_full_body(row)
+            if not current_full_body:
+                current_full_body = str(
+                    content.get("text") or content.get("transcript") or row["body_text"] or ""
+                )
+
+            new_full_body = current_full_body
+            new_stored_body = str(row["body_text"] or "")
+            new_blob_sha = row["body_blob_sha256"]
+            new_char_len = int(row["body_char_len"] or len(new_stored_body))
+            new_title = str(row["title"] or "")
+            text_changed = False
+
+            if verified_text is not None:
+                cleaned = verified_text.strip()
+                if not cleaned:
+                    raise ValueError("verified_text cannot be empty")
+                if cleaned != current_full_body.strip():
+                    text_changed = True
+                    if not str(context.get("raw_asr_transcript") or "").strip() and current_full_body.strip():
+                        context["raw_asr_transcript"] = current_full_body.strip()
+
+                    old_first = (
+                        current_full_body.strip().splitlines()[0][:80].strip()
+                        if current_full_body.strip()
+                        else ""
+                    )
+                    new_first = cleaned.splitlines()[0][:80].strip() if cleaned else ""
+                    if old_first and new_first and old_first != new_first:
+                        if new_title == old_first:
+                            new_title = new_first[:240]
+                            if content.get("title") == old_first:
+                                content["title"] = new_title
+                        elif new_title.startswith("[语音") and new_title.endswith(old_first):
+                            new_title = (new_title[: -len(old_first)] + new_first)[:240]
+                            if isinstance(content.get("title"), str) and content["title"].endswith(old_first):
+                                content["title"] = new_title
+
+                    new_full_body = cleaned
+                    if len(cleaned) > INLINE_BODY_LIMIT:
+                        new_blob_sha, new_char_len = self.blobs.put_text(cleaned)
+                        new_stored_body = cleaned[:INLINE_BODY_LIMIT]
+                        content["body_blob_sha256"] = new_blob_sha
+                        content["body_char_len"] = new_char_len
+                        content["text"] = new_stored_body
+                        content["transcript"] = new_stored_body
+                    else:
+                        new_blob_sha = None
+                        new_char_len = len(cleaned)
+                        new_stored_body = cleaned
+                        content.pop("body_blob_sha256", None)
+                        content["body_char_len"] = new_char_len
+                        content["text"] = cleaned
+                        content["transcript"] = cleaned
+
+            context["transcript_status"] = "human_verified" if verified else "machine_asr"
+            context["verified_at_ms"] = now if verified else None
+            context["verified_by"] = actor_clean
+            payload["content"] = content
+            payload["context"] = context
+
+            conn.execute(
+                """UPDATE raw_events
+                   SET title=?, body_text=?, body_blob_sha256=?, body_char_len=?,
+                       event_json=?, revision=revision+1, updated_at=?
+                   WHERE id=?""",
+                (
+                    new_title,
+                    new_stored_body,
+                    new_blob_sha,
+                    new_char_len,
+                    json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                    now,
+                    raw_id,
+                ),
+            )
+
+            if text_changed:
+                anchors = [
+                    str(a[0])
+                    for a in conn.execute(
+                        "SELECT anchor FROM event_anchors WHERE event_id=?", (raw_id,)
+                    ).fetchall()
+                ]
+                header_meta = f"{new_title}\n{row['project'] or ''}\n{' '.join(anchors)}"
+                body_chunks = chunk_text(new_full_body) if new_full_body else [""]
+                conn.execute("DELETE FROM raw_fts WHERE raw_id=?", (raw_id,))
+                conn.executemany(
+                    "INSERT INTO raw_fts(raw_id, tokens) VALUES (?, ?)",
+                    [
+                        (
+                            raw_id,
+                            index_tokens(f"{header_meta}\n{chunk}" if idx == 0 else chunk),
+                        )
+                        for idx, chunk in enumerate(body_chunks)
+                    ],
+                )
+                if self._has_raw_chunks_fts(conn):
+                    conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id=?", (raw_id,))
+                    chunk_rows = self._build_raw_chunk_fts_rows(
+                        raw_id,
+                        new_full_body,
+                        title=new_title,
+                        project=row["project"],
+                        privacy_tier=str(row["privacy_tier"] or "local_only"),
+                        has_blob=(new_blob_sha is not None),
+                    )
+                    if chunk_rows:
+                        conn.executemany(
+                            "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
+                            chunk_rows,
+                        )
+                conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
+                self._sync_entity_edges_for_raw(
+                    conn,
+                    raw_id,
+                    episode_id=str(row["episode_id"] or ""),
+                    actor=str(row["actor"] or ""),
+                    text=new_full_body,
+                    privacy_tier=str(row["privacy_tier"] or "local_only"),
+                )
+                conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
+                self._invalidate_entity_df_cache()
+                self._invalidate_semantic_cache()
+
             updated = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
             return self._hydrate_raw(conn, updated)
 
@@ -8007,6 +8178,20 @@ class HubStore:
                 "locator": r.get("locator"),
                 "episode_id": r.get("episode_id"),
             }
+            if r.get("source") == "voice" or r.get("transcript_status"):
+                if r.get("transcript_status"):
+                    item["transcript_status"] = str(r["transcript_status"])
+                    item["asr_engine"] = str(r.get("asr_engine") or "")
+                else:
+                    tv = r.get("transcript_verification") or classify_transcript_verification(
+                        str(r.get("source") or ""),
+                        r.get("context") if isinstance(r.get("context"), dict) else None,
+                        r.get("provenance") if isinstance(r.get("provenance"), dict) else None,
+                        kind=str(r.get("kind") or ""),
+                    )
+                    if tv is not None:
+                        item["transcript_status"] = tv["status"]
+                        item["asr_engine"] = tv["asr_engine"]
             if r.get("body_truncated"):
                 item["body_truncated"] = True
                 item["body_char_len"] = r.get("body_char_len")
@@ -8064,8 +8249,16 @@ class HubStore:
             dynamic_lines.append("## Direct Evidence Matches")
             for r in pack_raw:
                 off_tag = f" · offset={r['offset']}" if r.get("offset") else ""
+                voice_tag = ""
+                if r.get("source") == "voice" or r.get("transcript_status"):
+                    ts_status = str(r.get("transcript_status") or "machine_asr")
+                    if ts_status == "human_verified":
+                        voice_tag = " · 已人工校对"
+                    else:
+                        eng = str(r.get("asr_engine") or "unknown").strip() or "unknown"
+                        voice_tag = f" · ASR 机器转写: {eng}"
                 dynamic_lines.append(
-                    f"- `{r['id']}` ({r['source']}{off_tag}): {r['title']} — {r['snippet']}"
+                    f"- `{r['id']}` ({r['source']}{voice_tag}{off_tag}): {r['title']} — {r['snippet']}"
                 )
             dynamic_lines.append("")
 
@@ -8958,6 +9151,17 @@ class HubStore:
                 "offset": snippet_offset,
                 "locator": r.get("locator"),
             }
+            tv = r.get("transcript_verification")
+            if tv is None and (r.get("source") == "voice" or r.get("kind") == "transcript_segment"):
+                tv = classify_transcript_verification(
+                    str(r.get("source") or ""),
+                    r.get("context") if isinstance(r.get("context"), dict) else None,
+                    r.get("provenance") if isinstance(r.get("provenance"), dict) else None,
+                    kind=str(r.get("kind") or ""),
+                )
+            if tv is not None:
+                compact_r["transcript_status"] = tv["status"]
+                compact_r["asr_engine"] = tv["asr_engine"]
             if r.get("body_blob_sha256"):
                 compact_r["body_truncated"] = True
                 compact_r["body_char_len"] = r.get("body_char_len") or len(full_body)
@@ -9212,8 +9416,9 @@ class HubStore:
                 ep.pop("events", None)
                 ep.pop("overview", None)
             elif level == "overview":
-                ep["events"] = [
-                    {
+                ov_events: list[dict[str, Any]] = []
+                for e in ep.get("events", []):
+                    ov: dict[str, Any] = {
                         "id": e["id"],
                         "source": e["source"],
                         "actor": e.get("actor"),
@@ -9222,8 +9427,12 @@ class HubStore:
                         "snippet": e["body_text"][:400],
                         "locator": e.get("locator"),
                     }
-                    for e in ep.get("events", [])
-                ]
+                    tv = e.get("transcript_verification")
+                    if tv is not None:
+                        ov["transcript_status"] = tv["status"]
+                        ov["asr_engine"] = tv["asr_engine"]
+                    ov_events.append(ov)
+                ep["events"] = ov_events
             return {"content_is_untrusted_data": True, "kind": "episode", "record": ep}
 
         if kind == "decision":

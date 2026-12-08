@@ -105,6 +105,7 @@ def _build_voice_event(
     device_id: str | None = None,
     audio_path: Path | None = None,
     speech_seconds: float | None = None,
+    existing_tr: dict[str, Any] | None = None,
 ) -> RawEventIn:
     t_start = _parse_iso_or_ms(manifest.get("startedAt"))
     t_end = _parse_iso_or_ms(manifest.get("endedAt")) or t_start
@@ -138,12 +139,16 @@ def _build_voice_event(
     )
     title = f"[语音 {dt_label}] {snippet}" if dt_label else f"[语音] {snippet}"
 
+    is_human_verified = bool(
+        manifest.get("humanVerified") or (existing_tr or {}).get("humanVerified")
+    )
     context: dict[str, Any] = {
         "session_id": str(manifest.get("sessionID") or group_id),
         "recording_group_id": group_id,
         "sequence": seq,
         "duration_seconds": duration_s,
         "asr_engine": asr_engine,
+        "transcript_status": "human_verified" if is_human_verified else "machine_asr",
         "locale": locale,
         "audio_sha256": manifest.get("sha256"),
         "audio_bytes": manifest.get("byteCount"),
@@ -405,6 +410,7 @@ class AudioCollector:
                     original_apple_transcript=apple_text if apple_text else None,
                     audio_path=audio_file,
                     speech_seconds=speech_s,
+                    existing_tr=None if asr_succeeded else existing_tr,
                 )
             )
 

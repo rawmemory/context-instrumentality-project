@@ -57,6 +57,7 @@ from context_hub.models import (
     Privacy,
     Provenance,
     RawEventIn,
+    classify_transcript_verification,
     new_ulid,
     now_ms,
 )
@@ -230,6 +231,12 @@ class VoiceUploadIn(BaseModel):
     title: str | None = Field(default=None, max_length=200)
     project: str | None = Field(default=None, max_length=160)
     privacy_tier: Literal["local_only", "redacted", "shareable"] = "shareable"
+    verified: bool = True
+
+
+class VoiceVerifyIn(BaseModel):
+    verified: bool = True
+    verified_text: str | None = Field(default=None, max_length=200_000)
 
 
 class AgentClientActionIn(BaseModel):
@@ -3960,6 +3967,16 @@ def build_channels_and_vault_router(
             ts = now_ms()
             title = (body.title or Path(safe_name).stem or "语音转写记录").strip()[:200]
             digest = hashlib.sha256(f"{safe_name}\n{text_val}".encode()).hexdigest()[:24]
+            transcript_status = "human_verified" if body.verified else "machine_asr"
+            upload_ctx: dict[str, Any] = {
+                "asr_engine": "manual_import",
+                "transcript_status": transcript_status,
+                "audio_format": suffix.lstrip("."),
+                "filename": safe_name,
+            }
+            if body.verified:
+                upload_ctx["verified_at_ms"] = ts
+                upload_ctx["verified_by"] = "owner"
             ev = RawEventIn(
                 source="voice",
                 kind="transcript_segment",
@@ -3967,7 +3984,7 @@ def build_channels_and_vault_router(
                 actor="owner",
                 project=(body.project or "").strip() or None,
                 content={"title": title, "text": text_val, "transcript": text_val, "lang": "zh"},
-                context={"asr_engine": "manual_import", "audio_format": suffix.lstrip("."), "filename": safe_name},
+                context=upload_ctx,
                 provenance=Provenance(
                     connector="record-for-agent/manual-import",
                     source_id=f"voice-manual:{digest}",
@@ -3976,7 +3993,14 @@ def build_channels_and_vault_router(
                 privacy=Privacy(tier=body.privacy_tier),
             )
             res = store.ingest_batch([ev])
-            return {"ok": True, "mode": "transcript", "created": res.get("created", 0), "title": title}
+            _invalidate_event_caches()
+            return {
+                "ok": True,
+                "mode": "transcript",
+                "created": res.get("created", 0),
+                "title": title,
+                "transcript_status": transcript_status,
+            }
 
         if not body.content_b64:
             raise HTTPException(status_code=400, detail="音频文件缺少内容")
@@ -4001,6 +4025,39 @@ def build_channels_and_vault_router(
             "mode": "audio_inbox",
             "saved_path": str(dest),
             "report": rep.to_dict(),
+        }
+
+    @router.post("/api/channels/voice/{event_id}/verify")
+    def voice_verify_transcript(event_id: str, body: VoiceVerifyIn) -> dict[str, Any]:
+        """Mark a voice transcript as human-verified (or revert to machine_asr) and optionally edit text."""
+        try:
+            updated = store.verify_voice_transcript(
+                event_id,
+                verified_text=body.verified_text,
+                verified=body.verified,
+                actor="owner",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except HubStoreError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+        _invalidate_event_caches()
+        tv = updated.get("transcript_verification") or {}
+        ctx = updated.get("context") if isinstance(updated.get("context"), dict) else {}
+        return {
+            "ok": True,
+            "id": updated["id"],
+            "revision": updated.get("revision"),
+            "body_text": str(updated.get("body_text") or ""),
+            "transcript_status": tv.get("status") or ("human_verified" if body.verified else "machine_asr"),
+            "transcript_status_label": tv.get("label") or ("已人工校对" if body.verified else "机器转写 (ASR)"),
+            "asr_engine": tv.get("asr_engine") or str(ctx.get("asr_engine") or ""),
+            "verified_at_ms": tv.get("verified_at_ms"),
+            "raw_asr_transcript": str(ctx.get("raw_asr_transcript") or "") or None,
+            "transcript_verification": tv,
+            "event": updated,
         }
 
     # ---------------- Browser Channel Controls ----------------
@@ -8220,15 +8277,28 @@ def build_channels_and_vault_router(
                     "top_domains": [{"domain": str(dr["domain"]), "count": int(dr["cnt"])} for dr in dom_rows],
                 }
             elif source == "voice":
+                verified_case = """CASE
+                    WHEN LOWER(COALESCE(NULLIF(json_extract(event_json, '$.context.transcript_status'), ''), NULLIF(json_extract(event_json, '$.context.verification_status'), ''), '')) = 'human_verified' THEN 1
+                    WHEN LOWER(COALESCE(NULLIF(json_extract(event_json, '$.context.transcript_status'), ''), NULLIF(json_extract(event_json, '$.context.verification_status'), ''), '')) = 'machine_asr' THEN 0
+                    WHEN LOWER(COALESCE(json_extract(event_json, '$.context.asr_engine'), '')) IN ('manual_import', 'human', 'human_verified')
+                         OR connector = 'record-for-agent/manual-import'
+                         OR json_extract(event_json, '$.context.human_verified') = 1 THEN 1
+                    ELSE 0
+                END"""
                 dur_row = conn.execute(
                     f"""SELECT SUM(COALESCE(CAST(json_extract(event_json, '$.context.duration_seconds') AS REAL), 0.0)) AS total_sec,
-                               COUNT(*) AS cnt
+                               COUNT(*) AS cnt,
+                               SUM({verified_case}) AS verified_count
                         FROM raw_events WHERE {base_sql}""",
                     base_params,
                 ).fetchone()
+                rec_cnt = int((dur_row["cnt"] if dur_row else 0) or 0)
+                ver_cnt = int((dur_row["verified_count"] if dur_row else 0) or 0)
                 stats = {
                     "total_duration_seconds": round(float((dur_row["total_sec"] if dur_row else 0.0) or 0.0), 1),
-                    "recording_count": int((dur_row["cnt"] if dur_row else 0) or 0),
+                    "recording_count": rec_cnt,
+                    "verified_count": ver_cnt,
+                    "asr_count": max(0, rec_cnt - ver_cnt),
                 }
 
             clauses = list(base_where)
@@ -8282,42 +8352,56 @@ def build_channels_and_vault_router(
                 title_val = text_body.splitlines()[0][:72] if text_body else f"{r['source']} · {r['kind']}"
             rid = str(r["id"])
             dc = derived_map.get(rid)
-            items.append(
-                {
-                    "id": rid,
-                    "source": str(r["source"]),
-                    "kind": str(r["kind"]),
-                    "connector": str(r["connector"] or ""),
-                    "title": title_val,
-                    "body_text": text_body,
-                    "body_truncated": bool(r["body_blob_sha256"]),
-                    "body_char_len": int(r["body_char_len"] or len(text_body)),
-                    "actor": str(r["actor"] or ""),
-                    "project": r["project"],
-                    "privacy_tier": str(r["privacy_tier"] or "local_only"),
-                    "t_start": t_start,
-                    "t_end": t_end,
-                    "url": str(content.get("url_norm") or content.get("url") or ctx.get("url") or "").strip(),
-                    "domain": str(ctx.get("domain") or "").strip(),
-                    "browser": str(ctx.get("browser") or "").strip(),
-                    "clip_type": str(content.get("clip_type") or "").strip(),
-                    "has_image": bool(content.get("has_image")),
-                    "app_name": str(ctx.get("app_name") or "").strip(),
-                    "app_bundle": str(ctx.get("app_bundle") or "").strip(),
-                    "dwell_ms": int(ctx.get("dwell_ms") or (max(0, t_end - t_start) if t_end > t_start else 0)),
-                    "duration_seconds": float(ctx.get("duration_seconds") or (max(0, t_end - t_start) / 1000.0 if t_end > t_start else 0.0)),
-                    "asr_engine": str(ctx.get("asr_engine") or "").strip(),
-                    "recording_group_id": str(ctx.get("recording_group_id") or "").strip(),
-                    "spans": content.get("spans") if isinstance(content.get("spans"), list) else [],
-                    "provider": str(ctx.get("provider") or "").strip(),
-                    "role": str(content.get("role") or ctx.get("role") or "").strip(),
-                    "tags": content.get("tags") if isinstance(content.get("tags"), list) else [],
-                    "context": ctx,
-                    "derived_count": dc["derived_count"] if dc else 0,
-                    "derived_memory_count": dc["derived_memory_count"] if dc else 0,
-                    "derived_decision_count": dc["derived_decision_count"] if dc else 0,
-                }
+            ev_prov = ev.get("provenance") if isinstance(ev, dict) and isinstance(ev.get("provenance"), dict) else {}
+            if not ev_prov.get("connector") and r["connector"]:
+                ev_prov = {**ev_prov, "connector": str(r["connector"])}
+            tv = classify_transcript_verification(
+                str(r["source"] or ""),
+                ctx,
+                ev_prov,
+                kind=str(r["kind"] or ""),
             )
+            item_out: dict[str, Any] = {
+                "id": rid,
+                "source": str(r["source"]),
+                "kind": str(r["kind"]),
+                "connector": str(r["connector"] or ""),
+                "title": title_val,
+                "body_text": text_body,
+                "body_truncated": bool(r["body_blob_sha256"]),
+                "body_char_len": int(r["body_char_len"] or len(text_body)),
+                "actor": str(r["actor"] or ""),
+                "project": r["project"],
+                "privacy_tier": str(r["privacy_tier"] or "local_only"),
+                "t_start": t_start,
+                "t_end": t_end,
+                "url": str(content.get("url_norm") or content.get("url") or ctx.get("url") or "").strip(),
+                "domain": str(ctx.get("domain") or "").strip(),
+                "browser": str(ctx.get("browser") or "").strip(),
+                "clip_type": str(content.get("clip_type") or "").strip(),
+                "has_image": bool(content.get("has_image")),
+                "app_name": str(ctx.get("app_name") or "").strip(),
+                "app_bundle": str(ctx.get("app_bundle") or "").strip(),
+                "dwell_ms": int(ctx.get("dwell_ms") or (max(0, t_end - t_start) if t_end > t_start else 0)),
+                "duration_seconds": float(ctx.get("duration_seconds") or (max(0, t_end - t_start) / 1000.0 if t_end > t_start else 0.0)),
+                "asr_engine": str(ctx.get("asr_engine") or "").strip(),
+                "recording_group_id": str(ctx.get("recording_group_id") or "").strip(),
+                "spans": content.get("spans") if isinstance(content.get("spans"), list) else [],
+                "provider": str(ctx.get("provider") or "").strip(),
+                "role": str(content.get("role") or ctx.get("role") or "").strip(),
+                "tags": content.get("tags") if isinstance(content.get("tags"), list) else [],
+                "context": ctx,
+                "derived_count": dc["derived_count"] if dc else 0,
+                "derived_memory_count": dc["derived_memory_count"] if dc else 0,
+                "derived_decision_count": dc["derived_decision_count"] if dc else 0,
+            }
+            if tv is not None:
+                item_out["transcript_status"] = tv["status"]
+                item_out["transcript_status_label"] = tv["label"]
+                item_out["verified_at_ms"] = tv["verified_at_ms"]
+                if str(ctx.get("raw_asr_transcript") or "").strip():
+                    item_out["raw_asr_transcript"] = str(ctx.get("raw_asr_transcript"))
+            items.append(item_out)
         return {
             "source": source,
             "total": int((tot_row["total"] if tot_row else 0) or 0),

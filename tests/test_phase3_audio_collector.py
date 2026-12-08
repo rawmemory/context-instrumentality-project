@@ -151,10 +151,14 @@ def test_audio_collector_library_stitching_spans_location_silence_and_idempotenc
     ev1 = by_src["rec-001"]
     assert ev1["context"]["location"]["latitude"] == 31.23
     assert ev1["context"]["recording_group_id"] == "grp-walk-1"
+    assert ev1["context"]["transcript_status"] == "machine_asr"
+    assert ev1["transcript_verification"]["status"] == "machine_asr"
     assert ev1["content"]["spans"][0]["abs_start_ms"] == t0 + 2500
 
     ev2 = by_src["rec-002"]
     assert ev2["context"]["asr_engine"] == "sensevoice-stub"
+    assert ev2["context"]["transcript_status"] == "machine_asr"
+    assert ev2["transcript_verification"]["status"] == "machine_asr"
     assert ev2["content"]["spans"][0]["abs_start_ms"] == t0 + 61_000
     # Both segments land inside the SAME Hub Episode!
     assert ev1["episode_id"] == ev2["episode_id"]
@@ -207,6 +211,7 @@ def test_audio_collector_cloudkit_inbox_m4a_sidecar(tmp_path: Path) -> None:
     ev = store.list_raw(sources=["voice"])[0]
     assert ev["provenance"]["connector"] == "record-for-agent/cloudkit-inbox"
     assert ev["context"]["audio_format"] == "m4a"
+    assert ev["context"]["transcript_status"] == "machine_asr"
     assert "CloudKit" in ev["body_text"]
 
 
@@ -416,4 +421,40 @@ def test_rec137_voice_event_title_respects_recording_timezone() -> None:
         device_id="watch-test",
     )
     assert ev_bad.content["title"].startswith("[语音 11-11 ")
+    assert ev_sh.context["transcript_status"] == "machine_asr"
+    assert ev_ny.context["transcript_status"] == "machine_asr"
+
+    ev_verified_manifest = _build_voice_event(
+        recording_id="rec-human-m",
+        manifest={
+            "startedAt": "2026-11-11T05:45:00Z",
+            "endedAt": "2026-11-11T05:46:00Z",
+            "humanVerified": True,
+        },
+        text="已人工校对的录音稿",
+        spans=[],
+        asr_engine="apple-speech-transcriber",
+        locale="zh_CN",
+        connector="record-for-agent/library",
+        locator="audio://rec-human-m",
+    )
+    assert ev_verified_manifest.context["transcript_status"] == "human_verified"
+    assert ev_verified_manifest.context["asr_engine"] == "apple-speech-transcriber"
+
+    ev_verified_tr = _build_voice_event(
+        recording_id="rec-human-tr",
+        manifest={
+            "startedAt": "2026-11-11T05:45:00Z",
+            "endedAt": "2026-11-11T05:46:00Z",
+        },
+        text="转写对象标记已人工校对",
+        spans=[],
+        asr_engine="sensevoice-small",
+        locale="zh_CN",
+        connector="record-for-agent/library",
+        locator="audio://rec-human-tr",
+        existing_tr={"humanVerified": True, "text": "转写对象标记已人工校对"},
+    )
+    assert ev_verified_tr.context["transcript_status"] == "human_verified"
+    assert ev_verified_tr.context["asr_engine"] == "sensevoice-small"
 

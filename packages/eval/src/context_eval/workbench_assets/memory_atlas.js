@@ -1290,6 +1290,9 @@ function _maNormalizeEpisodes(provData) {
         privacy_tier: String(ev.privacy_tier || "shareable"),
         shared_by_count: Number(ev.shared_by_count || 0),
         body_truncated: Boolean(ev.truncated || ev.has_blob || ev.body_truncated || (ev.body_char_len && ev.body_char_len > 240)),
+        transcript_status: String(ev.transcript_status || ""),
+        transcript_status_label: String(ev.transcript_status_label || ""),
+        asr_engine: String(ev.asr_engine || ""),
         exchange_window: exchangeWindow,
       };
     });
@@ -1307,6 +1310,18 @@ function _maNormalizeEpisodes(provData) {
       events,
     };
   });
+}
+
+function _maVoiceVerificationChip(item) {
+  if (!item || String(item.source || "") !== "voice") return "";
+  const statusRaw = String(item.transcript_status || "").trim().toLowerCase();
+  const eng = String(item.asr_engine || "").trim();
+  const isVerified = statusRaw === "human_verified";
+  if (isVerified) {
+    return `<span class="chip ok" data-ma-voice-status="human_verified" style="height:18px;padding:0 6px;font-size:10.5px;">✓ 已人工校对</span>`;
+  }
+  const tip = eng ? `机器语音转写（${eng}），可能存在同音误识` : "未经人工校对的机器语音转写";
+  return `<span class="chip amber" data-ma-voice-status="machine_asr" style="height:18px;padding:0 6px;font-size:10.5px;" title="${esc(tip)}">ASR 机器转写</span>`;
 }
 
 function _maNormalizeSharedArtifacts(provData) {
@@ -1598,6 +1613,7 @@ function _maRenderEvidenceDisclosure(cur, prov) {
                           <div class="ma-ev-foot">
                             <div class="ma-ev-meta">
                               ${evMeta ? `<span class="ma-ev-time">${esc(evMeta)}</span>` : ""}
+                              ${_maVoiceVerificationChip(ev)}
                               ${ev.privacy_tier === "local_only" ? `<span class="ma-ev-priv-amber">仅本机</span>` : (ev.privacy_tier === "redacted" ? `<span class="ma-ev-time">脱敏指针</span>` : "")}
                             </div>
                             <div class="ma-ev-acts">
@@ -1879,8 +1895,11 @@ function _maRenderReverseRawDrawer(rawId) {
 
       <div class="mv2-sheet-hero">
         <h2 class="ma-sheet-title mv2-sheet-title">${esc((target && target.title) || rawId)}</h2>
-        <div class="mv2-sheet-meta">
-          ${[rawSrc ? rawSrcLabel : "", target && target.t_start ? fmtTimeShort(target.t_start) : "", parentEp ? `所属情景：${parentEp.title || parentEp.episode_id || parentEp.id || ""}` : ""].filter(Boolean).map(esc).join(" · ")}
+        <div class="mv2-sheet-meta" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          ${rawSrc ? `<span>${esc(rawSrcLabel)}</span>` : ""}
+          ${target && rawSrc === "voice" ? _maVoiceVerificationChip(target) : ""}
+          ${target && target.t_start ? `<span>·</span><span>${esc(fmtTimeShort(target.t_start))}</span>` : ""}
+          ${parentEp ? `<span>·</span><span>${esc(`所属情景：${parentEp.title || parentEp.episode_id || parentEp.id || ""}`)}</span>` : ""}
         </div>
       </div>
 

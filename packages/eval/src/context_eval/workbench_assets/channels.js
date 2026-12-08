@@ -596,6 +596,32 @@ function _bindChannelsEvents(host) {
       setAIPrivacyFilter(btn.dataset.privacy || "all");
     } else if (act === "pick-voice-upload") {
       document.getElementById("voiceQuickUploadInput")?.click();
+    } else if (act === "verify-voice-quick") {
+      verifyVoiceTranscript(btn.dataset.eventId || "", { verified: true });
+    } else if (act === "unverify-voice") {
+      verifyVoiceTranscript(btn.dataset.eventId || "", { verified: false });
+    } else if (act === "toggle-voice-edit") {
+      const evId = btn.dataset.eventId || "";
+      if (STATE.voiceEditingId === evId) {
+        STATE.voiceEditingId = null;
+        STATE.voiceEditDraft = "";
+      } else {
+        const items = ((STATE.rawStreamData || {}).items || []);
+        const found = items.find(x => x.id === evId);
+        const fullCache = STATE.rawFullTextCache || {};
+        STATE.voiceEditingId = evId;
+        STATE.voiceEditDraft = fullCache[evId] !== undefined ? String(fullCache[evId]) : String((found && found.body_text) || "");
+      }
+      renderChannels();
+    } else if (act === "cancel-voice-edit") {
+      STATE.voiceEditingId = null;
+      STATE.voiceEditDraft = "";
+      renderChannels();
+    } else if (act === "save-voice-verify") {
+      const evId = btn.dataset.eventId || "";
+      const ta = document.getElementById("voiceVerifyTextarea");
+      const draftVal = ta ? ta.value : (STATE.voiceEditDraft || "");
+      verifyVoiceTranscript(evId, { verified: true, verifiedText: draftVal });
     } else if (act === "open-native-settings") {
       openNativeSystemSettings(btn.dataset.pane || "accessibility");
     }
@@ -607,6 +633,8 @@ function _bindChannelsEvents(host) {
       setRawStreamQuery(t.dataset.source || STATE.selectedChannel || "", t.value || "");
     } else if (t.id === "aiChatSearchInput") {
       setAIQuery(t.value || "");
+    } else if (t.id === "voiceVerifyTextarea") {
+      STATE.voiceEditDraft = t.value || "";
     }
   });
   host.addEventListener("change", (ev) => {
@@ -1805,6 +1833,56 @@ async function triggerRawPluginSync(pluginId, actionId, actionLabel, source) {
   await loadSourceRawStream(source);
 }
 
+function _voiceVerificationMeta(item) {
+  const ctx = (item && item.context) || {};
+  const statusRaw = String((item && item.transcript_status) || ctx.transcript_status || ctx.verification_status || "").trim().toLowerCase();
+  const engLow = String((item && item.asr_engine) || ctx.asr_engine || "").trim().toLowerCase();
+  const conn = String((item && item.connector) || "").trim();
+  const isVerified = statusRaw
+    ? statusRaw === "human_verified"
+    : (
+        engLow === "manual_import"
+        || engLow === "human"
+        || engLow === "human_verified"
+        || conn === "record-for-agent/manual-import"
+        || ctx.human_verified === true
+      );
+  return isVerified
+    ? { status: "human_verified", isVerified: true, chipCls: "ok", pillText: "✓ 已人工校对" }
+    : { status: "machine_asr", isVerified: false, chipCls: "amber", pillText: "机器转写 · ASR" };
+}
+
+async function verifyVoiceTranscript(eventId, { verified = true, verifiedText = undefined } = {}) {
+  if (!eventId) return;
+  const payload = { verified: Boolean(verified) };
+  if (verifiedText !== undefined) {
+    const trimmed = String(verifiedText || "").trim();
+    if (!trimmed) {
+      showToast("校对内容不能为空");
+      return;
+    }
+    payload.verified_text = trimmed;
+  }
+  try {
+    const r = await fetch(`/api/channels/voice/${encodeURIComponent(eventId)}/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || "校对更新失败");
+    STATE.voiceEditingId = null;
+    STATE.voiceEditDraft = "";
+    if (STATE.rawFullTextCache && STATE.rawFullTextCache[eventId] !== undefined) {
+      delete STATE.rawFullTextCache[eventId];
+    }
+    showToast(payload.verified ? "已标记为人工校对原文" : "已标回机器转写 (ASR)");
+    await loadSourceRawStream("voice");
+  } catch (err) {
+    showToast("更新转写状态失败：" + String(err.message || err));
+  }
+}
+
 async function toggleRawEventPrivacy(eventId, nextTier, source) {
   const r = await fetch("/api/channels/source/event/privacy", {
     method: "POST",
@@ -2814,10 +2892,14 @@ function _buildStructuredContextCards(cur) {
       if (low.includes("apple-speech")) return "Apple Speech";
       if (low.includes("sensevoice")) return "SenseVoice";
       if (low.includes("whisper")) return "Whisper";
+      if (low === "manual_import") return "手工导入";
       return s;
     };
+    const vm = _voiceVerificationMeta(cur);
+    pairs.push(["校对状态", vm.pillText]);
     if (cur.duration_seconds) pairs.push(["时长", _fmtDurationSec(cur.duration_seconds)]);
     if (cur.asr_engine) pairs.push(["转写引擎", _asrLabel(cur.asr_engine), String(cur.asr_engine)]);
+    if (cur.verified_at_ms) pairs.push(["校对时间", fmtTimeShort(cur.verified_at_ms)]);
     const fileParts = [];
     if (ctx.audio_format) fileParts.push(String(ctx.audio_format).toUpperCase());
     if (ctx.audio_bytes) fileParts.push(`${(Number(ctx.audio_bytes) / 1024 / 1024).toFixed(2)} MB`);
@@ -2887,6 +2969,12 @@ function renderRawStreamPluginWorkspace(ch) {
     const voiceSpans = cur.source === "voice" && Array.isArray(cur.spans) ? cur.spans : [];
     const showAllSpans = Boolean((STATE.voiceShowAllSpans || {})[cur.id]);
     const visibleSpans = showAllSpans ? voiceSpans : voiceSpans.slice(0, 80);
+    const voiceMeta = cur.source === "voice" ? _voiceVerificationMeta(cur) : null;
+    const isEditingVoice = Boolean(cur.source === "voice" && STATE.voiceEditingId === cur.id);
+    const voiceDraftVal = (STATE.voiceEditDraft !== undefined && STATE.voiceEditDraft !== null)
+      ? String(STATE.voiceEditDraft)
+      : String(displayBody || "");
+    const rawAsrBackup = cur.source === "voice" ? String(cur.raw_asr_transcript || ((cur.context || {}).raw_asr_transcript) || "").trim() : "";
     const kvHtml = _buildStructuredContextCards(cur);
     const safeUrl = safeExternalUrl(cur.url);
 
@@ -2906,6 +2994,7 @@ function renderRawStreamPluginWorkspace(ch) {
         <div style="min-width:0;">
           <div style="font-size:15px;font-weight:650;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
             <span class="kind-pill sky">${esc(kindTag)}</span>
+            ${voiceMeta ? `<span class="chip ${voiceMeta.chipCls}" data-voice-status="${esc(voiceMeta.status)}">${esc(voiceMeta.pillText)}</span>` : ""}
             <span style="word-break:break-word;">${esc(cur.title)}</span>
           </div>
           <div style="font-size:11.5px;color:var(--muted);margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -2916,6 +3005,9 @@ function renderRawStreamPluginWorkspace(ch) {
         </div>
         <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:none;">
           ${_renderDerivedMemoryBadge(cur)}
+          ${voiceMeta ? (voiceMeta.isVerified
+            ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="toggle-voice-edit" data-event-id="${esc(cur.id)}">${isEditingVoice ? "收起编辑" : "编辑校对稿"}</button><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="unverify-voice" data-event-id="${esc(cur.id)}">标回机器转写</button>`
+            : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="verify-voice-quick" data-event-id="${esc(cur.id)}">✓ 标记已校对</button><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="toggle-voice-edit" data-event-id="${esc(cur.id)}">${isEditingVoice ? "收起编辑" : "校对原文"}</button>`) : ""}
           <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="promote-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">✦ 沉淀为记忆</button>
           ${(cur.source === "clipboard" || cur.source === "voice" || cur.source === "notes.obsidian") ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="copy-raw-body" data-event-id="${esc(cur.id)}">复制原文</button>` : ""}
           ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="md-btn md-btn--outlined md-btn--compact" style="text-decoration:none;">${cur.source === "dev.github" ? "在 GitHub 打开 ↗" : "打开链接 ↗"}</a>` : ""}
@@ -2942,7 +3034,26 @@ function renderRawStreamPluginWorkspace(ch) {
               <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="load-full-text" data-event-id="${esc(cur.id)}">${fullLoading[cur.id] ? "加载中…" : "加载完整原文"}</button>
             </div>
           ` : ""}
+          ${isEditingVoice ? `
+            <section class="md-surface-card ch-card" data-voice-edit-panel="1">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                <strong style="font-size:13px;">校对语音转写原文</strong>
+                <span style="font-size:11.5px;color:var(--muted);">保存后自动保留原始 ASR 备份，并同步更新全文召回索引</span>
+              </div>
+              <textarea id="voiceVerifyTextarea" data-event-id="${esc(cur.id)}" rows="6" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid var(--md-sys-color-outline);background:var(--bg);color:var(--fg);font-size:13px;line-height:1.6;resize:vertical;">${esc(voiceDraftVal)}</textarea>
+              <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:10px;">
+                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="cancel-voice-edit">取消</button>
+                <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="save-voice-verify" data-event-id="${esc(cur.id)}">保存并标记已校对</button>
+              </div>
+            </section>
+          ` : ""}
           ${bodySurfaceHtml}
+          ${rawAsrBackup ? `
+            <details class="md-surface-card ch-card" style="padding:10px 14px;">
+              <summary style="cursor:pointer;font-size:12px;color:var(--muted);font-weight:560;">查看原始机器转写 (ASR) 备份</summary>
+              <div style="margin-top:8px;font-size:12.5px;color:var(--fg-2);white-space:pre-wrap;line-height:1.6;">${esc(rawAsrBackup)}</div>
+            </details>
+          ` : ""}
           ${voiceSpans.length > 1 ? `
             <div class="ma-z0-sec-head">
               <span class="ma-sec-title">逐句时间轴（${showAllSpans ? `全部 ${voiceSpans.length}` : `显示前 ${visibleSpans.length} / 共 ${voiceSpans.length}`} 句）</span>
@@ -3018,11 +3129,13 @@ function renderRawStreamPluginWorkspace(ch) {
               leftSub += ` · ${it.actor}`;
             }
 
+            const rowVoiceMeta = it.source === "voice" ? _voiceVerificationMeta(it) : null;
             return `
               <div class="mid-item ${on ? "on" : ""}" role="button" tabindex="0" style="flex-direction:column;align-items:flex-start;gap:4px;" data-action="select-raw-item" data-event-id="${esc(it.id)}">
                 <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
                   <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.title)}</span>
                   <div style="display:flex;align-items:center;gap:5px;flex:none;">
+                    ${rowVoiceMeta ? `<span class="chip ${rowVoiceMeta.chipCls}" data-voice-status="${esc(rowVoiceMeta.status)}" style="height:18px;padding:0 6px;font-size:10px;">${esc(rowVoiceMeta.pillText)}</span>` : ""}
                     ${_renderDerivedMemoryBadge(it, { compact: true })}
                     ${it.source === "clipboard" ? `<button type="button" class="mid-copy-btn" data-action="copy-raw-body" data-event-id="${esc(it.id)}">复制</button>` : ""}
                     <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
@@ -3042,6 +3155,15 @@ function renderRawStreamPluginWorkspace(ch) {
   const voiceDurTotal = ch.source === "voice" && data.stats && data.stats.total_duration_seconds
     ? fmtDurationHuman(Number(data.stats.total_duration_seconds) * 1000)
     : "";
+  const voiceSummaryLine = ch.source === "voice" && (data.total || 0) > 0
+    ? [
+        `共 ${fmtNum(data.total || 0)} 段录音`,
+        voiceDurTotal ? `累计时长 ${voiceDurTotal}` : "",
+        data.stats && (data.stats.verified_count !== undefined || data.stats.asr_count !== undefined)
+          ? `已校对 ${fmtNum(data.stats.verified_count || 0)} · 机器转写 ${fmtNum(data.stats.asr_count || 0)}`
+          : "",
+      ].filter(Boolean).join(" · ")
+    : "";
 
   return `
     <div class="split-pane">
@@ -3059,7 +3181,7 @@ function renderRawStreamPluginWorkspace(ch) {
               ${syncBtnHtml}
             </div>
           </div>
-          ${voiceDurTotal ? `<div style="font-size:11px;color:var(--muted);">共 ${fmtNum(data.total || 0)} 段录音 · 累计时长 ${esc(voiceDurTotal)}</div>` : ""}
+          ${voiceSummaryLine ? `<div style="font-size:11px;color:var(--muted);">${esc(voiceSummaryLine)}</div>` : ""}
           <input id="rawStreamSearchInput" data-source="${esc(ch.source)}" type="text" style="width:100%;height:30px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索标题、正文、项目或来源…" />
           <div class="md-seg" role="tablist" aria-label="隐私边界" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
             <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "all" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="all">全部 ${fmtCompact(data.total || 0)}</button>

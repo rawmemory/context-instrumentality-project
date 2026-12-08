@@ -41,10 +41,42 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query
 
-from context_hub.models import now_ms
+from context_hub.models import classify_transcript_verification, now_ms
 from context_hub.privacy import redact_sensitive_text
 from context_hub.store import HubStore
 from context_hub.tokenizer import index_tokens
+
+_VOICE_VERIFY_COLS_SQL = (
+    "json_extract(r.event_json, '$.context.asr_engine') AS asr_engine, "
+    "json_extract(r.event_json, '$.context.transcript_status') AS transcript_status_raw, "
+    "json_extract(r.event_json, '$.context.verification_status') AS verification_status_raw, "
+    "json_extract(r.event_json, '$.context.human_verified') AS human_verified_raw, "
+    "json_extract(r.event_json, '$.context.verified_at_ms') AS verified_at_ms, "
+    "CASE WHEN COALESCE(TRIM(json_extract(r.event_json, '$.context.raw_asr_transcript')), '') != '' THEN 1 ELSE 0 END AS has_raw_asr_backup"
+)
+
+
+def _classify_row_transcript(row: sqlite3.Row) -> dict[str, Any] | None:
+    keys = set(row.keys())
+    src = str(row["source"] or "") if "source" in keys else ""
+    kind = str(row["kind"] or "") if "kind" in keys else ""
+    if src != "voice" and kind != "transcript_segment":
+        return None
+    ctx: dict[str, Any] = {}
+    if "asr_engine" in keys and row["asr_engine"] is not None:
+        ctx["asr_engine"] = row["asr_engine"]
+    if "transcript_status_raw" in keys and row["transcript_status_raw"] is not None:
+        ctx["transcript_status"] = row["transcript_status_raw"]
+    if "verification_status_raw" in keys and row["verification_status_raw"] is not None:
+        ctx["verification_status"] = row["verification_status_raw"]
+    if "human_verified_raw" in keys and row["human_verified_raw"] in (1, True, "true", "True"):
+        ctx["human_verified"] = True
+    if "verified_at_ms" in keys and row["verified_at_ms"] is not None:
+        ctx["verified_at_ms"] = row["verified_at_ms"]
+    if "has_raw_asr_backup" in keys and row["has_raw_asr_backup"]:
+        ctx["raw_asr_transcript"] = "1"
+    prov = {"connector": str(row["connector"] or "")} if "connector" in keys else None
+    return classify_transcript_verification(src, ctx, prov, kind=kind)
 
 _BATCH_CHUNK = 400
 _DORMANT_THRESHOLD_DAYS = 30
@@ -1131,9 +1163,10 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 m_ev_rows = _batched_fetch(
                     conn,
                     f"""SELECT me.memory_id AS owner_id,
-                               r.id AS raw_id, r.source, r.connector, r.t_start,
+                               r.id AS raw_id, r.source, r.connector, r.kind, r.t_start,
                                r.privacy_tier, r.episode_id, r.title,
-                               substr(r.body_text, 1, 180) AS snippet
+                               substr(r.body_text, 1, 180) AS snippet,
+                               {_VOICE_VERIFY_COLS_SQL}
                         FROM memory_evidence me
                         JOIN raw_events r ON r.id = me.raw_id
                         WHERE me.memory_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}
@@ -1143,9 +1176,10 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 d_ev_rows = _batched_fetch(
                     conn,
                     f"""SELECT de.decision_id AS owner_id,
-                               r.id AS raw_id, r.source, r.connector, r.t_start,
+                               r.id AS raw_id, r.source, r.connector, r.kind, r.t_start,
                                r.privacy_tier, r.episode_id, r.title,
-                               substr(r.body_text, 1, 180) AS snippet
+                               substr(r.body_text, 1, 180) AS snippet,
+                               {_VOICE_VERIFY_COLS_SQL}
                         FROM decision_evidence de
                         JOIN raw_events r ON r.id = de.raw_id
                         WHERE de.decision_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}
@@ -1568,7 +1602,8 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 redact_preview=redact_preview,
             )
             eps = raw_to_episodes.get(rid, [])
-            evidence_index[rid] = {
+            tv = _classify_row_transcript(r)
+            ev_entry: dict[str, Any] = {
                 "raw_id": rid,
                 "source": src,
                 "source_label": _label_for_source(src),
@@ -1580,6 +1615,11 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 "snippet": r_snip,
                 "redacted": ch_t or ch_s,
             }
+            if tv is not None:
+                ev_entry["transcript_status"] = tv["status"]
+                ev_entry["transcript_status_label"] = tv["label"]
+                ev_entry["asr_engine"] = tv["asr_engine"]
+            evidence_index[rid] = ev_entry
 
         episodes_index: dict[str, dict[str, Any]] = {}
         for ep_id in sorted(uniq_ep):
@@ -1954,7 +1994,8 @@ def _provenance_for_artifact(
                    json_extract(r.event_json, '$.context.session_name') AS session_name,
                    json_extract(r.event_json, '$.context.provider') AS provider,
                    json_extract(r.event_json, '$.context.role') AS turn_role,
-                   json_extract(r.event_json, '$.content.url') AS url
+                   json_extract(r.event_json, '$.content.url') AS url,
+                   {_VOICE_VERIFY_COLS_SQL}
             FROM {ev_table} ev
             JOIN raw_events r ON r.id = ev.raw_id
             WHERE ev.{owner_col} = ? AND r.deleted = 0 {priv_sql}
@@ -2212,38 +2253,44 @@ def _provenance_for_artifact(
             redact_preview=redact_preview,
         )
 
-        grouped_events[public_ep_id].append(
-            {
-                "raw_id": rid,
-                "id": rid,
-                "source": src,
-                "source_label": _label_for_source(src),
-                "connector": str(r["connector"] or ""),
-                "kind": str(r["kind"] or ""),
-                "actor": str(r["actor"] or "unknown"),
-                "turn_role": str(r["turn_role"] or ""),
-                "project": _norm_project(r["project"]),
-                "episode_id": public_ep_id,
-                "session_id": str(r["session_id"]) if r["session_id"] else None,
-                "session_name": sess_name,
-                "provider": str(r["provider"]) if r["provider"] else None,
-                "t_start": int(r["t_start"] or 0),
-                "t_end": int(r["t_end"] or r["t_start"] or 0),
-                "privacy_tier": priv_tier,
-                "privacy_label": _PRIVACY_LABELS.get(priv_tier, priv_tier),
-                "title": title,
-                "snippet": snip,
-                "body_preview": body_prev,
-                "body_char_len": body_char_len,
-                "has_blob": has_blob,
-                "truncated": has_blob or body_char_len > len(body_prev_raw),
-                "locator": locator,
-                "url": url_val,
-                "shared_by_count": len(visible_other_owners),
-                "exchange_window": ex_win,
-                "redacted": ch_b or ch_s or ch_t or ch_sn or ch_loc or ch_url,
-            }
-        )
+        tv = _classify_row_transcript(r)
+        ev_payload: dict[str, Any] = {
+            "raw_id": rid,
+            "id": rid,
+            "source": src,
+            "source_label": _label_for_source(src),
+            "connector": str(r["connector"] or ""),
+            "kind": str(r["kind"] or ""),
+            "actor": str(r["actor"] or "unknown"),
+            "turn_role": str(r["turn_role"] or ""),
+            "project": _norm_project(r["project"]),
+            "episode_id": public_ep_id,
+            "session_id": str(r["session_id"]) if r["session_id"] else None,
+            "session_name": sess_name,
+            "provider": str(r["provider"]) if r["provider"] else None,
+            "t_start": int(r["t_start"] or 0),
+            "t_end": int(r["t_end"] or r["t_start"] or 0),
+            "privacy_tier": priv_tier,
+            "privacy_label": _PRIVACY_LABELS.get(priv_tier, priv_tier),
+            "title": title,
+            "snippet": snip,
+            "body_preview": body_prev,
+            "body_char_len": body_char_len,
+            "has_blob": has_blob,
+            "truncated": has_blob or body_char_len > len(body_prev_raw),
+            "locator": locator,
+            "url": url_val,
+            "shared_by_count": len(visible_other_owners),
+            "exchange_window": ex_win,
+            "redacted": ch_b or ch_s or ch_t or ch_sn or ch_loc or ch_url,
+        }
+        if tv is not None:
+            ev_payload["transcript_status"] = tv["status"]
+            ev_payload["transcript_status_label"] = tv["label"]
+            ev_payload["asr_engine"] = tv["asr_engine"]
+            ev_payload["verified_at_ms"] = tv["verified_at_ms"]
+            ev_payload["has_raw_asr_backup"] = tv["has_raw_asr_backup"]
+        grouped_events[public_ep_id].append(ev_payload)
 
     evidence_groups: list[dict[str, Any]] = []
     for ep_id, events in grouped_events.items():
@@ -2358,19 +2405,20 @@ def _provenance_for_raw(
     now: int,
 ) -> dict[str, Any]:
     raw_row = conn.execute(
-        """SELECT id, source, connector, kind, t_start, t_end, actor, project,
-                  episode_id, privacy_tier, title,
-                  substr(body_text, 1, 1200) AS body_preview,
-                  body_char_len,
-                  CASE WHEN body_blob_sha256 IS NOT NULL AND body_blob_sha256 != '' THEN 1 ELSE 0 END AS has_blob,
-                  locator,
-                  json_extract(event_json, '$.context.session_id') AS session_id,
-                  json_extract(event_json, '$.context.session_name') AS session_name,
-                  json_extract(event_json, '$.context.provider') AS provider,
-                  json_extract(event_json, '$.context.role') AS turn_role,
-                  json_extract(event_json, '$.content.url') AS url
-           FROM raw_events
-           WHERE id = ? AND deleted = 0""",
+        f"""SELECT r.id, r.source, r.connector, r.kind, r.t_start, r.t_end, r.actor, r.project,
+                   r.episode_id, r.privacy_tier, r.title,
+                   substr(r.body_text, 1, 1200) AS body_preview,
+                   r.body_char_len,
+                   CASE WHEN r.body_blob_sha256 IS NOT NULL AND r.body_blob_sha256 != '' THEN 1 ELSE 0 END AS has_blob,
+                   r.locator,
+                   json_extract(r.event_json, '$.context.session_id') AS session_id,
+                   json_extract(r.event_json, '$.context.session_name') AS session_name,
+                   json_extract(r.event_json, '$.context.provider') AS provider,
+                   json_extract(r.event_json, '$.context.role') AS turn_role,
+                   json_extract(r.event_json, '$.content.url') AS url,
+                   {_VOICE_VERIFY_COLS_SQL}
+            FROM raw_events r
+            WHERE r.id = ? AND r.deleted = 0""",
         (target_id,),
     ).fetchone()
     if raw_row is None:
@@ -2587,7 +2635,8 @@ def _provenance_for_raw(
     priv_tier = str(raw_row["privacy_tier"] or "local_only")
     public_ep_id = ep_id if (not enforce_agent_privacy or episode_out is not None) else None
 
-    target_raw = {
+    tv_raw = _classify_row_transcript(raw_row)
+    target_raw: dict[str, Any] = {
         "raw_id": target_id,
         "id": target_id,
         "artifact_type": "raw",
@@ -2616,6 +2665,12 @@ def _provenance_for_raw(
         "url": url_val,
         "redacted": ch_b or ch_s or ch_t or ch_sn or ch_loc or ch_url,
     }
+    if tv_raw is not None:
+        target_raw["transcript_status"] = tv_raw["status"]
+        target_raw["transcript_status_label"] = tv_raw["label"]
+        target_raw["asr_engine"] = tv_raw["asr_engine"]
+        target_raw["verified_at_ms"] = tv_raw["verified_at_ms"]
+        target_raw["has_raw_asr_backup"] = tv_raw["has_raw_asr_backup"]
 
     return {
         "target_kind": "raw",
@@ -2646,7 +2701,8 @@ _RAW_GRAPH_COLS_SQL = (
     "json_extract(r.event_json, '$.context.session_id') AS session_id, "
     "json_extract(r.event_json, '$.context.session_name') AS session_name, "
     "json_extract(r.event_json, '$.context.role') AS turn_role, "
-    "json_extract(r.event_json, '$.content.url') AS url"
+    "json_extract(r.event_json, '$.content.url') AS url, "
+    + _VOICE_VERIFY_COLS_SQL
 )
 
 
@@ -2745,6 +2801,30 @@ def _graph_node_raw(
     )
     priv_tier = str(row["privacy_tier"] or "local_only")
     label = title or snippet[:48] or src_label
+    tv = _classify_row_transcript(row)
+    meta: dict[str, Any] = {
+        "raw_id": rid,
+        "source": src,
+        "source_label": src_label,
+        "connector": str(row["connector"] or "") if "connector" in r_keys else "",
+        "actor": actor,
+        "turn_role": str(row["turn_role"] or "") if "turn_role" in r_keys else "",
+        "episode_id": public_ep_id,
+        "session_id": str(row["session_id"]) if "session_id" in r_keys and row["session_id"] else None,
+        "session_name": sess_name,
+        "locator": locator,
+        "url": url_val,
+        "snippet": snippet,
+        "t_start": int(row["t_start"] or 0),
+        "has_blob": bool(row["has_blob"]) if "has_blob" in r_keys else False,
+        "derived_count": 0,
+        "is_shared_hub": False,
+        "redacted": ch_t or ch_s or ch_sn or ch_loc or ch_url,
+    }
+    if tv is not None:
+        meta["transcript_status"] = tv["status"]
+        meta["transcript_status_label"] = tv["label"]
+        meta["asr_engine"] = tv["asr_engine"]
     return {
         "id": rid,
         "node_kind": "raw",
@@ -2757,25 +2837,7 @@ def _graph_node_raw(
         "status": "active",
         "degree": 0,
         "is_focus": is_focus,
-        "meta": {
-            "raw_id": rid,
-            "source": src,
-            "source_label": src_label,
-            "connector": str(row["connector"] or "") if "connector" in r_keys else "",
-            "actor": actor,
-            "turn_role": str(row["turn_role"] or "") if "turn_role" in r_keys else "",
-            "episode_id": public_ep_id,
-            "session_id": str(row["session_id"]) if "session_id" in r_keys and row["session_id"] else None,
-            "session_name": sess_name,
-            "locator": locator,
-            "url": url_val,
-            "snippet": snippet,
-            "t_start": int(row["t_start"] or 0),
-            "has_blob": bool(row["has_blob"]) if "has_blob" in r_keys else False,
-            "derived_count": 0,
-            "is_shared_hub": False,
-            "redacted": ch_t or ch_s or ch_sn or ch_loc or ch_url,
-        },
+        "meta": meta,
     }
 
 
