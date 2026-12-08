@@ -566,7 +566,7 @@ async function saveKnowledgeSettingsForm() {
   }
 }
 
-function _knRenderInspectorHtml(card) {
+function _knRenderOverlayDrawerHtml(card) {
   if (!card) return "";
 
   if (KN_STATE.inspectorMode === "evidence" && KN_STATE.selectedItemId) {
@@ -575,7 +575,7 @@ function _knRenderInspectorHtml(card) {
     const ev = KN_STATE.evidenceCache[evKey] || null;
     const records = (ev && Array.isArray(ev.records)) ? ev.records : [];
     return `
-      <section class="kn-inspector" aria-label="原始 Context 溯源">
+      <section class="kn-inspector is-drawer" aria-label="原始 Context 溯源">
         <div class="kn-insp-head">
           <div class="kn-insp-title-row">
             <span class="kn-pill-tag">${esc((item && item.source_label) || "原始溯源")}</span>
@@ -586,7 +586,7 @@ function _knRenderInspectorHtml(card) {
         <div class="kn-insp-body">
           ${item && item.detail ? `
             <div class="kn-ev-card is-detail">
-              <div class="kn-ev-meta">原理解释与佐证</div>
+              <div class="kn-ev-meta">补充细节与出处</div>
               <div class="kn-ev-text">${esc(item.detail)}</div>
             </div>
           ` : ""}
@@ -612,7 +612,7 @@ function _knRenderInspectorHtml(card) {
       const olderDate = lk.is_peer_older ? lk.peer_date : card.date;
       const newerDate = lk.is_peer_older ? card.date : lk.peer_date;
       return `
-        <section class="kn-inspector" aria-label="跨上下文观点演进对比">
+        <section class="kn-inspector is-drawer" aria-label="跨上下文观点演进对比">
           <div class="kn-insp-head">
             <div class="kn-insp-title-row">
               <span class="kn-pill-tag ${lk.strength === "strong" ? "is-accent" : ""}">${lk.strength === "strong" ? "强关联" : "弱关联"} · ${esc(lk.relation_label)}</span>
@@ -624,17 +624,19 @@ function _knRenderInspectorHtml(card) {
               <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="close-inspector">收起</button>
             </div>
           </div>
-          <div class="kn-evo-grid">
-            <div class="kn-evo-col">
-              <div class="kn-evo-lbl">当时观点（${esc(olderDate || "")}）</div>
-              <div class="kn-evo-txt">${esc(lk.before_summary || lk.peer_conclusion || "—")}</div>
+          <div class="kn-insp-body">
+            <div class="kn-evo-grid">
+              <div class="kn-evo-col">
+                <div class="kn-evo-lbl">当时观点（${esc(olderDate || "")}）</div>
+                <div class="kn-evo-txt">${esc(lk.before_summary || lk.peer_conclusion || "—")}</div>
+              </div>
+              <div class="kn-evo-col is-new">
+                <div class="kn-evo-lbl">演进后结论（${esc(newerDate || "")}）</div>
+                <div class="kn-evo-txt">${esc(lk.after_summary || card.conclusion || "—")}</div>
+              </div>
             </div>
-            <div class="kn-evo-col is-new">
-              <div class="kn-evo-lbl">演进后结论（${esc(newerDate || "")}）</div>
-              <div class="kn-evo-txt">${esc(lk.after_summary || card.conclusion || "—")}</div>
-            </div>
+            ${lk.explanation ? `<div class="kn-insp-foot">关联依据：${esc(lk.explanation)}</div>` : ""}
           </div>
-          ${lk.explanation ? `<div class="kn-insp-foot">关联依据：${esc(lk.explanation)}</div>` : ""}
         </section>
       `;
     }
@@ -642,7 +644,7 @@ function _knRenderInspectorHtml(card) {
 
   if (KN_STATE.inspectorMode === "markdown") {
     return `
-      <section class="kn-inspector" aria-label="本地独立 Markdown 档案">
+      <section class="kn-inspector is-drawer" aria-label="本地独立 Markdown 档案">
         <div class="kn-insp-head">
           <div class="kn-insp-title-row">
             <span class="kn-pill-tag">独立本地档案</span>
@@ -654,11 +656,18 @@ function _knRenderInspectorHtml(card) {
             <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="close-inspector">收起</button>
           </div>
         </div>
-        <pre class="kn-md-pre">${esc(card.markdown_preview || "点击「收纳并生成纯净重点图」后，将自动落盘一份干净的独立 Markdown 文件，并支持 Git 自动留历史版本。")}</pre>
+        <div class="kn-insp-body">
+          <pre class="kn-md-pre">${esc(card.markdown_preview || "点击「收纳并生成纯净重点图」后，将自动落盘一份干净的独立 Markdown 文件，并支持 Git 自动留历史版本。")}</pre>
+        </div>
       </section>
     `;
   }
 
+  return "";
+}
+
+function _knRenderQuietFooterHtml(card) {
+  if (!card) return "";
   const strongLinks = (card.links || []).filter((l) => l.strength === "strong");
   const weakLinks = (card.links || []).filter((l) => l.strength === "weak");
   if (!strongLinks.length && !weakLinks.length) {
@@ -666,8 +675,8 @@ function _knRenderInspectorHtml(card) {
       <section class="kn-inspector is-quiet">
         <div class="kn-insp-quiet-txt">
           ${card.status === "draft"
-            ? "提示：直接在上方图节点上点一下即可勾选/去噪（键盘 ↑/↓ 移动、Space 切换、⌘Enter 一键收纳）；点节点查看原话出处。"
-            : "已收纳纯净图卡。点击图中任意节点可回看原话出处，或点右上角直接导出高清 PNG / SVG。"}
+            ? "提示：点左侧勾选框切换保留/去噪，点节点正文查看原话出处（键盘 ↑/↓ 移动、Space 切换、⌘Enter 一键收纳）。"
+            : "已收纳纯净图卡。点击图中任意节点可浮层查看原话出处，或点右上角导出高清 PNG / SVG。"}
         </div>
       </section>
     `;
@@ -883,6 +892,12 @@ function renderKnowledge() {
                   <input id="knCfgGit" type="checkbox" ${cfg.git_auto_commit ? "checked" : ""} />
                   <span>收纳后自动 Git commit 独立档案</span>
                 </label>
+                ${st.skill && st.skill.source_path ? `
+                  <button type="button" class="kn-skill-row" data-kn-action="copy-skill-path" data-skill-path="${esc(st.skill.source_path)}" title="点击复制本地 SKILL.md 路径，可直接编辑自定义提炼口味">
+                    <span>提炼规范：<code>raw-memory-knowledge/SKILL.md</code></span>
+                    <span class="kn-skill-copy">复制路径</span>
+                  </button>
+                ` : ""}
                 <div class="kn-pop-acts">
                   <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="scan-now" ${KN_STATE.busyAction ? "disabled" : ""}>立即扫描静默</button>
                   <button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="save-settings">保存</button>
@@ -931,7 +946,7 @@ function renderKnowledge() {
                       </div>
                       <div class="kn-rail-conc">${esc(it.conclusion)}</div>
                       <div class="kn-rail-meta">
-                        <span>${esc((it.source_labels || []).slice(0, 2).join(" · ") || "上下文")}${it.project ? ` · ${esc(it.project)}` : ""}</span>
+                        <span>${it.card_type_label ? `${esc(it.card_type_label)} · ` : ""}${esc((it.source_labels || []).slice(0, 2).join(" · ") || "上下文")}${it.project ? ` · ${esc(it.project)}` : ""}</span>
                         <span class="tnum">${it.strong_count > 0 ? `强 ${it.strong_count} · ` : ""}${esc(it.date || "")}</span>
                       </div>
                     </button>
@@ -991,6 +1006,7 @@ function renderKnowledge() {
             <div class="kn-stage-title-row">
               <h2 class="kn-stage-title" title="${esc(card.title)}">${esc(card.title)}</h2>
               <span class="kn-pill-tag ${isDraft ? "is-warn" : "is-ok"}">${isDraft ? "待勾选收口" : "已收纳"}</span>
+              ${card.card_type_label ? `<span class="kn-pill-tag is-accent">${esc(card.card_type_label)}</span>` : ""}
               ${card.project ? `<span class="kn-pill-tag">${esc(card.project)}</span>` : ""}
               ${(card.source_labels || []).map((s) => `<span class="kn-pill-tag">${esc(s)}</span>`).join("")}
             </div>
@@ -1007,8 +1023,11 @@ function renderKnowledge() {
           </div>
         </div>
 
-        <div class="kn-svg-viewport" id="knSvgViewport">
-          ${diagramRes.svg}
+        <div class="kn-canvas-stage">
+          <div class="kn-svg-viewport" id="knSvgViewport" data-kn-backdrop="1">
+            ${diagramRes.svg}
+          </div>
+          ${_knRenderOverlayDrawerHtml(card)}
         </div>
 
         ${isDraft ? `
@@ -1029,7 +1048,7 @@ function renderKnowledge() {
           </div>
         ` : ""}
 
-        ${_knRenderInspectorHtml(card)}
+        ${_knRenderQuietFooterHtml(card)}
       </div>
     `;
   } else {
@@ -1149,7 +1168,16 @@ function _knBindEvents(host) {
     }
 
     const actEl = target.closest("[data-kn-action]");
-    if (!actEl || !host.contains(actEl)) return;
+    if (!actEl || !host.contains(actEl)) {
+      // Clicking empty canvas backdrop closes open floating inspector drawer cleanly without shifting SVG
+      if (KN_STATE.inspectorMode !== "guide" && target.closest("[data-kn-backdrop='1']")) {
+        KN_STATE.inspectorMode = "guide";
+        KN_STATE.selectedItemId = null;
+        KN_STATE.selectedPeerId = null;
+        renderKnowledge();
+      }
+      return;
+    }
     const act = actEl.dataset.knAction;
 
     if (act === "set-diagram") {
@@ -1197,10 +1225,13 @@ function _knBindEvents(host) {
       const iid = actEl.dataset.itemId || "";
       const card = KN_STATE.selectedCardId ? KN_STATE.cardCache[KN_STATE.selectedCardId] : null;
       if (card && iid) {
-        if (card.status === "draft") {
-          toggleKnowledgeItemState(card.id, iid);
+        if (KN_STATE.inspectorMode === "evidence" && KN_STATE.selectedItemId === iid) {
+          KN_STATE.inspectorMode = "guide";
+          KN_STATE.selectedItemId = null;
+          renderKnowledge();
+        } else {
+          loadKnowledgeEvidence(card.id, iid);
         }
-        loadKnowledgeEvidence(card.id, iid);
       }
     } else if (act === "click-link") {
       const pid = actEl.dataset.peerId || "";
@@ -1284,7 +1315,15 @@ function _knBindEvents(host) {
       }
     } else if (act === "close-inspector") {
       KN_STATE.inspectorMode = "guide";
+      KN_STATE.selectedItemId = null;
+      KN_STATE.selectedPeerId = null;
       renderKnowledge();
+    } else if (act === "copy-skill-path") {
+      const sp = actEl.dataset.skillPath || "";
+      if (sp) {
+        if (typeof copyTextVal === "function") copyTextVal(sp, "已复制本地 SKILL.md 路径");
+        else if (navigator.clipboard) navigator.clipboard.writeText(sp).then(() => showToast("已复制本地 SKILL.md 路径")).catch(() => {});
+      }
     } else if (act === "export-png" || act === "export-svg") {
       const svgEl = host.querySelector("#knSvgViewport svg");
       const card = KN_STATE.selectedCardId ? KN_STATE.cardCache[KN_STATE.selectedCardId] : null;

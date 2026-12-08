@@ -57,6 +57,72 @@ def find_feedback_skill_path() -> Path | None:
     return None
 
 
+def find_knowledge_skill_path(data_dir: Path | None = None) -> Path | None:
+    """Resolve `raw-memory-knowledge/SKILL.md` with priority: user data_dir override -> repo -> bundled wheel."""
+    if data_dir is not None:
+        user_override = Path(data_dir).expanduser() / "skills" / "raw-memory-knowledge" / "SKILL.md"
+        if user_override.is_file():
+            return user_override
+    here = Path(__file__).resolve()
+    bundled = here.parent / "bundled_skills" / "raw-memory-knowledge" / "SKILL.md"
+    for parent in here.parents:
+        candidate = parent / "skills" / "raw-memory-knowledge" / "SKILL.md"
+        if candidate.is_file():
+            return candidate
+    if bundled.is_file():
+        return bundled
+    return None
+
+
+def _strip_frontmatter(md_text: str) -> str:
+    txt = (md_text or "").strip()
+    if txt.startswith("---"):
+        parts = txt.split("---", 2)
+        if len(parts) == 3:
+            return parts[2].strip()
+    return txt
+
+
+def load_knowledge_skill(data_dir: Path | None = None, *, materialize_user_copy: bool = False) -> dict[str, str]:
+    """Load the authoritative `raw-memory-knowledge` SKILL.md (auto-seeding editable user copy when requested)."""
+    here = Path(__file__).resolve()
+    bundled = here.parent / "bundled_skills" / "raw-memory-knowledge" / "SKILL.md"
+    repo_copy: Path | None = None
+    for parent in here.parents:
+        cand = parent / "skills" / "raw-memory-knowledge" / "SKILL.md"
+        if cand.is_file():
+            repo_copy = cand
+            break
+
+    default_src = repo_copy if (repo_copy is not None and repo_copy.is_file()) else (bundled if bundled.is_file() else None)
+    user_override: Path | None = None
+    if data_dir is not None:
+        user_override = Path(data_dir).expanduser() / "skills" / "raw-memory-knowledge" / "SKILL.md"
+        if materialize_user_copy and not user_override.is_file() and default_src is not None:
+            user_override.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            user_override.write_text(default_src.read_text(encoding="utf-8"), encoding="utf-8")
+
+    active_path = user_override if (user_override is not None and user_override.is_file()) else default_src
+    if active_path is not None and active_path.is_file():
+        raw_md = active_path.read_text(encoding="utf-8")
+        return {
+            "name": "raw-memory-knowledge",
+            "version": "v1.0",
+            "source_path": str(active_path),
+            "is_user_override": str(user_override is not None and active_path == user_override).lower(),
+            "raw_markdown": raw_md,
+            "body_markdown": _strip_frontmatter(raw_md),
+        }
+    return {
+        "name": "raw-memory-knowledge",
+        "version": "v1.0",
+        "source_path": "builtin",
+        "is_user_override": "false",
+        "raw_markdown": "",
+        "body_markdown": "提取具体、说人话、信息守恒的个人知识要点，禁用翻案腔与抽象黑话。",
+    }
+
+
 def load_curation_rules() -> dict[str, str]:
     path = find_skill_path()
     if path is not None:

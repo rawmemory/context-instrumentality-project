@@ -29,9 +29,11 @@ from context_hub.curation_rules import (
     build_curator_prompt,
     build_dream_prompt,
     find_feedback_skill_path,
+    find_knowledge_skill_path,
     find_recall_skill_path,
     find_skill_path,
     load_curation_rules,
+    load_knowledge_skill,
 )
 from context_hub.store import HubStore
 
@@ -43,7 +45,7 @@ RULE_END_MARK = "<!-- <<< raw-memory rule <<< -->"
 AGY_HOOK_KEY = "raw-memory-session-index"
 CLAUDE_HOOK_MARKER = "hook-context --format claude"
 DEFAULT_MCP_PROFILE = "compact"
-SKILL_NAMES = ("raw-memory-recall", "raw-memory-curator", "raw-memory-feedback")
+SKILL_NAMES = ("raw-memory-recall", "raw-memory-curator", "raw-memory-knowledge", "raw-memory-feedback")
 
 
 @dataclass(frozen=True)
@@ -469,6 +471,21 @@ def _load_bundled_skills() -> dict[str, str]:
             + load_curation_rules()["rules_markdown"]
         )
     )
+    knowledge_path = find_knowledge_skill_path()
+    knowledge_md = (
+        knowledge_path.read_text(encoding="utf-8")
+        if knowledge_path is not None and knowledge_path.is_file()
+        else (
+            load_knowledge_skill().get("raw_markdown")
+            or (
+                "---\n"
+                "name: raw-memory-knowledge\n"
+                "description: Distill concrete, human-toned personal Knowledge Cards from raw multi-channel contexts.\n"
+                "---\n\n"
+                + load_knowledge_skill()["body_markdown"]
+            )
+        )
+    )
     feedback_path = find_feedback_skill_path()
     feedback_md = (
         feedback_path.read_text(encoding="utf-8")
@@ -478,6 +495,7 @@ def _load_bundled_skills() -> dict[str, str]:
     return {
         "raw-memory-recall": _rewrite_skill_name(recall_md, "raw-memory-recall").rstrip() + "\n",
         "raw-memory-curator": _rewrite_skill_name(curator_md, "raw-memory-curator").rstrip() + "\n",
+        "raw-memory-knowledge": _rewrite_skill_name(knowledge_md, "raw-memory-knowledge").rstrip() + "\n",
         "raw-memory-feedback": _rewrite_skill_name(feedback_md, "raw-memory-feedback").rstrip() + "\n",
     }
 

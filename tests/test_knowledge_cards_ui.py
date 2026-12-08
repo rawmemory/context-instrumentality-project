@@ -271,13 +271,17 @@ async function run() {
   // Re-expand branch
   clickEl(tab.querySelector('[data-kn-action="toggle-branch"][data-branch-id="extra"]'));
 
-  // Click node ki_1 -> toggles checkbox & loads on-demand evidence inspector
+  // Click node ki_1 body -> opens floating evidence drawer cleanly without toggling checkbox
   clickEl(tab.querySelector('[data-kn-action="click-node"][data-item-id="ki_1"]'));
   await new Promise((r) => setTimeout(r, 80));
-  const itemPost = w.__posts.find((p) => p.url.includes('/api/v1/knowledge/cards/kc_1/items'));
   const evidenceVisible = tab.textContent.includes('完整录音转写内容');
+  const drawerInsideCanvas = Boolean(tab.querySelector('.kn-canvas-stage .kn-inspector.is-drawer'));
+  const clickNodeDidNotToggle = w.__posts.filter((p) => p.url.includes('/api/v1/knowledge/cards/kc_1/items')).length === 0;
 
-  // Toggle ki_1 back to accepted, then archive card -> dismissed ki_3 disappears from final SVG!
+  // Click checkbox ki_1 -> toggles state via POST /items (twice to return to accepted), then archive card!
+  clickEl(tab.querySelector('[data-kn-action="toggle-item"][data-item-id="ki_1"]'));
+  await new Promise((r) => setTimeout(r, 50));
+  const itemPost = w.__posts.find((p) => p.url.includes('/api/v1/knowledge/cards/kc_1/items'));
   clickEl(tab.querySelector('[data-kn-action="toggle-item"][data-item-id="ki_1"]'));
   await new Promise((r) => setTimeout(r, 50));
   clickEl(tab.querySelector('[data-kn-action="archive-card"]'));
@@ -325,6 +329,8 @@ async function run() {
     nodesAfterCollapse,
     hasItemPost: Boolean(itemPost),
     evidenceVisible,
+    drawerInsideCanvas,
+    clickNodeDidNotToggle,
     hasArchivePost: Boolean(archivePost),
     nodesAfterArchive,
     mdPreviewVisible,
@@ -362,6 +368,8 @@ run().catch((err) => { console.error(err); process.exit(1); });
     assert out["nodesAfterCollapse"] == 2
     assert out["hasItemPost"] is True
     assert out["evidenceVisible"] is True
+    assert out["drawerInsideCanvas"] is True
+    assert out["clickNodeDidNotToggle"] is True
     assert out["hasArchivePost"] is True
     assert out["nodesAfterArchive"] == 2, "Dismissed item must vanish from archived final SVG"
     assert out["mdPreviewVisible"] is True

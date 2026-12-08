@@ -325,6 +325,7 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     assert "Always write tests." in agy_rule.read_text(encoding="utf-8")
     assert (fake_home / ".gemini" / "config" / "skills" / "raw-memory-recall" / "SKILL.md").is_file()
     assert (fake_home / ".gemini" / "config" / "skills" / "raw-memory-curator" / "SKILL.md").is_file()
+    assert (fake_home / ".gemini" / "config" / "skills" / "raw-memory-knowledge" / "SKILL.md").is_file()
     assert (fake_home / ".gemini" / "config" / "skills" / "raw-memory-feedback" / "SKILL.md").is_file()
     agy_hooks_obj = json.loads(agy_hooks.read_text(encoding="utf-8"))
     assert "my-custom-hook" in agy_hooks_obj
@@ -337,6 +338,7 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     assert "Do not drop tables." in claude_rule.read_text(encoding="utf-8")
     assert (fake_home / ".claude" / "skills" / "raw-memory-recall" / "SKILL.md").is_file()
     assert (fake_home / ".claude" / "skills" / "raw-memory-curator" / "SKILL.md").is_file()
+    assert (fake_home / ".claude" / "skills" / "raw-memory-knowledge" / "SKILL.md").is_file()
     assert (fake_home / ".claude" / "skills" / "raw-memory-feedback" / "SKILL.md").is_file()
     cc_settings_obj = json.loads(claude_settings.read_text(encoding="utf-8"))
     assert cc_settings_obj["theme"] == "dark"
@@ -359,7 +361,7 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     assert by_id["antigravity"]["rule_installed"] is True
     assert by_id["antigravity"]["skills_installed"] is True
     assert by_id["antigravity"]["skills_up_to_date"] is True
-    assert by_id["antigravity"]["layers"]["skills"]["expected_count"] == 3
+    assert by_id["antigravity"]["layers"]["skills"]["expected_count"] == 4
     assert by_id["antigravity"]["layers"]["skills"]["missing_names"] == []
     assert by_id["antigravity"]["layers"]["skills"]["outdated_names"] == []
     assert by_id["antigravity"]["hook_installed"] is True
@@ -379,7 +381,7 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     assert agy_sk_m["installed"] is False
     assert agy_sk_m["up_to_date"] is False
     assert agy_sk_m["missing_names"] == ["raw-memory-feedback"]
-    assert len(agy_sk_m["installed_names"]) == 2
+    assert len(agy_sk_m["installed_names"]) == 3
     install_agent_mcp("antigravity", data_dir=hub_dir, home_dir=fake_home)
 
     recall_skill = fake_home / ".codex" / "skills" / "raw-memory-recall" / "SKILL.md"
@@ -415,6 +417,7 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     assert cc_settings_after["hooks"]["SessionStart"][0]["hooks"][0]["command"] == "echo user-init"
     assert "Existing Codex Guidelines" in codex_rule.read_text(encoding="utf-8")
     assert not (fake_home / ".cursor" / "skills" / "raw-memory-recall").exists()
+    assert not (fake_home / ".cursor" / "skills" / "raw-memory-knowledge").exists()
     assert not (fake_home / ".cursor" / "skills" / "raw-memory-feedback").exists()
 
     # Workbench API `/api/agents/status` & `/api/agents/dream/reindex`

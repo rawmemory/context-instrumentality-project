@@ -6,10 +6,10 @@
   "use strict";
 
   const DEFAULT_BRANCHES = [
-    { id: "why", label: "底层原因", sub: "机理与反直觉" },
-    { id: "core", label: "核心认知", sub: "概念与核心洞见" },
-    { id: "method", label: "方法原则", sub: "可复用经验" },
-    { id: "reflect", label: "延伸感受", sub: "开放思考" },
+    { id: "why", label: "现象与原因", sub: "发生了什么与根因" },
+    { id: "core", label: "核心内容", sub: "关键想法与事实" },
+    { id: "method", label: "解法与做法", sub: "具体做法与边界" },
+    { id: "reflect", label: "延伸思考", sub: "待定想法" },
   ];
   const LEGACY_BRANCHES = [
     { id: "pain", label: "问题与触发", sub: "背景与痛点" },

@@ -760,11 +760,23 @@ function fmtTodayDateBanner() {
 function patchInnerHtmlPreservingState(el, html) {
   if (!el) return;
   const scrolls = [];
-  const trackSel = [".mid-scroll", ".detail-scroll", ".sb-scroll", ".conn-scroll", ".ma-tree-scroll"];
+  const trackSel = [
+    ".mid-scroll",
+    ".detail-scroll",
+    ".sb-scroll",
+    ".conn-scroll",
+    ".ma-tree-scroll",
+    ".kn-rail-scroll",
+    ".kn-main-scroll",
+    ".kn-svg-viewport",
+    ".kn-allowlist-box",
+    ".kn-insp-body",
+    ".kn-settings-pop",
+  ];
   const rootScroll = el.scrollTop || 0;
   trackSel.forEach(sel => {
     const node = el.querySelector(sel);
-    if (node) scrolls.push([sel, node.scrollTop || 0]);
+    if (node) scrolls.push([sel, node.scrollTop || 0, node.scrollLeft || 0]);
   });
   const active = document.activeElement;
   let focusSnap = null;
@@ -777,10 +789,13 @@ function patchInnerHtmlPreservingState(el, html) {
   }
   el.innerHTML = html;
   if (rootScroll) el.scrollTop = rootScroll;
-  scrolls.forEach(([sel, top]) => {
-    if (!top) return;
+  scrolls.forEach(([sel, top, left]) => {
+    if (!top && !left) return;
     const node = el.querySelector(sel);
-    if (node) node.scrollTop = top;
+    if (node) {
+      if (top) node.scrollTop = top;
+      if (left) node.scrollLeft = left;
+    }
   });
   if (focusSnap) {
     const next = document.getElementById(focusSnap.id);

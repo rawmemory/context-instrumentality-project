@@ -1168,3 +1168,118 @@ def test_knowledge_api_private_channels_config_and_generate_routes(tmp_path: Pat
     assert r_gen.status_code == 200
     assert r_gen.json()["card"]["primary_source"] == "voice"
 
+
+def test_knowledge_skill_hot_override_card_type_and_ai_tone_cleanup(tmp_path: Path, monkeypatch) -> None:
+    import json
+
+    import context_hub.knowledge_cards as kc_mod
+    from context_hub.curation_rules import load_knowledge_skill
+    from context_hub.knowledge_cards import _clean_ai_tone_prefix, save_knowledge_config
+
+    # 1. Bundled wheel copy and top-level repo SKILL.md must remain byte-identical
+    repo_root = Path(__file__).resolve().parents[1]
+    repo_skill = repo_root / "skills" / "raw-memory-knowledge" / "SKILL.md"
+    wheel_skill = repo_root / "packages" / "hub" / "src" / "context_hub" / "bundled_skills" / "raw-memory-knowledge" / "SKILL.md"
+    assert repo_skill.is_file() and wheel_skill.is_file()
+    assert repo_skill.read_text(encoding="utf-8") == wheel_skill.read_text(encoding="utf-8")
+
+    # 2. First load materializes an editable copy inside data_dir/skills/raw-memory-knowledge/SKILL.md
+    loaded = load_knowledge_skill(tmp_path, materialize_user_copy=True)
+    user_skill = tmp_path / "skills" / "raw-memory-knowledge" / "SKILL.md"
+    assert user_skill.is_file()
+    assert loaded["source_path"] == str(user_skill)
+    assert "翻案腔" in loaded["body_markdown"]
+
+    # 3. User edits their local SKILL.md -> immediately reflected in CLI prompt without touching code
+    custom_marker = "USER_CUSTOM_STYLE_RULE_KEEP_CONCRETE_COMMANDS"
+    user_skill.write_text(
+        f"---\nname: raw-memory-knowledge\ndescription: custom\n---\n\n# 自定义知识口味\n- {custom_marker}\n",
+        encoding="utf-8",
+    )
+
+    store = HubStore(tmp_path)
+    base = now_ms() - 90 * 60_000
+    ev = store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="claude_code",
+            source_id="skill_til_1",
+            kind="turn",
+            t_start=base,
+            t_end=base,
+            title="本地网页打不开排查",
+            body_text="排查发现 iCloud 空间优化自动卸载了 node_modules，导致端口活着但请求一直超时。",
+            context={"session_id": "sess_skill_til", "provider": "claude", "turn_index": 1, "role": "user"},
+        )
+    )
+    save_knowledge_config(tmp_path, {"runner_mode": "agy", "min_events_to_draft": 1})
+    kstore = KnowledgeCardStore(tmp_path, hub_store=store)
+
+    # Status exposes skill path cleanly
+    st = kstore.get_status()
+    assert st["skill"]["name"] == "raw-memory-knowledge"
+    assert st["skill"]["source_path"] == str(user_skill)
+    assert st["skill"]["is_user_override"] is True
+
+    seen_prompts: list[str] = []
+    kc_mod._RUNNER_COOLDOWN_UNTIL.clear()
+    kc_mod._LAST_GOOD_RUNNER = None
+    monkeypatch.setattr(
+        kc_mod,
+        "detect_dream_runners",
+        lambda _root, config=None: {
+            "runners": [{"kind": "agy", "tier": "cli", "ready": True, "executable": "/usr/local/bin/agy"}],
+        },
+    )
+
+    def _fake_run(cmd, *, cwd, stdin_text, env, timeout_seconds):
+        seen_prompts.append(stdin_text or " ".join(str(x) for x in cmd))
+        payload = {
+            "worthy": True,
+            "skip_reason": "",
+            "card_type": "til",
+            "title": "一句话总结：iCloud 卸载 node_modules 导致网页卡死",
+            "conclusion": "核心在于：开启空间优化的 iCloud 目录会把依赖包变成云端占位符，移出同步目录即可恢复。",
+            "tags": ["iCloud", "node_modules"],
+            "items": [
+                {
+                    "branch_id": "why",
+                    "role": "原因",
+                    "title": "根源在于：node_modules 变云端占位符导致请求超时",
+                    "detail": "端口仍处于监听状态，读依赖文件时卡住",
+                    "default_selected": True,
+                    "evidence_ids": [ev["event"]["id"]],
+                },
+                {
+                    "branch_id": "method",
+                    "role": "解法",
+                    "title": "把代码仓库移出 iCloud 同步目录或右键固定本地保留",
+                    "detail": "",
+                    "default_selected": True,
+                    "evidence_ids": [ev["event"]["id"]],
+                },
+            ],
+        }
+        return 0, json.dumps(payload, ensure_ascii=False), "", False
+
+    monkeypatch.setattr(kc_mod, "_run_subprocess_with_pgkill", _fake_run)
+    monkeypatch.setattr(kc_mod, "_unwrap_cli_response_text", lambda _kind, out: out)
+
+    res = kstore.generate_card_for_source(episode_id=ev["episode_id"], trigger_reason="manual", use_runner=True)
+    assert res["ok"] is True
+    assert len(seen_prompts) == 1
+    assert custom_marker in seen_prompts[0]
+
+    card = res["card"]
+    assert card["card_type"] == "til"
+    assert card["card_type_label"] == "踩坑备忘"
+    # Leading AI meta-colon prefixes stripped automatically
+    assert card["title"] == "iCloud 卸载 node_modules 导致网页卡死"
+    assert not card["conclusion"].startswith("核心在于：")
+    assert card["items"][0]["title"] == "node_modules 变云端占位符导致请求超时"
+    assert _clean_ai_tone_prefix("本质上是：先查日志") == "先查日志"
+
+    kc_mod._RUNNER_COOLDOWN_UNTIL.clear()
+    kc_mod._LAST_GOOD_RUNNER = None
+
+
