@@ -112,6 +112,9 @@ const STATE = {
   agentsPreviewQuery: "",
   quickStartJustConnected: false,
   quickStartBusyId: null,
+  appUpdate: null,
+  appUpdateChecking: false,
+  updateModalOpen: false,
   browserRecent: [],
   selectedBrowserId: null,
   previewSessionId: null,
@@ -1079,7 +1082,17 @@ async function reloadAll(announce) {
       if (STATE.tab === "debug") safeRender(renderQuery, "tab-query");
       scheduleSidebarRender();
     });
-    await Promise.allSettled([pTl, pMem, pAg, pPl, pWf, pCh, pVt, pBm, pOv]);
+    const pUpd = fetch("/api/v1/app/update")
+      .then(r => (r && r.ok ? r.json() : null))
+      .then(u => {
+        if (u && u.ok && typeof u.update_available === "boolean") {
+          STATE.appUpdate = u;
+          scheduleSidebarRender();
+          if (STATE.updateModalOpen) renderUpdateModal();
+        }
+      })
+      .catch(() => {});
+    await Promise.allSettled([pTl, pMem, pAg, pPl, pWf, pCh, pVt, pBm, pOv, pUpd]);
     if (announce) showToast("已刷新本地状态");
   } finally {
     if (btn) btn.classList.remove("spin");
@@ -1126,6 +1139,12 @@ function _bindSidebarEvents() {
       renderSidebar();
     } else if (act === "open-feedback") {
       openFeedbackModal();
+    } else if (act === "open-update") {
+      openUpdateModal();
+    } else if (act === "dismiss-update") {
+      dismissAppUpdateNow();
+    } else if (act === "check-update") {
+      checkAppUpdateNow();
     }
   });
   aside.addEventListener("change", (ev) => {
@@ -1349,13 +1368,29 @@ function renderSidebar() {
   `;
   if (prevNavScroll) navEl.scrollTop = prevNavScroll;
 
+  const upd = STATE.appUpdate;
+  const showUpdPill = Boolean(upd && upd.update_available && !upd.dismissed && upd.latest_version);
+  const updPillHtml = showUpdPill ? `
+    <div class="sb-update-pill" data-testid="sidebar-update-pill">
+      <button type="button" class="sb-update-main" data-sb-action="open-update" title="发现新版本 ${esc(upd.latest_version)}，点击查看更新方式">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><polyline points="5 12 12 5 19 12"/></svg>
+        <span class="sb-update-label">${esc(upd.latest_version)}</span>
+      </button>
+      <button type="button" class="sb-update-act" data-sb-action="open-update">更新</button>
+      <button type="button" class="sb-update-dismiss" data-sb-action="dismiss-update" title="忽略此版本" aria-label="忽略此版本">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+  ` : "";
+
   footEl.innerHTML = `
     <select id="projectSel" class="hidden" aria-hidden="true" tabindex="-1">
       <option value="" ${STATE.project === "" ? "selected" : ""}>全部项目</option>
       ${projNames.map(p => `<option value="${esc(p)}" ${STATE.project === p ? "selected" : ""}>${esc(p)}</option>`).join("")}
     </select>
+    ${updPillHtml}
     <div class="sb-foot-row">
-      <span class="sb-engine-status" title="本地引擎就绪 · 共 ${fmtNum(totalEvents)} 条原始记录">本地引擎就绪</span>
+      <button type="button" class="sb-engine-status sb-engine-btn" data-sb-action="check-update" title="本地引擎就绪 · 共 ${fmtNum(totalEvents)} 条原始记录（点击检查更新）">${STATE.appUpdateChecking ? "正在检查更新…" : "本地引擎就绪"}</button>
       <div class="sb-foot-btns">
         <button type="button" class="sb-debug-btn" data-sb-action="open-feedback" title="提交问题或建议">
           <span>反馈</span>
@@ -1661,5 +1696,167 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape" && FEEDBACK_UI.open) {
     closeFeedbackModal();
   }
+  if (ev.key === "Escape" && STATE.updateModalOpen) {
+    closeUpdateModal();
+  }
 });
+
+// ==================== Release Update Modal & Actions (REC-212) ====================
+function _copyUpdateText(val, msg) {
+  const text = String(val || "");
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    navigator.clipboard.writeText(text).then(() => showToast(msg || "已复制")).catch(() => showToast("复制失败，请手动复制"));
+  } else {
+    showToast("请手动选中并复制");
+  }
+}
+
+function _bindUpdateModalEvents() {
+  const modal = document.getElementById("updateModal");
+  if (!modal || modal.dataset.updBound === "1") return;
+  modal.dataset.updBound = "1";
+  modal.addEventListener("click", (ev) => {
+    if (ev.target === modal) {
+      closeUpdateModal();
+      return;
+    }
+    const btn = ev.target instanceof Element ? ev.target.closest("[data-upd-action]") : null;
+    if (!btn || !modal.contains(btn)) return;
+    const act = btn.dataset.updAction;
+    if (act === "close") {
+      closeUpdateModal();
+    } else if (act === "copy-cmd") {
+      const cmd = (STATE.appUpdate && STATE.appUpdate.install_command) || "curl -fsSL https://rawmemory.app/install | bash";
+      _copyUpdateText(cmd, "已复制更新命令，在终端粘贴运行即可完成升级");
+    } else if (act === "copy-agent") {
+      const upd = STATE.appUpdate || {};
+      const cmd = upd.install_command || "curl -fsSL https://rawmemory.app/install | bash";
+      const targetVer = upd.latest_version ? `（${upd.latest_version}）` : "";
+      const prompt = `请帮我将本机的 Raw Memory 升级到最新版本${targetVer}：先阅读 https://rawmemory.app/agent-install.md，然后执行 \`${cmd}\`，完成后确认版本号和本地引擎状态。`;
+      _copyUpdateText(prompt, "已复制升级指令，直接粘贴给你的 AI Agent 即可");
+    } else if (act === "native-update") {
+      if (hasNativeActionBridge()) {
+        callNativeAction("runAppUpdate", {}, 5000).then((res) => {
+          if (res && res.ok) {
+            showToast("已在终端启动更新程序，完成后将自动重启 Raw Memory");
+            closeUpdateModal();
+          } else {
+            showToast("未能自动拉起终端，请复制下方命令手动更新");
+          }
+        });
+      }
+    } else if (act === "dismiss") {
+      dismissAppUpdateNow();
+    } else if (act === "recheck") {
+      checkAppUpdateNow({ openIfUpToDate: true });
+    }
+  });
+}
+
+function openUpdateModal() {
+  _bindUpdateModalEvents();
+  const modal = document.getElementById("updateModal");
+  if (!modal) return;
+  STATE.updateModalOpen = true;
+  modal.classList.remove("hidden");
+  renderUpdateModal();
+}
+
+function closeUpdateModal() {
+  STATE.updateModalOpen = false;
+  const modal = document.getElementById("updateModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+function renderUpdateModal() {
+  const body = document.getElementById("updateModalBody");
+  const titleEl = document.getElementById("updateModalTitle");
+  if (!body) return;
+  const upd = STATE.appUpdate || {};
+  const curVer = upd.current_version || "当前版本";
+  const latestVer = upd.latest_version || "";
+  const avail = Boolean(upd.update_available && latestVer);
+  const installCmd = upd.install_command || "curl -fsSL https://rawmemory.app/install | bash";
+  const releaseUrl = upd.release_url || "https://rawmemory.app/beta";
+  const notes = upd.release_notes || "包含最新版本改进与问题修复，升级过程会自动保留全部本地记忆库与加密资料。";
+  const isNative = hasNativeActionBridge();
+
+  if (titleEl) {
+    titleEl.textContent = avail ? `发现新版本 ${latestVer}` : "版本与更新";
+  }
+
+  body.innerHTML = `
+    <div class="upd-wrap">
+      <div class="upd-ver-row">
+        <span>当前版本</span>
+        <span class="upd-ver-chip">${esc(curVer)}</span>
+        ${avail ? `<span>→</span><span class="upd-ver-chip latest">${esc(latestVer)}</span>` : `<span class="upd-ver-chip latest">已是最新</span>`}
+      </div>
+      <div class="upd-notes">${esc(notes)}</div>
+      <div class="upd-cmd-box">
+        <div class="upd-cmd-label">一键覆盖升级命令（自动校验 SHA-256 并保留全部本地数据）</div>
+        <pre class="upd-cmd-code">${esc(installCmd)}</pre>
+      </div>
+      <div class="upd-actions">
+        ${isNative ? `<button type="button" class="pill sm solid" data-upd-action="native-update">立即在终端更新</button>` : ""}
+        <button type="button" class="pill sm ${isNative ? "outline" : "solid"}" data-upd-action="copy-cmd">复制更新命令</button>
+        <button type="button" class="pill sm outline" data-upd-action="copy-agent">复制给 AI Agent 更新</button>
+      </div>
+      <div class="upd-foot">
+        <a class="upd-link" href="${esc(releaseUrl)}" target="_blank" rel="noopener">查看发布详情 ↗</a>
+        <div style="display:flex;align-items:center;gap:8px;">
+          ${avail ? `<button type="button" class="pill sm outline" data-upd-action="dismiss">忽略此版本</button>` : `<button type="button" class="pill sm outline" data-upd-action="recheck">重新检查</button>`}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+async function checkAppUpdateNow(opts = {}) {
+  if (STATE.appUpdateChecking) return;
+  STATE.appUpdateChecking = true;
+  renderSidebar();
+  try {
+    const res = await fetch("/api/v1/app/update?force=true");
+    if (!res || !res.ok) throw new Error("检查更新失败");
+    const u = await res.json();
+    STATE.appUpdate = u;
+    if (u && u.update_available && u.latest_version) {
+      openUpdateModal();
+    } else if (u && u.offline) {
+      showToast("当前离线或网络受限，暂时无法检查更新");
+    } else {
+      const verTag = u && u.current_version ? ` (${u.current_version})` : "";
+      showToast(`当前已是最新版本${verTag}`);
+      if (opts.openIfUpToDate || STATE.updateModalOpen) renderUpdateModal();
+    }
+  } catch (_) {
+    showToast("检查更新失败，请稍后重试");
+  } finally {
+    STATE.appUpdateChecking = false;
+    renderSidebar();
+  }
+}
+
+async function dismissAppUpdateNow() {
+  const latest = (STATE.appUpdate && STATE.appUpdate.latest_version) || "";
+  try {
+    const res = await fetch("/api/v1/app/update/dismiss", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ version: latest }),
+    });
+    if (res && res.ok) {
+      const u = await res.json();
+      STATE.appUpdate = u;
+    } else if (STATE.appUpdate) {
+      STATE.appUpdate = { ...STATE.appUpdate, dismissed: true, dismissed_version: latest };
+    }
+    closeUpdateModal();
+    renderSidebar();
+    showToast("已忽略此版本，有新版本时会再次提醒");
+  } catch (_) {
+    showToast("忽略失败，请稍后重试");
+  }
+}
 

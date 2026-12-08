@@ -127,6 +127,18 @@ struct PulseVaultHealth: Sendable {
     var pendingRequests: Int = 0
 }
 
+struct PulseAppUpdate: Sendable {
+    var currentVersion: String = ""
+    var latestVersion: String = ""
+    var updateAvailable: Bool = false
+    var dismissed: Bool = false
+    var releaseNotes: String = ""
+    var releaseUrl: String = "https://rawmemory.app/beta"
+    var installCommand: String = "curl -fsSL https://rawmemory.app/install | bash"
+    var checked: Bool = false
+    var offline: Bool = false
+}
+
 struct MenuBarPulse: Sendable {
     var engineHostMode: String = ""
     var todayTotal: Int = 0
@@ -141,6 +153,7 @@ struct MenuBarPulse: Sendable {
     var agents: PulseAgentsHealth = PulseAgentsHealth()
     var resources: PulseResourcesHealth = PulseResourcesHealth()
     var vault: PulseVaultHealth = PulseVaultHealth()
+    var update: PulseAppUpdate = PulseAppUpdate()
     var recent: [PulseRecentItem] = []
     var loaded: Bool = false
 }
@@ -949,6 +962,10 @@ final class EngineManager {
                 )
             }
 
+            if let up = obj["update"] as? [String: Any] {
+                out.update = Self.parseAppUpdate(up)
+            }
+
             if let rArr = obj["recent"] as? [[String: Any]] {
                 out.recent = rArr.compactMap { row in
                     guard let rid = row["id"] as? String else { return nil }
@@ -966,6 +983,54 @@ final class EngineManager {
                 }
             }
             return out
+        } catch {
+            return nil
+        }
+    }
+
+    private static func parseAppUpdate(_ obj: [String: Any]) -> PulseAppUpdate {
+        PulseAppUpdate(
+            currentVersion: obj["current_version"] as? String ?? "",
+            latestVersion: obj["latest_version"] as? String ?? "",
+            updateAvailable: obj["update_available"] as? Bool ?? false,
+            dismissed: obj["dismissed"] as? Bool ?? false,
+            releaseNotes: obj["release_notes"] as? String ?? "",
+            releaseUrl: obj["release_url"] as? String ?? "https://rawmemory.app/beta",
+            installCommand: obj["install_command"] as? String ?? "curl -fsSL https://rawmemory.app/install | bash",
+            checked: obj["checked"] as? Bool ?? false,
+            offline: obj["offline"] as? Bool ?? false
+        )
+    }
+
+    func checkAppUpdate(force: Bool = false) async -> PulseAppUpdate? {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("api/v1/app/update"), resolvingAgainstBaseURL: false)
+        comps?.queryItems = [URLQueryItem(name: "force", value: force ? "true" : "false")]
+        guard let url = comps?.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = force ? 8.0 : 3.5
+        do {
+            let (data, resp) = try await syncSession.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return nil }
+            return Self.parseAppUpdate(obj)
+        } catch {
+            return nil
+        }
+    }
+
+    func dismissAppUpdate(version: String) async -> PulseAppUpdate? {
+        let url = baseURL.appendingPathComponent("api/v1/app/update/dismiss")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["version": version])
+        do {
+            let (data, resp) = try await syncSession.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return nil }
+            return Self.parseAppUpdate(obj)
         } catch {
             return nil
         }

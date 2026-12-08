@@ -255,6 +255,26 @@ struct MenuBarView: View {
             }
             .padding(.bottom, 1)
 
+            // 1.25 Release Update Banner (appears quietly only when a newer release exists and is not dismissed)
+            if state.pulse.update.updateAvailable
+                && !state.pulse.update.dismissed
+                && !state.pulse.update.latestVersion.isEmpty
+            {
+                ReleaseUpdateBanner(
+                    update: state.pulse.update,
+                    palette: palette,
+                    onUpdateNow: {
+                        state.launchInstallerUpdateInTerminal()
+                    },
+                    onOpenNotes: {
+                        state.openUpdateReleaseNotes()
+                    },
+                    onDismiss: {
+                        state.dismissAvailableUpdate()
+                    }
+                )
+            }
+
             // 1.5 Pending Local Vault Approval Alert (appears only when an Agent requests T2/T3 Vault access)
             let pendingVaultCount = max(vaultApprovals.pendingRequests.count, state.pulse.vault.pendingRequests)
             if pendingVaultCount > 0 {
@@ -926,6 +946,22 @@ struct MenuBarView: View {
                 }
             }
 
+            if let notice = state.updateCheckNotice, !notice.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: state.isCheckingUpdate ? "arrow.triangle.2.circlepath" : "info.circle")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.accent)
+                    Text(notice)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.inkSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+
             // 6. Quiet Minimal Footer (1-time settings tucked inside native Menu)
             Rectangle()
                 .fill(palette.hairline)
@@ -946,6 +982,10 @@ struct MenuBarView: View {
                         NSApp.activate(ignoringOtherApps: true)
                     }
                     Button("在浏览器中打开") { state.openInDefaultBrowser() }
+                    Button(state.isCheckingUpdate ? "正在检查更新…" : "检查更新…") {
+                        state.checkForUpdatesNow()
+                    }
+                    .disabled(state.isCheckingUpdate)
                     Button("反馈问题或建议…") { openWorkbench(route: "feedback") }
                     Divider()
                     Button("重启本地引擎") { state.restartEngineNow() }
@@ -1387,6 +1427,81 @@ private struct RecentCaptureRow: View {
         .padding(.vertical, 6)
         .background(hovered ? palette.hover : Color.clear)
         .onHover { hovered = $0 }
+    }
+}
+
+private struct ReleaseUpdateBanner: View {
+    let update: PulseAppUpdate
+    let palette: MenuBarPalette
+    let onUpdateNow: () -> Void
+    let onOpenNotes: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+
+                Text("发现新版本 \(update.latestVersion)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(palette.inkMuted)
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.plain)
+                .help("忽略此版本")
+            }
+
+            if !update.releaseNotes.isEmpty {
+                Text(update.releaseNotes)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(palette.inkSecondary)
+                    .lineLimit(2)
+            }
+
+            HStack(spacing: 6) {
+                Button(action: onUpdateNow) {
+                    Text("立即更新")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.ctaInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(palette.ctaFill, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onOpenNotes) {
+                    Text("更新详情")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(palette.inkSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(palette.surfaceSubtle, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(palette.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(palette.accent.opacity(0.32), lineWidth: 1)
+                )
+        )
     }
 }
 

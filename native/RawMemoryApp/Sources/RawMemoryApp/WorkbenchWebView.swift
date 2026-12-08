@@ -393,6 +393,10 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                 onOpenPermissions()
                 deliverNativeResult(["requestId": requestId, "ok": true])
 
+            case "runAppUpdate":
+                let ok = state.launchInstallerUpdateInTerminal()
+                deliverNativeResult(["requestId": requestId, "ok": ok])
+
             case "vaultNativeStatus":
                 deliverNativeResult([
                     "requestId": requestId,

@@ -70,6 +70,7 @@ from .agent_connect import (
     test_mcp_stdio_handshake,
     uninstall_agent_mcp,
 )
+from .app_update import check_app_update, dismiss_app_update
 from .plugin_conformance import verify_plugin_conformance
 from .plugin_manager import PluginManager
 from .workbench_memory_atlas import fetch_derived_artifact_counts
@@ -251,6 +252,10 @@ class FeedbackReceiptIn(BaseModel):
     github_issue_url: str = Field(default="", max_length=300)
     linear_issue_id: str = Field(default="", max_length=40)
     source: str = Field(default="in-app", max_length=32)
+
+
+class AppUpdateDismissIn(BaseModel):
+    version: str = Field(default="", max_length=64)
 
 
 class PluginUploadIn(BaseModel):
@@ -3197,8 +3202,33 @@ def build_channels_and_vault_router(
                 "blind_approval_mode": vault.get_blind_settings()["blind_approval_mode"] if vault.is_initialized() else "natural_language",
                 "pending_requests": _count_pending_vault_requests_fast(),
             },
+            "update": check_app_update(
+                root,
+                _resolve_package_version(),
+                force=False,
+                non_blocking=True,
+            ),
             "recent": recent_items,
         }
+
+    @router.get("/api/v1/app/update")
+    def app_update_status(force: bool = False) -> dict[str, Any]:
+        """Check whether a newer Raw Memory release is available (6h local cache; plain GET)."""
+        return check_app_update(
+            root,
+            _resolve_package_version(),
+            force=bool(force),
+            non_blocking=False,
+        )
+
+    @router.post("/api/v1/app/update/dismiss")
+    def app_update_dismiss(body: AppUpdateDismissIn) -> dict[str, Any]:
+        """Dismiss the current release update banner until a strictly newer release ships."""
+        return dismiss_app_update(
+            root,
+            _resolve_package_version(),
+            version=body.version,
+        )
 
     # Pre-seed pulse SQLite snapshot + process topology asynchronously on real DB boot so the first
     # Menu Bar poll after app startup returns in <15ms instead of stalling on cold scan + `ps -eo`.

@@ -75,6 +75,11 @@ struct RawMemoryDesktopApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1180, height: 760)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("检查更新…") {
+                    delegate.appState.checkForUpdatesNow()
+                }
+            }
             CommandGroup(after: .toolbar) {
                 Button("刷新工作台") {
                     NotificationCenter.default.post(name: .rawMemoryReloadWorkbench, object: nil)

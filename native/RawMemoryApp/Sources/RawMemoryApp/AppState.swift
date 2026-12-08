@@ -22,6 +22,10 @@ final class AppState: ObservableObject {
     @Published var lowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
     @Published var busyPluginIds: Set<String> = []
     @Published var openWorkbenchRequestCount: Int = 0
+    @Published var isCheckingUpdate: Bool = false
+    @Published var updateCheckNotice: String? = nil
+
+    private var updateNoticeClearTask: Task<Void, Never>? = nil
 
     private static let didAutoOpenFirstRunKey = "rawmemory.didAutoOpenFirstRunWorkbench"
     private static let periodicCalendarSyncInterval: TimeInterval = 30 * 60
@@ -534,6 +538,113 @@ final class AppState: ObservableObject {
             } else {
                 self.statusNote = "重启未成功，请检查 runtime 日志"
             }
+        }
+    }
+
+    private func showTransientUpdateNotice(_ message: String) {
+        updateNoticeClearTask?.cancel()
+        updateCheckNotice = message
+        updateNoticeClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.updateCheckNotice = nil
+        }
+    }
+
+    func checkForUpdatesNow() {
+        guard !isCheckingUpdate else { return }
+        isCheckingUpdate = true
+        updateCheckNotice = "正在检查更新…"
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isCheckingUpdate = false }
+            guard let upd = await self.engine.checkAppUpdate(force: true) else {
+                self.showTransientUpdateNotice("检查更新失败，请确认本地引擎在线")
+                return
+            }
+            var nextUpd = upd
+            if nextUpd.updateAvailable && !nextUpd.latestVersion.isEmpty {
+                // Manual check surfaces an update even if the user dismissed it earlier.
+                nextUpd.dismissed = false
+                self.pulse.update = nextUpd
+                self.showTransientUpdateNotice("发现新版本 \(nextUpd.latestVersion)")
+            } else if nextUpd.offline {
+                self.pulse.update = nextUpd
+                self.showTransientUpdateNotice("当前离线，暂时无法检查更新")
+            } else {
+                self.pulse.update = nextUpd
+                let verSuffix = nextUpd.currentVersion.isEmpty ? "" : " (\(nextUpd.currentVersion))"
+                self.showTransientUpdateNotice("当前已是最新版本\(verSuffix)")
+            }
+        }
+    }
+
+    func dismissAvailableUpdate() {
+        let ver = pulse.update.latestVersion
+        pulse.update.dismissed = true
+        Task { [weak self] in
+            guard let self else { return }
+            if let upd = await self.engine.dismissAppUpdate(version: ver) {
+                self.pulse.update = upd
+            }
+        }
+    }
+
+    func openUpdateReleaseNotes() {
+        let raw = pulse.update.releaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = raw.hasPrefix("https://rawmemory.app/") || raw.hasPrefix("https://github.com/rawmemory/")
+        if let url = URL(string: allowed ? raw : "https://rawmemory.app/beta") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Launch a detached `.command` script in macOS Terminal so the installer can safely
+    /// quit, replace, and relaunch `/Applications/Raw Memory.app` without killing itself mid-run.
+    @discardableResult
+    func launchInstallerUpdateInTerminal() -> Bool {
+        let defaultCmd = "curl -fsSL https://rawmemory.app/install | bash"
+        let rawCmd = pulse.update.installCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safePattern = #"^curl\s+-[A-Za-z]+\s+https://rawmemory\.app/[A-Za-z0-9._/-]+\s*\|\s*bash$"#
+        let safeCmd: String
+        if let regex = try? NSRegularExpression(pattern: safePattern),
+           regex.firstMatch(in: rawCmd, range: NSRange(rawCmd.startIndex..., in: rawCmd)) != nil
+        {
+            safeCmd = rawCmd
+        } else {
+            safeCmd = defaultCmd
+        }
+
+        let rawVer = pulse.update.latestVersion
+        let sanitizedVer = String(rawVer.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_") })
+        let targetVer = sanitizedVer.isEmpty ? "最新版本" : sanitizedVer
+        let script = """
+        #!/bin/bash
+        set -euo pipefail
+        clear
+        echo "============================================"
+        echo "  Raw Memory · 自动更新至 \(targetVer)"
+        echo "  本地记忆库与加密资料库将完整保留"
+        echo "============================================"
+        echo ""
+        \(safeCmd)
+        echo ""
+        echo "更新流程已结束，按任意键关闭终端窗口…"
+        read -n 1 -s || true
+        rm -f "$0"
+        """
+        let scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rawmemory-update-\(Int(Date().timeIntervalSince1970)).command")
+        do {
+            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+            let opened = NSWorkspace.shared.open(scriptURL)
+            if opened {
+                showTransientUpdateNotice("已在终端启动更新程序…")
+            }
+            return opened
+        } catch {
+            showTransientUpdateNotice("无法拉起终端，请前往发布页更新")
+            return false
         }
     }
 
