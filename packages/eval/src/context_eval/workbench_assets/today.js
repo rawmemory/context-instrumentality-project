@@ -40,18 +40,25 @@ async function copyQuickStartPrompt() {
   }
 }
 
-function renderQuickStartCard() {
-  if (isQuickStartDismissed()) return "";
+function _isQuickStartVisible() {
+  if (isQuickStartDismissed()) return false;
   const ag = STATE.agents;
   const connectPaused = Boolean(
     (ag && ag.paused)
     || (typeof CONNECT_HUB_STATE !== "undefined" && CONNECT_HUB_STATE && CONNECT_HUB_STATE.overview && CONNECT_HUB_STATE.overview.local && CONNECT_HUB_STATE.overview.local.paused)
     || (STATE.connectOverview && STATE.connectOverview.local && STATE.connectOverview.local.paused)
   );
-  if (connectPaused) return "";
+  if (connectPaused) return false;
   const connectedCount = (ag && ag.connected_count) || 0;
   const justConnected = Boolean(STATE.quickStartJustConnected && connectedCount > 0);
-  if (!ag || (connectedCount > 0 && !justConnected)) return "";
+  if (!ag || (connectedCount > 0 && !justConnected)) return false;
+  return true;
+}
+
+function renderQuickStartCard() {
+  if (!_isQuickStartVisible()) return "";
+  const ag = STATE.agents;
+  const connectedCount = (ag && ag.connected_count) || 0;
 
   const allClients = (ag && Array.isArray(ag.clients)) ? ag.clients : [];
   const installedClients = allClients.filter(c => c.installed || c.connected);
@@ -154,7 +161,7 @@ function renderQuickStartCard() {
           <button type="button" class="qs-opt-item" data-tl-action="qs-open-market">
             <div>
               <div class="qs-opt-title">连接器市场</div>
-              <div class="qs-opt-desc">笔记 / 日历 / 代码 / 社区插件</div>
+              <div class="qs-opt-desc">笔记 / 日历 / 代码 / 社区连接器</div>
             </div>
             <span style="color:var(--muted);font-size:12px;">→</span>
           </button>
@@ -762,11 +769,14 @@ function renderDreamLifecycleSectionHtml() {
     bodyHtml = `<div class="dc-lc-body">${sections.length ? sections.join("") : '<div class="dc-lc-empty">所有记忆状态良好，暂无待处理建议。</div>'}</div>`;
   }
 
+  const lcChevSvg = DREAM_CTRL_STATE.showLifecycle
+    ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-1.5px;margin-left:2px;"><polyline points="6 9 12 15 18 9"/></svg>`
+    : `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-1.5px;margin-left:2px;"><polyline points="9 18 15 12 9 6"/></svg>`;
   return `
     <div class="dc-lifecycle">
       <button type="button" class="dc-lc-toggle" data-dc-action="toggle-lifecycle">
         <span>记忆维护建议</span>
-        <span class="dc-lc-summary">${esc(summaryTxt)} ${DREAM_CTRL_STATE.showLifecycle ? "▾" : "▸"}</span>
+        <span class="dc-lc-summary">${esc(summaryTxt)} ${lcChevSvg}</span>
       </button>
       ${bodyHtml}
     </div>`;
@@ -818,12 +828,21 @@ function _humanizeDreamRunnerLabel(raw) {
   const lower = s.toLowerCase();
   if (lower === "manual") return "手动触发";
   if (lower === "openai_compat") return "自定义模型";
+  if (lower === "claude" || lower === "claude_cli" || lower === "claude-cli") return "Claude";
+  if (lower === "claude_code" || lower === "claude-code") return "Claude Code";
+  if (lower === "codex" || lower === "codex_cli" || lower === "codex-cli") return "Codex";
+  if (lower === "gemini" || lower === "gemini_cli" || lower === "gemini-cli") return "Gemini";
+  if (lower === "cursor") return "Cursor";
+  if (lower === "opencode") return "OpenCode";
+  if (lower === "ollama") return "Ollama";
   if (lower === "agy" || lower === "antigravity" || lower === "local-runner" || lower === "local_runner" || lower === "local-ai") {
     return "本地 AI 工具";
   }
   if (/runner/i.test(s)) {
     const cleaned = s.replace(/\bcli\s*runner\b|\brunner\b/gi, "").replace(/[-_\s]+$/g, "").trim();
-    return cleaned || "本地 AI 工具";
+    if (!cleaned) return "本地 AI 工具";
+    if (!/\s/.test(cleaned)) return _humanizeDreamRunnerLabel(cleaned);
+    return cleaned.replace(/\bagy\b/gi, "本地 AI");
   }
   return s;
 }
@@ -831,10 +850,18 @@ function _humanizeDreamRunnerLabel(raw) {
 function _sanitizeDreamRunText(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
+  if (!/\s/.test(s)) {
+    const direct = _humanizeDreamRunnerLabel(s);
+    if (direct !== s) return direct;
+  }
   return s
     .replace(/\bCLI\s*Runner\b/gi, "本地 AI 工具")
     .replace(/\bRunner\b/gi, "本地 AI 工具")
-    .replace(/\bagy\b/gi, "本地 AI");
+    .replace(/\bagy\b/gi, "本地 AI")
+    .replace(/\bclaude_code\b/gi, "Claude Code")
+    .replace(/\bclaude\b/g, "Claude")
+    .replace(/\bcodex\b/g, "Codex")
+    .replace(/本地 AI\s+本地 AI 工具/g, "本地 AI 工具");
 }
 
 function renderDreamStatusHtml() {
@@ -944,7 +971,7 @@ function renderDreamStatusHtml() {
            <label for="dc_oai_model">模型名称与环境变量 Key（不保存明文密钥）</label>
            <div style="display:flex;gap:6px;">
              <input id="dc_oai_model" type="text" style="flex:1;" value="${esc(oai.model || "")}" placeholder="如 qwen2.5:14b" />
-             <input id="dc_oai_env" type="text" style="width:155px;" value="${esc(oai.api_key_env || "")}" placeholder="ENV 名（本机可留空）" />
+             <input id="dc_oai_env" type="text" style="flex:1;min-width:190px;" value="${esc(oai.api_key_env || "")}" placeholder="API 密钥环境变量名（本机模型可留空）" />
            </div>
          </div>
        </div>
@@ -1357,9 +1384,9 @@ const _HOME_KIND_LABELS = {
   decision: "决策",
   fact: "事实",
   commitment: "承诺",
-  workflow: "流程",
-  procedure: "原则",
-  procedural: "规则",
+  workflow: "工作流",
+  procedure: "常驻原则",
+  procedural: "常驻原则",
   person: "人物",
   episode_note: "要点",
   manual: "备忘",
@@ -1413,7 +1440,7 @@ function _homeRowTime(tsMs) {
 function _homeKindLabel(kind, changeType) {
   const k = String(kind || "").toLowerCase();
   if (_HOME_KIND_LABELS[k]) return _HOME_KIND_LABELS[k];
-  if (changeType === "promoted") return "规则";
+  if (changeType === "promoted") return "常驻原则";
   if (changeType === "decayed") return "降权";
   return "记忆";
 }
@@ -1499,7 +1526,7 @@ function _collectHomeInboxState() {
         diffId,
         memoryId: memId,
         artifactType: it.artifact_type || "memory",
-        kindLabel: _homeKindLabel(it.memory_kind || it.kind, it.change_type),
+        kindLabel: _homeKindLabel(it.memory_kind || it.kind || ((it.target_type === "decision" || it.artifact_type === "decision") ? "decision" : ""), it.change_type),
         title,
         body,
         note: String(it.user_annotation || "").trim(),
@@ -1641,9 +1668,10 @@ function renderHomeBentoHtml() {
     `;
   }).join("");
 
+  const topMemTitle = topMem ? _homeHumanTitle(topMem.title, topMem.body) : "";
   const card1Footer = topMem
-    ? `<button type="button" class="hb-top-link" data-home-action="open-memory" data-id="${esc(topMem.id)}" data-kind="${esc(topMem.kind || "memory")}" data-title="${esc(topMem.title || "")}" title="${esc(topMem.title || "")}">
-         <span class="hb-foot-trunc">最常想起 · <span class="hb-foot-em">${esc(topMem.title || "未命名记忆")}</span></span>
+    ? `<button type="button" class="hb-top-link" data-home-action="open-memory" data-id="${esc(topMem.id)}" data-kind="${esc(topMem.kind || "memory")}" data-title="${esc(topMemTitle)}" title="${esc(topMemTitle)}">
+         <span class="hb-foot-trunc">最常想起 · <span class="hb-foot-em">${esc(topMemTitle)}</span></span>
          ${topMem.usage_count > 0 ? `<span class="hb-top-cnt tnum">${fmtNum(topMem.usage_count)} 次</span>` : ""}
        </button>`
     : `<span class="hb-foot-muted">尚无调用记录</span>`;
@@ -1818,7 +1846,7 @@ function renderHomeLearnedHtml() {
           </div>
           <div class="hb-inbox-zero-acts">
             ${TODAY_PULSE_STATE.lastAckUndo ? `<button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="undo-ack-diffs" ${TODAY_PULSE_STATE.ackingAll ? "disabled" : ""}>撤销</button>` : ""}
-            ${reviewedRows.length > 0 ? `<button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="toggle-reviewed-peek" aria-expanded="${TODAY_PULSE_STATE.showReviewedPeek ? "true" : "false"}">${TODAY_PULSE_STATE.showReviewedPeek ? "收起已看 ▴" : "查看最近已看 ▾"}</button>` : ""}
+            ${reviewedRows.length > 0 ? `<button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="toggle-reviewed-peek" aria-expanded="${TODAY_PULSE_STATE.showReviewedPeek ? "true" : "false"}">${TODAY_PULSE_STATE.showReviewedPeek ? `收起已看 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-1.5px;"><polyline points="18 15 12 9 6 15"/></svg>` : `查看最近已看 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-1.5px;"><polyline points="6 9 12 15 18 9"/></svg>`}</button>` : ""}
           </div>
         </div>
         ${TODAY_PULSE_STATE.showReviewedPeek && reviewedRows.length > 0 ? `
@@ -2249,7 +2277,9 @@ function _resolveConnectTopologyModel() {
 }
 
 function renderConnectTopologyStripHtml() {
+  if (_isQuickStartVisible()) return "";
   const m = _resolveConnectTopologyModel();
+  const extraSources = Math.max(0, m.activeSourceCount - m.sourcePills.length);
   const sourcePillsHtml = m.sourcePills.length
     ? m.sourcePills.map((src) => `
         <button
@@ -2259,9 +2289,11 @@ function renderConnectTopologyStripHtml() {
           data-source-id="${esc(src.id)}"
           title="查看 ${esc(src.label)}"
         >${esc(src.label)}</button>
-      `).join("")
+      `).join("") + (extraSources > 0
+        ? `<button type="button" class="chub-src-pill" data-home-action="chub-jump-source" data-source-id="__channels__" title="查看全部数据来源">+${fmtNum(extraSources)}</button>`
+        : "")
     : `
-      <button type="button" class="chub-src-pill" data-home-action="chub-jump-source" data-source-id="__channels__">数据源</button>
+      <button type="button" class="chub-src-pill" data-home-action="chub-jump-source" data-source-id="__channels__">数据来源</button>
       <button type="button" class="chub-src-pill" data-home-action="chub-jump-source" data-source-id="knowledge">知识库</button>
     `;
 
@@ -2301,22 +2333,22 @@ function renderConnectTopologyStripHtml() {
   }
 
   return `
-    <section class="chub-strip" aria-label="Context 与 Agent 连接总览">
-      <div class="chub-strip-side chub-strip-sources">
+    <section class="chub-strip" aria-label="数据来源与 Agent 连接总览">
+      <div class="chub-strip-side chub-strip-sources" style="flex-direction:column;align-items:flex-start;gap:6px;">
         <div class="chub-strip-meta">
-          <span class="chub-strip-lbl">全部 Context 来源</span>
+          <span class="chub-strip-lbl">全部数据来源</span>
           <span class="chub-strip-cnt tnum">${fmtNum(m.activeSourceCount)} 个活跃来源</span>
         </div>
-        <div class="chub-strip-pills">${sourcePillsHtml}</div>
+        <div class="chub-strip-pills" style="flex-wrap:nowrap;">${sourcePillsHtml}</div>
       </div>
 
       <span class="chub-strip-arrow" aria-hidden="true">→</span>
 
-      <div class="chub-strip-side chub-strip-agents">
+      <div class="chub-strip-side chub-strip-agents" style="flex-direction:column;align-items:flex-start;gap:6px;">
         <div class="chub-strip-meta">
           <span class="chub-strip-lbl">已连接 Agent</span>
         </div>
-        <div class="chub-strip-pills">${agentChips.join("")}</div>
+        <div class="chub-strip-pills" style="flex-wrap:nowrap;">${agentChips.join("")}</div>
       </div>
 
       <button type="button" class="md-btn md-btn--outlined md-btn--compact chub-strip-cta" data-home-action="chub-open-agents" data-chub-tab="local">+ 连接 Agent</button>

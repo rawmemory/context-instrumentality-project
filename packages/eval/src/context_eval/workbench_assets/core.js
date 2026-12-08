@@ -221,7 +221,8 @@ function applyTheme() {
   const effective = isDark ? "dark" : "light";
   const btn = document.getElementById("themeBtn");
   if (btn) {
-    btn.title = `主题: ${STATE.theme}（点击切换）`;
+    const themeLabel = STATE.theme === "light" ? "浅色" : (STATE.theme === "dark" ? "深色" : "跟随系统");
+    btn.title = `主题：${themeLabel}（点击切换）`;
     btn.innerHTML = isDark
       ? `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`
       : `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
@@ -333,6 +334,13 @@ function showToast(msg, opts) {
     el.classList.remove("show");
     el.classList.remove("is-error");
   }, isErr ? 5200 : 2600);
+}
+
+function dismissNonErrorToast() {
+  const el = document.getElementById("toast");
+  if (!el || !el.classList.contains("show") || el.classList.contains("is-error")) return;
+  clearTimeout(_toastTimer);
+  el.classList.remove("show");
 }
 
 if (typeof document !== "undefined" && !document.__rmToastDiagBound) {
@@ -764,7 +772,7 @@ function channelIconSvg(source) {
 
 function privacyLabel(tier) {
   if (tier === "shareable") return "Agent 可见";
-  if (tier === "redacted") return "脱敏指针";
+  if (tier === "redacted") return "脱敏可见";
   return "仅本机私密";
 }
 
@@ -921,6 +929,7 @@ function switchTab(name, channelSource) {
     openFeedbackModal();
     return;
   }
+  dismissNonErrorToast();
   if (name === "query" || name === "benchmarks") {
     STATE.tab = "debug";
     STATE.debugSub = name;
@@ -1137,7 +1146,11 @@ async function reloadAll(announce) {
     const pOv = fetch("/api/debug/overview" + qs).then(r => r.json()).then(ov => {
       STATE.overview = ov;
       if (STATE.tab === "profiles") safeRender(renderProfiles, "tab-profiles");
-      if (STATE.tab === "debug") safeRender(renderQuery, "tab-query");
+      if (STATE.tab === "debug") {
+        if (STATE.debugSub === "memory") safeRender(renderFidelityDebug, "tab-debug-fidelity");
+        else if (STATE.debugSub === "benchmarks") safeRender(renderBenchmarks, "tab-benchmarks");
+        else safeRender(renderQuery, "tab-query");
+      }
       scheduleSidebarRender();
     });
     const pUpd = fetch("/api/v1/app/update")
@@ -1431,7 +1444,7 @@ function renderSidebar() {
                 <span class="sb-name">${esc(proj)}</span>
               </button>
             `).join("")
-          : `<div class="sb-proj-empty">暂无归档项目</div>`}
+          : `<div class="sb-proj-empty">暂无活跃项目</div>`}
       </div>
       ${hasMoreProjs ? `
         <button type="button" class="sb-proj-more" data-sb-action="toggle-projects" aria-expanded="${projExpanded ? "true" : "false"}">
@@ -1443,12 +1456,14 @@ function renderSidebar() {
   if (prevNavScroll) navEl.scrollTop = prevNavScroll;
 
   const upd = STATE.appUpdate;
-  const showUpdPill = Boolean(upd && upd.update_available && !upd.dismissed && upd.latest_version);
+  const curVerTag = upd && upd.current_version ? _formatVersionTag(upd.current_version) : "";
+  const latestVerTag = upd && upd.latest_version ? _formatVersionTag(upd.latest_version) : "";
+  const showUpdPill = Boolean(upd && upd.update_available && !upd.dismissed && latestVerTag);
   const updPillHtml = showUpdPill ? `
     <div class="sb-update-pill" data-testid="sidebar-update-pill">
-      <button type="button" class="sb-update-main" data-sb-action="open-update" title="发现新版本 ${esc(upd.latest_version)}，点击查看更新方式">
+      <button type="button" class="sb-update-main" data-sb-action="open-update" title="发现新版本 ${esc(latestVerTag)}，点击查看更新方式">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><polyline points="5 12 12 5 19 12"/></svg>
-        <span class="sb-update-label">${esc(upd.latest_version)}</span>
+        <span class="sb-update-label">${esc(latestVerTag)}</span>
       </button>
       <button type="button" class="sb-update-act" data-sb-action="open-update">更新</button>
       <button type="button" class="sb-update-dismiss" data-sb-action="dismiss-update" title="忽略此版本" aria-label="忽略此版本">
@@ -1464,7 +1479,7 @@ function renderSidebar() {
     </select>
     ${updPillHtml}
     <div class="sb-foot-row">
-      <button type="button" class="sb-engine-status sb-engine-btn" data-sb-action="check-update" title="本地引擎就绪 · 共 ${fmtNum(totalEvents)} 条原始记录（点击检查更新）">${STATE.appUpdateChecking ? "正在检查更新…" : "本地引擎就绪"}</button>
+      <button type="button" class="sb-engine-status sb-engine-btn" data-sb-action="check-update" title="点击检查更新">${STATE.appUpdateChecking ? "正在检查更新…" : `本地引擎就绪${curVerTag ? ` <span class="sb-engine-ver" style="opacity:.68;font-size:10.5px;margin-left:3px;">${esc(curVerTag)}</span>` : ""}`}</button>
       <div class="sb-foot-btns">
         <button type="button" class="sb-debug-btn" data-sb-action="open-feedback" title="提交问题或建议">
           <span>反馈</span>
@@ -1484,6 +1499,68 @@ if (document.readyState === "loading") {
 }
 
 // ==================== In-App Instant Feedback Modal ====================
+const _MODAL_CLOSE_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
+
+function _formatVersionTag(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  return /^\d/.test(s) ? `v${s}` : s;
+}
+
+function _upgradeModalHeaderCloseBtn(modal, dataAttr, dataVal) {
+  if (!modal) return;
+  const closeBtn = modal.querySelector(".modal-head button");
+  if (!closeBtn) return;
+  closeBtn.type = "button";
+  closeBtn.className = "md-icon-btn";
+  closeBtn.removeAttribute("onclick");
+  closeBtn.setAttribute(dataAttr, dataVal);
+  closeBtn.setAttribute("aria-label", "关闭");
+  closeBtn.setAttribute("title", "关闭");
+  closeBtn.innerHTML = _MODAL_CLOSE_ICON_SVG;
+}
+
+function _bindFeedbackModalEvents() {
+  const modal = document.getElementById("feedbackModal");
+  if (!modal) return;
+  _upgradeModalHeaderCloseBtn(modal, "data-fb-action", "close");
+  modal.removeAttribute("onclick");
+  if (modal.dataset.fbBound === "1") return;
+  modal.dataset.fbBound = "1";
+  modal.addEventListener("click", (ev) => {
+    if (ev.target === modal) {
+      closeFeedbackModal();
+      return;
+    }
+    const btn = ev.target instanceof Element ? ev.target.closest("[data-fb-action]") : null;
+    if (!btn || !modal.contains(btn)) return;
+    const act = btn.dataset.fbAction;
+    if (act === "close") {
+      closeFeedbackModal();
+    } else if (act === "set-category") {
+      setFeedbackCategory(btn.dataset.category || "bug");
+    } else if (act === "toggle-diag-preview") {
+      toggleFeedbackDiagPreview();
+    } else if (act === "copy-fallback") {
+      copyFeedbackFallback();
+    } else if (act === "submit") {
+      submitInAppFeedback();
+    }
+  });
+  modal.addEventListener("input", (ev) => {
+    const t = ev.target;
+    if (!(t instanceof Element)) return;
+    if (t.id === "fbMessageInput") FEEDBACK_UI.message = t.value;
+    else if (t.id === "fbContactInput") FEEDBACK_UI.contact = t.value;
+  });
+  modal.addEventListener("change", (ev) => {
+    const t = ev.target;
+    if (t instanceof HTMLInputElement && t.dataset.fbField === "include-diag") {
+      toggleFeedbackDiag(t.checked);
+    }
+  });
+}
+
 const FEEDBACK_ENDPOINT = "https://rawmemory.app/api/beta-feedback";
 const FEEDBACK_CONTACT_KEY = "rawmemory_feedback_contact_v1";
 const FEEDBACK_UI = {
@@ -1519,6 +1596,7 @@ function _saveFeedbackContact(val) {
 async function openFeedbackModal(opts = {}) {
   const modal = document.getElementById("feedbackModal");
   if (!modal) return;
+  _bindFeedbackModalEvents();
   FEEDBACK_UI.open = true;
   FEEDBACK_UI.category = opts.category || "bug";
   if (typeof opts.prefill === "string") {
@@ -1695,8 +1773,8 @@ function renderFeedbackModal() {
       : `<div class="fb-result err">
            <div><strong>暂时无法连接反馈服务器</strong>（${esc(res.error || "网络波动")}）</div>
            <div style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap;">
-             <button class="pill sm outline" onclick="copyFeedbackFallback()">复制脱敏报告</button>
-             <a class="pill sm solid" href="https://github.com/rawmemory/context-instrumentality-project/issues/new" target="_blank" rel="noopener" style="text-decoration:none;">前往 GitHub 提 Issue ↗</a>
+             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-fb-action="copy-fallback">复制脱敏报告</button>
+             <a class="md-btn md-btn--filled md-btn--compact" href="https://github.com/rawmemory/context-instrumentality-project/issues/new" target="_blank" rel="noopener" style="text-decoration:none;">前往 GitHub 提 Issue ↗</a>
            </div>
          </div>`)
     : "";
@@ -1704,14 +1782,13 @@ function renderFeedbackModal() {
   body.innerHTML = `
     <div class="fb-form">
       <div class="fb-cat-row">
-        ${cats.map(c => `<button type="button" class="fb-cat-btn ${FEEDBACK_UI.category === c.key ? "on" : ""}" onclick="setFeedbackCategory('${c.key}')">${c.label}</button>`).join("")}
+        ${cats.map(c => `<button type="button" class="fb-cat-btn ${FEEDBACK_UI.category === c.key ? "on" : ""}" data-fb-action="set-category" data-category="${c.key}">${c.label}</button>`).join("")}
       </div>
 
       <textarea
         id="fbMessageInput"
         class="fb-textarea"
         placeholder="简述遇到的问题或想要的改进…"
-        oninput="FEEDBACK_UI.message=this.value"
       >${esc(FEEDBACK_UI.message)}</textarea>
 
       <input
@@ -1720,16 +1797,15 @@ function renderFeedbackModal() {
         type="text"
         value="${esc(FEEDBACK_UI.contact)}"
         placeholder="联系方式（选填，邮箱或 GitHub 账号，仅用于回复）"
-        oninput="FEEDBACK_UI.contact=this.value"
       />
 
       <div class="fb-diag-box">
         <div class="fb-diag-top">
           <label class="fb-diag-chk">
-            <input type="checkbox" ${FEEDBACK_UI.includeDiag ? "checked" : ""} onchange="toggleFeedbackDiag(this.checked)" />
+            <input type="checkbox" data-fb-field="include-diag" ${FEEDBACK_UI.includeDiag ? "checked" : ""} />
             <span>附带本机脱敏环境摘要（强烈推荐，定位快 10 倍）</span>
           </label>
-          <button type="button" class="fd-link-btn" onclick="toggleFeedbackDiagPreview()">
+          <button type="button" class="fd-link-btn" data-fb-action="toggle-diag-preview">
             ${FEEDBACK_UI.showDiagPreview ? "收起预览" : (FEEDBACK_UI.diagLoading ? "采集中…" : "预览脱敏全文")}
           </button>
         </div>
@@ -1756,8 +1832,8 @@ function renderFeedbackModal() {
       <div class="fb-actions">
         <a href="https://rawmemory.app/beta#feedback" target="_blank" rel="noopener" style="font-size:11.5px;color:var(--muted);text-decoration:none;">或在网页端填写详细问卷 ↗</a>
         <div style="display:flex;gap:8px;">
-          <button type="button" class="pill sm outline" onclick="closeFeedbackModal()">取消</button>
-          <button type="button" class="pill sm solid" ${FEEDBACK_UI.submitting ? "disabled" : ""} onclick="submitInAppFeedback()">
+          <button type="button" class="md-btn md-btn--outlined" data-fb-action="close">取消</button>
+          <button type="button" class="md-btn md-btn--filled" ${FEEDBACK_UI.submitting ? "disabled" : ""} data-fb-action="submit">
             ${FEEDBACK_UI.submitting ? "发送中…" : "立即发送反馈"}
           </button>
         </div>
@@ -1787,7 +1863,9 @@ function _copyUpdateText(val, msg) {
 
 function _bindUpdateModalEvents() {
   const modal = document.getElementById("updateModal");
-  if (!modal || modal.dataset.updBound === "1") return;
+  if (!modal) return;
+  _upgradeModalHeaderCloseBtn(modal, "data-upd-action", "close");
+  if (modal.dataset.updBound === "1") return;
   modal.dataset.updBound = "1";
   modal.addEventListener("click", (ev) => {
     if (ev.target === modal) {
@@ -1847,8 +1925,8 @@ function renderUpdateModal() {
   const titleEl = document.getElementById("updateModalTitle");
   if (!body) return;
   const upd = STATE.appUpdate || {};
-  const curVer = upd.current_version || "当前版本";
-  const latestVer = upd.latest_version || "";
+  const curVer = _formatVersionTag(upd.current_version) || "当前版本";
+  const latestVer = _formatVersionTag(upd.latest_version);
   const avail = Boolean(upd.update_available && latestVer);
   const installCmd = upd.install_command || "curl -fsSL https://rawmemory.app/install | bash";
   const releaseUrl = upd.release_url || "https://rawmemory.app/beta";
@@ -1872,14 +1950,14 @@ function renderUpdateModal() {
         <pre class="upd-cmd-code">${esc(installCmd)}</pre>
       </div>
       <div class="upd-actions">
-        ${isNative ? `<button type="button" class="pill sm solid" data-upd-action="native-update">立即在终端更新</button>` : ""}
-        <button type="button" class="pill sm ${isNative ? "outline" : "solid"}" data-upd-action="copy-cmd">复制更新命令</button>
-        <button type="button" class="pill sm outline" data-upd-action="copy-agent">复制给 AI Agent 更新</button>
+        ${isNative ? `<button type="button" class="md-btn md-btn--filled" data-upd-action="native-update">立即在终端更新</button>` : ""}
+        <button type="button" class="md-btn ${isNative ? "md-btn--outlined" : "md-btn--filled"}" data-upd-action="copy-cmd">复制更新命令</button>
+        <button type="button" class="md-btn md-btn--outlined" data-upd-action="copy-agent">复制给 AI Agent 更新</button>
       </div>
       <div class="upd-foot">
         <a class="upd-link" href="${esc(releaseUrl)}" target="_blank" rel="noopener">查看发布详情 ↗</a>
         <div style="display:flex;align-items:center;gap:8px;">
-          ${avail ? `<button type="button" class="pill sm outline" data-upd-action="dismiss">忽略此版本</button>` : `<button type="button" class="pill sm outline" data-upd-action="recheck">重新检查</button>`}
+          ${avail ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-upd-action="dismiss">忽略此版本</button>` : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-upd-action="recheck">重新检查</button>`}
         </div>
       </div>
     </div>
@@ -1900,7 +1978,7 @@ async function checkAppUpdateNow(opts = {}) {
     } else if (u && u.offline) {
       showToast("当前离线或网络受限，暂时无法检查更新");
     } else {
-      const verTag = u && u.current_version ? ` (${u.current_version})` : "";
+      const verTag = u && u.current_version ? ` (${_formatVersionTag(u.current_version)})` : "";
       showToast(`当前已是最新版本${verTag}`);
       if (opts.openIfUpToDate || STATE.updateModalOpen) renderUpdateModal();
     }
