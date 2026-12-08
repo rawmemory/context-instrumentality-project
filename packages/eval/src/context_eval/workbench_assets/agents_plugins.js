@@ -86,6 +86,51 @@ const _CHUB_SCOPE_LABELS = {
   "memories:write": "记忆写入",
 };
 
+const _CHUB_PRESET_LABELS = {
+  grok: "Grok",
+  meta_muse: "Meta Muse",
+  claude_ai: "Claude.ai",
+  chatgpt: "ChatGPT",
+  instinct: "Instinct",
+  custom: "自定义",
+};
+
+function _formatCloudProtocolLabel(rawProtocol, fallback) {
+  const s = String(rawProtocol || "").trim();
+  if (!s) return fallback || "Remote MCP · OAuth 2.1";
+  const lower = s.toLowerCase();
+  if (lower === "remote_mcp" || lower === "remote-mcp" || lower === "mcp") {
+    return fallback || "Remote MCP · OAuth 2.1";
+  }
+  if (lower === "portable_brief" || lower === "portable-brief") {
+    return "便携上下文包";
+  }
+  return s;
+}
+
+function _formatGrantPresetBadge(presetSlug, grantLabel) {
+  const raw = String(presetSlug || "").trim();
+  if (!raw) return "";
+  const friendly = _CHUB_PRESET_LABELS[raw.toLowerCase()] || raw;
+  const lblNorm = String(grantLabel || "").toLowerCase();
+  if (lblNorm && (lblNorm.includes(friendly.toLowerCase()) || lblNorm.includes(raw.toLowerCase()))) {
+    return "";
+  }
+  return friendly;
+}
+
+function _formatInstallError(errItem) {
+  if (typeof errItem === "string") return errItem;
+  if (errItem && typeof errItem === "object") {
+    const cid = errItem.client_id ? String(errItem.client_id) : "";
+    const msg = errItem.error || errItem.message || "";
+    if (cid && msg) return `${cid}: ${msg}`;
+    if (msg) return String(msg);
+    if (cid) return cid;
+  }
+  return "未知错误";
+}
+
 function _formatScopeSummary(raw) {
   const s = String(raw || "").trim();
   if (!s) return "记忆 · 知识库 · Vault T1";
@@ -142,7 +187,7 @@ async function installAllDetectedAgents() {
     if (cnt > 0) {
       showToast(`已一键接入 ${cnt} 个本机 Agent（重启对应客户端即可生效）`);
     } else if (errs.length > 0) {
-      showToast("部分 Agent 接入异常：" + String(errs[0]));
+      showToast("部分 Agent 接入异常：" + _formatInstallError(errs[0]));
     } else {
       showToast("已检测到的本机 Agent 均已处于最新接入状态");
     }
@@ -356,14 +401,15 @@ function _resolveCloudPresets(overview) {
     const keys = aliasMap[def.id] || [normKey(def.id)];
     const hit = serverList.find((p) => p && keys.includes(normKey(p.id || p.name)));
     if (!hit) return def;
-    const steps = Array.isArray(hit.steps) && hit.steps.length ? hit.steps.slice(0, 3) : def.steps;
+    const rawSteps = Array.isArray(hit.steps) && hit.steps.length ? hit.steps.slice(0, 3) : def.steps;
+    const steps = rawSteps.map((st) => String(st || "").replace(/`/g, "").trim()).filter(Boolean);
     return {
       id: String(hit.id || def.id),
       name: String(hit.name || def.name),
       vendor: String(hit.vendor || def.vendor),
-      protocol: String(hit.protocol || def.protocol),
+      protocol: _formatCloudProtocolLabel(hit.protocol, def.protocol),
       setup_url: String(hit.setup_url || def.setup_url || ""),
-      steps,
+      steps: steps.length ? steps : def.steps,
     };
   });
 }
@@ -783,7 +829,8 @@ function _renderRemoteAgentsTabHtml(chub) {
     ? `<div class="chub-grant-list">
         ${grants.map((g) => {
           const gid = String(g.id || "");
-          const glbl = String(g.label || g.client_preset || gid);
+          const glbl = String(g.label || _CHUB_PRESET_LABELS[String(g.client_preset || "").toLowerCase()] || g.client_preset || gid);
+          const presetBadge = _formatGrantPresetBadge(g.client_preset, glbl);
           const scList = Array.isArray(g.scopes) ? g.scopes : [];
           const lastUsedTxt = g.last_used_ms ? `最近使用 ${fmtTimeShort(g.last_used_ms)}` : "尚未调用";
           const createdTxt = g.created_at_ms ? `签发于 ${fmtTimeShort(g.created_at_ms)}` : "";
@@ -794,7 +841,7 @@ function _renderRemoteAgentsTabHtml(chub) {
               <div class="chub-grant-main">
                 <div class="chub-grant-top">
                   <strong class="chub-grant-label">${esc(glbl)}</strong>
-                  ${g.client_preset ? `<span class="chip">${esc(g.client_preset)}</span>` : ""}
+                  ${presetBadge ? `<span class="chip">${esc(presetBadge)}</span>` : ""}
                   ${scList.map((sc) => `<span class="chub-scope-pill">${esc(_CHUB_SCOPE_LABELS[sc] || sc)}</span>`).join("")}
                 </div>
                 ${metaParts ? `<div class="chub-grant-meta tnum">${esc(metaParts)}</div>` : ""}

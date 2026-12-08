@@ -133,12 +133,13 @@ const dom = new JSDOM(data.html, {
         return ok({
           ok: true,
           sources: {
-            active_count: 3,
+            active_count: 4,
             total_events: 4200,
             items: [
               { id: 'browser', label: '浏览器', active: true, count: 3000 },
               { id: 'ai_chat', label: 'AI 对话', active: true, count: 1100 },
               { id: 'knowledge', label: '知识库', active: true, count: 100 },
+              { id: 'vault_t1', label: '加密资料 T1', active: true, count: 5 },
             ],
           },
           local: {
@@ -160,7 +161,16 @@ const dom = new JSDOM(data.html, {
             grants: [],
             recent_audit: [],
           },
-          cloud_presets: [],
+          cloud_presets: [
+            {
+              id: 'grok',
+              name: 'Grok / Grok Bot',
+              vendor: 'xAI',
+              protocol: 'remote_mcp',
+              setup_url: 'https://grok.com/connectors',
+              steps: ['打开 `grok.com/connectors` 新增连接器', '粘贴 `/mcp` 地址与专属 Token'],
+            },
+          ],
         });
       }
       if (u.startsWith('/api/v1/today/pulse')) return ok({ recall: {}, rhythm: { active_sources_count: 3, days: [] }, echoes: [], recent_memories: [] });
@@ -202,6 +212,12 @@ async function run() {
   const tabAfterBrowser = w.eval('STATE.tab');
   const chAfterBrowser = w.eval('STATE.selectedChannel');
 
+  // Jump to #vault via vault_t1 source pill
+  w.switchTab('today');
+  await new Promise((r) => setTimeout(r, 40));
+  tab.querySelector('.chub-src-pill[data-source-id="vault_t1"]')?.click();
+  const tabAfterVaultT1 = w.eval('STATE.tab');
+
   // Jump to #agents remote tab via cloud chip
   w.switchTab('today');
   await new Promise((r) => setTimeout(r, 40));
@@ -219,7 +235,7 @@ async function run() {
   console.log(JSON.stringify({
     errs: w.__errs,
     hasStrip: Boolean(strip),
-    hasSourcesHeading: stripText.includes('全部 Context 来源') && stripText.includes('3 个活跃来源'),
+    hasSourcesHeading: stripText.includes('全部 Context 来源') && stripText.includes('4 个活跃来源'),
     hasArrow: Boolean(tab.querySelector('.chub-strip-arrow')),
     hasAgentsHeading: stripText.includes('已连接 Agent'),
     filledLabels,
@@ -229,6 +245,7 @@ async function run() {
     tabAfterKnowledge,
     tabAfterBrowser,
     chAfterBrowser,
+    tabAfterVaultT1,
     tabAfterCloud,
     chubTabAfterCloud,
     tabAfterCta,
@@ -245,11 +262,12 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["hasArrow"] is True
     assert out["hasAgentsHeading"] is True
     assert out["filledLabels"] == ["记住"]
-    assert out["srcPills"] == ["浏览器", "AI 对话", "知识库"]
+    assert out["srcPills"] == ["浏览器", "AI 对话", "知识库", "加密资料 T1"]
     assert out["agentChips"] == ["Antigravity", "Claude Code", "云端: 1"]
     assert out["ctaText"] == "+ 连接 Agent"
     assert out["tabAfterKnowledge"] == "knowledge"
     assert out["tabAfterBrowser"] == "channels" and out["chAfterBrowser"] == "browser"
+    assert out["tabAfterVaultT1"] == "vault"
     assert out["tabAfterCloud"] == "agents" and out["chubTabAfterCloud"] == "remote"
     assert out["tabAfterCta"] == "agents" and out["chubTabAfterCta"] == "local"
 
@@ -384,7 +402,16 @@ const dom = new JSDOM(data.html, {
               { ts_ms: Date.now() - 12000, agent_label: 'Claude.ai', tool: 'recall_memory', status: 'ok', latency_ms: 42 },
             ],
           },
-          cloud_presets: [],
+          cloud_presets: [
+            {
+              id: 'grok',
+              name: 'Grok / Grok Bot',
+              vendor: 'xAI',
+              protocol: 'remote_mcp',
+              setup_url: 'https://grok.com/connectors',
+              steps: ['打开 `grok.com/connectors` 新增连接器', '粘贴 `/mcp` 地址与专属 Token'],
+            },
+          ],
         });
       }
       if (u.startsWith('/api/agents/status')) {
@@ -435,6 +462,10 @@ async function run() {
   await new Promise((r) => setTimeout(r, 40));
   const privacyBannerTxt = tab.querySelector('.chub-privacy-banner')?.textContent?.trim() || '';
   const cloudCardNames = Array.from(tab.querySelectorAll('.chub-cloud-card .chub-cloud-name')).map((el) => el.textContent.trim());
+  const cloudProtocols = Array.from(tab.querySelectorAll('.chub-cloud-card .chub-scope-pill')).map((el) => el.textContent.trim());
+  const cloudStepsText = Array.from(tab.querySelectorAll('.chub-cloud-card .chub-step-list li')).map((el) => el.textContent.trim()).join(' | ');
+  const existingGrantChips = Array.from(tab.querySelectorAll('.chub-grant-row[data-grant-id="gr_existing"] .chip')).map((el) => el.textContent.trim());
+  const formattedObjErr = w._formatInstallError({ client_id: 'zed', error: 'config write denied' });
 
   // Switch tunnel mode to custom -> custom URL input appears, then back to cloudflared
   const selTunnel = doc.getElementById('chubTunnelMode');
@@ -454,6 +485,7 @@ async function run() {
   tab.querySelector('[data-chub-action="mint-token"][data-preset-id="grok"]')?.click();
   await new Promise((r) => setTimeout(r, 80));
   const mintedBannerToken = tab.querySelector('.chub-token-val')?.textContent?.trim() || '';
+  const grokGrantChips = Array.from(tab.querySelectorAll('.chub-grant-row[data-grant-id="gr_grok_1"] .chip')).map((el) => el.textContent.trim());
   const grantsCountAfterMint = tab.querySelectorAll('.chub-grant-row').length;
   const auditRowCount = tab.querySelectorAll('.chub-audit-row').length;
 
@@ -492,6 +524,11 @@ async function run() {
     installAllCalled,
     privacyBannerTxt,
     cloudCardNames,
+    cloudProtocols,
+    cloudStepsText,
+    existingGrantChips,
+    grokGrantChips,
+    formattedObjErr,
     customInputVisible,
     endpointUrlShown,
     mintedBannerToken,
@@ -529,6 +566,11 @@ run().catch((e) => { console.error(e); process.exit(1); });
         "Claude.ai (Web / iOS)",
         "ChatGPT Connectors",
     ]
+    assert all("remote_mcp" not in p for p in out["cloudProtocols"])
+    assert "`" not in out["cloudStepsText"]
+    assert out["existingGrantChips"] == ["Claude.ai"]
+    assert out["grokGrantChips"] == []
+    assert out["formattedObjErr"] == "zed: config write denied"
     assert out["customInputVisible"] is True
     assert out["endpointUrlShown"] == "https://live-demo.trycloudflare.com/mcp"
     assert out["mintedBannerToken"] == "rm_cloud_secret_once_xyz123"

@@ -2514,7 +2514,7 @@ function _bindTodayActions(host) {
         const srcId = homeBtn.dataset.sourceId || "";
         if (srcId === "knowledge" || srcId === "knowledge_vault") {
           switchTab("knowledge");
-        } else if (srcId === "vault") {
+        } else if (srcId === "vault" || srcId === "vault_t1") {
           switchTab("vault");
         } else if (srcId === "__channels__" || !srcId) {
           switchTab("channels");
