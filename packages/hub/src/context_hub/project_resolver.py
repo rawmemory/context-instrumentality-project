@@ -288,7 +288,7 @@ def project_from_path(raw_path: str | None) -> str | None:
         if "." in part and len(parts) > 1 and not part.startswith("."):
             suffix = Path(part).suffix.lower()
             stem = Path(part).stem
-            # Keep meaningful project-like document stems only if parent is generic (e.g. Growth/fatesense-seo-playbook.md)
+            # Keep meaningful project-like document stems only if parent is generic (e.g. Growth/my-product-playbook.md)
             if suffix in {".md", ".markdown", ".pdf", ".doc", ".docx", ".txt"} and len(stem) >= 6:
                 parent_slug = normalize_project_slug(parts[idx - 1]) if idx > 0 else None
                 if parent_slug is None:

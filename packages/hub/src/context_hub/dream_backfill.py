@@ -2808,7 +2808,7 @@ def run_historical_dream_backfill(
                     "user_focus_hints": s.get("user_focus_hints") or [],
                 }
 
-            # 2-level chronological Epoch Reduce for very large clusters (>16 shards, e.g. global/combo)
+            # 2-level chronological Epoch Reduce for very large clusters (>16 shards, e.g. global or multi-month projects)
             if len(ordered_shards) > 16:
                 bucket_sz = max(10, (len(ordered_shards) + 5) // 6)
                 buckets = [ordered_shards[i : i + bucket_sz] for i in range(0, len(ordered_shards), bucket_sz)]
