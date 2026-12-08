@@ -7,6 +7,8 @@ const KN_STATE = {
   status: null,
   listData: null,
   candidates: [],
+  privateChannels: [],
+  privateChannelsLoaded: false,
   selectedCardId: null,
   cardCache: {},
   egoCache: {},
@@ -22,6 +24,9 @@ const KN_STATE = {
   inspectorMode: "guide",  // guide | evidence | evolution | markdown
   showCandidates: false,
   showSettings: false,
+  settingsDraftPrivateEnabled: null,
+  settingsDraftAllowlist: null,
+  settingsDraftExtraKeywords: "",
   syncToAiDraft: false,
   noteDraft: "",
   busyAction: "",
@@ -131,10 +136,21 @@ async function loadKnowledge(opts) {
 
 async function loadKnowledgeCandidates() {
   try {
-    const res = await fetch("/api/v1/knowledge/candidates?limit=20&include_drafted=false");
+    const res = await fetch("/api/v1/knowledge/candidates?limit=24&include_drafted=false");
     if (!res.ok) return;
     const data = await res.json();
     KN_STATE.candidates = Array.isArray(data.items) ? data.items : [];
+  } catch (_) {}
+}
+
+async function loadKnowledgePrivateChannels(force) {
+  if (KN_STATE.privateChannelsLoaded && !force) return;
+  try {
+    const res = await fetch("/api/v1/knowledge/private-channels?lookback_days=14&limit=40");
+    if (!res.ok) return;
+    const data = await res.json();
+    KN_STATE.privateChannels = Array.isArray(data.items) ? data.items : [];
+    KN_STATE.privateChannelsLoaded = true;
   } catch (_) {}
 }
 
@@ -222,15 +238,23 @@ async function openKnowledgeForSession(sessionId) {
   }
 }
 
-async function openKnowledgeForEpisode(episodeId) {
-  if (!episodeId) return;
+async function openKnowledgeForCandidate(opts) {
+  const options = opts || {};
+  const payload = { trigger_reason: "manual", use_runner: true };
+  if (options.voiceClusterId) payload.voice_cluster_id = options.voiceClusterId;
+  else if (options.rawId) payload.raw_id = options.rawId;
+  else if (options.episodeId) payload.episode_id = options.episodeId;
+  else if (options.sessionId) payload.session_id = options.sessionId;
+  else return;
+  if (options.allowLocalOnly) payload.allow_local_only = true;
+
   KN_STATE.busyAction = "generate";
   if (STATE.tab === "knowledge") renderKnowledge();
   try {
     const res = await fetch("/api/v1/knowledge/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ episode_id: episodeId, trigger_reason: "manual", use_runner: true }),
+      body: JSON.stringify(payload),
     });
     const data = await res.json();
     if (!res.ok || !data.card) throw new Error(data.detail || "该上下文暂无足够信号");
@@ -248,23 +272,44 @@ async function openKnowledgeForEpisode(episodeId) {
   }
 }
 
+async function openKnowledgeForEpisode(episodeId) {
+  return openKnowledgeForCandidate({ episodeId });
+}
+
 async function triggerKnowledgeScan(reason) {
   if (KN_STATE.busyAction) return;
   KN_STATE.busyAction = "scan";
   renderKnowledge();
-  showToast("正在扫描静默上下文并用本机 AI 提炼重点图…");
+  showToast("正在执行 0-token 漏斗筛选并单次合批提炼重点图…");
   try {
+    const cfg = (KN_STATE.status && KN_STATE.status.config) || {};
+    const batchMax = Math.max(1, Math.min(6, Number(cfg.batch_size || 4)));
     const res = await fetch("/api/v1/knowledge/scan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ trigger_reason: reason || "idle_timeout", use_runner: true, max_cards: 4 }),
+      body: JSON.stringify({ trigger_reason: reason || "idle_timeout", use_runner: true, max_cards: batchMax }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "扫描失败");
+    if (KN_STATE.status && data.budget) KN_STATE.status.budget = data.budget;
+    if (data.skipped && data.reason === "daily_budget_reached") {
+      showToast("今日 AI 提炼次数已达上限，可在「收口设置」调整每日配额");
+      return;
+    }
+    if (data.skipped && data.reason === "draft_cap_reached") {
+      showToast("待收口草稿已达上限，先收纳或忽略几张再扫描");
+      return;
+    }
     const createdCnt = (data.created || []).length;
     const updatedCnt = (data.updated || []).length;
     if (createdCnt || updatedCnt) {
-      showToast(`已收口 ${createdCnt} 张新草稿${updatedCnt ? `，增量更新 ${updatedCnt} 张` : ""}`);
+      if (data.mode === "batched_ai" && Number(data.llm_calls || 0) > 0) {
+        showToast(
+          `单次合批提炼完成（仅耗 ${fmtNum(data.llm_calls)} 次调用）：新生成 ${fmtNum(createdCnt)} 张知识图卡${updatedCnt ? `，更新 ${fmtNum(updatedCnt)} 张` : ""}`,
+        );
+      } else {
+        showToast(`已收口 ${fmtNum(createdCnt)} 张新草稿${updatedCnt ? `，增量更新 ${fmtNum(updatedCnt)} 张` : ""}`);
+      }
       const firstId = (data.created && data.created[0]) || (data.updated && data.updated[0]) || KN_STATE.selectedCardId;
       await loadKnowledge({ silent: true, selectCardId: firstId, forceDetail: true });
     } else {
@@ -443,12 +488,59 @@ async function saveKnowledgeSettingsForm() {
   const idleEl = document.getElementById("knCfgIdle");
   const hourEl = document.getElementById("knCfgHour");
   const minEl = document.getElementById("knCfgMin");
+  const budgetEl = document.getElementById("knCfgDailyBudget");
+  const batchEl = document.getElementById("knCfgBatchSize");
+  const voiceEl = document.getElementById("knCfgVoice");
+  const browserEl = document.getElementById("knCfgBrowser");
+  const privEl = document.getElementById("knCfgPrivateEnabled");
+  const extraEl = document.getElementById("knCfgAllowlistExtra");
   const gitEl = document.getElementById("knCfgGit");
   const runnerEl = document.getElementById("knCfgRunner");
+
+  const allowSet = new Set();
+  const allowMap = new Map();
+  const checkedBoxes = document.querySelectorAll("[data-kn-allowlist-title]");
+  if (checkedBoxes.length) {
+    checkedBoxes.forEach((box) => {
+      if (box instanceof HTMLInputElement && box.checked) {
+        const val = String(box.dataset.knAllowlistTitle || "").trim();
+        if (val && !allowSet.has(val.toLowerCase())) {
+          allowSet.add(val.toLowerCase());
+          allowMap.set(val.toLowerCase(), val);
+        }
+      }
+    });
+  } else if (Array.isArray(KN_STATE.settingsDraftAllowlist)) {
+    KN_STATE.settingsDraftAllowlist.forEach((raw) => {
+      const val = String(raw || "").trim();
+      if (val && !allowSet.has(val.toLowerCase())) {
+        allowSet.add(val.toLowerCase());
+        allowMap.set(val.toLowerCase(), val);
+      }
+    });
+  }
+  const extraRaw = extraEl ? String(extraEl.value || "") : String(KN_STATE.settingsDraftExtraKeywords || "");
+  extraRaw
+    .split(/[,，\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .forEach((val) => {
+      if (!allowSet.has(val.toLowerCase())) {
+        allowSet.add(val.toLowerCase());
+        allowMap.set(val.toLowerCase(), val);
+      }
+    });
+
   const patch = {
     idle_minutes: idleEl ? Number(idleEl.value || 20) : 20,
     nightly_hour: hourEl ? Number(hourEl.value || 23) : 23,
     nightly_minute: minEl ? Number(minEl.value || 30) : 30,
+    daily_llm_budget: budgetEl ? Number(budgetEl.value || 4) : 4,
+    batch_size: batchEl ? Number(batchEl.value || 4) : 4,
+    include_voice_clusters: voiceEl ? Boolean(voiceEl.checked) : true,
+    include_browser_reads: browserEl ? Boolean(browserEl.checked) : true,
+    local_only_channels_enabled: privEl ? Boolean(privEl.checked) : Boolean(KN_STATE.settingsDraftPrivateEnabled),
+    local_only_title_allowlist: Array.from(allowMap.values()),
     git_auto_commit: gitEl ? Boolean(gitEl.checked) : true,
     runner_mode: runnerEl ? String(runnerEl.value || "auto") : "auto",
   };
@@ -462,7 +554,12 @@ async function saveKnowledgeSettingsForm() {
     if (!res.ok) throw new Error(data.detail || "保存失败");
     if (KN_STATE.status && data.config) KN_STATE.status.config = data.config;
     KN_STATE.showSettings = false;
-    showToast("已保存自动收口与归档设置");
+    KN_STATE.settingsDraftPrivateEnabled = null;
+    KN_STATE.settingsDraftAllowlist = null;
+    KN_STATE.settingsDraftExtraKeywords = "";
+    showToast("已保存自动收口、合批配额与输入渠道设置");
+    await loadKnowledgeStatusBadge();
+    if (KN_STATE.showCandidates) await loadKnowledgeCandidates();
     renderKnowledge();
   } catch (err) {
     showToast("保存设置失败：" + String((err && err.message) || err));
@@ -602,7 +699,50 @@ function renderKnowledge() {
   if (!el) return;
 
   const st = KN_STATE.status || {};
-  const cfg = st.config || { idle_minutes: 20, nightly_hour: 23, nightly_minute: 30, git_auto_commit: true, runner_mode: "auto" };
+  const cfg = st.config || {
+    idle_minutes: 20,
+    nightly_hour: 23,
+    nightly_minute: 30,
+    daily_llm_budget: 4,
+    batch_size: 4,
+    include_voice_clusters: true,
+    include_browser_reads: true,
+    browser_min_chars: 500,
+    local_only_channels_enabled: false,
+    local_only_title_allowlist: [],
+    git_auto_commit: true,
+    runner_mode: "auto",
+  };
+  const budget = st.budget || {
+    used_today: 0,
+    daily_limit: Number(cfg.daily_llm_budget || 4),
+    remaining: Number(cfg.daily_llm_budget || 4),
+    batch_size: Number(cfg.batch_size || 4),
+  };
+  const privEnabledDraft = KN_STATE.settingsDraftPrivateEnabled !== null
+    ? Boolean(KN_STATE.settingsDraftPrivateEnabled)
+    : Boolean(cfg.local_only_channels_enabled);
+  const allowlistDraft = Array.isArray(KN_STATE.settingsDraftAllowlist)
+    ? KN_STATE.settingsDraftAllowlist
+    : (Array.isArray(cfg.local_only_title_allowlist) ? cfg.local_only_title_allowlist : []);
+  const allowLowerSet = new Set(allowlistDraft.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean));
+  const mergedPrivateChannels = (() => {
+    const seen = new Set();
+    const out = [];
+    (KN_STATE.privateChannels || []).forEach((ch) => {
+      const t = String((ch && ch.title) || "").trim();
+      if (!t || seen.has(t.toLowerCase())) return;
+      seen.add(t.toLowerCase());
+      out.push({ title: t, episode_count: Number(ch.episode_count || 0) });
+    });
+    allowlistDraft.forEach((raw) => {
+      const t = String(raw || "").trim();
+      if (!t || seen.has(t.toLowerCase())) return;
+      seen.add(t.toLowerCase());
+      out.push({ title: t, episode_count: 0 });
+    });
+    return out;
+  })();
   const listData = KN_STATE.listData || { items: [], draft_count: 0, archived_count: 0, total: 0 };
   const listItems = Array.isArray(listData.items) ? listData.items : [];
   const card = KN_STATE.selectedCardId ? (KN_STATE.cardCache[KN_STATE.selectedCardId] || null) : null;
@@ -671,14 +811,28 @@ function renderKnowledge() {
             <button type="button" class="md-btn ${KN_STATE.showSettings ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="toggle-settings">收口 · ${fmtNum(cfg.idle_minutes || 20)}m</button>
             ${KN_STATE.showSettings ? `
               <div class="pop-menu kn-settings-pop" role="dialog" aria-label="知识自动收口设置">
-                <div class="kn-pop-title">自动收口与独立归档</div>
-                <label class="kn-pop-field">
-                  <span>静默触发（分钟）</span>
-                  <input id="knCfgIdle" type="number" min="5" max="180" value="${esc(cfg.idle_minutes || 20)}" />
-                </label>
+                <div class="kn-pop-title">自动收口、省流合批与输入范围</div>
+                <div class="kn-budget-pill tnum">
+                  <span>今日 AI 合批：<strong>${fmtNum(budget.used_today || 0)} / ${fmtNum(budget.daily_limit || cfg.daily_llm_budget || 4)}</strong> 次</span>
+                  <span>剩余 ${fmtNum(budget.remaining ?? 0)} 次</span>
+                </div>
                 <div class="kn-pop-row2">
                   <label class="kn-pop-field">
-                    <span>每晚兜底（时）</span>
+                    <span>每日 AI 上限（次）</span>
+                    <input id="knCfgDailyBudget" type="number" min="1" max="30" value="${esc(cfg.daily_llm_budget ?? 4)}" />
+                  </label>
+                  <label class="kn-pop-field">
+                    <span>单次合批条数</span>
+                    <input id="knCfgBatchSize" type="number" min="1" max="6" value="${esc(cfg.batch_size ?? 4)}" />
+                  </label>
+                </div>
+                <div class="kn-pop-row3">
+                  <label class="kn-pop-field">
+                    <span>静默（分）</span>
+                    <input id="knCfgIdle" type="number" min="5" max="180" value="${esc(cfg.idle_minutes || 20)}" />
+                  </label>
+                  <label class="kn-pop-field">
+                    <span>兜底（时）</span>
                     <input id="knCfgHour" type="number" min="0" max="23" value="${esc(cfg.nightly_hour ?? 23)}" />
                   </label>
                   <label class="kn-pop-field">
@@ -686,11 +840,39 @@ function renderKnowledge() {
                     <input id="knCfgMin" type="number" min="0" max="59" value="${esc(cfg.nightly_minute ?? 30)}" />
                   </label>
                 </div>
+                <div class="kn-pop-sec">输入渠道范围</div>
+                <label class="kn-pop-check">
+                  <input id="knCfgVoice" type="checkbox" ${cfg.include_voice_clusters !== false ? "checked" : ""} />
+                  <span>语音录音独立成卡（15 分钟聚类）</span>
+                </label>
+                <label class="kn-pop-check">
+                  <input id="knCfgBrowser" type="checkbox" ${cfg.include_browser_reads !== false ? "checked" : ""} />
+                  <span>网页精读长文独立成卡（≥${fmtNum(cfg.browser_min_chars || 500)} 字）</span>
+                </label>
+                <label class="kn-pop-check">
+                  <input id="knCfgPrivateEnabled" type="checkbox" ${privEnabledDraft ? "checked" : ""} />
+                  <span>私密/社交会话按白名单纳入</span>
+                </label>
+                ${privEnabledDraft ? `
+                  <div class="kn-allowlist-wrap">
+                    <div class="kn-allowlist-hint">仅勾选的会话进入 0-token 长对话筛选（≥600 字且单条 ≥120 字）</div>
+                    <div class="kn-allowlist-box">
+                      ${mergedPrivateChannels.length ? mergedPrivateChannels.map((ch) => `
+                        <label class="kn-allowlist-item">
+                          <input type="checkbox" data-kn-allowlist-title="${esc(ch.title)}" ${allowLowerSet.has(ch.title.toLowerCase()) ? "checked" : ""} />
+                          <span class="kn-allowlist-name" title="${esc(ch.title)}">${esc(ch.title)}</span>
+                          ${ch.episode_count > 0 ? `<span class="kn-allowlist-cnt tnum">${fmtNum(ch.episode_count)}</span>` : ""}
+                        </label>
+                      `).join("") : `<div class="kn-allowlist-empty">${KN_STATE.privateChannelsLoaded ? "近 14 天暂未发现本地私密会话标题" : "正在读取可选会话列表…"}</div>`}
+                    </div>
+                    <input id="knCfgAllowlistExtra" class="kn-allowlist-extra" type="text" value="${esc(KN_STATE.settingsDraftExtraKeywords || "")}" placeholder="手动追加会话关键词（逗号分隔，可选）" />
+                  </div>
+                ` : ""}
                 <label class="kn-pop-field">
                   <span>提炼模式</span>
                   <select id="knCfgRunner">
-                    <option value="auto" ${cfg.runner_mode === "auto" ? "selected" : ""}>自动（本机 CLI / 确定性兜底）</option>
-                    <option value="deterministic" ${cfg.runner_mode === "deterministic" ? "selected" : ""}>纯本地确定性极速抽取</option>
+                    <option value="auto" ${cfg.runner_mode === "auto" ? "selected" : ""}>自动（本机 CLI 合批省流）</option>
+                    <option value="deterministic" ${cfg.runner_mode === "deterministic" ? "selected" : ""}>纯本地确定性 0-token 抽取</option>
                     <option value="claude" ${cfg.runner_mode === "claude" ? "selected" : ""}>Claude CLI 无头沙箱</option>
                     <option value="codex" ${cfg.runner_mode === "codex" ? "selected" : ""}>Codex CLI 无头沙箱</option>
                     <option value="gemini" ${cfg.runner_mode === "gemini" ? "selected" : ""}>Gemini CLI 无头沙箱</option>
@@ -785,7 +967,16 @@ function renderKnowledge() {
                 <div class="kn-cand-title">${esc(c.title)}</div>
                 <div class="kn-cand-meta">${esc(c.source_label)}${c.project ? ` · ${esc(c.project)}` : ""} · ${fmtNum(c.event_count)} 条记录 · ${c.idle_ready ? `已静默 ${fmtNum(c.idle_minutes_ago)} 分钟` : "近期活跃"}</div>
               </div>
-              <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-kn-action="gen-episode" data-episode-id="${esc(c.episode_id || "")}" ${KN_STATE.busyAction ? "disabled" : ""}>生成重点图</button>
+              <button
+                type="button"
+                class="md-btn md-btn--tonal md-btn--compact"
+                data-kn-action="gen-candidate"
+                data-episode-id="${esc(c.episode_id || "")}"
+                data-voice-cluster-id="${esc(c.voice_cluster_id || "")}"
+                data-raw-id="${esc(c.raw_id || "")}"
+                data-allow-local-only="${c.allow_local_only_override ? "1" : ""}"
+                ${KN_STATE.busyAction ? "disabled" : ""}
+              >生成重点图</button>
             </div>
           `).join("") : `<div class="kn-empty-stage">近 72 小时暂无未整理的上下文候选。与 AI 对话、录音或精读文章后，静默 20 分钟将自动出现在这里。</div>`}
         </div>
@@ -887,6 +1078,8 @@ function _knBindEvents(host) {
       _knSearchTimer = setTimeout(() => loadKnowledge({ silent: true }), 180);
     } else if (t.id === "knNoteInput") {
       KN_STATE.noteDraft = t.value;
+    } else if (t.id === "knCfgAllowlistExtra") {
+      KN_STATE.settingsDraftExtraKeywords = t.value;
     }
   });
 
@@ -895,6 +1088,24 @@ function _knBindEvents(host) {
     if (!(t instanceof Element)) return;
     if (t.id === "knSyncAiCheck") {
       KN_STATE.syncToAiDraft = Boolean(t.checked);
+    } else if (t.id === "knCfgPrivateEnabled") {
+      KN_STATE.settingsDraftPrivateEnabled = Boolean(t.checked);
+      if (KN_STATE.settingsDraftPrivateEnabled && !KN_STATE.privateChannelsLoaded) {
+        loadKnowledgePrivateChannels(false).then(() => {
+          if (KN_STATE.showSettings) renderKnowledge();
+        });
+      }
+      renderKnowledge();
+    } else if (t.hasAttribute("data-kn-allowlist-title")) {
+      const title = String(t.getAttribute("data-kn-allowlist-title") || "").trim();
+      const curCfg = (KN_STATE.status && KN_STATE.status.config) || {};
+      const list = Array.isArray(KN_STATE.settingsDraftAllowlist)
+        ? [...KN_STATE.settingsDraftAllowlist]
+        : [...(curCfg.local_only_title_allowlist || [])];
+      const low = title.toLowerCase();
+      const filtered = list.filter((x) => String(x || "").trim().toLowerCase() !== low);
+      if (t.checked && title) filtered.push(title);
+      KN_STATE.settingsDraftAllowlist = filtered;
     }
   });
 
@@ -1023,11 +1234,33 @@ function _knBindEvents(host) {
       }
     } else if (act === "toggle-settings") {
       KN_STATE.showSettings = !KN_STATE.showSettings;
+      if (KN_STATE.showSettings) {
+        const curCfg = (KN_STATE.status && KN_STATE.status.config) || {};
+        KN_STATE.settingsDraftPrivateEnabled = Boolean(curCfg.local_only_channels_enabled);
+        KN_STATE.settingsDraftAllowlist = Array.isArray(curCfg.local_only_title_allowlist)
+          ? [...curCfg.local_only_title_allowlist]
+          : [];
+        KN_STATE.settingsDraftExtraKeywords = "";
+        loadKnowledgePrivateChannels(false).then(() => {
+          if (KN_STATE.showSettings) renderKnowledge();
+        });
+      } else {
+        KN_STATE.settingsDraftPrivateEnabled = null;
+        KN_STATE.settingsDraftAllowlist = null;
+        KN_STATE.settingsDraftExtraKeywords = "";
+      }
       renderKnowledge();
     } else if (act === "save-settings") {
       saveKnowledgeSettingsForm();
     } else if (act === "scan-now") {
       triggerKnowledgeScan("idle_timeout");
+    } else if (act === "gen-candidate") {
+      openKnowledgeForCandidate({
+        episodeId: actEl.dataset.episodeId || "",
+        voiceClusterId: actEl.dataset.voiceClusterId || "",
+        rawId: actEl.dataset.rawId || "",
+        allowLocalOnly: actEl.dataset.allowLocalOnly === "1",
+      });
     } else if (act === "gen-episode") {
       openKnowledgeForEpisode(actEl.dataset.episodeId || "");
     } else if (act === "bulk-select") {

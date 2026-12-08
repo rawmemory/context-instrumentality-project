@@ -33,6 +33,13 @@ class KnowledgeConfigPatchIn(BaseModel):
     lookback_hours: int | None = Field(default=None, ge=6, le=720)
     max_cards_per_scan: int | None = Field(default=None, ge=1, le=40)
     max_pending_drafts: int | None = Field(default=None, ge=3, le=50)
+    daily_llm_budget: int | None = Field(default=None, ge=1, le=30)
+    batch_size: int | None = Field(default=None, ge=1, le=6)
+    include_voice_clusters: bool | None = None
+    include_browser_reads: bool | None = None
+    browser_min_chars: int | None = Field(default=None, ge=200, le=3000)
+    local_only_channels_enabled: bool | None = None
+    local_only_title_allowlist: list[str] | None = None
     runner_mode: str | None = None
     git_auto_commit: bool | None = None
     allow_local_only: bool | None = None
@@ -48,6 +55,8 @@ class KnowledgeScanIn(BaseModel):
 class KnowledgeGenerateIn(BaseModel):
     episode_id: str | None = None
     session_id: str | None = None
+    voice_cluster_id: str | None = None
+    raw_id: str | None = None
     trigger_reason: Literal["idle_timeout", "nightly", "manual"] = "manual"
     use_runner: bool = True
     allow_local_only: bool | None = None
@@ -224,11 +233,16 @@ def build_knowledge_router(
 
     @router.post("/api/v1/knowledge/generate")
     def generate_knowledge_card(body: KnowledgeGenerateIn) -> dict[str, Any]:
-        if not body.episode_id and not body.session_id:
-            raise HTTPException(status_code=400, detail="episode_id or session_id is required")
+        if not (body.episode_id or body.session_id or body.voice_cluster_id or body.raw_id):
+            raise HTTPException(
+                status_code=400,
+                detail="episode_id, session_id, voice_cluster_id, or raw_id is required",
+            )
         res = kstore.generate_card_for_source(
             episode_id=body.episode_id,
             session_id=body.session_id,
+            voice_cluster_id=body.voice_cluster_id,
+            raw_id=body.raw_id,
             trigger_reason=body.trigger_reason,
             use_runner=body.use_runner,
             allow_local_only=body.allow_local_only,
@@ -236,6 +250,14 @@ def build_knowledge_router(
         if not res.get("ok"):
             raise HTTPException(status_code=404, detail=str(res.get("error") or "No eligible context found"))
         return res
+
+    @router.get("/api/v1/knowledge/private-channels")
+    def list_knowledge_private_channels(
+        lookback_days: int = Query(default=14, ge=1, le=90),
+        limit: int = Query(default=40, ge=1, le=80),
+    ) -> dict[str, Any]:
+        items = kstore.list_local_only_channel_names(lookback_days=lookback_days, limit=limit)
+        return {"total": len(items), "items": items}
 
     @router.post("/api/v1/knowledge/prune-drafts")
     def prune_knowledge_drafts(body: KnowledgePruneIn | None = None) -> dict[str, Any]:

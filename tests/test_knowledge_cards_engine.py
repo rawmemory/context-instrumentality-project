@@ -718,3 +718,453 @@ def test_knowledge_context_packer_strips_logs_keeps_deep_prose_and_prioritizes_i
     assert _normalize_branch_id("method") == "method"
     assert _normalize_branch_id("reflect") == "reflect"
     assert _normalize_branch_id("extra") == "reflect"
+
+
+def test_voice_clusters_and_deep_browser_reads_independent_channels(tmp_path: Path) -> None:
+    store = HubStore(tmp_path)
+    base = now_ms() - 60 * 60_000
+
+    # AI chat + contiguous voice segments within 2 min (HubStore merges them into one ai_chat episode)
+    store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="claude_code",
+            source_id="vc_ai_1",
+            kind="turn",
+            t_start=base,
+            t_end=base,
+            title="架构设计问答",
+            body_text="我们先讨论如何隔离不同输入渠道的信噪比，避免高价值语音思考被普通对话淹没。",
+            context={"session_id": "sess_mix_vc", "provider": "claude", "turn_index": 1, "role": "user"},
+        )
+    )
+    v1 = store.ingest_event(
+        _ev(
+            source="voice",
+            connector="watch_audio",
+            source_id="vc_v1",
+            kind="transcript",
+            t_start=base + 60_000,
+            t_end=base + 90_000,
+            title="手表录音 1",
+            body_text=(
+                "核心思考：为什么人类走路或运动时冒出的灵感比坐在电脑前更有穿透力？"
+                "因为脱离屏幕打断之后，大脑默认模式网络开始把分散的长期记忆做跨域连接，形成真正属于自己的结构化认知。"
+                "而如果在电脑前一边被消息弹窗打断一边强行输出，思维只会被切碎成浅层反应。"
+            ),
+        )
+    )
+    store.ingest_event(
+        _ev(
+            source="voice",
+            connector="watch_audio",
+            source_id="vc_v2",
+            kind="transcript",
+            t_start=base + 120_000,
+            t_end=base + 180_000,
+            title="手表录音 2",
+            body_text=(
+                "方法原则：所有超过三分钟的连续语音记录必须按十五分钟静默边界独立聚类成卡，"
+                "绝不能被时间上相邻的文字对话吞并，这样才能完整保留语音里的原生态思维脉络与第一人称反思。"
+            ),
+        )
+    )
+
+    # Deep browser article (>= 500 chars) + noisy navigation page (must be rejected)
+    long_article_body = (
+        "深度精读：分布式缓存一致性不是简单的读写顺序问题，而是并发窗口下的可见性契约问题。"
+        "当系统同时存在主从复制延迟与热点 Key 失效风暴时，单纯的先删缓存再写库必然引发旧值回填。"
+        "更稳妥的工程范式是让变更事件通过有序日志流异步触发失效，并结合短期版本戳保护热点读取。"
+    ) * 4
+    w_long = store.ingest_event(
+        _ev(
+            source="browser",
+            connector="browser_ext",
+            source_id="web_long_1",
+            kind="page_visit",
+            t_start=base - 180 * 60_000,
+            t_end=base - 178 * 60_000,
+            title="分布式缓存一致性深度解析 · 技术专栏",
+            body_text=long_article_body,
+        )
+    )
+    store.ingest_event(
+        _ev(
+            source="browser",
+            connector="browser_ext",
+            source_id="web_nav_noise",
+            kind="page_visit",
+            t_start=base - 170 * 60_000,
+            t_end=base - 170 * 60_000,
+            title="首页 - 开发者后台",
+            body_text="欢迎回来，点击进入控制台查看通知列表。" * 20,
+        )
+    )
+
+    kstore = KnowledgeCardStore(tmp_path, hub_store=store)
+    cands = kstore.list_candidate_contexts(limit=20, for_auto_scan=True)
+    by_key = {c["source_key"]: c for c in cands}
+
+    v1_id = str(v1["event"]["id"])
+    w_long_id = str(w_long["event"]["id"])
+    voice_key = f"voice:{v1_id}"
+    web_key = f"web:{w_long_id}"
+    assert voice_key in by_key
+    assert by_key[voice_key]["candidate_kind"] == "voice_cluster"
+    assert by_key[voice_key]["voice_cluster_id"] == v1_id
+    assert by_key[voice_key]["event_count"] == 2
+
+    assert web_key in by_key
+    assert by_key[web_key]["candidate_kind"] == "web_read"
+    assert by_key[web_key]["raw_id"] == w_long_id
+    assert not any("开发者后台" in c["title"] for c in cands)
+
+    # Generate standalone cards directly from voice_cluster_id and raw_id
+    res_v = kstore.generate_card_for_source(voice_cluster_id=v1_id, use_runner=False)
+    assert res_v["ok"] is True
+    assert res_v["card"]["primary_source"] == "voice"
+    assert res_v["card"]["source_key"] == voice_key
+
+    res_w = kstore.generate_card_for_source(raw_id=w_long_id, use_runner=False)
+    assert res_w["ok"] is True
+    assert res_w["card"]["primary_source"] == "browser"
+    assert res_w["card"]["source_key"] == web_key
+
+
+def test_opt_in_private_allowlist_and_zero_token_substance_filter(tmp_path: Path) -> None:
+    from context_hub.knowledge_cards import save_knowledge_config
+
+    store = HubStore(tmp_path)
+    base = now_ms() - 60 * 60_000
+
+    # A: Substantive discussion in allowlisted private channel (>=600 total chars, >=120 max single msg)
+    for idx in range(4):
+        store.ingest_event(
+            _ev(
+                source="im.local",
+                connector="local_im",
+                source_id=f"priv_a_{idx}",
+                kind="message",
+                t_start=base - 180 * 60_000 + idx * 30_000,
+                t_end=base - 180 * 60_000 + idx * 30_000,
+                actor="peer" if idx % 2 else "self",
+                title="产品架构深度讨论群",
+                body_text=(
+                    f"第 {idx + 1} 条长讨论：判断一个知识工具能否长期留存，核心看用户复盘成本是否低于认知收益。"
+                    "如果每次复盘都要翻几百条聊天记录并手动复制粘贴，任何精美的笔记软件在三周后都会变成电子坟墓。"
+                    "反过来，若系统先替人压缩噪声并把结论可视化，人只需勾选确认，习惯就能稳定养成。"
+                    "同时为了兼顾隐私与信噪比，必须在本地零成本阶段就过滤掉日常寒暄和短回复，只让深度交流进入提炼环节。"
+                ),
+                tier="local_only",
+            )
+        )
+
+    # B: Short casual chatter in the SAME channel name (different time window -> separate episode)
+    for idx, msg in enumerate(["哈哈", "好的", "中午吃啥", "一会儿聊"]):
+        store.ingest_event(
+            _ev(
+                source="im.local",
+                connector="local_im",
+                source_id=f"priv_b_{idx}",
+                kind="message",
+                t_start=base - 600 * 60_000 + idx * 10_000,
+                t_end=base - 600 * 60_000 + idx * 10_000,
+                actor="self",
+                title="产品架构深度讨论群",
+                body_text=msg,
+                tier="local_only",
+            )
+        )
+
+    # C: Long discussion in a NON-allowlisted private channel
+    for idx in range(4):
+        store.ingest_event(
+            _ev(
+                source="im.local",
+                connector="local_im",
+                source_id=f"priv_c_{idx}",
+                kind="message",
+                t_start=base - 360 * 60_000 + idx * 30_000,
+                t_end=base - 360 * 60_000 + idx * 30_000,
+                actor="peer",
+                title="周末拼车出行群",
+                body_text=(
+                    "长文本出行安排：周六早上七点半在东门集合出发，大家带好雨衣和防晒装备，"
+                    "路上顺便在服务区停靠二十分钟补给饮用水，预计上午十点前抵达山脚停车场。"
+                )
+                * 2,
+                tier="local_only",
+            )
+        )
+
+    kstore = KnowledgeCardStore(tmp_path, hub_store=store)
+
+    # 1. Disabled by default -> zero local_only candidates
+    default_cands = kstore.list_candidate_contexts(limit=20, for_auto_scan=True)
+    assert all(c["privacy_tier"] != "local_only" for c in default_cands)
+
+    # 2. Private channel discovery lists both titles cleanly
+    discovered = kstore.list_local_only_channel_names(lookback_days=7)
+    disc_titles = {d["title"] for d in discovered}
+    assert "产品架构深度讨论群" in disc_titles
+    assert "周末拼车出行群" in disc_titles
+
+    # 3. Opt-in allowlist -> ONLY Episode A passes 0-token substance filter; B (chatter) & C (unlisted) rejected
+    save_knowledge_config(
+        tmp_path,
+        {
+            "local_only_channels_enabled": True,
+            "local_only_title_allowlist": ["产品架构深度讨论群"],
+        },
+    )
+    opt_in_cands = kstore.list_candidate_contexts(limit=20, for_auto_scan=True)
+    priv_cands = [c for c in opt_in_cands if c["privacy_tier"] == "local_only"]
+    assert len(priv_cands) == 1
+    assert priv_cands[0]["title"] == "产品架构深度讨论群"
+    assert priv_cands[0]["allow_local_only_override"] is True
+    assert priv_cands[0]["source_label"] == "白名单会话"
+
+
+def test_batched_single_cli_call_and_daily_llm_budget_cap(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import re
+
+    import context_hub.knowledge_cards as kc_mod
+    from context_hub.knowledge_cards import save_knowledge_config
+
+    kc_mod._RUNNER_COOLDOWN_UNTIL.clear()
+    kc_mod._LAST_GOOD_RUNNER = None
+
+    store = HubStore(tmp_path)
+    base = now_ms() - 90 * 60_000
+
+    # Candidate 1: Voice cluster (>= 180 chars)
+    v1 = store.ingest_event(
+        _ev(
+            source="voice",
+            connector="watch_audio",
+            source_id="batch_v1",
+            kind="transcript",
+            t_start=base,
+            t_end=base + 60_000,
+            title="语音复盘",
+            body_text=(
+                "核心洞察：把多条待分析上下文压缩后装进同一次模型调用，能把每次启动固定消耗的数万系统提示词成本摊薄到四分之一。"
+                "同时必须给每个候选分配独立的原始证据编号，防止模型张冠李戴，并且每天设置硬性调用预算上限防止后台跑飞。"
+                "这样即使接入语音、精读网页和白名单讨论，总体成本也能稳稳控制在极低范围内。"
+            )
+            * 2,
+        )
+    )
+    # Candidate 2: Deep web article (>= 500 chars)
+    w1 = store.ingest_event(
+        _ev(
+            source="browser",
+            connector="browser_ext",
+            source_id="batch_w1",
+            kind="page_visit",
+            t_start=base - 180 * 60_000,
+            t_end=base - 178 * 60_000,
+            title="信息过载与认知卸载原则",
+            body_text=(
+                "认知科学研究表明，工作记忆在同一时刻仅能稳定维持三到四个组块，超出后推理质量断崖式下降。"
+                "有效的个人知识系统不是收集更多网页原文，而是将阅读内容压缩成结构化命题与因果关系，"
+                "并在回看时直接展示核心论点与原始出处链接，从而兼顾低认知负荷与可证伪性。"
+            )
+            * 6,
+        )
+    )
+    # Candidate 3: Pure operational chatter (AI will mark worthy=False)
+    for idx in range(2):
+        store.ingest_event(
+            _ev(
+                source="ai_chat",
+                connector="claude_code",
+                source_id=f"batch_ops_{idx}",
+                kind="turn",
+                t_start=base - 360 * 60_000 + idx * 30_000,
+                t_end=base - 360 * 60_000 + idx * 30_000,
+                title="查看常规任务进度",
+                body_text=(
+                    f"第 {idx + 1} 轮常规操作：请帮我查看今天列表里的待办条目并确认一下目录状态，不需要总结规律。"
+                    "另外检查一下本地分支是否干净即可，确认没冲突就可以直接结束。"
+                ),
+                context={"session_id": "sess_batch_ops", "provider": "claude", "turn_index": idx + 1, "role": "user"},
+            )
+        )
+
+    save_knowledge_config(
+        tmp_path,
+        {
+            "daily_llm_budget": 1,
+            "batch_size": 4,
+            "runner_mode": "agy",
+            "min_events_to_draft": 1,
+        },
+    )
+    kstore = KnowledgeCardStore(tmp_path, hub_store=store)
+
+    cli_prompts: list[str] = []
+    monkeypatch.setattr(
+        kc_mod,
+        "detect_dream_runners",
+        lambda _root, config=None: {
+            "runners": [{"kind": "agy", "tier": "cli", "ready": True, "executable": "/usr/local/bin/agy"}],
+        },
+    )
+
+    def _fake_batch_run(cmd, *, cwd, stdin_text, env, timeout_seconds):
+        prompt_blob = stdin_text or " ".join(str(x) for x in cmd)
+        cli_prompts.append(prompt_blob)
+        # Parse each <CANDIDATE id="C..."> block and its first real ev_... ID
+        blocks = re.findall(r'<CANDIDATE id="(C\d+)"[^>]*>(.*?)</CANDIDATE>', prompt_blob, flags=re.S)
+        results = []
+        for cid, body in blocks:
+            ev_ids = re.findall(r"- \[([a-zA-Z0-9_]+)\]", body)
+            if not ev_ids:
+                continue
+            if "常规操作" in body:
+                results.append({"candidate_id": cid, "worthy": False, "skip_reason": "纯事务操作，无独立知识", "items": []})
+            else:
+                results.append(
+                    {
+                        "candidate_id": cid,
+                        "worthy": True,
+                        "skip_reason": "",
+                        "title": f"合批提炼认知主题 {cid}",
+                        "conclusion": f"这是针对 {cid} 提炼出的高信噪比可迁移底层规律。",
+                        "tags": ["合批提炼", "认知规律"],
+                        "items": [
+                            {
+                                "branch_id": "core",
+                                "role": "认知",
+                                "title": f"候选 {cid} 的核心可迁移知识要点",
+                                "detail": "严格绑定本候选自身原始证据 ID",
+                                "default_selected": True,
+                                "evidence_ids": [ev_ids[0]],
+                            }
+                        ],
+                    }
+                )
+        return 0, json.dumps({"results": results}, ensure_ascii=False), "", False
+
+    monkeypatch.setattr(kc_mod, "_run_subprocess_with_pgkill", _fake_batch_run)
+    monkeypatch.setattr(kc_mod, "_unwrap_cli_response_text", lambda _kind, out: out)
+
+    res1 = kstore.scan_closed_contexts(trigger_reason="idle_timeout", use_runner=True)
+    assert res1["ok"] is True
+    assert res1["mode"] == "batched_ai"
+    assert len(cli_prompts) == 1
+    assert res1["llm_calls"] == 1
+    assert res1["batched_candidates"] == 3
+    assert len(res1["created"]) == 2
+    assert res1["budget"]["used_today"] == 1
+    assert res1["budget"]["remaining"] == 0
+
+    # Verify the two created cards belong to the voice cluster and deep web read, and ops episode was skipped
+    created_cards = [kstore.get_card(cid) for cid in res1["created"]]
+    created_keys = {c["source_key"] for c in created_cards if c}
+    assert created_keys == {f"voice:{v1['event']['id']}", f"web:{w1['event']['id']}"}
+    assert all(c["extractor"] == "agy" for c in created_cards if c)
+
+    # Add a 4th idle context; daily_llm_budget=1 MUST block a second automated CLI invocation!
+    store.ingest_event(
+        _ev(
+            source="browser",
+            connector="browser_ext",
+            source_id="batch_w2",
+            kind="page_visit",
+            t_start=base - 240 * 60_000,
+            t_end=base - 238 * 60_000,
+            title="另一篇深度长文",
+            body_text="关于长期知识复利与结构化检索的深入探讨，讨论如何建立低维护成本的个人索引。" * 15,
+        )
+    )
+    res2 = kstore.scan_closed_contexts(trigger_reason="idle_timeout", use_runner=True)
+    assert res2["ok"] is True
+    assert res2["skipped"] is True
+    assert res2["reason"] == "daily_budget_reached"
+    assert len(cli_prompts) == 1  # Hard cap guaranteed zero additional LLM calls!
+
+    kc_mod._RUNNER_COOLDOWN_UNTIL.clear()
+    kc_mod._LAST_GOOD_RUNNER = None
+
+
+def test_knowledge_api_private_channels_config_and_generate_routes(tmp_path: Path) -> None:
+    store = HubStore(tmp_path)
+    base = now_ms() - 90 * 60_000
+    v1 = store.ingest_event(
+        _ev(
+            source="voice",
+            connector="watch_audio",
+            source_id="api_v1",
+            kind="transcript",
+            t_start=base,
+            t_end=base + 45_000,
+            title="语音随想",
+            body_text=(
+                "核心结论：复杂系统的稳定性往往取决于边界隔离而不是堆叠补丁。"
+                "把读写路径分离并给高频异步任务加上每日配额硬上限，才能避免后台失控。"
+            ),
+        )
+    )
+    store.ingest_event(
+        _ev(
+            source="im.local",
+            connector="local_im",
+            source_id="api_priv_1",
+            kind="message",
+            t_start=base - 200 * 60_000,
+            t_end=base - 200 * 60_000,
+            title="核心设计评审群",
+            body_text="深入讨论：为什么设计系统应当优先使用语义变量而不是硬编码色值，避免主题割裂。" * 4,
+            tier="local_only",
+        )
+    )
+
+    app = create_workbench_app(tmp_path)
+    client = TestClient(app)
+
+    # Static route `/private-channels` must resolve cleanly (not intercepted by `/cards/{card_id}`)
+    r_priv = client.get("/api/v1/knowledge/private-channels?lookback_days=7")
+    assert r_priv.status_code == 200
+    priv_items = r_priv.json()["items"]
+    assert any(x["title"] == "核心设计评审群" for x in priv_items)
+
+    # Config roundtrip for new budget/batch/channel fields
+    r_cfg = client.post(
+        "/api/v1/knowledge/config",
+        json={
+            "daily_llm_budget": 6,
+            "batch_size": 3,
+            "include_voice_clusters": True,
+            "include_browser_reads": False,
+            "local_only_channels_enabled": True,
+            "local_only_title_allowlist": ["核心设计评审群"],
+        },
+    )
+    assert r_cfg.status_code == 200
+    cfg = r_cfg.json()["config"]
+    assert cfg["daily_llm_budget"] == 6
+    assert cfg["batch_size"] == 3
+    assert cfg["include_browser_reads"] is False
+    assert cfg["local_only_channels_enabled"] is True
+    assert cfg["local_only_title_allowlist"] == ["核心设计评审群"]
+
+    # Status exposes budget block matching updated limits
+    r_st = client.get("/api/v1/knowledge/status")
+    assert r_st.status_code == 200
+    budget = r_st.json()["budget"]
+    assert budget["daily_limit"] == 6
+    assert budget["batch_size"] == 3
+    assert budget["used_today"] == 0
+    assert budget["remaining"] == 6
+
+    # Manual generate supports voice_cluster_id directly
+    r_gen = client.post(
+        "/api/v1/knowledge/generate",
+        json={"voice_cluster_id": v1["event"]["id"], "use_runner": False},
+    )
+    assert r_gen.status_code == 200
+    assert r_gen.json()["card"]["primary_source"] == "voice"
+
