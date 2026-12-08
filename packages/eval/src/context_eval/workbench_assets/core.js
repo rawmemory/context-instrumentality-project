@@ -152,6 +152,11 @@ const STATE = {
   aiProviderFilter: "all",
   aiPrivacyFilter: "all",
   aiQuery: "",
+  pendingJumpSource: null,
+  pendingJumpEventId: null,
+  pendingJumpSessionId: null,
+  aiJumpFocusEventId: null,
+  rawJumpFocusEventId: null,
   memLibrary: null,
   memAtlas: null,
   maLoading: false,
@@ -396,8 +401,26 @@ document.addEventListener("click", (ev) => {
   if (act === "jump-source") {
     const src = el.dataset.source || "";
     const evId = el.dataset.eventId || "";
+    const sessId = el.dataset.sessionId || "";
     if (!src) return;
-    if (evId) STATE.rawStreamSelectedId = evId;
+    STATE.pendingJumpSource = src;
+    STATE.pendingJumpEventId = evId || null;
+    STATE.pendingJumpSessionId = sessId || null;
+    STATE.aiJumpFocusEventId = src === "ai_chat" ? (evId || null) : null;
+    STATE.rawJumpFocusEventId = src !== "ai_chat" ? (evId || null) : null;
+    if (src === "ai_chat") {
+      STATE.aiQuery = "";
+      STATE.aiProviderFilter = "all";
+      STATE.aiPrivacyFilter = "all";
+      if (sessId) STATE.aiSelectedSessionId = sessId;
+    } else {
+      if (evId) STATE.rawStreamSelectedId = evId;
+      STATE.rawStreamQuery = "";
+      STATE.rawStreamKind = "all";
+      STATE.rawStreamSub = "all";
+      STATE.rawStreamDomain = "";
+      STATE.rawStreamPrivacy = "all";
+    }
     switchTab("channels", src);
   } else if (act === "plugin-action") {
     const pid = el.dataset.pluginId || "";
@@ -479,6 +502,7 @@ document.addEventListener("click", (ev) => {
     const eid = el.dataset.eventId || "";
     if (eid) {
       STATE.rawStreamSelectedId = eid;
+      STATE.rawJumpFocusEventId = null;
       STATE.showChatConfig = false;
       if (typeof renderChannels === "function") renderChannels();
     }
@@ -932,7 +956,15 @@ function switchTab(name, channelSource) {
     const isImPlugin = Boolean(selCh && selCh.is_plugin && (selCh.ui_views || []).includes("im_threads"));
     const isReservedSlot = Boolean(selCh && (selCh.category === "reserved" || selCh.category === "planned"));
     if (isImPlugin) {
-      autoSelectFirstPluginSession(selCh.source);
+      if (STATE.pendingJumpSource === selCh.source && STATE.pendingJumpSessionId && typeof openPluginSession === "function") {
+        const jumpSid = STATE.pendingJumpSessionId;
+        STATE.pendingJumpSource = null;
+        STATE.pendingJumpEventId = null;
+        STATE.pendingJumpSessionId = null;
+        openPluginSession(jumpSid);
+      } else {
+        autoSelectFirstPluginSession(selCh.source);
+      }
       loadConnectorFeeds(selCh.source);
     } else if (STATE.selectedChannel === "ai_chat" && typeof loadAIChatSessions === "function") {
       loadAIChatSessions();

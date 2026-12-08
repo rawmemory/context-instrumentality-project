@@ -577,6 +577,7 @@ const dom = new JSDOM(data.html, {
                   snippet: '南京把周三的会议改到九点',
                   t_start: now - 20000,
                   privacy_tier: 'shareable',
+                  shared_by_count: 1,
                   transcript_status: 'machine_asr',
                   asr_engine: 'sensevoice-small',
                   exchange_window: [],

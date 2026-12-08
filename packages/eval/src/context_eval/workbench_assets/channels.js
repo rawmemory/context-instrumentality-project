@@ -1526,9 +1526,44 @@ async function triggerFirstPartyChannelSync(collector, source, btnEl) {
 let _aiListReqSeq = 0;
 let _aiTurnReqSeq = 0;
 
+function _scrollJumpTargetIntoView(source, sessionId, eventId) {
+  if (typeof requestAnimationFrame !== "function") return;
+  requestAnimationFrame(() => {
+    const host = document.getElementById("tab-channels");
+    if (!host) return;
+    if (source === "ai_chat") {
+      if (sessionId) {
+        const sessBtn = Array.from(host.querySelectorAll(".mid-item[data-session-id]"))
+          .find((el) => el.dataset.sessionId === sessionId);
+        if (sessBtn && typeof sessBtn.scrollIntoView === "function") {
+          sessBtn.scrollIntoView({ block: "nearest" });
+        }
+      }
+      if (eventId) {
+        const turnEl = Array.from(host.querySelectorAll(".ai-turn[data-turn-id]"))
+          .find((el) => el.dataset.turnId === eventId);
+        if (turnEl && typeof turnEl.scrollIntoView === "function") {
+          turnEl.scrollIntoView({ block: "center", behavior: "smooth" });
+        }
+      }
+      return;
+    }
+    if (eventId) {
+      const rowEl = Array.from(host.querySelectorAll("[data-event-id]"))
+        .find((el) => el.dataset.eventId === eventId && (el.classList.contains("mid-item") || el.classList.contains("feed-row")));
+      if (rowEl && typeof rowEl.scrollIntoView === "function") {
+        rowEl.scrollIntoView({ block: "center" });
+      }
+    }
+  });
+}
+
 async function loadAIChatSessions() {
   clearTimeout(_rawQTimer);
   const reqSeq = ++_aiListReqSeq;
+  const isJump = STATE.pendingJumpSource === "ai_chat" && Boolean(STATE.pendingJumpSessionId || STATE.pendingJumpEventId);
+  const jumpSid = isJump ? String(STATE.pendingJumpSessionId || "") : "";
+  const jumpEvId = isJump ? String(STATE.pendingJumpEventId || "") : "";
   STATE.aiSessionLoading = true;
   if (!STATE.aiSessionsData) renderChannels();
   try {
@@ -1537,31 +1572,50 @@ async function loadAIChatSessions() {
     if (STATE.aiPrivacyFilter && STATE.aiPrivacyFilter !== "all") params.set("privacy", STATE.aiPrivacyFilter);
     if (STATE.aiQuery && STATE.aiQuery.trim()) params.set("q", STATE.aiQuery.trim());
     if (STATE.project) params.set("project", STATE.project);
+    if (jumpSid) params.set("focus_session_id", jumpSid);
+    if (jumpEvId) params.set("focus_event_id", jumpEvId);
     const res = await fetch("/api/channels/ai_chat/sessions?" + params.toString()).then(r => r.json());
     if (reqSeq !== _aiListReqSeq) return;
     STATE.aiSessionsData = res;
     const list = res.sessions || [];
-    if (!STATE.aiSelectedSessionId || !list.some(s => s.session_id === STATE.aiSelectedSessionId)) {
+    const resolvedSid = (res && res.resolved_session_id) || jumpSid || "";
+    if (isJump && resolvedSid && list.some(s => s.session_id === resolvedSid)) {
+      STATE.aiSelectedSessionId = resolvedSid;
+      STATE.aiSessionTurns = [];
+      STATE.aiSessionTotalTurns = 0;
+    } else if (!STATE.aiSelectedSessionId || !list.some(s => s.session_id === STATE.aiSelectedSessionId)) {
       STATE.aiSelectedSessionId = list.length ? list[0].session_id : null;
       STATE.aiSessionTurns = [];
       STATE.aiSessionTotalTurns = 0;
     }
+    if (isJump) {
+      STATE.pendingJumpSource = null;
+      STATE.pendingJumpEventId = null;
+      STATE.pendingJumpSessionId = null;
+      STATE.aiJumpFocusEventId = jumpEvId || null;
+    }
     if (STATE.aiSelectedSessionId) {
-      await openAIChatSession(STATE.aiSelectedSessionId, true);
+      await openAIChatSession(STATE.aiSelectedSessionId, true, isJump ? jumpEvId : "");
     }
   } finally {
     if (reqSeq === _aiListReqSeq) {
       STATE.aiSessionLoading = false;
       renderChannels();
+      if (isJump) {
+        _scrollJumpTargetIntoView("ai_chat", STATE.aiSelectedSessionId || "", jumpEvId);
+      }
     }
   }
 }
 
-async function openAIChatSession(sessionId, silent) {
+async function openAIChatSession(sessionId, silent, focusEventId = "") {
   if (!sessionId) return;
   const reqSeq = ++_aiTurnReqSeq;
   const switching = STATE.aiSelectedSessionId !== sessionId;
   STATE.aiSelectedSessionId = sessionId;
+  if (!silent) {
+    STATE.aiJumpFocusEventId = focusEventId || null;
+  }
   if (switching) {
     STATE.aiSessionTurns = [];
     STATE.aiSessionTotalTurns = 0;
@@ -1572,7 +1626,9 @@ async function openAIChatSession(sessionId, silent) {
     renderChannels();
   }
   try {
-    const res = await fetch(`/api/channels/ai_chat/session/${encodeURIComponent(sessionId)}/turns?limit=160`).then(r => r.json());
+    const qs = new URLSearchParams({ limit: "160" });
+    if (focusEventId) qs.set("focus_event_id", focusEventId);
+    const res = await fetch(`/api/channels/ai_chat/session/${encodeURIComponent(sessionId)}/turns?` + qs.toString()).then(r => r.json());
     if (reqSeq === _aiTurnReqSeq && STATE.aiSelectedSessionId === sessionId) {
       STATE.aiSessionTurns = res.turns || [];
       STATE.aiSessionTotalTurns = Number(res.total_turns || STATE.aiSessionTurns.length);
@@ -1587,11 +1643,13 @@ async function openAIChatSession(sessionId, silent) {
 
 function setAIProviderFilter(prov) {
   STATE.aiProviderFilter = prov;
+  STATE.aiJumpFocusEventId = null;
   loadAIChatSessions();
 }
 
 function setAIPrivacyFilter(priv) {
   STATE.aiPrivacyFilter = priv;
+  STATE.aiJumpFocusEventId = null;
   loadAIChatSessions();
 }
 
@@ -1600,12 +1658,14 @@ function clearAIChatFilters() {
   STATE.aiQuery = "";
   STATE.aiProviderFilter = "all";
   STATE.aiPrivacyFilter = "all";
+  STATE.aiJumpFocusEventId = null;
   loadAIChatSessions();
 }
 
 let _aiQTimer = null;
 function setAIQuery(val) {
   STATE.aiQuery = String(val || "");
+  STATE.aiJumpFocusEventId = null;
   clearTimeout(_aiQTimer);
   _aiQTimer = setTimeout(() => loadAIChatSessions(), 200);
 }
@@ -1670,12 +1730,14 @@ let _rawStreamReqSeq = 0;
 
 async function loadSourceRawStream(source) {
   if (!source) return;
+  const isJump = STATE.pendingJumpSource === source && Boolean(STATE.pendingJumpEventId);
+  const jumpEvId = isJump ? String(STATE.pendingJumpEventId || "") : "";
   const switched = STATE.rawStreamSource !== source;
   if (switched) {
     clearTimeout(_rawQTimer);
     clearTimeout(_aiQTimer);
     STATE.rawStreamSource = source;
-    STATE.rawStreamSelectedId = null;
+    if (!isJump) STATE.rawStreamSelectedId = null;
     STATE.rawStreamKind = "all";
     STATE.rawStreamSub = "all";
     STATE.rawStreamDomain = "";
@@ -1684,6 +1746,14 @@ async function loadSourceRawStream(source) {
     STATE.rawStreamDays = (source === "window" || source === "browser") ? 7 : 0;
     STATE.rawStreamExpandedIds = {};
     STATE.rawStreamData = null;
+  }
+  if (isJump) {
+    STATE.rawStreamSelectedId = jumpEvId;
+    STATE.rawStreamKind = "all";
+    STATE.rawStreamSub = "all";
+    STATE.rawStreamDomain = "";
+    STATE.rawStreamPrivacy = "all";
+    STATE.rawStreamQuery = "";
   }
   const reqSeq = ++_rawStreamReqSeq;
   STATE.rawStreamLoading = true;
@@ -1697,24 +1767,37 @@ async function loadSourceRawStream(source) {
     if (STATE.rawStreamQuery && STATE.rawStreamQuery.trim()) params.set("q", STATE.rawStreamQuery.trim());
     if (STATE.rawStreamDays && Number(STATE.rawStreamDays) > 0) params.set("days", String(STATE.rawStreamDays));
     if (STATE.project) params.set("project", STATE.project);
+    if (jumpEvId) params.set("focus_event_id", jumpEvId);
     const res = await fetch(`/api/channels/source/${encodeURIComponent(source)}/events?` + params.toString()).then(r => r.json());
     if (reqSeq === _rawStreamReqSeq && STATE.rawStreamSource === source) {
       STATE.rawStreamData = res;
       const items = res.items || [];
-      if (!STATE.rawStreamSelectedId || !items.some(x => x.id === STATE.rawStreamSelectedId)) {
+      if (isJump && jumpEvId && items.some(x => x.id === jumpEvId)) {
+        STATE.rawStreamSelectedId = jumpEvId;
+        STATE.rawJumpFocusEventId = jumpEvId;
+      } else if (!STATE.rawStreamSelectedId || !items.some(x => x.id === STATE.rawStreamSelectedId)) {
         STATE.rawStreamSelectedId = items.length ? items[0].id : null;
+      }
+      if (isJump) {
+        STATE.pendingJumpSource = null;
+        STATE.pendingJumpEventId = null;
+        STATE.pendingJumpSessionId = null;
       }
     }
   } finally {
     if (reqSeq === _rawStreamReqSeq && STATE.rawStreamSource === source) {
       STATE.rawStreamLoading = false;
       renderChannels();
+      if (isJump) {
+        _scrollJumpTargetIntoView(source, "", jumpEvId);
+      }
     }
   }
 }
 
 function setRawStreamDays(source, d) {
   STATE.rawStreamDays = Number(d || 0);
+  STATE.rawJumpFocusEventId = null;
   loadSourceRawStream(source);
 }
 
@@ -1725,21 +1808,25 @@ function toggleRawExpanded(id) {
 
 function setRawStreamPrivacy(source, p) {
   STATE.rawStreamPrivacy = p;
+  STATE.rawJumpFocusEventId = null;
   loadSourceRawStream(source);
 }
 
 function setRawStreamKind(source, k) {
   STATE.rawStreamKind = k;
+  STATE.rawJumpFocusEventId = null;
   loadSourceRawStream(source);
 }
 
 function setRawStreamSub(source, s) {
   STATE.rawStreamSub = s;
+  STATE.rawJumpFocusEventId = null;
   loadSourceRawStream(source);
 }
 
 function setRawStreamDomain(dom) {
   STATE.rawStreamDomain = (STATE.rawStreamDomain === dom) ? "" : String(dom || "");
+  STATE.rawJumpFocusEventId = null;
   loadSourceRawStream("browser");
 }
 
@@ -1751,6 +1838,7 @@ function clearRawStreamFilters(source) {
   STATE.rawStreamDomain = "";
   STATE.rawStreamPrivacy = "all";
   STATE.rawStreamQuery = "";
+  STATE.rawJumpFocusEventId = null;
   if (src === "window" || src === "browser") STATE.rawStreamDays = 0;
   if (src) loadSourceRawStream(src);
 }
@@ -1782,6 +1870,7 @@ async function loadRawEventFullText(eventId) {
 let _rawQTimer = null;
 function setRawStreamQuery(source, val) {
   STATE.rawStreamQuery = String(val || "");
+  STATE.rawJumpFocusEventId = null;
   clearTimeout(_rawQTimer);
   _rawQTimer = setTimeout(() => loadSourceRawStream(source), 180);
 }
@@ -2426,7 +2515,7 @@ function renderWindowFocusWorkspace(ch) {
                             : fmtClockOnly(it.t_start);
                           const barPct = Math.max(6, Math.min(100, Math.round((Number(it.dwell_ms || 0) / 300000) * 100)));
                           return `
-                            <div class="feed-row">
+                            <div class="feed-row ${STATE.rawJumpFocusEventId === it.id ? "is-jump-focus" : ""}" data-event-id="${esc(it.id)}">
                               <span class="feed-time">${esc(tRange)}</span>
                               <span class="feed-monogram ${isAllow ? "ok" : "amber"}">${esc(_monogram(appName, "W"))}</span>
                               <div class="feed-main">
@@ -2547,7 +2636,7 @@ function renderBrowserWorkspace(ch) {
                         const isExp = Boolean(expMap[it.id]);
                         const visits = (it.context || {}).visit_count;
                         return `
-                          <div class="feed-row">
+                          <div class="feed-row ${STATE.rawJumpFocusEventId === it.id ? "is-jump-focus" : ""}" data-event-id="${esc(it.id)}">
                             <span class="feed-time">${esc(fmtClockOnly(it.t_start))}</span>
                             <span class="feed-monogram ${it.kind === "bookmark" ? "amber" : (it.kind === "search_query" ? "accent" : "")}">${esc(_monogram(dom || it.title, "W"))}</span>
                             <div class="feed-main">
@@ -2634,8 +2723,9 @@ function renderAIChatWorkspace(ch) {
                     const tIsLocal = t.privacy_tier === "local_only";
                     const fullBody = fullCache[t.id] !== undefined ? fullCache[t.id] : (t.body_text || "");
                     const needsFull = Boolean(t.body_truncated && fullCache[t.id] === undefined);
+                    const isJumpFocus = Boolean(STATE.aiJumpFocusEventId && t.id === STATE.aiJumpFocusEventId);
                     return `
-                      <article class="ai-turn ${isUser ? "user" : "assistant"}">
+                      <article class="ai-turn ${isUser ? "user" : "assistant"} ${isJumpFocus ? "is-jump-focus" : ""}" data-turn-id="${esc(t.id)}">
                         <div class="ai-turn-head">
                           <span class="ai-turn-who">
                             <span>${isUser ? "我" : esc(t.provider || cur.provider || "AI")}</span>
@@ -2841,7 +2931,7 @@ function renderCalendarWorkspace(ch) {
                     const hasNotes = Boolean(it.body_text && it.body_text.trim() !== it.title.trim());
                     const isExp = Boolean(expMap[it.id]);
                     return `
-                      <div class="feed-row">
+                      <div class="feed-row ${STATE.rawJumpFocusEventId === it.id ? "is-jump-focus" : ""}" data-event-id="${esc(it.id)}">
                         <span class="feed-time">${esc(tRange)}</span>
                         <span class="feed-monogram ${isRem ? "amber" : "accent"}">${isRem ? "✓" : "📅"}</span>
                         <div class="feed-main">
@@ -3130,8 +3220,9 @@ function renderRawStreamPluginWorkspace(ch) {
             }
 
             const rowVoiceMeta = it.source === "voice" ? _voiceVerificationMeta(it) : null;
+            const isJumpFocus = Boolean(STATE.rawJumpFocusEventId && STATE.rawJumpFocusEventId === it.id);
             return `
-              <div class="mid-item ${on ? "on" : ""}" role="button" tabindex="0" style="flex-direction:column;align-items:flex-start;gap:4px;" data-action="select-raw-item" data-event-id="${esc(it.id)}">
+              <div class="mid-item ${on ? "on" : ""} ${isJumpFocus ? "is-jump-focus" : ""}" role="button" tabindex="0" style="flex-direction:column;align-items:flex-start;gap:4px;" data-action="select-raw-item" data-event-id="${esc(it.id)}">
                 <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
                   <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.title)}</span>
                   <div style="display:flex;align-items:center;gap:5px;flex:none;">

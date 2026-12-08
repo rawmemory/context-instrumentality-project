@@ -7728,21 +7728,51 @@ def build_channels_and_vault_router(
         q: str = "",
         project: str | None = None,
         limit: int = 80,
+        focus_session_id: str | None = None,
+        focus_event_id: str | None = None,
     ) -> dict[str, Any]:
         """Group flat ai_chat turns into readable multi-turn conversation sessions (cached incremental index)."""
         db_path = root / "hub.sqlite3"
         capped = max(1, min(int(limit), 200))
         if not db_path.is_file():
-            return {"total_sessions": 0, "total_turns": 0, "by_provider": {}, "sessions": []}
+            return {
+                "total_sessions": 0,
+                "total_turns": 0,
+                "by_provider": {},
+                "sessions": [],
+                "resolved_session_id": None,
+            }
 
         clean_project = (project or "").strip()
         clean_q = q.strip()
+        clean_focus_sid = (focus_session_id or "").strip()
+        clean_focus_eid = (focus_event_id or "").strip()
+        resolved_sid: str | None = None
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
             idx_data = _get_ai_chat_index(db_path, conn=conn)
             all_sessions: dict[str, dict[str, Any]] = idx_data["sessions"]
             rowid_to_sid: dict[int, str] = idx_data["rowid_to_sid"]
+
+            if clean_focus_sid and clean_focus_sid in all_sessions:
+                resolved_sid = clean_focus_sid
+            elif clean_focus_eid:
+                ev_row = conn.execute(
+                    """SELECT rowid, id, json_extract(event_json, '$.context.session_id') AS sid
+                       FROM raw_events
+                       WHERE id = ? AND source = 'ai_chat' AND deleted = 0
+                       LIMIT 1""",
+                    (clean_focus_eid,),
+                ).fetchone()
+                if ev_row is not None:
+                    cand_sid = (
+                        rowid_to_sid.get(int(ev_row["rowid"]))
+                        or str(ev_row["sid"] or "").strip()
+                        or str(ev_row["id"])
+                    )
+                    if cand_sid in all_sessions:
+                        resolved_sid = cand_sid
 
             if clean_project:
                 scoped_sessions = [s for s in all_sessions.values() if clean_project in s["projects"]]
@@ -7834,8 +7864,20 @@ def build_channels_and_vault_router(
             filtered.append(s)
 
         filtered.sort(key=lambda s: (-int(s["last_t_start"]), s["session_id"]))
+        selected_sessions = list(filtered[:capped])
+        if (
+            resolved_sid
+            and resolved_sid in all_sessions
+            and not any(s["session_id"] == resolved_sid for s in selected_sessions)
+        ):
+            focus_sess = all_sessions[resolved_sid]
+            if len(selected_sessions) >= capped:
+                selected_sessions = [focus_sess, *selected_sessions[: max(0, capped - 1)]]
+            else:
+                selected_sessions = [focus_sess, *selected_sessions]
+
         sessions: list[dict[str, Any]] = []
-        for s in filtered[:capped]:
+        for s in selected_sessions:
             sh_cnt = int(s["shareable_count"])
             lo_cnt = int(s["local_only_count"])
             if sh_cnt > 0 and lo_cnt > 0:
@@ -7866,17 +7908,24 @@ def build_channels_and_vault_router(
             "total_turns": total_turns,
             "by_provider": by_provider,
             "sessions": sessions,
+            "resolved_session_id": resolved_sid,
         }
 
     @router.get("/api/channels/ai_chat/session/{session_id}/turns")
-    def ai_chat_session_turns(session_id: str, limit: int = 160) -> dict[str, Any]:
+    def ai_chat_session_turns(
+        session_id: str,
+        limit: int = 160,
+        focus_event_id: str | None = None,
+    ) -> dict[str, Any]:
         """Fetch ordered conversation turns for a single ai_chat session via cached primary-key rowids."""
         db_path = root / "hub.sqlite3"
         capped = max(1, min(int(limit), 300))
+        clean_focus_eid = (focus_event_id or "").strip()
         if not db_path.is_file():
             return {"session_id": session_id, "total_turns": 0, "turns": []}
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
+        win_start = 0
         try:
             idx_data = _get_ai_chat_index(db_path, conn=conn)
             sess = idx_data["sessions"].get(session_id)
@@ -7911,7 +7960,22 @@ def build_channels_and_vault_router(
                     t_idx_sort = 0
                 parsed_rows.append((t_idx_sort, int(r["t_start"] or 0), r, content, ctx))
             parsed_rows.sort(key=lambda item: (item[0], item[1]))
-            sliced_rows = parsed_rows[:capped]
+            if clean_focus_eid:
+                focus_idx = next(
+                    (i for i, item in enumerate(parsed_rows) if str(item[2]["id"]) == clean_focus_eid),
+                    None,
+                )
+                if focus_idx is not None and focus_idx >= capped:
+                    win_start = max(0, focus_idx - (capped // 2))
+                    win_end = win_start + capped
+                    if win_end > len(parsed_rows):
+                        win_end = len(parsed_rows)
+                        win_start = max(0, win_end - capped)
+                    sliced_rows = parsed_rows[win_start:win_end]
+                else:
+                    sliced_rows = parsed_rows[:capped]
+            else:
+                sliced_rows = parsed_rows[:capped]
             derived_map = fetch_derived_artifact_counts(
                 conn, [str(r["id"]) for _, _, r, _, _ in sliced_rows]
             )
@@ -7936,7 +8000,7 @@ def build_channels_and_vault_router(
                     "provider": str(ctx.get("provider") or ""),
                     "project": r["project"] or "",
                     "cwd": str(ctx.get("cwd") or ""),
-                    "turn_index": ctx.get("turn_index") if ctx.get("turn_index") is not None else idx,
+                    "turn_index": ctx.get("turn_index") if ctx.get("turn_index") is not None else (win_start + idx),
                     "t_start": int(r["t_start"] or 0),
                     "privacy_tier": str(r["privacy_tier"] or "local_only"),
                     "title": str(r["title"] or ""),
@@ -8032,6 +8096,7 @@ def build_channels_and_vault_router(
         privacy: str = "all",
         days: int | None = None,
         limit: int = 80,
+        focus_event_id: str | None = None,
     ) -> dict[str, Any]:
         """Unified event stream listing & rich aggregations for BOTH first-party & community non-IM connectors."""
         db_path = root / "hub.sqlite3"
@@ -8245,15 +8310,32 @@ def build_channels_and_vault_router(
                 clauses.append("(title LIKE ? OR body_text LIKE ? OR actor LIKE ? OR COALESCE(project, '') LIKE ? OR COALESCE(json_extract(event_json, '$.context.domain'), '') LIKE ?)")
                 params.extend([like, like, like, like, like])
             params.append(capped)
-            rows = conn.execute(
-                f"""SELECT id, source, kind, connector, actor, project, privacy_tier, t_start, t_end,
-                           title, body_text, body_blob_sha256, body_char_len, event_json
-                    FROM raw_events
-                    WHERE {' AND '.join(clauses)}
-                    ORDER BY t_start DESC
-                    LIMIT ?""",
-                params,
-            ).fetchall()
+            rows = list(
+                conn.execute(
+                    f"""SELECT id, source, kind, connector, actor, project, privacy_tier, t_start, t_end,
+                               title, body_text, body_blob_sha256, body_char_len, event_json
+                        FROM raw_events
+                        WHERE {' AND '.join(clauses)}
+                        ORDER BY t_start DESC
+                        LIMIT ?""",
+                    params,
+                ).fetchall()
+            )
+            clean_focus_eid = (focus_event_id or "").strip()
+            if clean_focus_eid and not any(str(r["id"]) == clean_focus_eid for r in rows):
+                focus_row = conn.execute(
+                    """SELECT id, source, kind, connector, actor, project, privacy_tier, t_start, t_end,
+                              title, body_text, body_blob_sha256, body_char_len, event_json
+                       FROM raw_events
+                       WHERE id = ? AND source = ? AND deleted = 0
+                       LIMIT 1""",
+                    (clean_focus_eid, source),
+                ).fetchone()
+                if focus_row is not None:
+                    if len(rows) >= capped:
+                        rows = [focus_row, *rows[: max(0, capped - 1)]]
+                    else:
+                        rows = [focus_row, *rows]
             derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows])
         finally:
             conn.close()

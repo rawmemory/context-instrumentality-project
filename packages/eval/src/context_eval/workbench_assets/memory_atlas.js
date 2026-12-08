@@ -23,6 +23,9 @@ const _MA_SVG = {
   graph: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><line x1="8.3" y1="10.9" x2="15.7" y2="7.1"/><line x1="8.3" y1="13.1" x2="15.7" y2="16.9"/></svg>`,
   chevronRight: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>`,
   chevronDown: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`,
+  evChevron: `<svg class="ma-ev-ico ma-ev-ico-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`,
+  evLink: `<svg class="ma-ev-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><line x1="8.3" y1="10.9" x2="15.7" y2="7.1"/><line x1="8.3" y1="13.1" x2="15.7" y2="16.9"/></svg>`,
+  evArrowRight: `<svg class="ma-ev-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="13 6 19 12 13 18"/></svg>`,
 };
 
 function _maStateInit() {
@@ -1283,6 +1286,7 @@ function _maNormalizeEpisodes(provData) {
         source: String(ev.source || ep.primary_source || ""),
         source_label: String(ev.source_label || ""),
         connector: String(ev.connector || ""),
+        session_id: String(ev.session_id || ""),
         title: String(ev.title || ""),
         snippet: String(ev.body_preview || ev.snippet || ev.quote || ev.body_text || ev.text || ""),
         actor: String(ev.actor || ev.turn_role || ""),
@@ -1618,17 +1622,29 @@ function _maRenderEvidenceDisclosure(cur, prov) {
                             </div>
                             <div class="ma-ev-acts">
                               ${canFetchFull ? `
-                                <button type="button" class="ma-link-subtle" data-ma-action="load-raw-full" data-raw-id="${esc(ev.id)}" ${fullBusy ? "disabled" : ""}>${fullBusy ? "读取中…" : "展开全文 ▾"}</button>
+                                <button type="button" class="ma-ev-btn" data-ma-action="load-raw-full" data-raw-id="${esc(ev.id)}" ${fullBusy ? "disabled" : ""}>
+                                  <span>${fullBusy ? "读取中…" : "展开全文"}</span>${fullBusy ? "" : _MA_SVG.evChevron}
+                                </button>
                               ` : ((!winOpen && (isLong || isExpanded)) ? `
-                                <button type="button" class="ma-link-subtle" data-ma-action="toggle-excerpt" data-raw-id="${esc(ev.id)}">${isExpanded ? "收起 ▴" : "展开全文 ▾"}</button>
+                                <button type="button" class="ma-ev-btn ${isExpanded ? "is-open" : ""}" data-ma-action="toggle-excerpt" data-raw-id="${esc(ev.id)}" aria-expanded="${isExpanded ? "true" : "false"}">
+                                  <span>${isExpanded ? "收起全文" : "展开全文"}</span>${_MA_SVG.evChevron}
+                                </button>
                               ` : "")}
                               ${hasWin ? `
-                                <button type="button" class="ma-link-subtle" data-ma-action="toggle-window" data-raw-id="${esc(ev.id)}">
-                                  ${winOpen ? "收起上下文 ▴" : "展开上下文 ▾"}
+                                <button type="button" class="ma-ev-btn ${winOpen ? "is-open" : ""}" data-ma-action="toggle-window" data-raw-id="${esc(ev.id)}" aria-expanded="${winOpen ? "true" : "false"}">
+                                  <span>${winOpen ? "收起上下文" : "展开上下文"}</span>${_MA_SVG.evChevron}
                                 </button>
                               ` : ""}
-                              <button type="button" class="ma-link-subtle" data-ma-action="inspect-raw" data-raw-id="${esc(ev.id)}" title="查看由这条原文衍生出的所有记忆与决策">${ev.shared_by_count > 0 ? `查看关联 (${fmtNum(ev.shared_by_count)})` : "反查衍生"}</button>
-                              ${ev.source ? `<button type="button" class="ma-link-subtle" data-action="jump-source" data-source="${esc(ev.source)}" data-event-id="${esc(ev.id)}">打开来源 →</button>` : ""}
+                              ${ev.shared_by_count > 0 ? `
+                                <button type="button" class="ma-ev-btn" data-ma-action="inspect-raw" data-raw-id="${esc(ev.id)}" title="${esc(`查看同时引用这条原文的 ${fmtNum(ev.shared_by_count)} 条其他记忆与决策`)}">
+                                  ${_MA_SVG.evLink}<span>查看关联 (${fmtNum(ev.shared_by_count)})</span>
+                                </button>
+                              ` : ""}
+                              ${ev.source ? `
+                                <button type="button" class="ma-ev-btn" data-action="jump-source" data-source="${esc(ev.source)}" data-event-id="${esc(ev.id)}" data-session-id="${esc(ev.session_id || "")}" title="跳转到对应原始记录所在会话与位置">
+                                  <span>打开来源</span>${_MA_SVG.evArrowRight}
+                                </button>
+                              ` : ""}
                             </div>
                           </div>
                         </div>
@@ -1640,8 +1656,8 @@ function _maRenderEvidenceDisclosure(cur, prov) {
             }).join("")}
             ${(hiddenEvCount > 0 || (showAllEv && allEventCount > MA_VISIBLE_EVIDENCE_CAP)) ? `
               <div class="ma-ev-more-wrap">
-                <button type="button" class="ma-link-subtle" data-ma-action="toggle-all-evidence" data-item-id="${esc(cur.id)}">
-                  ${showAllEv ? "收起多余出处 ▴" : `查看其余 ${fmtNum(hiddenEvCount)} 条出处 ▾`}
+                <button type="button" class="ma-ev-btn ${showAllEv ? "is-open" : ""}" data-ma-action="toggle-all-evidence" data-item-id="${esc(cur.id)}" aria-expanded="${showAllEv ? "true" : "false"}">
+                  <span>${showAllEv ? "收起多余出处" : `查看其余 ${fmtNum(hiddenEvCount)} 条出处`}</span>${_MA_SVG.evChevron}
                 </button>
               </div>
             ` : ""}
@@ -1873,6 +1889,7 @@ function _maRenderReverseRawDrawer(rawId) {
   const rawWin = (prov && Array.isArray(prov.exchange_window)) ? prov.exchange_window : [];
   const l1Links = (prov && Array.isArray(prov.l1_links)) ? prov.l1_links : [];
   const rawSrc = String((target && target.source) || "");
+  const rawSessionId = String((target && target.session_id) || "");
   const rawSrcLabel = String((target && target.source_label) || _maSourceLabel(rawSrc));
   const rawTruncated = Boolean(target && (target.truncated || target.has_blob));
   const rawFullTxt = STATE.maRedactPreview ? null : STATE.maFullTextCache[rawId];
@@ -1889,7 +1906,7 @@ function _maRenderReverseRawDrawer(rawId) {
         <div class="ma-detail-actions">
           ${_maRenderCenterActionBtn("raw", rawId, (target && target.title) || rawId)}
           ${!STATE.maRedactPreview && rawTruncated && !rawFullTxt ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="load-raw-full" data-raw-id="${esc(rawId)}" ${STATE.maFullTextLoading[rawId] ? "disabled" : ""}>${STATE.maFullTextLoading[rawId] ? "读取中…" : "展开全文"}</button>` : ""}
-          ${rawSrc ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="jump-source" data-source="${esc(rawSrc)}" data-event-id="${esc(rawId)}">打开来源 →</button>` : ""}
+          ${rawSrc ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="jump-source" data-source="${esc(rawSrc)}" data-event-id="${esc(rawId)}" data-session-id="${esc(rawSessionId)}"><span>打开来源</span>${_MA_SVG.evArrowRight}</button>` : ""}
         </div>
       </div>
 
