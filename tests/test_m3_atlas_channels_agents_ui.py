@@ -1370,3 +1370,415 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["ptrsCollapsed"] == 3 and out["notesCollapsed"] == 3 and out["ptrsExpanded"] == 5
     assert out["cmdkHumanized"] is True
 
+
+def test_ui_audit_agents_vault_debug_fixes_jsdom(tmp_path: Path) -> None:
+    """Regression suite for Track C & D audit fixes across agents_plugins.js, vault.js, and debug.js."""
+    inline_re = re.compile(r"\bon(?:click|change|input|keydown|dblclick|submit)\s*=", re.IGNORECASE)
+    for js_name in ("agents_plugins.js", "vault.js", "debug.js"):
+        src = (_ASSETS_DIR / js_name).read_text(encoding="utf-8")
+        assert not inline_re.search(src), f"{js_name} must have zero inline on* handlers"
+
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#agents',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.__toasts = [];
+    win.__copied = [];
+    win.__vaultPosts = [];
+    win.__paused = false;
+    win.__allConnected = true;
+    win.__vaultUnlocked = false;
+    win.__resolveSlowDecide = null;
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async (v) => { win.__copied.push(String(v)); } };
+    const now = Date.now();
+
+    win.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      const method = String((opts && opts.method) || 'GET').toUpperCase();
+      const body = opts && opts.body ? JSON.parse(String(opts.body)) : null;
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj, text: async () => JSON.stringify(obj) });
+      const fail = (status, obj) => ({ ok: false, status, json: async () => obj, text: async () => JSON.stringify(obj) });
+
+      if (u.startsWith('/api/agents/status')) {
+        const clients = [
+          {
+            id: 'ag_1', name: 'Antigravity', vendor: 'Google',
+            desc: 'Long client description that may truncate cleanly with tooltip',
+            installed: true, detected: true,
+            connected: !win.__paused, paused: win.__paused, up_to_date: true,
+            token_bill: { startup_tokens: win.__paused ? 0 : 1200, is_legacy_4layer: false },
+          },
+          {
+            id: 'ag_2', name: 'Claude Code', vendor: 'Anthropic',
+            desc: 'CLI client',
+            installed: true, detected: true,
+            connected: win.__allConnected && !win.__paused, paused: win.__paused, up_to_date: true,
+            token_bill: { startup_tokens: win.__paused ? 0 : 400, is_legacy_4layer: false },
+          },
+        ];
+        return ok({
+          paused: win.__paused,
+          connected_count: clients.filter((c) => c.connected).length,
+          installed_count: 2,
+          total_startup_tokens: win.__paused ? 0 : 1600,
+          visibility: { decisions_shareable: 2, memories_shareable: 4, raw_shareable: 10, raw_local_only: 2 },
+          dream_status: { due: false, memory_index_lines: 20, memory_index_max_lines: 200, new_pending_episodes: 0 },
+          clients,
+          tools: [],
+        });
+      }
+      if (u.startsWith('/api/agents/test')) {
+        return ok({
+          ok: true,
+          handshake: { ok: true, server_name: 'Raw Memory', profile: 'lite', tool_count: 3, resource_count: 1, latency_ms: 12 },
+          pack_preview: {
+            pack: {
+              active_decisions: [{ topic: 'storage_engine_policy', statement: '默认采用本地存储引擎，不依赖外部云端' }],
+              memories: [{ kind: 'preference', title: 'reply_style_concise', body: '回复优先简洁直接' }],
+              episodes: [],
+            },
+          },
+        });
+      }
+      if (u.startsWith('/api/v1/connect/overview')) {
+        return ok({
+          ok: true,
+          sources: { active_count: 2, total_events: 10, items: [] },
+          local: { paused: win.__paused, connected_count: win.__paused ? 0 : 2, detected_count: 2, clients: [] },
+          remote: {
+            running: true, port: 8766, tunnel_mode: 'cloudflared',
+            public_url: 'https://demo.trycloudflare.com', mcp_endpoint_url: 'https://demo.trycloudflare.com/mcp',
+            active_grants_count: 0, grants: [],
+            recent_audit: [
+              { ts_ms: now - 5000, agent_label: 'Grok', tool: 'recall_memory', status: 'ok', latency_ms: 21 },
+              { ts_ms: now - 2000, agent_label: 'Grok', tool: 'remember', status: 'scope_denied', latency_ms: 4 },
+            ],
+          },
+          cloud_presets: [],
+        });
+      }
+      if (u.startsWith('/api/plugins')) {
+        return ok({
+          plugins: [
+            {
+              id: 'cal.fail', name: '异常日历', version: '1.0.0', author: 'Community',
+              source_namespace: 'calendar.caldav_demo',
+              description: '同步日程并默认  local_only  保护隐私',
+              enabled: true, default_privacy: 'local_only', counts: { total: 0 },
+              last_run: { at_ms: now - 5000, ok: false, status: 'auth_required', notes: ['需要重新登录'] },
+            },
+          ],
+          registries: [],
+        });
+      }
+      if (u.startsWith('/api/vault/unlock')) {
+        if (body && body.passphrase === 'wrong') {
+          return fail(401, { detail: 'Invalid vault passphrase or tampered ciphertext' });
+        }
+        win.__vaultUnlocked = true;
+        return ok({ ok: true, owner_token: 'tok_owner' });
+      }
+      if (u.startsWith('/api/vault/status')) {
+        return ok({
+          initialized: true,
+          unlocked: win.__vaultUnlocked,
+          owner_session_valid: win.__vaultUnlocked,
+          blind_settings: { blind_approval_mode: 'natural_language' },
+          extension_pairing: { paired: false, pending: [] },
+          pending_requests: [
+            { id: 'req_dns', mode: 'blind_http', agent_name: 'agent-x', purpose: 'Call internal API', http_method: 'GET', http_url: 'https://nonexistent.invalid/api' },
+          ],
+          pending_requests_count: 1,
+          subjects: [{ subject_id: 'self' }],
+          records: win.__vaultUnlocked ? [
+            {
+              id: 'rec_p1', kind: 'person_profile', subject_id: 'self', label: '本人档案',
+              field_catalog: [{ field_key: 'birth_date', field_label: '出生日期', tier: 'approval_required' }],
+              attachments: [{ id: 'att_p1', filename: 'scan.png', mime_type: 'image/png', byte_size: 2048 }],
+            },
+          ] : [],
+        });
+      }
+      if (u === '/api/vault/record/rec_p1' && method === 'GET') {
+        return ok({
+          record: {
+            id: 'rec_p1', kind: 'person_profile', subject_id: 'self', label: '本人档案',
+            secret: { full_name: '张三', birth_date: '1992-05-18', extra_keep: 'preserved' },
+          },
+        });
+      }
+      if (u === '/api/vault/record' && method === 'POST') {
+        win.__vaultPosts.push(body);
+        return ok({ record: { id: body.record_id || 'rec_new' } });
+      }
+      if (u.startsWith('/api/vault/autofill/')) {
+        return ok({
+          basic_fields: { full_name: '张*三', birth_date: '1992-05-18', nickname: '小张同学' },
+          tier_policy: { full_name: 'agent_readable', birth_date: 'approval_required' },
+        });
+      }
+      if (u.startsWith('/api/vault/audit')) {
+        return ok({
+          audit: [
+            { action: 'autofill_read', detail: 'Built autofill bundle for self (masked=True)', actor: 'workbench_owner', created_at: now - 3000 },
+            { action: 'request_denied', detail: 'Denied blind_http request', actor: 'workbench_owner', created_at: now - 1000 },
+          ],
+        });
+      }
+      if (u.includes('/api/vault/requests/req_dns/decide')) {
+        return new Promise((resolve) => {
+          win.__resolveSlowDecide = () => resolve(fail(403, { detail: "DNS resolution failed for 'nonexistent.invalid' (fail-closed)" }));
+        });
+      }
+      if (u.startsWith('/api/debug/overview')) {
+        return ok({
+          projects: [
+            { project: 'proj-alpha', event_count: 10 },
+            { project: 'proj-beta', event_count: 5 },
+          ],
+          fidelity: {
+            avg_claim_support_rate: 1.0, total_claims_checked: 2, total_unsupported_claims: 0,
+            durability_hygiene_rate: 1.0, total_noise_flags: 0, avg_episode_signal_coverage: 1.0,
+            items: [{ item_kind: 'decision', item_id: 'd1', status: 'active', project: 'proj-alpha', topic_or_title: 'db_choice', statement: '使用 SQLite', claim_support_rate: 1.0, evidence_ids: ['e1'], evidence_quotes: [] }],
+            episode_omissions: [],
+          },
+          adjudications: { total_adjudicated: 0, query_feedback_count: 0, latest_by_key: {} },
+        });
+      }
+      if (u.startsWith('/api/debug/query')) {
+        return ok({
+          query: body.query, project: body.project, latency_ms: 15,
+          pack: { approx_tokens: 120, max_tokens: 2500, cacheable_prefix_ratio: 0.7, project_profiles: [], rendered_markdown: '# ok' },
+          raw_search_hits: [],
+        });
+      }
+      if (u.startsWith('/api/debug/adjudicate')) return ok({ ok: true });
+      if (u.startsWith('/api/debug/benchmarks/run-personal')) {
+        return { ok: false, status: 500, text: async () => 'Internal Server Error', json: async () => { throw new SyntaxError('Unexpected token I'); } };
+      }
+      if (u.startsWith('/api/debug/benchmarks')) return ok({ frozen: null, personal: { configured: true, bench_path: 'personal_bench_v1.json' }, reports: [] });
+      return ok({});
+    };
+  },
+});
+
+async function run() {
+  const w = dom.window;
+  const doc = w.document;
+  await new Promise((r) => setTimeout(r, 240));
+  const origToast = w.showToast;
+  w.showToast = (m) => { w.__toasts.push(String(m || '')); if (typeof origToast === 'function') origToast(m); };
+
+  // 1. Agents Local: deduplicated actions, hygiene sum wording, tooltip, bulk CTA '全部已接入 ✓', handshake humanization
+  const agTab = doc.getElementById('tab-agents');
+  const agLocalActsText = agTab.querySelector('.chub-local-acts')?.textContent || '';
+  const bulkBtn = agTab.querySelector('[data-chub-action="install-all-local"]');
+  const bulkAllDone = Boolean(bulkBtn?.disabled && bulkBtn.textContent.includes('全部已接入 ✓'));
+  const hygieneText = agTab.querySelector('.chub-hygiene-bar')?.textContent || '';
+  const descTitleAttr = agTab.querySelector('.ag-client-desc')?.getAttribute('title') || '';
+  await w.runAgentHandshakeTest(false);
+  const hsText = agTab.textContent || '';
+
+  // Clean-room pause shows '已暂停' instead of '一键接入'
+  w.__paused = true;
+  await w.loadAgents(true);
+  const pausedCardBtnTexts = Array.from(agTab.querySelectorAll('.agent-card .ag-client-foot button:not(.ag-detail-toggle)')).map((b) => b.textContent.trim());
+
+  // Remote tab localized audit
+  agTab.querySelector('[data-chub-action="set-tab"][data-chub-tab="remote"]')?.click();
+  await new Promise((r) => setTimeout(r, 40));
+  const remoteAuditText = agTab.querySelector('.chub-audit-list')?.textContent || '';
+
+  // 2. Plugins: .is-warn border on failing plugin, double space cleanup, hidden raw namespace, detail .md-switch
+  w.switchTab('plugins');
+  await new Promise((r) => setTimeout(r, 120));
+  const plTab = doc.getElementById('tab-plugins');
+  const failCard = plTab.querySelector('.market-card');
+  const failCardWarn = Boolean(failCard?.classList.contains('is-warn') && !failCard.classList.contains('connected'));
+  const failCardDesc = failCard?.querySelector('.pl-card-desc')?.textContent || '';
+  const failCardSubtitleHasRawNs = (failCard?.textContent || '').includes('calendar.caldav_demo');
+  plTab.querySelector('[data-pl-action="select-detail"][data-plugin-id="cal.fail"]')?.click();
+  const detailHasSwitch = Boolean(plTab.querySelector('.md-switch[data-pl-action="toggle-enabled"]'));
+
+  // 3. CmdK: Enter jumps, duplicate body hidden
+  w.eval("STATE.cmdkOpen = true; STATE.cmdkItems = [{ title: 'local_first_rule', body: '所有数据留在本机。', kind: '决策', group: '记忆', subtitle: 'alpha', privacy_tier: 'shareable', nav: 'memory', t_ms: Date.now() }]; STATE.cmdkSelectedIdx = 0; renderCmdK();");
+  const cmdkPreviewText = doc.querySelector('.cmdk-preview')?.textContent || '';
+  const cmdkBodyOccurrences = (cmdkPreviewText.match(/所有数据留在本机/g) || []).length;
+  doc.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  const tabAfterCmdkEnter = w.eval('STATE.tab');
+
+  // 4. Vault: unlock card ABOVE pending requests, localized wrong-pw error, birth_date masking, T3 legend, Edit flow, busy decideVaultRequest, localized audit + preview toggle, preview link split
+  w.switchTab('vault');
+  await new Promise((r) => setTimeout(r, 140));
+  const vTab = doc.getElementById('tab-vault');
+  const authCard = vTab.querySelector('.vault-auth-card');
+  const warnCard = vTab.querySelector('.vault-card--warn');
+  const unlockBeforePending = Boolean(authCard && warnCard && (authCard.compareDocumentPosition(warnCard) & w.Node.DOCUMENT_POSITION_FOLLOWING));
+  doc.getElementById('vaultPw').value = 'wrong';
+  await w.vaultAuth('unlock');
+  const wrongPwErr = doc.getElementById('vaultAuthErr')?.textContent?.trim() || '';
+
+  doc.getElementById('vaultPw').value = 'correct';
+  await w.vaultAuth('unlock');
+  await new Promise((r) => setTimeout(r, 100));
+  const unlockedSub = vTab.querySelector('.tl-head .tl-sub')?.textContent?.trim() || '';
+  const autofillText = doc.getElementById('autofillView')?.textContent || '';
+  const hasT3Legend = (vTab.textContent || '').includes('隐私加密');
+
+  // Edit record flow
+  vTab.querySelector('[data-v-action="edit-rec"][data-record-id="rec_p1"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  const editFormSubjVal = doc.getElementById('vSubj')?.value || '';
+  const editFormNameVal = doc.getElementById('vf_full_name')?.value || '';
+  const formBeforePending = Boolean(
+    doc.getElementById('vaultFormCard') && vTab.querySelector('.vault-card--warn')
+    && (doc.getElementById('vaultFormCard').compareDocumentPosition(vTab.querySelector('.vault-card--warn')) & w.Node.DOCUMENT_POSITION_FOLLOWING)
+  );
+  doc.getElementById('vf_full_name').value = '张三更新';
+  await w.saveVaultForm();
+  await new Promise((r) => setTimeout(r, 80));
+  const savedEditPost = w.__vaultPosts[0] || null;
+
+  // Busy loading state + localized DNS error on decideVaultRequest
+  w.__toasts = [];
+  const decidePromise = w.decideVaultRequest('req_dns', true);
+  await new Promise((r) => setTimeout(r, 20));
+  const busyApproveBtn = vTab.querySelector('[data-v-action="decide-request"][data-req-id="req_dns"][data-approve="1"]');
+  const busyStateShown = Boolean(busyApproveBtn?.disabled && busyApproveBtn.textContent.trim() === '处理中…');
+  if (typeof w.__resolveSlowDecide === 'function') w.__resolveSlowDecide();
+  await decidePromise;
+  const dnsErrorToast = w.__toasts.find((t) => t.includes('连接目标接口失败')) || '';
+
+  // Audit localization + preview filter toggle
+  await w.loadVaultAudit();
+  const auditDefaultText = vTab.textContent || '';
+  const auditHidesNoisyByDefault = auditDefaultText.includes('已拒绝授权请求') && !auditDefaultText.includes('自动填表读取') && auditDefaultText.includes('含界面预览记录 (+1)');
+  vTab.querySelector('[data-v-action="toggle-audit-preview"]')?.click();
+  const auditShowsNoisyAfterToggle = (vTab.textContent || '').includes('自动填表读取');
+
+  // Attachment preview link split
+  vTab.querySelector('[data-v-action="preview-att"]')?.click();
+  const openLink = doc.getElementById('previewOpenLink');
+  const dlLink = doc.getElementById('previewDownloadLink');
+  const previewLinksSplitOk = Boolean(
+    openLink && !openLink.hasAttribute('download') && openLink.getAttribute('href')?.includes('?preview=1')
+    && dlLink && dlLink.hasAttribute('download') && dlLink.textContent.trim() === '下载原件'
+  );
+  w.closePreviewModal();
+
+  // 5. Debug: #qProject persists, safe non-JSON error handling, localized Fidelity/Benchmarks, zero legacy .pill/.sub-seg
+  w.switchTab('debug');
+  await new Promise((r) => setTimeout(r, 120));
+  const dbgTab = doc.getElementById('tab-debug');
+  const qProj = doc.getElementById('qProject');
+  qProj.value = 'proj-beta';
+  qProj.dispatchEvent(new w.Event('change', { bubbles: true }));
+  doc.getElementById('qInput').value = '测试项目筛选持久化';
+  await w.runDebugQuery();
+  const persistedProj = doc.getElementById('qProject')?.value || '';
+
+  w.setDebugSub('memory');
+  await new Promise((r) => setTimeout(r, 60));
+  const fidelityText = doc.getElementById('tab-debug-fidelity')?.textContent || '';
+  w.__toasts = [];
+  await w.submitVerdict('decision', 'd1', 'accurate', 'note_d1', 'proj-alpha', 'db_choice');
+  const localizedVerdictToast = w.__toasts.find((t) => t.includes('已保存人工裁决：准确')) || '';
+
+  w.setDebugSub('benchmarks');
+  await new Promise((r) => setTimeout(r, 60));
+  w.__toasts = [];
+  await w.runPersonalRegression(null);
+  const nonJsonBenchToast = w.__toasts[0] || '';
+
+  const dbgLegacyControls = dbgTab.querySelectorAll('#tab-query .pill, #tab-benchmarks .pill, #tab-debug-fidelity .pill, #tab-debug-fidelity .sub-seg').length;
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    agLocalActsNoDup: !agLocalActsText.includes('测试 MCP 握手') && !agLocalActsText.includes('重建目录'),
+    bulkAllDone,
+    hygieneHasMultiSum: hygieneText.includes('多端常驻合计') && hygieneText.includes('最高单端'),
+    descTitleAttr,
+    hsHumanized: hsText.includes('默认采用本地存储引擎') && !hsText.includes('storage_engine_policy') && hsText.includes('偏好'),
+    pausedCardBtnTexts,
+    remoteAuditLocalized: remoteAuditText.includes('召回记忆') && remoteAuditText.includes('成功') && remoteAuditText.includes('权限不足'),
+    failCardWarn,
+    failCardDescClean: failCardDesc.includes('仅本机') && !failCardDesc.includes('  '),
+    failCardSubtitleHasRawNs,
+    detailHasSwitch,
+    cmdkBodyOccurrences,
+    tabAfterCmdkEnter,
+    unlockBeforePending,
+    wrongPwErr,
+    unlockedSub,
+    birthDateMasked: autofillText.includes('1992-**-**') && !autofillText.includes('1992-05-18'),
+    hasT3Legend,
+    editFormSubjVal,
+    editFormNameVal,
+    formBeforePending,
+    savedEditPost,
+    busyStateShown,
+    dnsErrorToast,
+    auditHidesNoisyByDefault,
+    auditShowsNoisyAfterToggle,
+    previewLinksSplitOk,
+    persistedProj,
+    fidelityLocalized: fidelityText.includes('证据支撑度') && fidelityText.includes('无异常') && !fidelityText.includes('Claim Support'),
+    localizedVerdictToast,
+    nonJsonBenchToast,
+    dbgLegacyControls,
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+    out = _run_jsdom_script(tmp_path, "ui_audit_c_d_fixes", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert out["agLocalActsNoDup"] is True
+    assert out["bulkAllDone"] is True
+    assert out["hygieneHasMultiSum"] is True
+    assert out["descTitleAttr"].startswith("Long client description")
+    assert out["hsHumanized"] is True
+    assert out["pausedCardBtnTexts"] == ["已暂停", "已暂停"]
+    assert out["remoteAuditLocalized"] is True
+    assert out["failCardWarn"] is True
+    assert out["failCardDescClean"] is True
+    assert out["failCardSubtitleHasRawNs"] is False
+    assert out["detailHasSwitch"] is True
+    assert out["cmdkBodyOccurrences"] == 1
+    assert out["tabAfterCmdkEnter"] == "memory"
+    assert out["unlockBeforePending"] is True
+    assert out["wrongPwErr"] == "主口令不正确，请重试"
+    assert "本地加密存储" in out["unlockedSub"]
+    assert out["birthDateMasked"] is True
+    assert out["hasT3Legend"] is True
+    assert out["editFormSubjVal"] == "本人"
+    assert out["editFormNameVal"] == "张三"
+    assert out["formBeforePending"] is True
+    assert out["savedEditPost"]["record_id"] == "rec_p1"
+    assert out["savedEditPost"]["subject_id"] == "self"
+    assert out["savedEditPost"]["payload"]["full_name"] == "张三更新"
+    assert out["savedEditPost"]["payload"]["extra_keep"] == "preserved"
+    assert out["busyStateShown"] is True
+    assert "连接目标接口失败，已按安全策略拦截" in out["dnsErrorToast"]
+    assert out["auditHidesNoisyByDefault"] is True
+    assert out["auditShowsNoisyAfterToggle"] is True
+    assert out["previewLinksSplitOk"] is True
+    assert out["persistedProj"] == "proj-beta"
+    assert out["fidelityLocalized"] is True
+    assert "已保存人工裁决：准确" in out["localizedVerdictToast"]
+    assert "SyntaxError" not in out["nonJsonBenchToast"] and "Internal Server Error" in out["nonJsonBenchToast"]
+    assert out["dbgLegacyControls"] == 0
+
+

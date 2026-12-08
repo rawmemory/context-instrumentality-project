@@ -235,7 +235,7 @@ async function run() {
   console.log(JSON.stringify({
     errs: w.__errs,
     hasStrip: Boolean(strip),
-    hasSourcesHeading: stripText.includes('全部 Context 来源') && stripText.includes('4 个活跃来源'),
+    hasSourcesHeading: (stripText.includes('全部数据来源') || stripText.includes('全部 Context 来源')) && stripText.includes('4 个活跃来源'),
     hasArrow: Boolean(tab.querySelector('.chub-strip-arrow')),
     hasAgentsHeading: stripText.includes('已连接 Agent'),
     filledLabels,
@@ -481,9 +481,10 @@ async function run() {
   await new Promise((r) => setTimeout(r, 80));
   const endpointUrlShown = tab.querySelector('.chub-endpoint-url')?.textContent?.trim() || '';
 
-  // Mint token on Grok card -> shows one-time token banner & copies token
+  // Mint token on Grok card -> shows one-time token banner, copies token, and preserves read-only preset scopes
   tab.querySelector('[data-chub-action="mint-token"][data-preset-id="grok"]')?.click();
   await new Promise((r) => setTimeout(r, 80));
+  const grokTokenCall = w.__calls.find((c) => c.method === 'POST' && c.url === '/api/v1/connect/remote/token');
   const mintedBannerToken = tab.querySelector('.chub-token-val')?.textContent?.trim() || '';
   const grokGrantChips = Array.from(tab.querySelectorAll('.chub-grant-row[data-grant-id="gr_grok_1"] .chip')).map((el) => el.textContent.trim());
   const grantsCountAfterMint = tab.querySelectorAll('.chub-grant-row').length;
@@ -531,6 +532,7 @@ async function run() {
     formattedObjErr,
     customInputVisible,
     endpointUrlShown,
+    grokTokenScopes: grokTokenCall?.body?.scopes || null,
     mintedBannerToken,
     grantsCountAfterMint,
     auditRowCount,
@@ -558,8 +560,8 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert {"gemini_cli", "opencode", "zed"}.issubset(set(out["clientIds"]))
     assert out["hasAllBadges"] is True
     assert out["installAllCalled"] is True
-    assert "云端安全隔离：仅开放 shareable 记忆与知识库" in out["privacyBannerTxt"]
-    assert "Vault T2/T3" in out["privacyBannerTxt"]
+    assert "云端安全隔离：仅开放允许共享的记忆与知识库" in out["privacyBannerTxt"]
+    assert "加密资料库密码/密钥" in out["privacyBannerTxt"]
     assert out["cloudCardNames"] == [
         "Grok / Grok Bot",
         "Meta Muse",
@@ -573,6 +575,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["formattedObjErr"] == "zed: config write denied"
     assert out["customInputVisible"] is True
     assert out["endpointUrlShown"] == "https://live-demo.trycloudflare.com/mcp"
+    assert out["grokTokenScopes"] == ["memories:read", "knowledge:read"]
     assert out["mintedBannerToken"] == "rm_cloud_secret_once_xyz123"
     assert "rm_cloud_secret_once_xyz123" in out["copied"]
     assert out["grantsCountAfterMint"] == 2
