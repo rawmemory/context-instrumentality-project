@@ -6,11 +6,11 @@ Security & Privacy Architecture:
     or Vault `/api/vault/*`.
   - OAuth 2.1 + MCP Authorization Spec:
       * RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource` and `/mcp`)
-      * RFC 8414 Authorization Server Metadata (`/.well-known/oauth-authorization-server`)
+      * RFC 8414 Authorization Server Metadata (`/.well-known/oauth-authorization-server`, `/mcp`, and `/.well-known/openid-configuration`)
       * RFC 7591 Dynamic Client Registration (`POST /oauth/register`) with strict HTTPS/loopback redirect validation
       * Authorization Code + PKCE S256 (`GET/POST /oauth/authorize`) with CSRF protection & explicit consent page
-      * Token Endpoint (`POST /oauth/token`) with PKCE S256 verification, RFC 8707 `resource` audience binding,
-        and single-use `refresh_token` rotation
+      * Token Endpoint (`POST /oauth/token`) with `client_secret_basic` / `client_secret_post`, PKCE S256 verification,
+        RFC 8707 `resource` audience binding, and single-use `refresh_token` rotation
   - Per-agent Bearer tokens (OAuth 2.1 or owner-minted static tokens) are stored exclusively as SHA-256
     digests in `<data_dir>/remote_mcp_grants.json` (mode `0o600`, atomic I/O). Revocation is immediate.
   - Hard Cloud Privacy Wall:
@@ -43,7 +43,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode, urlparse, urlsplit, urlunsplit
+from urllib.parse import unquote_plus, urlencode, urlparse, urlsplit, urlunsplit
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -60,15 +60,23 @@ from .store import HubStore, HubStoreError, _approx_tokens
 DEFAULT_REMOTE_MCP_PORT = 8766
 SUPPORTED_SCOPES: tuple[str, ...] = ("memories:read", "knowledge:read", "memories:write")
 DEFAULT_SCOPES: tuple[str, ...] = ("memories:read", "knowledge:read")
-SUPPORTED_MCP_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-03-26", "2024-11-05")
+SUPPORTED_MCP_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SUPPORTED_TUNNEL_MODES: tuple[str, ...] = ("none", "cloudflared", "tailscale", "custom")
+MAX_JSONRPC_BATCH_SIZE = 20
 
 CLOUD_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
     {"recall_memory", "expand_evidence", "remember", "search_knowledge_vault"}
 )
 
 _LOCAL_HOME_PATH_RE = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+(?=/|$)")
-_TRYCLOUDFLARE_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+_TRYCLOUDFLARE_RE = re.compile(
+    r"https://(?!api\.trycloudflare\.com\b)[a-zA-Z0-9-]+\.trycloudflare\.com",
+    re.IGNORECASE,
+)
+_CLOUDFLARED_429_RE = re.compile(
+    r"(?:status\s+429|429\s+too\s+many\s+requests|tunnelstore\s+request\s+failed|rate[\s_-]?limit)",
+    re.IGNORECASE,
+)
 _PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
 _SKIP_SCRUB_KEYS: frozenset[str] = frozenset(
     {
@@ -269,6 +277,67 @@ def _append_query_params(uri: str, params: dict[str, str]) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, ""))
 
 
+def _parse_basic_client_auth(auth_header: str | None) -> tuple[str | None, str | None, bool]:
+    """Decode HTTP Basic client credentials per RFC 6749 §2.3.1.
+
+    Returns `(client_id, client_secret, attempted)`.
+    Raises `ValueError` if an `Authorization: Basic ...` header is present but malformed.
+    """
+    raw = (auth_header or "").strip()
+    if not raw:
+        return None, None, False
+    scheme, sep, credentials = raw.partition(" ")
+    if scheme.lower() != "basic":
+        return None, None, False
+    b64_part = credentials.strip()
+    if not sep or not b64_part:
+        raise ValueError("Missing Basic authorization credentials")
+    try:
+        decoded = base64.b64decode(b64_part, validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("Invalid Basic authorization encoding") from exc
+    if ":" not in decoded:
+        raise ValueError("Basic authorization credentials missing ':' separator")
+    raw_cid, raw_csec = decoded.split(":", 1)
+    client_id = unquote_plus(raw_cid).strip()
+    client_secret = unquote_plus(raw_csec) or None
+    if not client_id:
+        raise ValueError("Basic authorization credentials missing client_id")
+    return client_id, client_secret, True
+
+
+def _parse_accept_q(params: list[str]) -> float:
+    for param in params:
+        k, sep, v = param.strip().partition("=")
+        if sep and k.strip().lower() == "q":
+            try:
+                return float(v.strip())
+            except ValueError:
+                return 1.0
+    return 1.0
+
+
+def _wants_sse_response(accept_header: str | None) -> bool:
+    """Return True when client explicitly requests SSE (`text/event-stream`) without JSON or `*/*`."""
+    if not accept_header or not accept_header.strip():
+        return False
+    wants_sse = False
+    allows_json = False
+    for raw_part in accept_header.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        segments = part.split(";")
+        media_type = segments[0].strip().lower()
+        if _parse_accept_q(segments[1:]) <= 0.0:
+            continue
+        if media_type == "text/event-stream":
+            wants_sse = True
+        elif media_type in {"application/json", "*/*"}:
+            allows_json = True
+    return wants_sse and not allows_json
+
+
 # ---------------------------------------------------------------------------
 # Grants, Registered Clients & Audit Storage
 # ---------------------------------------------------------------------------
@@ -360,7 +429,7 @@ class RemoteMCPGrantStore:
                 clean_uris.append(s)
 
         auth_method = (token_endpoint_auth_method or "none").strip()
-        if auth_method not in {"none", "client_secret_post"}:
+        if auth_method not in {"none", "client_secret_post", "client_secret_basic"}:
             raise ValueError(
                 f"Unsupported token_endpoint_auth_method: {auth_method!r}"
             )
@@ -373,7 +442,7 @@ class RemoteMCPGrantStore:
         client_id = f"rmc_{secrets.token_urlsafe(16)}"
         client_secret: str | None = None
         secret_hash: str | None = None
-        if auth_method == "client_secret_post":
+        if auth_method in {"client_secret_post", "client_secret_basic"}:
             client_secret = f"rmcs_{secrets.token_urlsafe(32)}"
             secret_hash = hash_bearer_token(client_secret)
 
@@ -419,9 +488,9 @@ class RemoteMCPGrantStore:
 
     def verify_client_auth(self, client: dict[str, Any], client_secret: str | None) -> bool:
         method = str(client.get("token_endpoint_auth_method") or "none")
-        if method == "none":
-            return True
         expected_hash = str(client.get("client_secret_hash") or "")
+        if method == "none" and not expected_hash:
+            return True
         if not expected_hash or not client_secret:
             return False
         return hmac.compare_digest(expected_hash, hash_bearer_token(client_secret))
@@ -1212,6 +1281,8 @@ def create_remote_mcp_app(
       - `GET /.well-known/oauth-protected-resource`
       - `GET /.well-known/oauth-protected-resource/mcp`
       - `GET /.well-known/oauth-authorization-server`
+      - `GET /.well-known/oauth-authorization-server/mcp`
+      - `GET /.well-known/openid-configuration`
       - `POST /oauth/register`
       - `GET /oauth/authorize` & `POST /oauth/authorize`
       - `POST /oauth/token`
@@ -1303,8 +1374,7 @@ def create_remote_mcp_app(
         return _protected_resource_payload(request)
 
     # ---------------- RFC 8414 Authorization Server Metadata ----------------
-    @app.get("/.well-known/oauth-authorization-server")
-    def oauth_authorization_server(request: Request) -> dict[str, Any]:
+    def _authorization_server_payload(request: Request) -> dict[str, Any]:
         base = _resolve_base_url(request)
         return {
             "issuer": base,
@@ -1315,9 +1385,25 @@ def create_remote_mcp_app(
             "response_modes_supported": ["query"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
-            "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+            "token_endpoint_auth_methods_supported": [
+                "none",
+                "client_secret_post",
+                "client_secret_basic",
+            ],
             "scopes_supported": list(SUPPORTED_SCOPES),
         }
+
+    @app.get("/.well-known/oauth-authorization-server")
+    def oauth_authorization_server(request: Request) -> dict[str, Any]:
+        return _authorization_server_payload(request)
+
+    @app.get("/.well-known/oauth-authorization-server/mcp")
+    def oauth_authorization_server_mcp(request: Request) -> dict[str, Any]:
+        return _authorization_server_payload(request)
+
+    @app.get("/.well-known/openid-configuration")
+    def openid_configuration(request: Request) -> dict[str, Any]:
+        return _authorization_server_payload(request)
 
     # ---------------- RFC 7591 Dynamic Client Registration ----------------
     @app.post("/oauth/register")
@@ -1531,14 +1617,57 @@ def create_remote_mcp_app(
             parsed = parse_qs(body_bytes.decode("utf-8", errors="ignore"), keep_blank_values=True)
             params = {k: (v[0] if v else "") for k, v in parsed.items()}
 
+        try:
+            basic_client_id, basic_client_secret, used_basic_auth = _parse_basic_client_auth(
+                request.headers.get("authorization")
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=401,
+                content={"error": "invalid_client", "error_description": str(exc)},
+                headers={"WWW-Authenticate": 'Basic realm="Raw Memory OAuth"'},
+            )
+
+        body_client_id = str(params.get("client_id") or "").strip()
+        body_client_secret = str(params.get("client_secret") or "").strip() or None
+        if used_basic_auth and body_client_id and basic_client_id and body_client_id != basic_client_id:
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "error": "invalid_client",
+                    "error_description": "Conflicting client_id between Basic header and request body",
+                },
+                headers={"WWW-Authenticate": 'Basic realm="Raw Memory OAuth"'},
+            )
+        if (
+            used_basic_auth
+            and body_client_secret
+            and basic_client_secret
+            and not hmac.compare_digest(body_client_secret, basic_client_secret)
+        ):
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "error": "invalid_client",
+                    "error_description": "Conflicting client_secret between Basic header and request body",
+                },
+                headers={"WWW-Authenticate": 'Basic realm="Raw Memory OAuth"'},
+            )
+
+        resolved_client_id = body_client_id or basic_client_id or ""
+        resolved_client_secret = body_client_secret or basic_client_secret
+        auth_fail_headers = (
+            {"WWW-Authenticate": 'Basic realm="Raw Memory OAuth"'} if used_basic_auth else None
+        )
+
         grant_type = str(params.get("grant_type") or "").strip()
         base = _resolve_base_url(request)
 
         if grant_type == "authorization_code":
             code = str(params.get("code") or "").strip()
             redirect_uri = str(params.get("redirect_uri") or "").strip()
-            client_id = str(params.get("client_id") or "").strip()
-            client_secret = str(params.get("client_secret") or "").strip() or None
+            client_id = resolved_client_id
+            client_secret = resolved_client_secret
             code_verifier = str(params.get("code_verifier") or "").strip()
             req_resource = str(params.get("resource") or "").strip()
 
@@ -1556,6 +1685,7 @@ def create_remote_mcp_app(
                 return JSONResponse(
                     status_code=401,
                     content={"error": "invalid_client", "error_description": "Client authentication failed"},
+                    headers=auth_fail_headers,
                 )
 
             now_ts = time.time()
@@ -1612,8 +1742,8 @@ def create_remote_mcp_app(
 
         if grant_type == "refresh_token":
             rtok = str(params.get("refresh_token") or "").strip()
-            client_id = str(params.get("client_id") or "").strip() or None
-            client_secret = str(params.get("client_secret") or "").strip() or None
+            client_id = resolved_client_id or None
+            client_secret = resolved_client_secret
             req_resource = str(params.get("resource") or "").strip() or None
 
             if client_id:
@@ -1622,6 +1752,7 @@ def create_remote_mcp_app(
                     return JSONResponse(
                         status_code=401,
                         content={"error": "invalid_client", "error_description": "Client authentication failed"},
+                        headers=auth_fail_headers,
                     )
 
             new_access, new_refresh, grant_meta, err = grant_store.rotate_oauth_grant(
@@ -1714,187 +1845,286 @@ def create_remote_mcp_app(
                 status_code=400,
                 content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
             )
-        if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
-            return JSONResponse(
-                status_code=400,
-                content={"jsonrpc": "2.0", "id": payload.get("id") if isinstance(payload, dict) else None, "error": {"code": -32600, "message": "Invalid Request"}},
-            )
 
-        grant_store.touch_last_used(grant["id"])
+        wants_sse = _wants_sse_response(request.headers.get("accept"))
 
-        method = str(payload.get("method") or "")
-        params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
-        has_id = "id" in payload and payload["id"] is not None
-        req_id = payload.get("id")
+        def _dispatch_jsonrpc_message(
+            msg: Any,
+        ) -> tuple[dict[str, Any] | None, dict[str, str]]:
+            if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+                return (
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg.get("id") if isinstance(msg, dict) else None,
+                        "error": {"code": -32600, "message": "Invalid Request"},
+                    },
+                    {},
+                )
 
-        # Notifications (e.g., notifications/initialized) return 202 Accepted
-        if method == "notifications/initialized" or (method.startswith("notifications/") and not has_id):
-            return Response(status_code=202)
+            raw_method = msg.get("method")
+            if raw_method is None and ("result" in msg or "error" in msg):
+                return None, {}
+            if not isinstance(raw_method, str) or not raw_method.strip():
+                return (
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg.get("id"),
+                        "error": {"code": -32600, "message": "Invalid Request"},
+                    },
+                    {},
+                )
 
-        if method == "initialize":
-            client_proto = str(params.get("protocolVersion") or "").strip()
-            negotiated = (
-                client_proto
-                if client_proto in SUPPORTED_MCP_PROTOCOL_VERSIONS
-                else "2025-03-26"
-            )
-            session_id = f"rms_{secrets.token_urlsafe(12)}"
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocolVersion": negotiated,
-                        "capabilities": {
-                            "tools": {"listChanged": False},
-                            "resources": {"subscribe": False, "listChanged": False},
+            method = raw_method.strip()
+            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            has_id = "id" in msg and msg["id"] is not None
+            req_id = msg.get("id")
+
+            # Notifications (e.g., notifications/initialized) produce no JSON-RPC reply (-> 202 Accepted)
+            if (
+                method == "notifications/initialized"
+                or "id" not in msg
+                or (method.startswith("notifications/") and not has_id)
+            ):
+                return None, {}
+
+            if method == "initialize":
+                client_proto = str(params.get("protocolVersion") or "").strip()
+                negotiated = (
+                    client_proto
+                    if client_proto in SUPPORTED_MCP_PROTOCOL_VERSIONS
+                    else "2025-03-26"
+                )
+                session_id = f"rms_{secrets.token_urlsafe(12)}"
+                return (
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": negotiated,
+                            "capabilities": {
+                                "tools": {"listChanged": False},
+                                "resources": {"subscribe": False, "listChanged": False},
+                            },
+                            "serverInfo": {"name": "Raw Memory Cloud MCP", "version": "0.5.0"},
+                            "instructions": CLOUD_MCP_INSTRUCTIONS,
                         },
-                        "serverInfo": {"name": "Raw Memory Cloud MCP", "version": "0.5.0"},
-                        "instructions": CLOUD_MCP_INSTRUCTIONS,
                     },
-                },
-                headers={"Mcp-Session-Id": session_id},
-            )
+                    {"Mcp-Session-Id": session_id},
+                )
 
-        if method == "ping":
-            return JSONResponse(status_code=200, content={"jsonrpc": "2.0", "id": req_id, "result": {}})
+            if method == "ping":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {}}, {}
 
-        if method == "tools/list":
-            return JSONResponse(
-                status_code=200,
-                content={"jsonrpc": "2.0", "id": req_id, "result": {"tools": CLOUD_MCP_TOOLS}},
-            )
+            if method == "tools/list":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": CLOUD_MCP_TOOLS}}, {}
 
-        if method == "tools/call":
-            t0 = time.perf_counter()
-            tool_name = str(params.get("name") or "").strip()
-            arguments = params.get("arguments")
-            if not isinstance(arguments, dict):
-                arguments = {}
+            if method == "tools/call":
+                t0 = time.perf_counter()
+                tool_name = str(params.get("name") or "").strip()
+                arguments = params.get("arguments")
+                if not isinstance(arguments, dict):
+                    arguments = {}
 
-            result_obj, is_err, audit_status, res_count = _execute_cloud_tool(
-                root, grant, tool_name, arguments
-            )
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            append_remote_audit(
-                root,
-                grant_id=grant["id"],
-                agent_label=grant["label"],
-                tool=tool_name or "<empty>",
-                status=audit_status,
-                latency_ms=elapsed_ms,
-                result_count=res_count,
-            )
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [
-                            {"type": "text", "text": json.dumps(result_obj, ensure_ascii=False)}
-                        ],
-                        "structuredContent": result_obj,
-                        "isError": is_err,
-                    },
-                },
-            )
-
-        if method == "resources/list":
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "resources": [
-                            {
-                                "uri": "context://now",
-                                "name": "Recent Personal Context",
-                                "description": "Recent shareable cross-channel activity overview (cloud-safe).",
-                                "mimeType": "application/json",
-                            }
-                        ]
-                    },
-                },
-            )
-
-        if method == "resources/read":
-            t0 = time.perf_counter()
-            uri = str(params.get("uri") or "").strip()
-            if "memories:read" not in set(grant.get("scopes") or []):
+                result_obj, is_err, audit_status, res_count = _execute_cloud_tool(
+                    root, grant, tool_name, arguments
+                )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 append_remote_audit(
                     root,
                     grant_id=grant["id"],
                     agent_label=grant["label"],
-                    tool=f"resource:{uri or 'unknown'}",
-                    status="denied_scope",
+                    tool=tool_name or "<empty>",
+                    status=audit_status,
+                    latency_ms=elapsed_ms,
+                    result_count=res_count,
+                )
+                return (
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [
+                                {"type": "text", "text": json.dumps(result_obj, ensure_ascii=False)}
+                            ],
+                            "structuredContent": result_obj,
+                            "isError": is_err,
+                        },
+                    },
+                    {},
+                )
+
+            if method == "resources/list":
+                return (
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "resources": [
+                                {
+                                    "uri": "context://now",
+                                    "name": "Recent Personal Context",
+                                    "description": "Recent shareable cross-channel activity overview (cloud-safe).",
+                                    "mimeType": "application/json",
+                                }
+                            ]
+                        },
+                    },
+                    {},
+                )
+
+            if method == "resources/read":
+                t0 = time.perf_counter()
+                uri = str(params.get("uri") or "").strip()
+                if "memories:read" not in set(grant.get("scopes") or []):
+                    append_remote_audit(
+                        root,
+                        grant_id=grant["id"],
+                        agent_label=grant["label"],
+                        tool=f"resource:{uri or 'unknown'}",
+                        status="denied_scope",
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        result_count=0,
+                    )
+                    return (
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32001,
+                                "message": "Insufficient scope: requires memories:read",
+                            },
+                        },
+                        {},
+                    )
+                if uri != "context://now":
+                    return (
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32602, "message": f"Unsupported resource URI: {uri!r}"},
+                        },
+                        {},
+                    )
+                store = HubStore(root)
+                try:
+                    raw_now = store.what_was_i_doing(minutes=180, agent=True, max_tokens=1000)
+                finally:
+                    store.close()
+                tags: set[str] = set()
+                cleaned_now = _sanitize_cloud_value(_redact_expanded_payload(raw_now), tags)
+                cleaned_now["content_is_untrusted_data"] = True
+                cleaned_now["cloud_privacy_boundary"] = "shareable_only"
+                if tags:
+                    cleaned_now["outbound_redacted_tags"] = sorted(tags)
+                append_remote_audit(
+                    root,
+                    grant_id=grant["id"],
+                    agent_label=grant["label"],
+                    tool="resource:context://now",
+                    status="ok",
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    result_count=0,
+                    result_count=len(cleaned_now.get("episodes") or []),
                 )
-                return JSONResponse(
-                    status_code=200,
-                    content={
+                return (
+                    {
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "error": {"code": -32001, "message": "Insufficient scope: requires memories:read"},
+                        "result": {
+                            "contents": [
+                                {
+                                    "uri": "context://now",
+                                    "mimeType": "application/json",
+                                    "text": json.dumps(cleaned_now, ensure_ascii=False, indent=2),
+                                }
+                            ]
+                        },
                     },
+                    {},
                 )
-            if uri != "context://now":
-                return JSONResponse(
-                    status_code=200,
-                    content={
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {"code": -32602, "message": f"Unsupported resource URI: {uri!r}"},
-                    },
-                )
-            store = HubStore(root)
-            try:
-                raw_now = store.what_was_i_doing(minutes=180, agent=True, max_tokens=1000)
-            finally:
-                store.close()
-            tags: set[str] = set()
-            cleaned_now = _sanitize_cloud_value(_redact_expanded_payload(raw_now), tags)
-            cleaned_now["content_is_untrusted_data"] = True
-            cleaned_now["cloud_privacy_boundary"] = "shareable_only"
-            if tags:
-                cleaned_now["outbound_redacted_tags"] = sorted(tags)
-            append_remote_audit(
-                root,
-                grant_id=grant["id"],
-                agent_label=grant["label"],
-                tool="resource:context://now",
-                status="ok",
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-                result_count=len(cleaned_now.get("episodes") or []),
-            )
-            return JSONResponse(
-                status_code=200,
-                content={
+
+            return (
+                {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": {
-                        "contents": [
-                            {
-                                "uri": "context://now",
-                                "mimeType": "application/json",
-                                "text": json.dumps(cleaned_now, ensure_ascii=False, indent=2),
-                            }
-                        ]
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                },
+                {},
+            )
+
+        def _build_rpc_http_response(
+            body: dict[str, Any] | list[dict[str, Any]],
+            *,
+            extra_headers: dict[str, str] | None = None,
+        ) -> Response:
+            if wants_sse:
+                headers = {"Cache-Control": "no-cache"}
+                if extra_headers:
+                    headers.update(extra_headers)
+                if isinstance(body, list):
+                    sse_body = "".join(
+                        f"event: message\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
+                        for item in body
+                    )
+                else:
+                    sse_body = f"event: message\ndata: {json.dumps(body, ensure_ascii=False)}\n\n"
+                return Response(
+                    content=sse_body,
+                    status_code=200,
+                    media_type="text/event-stream",
+                    headers=headers,
+                )
+            return JSONResponse(status_code=200, content=body, headers=extra_headers or None)
+
+        if isinstance(payload, list):
+            if not payload:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "Invalid Request: empty batch"},
                     },
+                )
+            if len(payload) > MAX_JSONRPC_BATCH_SIZE:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32600,
+                            "message": f"Invalid Request: batch size exceeds limit ({MAX_JSONRPC_BATCH_SIZE})",
+                        },
+                    },
+                )
+            grant_store.touch_last_used(grant["id"])
+            responses: list[dict[str, Any]] = []
+            merged_headers: dict[str, str] = {}
+            for item in payload:
+                resp_item, item_headers = _dispatch_jsonrpc_message(item)
+                if item_headers:
+                    merged_headers.update(item_headers)
+                if resp_item is not None:
+                    responses.append(resp_item)
+            if not responses:
+                return Response(status_code=202, headers=merged_headers or None)
+            return _build_rpc_http_response(responses, extra_headers=merged_headers)
+
+        if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "jsonrpc": "2.0",
+                    "id": payload.get("id") if isinstance(payload, dict) else None,
+                    "error": {"code": -32600, "message": "Invalid Request"},
                 },
             )
 
-        return JSONResponse(
-            status_code=200,
-            content={
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32601, "message": f"Method not found: {method}"},
-            },
-        )
+        grant_store.touch_last_used(grant["id"])
+        resp_item, item_headers = _dispatch_jsonrpc_message(payload)
+        if resp_item is None:
+            return Response(status_code=202, headers=item_headers or None)
+        return _build_rpc_http_response(resp_item, extra_headers=item_headers)
 
     return app
 
@@ -2006,7 +2236,7 @@ class RemoteMCPController:
         self._tunnel_proc = proc
         found_url: list[str] = []
         url_event = threading.Event()
-        err_tail: collections.deque[str] = collections.deque(maxlen=10)
+        err_tail: collections.deque[str] = collections.deque(maxlen=20)
 
         def _drain_stderr() -> None:
             assert proc.stderr is not None
@@ -2032,7 +2262,17 @@ class RemoteMCPController:
         if found_url:
             return found_url[0].rstrip("/")
         self._terminate_tunnel_locked()
-        tail_msg = "; ".join(err_tail) if err_tail else "timed out waiting for trycloudflare.com URL"
+        reader.join(timeout=1.0)
+        tail_lines = list(err_tail)
+        if _CLOUDFLARED_429_RE.search("\n".join(tail_lines)):
+            raise RuntimeError(
+                "Cloudflare 临时隧道触发频率限制（429），请等待 1–2 分钟后重试，或切换为 Tailscale Funnel / 自定义 HTTPS 域名。"
+            )
+        tail_msg = (
+            "; ".join(tail_lines[-10:])
+            if tail_lines
+            else "timed out waiting for trycloudflare.com URL"
+        )
         raise RuntimeError(f"cloudflared failed to establish tunnel: {tail_msg}")
 
     def _start_tailscale_funnel(self, binary: str, port: int) -> str:

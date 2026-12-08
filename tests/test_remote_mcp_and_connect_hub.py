@@ -1272,6 +1272,360 @@ def test_tunnel_modes_corrupt_fail_closed_scope_and_workbench_security(
         )
 
 
+def test_cloud_agent_compat_hardening_oauth_sse_batch_and_tunnel_429(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify OAuth discovery fallbacks, RFC 6749 client_secret_basic, Streamable HTTP SSE/batch,
+    and friendly Cloudflare 429 rate-limit diagnostics.
+    """
+    import sys
+
+    from context_hub.remote_mcp import (
+        MAX_JSONRPC_BATCH_SIZE,
+        RemoteMCPController,
+        _parse_basic_client_auth,
+    )
+
+    seeded = _seed_mixed_privacy_hub(tmp_path)
+    hub_dir = seeded["hub_dir"]
+    assert isinstance(hub_dir, Path)
+
+    app = create_remote_mcp_app(
+        hub_dir,
+        public_base_url_getter=lambda: "https://compat.example.test",
+    )
+    client = TestClient(app)
+
+    # 1. OAuth 2.1 Discovery Fallbacks (RFC 8414 + /mcp + OIDC) & client_secret_basic advertisement
+    base_meta = client.get("/.well-known/oauth-authorization-server")
+    assert base_meta.status_code == 200
+    expected_meta = base_meta.json()
+    assert expected_meta["token_endpoint_auth_methods_supported"] == [
+        "none",
+        "client_secret_post",
+        "client_secret_basic",
+    ]
+    for fallback_path in (
+        "/.well-known/oauth-authorization-server/mcp",
+        "/.well-known/openid-configuration",
+    ):
+        r_fb = client.get(fallback_path)
+        assert r_fb.status_code == 200, fallback_path
+        assert r_fb.json() == expected_meta
+
+    # 2. OAuth /oauth/token client_secret_basic (RFC 6749 §2.3.1 URL-unescaped Basic auth)
+    assert _parse_basic_client_auth(
+        "Basic " + base64.b64encode(b"my+client%3Aid:sec%2Bret%3D1").decode("ascii")
+    ) == ("my client:id", "sec+ret=1", True)
+
+    reg_basic = client.post(
+        "/oauth/register",
+        json={
+            "client_name": "ChatGPT Connector Test",
+            "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+            "token_endpoint_auth_method": "client_secret_basic",
+        },
+    )
+    assert reg_basic.status_code == 201, reg_basic.text
+    reg_b_data = reg_basic.json()
+    cid = reg_b_data["client_id"]
+    csec = reg_b_data["client_secret"]
+    assert cid and csec
+    assert csec not in grants_file_path(hub_dir).read_text(encoding="utf-8")
+
+    verifier, challenge = _pkce_pair("m" * 64)
+    redir = "https://chatgpt.com/connector_platform_oauth_redirect"
+    cg = client.get(
+        "/oauth/authorize",
+        params={
+            "response_type": "code",
+            "client_id": cid,
+            "redirect_uri": redir,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "scope": "memories:read knowledge:read",
+            "state": "basic_state",
+            "resource": "https://compat.example.test/mcp",
+        },
+    )
+    assert cg.status_code == 200
+    con_id = re.search(r'name="consent_id" value="([^"]+)"', cg.text).group(1)  # type: ignore[union-attr]
+    csrf = re.search(r'name="csrf_token" value="([^"]+)"', cg.text).group(1)  # type: ignore[union-attr]
+    appr = client.post(
+        "/oauth/authorize",
+        data={"consent_id": con_id, "csrf_token": csrf, "decision": "approve"},
+        follow_redirects=False,
+    )
+    assert appr.status_code == 302
+    code = parse_qs(urlparse(appr.headers["location"]).query)["code"][0]
+
+    # Malformed Basic header -> 401 invalid_client
+    r_bad_b64 = client.post(
+        "/oauth/token",
+        headers={"Authorization": "Basic !!!invalid!!!"},
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redir,
+            "code_verifier": verifier,
+        },
+    )
+    assert r_bad_b64.status_code == 401
+    assert r_bad_b64.json()["error"] == "invalid_client"
+
+    # Wrong client_secret in Basic header -> 401 invalid_client
+    wrong_basic = base64.b64encode(f"{cid}:wrong_secret".encode()).decode("ascii")
+    r_wrong_sec = client.post(
+        "/oauth/token",
+        headers={"Authorization": f"Basic {wrong_basic}"},
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redir,
+            "code_verifier": verifier,
+        },
+    )
+    assert r_wrong_sec.status_code == 401
+    assert r_wrong_sec.json()["error"] == "invalid_client"
+    assert "basic" in (r_wrong_sec.headers.get("www-authenticate") or "").lower()
+
+    # Empty secret in Basic header for confidential client -> 401 invalid_client
+    empty_sec_basic = base64.b64encode(f"{cid}:".encode()).decode("ascii")
+    r_empty_sec = client.post(
+        "/oauth/token",
+        headers={"Authorization": f"Basic {empty_sec_basic}"},
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redir,
+            "code_verifier": verifier,
+        },
+    )
+    assert r_empty_sec.status_code == 401
+    assert r_empty_sec.json()["error"] == "invalid_client"
+
+    # Conflicting client_id between Basic header and body -> 401 invalid_client
+    r_conflict = client.post(
+        "/oauth/token",
+        headers={"Authorization": f"Basic {empty_sec_basic}"},
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redir,
+            "client_id": "rmc_different_client",
+            "code_verifier": verifier,
+        },
+    )
+    assert r_conflict.status_code == 401
+    assert r_conflict.json()["error"] == "invalid_client"
+
+    # Valid URL-percent-escaped Basic auth (with no client_id/client_secret in form body) -> 200!
+    escaped_cid = cid.replace("_", "%5F")
+    escaped_csec = csec.replace("_", "%5F")
+    ok_basic = base64.b64encode(f"{escaped_cid}:{escaped_csec}".encode()).decode("ascii")
+    r_tok = client.post(
+        "/oauth/token",
+        headers={"Authorization": f"Basic {ok_basic}"},
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redir,
+            "code_verifier": verifier,
+            "resource": "https://compat.example.test/mcp",
+        },
+    )
+    assert r_tok.status_code == 200, r_tok.text
+    tok_json = r_tok.json()
+    access_tok = tok_json["access_token"]
+    refresh_tok = tok_json["refresh_token"]
+
+    # Refresh token rotation also accepts Authorization: Basic (and rejects wrong secret)
+    r_ref_bad = client.post(
+        "/oauth/token",
+        headers={"Authorization": f"Basic {wrong_basic}"},
+        data={"grant_type": "refresh_token", "refresh_token": refresh_tok},
+    )
+    assert r_ref_bad.status_code == 401
+
+    r_ref_ok = client.post(
+        "/oauth/token",
+        headers={"Authorization": f"Basic {ok_basic}"},
+        data={"grant_type": "refresh_token", "refresh_token": refresh_tok},
+    )
+    assert r_ref_ok.status_code == 200, r_ref_ok.text
+    access_tok = r_ref_ok.json()["access_token"]
+
+    # 3. Streamable HTTP (2025-03-26 / 2025-06-18) SSE Framing & JSON-RPC Batch Support on POST /mcp
+    bearer_hdr = {"Authorization": f"Bearer {access_tok}"}
+
+    # 3a. Accept: text/event-stream (without application/json or */*) -> SSE framing + Mcp-Session-Id preserved
+    sse_init = client.post(
+        "/mcp",
+        headers={**bearer_hdr, "Accept": "text/event-stream"},
+        json={
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}},
+        },
+    )
+    assert sse_init.status_code == 200
+    assert sse_init.headers["content-type"].startswith("text/event-stream")
+    assert sse_init.headers.get("mcp-session-id")
+    assert sse_init.text.startswith("event: message\ndata: ")
+    assert sse_init.text.endswith("\n\n")
+    sse_data_line = next(line for line in sse_init.text.splitlines() if line.startswith("data: "))
+    sse_payload = json.loads(sse_data_line[6:])
+    assert sse_payload["id"] == 101
+    assert sse_payload["result"]["protocolVersion"] == "2025-06-18"
+
+    # Accept: text/event-stream with application/json;q=0 -> still SSE
+    sse_q0 = client.post(
+        "/mcp",
+        headers={**bearer_hdr, "Accept": "text/event-stream, application/json;q=0"},
+        json={"jsonrpc": "2.0", "id": 102, "method": "ping", "params": {}},
+    )
+    assert sse_q0.status_code == 200
+    assert sse_q0.headers["content-type"].startswith("text/event-stream")
+    assert json.loads(sse_q0.text.split("data: ", 1)[1].strip()) == {"jsonrpc": "2.0", "id": 102, "result": {}}
+
+    # Accept including application/json, */*, or empty -> standard application/json
+    for json_accept in ("application/json, text/event-stream", "text/event-stream, */*", "application/json", ""):
+        hdr = {**bearer_hdr, "Accept": json_accept} if json_accept else dict(bearer_hdr)
+        r_j = client.post(
+            "/mcp",
+            headers=hdr,
+            json={"jsonrpc": "2.0", "id": 103, "method": "ping", "params": {}},
+        )
+        assert r_j.status_code == 200
+        assert r_j.headers["content-type"].startswith("application/json")
+        assert r_j.json() == {"jsonrpc": "2.0", "id": 103, "result": {}}
+
+    # 3b. JSON-RPC 2.0 batch arrays
+    # All notifications -> 202 Accepted
+    r_batch_notif = client.post(
+        "/mcp",
+        headers=bearer_hdr,
+        json=[
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}},
+        ],
+    )
+    assert r_batch_notif.status_code == 202
+    assert r_batch_notif.text == ""
+
+    # Mixed batch (notification + ping + tools/list + invalid item) -> JSON array with 3 responses
+    r_batch_mixed = client.post(
+        "/mcp",
+        headers=bearer_hdr,
+        json=[
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": "b1", "method": "ping", "params": {}},
+            {"jsonrpc": "2.0", "id": "b2", "method": "tools/list", "params": {}},
+            {"not_jsonrpc": True},
+        ],
+    )
+    assert r_batch_mixed.status_code == 200
+    assert r_batch_mixed.headers["content-type"].startswith("application/json")
+    batch_items = r_batch_mixed.json()
+    assert isinstance(batch_items, list) and len(batch_items) == 3
+    assert batch_items[0] == {"jsonrpc": "2.0", "id": "b1", "result": {}}
+    assert {t["name"] for t in batch_items[1]["result"]["tools"]} == CLOUD_SAFE_TOOL_NAMES
+    assert batch_items[2]["error"]["code"] == -32600
+
+    # Batch with Accept: text/event-stream -> valid SSE message frames
+    r_batch_sse = client.post(
+        "/mcp",
+        headers={**bearer_hdr, "Accept": "text/event-stream"},
+        json=[
+            {"jsonrpc": "2.0", "id": "s1", "method": "ping", "params": {}},
+            {"jsonrpc": "2.0", "id": "s2", "method": "ping", "params": {}},
+        ],
+    )
+    assert r_batch_sse.status_code == 200
+    assert r_batch_sse.headers["content-type"].startswith("text/event-stream")
+    sse_events = [
+        json.loads(line[6:]) for line in r_batch_sse.text.splitlines() if line.startswith("data: ")
+    ]
+    assert sse_events == [
+        {"jsonrpc": "2.0", "id": "s1", "result": {}},
+        {"jsonrpc": "2.0", "id": "s2", "result": {}},
+    ]
+
+    # Empty batch & oversized batch -> 400 Invalid Request (-32600)
+    r_empty_batch = client.post("/mcp", headers=bearer_hdr, json=[])
+    assert r_empty_batch.status_code == 400
+    assert r_empty_batch.json()["error"]["code"] == -32600
+
+    oversized = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(MAX_JSONRPC_BATCH_SIZE + 1)]
+    r_big_batch = client.post("/mcp", headers=bearer_hdr, json=oversized)
+    assert r_big_batch.status_code == 400
+    assert r_big_batch.json()["error"]["code"] == -32600
+
+    # 4. Friendly Cloudflare Quick Tunnel 429 rate-limit error message
+    expected_429_msg = (
+        "Cloudflare 临时隧道触发频率限制（429），请等待 1–2 分钟后重试，或切换为 Tailscale Funnel / 自定义 HTTPS 域名。"
+    )
+    for idx, err_line in enumerate(
+        (
+            '2026-12-08 ERR failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": status 429',
+            "2026-12-08 ERR Tunnelstore request failed: Too Many Requests",
+            "2026-12-08 ERR quick tunnel rate limit exceeded",
+        )
+    ):
+        helper_py = tmp_path / f"fake_cf_429_{idx}.py"
+        helper_py.write_text(
+            "import sys\n"
+            "sys.stderr.write('2026-12-08 INF Thank you for trying Cloudflare Tunnel.\\n')\n"
+            "sys.stderr.write('2026-12-08 INF Requesting new quick Tunnel on trycloudflare.com...\\n')\n"
+            f"sys.stderr.write({(err_line + '\\n')!r})\n"
+            "sys.stderr.flush()\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake_cf_429 = tmp_path / f"fake_cf_429_{idx}.sh"
+        fake_cf_429.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{helper_py}"\n',
+            encoding="utf-8",
+        )
+        fake_cf_429.chmod(0o755)
+        monkeypatch.setattr(
+            "context_hub.remote_mcp.detect_tunnel_binaries",
+            lambda p=str(fake_cf_429): {"cloudflared": p, "tailscale": None},
+        )
+        ctrl = RemoteMCPController(hub_dir)
+        with pytest.raises(RuntimeError) as exc_info:
+            ctrl.start(tunnel_mode="cloudflared", port=0)
+        assert str(exc_info.value) == expected_429_msg
+        assert "Thank you for trying Cloudflare Tunnel" not in str(exc_info.value)
+        st = ctrl.status()
+        assert st["running"] is False
+        assert st["last_error"] == expected_429_msg
+
+    # Non-429 cloudflared failure still surfaces diagnostic tail cleanly
+    helper_other_py = tmp_path / "fake_cf_other.py"
+    helper_other_py.write_text(
+        "import sys\n"
+        "sys.stderr.write('2026-12-08 ERR failed to dial edge: network unreachable\\n')\n"
+        "sys.stderr.flush()\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake_cf_other = tmp_path / "fake_cf_other.sh"
+    fake_cf_other.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{helper_other_py}"\n',
+        encoding="utf-8",
+    )
+    fake_cf_other.chmod(0o755)
+    monkeypatch.setattr(
+        "context_hub.remote_mcp.detect_tunnel_binaries",
+        lambda: {"cloudflared": str(fake_cf_other), "tailscale": None},
+    )
+    ctrl_other = RemoteMCPController(hub_dir)
+    with pytest.raises(RuntimeError, match="network unreachable"):
+        ctrl_other.start(tunnel_mode="cloudflared", port=0)
+
+
 def test_remote_mcp_and_connect_hub_platform_neutrality() -> None:
     guards_src = (_REPO_ROOT / "tests" / "test_engineering_guards.py").read_text(encoding="utf-8")
     pat_match = re.search(r'forbidden\s*=\s*re\.compile\(r"([^"]+)"', guards_src)
