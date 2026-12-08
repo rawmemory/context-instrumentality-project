@@ -2220,6 +2220,10 @@ function _resolveConnectTopologyModel() {
   const localConnectedCount = (ovLocal && typeof ovLocal.connected_count === "number")
     ? Number(ovLocal.connected_count)
     : Number((typeof STATE !== "undefined" && STATE.agents && STATE.agents.connected_count) || connectedNames.length || 0);
+  const localPaused = Boolean(
+    (ovLocal && ovLocal.paused)
+    || (typeof STATE !== "undefined" && STATE.agents && STATE.agents.paused),
+  );
 
   const remoteRunning = Boolean(ovRemote && ovRemote.running);
   const remoteActiveGrants = Number((ovRemote && ovRemote.active_grants_count) || 0);
@@ -2228,6 +2232,7 @@ function _resolveConnectTopologyModel() {
     activeSourceCount,
     sourcePills: orderedPills,
     localConnectedCount,
+    localPaused,
     connectedNames,
     remoteRunning,
     remoteActiveGrants,
@@ -2252,6 +2257,11 @@ function renderConnectTopologyStripHtml() {
     `;
 
   const agentChips = [];
+  if (m.localPaused) {
+    agentChips.push(
+      `<button type="button" class="chub-agent-chip is-paused" data-home-action="chub-open-agents" data-chub-tab="local">已暂停注入</button>`,
+    );
+  }
   if (m.connectedNames.length) {
     m.connectedNames.slice(0, 3).forEach((name) => {
       agentChips.push(

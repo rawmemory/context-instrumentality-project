@@ -95,7 +95,26 @@ def test_gemini_cli_atomic_install_status_and_uninstall(tmp_path: Path) -> None:
     assert before["gemini_cli"]["connected"] is False
     assert before["gemini_cli"]["needs_upgrade"] is False
 
-    res = install_agent_mcp("gemini_cli", data_dir=hub_dir, home_dir=fake_home)
+    # 1. Default lightweight CLI install: single `raw-memory` skill only, ZERO changes to settings.json / GEMINI.md!
+    res_cli = install_agent_mcp("gemini_cli", data_dir=hub_dir, home_dir=fake_home)
+    assert res_cli["ok"] is True
+    assert res_cli["mode"] == "cli"
+    assert res_cli["installed_layers"] == ["skills"]
+    assert res_cli["client"]["connected"] is True
+    assert res_cli["client"]["channel_mode"] == "cli"
+    assert res_cli["client"]["token_bill"]["startup_tokens"] <= 80
+    assert "raw-memory" not in json.loads(settings_path.read_text(encoding="utf-8"))["mcpServers"]
+    assert RULE_START_MARK not in rule_path.read_text(encoding="utf-8")
+
+    # 2. Explicit legacy 4-layer opt-in (`profile="compact"`) STILL works cleanly and preserves all user settings
+    res = install_agent_mcp(
+        "gemini_cli",
+        data_dir=hub_dir,
+        home_dir=fake_home,
+        profile="compact",
+        install_rule=True,
+        install_skills=True,
+    )
     assert res["ok"] is True
     assert set(res["installed_layers"]) == {"mcp", "rule", "skills"}
     assert res["client"]["detected"] is True
@@ -187,8 +206,15 @@ def test_opencode_atomic_install_legacy_migration_and_uninstall(tmp_path: Path) 
     assert st_legacy["opencode"]["up_to_date"] is False
     assert st_legacy["opencode"]["needs_upgrade"] is True
 
-    # Install upgrades cleanly into OpenCode's native `mcp` schema and removes duplicate legacy raw-memory
-    res = install_agent_mcp("opencode", data_dir=hub_dir, home_dir=fake_home)
+    # Explicit opt-in MCP install upgrades cleanly into OpenCode's native `mcp` schema and removes duplicate legacy raw-memory
+    res = install_agent_mcp(
+        "opencode",
+        data_dir=hub_dir,
+        home_dir=fake_home,
+        profile="compact",
+        install_rule=True,
+        install_skills=False,
+    )
     assert res["ok"] is True
     assert set(res["installed_layers"]) == {"mcp", "rule"}
     assert res["client"]["connected"] is True
@@ -219,8 +245,15 @@ def test_opencode_atomic_install_legacy_migration_and_uninstall(tmp_path: Path) 
     st_disabled = {c["id"]: c for c in get_agents_connect_status(hub_dir, home_dir=fake_home)["clients"]}
     assert st_disabled["opencode"]["connected"] is False
 
-    # Re-enable via install, then cleanly uninstall
-    install_agent_mcp("opencode", data_dir=hub_dir, home_dir=fake_home)
+    # Re-enable via explicit MCP install, then cleanly uninstall
+    install_agent_mcp(
+        "opencode",
+        data_dir=hub_dir,
+        home_dir=fake_home,
+        profile="compact",
+        install_rule=True,
+        install_skills=False,
+    )
     u_res = uninstall_agent_mcp("opencode", data_dir=hub_dir, home_dir=fake_home)
     assert u_res["ok"] is True
     assert set(u_res["removed_layers"]) == {"mcp", "rule"}
@@ -284,7 +317,7 @@ def test_zed_atomic_install_jsonc_preservation_and_uninstall(tmp_path: Path) -> 
     rm = parsed["context_servers"]["raw-memory"]
     assert isinstance(rm["command"], dict)
     assert rm["command"]["path"]
-    assert rm["command"]["args"][-2:] == ["--profile", "compact"]
+    assert rm["command"]["args"][-2:] == ["--profile", "lite"]
     assert rm["command"]["env"]["CONTEXT_HUB_DATA_DIR"] == str(hub_dir)
 
     u_res = uninstall_agent_mcp("zed", data_dir=hub_dir, home_dir=fake_home)

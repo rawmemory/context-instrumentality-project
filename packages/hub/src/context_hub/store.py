@@ -7656,8 +7656,15 @@ class HubStore:
         max_bytes: int = 12_000,
         agent: bool = True,
         include_dream_hint: bool = True,
+        project: str | None = None,
+        max_tokens: int | None = None,
     ) -> str:
-        """Render a Prompt-Cache-stable, privacy-filtered <=200-line Table of Contents for SessionStart hooks."""
+        """Render a Prompt-Cache-stable, privacy-filtered Table of Contents for SessionStart hooks."""
+        norm_project = (
+            self.project_resolver.resolve({"project": project})
+            if (project and str(project).strip())
+            else None
+        )
         projects = self.list_projects(agent=agent)
         project_profiles = self.list_project_profiles()
         active_decisions = self.list_decisions(status="active", limit=35, agent=agent)
@@ -7680,8 +7687,10 @@ class HubStore:
             memories=memories,
             user_profile=user_profile,
             dream_notice=dream_notice,
+            project=norm_project,
             max_lines=max_lines,
             max_bytes=max_bytes,
+            max_tokens=max_tokens,
         )
 
     _GENERIC_HOST_LABELS = frozenset(

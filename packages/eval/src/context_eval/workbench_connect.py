@@ -34,9 +34,17 @@ from context_vault import VaultStore, default_vault_dir
 
 from . import agent_connect as _agent_connect_mod
 from .agent_connect import (
+    _UNSET,
+    DEFAULT_CHANNEL_MODE,
     DEFAULT_MCP_PROFILE,
     get_agents_connect_status,
+    get_client_injection_preview,
     install_agent_mcp,
+    pause_all_agent_injections,
+    resume_all_agent_injections,
+    set_agent_client_layers,
+    slim_down_agent_client,
+    slim_down_all_agents,
 )
 
 # Strictly platform-neutral source labels
@@ -128,7 +136,21 @@ CLOUD_AGENT_PRESETS: list[dict[str, Any]] = [
 
 
 class LocalInstallAllIn(BaseModel):
-    profile: str = DEFAULT_MCP_PROFILE
+    mode: str = DEFAULT_CHANNEL_MODE
+    profile: str | None = None
+
+
+class LocalSlimDownIn(BaseModel):
+    client_id: str | None = Field(default=None, max_length=64)
+    all: bool = False
+
+
+class LocalLayersIn(BaseModel):
+    client_id: str = Field(..., min_length=1, max_length=64)
+    mcp_profile: Literal["lite", "compact", "full", "curator"] | None = None
+    rule: bool | None = None
+    skills_mode: Literal["none", "single", "all"] | None = None
+    hook: bool | None = None
 
 
 class RemoteStartIn(BaseModel):
@@ -261,7 +283,8 @@ def _fallback_install_all_detected(
     *,
     workbench_url: str,
     home_dir: Path | None = None,
-    profile: str = DEFAULT_MCP_PROFILE,
+    mode: str = DEFAULT_CHANNEL_MODE,
+    profile: str | None = None,
 ) -> dict[str, Any]:
     """Install all detected local Agent clients cleanly even before `install_all_detected_agents` lands."""
     status = _call_compat(
@@ -269,7 +292,7 @@ def _fallback_install_all_detected(
         data_dir,
         workbench_url=workbench_url,
         home_dir=home_dir,
-        profile=profile,
+        profile=profile or DEFAULT_MCP_PROFILE,
     )
     installed_ids: list[str] = []
     skipped_ids: list[str] = []
@@ -299,6 +322,7 @@ def _fallback_install_all_detected(
                 data_dir=data_dir,
                 workbench_url=workbench_url,
                 home_dir=home_dir,
+                mode=mode,
                 profile=profile,
             )
             installed_ids.append(cid)
@@ -359,6 +383,24 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
         detected_count = sum(1 for c in normalized_clients if c["detected"])
         connected_count = len(connected_names)
 
+        total_startup_tokens = int(
+            local_raw.get("total_startup_tokens")
+            if "total_startup_tokens" in local_raw
+            else sum(
+                int((c.get("token_bill") or {}).get("startup_tokens") or 0)
+                for c in normalized_clients
+            )
+        )
+        legacy_4layer_count = int(
+            local_raw.get("legacy_4layer_count")
+            if "legacy_4layer_count" in local_raw
+            else sum(
+                1
+                for c in normalized_clients
+                if (c.get("token_bill") or {}).get("is_legacy_4layer")
+            )
+        )
+
         remote_status = controller.status(audit_limit=20)
         return {
             "ok": True,
@@ -368,6 +410,11 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
                 "detected_count": detected_count,
                 "total_count": len(normalized_clients),
                 "connected_names": connected_names,
+                "paused": bool(local_raw.get("paused")),
+                "paused_at_ms": local_raw.get("paused_at_ms"),
+                "paused_client_count": int(local_raw.get("paused_client_count") or 0),
+                "total_startup_tokens": total_startup_tokens,
+                "legacy_4layer_count": legacy_4layer_count,
                 "clients": normalized_clients,
             },
             "remote": remote_status,
@@ -380,13 +427,15 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
         body: LocalInstallAllIn | None = None,
     ) -> dict[str, Any]:
         wb_url = _resolve_workbench_url(request)
-        prof = (body.profile if body is not None else DEFAULT_MCP_PROFILE) or DEFAULT_MCP_PROFILE
+        mode = (body.mode if body is not None else DEFAULT_CHANNEL_MODE) or DEFAULT_CHANNEL_MODE
+        prof = body.profile if body is not None else None
         install_all_fn = getattr(_agent_connect_mod, "install_all_detected_agents", None)
         if callable(install_all_fn):
             res = _call_compat(
                 install_all_fn,
                 data_dir=root,
                 home_dir=home_dir,
+                mode=mode,
                 profile=prof,
                 workbench_url=wb_url,
             )
@@ -396,8 +445,98 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
             root,
             workbench_url=wb_url,
             home_dir=home_dir,
+            mode=mode,
             profile=prof,
         )
+
+    @router.post("/api/v1/connect/local/pause")
+    def connect_local_pause(request: Request) -> dict[str, Any]:
+        wb_url = _resolve_workbench_url(request)
+        try:
+            return pause_all_agent_injections(
+                root,
+                home_dir=home_dir,
+                workbench_url=wb_url,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/v1/connect/local/resume")
+    def connect_local_resume(request: Request) -> dict[str, Any]:
+        wb_url = _resolve_workbench_url(request)
+        try:
+            return resume_all_agent_injections(
+                root,
+                home_dir=home_dir,
+                workbench_url=wb_url,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/v1/connect/local/slim-down")
+    def connect_local_slim_down(
+        request: Request,
+        body: LocalSlimDownIn | None = None,
+    ) -> dict[str, Any]:
+        wb_url = _resolve_workbench_url(request)
+        req = body if body is not None else LocalSlimDownIn(all=True)
+        try:
+            if req.client_id and not req.all:
+                return slim_down_agent_client(
+                    req.client_id,
+                    data_dir=root,
+                    home_dir=home_dir,
+                    workbench_url=wb_url,
+                )
+            return slim_down_all_agents(
+                root,
+                home_dir=home_dir,
+                workbench_url=wb_url,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/v1/connect/local/layers")
+    def connect_local_layers(
+        request: Request,
+        body: LocalLayersIn,
+    ) -> dict[str, Any]:
+        wb_url = _resolve_workbench_url(request)
+        mcp_arg = body.mcp_profile if "mcp_profile" in body.model_fields_set else _UNSET
+        try:
+            return set_agent_client_layers(
+                body.client_id,
+                data_dir=root,
+                home_dir=home_dir,
+                workbench_url=wb_url,
+                mcp_profile=mcp_arg,
+                rule=body.rule,
+                skills_mode=body.skills_mode,
+                hook=body.hook,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/api/v1/connect/local/{client_id}/injection-preview")
+    def connect_local_injection_preview(client_id: str, request: Request) -> dict[str, Any]:
+        wb_url = _resolve_workbench_url(request)
+        try:
+            return get_client_injection_preview(
+                client_id,
+                data_dir=root,
+                home_dir=home_dir,
+                workbench_url=wb_url,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/api/v1/connect/remote/status")
     def connect_remote_status() -> dict[str, Any]:

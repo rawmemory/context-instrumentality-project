@@ -28,6 +28,9 @@ function _getChubState() {
       briefProject: "",
       briefLoading: false,
       briefResult: null,
+      hygieneBusy: false,
+      layerBusyKey: "",
+      injectionPreview: null,
     };
   }
   return window.__RM_CONNECT_HUB_STATE;
@@ -151,11 +154,12 @@ async function _chubCopyText(text, successMsg) {
   return false;
 }
 
-async function loadAgents() {
+async function loadAgents(forceRefresh) {
   try {
-    STATE.agents = await fetch("/api/agents/status").then(r => r.json());
+    const url = forceRefresh ? "/api/agents/status?refresh=true" : "/api/agents/status";
+    STATE.agents = await fetch(url).then(r => r.json());
     if (typeof loadConnectOverview === "function") {
-      loadConnectOverview(true);
+      await loadConnectOverview(true);
     }
     renderAgents();
     if (STATE.tab === "today" && typeof renderToday === "function") renderToday();
@@ -180,12 +184,9 @@ async function installAllDetectedAgents() {
     if (!res.ok) throw new Error(data.detail || "批量接入失败");
     const cnt = Number(data.installed_count || 0);
     const errs = Array.isArray(data.errors) ? data.errors : [];
-    await Promise.all([
-      loadAgents(),
-      typeof loadConnectOverview === "function" ? loadConnectOverview(true) : Promise.resolve(),
-    ]);
+    await loadAgents(true);
     if (cnt > 0) {
-      showToast(`已一键接入 ${cnt} 个本机 Agent（重启对应客户端即可生效）`);
+      showToast(`已轻量接入 ${cnt} 个本机 Agent（新开会话即可生效）`);
     } else if (errs.length > 0) {
       showToast("部分 Agent 接入异常：" + _formatInstallError(errs[0]));
     } else {
@@ -197,6 +198,127 @@ async function installAllDetectedAgents() {
     chub.installingAll = false;
     renderAgents();
   }
+}
+
+async function toggleCleanRoomPause() {
+  const chub = _getChubState();
+  if (chub.hygieneBusy) return;
+  const ovLocal = (chub.overview && chub.overview.local) || null;
+  const isPaused = Boolean((ovLocal && ovLocal.paused) || (STATE.agents && STATE.agents.paused));
+  chub.hygieneBusy = true;
+  renderAgents();
+  try {
+    const ep = isPaused ? "/api/v1/connect/local/resume" : "/api/v1/connect/local/pause";
+    const res = await fetch(ep, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "操作失败");
+    await loadAgents(true);
+    if (isPaused) {
+      const cnt = (data.restored_clients || []).length;
+      showToast(cnt > 0 ? `已恢复 ${cnt} 个客户端的记忆接入` : "已关闭洁净隔离模式");
+    } else {
+      const freed = Number(data.freed_tokens || 0);
+      showToast(`已开启洁净隔离：清空全部注入${freed ? `（释放 ~${fmtNum(freed)} tokens）` : ""}，后台采集与自动整理不受影响`);
+    }
+  } catch (err) {
+    showToast("切换洁净隔离失败：" + String(err.message || err));
+  } finally {
+    chub.hygieneBusy = false;
+    renderAgents();
+  }
+}
+
+async function slimDownAgents(clientId, clientName) {
+  const chub = _getChubState();
+  if (chub.hygieneBusy) return;
+  chub.hygieneBusy = true;
+  renderAgents();
+  try {
+    const payload = clientId ? { client_id: clientId, all: false } : { all: true };
+    const res = await fetch("/api/v1/connect/local/slim-down", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "瘦身失败");
+    await loadAgents(true);
+    const saved = Number(data.saved_tokens || 0);
+    if (clientId) {
+      showToast(`已将 ${clientName || clientId} 瘦身为轻量通道（节省 ~${fmtNum(saved)} tokens，已保留原配置备份）`);
+    } else {
+      const cnt = Number(data.slimmed_count || (data.slimmed_ids || []).length || 0);
+      showToast(cnt > 0 ? `已一键瘦身 ${cnt} 个客户端（共节省 ~${fmtNum(saved)} tokens）` : "全部客户端已处于轻量状态");
+    }
+  } catch (err) {
+    showToast("瘦身失败：" + String(err.message || err));
+  } finally {
+    chub.hygieneBusy = false;
+    renderAgents();
+  }
+}
+
+async function toggleAgentClientLayer(clientId, layer, nextVal) {
+  const chub = _getChubState();
+  const busyKey = `${clientId}:${layer}`;
+  if (!clientId || chub.layerBusyKey) return;
+  chub.layerBusyKey = busyKey;
+  renderAgents();
+  try {
+    const body = { client_id: clientId };
+    if (layer === "skills") {
+      body.skills_mode = nextVal || "none";
+    } else if (layer === "mcp") {
+      body.mcp_profile = nextVal || null;
+    } else if (layer === "hook") {
+      body.hook = nextVal === "1";
+    } else if (layer === "rule") {
+      body.rule = nextVal === "1";
+    }
+    const res = await fetch("/api/v1/connect/local/layers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "更新分层失败");
+    await loadAgents(true);
+    const peers = Array.isArray(data.shared_rule_affected_peers) ? data.shared_rule_affected_peers : [];
+    const peerHint = peers.length ? `（共享规则文件同时作用于 ${peers.join(", ")}）` : "";
+    showToast(`已更新接入分层${peerHint}`);
+  } catch (err) {
+    showToast("更新分层失败：" + String(err.message || err));
+  } finally {
+    chub.layerBusyKey = "";
+    renderAgents();
+  }
+}
+
+async function openClientInjectionPreview(clientId) {
+  const chub = _getChubState();
+  if (!clientId) return;
+  chub.injectionPreview = { loading: true, clientId, data: null, error: "" };
+  renderAgents();
+  try {
+    const res = await fetch(`/api/v1/connect/local/${encodeURIComponent(clientId)}/injection-preview`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "读取注入原文失败");
+    chub.injectionPreview = { loading: false, clientId, data, error: "" };
+  } catch (err) {
+    chub.injectionPreview = { loading: false, clientId, data: null, error: String(err.message || err) };
+  }
+  renderAgents();
+}
+
+function closeClientInjectionPreview() {
+  const chub = _getChubState();
+  if (!chub.injectionPreview) return;
+  chub.injectionPreview = null;
+  renderAgents();
 }
 
 async function startRemoteMcpServer() {
@@ -440,17 +562,18 @@ async function installAgentClient(clientId, name) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         client_id: clientId,
-        profile: "compact",
-        install_rule: true,
+        profile: "auto",
+        install_rule: false,
         install_skills: true,
-        install_hook: true,
+        install_hook: false,
       }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "接入失败");
-    await loadAgents();
-    const layers = (data.installed_layers || ["mcp"]).join(" + ");
-    showToast(`已为 ${name} 写入接入层：${layers}（原文件已自动备份）`);
+    await loadAgents(true);
+    const tok = Number((data.client && data.client.token_bill && data.client.token_bill.startup_tokens) || 0);
+    const modeLabel = data.mode === "cli" ? "CLI 单 Skill（零 MCP）" : "极简 MCP（3 工具）";
+    showToast(`已为 ${name} 接入 ${modeLabel}${tok ? ` · 常驻 ~${fmtNum(tok)} tokens` : ""}`);
   } catch (err) {
     showToast("接入失败：" + String(err.message || err));
   }
@@ -465,8 +588,8 @@ async function uninstallAgentClient(clientId, name) {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "断开失败");
-    await loadAgents();
-    showToast(`已从 ${name} 清理 Raw Memory MCP、规则、Skills 与启动 Hook`);
+    await loadAgents(true);
+    showToast(`已从 ${name} 清理 Raw Memory 接入层（原文件已保留备份）`);
   } catch (err) {
     showToast("断开失败：" + String(err.message || err));
   }
@@ -477,7 +600,7 @@ async function runAgentDreamReindex() {
     const res = await fetch("/api/agents/dream/reindex", { method: "POST" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "重建失败");
-    await loadAgents();
+    await loadAgents(true);
     const lines = (data.dream_status && data.dream_status.memory_index_lines) || 0;
     showToast(`已重建快速记忆目录（当前 ${lines} / 200 行）`);
   } catch (err) {
@@ -498,12 +621,14 @@ async function runAgentHandshakeTest() {
         query: STATE.agentsPreviewQuery || "",
         project: STATE.project || null,
         include_pack: true,
-        profile: "compact",
+        profile: "lite",
       }),
     });
     STATE.agentsTest = await res.json();
     if (STATE.agentsTest && STATE.agentsTest.ok) {
-      showToast(`MCP 握手成功 · ${STATE.agentsTest.handshake.tool_count || 0} 个精简工具就绪`);
+      const hs = STATE.agentsTest.handshake || {};
+      const tokHint = hs.total_schema_tokens ? ` · ~${fmtNum(hs.total_schema_tokens)} tokens` : "";
+      showToast(`MCP 握手成功 · ${hs.tool_count || 0} 个工具就绪${tokHint}`);
     } else {
       showToast("MCP 握手异常，请查看下方错误详情");
     }
@@ -519,6 +644,7 @@ async function runAgentHandshakeTest() {
 async function copyAgentSnippet(kind) {
   const ag = STATE.agents || {};
   const map = {
+    skill: ag.cli_skill_snippet || "",
     json: ag.universal_json || "",
     toml: ag.codex_toml || "",
     rule: ag.always_on_rule || "",
@@ -526,7 +652,8 @@ async function copyAgentSnippet(kind) {
     prompt: ag.curator_prompt || "",
   };
   const labelMap = {
-    json: "已复制精简 MCP JSON 配置",
+    skill: "已复制轻量 CLI Skill 内容",
+    json: "已复制极简 MCP JSON 配置",
     toml: "已复制 Codex TOML 配置",
     rule: "已复制静态常驻规则（Always-On Rule）",
     dream: "已复制记忆整理指令，可直接粘贴给 AI 执行",
@@ -559,43 +686,226 @@ function _humanizeDreamReasons(reasons, newPending) {
   return out;
 }
 
-function _renderClientDetailBlock(c) {
+function _fmtTokShort(n) {
+  const num = Number(n || 0);
+  if (!Number.isFinite(num) || num <= 0) return "0";
+  if (num >= 1000) return `${(num / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(Math.round(num));
+}
+
+function _formatChannelModeBadge(c, isGlobalPaused) {
+  const tb = (c && c.token_bill && typeof c.token_bill === "object") ? c.token_bill : null;
+  const mode = String((c && c.channel_mode) || "");
+  if (isGlobalPaused && (c.paused || mode === "paused")) {
+    return { label: "0 tok · 已暂停", cls: "is-paused" };
+  }
+  if (!tb || !c.connected) return null;
+  const tok = Number(tb.startup_tokens || 0);
+  const tokStr = _fmtTokShort(tok);
+  if (mode === "cli") {
+    return { label: `~${tokStr} tok · CLI 单 Skill`, cls: "is-light" };
+  }
+  if (mode === "lite_mcp") {
+    return { label: `~${tokStr} tok · 极简 MCP`, cls: "is-light" };
+  }
+  if (mode === "legacy_4layer" || tb.is_legacy_4layer) {
+    return { label: `~${tokStr} tok · 4层旧版`, cls: "is-heavy" };
+  }
+  if (mode === "compact_mcp") {
+    return { label: `~${tokStr} tok · 精简 MCP`, cls: "is-heavy" };
+  }
+  if (mode === "full_mcp") {
+    return { label: `~${tokStr} tok · 完整 MCP`, cls: "is-heavy" };
+  }
+  return tok > 0 ? { label: `~${tokStr} tok`, cls: tok <= 600 ? "is-light" : "is-heavy" } : null;
+}
+
+function _renderClientDetailBlock(c, isPaused, chub) {
   const layers = c.layers || {};
-  const items = [];
-  if (c.connected) {
-    items.push(c.up_to_date === false
-      ? `<span class="chip amber">记忆连接 · 可更新</span>`
-      : `<span class="chip ok">记忆连接 · 正常</span>`);
-  }
-  if (layers.rule && layers.rule.supported) {
-    items.push(layers.rule.installed
-      ? (layers.rule.up_to_date === false ? `<span class="chip amber">常驻规则 · 可更新</span>` : `<span class="chip ok">常驻规则</span>`)
-      : `<span class="chip">未启用规则</span>`);
-  }
+  const tb = (c.token_bill && typeof c.token_bill === "object") ? c.token_bill : null;
+  const layerTok = (tb && tb.layers) || {};
+  const busyKey = (chub && chub.layerBusyKey) || "";
+  const cid = String(c.id || "");
+  const controls = [];
+
   if (layers.skills && layers.skills.supported) {
-    const installedNames = Array.isArray(layers.skills.installed_names) ? layers.skills.installed_names : [];
-    const expectedCnt = Number(layers.skills.expected_count || installedNames.length || 3);
-    const isUpToDate = layers.skills.installed && layers.skills.up_to_date !== false;
-    if (isUpToDate) {
-      items.push(`<span class="chip ok">快捷技能 (${installedNames.length || expectedCnt})</span>`);
-    } else if (installedNames.length > 0) {
-      items.push(`<span class="chip amber">快捷技能 ${installedNames.length}/${expectedCnt}</span>`);
-    } else {
-      items.push(`<span class="chip">未启用快捷技能</span>`);
-    }
+    const skInstalled = Boolean(layers.skills.cli_skill_installed || (Array.isArray(layers.skills.installed_names) && layers.skills.installed_names.length > 0));
+    const skNext = skInstalled ? "none" : "single";
+    const skTok = Number(layerTok.skills || 0);
+    const skLabel = layers.skills.mode === "all"
+      ? `旧版技能 (${(layers.skills.installed_names || []).length})`
+      : "CLI 单 Skill";
+    controls.push(`
+      <div class="chub-layer-row">
+        <div class="chub-layer-meta">
+          <span class="chub-layer-name">${esc(skLabel)}</span>
+          <span class="chub-layer-tok tnum">${skInstalled ? `~${fmtNum(skTok)} tok` : "未启用"}</span>
+        </div>
+        <button
+          type="button"
+          class="md-switch ${skInstalled ? "on" : ""}"
+          role="switch"
+          aria-checked="${skInstalled ? "true" : "false"}"
+          aria-label="切换 CLI 单 Skill"
+          data-ag-action="toggle-layer"
+          data-client-id="${esc(cid)}"
+          data-layer="skills"
+          data-next-val="${esc(skNext)}"
+          ${isPaused || busyKey ? "disabled" : ""}
+        ></button>
+      </div>
+    `);
   }
+
+  const mcpL = layers.mcp || {};
+  const mcpOn = Boolean(mcpL.connected);
+  const mcpProf = String(mcpL.profile || "");
+  const mcpNext = mcpOn ? "" : "lite";
+  const mcpTok = Number(layerTok.mcp || 0);
+  const mcpLabel = mcpOn && mcpProf && mcpProf !== "lite"
+    ? (mcpProf === "compact" ? "精简 MCP（7 工具）" : (mcpProf === "full" ? "完整 MCP" : "MCP 服务"))
+    : "极简 MCP（3 工具）";
+  controls.push(`
+    <div class="chub-layer-row">
+      <div class="chub-layer-meta">
+        <span class="chub-layer-name">${esc(mcpLabel)}</span>
+        <span class="chub-layer-tok tnum">${mcpOn ? `~${fmtNum(mcpTok)} tok` : "未启用"}</span>
+      </div>
+      <button
+        type="button"
+        class="md-switch ${mcpOn ? "on" : ""}"
+        role="switch"
+        aria-checked="${mcpOn ? "true" : "false"}"
+        aria-label="切换极简 MCP"
+        data-ag-action="toggle-layer"
+        data-client-id="${esc(cid)}"
+        data-layer="mcp"
+        data-next-val="${esc(mcpNext)}"
+        ${isPaused || busyKey ? "disabled" : ""}
+      ></button>
+    </div>
+  `);
+
   if (layers.hook && layers.hook.supported) {
-    items.push(layers.hook.installed
-      ? (layers.hook.up_to_date === false ? `<span class="chip amber">开场摘要 · 可更新</span>` : `<span class="chip ok">开场摘要</span>`)
-      : `<span class="chip">未启用开场摘要</span>`);
+    const hookOn = Boolean(layers.hook.installed);
+    const hookTok = Number(layerTok.hook || 0);
+    controls.push(`
+      <div class="chub-layer-row">
+        <div class="chub-layer-meta">
+          <span class="chub-layer-name">单项目开场摘要</span>
+          <span class="chub-layer-tok tnum">${hookOn ? `~${fmtNum(hookTok)} tok` : "未启用"}</span>
+        </div>
+        <button
+          type="button"
+          class="md-switch ${hookOn ? "on" : ""}"
+          role="switch"
+          aria-checked="${hookOn ? "true" : "false"}"
+          aria-label="切换单项目开场摘要"
+          data-ag-action="toggle-layer"
+          data-client-id="${esc(cid)}"
+          data-layer="hook"
+          data-next-val="${hookOn ? "0" : "1"}"
+          ${isPaused || busyKey ? "disabled" : ""}
+        ></button>
+      </div>
+    `);
   }
+
+  if (layers.rule && layers.rule.supported) {
+    const ruleOn = Boolean(layers.rule.installed);
+    const ruleTok = Number(layerTok.rule || 0);
+    controls.push(`
+      <div class="chub-layer-row">
+        <div class="chub-layer-meta">
+          <span class="chub-layer-name">全局常驻规则</span>
+          <span class="chub-layer-tok tnum">${ruleOn ? `~${fmtNum(ruleTok)} tok` : "未启用"}</span>
+        </div>
+        <button
+          type="button"
+          class="md-switch ${ruleOn ? "on" : ""}"
+          role="switch"
+          aria-checked="${ruleOn ? "true" : "false"}"
+          aria-label="切换全局常驻规则"
+          data-ag-action="toggle-layer"
+          data-client-id="${esc(cid)}"
+          data-layer="rule"
+          data-next-val="${ruleOn ? "0" : "1"}"
+          ${isPaused || busyKey ? "disabled" : ""}
+        ></button>
+      </div>
+    `);
+  }
+
   const pathHtml = c.config_path
     ? `<div class="ag-client-path mono" title="${esc(c.config_path)}">${esc(c.config_path)}</div>`
     : "";
   return `
     <div class="ag-client-detail">
-      ${items.length ? `<div class="ag-client-chips">${items.join("")}</div>` : ""}
-      ${pathHtml}
+      ${isPaused ? `<div class="chub-detail-paused-note">洁净隔离开启中，恢复注入后可调整单个分层。</div>` : ""}
+      ${controls.length ? `<div class="chub-layer-grid">${controls.join("")}</div>` : ""}
+      <div class="chub-detail-foot">
+        ${pathHtml}
+        <button
+          type="button"
+          class="md-btn md-btn--outlined md-btn--compact"
+          data-ag-action="preview-injection"
+          data-client-id="${esc(cid)}"
+        >查看注入原文</button>
+      </div>
+    </div>
+  `;
+}
+
+function _renderInjectionPreviewModalHtml(chub) {
+  const prev = chub && chub.injectionPreview;
+  if (!prev) return "";
+  const data = prev.data || null;
+  const tb = (data && data.token_bill) || {};
+  const ltok = tb.layers || {};
+  const files = (data && Array.isArray(data.files)) ? data.files : [];
+  const bodyHtml = prev.loading
+    ? `<div class="chub-empty-note">正在读取该客户端的实际写入文件与 Token 账单…</div>`
+    : (prev.error
+      ? `<div class="chub-err-note">${esc(prev.error)}</div>`
+      : `
+        <div class="chub-preview-summary tnum">
+          <span class="chub-tok-pill ${Number(tb.startup_tokens || 0) <= 600 ? "is-light" : "is-heavy"}">总常驻：~${fmtNum(tb.startup_tokens || 0)} tokens</span>
+          <span class="chub-scope-pill">Skill ~${fmtNum(ltok.skills || 0)}</span>
+          <span class="chub-scope-pill">MCP ~${fmtNum(ltok.mcp || 0)}</span>
+          <span class="chub-scope-pill">规则 ~${fmtNum(ltok.rule || 0)}</span>
+          <span class="chub-scope-pill">开场摘要 ~${fmtNum(ltok.hook || 0)}</span>
+        </div>
+        ${files.length
+          ? `<div class="chub-preview-files">
+              ${files.map((f) => `
+                <section class="chub-preview-file">
+                  <div class="chub-preview-file-head">
+                    <strong>${esc(f.label || f.layer || "注入文件")}</strong>
+                    <span class="chub-scope-pill tnum">启动常驻 ~${fmtNum(f.startup_tokens || 0)} tok</span>
+                  </div>
+                  <div class="chub-preview-file-path mono">${esc(f.path || "")}</div>
+                  ${f.note ? `<div class="chub-preview-file-note">${esc(f.note)}</div>` : ""}
+                  <pre class="code-pre chub-preview-pre">${esc(f.content || "")}</pre>
+                </section>
+              `).join("")}
+            </div>`
+          : `<div class="chub-empty-note">当前该客户端没有任何 Raw Memory 注入文件，新会话启动开销为 0 tokens。</div>`}
+      `);
+
+  return `
+    <div class="chub-preview-backdrop" role="dialog" aria-modal="true" aria-label="客户端注入原文预览" data-ag-action="close-injection-preview">
+      <div class="chub-preview-modal" data-ag-stop="1">
+        <div class="chub-preview-head">
+          <div>
+            <strong class="chub-card-title">${esc((data && data.client_name) || prev.clientId || "客户端")} · 实际注入原文与 Token 账单</strong>
+            <div class="chub-preview-sub">以下展示 Raw Memory 在本机实际写入该客户端的每一个路径与精确原文</div>
+          </div>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="close-injection-preview">关闭</button>
+        </div>
+        <div class="chub-preview-body">
+          ${bodyHtml}
+        </div>
+      </div>
     </div>
   `;
 }
@@ -699,10 +1009,29 @@ function _bindAgentsEvents(host) {
     const btn = ev.target instanceof Element ? ev.target.closest("[data-ag-action]") : null;
     if (!btn || !host.contains(btn)) return;
     const act = btn.dataset.agAction;
+    if (act === "close-injection-preview") {
+      if (btn.classList.contains("chub-preview-backdrop") && ev.target !== btn) return;
+      closeClientInjectionPreview();
+      return;
+    }
     if (act === "toggle-how") {
       const connCnt = Number((STATE.agents && STATE.agents.connected_count) || 0);
       _setAgentsHowCollapsed(!_isAgentsHowCollapsed(connCnt));
       renderAgents();
+    } else if (act === "toggle-clean-room") {
+      toggleCleanRoomPause();
+    } else if (act === "slim-down-all") {
+      slimDownAgents("", "");
+    } else if (act === "slim-down-client") {
+      slimDownAgents(btn.dataset.clientId || "", btn.dataset.clientName || "");
+    } else if (act === "toggle-layer") {
+      toggleAgentClientLayer(
+        btn.dataset.clientId || "",
+        btn.dataset.layer || "",
+        btn.dataset.nextVal ?? "",
+      );
+    } else if (act === "preview-injection") {
+      openClientInjectionPreview(btn.dataset.clientId || "");
     } else if (act === "toggle-client-detail") {
       const cid = btn.dataset.clientId || "";
       if (!cid) return;
@@ -769,6 +1098,14 @@ function _bindAgentsEvents(host) {
         .filter(([, enabled]) => Boolean(enabled))
         .map(([k]) => k);
       mintRemoteMcpToken("custom", chub.customTokenLabel || "自定义云端 Agent", scopes.length ? scopes : ["memories:read"]);
+    }
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      const chub = _getChubState();
+      if (chub && chub.injectionPreview) {
+        closeClientInjectionPreview();
+      }
     }
   });
 }
@@ -1137,6 +1474,7 @@ function renderAgents() {
 
   const snippetTab = STATE.agentsSnippetTab || "json";
   const snippetMap = {
+    skill: ag.cli_skill_snippet || "",
     json: ag.universal_json || "",
     toml: ag.codex_toml || "",
     rule: ag.always_on_rule || "",
@@ -1260,8 +1598,71 @@ function renderAgents() {
     ?? effectiveClients.filter(c => c && (c.installed || c.detected)).length
     ?? 0,
   );
+  const isLocalPaused = Boolean((ovLocal && ovLocal.paused) || ag.paused);
+  const totalStartupTokens = Number(
+    (ovLocal && typeof ovLocal.total_startup_tokens === "number")
+      ? ovLocal.total_startup_tokens
+      : (typeof ag.total_startup_tokens === "number"
+        ? ag.total_startup_tokens
+        : effectiveClients.reduce((acc, c) => acc + Number((c && c.token_bill && c.token_bill.startup_tokens) || 0), 0)),
+  );
+  const legacy4LayerCount = Number(
+    (ovLocal && typeof ovLocal.legacy_4layer_count === "number")
+      ? ovLocal.legacy_4layer_count
+      : (typeof ag.legacy_4layer_count === "number"
+        ? ag.legacy_4layer_count
+        : effectiveClients.filter(c => Boolean(c && c.token_bill && c.token_bill.is_legacy_4layer)).length),
+  );
+  const legacyClients = effectiveClients.filter(c => Boolean(c && c.token_bill && c.token_bill.is_legacy_4layer));
+  const legacyBeforeSum = legacyClients.reduce((acc, c) => acc + Number((c.token_bill && c.token_bill.startup_tokens) || 0), 0);
+  const targetSlimSum = legacyClients.reduce((acc, c) => acc + Number((c.token_bill && c.token_bill.target_slim_tokens) || 50), 0);
+  const afterSlimTotal = Math.max(0, totalStartupTokens - legacyBeforeSum + targetSlimSum);
+  const maxClientTokens = effectiveClients.reduce((mx, c) => Math.max(mx, Number((c && c.token_bill && c.token_bill.startup_tokens) || 0)), 0);
   const remoteRunning = Boolean(ovRemote && ovRemote.running);
   const remoteGrantsCnt = Number((ovRemote && ovRemote.active_grants_count) || 0);
+
+  const isHeavyStartup = !isLocalPaused && (legacy4LayerCount > 0 || maxClientTokens > 600);
+  const tokenBillPillCls = isLocalPaused
+    ? "is-paused"
+    : (isHeavyStartup ? "is-heavy" : "is-light");
+  const tokenBillPillTxt = isLocalPaused
+    ? "每次新会话常驻：0 tokens（已暂停）"
+    : `每次新会话常驻：~${fmtNum(totalStartupTokens)} tokens${isHeavyStartup ? "（偏重）" : ""}`;
+  const slimAllLabel = totalStartupTokens > afterSlimTotal && legacyBeforeSum > targetSlimSum
+    ? `一键瘦身 (~${_fmtTokShort(totalStartupTokens)} → ~${_fmtTokShort(afterSlimTotal)} tok)`
+    : "一键瘦身";
+
+  const hygieneBarHtml = `
+    <section class="chub-hygiene-bar ${isLocalPaused ? "is-paused" : ""}" aria-label="轻量通道与洁净隔离开关">
+      <div class="chub-hygiene-row">
+        <div class="chub-hygiene-left">
+          <button
+            type="button"
+            class="md-switch ${isLocalPaused ? "on" : ""}"
+            role="switch"
+            aria-checked="${isLocalPaused ? "true" : "false"}"
+            aria-label="洁净总开关（暂停所有 Agent 注入）"
+            data-ag-action="toggle-clean-room"
+            ${chub.hygieneBusy ? "disabled" : ""}
+          ></button>
+          <div class="chub-hygiene-copy">
+            <strong class="chub-hygiene-title">洁净总开关（暂停所有 Agent 注入）</strong>
+            <div class="chub-hygiene-sub">${isLocalPaused
+              ? "已清空所有客户端注入；后台原始数据采集与每日自动整理继续正常运行。"
+              : "开启后一键清空所有本机客户端注入并保存快照，随时无损恢复，不影响采集与整理。"}</div>
+          </div>
+        </div>
+        <div class="chub-hygiene-right">
+          <span class="chub-tok-pill ${tokenBillPillCls} tnum">${esc(tokenBillPillTxt)}</span>
+          ${isLocalPaused
+            ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="toggle-clean-room" ${chub.hygieneBusy ? "disabled" : ""}>${chub.hygieneBusy ? "恢复中…" : "恢复注入"}</button>`
+            : (legacy4LayerCount > 0
+              ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="slim-down-all" ${chub.hygieneBusy ? "disabled" : ""}>${chub.hygieneBusy ? "瘦身中…" : esc(slimAllLabel)}</button>`
+              : "")}
+        </div>
+      </div>
+    </section>
+  `;
 
   const headActionHtml = activeSubTab === "local"
     ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" ${STATE.agentsTesting ? "disabled" : ""} data-ag-action="run-handshake">
@@ -1326,10 +1727,12 @@ function renderAgents() {
       </div>
     </section>
 
+    ${hygieneBarHtml}
+
     <div class="chub-local-bar">
       <div class="tl-group-lbl chub-local-lbl">本机 AI 客户端（已接入 ${fmtNum(ag.connected_count || 0)} / ${fmtNum(detectedCount)}${effectiveClients.length ? ` · 共 ${fmtNum(effectiveClients.length)} 款` : ""}）</div>
       <div class="chub-local-acts">
-        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-chub-action="install-all-local" ${chub.installingAll ? "disabled" : ""}>
+        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-chub-action="install-all-local" ${chub.installingAll || isLocalPaused ? "disabled" : ""}>
           ${chub.installingAll ? "批量接入中…" : "一键接入全部已检测 Agent"}
         </button>
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" ${STATE.agentsTesting ? "disabled" : ""} data-ag-action="run-handshake">
@@ -1344,20 +1747,25 @@ function renderAgents() {
         const isDetected = Boolean(c.installed || c.detected);
         const needsUp = typeof c.needs_upgrade === "boolean" ? c.needs_upgrade : _needsClientUpgrade(c);
         const isDetailOpen = Boolean(detailOpenMap[c.id]);
+        const isLegacy = Boolean(c.token_bill && c.token_bill.is_legacy_4layer);
+        const modeBadge = _formatChannelModeBadge(c, isLocalPaused);
         const detectPill = isDetected
           ? `<span class="chip chub-detect-chip">已安装</span>`
           : `<span class="chip chub-detect-chip is-muted">未安装</span>`;
-        const stPill = c.connected
-          ? (!needsUp ? `<span class="chip ok">已接入</span>` : `<span class="chip amber">可升级</span>`)
-          : `<span class="chip"${isDetected ? "" : ' style="opacity:.68;"'}>未接入</span>`;
+        const stPill = (isLocalPaused && c.paused)
+          ? `<span class="chip amber">已暂停</span>`
+          : (c.connected
+            ? (!needsUp ? `<span class="chip ok">已接入</span>` : `<span class="chip amber">可升级</span>`)
+            : `<span class="chip"${isDetected ? "" : ' style="opacity:.68;"'}>未接入</span>`);
         const scopeLabel = _formatScopeSummary(c.scope_summary);
         const btnHtml = c.connected
           ? `
+            ${isLegacy && !isLocalPaused ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="slim-down-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" ${chub.hygieneBusy ? "disabled" : ""}>瘦身</button>` : ""}
             ${needsUp ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">升级配置</button>` : ""}
             <button type="button" class="md-btn md-btn--danger md-btn--compact" data-ag-action="uninstall-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">断开</button>
           `
-          : `<button type="button" class="md-btn ${isDetected ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">一键接入</button>`;
-        const hasDetail = Boolean(c.connected || c.config_path);
+          : `<button type="button" class="md-btn ${isDetected ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" ${isLocalPaused ? "disabled" : ""}>一键接入</button>`;
+        const hasDetail = Boolean(c.connected || c.config_path || c.layers);
         return `
           <article class="agent-card ${c.connected ? "connected" : ""}" data-client-id="${esc(c.id)}">
             <div>
@@ -1371,9 +1779,10 @@ function renderAgents() {
               <div class="ag-client-desc">${esc(c.desc || "")}</div>
               <div class="chub-scope-row">
                 <span class="chub-scope-pill">${esc(scopeLabel)}</span>
+                ${modeBadge ? `<span class="chub-tok-pill ${modeBadge.cls} tnum">${esc(modeBadge.label)}</span>` : ""}
               </div>
               ${c.parse_error ? `<div style="font-size:11px;color:var(--red);margin-top:5px;">配置解析提示：${esc(c.parse_error)}</div>` : ""}
-              ${isDetailOpen ? _renderClientDetailBlock(c) : ""}
+              ${isDetailOpen ? _renderClientDetailBlock(c, isLocalPaused, chub) : ""}
             </div>
             <div class="ag-client-foot">
               <div class="ag-client-foot-meta">
@@ -1401,6 +1810,7 @@ function renderAgents() {
     <section class="md-surface-card ap-card">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
         <div class="md-seg" role="tablist" aria-label="配置格式">
+          <button type="button" class="md-seg-btn ${snippetTab === "skill" ? "on" : ""}" data-ag-action="set-snippet-tab" data-tab="skill">CLI Skill</button>
           <button type="button" class="md-seg-btn ${snippetTab === "json" ? "on" : ""}" data-ag-action="set-snippet-tab" data-tab="json">MCP JSON</button>
           <button type="button" class="md-seg-btn ${snippetTab === "toml" ? "on" : ""}" data-ag-action="set-snippet-tab" data-tab="toml">Codex TOML</button>
           <button type="button" class="md-seg-btn ${snippetTab === "rule" ? "on" : ""}" data-ag-action="set-snippet-tab" data-tab="rule">常驻规则</button>
@@ -1443,6 +1853,8 @@ function renderAgents() {
     ${tabBarHtml}
 
     ${tabBodyHtml}
+
+    ${_renderInjectionPreviewModalHtml(chub)}
   `;
 }
 

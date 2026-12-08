@@ -1179,9 +1179,9 @@ def test_agent_connect_json_toml_install_uninstall_and_api(tmp_path: Path) -> No
     assert st0["visibility"]["raw_shareable"] == 1
     assert st0["visibility"]["raw_local_only"] == 1
 
-    # Install into Cursor, Claude Code, and Codex
+    # Install MCP configs into Cursor, Claude Code, and Codex (explicit opt-in MCP profile to verify JSON/TOML merging)
     for cid in ("cursor", "claude_code", "codex"):
-        res = install_agent_mcp(cid, data_dir=hub_dir, home_dir=fake_home)
+        res = install_agent_mcp(cid, data_dir=hub_dir, home_dir=fake_home, profile="compact")
         assert res["ok"] is True
         assert res["client"]["connected"] is True
         assert res["client"]["up_to_date"] is True

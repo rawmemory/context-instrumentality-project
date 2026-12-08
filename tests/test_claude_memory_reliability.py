@@ -312,9 +312,17 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     codex_rule = fake_home / ".codex" / "AGENTS.md"
     codex_rule.write_text("# Existing Codex Guidelines\n", encoding="utf-8")
 
-    # Install all 4 layers
+    # Install all 4 layers (explicit power-user opt-in to compact 4-layer mode)
     for cid in ("antigravity", "claude_code", "codex", "cursor", "windsurf"):
-        res = install_agent_mcp(cid, data_dir=hub_dir, home_dir=fake_home)
+        res = install_agent_mcp(
+            cid,
+            data_dir=hub_dir,
+            home_dir=fake_home,
+            profile="compact",
+            install_rule=True,
+            install_skills=True,
+            install_hook=True,
+        )
         assert res["ok"] is True
         assert res["client"]["connected"] is True
         assert res["client"]["up_to_date"] is True
@@ -351,7 +359,15 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     )
 
     # Verify idempotency: re-installing does not duplicate rules or hooks
-    install_agent_mcp("claude_code", data_dir=hub_dir, home_dir=fake_home)
+    install_agent_mcp(
+        "claude_code",
+        data_dir=hub_dir,
+        home_dir=fake_home,
+        profile="compact",
+        install_rule=True,
+        install_skills=True,
+        install_hook=True,
+    )
     assert claude_rule.read_text(encoding="utf-8").count(RULE_START_MARK) == 1
     assert len(json.loads(claude_settings.read_text(encoding="utf-8"))["hooks"]["SessionStart"]) == 2
 
@@ -382,7 +398,15 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     assert agy_sk_m["up_to_date"] is False
     assert agy_sk_m["missing_names"] == ["raw-memory-feedback"]
     assert len(agy_sk_m["installed_names"]) == 3
-    install_agent_mcp("antigravity", data_dir=hub_dir, home_dir=fake_home)
+    install_agent_mcp(
+        "antigravity",
+        data_dir=hub_dir,
+        home_dir=fake_home,
+        profile="compact",
+        install_rule=True,
+        install_skills=True,
+        install_hook=True,
+    )
 
     recall_skill = fake_home / ".codex" / "skills" / "raw-memory-recall" / "SKILL.md"
     recall_skill.write_text("---\nname: raw-memory-recall\n---\nstale version\n", encoding="utf-8")
@@ -391,7 +415,15 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     assert codex_sk_s["installed"] is True
     assert codex_sk_s["up_to_date"] is False
     assert codex_sk_s["outdated_names"] == ["raw-memory-recall"]
-    install_agent_mcp("codex", data_dir=hub_dir, home_dir=fake_home)
+    install_agent_mcp(
+        "codex",
+        data_dir=hub_dir,
+        home_dir=fake_home,
+        profile="compact",
+        install_rule=True,
+        install_skills=True,
+        install_hook=True,
+    )
     st_healed = {c["id"]: c for c in get_agents_connect_status(hub_dir, home_dir=fake_home)["clients"]}
     assert st_healed["codex"]["skills_up_to_date"] is True
 
@@ -424,8 +456,9 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
     wb = TestClient(create_workbench_app(hub_dir))
     r_st = wb.get("/api/agents/status")
     assert r_st.status_code == 200
-    assert r_st.json()["profile"] == "compact"
+    assert r_st.json()["profile"] == "lite"
     assert "always_on_rule" in r_st.json()
+    assert "cli_skill_snippet" in r_st.json()
     assert "dream_prompt" in r_st.json()
     assert "dream_status" in r_st.json()
     r_re = wb.post("/api/agents/dream/reindex")

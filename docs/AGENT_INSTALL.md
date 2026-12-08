@@ -94,36 +94,40 @@ RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
 
 ---
 
-## Step 4 · Auto-Connect Your Current AI Agent (4-Layer Compact MCP)
+## Step 4 · Auto-Connect Your Current AI Agent (Lightweight CLI Skill Default ~50 tok / Lite MCP ≤500 tok)
 
 Determine which client you are currently running inside and pick its `client_id`:
 
-| Host AI Client | `client_id` |
-| :--- | :--- |
-| Antigravity | `antigravity` |
-| Claude Code | `claude_code` |
-| Codex | `codex` |
-| Cursor | `cursor` |
-| Windsurf | `windsurf` |
-| Claude Desktop | `claude_desktop` |
-| Gemini CLI | `gemini_cli` |
-| OpenCode | `opencode` |
-| Zed | `zed` |
+| Host AI Client | `client_id` | Default Channel Mode |
+| :--- | :--- | :--- |
+| Antigravity | `antigravity` | `cli` — Single `raw-memory` Skill (~50 tok, 0 MCP) |
+| Claude Code | `claude_code` | `cli` — Single `raw-memory` Skill (~50 tok, 0 MCP) |
+| Codex | `codex` | `cli` — Single `raw-memory` Skill (~50 tok, 0 MCP) |
+| Cursor | `cursor` | `cli` — Single `raw-memory` Skill (~50 tok, 0 MCP) |
+| Windsurf | `windsurf` | `cli` — Single `raw-memory` Skill (~50 tok, 0 MCP) |
+| Claude Desktop | `claude_desktop` | `lite` — 3-tool Lite MCP (≤500 tok) |
+| Gemini CLI | `gemini_cli` | `cli` — Single `raw-memory` Skill (~50 tok, 0 MCP) |
+| OpenCode | `opencode` | `cli` — Single `raw-memory` Skill (~50 tok, 0 MCP) |
+| Zed | `zed` | `lite` — 3-tool Lite MCP (≤500 tok) |
+
+> **Why Lightweight by Default?** Coding Agents (`antigravity`, `claude_code`, `codex`, `cursor`, `windsurf`, `gemini_cli`, `opencode`) get ONLY a single ultra-thin `raw-memory` Skill (`~50 tokens` startup metadata, zero `mcpServers`, zero `CLAUDE.md`/`GEMINI.md` edits, zero `SessionStart` hooks) and call `raw-memory recall` / `raw-memory expand` / `raw-memory remember` on demand via CLI. Non-terminal desktop/editor clients (`claude_desktop`, `zed`) default to the 3-tool `lite` MCP (`recall`, `expand`, `remember`, `<=500 tokens` total schema). Power users can still opt into the 7-tool `compact` MCP (`recall_memory`, `remember`, `expand_evidence`, `find_related`, `consolidate_memory`, `vault_read`, `vault_request`) or per-project hooks anytime.
 
 ### Option 4A · Workbench `:8765` Is Running (Preferred)
 
-Atomically configure all 4 layers (7-tool Compact stdio MCP + Always-On memory rule + Skills + `<=200`-line `SessionStart` Hook):
+Connect with the lightweight default (`profile: "auto"` installs `cli` single skill for coding agents or `lite` 3-tool MCP for non-skill clients):
 
 ```bash
 curl -fsS http://127.0.0.1:8765/api/agents/status
 curl -fsS -X POST http://127.0.0.1:8765/api/agents/install \
   -H "Content-Type: application/json" \
-  -d '{"client_id":"<CLIENT_ID>","profile":"compact","install_rule":true,"install_skills":true,"install_hook":true}'
+  -d '{"client_id":"<CLIENT_ID>","profile":"auto","install_rule":false,"install_skills":true,"install_hook":false}'
 ```
+
+*(Need Vault autofill or 7-tool MCP? Pass `"profile":"compact"` or toggle individual layers inside Workbench `#agents` → `查看详情`.)*
 
 ### Option 4B · Headless / No Workbench Running
 
-Invoke the exact same atomic installer directly from the isolated runtime:
+Invoke the exact same atomic installer directly from the isolated runtime (defaults to lightweight `mode="auto"`):
 
 ```bash
 "$HOME/.local/share/context-hub-v2/runtime/bin/python" -c '
@@ -132,42 +136,58 @@ from context_eval.agent_connect import install_agent_mcp
 res = install_agent_mcp(
     "<CLIENT_ID>",
     data_dir=Path.home() / ".local/share/context-hub-v2",
-    profile="compact",
-    install_rule=True,
-    install_skills=True,
-    install_hook=True,
 )
 print(res)
 '
 ```
 
-### Option 4C · Gemini CLI, OpenCode, or Other MCP-Compatible Clients
+### Option 4C · Manual Lite MCP Entry (Gemini CLI, OpenCode, or Other MCP-Compatible Clients)
 
-- **Gemini CLI**: Read `~/.gemini/settings.json` and **merge** (never overwrite existing keys such as `security`) the `raw-memory` entry under `mcpServers`.
-- **OpenCode / Other Clients**: Merge the same stdio MCP server entry into the client's MCP config file (expanding `<HOME>` to the user's actual home directory):
+- **Gemini CLI**: If opting into MCP manually, read `~/.gemini/settings.json` and **merge** (never overwrite existing keys such as `security`) the `raw-memory` entry under `mcpServers`.
+- **OpenCode / Other Clients**: Merge the `lite` (`<=500 tokens`, 3 tools) or `compact` (7 tools) stdio MCP server entry into the client's MCP config file (expanding `<HOME>` to the user's actual home directory):
 
 ```json
 {
   "mcpServers": {
     "raw-memory": {
       "command": "<HOME>/.local/share/context-hub-v2/runtime/bin/raw-memory",
-      "args": ["mcp", "--profile", "compact"]
+      "args": ["mcp", "--profile", "lite"]
     }
   }
 }
 ```
 
----
+### Option 4D · On-Demand CLI Consumption & Transparent Audit / Clean-Room Pause
 
-## Step 5 · Verify Live MCP Handshake & Check AutoDream Capability
-
-Verify the stdio MCP server exposes all 7 compact tools (`recall_memory`, `remember`, `expand_evidence`, `find_related`, `consolidate_memory`, `vault_read`, `vault_request`), check consolidation status, and detect whether the installed version supports the headless `raw-memory dream` scheduler CLI:
+Agents and users can consume memory directly via CLI and audit or pause all injections at any time:
 
 ```bash
 RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
+# On-demand CLI memory loop (privacy-filtered + outbound secret redaction):
+"$RM_BIN/raw-memory" recall "<query>" --budget 600
+"$RM_BIN/raw-memory" expand <record_id> --level raw --budget 800
+"$RM_BIN/raw-memory" remember "<title>" --body "<durable fact>" --quote "<user verbatim>" --dry-run
+
+# Transparent token bill audit, 1-click slim-down, and Clean-Room Pause / Resume:
+"$RM_BIN/raw-memory" agent audit
+"$RM_BIN/raw-memory" agent slim --all
+"$RM_BIN/raw-memory" agent pause   # strips all injections; collectors & AutoDream keep running
+"$RM_BIN/raw-memory" agent resume  # restores exact pre-pause layers
+```
+
+---
+
+## Step 5 · Verify Lightweight CLI / Lite MCP Handshake & Check AutoDream Capability
+
+Verify both CLI recall (`raw-memory recall`) and the lightweight `lite` MCP handshake (`<=500 tokens`, 3 tools: `recall`, `expand`, `remember`), or `compact` (7 tools: `recall_memory`, `remember`, `expand_evidence`, `find_related`, `consolidate_memory`, `vault_read`, `vault_request`) if opted in, check consolidation status, and detect whether headless `raw-memory dream` is ready:
+
+```bash
+RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
+"$RM_BIN/raw-memory" agent audit
+"$RM_BIN/raw-memory" recall --scope recent --budget 400
 curl -fsS -X POST http://127.0.0.1:8765/api/agents/test \
   -H "Content-Type: application/json" \
-  -d '{"profile":"compact","include_pack":false}'
+  -d '{"profile":"lite","include_pack":false}'
 "$RM_BIN/raw-memory" dream-status
 if "$RM_BIN/raw-memory" dream --help >/dev/null 2>&1; then
   "$RM_BIN/raw-memory" dream detect
@@ -182,11 +202,11 @@ Headless MCP handshake fallback (if Workbench is not running):
 "$HOME/.local/share/context-hub-v2/runtime/bin/python" -c '
 from pathlib import Path
 from context_eval.agent_connect import test_mcp_stdio_handshake
-print(test_mcp_stdio_handshake(Path.home() / ".local/share/context-hub-v2", profile="compact"))
+print(test_mcp_stdio_handshake(Path.home() / ".local/share/context-hub-v2", profile="lite"))
 '
 ```
 
-Confirm `"ok": true` and `tool_count: 7`.
+Confirm `"ok": true`, `tool_count: 3`, and `total_schema_tokens <= 500` (or `tool_count: 7` for opt-in `compact` profile).
 
 ---
 

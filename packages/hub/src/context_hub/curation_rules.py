@@ -30,6 +30,19 @@ ALWAYS_ON_MEMORY_RULE = """## Raw Memory · Personal Memory & Tiered Vault Proto
 """
 
 
+def find_cli_skill_path() -> Path | None:
+    """Resolve the ultra-minimal single `raw-memory` CLI SKILL.md (repo -> bundled wheel)."""
+    here = Path(__file__).resolve()
+    bundled = here.parent / "bundled_skills" / "raw-memory" / "SKILL.md"
+    for parent in here.parents:
+        candidate = parent / "skills" / "raw-memory" / "SKILL.md"
+        if candidate.is_file():
+            return candidate
+    if bundled.is_file():
+        return bundled
+    return None
+
+
 def find_skill_path() -> Path | None:
     here = Path(__file__).resolve()
     for parent in here.parents:
