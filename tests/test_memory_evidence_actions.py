@@ -700,3 +700,260 @@ const dom = new JSDOM(data.html, {
     assert summary["ok"] is True
     assert "ev_chat_target" in summary["scrolledTargets"]
     assert "ev_voice_target" in summary["scrolledTargets"]
+
+
+def test_memory_header_action_bar_and_overflow_menu_static_css_guards() -> None:
+    atlas_js = (_ASSETS_DIR / "memory_atlas.js").read_text(encoding="utf-8")
+    channels_js = (_ASSETS_DIR / "channels.js").read_text(encoding="utf-8")
+    css = (_ASSETS_DIR / "workbench.css").read_text(encoding="utf-8")
+
+    # No legacy oval pill wrapper/button inside overflow menu
+    assert "ma-pop-danger-wrap" not in atlas_js
+    assert "ma-pop-full-btn" not in atlas_js
+    assert ".ma-pop-danger-wrap" not in css
+    assert ".ma-pop-full-btn" not in css
+
+    # Crisp SVG trigger instead of unicode ellipsis; iconized left-aligned menu rows
+    assert "_MA_SVG.moreDots" in atlas_js
+    assert ">⋯</button>" not in atlas_js
+    assert 'class="pop-item md-btn--danger ma-pop-danger-item" role="menuitem" data-ma-action="archive-item"' in atlas_js
+    assert 'class="pop-item ma-pop-restore-item" role="menuitem" data-ma-action="wake-item"' in atlas_js
+    assert "_copyTextExecFallback" in channels_js
+    assert 'execCommand("copy")' in channels_js
+    assert not re.search(r"\bon(?:click|change|input|keydown|keyup)\s*=", atlas_js, re.IGNORECASE)
+
+    # Scoped CSS rules exist & contain zero hardcoded hex colors
+    assert css.count("{") == css.count("}")
+    for selector in (
+        ".ma-more-btn.is-open {",
+        ".ma-more-pop .pop-item {",
+        ".ma-more-pop .ma-pop-danger-item {",
+        ".ma-more-pop .ma-pop-restore-item {",
+        ".mv2-priv-toggle .md-switch {",
+        ".mv2-priv-toggle .md-switch.is-on,",
+    ):
+        assert selector in css, f"Missing CSS rule: {selector}"
+
+    more_start = css.index(".ma-more-btn {")
+    more_end = css.index(".ma-detail-scroll {")
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", css[more_start:more_end]), (
+        "Hardcoded hex color in .ma-more-btn / .ma-more-pop CSS"
+    )
+
+    priv_start = css.index(".mv2-util-btn {")
+    priv_end = css.index(".mv2-redact-toggle {")
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", css[priv_start:priv_end]), (
+        "Hardcoded hex color in .mv2-util-btn / .mv2-priv-toggle CSS"
+    )
+
+
+def test_memory_header_and_overflow_menu_jsdom_actions(tmp_path: Path) -> None:
+    node_bin = shutil.which("node")
+    jsdom_dir = _find_jsdom_node_modules()
+    assert node_bin, "node binary required for JSDOM test"
+    assert jsdom_dir is not None, "jsdom package required under extensions/browser/node_modules"
+
+    wb_html = _render_workbench_html()
+    payload_path = tmp_path / "header_menu_payload.json"
+    payload_path.write_text(json.dumps({"html": wb_html}), encoding="utf-8")
+
+    dom_script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const now = Date.now();
+const postCalls = [];
+let execCopyCount = 0;
+let copiedFallbackText = '';
+let currentPrivacy = 'shareable';
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#memory',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    // Simulate WKWebView / restricted environment where navigator.clipboard.writeText rejects
+    win.navigator.clipboard = {
+      writeText: () => Promise.reject(new Error('NotAllowedError')),
+    };
+    win.document.execCommand = (cmd) => {
+      if (cmd === 'copy') {
+        execCopyCount += 1;
+        const active = win.document.activeElement;
+        copiedFallbackText = active && typeof active.value === 'string' ? active.value : '';
+        return true;
+      }
+      return false;
+    };
+    win.fetch = async (url, init) => {
+      const u = String(url);
+      const method = (init && init.method) || 'GET';
+      const body = init && init.body ? JSON.parse(init.body) : null;
+      if (method === 'POST') postCalls.push({ url: u, body });
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u === '/api/timeline/memory/annotate' && body) {
+        currentPrivacy = body.privacy_tier || currentPrivacy;
+        return ok({ ok: true });
+      }
+      if (u === '/api/timeline/memory/feedback') {
+        return ok({ ok: true });
+      }
+      if (u.startsWith('/api/memory/atlas')) {
+        return ok({
+          user_profile: { static_traits: [], dynamic_focus: [] },
+          project_profiles: { 'proj-main': { summary: 'Main project' } },
+          memories: [
+            {
+              id: 'mem_hdr_1',
+              kind: 'preference',
+              title: 'Header menu test memory',
+              body: 'Body text for copy and feedback checks.',
+              project: 'proj-main',
+              scope: 'project',
+              privacy_tier: currentPrivacy,
+              trust_level: 'user_direct',
+              evidence_count: 0,
+              updated_at: now - 5000,
+              evidence_sources: [],
+            },
+          ],
+          decisions: [],
+          summary: { active_memories: 1, active_decisions: 0 },
+        });
+      }
+      if (u.startsWith('/api/memory/provenance/')) {
+        return ok({ target: { id: 'mem_hdr_1' }, evidence_groups: [], shared_artifacts: [] });
+      }
+      return ok({ items: [], channels: [], im_sessions: [], doctors: {}, summary: {}, projects: [], clients: [], plugins: [] });
+    };
+  },
+});
+
+(async () => {
+  const w = dom.window;
+  const doc = w.document;
+  const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+  await tick(200);
+
+  const memTab = doc.getElementById('tab-memory');
+  memTab.querySelector('[data-ma-action="set-lens"][data-value="projects"]')?.click();
+  await tick(100);
+
+  // 1. Open overflow menu & verify left-aligned .pop-item rows + iconized SVG + non-pill danger 归档
+  const moreBtn = memTab.querySelector('[data-ma-action="toggle-more-menu"]');
+  if (!moreBtn || !moreBtn.querySelector('svg.ma-more-ico')) {
+    throw new Error('Expected .ma-more-btn with inline SVG .ma-more-ico');
+  }
+  moreBtn.click();
+  await tick(30);
+
+  const moreBtnOpen = memTab.querySelector('[data-ma-action="toggle-more-menu"]');
+  if (!moreBtnOpen || !moreBtnOpen.classList.contains('is-open')) {
+    throw new Error('Expected .ma-more-btn.is-open when menu is open');
+  }
+  const pop = memTab.querySelector('.ma-more-pop');
+  if (!pop) throw new Error('Expected .ma-more-pop to open');
+  const menuItems = Array.from(pop.querySelectorAll('[role="menuitem"]'));
+  if (menuItems.length < 3) throw new Error('Expected >=3 menuitem rows, got ' + menuItems.length);
+  for (const item of menuItems) {
+    if (!item.classList.contains('pop-item')) {
+      throw new Error('Every menuitem must use .pop-item: ' + item.outerHTML);
+    }
+    if (!item.querySelector('svg.ma-pop-ico')) {
+      throw new Error('Every menuitem must include svg.ma-pop-ico: ' + item.outerHTML);
+    }
+  }
+  const archiveBtn = pop.querySelector('[data-ma-action="archive-item"]');
+  if (
+    !archiveBtn
+    || !archiveBtn.classList.contains('md-btn--danger')
+    || !archiveBtn.classList.contains('ma-pop-danger-item')
+    || archiveBtn.classList.contains('ma-pop-full-btn')
+    || archiveBtn.classList.contains('md-btn')
+    || pop.querySelector('.ma-pop-danger-wrap')
+  ) {
+    throw new Error('Archive menuitem must be a left-aligned .pop-item.md-btn--danger.ma-pop-danger-item without oval pill wrapper');
+  }
+
+  // 2. Click 复制给 AI -> clipboard rejects -> execCommand('copy') fallback succeeds + closes menu + zero leaked textarea
+  pop.querySelector('[data-ma-action="copy-artifact"]').click();
+  await tick(60);
+  if (memTab.querySelector('.ma-more-pop')) {
+    throw new Error('Menu did not close after copy-artifact');
+  }
+  if (execCopyCount !== 1 || !copiedFallbackText.includes('Header menu test memory')) {
+    throw new Error('Expected copyTextVal execCommand fallback with memory content, got count=' + execCopyCount + ' text=' + copiedFallbackText);
+  }
+  if (doc.querySelectorAll('body > textarea').length !== 0) {
+    throw new Error('Temporary copy textarea was not removed from DOM');
+  }
+
+  // 3. Click 批注或标记过时 -> opens inline feedback panel and focuses #ma_fb_note
+  memTab.querySelector('[data-ma-action="toggle-more-menu"]').click();
+  await tick(30);
+  memTab.querySelector('.ma-more-pop [data-ma-action="toggle-feedback-box"]').click();
+  await tick(60);
+  const fbInput = doc.getElementById('ma_fb_note');
+  if (!fbInput || doc.activeElement !== fbInput) {
+    throw new Error('Expected #ma_fb_note to open and receive focus');
+  }
+
+  // 4. Toggle privacy switch -> switches to local_only and back to shareable cleanly
+  memTab.querySelector('[data-ma-action="toggle-privacy"]').click();
+  await tick(100);
+  const swAfterOff = memTab.querySelector('[data-ma-action="toggle-privacy"]');
+  if (!swAfterOff || swAfterOff.getAttribute('aria-checked') !== 'false') {
+    throw new Error('Expected privacy switch aria-checked="false" after toggling off');
+  }
+  swAfterOff.click();
+  await tick(100);
+  const swAfterOn = memTab.querySelector('[data-ma-action="toggle-privacy"]');
+  if (!swAfterOn || swAfterOn.getAttribute('aria-checked') !== 'true') {
+    throw new Error('Expected privacy switch aria-checked="true" after toggling back on');
+  }
+
+  // 5. Click 归档 -> closes menu immediately and posts feedback verdict=noise
+  memTab.querySelector('[data-ma-action="toggle-more-menu"]').click();
+  await tick(30);
+  memTab.querySelector('.ma-more-pop [data-ma-action="archive-item"]').click();
+  if (memTab.querySelector('.ma-more-pop')) {
+    throw new Error('Expected menu to close immediately on archive-item click');
+  }
+  await tick(100);
+
+  const sawAnnotateOff = postCalls.some((c) => c.url === '/api/timeline/memory/annotate' && c.body?.privacy_tier === 'local_only');
+  const sawAnnotateOn = postCalls.some((c) => c.url === '/api/timeline/memory/annotate' && c.body?.privacy_tier === 'shareable');
+  const sawArchive = postCalls.some((c) => c.url === '/api/timeline/memory/feedback' && c.body?.verdict === 'noise');
+  if (!sawAnnotateOff || !sawAnnotateOn || !sawArchive) {
+    throw new Error('Missing expected POST calls: ' + JSON.stringify(postCalls));
+  }
+  if (w.__errs.length) {
+    throw new Error('JSDOM runtime errors: ' + JSON.stringify(w.__errs));
+  }
+  console.log(JSON.stringify({ ok: true, execCopyCount, postCount: postCalls.length }));
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+
+    env = dict(os.environ)
+    env["NODE_PATH"] = str(jsdom_dir)
+    proc = subprocess.run(
+        [node_bin, "-e", dom_script, str(payload_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30.0,
+    )
+    assert proc.returncode == 0, f"JSDOM test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    summary = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert summary["ok"] is True
+    assert summary["execCopyCount"] == 1

@@ -3356,19 +3356,101 @@
     color: var(--muted);
   }
   .ma-more-btn {
-    font-size: 16px;
-    letter-spacing: 1px;
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    padding: 0;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ma-more-btn:hover {
+    background: var(--md-sys-color-surface-rail-hover);
+    color: var(--fg);
+  }
+  .ma-more-btn.is-open {
+    background: var(--md-sys-color-surface-rail-active);
+    color: var(--fg);
+  }
+  .ma-more-ico {
+    display: block;
+    flex: none;
   }
   .ma-more-pop {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
     min-width: 176px;
-    padding: 6px;
+    padding: 5px;
+    border-radius: 12px;
     z-index: 60;
   }
-  .ma-pop-danger-wrap {
-    padding: 4px 4px 2px;
+  .ma-more-pop .pop-item {
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 7px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 8px;
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    color: var(--fg);
+    background: transparent;
+    border: 0;
   }
-  .ma-pop-full-btn {
-    width: 100%;
+  .ma-more-pop .pop-item:hover:not(:disabled) {
+    background: var(--md-sys-color-surface-rail-hover);
+  }
+  .ma-more-pop .ma-pop-ico {
+    flex: none;
+    color: var(--muted);
+    transition: color 0.12s;
+  }
+  .ma-more-pop .pop-item:hover:not(:disabled) .ma-pop-ico {
+    color: var(--fg);
+  }
+  .ma-more-pop .pop-sep {
+    margin: 3px 6px;
+  }
+  .ma-more-pop .ma-pop-danger-item {
+    border: 0;
+    border-radius: 7px;
+    height: 32px;
+    padding: 0 10px;
+    justify-content: flex-start;
+    gap: 8px;
+    background: transparent;
+    color: var(--md-sys-color-error);
+  }
+  .ma-more-pop .ma-pop-danger-item .ma-pop-ico {
+    color: var(--md-sys-color-error);
+    opacity: 0.88;
+  }
+  .ma-more-pop .ma-pop-danger-item:hover:not(:disabled) {
+    background: var(--md-sys-color-error-container);
+    border: 0;
+    color: var(--md-sys-color-error);
+  }
+  .ma-more-pop .ma-pop-danger-item:hover:not(:disabled) .ma-pop-ico {
+    color: var(--md-sys-color-error);
+    opacity: 1;
+  }
+  .ma-more-pop .ma-pop-restore-item {
+    color: var(--md-sys-color-ok);
+  }
+  .ma-more-pop .ma-pop-restore-item .ma-pop-ico {
+    color: var(--md-sys-color-ok);
+  }
+  .ma-more-pop .ma-pop-restore-item:hover:not(:disabled) {
+    background: var(--md-sys-color-ok-container);
+    color: var(--md-sys-color-ok);
+  }
+  .ma-more-pop .ma-pop-restore-item:hover:not(:disabled) .ma-pop-ico {
+    color: var(--md-sys-color-ok);
   }
   .ma-detail-scroll {
     padding: 22px 28px 48px;
@@ -5638,6 +5720,10 @@
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
+    min-height: 28px;
+  }
+  .mv2-sheet-util .ma-detail-actions {
+    gap: 4px;
   }
   .mv2-sheet-util-l {
     display: inline-flex;
@@ -5671,23 +5757,64 @@
     white-space: nowrap;
   }
   .mv2-util-btn {
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 7px;
+    gap: 5px;
+    font-size: 12px;
     color: var(--muted);
     font-weight: 500;
   }
-  .mv2-util-btn:hover {
+  .mv2-util-btn:hover:not(:disabled) {
+    background: var(--md-sys-color-surface-rail-hover);
     color: var(--fg);
   }
   .mv2-priv-toggle {
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    padding: 2px 4px 2px 6px;
+    height: 28px;
+    padding: 0 6px;
+    border-radius: 7px;
     background: transparent;
     border: 0;
     box-shadow: none;
     font-size: 12px;
+    font-weight: 500;
     color: var(--muted);
     cursor: pointer;
+    transition: background-color 0.14s, color 0.14s;
+  }
+  .mv2-priv-toggle:hover {
+    background: var(--md-sys-color-surface-rail-hover);
+    color: var(--fg);
+  }
+  .mv2-priv-toggle:hover .mv2-priv-lbl {
+    color: var(--fg);
+  }
+  .mv2-priv-toggle .md-switch {
+    width: 32px;
+    height: 18px;
+    border-width: 1px;
+  }
+  .mv2-priv-toggle .md-switch::after {
+    top: 2px;
+    left: 2px;
+    width: 12px;
+    height: 12px;
+  }
+  .mv2-priv-toggle .md-switch.is-on,
+  .mv2-priv-toggle .md-switch.on {
+    background: var(--md-sys-color-ok);
+    border-color: var(--md-sys-color-ok);
+  }
+  .mv2-priv-toggle .md-switch.is-on::after,
+  .mv2-priv-toggle .md-switch.on::after {
+    top: 1px;
+    width: 14px;
+    height: 14px;
+    transform: translateX(13px);
+    background: var(--md-sys-color-on-primary);
   }
   .mv2-redact-toggle {
     display: inline-flex;

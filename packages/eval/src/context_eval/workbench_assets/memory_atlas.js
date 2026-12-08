@@ -21,6 +21,12 @@ const MA_PRIMARY_PROJECT_PILLS = 5;
 const _MA_SVG = {
   search: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7.5"/><path d="m20 20-3.8-3.8"/></svg>`,
   graph: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><line x1="8.3" y1="10.9" x2="15.7" y2="7.1"/><line x1="8.3" y1="13.1" x2="15.7" y2="16.9"/></svg>`,
+  moreDots: `<svg class="ma-more-ico" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="19" cy="12" r="1.75"/></svg>`,
+  check: `<svg class="ma-pop-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`,
+  copy: `<svg class="ma-pop-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+  flag: `<svg class="ma-pop-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/></svg>`,
+  archive: `<svg class="ma-pop-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="5" rx="1.5"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><line x1="10" y1="13.5" x2="14" y2="13.5"/></svg>`,
+  restore: `<svg class="ma-pop-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>`,
   chevronRight: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>`,
   chevronDown: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`,
   evChevron: `<svg class="ma-ev-ico ma-ev-ico-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`,
@@ -1802,24 +1808,22 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
           <div class="pop-wrap">
             <button
               type="button"
-              class="md-icon-btn ma-more-btn"
+              class="md-icon-btn ma-more-btn ${moreOpen ? "is-open" : ""}"
               data-ma-action="toggle-more-menu"
               aria-haspopup="menu"
               aria-expanded="${moreOpen ? "true" : "false"}"
               aria-label="更多操作"
               title="更多操作"
-            >⋯</button>
+            >${_MA_SVG.moreDots}</button>
             ${moreOpen ? `
               <div class="pop-menu ma-more-pop" role="menu">
-                ${!isVerified && !cur.inactive ? `<button type="button" class="pop-item" role="menuitem" data-ma-action="verify-accurate" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">✓ 确认准确</button>` : ""}
-                <button type="button" class="pop-item" role="menuitem" data-ma-action="copy-artifact" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">复制给 AI</button>
-                <button type="button" class="pop-item" role="menuitem" data-ma-action="toggle-feedback-box" data-id="${esc(cur.id)}">批注或标记过时</button>
-                <div class="pop-sep"></div>
-                <div class="ma-pop-danger-wrap">
-                  ${cur.inactive || cur.is_dormant
-                    ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact ma-pop-full-btn" data-ma-action="wake-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">恢复生效</button>`
-                    : `<button type="button" class="md-btn md-btn--danger md-btn--compact ma-pop-full-btn" data-ma-action="archive-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">归档</button>`}
-                </div>
+                ${!isVerified && !cur.inactive ? `<button type="button" class="pop-item" role="menuitem" data-ma-action="verify-accurate" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">${_MA_SVG.check}<span>确认准确</span></button>` : ""}
+                <button type="button" class="pop-item" role="menuitem" data-ma-action="copy-artifact" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">${_MA_SVG.copy}<span>复制给 AI</span></button>
+                <button type="button" class="pop-item" role="menuitem" data-ma-action="toggle-feedback-box" data-id="${esc(cur.id)}">${_MA_SVG.flag}<span>批注或标记过时</span></button>
+                <div class="pop-sep" role="separator"></div>
+                ${cur.inactive || cur.is_dormant
+                  ? `<button type="button" class="pop-item ma-pop-restore-item" role="menuitem" data-ma-action="wake-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">${_MA_SVG.restore}<span>恢复生效</span></button>`
+                  : `<button type="button" class="pop-item md-btn--danger ma-pop-danger-item" role="menuitem" data-ma-action="archive-item" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}">${_MA_SVG.archive}<span>归档</span></button>`}
               </div>
             ` : ""}
           </div>
@@ -3158,11 +3162,21 @@ function _maBindEvents(host) {
       renderMemory();
       loadMemoryLibrary({ silent: true });
     } else if (act === "toggle-feedback-box") {
+      ev.stopPropagation();
       const iid = btn.dataset.id || "";
       STATE.maMoreMenuOpen = false;
       if (iid) {
-        STATE.maFeedbackOpen[iid] = !STATE.maFeedbackOpen[iid];
+        const nextOpen = !STATE.maFeedbackOpen[iid];
+        STATE.maFeedbackOpen[iid] = nextOpen;
         renderMemory();
+        if (nextOpen && typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            const inp = document.getElementById("ma_fb_note");
+            if (inp && typeof inp.focus === "function") {
+              inp.focus({ preventScroll: false });
+            }
+          });
+        }
       }
     } else if (act === "toggle-filter-popover") {
       STATE.maFilterPopoverOpen = !STATE.maFilterPopoverOpen;
@@ -3171,6 +3185,7 @@ function _maBindEvents(host) {
       STATE.maProjectPopOpen = false;
       renderMemory();
     } else if (act === "toggle-more-menu") {
+      ev.stopPropagation();
       STATE.maMoreMenuOpen = !STATE.maMoreMenuOpen;
       STATE.maFilterPopoverOpen = false;
       STATE.maGraphEdgePopOpen = false;
@@ -3426,6 +3441,7 @@ function _maBindEvents(host) {
     } else if (act === "create-submit") {
       _maCreateStudioItem();
     } else if (act === "toggle-edit") {
+      ev.stopPropagation();
       const id = btn.dataset.id || "";
       STATE.maMoreMenuOpen = false;
       STATE.maEditingId = STATE.maEditingId === id ? null : id;
@@ -3436,22 +3452,34 @@ function _maBindEvents(host) {
     } else if (act === "save-edit") {
       _maSaveStudioEdit(btn.dataset.id || "", btn.dataset.kind || "memory");
     } else if (act === "toggle-privacy") {
+      STATE.maMoreMenuOpen = false;
       _maTogglePrivacy(btn.dataset.id || "", btn.dataset.kind || "memory", btn.dataset.tier || "local_only");
     } else if (act === "verify-accurate") {
+      ev.stopPropagation();
+      const id = btn.dataset.id || "";
+      const kind = btn.dataset.kind || "memory";
       STATE.maMoreMenuOpen = false;
-      _maSubmitFeedback(btn.dataset.id || "", btn.dataset.kind || "memory", "accurate", "");
+      renderMemory();
+      _maSubmitFeedback(id, kind, "accurate", "");
     } else if (act === "archive-item") {
+      ev.stopPropagation();
+      const id = btn.dataset.id || "";
+      const kind = btn.dataset.kind || "memory";
       STATE.maMoreMenuOpen = false;
-      _maSubmitFeedback(btn.dataset.id || "", btn.dataset.kind || "memory", "noise", "");
+      renderMemory();
+      _maSubmitFeedback(id, kind, "noise", "");
     } else if (act === "restore-item") {
+      ev.stopPropagation();
+      const id = btn.dataset.id || "";
+      const kind = btn.dataset.kind || "memory";
       STATE.maMoreMenuOpen = false;
-      _maRestoreItem(btn.dataset.id || "", btn.dataset.kind || "memory");
+      renderMemory();
+      _maRestoreItem(id, kind);
     } else if (act === "feedback-submit") {
       const note = (document.getElementById("ma_fb_note")?.value || "").trim();
       _maSubmitFeedback(btn.dataset.id || "", btn.dataset.kind || "memory", btn.dataset.verdict || "annotated", note);
     } else if (act === "copy-artifact") {
-      STATE.maMoreMenuOpen = false;
-      renderMemory();
+      ev.stopPropagation();
       const id = btn.dataset.id || "";
       const kind = btn.dataset.kind || "memory";
       const allItems = _maAllItemsFromAtlas(STATE.memAtlas);
@@ -3463,6 +3491,8 @@ function _maBindEvents(host) {
       if (cur && typeof copyTextVal === "function") {
         copyTextVal(`[${cur.kind_label}] ${cur.title}\n\n${cur.body || ""}`, "已复制记忆内容到剪贴板");
       }
+      STATE.maMoreMenuOpen = false;
+      renderMemory();
     } else if (act === "open-profiles") {
       if (typeof switchTab === "function") switchTab("profiles");
     } else if (act === "goto-today") {

@@ -1007,8 +1007,50 @@ async function saveBrowserConfig() {
   showToast("浏览器采集与隐私规则已保存");
 }
 
+function _copyTextExecFallback(text) {
+  let ta = null;
+  try {
+    ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus({ preventScroll: true });
+    ta.select();
+    if (typeof ta.setSelectionRange === "function") {
+      ta.setSelectionRange(0, text.length);
+    }
+    return Boolean(typeof document.execCommand === "function" && document.execCommand("copy"));
+  } catch (_) {
+    return false;
+  } finally {
+    if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+  }
+}
+
 function copyTextVal(val, msg) {
-  navigator.clipboard.writeText(String(val || "")).then(() => showToast(msg || "已复制")).catch(() => showToast("复制失败"));
+  const text = String(val || "");
+  const okMsg = msg || "已复制";
+  const clip = typeof navigator !== "undefined" && navigator.clipboard;
+  if (clip && typeof clip.writeText === "function") {
+    try {
+      const p = clip.writeText(text);
+      if (p && typeof p.then === "function") {
+        p.then(() => showToast(okMsg)).catch(() => {
+          showToast(_copyTextExecFallback(text) ? okMsg : "复制失败");
+        });
+        return;
+      }
+      showToast(okMsg);
+      return;
+    } catch (_) {
+      // Fall through to execCommand fallback below.
+    }
+  }
+  showToast(_copyTextExecFallback(text) ? okMsg : "复制失败");
 }
 
 async function triggerChannelSync(collector, btnEl) {
