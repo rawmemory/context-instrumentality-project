@@ -1237,6 +1237,10 @@ class KnowledgeCardStore:
         seen: set[str] = set()
         for r in rows:
             title = _clean_plain(str(r["title"] or ""), 70)
+            if " · " in title:
+                left_t, right_t = title.split(" · ", 1)
+                if left_t.strip() and left_t.strip().casefold() == right_t.strip().casefold():
+                    title = left_t.strip()
             low = title.casefold()
             if not title or low in seen or _BROWSER_NAV_NOISE_RE.search(title):
                 continue
