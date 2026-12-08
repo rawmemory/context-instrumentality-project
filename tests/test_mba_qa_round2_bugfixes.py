@@ -798,7 +798,7 @@ async function run() {
     themeEventsCount: w.__themeEvents.length,
     darkAttr,
     repaintedOnThemeToggle: drawsAfter > drawsBefore,
-    hasCliMcpCopy: settingsText.includes('通过 CLI / MCP 全库按需召回'),
+    hasCliMcpCopy: settingsText.includes('自动按需检索此知识库内容') || settingsText.includes('通过 CLI / MCP 全库按需召回'),
     hasLintOpenBtn,
     pausedQuickStartCard,
     howStep1Desc,
