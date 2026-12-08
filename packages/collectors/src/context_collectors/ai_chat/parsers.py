@@ -2384,6 +2384,19 @@ def _is_atif_payload(data: Any) -> bool:
     )
 
 
+_ACP_DIRECT_EVENT_TYPES = frozenset(
+    {
+        "user_message",
+        "agent_message",
+        "agent_thought",
+        "user_message_chunk",
+        "agent_message_chunk",
+        "agent_thought_chunk",
+        "tool_call_update",
+    }
+)
+
+
 def _is_opencode_json_payload(data: Any) -> bool:
     sample = data[0] if isinstance(data, list) and data else data
     if not isinstance(sample, dict):
@@ -2392,39 +2405,49 @@ def _is_opencode_json_payload(data: Any) -> bool:
     msgs = sample.get("messages")
     if not isinstance(info, dict) or not isinstance(msgs, list):
         return False
-    if not safe_id(info.get("id")):
-        return False
+    has_sid = bool(safe_id(info.get("id") or info.get("sessionID")))
     if not msgs:
-        return True
+        return has_sid
     first = msgs[0]
-    return isinstance(first, dict) and ("parts" in first or isinstance(first.get("info"), dict))
+    if not isinstance(first, dict):
+        return False
+    if isinstance(first.get("parts"), list) and isinstance(first.get("info"), dict):
+        return True
+    return has_sid and ("parts" in first or isinstance(first.get("info"), dict))
+
+
+def _is_acp_item(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if "sessionUpdate" in item or item.get("method") == "session/update":
+        return True
+    nested_upd = item.get("update")
+    if isinstance(nested_upd, dict) and (
+        "sessionUpdate" in nested_upd
+        or str(nested_upd.get("type") or "").strip() in _ACP_DIRECT_EVENT_TYPES
+    ):
+        return True
+    item_type = str(item.get("type") or "").strip()
+    if item_type in _ACP_DIRECT_EVENT_TYPES:
+        return True
+    return item_type == "tool_call" and any(
+        k in item
+        for k in ("toolCallId", "tool_call_id", "rawInput", "rawOutput", "status", "kind", "title")
+    )
 
 
 def _is_acp_payload(data: Any) -> bool:
     if isinstance(data, dict):
         if str(data.get("protocol") or "").strip().lower() == "acp":
             return True
-        if data.get("method") == "session/update" and isinstance(data.get("params"), dict):
-            return True
-        if "sessionUpdate" in data:
+        if _is_acp_item(data):
             return True
         items = data.get("updates") if isinstance(data.get("updates"), list) else data.get("events")
         if isinstance(items, list) and items:
-            first = items[0]
-            if isinstance(first, dict) and (
-                "sessionUpdate" in first
-                or first.get("method") == "session/update"
-                or (isinstance(first.get("update"), dict) and "sessionUpdate" in first["update"])
-            ):
-                return True
+            return any(_is_acp_item(x) for x in items[:10])
         return False
     if isinstance(data, list) and data:
-        first = data[0]
-        return isinstance(first, dict) and (
-            "sessionUpdate" in first
-            or first.get("method") == "session/update"
-            or (isinstance(first.get("update"), dict) and "sessionUpdate" in first["update"])
-        )
+        return any(_is_acp_item(x) for x in data[:10])
     return False
 
 
@@ -2644,18 +2667,48 @@ def parse_opencode_json_export(data: Any, *, project: str | None = None) -> list
         if not isinstance(sess, dict):
             continue
         info = sess.get("info") if isinstance(sess.get("info"), dict) else {}
-        sid = safe_id(info.get("id") or sess.get("session_id") or sess.get("id"))
+        raw_messages = sess.get("messages") if isinstance(sess.get("messages"), list) else []
+        sid = safe_id(
+            info.get("id")
+            or info.get("sessionID")
+            or sess.get("session_id")
+            or sess.get("id")
+        )
+        if not sid:
+            for m in raw_messages:
+                if not isinstance(m, dict):
+                    continue
+                mi = m.get("info") if isinstance(m.get("info"), dict) else m
+                sid = safe_id(mi.get("sessionID") or mi.get("session_id"))
+                if sid:
+                    break
+        if not sid and raw_messages:
+            digest = hashlib.sha256(
+                json.dumps(sess, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+            ).hexdigest()[:12]
+            sid = f"opencode-{digest}"
         if not sid:
             continue
-        cwd_raw = info.get("directory") or sess.get("cwd")
-        cwd = cwd_raw if isinstance(cwd_raw, str) and cwd_raw.strip() else None
+        info_path = info.get("path") if isinstance(info.get("path"), dict) else {}
+        cwd_raw = info.get("directory") or info_path.get("cwd") or info_path.get("root") or sess.get("cwd")
+        cwd = cwd_raw.strip() if isinstance(cwd_raw, str) and cwd_raw.strip() else None
+        if not cwd:
+            for m in raw_messages:
+                if not isinstance(m, dict):
+                    continue
+                mi = m.get("info") if isinstance(m.get("info"), dict) else m
+                mp = mi.get("path") if isinstance(mi.get("path"), dict) else {}
+                cand_cwd = mp.get("cwd") or mp.get("root") or mi.get("cwd")
+                if isinstance(cand_cwd, str) and cand_cwd.strip():
+                    cwd = cand_cwd.strip()
+                    break
         parent_session = safe_id(info.get("parentID") or info.get("parent_id"))
         is_subagent = bool(parent_session)
         info_time = info.get("time") if isinstance(info.get("time"), dict) else {}
         last_ts_ms = parse_timestamp_ms(info_time.get("created") or info.get("created_at"))
         turn_idx = 0
 
-        for m_idx, msg in enumerate(sess.get("messages") or []):
+        for m_idx, msg in enumerate(raw_messages):
             if not isinstance(msg, dict):
                 continue
             m_info = msg.get("info") if isinstance(msg.get("info"), dict) else msg
@@ -2667,11 +2720,26 @@ def parse_opencode_json_export(data: Any, *, project: str | None = None) -> list
             mid = safe_id(m_info.get("id")) or f"msg-{m_idx}"
             m_time = m_info.get("time") if isinstance(m_info.get("time"), dict) else {}
             rec_ts = parse_timestamp_ms(
-                m_time.get("created") if m_time.get("created") is not None else m_info.get("timestamp")
+                m_time.get("created")
+                if m_time.get("created") is not None
+                else (
+                    m_time.get("completed")
+                    if m_time.get("completed") is not None
+                    else m_info.get("timestamp")
+                )
             )
             if rec_ts is not None:
                 last_ts_ms = rec_ts
             msg_ts = rec_ts if rec_ts is not None else last_ts_ms
+            m_path = m_info.get("path") if isinstance(m_info.get("path"), dict) else {}
+            m_cwd_raw = m_path.get("cwd") or m_path.get("root") or m_info.get("cwd")
+            msg_cwd = (
+                m_cwd_raw.strip()
+                if isinstance(m_cwd_raw, str) and m_cwd_raw.strip()
+                else cwd
+            )
+            if msg_cwd and not cwd:
+                cwd = msg_cwd
             model_id = str(m_info.get("modelID") or m_info.get("model") or "").strip() or None
             parent_mid = safe_id(m_info.get("parentID") or m_info.get("parent_id"))
 
@@ -2786,7 +2854,7 @@ def parse_opencode_json_export(data: Any, *, project: str | None = None) -> list
                     text=final_text,
                     timestamp_ms=msg_ts,
                     project=project,
-                    cwd=cwd,
+                    cwd=msg_cwd,
                     origin="subagent" if is_subagent else "user",
                     parent_message_id=parent_mid,
                     parent_session_id=parent_session,
@@ -2818,7 +2886,7 @@ def parse_opencode_json_export(data: Any, *, project: str | None = None) -> list
                     text=rsum,
                     timestamp_ms=msg_ts,
                     project=project,
-                    cwd=cwd,
+                    cwd=msg_cwd,
                     origin="subagent" if is_subagent else "tool",
                     parent_message_id=emitted_mid or parent_mid,
                     parent_session_id=parent_session,
@@ -2856,8 +2924,10 @@ def _extract_acp_content_text(content: Any) -> str:
             path = str(content.get("path") or "").strip()
             new_text = str(content.get("newText") or content.get("new_text") or "").strip()
             return f"diff {path}: {new_text}" if path else new_text
-        if ctype == "content" and "content" in content:
-            return _extract_acp_content_text(content.get("content"))
+        if "content" in content and isinstance(content.get("content"), (dict, list, str)):
+            nested = _extract_acp_content_text(content.get("content"))
+            if nested or not isinstance(content.get("text"), str):
+                return nested
         if isinstance(content.get("text"), str):
             return content["text"]
         return _flatten_tool_value_text(content)
@@ -2895,6 +2965,15 @@ def parse_acp_transcript(data: Any, *, project: str | None = None) -> list[RawEv
             raw_items = [data]
     elif isinstance(data, list):
         raw_items = data
+        for it in raw_items:
+            if not isinstance(it, dict):
+                continue
+            cand_cwd = it.get("cwd") or (
+                it["update"].get("cwd") if isinstance(it.get("update"), dict) else None
+            )
+            if isinstance(cand_cwd, str) and cand_cwd.strip():
+                cwd = cand_cwd.strip()
+                break
     else:
         return []
 
@@ -2962,6 +3041,9 @@ def parse_acp_transcript(data: Any, *, project: str | None = None) -> list[RawEv
 
         if sid and not default_sid:
             default_sid = sid
+        item_cwd_raw = item.get("cwd") or upd.get("cwd")
+        if isinstance(item_cwd_raw, str) and item_cwd_raw.strip():
+            cwd = item_cwd_raw.strip()
         if rec_ts is not None:
             last_ts_ms = rec_ts
         ev_ts = rec_ts if rec_ts is not None else last_ts_ms
@@ -3056,22 +3138,28 @@ def parse_acp_transcript(data: Any, *, project: str | None = None) -> list[RawEv
                 turn_idx += 1
 
             status = str(upd.get("status") or "").strip().lower()
-            if status in ("completed", "failed", "error") and (
-                "rawOutput" in upd or "raw_output" in upd or upd.get("content") is not None
+            is_err = status in ("failed", "error") or bool(upd.get("is_error"))
+            has_output = (
+                upd.get("rawOutput") is not None
+                or upd.get("raw_output") is not None
+                or upd.get("content") is not None
+            )
+            if (status in ("completed", "failed", "error") and (has_output or is_err)) or (
+                is_err and not status
             ):
                 raw_out = (
                     upd.get("rawOutput")
-                    if "rawOutput" in upd
+                    if upd.get("rawOutput") is not None
                     else (
                         upd.get("raw_output")
-                        if "raw_output" in upd
+                        if upd.get("raw_output") is not None
                         else _extract_acp_content_text(upd.get("content"))
                     )
                 )
                 res_summary, res_filtered = _format_tool_result_summary(
                     raw_out,
                     tool_name=title,
-                    is_error=status in ("failed", "error") or bool(upd.get("is_error")),
+                    is_error=is_err,
                 )
                 if res_summary:
                     res_mid = f"acp-out-{call_id}" if call_id else f"acp-out-{idx}"

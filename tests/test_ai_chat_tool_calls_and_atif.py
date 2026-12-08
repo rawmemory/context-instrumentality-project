@@ -957,3 +957,158 @@ def test_parse_export_file_auto_and_classic_generic_transcript(tmp_path: Path) -
         gen_events = parse_export_file(classic_path, src)
         assert len(gen_events) == 2
         assert gen_events[0].provenance.connector == "chat-history/custom-agent"
+
+
+def test_rec195_opencode_json_per_message_cwd_reasoning_steps_and_missing_info_id(
+    tmp_path: Path,
+) -> None:
+    """REC-195: OpenCode JSON honors per-message `info.path.cwd`, skips reasoning/step parts, and works without `info.id`."""
+    opencode_doc = {
+        "info": {"title": "Build check"},
+        "messages": [
+            {
+                "info": {
+                    "role": "user",
+                    "time": {"created": 1733510000000},
+                },
+                "parts": [
+                    {"type": "text", "text": "Run tests in beta service"},
+                ],
+            },
+            {
+                "info": {
+                    "role": "assistant",
+                    "time": {"created": 1733510001000},
+                    "path": {"cwd": "/workspace/beta-svc"},
+                },
+                "parts": [
+                    {"type": "step-start"},
+                    {"type": "reasoning", "text": "internal hidden reasoning chain"},
+                    {"type": "text", "text": "Running pytest now."},
+                    {
+                        "type": "tool",
+                        "callID": "call_oc_1",
+                        "tool": "bash",
+                        "state": {
+                            "status": "completed",
+                            "input": {"command": "pytest -q"},
+                            "output": "10 passed",
+                            "metadata": {"exit": 0},
+                        },
+                    },
+                    {"type": "step-finish"},
+                ],
+            },
+            {
+                "info": {
+                    "role": "assistant",
+                    "time": {"created": 1733510005000},
+                    "path": {"cwd": "/workspace/gamma-svc"},
+                },
+                "parts": [
+                    {"type": "text", "text": "Switched to gamma service."},
+                ],
+            },
+        ],
+    }
+
+    oc_path = tmp_path / "opencode-rec195.json"
+    oc_path.write_text(json.dumps(opencode_doc, ensure_ascii=False), encoding="utf-8")
+
+    for src in ("opencode", "generic", "auto"):
+        events = parse_export_file(oc_path, src)
+        assert len(events) == 4
+        assert [e.content["role"] for e in events] == ["user", "assistant", "tool", "assistant"]
+        # User turn inherited first available message cwd when top-level info.directory is absent
+        assert events[0].context["cwd"] == "/workspace/beta-svc"
+        assert events[0].project == "beta-svc"
+        assert events[0].context["session_id"].startswith("opencode-")
+        assert events[1].context["cwd"] == "/workspace/beta-svc"
+        assert "internal hidden reasoning" not in events[1].content["text"]
+        assert "Running pytest now." in events[1].content["text"]
+        assert "[tool_call: bash] command=pytest -q" in events[1].content["text"]
+        assert "[tool_result: bash (exit=0)]" in events[2].content["text"]
+        assert "10 passed" in events[2].content["text"]
+        # Third message tracks its own updated path.cwd
+        assert events[3].context["cwd"] == "/workspace/gamma-svc"
+        assert events[3].project == "gamma-svc"
+
+
+def test_rec195_acp_flat_jsonl_auto_detect_and_failed_empty_content(tmp_path: Path) -> None:
+    """REC-195: Top-level ACP JSONL auto-detects, skips agent_thought, and emits error for failed empty content."""
+    acp_path = tmp_path / "flat-session.acp.jsonl"
+    _write_jsonl(
+        acp_path,
+        [
+            {
+                "type": "user_message",
+                "cwd": "/workspace/acp-demo",
+                "content": [{"content": {"text": "Run lint and tests"}}],
+            },
+            {
+                "type": "agent_thought",
+                "content": [{"content": {"text": "secret internal chain of thought"}}],
+            },
+            {
+                "type": "tool_call",
+                "kind": "execute",
+                "title": "pytest",
+                "status": "completed",
+                "content": [{"content": {"text": "4 passed"}}],
+            },
+            {
+                "type": "tool_call",
+                "kind": "execute",
+                "title": "ruff check",
+                "status": "failed",
+                "content": [],
+            },
+            {
+                "type": "tool_call",
+                "kind": "execute",
+                "title": "mypy",
+                "status": "failed",
+            },
+            {
+                "type": "tool_call",
+                "kind": "edit",
+                "title": "patch file",
+                "status": "completed",
+                "content": [{"content": {"type": "diff", "path": "src/a.py", "newText": "x = 1"}}],
+            },
+            {
+                "type": "agent_message",
+                "content": [{"content": {"text": "Tests passed, lint failed."}}],
+            },
+        ],
+    )
+
+    for src in ("acp", "generic", "auto"):
+        events = parse_export_file(acp_path, src)
+        roles = [e.content["role"] for e in events]
+        assert roles == [
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "tool",
+            "assistant",
+            "tool",
+            "assistant",
+            "tool",
+            "assistant",
+        ]
+        all_text = "\n".join(e.content["text"] for e in events)
+        assert "secret internal chain of thought" not in all_text
+        assert events[0].content["text"] == "Run lint and tests"
+        assert events[0].project == "acp-demo"
+        assert "[tool_call: pytest]" in events[1].content["text"]
+        assert "[tool_result: pytest]" in events[2].content["text"]
+        assert "4 passed" in events[2].content["text"]
+        assert "[tool_call: ruff check]" in events[3].content["text"]
+        assert events[4].content["text"] == "[tool_result: ruff check (error)]"
+        assert "[tool_call: mypy]" in events[5].content["text"]
+        assert events[6].content["text"] == "[tool_result: mypy (error)]"
+        assert "[tool_result: patch file]" in events[8].content["text"]
+        assert "diff src/a.py: x = 1" in events[8].content["text"]
+        assert events[9].content["text"] == "Tests passed, lint failed."

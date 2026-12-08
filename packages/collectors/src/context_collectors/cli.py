@@ -363,12 +363,26 @@ def main(argv: list[str] | None = None) -> int:
 
     imp_p = sub.add_parser(
         "import-chat",
-        help="Import exported AI chat files (ChatGPT, Claude Web, Gemini, Codex, Claude, DeepSeek, Antigravity)",
+        help="Import exported AI chat files (ChatGPT, Claude Web, Gemini, Codex, Claude, DeepSeek, Antigravity, ATIF, OpenCode, ACP, auto)",
     )
     imp_p.add_argument(
         "--source",
         required=True,
-        choices=("chatgpt", "claude-web", "gemini", "codex", "claude", "deepseek", "antigravity", "transcript"),
+        choices=(
+            "chatgpt",
+            "claude-web",
+            "gemini",
+            "codex",
+            "claude",
+            "deepseek",
+            "antigravity",
+            "atif",
+            "opencode",
+            "acp",
+            "transcript",
+            "generic",
+            "auto",
+        ),
     )
     imp_p.add_argument("--project", help="Explicit canonical project slug override")
     imp_p.add_argument("files", nargs="+", type=Path)
