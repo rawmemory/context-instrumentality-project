@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -667,6 +668,16 @@ class KnowledgeVaultManager:
         self._kstore = kstore
         self._hub_store = hub_store
         self.runs_path = self.root / VAULT_TRIGGER_RUNS_FILENAME
+        self._run_lock = threading.Lock()
+        self._active_run: dict[str, Any] | None = None
+
+    def get_active_run(self) -> dict[str, Any] | None:
+        with self._run_lock:
+            if not self._active_run:
+                return None
+            out = dict(self._active_run)
+            out["elapsed_seconds"] = max(0, int((now_ms() - int(out.get("started_at") or now_ms())) / 1000))
+            return out
 
     @property
     def kstore(self) -> KnowledgeCardStore:
@@ -892,6 +903,7 @@ class KnowledgeVaultManager:
                 "pending_vault_files": [],
                 "raw_candidates": raw_candidates,
                 "lint": None,
+                "active_run": self.get_active_run(),
                 "trigger_runs": runs,
             }
 
@@ -1019,6 +1031,7 @@ class KnowledgeVaultManager:
             "pending_vault_files": pending_files,
             "raw_candidates": raw_candidates,
             "lint": lint,
+            "active_run": self.get_active_run(),
             "trigger_runs": runs,
         }
 
@@ -1331,6 +1344,18 @@ class KnowledgeVaultManager:
         before_snap = _snapshot_vault_files(vault_root)
         before_raw = {k: v for k, v in before_snap.items() if k.startswith("raw/")}
 
+        with self._run_lock:
+            if self._active_run is not None:
+                return {"ok": False, "busy": True, "error": "trigger_already_running", "active_run": dict(self._active_run)}
+            self._active_run = {
+                "action": action,
+                "trigger_source": trigger_source,
+                "runner": str(candidates_cli[0].get("kind") or rm),
+                "started_at": now_ms(),
+                "target_paths": list(safe_targets),
+                "phase": "running",
+            }
+
         chosen_kind = ""
         parsed_summary = ""
         parsed_issues: list[str] = []
@@ -1338,38 +1363,45 @@ class KnowledgeVaultManager:
         dt_ms = 0
         succeeded = False
 
-        for cand in candidates_cli:
-            kind = str(cand["kind"])
-            argv, stdin_txt = _build_vault_cli_invocation(
-                kind,
-                executable=str(cand["executable"]),
-                prompt_text=prompt,
-                read_only=read_only,
-                timeout_seconds=timeout_seconds,
-            )
-            t0 = time.monotonic()
-            rc, stdout, _stderr, timed_out = _run_subprocess_with_pgkill(
-                argv,
-                stdin_text=stdin_txt,
-                cwd=vault_root,
-                env=_cli_subprocess_env(),
-                timeout_seconds=timeout_seconds,
-            )
-            dt_ms = int((time.monotonic() - t0) * 1000)
-            if rc != 0 or timed_out:
-                continue
-            chosen_kind = kind
-            unwrapped = _unwrap_cli_response_text(kind, stdout)
-            raw_out = unwrapped[:2000]
-            obj = _extract_json_block(unwrapped)
-            if isinstance(obj, dict):
-                parsed_summary = _clean_plain(str(obj.get("summary") or ""), 240)
-                if isinstance(obj.get("issues"), list):
-                    parsed_issues = [_clean_plain(str(x), 180) for x in obj["issues"][:10] if str(x).strip()]
-            if not parsed_summary:
-                parsed_summary = _clean_plain(unwrapped, 220) or f"已完成 {action}"
-            succeeded = True
-            break
+        try:
+            for cand in candidates_cli:
+                kind = str(cand["kind"])
+                with self._run_lock:
+                    if self._active_run is not None:
+                        self._active_run["runner"] = kind
+                argv, stdin_txt = _build_vault_cli_invocation(
+                    kind,
+                    executable=str(cand["executable"]),
+                    prompt_text=prompt,
+                    read_only=read_only,
+                    timeout_seconds=timeout_seconds,
+                )
+                t0 = time.monotonic()
+                rc, stdout, _stderr, timed_out = _run_subprocess_with_pgkill(
+                    argv,
+                    stdin_text=stdin_txt,
+                    cwd=vault_root,
+                    env=_cli_subprocess_env(),
+                    timeout_seconds=timeout_seconds,
+                )
+                dt_ms = int((time.monotonic() - t0) * 1000)
+                if rc != 0 or timed_out:
+                    continue
+                chosen_kind = kind
+                unwrapped = _unwrap_cli_response_text(kind, stdout)
+                raw_out = unwrapped[:2000]
+                obj = _extract_json_block(unwrapped)
+                if isinstance(obj, dict):
+                    parsed_summary = _clean_plain(str(obj.get("summary") or ""), 240)
+                    if isinstance(obj.get("issues"), list):
+                        parsed_issues = [_clean_plain(str(x), 180) for x in obj["issues"][:10] if str(x).strip()]
+                if not parsed_summary:
+                    parsed_summary = _clean_plain(unwrapped, 220) or f"已完成 {action}"
+                succeeded = True
+                break
+        finally:
+            with self._run_lock:
+                self._active_run = None
 
         after_snap = _snapshot_vault_files(vault_root)
         files_added = sorted(k for k in after_snap if k not in before_snap)

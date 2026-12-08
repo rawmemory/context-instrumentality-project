@@ -37,8 +37,10 @@ const KN_STATE = {
   vaultViewMode: "graph",     // graph | list
   vaultCategory: "all",       // all | concept | map | connection | logs (used in list view)
   vaultQuery: "",
-  vaultStagingTab: "vault",   // vault | raw
   vaultSelectedTargets: {},
+  vaultSelectedRawKeys: {},
+  vaultOrganizing: null,      // { action, phase, phaseLabel, startedAt, targetPaths, rawKeys, runner }
+  vaultLastResult: null,      // { ok, message, at }
   vaultSelectedPath: "",      // currently inspected wiki page rel_path
   vaultShowInbox: false,
   vaultExpandedPages: {},
@@ -71,6 +73,88 @@ const _KN_ATLAS = {
 };
 
 let _knSearchTimer = null;
+let _knOrgTickTimer = null;
+let _knOrgPollTimer = null;
+
+function _knFormatElapsedSec(startedAtMs) {
+  const sec = Math.max(0, Math.floor((Date.now() - Number(startedAtMs || Date.now())) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}m ${String(s).padStart(2, "0")}s`;
+}
+
+function _knRawCandidateKey(rc) {
+  if (!rc) return "";
+  return String(rc.source_key || rc.voice_cluster_id || rc.raw_id || rc.episode_id || "");
+}
+
+function _knGetActiveOrganizing(ov) {
+  if (KN_STATE.vaultOrganizing) {
+    return { ...KN_STATE.vaultOrganizing, isServerOnly: false };
+  }
+  const ar = ov && ov.active_run;
+  if (!ar) return null;
+  const actMap = {
+    ingest: "正在调用本机 Agent 整理归档…",
+    compile: "正在刷新知识库索引…",
+    lint: "正在检查断链与质量…",
+  };
+  return {
+    action: ar.action || "ingest",
+    phase: ar.phase || "running",
+    phaseLabel: actMap[ar.action] || "正在调用本机 Agent 整理归档…",
+    startedAt: Number(ar.started_at || Date.now()),
+    targetPaths: Array.isArray(ar.target_paths) ? ar.target_paths : [],
+    rawKeys: [],
+    runner: String(ar.runner || ""),
+    isServerOnly: true,
+  };
+}
+
+function _knSyncOrganizingTimers(activeOrg) {
+  if (!activeOrg || STATE.tab !== "knowledge") {
+    if (_knOrgTickTimer) {
+      clearInterval(_knOrgTickTimer);
+      _knOrgTickTimer = null;
+    }
+    if (_knOrgPollTimer) {
+      clearInterval(_knOrgPollTimer);
+      _knOrgPollTimer = null;
+    }
+    return;
+  }
+  if (!_knOrgTickTimer) {
+    _knOrgTickTimer = setInterval(() => {
+      const cur = _knGetActiveOrganizing(KN_STATE.vaultOverview);
+      if (!cur || STATE.tab !== "knowledge") {
+        clearInterval(_knOrgTickTimer);
+        _knOrgTickTimer = null;
+        return;
+      }
+      const elapsed = _knFormatElapsedSec(cur.startedAt);
+      const btnText = document.getElementById("knOrgBtnText");
+      if (btnText) btnText.textContent = `整理中 · ${elapsed}`;
+      const popElapsed = document.getElementById("knOrgPopElapsed");
+      if (popElapsed) popElapsed.textContent = `已用 ${elapsed}`;
+    }, 1000);
+  }
+  if (activeOrg.isServerOnly) {
+    if (!_knOrgPollTimer) {
+      _knOrgPollTimer = setInterval(() => {
+        if (STATE.tab !== "knowledge") {
+          clearInterval(_knOrgPollTimer);
+          _knOrgPollTimer = null;
+          return;
+        }
+        loadKnowledgeVaultOverview();
+      }, 2500);
+    }
+  } else if (_knOrgPollTimer) {
+    clearInterval(_knOrgPollTimer);
+    _knOrgPollTimer = null;
+  }
+}
 
 function _knOpenPillar(pillar) {
   if (pillar === "knowledge") {
@@ -224,7 +308,7 @@ async function bindOrInitVault(pathStr, isInit) {
 }
 
 async function stageRawCandidateToVault(opts) {
-  if (KN_STATE.busyAction) return;
+  if (KN_STATE.busyAction || KN_STATE.vaultOrganizing) return;
   const options = opts || {};
   const payload = { trigger_ingest: Boolean(options.triggerIngest) };
   if (options.voiceClusterId) payload.voice_cluster_id = options.voiceClusterId;
@@ -233,7 +317,18 @@ async function stageRawCandidateToVault(opts) {
   else return;
   if (options.allowLocalOnly) payload.allow_local_only = true;
 
+  const rk = String(options.sourceKey || options.voiceClusterId || options.rawId || options.episodeId || "");
+  KN_STATE.vaultLastResult = null;
   KN_STATE.busyAction = options.triggerIngest ? "trigger-ingest" : "vault-stage";
+  KN_STATE.vaultOrganizing = {
+    action: options.triggerIngest ? "ingest" : "stage",
+    phase: "staging",
+    phaseLabel: options.triggerIngest ? "正在写入素材并调用 Agent 整理…" : "正在写入素材到 raw/rawmemory/…",
+    startedAt: Date.now(),
+    targetPaths: [],
+    rawKeys: rk ? [rk] : [],
+    runner: "",
+  };
   renderKnowledge();
   showToast(options.triggerIngest ? "正在投递素材并触发本机 Agent 收录编译…" : "正在将高信号 Context 投递到 Vault raw/rawmemory/…");
   try {
@@ -247,27 +342,169 @@ async function stageRawCandidateToVault(opts) {
     if (options.triggerIngest && data.trigger) {
       const tr = data.trigger;
       const changed = (tr.files_added || []).length + (tr.files_modified || []).length;
-      showToast(tr.ok ? `收录编译完成（${tr.runner || "Agent"}，改动 ${fmtNum(changed)} 个文件）` : (tr.summary || "Agent 执行未完成"));
+      const msg = tr.ok ? `收录编译完成（${tr.runner || "Agent"}，改动 ${fmtNum(changed)} 个文件）` : (tr.summary || "Agent 执行未完成");
+      KN_STATE.vaultLastResult = { ok: Boolean(tr.ok), message: msg, at: Date.now() };
+      showToast(msg);
     } else {
-      showToast(`已投递至 ${data.staged && data.staged.rel_path ? data.staged.rel_path : "raw/rawmemory/"}`);
+      const dest = data.staged && data.staged.rel_path ? data.staged.rel_path : "raw/rawmemory/";
+      const msg = `已存入 ${dest}，可勾选后统一整理`;
+      KN_STATE.vaultLastResult = { ok: true, message: msg, at: Date.now() };
+      showToast(msg);
     }
+    if (rk && KN_STATE.vaultSelectedRawKeys[rk]) delete KN_STATE.vaultSelectedRawKeys[rk];
+    KN_STATE.busyAction = "";
+    KN_STATE.vaultOrganizing = null;
     await loadKnowledgeVaultOverview();
   } catch (err) {
-    showToast("投递失败：" + String((err && err.message) || err));
+    const msg = "投递失败：" + String((err && err.message) || err);
+    KN_STATE.vaultLastResult = { ok: false, message: msg, at: Date.now() };
+    showToast(msg);
   } finally {
     KN_STATE.busyAction = "";
+    KN_STATE.vaultOrganizing = null;
+    renderKnowledge();
+  }
+}
+
+async function organizeSelectedInboxItems() {
+  const ov = KN_STATE.vaultOverview || {};
+  if (KN_STATE.busyAction || _knGetActiveOrganizing(ov)) return;
+
+  const pendingFiles = Array.isArray(ov.pending_vault_files) ? ov.pending_vault_files : [];
+  const rawCands = Array.isArray(ov.raw_candidates) ? ov.raw_candidates : [];
+  const selectedVault = pendingFiles
+    .map((pf) => pf.rel_path)
+    .filter((rp) => rp && KN_STATE.vaultSelectedTargets[rp]);
+  const selectedRaw = rawCands.filter((rc) => {
+    const k = _knRawCandidateKey(rc);
+    return k && KN_STATE.vaultSelectedRawKeys[k];
+  });
+
+  if (!pendingFiles.length && !rawCands.length) return;
+
+  // When nothing is explicitly checked: organize pending Vault items first, or top 3 Raw items if Vault inbox is empty
+  let rawToStage = selectedRaw;
+  let vaultTargets = selectedVault;
+  if (!selectedVault.length && !selectedRaw.length && !pendingFiles.length && rawCands.length) {
+    rawToStage = rawCands.slice(0, 3);
+  }
+
+  const rawKeys = rawToStage.map((rc) => _knRawCandidateKey(rc)).filter(Boolean);
+  KN_STATE.vaultLastResult = null;
+  KN_STATE.busyAction = "trigger-ingest";
+  KN_STATE.vaultOrganizing = {
+    action: "ingest",
+    phase: rawToStage.length ? "staging" : "running",
+    phaseLabel: rawToStage.length
+      ? `正在写入 ${fmtNum(rawToStage.length)} 条素材到 raw/…`
+      : "正在调用本机 Agent 整理归档…",
+    startedAt: Date.now(),
+    targetPaths: [...vaultTargets],
+    rawKeys,
+    runner: "",
+  };
+  renderKnowledge();
+  showToast(rawToStage.length ? "正在写入素材并调用本机 Agent 整理归档…" : "正在调用本机 Agent 整理归档…");
+
+  try {
+    const combinedTargets = [...vaultTargets];
+    for (let i = 0; i < rawToStage.length; i += 1) {
+      const rc = rawToStage[i];
+      if (KN_STATE.vaultOrganizing) {
+        KN_STATE.vaultOrganizing.phaseLabel = `正在写入第 ${fmtNum(i + 1)}/${fmtNum(rawToStage.length)} 条素材到 raw/…`;
+        renderKnowledge();
+      }
+      const payload = { trigger_ingest: false };
+      if (rc.voice_cluster_id) payload.voice_cluster_id = rc.voice_cluster_id;
+      else if (rc.raw_id) payload.raw_id = rc.raw_id;
+      else if (rc.episode_id) payload.episode_id = rc.episode_id;
+      else continue;
+      if (rc.allow_local_only_override) payload.allow_local_only = true;
+
+      const sRes = await fetch("/api/v1/knowledge/vault/stage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const sData = await sRes.json();
+      if (!sRes.ok) throw new Error(sData.detail || `写入「${rc.title || "素材"}」失败`);
+      if (sData.staged && sData.staged.rel_path) {
+        combinedTargets.push(sData.staged.rel_path);
+      }
+    }
+
+    if (KN_STATE.vaultOrganizing) {
+      KN_STATE.vaultOrganizing.phase = "running";
+      KN_STATE.vaultOrganizing.phaseLabel = "正在调用本机 Agent 整理归档…";
+      KN_STATE.vaultOrganizing.targetPaths = [...combinedTargets];
+      renderKnowledge();
+    }
+
+    const res = await fetch("/api/v1/knowledge/vault/trigger", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "ingest",
+        target_paths: combinedTargets.length ? combinedTargets : null,
+        trigger_source: "manual",
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "触发整理失败");
+    if (data.busy) {
+      const msg = "已有整理任务正在进行中";
+      KN_STATE.vaultLastResult = { ok: false, message: msg, at: Date.now() };
+      showToast(msg);
+    } else if (data.skipped) {
+      const msg = data.reason === "daily_budget_reached" ? "今日 Agent 触发配额已用完" : "已跳过本次整理";
+      KN_STATE.vaultLastResult = { ok: false, message: msg, at: Date.now() };
+      showToast(msg);
+    } else if (data.ok) {
+      const added = (data.files_added || []).length;
+      const mod = (data.files_modified || []).length;
+      KN_STATE.vaultSelectedTargets = {};
+      KN_STATE.vaultSelectedRawKeys = {};
+      const msg = `整理完成（${data.runner || "Agent"}，+${fmtNum(added)} / ~${fmtNum(mod)} 文件）`;
+      KN_STATE.vaultLastResult = { ok: true, message: msg, at: Date.now() };
+      showToast(msg);
+    } else {
+      const msg = data.summary || data.error || "本机 CLI 执行未成功";
+      KN_STATE.vaultLastResult = { ok: false, message: msg, at: Date.now() };
+      showToast(msg);
+    }
+    KN_STATE.busyAction = "";
+    KN_STATE.vaultOrganizing = null;
+    await loadKnowledgeVaultOverview();
+  } catch (err) {
+    const msg = "整理失败：" + String((err && err.message) || err);
+    KN_STATE.vaultLastResult = { ok: false, message: msg, at: Date.now() };
+    showToast(msg);
+  } finally {
+    KN_STATE.busyAction = "";
+    KN_STATE.vaultOrganizing = null;
     renderKnowledge();
   }
 }
 
 async function runVaultAgentTrigger(action, explicitTargets) {
-  if (KN_STATE.busyAction) return;
+  if (KN_STATE.busyAction || _knGetActiveOrganizing(KN_STATE.vaultOverview)) return;
   const selected = Array.isArray(explicitTargets)
     ? explicitTargets
     : Object.keys(KN_STATE.vaultSelectedTargets || {}).filter((k) => KN_STATE.vaultSelectedTargets[k]);
-  KN_STATE.busyAction = `trigger-${action}`;
-  renderKnowledge();
   const labelMap = { ingest: "收录编译 (kb-ingest)", compile: "增量编译 (kb-compile)", lint: "只读质量巡检 (kb-lint)" };
+  const phaseMap = { ingest: "正在调用本机 Agent 整理归档…", compile: "正在刷新知识库索引…", lint: "正在检查断链与质量…" };
+  KN_STATE.vaultLastResult = null;
+  KN_STATE.busyAction = `trigger-${action}`;
+  KN_STATE.vaultOrganizing = {
+    action,
+    phase: "running",
+    phaseLabel: phaseMap[action] || "正在调用本机 Agent 执行…",
+    startedAt: Date.now(),
+    targetPaths: action === "ingest" ? selected : [],
+    rawKeys: [],
+    runner: "",
+  };
+  renderKnowledge();
   showToast(`正在调用本机 Agent 执行 ${labelMap[action] || action}…`);
   try {
     const res = await fetch("/api/v1/knowledge/vault/trigger", {
@@ -281,25 +518,38 @@ async function runVaultAgentTrigger(action, explicitTargets) {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "触发失败");
-    if (data.skipped) {
-      showToast(data.reason === "daily_budget_reached" ? "今日 Agent 触发配额已用完" : "已跳过触发");
+    if (data.busy) {
+      const msg = "已有整理任务正在进行中";
+      KN_STATE.vaultLastResult = { ok: false, message: msg, at: Date.now() };
+      showToast(msg);
+    } else if (data.skipped) {
+      const msg = data.reason === "daily_budget_reached" ? "今日 Agent 触发配额已用完" : "已跳过触发";
+      KN_STATE.vaultLastResult = { ok: false, message: msg, at: Date.now() };
+      showToast(msg);
     } else if (data.ok) {
       const added = (data.files_added || []).length;
       const mod = (data.files_modified || []).length;
-      KN_STATE.vaultSelectedTargets = {};
-      showToast(
-        action === "lint"
-          ? `质量巡检完成：${data.summary || "未发现严重问题"}`
-          : `${labelMap[action]} 完成（+${fmtNum(added)} / ~${fmtNum(mod)} 文件）`,
-      );
+      if (action === "ingest") KN_STATE.vaultSelectedTargets = {};
+      const msg = action === "lint"
+        ? `质量巡检完成：${data.summary || "未发现严重问题"}`
+        : `${labelMap[action]} 完成（+${fmtNum(added)} / ~${fmtNum(mod)} 文件）`;
+      KN_STATE.vaultLastResult = { ok: true, message: msg, at: Date.now() };
+      showToast(msg);
     } else {
-      showToast(data.summary || data.error || "本机 CLI 执行未成功");
+      const msg = data.summary || data.error || "本机 CLI 执行未成功";
+      KN_STATE.vaultLastResult = { ok: false, message: msg, at: Date.now() };
+      showToast(msg);
     }
+    KN_STATE.busyAction = "";
+    KN_STATE.vaultOrganizing = null;
     await loadKnowledgeVaultOverview();
   } catch (err) {
-    showToast("触发失败：" + String((err && err.message) || err));
+    const msg = "触发失败：" + String((err && err.message) || err);
+    KN_STATE.vaultLastResult = { ok: false, message: msg, at: Date.now() };
+    showToast(msg);
   } finally {
     KN_STATE.busyAction = "";
+    KN_STATE.vaultOrganizing = null;
     renderKnowledge();
   }
 }
@@ -1385,6 +1635,8 @@ function _knAtlasDrawFrame() {
   ctx.globalAlpha = 1;
 
   // 2. Pure circular editorial precision nodes (Direction 2 geometry x Direction 1 monochrome)
+  const isOrganizing = Boolean(_knGetActiveOrganizing(KN_STATE.vaultOverview));
+  const orgNow = isOrganizing ? Date.now() * 0.0032 : 0;
   const occupiedNodeBoxes = [];
   for (let i = 0; i < nodes.length; i += 1) {
     const p = pages[i];
@@ -1399,13 +1651,23 @@ function _knAtlasDrawFrame() {
     occupiedNodeBoxes.push({ idx: i, x1: sx - sr - 4, y1: sy - sr - 4, x2: sx + sr + 4, y2: sy + sr + 4 });
     ctx.globalAlpha = n.alpha;
 
-    // Subtle outer hairline orbit on focused node or top theme maps
+    // Subtle outer hairline orbit on focused node, top theme maps, or calm breathing pulse while organizing
     if (isFocus || isMap) {
       ctx.beginPath();
       ctx.arc(sx, sy, sr + (isFocus ? 4.8 : 3.8), 0, Math.PI * 2);
       ctx.strokeStyle = isFocus ? P.accent : P.muted;
       ctx.lineWidth = isFocus ? 1.3 : 0.85;
       ctx.globalAlpha = n.alpha * (isFocus ? 0.88 : 0.36);
+      ctx.stroke();
+      ctx.globalAlpha = n.alpha;
+    }
+    if (isOrganizing && isHub && !isFocus) {
+      const pulse = 0.5 + 0.5 * Math.sin(orgNow + i * 0.7);
+      ctx.beginPath();
+      ctx.arc(sx, sy, sr + 4.2 + pulse * 3.8, 0, Math.PI * 2);
+      ctx.strokeStyle = P.accent;
+      ctx.lineWidth = 0.95;
+      ctx.globalAlpha = n.alpha * (0.14 + pulse * 0.32);
       ctx.stroke();
       ctx.globalAlpha = n.alpha;
     }
@@ -1658,7 +1920,31 @@ function renderKnowledgeVaultView(el) {
   const pages = Array.isArray(ov.pages) ? ov.pages : [];
   const logs = Array.isArray(ov.logs) ? ov.logs : [];
   const totalPending = Number(ov.pending_vault_total || 0) + rawCands.length;
-  const selectedTargets = Object.keys(KN_STATE.vaultSelectedTargets || {}).filter((k) => KN_STATE.vaultSelectedTargets[k]);
+  const selectedTargets = pendingFiles
+    .map((pf) => pf.rel_path)
+    .filter((rp) => rp && KN_STATE.vaultSelectedTargets[rp]);
+  const selectedRawKeys = rawCands
+    .map((rc) => _knRawCandidateKey(rc))
+    .filter((rk) => rk && KN_STATE.vaultSelectedRawKeys[rk]);
+  const selectedTotal = selectedTargets.length + selectedRawKeys.length;
+  const allVaultSelected = pendingFiles.length > 0 && selectedTargets.length === pendingFiles.length;
+  const allRawSelected = rawCands.length > 0 && selectedRawKeys.length === rawCands.length;
+
+  const activeOrg = _knGetActiveOrganizing(ov);
+  const isOrg = Boolean(activeOrg);
+  const orgElapsedText = isOrg ? _knFormatElapsedSec(activeOrg.startedAt) : "";
+  const activeTargetSet = new Set((activeOrg && Array.isArray(activeOrg.targetPaths) ? activeOrg.targetPaths : []).filter(Boolean));
+  const activeRawSet = new Set((activeOrg && Array.isArray(activeOrg.rawKeys) ? activeOrg.rawKeys : []).filter(Boolean));
+  const isVaultItemOrganizing = (pf, idx) => {
+    if (!isOrg || activeOrg.action === "lint" || activeOrg.action === "compile") return false;
+    if (activeTargetSet.size > 0) return activeTargetSet.has(pf.rel_path);
+    if (activeRawSet.size === 0) return idx < 3;
+    return false;
+  };
+  const isRawItemOrganizing = (rk) => {
+    if (!isOrg || !rk) return false;
+    return activeRawSet.has(rk);
+  };
 
   const trigModeDraft = KN_STATE.vaultTriggerModeDraft || String(vcfg.trigger_mode || "manual");
   const privEnabledDraft = KN_STATE.settingsDraftPrivateEnabled !== null
@@ -1696,21 +1982,49 @@ function renderKnowledgeVaultView(el) {
         <div class="kn-header-r">
           ${ov.configured ? `
             <div class="pop-wrap">
-              <button type="button" class="md-btn ${totalPending > 0 ? "md-btn--filled" : "md-btn--outlined"} md-btn--compact" data-kn-action="vault-toggle-inbox">${totalPending > 0 ? `待整理 ${fmtNum(totalPending)}` : "待整理"}</button>
+              <button
+                type="button"
+                class="md-btn ${isOrg ? "md-btn--outlined kn-btn-organizing" : (totalPending > 0 ? "md-btn--filled" : "md-btn--outlined")} md-btn--compact"
+                data-kn-action="vault-toggle-inbox"
+                aria-busy="${isOrg ? "true" : "false"}"
+              >${isOrg
+                ? `<span class="kn-live-dot" aria-hidden="true"></span><span id="knOrgBtnText" class="tnum">整理中 · ${esc(orgElapsedText)}</span>`
+                : (totalPending > 0 ? `待整理 ${fmtNum(totalPending)}` : "待整理")}</button>
               ${KN_STATE.vaultShowInbox ? `
                 <div class="pop-menu kn-inbox-pop" role="dialog" aria-label="待整理新素材队列">
                   <div class="kn-pop-title">待整理新素材</div>
-                  <div class="md-seg" role="tablist">
-                    <button type="button" class="md-seg-btn ${KN_STATE.vaultStagingTab === "vault" ? "on" : ""}" data-kn-action="vault-staging-tab" data-tab-name="vault">Vault 待收录 (${fmtNum(ov.pending_vault_total || 0)})</button>
-                    <button type="button" class="md-seg-btn ${KN_STATE.vaultStagingTab === "raw" ? "on" : ""}" data-kn-action="vault-staging-tab" data-tab-name="raw">Raw Memory (${fmtNum(rawCands.length)})</button>
-                  </div>
-                  ${KN_STATE.vaultStagingTab === "vault" ? `
-                    <div class="kn-staging-list">
-                      ${pendingFiles.length ? pendingFiles.map((pf) => `
-                        <div class="kn-stage-item">
+                  ${isOrg ? `
+                    <div class="kn-org-banner" role="status" aria-live="polite">
+                      <div class="kn-org-banner-top">
+                        <span class="kn-org-banner-left">
+                          <span class="kn-live-dot" aria-hidden="true"></span>
+                          <span>${esc(activeOrg.phaseLabel || "正在调用本机 Agent 整理归档…")}</span>
+                        </span>
+                        <span id="knOrgPopElapsed" class="kn-org-elapsed tnum">已用 ${esc(orgElapsedText)}</span>
+                      </div>
+                      <div class="kn-live-track" aria-hidden="true"><div class="kn-live-bar"></div></div>
+                    </div>
+                  ` : (KN_STATE.vaultLastResult ? `
+                    <div class="kn-org-result ${KN_STATE.vaultLastResult.ok ? "is-ok" : "is-err"}" role="status">
+                      <span>${esc(KN_STATE.vaultLastResult.message || "")}</span>
+                      <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-dismiss-result" aria-label="关闭提示">✕</button>
+                    </div>
+                  ` : "")}
+                  <div class="kn-staging-list">
+                    <div class="kn-inbox-sec-head" data-kn-inbox-sec="vault">
+                      <span>本地知识库待收录 (${fmtNum(ov.pending_vault_total || pendingFiles.length)})</span>
+                      ${pendingFiles.length ? `
+                        <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-select-all-sec" data-sec="vault" ${isOrg ? "disabled" : ""}>${allVaultSelected ? "取消全选" : "全选"}</button>
+                      ` : ""}
+                    </div>
+                    ${pendingFiles.length ? pendingFiles.map((pf, idx) => {
+                      const itemOrg = isVaultItemOrganizing(pf, idx);
+                      return `
+                        <div class="kn-stage-item ${itemOrg ? "is-organizing" : ""}">
                           <div class="kn-stage-item-top">
-                            <input type="checkbox" data-kn-vault-target="${esc(pf.rel_path)}" ${KN_STATE.vaultSelectedTargets[pf.rel_path] ? "checked" : ""} aria-label="选择 ${esc(pf.title)}" />
+                            <input type="checkbox" data-kn-vault-target="${esc(pf.rel_path)}" ${KN_STATE.vaultSelectedTargets[pf.rel_path] ? "checked" : ""} ${isOrg ? "disabled" : ""} aria-label="选择 ${esc(pf.title)}" />
                             <div class="kn-stage-item-title">${esc(pf.title)}</div>
+                            ${itemOrg ? `<span class="kn-stage-status-pill"><span class="kn-live-dot" aria-hidden="true"></span>整理中…</span>` : ""}
                           </div>
                           <div class="kn-stage-item-sub">${esc(pf.folder)} · ${esc(pf.date)} · ${fmtNum(pf.char_len)} 字</div>
                           <div class="kn-stage-item-acts">
@@ -1718,28 +2032,39 @@ function renderKnowledgeVaultView(el) {
                             <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-open" data-rel-path="${esc(pf.rel_path)}" data-open-mode="auto">打开原文件</button>
                           </div>
                         </div>
-                      `).join("") : `<div class="kn-rail-empty">当前没有待收录的本地剪藏或报告。</div>`}
+                      `;
+                    }).join("") : `<div class="kn-inbox-sec-empty">当前没有待收录的本地剪藏或报告。</div>`}
+
+                    <div class="kn-inbox-sec-head" data-kn-inbox-sec="raw">
+                      <span>Raw Memory 新采集 (${fmtNum(rawCands.length)})</span>
+                      ${rawCands.length ? `
+                        <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-select-all-sec" data-sec="raw" ${isOrg ? "disabled" : ""}>${allRawSelected ? "取消全选" : "全选"}</button>
+                      ` : ""}
                     </div>
-                    <div class="kn-pop-acts">
-                      <button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="vault-trigger" data-trigger-action="ingest" ${KN_STATE.busyAction ? "disabled" : ""}>${KN_STATE.busyAction === "trigger-ingest" ? "整理中…" : (selectedTargets.length ? `整理已选 (${fmtNum(selectedTargets.length)})` : "整理新内容")}</button>
-                    </div>
-                  ` : `
-                    <div class="kn-staging-list">
-                      ${rawCands.length ? rawCands.map((rc) => `
-                        <div class="kn-stage-item">
+                    ${rawCands.length ? rawCands.map((rc) => {
+                      const rk = _knRawCandidateKey(rc);
+                      const itemOrg = isRawItemOrganizing(rk);
+                      return `
+                        <div class="kn-stage-item ${itemOrg ? "is-organizing" : ""}">
                           <div class="kn-stage-item-top">
+                            <input type="checkbox" data-kn-raw-target="${esc(rk)}" ${rk && KN_STATE.vaultSelectedRawKeys[rk] ? "checked" : ""} ${isOrg ? "disabled" : ""} aria-label="选择 ${esc(rc.title)}" />
                             <span class="kn-pill-tag">${esc(rc.source_label)}</span>
                             <div class="kn-stage-item-title">${esc(rc.title)}</div>
+                            ${itemOrg ? `<span class="kn-stage-status-pill"><span class="kn-live-dot" aria-hidden="true"></span>整理中…</span>` : ""}
                           </div>
                           <div class="kn-stage-item-sub">${rc.project ? `${esc(rc.project)} · ` : ""}${fmtNum(rc.event_count)} 条记录</div>
                           <div class="kn-stage-item-acts">
-                            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-stage-raw" data-episode-id="${esc(rc.episode_id || "")}" data-voice-cluster-id="${esc(rc.voice_cluster_id || "")}" data-raw-id="${esc(rc.raw_id || "")}" data-allow-local-only="${rc.allow_local_only_override ? "1" : ""}" data-trigger-ingest="0" ${KN_STATE.busyAction ? "disabled" : ""}>存到 raw/</button>
-                            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-kn-action="vault-stage-raw" data-episode-id="${esc(rc.episode_id || "")}" data-voice-cluster-id="${esc(rc.voice_cluster_id || "")}" data-raw-id="${esc(rc.raw_id || "")}" data-allow-local-only="${rc.allow_local_only_override ? "1" : ""}" data-trigger-ingest="1" ${KN_STATE.busyAction ? "disabled" : ""}>投递并整理</button>
+                            <span></span>
+                            <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-stage-raw" data-source-key="${esc(rk)}" data-episode-id="${esc(rc.episode_id || "")}" data-voice-cluster-id="${esc(rc.voice_cluster_id || "")}" data-raw-id="${esc(rc.raw_id || "")}" data-allow-local-only="${rc.allow_local_only_override ? "1" : ""}" data-trigger-ingest="0" ${isOrg || KN_STATE.busyAction ? "disabled" : ""}>仅存 raw/</button>
                           </div>
                         </div>
-                      `).join("") : `<div class="kn-rail-empty">暂无新的 Raw Memory 高信号采集素材。</div>`}
-                    </div>
-                  `}
+                      `;
+                    }).join("") : `<div class="kn-inbox-sec-empty">暂无新的 Raw Memory 高信号采集素材。</div>`}
+                  </div>
+                  <div class="kn-inbox-foot">
+                    <span class="tnum">${selectedTotal > 0 ? `已选 ${fmtNum(selectedTotal)} 项` : `共 ${fmtNum(totalPending)} 项待整理`}</span>
+                    <button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="vault-organize-inbox" ${isOrg || KN_STATE.busyAction || totalPending === 0 ? "disabled" : ""}>${isOrg ? "整理中…" : (selectedTotal > 0 ? `整理已选 (${fmtNum(selectedTotal)})` : "整理全部新内容")}</button>
+                  </div>
                 </div>
               ` : ""}
             </div>
@@ -1863,8 +2188,8 @@ function renderKnowledgeVaultView(el) {
                 ${ov.configured ? `
                   <div class="kn-pop-maint">
                     <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-open" data-rel-path="" data-open-mode="reveal">Finder 目录</button>
-                    <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-trigger" data-trigger-action="compile" ${KN_STATE.busyAction ? "disabled" : ""}>刷新索引</button>
-                    <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-trigger" data-trigger-action="lint" ${KN_STATE.busyAction ? "disabled" : ""}>检查断链</button>
+                    <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-trigger" data-trigger-action="compile" ${isOrg || KN_STATE.busyAction ? "disabled" : ""}>刷新索引</button>
+                    <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-trigger" data-trigger-action="lint" ${isOrg || KN_STATE.busyAction ? "disabled" : ""}>检查断链</button>
                   </div>
                 ` : ""}
                 <div class="kn-pop-acts">
@@ -1954,7 +2279,7 @@ function renderKnowledgeVaultView(el) {
         <div class="kn-atlas-title-hud">
           <div class="kn-atlas-title-row">
             <h1 class="kn-atlas-serif kn-atlas-name">${esc((storage && storage.name) || "知识库")}</h1>
-            <span class="kn-atlas-meta tnum">${fmtNum(counts.total || pages.length)} 篇知识 · ${fmtNum(edgeCount)} 条关联${ov.days_since_update != null ? ` · ${fmtNum(ov.days_since_update)} 天未整理` : ""}${vcfg.mcp_recall_enabled !== false ? " · Agent 已接入" : ""}</span>
+            <span class="kn-atlas-meta tnum">${fmtNum(counts.total || pages.length)} 篇知识 · ${fmtNum(edgeCount)} 条关联${ov.days_since_update != null ? ` · ${fmtNum(ov.days_since_update)} 天未整理` : ""}${vcfg.mcp_recall_enabled !== false ? " · Agent 已接入" : ""}${isOrg ? ` · <span class="kn-atlas-meta-live"><span class="kn-live-dot" aria-hidden="true"></span>正在整理</span>` : ""}</span>
           </div>
         </div>
 
@@ -1992,6 +2317,7 @@ function renderKnowledgeVaultView(el) {
     el.innerHTML = html;
   }
   _knBindEvents(el);
+  _knSyncOrganizingTimers(activeOrg);
 
   if (ov.configured && isGraphMode) {
     const canvas = document.getElementById("knAtlasCanvas");
@@ -2441,6 +2767,12 @@ function _knBindEvents(host) {
         KN_STATE.vaultSelectedTargets[rp] = Boolean(t.checked);
         renderKnowledge();
       }
+    } else if (t.hasAttribute("data-kn-raw-target")) {
+      const rk = String(t.getAttribute("data-kn-raw-target") || "");
+      if (rk) {
+        KN_STATE.vaultSelectedRawKeys[rk] = Boolean(t.checked);
+        renderKnowledge();
+      }
     } else if (t.id === "knCfgPrivateEnabled") {
       KN_STATE.settingsDraftPrivateEnabled = Boolean(t.checked);
       if (KN_STATE.settingsDraftPrivateEnabled && !KN_STATE.privateChannelsLoaded) {
@@ -2685,11 +3017,31 @@ function _knBindEvents(host) {
         KN_STATE.vaultExpandedPages[rp] = !KN_STATE.vaultExpandedPages[rp];
         renderKnowledge();
       }
-    } else if (act === "vault-staging-tab") {
-      KN_STATE.vaultStagingTab = actEl.dataset.tabName || "vault";
+    } else if (act === "vault-organize-inbox") {
+      organizeSelectedInboxItems();
+    } else if (act === "vault-dismiss-result") {
+      KN_STATE.vaultLastResult = null;
       renderKnowledge();
+    } else if (act === "vault-select-all-sec") {
+      const sec = actEl.dataset.sec || "";
+      const ovCur = KN_STATE.vaultOverview || {};
+      if (sec === "vault") {
+        const list = Array.isArray(ovCur.pending_vault_files) ? ovCur.pending_vault_files : [];
+        const allOn = list.length > 0 && list.every((pf) => KN_STATE.vaultSelectedTargets[pf.rel_path]);
+        KN_STATE.vaultSelectedTargets = {};
+        if (!allOn) list.forEach((pf) => { if (pf.rel_path) KN_STATE.vaultSelectedTargets[pf.rel_path] = true; });
+        renderKnowledge();
+      } else if (sec === "raw") {
+        const list = Array.isArray(ovCur.raw_candidates) ? ovCur.raw_candidates : [];
+        const keys = list.map((rc) => _knRawCandidateKey(rc)).filter(Boolean);
+        const allOn = keys.length > 0 && keys.every((k) => KN_STATE.vaultSelectedRawKeys[k]);
+        KN_STATE.vaultSelectedRawKeys = {};
+        if (!allOn) keys.forEach((k) => { KN_STATE.vaultSelectedRawKeys[k] = true; });
+        renderKnowledge();
+      }
     } else if (act === "vault-stage-raw") {
       stageRawCandidateToVault({
+        sourceKey: actEl.dataset.sourceKey || "",
         episodeId: actEl.dataset.episodeId || "",
         voiceClusterId: actEl.dataset.voiceClusterId || "",
         rawId: actEl.dataset.rawId || "",

@@ -182,6 +182,17 @@ def test_stage_context_to_vault_and_trigger_agent_with_budget_cap(tmp_path: Path
 
     def _fake_cli(argv, *, stdin_text, cwd, env, timeout_seconds):
         cli_calls.append(argv)
+        # Verify active_run is visible while CLI is executing & concurrent triggers are rejected cleanly
+        ar = vm.get_active_run()
+        assert ar is not None
+        assert ar["action"] == "ingest"
+        assert ar["runner"] == "agy"
+        assert ar["phase"] == "running"
+        assert ar["elapsed_seconds"] >= 0
+        busy_res = vm.trigger_vault_agent(action="compile", trigger_source="manual")
+        assert busy_res["ok"] is False
+        assert busy_res["busy"] is True
+        assert busy_res["error"] == "trigger_already_running"
         # Simulate Agent creating a wiki concept page & appending log.md without touching raw/
         (Path(cwd) / "wiki" / "concepts" / "agent-trigger.md").write_text(
             "# Agent 触发器\n\n> 按手动或定时调度增量编译知识库。\n\n---\n*由 LLM 从 raw/ 数据编译，请勿手动编辑*\n",
@@ -197,7 +208,9 @@ def test_stage_context_to_vault_and_trigger_agent_with_budget_cap(tmp_path: Path
     monkeypatch.setattr(kv_mod, "_run_subprocess_with_pgkill", _fake_cli)
     monkeypatch.setattr(kv_mod, "_unwrap_cli_response_text", lambda _kind, out: out)
 
+    assert vm.get_active_run() is None
     res = vm.trigger_vault_agent(action="ingest", target_paths=[st1["rel_path"]], trigger_source="manual")
+    assert vm.get_active_run() is None
     assert res["ok"] is True
     assert len(cli_calls) == 1
     assert "wiki/concepts/agent-trigger.md" in res["files_added"]
@@ -261,6 +274,7 @@ def test_vault_api_routes_and_lightweight_overview_jsdom(tmp_path: Path) -> None
     assert r_ov.status_code == 200
     ov_json = r_ov.json()
     assert ov_json["configured"] is True
+    assert ov_json["active_run"] is None
     assert len(ov_json["graph"]["edges"]) == 1
 
     mgr = KnowledgeVaultManager(hub_dir)
@@ -333,9 +347,11 @@ const overviewPayload = {
   pending_vault_files: [{ rel_path: 'Clippings/test.md', folder: 'Clippings', title: '新剪藏文章 ' + xss, excerpt: '文章摘要', char_len: 1200, date: '2026-12-08', matched_concepts: [{ slug: 'agent-memory', title: 'Agent 记忆系统' }] }],
   raw_candidates: [{ source_key: 'voice:ev_1', voice_cluster_id: 'ev_1', source_label: '语音录音', title: '手表随想', event_count: 3, idle_ready: true, idle_minutes_ago: 40, matched_concepts: [] }],
   lint: { status: 'healthy', broken_links_count: 0, orphan_pages_count: 0, pending_inbox_count: 1, issues: [] },
+  active_run: null,
   trigger_runs: []
 };
 
+let resolveTriggerFetch = null;
 w.fetch = async (url, opts) => {
   const u = String(url);
   const method = (opts && opts.method) || 'GET';
@@ -344,6 +360,17 @@ w.fetch = async (url, opts) => {
   const okJson = (obj) => ({ ok: true, status: 200, json: async () => obj });
   if (u.startsWith('/api/v1/knowledge/vault/overview')) return okJson(overviewPayload);
   if (u.startsWith('/api/v1/knowledge/vault/open')) return okJson({ ok: true, mode: body.mode, path: '/tmp/my-vault/' + body.rel_path });
+  if (u.startsWith('/api/v1/knowledge/vault/stage')) return okJson({ ok: true, staged: { rel_path: 'raw/rawmemory/staged-1.md' } });
+  if (u.startsWith('/api/v1/knowledge/vault/trigger')) {
+    return new Promise((resolve) => {
+      resolveTriggerFetch = () => resolve(okJson({
+        ok: true,
+        runner: 'agy',
+        files_added: ['wiki/concepts/new-note.md'],
+        files_modified: ['wiki/log.md'],
+      }));
+    });
+  }
   if (u.startsWith('/api/v1/knowledge/status')) return okJson({ draft_count: 0, archived_count: 0, config: overviewPayload.context_config, vault: { configured: true } });
   return okJson({ ok: true, items: [], total: 0 });
 };
@@ -361,10 +388,60 @@ async function run() {
     tab.querySelector('[data-kn-action="vault-mode"][data-view-mode="list"]')
   );
 
-  // Open Pending Inbox popover -> verify pending item & ingest trigger button
+  // Open Pending Inbox popover -> verify ONE unified list with BOTH directory sections and ZERO tab switcher
   tab.querySelector('[data-kn-action="vault-toggle-inbox"]')?.click();
-  const hasPendingItem = tab.textContent.includes('新剪藏文章');
-  const hasTriggerBtn = Boolean(tab.querySelector('[data-kn-action="vault-trigger"][data-trigger-action="ingest"]'));
+  const hasNoInboxTabs = !tab.querySelector('.kn-inbox-pop .md-seg');
+  const hasBothInboxSections = Boolean(
+    tab.querySelector('[data-kn-inbox-sec="vault"]') &&
+    tab.querySelector('[data-kn-inbox-sec="raw"]')
+  );
+  const hasBothPendingItemsInOneList = Boolean(
+    tab.textContent.includes('新剪藏文章') &&
+    tab.textContent.includes('手表随想')
+  );
+  const organizeBtnBefore = tab.querySelector('[data-kn-action="vault-organize-inbox"]');
+  const hasOrganizeBtn = Boolean(organizeBtnBefore);
+
+  // Check 1 Vault item + 1 Raw item across BOTH directories
+  const vaultChk = tab.querySelector('[data-kn-vault-target="Clippings/test.md"]');
+  vaultChk.checked = true;
+  vaultChk.dispatchEvent(new w.Event('change', { bubbles: true }));
+  const rawChk = tab.querySelector('[data-kn-raw-target="voice:ev_1"]');
+  rawChk.checked = true;
+  rawChk.dispatchEvent(new w.Event('change', { bubbles: true }));
+  const organizeBtnSelectedText = tab.querySelector('[data-kn-action="vault-organize-inbox"]')?.textContent || '';
+
+  // Click organize -> verify live organizing state mid-flight
+  tab.querySelector('[data-kn-action="vault-organize-inbox"]')?.click();
+  await new Promise((r) => setTimeout(r, 40));
+
+  const liveBtnActive = Boolean(tab.querySelector('.kn-btn-organizing'));
+  const liveHudActive = Boolean(tab.querySelector('.kn-atlas-meta-live'));
+  const liveBannerActive = Boolean(tab.querySelector('.kn-org-banner') && tab.querySelector('.kn-live-bar'));
+  const liveItemsCount = tab.querySelectorAll('.kn-stage-item.is-organizing').length;
+  const liveBtnDisabled = Boolean(tab.querySelector('[data-kn-action="vault-organize-inbox"]')?.disabled);
+
+  // Finish trigger fetch -> verify completion banner and batched targets
+  if (resolveTriggerFetch) resolveTriggerFetch();
+  await new Promise((r) => setTimeout(r, 80));
+
+  const stagePost = w.__posts.find((p) => p.url.includes('/api/v1/knowledge/vault/stage'));
+  const triggerPost = w.__posts.find((p) => p.url.includes('/api/v1/knowledge/vault/trigger'));
+  const liveClearedAfter = !tab.querySelector('.kn-btn-organizing') && !tab.querySelector('.kn-org-banner');
+  const resultBannerText = tab.querySelector('.kn-org-result.is-ok')?.textContent || '';
+
+  // Also verify backend active_run hydration renders live organizing state on reload
+  overviewPayload.active_run = {
+    action: 'ingest',
+    runner: 'claude',
+    started_at: Date.now() - 4000,
+    target_paths: ['Clippings/test.md'],
+    phase: 'running',
+  };
+  await w.loadKnowledgeVaultOverview();
+  const serverActiveHydrated = Boolean(tab.querySelector('.kn-btn-organizing') && tab.querySelector('.kn-org-banner'));
+  overviewPayload.active_run = null;
+  await w.loadKnowledgeVaultOverview();
 
   // Open Settings popover -> verify full-vault MCP toggle & open_mode selector
   tab.querySelector('[data-kn-action="toggle-settings"]')?.click();
@@ -393,8 +470,21 @@ async function run() {
     hasAtlasCanvas,
     hasNoSearchInput,
     hasGraphListToggle,
-    hasPendingItem,
-    hasTriggerBtn,
+    hasNoInboxTabs,
+    hasBothInboxSections,
+    hasBothPendingItemsInOneList,
+    hasOrganizeBtn,
+    organizeBtnSelectedText,
+    liveBtnActive,
+    liveHudActive,
+    liveBannerActive,
+    liveItemsCount,
+    liveBtnDisabled,
+    stagePostOk: Boolean(stagePost && stagePost.body.trigger_ingest === false && stagePost.body.voice_cluster_id === 'ev_1'),
+    triggerPostTargets: triggerPost ? triggerPost.body.target_paths : [],
+    liveClearedAfter,
+    resultBannerText,
+    serverActiveHydrated,
     hasMcpToggle,
     hasOpenModeSelect,
     inspectorHasThirdBullet,
@@ -416,8 +506,21 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["hasAtlasCanvas"] is True
     assert out["hasNoSearchInput"] is True
     assert out["hasGraphListToggle"] is True
-    assert out["hasPendingItem"] is True
-    assert out["hasTriggerBtn"] is True
+    assert out["hasNoInboxTabs"] is True
+    assert out["hasBothInboxSections"] is True
+    assert out["hasBothPendingItemsInOneList"] is True
+    assert out["hasOrganizeBtn"] is True
+    assert "整理已选 (2)" in out["organizeBtnSelectedText"]
+    assert out["liveBtnActive"] is True
+    assert out["liveHudActive"] is True
+    assert out["liveBannerActive"] is True
+    assert out["liveItemsCount"] == 2
+    assert out["liveBtnDisabled"] is True
+    assert out["stagePostOk"] is True
+    assert out["triggerPostTargets"] == ["Clippings/test.md", "raw/rawmemory/staged-1.md"]
+    assert out["liveClearedAfter"] is True
+    assert "+1 / ~1 文件" in out["resultBannerText"]
+    assert out["serverActiveHydrated"] is True
     assert out["hasMcpToggle"] is True
     assert out["hasOpenModeSelect"] is True
     assert out["inspectorHasThirdBullet"] is True
