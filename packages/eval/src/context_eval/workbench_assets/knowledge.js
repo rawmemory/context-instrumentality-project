@@ -204,7 +204,7 @@ async function openKnowledgeForSession(sessionId) {
     const res = await fetch("/api/v1/knowledge/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: sessionId, trigger_reason: "manual", use_runner: false, allow_local_only: true }),
+      body: JSON.stringify({ session_id: sessionId, trigger_reason: "manual", use_runner: true, allow_local_only: true }),
     });
     const data = await res.json();
     if (!res.ok || !data.card) throw new Error(data.detail || "该会话暂无可提炼内容");
@@ -230,7 +230,7 @@ async function openKnowledgeForEpisode(episodeId) {
     const res = await fetch("/api/v1/knowledge/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ episode_id: episodeId, trigger_reason: "manual", use_runner: false }),
+      body: JSON.stringify({ episode_id: episodeId, trigger_reason: "manual", use_runner: true }),
     });
     const data = await res.json();
     if (!res.ok || !data.card) throw new Error(data.detail || "该上下文暂无足够信号");
@@ -252,11 +252,12 @@ async function triggerKnowledgeScan(reason) {
   if (KN_STATE.busyAction) return;
   KN_STATE.busyAction = "scan";
   renderKnowledge();
+  showToast("正在扫描静默上下文并用本机 AI 提炼重点图…");
   try {
     const res = await fetch("/api/v1/knowledge/scan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ trigger_reason: reason || "idle_timeout", use_runner: false }),
+      body: JSON.stringify({ trigger_reason: reason || "idle_timeout", use_runner: true, max_cards: 4 }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "扫描失败");
@@ -372,6 +373,28 @@ async function archiveActiveKnowledgeCard(cardId) {
   }
 }
 
+async function resynthesizeActiveKnowledgeCard(cardId) {
+  if (!cardId || KN_STATE.busyAction) return;
+  KN_STATE.busyAction = "resynth";
+  renderKnowledge();
+  showToast("正在调用本机 AI 重新提炼这张图卡…");
+  try {
+    const res = await fetch(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}/resynthesize`, {
+      method: "POST",
+    });
+    const data = await res.json();
+    if (!res.ok || !data.card) throw new Error(data.detail || "重新提炼失败");
+    KN_STATE.cardCache[cardId] = data.card;
+    showToast(`已由 ${data.card.extractor || "AI"} 重新提炼为清晰重点图`);
+    await loadKnowledge({ silent: true, selectCardId: cardId, forceDetail: true });
+  } catch (err) {
+    showToast("重新提炼失败：" + String((err && err.message) || err));
+  } finally {
+    KN_STATE.busyAction = "";
+    renderKnowledge();
+  }
+}
+
 async function reopenActiveKnowledgeCard(cardId) {
   if (!cardId || KN_STATE.busyAction) return;
   KN_STATE.busyAction = "reopen";
@@ -464,6 +487,12 @@ function _knRenderInspectorHtml(card) {
           <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="close-inspector">收起</button>
         </div>
         <div class="kn-insp-body">
+          ${item && item.detail ? `
+            <div class="kn-ev-card is-detail">
+              <div class="kn-ev-meta">提炼说明</div>
+              <div class="kn-ev-text">${esc(item.detail)}</div>
+            </div>
+          ` : ""}
           ${records.length ? records.map((r) => `
             <div class="kn-ev-card">
               <div class="kn-ev-meta">${esc(r.source_label || r.source)} · ${esc(r.actor || "")} · ${esc(r.date || "")} ${esc(r.time || "")}</div>
@@ -769,16 +798,17 @@ function renderKnowledge() {
         <div class="kn-stage-head">
           <div class="kn-stage-head-l">
             <div class="kn-stage-title-row">
-              <h2 class="kn-stage-title">${esc(card.title)}</h2>
+              <h2 class="kn-stage-title" title="${esc(card.title)}">${esc(card.title)}</h2>
               <span class="kn-pill-tag ${isDraft ? "is-warn" : "is-ok"}">${isDraft ? "待勾选收口" : "已收纳"}</span>
               ${card.project ? `<span class="kn-pill-tag">${esc(card.project)}</span>` : ""}
               ${(card.source_labels || []).map((s) => `<span class="kn-pill-tag">${esc(s)}</span>`).join("")}
             </div>
             <div class="kn-stage-sub tnum">
-              ${esc(card.date)} · 已选 ${fmtNum(accCnt)}/${fmtNum((card.items || []).length)} 条要点 · SVG 渲染 ${esc(renderMs)} ms（${fmtNum(diagramRes.nodeCount)} 节点）
+              ${esc(card.date)} · 已选 ${fmtNum(accCnt)}/${fmtNum((card.items || []).length)} 条要点 · ${card.extractor && card.extractor !== "deterministic" ? `AI 提炼 (${esc(card.extractor)})` : "基础抽取"} · SVG ${esc(renderMs)} ms
             </div>
           </div>
           <div class="kn-stage-acts">
+            ${isDraft ? `<button type="button" class="md-btn ${card.extractor === "deterministic" ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="resynthesize-card" data-card-id="${esc(card.id)}" ${KN_STATE.busyAction ? "disabled" : ""}>${KN_STATE.busyAction === "resynth" ? "提炼中…" : "AI 提炼"}</button>` : ""}
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="toggle-markdown">本地 .md</button>
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="export-svg">SVG</button>
             ${isDraft ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="export-png">PNG</button>` : ""}
@@ -1004,6 +1034,8 @@ function _knBindEvents(host) {
       if (KN_STATE.selectedCardId) bulkSelectKnowledgeItems(KN_STATE.selectedCardId, actEl.dataset.mode || "smart");
     } else if (act === "archive-card") {
       archiveActiveKnowledgeCard(actEl.dataset.cardId || KN_STATE.selectedCardId || "");
+    } else if (act === "resynthesize-card") {
+      resynthesizeActiveKnowledgeCard(actEl.dataset.cardId || KN_STATE.selectedCardId || "");
     } else if (act === "reopen-card") {
       reopenActiveKnowledgeCard(actEl.dataset.cardId || KN_STATE.selectedCardId || "");
     } else if (act === "dismiss-card") {

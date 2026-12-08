@@ -269,10 +269,10 @@ def test_knowledge_archive_noise_isolation_markdown_git_and_strong_weak_links(tm
     eps = _ingest_multi_context_fixture(store, base_ts=base_ts)
     client = TestClient(create_workbench_app(hub_dir))
 
-    # Generate all 3 closed cards via API
-    r1 = client.post("/api/v1/knowledge/generate", json={"episode_id": eps["ep1"]})
-    r2 = client.post("/api/v1/knowledge/generate", json={"episode_id": eps["ep2"]})
-    r3 = client.post("/api/v1/knowledge/generate", json={"episode_id": eps["ep3"]})
+    # Generate all 3 closed cards via API (deterministic mode for fast isolated test)
+    r1 = client.post("/api/v1/knowledge/generate", json={"episode_id": eps["ep1"], "use_runner": False})
+    r2 = client.post("/api/v1/knowledge/generate", json={"episode_id": eps["ep2"], "use_runner": False})
+    r3 = client.post("/api/v1/knowledge/generate", json={"episode_id": eps["ep3"], "use_runner": False})
     assert r1.status_code == 200 and r2.status_code == 200 and r3.status_code == 200
 
     c1 = r1.json()["card"]
@@ -491,3 +491,184 @@ def test_knowledge_real_data_hygiene_strips_prefixes_blocks_tool_links_and_drops
     cb_after = kstore.get_card(cb["id"])
     assert cb_after is not None
     assert cb_after["links"] == [], f"Unrelated cards must not link via tool/provider name: {cb_after['links']}"
+
+
+def test_knowledge_blocks_automated_schedules_isolates_long_browser_tabs_and_falls_back_cli(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import context_hub.knowledge_cards as kc_mod
+
+    hub_dir = tmp_path / "hub_kc_gate"
+    store = HubStore(hub_dir)
+    base_ts = now_ms()
+
+    # 1. Automated schedule & unattended patrol episodes MUST be rejected automatically
+    ebot1 = store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="claude_code",
+            source_id="bot_1",
+            kind="turn",
+            t_start=base_ts - 90 * 60_000,
+            actor="self",
+            project="agent-dev",
+            title="[hub:m59 from schedule] [⏰ schedule agent-dev-stops] Stops audit",
+            body_text="[hub:m59 from schedule] [⏰ schedule agent-dev-stops] Stops audit of background workers.",
+            context={"session_id": "sess_bot_1", "provider": "claude", "turn_index": 1, "role": "user"},
+        )
+    )
+    store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="claude_code",
+            source_id="bot_1_r",
+            kind="turn",
+            t_start=base_ts - 89 * 60_000,
+            actor="assistant",
+            project="agent-dev",
+            title="audit reply",
+            body_text="Completed routine scheduled audit check with zero pending items.",
+            context={"session_id": "sess_bot_1", "provider": "claude", "turn_index": 2, "role": "assistant"},
+        )
+    )
+
+    ebot2 = store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="antigravity",
+            source_id="bot_2",
+            kind="turn",
+            t_start=base_ts - 80 * 60_000,
+            actor="self",
+            project="automation",
+            title="Execute one lightweight unattended daily patrol check",
+            body_text="Execute one lightweight unattended daily patrol check and close browser tabs.",
+            context={"session_id": "sess_bot_2", "provider": "antigravity", "turn_index": 1, "role": "user"},
+        )
+    )
+    store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="antigravity",
+            source_id="bot_2_r",
+            kind="turn",
+            t_start=base_ts - 79 * 60_000,
+            actor="assistant",
+            project="automation",
+            title="done",
+            body_text="Patrol finished and closed browser space.",
+            context={"session_id": "sess_bot_2", "provider": "antigravity", "turn_index": 2, "role": "assistant"},
+        )
+    )
+
+    # 2. Real human architecture discussion PLUS a long (>150 chars) unrelated social/news browser tab in the same window
+    ehuman = store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="antigravity",
+            source_id="hum_1",
+            kind="turn",
+            t_start=base_ts - 60 * 60_000,
+            actor="self",
+            project="arch-study",
+            title="分布式缓存一致性讨论",
+            body_text="痛点：为什么多节点写入后缓存经常出现脏读，应该采用先更新数据库再删缓存还是延迟双删？",
+            context={"session_id": "sess_hum_1", "provider": "antigravity", "turn_index": 1, "role": "user"},
+        )
+    )
+    store.ingest_event(
+        _ev(
+            source="ai_chat",
+            connector="antigravity",
+            source_id="hum_2",
+            kind="turn",
+            t_start=base_ts - 59 * 60_000,
+            actor="assistant",
+            project="arch-study",
+            title="缓存策略结论",
+            body_text="核心结论：高并发场景优先采用先更新主库再异步基于 binlog 淘汰缓存，避免并发读写回填旧值。",
+            context={"session_id": "sess_hum_1", "provider": "antigravity", "turn_index": 2, "role": "assistant"},
+        )
+    )
+    # Long unrelated browser tab (>150 chars) co-occurring inside the same 30-min episode MUST NOT hijack the card!
+    store.ingest_event(
+        _ev(
+            source="browser",
+            connector="mv3",
+            source_id="hum_3_noise_tab",
+            kind="article",
+            t_start=base_ts - 58 * 60_000,
+            actor="self",
+            project="arch-study",
+            title="(99+ 封私信 / 83 条消息) 某车企宣布全球组织架构调整与门店优化 - 知乎",
+            body_text="某车企近期被曝进行大规模研发与销售团队重组，补偿方案引发社区热议，多位员工分享了行业转型背景下的求职与职业规划心得体验。",
+        )
+    )
+
+    kstore = KnowledgeCardStore(hub_dir, hub_store=store)
+    scan_res = kstore.scan_closed_contexts(trigger_reason="idle_timeout", now_ts_ms=base_ts, use_runner=False)
+    assert scan_res["ok"] is True
+    assert len(scan_res["created"]) == 1, f"Only the real human episode should pass gate: {scan_res}"
+
+    only_card = kstore.get_card(scan_res["created"][0])
+    assert only_card is not None
+    assert only_card["episode_id"] == str(ehuman["episode_id"])
+    assert "车企" not in only_card["conclusion"]
+    assert all("车企" not in it["title"] for it in only_card["items"])
+    assert "browser" not in only_card["sources"]
+    assert ebot1["episode_id"] != only_card["episode_id"]
+    assert ebot2["episode_id"] != only_card["episode_id"]
+
+    # 3. Verify multi-runner auto fallback chain: claude fails -> seamlessly falls through to agy!
+    kc_mod._RUNNER_COOLDOWN_UNTIL.clear()
+    kc_mod._LAST_GOOD_RUNNER = None
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        kc_mod,
+        "detect_dream_runners",
+        lambda *_a, **_kw: {
+            "runners": [
+                {"kind": "claude", "tier": "cli", "ready": True, "executable": "/bin/claude"},
+                {"kind": "agy", "tier": "cli", "ready": True, "executable": "/bin/agy"},
+            ]
+        },
+    )
+    monkeypatch.setattr(
+        kc_mod,
+        "_build_cli_invocation",
+        lambda kind, **_kw: ([kind], "prompt"),
+    )
+
+    def _fake_run(argv, **_kw):
+        kind = argv[0]
+        calls.append(kind)
+        if kind == "claude":
+            return (-2, "", "auth expired", False)
+        return (
+            0,
+            '{"worthy": true, "title": "多节点缓存一致性方案", '
+            '"conclusion": "高并发场景优先更新主库并通过 binlog 异步淘汰缓存，彻底避免脏读。", '
+            '"tags": ["缓存", "一致性"], "items": ['
+            f'{{"branch_id": "core", "role": "结论", "title": "基于 binlog 异步删除缓存比双删更可靠", '
+            f'"detail": "避免并发读回填旧值", "default_selected": true, "evidence_ids": ["{only_card["items"][0]["evidence_ids"][0]}"]}}'
+            "]}",
+            "",
+            False,
+        )
+
+    monkeypatch.setattr(kc_mod, "_run_subprocess_with_pgkill", _fake_run)
+    monkeypatch.setattr(kc_mod, "_unwrap_cli_response_text", lambda _kind, out: out)
+
+    resynth = kstore.resynthesize_card(only_card["id"])
+    assert resynth["ok"] is True
+    assert calls == ["claude", "agy"]
+    assert resynth["card"]["extractor"] == "agy"
+    assert resynth["card"]["title"] == "多节点缓存一致性方案"
+    assert kc_mod._LAST_GOOD_RUNNER == "agy"
+    assert "claude" in kc_mod._RUNNER_COOLDOWN_UNTIL
+
+    # Cleanup global cooldown state after test
+    kc_mod._RUNNER_COOLDOWN_UNTIL.clear()
+    kc_mod._LAST_GOOD_RUNNER = None

@@ -6020,7 +6020,7 @@
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: 292px minmax(0, 1fr);
+    grid-template-columns: 268px minmax(0, 1fr);
     gap: 14px;
     padding: 14px 18px 18px;
     overflow: hidden;
@@ -6054,8 +6054,8 @@
     gap: 4px;
   }
   .kn-chip-row .md-chip {
-    height: 24px;
-    padding: 0 7px;
+    height: 23px;
+    padding: 0 6px;
     font-size: 11px;
   }
   .kn-rail-scroll {
@@ -6130,6 +6130,17 @@
     gap: 6px;
     font-size: 11px;
     color: var(--muted);
+    min-width: 0;
+  }
+  .kn-rail-meta > :first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .kn-rail-meta > :last-child {
+    flex: none;
+    white-space: nowrap;
   }
   .kn-rail-empty {
     padding: 28px 14px;
@@ -6175,9 +6186,10 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: 12px;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
   }
   .kn-stage-head-l {
+    flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -6186,14 +6198,19 @@
   .kn-stage-title-row {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     flex-wrap: wrap;
+    min-width: 0;
   }
   .kn-stage-title {
     margin: 0;
     font-size: 15px;
     font-weight: 650;
     letter-spacing: -0.015em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
   }
   .kn-stage-sub {
     font-size: 12px;
@@ -6231,18 +6248,19 @@
   }
   .kn-svg-viewport {
     flex: 1;
-    min-height: 340px;
+    min-height: 360px;
     overflow: auto;
-    padding: 16px;
+    padding: 18px 16px;
     display: flex;
-    align-items: center;
-    justify-content: center;
+    flex-direction: column;
     background: var(--card-2);
     background-image: radial-gradient(circle, var(--md-sys-color-outline-variant) 1px, transparent 1px);
     background-size: 20px 20px;
   }
   .kn-svg {
     display: block;
+    flex: none;
+    margin: auto;
     max-width: 100%;
     height: auto;
   }
@@ -6348,6 +6366,10 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+  }
+  .kn-ev-card.is-detail {
+    border-color: var(--accent);
+    background: var(--accent-soft);
   }
   .kn-ev-meta {
     font-size: 11px;

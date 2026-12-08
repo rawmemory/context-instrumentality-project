@@ -7,8 +7,8 @@
 
   const DEFAULT_BRANCHES = [
     { id: "pain", label: "问题与触发", sub: "背景与痛点" },
-    { id: "core", label: "核心结论与洞察", sub: "主要观点与思路" },
-    { id: "open", label: "待定与延伸", sub: "后续思考" },
+    { id: "core", label: "核心结论", sub: "主要观点与思路" },
+    { id: "open", label: "待定延伸", sub: "后续思考" },
     { id: "extra", label: "过程发散", sub: "默认不入库" },
   ];
 
@@ -154,20 +154,20 @@
       };
     }
 
-    const rootX = 24;
-    const rootW = 236;
-    const branchX = 324;
-    const branchW = 156;
-    const branchH = 62;
-    const leafX = 546;
-    const leafW = 410;
+    const rootX = 16;
+    const rootW = 206;
+    const branchX = 258;
+    const branchW = 114;
+    const branchH = 56;
+    const leafX = 408;
+    const leafW = 382;
     const leafGap = 12;
-    const branchGap = 24;
-    const padY = 24;
+    const branchGap = 22;
+    const padY = 20;
 
     const rootText = (card && (card.conclusion || card.title)) || "阶段性知识总结";
-    const rootLines = _wrapText(rootText, 22, 4);
-    const rootH = Math.max(128, 76 + rootLines.length * 21);
+    const rootLines = _wrapText(rootText, 19, 5);
+    const rootH = Math.max(132, 74 + rootLines.length * 21);
 
     let curY = padY;
     const laidBranches = activeBranches.map((b) => {
@@ -175,8 +175,8 @@
       const laidLeaves = isCol
         ? []
         : b.leaves.map((it) => {
-            const lines = _wrapText(it.title || "", 36, 2);
-            const h = 38 + lines.length * 19;
+            const lines = _wrapText(it.title || "", 33, 3);
+            const h = 40 + lines.length * 20;
             return { ...it, lines, h };
           });
       const leavesBlockH = laidLeaves.length
@@ -201,8 +201,8 @@
       };
     });
 
-    const totalH = Math.max(260, Math.ceil(curY - branchGap + padY));
-    const totalW = leafX + leafW + 24;
+    const totalH = Math.max(250, Math.ceil(curY - branchGap + padY));
+    const totalW = leafX + leafW + 16;
     const rootY = (totalH - rootH) / 2;
     const rootOutX = rootX + rootW;
     const rootOutY = rootY + rootH / 2;
@@ -218,9 +218,9 @@
       <g class="kn-svg-root">
         <rect x="${rootX}" y="${rootY}" width="${rootW}" height="${rootH}" rx="14" fill="var(--card)" stroke="var(--accent)" stroke-width="2" />
         <rect x="${rootX}" y="${rootY + 14}" width="4" height="${rootH - 28}" rx="2" fill="var(--accent)" />
-        <text x="${rootX + 16}" y="${rootY + 26}" font-size="12" font-weight="600" fill="var(--accent)">核心结论${dateLabel ? " · " + _esc(dateLabel) : ""}</text>
-        ${_renderLines(rootLines, rootX + 16, rootY + 52, 21, 'font-size="13" font-weight="600" fill="var(--fg)"')}
-        <text x="${rootX + 16}" y="${rootY + rootH - 14}" font-size="12" fill="var(--muted)">${srcCnt > 1 ? `${srcCnt} 类来源聚合` : "重点脉络"}</text>
+        <text x="${rootX + 15}" y="${rootY + 26}" font-size="12" font-weight="600" fill="var(--accent)">核心结论${dateLabel ? " · " + _esc(dateLabel) : ""}</text>
+        ${_renderLines(rootLines, rootX + 15, rootY + 51, 21, 'font-size="13.5" font-weight="600" fill="var(--fg)"')}
+        <text x="${rootX + 15}" y="${rootY + rootH - 14}" font-size="11.5" fill="var(--muted)">${srcCnt > 1 ? `${srcCnt} 类来源聚合` : "重点脉络"}</text>
       </g>
     `;
 
@@ -231,16 +231,17 @@
       const bOutX = branchX + branchW;
       const c1x = rootOutX + (bInX - rootOutX) * 0.52;
       const isExtra = b.id === "extra";
+      const shortBranchLbl = String(b.label || b.id).slice(0, 6);
 
       paths += `<path d="M ${rootOutX} ${rootOutY} C ${c1x} ${rootOutY}, ${c1x} ${bInY}, ${bInX} ${bInY}" fill="none" stroke="${isExtra ? "var(--muted)" : "var(--accent)"}" stroke-width="${isExtra ? "1.4" : "1.9"}" ${isExtra ? 'stroke-dasharray="5 5" opacity="0.55"' : 'opacity="0.82"'} />`;
 
       nodes += `
         <g class="kn-svg-btn" data-kn-action="toggle-branch" data-branch-id="${_esc(b.id)}">
           <rect class="kn-svg-box" x="${branchX}" y="${b.y}" width="${branchW}" height="${branchH}" rx="12" fill="var(--card)" stroke="var(--md-sys-color-outline)" stroke-width="1.2" ${isExtra ? 'stroke-dasharray="4 3"' : ""} />
-          <text x="${branchX + 14}" y="${b.y + 25}" font-size="13" font-weight="600" fill="var(--fg)">${_esc(b.label)}</text>
-          <text x="${branchX + 14}" y="${b.y + 46}" font-size="12" fill="var(--muted)">${b.acceptedCount}/${b.totalCount} 已选</text>
-          <circle cx="${branchX + branchW - 18}" cy="${b.y + branchH / 2}" r="10" fill="var(--md-sys-color-secondary-container)" />
-          <text x="${branchX + branchW - 18}" y="${b.y + branchH / 2 + 4}" text-anchor="middle" font-size="13" font-weight="600" fill="var(--fg)">${b.isCollapsed ? "+" : "−"}</text>
+          <text x="${branchX + 12}" y="${b.y + 24}" font-size="12.5" font-weight="600" fill="var(--fg)">${_esc(shortBranchLbl)}</text>
+          <text x="${branchX + 12}" y="${b.y + 43}" font-size="11.5" fill="var(--muted)">${b.acceptedCount}/${b.totalCount} 已选</text>
+          <circle cx="${branchX + branchW - 15}" cy="${b.y + branchH / 2}" r="9" fill="var(--md-sys-color-secondary-container)" />
+          <text x="${branchX + branchW - 15}" y="${b.y + branchH / 2 + 4}" text-anchor="middle" font-size="12.5" font-weight="600" fill="var(--fg)">${b.isCollapsed ? "+" : "−"}</text>
         </g>
       `;
 
@@ -256,11 +257,11 @@
 
         paths += `<path d="M ${bOutX} ${bInY} C ${c2x} ${bInY}, ${c2x} ${lInY}, ${lInX} ${lInY}" fill="none" stroke="${(hit || isSel) ? "var(--accent)" : "var(--muted)"}" stroke-width="${(hit || isSel) ? "2" : "1.4"}" ${!accepted ? 'stroke-dasharray="4 4" opacity="0.32"' : 'opacity="0.65"'} />`;
 
-        const cbX = leafX + 14;
-        const cbY = lf.y + 15;
-        const tx = isDraft ? leafX + 42 : leafX + 20;
+        const cbX = leafX + 13;
+        const cbY = lf.y + 14;
+        const tx = isDraft ? leafX + 40 : leafX + 18;
         const srcTxt = String(lf.source_label || lf.source_type || "").slice(0, 18);
-        const badgeW = Math.min(148, Math.max(58, srcTxt.length * 8.5 + 16));
+        const badgeW = Math.min(138, Math.max(56, srcTxt.length * 8 + 14));
 
         nodes += `
           <g class="kn-svg-node ${!accepted ? "is-excluded" : ""} ${isSel ? "is-selected" : ""}" data-kn-action="click-node" data-item-id="${_esc(lf.id)}" opacity="${accepted ? "1" : "0.46"}">
@@ -273,11 +274,11 @@
             ` : `
               <rect x="${leafX}" y="${lf.y + 10}" width="3.5" height="${lf.h - 20}" rx="2" fill="var(--accent)" />
             `}
-            ${_renderLines(lf.lines, tx, lf.y + 24, 19, `font-size="12.5" font-weight="500" fill="var(--fg)" ${!accepted ? 'text-decoration="line-through"' : ""}`)}
-            <text x="${tx}" y="${lf.y + lf.h - 11}" font-size="12" fill="var(--muted)">${_esc(lf.role || "洞察")}${lf.user_note ? " · 有批注" : ""}</text>
+            ${_renderLines(lf.lines, tx, lf.y + 25, 20, `font-size="13" font-weight="500" fill="var(--fg)" ${!accepted ? 'text-decoration="line-through"' : ""}`)}
+            <text x="${tx}" y="${lf.y + lf.h - 11}" font-size="11.5" fill="var(--muted)">${_esc(lf.role || "洞察")}${lf.user_note ? " · 有批注" : ""}</text>
             ${srcTxt ? `
               <rect x="${leafX + leafW - badgeW - 10}" y="${lf.y + lf.h - 24}" width="${badgeW}" height="18" rx="5" fill="var(--md-sys-color-secondary-container)" />
-              <text x="${leafX + leafW - badgeW / 2 - 10}" y="${lf.y + lf.h - 11}" text-anchor="middle" font-size="12" fill="var(--fg-2)">${_esc(srcTxt)}</text>
+              <text x="${leafX + leafW - badgeW / 2 - 10}" y="${lf.y + lf.h - 11}" text-anchor="middle" font-size="11.5" fill="var(--fg-2)">${_esc(srcTxt)}</text>
             ` : ""}
           </g>
         `;
@@ -307,26 +308,26 @@
     if (cores.length || !colsRaw.length) colsRaw.push({ id: "core", num: colsRaw.length ? "02" : "01", title: "核心结论与洞察", sub: "主线要点", list: cores.length ? cores : items, accent: true });
     if (tail.length && cores.length) colsRaw.push({ id: "tail", num: String(colsRaw.length + 1).padStart(2, "0"), title: isDraft ? "待定 / 过程发散" : "延伸与待办", sub: isDraft ? "按需保留" : "后续思考", list: tail, accent: false });
 
-    const W = 940;
-    const heroY = 18;
+    const W = 820;
+    const heroY = 16;
     const heroText = (card && (card.conclusion || card.title)) || "核心结论";
-    const heroLines = _wrapText(heroText, 72, 2);
+    const heroLines = _wrapText(heroText, 60, 3);
     const heroH = 54 + heroLines.length * 22;
-    const stageTopY = heroY + heroH + 34;
+    const stageTopY = heroY + heroH + 30;
 
-    const colGap = 20;
+    const colGap = 16;
     const colCount = Math.max(1, colsRaw.length);
-    const colW = Math.floor((W - 40 - colGap * (colCount - 1)) / colCount);
-    const maxUnits = colCount === 3 ? 22 : (colCount === 2 ? 36 : 68);
+    const colW = Math.floor((W - 36 - colGap * (colCount - 1)) / colCount);
+    const maxUnits = colCount === 3 ? 19 : (colCount === 2 ? 31 : 58);
 
     let maxColH = 160;
     const laidCols = colsRaw.map((col, ci) => {
-      const x = 20 + ci * (colW + colGap);
+      const x = 18 + ci * (colW + colGap);
       let cy = stageTopY + 54;
       const cards = col.list.map((it) => {
         const lines = _wrapText(it.title || "", maxUnits, 3);
-        const h = 38 + lines.length * 18;
-        const c = { ...it, lines, x: x + 12, y: cy, w: colW - 24, h };
+        const h = 40 + lines.length * 19;
+        const c = { ...it, lines, x: x + 10, y: cy, w: colW - 20, h };
         cy += h + 10;
         return c;
       });
@@ -432,14 +433,14 @@
     const weakList = Array.isArray(egoData && egoData.weak) ? egoData.weak.slice(0, 4) : [];
 
     const sideCount = Math.max(strongList.length, weakList.length, 1);
-    const sideW = 246;
+    const sideW = 228;
     const sideH = 92;
-    const sGap = 24;
-    const W = 1000;
-    const H = Math.max(360, 110 + sideCount * sideH + Math.max(0, sideCount - 1) * sGap);
+    const sGap = 20;
+    const W = 860;
+    const H = Math.max(340, 104 + sideCount * sideH + Math.max(0, sideCount - 1) * sGap);
     const cx = W / 2;
     const cy = H / 2 + 10;
-    const centerW = 244;
+    const centerW = 236;
     const centerH = 158;
 
     let paths = `
@@ -448,7 +449,7 @@
           <path d="M 0 1 L 8 5 L 0 9 z" fill="var(--accent)" />
         </marker>
       </defs>
-      <ellipse cx="${cx}" cy="${cy}" rx="410" ry="${Math.min(H / 2 - 36, 175)}" fill="none" stroke="var(--md-sys-color-outline-variant)" stroke-width="1" stroke-dasharray="3 6" opacity="0.7" />
+      <ellipse cx="${cx}" cy="${cy}" rx="350" ry="${Math.min(H / 2 - 36, 165)}" fill="none" stroke="var(--md-sys-color-outline-variant)" stroke-width="1" stroke-dasharray="3 6" opacity="0.7" />
       <text x="20" y="26" font-size="12" font-weight="600" fill="var(--accent)">━━ 强关联（延续 / 补充 / 修订旧观点）</text>
       <text x="${W - 20}" y="26" text-anchor="end" font-size="12" font-weight="600" fill="var(--muted)">┄┄ 弱关联（跨话题 / 跨来源灵感呼应）</text>
     `;

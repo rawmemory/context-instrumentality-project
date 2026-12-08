@@ -32,6 +32,7 @@ class KnowledgeConfigPatchIn(BaseModel):
     min_events_to_draft: int | None = Field(default=None, ge=1, le=10)
     lookback_hours: int | None = Field(default=None, ge=6, le=720)
     max_cards_per_scan: int | None = Field(default=None, ge=1, le=40)
+    max_pending_drafts: int | None = Field(default=None, ge=3, le=50)
     runner_mode: str | None = None
     git_auto_commit: bool | None = None
     allow_local_only: bool | None = None
@@ -39,7 +40,7 @@ class KnowledgeConfigPatchIn(BaseModel):
 
 class KnowledgeScanIn(BaseModel):
     trigger_reason: Literal["idle_timeout", "nightly", "manual"] = "idle_timeout"
-    use_runner: bool = False
+    use_runner: bool = True
     max_cards: int | None = Field(default=None, ge=1, le=40)
     allow_local_only: bool | None = None
 
@@ -48,8 +49,12 @@ class KnowledgeGenerateIn(BaseModel):
     episode_id: str | None = None
     session_id: str | None = None
     trigger_reason: Literal["idle_timeout", "nightly", "manual"] = "manual"
-    use_runner: bool = False
+    use_runner: bool = True
     allow_local_only: bool | None = None
+
+
+class KnowledgePruneIn(BaseModel):
+    drop_deterministic_drafts: bool = False
 
 
 class KnowledgeItemsPatchIn(BaseModel):
@@ -118,9 +123,17 @@ class KnowledgeBackgroundScheduler:
                     )
                     if nightly_due:
                         self._last_nightly_day = day_key
-                        self.kstore.scan_closed_contexts(trigger_reason="nightly", use_runner=False)
+                        self.kstore.scan_closed_contexts(
+                            trigger_reason="nightly",
+                            use_runner=(cfg.get("runner_mode", "auto") != "deterministic"),
+                            max_cards=min(4, int(cfg.get("max_cards_per_scan", 6))),
+                        )
                     else:
-                        self.kstore.scan_closed_contexts(trigger_reason="idle_timeout", use_runner=False)
+                        self.kstore.scan_closed_contexts(
+                            trigger_reason="idle_timeout",
+                            use_runner=(cfg.get("runner_mode", "auto") != "deterministic"),
+                            max_cards=min(3, int(cfg.get("max_cards_per_scan", 6))),
+                        )
                     self._last_sweep_at = int(time.time() * 1000)
             except Exception:
                 pass
@@ -223,6 +236,11 @@ def build_knowledge_router(
             raise HTTPException(status_code=404, detail=str(res.get("error") or "No eligible context found"))
         return res
 
+    @router.post("/api/v1/knowledge/prune-drafts")
+    def prune_knowledge_drafts(body: KnowledgePruneIn | None = None) -> dict[str, Any]:
+        req = body or KnowledgePruneIn()
+        return kstore.prune_noisy_drafts(drop_deterministic_drafts=req.drop_deterministic_drafts)
+
     # ---- Parameterized card routes ----
 
     @router.get("/api/v1/knowledge/cards/{card_id}")
@@ -285,6 +303,16 @@ def build_knowledge_router(
             raise HTTPException(status_code=404, detail=str(exc)) from None
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.post("/api/v1/knowledge/cards/{card_id}/resynthesize")
+    def resynthesize_knowledge_card(card_id: str) -> dict[str, Any]:
+        try:
+            res = kstore.resynthesize_card(card_id)
+            if not res.get("ok"):
+                raise HTTPException(status_code=400, detail=str(res.get("error") or "重新提炼失败"))
+            return res
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
 
     @router.post("/api/v1/knowledge/cards/{card_id}/reopen")
     def reopen_knowledge_card(card_id: str) -> dict[str, Any]:
