@@ -6,8 +6,13 @@
   "use strict";
 
   const DEFAULT_BRANCHES = [
+    { id: "why", label: "底层原因", sub: "机理与反直觉" },
+    { id: "core", label: "核心认知", sub: "概念与核心洞见" },
+    { id: "method", label: "方法原则", sub: "可复用经验" },
+    { id: "reflect", label: "延伸感受", sub: "开放思考" },
+  ];
+  const LEGACY_BRANCHES = [
     { id: "pain", label: "问题与触发", sub: "背景与痛点" },
-    { id: "core", label: "核心结论", sub: "主要观点与思路" },
     { id: "open", label: "待定延伸", sub: "后续思考" },
     { id: "extra", label: "过程发散", sub: "默认不入库" },
   ];
@@ -121,6 +126,9 @@
     DEFAULT_BRANCHES.forEach((b) => {
       if (!map.has(b.id)) map.set(b.id, b);
     });
+    LEGACY_BRANCHES.forEach((b) => {
+      if (!map.has(b.id)) map.set(b.id, b);
+    });
     return Array.from(map.values());
   }
 
@@ -218,9 +226,9 @@
       <g class="kn-svg-root">
         <rect x="${rootX}" y="${rootY}" width="${rootW}" height="${rootH}" rx="14" fill="var(--card)" stroke="var(--accent)" stroke-width="2" />
         <rect x="${rootX}" y="${rootY + 14}" width="4" height="${rootH - 28}" rx="2" fill="var(--accent)" />
-        <text x="${rootX + 15}" y="${rootY + 26}" font-size="12" font-weight="600" fill="var(--accent)">核心结论${dateLabel ? " · " + _esc(dateLabel) : ""}</text>
+        <text x="${rootX + 15}" y="${rootY + 26}" font-size="12" font-weight="600" fill="var(--accent)">核心认知${dateLabel ? " · " + _esc(dateLabel) : ""}</text>
         ${_renderLines(rootLines, rootX + 15, rootY + 51, 21, 'font-size="13.5" font-weight="600" fill="var(--fg)"')}
-        <text x="${rootX + 15}" y="${rootY + rootH - 14}" font-size="11.5" fill="var(--muted)">${srcCnt > 1 ? `${srcCnt} 类来源聚合` : "重点脉络"}</text>
+        <text x="${rootX + 15}" y="${rootY + rootH - 14}" font-size="11.5" fill="var(--muted)">${srcCnt > 1 ? `${srcCnt} 类来源提炼` : "知识脉络"}</text>
       </g>
     `;
 
@@ -230,7 +238,7 @@
       const bInY = b.y + branchH / 2;
       const bOutX = branchX + branchW;
       const c1x = rootOutX + (bInX - rootOutX) * 0.52;
-      const isExtra = b.id === "extra";
+      const isExtra = b.id === "extra" || b.id === "reflect";
       const shortBranchLbl = String(b.label || b.id).slice(0, 6);
 
       paths += `<path d="M ${rootOutX} ${rootOutY} C ${c1x} ${rootOutY}, ${c1x} ${bInY}, ${bInX} ${bInY}" fill="none" stroke="${isExtra ? "var(--muted)" : "var(--accent)"}" stroke-width="${isExtra ? "1.4" : "1.9"}" ${isExtra ? 'stroke-dasharray="5 5" opacity="0.55"' : 'opacity="0.82"'} />`;
@@ -299,14 +307,27 @@
     const selectedItemId = options.selectedItemId || "";
     const items = _visibleItems(card, isDraft);
 
-    const pains = items.filter((it) => it.branch_id === "pain");
+    const whys = items.filter((it) => it.branch_id === "why" || it.branch_id === "pain");
     const cores = items.filter((it) => it.branch_id === "core");
-    const tail = items.filter((it) => it.branch_id === "open" || it.branch_id === "extra");
+    const methods = items.filter((it) => it.branch_id === "method");
+    const tail = items.filter((it) => it.branch_id === "reflect" || it.branch_id === "open" || it.branch_id === "extra");
 
     const colsRaw = [];
-    if (pains.length) colsRaw.push({ id: "pain", num: "01", title: "问题与触发", sub: "背景痛点", list: pains, accent: false });
-    if (cores.length || !colsRaw.length) colsRaw.push({ id: "core", num: colsRaw.length ? "02" : "01", title: "核心结论与洞察", sub: "主线要点", list: cores.length ? cores : items, accent: true });
-    if (tail.length && cores.length) colsRaw.push({ id: "tail", num: String(colsRaw.length + 1).padStart(2, "0"), title: isDraft ? "待定 / 过程发散" : "延伸与待办", sub: isDraft ? "按需保留" : "后续思考", list: tail, accent: false });
+    if (whys.length) colsRaw.push({ id: "why", num: "01", title: "底层原因与机理", sub: "为什么会这样", list: whys, accent: false });
+    if (cores.length || (!colsRaw.length && !methods.length)) {
+      colsRaw.push({ id: "core", num: String(colsRaw.length + 1).padStart(2, "0"), title: "核心认知与洞见", sub: "本质与新理解", list: cores.length ? cores : items, accent: true });
+    }
+    const rightItems = methods.length ? [...methods, ...tail] : tail;
+    if (rightItems.length && (cores.length || whys.length)) {
+      colsRaw.push({
+        id: "method",
+        num: String(colsRaw.length + 1).padStart(2, "0"),
+        title: methods.length ? "方法原则与延伸" : (isDraft ? "延伸与感受" : "延伸思考"),
+        sub: methods.length ? "可复用经验与思考" : (isDraft ? "按需保留" : "个人感悟"),
+        list: rightItems,
+        accent: !cores.length,
+      });
+    }
 
     const W = 820;
     const heroY = 16;
@@ -354,7 +375,7 @@
       <g>
         <rect x="20" y="${heroY}" width="${W - 40}" height="${heroH}" rx="14" fill="var(--card)" stroke="var(--accent)" stroke-width="2" />
         <rect x="20" y="${heroY + 14}" width="4.5" height="${heroH - 28}" rx="2" fill="var(--accent)" />
-        <text x="38" y="${heroY + 26}" font-size="12" font-weight="600" fill="var(--accent)">核心结论 · ${_esc((card && card.date) || "")}</text>
+        <text x="38" y="${heroY + 26}" font-size="12" font-weight="600" fill="var(--accent)">核心认知 · ${_esc((card && card.date) || "")}</text>
         ${_renderLines(heroLines, 38, heroY + 52, 22, 'font-size="14" font-weight="600" fill="var(--fg)"')}
       </g>
     `;

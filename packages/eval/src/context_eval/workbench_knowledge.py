@@ -55,6 +55,7 @@ class KnowledgeGenerateIn(BaseModel):
 
 class KnowledgePruneIn(BaseModel):
     drop_deterministic_drafts: bool = False
+    drop_all_untouched_drafts: bool = False
 
 
 class KnowledgeItemsPatchIn(BaseModel):
@@ -239,7 +240,10 @@ def build_knowledge_router(
     @router.post("/api/v1/knowledge/prune-drafts")
     def prune_knowledge_drafts(body: KnowledgePruneIn | None = None) -> dict[str, Any]:
         req = body or KnowledgePruneIn()
-        return kstore.prune_noisy_drafts(drop_deterministic_drafts=req.drop_deterministic_drafts)
+        return kstore.prune_noisy_drafts(
+            drop_deterministic_drafts=req.drop_deterministic_drafts,
+            drop_all_untouched_drafts=req.drop_all_untouched_drafts,
+        )
 
     # ---- Parameterized card routes ----
 

@@ -489,7 +489,7 @@ function _knRenderInspectorHtml(card) {
         <div class="kn-insp-body">
           ${item && item.detail ? `
             <div class="kn-ev-card is-detail">
-              <div class="kn-ev-meta">提炼说明</div>
+              <div class="kn-ev-meta">原理解释与佐证</div>
               <div class="kn-ev-text">${esc(item.detail)}</div>
             </div>
           ` : ""}
@@ -844,8 +844,8 @@ function renderKnowledge() {
   } else {
     mainStageHtml = `
       <div class="kn-stage-card kn-empty-hero">
-        <h2>「知识」—— 面向你的可视化重点图卡与 Search Back</h2>
-        <p>把分散在 AI 对话、语音录音、网页精读和剪贴板里的思考，静默 20 分钟自动提炼成一张可勾选的纯矢量重点图，点掉噪音后沉淀成独立本地 Markdown 档案，并用 1-Hop 强弱关联串起你的认知演化。</p>
+        <h2>「知识」—— 面向你的认知沉淀与 Search Back</h2>
+        <p>自动剥离杂乱的项目流水账与工程日志，把分散在 AI 讨论、语音思考和深度阅读里的概念、底层机理、可复用原则与个人感受，提炼成清晰可勾选的纯矢量知识图卡，沉淀进本地独立 Markdown 与 1-Hop 认知演化网。</p>
         <div class="kn-empty-acts">
           <button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="scan-now" ${KN_STATE.busyAction ? "disabled" : ""}>扫描并生成近期图卡</button>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="toggle-candidates">手动选取上下文</button>

@@ -672,3 +672,49 @@ def test_knowledge_blocks_automated_schedules_isolates_long_browser_tabs_and_fal
     # Cleanup global cooldown state after test
     kc_mod._RUNNER_COOLDOWN_UNTIL.clear()
     kc_mod._LAST_GOOD_RUNNER = None
+
+
+def test_knowledge_context_packer_strips_logs_keeps_deep_prose_and_prioritizes_insights() -> None:
+    from context_hub.knowledge_cards import (
+        _candidate_knowledge_priority,
+        _normalize_branch_id,
+        _pack_knowledge_context_snippets,
+    )
+
+    deep_explanation = (
+        "uv run pytest -q\n"
+        "✓ 345 passed\n"
+        "diff --git a/foo.py b/foo.py\n"
+        "```python\nprint('ignore code block')\n```\n"
+        "| 指标 | v1 | v2 |\n"
+        "|---|---|---|\n"
+        + "这是一段关于背景铺垫的说明文字。" * 26
+        + "\n本质原因在于：当上游数据准入没有过滤不可证伪的公关口号时，下游无论怎么调优评测模型都无法提升真实信噪比。"
+    )
+    packed = _pack_knowledge_context_snippets(
+        [
+            {"id": "ev_deep", "source": "ai_chat", "role": "assistant", "title": "", "body_text": deep_explanation},
+            {"id": "ev_ack", "source": "ai_chat", "role": "user", "title": "", "body_text": "好的 收到"},
+        ],
+        char_budget=4000,
+    )
+    assert len(packed) == 1
+    assert "uv run pytest" not in packed[0]
+    assert "ignore code block" not in packed[0]
+    assert "diff --git" not in packed[0]
+    # Deep reasoning past the old 320-char cutoff MUST survive!
+    assert "不可证伪的公关口号" in packed[0]
+    assert len(packed[0]) > 340
+
+    # Knowledge-dense discussions & voice reflections must outrank pure ops/ticket status titles
+    p_voice = _candidate_knowledge_priority("关于认知负荷与产品设计原则的思考", "voice", 5)
+    p_insight = _candidate_knowledge_priority("评测系统性偏差复盘与原理对比", "ai_chat", 10)
+    p_ops = _candidate_knowledge_priority("请你回顾一下现在有哪些单子没解决完", "ai_chat", 10)
+    assert p_voice > p_ops
+    assert p_insight > p_ops
+
+    assert _normalize_branch_id("why") == "why"
+    assert _normalize_branch_id("pain") == "why"
+    assert _normalize_branch_id("method") == "method"
+    assert _normalize_branch_id("reflect") == "reflect"
+    assert _normalize_branch_id("extra") == "reflect"
