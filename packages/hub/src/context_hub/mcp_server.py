@@ -420,17 +420,31 @@ def build_mcp_server(
             minutes: int = 240,
             max_tokens: int = 1000,
         ) -> dict[str, Any]:
-            """ALWAYS call BEFORE answering when the user refers to past work, personal preferences, ongoing projects, prior decisions, recent activity, or uses cues like '之前/上次/刚才/继续/按我习惯/what was I doing'. Returns a compact (~1000-token) privacy-filtered Memory Context Pack (active decisions, durable memories, user profile, recent episodes, Workbench deep links). Use scope='recent' for recent timeline, scope='project' for full project profile & state, or pass `query` for hybrid CJK/EN search."""
+            """ALWAYS call BEFORE answering when the user refers to past work, personal preferences, ongoing projects, prior decisions, recent activity, or uses cues like '之前/上次/刚才/继续/按我习惯/what was I doing'. Returns a compact (~1000-token) privacy-filtered Memory Context Pack (active decisions, durable memories, user profile, recent episodes, bound Knowledge Vault notes, Workbench deep links). Use scope='recent' for recent timeline, scope='project' for full project profile & state, or pass `query` for hybrid CJK/EN search."""
             sc = (scope or "auto").strip().lower()
             wb_url = default_workbench_url()
-            if sc == "project" and project:
-                state = store.get_project_state(project, include_history=False, agent=True)
+            q_str = (query or "").strip()
+            p_str = (project or "").strip()
+
+            def _attach_knowledge_vault(target: dict[str, Any]) -> None:
+                with contextlib.suppress(Exception):
+                    kv = KnowledgeVaultManager(Path(store.data_dir), hub_store=store).recall_for_mcp(
+                        query=q_str or None,
+                        project=p_str or None,
+                        limit=4,
+                    )
+                    if kv:
+                        target["knowledge_vault"] = kv
+
+            if sc == "project" and p_str:
+                state = store.get_project_state(p_str, include_history=False, agent=True)
                 state["workbench_urls"] = {
-                    "project": f"{wb_url}/#/projects/{state.get('project') or project}",
+                    "project": f"{wb_url}/#/projects/{state.get('project') or p_str}",
                     "memory_index": f"{wb_url}/#/artifacts/MEMORY.md",
                 }
+                _attach_knowledge_vault(state)
                 return state
-            if sc == "recent" and not (query or "").strip() and not (project or "").strip():
+            if sc == "recent" and not q_str and not p_str:
                 recent = store.what_was_i_doing(
                     minutes=minutes, agent=True, max_tokens=max_tokens
                 )
@@ -442,27 +456,20 @@ def build_mcp_server(
                 return recent
 
             pack = store.get_context_pack(
-                query=(query or "").strip() or None,
-                project=(project or "").strip() or None,
+                query=q_str or None,
+                project=p_str or None,
                 minutes=minutes,
                 max_tokens=max_tokens,
                 agent=True,
                 workbench_base_url=wb_url,
             )
-            if not (query or "").strip() and not (project or "").strip():
+            if not q_str and not p_str:
                 pack["user_profile"] = store.get_user_profile()
-            elif project:
+            elif p_str:
                 pack["project_profile"] = store.get_project_profile(
-                    store.project_resolver.resolve({"project": project})
+                    store.project_resolver.resolve({"project": p_str})
                 )
-            with contextlib.suppress(Exception):
-                q_parts = [x.strip() for x in (query or "", project or "") if x and x.strip()]
-                kv = KnowledgeVaultManager(Path(store.data_dir), hub_store=store).recall_for_mcp(
-                    query=" ".join(q_parts) or None,
-                    limit=4,
-                )
-                if kv:
-                    pack["knowledge_vault"] = kv
+            _attach_knowledge_vault(pack)
             return pack
 
         @mcp.tool(annotations=write_safe)
@@ -711,9 +718,9 @@ def build_mcp_server(
             workbench_base_url=default_workbench_url(),
         )
         with contextlib.suppress(Exception):
-            q_parts = [x.strip() for x in (query or "", project or "") if x and x.strip()]
             kv = KnowledgeVaultManager(Path(store.data_dir), hub_store=store).recall_for_mcp(
-                query=" ".join(q_parts) or None,
+                query=(query or "").strip() or None,
+                project=(project or "").strip() or None,
                 limit=4,
             )
             if kv:

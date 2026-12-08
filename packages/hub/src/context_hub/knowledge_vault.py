@@ -61,11 +61,25 @@ from .privacy import redact_sensitive_text
 
 VAULT_CONFIG_FILENAME = "knowledge_vault_config.json"
 VAULT_TRIGGER_RUNS_FILENAME = "vault_trigger_runs.jsonl"
+VAULT_STAGED_SOURCES_FILENAME = "vault_staged_sources.json"
 
 VALID_TRIGGER_MODES = frozenset({"manual", "daily", "weekly", "idle"})
 VALID_TRIGGER_ACTIONS = frozenset({"ingest", "compile", "lint"})
 VALID_VAULT_RUNNERS = frozenset({"auto", *CLI_RUNNER_ORDER})
 VALID_OPEN_MODES = frozenset({"default", "obsidian", "reveal"})
+
+_MAX_INDEXED_VAULT_PAGES = 2500
+_VAULT_PAGES_CACHE_MAX = 16
+_VAULT_PAGES_CACHE_LOCK = threading.Lock()
+# vault_root_str -> (sig_tuple, per_file_map[(rel, cat, mtime_ns, size)] -> page_dict, sorted_pages)
+_VAULT_PAGES_CACHE: dict[
+    str,
+    tuple[
+        tuple[tuple[str, str, int, int], ...],
+        dict[tuple[str, str, int, int], dict[str, Any]],
+        list[dict[str, Any]],
+    ],
+] = {}
 
 DEFAULT_VAULT_CONFIG: dict[str, Any] = {
     "vault_path": "",
@@ -87,6 +101,10 @@ _INDEX_UPDATED_RE = re.compile(r"最后更新[:：]\s*(\d{4}-\d{2}-\d{2})")
 _FOOTER_RE = re.compile(r"\*由\s*LLM\s*从.*编译.*\*|compiled by llm", re.I)
 _HEADING1_RE = re.compile(r"^#\s+(.+?)\s*$")
 _BULLET_RE = re.compile(r"^[-*•]\s+(.+)$")
+_FRONTMATTER_SOURCE_KEY_RE = re.compile(
+    r"^raw_memory_source_key\s*:\s*['\"]?([^'\"\r\n]+?)['\"]?\s*$",
+    re.MULTILINE,
+)
 _SKIP_DIR_NAMES = frozenset(
     {
         ".git",
@@ -103,6 +121,22 @@ _SKIP_DIR_NAMES = frozenset(
         "build",
         "blume-site",
         ".venv",
+    }
+)
+_SKIP_GENERAL_TOP_DIRS_CF = frozenset({"raw", "clippings", "output", "templates", "_templates", "attachments", "assets"})
+_SKIP_GENERAL_NESTED_DIRS_CF = frozenset({"templates", "_templates", "attachments", "excalidraw"})
+_SKIP_KNOWLEDGE_FILENAMES_CF = frozenset(
+    {
+        "agents.md",
+        "claude.md",
+        "index.md",
+        "_index.md",
+        "_summaries.md",
+        "log.md",
+        "readme.md",
+        "_template.md",
+        "changelog.md",
+        "license.md",
     }
 )
 _SKIP_PENDING_NAMES = frozenset({"_template.md", "_index.md", "_summaries.md", "readme.md", "paper-index.md", "log.md"})
@@ -298,7 +332,12 @@ def _parse_markdown_overview(path: Path, vault_root: Path, category: str) -> dic
         "rel_path": rel,
         "slug": path.stem,
         "category": category,
-        "category_label": {"concept": "概念", "map": "主题地图", "connection": "跨主题关联"}.get(category, category),
+        "category_label": {
+            "concept": "概念",
+            "map": "主题地图",
+            "connection": "跨主题关联",
+            "note": "笔记",
+        }.get(category, category),
         "title": title,
         "summary": summary,
         "bullets": bullets[:4],
@@ -441,37 +480,28 @@ def _inspect_storage(vault_root: Path) -> dict[str, Any]:
 
 
 def _build_vault_file_lookup(vault_root: Path) -> set[str]:
-    """Collect valid wiki-link targets (relative paths with/without .md + stems) inside the Vault."""
+    """Collect valid wiki-link targets (relative paths with/without .md + stems) across the Vault."""
     targets: set[str] = set()
-    scan_roots = [
-        vault_root / "wiki",
-        vault_root / "raw",
-        vault_root / "output",
-        vault_root / "Clippings",
-    ]
-    for p in vault_root.glob("*.md"):
-        targets.add(p.name.casefold())
-        targets.add(p.stem.casefold())
-
-    for base in scan_roots:
-        if not base.is_dir():
-            continue
-        for root_dir, dirs, files in os.walk(base):
-            dirs[:] = [d for d in dirs if d not in _SKIP_DIR_NAMES and not d.startswith(".")]
-            for fn in files:
-                if fn.startswith("."):
-                    continue
-                fp = Path(root_dir) / fn
-                rel = fp.relative_to(vault_root).as_posix()
-                rel_no_ext = rel[:-3] if rel.lower().endswith(".md") else rel
-                targets.add(rel.casefold())
-                targets.add(rel_no_ext.casefold())
-                targets.add(fp.stem.casefold())
-                if rel.startswith("wiki/"):
-                    short_wiki = rel[5:]
-                    targets.add(short_wiki.casefold())
-                    if short_wiki.lower().endswith(".md"):
-                        targets.add(short_wiki[:-3].casefold())
+    visited = 0
+    for root_dir, dirs, files in os.walk(vault_root):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIR_NAMES and not d.startswith(".")]
+        for fn in files:
+            if fn.startswith("."):
+                continue
+            fp = Path(root_dir) / fn
+            rel = fp.relative_to(vault_root).as_posix()
+            rel_no_ext = rel[:-3] if rel.lower().endswith(".md") else rel
+            targets.add(rel.casefold())
+            targets.add(rel_no_ext.casefold())
+            targets.add(fp.stem.casefold())
+            if rel.startswith("wiki/"):
+                short_wiki = rel[5:]
+                targets.add(short_wiki.casefold())
+                if short_wiki.lower().endswith(".md"):
+                    targets.add(short_wiki[:-3].casefold())
+            visited += 1
+            if visited >= _MAX_INDEXED_VAULT_PAGES * 3:
+                return targets
     return targets
 
 
@@ -504,6 +534,7 @@ def _scan_pending_vault_files(
     index_blob: str,
     concepts: list[dict[str, Any]],
     limit: int = 30,
+    match_concepts: bool = True,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Find Vault Markdown files in Clippings / raw / output/reports not yet referenced in _summaries or _index."""
     watch_specs: list[tuple[str, Path, int]] = [
@@ -561,7 +592,7 @@ def _scan_pending_vault_files(
                 if "已归档" in title or "Clippings 指针" in head_sample or "已归档至" in head_sample:
                     continue
                 excerpt = _clean_plain(raw_txt[:1200], 170)
-                matched = _match_concepts_zero_token(f"{title}\n{raw_txt[:1500]}", concepts)
+                matched = _match_concepts_zero_token(f"{title}\n{raw_txt[:1500]}", concepts) if match_concepts else []
                 mtime_ms = int(st.st_mtime * 1000)
                 found.append(
                     {
@@ -668,8 +699,80 @@ class KnowledgeVaultManager:
         self._kstore = kstore
         self._hub_store = hub_store
         self.runs_path = self.root / VAULT_TRIGGER_RUNS_FILENAME
+        self.staged_sources_path = self.root / VAULT_STAGED_SOURCES_FILENAME
         self._run_lock = threading.Lock()
         self._active_run: dict[str, Any] | None = None
+
+    def _load_staged_sources_map(self) -> dict[str, dict[str, dict[str, Any]]]:
+        raw, _is_corrupt = read_json_dict_safe(self.staged_sources_path)
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, dict[str, Any]]] = {}
+        for vp, entries in raw.items():
+            if not isinstance(vp, str) or not isinstance(entries, dict):
+                continue
+            clean_entries: dict[str, dict[str, Any]] = {}
+            for sk, info in entries.items():
+                if isinstance(sk, str) and sk.strip() and isinstance(info, dict):
+                    clean_entries[sk.strip()] = dict(info)
+            if clean_entries:
+                out[vp] = clean_entries
+        return out
+
+    def _record_staged_source(
+        self,
+        vault_root: Path,
+        *,
+        source_key: str,
+        rel_path: str,
+        title: str,
+    ) -> None:
+        sk = (source_key or "").strip()
+        if not sk:
+            return
+        vp = str(vault_root.resolve())
+        data = self._load_staged_sources_map()
+        bucket = data.setdefault(vp, {})
+        bucket[sk] = {
+            "rel_path": rel_path,
+            "title": title[:120],
+            "staged_at": now_ms(),
+        }
+        with contextlib.suppress(OSError):
+            atomic_write_json(self.staged_sources_path, data)
+
+    def _extract_frontmatter_source_key(self, fp: Path) -> str:
+        try:
+            with fp.open("r", encoding="utf-8", errors="replace") as fh:
+                head = fh.read(900)
+        except OSError:
+            return ""
+        if not head.startswith("---"):
+            return ""
+        parts = head.split("---", 2)
+        if len(parts) < 2:
+            return ""
+        m = _FRONTMATTER_SOURCE_KEY_RE.search(parts[1])
+        return m.group(1).strip() if m else ""
+
+    def _collect_staged_source_keys(self, vault_root: Path) -> set[str]:
+        """Collect all Raw Memory source_keys already staged into raw/rawmemory/ or recorded as staged/compiled."""
+        keys: set[str] = set()
+        vp = str(vault_root.resolve())
+        persisted = self._load_staged_sources_map().get(vp) or {}
+        # Keep persisted staged source_keys excluded even if an Agent moved/renamed the staged file after compilation.
+        keys.update(persisted.keys())
+
+        for sub in (vault_root / "raw" / "rawmemory", vault_root / "raw" / "Inbox"):
+            if not sub.is_dir():
+                continue
+            for fp in sub.rglob("*.md"):
+                if any(part.startswith(".") for part in fp.relative_to(sub).parts):
+                    continue
+                sk = self._extract_frontmatter_source_key(fp)
+                if sk:
+                    keys.add(sk)
+        return keys
 
     def get_active_run(self) -> dict[str, Any] | None:
         with self._run_lock:
@@ -702,6 +805,8 @@ class KnowledgeVaultManager:
         if not raw:
             raise ValueError("请提供要初始化的目标目录路径")
         root = Path(raw).expanduser()
+        if root.exists() and not root.is_dir():
+            raise ValueError(f"目标路径不是目录：{root}")
         root.mkdir(parents=True, exist_ok=True)
         root = root.resolve()
 
@@ -799,7 +904,7 @@ class KnowledgeVaultManager:
             rel = pg["rel_path"]
             rel_short = rel[5:] if rel.startswith("wiki/") else rel
             rel_short_no_ext = rel_short[:-3] if rel_short.endswith(".md") else rel_short
-            if index_txt and (
+            if index_txt and rel.startswith("wiki/") and (
                 rel_short_no_ext.casefold() not in index_txt
                 and pg["slug"].casefold() not in index_txt
             ):
@@ -852,18 +957,118 @@ class KnowledgeVaultManager:
             "issues": issues[:15],
         }
 
-    def _scan_all_wiki_pages(self, vault_root: Path) -> list[dict[str, Any]]:
-        pages: list[dict[str, Any]] = []
+    def _collect_vault_markdown_entries(self, vault_root: Path) -> list[tuple[str, Path, str, int, int]]:
+        """Discover Karpathy Wiki pages (`wiki/{concepts,maps,connections}/`) AND standard Markdown/Obsidian notes."""
+        entries: list[tuple[str, Path, str, int, int]] = []
+        seen_rel: set[str] = set()
+
+        # 1. Canonical Karpathy Wiki subdirectories first
         for cat, sub in (("concept", "wiki/concepts"), ("map", "wiki/maps"), ("connection", "wiki/connections")):
             d = vault_root / sub
             if not d.is_dir():
                 continue
-            for fp in sorted(d.glob("*.md")):
-                if fp.name.startswith((".", "_")):
+            for root_dir, dirs, files in os.walk(d):
+                dirs[:] = sorted(x for x in dirs if x not in _SKIP_DIR_NAMES and not x.startswith("."))
+                for fn in sorted(files):
+                    if not fn.lower().endswith(".md") or fn.startswith((".", "_")):
+                        continue
+                    if fn.casefold() in _SKIP_KNOWLEDGE_FILENAMES_CF:
+                        continue
+                    fp = Path(root_dir) / fn
+                    rel = fp.relative_to(vault_root).as_posix()
+                    if rel in seen_rel:
+                        continue
+                    with contextlib.suppress(OSError):
+                        st = fp.stat()
+                        seen_rel.add(rel)
+                        entries.append((rel, fp, cat, st.st_mtime_ns, st.st_size))
+                    if len(entries) >= _MAX_INDEXED_VAULT_PAGES:
+                        return entries
+
+        # 2. General top-level & nested Markdown/Obsidian knowledge notes outside raw/Clippings/output/templates
+        root_res = vault_root.resolve()
+        for root_dir, dirs, files in os.walk(root_res):
+            cur_p = Path(root_dir)
+            is_top = cur_p == root_res
+            next_dirs: list[str] = []
+            for dname in sorted(dirs):
+                if dname in _SKIP_DIR_NAMES or dname.startswith((".", "_")):
                     continue
-                pages.append(_parse_markdown_overview(fp, vault_root, cat))
+                dcf = dname.casefold()
+                if is_top and dcf in _SKIP_GENERAL_TOP_DIRS_CF:
+                    continue
+                if dcf in _SKIP_GENERAL_NESTED_DIRS_CF:
+                    continue
+                next_dirs.append(dname)
+            dirs[:] = next_dirs
+
+            for fn in sorted(files):
+                if not fn.lower().endswith(".md") or fn.startswith((".", "_")):
+                    continue
+                if fn.casefold() in _SKIP_KNOWLEDGE_FILENAMES_CF:
+                    continue
+                fp = cur_p / fn
+                rel = fp.relative_to(root_res).as_posix()
+                if rel in seen_rel:
+                    continue
+                with contextlib.suppress(OSError):
+                    st = fp.stat()
+                    seen_rel.add(rel)
+                    entries.append((rel, fp, "concept", st.st_mtime_ns, st.st_size))
+                if len(entries) >= _MAX_INDEXED_VAULT_PAGES:
+                    return entries
+
+        return entries
+
+    def _scan_all_wiki_pages(self, vault_root: Path) -> list[dict[str, Any]]:
+        root_res = vault_root.resolve()
+        cache_key = str(root_res)
+        entries = self._collect_vault_markdown_entries(root_res)
+        sig = tuple((rel, cat, mtime_ns, size) for rel, _fp, cat, mtime_ns, size in entries)
+
+        with _VAULT_PAGES_CACHE_LOCK:
+            cached = _VAULT_PAGES_CACHE.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                return [dict(p) for p in cached[2]]
+            prev_file_map = cached[1] if cached is not None else {}
+
+        new_file_map: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+        pages: list[dict[str, Any]] = []
+        for rel, fp, cat, mtime_ns, size in entries:
+            fkey = (rel, cat, mtime_ns, size)
+            parsed = prev_file_map.get(fkey)
+            if parsed is None:
+                parsed = _parse_markdown_overview(fp, root_res, cat)
+            new_file_map[fkey] = parsed
+            pages.append(parsed)
+
         pages.sort(key=lambda p: (-int(p["mtime_ms"]), p["title"]))
-        return pages
+        with _VAULT_PAGES_CACHE_LOCK:
+            if len(_VAULT_PAGES_CACHE) >= _VAULT_PAGES_CACHE_MAX and cache_key not in _VAULT_PAGES_CACHE:
+                oldest_key = next(iter(_VAULT_PAGES_CACHE))
+                _VAULT_PAGES_CACHE.pop(oldest_key, None)
+            _VAULT_PAGES_CACHE[cache_key] = (sig, new_file_map, pages)
+        return [dict(p) for p in pages]
+
+    def get_lightweight_counts(self, vault_root: Path) -> dict[str, int]:
+        """Fast 0-token page & pending counts for `#today` pillar hydration."""
+        all_pages = self._scan_all_wiki_pages(vault_root)
+        index_path = vault_root / "wiki" / "_index.md"
+        summ_path = vault_root / "wiki" / "_summaries.md"
+        index_txt = index_path.read_text(encoding="utf-8", errors="replace") if index_path.is_file() else ""
+        summ_txt = summ_path.read_text(encoding="utf-8", errors="replace") if summ_path.is_file() else ""
+        index_blob = (index_txt + "\n" + summ_txt).casefold()
+        pending_total, _ = _scan_pending_vault_files(
+            vault_root,
+            index_blob=index_blob,
+            concepts=[],
+            limit=0,
+            match_concepts=False,
+        )
+        return {
+            "page_count": len(all_pages),
+            "pending_vault_total": pending_total,
+        }
 
     def get_overview(self, *, query: str = "", category: str = "all") -> dict[str, Any]:
         """Return lightweight Vault overview, Wiki summary cards, pending queues, 0-token lint, and trigger state."""
@@ -877,7 +1082,7 @@ class KnowledgeVaultManager:
 
         # Raw Memory high-signal multi-channel candidates (0-token funnel)
         raw_candidates = self.kstore.list_candidate_contexts(
-            limit=18,
+            limit=40 if vault_root is not None else 18,
             include_drafted=False,
             for_auto_scan=True,
         )
@@ -942,6 +1147,15 @@ class KnowledgeVaultManager:
             concepts=concepts,
             limit=30,
         )
+
+        # Exclude Raw Memory candidates already staged into raw/rawmemory/ or compiled so Inbox never duplicates them
+        staged_keys = self._collect_staged_source_keys(vault_root)
+        if staged_keys:
+            raw_candidates = [
+                rc for rc in raw_candidates
+                if str(rc.get("source_key") or "").strip() not in staged_keys
+            ]
+        raw_candidates = raw_candidates[:18]
 
         # Annotate Raw Memory candidates with 0-token matched Vault concepts!
         for rc in raw_candidates:
@@ -1039,6 +1253,7 @@ class KnowledgeVaultManager:
         self,
         query: str | None = None,
         *,
+        project: str | None = None,
         limit: int = 4,
     ) -> dict[str, Any] | None:
         """Full-vault 0-token lookup for local Agents via Raw Memory MCP when `mcp_recall_enabled` is True."""
@@ -1053,7 +1268,9 @@ class KnowledgeVaultManager:
         if not all_pages:
             return None
 
-        q_raw = (query or "").strip()
+        q_primary = (query or "").strip()
+        p_extra = (project or "").strip()
+        q_raw = q_primary or p_extra
         q_cf = q_raw.casefold()
         if not q_cf:
             top_maps = [p["title"] for p in all_pages if p["category"] == "map"][:4]
@@ -1068,9 +1285,10 @@ class KnowledgeVaultManager:
             }
 
         # Hybrid CJK/EN term + substring scoring across title, slug, summary, bullets, links
-        q_terms = {t.casefold() for t in _salient_terms(q_raw, limit=20) if len(t) >= 2}
+        combined_for_terms = f"{q_primary} {p_extra}".strip() if (q_primary and p_extra) else q_raw
+        q_terms = {t.casefold() for t in _salient_terms(combined_for_terms, limit=20) if len(t) >= 2}
         # Add whitespace tokens (e.g. "MCP", "KAN", "HITL") even if short
-        for tok in re.findall(r"[A-Za-z0-9_-]{2,}|[\u4e00-\u9fff]{2,}", q_raw):
+        for tok in re.findall(r"[A-Za-z0-9_-]{2,}|[\u4e00-\u9fff]{2,}", combined_for_terms):
             q_terms.add(tok.casefold())
 
         scored: list[tuple[float, dict[str, Any]]] = []
@@ -1104,7 +1322,14 @@ class KnowledgeVaultManager:
                     score += 0.4
                 scored.append((score, p))
 
-        scored.sort(key=lambda item: (-item[0], str(item[1].get("updated_date") or "")), reverse=False)
+        scored.sort(
+            key=lambda item: (
+                item[0],
+                str(item[1].get("updated_date") or ""),
+                int(item[1].get("mtime_ms") or 0),
+            ),
+            reverse=True,
+        )
         hits: list[dict[str, Any]] = []
         for sc, p in scored[: max(1, min(limit, 8))]:
             abs_p = str((vault_root / str(p["rel_path"])).resolve())
@@ -1193,20 +1418,28 @@ class KnowledgeVaultManager:
 
         target_dir = vault_root / "raw" / "rawmemory"
         target_dir.mkdir(parents=True, exist_ok=True)
+        # Check across existing staged files so identical source_key always reuses cleanly even if filename changed
+        for existing_fp in sorted(target_dir.glob("*.md")):
+            if self._extract_frontmatter_source_key(existing_fp) == source_key:
+                rel_existing = existing_fp.relative_to(vault_root).as_posix()
+                self._record_staged_source(
+                    vault_root,
+                    source_key=source_key,
+                    rel_path=rel_existing,
+                    title=title,
+                )
+                return {
+                    "ok": True,
+                    "reused": True,
+                    "rel_path": rel_existing,
+                    "title": title,
+                    "source_key": source_key,
+                }
+
         base_name = f"{day_str}-{_slug(title, 38) or 'context'}"
         target_path = target_dir / f"{base_name}.md"
         suffix = 2
         while target_path.exists():
-            # Reuse cleanly if same source_key already staged!
-            with contextlib.suppress(OSError):
-                if f"raw_memory_source_key: {source_key}" in target_path.read_text(encoding="utf-8", errors="replace")[:600]:
-                    return {
-                        "ok": True,
-                        "reused": True,
-                        "rel_path": target_path.relative_to(vault_root).as_posix(),
-                        "title": title,
-                        "source_key": source_key,
-                    }
             target_path = target_dir / f"{base_name}-{suffix}.md"
             suffix += 1
 
@@ -1237,11 +1470,18 @@ class KnowledgeVaultManager:
         fm_yaml = yaml.safe_dump(fm, allow_unicode=True, sort_keys=False).strip()
         full_md = f"---\n{fm_yaml}\n---\n\n" + "\n".join(sections).strip() + "\n"
         target_path.write_text(full_md, encoding="utf-8")
+        rel_out = target_path.relative_to(vault_root).as_posix()
+        self._record_staged_source(
+            vault_root,
+            source_key=source_key,
+            rel_path=rel_out,
+            title=title,
+        )
 
         return {
             "ok": True,
             "reused": False,
-            "rel_path": target_path.relative_to(vault_root).as_posix(),
+            "rel_path": rel_out,
             "title": title,
             "source_key": source_key,
         }
@@ -1278,7 +1518,8 @@ class KnowledgeVaultManager:
                 safe_targets.append(resolved.relative_to(vault_root).as_posix())
 
         # Fast 0-token lint path when lint is run in dry_run or as preflight
-        pre_lint = self.run_fast_lint(vault_root)
+        counts_info = self.get_lightweight_counts(vault_root)
+        pre_lint = self.run_fast_lint(vault_root, pending_count=counts_info["pending_vault_total"])
         if dry_run:
             return {
                 "ok": True,
@@ -1467,11 +1708,14 @@ class KnowledgeVaultManager:
                     uri = f"obsidian://open?path={urllib.parse.quote(str(target), safe='/')}"
                     cmd = ["open", uri]
                 else:
+                    eff_mode = "default"
                     cmd = ["open", str(target)]
             else:
                 cmd = ["open", str(target)]
             subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
+            if eff_mode == "obsidian":
+                eff_mode = "default"
             opener = shutil.which("xdg-open")
             if opener:
                 subprocess.Popen([opener, str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

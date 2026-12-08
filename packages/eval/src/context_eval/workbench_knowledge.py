@@ -21,7 +21,7 @@ from context_hub.knowledge_cards import (
     load_knowledge_config,
     save_knowledge_config,
 )
-from context_hub.knowledge_vault import KnowledgeVaultManager
+from context_hub.knowledge_vault import KnowledgeVaultManager, _resolve_vault_root
 from context_hub.store import HubStore
 
 
@@ -139,10 +139,12 @@ class KnowledgeBackgroundScheduler:
         *,
         vault_manager: KnowledgeVaultManager | None = None,
         poll_interval_seconds: int = 180,
+        enable_legacy_cards_daemon: bool = False,
     ):
         self.kstore = kstore
         self.vault_manager = vault_manager
         self.poll_interval_seconds = max(30, int(poll_interval_seconds))
+        self.enable_legacy_cards_daemon = bool(enable_legacy_cards_daemon)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_nightly_day: str = ""
@@ -201,35 +203,46 @@ class KnowledgeBackgroundScheduler:
                 self._last_vault_idle_at = time.monotonic()
                 self.vault_manager.trigger_vault_agent(action="ingest", trigger_source="idle")
 
+    def _tick_legacy_cards(self) -> None:
+        if not self.enable_legacy_cards_daemon:
+            return
+        cfg = load_knowledge_config(self.kstore.root)
+        if not cfg.get("enabled", True):
+            return
+        now_dt = datetime.datetime.now().astimezone()
+        day_key = now_dt.strftime("%Y-%m-%d")
+        nightly_due = (
+            self._last_nightly_day != day_key
+            and (
+                now_dt.hour > int(cfg["nightly_hour"])
+                or (
+                    now_dt.hour == int(cfg["nightly_hour"])
+                    and now_dt.minute >= int(cfg["nightly_minute"])
+                )
+            )
+        )
+        if nightly_due:
+            self._last_nightly_day = day_key
+            self.kstore.scan_closed_contexts(
+                trigger_reason="nightly",
+                use_runner=(cfg.get("runner_mode", "auto") != "deterministic"),
+                max_cards=min(4, int(cfg.get("max_cards_per_scan", 6))),
+            )
+        else:
+            self.kstore.scan_closed_contexts(
+                trigger_reason="idle_timeout",
+                use_runner=(cfg.get("runner_mode", "auto") != "deterministic"),
+                max_cards=min(3, int(cfg.get("max_cards_per_scan", 6))),
+            )
+        self._last_sweep_at = int(time.time() * 1000)
+
     def _loop(self) -> None:
         # Short initial delay so workbench startup stays instant
         if self._stop.wait(12.0):
             return
         while not self._stop.is_set():
             try:
-                cfg = load_knowledge_config(self.kstore.root)
-                if cfg.get("enabled", True):
-                    now_dt = datetime.datetime.now().astimezone()
-                    day_key = now_dt.strftime("%Y-%m-%d")
-                    nightly_due = (
-                        self._last_nightly_day != day_key
-                        and (now_dt.hour > int(cfg["nightly_hour"])
-                             or (now_dt.hour == int(cfg["nightly_hour"]) and now_dt.minute >= int(cfg["nightly_minute"])))
-                    )
-                    if nightly_due:
-                        self._last_nightly_day = day_key
-                        self.kstore.scan_closed_contexts(
-                            trigger_reason="nightly",
-                            use_runner=(cfg.get("runner_mode", "auto") != "deterministic"),
-                            max_cards=min(4, int(cfg.get("max_cards_per_scan", 6))),
-                        )
-                    else:
-                        self.kstore.scan_closed_contexts(
-                            trigger_reason="idle_timeout",
-                            use_runner=(cfg.get("runner_mode", "auto") != "deterministic"),
-                            max_cards=min(3, int(cfg.get("max_cards_per_scan", 6))),
-                        )
-                    self._last_sweep_at = int(time.time() * 1000)
+                self._tick_legacy_cards()
                 self._tick_vault_trigger()
             except Exception:
                 pass
@@ -256,15 +269,19 @@ def build_knowledge_router(
         dream_cfg = load_dream_config(root)
         runners = detect_dream_runners(root, config=dream_cfg)
         vcfg = vault_mgr.get_config()
+        vault_root = _resolve_vault_root(str(vcfg.get("vault_path") or ""))
         st["runners"] = {
             "has_automated_runner": bool(runners.get("has_automated_runner")),
             "active_runner": runners.get("active_runner"),
         }
-        st["vault"] = {
-            "configured": bool(str(vcfg.get("vault_path") or "").strip() and Path(str(vcfg["vault_path"])).is_dir()),
+        vault_info: dict[str, Any] = {
+            "configured": vault_root is not None,
             "vault_path": str(vcfg.get("vault_path") or ""),
             "trigger_mode": str(vcfg.get("trigger_mode") or "manual"),
         }
+        if vault_root is not None:
+            vault_info.update(vault_mgr.get_lightweight_counts(vault_root))
+        st["vault"] = vault_info
         return st
 
     @router.get("/api/v1/knowledge/config")
@@ -385,14 +402,14 @@ def build_knowledge_router(
         try:
             cfg = vault_mgr.update_config(patch)
             return {"ok": True, "config": cfg}
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
     @router.post("/api/v1/knowledge/vault/init")
     def post_knowledge_vault_init(body: VaultInitIn) -> dict[str, Any]:
         try:
             return vault_mgr.init_vault_skeleton(body.target_dir)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
     @router.post("/api/v1/knowledge/vault/stage")
@@ -405,7 +422,7 @@ def build_knowledge_router(
                 raw_id=body.raw_id,
                 allow_local_only=body.allow_local_only,
             )
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         if body.trigger_ingest and staged.get("rel_path"):
             trig = vault_mgr.trigger_vault_agent(
@@ -434,10 +451,10 @@ def build_knowledge_router(
         req = body or VaultOpenIn()
         try:
             return vault_mgr.open_vault_file(rel_path=req.rel_path, mode=req.mode)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
 
     # ---- Parameterized card routes ----
 
