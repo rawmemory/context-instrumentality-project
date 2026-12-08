@@ -142,12 +142,12 @@ fail() {
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
-if [ "$OS" != "Darwin" ]; then
+if [ "$OS" != "Darwin" ] && [ "$DRY_RUN" -eq 0 ]; then
   fail "This installer targets macOS (detected: $OS). For Linux/WSL, install the Python wheel via: uv pip install ${WHEEL_FILE}"
 fi
 
 # Fallback to ~/Applications if /Applications is not writable and caller didn't override
-if [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ ! -w "$APPS_DIR" ]; then
+if [ "$DRY_RUN" -eq 0 ] && [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ ! -w "$APPS_DIR" ]; then
   warn "/Applications is not writable without sudo; installing apps into $HOME/Applications instead."
   APPS_DIR="$HOME/Applications"
 fi
