@@ -815,23 +815,51 @@ def merge_autofill_bundle(
     for rec in decrypted_records:
         kind = rec.get("kind")
         sec = rec.get("secret") or {}
-        if kind == "person_profile":
-            _set_basic("full_name", str(sec.get("full_name") or ""), "name", overwrite=True)
-            _set_basic("legal_name_en", str(sec.get("legal_name_en") or ""), "name", overwrite=True)
+        if kind in {"person_profile", "profile"}:
+            _set_basic("full_name", str(sec.get("full_name") or sec.get("name") or ""), "name", overwrite=True)
+            _set_basic("legal_name_en", str(sec.get("legal_name_en") or sec.get("english_name") or ""), "name", overwrite=True)
             _set_basic("nickname", str(sec.get("nickname") or ""), "plain", overwrite=True)
             _set_basic("role_relation", str(sec.get("role_relation") or ""), "plain", overwrite=True)
             _set_basic("birth_date", str(sec.get("birth_date") or ""), "plain", overwrite=True)
             _set_basic("gender", str(sec.get("gender") or ""), "plain", overwrite=True)
             _set_basic("nationality", str(sec.get("nationality") or ""), "plain", overwrite=True)
+            for flat_loc_key in ("country", "province", "city", "postal_code"):
+                if sec.get(flat_loc_key):
+                    _set_basic(flat_loc_key, str(sec.get(flat_loc_key) or ""), "plain", overwrite=True)
             for p in sec.get("phones") or []:
                 if isinstance(p, dict):
                     _add_phone(p)
+                elif isinstance(p, str) and p.strip():
+                    _add_phone({"label": "电话", "number": p.strip()})
+            flat_phone = str(sec.get("phone") or sec.get("mobile") or "").strip()
+            if flat_phone:
+                _add_phone({"label": "电话", "number": flat_phone, "primary": not base["phones"]})
             for e in sec.get("emails") or []:
                 if isinstance(e, dict):
                     _add_email(e)
+                elif isinstance(e, str) and e.strip():
+                    _add_email({"label": "邮箱", "address": e.strip()})
+            flat_email = str(sec.get("email") or "").strip()
+            if flat_email:
+                _add_email({"label": "邮箱", "address": flat_email, "primary": not base["emails"]})
             for a in sec.get("addresses") or []:
                 if isinstance(a, dict):
                     _add_addr(a)
+                elif isinstance(a, str) and a.strip():
+                    _add_addr({"label": "地址", "full_address": a.strip()})
+            flat_addr = str(sec.get("full_address") or sec.get("address") or "").strip()
+            if flat_addr:
+                _add_addr(
+                    {
+                        "label": str(sec.get("label") or rec.get("label") or "地址"),
+                        "full_address": flat_addr,
+                        "country": str(sec.get("country") or ""),
+                        "province": str(sec.get("province") or ""),
+                        "city": str(sec.get("city") or ""),
+                        "postal_code": str(sec.get("postal_code") or ""),
+                        "primary": not base["addresses"],
+                    }
+                )
             for b in sec.get("bank_accounts") or []:
                 if isinstance(b, dict):
                     _add_bank(b)

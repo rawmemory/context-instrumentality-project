@@ -538,8 +538,24 @@ def _atomic_write_text(path: Path, content: str) -> None:
 
 
 # ---------------- Layer 2: Managed Always-On Static Rule ----------------
-def _build_managed_rule_block() -> str:
-    return f"{RULE_START_MARK}\n{build_always_on_rule_markdown().rstrip()}\n{RULE_END_MARK}\n"
+_RULE_OWNERS_RE = re.compile(r"<!--\s*raw-memory-owners:\s*([a-z0-9_,\s-]+?)\s*-->", re.I)
+
+
+def _extract_rule_owners(block: str) -> set[str] | None:
+    """Return explicit owner client IDs recorded in a shared managed rule block, or None if untagged (legacy)."""
+    m = _RULE_OWNERS_RE.search(block or "")
+    if not m:
+        return None
+    owners = {tok.strip() for tok in m.group(1).split(",") if tok.strip()}
+    return owners or None
+
+
+def _build_managed_rule_block(owners: set[str] | None = None) -> str:
+    body = build_always_on_rule_markdown().rstrip()
+    if owners:
+        owner_tag = f"<!-- raw-memory-owners: {','.join(sorted(owners))} -->\n"
+        return f"{RULE_START_MARK}\n{owner_tag}{body}\n{RULE_END_MARK}\n"
+    return f"{RULE_START_MARK}\n{body}\n{RULE_END_MARK}\n"
 
 
 def _strip_managed_rule_block(text: str) -> str:
@@ -554,31 +570,97 @@ def _strip_managed_rule_block(text: str) -> str:
 
 def _inspect_rule(spec: AgentClientSpec, *, home_dir: Path) -> dict[str, Any]:
     if not spec.rel_rule_path:
-        return {"supported": False, "installed": False, "up_to_date": False, "path": ""}
+        return {
+            "supported": False,
+            "installed": False,
+            "up_to_date": False,
+            "path": "",
+            "shared_rule_peer_owns": False,
+            "shared_rule_owners": None,
+        }
     path = home_dir / spec.rel_rule_path
-    expected_block = _build_managed_rule_block().strip()
+    expected_body = build_always_on_rule_markdown().strip()
     if not path.is_file():
-        return {"supported": True, "installed": False, "up_to_date": False, "path": str(path)}
+        return {
+            "supported": True,
+            "installed": False,
+            "up_to_date": False,
+            "path": str(path),
+            "shared_rule_peer_owns": False,
+            "shared_rule_owners": None,
+        }
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
-        return {"supported": True, "installed": False, "up_to_date": False, "path": str(path)}
+        return {
+            "supported": True,
+            "installed": False,
+            "up_to_date": False,
+            "path": str(path),
+            "shared_rule_peer_owns": False,
+            "shared_rule_owners": None,
+        }
     has_block = RULE_START_MARK in text and RULE_END_MARK in text
+    if not has_block:
+        return {
+            "supported": True,
+            "installed": False,
+            "up_to_date": False,
+            "path": str(path),
+            "shared_rule_peer_owns": False,
+            "shared_rule_owners": None,
+        }
+    block = _extract_managed_rule_block(text)
+    owners = _extract_rule_owners(block)
+    has_shared_peers = bool(_find_shared_rule_peers(spec))
+    if has_shared_peers and owners is not None and spec.id not in owners:
+        return {
+            "supported": True,
+            "installed": False,
+            "up_to_date": False,
+            "path": str(path),
+            "shared_rule_peer_owns": True,
+            "shared_rule_owners": sorted(owners),
+        }
     return {
         "supported": True,
-        "installed": has_block,
-        "up_to_date": expected_block in text,
+        "installed": True,
+        "up_to_date": expected_body in block,
         "path": str(path),
+        "shared_rule_peer_owns": False,
+        "shared_rule_owners": sorted(owners) if owners is not None else None,
     }
 
 
-def _install_rule(spec: AgentClientSpec, *, home_dir: Path) -> bool:
+def _install_rule(
+    spec: AgentClientSpec,
+    *,
+    home_dir: Path,
+    data_dir: Path | None = None,
+) -> bool:
     if not spec.rel_rule_path:
         return False
     path = home_dir / spec.rel_rule_path
     existing = path.read_text(encoding="utf-8") if path.is_file() else ""
+    existing_block = _extract_managed_rule_block(existing) if existing else ""
     base = _strip_managed_rule_block(existing)
-    block = _build_managed_rule_block()
+    peers = _find_shared_rule_peers(spec)
+    owners: set[str] | None = None
+    if peers:
+        existing_owners = _extract_rule_owners(existing_block) if existing_block else None
+        if existing_owners is not None:
+            owners = existing_owners | {spec.id}
+        elif existing_block:
+            # Upgrading an untagged legacy shared rule file: preserve peers that actively use legacy layers
+            inferred: set[str] = {spec.id}
+            if data_dir is not None:
+                for peer in peers:
+                    if _peer_has_own_legacy_layers(peer, home_dir=home_dir, data_dir=data_dir):
+                        inferred.add(peer.id)
+            owners = inferred
+        else:
+            owners = {spec.id}
+    block = _build_managed_rule_block(owners=owners)
     updated = f"{base}\n{block}" if base else block
     _atomic_write_text(path, updated)
     return True
@@ -602,7 +684,8 @@ def _find_shared_rule_peers(spec: AgentClientSpec) -> list[AgentClientSpec]:
     ]
 
 
-def _uninstall_rule(spec: AgentClientSpec, *, home_dir: Path) -> bool:
+def _remove_shared_rule_owner_only(spec: AgentClientSpec, *, home_dir: Path) -> bool:
+    """Drop `spec.id` from a shared rule block's owner comment without stripping the block needed by peers."""
     if not spec.rel_rule_path:
         return False
     path = home_dir / spec.rel_rule_path
@@ -611,6 +694,47 @@ def _uninstall_rule(spec: AgentClientSpec, *, home_dir: Path) -> bool:
     existing = path.read_text(encoding="utf-8")
     if RULE_START_MARK not in existing:
         return False
+    existing_block = _extract_managed_rule_block(existing)
+    existing_owners = _extract_rule_owners(existing_block)
+    if existing_owners is None or spec.id not in existing_owners:
+        return False
+    remaining = existing_owners - {spec.id}
+    if not remaining:
+        return False
+    base = _strip_managed_rule_block(existing)
+    block = _build_managed_rule_block(owners=remaining)
+    updated = f"{base}\n{block}" if base else block
+    _atomic_write_text(path, updated)
+    return True
+
+
+def _uninstall_rule(
+    spec: AgentClientSpec,
+    *,
+    home_dir: Path,
+    force_strip: bool = False,
+) -> bool:
+    if not spec.rel_rule_path:
+        return False
+    path = home_dir / spec.rel_rule_path
+    if not path.is_file():
+        return False
+    existing = path.read_text(encoding="utf-8")
+    if RULE_START_MARK not in existing:
+        return False
+    if not force_strip and _find_shared_rule_peers(spec):
+        existing_block = _extract_managed_rule_block(existing)
+        existing_owners = _extract_rule_owners(existing_block)
+        if existing_owners is not None:
+            if spec.id not in existing_owners:
+                return False
+            remaining = existing_owners - {spec.id}
+            if remaining:
+                base = _strip_managed_rule_block(existing)
+                block = _build_managed_rule_block(owners=remaining)
+                updated = f"{base}\n{block}" if base else block
+                _atomic_write_text(path, updated)
+                return True
     updated = _strip_managed_rule_block(existing)
     _atomic_write_text(path, updated)
     return True
@@ -1307,6 +1431,70 @@ def compute_client_token_bill(
     }
 
 
+def _peer_has_own_legacy_layers(
+    peer: AgentClientSpec,
+    *,
+    home_dir: Path,
+    data_dir: Path,
+    bundled_skills: dict[str, str] | None = None,
+) -> bool:
+    """Non-recursive check: does `peer` have its own non-rule legacy layers (MCP, hook, or legacy 4-skills)?"""
+    cfg_path = home_dir / peer.rel_config_path
+    if cfg_path.is_file():
+        with contextlib.suppress(Exception):
+            raw = cfg_path.read_text(encoding="utf-8")
+            if peer.format == "json" and raw.strip():
+                allow_jsonc = peer.config_schema in {"opencode_mcp", "zed_context_servers"}
+                obj = _load_json_config_object(raw, allow_jsonc=allow_jsonc)
+                if peer.config_schema == "opencode_mcp":
+                    entry = (obj.get("mcp") or {}).get(MCP_SERVER_NAME) if isinstance(obj.get("mcp"), dict) else None
+                    if isinstance(entry, dict) and entry.get("enabled", True) is not False and entry.get("command"):
+                        return True
+                    legacy = (obj.get("mcpServers") or {}).get(MCP_SERVER_NAME) if isinstance(obj.get("mcpServers"), dict) else None
+                    if isinstance(legacy, dict):
+                        return True
+                elif peer.config_schema == "zed_context_servers":
+                    entry = (obj.get("context_servers") or {}).get(MCP_SERVER_NAME) if isinstance(obj.get("context_servers"), dict) else None
+                    if isinstance(entry, dict) and entry.get("command"):
+                        return True
+                else:
+                    servers = obj.get("mcpServers")
+                    if isinstance(servers, dict) and isinstance(servers.get(MCP_SERVER_NAME), dict):
+                        return True
+            elif peer.format == "toml" and raw.strip():
+                obj = tomllib.loads(raw)
+                servers = obj.get("mcp_servers") if isinstance(obj, dict) else None
+                if isinstance(servers, dict) and isinstance(servers.get(MCP_SERVER_NAME), dict):
+                    return True
+    hook_info = _inspect_hook(peer, home_dir=home_dir, data_dir=data_dir)
+    if hook_info.get("installed"):
+        return True
+    skills_info = _inspect_skills(peer, home_dir=home_dir, bundled_skills=bundled_skills)
+    return bool(skills_info.get("legacy_installed_names"))
+
+
+def _sum_deduped_startup_tokens(clients: list[dict[str, Any]]) -> int:
+    """Sum startup tokens across clients while deduplicating shared managed rule files (e.g. ~/.gemini/GEMINI.md)."""
+    total = 0
+    seen_rule_paths: set[str] = set()
+    for c in clients:
+        tb = c.get("token_bill") or {}
+        tok = int(tb.get("startup_tokens") or 0)
+        if tok <= 0:
+            continue
+        layers_tb = tb.get("layers") or {}
+        rule_tok = int(layers_tb.get("rule") or 0)
+        rule_layer = (c.get("layers") or {}).get("rule") or {}
+        rule_path = str(rule_layer.get("path") or "").strip()
+        if rule_tok > 0 and rule_path:
+            if rule_path in seen_rule_paths:
+                tok = max(0, tok - rule_tok)
+            else:
+                seen_rule_paths.add(rule_path)
+        total += tok
+    return total
+
+
 def _inspect_client_config(
     spec: AgentClientSpec,
     *,
@@ -1448,6 +1636,34 @@ def _inspect_client_config(
     rule_info = _inspect_rule(spec, home_dir=home_dir)
     skills_info = _inspect_skills(spec, home_dir=home_dir, bundled_skills=bundled_skills)
     hook_info = _inspect_hook(spec, home_dir=home_dir, data_dir=data_dir)
+    # Backward-compatible shared-rule guard (e.g. legacy untagged `~/.gemini/GEMINI.md`):
+    # If `spec` has ONLY lightweight single CLI skill (no MCP/hook/legacy 4-skills) and a peer sharing
+    # the same rule path DOES have its own legacy layers (MCP/hook/4-skills), do NOT falsely bill or
+    # classify `spec` as `legacy_4layer`.
+    if (
+        rule_info.get("installed")
+        and rule_info.get("shared_rule_owners") is None
+        and not mcp_connected
+        and not hook_info.get("installed")
+        and not skills_info.get("legacy_installed_names")
+    ):
+        shared_peers = _find_shared_rule_peers(spec)
+        if shared_peers:
+            owning_peers = [
+                p.id
+                for p in shared_peers
+                if _peer_has_own_legacy_layers(
+                    p, home_dir=home_dir, data_dir=data_dir, bundled_skills=bundled_skills
+                )
+            ]
+            if owning_peers:
+                rule_info = {
+                    **rule_info,
+                    "installed": False,
+                    "up_to_date": False,
+                    "shared_rule_peer_owns": True,
+                    "shared_rule_owners": sorted(owning_peers),
+                }
     mcp_info = {
         "connected": mcp_connected,
         "up_to_date": mcp_up_to_date,
@@ -1680,13 +1896,24 @@ def _shared_rule_peers_needing_rule(
     data_dir: Path,
     workbench_url: str,
 ) -> list[str]:
-    """Return peer client IDs sharing `spec.rel_rule_path` that still have legacy MCP active."""
+    """Return peer client IDs sharing `spec.rel_rule_path` that still own or need the managed rule block."""
     peers = _find_shared_rule_peers(spec)
     if not peers:
         return []
+    rule_path = home_dir / spec.rel_rule_path if spec.rel_rule_path else None
+    explicit_owners: set[str] | None = None
+    if rule_path is not None and rule_path.is_file():
+        with contextlib.suppress(OSError):
+            explicit_owners = _extract_rule_owners(
+                _extract_managed_rule_block(rule_path.read_text(encoding="utf-8"))
+            )
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=DEFAULT_MCP_PROFILE)
     needing: list[str] = []
     for peer in peers:
+        if explicit_owners is not None:
+            if peer.id in explicit_owners:
+                needing.append(peer.id)
+            continue
         info = _inspect_client_config(
             peer,
             home_dir=home_dir,
@@ -1696,7 +1923,13 @@ def _shared_rule_peers_needing_rule(
             allow_host_probe=False,
         )
         mcp_layer = info["layers"]["mcp"]
-        if mcp_layer["connected"] and str(mcp_layer.get("profile") or "") in {"compact", "full", "legacy"}:
+        hook_layer = info["layers"]["hook"]
+        skills_layer = info["layers"]["skills"]
+        if (
+            (mcp_layer["connected"] and str(mcp_layer.get("profile") or "") in {"compact", "full", "legacy"})
+            or hook_layer.get("installed")
+            or bool(skills_layer.get("legacy_installed_names"))
+        ):
             needing.append(peer.id)
     return needing
 
@@ -1808,7 +2041,7 @@ def install_agent_mcp(
             _uninstall_mcp_config(spec, home_dir=home)
         entry = build_mcp_server_entry(data_dir, workbench_url, profile=DEFAULT_MCP_PROFILE)
 
-    if eff_install_rule and _install_rule(spec, home_dir=home):
+    if eff_install_rule and _install_rule(spec, home_dir=home, data_dir=data_dir):
         installed_layers.append("rule")
     if eff_skills_mode != "none" and _install_skills(spec, home_dir=home, skills_mode=eff_skills_mode):
         installed_layers.append("skills")
@@ -1856,7 +2089,10 @@ def uninstall_agent_mcp(
         preserved_peers = _shared_rule_peers_needing_rule(
             spec, home_dir=home, data_dir=data_dir, workbench_url=workbench_url
         )
-    if not preserved_peers and _uninstall_rule(spec, home_dir=home):
+    if preserved_peers:
+        if _remove_shared_rule_owner_only(spec, home_dir=home):
+            removed_layers.append("rule")
+    elif _uninstall_rule(spec, home_dir=home, force_strip=True):
         removed_layers.append("rule")
 
     if _uninstall_skills(spec, home_dir=home):
@@ -1919,11 +2155,11 @@ def set_agent_client_layers(
     if rule is not None and spec.rel_rule_path:
         peers = [p.id for p in _find_shared_rule_peers(spec)]
         if rule:
-            if _install_rule(spec, home_dir=home):
+            if _install_rule(spec, home_dir=home, data_dir=data_dir):
                 changed_layers.append("rule:on")
                 shared_rule_affected_peers = peers
         else:
-            if _uninstall_rule(spec, home_dir=home):
+            if _uninstall_rule(spec, home_dir=home, force_strip=False):
                 changed_layers.append("rule:off")
                 shared_rule_affected_peers = peers
 
@@ -2008,8 +2244,10 @@ def slim_down_agent_client(
         )
         _uninstall_skills(spec, home_dir=home)
 
-    if not preserved_peers:
-        _uninstall_rule(spec, home_dir=home)
+    if preserved_peers:
+        _remove_shared_rule_owner_only(spec, home_dir=home)
+    else:
+        _uninstall_rule(spec, home_dir=home, force_strip=True)
     _uninstall_hook(spec, home_dir=home)
 
     after = _inspect_client_config(
@@ -2106,7 +2344,7 @@ def pause_all_agent_injections(
 
     # Snapshot EVERY client BEFORE stripping any file (critical for shared `.gemini/GEMINI.md`!)
     snapshot_clients: dict[str, dict[str, Any]] = {}
-    freed_tokens = 0
+    paused_client_objs: list[dict[str, Any]] = []
     for c in st.get("clients") or []:
         layers = c.get("layers") or {}
         mcp_l = layers.get("mcp") or {}
@@ -2122,7 +2360,7 @@ def pause_all_agent_injections(
         if not has_any:
             continue
         tok = int((c.get("token_bill") or {}).get("startup_tokens") or 0)
-        freed_tokens += tok
+        paused_client_objs.append(c)
         snapshot_clients[c["id"]] = {
             "mcp_profile": (
                 str(mcp_l.get("profile") or DEFAULT_MCP_PROFILE)
@@ -2136,6 +2374,7 @@ def pause_all_agent_injections(
             "channel_mode": str(c.get("channel_mode") or ""),
             "startup_tokens": tok,
         }
+    freed_tokens = _sum_deduped_startup_tokens(paused_client_objs)
 
     snap_path = _pause_snapshot_path(data_dir)
     payload = {
@@ -2150,7 +2389,7 @@ def pause_all_agent_injections(
     # Strip all managed Raw Memory injections across all 9 clients cleanly
     for spec in DEFAULT_AGENT_CLIENTS:
         _uninstall_mcp_config(spec, home_dir=home)
-        _uninstall_rule(spec, home_dir=home)
+        _uninstall_rule(spec, home_dir=home, force_strip=True)
         _uninstall_skills(spec, home_dir=home)
         _uninstall_hook(spec, home_dir=home)
 
@@ -2205,7 +2444,7 @@ def resume_all_agent_injections(
                 profile=eff_prof,
             )
         if saved.get("rule"):
-            _install_rule(spec, home_dir=home)
+            _install_rule(spec, home_dir=home, data_dir=data_dir)
 
         saved_skills_mode = str(saved.get("skills_mode") or "none")
         saved_skill_list = list(saved.get("installed_skills") or [])
@@ -2574,7 +2813,7 @@ def get_agents_connect_status(
     connected_count = sum(1 for c in clients if c["connected"])
     installed_count = sum(1 for c in clients if c["detected"])
     connected_names = [str(c["name"]) for c in clients if c["connected"]]
-    total_startup_tokens = sum(int((c.get("token_bill") or {}).get("startup_tokens") or 0) for c in clients)
+    total_startup_tokens = _sum_deduped_startup_tokens(clients)
     legacy_4layer_count = sum(1 for c in clients if (c.get("token_bill") or {}).get("is_legacy_4layer"))
 
     dream_status: dict[str, Any] = {}

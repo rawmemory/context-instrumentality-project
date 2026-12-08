@@ -23,7 +23,7 @@ import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
@@ -48,8 +48,8 @@ from context_collectors.clipcontext import ClipContextCollector
 from context_collectors.registry import list_channel_specs
 from context_collectors.runtime import DirectHubSink, HubCheckpointStore, run_collector
 from context_collectors.window import WindowFocusCollector
-from context_hub.anchors import canonicalize_url
 from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
+from context_hub.cli import is_agent_injection_paused
 from context_hub.models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -61,7 +61,7 @@ from context_hub.models import (
     new_ulid,
     now_ms,
 )
-from context_hub.privacy import detect_secrets
+from context_hub.privacy import sanitize_http_url, sanitize_raw_event_urls
 from context_hub.store import HubStore, HubStoreError
 from context_hub.tokenizer import index_tokens
 from context_vault import VaultApprovalBroker, VaultAuthError, VaultStore, default_vault_dir
@@ -241,10 +241,10 @@ class VoiceVerifyIn(BaseModel):
 
 class AgentClientActionIn(BaseModel):
     client_id: str = Field(..., min_length=1, max_length=64)
-    profile: str = "compact"
-    install_rule: bool = True
+    profile: str = "auto"
+    install_rule: bool = False
     install_skills: bool = True
-    install_hook: bool = True
+    install_hook: bool = False
 
 
 class AgentTestIn(BaseModel):
@@ -414,105 +414,17 @@ class RevokeSourceV2In(BaseModel):
     source_id: str = Field(..., min_length=1, max_length=512)
 
 
-_EXTRA_SENSITIVE_URL_QUERY_KEYS = frozenset(
-    {
-        "id_token",
-        "auth_token",
-        "client_secret",
-        "oauth_token",
-        "private_token",
-        "bearer",
-        "jwt",
-        "authorization",
-        "pwd",
-        "state",
-        "nonce",
-        "csrf_token",
-        "xsrf_token",
-        "ticket",
-        "sid",
-        "jsessionid",
-        "phpsessid",
-        "x-amz-signature",
-        "x-amz-credential",
-        "x-amz-security-token",
-        "x-goog-signature",
-        "x-goog-credential",
-    }
-)
-_SENSITIVE_URL_KEY_RE = re.compile(
-    r"(?:^(?:x-amz-|x-goog-|oauth_)|(?:^|[_-])(?:token|secret|password|passwd|apikey|api_key|signature|credential|auth_key|access_key|private_key)$)",
-    re.I,
-)
 _EXT_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://")
 
 
 def _sanitize_v2_url(raw_url: str) -> str:
     """Canonicalize HTTP(S) URLs and strip userinfo, fragments, tracking & sensitive auth params."""
-    stripped = raw_url.strip()
-    if not stripped:
-        return raw_url
-    try:
-        initial = urlsplit(stripped)
-    except ValueError:
-        return raw_url
-    if initial.scheme.lower() not in ("http", "https") or not initial.hostname:
-        return raw_url
-    norm = canonicalize_url(stripped)
-    try:
-        parts = urlsplit(norm)
-    except ValueError:
-        return norm
-    if not parts.query:
-        return norm
-    kept: list[tuple[str, str]] = []
-    for k, v in parse_qsl(parts.query, keep_blank_values=False):
-        kl = k.lower()
-        if kl in _EXTRA_SENSITIVE_URL_QUERY_KEYS or _SENSITIVE_URL_KEY_RE.search(kl):
-            continue
-        if detect_secrets(v):
-            continue
-        kept.append((k, v))
-    kept.sort()
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), ""))
+    return sanitize_http_url(raw_url)
 
 
 def _sanitize_v2_event(ev: RawEventIn) -> RawEventIn:
     """Strip sensitive query params/userinfo/fragments from HTTP(S) URLs before storing."""
-    content = dict(ev.content)
-    changed_content = False
-    for key in ("url", "url_norm", "source_url"):
-        val = content.get(key)
-        if isinstance(val, str) and val.strip().lower().startswith(("http://", "https://")):
-            cleaned = _sanitize_v2_url(val)
-            if cleaned != val:
-                content[key] = cleaned
-                changed_content = True
-    if isinstance(content.get("url"), str) and not content.get("url_norm"):
-        content["url_norm"] = _sanitize_v2_url(content["url"])
-        changed_content = True
-
-    context = dict(ev.context)
-    changed_context = False
-    ctx_url = context.get("source_url")
-    if isinstance(ctx_url, str) and ctx_url.strip().lower().startswith(("http://", "https://")):
-        cleaned_ctx = _sanitize_v2_url(ctx_url)
-        if cleaned_ctx != ctx_url:
-            context["source_url"] = cleaned_ctx
-            changed_context = True
-
-    provenance = ev.provenance
-    if (
-        isinstance(provenance.locator, str)
-        and provenance.locator.strip().lower().startswith(("http://", "https://"))
-    ):
-        cleaned_loc = _sanitize_v2_url(provenance.locator)
-        if cleaned_loc != provenance.locator:
-            provenance = provenance.model_copy(update={"locator": cleaned_loc})
-
-    if not changed_content and not changed_context and provenance is ev.provenance:
-        return ev
-    return ev.model_copy(update={"content": content, "context": context, "provenance": provenance})
+    return sanitize_raw_event_urls(ev)
 
 
 class VaultPassphraseIn(BaseModel):
@@ -2279,6 +2191,7 @@ def build_channels_and_vault_router(
     ) -> dict[str, Any] | None:
         now_t = time.monotonic()
         target_url = workbench_url or "http://127.0.0.1:8765"
+        disk_paused = is_agent_injection_paused(root)
         with agents_status_cache["lock"]:
             cached = agents_status_cache["data"]
             cached_url = agents_status_cache.get("workbench_url")
@@ -2286,6 +2199,7 @@ def build_channels_and_vault_router(
             if (
                 not refresh
                 and cached is not None
+                and bool(cached.get("paused")) == disk_paused
                 and age < 30.0
                 and (workbench_url is None or cached_url == target_url)
             ):
@@ -8286,7 +8200,15 @@ def build_channels_and_vault_router(
                     ELSE 0
                 END"""
                 dur_row = conn.execute(
-                    f"""SELECT SUM(COALESCE(CAST(json_extract(event_json, '$.context.duration_seconds') AS REAL), 0.0)) AS total_sec,
+                    f"""SELECT SUM(
+                                   CASE
+                                       WHEN COALESCE(CAST(json_extract(event_json, '$.context.duration_seconds') AS REAL), 0.0) > 0.0
+                                           THEN CAST(json_extract(event_json, '$.context.duration_seconds') AS REAL)
+                                       WHEN t_end > t_start
+                                           THEN (t_end - t_start) / 1000.0
+                                       ELSE 0.0
+                                   END
+                               ) AS total_sec,
                                COUNT(*) AS cnt,
                                SUM({verified_case}) AS verified_count
                         FROM raw_events WHERE {base_sql}""",

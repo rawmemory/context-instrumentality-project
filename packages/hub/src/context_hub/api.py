@@ -31,6 +31,7 @@ from .models import (
     RawEventIn,
     now_ms,
 )
+from .privacy import sanitize_raw_event_urls
 from .store import HubStore, HubStoreError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -379,14 +380,14 @@ def create_app(
         event: RawEventIn,
         _: str = Depends(require_owner),
     ) -> dict[str, Any]:
-        return store.ingest_event(event)
+        return store.ingest_event(sanitize_raw_event_urls(event))
 
     @app.post("/api/v2/events/batch", status_code=201)
     def create_events_batch(
         body: BatchIngestBody,
         _: str = Depends(require_owner),
     ) -> dict[str, Any]:
-        return store.ingest_batch(body.events)
+        return store.ingest_batch([sanitize_raw_event_urls(ev) for ev in body.events])
 
     @app.get("/api/v2/events/{raw_id}")
     def get_event(raw_id: str, role: str = Depends(resolve_role)) -> dict[str, Any]:

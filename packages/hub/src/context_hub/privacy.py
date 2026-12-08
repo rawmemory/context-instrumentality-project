@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from .models import PrivacyTier
+from .anchors import canonicalize_url
+from .models import PrivacyTier, RawEventIn
 
 # High-confidence secret detectors: never allow raw secrets to become shareable
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -51,6 +52,37 @@ SENSITIVE_DOMAINS: tuple[str, ...] = (
     "paypal.com",
     "1password.com",
     "bitwarden.com",
+)
+
+EXTRA_SENSITIVE_URL_QUERY_KEYS: frozenset[str] = frozenset(
+    {
+        "id_token",
+        "auth_token",
+        "client_secret",
+        "oauth_token",
+        "private_token",
+        "bearer",
+        "jwt",
+        "authorization",
+        "pwd",
+        "state",
+        "nonce",
+        "csrf_token",
+        "xsrf_token",
+        "ticket",
+        "sid",
+        "jsessionid",
+        "phpsessid",
+        "x-amz-signature",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-goog-signature",
+        "x-goog-credential",
+    }
+)
+SENSITIVE_URL_KEY_RE: re.Pattern[str] = re.compile(
+    r"(?:^(?:x-amz-|x-goog-|oauth_)|(?:^|[_-])(?:token|secret|password|passwd|apikey|api_key|signature|credential|auth_key|access_key|private_key)$)",
+    re.I,
 )
 
 # Default channel policies tuned for real daily utility while respecting sensitivity
@@ -192,8 +224,88 @@ def redact_sensitive_text(text: str) -> tuple[str, list[str]]:
     return out, matched
 
 
+def sanitize_http_url(raw_url: str) -> str:
+    """Canonicalize HTTP(S) URLs and strip userinfo, fragments, tracking & sensitive auth params."""
+    stripped = raw_url.strip()
+    if not stripped:
+        return raw_url
+    try:
+        initial = urlsplit(stripped)
+    except ValueError:
+        return raw_url
+    if initial.scheme.lower() not in ("http", "https") or not initial.hostname:
+        return raw_url
+    norm = canonicalize_url(stripped)
+    try:
+        parts = urlsplit(norm)
+    except ValueError:
+        return norm
+    if not parts.query:
+        return norm
+    kept: list[tuple[str, str]] = []
+    for k, v in parse_qsl(parts.query, keep_blank_values=False):
+        kl = k.lower()
+        if kl in EXTRA_SENSITIVE_URL_QUERY_KEYS or SENSITIVE_URL_KEY_RE.search(kl):
+            continue
+        if detect_secrets(v):
+            continue
+        kept.append((k, v))
+    kept.sort()
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), ""))
+
+
+def sanitize_raw_event_urls(ev: RawEventIn) -> RawEventIn:
+    """Strip sensitive query params/userinfo/fragments from HTTP(S) URLs across content, context & provenance."""
+    content = dict(ev.content)
+    changed_content = False
+    for key in ("url", "url_norm", "source_url"):
+        val = content.get(key)
+        if isinstance(val, str) and val.strip().lower().startswith(("http://", "https://")):
+            cleaned = sanitize_http_url(val)
+            if cleaned != val:
+                content[key] = cleaned
+                changed_content = True
+    if (
+        isinstance(content.get("url"), str)
+        and content["url"].strip().lower().startswith(("http://", "https://"))
+        and not content.get("url_norm")
+    ):
+        content["url_norm"] = sanitize_http_url(content["url"])
+        changed_content = True
+
+    context = dict(ev.context)
+    changed_context = False
+    for key in ("url", "url_norm", "source_url"):
+        ctx_url = context.get(key)
+        if isinstance(ctx_url, str) and ctx_url.strip().lower().startswith(("http://", "https://")):
+            cleaned_ctx = sanitize_http_url(ctx_url)
+            if cleaned_ctx != ctx_url:
+                context[key] = cleaned_ctx
+                changed_context = True
+
+    provenance = ev.provenance
+    if (
+        isinstance(provenance.locator, str)
+        and provenance.locator.strip().lower().startswith(("http://", "https://"))
+    ):
+        cleaned_loc = sanitize_http_url(provenance.locator)
+        if cleaned_loc != provenance.locator:
+            provenance = provenance.model_copy(update={"locator": cleaned_loc})
+
+    if not changed_content and not changed_context and provenance is ev.provenance:
+        return ev
+    return ev.model_copy(update={"content": content, "context": context, "provenance": provenance})
+
+
 def extract_domain(event: dict[str, Any]) -> str | None:
-    url = event.get("content", {}).get("url_norm") or event.get("content", {}).get("url")
+    content = event.get("content") or {}
+    context = event.get("context") or {}
+    url = (
+        content.get("url_norm")
+        or content.get("url")
+        or context.get("url_norm")
+        or context.get("url")
+    )
     if not isinstance(url, str) or not url:
         return None
     try:
