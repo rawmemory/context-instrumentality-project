@@ -230,20 +230,68 @@ def test_vault_api_routes_and_lightweight_overview_jsdom(tmp_path: Path) -> None
     assert r_init.status_code == 200
     assert r_init.json()["ok"] is True
 
-    # Config update for timer trigger
+    # Config update for timer trigger, full-vault MCP recall, and open_mode
     r_cfg = client.post(
         "/api/v1/knowledge/vault/config",
-        json={"trigger_mode": "daily", "schedule_hour": 22, "schedule_minute": 15, "daily_llm_budget": 5},
+        json={
+            "trigger_mode": "daily",
+            "schedule_hour": 22,
+            "schedule_minute": 15,
+            "daily_llm_budget": 5,
+            "mcp_recall_enabled": True,
+            "open_mode": "default",
+        },
     )
     assert r_cfg.status_code == 200
     assert r_cfg.json()["config"]["trigger_mode"] == "daily"
     assert r_cfg.json()["config"]["daily_llm_budget"] == 5
+    assert r_cfg.json()["config"]["mcp_recall_enabled"] is True
+    assert r_cfg.json()["config"]["open_mode"] == "default"
+
+    # Seed two interlinked wiki pages and verify graph.edges + full-vault MCP recall toggle
+    (vault_dir / "wiki" / "concepts" / "agent-memory.md").write_text(
+        "# Agent 记忆系统\n\n> 跨会话保持状态与按需加载，关联 [[concepts/harness-engineering]]。\n\n## 核心要点\n- 文件系统载体\n",
+        encoding="utf-8",
+    )
+    (vault_dir / "wiki" / "concepts" / "harness-engineering.md").write_text(
+        "# Harness Engineering\n\n> 塑造 Agent 运行环境使其可靠工作的工程实践。\n",
+        encoding="utf-8",
+    )
+    r_ov = client.get("/api/v1/knowledge/vault/overview")
+    assert r_ov.status_code == 200
+    ov_json = r_ov.json()
+    assert ov_json["configured"] is True
+    assert len(ov_json["graph"]["edges"]) == 1
+
+    mgr = KnowledgeVaultManager(hub_dir)
+    mcp_hit = mgr.recall_for_mcp("Agent 记忆系统")
+    assert mcp_hit is not None
+    assert mcp_hit["vault_name"] == vault_dir.name
+    assert len(mcp_hit["hits"]) >= 1
+    assert mcp_hit["hits"][0]["rel_path"] == "wiki/concepts/agent-memory.md"
+    assert Path(mcp_hit["hits"][0]["abs_path"]).is_file()
+
+    # Toggling full-vault MCP recall off stops exposing vault notes immediately
+    mgr.update_config({"mcp_recall_enabled": False})
+    assert mgr.recall_for_mcp("Agent 记忆系统") is None
+    mgr.update_config({"mcp_recall_enabled": True})
+
+    # Verify real MCP server `recall_memory` attaches `knowledge_vault` when enabled
+    import asyncio
+
+    from context_hub.mcp_server import build_mcp_server
+
+    mcp_srv = build_mcp_server(HubStore(hub_dir), profile="compact")
+    _, tool_res = asyncio.run(mcp_srv.call_tool("recall_memory", {"query": "Agent 记忆系统"}))
+    assert isinstance(tool_res, dict)
+    assert "knowledge_vault" in tool_res
+    assert tool_res["knowledge_vault"]["hits"][0]["rel_path"] == "wiki/concepts/agent-memory.md"
 
     # Path traversal blocked at API boundary (HTTP 400)
     r_bad = client.get("/api/v1/knowledge/vault/page?path=../../etc/passwd")
     assert r_bad.status_code == 400
 
-    # Verify JSDOM renders the new lightweight Vault Overview UI cleanly with strict XSS escaping
+    # Verify JSDOM renders the Editorial Monochrome Atlas UI cleanly with strict XSS escaping
     node_bin = shutil.which("node")
     jsdom_dir = _find_jsdom_node_modules()
     assert node_bin and jsdom_dir is not None
@@ -263,21 +311,23 @@ w.__errs = [];
 w.__xss = 0;
 w.__posts = [];
 w.addEventListener('error', (e) => w.__errs.push(String(e.message || e.error || e)));
-w.matchMedia = () => ({ matches: false, addEventListener: () => {} });
-w.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+w.matchMedia = () => ({ matches: true, addEventListener: () => {} });
+w.requestAnimationFrame = () => 0;
 
 const overviewPayload = {
   configured: true,
-  config: { vault_path: '/tmp/my-vault', trigger_mode: 'daily', schedule_hour: 23, schedule_minute: 30, runner_mode: 'agy', daily_llm_budget: 3 },
+  config: { vault_path: '/tmp/my-vault', trigger_mode: 'daily', schedule_hour: 23, schedule_minute: 30, runner_mode: 'agy', daily_llm_budget: 3, mcp_recall_enabled: true, open_mode: 'default' },
   context_config: { include_voice_clusters: true, include_browser_reads: true, include_ai_chat: false, browser_min_chars: 500, local_only_channels_enabled: false, local_only_title_allowlist: [] },
   budget: { day: '2026-12-08', used_today: 0, daily_limit: 3, remaining: 3 },
-  storage: { name: 'BENZEMA', storage_type: 'github', storage_label: 'GitHub 仓库', git_branch: 'main', git_dirty: 2, has_obsidian: true, kb_skills: ['kb-ingest', 'kb-compile', 'kb-lint'] },
+  storage: { name: 'BENZEMA', path: '/tmp/my-vault', storage_type: 'github', storage_label: 'GitHub 仓库', git_branch: 'main', git_dirty: 2, has_obsidian: true, kb_skills: ['kb-ingest', 'kb-compile', 'kb-lint'] },
   counts: { concepts: 2, maps: 1, connections: 0, total: 3 },
   last_updated_date: '2026-11-04',
   days_since_update: 34,
   pages: [
-    { rel_path: 'wiki/concepts/agent-memory.md', slug: 'agent-memory', category: 'concept', category_label: '概念', title: 'Agent 记忆系统 ' + xss, summary: '跨会话保持状态与按需加载。' + xss, bullets: ['要点一', '要点二', '要点三'], links: ['concepts/context-engineering'], link_count: 1, source_count: 4, updated_date: '2026-11-04' }
+    { rel_path: 'wiki/concepts/agent-memory.md', slug: 'agent-memory', category: 'concept', category_label: '概念', title: 'Agent 记忆系统 ' + xss, summary: '跨会话保持状态与按需加载。' + xss, bullets: ['要点一', '要点二', '要点三'], links: ['concepts/harness-engineering'], link_count: 1, degree: 1, source_count: 4, updated_date: '2026-11-04' },
+    { rel_path: 'wiki/concepts/harness-engineering.md', slug: 'harness-engineering', category: 'concept', category_label: '概念', title: 'Harness Engineering', summary: '可靠 Agent 工程外壳', bullets: ['前馈与反馈'], links: ['concepts/agent-memory'], link_count: 1, degree: 1, source_count: 6, updated_date: '2026-11-04' }
   ],
+  graph: { edges: [[0, 1]] },
   logs: [{ date: '2026-11-04', action: 'query', title: '上下文采集研究', finding: '整理了多渠道方案' }],
   pending_vault_total: 1,
   pending_vault_files: [{ rel_path: 'Clippings/test.md', folder: 'Clippings', title: '新剪藏文章 ' + xss, excerpt: '文章摘要', char_len: 1200, date: '2026-12-08', matched_concepts: [{ slug: 'agent-memory', title: 'Agent 记忆系统' }] }],
@@ -304,31 +354,52 @@ async function run() {
   await new Promise((r) => setTimeout(r, 150));
 
   const tab = w.document.getElementById('tab-knowledge');
-  const hasWikiCard = Boolean(tab.querySelector('.kn-wiki-card'));
-  const hasTriggerBtn = Boolean(tab.querySelector('[data-kn-action="vault-trigger"][data-trigger-action="ingest"]'));
+  const hasAtlasCanvas = Boolean(tab.querySelector('#knAtlasCanvas'));
+  const hasNoSearchInput = !tab.querySelector('input[type="search"]');
+  const hasGraphListToggle = Boolean(
+    tab.querySelector('[data-kn-action="vault-mode"][data-view-mode="graph"]') &&
+    tab.querySelector('[data-kn-action="vault-mode"][data-view-mode="list"]')
+  );
+
+  // Open Pending Inbox popover -> verify pending item & ingest trigger button
+  tab.querySelector('[data-kn-action="vault-toggle-inbox"]')?.click();
   const hasPendingItem = tab.textContent.includes('新剪藏文章');
+  const hasTriggerBtn = Boolean(tab.querySelector('[data-kn-action="vault-trigger"][data-trigger-action="ingest"]'));
 
-  // Expand inline bullets + links (zero jump)
-  tab.querySelector('[data-kn-action="vault-toggle-expand"]')?.click();
-  const expandedHasThirdBullet = tab.textContent.includes('要点三');
+  // Open Settings popover -> verify full-vault MCP toggle & open_mode selector
+  tab.querySelector('[data-kn-action="toggle-settings"]')?.click();
+  const hasMcpToggle = Boolean(tab.querySelector('#knVaultCfgMcp'));
+  const hasOpenModeSelect = Boolean(tab.querySelector('#knVaultCfgOpenMode'));
+  tab.querySelector('[data-kn-action="toggle-settings"]')?.click();
 
-  // Click Obsidian open button -> dispatches POST /api/v1/knowledge/vault/open
-  tab.querySelector('.kn-wiki-card [data-kn-action="vault-open"][data-open-mode="obsidian"]')?.click();
+  // Switch to List view -> click row -> open clean editorial inspector (no per-note permission box) -> click 打开原文件
+  tab.querySelector('[data-kn-action="vault-mode"][data-view-mode="list"]')?.click();
+  tab.querySelector('.kn-atlas-list-row')?.click();
+  const inspectorEl = tab.querySelector('.kn-atlas-inspector');
+  const inspectorHasThirdBullet = Boolean(inspectorEl && inspectorEl.textContent.includes('要点三'));
+  const inspectorNoPerNotePerm = Boolean(inspectorEl && !inspectorEl.textContent.includes('不给 AI 看'));
+
+  inspectorEl?.querySelector('[data-kn-action="vault-open"]')?.click();
   await new Promise((r) => setTimeout(r, 60));
   const openPost = w.__posts.find((p) => p.url.includes('/api/v1/knowledge/vault/open'));
 
-  // Switch to Logs tab
+  // Switch to Logs tab inside list view
   tab.querySelector('[data-kn-action="vault-cat"][data-cat="logs"]')?.click();
   const hasLogEntry = tab.textContent.includes('上下文采集研究');
 
   console.log(JSON.stringify({
     errs: w.__errs,
     xss: w.__xss,
-    hasWikiCard,
-    hasTriggerBtn,
+    hasAtlasCanvas,
+    hasNoSearchInput,
+    hasGraphListToggle,
     hasPendingItem,
-    expandedHasThirdBullet,
-    openPostOk: Boolean(openPost && openPost.body.rel_path === 'wiki/concepts/agent-memory.md' && openPost.body.mode === 'obsidian'),
+    hasTriggerBtn,
+    hasMcpToggle,
+    hasOpenModeSelect,
+    inspectorHasThirdBullet,
+    inspectorNoPerNotePerm,
+    openPostOk: Boolean(openPost && openPost.body.rel_path === 'wiki/concepts/agent-memory.md' && openPost.body.mode === 'auto'),
     hasLogEntry,
   }));
   process.exit(0);
@@ -342,9 +413,14 @@ run().catch((e) => { console.error(e); process.exit(1); });
     out = json.loads([ln for ln in proc.stdout.strip().splitlines() if ln.strip()][-1])
     assert out["errs"] == []
     assert out["xss"] == 0
-    assert out["hasWikiCard"] is True
-    assert out["hasTriggerBtn"] is True
+    assert out["hasAtlasCanvas"] is True
+    assert out["hasNoSearchInput"] is True
+    assert out["hasGraphListToggle"] is True
     assert out["hasPendingItem"] is True
-    assert out["expandedHasThirdBullet"] is True
+    assert out["hasTriggerBtn"] is True
+    assert out["hasMcpToggle"] is True
+    assert out["hasOpenModeSelect"] is True
+    assert out["inspectorHasThirdBullet"] is True
+    assert out["inspectorNoPerNotePerm"] is True
     assert out["openPostOk"] is True
     assert out["hasLogEntry"] is True

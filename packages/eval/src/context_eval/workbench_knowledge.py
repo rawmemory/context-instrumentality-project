@@ -80,6 +80,8 @@ class VaultConfigPatchIn(BaseModel):
     runner_mode: str | None = None
     daily_llm_budget: int | None = Field(default=None, ge=1, le=20)
     auto_git_commit: bool | None = None
+    mcp_recall_enabled: bool | None = None
+    open_mode: Literal["default", "obsidian", "reveal"] | None = None
 
 
 class VaultInitIn(BaseModel):
@@ -104,7 +106,7 @@ class VaultTriggerIn(BaseModel):
 
 class VaultOpenIn(BaseModel):
     rel_path: str = ""
-    mode: Literal["obsidian", "default", "reveal"] = "obsidian"
+    mode: Literal["auto", "obsidian", "default", "reveal"] = "auto"
 
 
 class KnowledgeItemsPatchIn(BaseModel):

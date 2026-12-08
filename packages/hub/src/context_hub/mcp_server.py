@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
 from typing import Any, Literal
 
 from .curation_rules import build_curator_prompt, build_dream_prompt, load_curation_rules
+from .knowledge_vault import KnowledgeVaultManager
 from .models import (
     CurationBatchIn,
     DynamicFocusItem,
@@ -453,6 +455,14 @@ def build_mcp_server(
                 pack["project_profile"] = store.get_project_profile(
                     store.project_resolver.resolve({"project": project})
                 )
+            with contextlib.suppress(Exception):
+                q_parts = [x.strip() for x in (query or "", project or "") if x and x.strip()]
+                kv = KnowledgeVaultManager(Path(store.data_dir), hub_store=store).recall_for_mcp(
+                    query=" ".join(q_parts) or None,
+                    limit=4,
+                )
+                if kv:
+                    pack["knowledge_vault"] = kv
             return pack
 
         @mcp.tool(annotations=write_safe)
@@ -691,8 +701,8 @@ def build_mcp_server(
         minutes: int = 240,
         max_tokens: int = 1200,
     ) -> dict[str, Any]:
-        """ALWAYS call BEFORE answering when the user refers to past discussions, preferences, projects, decisions, or cues like '之前/上次/刚才/继续'. Returns a compact (~1200-token) Memory Context Pack (active decisions, durable memories, episodes, evidence) plus clickable Workbench deep links."""
-        return store.get_context_pack(
+        """ALWAYS call BEFORE answering when the user refers to past discussions, preferences, projects, decisions, or cues like '之前/上次/刚才/继续'. Returns a compact (~1200-token) Memory Context Pack (active decisions, durable memories, episodes, evidence, bound Knowledge Vault notes) plus clickable Workbench deep links."""
+        pack = store.get_context_pack(
             query=query,
             project=project,
             minutes=minutes,
@@ -700,6 +710,15 @@ def build_mcp_server(
             agent=True,
             workbench_base_url=default_workbench_url(),
         )
+        with contextlib.suppress(Exception):
+            q_parts = [x.strip() for x in (query or "", project or "") if x and x.strip()]
+            kv = KnowledgeVaultManager(Path(store.data_dir), hub_store=store).recall_for_mcp(
+                query=" ".join(q_parts) or None,
+                limit=4,
+            )
+            if kv:
+                pack["knowledge_vault"] = kv
+        return pack
 
     @mcp.tool(annotations=read_only)
     def what_was_i_doing(

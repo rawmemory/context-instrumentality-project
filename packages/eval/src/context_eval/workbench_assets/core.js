@@ -772,8 +772,8 @@ function patchInnerHtmlPreservingState(el, html) {
     ".kn-allowlist-box",
     ".kn-insp-body",
     ".kn-settings-pop",
-    ".kn-vault-left",
-    ".kn-vault-right",
+    ".kn-atlas-list-stage",
+    ".kn-atlas-inspector-body",
     ".kn-staging-list",
   ];
   const rootScroll = el.scrollTop || 0;

@@ -50,6 +50,7 @@ from .knowledge_cards import (
     _extract_json_block,
     _filter_relevant_events,
     _fmt_local_date,
+    _salient_terms,
     _source_label,
     _strip_engineering_clutter,
 )
@@ -63,6 +64,7 @@ VAULT_TRIGGER_RUNS_FILENAME = "vault_trigger_runs.jsonl"
 VALID_TRIGGER_MODES = frozenset({"manual", "daily", "weekly", "idle"})
 VALID_TRIGGER_ACTIONS = frozenset({"ingest", "compile", "lint"})
 VALID_VAULT_RUNNERS = frozenset({"auto", *CLI_RUNNER_ORDER})
+VALID_OPEN_MODES = frozenset({"default", "obsidian", "reveal"})
 
 DEFAULT_VAULT_CONFIG: dict[str, Any] = {
     "vault_path": "",
@@ -74,6 +76,8 @@ DEFAULT_VAULT_CONFIG: dict[str, Any] = {
     "runner_mode": "auto",
     "daily_llm_budget": 3,
     "auto_git_commit": False,
+    "mcp_recall_enabled": True,
+    "open_mode": "default",  # default | obsidian | reveal
 }
 
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
@@ -168,6 +172,11 @@ def _sanitize_vault_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         cfg["daily_llm_budget"] = max(1, min(20, int(raw.get("daily_llm_budget", cfg["daily_llm_budget"]))))
     if "auto_git_commit" in raw:
         cfg["auto_git_commit"] = bool(raw["auto_git_commit"])
+    if "mcp_recall_enabled" in raw:
+        cfg["mcp_recall_enabled"] = bool(raw["mcp_recall_enabled"])
+    om = str(raw.get("open_mode") or cfg["open_mode"]).strip().lower()
+    if om in VALID_OPEN_MODES:
+        cfg["open_mode"] = om
     return cfg
 
 
@@ -646,11 +655,24 @@ def _build_vault_cli_invocation(
 class KnowledgeVaultManager:
     """User-owned Karpathy LLM Wiki Vault storage monitor, 0-token linter, Context stager & Agent Trigger."""
 
-    def __init__(self, data_dir: Path, *, kstore: KnowledgeCardStore):
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        kstore: KnowledgeCardStore | None = None,
+        hub_store: Any | None = None,
+    ):
         self.root = Path(data_dir).expanduser()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.kstore = kstore
+        self._kstore = kstore
+        self._hub_store = hub_store
         self.runs_path = self.root / VAULT_TRIGGER_RUNS_FILENAME
+
+    @property
+    def kstore(self) -> KnowledgeCardStore:
+        if self._kstore is None:
+            self._kstore = KnowledgeCardStore(self.root, hub_store=self._hub_store)
+        return self._kstore
 
     def get_config(self) -> dict[str, Any]:
         return load_vault_config(self.root)
@@ -864,6 +886,7 @@ class KnowledgeVaultManager:
                 "last_updated_date": "",
                 "days_since_update": None,
                 "pages": [],
+                "graph": {"edges": []},
                 "logs": [],
                 "pending_vault_total": 0,
                 "pending_vault_files": [],
@@ -934,6 +957,43 @@ class KnowledgeVaultManager:
                 or any(q_clean in lk.casefold() for lk in p["links"])
             ]
 
+        # Build deduplicated undirected internal [[wiki-link]] graph edges among filtered pages
+        slug_to_idx: dict[str, int] = {}
+        for idx, p in enumerate(filtered):
+            cat_plural = {
+                "concept": "concepts",
+                "map": "maps",
+                "connection": "connections",
+            }.get(str(p.get("category") or ""), "")
+            slug = str(p.get("slug") or "").strip().casefold()
+            if cat_plural and slug:
+                slug_to_idx[f"{cat_plural}/{slug}"] = idx
+            if slug and slug not in slug_to_idx:
+                slug_to_idx[slug] = idx
+            rel_stem = str(p.get("rel_path") or "").removesuffix(".md").casefold()
+            if rel_stem:
+                slug_to_idx[rel_stem] = idx
+
+        edge_pairs: set[tuple[int, int]] = set()
+        degrees = [0] * len(filtered)
+        for idx, p in enumerate(filtered):
+            for raw_lk in p.get("links") or []:
+                lk = str(raw_lk or "").split("|", 1)[0].split("#", 1)[0].strip().casefold()
+                if not lk:
+                    continue
+                tgt = slug_to_idx.get(lk)
+                if tgt is None and "/" in lk:
+                    tgt = slug_to_idx.get(lk.rsplit("/", 1)[-1])
+                if tgt is not None and tgt != idx:
+                    a, b = (idx, tgt) if idx < tgt else (tgt, idx)
+                    if (a, b) not in edge_pairs:
+                        edge_pairs.add((a, b))
+                        degrees[a] += 1
+                        degrees[b] += 1
+
+        pages_with_degree = [{**p, "degree": degrees[i]} for i, p in enumerate(filtered)]
+        graph_edges = [[a, b] for a, b in sorted(edge_pairs)]
+
         return {
             "configured": True,
             "config": cfg,
@@ -952,13 +1012,109 @@ class KnowledgeVaultManager:
             },
             "last_updated_date": last_updated,
             "days_since_update": days_since,
-            "pages": filtered,
+            "pages": pages_with_degree,
+            "graph": {"edges": graph_edges},
             "logs": logs,
             "pending_vault_total": pending_total,
             "pending_vault_files": pending_files,
             "raw_candidates": raw_candidates,
             "lint": lint,
             "trigger_runs": runs,
+        }
+
+    def recall_for_mcp(
+        self,
+        query: str | None = None,
+        *,
+        limit: int = 4,
+    ) -> dict[str, Any] | None:
+        """Full-vault 0-token lookup for local Agents via Raw Memory MCP when `mcp_recall_enabled` is True."""
+        cfg = self.get_config()
+        if not cfg.get("mcp_recall_enabled", True):
+            return None
+        vault_root = _resolve_vault_root(cfg.get("vault_path") or "")
+        if vault_root is None:
+            return None
+
+        all_pages = self._scan_all_wiki_pages(vault_root)
+        if not all_pages:
+            return None
+
+        q_raw = (query or "").strip()
+        q_cf = q_raw.casefold()
+        if not q_cf:
+            top_maps = [p["title"] for p in all_pages if p["category"] == "map"][:4]
+            if not top_maps:
+                top_maps = [p["title"] for p in all_pages[:4]]
+            return {
+                "vault_name": vault_root.name,
+                "vault_path": str(vault_root),
+                "total_pages": len(all_pages),
+                "top_topics": top_maps,
+                "hits": [],
+            }
+
+        # Hybrid CJK/EN term + substring scoring across title, slug, summary, bullets, links
+        q_terms = {t.casefold() for t in _salient_terms(q_raw, limit=20) if len(t) >= 2}
+        # Add whitespace tokens (e.g. "MCP", "KAN", "HITL") even if short
+        for tok in re.findall(r"[A-Za-z0-9_-]{2,}|[\u4e00-\u9fff]{2,}", q_raw):
+            q_terms.add(tok.casefold())
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for p in all_pages:
+            title_cf = str(p.get("title") or "").casefold()
+            slug_cf = str(p.get("slug") or "").replace("-", " ").casefold()
+            summ_cf = str(p.get("summary") or "").casefold()
+            bullets_cf = " ".join(str(b or "") for b in (p.get("bullets") or [])).casefold()
+            links_cf = " ".join(str(lk or "") for lk in (p.get("links") or [])).casefold()
+
+            score = 0.0
+            if q_cf in title_cf or q_cf in slug_cf:
+                score += 12.0
+            elif q_cf in summ_cf:
+                score += 6.0
+            elif q_cf in bullets_cf:
+                score += 3.5
+
+            for term in q_terms:
+                if term in title_cf or term in slug_cf:
+                    score += 4.0
+                elif term in summ_cf:
+                    score += 2.2
+                elif term in bullets_cf:
+                    score += 1.2
+                elif term in links_cf:
+                    score += 0.6
+
+            if score >= 2.0:
+                if p.get("category") == "map":
+                    score += 0.4
+                scored.append((score, p))
+
+        scored.sort(key=lambda item: (-item[0], str(item[1].get("updated_date") or "")), reverse=False)
+        hits: list[dict[str, Any]] = []
+        for sc, p in scored[: max(1, min(limit, 8))]:
+            abs_p = str((vault_root / str(p["rel_path"])).resolve())
+            hits.append(
+                {
+                    "title": p["title"],
+                    "category": p["category"],
+                    "rel_path": p["rel_path"],
+                    "abs_path": abs_p,
+                    "summary": p["summary"][:220],
+                    "bullets": [b[:160] for b in (p.get("bullets") or [])[:2]],
+                    "updated_date": p["updated_date"],
+                    "score": round(sc, 2),
+                }
+            )
+
+        if not hits:
+            return None
+        return {
+            "vault_name": vault_root.name,
+            "vault_path": str(vault_root),
+            "total_pages": len(all_pages),
+            "hits": hits,
         }
 
     def get_page_summary(self, rel_path: str) -> dict[str, Any]:
@@ -1255,9 +1411,9 @@ class KnowledgeVaultManager:
         self,
         *,
         rel_path: str = "",
-        mode: Literal["obsidian", "default", "reveal"] = "obsidian",
+        mode: Literal["auto", "obsidian", "default", "reveal"] = "auto",
     ) -> dict[str, Any]:
-        """Safely open the Vault folder or a specific file inside it using Obsidian, default app, or Finder."""
+        """Safely open the Vault folder or a specific file inside it using user's preferred app, Obsidian, default app, or Finder."""
         cfg = self.get_config()
         vault_root = _resolve_vault_root(cfg.get("vault_path") or "")
         if vault_root is None:
@@ -1266,10 +1422,14 @@ class KnowledgeVaultManager:
         if not target.exists():
             raise FileNotFoundError(f"文件不存在：{rel_path or str(vault_root)}")
 
+        eff_mode = str(cfg.get("open_mode") or "default") if mode == "auto" else mode
+        if eff_mode not in VALID_OPEN_MODES:
+            eff_mode = "default"
+
         if sys.platform == "darwin":
-            if mode == "reveal":
+            if eff_mode == "reveal":
                 cmd = ["open", "-R", str(target)]
-            elif mode == "obsidian":
+            elif eff_mode == "obsidian":
                 has_obs = Path("/Applications/Obsidian.app").exists() or Path.home().joinpath("Applications/Obsidian.app").exists()
                 if has_obs:
                     uri = f"obsidian://open?path={urllib.parse.quote(str(target), safe='/')}"
@@ -1286,7 +1446,7 @@ class KnowledgeVaultManager:
 
         return {
             "ok": True,
-            "mode": mode,
+            "mode": eff_mode,
             "path": str(target),
             "rel_path": target.relative_to(vault_root).as_posix() if target != vault_root else "",
         }
