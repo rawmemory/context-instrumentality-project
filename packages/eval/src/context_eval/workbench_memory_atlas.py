@@ -40,6 +40,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from context_hub.models import classify_transcript_verification, now_ms
 from context_hub.privacy import redact_sensitive_text
@@ -120,7 +122,7 @@ _MEM_KIND_META: dict[str, dict[str, str]] = {
     "fact": {"label": "事实", "desc": "项目、环境与稳定背景知识"},
     "commitment": {"label": "承诺", "desc": "约定、待办与带时效的事项"},
     "workflow": {"label": "工作流", "desc": "常用操作步骤与 SOP 惯例"},
-    "procedure": {"label": "程序性规则", "desc": "经高频复用沉淀的可执行规范与自动化规则"},
+    "procedure": {"label": "常驻原则", "desc": "长期遵循的核心原则与常驻规范"},
     "person": {"label": "人物", "desc": "联系人、角色与协作关系"},
     "episode_note": {"label": "情景要点", "desc": "单次讨论或调研的浓缩要点"},
     "manual": {"label": "手动备忘", "desc": "人工写下的硬规则或备忘"},
@@ -167,6 +169,18 @@ def _label_for_source(source: str | None) -> str:
     if not src:
         return "未知来源"
     return _SOURCE_LABELS.get(src, src)
+
+
+def _label_for_actor(actor: str | None) -> str:
+    raw = str(actor or "").strip()
+    low = raw.lower()
+    if not low or low in {"unknown", "none", "null"}:
+        return ""
+    if low in {"self", "owner", "me", "user"}:
+        return "我"
+    if low in {"assistant", "ai", "bot", "model"}:
+        return "AI"
+    return raw
 
 
 def _norm_project(raw: Any) -> str | None:
@@ -1814,12 +1828,18 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
             )
 
     @router.post("/api/memory/{item_id}/wake")
-    def wake_memory_or_decision(item_id: str) -> dict[str, Any]:
+    def wake_memory_or_decision(
+        item_id: str,
+        rollback: bool = Query(default=False),
+        payload: _WakeMemoryIn | None = None,
+    ) -> Any:
         """Wake a dormant active item or restore a decayed/expired/deleted/archived item."""
         ts = now_ms()
+        do_rollback = bool(rollback or (payload is not None and payload.rollback))
         artifact_type: str | None = None
         was_inactive = False
         project: str | None = None
+        rolled_back_from: str | None = None
 
         with store._tx(True) as conn:
             mem_row = conn.execute(
@@ -1896,10 +1916,40 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 artifact_type = "decision"
                 project = _norm_project(dec_row["project"])
                 cur_status = str(dec_row["status"] or "active")
+                direct_sup_by = str(dec_row["superseded_by"] or "").strip()
+                if cur_status == "superseded" and direct_sup_by:
+                    active_succ = _find_active_superseding_decision(conn, direct_sup_by)
+                    if active_succ is not None:
+                        active_succ_id = str(active_succ["id"])
+                        if not do_rollback:
+                            msg = "该决策已被新版本取代，请查看最新版本"
+                            return JSONResponse(
+                                status_code=409,
+                                content={
+                                    "ok": False,
+                                    "error": msg,
+                                    "detail": msg,
+                                    "superseded_by": active_succ_id,
+                                    "direct_superseded_by": direct_sup_by,
+                                },
+                            )
+                        conn.execute(
+                            """UPDATE decisions
+                               SET status = 'superseded', invalid_at = ?, superseded_by = ?, updated_at = ?
+                               WHERE id = ?""",
+                            (ts, item_id, ts, active_succ_id),
+                        )
+                        conn.execute(
+                            "DELETE FROM decisions_fts WHERE decision_id = ?",
+                            (active_succ_id,),
+                        )
+                        rolled_back_from = active_succ_id
                 was_inactive = cur_status != "active"
                 if was_inactive:
                     conn.execute(
-                        "UPDATE decisions SET status = 'active', invalid_at = NULL, updated_at = ? WHERE id = ?",
+                        """UPDATE decisions
+                           SET status = 'active', invalid_at = NULL, superseded_by = NULL, updated_at = ?
+                           WHERE id = ?""",
                         (ts, item_id),
                     )
                     conn.execute(
@@ -1934,15 +1984,43 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                     store.sync_markdown_for_project(project)
                 store.sync_markdown_memory_layer()
 
-        return {
+        res: dict[str, Any] = {
             "ok": True,
             "id": item_id,
             "artifact_type": artifact_type,
             "restored": bool(was_inactive or cleared_dismiss),
             "last_used_at": ts,
         }
+        if rolled_back_from is not None:
+            res["rolled_back_from"] = rolled_back_from
+        return res
 
     return router
+
+
+class _WakeMemoryIn(BaseModel):
+    rollback: bool = False
+
+
+def _find_active_superseding_decision(
+    conn: sqlite3.Connection,
+    start_superseded_by: str | None,
+) -> sqlite3.Row | None:
+    """Walk `superseded_by` forward (cycle-guarded) to find a still-active newer decision."""
+    cur_id = str(start_superseded_by or "").strip()
+    seen: set[str] = set()
+    hops = 0
+    latest_active: sqlite3.Row | None = None
+    while cur_id and cur_id not in seen and hops < _MAX_CHAIN_HOPS:
+        seen.add(cur_id)
+        hops += 1
+        nxt = conn.execute("SELECT * FROM decisions WHERE id = ?", (cur_id,)).fetchone()
+        if nxt is None:
+            break
+        if str(nxt["status"] or "") == "active":
+            latest_active = nxt
+        cur_id = str(nxt["superseded_by"] or "").strip()
+    return latest_active
 
 
 def _provenance_for_artifact(
@@ -2787,6 +2865,8 @@ def _graph_node_raw(
     src = str(row["source"] or "unknown")
     src_label = _label_for_source(src)
     actor = str(row["actor"] or "unknown")
+    actor_label_raw = _label_for_actor(actor)
+    actor_label, ch_act = _maybe_redact(actor_label_raw, redact_preview=redact_preview)
     title, ch_t = _maybe_redact(str(row["title"] or ""), redact_preview=redact_preview)
     snippet_raw = str(row["snippet"] or "").replace("\n", " ").strip()[:200]
     snippet, ch_s = _maybe_redact(snippet_raw, redact_preview=redact_preview)
@@ -2808,6 +2888,7 @@ def _graph_node_raw(
         "source_label": src_label,
         "connector": str(row["connector"] or "") if "connector" in r_keys else "",
         "actor": actor,
+        "actor_label": actor_label,
         "turn_role": str(row["turn_role"] or "") if "turn_role" in r_keys else "",
         "episode_id": public_ep_id,
         "session_id": str(row["session_id"]) if "session_id" in r_keys and row["session_id"] else None,
@@ -2819,7 +2900,7 @@ def _graph_node_raw(
         "has_blob": bool(row["has_blob"]) if "has_blob" in r_keys else False,
         "derived_count": 0,
         "is_shared_hub": False,
-        "redacted": ch_t or ch_s or ch_sn or ch_loc or ch_url,
+        "redacted": ch_t or ch_s or ch_sn or ch_loc or ch_url or ch_act,
     }
     if tv is not None:
         meta["transcript_status"] = tv["status"]
@@ -2830,7 +2911,7 @@ def _graph_node_raw(
         "node_kind": "raw",
         "column": column,
         "label": label,
-        "sublabel": f"{src_label} · {actor}",
+        "sublabel": f"{src_label} · {actor_label}" if actor_label else src_label,
         "project": _norm_project(row["project"]) if "project" in r_keys else None,
         "kind": src,
         "privacy_tier": priv_tier,

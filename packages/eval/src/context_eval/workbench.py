@@ -28,7 +28,7 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from context_hub.models import now_ms
@@ -417,7 +417,7 @@ def create_workbench_app(
         return {"report": data, "diff": diff}
 
     @app.post("/api/debug/benchmarks/run-personal")
-    def post_run_personal_benchmark() -> dict[str, Any]:
+    def post_run_personal_benchmark() -> Any:
         p_bench = default_personal_bench_path(root)
         if not p_bench.is_file():
             return {
@@ -431,7 +431,13 @@ def create_workbench_app(
                 prev = json.loads(p_res_path.read_text(encoding="utf-8"))
             except Exception:
                 prev = None
-        report = evaluate_personal_golden_set(root, bench_path=p_bench)
+        try:
+            report = evaluate_personal_golden_set(root, bench_path=p_bench)
+        except (KeyError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "error": f"个人评测集格式有误：{exc}"},
+            )
         data = report.model_dump()
         p_res_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         diff = compute_benchmark_diff(data, prev)

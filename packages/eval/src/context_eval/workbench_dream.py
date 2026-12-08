@@ -225,6 +225,7 @@ def compute_today_pulse(
         top_row = conn.execute(
             f"""SELECT id,
                        {title_expr} AS title,
+                       substr({body_expr}, 1, 240) AS body,
                        {kind_expr} AS kind,
                        {usage_expr} AS usage_count,
                        {last_used_expr} AS last_used_at
@@ -243,6 +244,7 @@ def compute_today_pulse(
             top_memory = {
                 "id": str(top_row["id"]),
                 "title": str(top_row["title"] or ""),
+                "body": str(top_row["body"] or ""),
                 "kind": str(top_row["kind"] or "fact"),
                 "usage_count": int(top_row["usage_count"] or 0),
                 "last_used_at": int(top_row["last_used_at"]) if top_row["last_used_at"] is not None else None,

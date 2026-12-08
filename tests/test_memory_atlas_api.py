@@ -617,7 +617,7 @@ def test_atlas_aggregation_profiles_procedures_lifecycle_and_filters(tmp_path: P
 
     proc = mems[fx["mem_proc"]]
     assert proc["kind"] == "procedure"
-    assert proc["kind_label"] == "程序性规则"
+    assert proc["kind_label"] == "常驻原则"
     assert proc["procedural"] is True
     assert proc["usage_count"] == 12
     assert proc["project"] is None

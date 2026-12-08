@@ -3909,11 +3909,20 @@ class HubStore:
             if mem_in.expected_revision is not None and existing["revision"] != mem_in.expected_revision:
                 raise HubStoreError("Memory revision conflict", 409)
             mem_id = mem_in.id
+            m_cols = self._memory_columns(conn)
+            proc_set = ""
+            proc_params: list[Any] = []
+            if mem_in.kind == "procedure" and "procedural" in m_cols:
+                if "procedural_promoted_at" in m_cols:
+                    proc_set = ", procedural=1, procedural_promoted_at=COALESCE(procedural_promoted_at, ?)"
+                    proc_params.append(now)
+                else:
+                    proc_set = ", procedural=1"
             conn.execute(
-                """UPDATE memories
+                f"""UPDATE memories
                    SET title=?, body=?, kind=?, project=?, scope=?, expires_at=?, trust_level=?,
                        origin=?, tags_json=?, privacy_tier=?, needs_review=?, curated_by=?,
-                       revision=revision+1, updated_at=?
+                       revision=revision+1, updated_at=?{proc_set}
                    WHERE id=?""",
                 (
                     mem_in.title.strip(),
@@ -3929,6 +3938,7 @@ class HubStore:
                     quarantine,
                     curated_by,
                     now,
+                    *proc_params,
                     mem_id,
                 ),
             )
@@ -3936,30 +3946,59 @@ class HubStore:
             conn.execute("DELETE FROM memories_fts WHERE memory_id=?", (mem_id,))
         else:
             mem_id = new_ulid("mem_")
-            conn.execute(
-                """INSERT INTO memories
-                   (id, title, body, kind, project, scope, expires_at, trust_level, origin,
-                    tags_json, privacy_tier, needs_review, deleted, curated_by, revision,
-                    created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?)""",
-                (
-                    mem_id,
-                    mem_in.title.strip(),
-                    mem_in.body.strip(),
-                    mem_in.kind,
-                    project,
-                    scope,
-                    mem_in.expires_at,
-                    trust_level,
-                    origin,
-                    tags_json,
-                    tier,
-                    quarantine,
-                    curated_by,
-                    now,
-                    now,
-                ),
-            )
+            m_cols = self._memory_columns(conn)
+            is_proc = mem_in.kind == "procedure"
+            if is_proc and "procedural" in m_cols and "procedural_promoted_at" in m_cols:
+                conn.execute(
+                    """INSERT INTO memories
+                       (id, title, body, kind, project, scope, expires_at, trust_level, origin,
+                        tags_json, privacy_tier, needs_review, deleted, curated_by, revision,
+                        procedural, procedural_promoted_at, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, 1, ?, ?, ?)""",
+                    (
+                        mem_id,
+                        mem_in.title.strip(),
+                        mem_in.body.strip(),
+                        mem_in.kind,
+                        project,
+                        scope,
+                        mem_in.expires_at,
+                        trust_level,
+                        origin,
+                        tags_json,
+                        tier,
+                        quarantine,
+                        curated_by,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO memories
+                       (id, title, body, kind, project, scope, expires_at, trust_level, origin,
+                        tags_json, privacy_tier, needs_review, deleted, curated_by, revision,
+                        created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?)""",
+                    (
+                        mem_id,
+                        mem_in.title.strip(),
+                        mem_in.body.strip(),
+                        mem_in.kind,
+                        project,
+                        scope,
+                        mem_in.expires_at,
+                        trust_level,
+                        origin,
+                        tags_json,
+                        tier,
+                        quarantine,
+                        curated_by,
+                        now,
+                        now,
+                    ),
+                )
 
         conn.executemany(
             "INSERT INTO memory_evidence(memory_id, raw_id) VALUES (?, ?)",
@@ -7060,11 +7099,30 @@ class HubStore:
                     "snippet": clean_snippet,
                 }
             )
+        keys = set(row.keys())
+        target_kind = str(row["target_kind"] or "")
+        memory_kind: str | None = None
+        if target_kind == "decision":
+            memory_kind = "decision"
+        elif target_kind == "memory":
+            joined_kind = row["joined_memory_kind"] if "joined_memory_kind" in keys else None
+            if joined_kind:
+                memory_kind = str(joined_kind)
+            else:
+                mrow = conn.execute(
+                    "SELECT kind FROM memories WHERE id = ?",
+                    (row["target_id"],),
+                ).fetchone()
+                if mrow is not None and mrow["kind"]:
+                    memory_kind = str(mrow["kind"])
+                elif str(row["change_type"] or "") == "procedural_promoted":
+                    memory_kind = "procedure"
         return {
             "id": row["id"],
             "dream_run_key": row["dream_run_key"],
             "target_kind": row["target_kind"],
             "target_id": row["target_id"],
+            "memory_kind": memory_kind,
             "change_type": row["change_type"],
             "title": row["title"],
             "summary": row["summary"],
@@ -7086,10 +7144,15 @@ class HubStore:
         include_reverted: bool = False,
     ) -> dict[str, Any]:
         """Return periodic Dream diff batches grouped for Opt-out Main Feed rendering."""
-        where = "" if include_reverted else "WHERE status != 'reverted'"
+        where = "" if include_reverted else "WHERE d.status != 'reverted'"
         with self._tx(False) as conn:
             rows = conn.execute(
-                f"SELECT * FROM dream_diffs {where} ORDER BY created_at DESC, id DESC LIMIT 120"
+                f"""SELECT d.*, m.kind AS joined_memory_kind
+                    FROM dream_diffs d
+                    LEFT JOIN memories m ON d.target_kind = 'memory' AND m.id = d.target_id
+                    {where}
+                    ORDER BY d.created_at DESC, d.id DESC
+                    LIMIT 120"""
             ).fetchall()
             grouped: dict[str, dict[str, Any]] = {}
             for r in rows:

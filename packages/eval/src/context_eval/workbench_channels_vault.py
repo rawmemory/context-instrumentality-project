@@ -26,7 +26,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from context_collectors.ai_chat.collector import AIChatCollector
@@ -170,6 +170,7 @@ class ChatDistillItemIn(BaseModel):
         "fact",
         "commitment",
         "workflow",
+        "procedure",
         "person",
         "episode_note",
         "manual",
@@ -208,6 +209,7 @@ class SourceEventPromoteIn(BaseModel):
         "fact",
         "commitment",
         "workflow",
+        "procedure",
         "person",
         "episode_note",
         "manual",
@@ -348,6 +350,7 @@ _CHAT_KIND_LABELS: dict[str, str] = {
     "fact": "事实",
     "commitment": "承诺 / 待办",
     "workflow": "工作流",
+    "procedure": "常驻原则",
     "person": "人物关系",
     "episode_note": "情景摘要",
     "manual": "手动笔记",
@@ -623,6 +626,7 @@ class TimelineAnnotateIn(BaseModel):
         "fact",
         "commitment",
         "workflow",
+        "procedure",
         "person",
         "episode_note",
         "manual",
@@ -649,6 +653,7 @@ class TimelineCreateIn(BaseModel):
         "fact",
         "commitment",
         "workflow",
+        "procedure",
         "person",
         "episode_note",
         "manual",
@@ -4712,24 +4717,28 @@ def build_channels_and_vault_router(
                        SELECT raw_id FROM decision_evidence"""
                 ).fetchall()
             }
+            source_clean = (source or "").strip() or None
+            session_id_clean = (session_id or "").strip() or None
             clauses = [
                 "deleted = 0",
                 "t_start >= ?",
-                "kind IN ('message', 'visible_message', 'notification_message')",
+                f"kind NOT IN {_CONNECTOR_FEED_KINDS_SQL}",
                 "json_extract(event_json, '$.context.session_id') IS NOT NULL",
                 "json_extract(event_json, '$.context.session_id') != ''",
+                "json_extract(event_json, '$.context.session_id') NOT LIKE 'wx_surface_%'",
+                "json_extract(event_json, '$.context.session_id') NOT LIKE 'wx_art_%'",
             ]
             params: list[Any] = [since_ms]
-            if source:
+            if source_clean:
                 clauses.append("source = ?")
-                params.append(source)
+                params.append(source_clean)
             else:
                 clauses.append(
                     "source NOT IN ('browser', 'clipboard', 'window', 'voice', 'vault', 'ai_chat', 'notes.manual')"
                 )
-            if session_id:
+            if session_id_clean:
                 clauses.append("json_extract(event_json, '$.context.session_id') = ?")
-                params.append(session_id)
+                params.append(session_id_clean)
 
             rows = conn.execute(
                 f"""SELECT id, source, kind, t_start, actor, project, privacy_tier, body_text, event_json
@@ -4740,17 +4749,49 @@ def build_channels_and_vault_router(
                 params,
             ).fetchall()
 
-            if source:
+            if source_clean and session_id_clean:
                 pending_ep = int(
                     conn.execute(
-                        "SELECT COUNT(*) FROM episodes WHERE primary_source = ? AND status != 'curated'",
-                        (source,),
+                        """SELECT COUNT(DISTINCT e.id)
+                           FROM episodes e
+                           JOIN episode_events ee ON ee.episode_id = e.id
+                           JOIN raw_events r ON r.id = ee.raw_id
+                           WHERE e.primary_source = ?
+                             AND e.status NOT IN ('curated', 'skipped_low_signal')
+                             AND r.deleted = 0
+                             AND json_extract(r.event_json, '$.context.session_id') = ?""",
+                        (source_clean, session_id_clean),
+                    ).fetchone()[0]
+                )
+            elif source_clean:
+                pending_ep = int(
+                    conn.execute(
+                        """SELECT COUNT(*) FROM episodes
+                           WHERE primary_source = ?
+                             AND status NOT IN ('curated', 'skipped_low_signal')""",
+                        (source_clean,),
+                    ).fetchone()[0]
+                )
+            elif session_id_clean:
+                pending_ep = int(
+                    conn.execute(
+                        """SELECT COUNT(DISTINCT e.id)
+                           FROM episodes e
+                           JOIN episode_events ee ON ee.episode_id = e.id
+                           JOIN raw_events r ON r.id = ee.raw_id
+                           WHERE e.status NOT IN ('curated', 'skipped_low_signal')
+                             AND e.primary_source NOT IN ('browser', 'clipboard', 'window', 'voice', 'vault', 'ai_chat', 'notes.manual')
+                             AND r.deleted = 0
+                             AND json_extract(r.event_json, '$.context.session_id') = ?""",
+                        (session_id_clean,),
                     ).fetchone()[0]
                 )
             else:
                 pending_ep = int(
                     conn.execute(
-                        "SELECT COUNT(*) FROM episodes WHERE status != 'curated' AND primary_source != 'notes.manual'"
+                        """SELECT COUNT(*) FROM episodes
+                           WHERE status NOT IN ('curated', 'skipped_low_signal')
+                             AND primary_source NOT IN ('browser', 'clipboard', 'window', 'voice', 'vault', 'ai_chat', 'notes.manual')"""
                     ).fetchone()[0]
                 )
         finally:
@@ -4920,12 +4961,22 @@ def build_channels_and_vault_router(
                 )
                 created_id = str(mem["id"])
                 with store._tx(True) as conn:
-                    conn.execute(
-                        """UPDATE memories
-                           SET privacy_tier=?, trust_level='user_direct', needs_review=0, updated_at=?
-                           WHERE id=?""",
-                        (item.privacy_tier, now, created_id),
-                    )
+                    if item.target_type == "procedure":
+                        conn.execute(
+                            """UPDATE memories
+                               SET privacy_tier=?, trust_level='user_direct', needs_review=0,
+                                   procedural=1, procedural_promoted_at=COALESCE(procedural_promoted_at, ?),
+                                   updated_at=?
+                               WHERE id=?""",
+                            (item.privacy_tier, now, now, created_id),
+                        )
+                    else:
+                        conn.execute(
+                            """UPDATE memories
+                               SET privacy_tier=?, trust_level='user_direct', needs_review=0, updated_at=?
+                               WHERE id=?""",
+                            (item.privacy_tier, now, created_id),
+                        )
                     conn.execute("DELETE FROM memories_fts WHERE memory_id=?", (created_id,))
                     conn.execute(
                         "INSERT INTO memories_fts(memory_id, tokens) VALUES (?, ?)",
@@ -5871,6 +5922,7 @@ def build_channels_and_vault_router(
         "fact": {"label": "事实", "tone": "sky", "desc": "项目、环境与稳定背景知识"},
         "commitment": {"label": "承诺", "tone": "rose", "desc": "约定、待办与带时效的事项"},
         "workflow": {"label": "工作流", "tone": "violet", "desc": "常用操作步骤与 SOP 惯例"},
+        "procedure": {"label": "常驻原则", "tone": "emerald", "desc": "长期遵循的核心原则与常驻规范"},
         "person": {"label": "人物", "tone": "teal", "desc": "联系人、角色与协作关系"},
         "episode_note": {"label": "情景要点", "tone": "emerald", "desc": "单次讨论或调研的浓缩要点"},
         "manual": {"label": "手动备忘", "tone": "slate", "desc": "人工写下的硬规则或备忘"},
@@ -6124,6 +6176,7 @@ def build_channels_and_vault_router(
             "fact",
             "commitment",
             "workflow",
+            "procedure",
             "person",
             "episode_note",
             "manual",
@@ -6162,6 +6215,7 @@ def build_channels_and_vault_router(
                 "fact": 0,
                 "commitment": 0,
                 "workflow": 0,
+                "procedure": 0,
                 "person": 0,
                 "episode_note": 0,
                 "manual": 0,
@@ -6690,11 +6744,27 @@ def build_channels_and_vault_router(
                     if payload.tags is not None
                     else _parse_tags_json(row["tags_json"])
                 )
+                m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+                prev_kind = str(row["kind"] or "fact")
+                extra_sets = ""
+                extra_params: list[Any] = []
+                if "procedural" in m_cols:
+                    if new_kind == "procedure":
+                        if "procedural_promoted_at" in m_cols:
+                            extra_sets = ", procedural=1, procedural_promoted_at=COALESCE(procedural_promoted_at, ?)"
+                            extra_params.append(now)
+                        else:
+                            extra_sets = ", procedural=1"
+                    elif payload.kind is not None and prev_kind == "procedure":
+                        if "procedural_promoted_at" in m_cols:
+                            extra_sets = ", procedural=0, procedural_promoted_at=NULL"
+                        else:
+                            extra_sets = ", procedural=0"
                 conn.execute(
-                    """UPDATE memories
+                    f"""UPDATE memories
                        SET title=?, body=?, kind=?, project=?, scope=?, expires_at=?,
                            privacy_tier=?, trust_level=?, needs_review=?, tags_json=?,
-                           curated_by='owner', revision=revision+1, updated_at=?
+                           curated_by='owner', revision=revision+1, updated_at=?{extra_sets}
                        WHERE id=?""",
                     (
                         new_title,
@@ -6708,6 +6778,7 @@ def build_channels_and_vault_router(
                         new_needs_review,
                         json.dumps(new_tags, ensure_ascii=False),
                         now,
+                        *extra_params,
                         payload.target_id,
                     ),
                 )
@@ -6798,7 +6869,7 @@ def build_channels_and_vault_router(
         }
 
     @router.post("/api/timeline/memory/restore")
-    def timeline_memory_restore(payload: TimelineRestoreIn) -> dict[str, Any]:
+    def timeline_memory_restore(payload: TimelineRestoreIn) -> Any:
         """Restore a retracted decision, soft-deleted memory, or skipped episode back into the timeline."""
         now = now_ms()
         proj: str | None = None
@@ -6808,11 +6879,37 @@ def build_channels_and_vault_router(
                 row = conn.execute("SELECT * FROM decisions WHERE id=?", (payload.target_id,)).fetchone()
                 if row is None:
                     raise HTTPException(status_code=404, detail="Decision not found")
+                if str(row["status"] or "") == "superseded" and row["superseded_by"]:
+                    cur_id = str(row["superseded_by"] or "").strip()
+                    seen_ids: set[str] = set()
+                    latest_active_id: str | None = None
+                    while cur_id and cur_id not in seen_ids and len(seen_ids) < 20:
+                        seen_ids.add(cur_id)
+                        nxt = conn.execute(
+                            "SELECT id, status, superseded_by FROM decisions WHERE id=?",
+                            (cur_id,),
+                        ).fetchone()
+                        if nxt is None:
+                            break
+                        if str(nxt["status"] or "") == "active":
+                            latest_active_id = str(nxt["id"])
+                        cur_id = str(nxt["superseded_by"] or "").strip()
+                    if latest_active_id is not None:
+                        msg = "该决策已被新版本取代，请查看最新版本"
+                        return JSONResponse(
+                            status_code=409,
+                            content={
+                                "ok": False,
+                                "error": msg,
+                                "detail": msg,
+                                "superseded_by": latest_active_id,
+                            },
+                        )
                 proj = row["project"]
                 snapshot = f"{row['topic']}: {row['statement']}"
                 conn.execute(
                     """UPDATE decisions
-                       SET status='active', invalid_at=NULL, trust_level='user_direct',
+                       SET status='active', invalid_at=NULL, superseded_by=NULL, trust_level='user_direct',
                            revision=revision+1, updated_at=?
                        WHERE id=?""",
                     (now, payload.target_id),
@@ -6967,12 +7064,22 @@ def build_channels_and_vault_router(
             )
             created_id = str(mem["id"])
             with store._tx(True) as conn:
-                conn.execute(
-                    """UPDATE memories
-                       SET privacy_tier=?, trust_level='user_direct', needs_review=0, updated_at=?
-                       WHERE id=?""",
-                    (payload.privacy_tier, now, created_id),
-                )
+                if payload.target_type == "procedure":
+                    conn.execute(
+                        """UPDATE memories
+                           SET privacy_tier=?, trust_level='user_direct', needs_review=0,
+                               procedural=1, procedural_promoted_at=COALESCE(procedural_promoted_at, ?),
+                               updated_at=?
+                           WHERE id=?""",
+                        (payload.privacy_tier, now, now, created_id),
+                    )
+                else:
+                    conn.execute(
+                        """UPDATE memories
+                           SET privacy_tier=?, trust_level='user_direct', needs_review=0, updated_at=?
+                           WHERE id=?""",
+                        (payload.privacy_tier, now, created_id),
+                    )
             artifact_type = "memory"
 
         if payload.source_episode_id:
@@ -7661,10 +7768,20 @@ def build_channels_and_vault_router(
             )
             created_id = str(mem["id"])
             with store._tx(True) as conn:
-                conn.execute(
-                    "UPDATE memories SET privacy_tier=?, trust_level='user_direct', needs_review=0, updated_at=? WHERE id=?",
-                    (effective_tier, now, created_id),
-                )
+                if body.target_type == "procedure":
+                    conn.execute(
+                        """UPDATE memories
+                           SET privacy_tier=?, trust_level='user_direct', needs_review=0,
+                               procedural=1, procedural_promoted_at=COALESCE(procedural_promoted_at, ?),
+                               updated_at=?
+                           WHERE id=?""",
+                        (effective_tier, now, now, created_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE memories SET privacy_tier=?, trust_level='user_direct', needs_review=0, updated_at=? WHERE id=?",
+                        (effective_tier, now, created_id),
+                    )
                 conn.execute("DELETE FROM memories_fts WHERE memory_id=?", (created_id,))
                 conn.execute(
                     "INSERT INTO memories_fts(memory_id, tokens) VALUES (?, ?)",

@@ -96,6 +96,7 @@ DEFAULT_VAULT_CONFIG: dict[str, Any] = {
 }
 
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
+_WIKILINK_FULL_RE = re.compile(r"\[\[([^\]|#]+)(?:#([^\]|]*))?(?:\|([^\]]*))?\]\]")
 _LOG_HEADING_RE = re.compile(r"^##\s+\[(\d{4}-\d{2}-\d{2})\]\s+([a-zA-Z0-9_-]+)\s*\|\s*(.+?)\s*$")
 _INDEX_UPDATED_RE = re.compile(r"最后更新[:：]\s*(\d{4}-\d{2}-\d{2})")
 _FOOTER_RE = re.compile(r"\*由\s*LLM\s*从.*编译.*\*|compiled by llm", re.I)
@@ -249,6 +250,92 @@ def _resolve_vault_subpath(vault_root: Path, rel_path: str) -> Path:
     return target
 
 
+def _humanize_slug(raw_target: str) -> str:
+    target = (raw_target or "").strip().strip("/")
+    if "/" in target:
+        target = target.rsplit("/", 1)[-1]
+    if target.lower().endswith(".md"):
+        target = target[:-3]
+    cleaned = re.sub(r"[-_]+", " ", target).strip()
+    if not cleaned:
+        return target
+    if cleaned.isascii() and cleaned == cleaned.lower():
+        return " ".join(w.capitalize() for w in cleaned.split())
+    return cleaned
+
+
+def _build_wiki_title_lookup(pages: list[dict[str, Any]]) -> dict[str, str]:
+    lookup: dict[str, str] = {}
+    cat_plurals = {"concept": "concepts", "map": "maps", "connection": "connections"}
+    for p in pages:
+        title = str(p.get("title") or "").strip()
+        if not title:
+            continue
+        rel = str(p.get("rel_path") or "").strip()
+        slug = str(p.get("slug") or "").strip()
+        cat_plural = cat_plurals.get(str(p.get("category") or ""), "")
+        keys: list[str] = []
+        if rel:
+            rel_cf = rel.casefold()
+            keys.append(rel_cf)
+            if rel_cf.endswith(".md"):
+                keys.append(rel_cf[:-3])
+            if rel_cf.startswith("wiki/"):
+                short = rel_cf[5:]
+                keys.append(short)
+                if short.endswith(".md"):
+                    keys.append(short[:-3])
+        if cat_plural and slug:
+            keys.append(f"{cat_plural}/{slug.casefold()}")
+        for k in keys:
+            lookup[k] = title
+        if slug and slug.casefold() not in lookup:
+            lookup[slug.casefold()] = title
+    return lookup
+
+
+def _humanize_wikilinks(text: str, title_lookup: dict[str, str] | None = None) -> str:
+    if not text or "[[" not in text:
+        return text
+    lookup = title_lookup or {}
+
+    def _repl(match: re.Match[str]) -> str:
+        target = (match.group(1) or "").strip()
+        alias = (match.group(3) or "").strip()
+        if alias:
+            return alias
+        if not target:
+            return ""
+        norm = target.strip("/").casefold()
+        if norm.endswith(".md"):
+            norm = norm[:-3]
+        resolved = lookup.get(norm)
+        if not resolved and norm.startswith("wiki/"):
+            resolved = lookup.get(norm[5:])
+        if not resolved and "/" in norm:
+            resolved = lookup.get(norm.rsplit("/", 1)[-1])
+        if resolved:
+            return resolved
+        return _humanize_slug(target)
+
+    return _WIKILINK_FULL_RE.sub(_repl, text)
+
+
+def _resolve_page_wikilinks(
+    page: dict[str, Any],
+    title_lookup: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    out = dict(page)
+    raw_summary = str(out.pop("_raw_summary", out.get("summary") or ""))
+    raw_bullets = out.pop("_raw_bullets", out.get("bullets") or [])
+    out["summary"] = _clean_plain(_humanize_wikilinks(raw_summary, title_lookup), 240)
+    out["bullets"] = [
+        _clean_plain(_humanize_wikilinks(str(b or ""), title_lookup), 150)
+        for b in list(raw_bullets)[:4]
+    ]
+    return out
+
+
 def _parse_markdown_overview(path: Path, vault_root: Path, category: str) -> dict[str, Any]:
     rel = path.relative_to(vault_root).as_posix()
     stat = path.stat()
@@ -295,7 +382,7 @@ def _parse_markdown_overview(path: Path, vault_root: Path, category: str) -> dic
         if in_key_section and len(bullets) < 4:
             mb = _BULLET_RE.match(ln)
             if mb:
-                bullets.append(_clean_plain(mb.group(1), 150))
+                bullets.append(mb.group(1).strip()[:400])
         if in_sources_section and (
             (ln.startswith("|") and not ln.startswith("|---") and not ln.startswith("| ---") and "来源" not in ln[:12])
             or ln.startswith("- ")
@@ -307,14 +394,14 @@ def _parse_markdown_overview(path: Path, vault_root: Path, category: str) -> dic
             ln = raw_ln.strip()
             if not ln or ln.startswith(("#", ">", "-", "*", "|", "```", "---")):
                 continue
-            summary_parts.append(_clean_plain(ln, 200))
+            summary_parts.append(ln[:560])
             break
 
     if not bullets:
         for raw_ln in lines:
             mb = _BULLET_RE.match(raw_ln.strip())
             if mb:
-                cand = _clean_plain(mb.group(1), 150)
+                cand = mb.group(1).strip()[:400]
                 if cand and not cand.startswith("[["):
                     bullets.append(cand)
                 if len(bullets) >= 3:
@@ -326,7 +413,10 @@ def _parse_markdown_overview(path: Path, vault_root: Path, category: str) -> dic
     raw_links = _WIKILINK_RE.findall(prose_for_links)
     links = list(dict.fromkeys(x.strip() for x in raw_links if x.strip()))
     has_footer = bool(_FOOTER_RE.search(text[-300:])) if text else False
-    summary = _clean_plain(" ".join(summary_parts), 240)
+    raw_summary = " ".join(summary_parts).strip()[:600]
+    raw_bullets = bullets[:4]
+    summary = _clean_plain(_humanize_wikilinks(raw_summary), 240)
+    clean_bullets = [_clean_plain(_humanize_wikilinks(b), 150) for b in raw_bullets]
 
     return {
         "rel_path": rel,
@@ -340,7 +430,9 @@ def _parse_markdown_overview(path: Path, vault_root: Path, category: str) -> dic
         }.get(category, category),
         "title": title,
         "summary": summary,
-        "bullets": bullets[:4],
+        "bullets": clean_bullets,
+        "_raw_summary": raw_summary,
+        "_raw_bullets": raw_bullets,
         "links": links[:24],
         "link_count": len(links),
         "source_count": source_rows,
@@ -591,7 +683,10 @@ def _scan_pending_vault_files(
                 head_sample = "\n".join(raw_txt.splitlines()[:6])
                 if "已归档" in title or "Clippings 指针" in head_sample or "已归档至" in head_sample:
                     continue
-                excerpt = _clean_plain(raw_txt[:1200], 170)
+                excerpt = _clean_plain(
+                    _humanize_wikilinks(raw_txt[:1200], _build_wiki_title_lookup(concepts)),
+                    170,
+                )
                 matched = _match_concepts_zero_token(f"{title}\n{raw_txt[:1500]}", concepts) if match_concepts else []
                 mtime_ms = int(st.st_mtime * 1000)
                 found.append(
@@ -1033,15 +1128,17 @@ class KnowledgeVaultManager:
             prev_file_map = cached[1] if cached is not None else {}
 
         new_file_map: dict[tuple[str, str, int, int], dict[str, Any]] = {}
-        pages: list[dict[str, Any]] = []
+        raw_pages: list[dict[str, Any]] = []
         for rel, fp, cat, mtime_ns, size in entries:
             fkey = (rel, cat, mtime_ns, size)
             parsed = prev_file_map.get(fkey)
             if parsed is None:
                 parsed = _parse_markdown_overview(fp, root_res, cat)
             new_file_map[fkey] = parsed
-            pages.append(parsed)
+            raw_pages.append(parsed)
 
+        title_lookup = _build_wiki_title_lookup(raw_pages)
+        pages = [_resolve_page_wikilinks(p, title_lookup) for p in raw_pages]
         pages.sort(key=lambda p: (-int(p["mtime_ms"]), p["title"]))
         with _VAULT_PAGES_CACHE_LOCK:
             if len(_VAULT_PAGES_CACHE) >= _VAULT_PAGES_CACHE_MAX and cache_key not in _VAULT_PAGES_CACHE:
@@ -1371,7 +1468,8 @@ class KnowledgeVaultManager:
             cat = "map"
         elif rel_norm.startswith("wiki/connections/"):
             cat = "connection"
-        ov = _parse_markdown_overview(target, vault_root, cat)
+        title_lookup = _build_wiki_title_lookup(self._scan_all_wiki_pages(vault_root))
+        ov = _resolve_page_wikilinks(_parse_markdown_overview(target, vault_root, cat), title_lookup)
         raw_text = target.read_text(encoding="utf-8", errors="replace")
         ov["excerpt_markdown"] = raw_text[:4000]
         return ov
