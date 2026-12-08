@@ -1,0 +1,472 @@
+"""FastAPI Router for the Context <-> Agent Connect Hub (`/api/v1/connect/*`).
+
+Unifies three surfaces for the Raw Memory Workbench UI:
+  1. Context Sources + Local Agent summary (`GET /api/v1/connect/overview`,
+     `POST /api/v1/connect/local/install-all`)
+  2. Managed Cloud Remote MCP & Tunnel lifecycle (`GET /api/v1/connect/remote/status`,
+     `POST /api/v1/connect/remote/start`, `POST /api/v1/connect/remote/stop`,
+     `POST /api/v1/connect/remote/token`, `DELETE /api/v1/connect/remote/grants/{grant_id}`,
+     `GET /api/v1/connect/remote/audit`)
+  3. Portable Context Brief Exporter for closed/non-MCP cloud bots (`POST /api/v1/connect/brief/export`)
+
+100% platform-neutral core: zero third-party IM brand names, zero personal PII/paths.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from context_hub.knowledge_vault import KnowledgeVaultManager, _resolve_vault_root
+from context_hub.remote_mcp import (
+    DEFAULT_REMOTE_MCP_PORT,
+    build_portable_context_brief,
+    get_remote_mcp_controller,
+    read_remote_audit,
+)
+from context_hub.store import HubStore
+from context_vault import VaultStore, default_vault_dir
+
+from . import agent_connect as _agent_connect_mod
+from .agent_connect import (
+    DEFAULT_MCP_PROFILE,
+    get_agents_connect_status,
+    install_agent_mcp,
+)
+
+# Strictly platform-neutral source labels
+_CORE_SOURCE_LABELS: dict[str, str] = {
+    "ai_chat": "AI 对话",
+    "browser": "浏览器",
+    "clipboard": "剪贴板",
+    "voice": "语音记录",
+    "window": "窗口焦点",
+    "calendar": "日历日程",
+    "notes": "本地笔记",
+    "notes.manual": "手动记录",
+}
+
+CLOUD_AGENT_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "grok",
+        "name": "Grok / Grok Bot",
+        "vendor": "xAI",
+        "protocol": "remote_mcp",
+        "setup_url": "https://grok.com/connectors",
+        "default_scopes": ["memories:read", "knowledge:read"],
+        "steps": [
+            "开启上方云端 Remote MCP 入口并复制 HTTPS `/mcp` 地址，点击生成 Grok 专属 Token。",
+            "打开 grok.com/connectors 添加自定义 MCP Server，填入 `/mcp` 地址与 Bearer Token 即可使用。",
+        ],
+    },
+    {
+        "id": "meta_muse",
+        "name": "Meta Muse",
+        "vendor": "Meta",
+        "protocol": "remote_mcp",
+        "setup_url": "",
+        "default_scopes": ["memories:read", "knowledge:read"],
+        "steps": [
+            "启动云端 Remote MCP 入口并生成 Meta Muse 专属 Token（仅开放 shareable 记忆与知识库）。",
+            "在 Meta Muse 的 Remote MCP / Custom Tool 设置中粘贴 `/mcp` 地址与 Authorization Bearer Token。",
+        ],
+    },
+    {
+        "id": "claude_ai",
+        "name": "Claude.ai (Web / iOS)",
+        "vendor": "Anthropic",
+        "protocol": "remote_mcp",
+        "setup_url": "https://claude.ai/settings/connectors",
+        "default_scopes": ["memories:read", "knowledge:read", "memories:write"],
+        "steps": [
+            "通过 Cloudflare Tunnel、Tailscale Funnel 或自定义 HTTPS 域名启动云端入口。",
+            "前往 claude.ai/settings/connectors 添加自定义远程连接器，粘贴 `/mcp` 地址并完成 OAuth 2.1 授权（或粘贴专属 Token）。",
+        ],
+    },
+    {
+        "id": "chatgpt",
+        "name": "ChatGPT Connectors",
+        "vendor": "OpenAI",
+        "protocol": "remote_mcp",
+        "setup_url": "https://chatgpt.com/#settings/Connectors",
+        "default_scopes": ["memories:read", "knowledge:read"],
+        "steps": [
+            "启动 HTTPS 云端入口并复制 `/mcp` 地址。",
+            "打开 chatgpt.com/#settings/Connectors 新增 MCP Connector，完成 OAuth 2.1 授权或填入 Bearer Token。",
+        ],
+    },
+    {
+        "id": "instinct",
+        "name": "Instinct",
+        "vendor": "Instinct",
+        "protocol": "portable_brief",
+        "setup_url": "",
+        "default_scopes": ["memories:read", "knowledge:read"],
+        "steps": [
+            "切换到「便携投喂」标签页，选择 Instinct 与预算（精简 1.5k / 完整 4k）。",
+            "点击一键生成并复制已脱敏的 shareable 上下文简报，直接粘贴到 Instinct 长期记忆或系统上下文。",
+        ],
+    },
+    {
+        "id": "custom",
+        "name": "Custom Remote MCP",
+        "vendor": "MCP 2025-03-26",
+        "protocol": "remote_mcp",
+        "setup_url": "",
+        "default_scopes": ["memories:read", "knowledge:read"],
+        "steps": [
+            "启动云端 Remote MCP 服务，获取 Streamable HTTP `/mcp` 地址。",
+            "在任意支持 MCP 2025-03-26 Streamable HTTP + OAuth 2.1 / Bearer 的云端 Agent 中接入。",
+        ],
+    },
+]
+
+
+class LocalInstallAllIn(BaseModel):
+    profile: str = DEFAULT_MCP_PROFILE
+
+
+class RemoteStartIn(BaseModel):
+    tunnel_mode: Literal["none", "cloudflared", "tailscale", "custom"] = "none"
+    custom_public_url: str = Field(default="", max_length=512)
+    port: int | None = Field(default=None, ge=0, le=65535)
+
+
+class RemoteTokenIn(BaseModel):
+    label: str = Field(default="Cloud Agent", min_length=1, max_length=120)
+    client_preset: str = Field(default="custom", max_length=64)
+    scopes: list[str] | None = None
+
+
+class BriefExportIn(BaseModel):
+    preset: Literal["compact", "full"] = "compact"
+    max_tokens: int | None = Field(default=None, ge=300, le=12000)
+    project: str | None = Field(default=None, max_length=160)
+    target_agent: str = Field(default="instinct", max_length=64)
+    format: Literal["markdown", "agents_md", "interoperable"] = "markdown"
+
+
+def _call_compat(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    params = inspect.signature(fn).parameters
+    filtered = {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **filtered)
+
+
+def _resolve_workbench_url(request: Request) -> str:
+    host = (request.headers.get("host") or "").strip()
+    if host:
+        scheme = request.url.scheme or "http"
+        return f"{scheme}://{host}".rstrip("/")
+    return "http://127.0.0.1:8765"
+
+
+def _count_vault_t1_fields_readonly(data_dir: Path) -> int:
+    """Count T1 `agent_readable` projected fields without unlocking or writing audit rows."""
+    try:
+        vstore = VaultStore(default_vault_dir(data_dir))
+        if not vstore.is_initialized():
+            return 0
+        with vstore._tx(False) as conn:
+            row = conn.execute(
+                """SELECT COUNT(*)
+                   FROM vault_agent_readable a
+                   JOIN vault_records r ON r.id = a.record_id
+                   WHERE r.deleted = 0"""
+            ).fetchone()
+            return int(row[0] or 0) if row else 0
+    except Exception:
+        return 0
+
+
+def _build_sources_summary(data_dir: Path, store: HubStore) -> dict[str, Any]:
+    stats = store.stats()
+    by_source: dict[str, int] = dict(stats.get("by_source") or {})
+    total_events = int(stats.get("raw_total") or 0)
+
+    items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for src_id, label in _CORE_SOURCE_LABELS.items():
+        cnt = int(by_source.get(src_id) or 0)
+        items.append(
+            {
+                "id": src_id,
+                "label": label,
+                "active": cnt > 0,
+                "count": cnt,
+            }
+        )
+        seen_ids.add(src_id)
+
+    # Include any additional non-vault connector sources neutrally
+    for src_id, cnt in sorted(by_source.items()):
+        if src_id in seen_ids or src_id == "vault":
+            continue
+        c_val = int(cnt or 0)
+        if c_val <= 0:
+            continue
+        items.append(
+            {
+                "id": src_id,
+                "label": src_id.replace("_", " ").replace(".", " · "),
+                "active": True,
+                "count": c_val,
+            }
+        )
+        seen_ids.add(src_id)
+
+    # Knowledge Vault summary
+    kv_count = 0
+    with contextlib.suppress(Exception):
+        kv_mgr = KnowledgeVaultManager(data_dir, hub_store=store)
+        cfg = kv_mgr.get_config()
+        vroot = _resolve_vault_root(cfg.get("vault_path") or "")
+        if vroot is not None:
+            kv_counts = kv_mgr.get_lightweight_counts(vroot)
+            kv_count = int(kv_counts.get("page_count") or 0)
+    items.append(
+        {
+            "id": "knowledge_vault",
+            "label": "知识库",
+            "active": kv_count > 0,
+            "count": kv_count,
+        }
+    )
+
+    # Vault T1 (agent_readable) summary — strictly non-secret count
+    t1_count = _count_vault_t1_fields_readonly(data_dir)
+    items.append(
+        {
+            "id": "vault_t1",
+            "label": "Vault T1 资料",
+            "active": t1_count > 0,
+            "count": t1_count,
+        }
+    )
+
+    active_count = sum(1 for it in items if it["active"])
+    return {
+        "active_count": active_count,
+        "total_events": total_events,
+        "items": items,
+    }
+
+
+def _fallback_install_all_detected(
+    data_dir: Path,
+    *,
+    workbench_url: str,
+    home_dir: Path | None = None,
+    profile: str = DEFAULT_MCP_PROFILE,
+) -> dict[str, Any]:
+    """Install all detected local Agent clients cleanly even before `install_all_detected_agents` lands."""
+    status = _call_compat(
+        get_agents_connect_status,
+        data_dir,
+        workbench_url=workbench_url,
+        home_dir=home_dir,
+        profile=profile,
+    )
+    installed_ids: list[str] = []
+    skipped_ids: list[str] = []
+    errors: list[dict[str, str]] = []
+
+    for client in status.get("clients") or []:
+        cid = str(client.get("id") or "")
+        if not cid:
+            continue
+        detected = bool(client.get("detected") if "detected" in client else client.get("installed"))
+        connected = bool(client.get("connected"))
+        needs_upgrade = bool(
+            client.get("needs_upgrade")
+            if "needs_upgrade" in client
+            else (connected and not bool(client.get("up_to_date")))
+        )
+        if not detected:
+            skipped_ids.append(cid)
+            continue
+        if connected and not needs_upgrade:
+            skipped_ids.append(cid)
+            continue
+        try:
+            _call_compat(
+                install_agent_mcp,
+                cid,
+                data_dir=data_dir,
+                workbench_url=workbench_url,
+                home_dir=home_dir,
+                profile=profile,
+            )
+            installed_ids.append(cid)
+        except Exception as exc:
+            errors.append({"client_id": cid, "error": str(exc)})
+
+    return {
+        "ok": True,
+        "installed_count": len(installed_ids),
+        "installed_ids": installed_ids,
+        "skipped_ids": skipped_ids,
+        "errors": errors,
+    }
+
+
+def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> APIRouter:
+    """Create the `/api/v1/connect/*` FastAPI APIRouter for Context <-> Agent Connect Hub."""
+    root = Path(data_dir).expanduser()
+    controller = get_remote_mcp_controller(root)
+    router = APIRouter()
+
+    @router.get("/api/v1/connect/overview")
+    def connect_overview(request: Request) -> dict[str, Any]:
+        wb_url = _resolve_workbench_url(request)
+        store = HubStore(root)
+        try:
+            sources = _build_sources_summary(root, store)
+            local_raw = _call_compat(
+                get_agents_connect_status,
+                root,
+                workbench_url=wb_url,
+                home_dir=home_dir,
+                store=store,
+            )
+        finally:
+            store.close()
+
+        clients = list(local_raw.get("clients") or [])
+        normalized_clients: list[dict[str, Any]] = []
+        for c in clients:
+            c_copy = dict(c)
+            detected = bool(c_copy.get("detected") if "detected" in c_copy else c_copy.get("installed"))
+            connected = bool(c_copy.get("connected"))
+            needs_upgrade = bool(
+                c_copy.get("needs_upgrade")
+                if "needs_upgrade" in c_copy
+                else (connected and not bool(c_copy.get("up_to_date")))
+            )
+            c_copy["detected"] = detected
+            c_copy["needs_upgrade"] = needs_upgrade
+            if "scope_summary" not in c_copy:
+                c_copy["scope_summary"] = "记忆 + 知识库 + Vault T1"
+            normalized_clients.append(c_copy)
+
+        connected_names = [
+            str(c.get("name") or c.get("id")) for c in normalized_clients if c.get("connected")
+        ]
+        detected_count = sum(1 for c in normalized_clients if c["detected"])
+        connected_count = len(connected_names)
+
+        remote_status = controller.status(audit_limit=20)
+        return {
+            "ok": True,
+            "sources": sources,
+            "local": {
+                "connected_count": connected_count,
+                "detected_count": detected_count,
+                "total_count": len(normalized_clients),
+                "connected_names": connected_names,
+                "clients": normalized_clients,
+            },
+            "remote": remote_status,
+            "cloud_presets": CLOUD_AGENT_PRESETS,
+        }
+
+    @router.post("/api/v1/connect/local/install-all")
+    def connect_local_install_all(
+        request: Request,
+        body: LocalInstallAllIn | None = None,
+    ) -> dict[str, Any]:
+        wb_url = _resolve_workbench_url(request)
+        prof = (body.profile if body is not None else DEFAULT_MCP_PROFILE) or DEFAULT_MCP_PROFILE
+        install_all_fn = getattr(_agent_connect_mod, "install_all_detected_agents", None)
+        if callable(install_all_fn):
+            res = _call_compat(
+                install_all_fn,
+                data_dir=root,
+                home_dir=home_dir,
+                profile=prof,
+                workbench_url=wb_url,
+            )
+            if isinstance(res, dict):
+                return {"ok": True, **res}
+        return _fallback_install_all_detected(
+            root,
+            workbench_url=wb_url,
+            home_dir=home_dir,
+            profile=prof,
+        )
+
+    @router.get("/api/v1/connect/remote/status")
+    def connect_remote_status() -> dict[str, Any]:
+        st = controller.status(audit_limit=20)
+        return {"ok": True, **st, "status": st}
+
+    @router.post("/api/v1/connect/remote/start")
+    def connect_remote_start(body: RemoteStartIn | None = None) -> dict[str, Any]:
+        req = body if body is not None else RemoteStartIn()
+        try:
+            st = controller.start(
+                tunnel_mode=req.tunnel_mode,
+                custom_public_url=req.custom_public_url,
+                port=req.port,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "status": st}
+
+    @router.post("/api/v1/connect/remote/stop")
+    def connect_remote_stop() -> dict[str, Any]:
+        st = controller.stop()
+        return {"ok": True, "status": st}
+
+    @router.post("/api/v1/connect/remote/token")
+    def connect_remote_token(body: RemoteTokenIn) -> dict[str, Any]:
+        try:
+            plaintext_token, grant_meta = controller.grant_store.create_static_grant(
+                label=body.label,
+                client_preset=body.client_preset,
+                scopes=body.scopes,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        st = controller.status(audit_limit=0)
+        endpoint_url = (
+            st["mcp_endpoint_url"]
+            if st["running"] and st["mcp_endpoint_url"]
+            else f"http://127.0.0.1:{st['port'] or DEFAULT_REMOTE_MCP_PORT}/mcp"
+        )
+        return {
+            "ok": True,
+            "token": plaintext_token,
+            "grant": grant_meta,
+            "mcp_endpoint_url": endpoint_url,
+        }
+
+    @router.delete("/api/v1/connect/remote/grants/{grant_id}")
+    def connect_remote_revoke_grant(grant_id: str) -> dict[str, Any]:
+        revoked = controller.grant_store.revoke_grant(grant_id)
+        if not revoked:
+            raise HTTPException(status_code=404, detail=f"Grant not found: {grant_id}")
+        return {"ok": True, "revoked_id": grant_id}
+
+    @router.get("/api/v1/connect/remote/audit")
+    def connect_remote_audit(limit: int = 30) -> dict[str, Any]:
+        rows = read_remote_audit(root, limit=limit)
+        return {"ok": True, "items": rows, "audit": rows, "count": len(rows)}
+
+    @router.post("/api/v1/connect/brief/export")
+    def connect_brief_export(body: BriefExportIn | None = None) -> dict[str, Any]:
+        req = body if body is not None else BriefExportIn()
+        return build_portable_context_brief(
+            root,
+            preset=req.preset,
+            max_tokens=req.max_tokens,
+            project=req.project,
+            target_agent=req.target_agent,
+            format=req.format,
+        )
+
+    return router
