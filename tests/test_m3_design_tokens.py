@@ -444,3 +444,68 @@ def test_rec186_cross_tab_margin_and_responsive_spacing_rules() -> None:
     sb_scroll = _extract_rule_block(css, ".sb-scroll")
     assert "padding: 2px 10px 18px" in sb_scroll
     assert "mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent)" in sb_scroll
+
+
+def test_four_level_elevation_scrims_and_visual_craft_guards() -> None:
+    """Guard 4-level elevation tokens, scrim parity, single perimeter borders, and shell polish."""
+    css = _CSS_PATH.read_text(encoding="utf-8")
+    html = (_ASSETS_DIR / "index.html").read_text(encoding="utf-8")
+
+    # 1. New 4-level elevation & focus/scrim tokens present in Light & Dark
+    for tok in (
+        "--md-sys-elevation-0",
+        "--md-sys-elevation-1-hover",
+        "--md-sys-elevation-2",
+        "--md-sys-color-scrim",
+        "--md-sys-focus-ring",
+    ):
+        assert f"{tok}:" in css, f"Missing elevation/scrim token {tok} in workbench.css"
+
+    # 2. No redundant 0 0 0 1px double halo in sidebar or dark elevation-3
+    dark_match = re.search(r':root\[data-theme="dark"\]\s*\{([\s\S]*?)\n  \}', css)
+    assert dark_match is not None
+    dark_props = _parse_css_custom_props(dark_match.group(1))
+    assert "0 0 0 1px" not in dark_props["--md-sys-elevation-sidebar"]
+    assert "0 0 0 1px" not in dark_props["--md-sys-elevation-3"]
+    assert dark_props["--md-sys-elevation-1"] == "0 1px 2px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.20)"
+
+    # 3. Scrim & L3 modal alignment (including .chub-preview-backdrop dark-mode fix)
+    for sel in (".modal-bg", ".cmdk-bg", ".chub-preview-backdrop"):
+        blk = _extract_rule_block(css, sel)
+        assert "--md-sys-color-scrim" in blk, f"{sel} must use var(--md-sys-color-scrim)"
+        assert "backdrop-filter: blur(8px)" in blk, f"{sel} must apply backdrop-filter blur"
+
+    chub_modal = _extract_rule_block(css, ".chub-preview-modal")
+    assert "--md-sys-color-surface-overlay" in chub_modal
+    assert "--md-sys-elevation-3" in chub_modal
+    assert "--md-sys-shape-corner-xl" in chub_modal
+
+    # 4. Level 2 surfaces & bottom-right toast clearance
+    for sel in (".pop-menu", ".kn-inspector.is-drawer", ".kn-atlas-inspector", ".kn-atlas-dock", ".toast"):
+        blk = _extract_rule_block(css, sel)
+        assert "--md-sys-elevation-2" in blk, f"{sel} must use Level 2 elevation"
+
+    toast_blk = _extract_rule_block(css, ".toast")
+    assert "right: 20px" in toast_blk and "bottom: 54px" in toast_blk and "left: auto" in toast_blk
+
+    # 5. Non-card pills drop card shadow; recessed user turn drops shadow; focus ring deduped
+    assert "--card-shadow" not in _extract_rule_block(css, ".hb-sched-pill")
+    assert "--card-shadow" not in _extract_rule_block(css, ".mv2-proj-pill.on")
+    assert "--md-sys-elevation-0" in _extract_rule_block(css, ".ai-turn.user")
+    assert "var(--md-sys-elevation-1), var(--md-sys-focus-ring)" in _extract_rule_block(css, ".mv2-search-pill:focus-within")
+    assert "outline: none" in _extract_rule_block(css, ".chub-input:focus")
+
+    # 6. macOS Knowledge clearance, Today rhythm, Graph popover/legend, checkboxes & zero var(--mono)
+    assert "body.native-macos .kn-topbar { padding-top: 22px; }" in css
+    assert "margin-top: 16px" in _extract_rule_block(css, "#hb-pillars-host .rm-pillars-bar")
+    assert "margin: 14px 0 14px" in _extract_rule_block(css, ".dream-strip.hb-settings-card")
+    assert "min-width: 176px" in _extract_rule_block(css, ".mg-edge-pop")
+    assert ".mg-leg-dot.amber" in css and ".mg-leg-line.solid" in css
+    assert "accent-color: var(--md-sys-color-primary)" in css
+    assert "var(--mono)" not in css
+
+    # 7. HTML shell hygiene: pure .md-icon-btn in sidebar, no meta-comment, M3 debug seg & modal buttons
+    assert 'class="md-icon-btn icon-btn"' not in html
+    assert "日常界面默认折叠隐藏" not in html
+    assert 'id="debugSubNav"' in html and 'class="md-seg" id="debugSubNav"' in html
+    assert '<title>Raw Memory · 所有 AI 助手的统一本地记忆</title>' in html
