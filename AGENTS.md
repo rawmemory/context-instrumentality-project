@@ -21,7 +21,18 @@ This repository follows **Trunk-Based single-repo development** and **Magpie-sty
   - Localhost APIs enforce strict loopback `Host` & `Origin` checks (`LocalhostSecurityMiddleware`).
   - Zero personal chat text, contact names, URLs, tokens, or personal Apple signing identities in tests, git commits, or public release binaries (`SIGN_IDENTITY="-"` for public builds).
 
-## 3. Verification Before Pushing
+## 3. Multi-Session Worktree & Version Governance
+Multiple AI sessions may work on this repository concurrently. Every agent MUST follow these rules:
+- **One Session = One Worktree**: Treat the primary `main` checkout as a read-only / release integration lane. Never edit, commit, switch branches, or run `make app-install` directly inside a shared `main` checkout while another session may be active. Always work in a dedicated worktree created from `origin/main`:
+  ```bash
+  git fetch origin main
+  git worktree add "../.worktrees/<issue-slug>" -b "<type>/<issue-slug>" origin/main
+  ```
+- **Keep Drift Small & Clean Up Immediately**: Rebase onto `origin/main` before a branch drifts more than 15 commits behind. Once verified and fast-forwarded/pushed to `origin/main`, immediately remove the temporary worktree (`git worktree remove`) and delete the merged local branch (`git branch -d`).
+- **Release & Version Lockstep**: When cutting a public beta/release tag, bump `pyproject.toml`, publish GitHub Release artifacts, and update the website and edge installer manifests together — never ship new `main` milestones under an older release version string.
+- **Local App Ownership Guard**: Only run `make deploy-local && make app-install` from a verified commit already on `origin/main` (or with explicit user confirmation), never silently overwrite `/Applications/Raw Memory.app` from an unmerged worktree.
+
+## 4. Verification Before Pushing
 Run `make check-all` (or the individual targets below) at the exact commit head you plan to push:
 - `uv run ruff check .`
 - `uv run pytest -q` (includes core neutrality, localhost security, atomic I/O, JS syntax, and JSDOM UI smoke guards)

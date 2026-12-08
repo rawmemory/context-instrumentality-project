@@ -41,11 +41,15 @@ Before opening a PR, please keep these core invariants in mind (enforced automat
 
 ---
 
-## Pull Request Workflow
+## Pull Request & Multi-Session Worktree Workflow
 
-1. Fork the repository and branch from `main` using `<type>/<short-slug>` (e.g. `feat/obsidian-anchor`, `fix/vault-origin-check`).
-2. Keep PRs focused and include unit tests covering new behavior or bug fixes.
-3. Run `make check-all` (and `make ext-test` if touching `extensions/browser/`) locally before pushing.
+1. Fork or create a dedicated worktree branched from `origin/main` using `<type>/<short-slug>` (e.g. `feat/obsidian-anchor`, `fix/vault-origin-check`):
+   ```bash
+   git worktree add "../.worktrees/<short-slug>" -b "<type>/<short-slug>" origin/main
+   ```
+   When running multiple parallel coding sessions, never edit directly in the shared primary `main` checkout.
+2. Keep branches focused, rebase onto `origin/main` before merging, and remove the temporary worktree immediately after merge.
+3. Include unit tests covering new behavior or bug fixes and run `make check-all` (and `make ext-test` if touching `extensions/browser/`) locally before pushing.
 4. Fill out the PR template clearly, noting any privacy or schema impact.
 
 ## Building Community Connectors (`.rmplugin`)
