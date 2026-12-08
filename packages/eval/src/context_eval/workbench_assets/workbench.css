@@ -7285,11 +7285,24 @@
     border: 1px solid var(--md-sys-color-outline-variant);
     background: var(--card-2);
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     gap: 8px;
     font-size: 12px;
     color: var(--fg-2);
+  }
+  .kn-org-result-main {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+  .kn-org-result-acts {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
   .kn-org-result.is-ok {
     border-color: color-mix(in srgb, var(--md-sys-color-ok) 40%, transparent);
@@ -7416,7 +7429,87 @@
     background: var(--card-2);
     color: var(--fg);
     font-size: 12.5px;
-    font-family: var(--mono);
+    font-family: var(--md-sys-typescale-font-mono);
+  }
+  .kn-atlas-empty-wrap {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    pointer-events: none;
+    z-index: 2;
+  }
+  .kn-atlas-empty-card {
+    pointer-events: auto;
+    max-width: 460px;
+    width: 100%;
+    padding: 24px 26px;
+    border-radius: var(--md-sys-shape-corner-lg);
+    border: 1px solid var(--md-sys-color-card-border);
+    background: var(--md-sys-color-surface-card);
+    box-shadow: var(--md-sys-elevation-1);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    text-align: left;
+  }
+  .kn-atlas-empty-card h2 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 400;
+    color: var(--md-sys-color-on-surface);
+  }
+  .kn-atlas-empty-card p {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: var(--md-sys-color-on-surface-variant);
+  }
+  .kn-lint-box {
+    padding: 9px 10px;
+    border-radius: var(--md-sys-shape-corner-sm);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    background: var(--md-sys-color-surface-container);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--md-sys-color-on-surface-variant);
+  }
+  .kn-lint-box.is-ok {
+    border-color: color-mix(in srgb, var(--md-sys-color-ok) 40%, transparent);
+  }
+  .kn-lint-box.is-warn {
+    border-color: color-mix(in srgb, var(--md-sys-color-warn) 45%, transparent);
+  }
+  .kn-lint-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-weight: 550;
+    color: var(--md-sys-color-on-surface);
+  }
+  .kn-lint-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 140px;
+    overflow-y: auto;
+  }
+  .kn-lint-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+    line-height: 1.4;
+  }
+  .kn-lint-detail {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .kn-log-card {
     padding: 12px 14px;

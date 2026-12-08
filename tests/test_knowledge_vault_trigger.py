@@ -527,3 +527,620 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["inspectorNoPerNotePerm"] is True
     assert out["openPostOk"] is True
     assert out["hasLogEntry"] is True
+
+
+def test_legacy_daemon_disabled_by_default_and_status_expanduser_counts(tmp_path: Path, monkeypatch) -> None:
+    from context_eval.workbench_knowledge import KnowledgeBackgroundScheduler
+
+    fake_home = tmp_path / "home"
+    vault_dir = fake_home / "MyVault"
+    hub_dir = tmp_path / "hub_sched"
+    HubStore(hub_dir)
+    kstore = KnowledgeCardStore(hub_dir)
+    vm = KnowledgeVaultManager(hub_dir, kstore=kstore)
+    vm.init_vault_skeleton(str(vault_dir))
+    (vault_dir / "wiki" / "concepts" / "focus.md").write_text("# 专注力\n\n> 深度工作原则。\n", encoding="utf-8")
+    (vault_dir / "Clippings").mkdir(exist_ok=True)
+    (vault_dir / "Clippings" / "article.md").write_text("# 新剪藏\n\n" + ("长文内容摘要。" * 30), encoding="utf-8")
+
+    # 1. Default scheduler MUST NOT silently invoke legacy kstore.scan_closed_contexts()
+    scan_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(kstore, "scan_closed_contexts", lambda **kw: scan_calls.append(kw) or {"created": []})
+    sched_default = KnowledgeBackgroundScheduler(kstore, vault_manager=vm)
+    assert sched_default.enable_legacy_cards_daemon is False
+    sched_default._tick_legacy_cards()
+    assert scan_calls == []
+
+    # Opt-in legacy daemon flag still works when explicitly enabled
+    sched_opt_in = KnowledgeBackgroundScheduler(kstore, vault_manager=vm, enable_legacy_cards_daemon=True)
+    sched_opt_in._tick_legacy_cards()
+    assert len(scan_calls) == 1
+
+    # 2. `/api/v1/knowledge/status` resolves `~/` paths via expanduser() and exposes lightweight Vault counts
+    monkeypatch.setenv("HOME", str(fake_home))
+    (hub_dir / "knowledge_vault_config.json").write_text(
+        json.dumps({"vault_path": "~/MyVault", "trigger_mode": "manual"}),
+        encoding="utf-8",
+    )
+    client = TestClient(create_workbench_app(hub_dir))
+    r_st = client.get("/api/v1/knowledge/status")
+    assert r_st.status_code == 200
+    v_st = r_st.json()["vault"]
+    assert v_st["configured"] is True
+    assert v_st["page_count"] == 1
+    assert v_st["pending_vault_total"] == 1
+
+
+def test_staged_raw_candidates_excluded_from_inbox_without_duplication(tmp_path: Path) -> None:
+    hub_dir = tmp_path / "hub_dedupe"
+    vault_dir = tmp_path / "vault_dedupe"
+    store = HubStore(hub_dir)
+    base = now_ms() - 90 * 60_000
+    v1 = store.ingest_event(
+        _ev_voice(
+            "vt_dedupe_1",
+            base,
+            "关于双分区待整理队列去重的设计：当素材从 Raw Memory 写入 raw/rawmemory 后，必须从新采集候选列表消失，避免重复展示与重复触发。" * 3,
+        )
+    )
+    kstore = KnowledgeCardStore(hub_dir, hub_store=store)
+    vm = KnowledgeVaultManager(hub_dir, kstore=kstore)
+    vm.init_vault_skeleton(str(vault_dir))
+
+    ov_before = vm.get_overview()
+    assert ov_before["pending_vault_total"] == 0
+    before_keys = [c["source_key"] for c in ov_before["raw_candidates"]]
+    assert len(before_keys) >= 1
+    target_key = before_keys[0]
+
+    # Stage candidate into raw/rawmemory/
+    staged = vm.stage_context_to_vault(voice_cluster_id=v1["event"]["id"])
+    assert staged["ok"] is True
+    assert staged["source_key"] == target_key
+
+    # After staging: present in `pending_vault_files`, completely excluded from `raw_candidates`
+    ov_after = vm.get_overview()
+    assert ov_after["pending_vault_total"] == 1
+    assert ov_after["pending_vault_files"][0]["rel_path"] == staged["rel_path"]
+    assert target_key not in [c["source_key"] for c in ov_after["raw_candidates"]]
+
+    # Even without vault_staged_sources.json (e.g. pre-existing staged files), frontmatter scan excludes it
+    vm.staged_sources_path.unlink(missing_ok=True)
+    ov_fm = vm.get_overview()
+    assert target_key not in [c["source_key"] for c in ov_fm["raw_candidates"]]
+
+    # Re-staging reuses the existing file and restores persisted manifest; removing the raw file after compilation keeps it excluded
+    reused = vm.stage_context_to_vault(voice_cluster_id=v1["event"]["id"])
+    assert reused["reused"] is True
+    (vault_dir / staged["rel_path"]).unlink()
+    ov_compiled = vm.get_overview()
+    assert ov_compiled["pending_vault_total"] == 0
+    assert target_key not in [c["source_key"] for c in ov_compiled["raw_candidates"]]
+
+
+def test_standard_obsidian_vault_indexing_and_mcp_recall_cache_and_tiebreak(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+
+    import context_hub.knowledge_vault as kv_mod
+    from context_hub.mcp_server import build_mcp_server
+
+    hub_dir = tmp_path / "hub_obs"
+    obs_dir = tmp_path / "obsidian_vault"
+    store = HubStore(hub_dir)
+
+    # Standard Obsidian vault (NO wiki/ directory!) with ignored meta/system dirs & nested notes
+    (obs_dir / ".obsidian").mkdir(parents=True)
+    (obs_dir / ".obsidian" / "app.json").write_text("{}", encoding="utf-8")
+    (obs_dir / ".git").mkdir()
+    (obs_dir / ".git" / "ignored.md").write_text("# Should ignore\n", encoding="utf-8")
+    (obs_dir / "templates").mkdir()
+    (obs_dir / "templates" / "daily.md").write_text("# Template\n", encoding="utf-8")
+    (obs_dir / "raw").mkdir()
+    (obs_dir / "raw" / "clip.md").write_text("# Raw clip\n", encoding="utf-8")
+    (obs_dir / "AGENTS.md").write_text("# AGENTS\n", encoding="utf-8")
+    (obs_dir / "index.md").write_text("# Index\n", encoding="utf-8")
+    (obs_dir / "log.md").write_text("# Log\n", encoding="utf-8")
+    (obs_dir / "README.md").write_text("# Readme\n", encoding="utf-8")
+
+    (obs_dir / "Notes").mkdir()
+    (obs_dir / "Projects").mkdir()
+    note_arch = obs_dir / "Notes" / "Agent-Architecture.md"
+    note_mem = obs_dir / "Projects" / "Memory-Core.md"
+    note_old = obs_dir / "Notes" / "alpha-cache-old.md"
+    note_new = obs_dir / "Notes" / "alpha-cache-new.md"
+
+    note_arch.write_text(
+        "# Agent Architecture\n\n> Modular local agent orchestration linked to [[Projects/Memory-Core]].\n",
+        encoding="utf-8",
+    )
+    note_mem.write_text(
+        "# Memory Core\n\n> Local-first personal memory paired with [[Agent-Architecture]].\n",
+        encoding="utf-8",
+    )
+    note_old.write_text(
+        "# Alpha Cache Guide\n\n> Alpha Cache deterministic tie-break check.\n",
+        encoding="utf-8",
+    )
+    note_new.write_text(
+        "# Alpha Cache Guide\n\n> Alpha Cache deterministic tie-break check.\n",
+        encoding="utf-8",
+    )
+    # Set explicit mtimes so alpha-cache-old is older (2025-05-01) and alpha-cache-new is newer (2026-12-08)
+    os.utime(note_old, (1746057600, 1746057600))
+    os.utime(note_new, (1796688000, 1796688000))
+
+    vm = KnowledgeVaultManager(hub_dir, hub_store=store)
+    vm.update_config({"vault_path": str(obs_dir), "mcp_recall_enabled": True})
+
+    ov = vm.get_overview()
+    assert ov["configured"] is True
+    assert ov["counts"]["total"] == 4
+    indexed_paths = {p["rel_path"] for p in ov["pages"]}
+    assert indexed_paths == {
+        "Notes/Agent-Architecture.md",
+        "Projects/Memory-Core.md",
+        "Notes/alpha-cache-old.md",
+        "Notes/alpha-cache-new.md",
+    }
+    assert len(ov["graph"]["edges"]) == 1
+    assert ov["lint"]["broken_links_count"] == 0
+
+    # Newest-date-first tie-breaking when scores are equal
+    tie_res = vm.recall_for_mcp("Alpha Cache")
+    assert tie_res is not None
+    assert tie_res["hits"][0]["rel_path"] == "Notes/alpha-cache-new.md"
+    assert tie_res["hits"][1]["rel_path"] == "Notes/alpha-cache-old.md"
+
+    # Mtime-based index cache: repeated recall hits cache with 0 re-parses; editing 1 file parses ONLY 1 file
+    parse_calls: list[str] = []
+    orig_parse = kv_mod._parse_markdown_overview
+
+    def _spy_parse(path: Path, vault_root: Path, category: str):
+        parse_calls.append(path.name)
+        return orig_parse(path, vault_root, category)
+
+    monkeypatch.setattr(kv_mod, "_parse_markdown_overview", _spy_parse)
+    vm2 = KnowledgeVaultManager(hub_dir, hub_store=store)
+    hit_cached = vm2.recall_for_mcp("Agent Architecture")
+    assert hit_cached is not None
+    assert parse_calls == []
+
+    note_arch.write_text(
+        "# Agent Architecture v2\n\n> Updated modular local agent orchestration linked to [[Projects/Memory-Core]].\n",
+        encoding="utf-8",
+    )
+    os.utime(note_arch, (1796774400, 1796774400))
+    hit_after_edit = vm2.recall_for_mcp("Agent Architecture")
+    assert hit_after_edit is not None
+    assert parse_calls == ["Agent-Architecture.md"]
+
+    # Compact MCP `recall_memory`: docstring mentions Knowledge Vault & includes hits across auto / project / recent
+    mcp_srv = build_mcp_server(store, profile="compact")
+    tools = asyncio.run(mcp_srv.list_tools())
+    recall_tool = next(t for t in tools if t.name == "recall_memory")
+    assert "Knowledge Vault" in (recall_tool.description or "")
+
+    for sc, extra in (
+        ("auto", {"query": "Agent Architecture"}),
+        ("project", {"project": "demo-proj", "query": "Agent Architecture"}),
+        ("recent", {"query": "Agent Architecture"}),
+    ):
+        _, res = asyncio.run(mcp_srv.call_tool("recall_memory", {"scope": sc, **extra}))
+        assert isinstance(res, dict)
+        assert "knowledge_vault" in res, f"Missing knowledge_vault for scope={sc}"
+        assert res["knowledge_vault"]["hits"][0]["rel_path"] == "Notes/Agent-Architecture.md"
+
+
+def test_vault_oserror_400_and_obsidian_fallback_mode(tmp_path: Path, monkeypatch) -> None:
+    import context_hub.knowledge_vault as kv_mod
+
+    hub_dir = tmp_path / "hub_err"
+    HubStore(hub_dir)
+    app = create_workbench_app(hub_dir)
+    client = TestClient(app)
+
+    # 1. `/vault/init` targeting an existing regular file MUST return HTTP 400 (not 500)
+    blocker_file = tmp_path / "not_a_dir.txt"
+    blocker_file.write_text("file", encoding="utf-8")
+    r_file = client.post("/api/v1/knowledge/vault/init", json={"target_dir": str(blocker_file)})
+    assert r_file.status_code == 400
+
+    # 2. Simulated OSError in `/vault/init` and `/vault/stage` returns HTTP 400 (not 500)
+    monkeypatch.setattr(
+        KnowledgeVaultManager,
+        "init_vault_skeleton",
+        lambda self, target_dir: (_ for _ in ()).throw(PermissionError("read-only filesystem")),
+    )
+    r_init_perm = client.post("/api/v1/knowledge/vault/init", json={"target_dir": str(tmp_path / "ro")})
+    assert r_init_perm.status_code == 400
+
+    monkeypatch.setattr(
+        KnowledgeVaultManager,
+        "stage_context_to_vault",
+        lambda self, **kw: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    r_stage_err = client.post("/api/v1/knowledge/vault/stage", json={"episode_id": "ep_1"})
+    assert r_stage_err.status_code == 400
+
+    # 3. `open_vault_file(mode="obsidian")` returns truthful `"mode": "default"` when Obsidian.app is absent
+    vault_dir = tmp_path / "vault_open"
+    vault_dir.mkdir()
+    note_p = vault_dir / "sample.md"
+    note_p.write_text("# Sample\n", encoding="utf-8")
+    vm = KnowledgeVaultManager(hub_dir)
+    vm.update_config({"vault_path": str(vault_dir), "open_mode": "obsidian"})
+
+    popen_cmds: list[list[str]] = []
+    monkeypatch.setattr(kv_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(kv_mod.subprocess, "Popen", lambda cmd, **kw: popen_cmds.append(list(cmd)))
+    orig_exists = Path.exists
+
+    def _no_obsidian_exists(self: Path) -> bool:
+        if self.name == "Obsidian.app":
+            return False
+        return orig_exists(self)
+
+    monkeypatch.setattr(Path, "exists", _no_obsidian_exists)
+    opened = vm.open_vault_file(rel_path="sample.md", mode="obsidian")
+    assert opened["ok"] is True
+    assert opened["mode"] == "default"
+    assert popen_cmds and popen_cmds[0][0] == "open" and not popen_cmds[0][1].startswith("obsidian://")
+
+
+def test_vault_ui_hardening_settings_unbind_lint_nocli_session_empty_raf_today_jsdom(tmp_path: Path) -> None:
+    # Verify U4: `.kn-*` CSS uses `--md-sys-typescale-font-mono`, zero undefined `var(--mono)`
+    css_src = (
+        _REPO_ROOT / "packages" / "eval" / "src" / "context_eval" / "workbench_assets" / "workbench.css"
+    ).read_text(encoding="utf-8")
+    kn_idx = css_src.find("Three-Pillar Unified Memory Navigation & Knowledge Visual Workbench")
+    assert kn_idx != -1
+    kn_css = css_src[kn_idx:]
+    assert "var(--mono)" not in kn_css
+    assert "var(--md-sys-typescale-font-mono)" in kn_css
+
+    node_bin = shutil.which("node")
+    jsdom_dir = _find_jsdom_node_modules()
+    assert node_bin and jsdom_dir is not None
+
+    payload_path = tmp_path / "vault_hardening_payload.json"
+    payload_path.write_text(json.dumps({"html": _render_workbench_html()}), encoding="utf-8")
+
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+let statusPayload = {
+  draft_count: 5,
+  archived_count: 0,
+  config: { include_voice_clusters: true, include_browser_reads: true, include_ai_chat: false, local_only_channels_enabled: false, local_only_title_allowlist: [] },
+  vault: { configured: true, vault_path: '/tmp/my-vault', trigger_mode: 'daily', page_count: 8, pending_vault_total: 2 },
+};
+
+let overviewPayload = {
+  configured: true,
+  config: {
+    vault_path: '/tmp/my-vault',
+    trigger_mode: 'daily',
+    schedule_hour: 0,
+    schedule_minute: 0,
+    schedule_weekday: 2,
+    idle_min_items: 6,
+    runner_mode: 'auto',
+    daily_llm_budget: 9,
+    mcp_recall_enabled: true,
+    open_mode: 'default',
+  },
+  context_config: {
+    include_voice_clusters: true,
+    include_browser_reads: true,
+    include_ai_chat: false,
+    browser_min_chars: 500,
+    local_only_channels_enabled: false,
+    local_only_title_allowlist: [],
+  },
+  budget: { day: '2026-12-08', used_today: 0, daily_limit: 9, remaining: 9 },
+  runners: { has_automated_runner: false, active_runner: null },
+  storage: { name: 'MyVault', path: '/tmp/my-vault', storage_type: 'local', storage_label: '本地目录' },
+  counts: { concepts: 0, maps: 0, connections: 0, total: 0 },
+  last_updated_date: '2026-12-08',
+  days_since_update: 0,
+  pages: [],
+  graph: { edges: [] },
+  logs: [],
+  pending_vault_total: 2,
+  pending_vault_files: [{ rel_path: 'Clippings/inbox1.md', folder: 'Clippings', title: '待整理文章', char_len: 900, date: '2026-12-08', matched_concepts: [] }],
+  raw_candidates: [],
+  lint: {
+    status: 'needs_attention',
+    broken_links_count: 1,
+    orphan_pages_count: 0,
+    pending_inbox_count: 2,
+    issues: [{ severity: 'warn', kind: 'broken_link', page: 'Notes/a.md', detail: '断链 [[missing-page]]' }],
+  },
+  active_run: null,
+  trigger_runs: [],
+};
+
+let nextRafId = 1;
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#today',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.__posts = [];
+    win.__copied = [];
+    win.__rafCalls = 0;
+    win.__rafQueue = [];
+    win.localStorage.setItem('rawmemory_quickstart_dismissed_v1', '1');
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} });
+    win.requestAnimationFrame = (cb) => {
+      win.__rafCalls += 1;
+      const id = nextRafId++;
+      win.__rafQueue.push({ id, cb });
+      return id;
+    };
+    win.cancelAnimationFrame = (id) => {
+      win.__rafQueue = win.__rafQueue.filter((item) => item.id !== id);
+    };
+    win.navigator.clipboard = {
+      writeText: async (txt) => { win.__copied.push(String(txt)); },
+    };
+    win.HTMLCanvasElement.prototype.getContext = function () {
+      return {
+        setTransform() {},
+        fillRect() {},
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+        arc() {},
+        fill() {},
+        strokeText() {},
+        fillText() {},
+        measureText(t) { return { width: String(t || '').length * 8 }; },
+        globalAlpha: 1,
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        lineCap: 'round',
+        lineJoin: 'round',
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'middle',
+      };
+    };
+    win.HTMLCanvasElement.prototype.getBoundingClientRect = function () {
+      return { left: 0, top: 0, width: 960, height: 600, right: 960, bottom: 600 };
+    };
+    win.fetch = async (url, opts) => {
+      const u = String(url);
+      const method = (opts && opts.method) || 'GET';
+      const body = opts && opts.body ? JSON.parse(opts.body) : null;
+      if (method !== 'GET') win.__posts.push({ url: u, body });
+      const okJson = (obj) => ({ ok: true, status: 200, json: async () => obj });
+
+      if (u.startsWith('/api/v1/knowledge/status')) return okJson(statusPayload);
+      if (u.startsWith('/api/v1/knowledge/vault/overview')) return okJson(overviewPayload);
+      if (u.startsWith('/api/v1/knowledge/vault/config')) return okJson({ ok: true, config: { ...overviewPayload.config, ...(body || {}) } });
+      if (u.startsWith('/api/v1/knowledge/config')) return okJson({ ok: true, config: { ...overviewPayload.context_config, ...(body || {}) } });
+      if (u.startsWith('/api/v1/knowledge/vault/stage')) {
+        return okJson({ ok: true, staged: { ok: true, reused: false, rel_path: 'raw/rawmemory/2026-12-08-ai-session.md', title: 'AI 会话' } });
+      }
+      if (u.startsWith('/api/v1/knowledge/vault/trigger')) {
+        if (body && body.action === 'lint' && body.dry_run === true) {
+          return okJson({ ok: true, dry_run: true, action: 'lint', lint: overviewPayload.lint });
+        }
+        return okJson({ ok: false, error: 'no_cli_runner_available', lint: overviewPayload.lint });
+      }
+      if (u.startsWith('/api/v1/today/pulse')) return okJson({ recall: {}, rhythm: { days: [] }, echoes: [] });
+      if (u.startsWith('/api/v1/feed/memory-diffs')) return okJson({ batches: [] });
+      if (u.startsWith('/api/v1/dream/')) return okJson({ config: {}, runs: [], summary: {} });
+      if (u.startsWith('/api/memory/atlas')) return okJson({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
+      return okJson({ ok: true, items: [], total: 0 });
+    };
+  },
+});
+const w = dom.window;
+
+async function run() {
+  await new Promise((r) => setTimeout(r, 150));
+
+  // 1. P1 #3 / U3: `#today` pillar immediately reflects Vault pending count (NOT ghost legacy draft_count=5)
+  const todayHost = w.document.getElementById('hb-pillars-host');
+  const todayPillarTextConfigured = todayHost ? todayHost.textContent : '';
+
+  // Also test unconfigured Vault suppresses ghost legacy draft_count=5 on `#today`
+  statusPayload = { ...statusPayload, vault: { configured: false, vault_path: '', trigger_mode: 'manual' } };
+  overviewPayload = { ...overviewPayload, configured: false };
+  w.eval('KN_STATE.vaultOverview = null');
+  await w.loadKnowledgeStatusBadge();
+  const todayPillarTextUnconfigured = todayHost ? todayHost.textContent : '';
+
+  // Restore configured empty Vault (0 pages, days_since_update: 0)
+  statusPayload = { ...statusPayload, vault: { configured: true, vault_path: '/tmp/my-vault', trigger_mode: 'daily', page_count: 0, pending_vault_total: 1 } };
+  overviewPayload = { ...overviewPayload, configured: true, pages: [], counts: { concepts: 0, maps: 0, connections: 0, total: 0 }, days_since_update: 0 };
+
+  // 2. U1 + P2 #10: Configured 0-page Vault renders empty-state CTA, HUD says "刚初始化", and 0 RAF frames scheduled
+  w.__rafCalls = 0;
+  w.__rafQueue = [];
+  w.switchTab('knowledge');
+  await new Promise((r) => setTimeout(r, 140));
+  const tab = w.document.getElementById('tab-knowledge');
+  const hasEmptyAtlasCta = Boolean(tab.querySelector('.kn-atlas-empty-card'));
+  const hudTextZeroPages = tab.querySelector('.kn-atlas-meta')?.textContent || '';
+  const rafCallsZeroPages = w.__rafCalls;
+
+  // 3. P2 #10 + U1: Non-empty Vault with days_since_update=0 -> "今日已整理", 0 idle RAF after immediate fit, finite RAF on wheel zoom
+  overviewPayload = {
+    ...overviewPayload,
+    counts: { concepts: 2, maps: 0, connections: 0, total: 2 },
+    pages: [
+      { rel_path: 'Notes/a.md', slug: 'a', category: 'concept', category_label: '概念', title: 'Alpha', summary: 'A', bullets: [], links: ['b'], link_count: 1, degree: 1, updated_date: '2026-12-08' },
+      { rel_path: 'Notes/b.md', slug: 'b', category: 'concept', category_label: '概念', title: 'Beta', summary: 'B', bullets: [], links: ['a'], link_count: 1, degree: 1, updated_date: '2026-12-08' },
+    ],
+    graph: { edges: [[0, 1]] },
+  };
+  w.__rafCalls = 0;
+  w.__rafQueue = [];
+  await w.loadKnowledgeVaultOverview();
+  const hudTextTodayUpdated = tab.querySelector('.kn-atlas-meta')?.textContent || '';
+  const rafCallsAfterSettledMount = w.__rafCalls;
+
+  // Trigger wheel zoom -> wakes RAF, then draining frames converges and stops cleanly (< 80 frames)
+  const canvas = tab.querySelector('#knAtlasCanvas');
+  canvas.dispatchEvent(new w.WheelEvent('wheel', { deltaY: -120, cancelable: true }));
+  let wheelSteps = 0;
+  while (w.__rafQueue.length && wheelSteps < 120) {
+    const next = w.__rafQueue.shift();
+    next.cb(Date.now());
+    wheelSteps += 1;
+  }
+  const rafStoppedAfterWheel = w.__rafQueue.length === 0 && wheelSteps > 0 && wheelSteps < 120;
+
+  // 4. P2 #7: Settings popover preserves hidden fields & unsaved edits across mode/private toggles, and supports unbind
+  tab.querySelector('[data-kn-action="toggle-settings"]')?.click();
+  const pathInp = tab.querySelector('#knVaultCfgPath');
+  pathInp.value = '/tmp/my-vault-edited';
+  pathInp.dispatchEvent(new w.Event('input', { bubbles: true }));
+
+  const modeSel = tab.querySelector('#knVaultCfgMode');
+  modeSel.value = 'weekly';
+  modeSel.dispatchEvent(new w.Event('change', { bubbles: true }));
+
+  const privChk = tab.querySelector('#knCfgPrivateEnabled');
+  privChk.checked = true;
+  privChk.dispatchEvent(new w.Event('change', { bubbles: true }));
+
+  const pathPreservedAfterToggles = tab.querySelector('#knVaultCfgPath')?.value || '';
+  const hourPreservedAfterToggles = tab.querySelector('#knVaultCfgHour')?.value || '';
+
+  // Save in weekly mode (where budget & idle_min inputs are hidden) -> must preserve budget=9, idle_min=6, hour=0, min=0
+  w.__posts = [];
+  tab.querySelector('[data-kn-action="vault-save-settings"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  const saveVaultPost = w.__posts.find((p) => p.url === '/api/v1/knowledge/vault/config');
+
+  // Clear path input and save -> must send vault_path: ""
+  tab.querySelector('[data-kn-action="toggle-settings"]')?.click();
+  const pathInp2 = tab.querySelector('#knVaultCfgPath');
+  pathInp2.value = '';
+  pathInp2.dispatchEvent(new w.Event('input', { bubbles: true }));
+  w.__posts = [];
+  tab.querySelector('[data-kn-action="vault-save-settings"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  const unbindViaEmptyPost = w.__posts.find((p) => p.url === '/api/v1/knowledge/vault/config');
+
+  // 5. P2 #8: 0-token "检查断链" works without CLI + toggles via vault-toggle-lint; explicit "解除绑定" button works
+  tab.querySelector('[data-kn-action="toggle-settings"]')?.click();
+  w.__posts = [];
+  tab.querySelector('[data-kn-action="vault-fast-lint"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  const fastLintPost = w.__posts.find((p) => p.url === '/api/v1/knowledge/vault/trigger');
+  const lintBoxVisible = Boolean(tab.querySelector('.kn-lint-box') && tab.querySelector('.kn-lint-box').textContent.includes('missing-page'));
+  tab.querySelector('[data-kn-action="vault-toggle-lint"]')?.click();
+  const lintBoxCollapsed = !tab.querySelector('.kn-lint-box');
+
+  w.__posts = [];
+  tab.querySelector('[data-kn-action="vault-unbind"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  const unbindBtnPost = w.__posts.find((p) => p.url === '/api/v1/knowledge/vault/config');
+
+  // P2 #8: Organizing on CLI-less Mac maps no_cli_runner_available -> Chinese message + copy prompt button
+  tab.querySelector('[data-kn-action="vault-toggle-inbox"]')?.click();
+  w.__posts = [];
+  tab.querySelector('[data-kn-action="vault-organize-inbox"]')?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  const noCliBanner = tab.querySelector('.kn-org-result.is-err')?.textContent || '';
+  const hasCopyPromptBtn = Boolean(tab.querySelector('[data-kn-action="vault-copy-organize-prompt"]'));
+  tab.querySelector('[data-kn-action="vault-copy-organize-prompt"]')?.click();
+  await new Promise((r) => setTimeout(r, 40));
+  const copiedPromptHasVaultPath = w.__copied.some((c) => c.includes('/tmp/my-vault'));
+
+  // 6. P1 #5: openKnowledgeForSession stages to Vault instead of calling legacy /generate
+  w.__posts = [];
+  await w.openKnowledgeForSession('sess_ai_99');
+  await new Promise((r) => setTimeout(r, 80));
+  const sessionStagePost = w.__posts.find((p) => p.url === '/api/v1/knowledge/vault/stage');
+  const legacyGenerateCalled = w.__posts.some((p) => p.url === '/api/v1/knowledge/generate');
+  const inboxOpenedAfterSession = Boolean(tab.querySelector('.kn-inbox-pop'));
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    todayPillarTextConfigured,
+    todayPillarTextUnconfigured,
+    hasEmptyAtlasCta,
+    hudTextZeroPages,
+    rafCallsZeroPages,
+    hudTextTodayUpdated,
+    rafCallsAfterSettledMount,
+    rafStoppedAfterWheel,
+    wheelSteps,
+    pathPreservedAfterToggles,
+    hourPreservedAfterToggles,
+    saveVaultBody: saveVaultPost ? saveVaultPost.body : null,
+    unbindViaEmptyBody: unbindViaEmptyPost ? unbindViaEmptyPost.body : null,
+    fastLintBody: fastLintPost ? fastLintPost.body : null,
+    lintBoxVisible,
+    lintBoxCollapsed,
+    unbindBtnBody: unbindBtnPost ? unbindBtnPost.body : null,
+    noCliBanner,
+    hasCopyPromptBtn,
+    copiedPromptHasVaultPath,
+    sessionStageBody: sessionStagePost ? sessionStagePost.body : null,
+    legacyGenerateCalled,
+    inboxOpenedAfterSession,
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+    env = dict(os.environ)
+    env["NODE_PATH"] = str(jsdom_dir)
+    proc = subprocess.run([node_bin, "-e", script, str(payload_path)], capture_output=True, text=True, env=env, timeout=30.0)
+    assert proc.returncode == 0, f"JSDOM hardening test failed:\n{proc.stdout}\n{proc.stderr}"
+    out = json.loads([ln for ln in proc.stdout.strip().splitlines() if ln.strip()][-1])
+
+    assert out["errs"] == []
+    # P1 #3 / U3
+    assert "2 篇待收录" in out["todayPillarTextConfigured"]
+    assert "5 待收口" not in out["todayPillarTextConfigured"]
+    assert "绑定本地知识库" in out["todayPillarTextUnconfigured"]
+    assert "5 待收口" not in out["todayPillarTextUnconfigured"]
+    # U1 + P2 #10
+    assert out["hasEmptyAtlasCta"] is True
+    assert "刚初始化" in out["hudTextZeroPages"]
+    assert "0 天未整理" not in out["hudTextZeroPages"]
+    assert out["rafCallsZeroPages"] == 0
+    assert "今日已整理" in out["hudTextTodayUpdated"]
+    assert "0 天未整理" not in out["hudTextTodayUpdated"]
+    assert out["rafCallsAfterSettledMount"] == 0
+    assert out["rafStoppedAfterWheel"] is True
+    # P2 #7
+    assert out["pathPreservedAfterToggles"] == "/tmp/my-vault-edited"
+    assert out["hourPreservedAfterToggles"] == "0"
+    assert out["saveVaultBody"]["trigger_mode"] == "weekly"
+    assert out["saveVaultBody"]["daily_llm_budget"] == 9
+    assert out["saveVaultBody"]["idle_min_items"] == 6
+    assert out["saveVaultBody"]["schedule_hour"] == 0
+    assert out["saveVaultBody"]["schedule_minute"] == 0
+    assert out["saveVaultBody"]["schedule_weekday"] == 2
+    assert out["saveVaultBody"]["vault_path"] == "/tmp/my-vault-edited"
+    assert out["unbindViaEmptyBody"]["vault_path"] == ""
+    assert out["unbindBtnBody"] == {"vault_path": ""}
+    # P2 #8
+    assert out["fastLintBody"]["action"] == "lint"
+    assert out["fastLintBody"]["dry_run"] is True
+    assert out["lintBoxVisible"] is True
+    assert out["lintBoxCollapsed"] is True
+    assert "no_cli_runner_available" not in out["noCliBanner"]
+    assert "未检测到可用的本机 Agent CLI" in out["noCliBanner"]
+    assert out["hasCopyPromptBtn"] is True
+    assert out["copiedPromptHasVaultPath"] is True
+    # P1 #5
+    assert out["sessionStageBody"] == {"session_id": "sess_ai_99", "allow_local_only": True, "trigger_ingest": False}
+    assert out["legacyGenerateCalled"] is False
+    assert out["inboxOpenedAfterSession"] is True
