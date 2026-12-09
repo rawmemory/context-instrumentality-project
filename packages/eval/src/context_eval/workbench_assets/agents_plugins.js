@@ -2259,9 +2259,9 @@ async function togglePluginDaemon(pluginId, start) {
   }
 }
 
-function _pluginRunStatusLabel(status) {
+function _pluginRunStatusLabel(status, ok = true) {
   const s = String(status || "").trim().toLowerCase();
-  if (!s || s === "ok" || s === "success") return "正常";
+  if (!s || s === "ok" || s === "success") return ok === false ? "同步异常" : "正常";
   if (s === "auth_required") return "需登录授权";
   if (s === "cli_missing") return "缺少本地工具";
   if (s === "permission_denied") return "缺少系统权限";
@@ -2275,7 +2275,7 @@ function _renderPluginLastRunHtml(lastRun, compact) {
   if (!lastRun || typeof lastRun !== "object") return "";
   const ok = lastRun.ok !== false;
   const ts = lastRun.at_ms ? fmtTimeShort(lastRun.at_ms) : "";
-  const statusLbl = _pluginRunStatusLabel(lastRun.status);
+  const statusLbl = _pluginRunStatusLabel(lastRun.status, ok);
   const notes = Array.isArray(lastRun.notes)
     ? lastRun.notes.map(x => String(x || "").trim()).filter(Boolean)
     : [];

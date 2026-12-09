@@ -1479,7 +1479,7 @@ function renderSidebar() {
     </select>
     ${updPillHtml}
     <div class="sb-foot-row">
-      <button type="button" class="sb-engine-status sb-engine-btn" data-sb-action="check-update" title="点击检查更新">${STATE.appUpdateChecking ? "正在检查更新…" : `本地引擎就绪${curVerTag ? ` <span class="sb-engine-ver" style="opacity:.68;font-size:10.5px;margin-left:3px;">${esc(curVerTag)}</span>` : ""}`}</button>
+      <button type="button" class="sb-engine-status sb-engine-btn" data-sb-action="check-update" title="${esc(curVerTag ? `本地引擎就绪 · ${curVerTag} · 点击检查更新` : "点击检查更新")}">${STATE.appUpdateChecking ? "正在检查更新…" : "本地引擎就绪"}</button>
       <div class="sb-foot-btns">
         <button type="button" class="sb-debug-btn" data-sb-action="open-feedback" title="提交问题或建议">
           <span>反馈</span>

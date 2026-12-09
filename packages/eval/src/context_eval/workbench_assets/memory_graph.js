@@ -932,18 +932,38 @@
 
     applyTransform();
 
+    const fitToView = () => {
+      const next = getFitTransform();
+      tf.x = next.x;
+      tf.y = next.y;
+      tf.k = next.k;
+      applyTransform();
+    };
+
+    let lastMeasuredW = Math.round(vw);
+    let resizeTimer = null;
+    let resizeObserver = null;
+    if (typeof ResizeObserver === "function") {
+      resizeObserver = new ResizeObserver((entries) => {
+        const entry = entries && entries[0];
+        const nextW = entry && entry.contentRect ? Math.round(entry.contentRect.width) : 0;
+        if (nextW <= 120 || Math.abs(nextW - lastMeasuredW) < 12) return;
+        lastMeasuredW = nextW;
+        if (resizeTimer) clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+          resizeTimer = null;
+          fitToView();
+        }, 80);
+      });
+      resizeObserver.observe(containerEl);
+    }
+
     return {
       layout,
       getTransform() {
         return { x: tf.x, y: tf.y, k: tf.k };
       },
-      fitToView() {
-        const next = getFitTransform();
-        tf.x = next.x;
-        tf.y = next.y;
-        tf.k = next.k;
-        applyTransform();
-      },
+      fitToView,
       zoomBy(factor) {
         const box = typeof svgEl.getBoundingClientRect === "function"
           ? svgEl.getBoundingClientRect()
@@ -966,6 +986,14 @@
         applyHoverHighlight(nodeId || null);
       },
       destroy() {
+        if (resizeTimer) {
+          clearTimeout(resizeTimer);
+          resizeTimer = null;
+        }
+        if (resizeObserver) {
+          resizeObserver.disconnect();
+          resizeObserver = null;
+        }
         svgEl.removeEventListener("pointerdown", handlePointerDown);
         svgEl.removeEventListener("pointermove", handlePointerMove);
         svgEl.removeEventListener("pointerup", handlePointerUp);

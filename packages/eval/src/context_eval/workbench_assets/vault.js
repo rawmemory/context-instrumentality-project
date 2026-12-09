@@ -232,6 +232,7 @@ function _localizeVaultError(rawMsg, fallback = "操作失败，请重试") {
 
 const _VAULT_AUDIT_ACTION_LABELS = {
   init: "初始化资料库",
+  set: "保存资料",
   put: "保存资料",
   create: "新增资料",
   update: "更新资料",
@@ -241,13 +242,25 @@ const _VAULT_AUDIT_ACTION_LABELS = {
   vault_read: "读取资料",
   delete: "删除资料",
   attach: "上传加密原件",
+  download_att: "查看加密原件",
   attachment_read: "查看加密原件",
+  sync_tiers: "同步脱敏索引",
   autofill_read: "自动填表读取",
   agent_read_t1: "AI 读取基础档案",
   approved_extract_t2: "放行敏感字段",
   approved_extract_blind: "放行自动代填",
+  request_scoped_fields: "申请敏感字段",
+  request_blind_grant: "申请自动代填",
+  request_blind_exec: "申请命令注入",
+  request_blind_copy: "申请安全复制",
+  request_blind_http: "申请代理请求",
   request_created: "发起授权请求",
   request_approved: "已批准授权请求",
+  request_approved_scoped_fields: "已放行敏感字段",
+  request_approved_blind_grant: "已放行自动代填",
+  request_approved_blind_exec: "已放行命令注入",
+  request_approved_blind_copy: "已放行安全复制",
+  request_approved_blind_http: "已放行代理请求",
   request_denied: "已拒绝授权请求",
   request_expired: "授权请求已过期",
   blind_settings: "更新代填方式",
@@ -258,15 +271,62 @@ const _VAULT_AUDIT_ACTION_LABELS = {
   record_allowed_hosts: "更新绑定网站",
   nl_pref_strict_touch_id: "切为严格确认",
   nl_pref_require_confirm: "改为使用前确认",
+  nl_pref_direct_on_bound: "开启绑定站免问",
   blind_http: "API 代理调用",
   http_proxy: "API 代理调用",
   blind_http_blocked: "拦截代理请求",
   blind_copy: "安全剪贴板复制",
+  vault_copy: "安全剪贴板复制",
   copy_concealed: "安全剪贴板复制",
+  run_inject: "注入环境变量",
+  run_denied: "拦截命令执行",
   blind_grant_redeem: "完成自动填表",
+  blind_grant_redeemed: "完成自动填表",
+  blind_grant_pulled: "插件领取填表票据",
+  blind_grant_filled: "页面自动填表完成",
+  blind_grant_origin_mismatch: "拦截跨站填表",
+  autofill_grant_enqueued: "下发自动填表",
   grant_redeemed: "完成自动填表",
   extension_pair: "浏览器插件配对",
 };
+
+const _VAULT_AUDIT_KIND_LABELS = {
+  person_profile: "个人资料",
+  company_profile: "企业资料",
+  identity_doc: "证件档案",
+  payment_card: "银行卡 / 支付卡",
+  login: "网站登录",
+  api_key: "API 密钥",
+  bank_account: "银行账户",
+  address: "常用地址",
+  note: "加密备忘",
+};
+
+const _VAULT_AUDIT_MODE_LABELS = {
+  scoped_fields: "敏感字段读取",
+  blind_grant: "浏览器自动代填",
+  blind_exec: "命令环境变量注入",
+  blind_copy: "安全剪贴板复制",
+  blind_http: "受限 API 代理请求",
+};
+
+function _formatAuditFieldList(rawList) {
+  const keys = String(rawList || "")
+    .replace(/^\[|\]$/g, "")
+    .split(",")
+    .map(x => x.replace(/['"\s]/g, "").trim())
+    .filter(Boolean);
+  if (!keys.length) return "";
+  return keys.map(k => _VAULT_FIELD_LABELS[k] || k).join("、");
+}
+
+function _formatAuditBytes(n) {
+  const bytes = Number(n || 0);
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 function _localizeVaultAuditAction(action) {
   const key = String(action || "").trim().toLowerCase();
@@ -295,8 +355,53 @@ function _localizeVaultAuditDetail(detail) {
   if (/^Initialized AES-256-GCM vault$/i.test(s)) {
     return "已初始化本地加密资料库";
   }
+  m = s.match(/^Decrypted attachment (.+)$/i);
+  if (m) return `查看加密原件「${m[1]}」`;
   m = s.match(/^Decrypted (.+)$/i);
   if (m) return `读取加密记录「${m[1]}」`;
+  m = s.match(/^Saved (\S+) \[([^\]]+)\] \(([^)]+)\)(?: v(\d+))?$/i);
+  if (m) {
+    const kLbl = _VAULT_AUDIT_KIND_LABELS[m[1].toLowerCase()] || "资料";
+    const subj = _formatVaultSubjectLabel(m[2]);
+    const verTxt = m[4] ? ` · 第 ${m[4]} 版` : "";
+    return `保存${kLbl}「${m[3]}」（${subj}${verTxt}）`;
+  }
+  m = s.match(/^Synced tier projections \((\d+) records?,\s*T1=(\d+),\s*T2=(\d+),\s*T3=(\d+)\)$/i);
+  if (m) {
+    return `已同步 ${m[1]} 条资料的脱敏索引（直接用 ${m[2]} · 需确认 ${m[3]} · 隐私加密 ${m[4]}）`;
+  }
+  m = s.match(/^Attached encrypted file (.+?) \((\d+) bytes?\)$/i);
+  if (m) {
+    const sz = _formatAuditBytes(m[2]);
+    return `上传加密原件「${m[1]}」${sz ? `（${sz}）` : ""}`;
+  }
+  m = s.match(/^Requested (\S+) status=(\S+) fields=(\[[^\]]*\]) target=(\S+) purpose=(.*)$/i);
+  if (m) {
+    const modeLbl = _VAULT_AUDIT_MODE_LABELS[m[1].toLowerCase()] || m[1];
+    const fieldsLbl = _formatAuditFieldList(m[3]);
+    const target = m[4] && m[4] !== "-" ? ` · 目标 ${m[4]}` : "";
+    const purpose = (m[5] || "").trim();
+    const statusMap = {
+      pending: "待确认",
+      awaiting_chat_confirmation: "待对话确认",
+      approved: "已放行",
+      denied: "已拒绝",
+    };
+    const stLbl = statusMap[m[2].toLowerCase()] || m[2];
+    return `申请${modeLbl}${fieldsLbl ? `（${fieldsLbl}）` : ""} · ${stLbl}${target}${purpose ? ` · ${purpose}` : ""}`;
+  }
+  m = s.match(/^Approved \S+ \((\S+)\) fields=(\[[^\]]*\]) origin=(\S+)$/i);
+  if (m) {
+    const modeLbl = _VAULT_AUDIT_MODE_LABELS[m[1].toLowerCase()] || m[1];
+    const fieldsLbl = _formatAuditFieldList(m[2]);
+    const orig = m[3] && m[3] !== "-" ? ` · 网站 ${m[3]}` : "";
+    return `已放行${modeLbl}${fieldsLbl ? `（${fieldsLbl}）` : ""}${orig}`;
+  }
+  m = s.match(/^Denied \S+ \((\S+)\) from (.+)$/i);
+  if (m) {
+    const modeLbl = _VAULT_AUDIT_MODE_LABELS[m[1].toLowerCase()] || m[1];
+    return `已拒绝 ${m[2]} 的${modeLbl}申请`;
+  }
   m = s.match(/^Deleted (.+)$/i);
   if (m) return `已删除记录「${m[1]}」`;
   m = s.match(/^Set global field `([^`]+)` -> (\S+)$/i);
@@ -305,6 +410,7 @@ function _localizeVaultAuditDetail(detail) {
     const tLbl = m[2] === "agent_readable" ? "可直接用" : "需确认";
     return `调整字段「${fLbl}」权限为${tLbl}`;
   }
+  if (/^Updated blind_settings\b/i.test(s)) return "已更新自动代填策略设置";
   if (/^Switched to touch_id\b/i.test(s)) return "切换为 Touch ID 严格锁";
   if (/^Disabled auto_blind\b/i.test(s)) return "关闭了免问直用";
   return s
