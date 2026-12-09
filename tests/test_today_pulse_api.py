@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime
+import gc
 import sqlite3
+import statistics
 import time
 from pathlib import Path
 
@@ -455,28 +457,35 @@ def test_today_pulse_performance_under_50ms(tmp_path: Path) -> None:
     assert direct["rhythm"]["links_total"] == 1000
     assert sql_ms < 25.0, f"Uncached compute_today_pulse took {sql_ms:.2f}ms (expected < 25ms)"
 
-    client = TestClient(create_workbench_app(hub_dir))
-    # Warm ASGI stack once, then invalidate DB data_version with a real write to benchmark uncached HTTP route
-    assert client.get("/api/v1/today/pulse").status_code == 200
-    with store._tx(True) as conn:
-        conn.execute(
-            """INSERT INTO links (id, src_id, dst_id, relation, confidence, evidence, method, created_at)
-               VALUES ('lp_extra', 'ev_p_0', 'ev_p_2', 'related', 0.8, '', 'bench', ?)""",
-            (now_ms,),
-        )
+    with TestClient(create_workbench_app(hub_dir)) as client:
+        # Warm ASGI stack once, then invalidate DB data_version with a real write to benchmark uncached HTTP route
+        assert client.get("/api/v1/today/pulse").status_code == 200
+        with store._tx(True) as conn:
+            conn.execute(
+                """INSERT INTO links (id, src_id, dst_id, relation, confidence, evidence, method, created_at)
+                   VALUES ('lp_extra', 'ev_p_0', 'ev_p_2', 'related', 0.8, '', 'bench', ?)""",
+                (now_ms,),
+            )
 
-    # Uncached HTTP request (fresh DB write forces full recompute)
-    t0 = time.perf_counter()
-    r_cold = client.get("/api/v1/today/pulse")
-    cold_ms = (time.perf_counter() - t0) * 1000.0
-    assert r_cold.status_code == 200
-    assert r_cold.json()["rhythm"]["streak_days"] == 14
-    assert r_cold.json()["rhythm"]["links_total"] == 1001
-    assert cold_ms < 50.0, f"Uncached /api/v1/today/pulse took {cold_ms:.2f}ms (expected < 50ms)"
+        # Flush prior test-suite garbage before micro-benchmarking so an unrelated Gen-2 GC sweep
+        # does not skew the < 50ms latency assertion on shared CI runners.
+        gc.collect()
 
-    # Warm request (data_version cache hit)
-    t1 = time.perf_counter()
-    r_warm = client.get("/api/v1/today/pulse")
-    warm_ms = (time.perf_counter() - t1) * 1000.0
-    assert r_warm.status_code == 200
-    assert warm_ms < 50.0, f"Warm /api/v1/today/pulse took {warm_ms:.2f}ms (expected < 50ms)"
+        # Uncached HTTP request (fresh DB write forces full recompute)
+        t0 = time.perf_counter()
+        r_cold = client.get("/api/v1/today/pulse")
+        cold_ms = (time.perf_counter() - t0) * 1000.0
+        assert r_cold.status_code == 200
+        assert r_cold.json()["rhythm"]["streak_days"] == 14
+        assert r_cold.json()["rhythm"]["links_total"] == 1001
+        assert cold_ms < 50.0, f"Uncached /api/v1/today/pulse took {cold_ms:.2f}ms (expected < 50ms)"
+
+        # Warm requests (data_version cache hit; use median of 3 to guard against single-tick CI scheduler jitter)
+        warm_samples: list[float] = []
+        for _ in range(3):
+            t1 = time.perf_counter()
+            r_warm = client.get("/api/v1/today/pulse")
+            warm_samples.append((time.perf_counter() - t1) * 1000.0)
+            assert r_warm.status_code == 200
+        warm_ms = statistics.median(warm_samples)
+        assert warm_ms < 50.0, f"Warm /api/v1/today/pulse median took {warm_ms:.2f}ms (samples={warm_samples}, expected < 50ms)"
