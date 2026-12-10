@@ -37,6 +37,8 @@ class DreamOpenAICompatIn(BaseModel):
 class DreamConfigPatchIn(BaseModel):
     enabled: bool | None = None
     runner_mode: str | None = None
+    model_tier: str | None = None
+    cli_lightweight_models: dict[str, str] | None = None
     schedule_hour: int | None = Field(default=None, ge=0, le=23)
     schedule_minute: int | None = Field(default=None, ge=0, le=59)
     lookback_hours: int | None = Field(default=None, ge=6, le=336)

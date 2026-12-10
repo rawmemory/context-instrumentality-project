@@ -607,6 +607,7 @@ async function saveDreamSettingsForm() {
   if (DREAM_CTRL_STATE.saving) return;
   const enabledEl = document.getElementById("dc_enabled");
   const modeEl = document.getElementById("dc_runner_mode");
+  const tierEl = document.getElementById("dc_model_tier");
   const timeEl = document.getElementById("dc_time");
   const triageEl = document.getElementById("dc_auto_triage");
   const baseUrlEl = document.getElementById("dc_oai_url");
@@ -619,6 +620,7 @@ async function saveDreamSettingsForm() {
   const payload = {
     enabled: enabledEl ? Boolean(enabledEl.checked) : true,
     runner_mode: modeEl ? modeEl.value : "auto",
+    model_tier: tierEl ? tierEl.value : "lightweight",
     schedule_hour: hour,
     schedule_minute: minute,
     auto_triage_noise: triageEl ? Boolean(triageEl.checked) : true,
@@ -913,6 +915,25 @@ function renderDreamStatusHtml() {
       : "";
 
   const timeVal = `${String(cfg.schedule_hour ?? 23).padStart(2, "0")}:${String(cfg.schedule_minute ?? 30).padStart(2, "0")}`;
+  const modelTier = String(cfg.model_tier || "lightweight");
+  const tierShortMap = {
+    lightweight: "轻量档",
+    tiered: "双层协同",
+    standard: "主力档",
+  };
+  const tierPillSuffix = tierShortMap[modelTier] ? ` · ${tierShortMap[modelTier]}` : "";
+  const activeRunnerObj = runners.find((r) => r && r.kind === runnersInfo.active_runner) || null;
+  const activeLightModel = activeRunnerObj && activeRunnerObj.lightweight_model && activeRunnerObj.lightweight_model !== "auto-low"
+    ? activeRunnerObj.lightweight_model
+    : "";
+  const tierHintMap = {
+    lightweight: activeLightModel
+      ? `优先调用云端轻量模型（当前：${activeLightModel}），响应更快且大幅节省日常主力额度。`
+      : "优先调用云端轻量模型（如 Flash / Haiku / Mini），响应更快且大幅节省日常主力额度。",
+    tiered: "先由云端轻量模型压缩过滤 85% 冗余原文，再交主力模型定稿核心记忆与决策，省流且不降质。",
+    standard: "全程使用所选 AI 工具默认主力模型完成整理。",
+  };
+  const tierHint = tierHintMap[modelTier] || tierHintMap.lightweight;
   const oai = cfg.openai_compat || {};
   const showOai = cfg.runner_mode === "openai_compat";
 
@@ -936,10 +957,18 @@ function renderDreamStatusHtml() {
                ? `+${r.memories_added || 0} 记忆 / +${r.decisions_added || 0} 决策`
                : _sanitizeDreamRunText(r.error_message || r.summary || "");
            const runnerLbl = _humanizeDreamRunnerLabel(r.runner_kind || "");
+           const runTierLbl = r.model_tier && tierShortMap[r.model_tier] ? tierShortMap[r.model_tier] : "";
+           const runModelTxt = r.model_used && r.model_used !== "default" ? String(r.model_used) : "";
+           const totalTok = Number(r.input_tokens || 0) + Number(r.output_tokens || 0);
+           const tokTxt = totalTok > 0
+             ? (totalTok >= 1000 ? `${(totalTok / 1000).toFixed(1)}k 词元` : `${totalTok} 词元`)
+             : "";
+           const modelBadge = [runTierLbl, runModelTxt, tokTxt].filter(Boolean).join(" · ");
            return `<div class="dc-run-row">
              <span class="mono">${esc(_fmtDreamTs(r.started_at))}</span>
              <span class="dc-run-tag ${r.status === "succeeded" ? "ok" : (r.status === "skipped_empty" ? "" : "warn")}">${esc(stLbl)}</span>
              <span class="dc-run-runner">${esc(runnerLbl)}</span>
+             ${modelBadge ? `<span class="dc-run-tag">${esc(modelBadge)}</span>` : ""}
              <span class="dc-run-desc">${esc(delta)}</span>
            </div>`;
          }).join("")}
@@ -967,15 +996,32 @@ function renderDreamStatusHtml() {
              ${runners.map((r) => `<option value="${esc(r.kind)}" ${cfg.runner_mode === r.kind ? "selected" : ""}>${esc(_sanitizeDreamRunText(r.label || _humanizeDreamRunnerLabel(r.kind)))}${r.ready ? " ✓" : "（未就绪）"}</option>`).join("")}
            </select>
          </div>
+         <div class="dc-field dc-field--wide">
+           <label for="dc_model_tier">模型档位与省流策略</label>
+           <select id="dc_model_tier" data-dc-select="model-tier">
+             <option value="lightweight" ${modelTier === "lightweight" ? "selected" : ""}>云端轻量档（推荐 · 省额度、速度快）</option>
+             <option value="tiered" ${modelTier === "tiered" ? "selected" : ""}>双层协同（轻量初筛压缩 + 主力定稿）</option>
+             <option value="standard" ${modelTier === "standard" ? "selected" : ""}>标准主力档（全程使用默认主力模型）</option>
+           </select>
+           <span class="dc-field-hint" id="dc_model_tier_hint">${esc(tierHint)}</span>
+         </div>
+         <div class="dc-field dc-field--wide dc-oai-row" style="${showOai ? "" : "display:none;"}">
+           <label>云端轻量模型一键填充（密钥仅读取环境变量，绝不落盘）</label>
+           <div class="dc-oai-presets">
+             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-preset="gemini-flash">Gemini Flash</button>
+             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-preset="openai-mini">OpenAI Mini</button>
+             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-preset="deepseek">DeepSeek</button>
+           </div>
+         </div>
          <div class="dc-field dc-oai-row" style="${showOai ? "" : "display:none;"}">
            <label for="dc_oai_url">自定义模型接口地址（兼容 OpenAI）</label>
-           <input id="dc_oai_url" type="text" value="${esc(oai.base_url || "")}" placeholder="如 http://127.0.0.1:11434/v1（Ollama）" />
+           <input id="dc_oai_url" type="text" value="${esc(oai.base_url || "")}" placeholder="如 https://generativelanguage.googleapis.com/v1beta/openai" />
          </div>
          <div class="dc-field dc-oai-row" style="${showOai ? "" : "display:none;"}">
            <label for="dc_oai_model">模型名称与环境变量 Key（不保存明文密钥）</label>
            <div style="display:flex;gap:6px;">
-             <input id="dc_oai_model" type="text" style="flex:1;" value="${esc(oai.model || "")}" placeholder="如 qwen2.5:14b" />
-             <input id="dc_oai_env" type="text" style="flex:1;min-width:190px;" value="${esc(oai.api_key_env || "")}" placeholder="API 密钥环境变量名（本机模型可留空）" />
+             <input id="dc_oai_model" type="text" style="flex:1;" value="${esc(oai.model || "")}" placeholder="如 gemini-2.5-flash" />
+             <input id="dc_oai_env" type="text" style="flex:1;min-width:190px;" value="${esc(oai.api_key_env || "")}" placeholder="环境变量名，如 GEMINI_API_KEY" />
            </div>
          </div>
        </div>
@@ -1001,7 +1047,7 @@ function renderDreamStatusHtml() {
         <div class="dc-status">
           <span class="dot ${dotCls}"></span>
           <span class="dc-status-txt">${statusLine}</span>
-          ${hasAuto ? `<span class="dc-runner-pill">${esc(activeRunnerLabel)}</span>` : ""}
+          ${hasAuto ? `<span class="dc-runner-pill">${esc(activeRunnerLabel + tierPillSuffix)}</span>` : ""}
         </div>
         <div class="dc-actions">
           <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="run-now" ${isRunning || !hasAuto ? "disabled" : ""}>${isRunning ? "整理中…" : "立即整理"}</button>
@@ -1017,6 +1063,38 @@ function bindDreamStatusEvents(host) {
   if (!host || host.dataset.dcBound === "1") return;
   host.dataset.dcBound = "1";
   host.addEventListener("click", (e) => {
+    const presetBtn = e.target.closest("[data-dc-preset]");
+    if (presetBtn) {
+      const presetKey = presetBtn.getAttribute("data-dc-preset") || "";
+      const presets = {
+        "gemini-flash": {
+          url: "https://generativelanguage.googleapis.com/v1beta/openai",
+          model: "gemini-2.5-flash",
+          env: "GEMINI_API_KEY",
+        },
+        "openai-mini": {
+          url: "https://api.openai.com/v1",
+          model: "gpt-4o-mini",
+          env: "OPENAI_API_KEY",
+        },
+        deepseek: {
+          url: "https://api.deepseek.com/v1",
+          model: "deepseek-chat",
+          env: "DEEPSEEK_API_KEY",
+        },
+      };
+      const p = presets[presetKey];
+      if (p) {
+        const uEl = document.getElementById("dc_oai_url");
+        const mEl = document.getElementById("dc_oai_model");
+        const kEl = document.getElementById("dc_oai_env");
+        if (uEl) uEl.value = p.url;
+        if (mEl) mEl.value = p.model;
+        if (kEl) kEl.value = p.env;
+        showToast(`已填入 ${p.model} 预设，确认环境变量后保存生效`);
+      }
+      return;
+    }
     const btn = e.target.closest("[data-dc-action]");
     if (!btn) return;
     const act = btn.getAttribute("data-dc-action");
@@ -1045,11 +1123,22 @@ function bindDreamStatusEvents(host) {
     }
   });
   host.addEventListener("change", (e) => {
-    if (e.target && e.target.getAttribute("data-dc-select") === "runner") {
+    const selKind = e.target ? e.target.getAttribute("data-dc-select") : "";
+    if (selKind === "runner") {
       const show = e.target.value === "openai_compat";
       host.querySelectorAll(".dc-oai-row").forEach((n) => {
         n.style.display = show ? "" : "none";
       });
+    } else if (selKind === "model-tier") {
+      const hintEl = document.getElementById("dc_model_tier_hint");
+      if (hintEl) {
+        const map = {
+          lightweight: "优先调用云端轻量模型（如 Flash / Haiku / Mini），响应更快且大幅节省日常主力额度。",
+          tiered: "先由云端轻量模型压缩过滤 85% 冗余原文，再交主力模型定稿核心记忆与决策，省流且不降质。",
+          standard: "全程使用所选 AI 工具默认主力模型完成整理。",
+        };
+        hintEl.textContent = map[e.target.value] || map.lightweight;
+      }
     }
   });
 }

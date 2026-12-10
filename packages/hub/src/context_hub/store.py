@@ -317,6 +317,11 @@ CREATE TABLE IF NOT EXISTS dream_runs (
     summary TEXT NOT NULL DEFAULT '',
     error_code TEXT NOT NULL DEFAULT '',
     error_message TEXT NOT NULL DEFAULT '',
+    model_tier TEXT NOT NULL DEFAULT '',
+    model_used TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    thinking_tokens INTEGER NOT NULL DEFAULT 0,
     started_at INTEGER NOT NULL,
     finished_at INTEGER
 );
@@ -712,6 +717,18 @@ class HubStore:
         pp_cols = {row[1] for row in conn.execute("PRAGMA table_info(project_profiles)").fetchall()}
         if pp_cols and "parent_project" not in pp_cols:
             conn.execute("ALTER TABLE project_profiles ADD COLUMN parent_project TEXT")
+        dr_cols = {row[1] for row in conn.execute("PRAGMA table_info(dream_runs)").fetchall()}
+        if dr_cols:
+            if "model_tier" not in dr_cols:
+                conn.execute("ALTER TABLE dream_runs ADD COLUMN model_tier TEXT NOT NULL DEFAULT ''")
+            if "model_used" not in dr_cols:
+                conn.execute("ALTER TABLE dream_runs ADD COLUMN model_used TEXT NOT NULL DEFAULT ''")
+            if "input_tokens" not in dr_cols:
+                conn.execute("ALTER TABLE dream_runs ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0")
+            if "output_tokens" not in dr_cols:
+                conn.execute("ALTER TABLE dream_runs ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0")
+            if "thinking_tokens" not in dr_cols:
+                conn.execute("ALTER TABLE dream_runs ADD COLUMN thinking_tokens INTEGER NOT NULL DEFAULT 0")
         conn.execute("DROP INDEX IF EXISTS idx_raw_project_del_priv_time")
         # PRIMARY KEY(entity, item_kind, item_id) already covers (entity) & (entity, item_kind)
         had_redundant_ee_idx = (
@@ -8072,6 +8089,11 @@ class HubStore:
         summary: str = "",
         error_code: str = "",
         error_message: str = "",
+        model_tier: str = "",
+        model_used: str = "",
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        thinking_tokens: int = 0,
     ) -> dict[str, Any]:
         ts = now_ms()
         with self._tx(True) as conn:
@@ -8091,6 +8113,11 @@ class HubStore:
                        summary = ?,
                        error_code = ?,
                        error_message = ?,
+                       model_tier = ?,
+                       model_used = ?,
+                       input_tokens = ?,
+                       output_tokens = ?,
+                       thinking_tokens = ?,
                        finished_at = ?
                    WHERE id = ?""",
                 (
@@ -8108,6 +8135,11 @@ class HubStore:
                     str(summary or "")[:1000],
                     str(error_code or "")[:80],
                     str(error_message or "")[:1000],
+                    str(model_tier or "")[:40],
+                    str(model_used or "")[:160],
+                    max(0, int(input_tokens or 0)),
+                    max(0, int(output_tokens or 0)),
+                    max(0, int(thinking_tokens or 0)),
                     ts,
                     run_id,
                 ),

@@ -37,11 +37,13 @@ from .atomic_io import atomic_write_json, read_json_dict_safe
 from .dream_runner import (
     CLI_RUNNER_ORDER,
     HEADLESS_DREAM_SENTINEL,
+    _is_model_flag_error,
     _run_subprocess_with_pgkill,
     _unwrap_cli_response_text,
     detect_dream_runners,
     is_capture_privacy_paused,
     load_dream_config,
+    resolve_cli_model_for_stage,
 )
 from .knowledge_cards import (
     KnowledgeCardStore,
@@ -727,7 +729,11 @@ def _build_vault_cli_invocation(
     prompt_text: str,
     read_only: bool,
     timeout_seconds: int,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> tuple[list[str], str | None]:
+    mdl = (model or "").strip()
+    eff = (effort or "").strip().lower()
     if runner_kind == "agy":
         argv = [
             executable,
@@ -738,6 +744,10 @@ def _build_vault_cli_invocation(
             "--print-timeout",
             f"{max(45, int(timeout_seconds))}s",
         ]
+        if mdl:
+            argv.extend(["--model", mdl])
+        if eff in {"none", "low", "medium", "high"}:
+            argv.extend(["--effort", eff])
         if read_only:
             argv.extend(["--sandbox", "--mode", "plan"])
         else:
@@ -752,6 +762,8 @@ def _build_vault_cli_invocation(
             "stream-json",
             "--verbose",
         ]
+        if mdl:
+            argv.extend(["--model", mdl])
         if read_only:
             argv.extend(["--tools", "Read,Glob,Grep"])
         else:
@@ -764,8 +776,10 @@ def _build_vault_cli_invocation(
             "--ephemeral",
             "--sandbox",
             "read-only" if read_only else "workspace-write",
-            "-",
         ]
+        if mdl:
+            argv.extend(["-m", mdl])
+        argv.append("-")
         return argv, prompt_text
     if runner_kind == "gemini":
         argv = [
@@ -775,6 +789,8 @@ def _build_vault_cli_invocation(
             "--output-format",
             "json",
         ]
+        if mdl:
+            argv.extend(["-m", mdl])
         return argv, None
     raise ValueError(f"Unsupported CLI runner: {runner_kind}")
 
@@ -1708,21 +1724,47 @@ class KnowledgeVaultManager:
                 with self._run_lock:
                     if self._active_run is not None:
                         self._active_run["runner"] = kind
+                exe_path = str(cand["executable"])
+                v_model, v_effort = resolve_cli_model_for_stage(
+                    kind,
+                    stage=("lint" if read_only else "single"),
+                    config=dream_cfg,
+                    executable=exe_path,
+                    data_dir=self.root,
+                    allow_probe=True,
+                )
                 argv, stdin_txt = _build_vault_cli_invocation(
                     kind,
-                    executable=str(cand["executable"]),
+                    executable=exe_path,
                     prompt_text=prompt,
                     read_only=read_only,
                     timeout_seconds=timeout_seconds,
+                    model=v_model,
+                    effort=v_effort,
                 )
                 t0 = time.monotonic()
-                rc, stdout, _stderr, timed_out = _run_subprocess_with_pgkill(
+                rc, stdout, stderr_txt, timed_out = _run_subprocess_with_pgkill(
                     argv,
                     stdin_text=stdin_txt,
                     cwd=vault_root,
                     env=_cli_subprocess_env(),
                     timeout_seconds=timeout_seconds,
                 )
+                if not timed_out and rc != 0 and (v_model or v_effort) and _is_model_flag_error(stderr_txt, stdout):
+                    argv_fb, stdin_fb = _build_vault_cli_invocation(
+                        kind,
+                        executable=exe_path,
+                        prompt_text=prompt,
+                        read_only=read_only,
+                        timeout_seconds=timeout_seconds,
+                    )
+                    rc, stdout, stderr_txt, timed_out = _run_subprocess_with_pgkill(
+                        argv_fb,
+                        stdin_text=stdin_fb,
+                        cwd=vault_root,
+                        env=_cli_subprocess_env(),
+                        timeout_seconds=timeout_seconds,
+                    )
                 dt_ms = int((time.monotonic() - t0) * 1000)
                 if rc != 0 or timed_out:
                     continue

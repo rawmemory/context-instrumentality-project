@@ -2743,7 +2743,10 @@
     font-size: 12.5px; color: var(--fg); cursor: pointer;
   }
   .dc-field { display: flex; flex-direction: column; gap: 5px; }
+  .dc-field--wide { grid-column: 1 / -1; }
   .dc-field label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+  .dc-field-hint { font-size: 11.5px; line-height: 1.45; color: var(--muted); }
+  .dc-oai-presets { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .dc-field input, .dc-field select {
     height: 32px; padding: 0 9px; border-radius: 8px;
     border: 1px solid var(--line); background: var(--card-2); color: var(--fg); font-size: 12.5px;

@@ -1610,12 +1610,12 @@ def _make_generic_json_caller(
 
     from .dream_runner import (
         HEADLESS_DREAM_SENTINEL,
-        _build_cli_invocation,
         _classify_runner_error,
         _extended_search_path,
-        _run_subprocess_with_pgkill,
+        _run_cli_with_model_fallback,
         _unwrap_cli_response_text,
         _which_cli,
+        resolve_cli_model_for_stage,
     )
 
     exe = _which_cli(runner_kind)
@@ -1623,28 +1623,33 @@ def _make_generic_json_caller(
         raise RuntimeError(f"CLI runner `{runner_kind}` not found in PATH")
     dummy_mcp = run_dir / "mcp_empty.json"
     atomic_write_json(dummy_mcp, {"mcpServers": {}}, mode=0o600)
+    light_model, light_effort = resolve_cli_model_for_stage(
+        runner_kind,
+        stage="map",
+        config=config,
+        executable=exe,
+        data_dir=store.data_dir,
+        allow_probe=True,
+    )
 
     def _call_cli(sys_p: str, usr_p: str, _max_tok: int) -> tuple[dict[str, Any], dict[str, int]]:
         combined_prompt = f"{HEADLESS_DREAM_SENTINEL}\n{sys_p}\n\n{usr_p}"
-        argv, stdin_text = _build_cli_invocation(
-            runner_kind,
-            executable=exe,
-            prompt_text=combined_prompt,
-            mcp_config_path=dummy_mcp,
-            timeout_seconds=int(config.get("timeout_seconds") or 300),
-        )
         env = {
             **os.environ,
             "PATH": _extended_search_path(),
             "CONTEXT_HUB_DATA_DIR": str(store.data_dir),
             "RAW_MEMORY_HEADLESS_DREAM": "1",
         }
-        rc, out, err, timed_out = _run_subprocess_with_pgkill(
-            argv,
-            stdin_text=stdin_text,
-            cwd=run_dir,
-            env=env,
+        rc, out, err, timed_out, _used_mdl, usage = _run_cli_with_model_fallback(
+            runner_kind,
+            executable=exe,
+            prompt_text=combined_prompt,
+            mcp_config_path=dummy_mcp,
             timeout_seconds=int(config.get("timeout_seconds") or 300),
+            run_dir=run_dir,
+            env=env,
+            model=light_model,
+            effort=light_effort,
         )
         if timed_out:
             raise TimeoutError(f"CLI runner `{runner_kind}` timed out")
@@ -1653,13 +1658,14 @@ def _make_generic_json_caller(
             raise RuntimeError(f"{runner_kind} ({code}): {msg}")
         text = _unwrap_cli_response_text(runner_kind, out)
         return _extract_json_object_strict(text), {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "thoughts_tokens": 0,
+            "prompt_tokens": int(usage.get("input_tokens") or 0),
+            "completion_tokens": int(usage.get("output_tokens") or 0),
+            "thoughts_tokens": int(usage.get("thinking_tokens") or 0),
             "cached_tokens": 0,
         }
 
-    return _call_cli, f"autodream:{runner_kind}"
+    model_suffix = f":{light_model}" if light_model else ""
+    return _call_cli, f"autodream:{runner_kind}{model_suffix}"
 
 
 def _build_project_clusters(

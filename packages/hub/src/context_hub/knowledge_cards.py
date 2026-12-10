@@ -46,11 +46,13 @@ from .dream_runner import (
     HEADLESS_DREAM_SENTINEL,
     _build_cli_invocation,
     _extended_search_path,
+    _is_model_flag_error,
     _run_subprocess_with_pgkill,
     _unwrap_cli_response_text,
     detect_dream_runners,
     is_capture_privacy_paused,
     load_dream_config,
+    resolve_cli_model_for_stage,
 )
 from .graph import extract_anchors
 from .markdown_sync import _slug
@@ -2225,24 +2227,50 @@ class KnowledgeCardStore:
 
         for cand in candidates_cli:
             kind = str(cand["kind"])
+            exe_path = str(cand["executable"])
+            light_model, light_effort = resolve_cli_model_for_stage(
+                kind,
+                stage="cards",
+                config=dream_cfg,
+                executable=exe_path,
+                data_dir=self.root,
+                allow_probe=True,
+            )
             t0 = time.monotonic()
             with tempfile.TemporaryDirectory(prefix="rm_kc_") as tmpdir:
                 tmp_path = Path(tmpdir)
                 argv, stdin_txt = _build_cli_invocation(
                     kind,
-                    executable=str(cand["executable"]),
+                    executable=exe_path,
                     prompt_text=prompt,
                     mcp_config_path=tmp_path / "unused.json",
                     timeout_seconds=timeout_seconds,
+                    model=light_model,
+                    effort=light_effort,
                 )
                 env = _cli_subprocess_env()
-                rc, stdout, _stderr, timed_out = _run_subprocess_with_pgkill(
+                rc, stdout, stderr_txt, timed_out = _run_subprocess_with_pgkill(
                     argv,
                     stdin_text=stdin_txt,
                     cwd=tmp_path,
                     env=env,
                     timeout_seconds=timeout_seconds,
                 )
+                if not timed_out and rc != 0 and (light_model or light_effort) and _is_model_flag_error(stderr_txt, stdout):
+                    argv_fb, stdin_fb = _build_cli_invocation(
+                        kind,
+                        executable=exe_path,
+                        prompt_text=prompt,
+                        mcp_config_path=tmp_path / "unused.json",
+                        timeout_seconds=timeout_seconds,
+                    )
+                    rc, stdout, stderr_txt, timed_out = _run_subprocess_with_pgkill(
+                        argv_fb,
+                        stdin_text=stdin_fb,
+                        cwd=tmp_path,
+                        env=env,
+                        timeout_seconds=timeout_seconds,
+                    )
                 dt_ms = int((time.monotonic() - t0) * 1000)
                 if rc != 0 or timed_out:
                     cooldown = 45.0 if timed_out else _RUNNER_COOLDOWN_SECONDS
