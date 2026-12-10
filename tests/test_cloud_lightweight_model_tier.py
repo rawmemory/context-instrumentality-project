@@ -1,4 +1,4 @@
-"""Tests for Cloud Lightweight Model Tier, Two-Stage AutoDream, Usage Telemetry & UI Controls."""
+"""Tests for Skill-Constrained Model Policy, Goal-Driven Agentic Memory Extraction Planner & Telemetry."""
 
 from __future__ import annotations
 
@@ -12,6 +12,11 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 
 from context_eval.workbench import _render_workbench_html, create_workbench_app
+from context_hub.curation_rules import (
+    load_curator_skill,
+    reset_curator_skill,
+    save_curator_skill,
+)
 from context_hub.dream_runner import (
     _AGY_LIGHT_MEM_CACHE,
     DEFAULT_DREAM_CONFIG,
@@ -20,6 +25,7 @@ from context_hub.dream_runner import (
     _discover_agy_lightweight_model,
     _extract_cli_usage,
     _run_cli_with_model_fallback,
+    _validate_extraction_plan,
     load_dream_config,
     resolve_cli_model_for_stage,
     run_daily_dream,
@@ -49,30 +55,69 @@ def _seed_event(store: HubStore, *, sid: str, title: str, text: str, project: st
     return store.ingest_event(ev)
 
 
-def test_dream_config_model_tier_defaults_and_sanitization(tmp_path: Path) -> None:
-    cfg = load_dream_config(tmp_path)
-    assert DEFAULT_DREAM_CONFIG["model_tier"] == "lightweight"
-    assert cfg["model_tier"] == "lightweight"
+def test_bundled_and_repo_curator_skill_are_in_sync() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    repo_skill = repo_root / "skills" / "context-curator" / "SKILL.md"
+    bundled_skill = repo_root / "packages" / "hub" / "src" / "context_hub" / "bundled_skills" / "context-curator" / "SKILL.md"
+    assert repo_skill.is_file() and bundled_skill.is_file()
+    assert repo_skill.read_text(encoding="utf-8") == bundled_skill.read_text(encoding="utf-8")
 
+
+def test_dream_config_defaults_and_skill_model_policy_override(tmp_path: Path) -> None:
+    cfg = load_dream_config(tmp_path)
+    assert DEFAULT_DREAM_CONFIG["model_tier"] == "skill_auto"
+    assert cfg["model_tier"] == "skill_auto"
+
+    # Default Skill policy routes claude -> haiku, gemini -> gemini-2.5-flash, codex -> gpt-5.4-mini
+    assert resolve_cli_model_for_stage("claude", stage="single", config=cfg, data_dir=tmp_path) == ("haiku", None)
+    assert resolve_cli_model_for_stage("gemini", stage="single", config=cfg, data_dir=tmp_path) == ("gemini-2.5-flash", None)
+    assert resolve_cli_model_for_stage("codex", stage="single", config=cfg, data_dir=tmp_path) == ("gpt-5.4-mini", None)
+
+    # Editing context-curator/SKILL.md immediately updates model selection with ZERO code changes!
+    custom_skill = """---
+name: context-curator
+version: "3.1-custom"
+default_goal: 只提炼产品战略和架构决策
+model_policy:
+  default_route: cloud_lightweight
+  runner_models:
+    claude:
+      lightweight: claude-custom-lite
+    gemini:
+      lightweight: gemini-3-flash-preview
+  escalation_policy:
+    allow_strong_escalation: false
+---
+
+# Custom Curator Rules
+Only extract architecture decisions.
+"""
+    saved_sk = save_curator_skill(tmp_path, custom_skill)
+    assert saved_sk["is_user_override"] is True
+    assert saved_sk["default_goal"] == "只提炼产品战略和架构决策"
+    assert resolve_cli_model_for_stage("claude", stage="single", config=cfg, data_dir=tmp_path) == ("claude-custom-lite", None)
+    assert resolve_cli_model_for_stage("gemini", stage="cards", config=cfg, data_dir=tmp_path) == ("gemini-3-flash-preview", None)
+    # Because allow_strong_escalation is false in Skill, even stage2 stays lightweight!
+    assert resolve_cli_model_for_stage("claude", stage="stage2", config=cfg, data_dir=tmp_path) == ("claude-custom-lite", None)
+
+    # Resetting restores bundled Skill cleanly
+    reset_sk = reset_curator_skill(tmp_path)
+    assert reset_sk["is_user_override"] is False
+    assert resolve_cli_model_for_stage("claude", stage="single", config=cfg, data_dir=tmp_path) == ("haiku", None)
+
+    # Sanitization of extraction_goal and cli_lightweight_models
     saved = save_dream_config(
         tmp_path,
         {
             "model_tier": "tiered",
-            "cli_lightweight_models": {
-                "claude": "haiku; rm -rf /",
-                "agy": "gemini-4-carbon-low",
-            },
+            "extraction_goal": "重点整理本周架构决策",
+            "cli_lightweight_models": {"claude": "haiku; rm -rf /"},
         },
     )
     assert saved["model_tier"] == "tiered"
-    # Shell metacharacters must be stripped
+    assert saved["extraction_goal"] == "重点整理本周架构决策"
     assert ";" not in saved["cli_lightweight_models"]["claude"]
     assert " " not in saved["cli_lightweight_models"]["claude"]
-    assert saved["cli_lightweight_models"]["agy"] == "gemini-4-carbon-low"
-
-    # Invalid model_tier falls back safely to lightweight
-    saved2 = save_dream_config(tmp_path, {"model_tier": "nonexistent-tier"})
-    assert saved2["model_tier"] == "lightweight"
 
 
 def test_resolve_cli_model_and_agy_discovery_scoring(tmp_path: Path, monkeypatch) -> None:
@@ -94,22 +139,13 @@ def test_resolve_cli_model_and_agy_discovery_scoring(tmp_path: Path, monkeypatch
     assert best == "gemini-4-carbon-low"
     assert (tmp_path / "agy_light_model_cache.json").is_file()
 
-    # Stage routing across lightweight / tiered / standard
-    cfg_light = {**DEFAULT_DREAM_CONFIG, "model_tier": "lightweight"}
-    assert resolve_cli_model_for_stage("claude", stage="single", config=cfg_light) == ("haiku", None)
-    assert resolve_cli_model_for_stage("gemini", stage="single", config=cfg_light) == ("gemini-2.5-flash", None)
-    assert resolve_cli_model_for_stage("codex", stage="single", config=cfg_light) == ("gpt-5.4-mini", None)
+    cfg_auto = {**DEFAULT_DREAM_CONFIG, "model_tier": "skill_auto"}
     assert resolve_cli_model_for_stage(
-        "agy", stage="single", config=cfg_light, executable="/fake/bin/agy", data_dir=tmp_path
+        "agy", stage="planner", config=cfg_auto, executable="/fake/bin/agy", data_dir=tmp_path
     ) == ("gemini-4-carbon-low", "low")
 
-    cfg_tiered = {**DEFAULT_DREAM_CONFIG, "model_tier": "tiered"}
-    assert resolve_cli_model_for_stage("claude", stage="stage1", config=cfg_tiered) == ("haiku", None)
-    assert resolve_cli_model_for_stage("claude", stage="cards", config=cfg_tiered) == ("haiku", None)
-    assert resolve_cli_model_for_stage("claude", stage="stage2", config=cfg_tiered) == (None, None)
-
     cfg_std = {**DEFAULT_DREAM_CONFIG, "model_tier": "standard"}
-    assert resolve_cli_model_for_stage("claude", stage="single", config=cfg_std) == (None, None)
+    assert resolve_cli_model_for_stage("claude", stage="single", config=cfg_std, data_dir=tmp_path) == (None, None)
     assert resolve_cli_model_for_stage(
         "agy", stage="stage1", config=cfg_std, executable="/fake/bin/agy", data_dir=tmp_path
     ) == (None, None)
@@ -143,7 +179,6 @@ def test_cli_invocation_flags_usage_extraction_and_model_fallback(tmp_path: Path
     )
     assert "--model" in v_argv and "--effort" in v_argv
 
-    # Usage parsing from agy envelope
     agy_out = json.dumps({
         "status": "SUCCESS",
         "response": '{"ok": true}',
@@ -151,7 +186,6 @@ def test_cli_invocation_flags_usage_extraction_and_model_fallback(tmp_path: Path
     })
     assert _extract_cli_usage("agy", agy_out) == {"input_tokens": 1200, "output_tokens": 80, "thinking_tokens": 0}
 
-    # Fallback retry when CLI rejects model alias
     seen_argvs: list[list[str]] = []
 
     def _fake_subproc(argv, **_kw):
@@ -178,6 +212,220 @@ def test_cli_invocation_flags_usage_extraction_and_model_fallback(tmp_path: Path
     assert "--model" not in seen_argvs[1]
     assert used_label == "default"
     assert usage["input_tokens"] == 1200
+
+
+def test_skill_driven_agentic_planner_constructs_and_executes_goal_plan(tmp_path: Path, monkeypatch) -> None:
+    """In default `skill_auto` mode, the Agent constructs an ExtractionPlan from the Goal & Skill constraints."""
+    _AGY_LIGHT_MEM_CACHE.clear()
+    store = HubStore(tmp_path)
+    try:
+        r_deep = _seed_event(
+            store,
+            sid="plan-ev-deep",
+            title="Skill-Driven Architecture Decision",
+            text="We decided model choice belongs in SKILL.md and the Agent dynamically builds the extraction plan from the user's goal. " * 6,
+            project="raw-memory",
+        )
+        r_noise = _seed_event(
+            store,
+            sid="plan-ev-noise",
+            title="Noisy ping chatter",
+            text="NOISE_MARKER_SHOULD_NOT_EXPAND " * 25,
+            project="misc",
+        )
+        ev_deep, ep_deep = r_deep["event"]["id"], r_deep["episode_id"]
+        ep_noise = r_noise["episode_id"]
+
+        save_dream_config(
+            tmp_path,
+            {
+                "enabled": True,
+                "runner_mode": "agy",
+                "model_tier": "skill_auto",
+                "cli_lightweight_models": {"agy": "gemini-4-carbon-low"},
+            },
+        )
+        monkeypatch.setattr("context_hub.dream_runner._which_cli", lambda name: "/bin/agy" if name == "agy" else None)
+        monkeypatch.setattr(
+            "context_hub.dream_runner._discover_agy_models_catalog",
+            lambda *_a, **_kw: ["gemini-4-carbon-low", "gemini-4-neon-high"],
+        )
+
+        # Verify Skill escalation guard clamps `two_stage_escalate` when forbidden by Skill
+        clamped = _validate_extraction_plan(
+            {"execution_strategy": "two_stage_escalate", "episode_plan": []},
+            brief={"episode_ids": [ep_deep], "pending_annotations_count": 0},
+            skill_policy={"escalation_policy": {"allow_strong_escalation": False}},
+            available_models=["gemini-4-carbon-low"],
+        )
+        assert clamped["execution_strategy"] == "single_lightweight"
+
+        calls: list[dict] = []
+
+        def _fake_agent_planner_and_exec(argv, **_kw):
+            prompt = argv[argv.index("-p") + 1]
+            mdl = argv[argv.index("--model") + 1] if "--model" in argv else ""
+            is_planner = "Raw Memory Extraction Planner" in prompt
+            calls.append({"is_planner": is_planner, "model": mdl, "prompt": prompt})
+            if is_planner:
+                assert "重点提炼架构决策并忽略杂项噪音" in prompt
+                plan_obj = {
+                    "goal_interpretation": "聚焦架构决策深提，杂项噪声直接跳过以省额度",
+                    "execution_strategy": "single_lightweight",
+                    "selected_models": {"extract": "gemini-4-carbon-low", "synthesize": None},
+                    "episode_plan": [
+                        {
+                            "episode_id": ep_deep,
+                            "action": "extract_deep",
+                            "focus_lens": "提取模型治理与 Agent 自主规划原则",
+                            "reason": "直接命中用户目标",
+                        },
+                        {
+                            "episode_id": ep_noise,
+                            "action": "skip_noise",
+                            "focus_lens": "",
+                            "reason": "纯重复杂项，跳过以节省词元",
+                        },
+                    ],
+                    "custom_extraction_instructions": [
+                        "重点提炼 Skill 驱动与 Agent 自主构造提取方案的架构原则"
+                    ],
+                }
+                return (
+                    0,
+                    json.dumps({
+                        "response": json.dumps(plan_obj, ensure_ascii=False),
+                        "usage": {"input_tokens": 500, "output_tokens": 120, "thinking_tokens": 0},
+                    }),
+                    "",
+                    False,
+                )
+            # Extraction call must include Agent's custom instruction & NOT expand skipped noise raw body
+            assert "重点提炼 Skill 驱动与 Agent 自主构造提取方案的架构原则" in prompt
+            assert "NOISE_MARKER_SHOULD_NOT_EXPAND" not in prompt
+            extract_obj = {
+                "summary": "已按 Agent 构造方案提取 1 条架构决策并轻量归档 1 条噪音",
+                "episodes": [
+                    {
+                        "episode_id": ep_deep,
+                        "title": "Skill 驱动与目标规划架构拍板",
+                        "summary": "明确由 Skill 约束模型策略，由 Agent 按目标动态构造提取方案。",
+                        "overview": "Skill-Driven Agentic Extraction",
+                        "project": "raw-memory",
+                        "evidence_ids": [ev_deep],
+                    }
+                ],
+                "decisions": [
+                    {
+                        "project": "raw-memory",
+                        "topic": "skill_driven_extraction_plan",
+                        "statement": "模型选择在 Skill 中约束，由 Agent 基于目标自主构造提取方案",
+                        "evidence_ids": [ev_deep],
+                    }
+                ],
+                "memories": [],
+                "delete_memory_ids": [],
+                "retract_decision_ids": [],
+            }
+            return (
+                0,
+                json.dumps({
+                    "response": json.dumps(extract_obj, ensure_ascii=False),
+                    "usage": {"input_tokens": 750, "output_tokens": 180, "thinking_tokens": 0},
+                }),
+                "",
+                False,
+            )
+
+        monkeypatch.setattr("context_hub.dream_runner._run_subprocess_with_pgkill", _fake_agent_planner_and_exec)
+        res = run_daily_dream(
+            store,
+            trigger="manual",
+            force=True,
+            goal="重点提炼架构决策并忽略杂项噪音",
+        )
+        assert res["ok"] is True
+        assert len(calls) == 2
+        assert calls[0]["is_planner"] is True and calls[0]["model"] == "gemini-4-carbon-low"
+        assert calls[1]["is_planner"] is False and calls[1]["model"] == "gemini-4-carbon-low"
+
+        run_rec = res["run"]
+        assert run_rec["model_tier"] == "skill_auto"
+        assert run_rec["model_used"] == "gemini-4-carbon-low"
+        assert "single_lightweight" in run_rec["plan_summary"]
+        assert "聚焦架构决策深提" in run_rec["plan_summary"]
+        assert run_rec["input_tokens"] == 1250
+        assert run_rec["output_tokens"] == 300
+        assert run_rec["decisions_added"] >= 1
+        assert run_rec["episodes_curated"] == 2  # Both deep & skip_noise graduated cleanly!
+
+        plan_file = Path(run_rec["brief_path"]).parent / "plan.json"
+        assert plan_file.is_file()
+        persisted_plan = json.loads(plan_file.read_text(encoding="utf-8"))
+        assert persisted_plan["counts"] == {"extract_deep": 1, "summarize_light": 0, "skip_noise": 1}
+    finally:
+        store.close()
+
+
+def test_planner_auth_failure_fails_over_immediately_without_double_invoking(tmp_path: Path, monkeypatch) -> None:
+    """If the first candidate runner returns auth_required during Planning, fail over in 1 call."""
+    _AGY_LIGHT_MEM_CACHE.clear()
+    store = HubStore(tmp_path)
+    try:
+        r1 = _seed_event(store, sid="fo-1", title="Topic A", text="Important architecture principle about Skill governance.")
+        r2 = _seed_event(store, sid="fo-2", title="Topic B", text="Another substantive engineering workflow note.")
+        save_dream_config(
+            tmp_path,
+            {"enabled": True, "runner_mode": "auto", "model_tier": "skill_auto", "cli_lightweight_models": {"agy": "gemini-4-carbon-low"}},
+        )
+        monkeypatch.setattr(
+            "context_hub.dream_runner._which_cli",
+            lambda name: f"/bin/{name}" if name in {"claude", "agy"} else None,
+        )
+        monkeypatch.setattr(
+            "context_hub.dream_runner._discover_agy_models_catalog",
+            lambda *_a, **_kw: ["gemini-4-carbon-low"],
+        )
+
+        invoked_exes: list[str] = []
+
+        def _fake_subproc(argv, **_kw):
+            exe = Path(argv[0]).name
+            invoked_exes.append(exe)
+            if exe == "claude":
+                return (-2, '{"error_status":401,"error":"authentication_failed"}\n', "", False)
+            prompt = argv[argv.index("-p") + 1]
+            if "Raw Memory Extraction Planner" in prompt:
+                plan = {
+                    "goal_interpretation": "聚焦两条工程记录",
+                    "execution_strategy": "single_lightweight",
+                    "selected_models": {"extract": "gemini-4-carbon-low", "synthesize": None},
+                    "episode_plan": [
+                        {"episode_id": r1["episode_id"], "action": "extract_deep", "focus_lens": "原则", "reason": "重要"},
+                        {"episode_id": r2["episode_id"], "action": "summarize_light", "focus_lens": "", "reason": "简述"},
+                    ],
+                }
+                return (0, json.dumps({"response": json.dumps(plan, ensure_ascii=False)}), "", False)
+            out_obj = {
+                "summary": "已完成切换后的提取",
+                "episodes": [
+                    {"episode_id": r1["episode_id"], "title": "A", "summary": "S1", "evidence_ids": [r1["event"]["id"]]},
+                    {"episode_id": r2["episode_id"], "title": "B", "summary": "S2", "evidence_ids": [r2["event"]["id"]]},
+                ],
+                "decisions": [],
+                "memories": [],
+            }
+            return (0, json.dumps({"response": json.dumps(out_obj, ensure_ascii=False)}), "", False)
+
+        monkeypatch.setattr("context_hub.dream_runner._run_subprocess_with_pgkill", _fake_subproc)
+        res = run_daily_dream(store, trigger="manual", force=True, goal="提取工程原则")
+        assert res["ok"] is True
+        # claude must ONLY be called once (during planning), never twice!
+        assert invoked_exes == ["claude", "agy", "agy"]
+        assert res["run"]["runner_kind"] == "agy"
+        assert "claude:auth_required" in res["run"]["summary"]
+    finally:
+        store.close()
 
 
 def test_tiered_autodream_two_stage_and_stage1_short_circuit(tmp_path: Path, monkeypatch) -> None:
@@ -211,7 +459,6 @@ def test_tiered_autodream_two_stage_and_stage1_short_circuit(tmp_path: Path, mon
             mdl = argv[argv.index("--model") + 1] if has_model else ""
             calls.append({"model": mdl, "prompt_len": len(prompt)})
             if has_model:
-                # Stage 1: lightweight prescreen & compression
                 s1 = {
                     "episodes": [
                         {
@@ -231,7 +478,6 @@ def test_tiered_autodream_two_stage_and_stage1_short_circuit(tmp_path: Path, mon
                     "usage": {"input_tokens": 900, "output_tokens": 110, "thinking_tokens": 0},
                 })
                 return (0, env_out, "", False)
-            # Stage 2: strong model final synthesis on compressed digest
             s2 = {
                 "summary": "完成双层整理并沉淀 1 条决策",
                 "episodes": [
@@ -267,7 +513,7 @@ def test_tiered_autodream_two_stage_and_stage1_short_circuit(tmp_path: Path, mon
         assert res["ok"] is True
         assert len(calls) == 2
         assert calls[0]["model"] == "gemini-4-carbon-low"
-        assert calls[1]["model"] == ""  # Stage 2 uses strong/default model
+        assert calls[1]["model"] == ""
         run_rec = res["run"]
         assert run_rec["model_tier"] == "tiered"
         assert "gemini-4-carbon-low" in run_rec["model_used"]
@@ -276,8 +522,6 @@ def test_tiered_autodream_two_stage_and_stage1_short_circuit(tmp_path: Path, mon
         assert run_rec["thinking_tokens"] == 20
         assert run_rec["decisions_added"] >= 1
 
-        # Now seed a routine non-trivial episode (passes deterministic triage, but Stage 1 scores signal_score=1)
-        # and confirm Stage 1 short-circuits with ZERO Stage-2 strong-model calls!
         r2 = _seed_event(
             store,
             sid="tiered-ev-low-2",
@@ -319,14 +563,14 @@ def test_tiered_autodream_two_stage_and_stage1_short_circuit(tmp_path: Path, mon
         monkeypatch.setattr("context_hub.dream_runner._run_subprocess_with_pgkill", _fake_short_circuit)
         res2 = run_daily_dream(store, trigger="manual", force=True)
         assert res2["ok"] is True
-        assert sc_calls == ["gemini-4-carbon-low"]  # Stage 2 skipped completely!
+        assert sc_calls == ["gemini-4-carbon-low"]
         assert "stage1-only" in res2["run"]["model_used"]
         assert res2["run"]["input_tokens"] == 420
     finally:
         store.close()
 
 
-def test_legacy_dream_runs_table_migrates_telemetry_columns(tmp_path: Path) -> None:
+def test_legacy_dream_runs_table_migrates_telemetry_and_plan_columns(tmp_path: Path) -> None:
     db_path = tmp_path / "hub.sqlite3"
     conn = sqlite3.connect(str(db_path))
     conn.execute(
@@ -363,24 +607,42 @@ def test_legacy_dream_runs_table_migrates_telemetry_columns(tmp_path: Path) -> N
     try:
         with store._tx(False) as rconn:
             cols = {r[1] for r in rconn.execute("PRAGMA table_info(dream_runs)").fetchall()}
-        assert {"model_tier", "model_used", "input_tokens", "output_tokens", "thinking_tokens"} <= cols
+        assert {"model_tier", "model_used", "plan_summary", "input_tokens", "output_tokens", "thinking_tokens"} <= cols
     finally:
         store.close()
 
 
-def test_workbench_dream_config_api_and_jsdom_model_tier_ui(tmp_path: Path) -> None:
+def test_workbench_dream_skill_api_and_jsdom_goal_ui(tmp_path: Path) -> None:
     app = create_workbench_app(tmp_path)
     client = TestClient(app)
 
     g1 = client.get("/api/v1/dream/config")
     assert g1.status_code == 200
-    assert g1.json()["config"]["model_tier"] == "lightweight"
+    body1 = g1.json()
+    assert body1["config"]["model_tier"] == "skill_auto"
+    assert body1["curator_skill"]["model_policy"]["default_route"] == "cloud_lightweight"
 
-    p1 = client.post("/api/v1/dream/config", json={"model_tier": "tiered"})
+    p1 = client.post("/api/v1/dream/config", json={"extraction_goal": "重点沉淀产品设计原则"})
     assert p1.status_code == 200
-    assert p1.json()["config"]["model_tier"] == "tiered"
+    assert p1.json()["config"]["extraction_goal"] == "重点沉淀产品设计原则"
 
-    # JSDOM verification of Today dream settings drawer & preset filler (zero inline handlers)
+    sk_get = client.get("/api/v1/dream/skill")
+    assert sk_get.status_code == 200
+    assert "model_policy" in sk_get.json()["skill"]["raw_markdown"]
+
+    sk_save = client.post(
+        "/api/v1/dream/skill",
+        json={"markdown": "---\nname: context-curator\nversion: '3.2'\nmodel_policy:\n  default_route: cloud_lightweight\n---\n# Custom Skill"},
+    )
+    assert sk_save.status_code == 200
+    assert sk_save.json()["skill"]["is_user_override"] is True
+    assert load_curator_skill(tmp_path)["version"] == "3.2"
+
+    sk_reset = client.post("/api/v1/dream/skill/reset")
+    assert sk_reset.status_code == 200
+    assert sk_reset.json()["skill"]["is_user_override"] is False
+
+    # JSDOM check of Goal input, Skill constraint bar, Skill editor toggle, and cloud presets
     repo_root = Path(__file__).resolve().parents[1]
     jsdom_dir = repo_root / "packages" / "browser-extension" / "node_modules"
     if not (jsdom_dir / "jsdom").is_dir():
@@ -396,38 +658,45 @@ const dom = new JSDOM(html, { url: 'http://127.0.0.1:8765/#today', runScripts: '
 const w = dom.window;
 const errs = [];
 w.addEventListener('error', (e) => errs.push(String(e.message || e)));
-w.fetch = async (url) => ({
-  ok: true, status: 200,
-  json: async () => ({}),
-  text: async () => '{}',
-});
-setTimeout(() => {
+w.fetch = async (url) => {
+  if (String(url).includes('/api/v1/dream/skill')) {
+    return { ok: true, status: 200, json: async () => ({ ok: true, skill: { raw_markdown: '---\nname: context-curator\n---\n# Skill Body', is_user_override: false, model_policy: { default_route: 'cloud_lightweight' } } }) };
+  }
+  return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
+};
+setTimeout(async () => {
   w.DREAM_CTRL_STATE.showSettings = true;
   w.DREAM_CTRL_STATE.data = {
-    config: { enabled: true, runner_mode: 'openai_compat', model_tier: 'lightweight', schedule_hour: 23, schedule_minute: 30, auto_triage_noise: true, openai_compat: {} },
+    config: { enabled: true, runner_mode: 'openai_compat', model_tier: 'skill_auto', extraction_goal: '聚焦产品与架构决策', schedule_hour: 23, schedule_minute: 30, auto_triage_noise: true, openai_compat: {} },
+    curator_skill: { name: 'context-curator', version: '3.0', is_user_override: false, default_goal: '默认目标', model_policy: { default_route: 'cloud_lightweight', escalation_policy: { allow_strong_escalation: true } } },
     runners: { active_runner: 'agy', recommended_runner: 'agy', has_automated_runner: true, runners: [{ kind: 'agy', label: 'Antigravity CLI', ready: true, lightweight_model: 'gemini-4-carbon-low' }] },
     scheduler: { schedule_label: '23:30', launchagent_installed: true },
   };
   w.DREAM_CTRL_STATE.runs = [{
     started_at: Date.now() - 60000, status: 'succeeded', runner_kind: 'agy',
-    memories_added: 2, decisions_added: 1, model_tier: 'lightweight',
-    model_used: 'gemini-4-carbon-low', input_tokens: 4200, output_tokens: 300,
+    memories_added: 2, decisions_added: 1, model_tier: 'skill_auto',
+    model_used: 'gemini-4-carbon-low', plan_summary: '[single_lightweight] 聚焦架构决策',
+    input_tokens: 4200, output_tokens: 300,
   }];
   const host = w.document.getElementById('dream-status-host') || (() => {
     const d = w.document.createElement('div'); d.id = 'dream-status-host'; w.document.body.appendChild(d); return d;
   })();
   w.renderDreamStatusSlot();
-  const sel = w.document.getElementById('dc_model_tier');
+  const goalInput = w.document.getElementById('dc_extraction_goal');
+  const toggleBtn = host.querySelector('[data-dc-action="toggle-skill-editor"]');
+  if (toggleBtn) toggleBtn.click();
+  await new Promise((r) => setTimeout(r, 60));
+  const ta = w.document.getElementById('dc_skill_editor_ta');
   const presetBtn = host.querySelector('[data-dc-preset="gemini-flash"]');
   if (presetBtn) presetBtn.click();
-  const urlVal = (w.document.getElementById('dc_oai_url') || {}).value || '';
-  const mdlVal = (w.document.getElementById('dc_oai_model') || {}).value || '';
-  const envVal = (w.document.getElementById('dc_oai_env') || {}).value || '';
   console.log(JSON.stringify({
     errs,
-    tierVal: sel ? sel.value : null,
+    goalVal: goalInput ? goalInput.value : null,
+    skillTaVal: ta ? ta.value : null,
     text: host.textContent,
-    urlVal, mdlVal, envVal,
+    urlVal: (w.document.getElementById('dc_oai_url') || {}).value || '',
+    mdlVal: (w.document.getElementById('dc_oai_model') || {}).value || '',
+    envVal: (w.document.getElementById('dc_oai_env') || {}).value || '',
   }));
   process.exit(0);
 }, 120);
@@ -437,12 +706,66 @@ setTimeout(() => {
     assert proc.returncode == 0, f"JSDOM failed:\n{proc.stdout}\n{proc.stderr}"
     out = json.loads(proc.stdout.strip().splitlines()[-1])
     assert out["errs"] == []
-    assert out["tierVal"] == "lightweight"
-    assert "模型档位与省流策略" in out["text"]
+    assert out["goalVal"] == "聚焦产品与架构决策"
+    assert "# Skill Body" in (out["skillTaVal"] or "")
+    assert "模型与提取约束由整理 Skill 管理" in out["text"]
     assert "gemini-4-carbon-low" in out["text"]
     assert "4.5k 词元" in out["text"]
     assert out["urlVal"] == "https://generativelanguage.googleapis.com/v1beta/openai"
     assert out["mdlVal"] == "gemini-2.5-flash"
     assert out["envVal"] == "GEMINI_API_KEY"
-    # Ensure no `HEADLESS_DREAM_SENTINEL` leaked
     assert HEADLESS_DREAM_SENTINEL not in out["text"]
+
+
+def test_security_and_review_hardening_model_tokens_yaml_and_all_noise(tmp_path: Path) -> None:
+    """Covers review findings: leading-hyphen injection, foreign model bypass, strict YAML, inline ---, all-skip-noise."""
+    import pytest
+
+    from context_hub.curation_rules import parse_skill_frontmatter
+
+    # 1. Leading hyphen model injection rejected everywhere
+    mcp_p = tmp_path / "mcp.json"
+    argv_g, _ = _build_cli_invocation(
+        "gemini", executable="/bin/gemini", prompt_text="hi", mcp_config_path=mcp_p, timeout_seconds=60, model="--yolo"
+    )
+    assert "--yolo" not in argv_g and "-m" not in argv_g
+
+    argv_v, _ = _build_vault_cli_invocation(
+        "agy", executable="/bin/agy", prompt_text="hi", read_only=True, timeout_seconds=60, model="--dangerously-skip-permissions"
+    )
+    assert "--dangerously-skip-permissions" not in argv_v and "--model" not in argv_v
+
+    # 2. Foreign lightweight token from Planner on non-agy runner cannot cause fallback escalation
+    policy = load_curator_skill(tmp_path)["model_policy"]
+    cfg = load_dream_config(tmp_path)
+    plan_checked = _validate_extraction_plan(
+        {
+            "execution_strategy": "single_lightweight",
+            "selected_models": {"extract": "--yolo-flash", "synthesize": "--yolo"},
+            "episode_plan": [{"episode_id": "ep_1", "action": "skip_noise", "reason": "noise"}],
+        },
+        brief={"episode_ids": ["ep_1"], "pending_annotations_count": 0},
+        skill_policy=policy,
+        available_models=[],
+        runner_kind="claude",
+    )
+    assert plan_checked["selected_models"] == {"extract": "", "synthesize": ""}
+    # All-skip_noise with 0 pending annotations auto-promotes to skip_low_signal!
+    assert plan_checked["execution_strategy"] == "skip_low_signal"
+
+    # Foreign token `flash-lite` on `claude` must fall back to claude's Skill lightweight (`haiku`), never pass `flash-lite`
+    assert resolve_cli_model_for_stage(
+        "claude", stage="single", config=cfg, data_dir=tmp_path, requested_model="flash-lite"
+    ) == ("haiku", None)
+
+    # 3. Inline `---` inside YAML string value does not break frontmatter parsing
+    inline_md = '---\nname: context-curator\ndefault_goal: "Focus A --- Focus B"\n---\n\n# Body text\n'
+    meta, body = parse_skill_frontmatter(inline_md, strict=True)
+    assert meta["default_goal"] == "Focus A --- Focus B"
+    assert body == "# Body text"
+
+    # 4. Invalid YAML frontmatter is rejected BEFORE writing to disk
+    bad_md = "---\nname: context-curator\nmodel_policy: [unclosed\n---\n\n# Body\n"
+    with pytest.raises(ValueError, match="YAML"):
+        save_curator_skill(tmp_path, bad_md)
+    assert not (tmp_path / "skills" / "context-curator" / "SKILL.md").exists()

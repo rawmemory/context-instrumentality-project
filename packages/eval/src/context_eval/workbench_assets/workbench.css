@@ -2747,6 +2747,22 @@
   .dc-field label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
   .dc-field-hint { font-size: 11.5px; line-height: 1.45; color: var(--muted); }
   .dc-oai-presets { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .dc-skill-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 9px 12px; border-radius: 10px;
+    background: var(--card-2); border: 1px solid var(--line);
+  }
+  .dc-skill-bar-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .dc-skill-bar-title { font-size: 12.5px; font-weight: 600; color: var(--fg); }
+  .dc-skill-editor { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  .dc-skill-ta {
+    width: 100%; min-height: 220px; padding: 10px 12px; border-radius: 10px; resize: vertical;
+    border: 1px solid var(--line); background: var(--card-2); color: var(--fg);
+    font-family: var(--code); font-size: 12px; line-height: 1.5;
+  }
+  .dc-skill-editor-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
   .dc-field input, .dc-field select {
     height: 32px; padding: 0 9px; border-radius: 8px;
     border: 1px solid var(--line); background: var(--card-2); color: var(--fg); font-size: 12.5px;

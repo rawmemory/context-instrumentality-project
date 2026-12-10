@@ -358,8 +358,8 @@ def build_mcp_server(
 
     @mcp.resource("context://curation-rules")
     def resource_curation_rules() -> str:
-        """Authoritative v2.2 rules and AutoDream invariants for Agent-as-Curator."""
-        return load_curation_rules()["rules_markdown"]
+        """Authoritative v3.0 Skill rules, model policy, and AutoDream invariants for Agent-as-Curator."""
+        return load_curation_rules(store.data_dir)["rules_markdown"]
 
     @mcp.resource("context://projects")
     def resource_projects() -> str:
@@ -509,7 +509,7 @@ def build_mcp_server(
                 "project_profiles": store.list_project_profiles(),
             }
         if act == "rules":
-            return load_curation_rules()
+            return load_curation_rules(store.data_dir)
         if act == "queue":
             return store.get_curation_queue(
                 limit=limit,
@@ -1037,8 +1037,8 @@ def build_mcp_server(
     # ---------------- Agent-as-Curator Tools ----------------
     @mcp.tool(annotations=read_only)
     def get_curation_rules() -> dict[str, str]:
-        """Fetch the authoritative v2.2 Context Curator & AutoDream consolidation rules."""
-        return load_curation_rules()
+        """Fetch the authoritative v3.0 Context Curator Skill & AutoDream consolidation rules."""
+        return load_curation_rules(store.data_dir)
 
     @mcp.tool(annotations=read_only)
     def get_curation_queue(

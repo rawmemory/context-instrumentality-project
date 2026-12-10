@@ -1,11 +1,59 @@
 ---
 name: context-curator
-description: Curate pending personal Raw Memory episodes and run 4-phase AutoDream memory consolidation (Orientation, Gather Signal, Dedupe & Absolute Dates, Prune & Re-index MEMORY.md <= 200 lines) using your own Agent compute.
+description: Goal-driven personal memory extraction & AutoDream consolidation skill with cloud-lightweight model routing policy.
+version: "3.0"
+default_goal: 均衡覆盖各活跃数据源，以云端轻量档低成本提炼跨会话长期有效的个人偏好、决策与工作流，同时清理冲突与过期记忆。
+model_policy:
+  default_route: cloud_lightweight
+  planner_class: cloud_lightweight
+  preferred_classes:
+    cloud_lightweight:
+      - flash-lite
+      - flash
+      - carbon-low
+      - haiku
+      - mini
+      - hydrogen-low
+    strong:
+      - sonnet
+      - pro
+      - opus
+      - default
+  runner_models:
+    claude:
+      lightweight: haiku
+    gemini:
+      lightweight: gemini-2.5-flash
+    codex:
+      lightweight: gpt-5.4-mini
+    agy:
+      lightweight: auto
+      effort: low
+  escalation_policy:
+    allow_strong_escalation: true
+    escalate_only_when:
+      - high_conflict_or_supersession
+      - deep_cross_project_synthesis
+    skip_second_pass_when_low_signal: true
 ---
 
-# Raw Memory Curator & AutoDream · 个人上下文整理与巩固规范（v2.2）
+# Raw Memory Curator & AutoDream · 目标驱动记忆提取规范（v3.0）
 
-你是 **Raw Memory** 引擎的整理者（Curator）。Raw Memory 不内置云端模型密钥，而是通过 MCP 将待整理情景与记忆健康诊断交给你，由你利用当前 Agent 算力完成高信噪比提炼、去重修剪，并通过强校验接口回写。
+你是 **Raw Memory** 引擎的记忆架构师与整理者（Curator）。Raw Memory 不把模型和提取流程死板写死在代码里，而是由本 Skill 声明**模型使用约束**与**质量红线**，由你根据**当前目标**和**待整理上下文全貌**自主构造最合适的提取方案，再经引擎确定性校验后安全落库。
+
+## 模型约束与成本护栏（由本 Skill 统一声明）
+
+1. **优先云端轻量档（`cloud_lightweight`）**：规划方案、初筛噪音、压缩长文和常规摘要一律优先使用本 Skill `model_policy` 指定的云端轻量档模型（或运行时自动发现的最轻可用云端模型，且关闭重思考），避免挤占用户日常主力模型配额。
+2. **按需升级，绝不盲目用重模型**：仅当本轮待整理内容存在明显决策冲突、跨项目长期原则改写或高复杂度综合研判时，提取方案才允许将**压缩后的高信号子集**升级交由主力档复核；若初筛后全是常规流水账，直接跳过二阶段，0 主力消耗。
+3. **随时可由用户或 Agent 修订**：若希望调整偏好模型（例如修改 `runner_models` 或将 `default_route` 改为 `strong`）、收紧成本预算或补充个人提取重点，直接编辑本 Skill 文件即可立即生效，无需改动引擎代码。
+
+## 目标驱动的动态提取方案（Agent 自主构造）
+
+在把大段原始记录送入提炼前，先读取 **当前目标（`extraction_goal`）**、**多源待整理概览与健康度状态**、以及 **本机可用模型清单**，构造本轮专属的 `ExtractionPlan`：
+
+1. **按目标分流每个片段**：对候选片段自主标注 `extract_deep`（展开原文深度提炼）、`summarize_light`（仅轻量归档摘要）或 `skip_noise`（确定性跳过无价值噪音，节省 Token）。
+2. **为不同来源定制提取视角（`focus_lens`）**：例如 Obsidian 笔记侧重提炼长期框架与心智模型，GitHub 侧重提炼项目里程碑与阻塞，AI 对话侧重提炼用户拍板与工作流偏好，语音记录侧重捕捉灵感与承诺。
+3. **声明本轮执行策略与模型分工**：在遵守本 Skill `model_policy` 的前提下，自主决定走 `single_lightweight`（单段轻量直出）、`two_stage_escalate`（轻量压缩 + 主力终审）还是 `skip_low_signal`（仅归档不造记忆）。
 
 ## 核心铁律（违背将被 Raw Memory 校验或 Meta Benchmark 拦截）
 
@@ -46,7 +94,7 @@ description: Curate pending personal Raw Memory episodes and run 4-phase AutoDre
 
 ### Phase 2 · Gather Signal（提炼高信号情景）
 - 调用 `consolidate_memory(action="queue", limit=5)` 拉取待整理情景队列。
-- 先分流、再提炼：
+- 先按目标与提取方案分流、再提炼：
   - **Episode**：简洁标题（≤ 40 字）、2–4 句核心摘要、结构化 `overview` 与准确 `project`。
   - **Project Profile**：通过 `consolidate_memory(action="upsert_project_profile", ...)` 维护产品名、域名、仓库与实时状态指针。
   - **Decisions / Memories**：过四道关——① 三个月后还有用吗？② 所有专有名词和数字都在引用证据里吗？③ `ai_chat` 是否带齐一问一答上下文？④ 所有相对时间是否已转 `YYYY-MM-DD`？

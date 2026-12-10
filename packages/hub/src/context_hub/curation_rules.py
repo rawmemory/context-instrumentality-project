@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .atomic_io import atomic_write_text
 
 _FALLBACK_RULES = """# Raw Memory · 个人上下文整理与 AutoDream 巩固规范（v2.2）
 
@@ -43,13 +49,25 @@ def find_cli_skill_path() -> Path | None:
     return None
 
 
-def find_skill_path() -> Path | None:
+def find_curator_skill_path(data_dir: Path | None = None) -> Path | None:
+    """Resolve `context-curator/SKILL.md` with priority: user data_dir override -> repo -> bundled wheel."""
+    if data_dir is not None:
+        user_override = Path(data_dir).expanduser() / "skills" / "context-curator" / "SKILL.md"
+        if user_override.is_file():
+            return user_override
     here = Path(__file__).resolve()
+    bundled = here.parent / "bundled_skills" / "context-curator" / "SKILL.md"
     for parent in here.parents:
         candidate = parent / "skills" / "context-curator" / "SKILL.md"
         if candidate.is_file():
             return candidate
+    if bundled.is_file():
+        return bundled
     return None
+
+
+def find_skill_path(data_dir: Path | None = None) -> Path | None:
+    return find_curator_skill_path(data_dir)
 
 
 def find_recall_skill_path() -> Path | None:
@@ -87,13 +105,221 @@ def find_knowledge_skill_path(data_dir: Path | None = None) -> Path | None:
     return None
 
 
-def _strip_frontmatter(md_text: str) -> str:
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+
+
+def parse_skill_frontmatter(md_text: str, *, strict: bool = False) -> tuple[dict[str, Any], str]:
+    """Safely split YAML frontmatter and Markdown body from a SKILL.md document."""
     txt = (md_text or "").strip()
+    if not txt:
+        return {}, ""
     if txt.startswith("---"):
-        parts = txt.split("---", 2)
-        if len(parts) == 3:
-            return parts[2].strip()
-    return txt
+        first_line = txt.splitlines()[0].strip()
+        if first_line == "---":
+            m = _FRONTMATTER_RE.match(txt)
+            if not m:
+                if strict:
+                    raise ValueError("Skill YAML frontmatter 缺少闭合的 `---` 分隔行")
+                return {}, txt
+            fm_raw = m.group(1)
+            body = txt[m.end() :].strip()
+            try:
+                loaded = yaml.safe_load(fm_raw)
+            except yaml.YAMLError as exc:
+                if strict:
+                    raise ValueError(f"Skill YAML frontmatter 语法错误：{exc}") from None
+                return {}, body
+            if loaded is None:
+                return {}, body
+            if not isinstance(loaded, dict):
+                if strict:
+                    raise ValueError("Skill YAML frontmatter 必须是键值对映射（mapping）")
+                return {}, body
+            return loaded, body
+    return {}, txt
+
+
+def _strip_frontmatter(md_text: str) -> str:
+    _, body = parse_skill_frontmatter(md_text)
+    return body
+
+
+_DEFAULT_CURATOR_GOAL = "均衡覆盖各活跃数据源，以云端轻量档低成本提炼跨会话长期有效的个人偏好、决策与工作流，同时清理冲突与过期记忆。"
+
+_DEFAULT_SKILL_MODEL_POLICY: dict[str, Any] = {
+    "default_route": "cloud_lightweight",
+    "planner_class": "cloud_lightweight",
+    "preferred_classes": {
+        "cloud_lightweight": ["flash-lite", "flash", "carbon-low", "haiku", "mini", "hydrogen-low"],
+        "strong": ["sonnet", "pro", "opus", "default"],
+    },
+    "runner_models": {
+        "claude": {"lightweight": "haiku", "strong": "", "effort": ""},
+        "gemini": {"lightweight": "gemini-2.5-flash", "strong": "", "effort": ""},
+        "codex": {"lightweight": "gpt-5.4-mini", "strong": "", "effort": ""},
+        "agy": {"lightweight": "auto", "strong": "", "effort": "low"},
+    },
+    "escalation_policy": {
+        "allow_strong_escalation": True,
+        "escalate_only_when": ["high_conflict_or_supersession", "deep_cross_project_synthesis"],
+        "skip_second_pass_when_low_signal": True,
+    },
+}
+
+
+def _safe_model_token(val: Any) -> str:
+    raw = str(val or "").strip()
+    if not raw or raw.startswith("-"):
+        return ""
+    tok = re.sub(r"[^A-Za-z0-9_.:/-]", "", raw)[:120]
+    if not tok or not tok[0].isalnum():
+        return ""
+    return tok
+
+
+def _sanitize_skill_model_policy(raw_policy: Any) -> dict[str, Any]:
+    """Sanitize `model_policy` parsed from `context-curator/SKILL.md` frontmatter."""
+    out: dict[str, Any] = {
+        "default_route": _DEFAULT_SKILL_MODEL_POLICY["default_route"],
+        "planner_class": _DEFAULT_SKILL_MODEL_POLICY["planner_class"],
+        "preferred_classes": {
+            k: list(v) for k, v in _DEFAULT_SKILL_MODEL_POLICY["preferred_classes"].items()
+        },
+        "runner_models": {
+            k: dict(v) for k, v in _DEFAULT_SKILL_MODEL_POLICY["runner_models"].items()
+        },
+        "escalation_policy": {
+            "allow_strong_escalation": True,
+            "escalate_only_when": list(_DEFAULT_SKILL_MODEL_POLICY["escalation_policy"]["escalate_only_when"]),
+            "skip_second_pass_when_low_signal": True,
+        },
+    }
+    if not isinstance(raw_policy, dict):
+        return out
+
+    dr = str(raw_policy.get("default_route") or "").strip().lower()
+    if dr in {"cloud_lightweight", "strong", "auto"}:
+        out["default_route"] = dr
+    pc = str(raw_policy.get("planner_class") or "").strip().lower()
+    if pc in {"cloud_lightweight", "strong"}:
+        out["planner_class"] = pc
+
+    pref_raw = raw_policy.get("preferred_classes")
+    if isinstance(pref_raw, dict):
+        for cls_name in ("cloud_lightweight", "strong"):
+            items = pref_raw.get(cls_name)
+            if isinstance(items, list):
+                cleaned_items = [
+                    re.sub(r"[^a-z0-9_.-]", "", str(x or "").strip().lower())[:48]
+                    for x in items
+                ]
+                cleaned_items = [x for x in cleaned_items if x]
+                if cleaned_items:
+                    out["preferred_classes"][cls_name] = cleaned_items[:12]
+
+    rm_raw = raw_policy.get("runner_models")
+    if isinstance(rm_raw, dict):
+        for runner_k, spec in rm_raw.items():
+            rk = re.sub(r"[^a-z0-9_-]", "", str(runner_k or "").strip().lower())[:32]
+            if not rk:
+                continue
+            base_spec = dict(out["runner_models"].get(rk) or {"lightweight": "", "strong": "", "effort": ""})
+            if isinstance(spec, str):
+                base_spec["lightweight"] = _safe_model_token(spec)
+            elif isinstance(spec, dict):
+                if "lightweight" in spec:
+                    base_spec["lightweight"] = _safe_model_token(spec.get("lightweight"))
+                if "strong" in spec:
+                    base_spec["strong"] = _safe_model_token(spec.get("strong"))
+                if "effort" in spec:
+                    eff = str(spec.get("effort") or "").strip().lower()
+                    base_spec["effort"] = eff if eff in {"none", "low", "medium", "high"} else ""
+            out["runner_models"][rk] = base_spec
+
+    esc_raw = raw_policy.get("escalation_policy")
+    if isinstance(esc_raw, dict):
+        if "allow_strong_escalation" in esc_raw:
+            out["escalation_policy"]["allow_strong_escalation"] = bool(esc_raw["allow_strong_escalation"])
+        if "skip_second_pass_when_low_signal" in esc_raw:
+            out["escalation_policy"]["skip_second_pass_when_low_signal"] = bool(
+                esc_raw["skip_second_pass_when_low_signal"]
+            )
+        if isinstance(esc_raw.get("escalate_only_when"), list):
+            conds = [str(x or "").strip()[:80] for x in esc_raw["escalate_only_when"] if str(x or "").strip()]
+            if conds:
+                out["escalation_policy"]["escalate_only_when"] = conds[:8]
+    return out
+
+
+def _resolve_default_curator_skill_source() -> Path | None:
+    here = Path(__file__).resolve()
+    bundled = here.parent / "bundled_skills" / "context-curator" / "SKILL.md"
+    for parent in here.parents:
+        cand = parent / "skills" / "context-curator" / "SKILL.md"
+        if cand.is_file():
+            return cand
+    return bundled if bundled.is_file() else None
+
+
+def load_curator_skill(data_dir: Path | None = None, *, materialize_user_copy: bool = False) -> dict[str, Any]:
+    """Load the authoritative `context-curator` SKILL.md including its YAML `model_policy` & `default_goal`."""
+    default_src = _resolve_default_curator_skill_source()
+    user_override: Path | None = None
+    if data_dir is not None:
+        user_override = Path(data_dir).expanduser() / "skills" / "context-curator" / "SKILL.md"
+        if materialize_user_copy and not user_override.is_file() and default_src is not None:
+            user_override.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            atomic_write_text(user_override, default_src.read_text(encoding="utf-8"), mode=0o600)
+
+    active_path = user_override if (user_override is not None and user_override.is_file()) else default_src
+    if active_path is not None and active_path.is_file():
+        raw_md = active_path.read_text(encoding="utf-8")
+        meta, body_md = parse_skill_frontmatter(raw_md)
+        return {
+            "name": str(meta.get("name") or "context-curator"),
+            "version": str(meta.get("version") or "3.0"),
+            "description": str(meta.get("description") or ""),
+            "source_path": str(active_path),
+            "is_user_override": bool(user_override is not None and active_path == user_override),
+            "default_goal": str(meta.get("default_goal") or _DEFAULT_CURATOR_GOAL).strip(),
+            "model_policy": _sanitize_skill_model_policy(meta.get("model_policy")),
+            "raw_markdown": raw_md,
+            "body_markdown": body_md,
+        }
+    return {
+        "name": "context-curator",
+        "version": "3.0",
+        "description": "Goal-driven personal memory extraction skill.",
+        "source_path": "builtin",
+        "is_user_override": False,
+        "default_goal": _DEFAULT_CURATOR_GOAL,
+        "model_policy": _sanitize_skill_model_policy(None),
+        "raw_markdown": _FALLBACK_RULES,
+        "body_markdown": _FALLBACK_RULES,
+    }
+
+
+def save_curator_skill(data_dir: Path, raw_markdown: str) -> dict[str, Any]:
+    """Validate and persist a user-edited `context-curator/SKILL.md` override atomically."""
+    txt = str(raw_markdown or "").strip()
+    if not txt:
+        raise ValueError("Skill markdown cannot be empty")
+    if len(txt) > 64_000:
+        raise ValueError("Skill markdown exceeds 64 KB safety limit")
+    # Validate YAML frontmatter strictly before writing so typos never silently revert policy
+    parse_skill_frontmatter(txt, strict=True)
+    user_override = Path(data_dir).expanduser() / "skills" / "context-curator" / "SKILL.md"
+    user_override.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    atomic_write_text(user_override, txt + "\n", mode=0o600)
+    return load_curator_skill(data_dir)
+
+
+def reset_curator_skill(data_dir: Path) -> dict[str, Any]:
+    """Remove the user override for `context-curator/SKILL.md` so it reverts to the bundled Skill."""
+    user_override = Path(data_dir).expanduser() / "skills" / "context-curator" / "SKILL.md"
+    if user_override.is_file():
+        user_override.unlink()
+    return load_curator_skill(data_dir)
 
 
 def load_knowledge_skill(data_dir: Path | None = None, *, materialize_user_copy: bool = False) -> dict[str, str]:
@@ -136,18 +362,12 @@ def load_knowledge_skill(data_dir: Path | None = None, *, materialize_user_copy:
     }
 
 
-def load_curation_rules() -> dict[str, str]:
-    path = find_skill_path()
-    if path is not None:
-        return {
-            "version": "v2.2",
-            "source_path": str(path),
-            "rules_markdown": path.read_text(encoding="utf-8"),
-        }
+def load_curation_rules(data_dir: Path | None = None) -> dict[str, str]:
+    skill = load_curator_skill(data_dir)
     return {
-        "version": "v2.2",
-        "source_path": "builtin",
-        "rules_markdown": _FALLBACK_RULES,
+        "version": str(skill.get("version") or "3.0"),
+        "source_path": str(skill.get("source_path") or "builtin"),
+        "rules_markdown": str(skill.get("raw_markdown") or _FALLBACK_RULES),
     }
 
 

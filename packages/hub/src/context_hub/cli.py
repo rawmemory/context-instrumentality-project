@@ -878,6 +878,7 @@ def main(argv: list[str] | None = None) -> int:
     dream_run.add_argument("--dry-run", action="store_true", help="Prepare brief & show selected runner without invoking model")
     dream_run.add_argument("--date", default=None, help="Target local calendar date YYYY-MM-DD")
     dream_run.add_argument("--runner", default=None, help="Override runner: auto|claude|codex|gemini|agy|openai_compat|vertex_ai|manual")
+    dream_run.add_argument("--goal", default=None, help="Optional extraction goal guiding the Agent Planner for this run")
     dream_run.add_argument("--trigger", default="manual", choices=("manual", "scheduled", "mcp_agent"))
 
     dream_bf = dream_sub.add_parser(
@@ -1630,6 +1631,7 @@ def main(argv: list[str] | None = None) -> int:
                     dry_run=bool(args.dry_run),
                     target_date=args.date,
                     runner_override=args.runner,
+                    goal=args.goal,
                 )
                 print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0 if res.get("ok") else 1

@@ -15,6 +15,11 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from context_hub.curation_rules import (
+    load_curator_skill,
+    reset_curator_skill,
+    save_curator_skill,
+)
 from context_hub.dream_runner import (
     compute_next_scheduled_run_ms,
     detect_dream_runners,
@@ -38,6 +43,7 @@ class DreamConfigPatchIn(BaseModel):
     enabled: bool | None = None
     runner_mode: str | None = None
     model_tier: str | None = None
+    extraction_goal: str | None = None
     cli_lightweight_models: dict[str, str] | None = None
     schedule_hour: int | None = Field(default=None, ge=0, le=23)
     schedule_minute: int | None = Field(default=None, ge=0, le=59)
@@ -54,8 +60,13 @@ class DreamConfigPatchIn(BaseModel):
 class DreamRunNowIn(BaseModel):
     date: str | None = None
     runner: str | None = None
+    goal: str | None = None
     force: bool = True
     dry_run: bool = False
+
+
+class DreamSkillSaveIn(BaseModel):
+    markdown: str = Field(..., min_length=10, max_length=64000)
 
 
 class DreamLifecycleExtendIn(BaseModel):
@@ -839,15 +850,42 @@ def build_dream_router(store: HubStore) -> APIRouter:
         latest_ok = store.get_latest_dream_run(status="succeeded")
         sticky = str(latest_ok.get("runner_kind") or "") if latest_ok else None
         runners = detect_dream_runners(store.data_dir, config=cfg, preferred_sticky_runner=sticky)
+        skill = load_curator_skill(store.data_dir)
         return {
             "config": cfg,
             "runners": runners,
+            "curator_skill": {
+                "name": skill["name"],
+                "version": skill["version"],
+                "source_path": skill["source_path"],
+                "is_user_override": skill["is_user_override"],
+                "default_goal": skill["default_goal"],
+                "model_policy": skill["model_policy"],
+            },
             "scheduler": _scheduler_snapshot(store.data_dir, cfg),
             "latest_run": latest,
             "latest_succeeded_run": latest_ok,
             "running_now": bool(state["running"]),
             "last_manual_result": state["last_result"],
         }
+
+    @router.get("/api/v1/dream/skill")
+    def get_dream_skill() -> dict[str, Any]:
+        skill = load_curator_skill(store.data_dir)
+        return {"ok": True, "skill": skill}
+
+    @router.post("/api/v1/dream/skill")
+    def post_dream_skill(body: DreamSkillSaveIn) -> dict[str, Any]:
+        try:
+            skill = save_curator_skill(store.data_dir, body.markdown)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return {"ok": True, "skill": skill}
+
+    @router.post("/api/v1/dream/skill/reset")
+    def post_dream_skill_reset() -> dict[str, Any]:
+        skill = reset_curator_skill(store.data_dir)
+        return {"ok": True, "skill": skill}
 
     @router.post("/api/v1/dream/config")
     def update_dream_config(body: DreamConfigPatchIn) -> dict[str, Any]:
@@ -888,6 +926,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                 dry_run=True,
                 target_date=req.date,
                 runner_override=req.runner,
+                goal=req.goal,
             )
 
         with run_lock:
@@ -911,6 +950,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                     dry_run=False,
                     target_date=req.date,
                     runner_override=req.runner,
+                    goal=req.goal,
                 )
                 state["last_result"] = res
             except Exception as exc:

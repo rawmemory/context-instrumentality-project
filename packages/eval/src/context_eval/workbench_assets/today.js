@@ -580,15 +580,109 @@ async function loadDreamControlStatus(force) {
   }
 }
 
+async function loadDreamCuratorSkill(force) {
+  if (DREAM_CTRL_STATE.skillLoading) return;
+  if (DREAM_CTRL_STATE.skillMarkdown && !force) return;
+  DREAM_CTRL_STATE.skillLoading = true;
+  renderDreamStatusSlot();
+  try {
+    const res = await fetch("/api/v1/dream/skill");
+    if (!res.ok) throw new Error("读取 Skill 失败");
+    const data = await res.json();
+    if (data && data.skill) {
+      DREAM_CTRL_STATE.skillMarkdown = String(data.skill.raw_markdown || "");
+      if (DREAM_CTRL_STATE.data) {
+        DREAM_CTRL_STATE.data.curator_skill = {
+          name: data.skill.name,
+          version: data.skill.version,
+          source_path: data.skill.source_path,
+          is_user_override: data.skill.is_user_override,
+          default_goal: data.skill.default_goal,
+          model_policy: data.skill.model_policy,
+        };
+      }
+    }
+  } catch (err) {
+    showToast("加载整理 Skill 失败：" + String(err.message || err));
+  } finally {
+    DREAM_CTRL_STATE.skillLoading = false;
+    renderDreamStatusSlot();
+  }
+}
+
+function _fmtDreamApiErr(detail, fallback) {
+  if (!detail) return fallback;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    const msgs = detail.map((d) => (d && typeof d === "object" ? d.msg || JSON.stringify(d) : String(d))).filter(Boolean);
+    return msgs.length ? msgs.join("；") : fallback;
+  }
+  return String(detail);
+}
+
+async function saveDreamCuratorSkill() {
+  if (DREAM_CTRL_STATE.skillSaving) return;
+  const ta = document.getElementById("dc_skill_editor_ta");
+  const md = ta ? String(ta.value || "").trim() : "";
+  if (md.length < 10) {
+    showToast("Skill 内容过短（至少 10 个字符）");
+    return;
+  }
+  // Preserve draft in state BEFORE re-render so a failed save never wipes user edits
+  DREAM_CTRL_STATE.skillMarkdown = md;
+  DREAM_CTRL_STATE.skillSaving = true;
+  renderDreamStatusSlot();
+  try {
+    const res = await fetch("/api/v1/dream/skill", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ markdown: md }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(_fmtDreamApiErr(data.detail, "保存 Skill 失败"));
+    DREAM_CTRL_STATE.skillMarkdown = String((data.skill && data.skill.raw_markdown) || md);
+    showToast("已保存整理 Skill，新模型与提取约束立即生效");
+    await loadDreamControlStatus(true);
+  } catch (err) {
+    showToast("保存 Skill 失败：" + String(err.message || err));
+  } finally {
+    DREAM_CTRL_STATE.skillSaving = false;
+    renderDreamStatusSlot();
+  }
+}
+
+async function resetDreamCuratorSkill() {
+  if (DREAM_CTRL_STATE.skillSaving) return;
+  DREAM_CTRL_STATE.skillSaving = true;
+  renderDreamStatusSlot();
+  try {
+    const res = await fetch("/api/v1/dream/skill/reset", { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "恢复默认失败");
+    DREAM_CTRL_STATE.skillMarkdown = String((data.skill && data.skill.raw_markdown) || "");
+    showToast("已恢复默认整理 Skill");
+    await loadDreamControlStatus(true);
+  } catch (err) {
+    showToast("恢复默认失败：" + String(err.message || err));
+  } finally {
+    DREAM_CTRL_STATE.skillSaving = false;
+    renderDreamStatusSlot();
+  }
+}
+
 async function triggerDreamRunNow() {
   if (DREAM_CTRL_STATE.triggering) return;
+  const goalEl = document.getElementById("dc_extraction_goal");
+  const goalVal = goalEl ? String(goalEl.value || "").trim() : "";
   DREAM_CTRL_STATE.triggering = true;
   renderDreamStatusSlot();
   try {
+    const body = { force: true, dry_run: false };
+    if (goalVal) body.goal = goalVal;
     const res = await fetch("/api/v1/dream/run-now", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ force: true, dry_run: false }),
+      body: JSON.stringify(body),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "启动整理失败");
@@ -607,7 +701,7 @@ async function saveDreamSettingsForm() {
   if (DREAM_CTRL_STATE.saving) return;
   const enabledEl = document.getElementById("dc_enabled");
   const modeEl = document.getElementById("dc_runner_mode");
-  const tierEl = document.getElementById("dc_model_tier");
+  const goalEl = document.getElementById("dc_extraction_goal");
   const timeEl = document.getElementById("dc_time");
   const triageEl = document.getElementById("dc_auto_triage");
   const baseUrlEl = document.getElementById("dc_oai_url");
@@ -617,10 +711,13 @@ async function saveDreamSettingsForm() {
   const timeVal = (timeEl && timeEl.value ? timeEl.value : "23:30").split(":");
   const hour = Math.max(0, Math.min(23, Number(timeVal[0] || 23)));
   const minute = Math.max(0, Math.min(59, Number(timeVal[1] || 30)));
+  const curTier = String(((DREAM_CTRL_STATE.data || {}).config || {}).model_tier || "skill_auto");
+  const nextTier = (curTier === "standard" || curTier === "tiered") ? curTier : "skill_auto";
   const payload = {
     enabled: enabledEl ? Boolean(enabledEl.checked) : true,
     runner_mode: modeEl ? modeEl.value : "auto",
-    model_tier: tierEl ? tierEl.value : "lightweight",
+    model_tier: nextTier,
+    extraction_goal: goalEl ? goalEl.value.trim() : "",
     schedule_hour: hour,
     schedule_minute: minute,
     auto_triage_noise: triageEl ? Boolean(triageEl.checked) : true,
@@ -915,25 +1012,28 @@ function renderDreamStatusHtml() {
       : "";
 
   const timeVal = `${String(cfg.schedule_hour ?? 23).padStart(2, "0")}:${String(cfg.schedule_minute ?? 30).padStart(2, "0")}`;
-  const modelTier = String(cfg.model_tier || "lightweight");
+  const modelTier = String(cfg.model_tier || "skill_auto");
   const tierShortMap = {
+    skill_auto: "自主规划",
     lightweight: "轻量档",
     tiered: "双层协同",
     standard: "主力档",
   };
   const tierPillSuffix = tierShortMap[modelTier] ? ` · ${tierShortMap[modelTier]}` : "";
+  const skillMeta = d.curator_skill || {};
+  const skillPolicy = skillMeta.model_policy || runnersInfo.skill_policy || {};
+  const defaultGoalTxt = String(skillMeta.default_goal || "均衡覆盖各活跃数据源，低成本提炼长期偏好、决策与工作流。");
   const activeRunnerObj = runners.find((r) => r && r.kind === runnersInfo.active_runner) || null;
   const activeLightModel = activeRunnerObj && activeRunnerObj.lightweight_model && activeRunnerObj.lightweight_model !== "auto-low"
     ? activeRunnerObj.lightweight_model
     : "";
-  const tierHintMap = {
-    lightweight: activeLightModel
-      ? `优先调用云端轻量模型（当前：${activeLightModel}），响应更快且大幅节省日常主力额度。`
-      : "优先调用云端轻量模型（如 Flash / Haiku / Mini），响应更快且大幅节省日常主力额度。",
-    tiered: "先由云端轻量模型压缩过滤 85% 冗余原文，再交主力模型定稿核心记忆与决策，省流且不降质。",
-    standard: "全程使用所选 AI 工具默认主力模型完成整理。",
-  };
-  const tierHint = tierHintMap[modelTier] || tierHintMap.lightweight;
+  const routeTxt = skillPolicy.default_route === "strong"
+    ? "优先主力档"
+    : (activeLightModel ? `优先云端轻量档（${activeLightModel}）` : "优先云端轻量档");
+  const escAllow = !(skillPolicy.escalation_policy && skillPolicy.escalation_policy.allow_strong_escalation === false);
+  const policySummary = modelTier === "standard"
+    ? "当前已通过配置锁定主力档（未受 Skill 轻量约束）"
+    : `${routeTxt} · ${escAllow ? "仅高冲突时允许按需升级" : "严格锁定轻量档不升级"}`;
   const oai = cfg.openai_compat || {};
   const showOai = cfg.runner_mode === "openai_compat";
 
@@ -967,7 +1067,8 @@ function renderDreamStatusHtml() {
              ? (totalTok >= 1000 ? `${(totalTok / 1000).toFixed(1)}k 词元` : `${totalTok} 词元`)
              : "";
            const modelBadge = [runTierLbl, runModelTxt, tokTxt].filter(Boolean).join(" · ");
-           return `<div class="dc-run-row">
+           const planSum = String(r.plan_summary || "").trim();
+           return `<div class="dc-run-row" title="${esc(planSum || delta)}">
              <span class="mono">${esc(_fmtDreamTs(r.started_at))}</span>
              <span class="dc-run-tag ${r.status === "succeeded" ? "ok" : (r.status === "skipped_empty" ? "" : "warn")}">${esc(stLbl)}</span>
              <span class="dc-run-runner">${esc(runnerLbl)}</span>
@@ -975,6 +1076,19 @@ function renderDreamStatusHtml() {
              <span class="dc-run-desc">${esc(delta)}</span>
            </div>`;
          }).join("")}
+       </div>`
+    : "";
+
+  const skillEditorHtml = DREAM_CTRL_STATE.showSkillEditor
+    ? `<div class="dc-skill-editor">
+         <textarea id="dc_skill_editor_ta" class="dc-skill-ta" rows="12" ${DREAM_CTRL_STATE.skillLoading ? "disabled" : ""}>${esc(DREAM_CTRL_STATE.skillLoading ? "正在读取 Skill…" : (DREAM_CTRL_STATE.skillMarkdown || ""))}</textarea>
+         <div class="dc-skill-editor-foot">
+           <span class="dc-field-hint">修改顶部 <code>model_policy</code> 可调整各工具的模型约束，修改正文可自定义提取原则，保存后立即生效。</span>
+           <div style="display:flex;gap:6px;">
+             ${skillMeta.is_user_override ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="reset-skill" ${DREAM_CTRL_STATE.skillSaving ? "disabled" : ""}>恢复默认</button>` : ""}
+             <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="save-skill" ${DREAM_CTRL_STATE.skillSaving ? "disabled" : ""}>${DREAM_CTRL_STATE.skillSaving ? "保存中…" : "保存 Skill"}</button>
+           </div>
+         </div>
        </div>`
     : "";
 
@@ -1000,13 +1114,19 @@ function renderDreamStatusHtml() {
            </select>
          </div>
          <div class="dc-field dc-field--wide">
-           <label for="dc_model_tier">模型档位与省流策略</label>
-           <select id="dc_model_tier" data-dc-select="model-tier">
-             <option value="lightweight" ${modelTier === "lightweight" ? "selected" : ""}>云端轻量档（推荐 · 省额度、速度快）</option>
-             <option value="tiered" ${modelTier === "tiered" ? "selected" : ""}>双层协同（轻量初筛压缩 + 主力定稿）</option>
-             <option value="standard" ${modelTier === "standard" ? "selected" : ""}>标准主力档（全程使用默认主力模型）</option>
-           </select>
-           <span class="dc-field-hint" id="dc_model_tier_hint">${esc(tierHint)}</span>
+           <label for="dc_extraction_goal">记忆提取目标（Agent 将据此自主构造每轮提取方案）</label>
+           <input id="dc_extraction_goal" type="text" value="${esc(cfg.extraction_goal || "")}" placeholder="${esc(defaultGoalTxt)}" />
+           <span class="dc-field-hint">留空则按整理 Skill 的默认目标运行；也可随时写一句自然语言重点（如“优先沉淀本周产品决策与 Obsidian 积压”）。</span>
+         </div>
+         <div class="dc-field dc-field--wide">
+           <div class="dc-skill-bar">
+             <div class="dc-skill-bar-info">
+               <span class="dc-skill-bar-title">模型与提取约束由整理 Skill 管理${skillMeta.is_user_override ? " · 已自定义" : ""}</span>
+               <span class="dc-field-hint">${esc(policySummary)}</span>
+             </div>
+             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="toggle-skill-editor">${DREAM_CTRL_STATE.showSkillEditor ? "收起 Skill" : "查看 / 编辑 Skill"}</button>
+           </div>
+           ${skillEditorHtml}
          </div>
          <div class="dc-field dc-field--wide dc-oai-row" style="${showOai ? "" : "display:none;"}">
            <label>云端轻量模型一键填充（密钥仅读取环境变量，绝不落盘）</label>
@@ -1109,6 +1229,14 @@ function bindDreamStatusEvents(host) {
       renderDreamStatusSlot();
     } else if (act === "save-settings") {
       saveDreamSettingsForm();
+    } else if (act === "toggle-skill-editor") {
+      DREAM_CTRL_STATE.showSkillEditor = !DREAM_CTRL_STATE.showSkillEditor;
+      if (DREAM_CTRL_STATE.showSkillEditor) loadDreamCuratorSkill(false);
+      renderDreamStatusSlot();
+    } else if (act === "save-skill") {
+      saveDreamCuratorSkill();
+    } else if (act === "reset-skill") {
+      resetDreamCuratorSkill();
     } else if (act === "toggle-lifecycle") {
       DREAM_CTRL_STATE.showLifecycle = !DREAM_CTRL_STATE.showLifecycle;
       if (DREAM_CTRL_STATE.showLifecycle) loadDreamLifecycle(true);
@@ -1132,16 +1260,6 @@ function bindDreamStatusEvents(host) {
       host.querySelectorAll(".dc-oai-row").forEach((n) => {
         n.style.display = show ? "" : "none";
       });
-    } else if (selKind === "model-tier") {
-      const hintEl = document.getElementById("dc_model_tier_hint");
-      if (hintEl) {
-        const map = {
-          lightweight: "优先调用云端轻量模型（如 Flash / Haiku / Mini），响应更快且大幅节省日常主力额度。",
-          tiered: "先由云端轻量模型压缩过滤 85% 冗余原文，再交主力模型定稿核心记忆与决策，省流且不降质。",
-          standard: "全程使用所选 AI 工具默认主力模型完成整理。",
-        };
-        hintEl.textContent = map[e.target.value] || map.lightweight;
-      }
     }
   });
 }

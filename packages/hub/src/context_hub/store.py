@@ -319,6 +319,7 @@ CREATE TABLE IF NOT EXISTS dream_runs (
     error_message TEXT NOT NULL DEFAULT '',
     model_tier TEXT NOT NULL DEFAULT '',
     model_used TEXT NOT NULL DEFAULT '',
+    plan_summary TEXT NOT NULL DEFAULT '',
     input_tokens INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
     thinking_tokens INTEGER NOT NULL DEFAULT 0,
@@ -723,6 +724,8 @@ class HubStore:
                 conn.execute("ALTER TABLE dream_runs ADD COLUMN model_tier TEXT NOT NULL DEFAULT ''")
             if "model_used" not in dr_cols:
                 conn.execute("ALTER TABLE dream_runs ADD COLUMN model_used TEXT NOT NULL DEFAULT ''")
+            if "plan_summary" not in dr_cols:
+                conn.execute("ALTER TABLE dream_runs ADD COLUMN plan_summary TEXT NOT NULL DEFAULT ''")
             if "input_tokens" not in dr_cols:
                 conn.execute("ALTER TABLE dream_runs ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0")
             if "output_tokens" not in dr_cols:
@@ -8091,6 +8094,7 @@ class HubStore:
         error_message: str = "",
         model_tier: str = "",
         model_used: str = "",
+        plan_summary: str = "",
         input_tokens: int = 0,
         output_tokens: int = 0,
         thinking_tokens: int = 0,
@@ -8115,6 +8119,7 @@ class HubStore:
                        error_message = ?,
                        model_tier = ?,
                        model_used = ?,
+                       plan_summary = ?,
                        input_tokens = ?,
                        output_tokens = ?,
                        thinking_tokens = ?,
@@ -8137,6 +8142,7 @@ class HubStore:
                     str(error_message or "")[:1000],
                     str(model_tier or "")[:40],
                     str(model_used or "")[:160],
+                    str(plan_summary or "")[:400],
                     max(0, int(input_tokens or 0)),
                     max(0, int(output_tokens or 0)),
                     max(0, int(thinking_tokens or 0)),

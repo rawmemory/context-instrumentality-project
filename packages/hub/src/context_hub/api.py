@@ -13,7 +13,13 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .curation_rules import build_curator_prompt, load_curation_rules
+from .curation_rules import (
+    build_curator_prompt,
+    load_curation_rules,
+    load_curator_skill,
+    reset_curator_skill,
+    save_curator_skill,
+)
 from .dream_runner import (
     compute_next_scheduled_run_ms,
     detect_dream_runners,
@@ -55,6 +61,7 @@ class DreamConfigBody(BaseModel):
     enabled: bool | None = None
     runner_mode: str | None = None
     model_tier: str | None = None
+    extraction_goal: str | None = None
     cli_lightweight_models: dict[str, str] | None = None
     schedule_hour: int | None = Field(default=None, ge=0, le=23)
     schedule_minute: int | None = Field(default=None, ge=0, le=59)
@@ -71,8 +78,13 @@ class DreamConfigBody(BaseModel):
 class DreamRunBody(BaseModel):
     date: str | None = None
     runner: str | None = None
+    goal: str | None = None
     force: bool = True
     dry_run: bool = False
+
+
+class DreamSkillSaveBody(BaseModel):
+    markdown: str = Field(..., min_length=10, max_length=64_000)
 
 
 class DreamLifecycleExtendBody(BaseModel):
@@ -577,7 +589,7 @@ def create_app(
     # ---------------- Agent-as-Curator Endpoints ----------------
     @app.get("/api/v2/curation/rules")
     def curation_rules(_: str = Depends(resolve_role)) -> dict[str, Any]:
-        rules = load_curation_rules()
+        rules = load_curation_rules(store.data_dir)
         return {
             **rules,
             "prompts": {
@@ -700,9 +712,18 @@ def create_app(
     @app.get("/api/v1/dream/config")
     def dream_get_config(_: str = Depends(require_owner)) -> dict[str, Any]:
         cfg = load_dream_config(store.data_dir)
+        skill = load_curator_skill(store.data_dir)
         return {
             "config": cfg,
             "runners": detect_dream_runners(store.data_dir, config=cfg),
+            "curator_skill": {
+                "name": skill["name"],
+                "version": skill["version"],
+                "source_path": skill["source_path"],
+                "is_user_override": skill["is_user_override"],
+                "default_goal": skill["default_goal"],
+                "model_policy": skill["model_policy"],
+            },
             "scheduler": {
                 "enabled": bool(cfg.get("enabled", True)),
                 "schedule_label": f"{int(cfg.get('schedule_hour', 23)):02d}:{int(cfg.get('schedule_minute', 30)):02d}",
@@ -712,6 +733,25 @@ def create_app(
             "latest_run": store.get_latest_dream_run(),
             "latest_succeeded_run": store.get_latest_dream_run(status="succeeded"),
         }
+
+    @app.get("/api/v1/dream/skill")
+    def dream_get_skill(_: str = Depends(require_owner)) -> dict[str, Any]:
+        return {"ok": True, "skill": load_curator_skill(store.data_dir)}
+
+    @app.post("/api/v1/dream/skill")
+    def dream_save_skill(
+        body: DreamSkillSaveBody,
+        _: str = Depends(require_owner),
+    ) -> dict[str, Any]:
+        try:
+            skill = save_curator_skill(store.data_dir, body.markdown)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return {"ok": True, "skill": skill}
+
+    @app.post("/api/v1/dream/skill/reset")
+    def dream_reset_skill(_: str = Depends(require_owner)) -> dict[str, Any]:
+        return {"ok": True, "skill": reset_curator_skill(store.data_dir)}
 
     @app.post("/api/v1/dream/config")
     def dream_update_config(
@@ -751,6 +791,7 @@ def create_app(
             dry_run=req.dry_run,
             target_date=req.date,
             runner_override=req.runner,
+            goal=req.goal,
         )
 
     @app.get("/api/v1/dream/lifecycle")

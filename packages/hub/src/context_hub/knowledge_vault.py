@@ -34,6 +34,7 @@ from typing import Any, Literal
 import yaml
 
 from .atomic_io import atomic_write_json, read_json_dict_safe
+from .curation_rules import _safe_model_token
 from .dream_runner import (
     CLI_RUNNER_ORDER,
     HEADLESS_DREAM_SENTINEL,
@@ -732,7 +733,7 @@ def _build_vault_cli_invocation(
     model: str | None = None,
     effort: str | None = None,
 ) -> tuple[list[str], str | None]:
-    mdl = (model or "").strip()
+    mdl = _safe_model_token(model)
     eff = (effort or "").strip().lower()
     if runner_kind == "agy":
         argv = [
