@@ -958,7 +958,10 @@ function renderDreamStatusHtml() {
                : _sanitizeDreamRunText(r.error_message || r.summary || "");
            const runnerLbl = _humanizeDreamRunnerLabel(r.runner_kind || "");
            const runTierLbl = r.model_tier && tierShortMap[r.model_tier] ? tierShortMap[r.model_tier] : "";
-           const runModelTxt = r.model_used && r.model_used !== "default" ? String(r.model_used) : "";
+           const rawModelUsed = String(r.model_used || "").trim();
+           const runModelTxt = !rawModelUsed || rawModelUsed === "default"
+             ? ""
+             : (rawModelUsed === "default(low)" ? "轻度思考" : rawModelUsed.replace("(stage1-only)", "（仅初筛）"));
            const totalTok = Number(r.input_tokens || 0) + Number(r.output_tokens || 0);
            const tokTxt = totalTok > 0
              ? (totalTok >= 1000 ? `${(totalTok / 1000).toFixed(1)}k 词元` : `${totalTok} 词元`)

@@ -401,7 +401,7 @@ def _discover_agy_lightweight_model(
             [exe, "models"],
             capture_output=True,
             text=True,
-            timeout=4.0,
+            timeout=12.0,
             check=False,
             env={**os.environ, "PATH": _extended_search_path()},
         )
