@@ -79,6 +79,54 @@ let _knSearchTimer = null;
 let _knOrgTickTimer = null;
 let _knOrgPollTimer = null;
 let _knAtlasResizeBound = false;
+let _knAtlasResizeObserver = null;
+let _knAtlasObservedStage = null;
+let _knAtlasResizeTimer = null;
+let _knAtlasLastStageSize = { w: 0, h: 0 };
+
+function _knSourceDisplayLabel(rawLabel, rawSource) {
+  const label = String(rawLabel || "").trim();
+  const src = String(rawSource || "").trim();
+  const candidates = [src, label].filter(Boolean);
+  const channels = (typeof STATE !== "undefined" && STATE.channels && Array.isArray(STATE.channels.channels))
+    ? STATE.channels.channels
+    : [];
+  for (let i = 0; i < candidates.length; i += 1) {
+    const slug = candidates[i];
+    const low = slug.toLowerCase();
+    const matched = channels.find((c) => c && String(c.source || "").toLowerCase() === low);
+    if (matched && typeof channelSidebarName === "function") {
+      const mapped = channelSidebarName(matched);
+      if (mapped) return mapped;
+    }
+    if (typeof channelSidebarName === "function") {
+      const probe = channelSidebarName({ source: low, is_plugin: false });
+      if (probe && probe.toLowerCase() !== low) return probe;
+    }
+  }
+  const fallbackMap = {
+    wechat: "微信",
+    comma: "Comma",
+    ai_chat: "AI 对话",
+    voice: "语音记录",
+    browser: "浏览器",
+    clipboard: "剪贴板",
+    window: "窗口焦点",
+    "notes.obsidian": "Obsidian 笔记",
+    "calendar.local": "日历日程",
+    "dev.github": "GitHub",
+  };
+  const srcLow = src.toLowerCase();
+  if (srcLow && fallbackMap[srcLow]) return fallbackMap[srcLow];
+  const lblLow = label.toLowerCase();
+  if (lblLow && fallbackMap[lblLow]) return fallbackMap[lblLow];
+  return label || src || "新素材";
+}
+
+function _knRenderInlineMd(txt) {
+  const escaped = esc(txt);
+  return typeof _mdInline === "function" ? _mdInline(escaped) : escaped;
+}
 
 const _KN_SVG = {
   close: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
@@ -1665,6 +1713,73 @@ function _knAtlasShortTitle(raw) {
   return s.length > 20 ? `${s.slice(0, 19)}…` : s;
 }
 
+function _knAtlasDisambiguateShortTitles(pages) {
+  const groups = new Map();
+  pages.forEach((p, i) => {
+    const key = String(p._short || "").trim();
+    if (!key) return;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(i);
+  });
+  const catSuffix = { map: "主题", connection: "关联", concept: "概念" };
+  const rawFolderOf = (relPath) => {
+    const parts = String(relPath || "").split("/").filter(Boolean);
+    return parts.length >= 2 ? parts[parts.length - 2] : "";
+  };
+  const prettyFolderOf = (relPath) => {
+    const parent = rawFolderOf(relPath);
+    if (!parent) return "";
+    if (parent === "maps") return "主题";
+    if (parent === "connections") return "关联";
+    if (parent === "concepts") return "概念";
+    return parent;
+  };
+  groups.forEach((idxs, baseShort) => {
+    if (idxs.length <= 1) return;
+    const baseStem = baseShort.replace(/…+$/, "").trim();
+    const catQuals = idxs.map((i) => {
+      const p = pages[i];
+      return catSuffix[p.category] || prettyFolderOf(p.rel_path) || p.category_label || "";
+    });
+    if (catQuals.every(Boolean) && new Set(catQuals).size === idxs.length) {
+      idxs.forEach((i, k) => {
+        pages[i]._short = `${baseStem} · ${catQuals[k]}`;
+      });
+      return;
+    }
+    const folderQuals = idxs.map((i) => rawFolderOf(pages[i].rel_path));
+    if (folderQuals.every(Boolean) && new Set(folderQuals).size === idxs.length) {
+      idxs.forEach((i, k) => {
+        pages[i]._short = `${baseStem} · ${folderQuals[k]}`;
+      });
+      return;
+    }
+    const fullTitles = idxs.map((i) => String(pages[i].title || "").split("（")[0].replace(/\s*\([^)]*\)$/, "").trim());
+    let prefLen = 0;
+    const minLen = Math.min(...fullTitles.map((t) => t.length));
+    while (prefLen < minLen && fullTitles.every((t) => t[prefLen] === fullTitles[0][prefLen])) {
+      prefLen += 1;
+    }
+    const used = new Set();
+    idxs.forEach((i, k) => {
+      const tail = fullTitles[k].slice(prefLen).replace(/^[\s→\-–—:：/·]+/, "").trim();
+      const rawFolder = folderQuals[k];
+      let qual = "";
+      if (tail) {
+        qual = tail.length > 8 ? `${tail.slice(0, 7).trim()}…` : tail;
+      } else if (rawFolder) {
+        qual = rawFolder;
+      } else {
+        qual = String(k + 1);
+      }
+      let cand = `${baseStem} · ${qual}`;
+      if (used.has(cand)) cand = `${baseStem} · ${rawFolder || qual} #${k + 1}`;
+      used.add(cand);
+      pages[i]._short = cand;
+    });
+  });
+}
+
 function _knAtlasPalette() {
   const cs = typeof getComputedStyle === "function" ? getComputedStyle(document.documentElement) : null;
   const getVar = (name, fb) => {
@@ -1795,6 +1910,14 @@ function _knAtlasFitAll(canvas, immediate) {
   const rect = canvas && canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { width: 1080, height: 660 };
   const w = rect.width > 40 ? rect.width : 1080;
   const h = rect.height > 40 ? rect.height : 660;
+  const stageEl = canvas && canvas.closest ? canvas.closest(".kn-atlas-stage") : null;
+  const hudEl = stageEl ? stageEl.querySelector(".kn-atlas-title-hud") : null;
+  const dockEl = stageEl ? stageEl.querySelector(".kn-atlas-dock-wrap") : null;
+  const hudH = hudEl && hudEl.getBoundingClientRect ? hudEl.getBoundingClientRect().height : 0;
+  const dockH = dockEl && dockEl.getBoundingClientRect ? dockEl.getBoundingClientRect().height : 0;
+  const topInset = Math.max(72, Math.ceil(hudH + 34));
+  const bottomInset = Math.max(76, Math.ceil(dockH + 34));
+  const availH = Math.max(200, h - topInset - bottomInset);
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
@@ -1805,12 +1928,12 @@ function _knAtlasFitAll(canvas, immediate) {
     if (n.y < minY) minY = n.y;
     if (n.y > maxY) maxY = n.y;
   });
-  const sx = w / Math.max(360, maxX - minX + 260);
-  const sy = h / Math.max(360, maxY - minY + 230);
-  const s = Math.max(0.58, Math.min(1.18, Math.min(sx, sy)));
+  const sx = w / Math.max(360, maxX - minX + 380);
+  const sy = availH / Math.max(280, maxY - minY + 120);
+  const s = Math.max(0.45, Math.min(1.18, Math.min(sx, sy)));
   _KN_ATLAS.targetScale = s;
   _KN_ATLAS.targetPanX = -((minX + maxX) / 2) * s;
-  _KN_ATLAS.targetPanY = -((minY + maxY) / 2) * s;
+  _KN_ATLAS.targetPanY = -((minY + maxY) / 2) * s + (topInset - bottomInset) / 2;
   if (immediate) {
     _KN_ATLAS.scale = s;
     _KN_ATLAS.panX = _KN_ATLAS.targetPanX;
@@ -1825,7 +1948,14 @@ function _knAtlasFlyTo(idx) {
   if (!n) return;
   const canvas = document.getElementById("knAtlasCanvas");
   const rect = canvas && canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { width: 1080 };
-  const offset = rect.width > 820 ? -155 : 0;
+  const w = rect.width > 40 ? rect.width : 1080;
+  const inspEl = document.querySelector("#knAtlasInspectorSlot .kn-atlas-inspector");
+  const inspW = (inspEl && inspEl.getBoundingClientRect) ? inspEl.getBoundingClientRect().width : 0;
+  let offset = 0;
+  if (w > 540) {
+    const effectiveInspW = inspW > 0 ? inspW + 20 : (w > 960 ? 380 : 336);
+    offset = -Math.round(Math.min(effectiveInspW / 2, w * 0.24));
+  }
   _KN_ATLAS.targetScale = Math.max(1.22, Math.min(1.55, _KN_ATLAS.targetScale < 1.15 ? 1.32 : _KN_ATLAS.targetScale));
   _KN_ATLAS.targetPanX = -n.x * _KN_ATLAS.targetScale + offset;
   _KN_ATLAS.targetPanY = -n.y * _KN_ATLAS.targetScale;
@@ -1852,6 +1982,7 @@ function _knAtlasSyncData(ov) {
     _short: _knAtlasShortTitle(p.title),
     _deg: neighbors[idx].length,
   }));
+  _knAtlasDisambiguateShortTitles(enriched);
   _KN_ATLAS.dataKey = dataKey;
   _KN_ATLAS.pages = enriched;
   _KN_ATLAS.edges = edges;
@@ -2049,7 +2180,9 @@ function _knAtlasDrawFrame() {
 
   // 3. Editorial serif typography with 4-slot strict zero-collision placement
   const placedLabels = [];
-  const collides = (box, selfIdx) => {
+  const outOfBounds = (box) => box.x1 < 10 || box.x2 > W - 10 || box.y1 < 56 || box.y2 > H - 62;
+  const collides = (box, selfIdx, checkBounds) => {
+    if (checkBounds && outOfBounds(box)) return true;
     for (let k = 0; k < placedLabels.length; k += 1) {
       const b = placedLabels[k];
       if (!(box.x2 < b.x1 || box.x1 > b.x2 || box.y2 < b.y1 || box.y1 > b.y2)) return true;
@@ -2100,14 +2233,20 @@ function _knAtlasDrawFrame() {
     ];
     let chosen = null;
     for (let sIdx = 0; sIdx < slots.length; sIdx += 1) {
-      if (!collides(slots[sIdx], c.i)) {
+      if (!collides(slots[sIdx], c.i, true)) {
         chosen = slots[sIdx];
         break;
       }
     }
     if (!chosen) {
       if (!c.isFocus) return;
-      chosen = slots[1];
+      for (let sIdx = 0; sIdx < slots.length; sIdx += 1) {
+        if (!outOfBounds(slots[sIdx])) {
+          chosen = slots[sIdx];
+          break;
+        }
+      }
+      if (!chosen) chosen = slots[1];
     }
     placedLabels.push(chosen);
 
@@ -2205,7 +2344,69 @@ function _knRefreshAtlasInspectorOnly() {
     renderKnowledge();
     return;
   }
-  slot.innerHTML = _knAtlasRenderInspectorHtml(KN_STATE.vaultOverview);
+  const inspHtml = _knAtlasRenderInspectorHtml(KN_STATE.vaultOverview);
+  slot.innerHTML = inspHtml;
+  const listStage = document.querySelector("#tab-knowledge .kn-atlas-list-stage");
+  if (listStage) {
+    listStage.classList.toggle("has-inspector", Boolean(inspHtml));
+  }
+}
+
+function _knAtlasDisconnectResizeObserver() {
+  if (_knAtlasResizeTimer) {
+    clearTimeout(_knAtlasResizeTimer);
+    _knAtlasResizeTimer = null;
+  }
+  if (_knAtlasResizeObserver) {
+    try { _knAtlasResizeObserver.disconnect(); } catch (_) {}
+    _knAtlasResizeObserver = null;
+  }
+  _knAtlasObservedStage = null;
+}
+
+function _knAtlasAttachResizeObserver(canvas) {
+  const stage = (canvas && canvas.closest) ? canvas.closest(".kn-atlas-stage") : canvas;
+  if (!stage || typeof ResizeObserver !== "function") return;
+  if (_knAtlasResizeObserver && _knAtlasObservedStage === stage) return;
+  _knAtlasDisconnectResizeObserver();
+  const initRect = stage.getBoundingClientRect ? stage.getBoundingClientRect() : { width: 0, height: 0 };
+  _knAtlasLastStageSize = {
+    w: Math.round(initRect.width || 0),
+    h: Math.round(initRect.height || 0),
+  };
+  _knAtlasResizeObserver = new ResizeObserver((entries) => {
+    if (!stage.isConnected) {
+      _knAtlasDisconnectResizeObserver();
+      return;
+    }
+    if (STATE.tab !== "knowledge" || KN_STATE.vaultViewMode !== "graph" || !_KN_ATLAS.nodes.length) return;
+    const entry = entries && entries[entries.length - 1];
+    const cr = (entry && entry.contentRect) || (stage.getBoundingClientRect ? stage.getBoundingClientRect() : null);
+    if (!cr) return;
+    const w = Math.round(cr.width || 0);
+    const h = Math.round(cr.height || 0);
+    if (w < 40 || h < 40) return;
+    if (Math.abs(w - _knAtlasLastStageSize.w) < 2 && Math.abs(h - _knAtlasLastStageSize.h) < 2) return;
+    _knAtlasLastStageSize = { w, h };
+    if (_knAtlasResizeTimer) clearTimeout(_knAtlasResizeTimer);
+    _knAtlasResizeTimer = setTimeout(() => {
+      _knAtlasResizeTimer = null;
+      if (STATE.tab !== "knowledge" || KN_STATE.vaultViewMode !== "graph" || !_KN_ATLAS.nodes.length) return;
+      const curCanvas = document.getElementById("knAtlasCanvas");
+      if (!curCanvas) return;
+      if (KN_STATE.vaultSelectedPath) {
+        const selIdx = _KN_ATLAS.pages.findIndex((p) => p.rel_path === KN_STATE.vaultSelectedPath);
+        if (selIdx >= 0) {
+          _knAtlasFlyTo(selIdx);
+          return;
+        }
+      }
+      _knAtlasFitAll(curCanvas, true);
+      if (_knAtlasDrawFrame()) _knAtlasStartLoop();
+    }, 90);
+  });
+  _knAtlasResizeObserver.observe(stage);
+  _knAtlasObservedStage = stage;
 }
 
 function _knAtlasBindCanvas() {
@@ -2306,10 +2507,12 @@ function _knAtlasBindCanvas() {
     _knAtlasStartLoop();
   }, { passive: false });
 
-  if (!_knAtlasResizeBound && typeof window !== "undefined") {
+  if (!_knAtlasResizeBound && typeof window !== "undefined" && typeof ResizeObserver !== "function") {
     _knAtlasResizeBound = true;
     window.addEventListener("resize", () => {
       if (STATE.tab === "knowledge" && KN_STATE.vaultViewMode === "graph" && _KN_ATLAS.nodes.length) {
+        const curCanvas = document.getElementById("knAtlasCanvas");
+        if (curCanvas && !KN_STATE.vaultSelectedPath) _knAtlasFitAll(curCanvas, true);
         if (_knAtlasDrawFrame()) _knAtlasStartLoop();
       }
     });
@@ -2411,7 +2614,9 @@ function renderKnowledgeVaultView(el) {
     <header class="ma-topbar kn-topbar">
       <div class="kn-header-inner">
         <div class="kn-header-l">
-          ${renderMemoryPillarsBarHtml("knowledge", { compact: true })}
+          <div class="mv2-title-group">
+            <h1 class="mv2-title" style="margin:0;">知识库</h1>
+          </div>
         </div>
         <div class="kn-header-r">
           ${ov.configured ? `
@@ -2489,7 +2694,7 @@ function renderKnowledgeVaultView(el) {
                         <div class="kn-stage-item ${itemOrg ? "is-organizing" : ""}">
                           <div class="kn-stage-item-top">
                             <input type="checkbox" data-kn-raw-target="${esc(rk)}" ${rk && KN_STATE.vaultSelectedRawKeys[rk] ? "checked" : ""} ${isOrg ? "disabled" : ""} aria-label="选择 ${esc(rc.title)}" />
-                            <span class="kn-pill-tag">${esc(rc.source_label)}</span>
+                            <span class="kn-pill-tag">${esc(_knSourceDisplayLabel(rc.source_label, rc.source))}</span>
                             <div class="kn-stage-item-title">${esc(rc.title)}</div>
                             ${itemOrg ? `<span class="kn-stage-status-pill"><span class="kn-live-dot" aria-hidden="true"></span>整理中…</span>` : ""}
                           </div>
@@ -2517,7 +2722,7 @@ function renderKnowledgeVaultView(el) {
                 <div class="kn-pop-title">知识库与定时整理设置</div>
                 <label class="kn-pop-field">
                   <span>本地目录（支持 GitHub / iCloud / 本地文件夹）</span>
-                  <input id="knVaultCfgPath" type="text" value="${esc(pathValDraft)}" placeholder="/Users/.../MyKnowledge" />
+                  <input id="knVaultCfgPath" type="text" value="${esc(pathValDraft)}" title="${esc(pathValDraft)}" placeholder="/Users/.../MyKnowledge" />
                 </label>
                 <label class="kn-pop-check">
                   <input id="knVaultCfgMcp" type="checkbox" ${mcpDraft ? "checked" : ""} />
@@ -2670,7 +2875,7 @@ function renderKnowledgeVaultView(el) {
                   ${ov.configured ? `
                     <button type="button" class="md-btn md-btn--danger md-btn--compact" style="margin-right:auto;" data-kn-action="vault-unbind" ${isOrg || KN_STATE.busyAction ? "disabled" : ""}>${KN_STATE.confirmUnbindVault ? "确认解除绑定" : "解除绑定"}</button>
                   ` : ""}
-                  <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-refresh">刷新</button>
+                  <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-refresh">重新加载目录</button>
                   <button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="vault-save-settings">保存</button>
                 </div>
               </div>
@@ -2716,8 +2921,12 @@ function renderKnowledgeVaultView(el) {
           .slice()
           .sort((a, b) => (b._deg || 0) - (a._deg || 0));
 
+    const hasInspector = Boolean(
+      KN_STATE.vaultSelectedPath &&
+      _KN_ATLAS.pages.some((p) => p.rel_path === KN_STATE.vaultSelectedPath)
+    );
     const listStageHtml = !isGraphMode ? `
-      <div class="kn-atlas-list-stage" aria-label="知识列表">
+      <div class="kn-atlas-list-stage ${hasInspector ? "has-inspector" : ""}" aria-label="知识列表">
         <div class="kn-atlas-list-inner">
           <div class="kn-atlas-list-head" style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:14px;">
             <div class="kn-atlas-title-row">
@@ -2748,10 +2957,10 @@ function renderKnowledgeVaultView(el) {
             logs.length ? logs.map((lg) => `
               <article class="kn-log-card">
                 <div class="kn-log-head">
-                  <strong class="kn-atlas-serif">${esc(lg.title)}</strong>
+                  <strong class="kn-atlas-serif">${_knRenderInlineMd(lg.title)}</strong>
                   <span class="kn-atlas-meta tnum">${esc(lg.date)}</span>
                 </div>
-                ${lg.finding ? `<div class="kn-stage-item-sub">${esc(lg.finding)}</div>` : ""}
+                ${lg.finding ? `<div class="kn-stage-item-sub">${_knRenderInlineMd(lg.finding)}</div>` : ""}
               </article>
             `).join("") : `<div class="kn-rail-empty">暂无更新日志。</div>`
           ) : (
@@ -2766,7 +2975,7 @@ function renderKnowledgeVaultView(el) {
                 </div>
                 <div class="kn-atlas-list-right tnum">
                   <button type="button" class="md-btn md-btn--outlined md-btn--compact kn-atlas-list-open" data-kn-action="vault-open" data-rel-path="${esc(pg.rel_path)}" data-open-mode="auto">打开原文件</button>
-                  <span>${fmtNum(pg._deg || 0)} 链</span>
+                  <span>${fmtNum(pg._deg || 0)} 条关联</span>
                 </div>
               </div>
             `).join("") : `<div class="kn-rail-empty">
@@ -2860,6 +3069,7 @@ function renderKnowledgeVaultView(el) {
     if (canvas) {
       if (!_KN_ATLAS.nodes.length) {
         _knAtlasStopLoop();
+        _knAtlasDisconnectResizeObserver();
         _knAtlasDrawFrame();
       } else {
         if (el.__knAtlasNeedFit || (_KN_ATLAS.scale === 1 && _KN_ATLAS.panX === 0 && _KN_ATLAS.panY === 0)) {
@@ -2867,12 +3077,14 @@ function renderKnowledgeVaultView(el) {
           el.__knAtlasNeedFit = false;
         }
         _knAtlasBindCanvas();
+        _knAtlasAttachResizeObserver(canvas);
         const needsMore = _knAtlasDrawFrame();
         if (needsMore) _knAtlasStartLoop();
       }
     }
   } else {
     _knAtlasStopLoop();
+    _knAtlasDisconnectResizeObserver();
   }
 }
 
@@ -2883,6 +3095,8 @@ function renderKnowledge() {
     renderKnowledgeVaultView(el);
     return;
   }
+  _knAtlasStopLoop();
+  _knAtlasDisconnectResizeObserver();
 
   const st = KN_STATE.status || {};
   const cfg = st.config || {
@@ -2967,7 +3181,9 @@ function renderKnowledge() {
     <header class="ma-topbar kn-topbar">
       <div class="kn-header-inner">
         <div class="kn-header-l">
-          ${renderMemoryPillarsBarHtml("knowledge", { compact: true })}
+          <div class="mv2-title-group">
+            <h1 class="mv2-title" style="margin:0;">知识库</h1>
+          </div>
           <div class="md-seg kn-view-seg" role="tablist" aria-label="知识图视图">
             <button type="button" class="md-seg-btn ${KN_STATE.diagramView === "mindtree" ? "on" : ""}" role="tab" aria-selected="${KN_STATE.diagramView === "mindtree"}" data-kn-action="set-diagram" data-diagram="mindtree">思维脉络图</button>
             <button type="button" class="md-seg-btn ${KN_STATE.diagramView === "infographic" ? "on" : ""}" role="tab" aria-selected="${KN_STATE.diagramView === "infographic"}" data-kn-action="set-diagram" data-diagram="infographic">因果信息图</button>
@@ -3164,7 +3380,7 @@ function renderKnowledge() {
             <div class="kn-cand-row">
               <div class="kn-cand-info">
                 <div class="kn-cand-title">${esc(c.title)}</div>
-                <div class="kn-cand-meta">${esc(c.source_label)}${c.project ? ` · ${esc(c.project)}` : ""} · ${fmtNum(c.event_count)} 条记录 · ${c.idle_ready ? `已静默 ${fmtNum(c.idle_minutes_ago)} 分钟` : "近期活跃"}</div>
+                <div class="kn-cand-meta">${esc(_knSourceDisplayLabel(c.source_label, c.source))}${c.project ? ` · ${esc(c.project)}` : ""} · ${fmtNum(c.event_count)} 条记录 · ${c.idle_ready ? `已静默 ${fmtNum(c.idle_minutes_ago)} 分钟` : "近期活跃"}</div>
               </div>
               <button
                 type="button"
@@ -3523,11 +3739,16 @@ function _knBindEvents(host) {
       }
       renderKnowledge();
     } else if (act === "vault-mode") {
+      const prevMode = KN_STATE.vaultViewMode;
       const m = actEl.dataset.viewMode === "list" ? "list" : "graph";
       KN_STATE.vaultViewMode = m;
       KN_STATE.vaultShowInbox = false;
       if (m === "list") KN_STATE.vaultSelectedPath = "";
       renderKnowledge();
+      if (m === "graph" && prevMode === "list" && KN_STATE.vaultSelectedPath) {
+        const idx = _KN_ATLAS.pages.findIndex((p) => p.rel_path === KN_STATE.vaultSelectedPath);
+        if (idx >= 0) _knAtlasFlyTo(idx);
+      }
     } else if (act === "vault-recenter") {
       KN_STATE.vaultSelectedPath = "";
       const canvas = document.getElementById("knAtlasCanvas");

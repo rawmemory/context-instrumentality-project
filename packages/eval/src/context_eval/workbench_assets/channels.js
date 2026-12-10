@@ -16,7 +16,7 @@ const CHANNEL_LABELS = {
 
 const CHANNEL_DESCRIPTIONS_ZH = {
   browser: "无锁同步 Chrome / Arc / Safari / Brave / Edge 浏览历史、搜索词与书签，搭配 Read for Agent 扩展记录网页摘录与高亮。",
-  ai_chat: "自动扫描本机 AI 编码与对话工具历史（Antigravity、Claude Code、Codex、Cursor 等），按会话归档并去除回声噪音。",
+  ai_chat: "采集本机多款 AI 编程与对话工具的聊天记录（Antigravity、Claude Code、Codex、Cursor 等），按会话归档并自动过滤回声与重复内容。",
   clipboard: "通过 Clip for Agent 伴侣同步本机剪贴板文本、代码、链接与图片元信息，自动拦截密码管理器敏感字段。",
   window: "低功耗记录 macOS 前台窗口切换与停留时长，自动过滤密码输入框与无痕浏览窗口。",
   voice: "同步 Apple Watch / iPhone 伴随录音库，或直接导入本地音频与转写稿，本机离线语音识别模型转写不上云。",
@@ -57,6 +57,57 @@ function _providerDisplayName(raw) {
   const s = String(raw || "").trim();
   if (!s) return "AI";
   return _PROVIDER_DISPLAY_NAMES[s.toLowerCase()] || s;
+}
+
+function _chActorLabel(actor) {
+  const raw = String(actor || "").trim();
+  if (!raw) return "";
+  const low = raw.toLowerCase();
+  if (low === "self" || low === "owner" || low === "user" || low === "me") return "我";
+  if (low === "assistant" || low === "ai" || low === "model" || low === "agent" || low === "bot") return "AI";
+  if (low === "system") return "系统";
+  return raw;
+}
+
+function _formatLocaleLabel(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const map = {
+    zh: "中文",
+    "zh-cn": "中文",
+    "zh-hans": "中文",
+    "zh-tw": "繁体中文",
+    "zh-hant": "繁体中文",
+    "zh-hk": "繁体中文",
+    en: "英文",
+    "en-us": "英文",
+    "en-gb": "英文",
+    ja: "日文",
+    ko: "韩文",
+    fr: "法文",
+    de: "德文",
+    es: "西班牙文",
+    yue: "粤语",
+  };
+  return s
+    .split(/[,，/\s]+/)
+    .map((tok) => {
+      const t = tok.trim();
+      if (!t) return "";
+      const low = t.toLowerCase();
+      return map[low] || map[low.split("-")[0]] || t;
+    })
+    .filter(Boolean)
+    .join(" / ");
+}
+
+function _humanizePluginConfigText(raw) {
+  return String(raw || "")
+    .replace(/存入本机\s*local_only/gi, "仅留本机保存")
+    .replace(/存本机\s*local_only/gi, "仅留本机保存")
+    .replace(/默认\s*local_only/gi, "默认仅留本机")
+    .replace(/本机\s*local_only/gi, "仅留本机")
+    .replace(/\blocal_only\b/gi, "仅留本机");
 }
 
 const _CH_SVG = {
@@ -266,7 +317,7 @@ function buildConnectorFeedListHtml(pluginCh) {
         <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.title || it.author || "内容记录")}</span>
         <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
       </div>
-      <div style="font-size:11.5px;color:var(--fg-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc((it.text || "").slice(0, 110))}</div>
+      <div style="font-size:11.5px;color:var(--fg-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;word-break:break-word;width:100%;">${esc((it.text || "").slice(0, 110))}</div>
       <div style="font-size:10.5px;color:var(--muted);width:100%;display:flex;justify-content:space-between;gap:6px;">
         <span>${esc(metaLine)}</span>
         <span class="mono">${esc(fmtTimeShort(it.last_t_start || it.t_start))}</span>
@@ -378,7 +429,7 @@ function renderConnectorDistillDrawer(pluginCh, curSession) {
                         <input type="checkbox" ${isCk ? "checked" : ""} data-ch-distill-toggle="${esc(it.raw_id)}" />
                         <span class="kind-pill ${tone}">${esc(it.signal_reason || it.kind_label)}</span>
                         <span style="color:var(--fg-2);">${esc(it.session_name || "")}</span>
-                        <span style="color:var(--muted);font-weight:400;">· ${esc(it.actor || "")} · ${esc(fmtTimeShort(it.t_start))}</span>
+                        <span style="color:var(--muted);font-weight:400;">· ${esc(_chActorLabel(it.actor) || "")} · ${esc(fmtTimeShort(it.t_start))}</span>
                       </label>
                       <select id="${cid}_kind" style="height:28px;font-size:11.5px;">
                         ${kindOpts.map(([k, lbl]) => `<option value="${k}" ${it.target_type === k ? "selected" : ""}>${lbl}</option>`).join("")}
@@ -467,20 +518,23 @@ function renderPluginSettingsDrawer(pluginCh) {
   const renderField = (f) => {
     const fid = `plcfg_${safeDomId(f.key)}`;
     const curVal = cfg[f.key] !== undefined ? cfg[f.key] : f.default;
+    const fLabel = _humanizePluginConfigText(f.label);
+    const fDesc = f.description ? _humanizePluginConfigText(f.description) : "";
     if (f.type === "boolean") {
+      const isOn = Boolean(curVal);
       return `<div class="cfg-row">
         <div>
-          <div style="font-size:13px;font-weight:580;">${esc(f.label)}</div>
-          ${f.description ? `<div style="font-size:11.5px;color:var(--muted);margin-top:2px;">${esc(f.description)}</div>` : ""}
+          <div style="font-size:13px;font-weight:580;">${esc(fLabel)}</div>
+          ${fDesc ? `<div style="font-size:11.5px;color:var(--muted);margin-top:2px;">${esc(fDesc)}</div>` : ""}
         </div>
-        <input id="${fid}" data-plkey="${esc(f.key)}" data-pltype="boolean" type="checkbox" ${curVal ? "checked" : ""} />
+        <button type="button" id="${fid}" class="md-switch ${isOn ? "on" : ""}" role="switch" aria-checked="${isOn ? "true" : "false"}" aria-label="${esc(fLabel)}" data-ch-action="toggle-plugin-bool" data-plkey="${esc(f.key)}" data-pltype="boolean"></button>
       </div>`;
     }
     if (f.type === "string_list") {
       const txt = Array.isArray(curVal) ? curVal.join(", ") : String(curVal || "");
       return `<div class="list-pad" style="border-top:1px solid var(--line-2);">
-        <div style="font-size:12px;font-weight:600;margin-bottom:4px;">${esc(f.label)}</div>
-        ${f.description ? `<div style="font-size:11px;color:var(--muted);margin-bottom:5px;">${esc(f.description)}</div>` : ""}
+        <div style="font-size:12px;font-weight:600;margin-bottom:4px;">${esc(fLabel)}</div>
+        ${fDesc ? `<div style="font-size:11px;color:var(--muted);margin-bottom:5px;">${esc(fDesc)}</div>` : ""}
         <input id="${fid}" data-plkey="${esc(f.key)}" data-pltype="string_list" type="text" style="width:100%;" value="${esc(txt)}" />
       </div>`;
     }
@@ -489,12 +543,13 @@ function renderPluginSettingsDrawer(pluginCh) {
       const curStr = String(curVal ?? "");
       const optsHtml = opts.map(opt => {
         const val = (opt && typeof opt === "object") ? String(opt.value ?? "") : String(opt ?? "");
-        const lbl = (opt && typeof opt === "object") ? String(opt.label ?? opt.value ?? "") : String(opt ?? "");
+        const rawLbl = (opt && typeof opt === "object") ? String(opt.label ?? opt.value ?? "") : String(opt ?? "");
+        const lbl = _humanizePluginConfigText(rawLbl);
         return `<option value="${esc(val)}"${val === curStr ? " selected" : ""}>${esc(lbl)}</option>`;
       }).join("");
       return `<div class="list-pad" style="border-top:1px solid var(--line-2);">
-        <div style="font-size:12px;font-weight:600;margin-bottom:4px;">${esc(f.label)}</div>
-        ${f.description ? `<div style="font-size:11px;color:var(--muted);margin-bottom:5px;">${esc(f.description)}</div>` : ""}
+        <div style="font-size:12px;font-weight:600;margin-bottom:4px;">${esc(fLabel)}</div>
+        ${fDesc ? `<div style="font-size:11px;color:var(--muted);margin-bottom:5px;">${esc(fDesc)}</div>` : ""}
         <select id="${fid}" class="pl-cfg-select" data-plkey="${esc(f.key)}" data-pltype="select">${optsHtml}</select>
       </div>`;
     }
@@ -502,25 +557,25 @@ function renderPluginSettingsDrawer(pluginCh) {
       const isListDefault = Array.isArray(f.default);
       const txt = Array.isArray(curVal) ? curVal.join("\n") : String(curVal ?? "");
       return `<div class="list-pad" style="border-top:1px solid var(--line-2);">
-        <div style="font-size:12px;font-weight:600;margin-bottom:4px;">${esc(f.label)}</div>
-        ${f.description ? `<div style="font-size:11px;color:var(--muted);margin-bottom:5px;">${esc(f.description)}</div>` : ""}
+        <div style="font-size:12px;font-weight:600;margin-bottom:4px;">${esc(fLabel)}</div>
+        ${fDesc ? `<div style="font-size:11px;color:var(--muted);margin-bottom:5px;">${esc(fDesc)}</div>` : ""}
         <textarea id="${fid}" data-plkey="${esc(f.key)}" data-pltype="text"${isListDefault ? ' data-pl-array="1"' : ""} rows="2" style="width:100%;">${esc(txt)}</textarea>
       </div>`;
     }
     return `<div class="list-pad" style="border-top:1px solid var(--line-2);">
-      <div style="font-size:12px;font-weight:600;margin-bottom:4px;">${esc(f.label)}</div>
-      ${f.description ? `<div style="font-size:11px;color:var(--muted);margin-bottom:5px;">${esc(f.description)}</div>` : ""}
+      <div style="font-size:12px;font-weight:600;margin-bottom:4px;">${esc(fLabel)}</div>
+      ${fDesc ? `<div style="font-size:11px;color:var(--muted);margin-bottom:5px;">${esc(fDesc)}</div>` : ""}
       <input id="${fid}" data-plkey="${esc(f.key)}" data-pltype="string" type="text" style="width:100%;" value="${esc(String(curVal ?? ""))}" />
     </div>`;
   };
 
   return `
     <div class="detail-head">
-      <div>
-        <div style="font-size:15px;font-weight:650;">${esc(pluginCh.product_name)} · 连接器设置</div>
+      <div style="min-width:0;flex:1 1 280px;">
+        <div style="font-size:15px;font-weight:650;">${esc(channelSidebarName(pluginCh))} · 连接器设置</div>
         <div style="font-size:12px;color:var(--muted);margin-top:2px;">社区连接器 · 独立进程运行，与主引擎隔离</div>
       </div>
-      <div style="display:flex;gap:8px;">
+      <div style="display:flex;gap:8px;flex:none;">
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="close-config">← 返回视图</button>
         <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ch-action="save-plugin-cfg" data-plugin-id="${esc(pluginCh.plugin_id)}">保存配置</button>
       </div>
@@ -555,7 +610,7 @@ function renderPluginSettingsDrawer(pluginCh) {
               </div>
             </div>`;
         })() : ""}
-        ${pluginCh.disclaimer ? `<div class="mem-fb-note warn" style="margin-top:0;"><strong>社区连接器免责声明</strong><span>· ${esc(pluginCh.disclaimer)}</span></div>` : ""}
+        ${pluginCh.disclaimer ? `<div class="mem-fb-note warn" style="margin-top:0;"><strong>社区连接器免责声明</strong><span>· ${esc(_humanizePluginConfigText(pluginCh.disclaimer))}</span></div>` : ""}
         ${ds.configured ? `
           <div class="list">
             <div class="cfg-row">
@@ -594,7 +649,26 @@ function renderPluginSettingsDrawer(pluginCh) {
 }
 
 function _cleanDisplayTitle(raw) {
-  return String(raw || "").replace(/`+/g, "").replace(/\s+/g, " ").trim() || "未命名对话";
+  const rawStr = String(raw || "").trim();
+  let cleaned = rawStr.replace(/`+/g, "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "未命名对话";
+  const looksSliced = rawStr.length >= 90 && !/[.!?。！？…]$/.test(cleaned);
+  if (looksSliced) {
+    const endedClosed = /[`'")\]]$/.test(rawStr);
+    if (!endedClosed && /[A-Za-z0-9_'-]$/.test(cleaned)) {
+      const trimmed = cleaned
+        .replace(/[\s/]+[A-Za-z0-9_'-]{1,18}$/, "")
+        .replace(/[.。,;:，；：(\[（\-–—\s]+$/, "")
+        .trim();
+      if (trimmed.length >= 36) {
+        cleaned = trimmed;
+      }
+    } else {
+      cleaned = cleaned.replace(/[,;:，；：\-–—\s]+$/, "").trim();
+    }
+    if (!cleaned.endsWith("…")) cleaned += "…";
+  }
+  return cleaned;
 }
 
 function _bindChannelsEvents(host) {
@@ -638,7 +712,7 @@ function _bindChannelsEvents(host) {
       STATE.showVoiceMoreMenu = false;
       promoteRawStreamEvent(btn.dataset.eventId || "", btn.dataset.source || "");
     } else if (act === "toggle-raw-privacy") {
-      toggleRawEventPrivacy(btn.dataset.eventId || "", btn.dataset.tier || "local_only", btn.dataset.source || "");
+      toggleRawEventPrivacy(btn.dataset.eventId || "", btn.dataset.tier || "local_only", btn.dataset.source || "", btn);
     } else if (act === "delete-raw") {
       STATE.showVoiceMoreMenu = false;
       deleteRawStreamEvent(btn.dataset.eventId || "", btn.dataset.source || "");
@@ -691,6 +765,10 @@ function _bindChannelsEvents(host) {
       refreshNativeHostStatus();
     } else if (act === "sync-cal-native") {
       syncCalendarViaNativeEventKit(btn.dataset.pluginId || "", true);
+    } else if (act === "toggle-plugin-bool") {
+      const nextOn = !btn.classList.contains("on");
+      btn.classList.toggle("on", nextOn);
+      btn.setAttribute("aria-checked", nextOn ? "true" : "false");
     } else if (act === "save-plugin-cfg") {
       savePluginDynamicConfig(btn.dataset.pluginId || "");
     } else if (act === "toggle-plugin-daemon") {
@@ -881,7 +959,10 @@ function renderChannels() {
                 </div>
                 <textarea id="wxPasteText" rows="9" style="width:100%;" placeholder="粘贴多条带时间行的对话文本…"></textarea>
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px;flex-wrap:wrap;">
-                  <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;"><input id="wxPasteAllow" type="checkbox" /> 导入后立即放行给 Agent</label>
+                  <label class="md-switch-wrap" style="font-size:12px;color:var(--muted);">
+                    <button id="wxPasteAllow" type="button" class="md-switch" role="switch" aria-checked="false" aria-label="导入后立即放行给 Agent" data-ch-action="toggle-plugin-bool"></button>
+                    <span>导入后立即放行给 Agent</span>
+                  </label>
                   <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ch-action="submit-im-paste">解析并导入</button>
                 </div>
               </div>
@@ -1026,7 +1107,7 @@ function renderChannels() {
           <div class="mid-head">
             <div class="mid-head-top">
               <div style="display:flex;align-items:center;gap:7px;min-width:0;">
-                <span class="mid-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(activeCh.product_name)}</span>
+                <span class="mid-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(activeCh.product_name)}">${esc(channelSidebarName(activeCh))}</span>
                 <span class="dot ${ds.running ? "ok" : "amber"}" title="${ds.running ? "连接器进程运行中" : "连接器进程未启动"}"></span>
               </div>
               <div style="display:flex;align-items:center;gap:5px;flex:none;">
@@ -1092,7 +1173,7 @@ function renderChannels() {
                 <span>${esc(channelDisplayName(activeCh))}</span>
                 <span class="chip">预留槽位</span>
               </div>
-              <div class="hero-desc">${esc(activeCh.description)}</div>
+              <div class="hero-desc">${esc(CHANNEL_DESCRIPTIONS_ZH[activeCh.source] || activeCh.description)}</div>
             </div>
             <div class="hero-actions">
               <button type="button" class="md-btn md-btn--filled" data-ch-action="open-plugins-market">前往社区市场安装 →</button>
@@ -1266,7 +1347,10 @@ async function submitConnectorPaste() {
   const text = document.getElementById("wxPasteText")?.value || "";
   const session_name = document.getElementById("wxPasteName")?.value?.trim() || null;
   const project = document.getElementById("wxPasteProj")?.value?.trim() || null;
-  const allow_immediately = Boolean(document.getElementById("wxPasteAllow")?.checked);
+  const allowEl = document.getElementById("wxPasteAllow");
+  const allow_immediately = allowEl
+    ? (allowEl.tagName === "INPUT" ? Boolean(allowEl.checked) : (allowEl.getAttribute("aria-checked") === "true" || allowEl.classList.contains("on")))
+    : false;
   if (!text.trim()) { showToast("请先粘贴聊天记录文本"); return; }
   const r = await fetch("/api/channels/chat/paste", {
     method: "POST",
@@ -1289,7 +1373,11 @@ async function savePluginDynamicConfig(pluginId) {
     const typ = inp.getAttribute("data-pltype");
     if (!key) return;
     if (typ === "boolean") {
-      config[key] = Boolean(inp.checked);
+      if (inp.tagName === "INPUT" && inp.type === "checkbox") {
+        config[key] = Boolean(inp.checked);
+      } else {
+        config[key] = inp.getAttribute("aria-checked") === "true" || inp.classList.contains("on");
+      }
     } else if (typ === "string_list") {
       config[key] = String(inp.value || "").split(/[,，\n]/).map(x => x.trim()).filter(Boolean);
     } else if (typ === "text") {
@@ -1561,7 +1649,7 @@ function copyDistillPromptForAgent(productName, sessionName) {
   const items = (STATE.distillData || {}).items || [];
   const msgs = STATE.previewMessages || [];
   const lines = items.length
-    ? items.slice(0, 20).map(it => `- [${it.kind_label}] (${it.session_name} · ${it.actor} · evidence_id=${it.raw_id}) ${it.raw_text}`)
+    ? items.slice(0, 20).map(it => `- [${it.kind_label}] (${it.session_name} · ${_chActorLabel(it.actor)} · evidence_id=${it.raw_id}) ${it.raw_text}`)
     : msgs.slice(-25).map(m => `- (${m.actor === "self" ? "我" : (m.actor || "对方")} · evidence_id=${m.id}) ${m.text}`);
   if (!lines.length) { showToast("当前暂无可整理的对话内容"); return; }
   const header = `请帮我整理以下来自「${sessionName || productName}」的本地对话线索，提炼出真正长期有效的决策（decision）、待办承诺（commitment）、工作流（workflow）与关键事实（fact），并通过 Raw Memory MCP 写入记忆库（务必保留对应 evidence_id）：\n\n`;
@@ -2148,7 +2236,7 @@ function _voiceVerificationMeta(item) {
       );
   return isVerified
     ? { status: "human_verified", isVerified: true, chipCls: "ok", pillText: "✓ 已人工校对" }
-    : { status: "machine_asr", isVerified: false, chipCls: "amber", pillText: "机器转写 · ASR" };
+    : { status: "machine_asr", isVerified: false, chipCls: "amber", pillText: "机器转写" };
 }
 
 async function verifyVoiceTranscript(eventId, { verified = true, verifiedText = undefined } = {}) {
@@ -2175,20 +2263,50 @@ async function verifyVoiceTranscript(eventId, { verified = true, verifiedText = 
     if (STATE.rawFullTextCache && STATE.rawFullTextCache[eventId] !== undefined) {
       delete STATE.rawFullTextCache[eventId];
     }
-    showToast(payload.verified ? "已标记为人工校对原文" : "已标回机器转写 (ASR)");
+    showToast(payload.verified ? "已标记为人工校对原文" : "已标回机器转写");
     await loadSourceRawStream("voice");
   } catch (err) {
     showToast("更新转写状态失败：" + String(err.message || err));
   }
 }
 
-async function toggleRawEventPrivacy(eventId, nextTier, source) {
-  const r = await fetch("/api/channels/source/event/privacy", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ event_id: eventId, tier: nextTier }),
-  });
-  if (!r.ok) { showToast("切换可见边界失败"); return; }
+async function toggleRawEventPrivacy(eventId, nextTier, source, triggerBtn) {
+  const willAllow = nextTier !== "local_only";
+  const wrap = triggerBtn && triggerBtn.closest ? triggerBtn.closest(".ch-row-switch-wrap") : null;
+  const lbl = wrap ? wrap.querySelector(".ch-row-switch-lbl") : null;
+  const prevOn = triggerBtn ? triggerBtn.classList.contains("on") : !willAllow;
+  const prevTier = triggerBtn ? (triggerBtn.dataset.tier || nextTier) : nextTier;
+  const prevLblText = lbl ? lbl.textContent : "";
+  const prevTitle = wrap ? wrap.title : "";
+  if (triggerBtn) {
+    triggerBtn.classList.toggle("on", willAllow);
+    triggerBtn.setAttribute("aria-checked", willAllow ? "true" : "false");
+    triggerBtn.dataset.tier = willAllow ? "local_only" : "shareable";
+  }
+  if (lbl) lbl.textContent = willAllow ? "放行" : "仅本机";
+  if (wrap) wrap.title = willAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）";
+  let ok = false;
+  try {
+    const r = await fetch("/api/channels/source/event/privacy", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ event_id: eventId, tier: nextTier }),
+    });
+    ok = Boolean(r && r.ok);
+  } catch (_) {
+    ok = false;
+  }
+  if (!ok) {
+    if (triggerBtn) {
+      triggerBtn.classList.toggle("on", prevOn);
+      triggerBtn.setAttribute("aria-checked", prevOn ? "true" : "false");
+      triggerBtn.dataset.tier = prevTier;
+    }
+    if (lbl) lbl.textContent = prevLblText;
+    if (wrap) wrap.title = prevTitle;
+    showToast("切换可见边界失败");
+    return;
+  }
   showToast(nextTier === "local_only" ? "已切回仅本机私密" : "已放行该条记录给 Agent");
   await loadChannels();
   await loadSourceRawStream(source);
@@ -2245,7 +2363,7 @@ async function copyRawStreamEventForAgent(eventId) {
   }
   const parts = [
     `[${_rawKindLabel(it.kind)}] ${it.title}`,
-    it.actor ? `作者/来源: ${it.actor}` : "",
+    it.actor ? `作者/来源: ${_chActorLabel(it.actor)}` : "",
     it.project ? `项目: ${it.project}` : "",
     it.url ? `链接: ${it.url}` : "",
     `evidence_id: ${it.id}`,
@@ -2499,13 +2617,14 @@ function renderFirstPartySettingsDrawer(ch) {
 
   const doc = ch.source === "window" ? (docs.window || {}) : (docs.ai_chat || {});
   const providers = Array.isArray(doc.providers) ? doc.providers : [];
+  const localizedDesc = CHANNEL_DESCRIPTIONS_ZH[ch.source] || ch.description || "";
   return `
     <div class="detail-head">
-      <div>
+      <div style="min-width:0;flex:1 1 280px;">
         <div style="font-size:15px;font-weight:650;">${esc(channelDisplayName(ch))} · 第一方连接器状态与设置</div>
-        <div style="font-size:12px;color:var(--muted);margin-top:2px;">${esc(ch.description || "")}</div>
+        <div style="font-size:12px;color:var(--muted);margin-top:2px;">${esc(localizedDesc)}</div>
       </div>
-      <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="close-config">返回阅读</button>
+      <button type="button" class="md-btn md-btn--outlined md-btn--compact" style="flex:none;" data-ch-action="close-config">返回阅读</button>
     </div>
     <div class="detail-scroll">
       <div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
@@ -2742,7 +2861,10 @@ function renderWindowFocusWorkspace(ch) {
                               <div class="feed-acts">
                                 ${_renderDerivedMemoryBadge(it, { compact: true })}
                                 <button type="button" class="md-btn md-btn--outlined md-btn--compact" title="存为记忆" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="window">存为记忆</button>
-                                <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(it.id)}" data-tier="${esc(nextTier)}" data-source="window"></button>
+                                <label class="ch-row-switch-wrap" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}">
+                                  <span class="ch-row-switch-lbl">${isAllow ? "放行" : "仅本机"}</span>
+                                  <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(it.id)}" data-tier="${esc(nextTier)}" data-source="window"></button>
+                                </label>
                                 <button type="button" class="md-btn md-btn--danger md-btn--compact" title="删除记录" data-ch-action="delete-raw" data-event-id="${esc(it.id)}" data-source="window">删除</button>
                               </div>
                             </div>`;
@@ -2868,7 +2990,10 @@ function renderBrowserWorkspace(ch) {
                               ${hasRichBody ? `<button type="button" class="md-btn ${isExp ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-raw-expanded" data-event-id="${esc(it.id)}">${isExp ? "收起正文" : "阅读正文"}</button>` : ""}
                               ${it.url ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" title="复制链接" data-action="copy-url" data-url="${esc(it.url)}">复制</button>` : ""}
                               <button type="button" class="md-btn md-btn--outlined md-btn--compact" title="存为记忆" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="browser">存为记忆</button>
-                              <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(it.id)}" data-tier="${esc(nextTier)}" data-source="browser"></button>
+                              <label class="ch-row-switch-wrap" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}">
+                                <span class="ch-row-switch-lbl">${isAllow ? "放行" : "仅本机"}</span>
+                                <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(it.id)}" data-tier="${esc(nextTier)}" data-source="browser"></button>
+                              </label>
                               <button type="button" class="md-btn md-btn--danger md-btn--compact" title="删除记录" data-ch-action="delete-raw" data-event-id="${esc(it.id)}" data-source="browser">删除</button>
                             </div>
                           </div>
@@ -3004,10 +3129,10 @@ function renderAIChatWorkspace(ch) {
                     return `
                       <button type="button" class="mid-item ${on ? "on" : ""}" style="flex-direction:column;align-items:flex-start;gap:4px;" data-action="open-ai-session" data-session-id="${esc(s.session_id)}">
                         <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                          <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(_cleanDisplayTitle(s.title))}</span>
+                          <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(_cleanDisplayTitle(s.title))}">${esc(_cleanDisplayTitle(s.title))}</span>
                           <span class="dot ${isMixed ? "amber" : (isAllow ? "ok" : "amber")}" title="${isMixed ? "混合隐私边界" : (isAllow ? "已放行 Agent" : "仅本机私密")}"></span>
                         </div>
-                        <div style="font-size:11.5px;color:var(--fg-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(s.preview)}</div>
+                        <div style="font-size:11.5px;color:var(--fg-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;word-break:break-word;width:100%;">${esc(s.preview)}</div>
                         <div style="font-size:10.5px;color:var(--muted);width:100%;display:flex;justify-content:space-between;gap:6px;">
                           <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(_providerDisplayName(s.provider))}${s.project ? ` · ${esc(s.project)}` : ""} · ${fmtNum(s.turn_count)} 轮${isMixed ? " · 混合" : ""}</span>
                           <span class="mono" style="flex:none;">${esc(fmtTimeShort(s.last_t_start))}</span>
@@ -3042,7 +3167,7 @@ function renderCalendarWorkspace(ch) {
     <div class="conn-page">
       <div class="conn-head">
         <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
-          <span class="mid-title">${esc(channelDisplayName(ch))}</span>
+          <span class="mid-title" title="${esc(channelDisplayName(ch))}">${esc(channelSidebarName(ch))}</span>
           <span class="origin-badge ${ch.is_plugin ? "community" : "first-party"}">${ch.is_plugin ? "社区" : "官方"}</span>
           ${isNative ? `<span class="chip ${calOk ? "ok" : "accent"}">${calOk ? "✓ 系统日历已授权" : "系统日历直接同步"}</span>` : ""}
         </div>
@@ -3157,7 +3282,10 @@ function renderCalendarWorkspace(ch) {
                           ${_renderDerivedMemoryBadge(it, { compact: true })}
                           ${hasNotes ? `<button type="button" class="md-btn ${isExp ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-raw-expanded" data-event-id="${esc(it.id)}">${isExp ? "收起" : "备注"}</button>` : ""}
                           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="calendar.local">存为记忆</button>
-                          <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(it.id)}" data-tier="${esc(nextTier)}" data-source="calendar.local"></button>
+                          <label class="ch-row-switch-wrap" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}">
+                            <span class="ch-row-switch-lbl">${isAllow ? "放行" : "仅本机"}</span>
+                            <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(it.id)}" data-tier="${esc(nextTier)}" data-source="calendar.local"></button>
+                          </label>
                           <button type="button" class="md-btn md-btn--danger md-btn--compact" data-ch-action="delete-raw" data-event-id="${esc(it.id)}" data-source="calendar.local">删除</button>
                         </div>
                       </div>
@@ -3179,7 +3307,14 @@ function _buildStructuredContextCards(cur) {
     if (ctx.vault) pairs.push(["笔记库", ctx.vault]);
     if (ctx.folder) pairs.push(["目录", ctx.folder]);
     if (ctx.path) pairs.push(["文件路径", ctx.path]);
-    if (ctx.char_len) pairs.push(["字数", `${fmtNum(ctx.char_len)} 字`]);
+    const fileChars = Number(ctx.char_len || 0);
+    const indexedChars = Number(cur.body_char_len || 0);
+    const hasDistinctCounts = fileChars > 0 && indexedChars > 0 && Math.abs(fileChars - indexedChars) > 100;
+    if (hasDistinctCounts) {
+      pairs.push(["原文字数", `全文约 ${fmtNum(fileChars)} 字`, `原文件约 ${fmtNum(fileChars)} 字，已索引正文 ${fmtNum(indexedChars)} 字`]);
+    } else if (fileChars || indexedChars) {
+      pairs.push(["字数", `${fmtNum(fileChars || indexedChars)} 字`]);
+    }
   } else if (cur.source === "dev.github") {
     if (ctx.repo) pairs.push(["仓库", ctx.repo]);
     if (ctx.language) pairs.push(["语言", ctx.language]);
@@ -3200,13 +3335,20 @@ function _buildStructuredContextCards(cur) {
     const vm = _voiceVerificationMeta(cur);
     pairs.push(["校对状态", vm.pillText]);
     if (cur.duration_seconds) pairs.push(["时长", _fmtDurationSec(cur.duration_seconds)]);
-    if (cur.asr_engine) pairs.push(["转写引擎", _asrLabel(cur.asr_engine), String(cur.asr_engine)]);
+    const localeLbl = ctx.locale ? _formatLocaleLabel(ctx.locale) : "";
+    if (cur.asr_engine) {
+      const engLbl = _asrLabel(cur.asr_engine);
+      const val = localeLbl ? `${engLbl} · ${localeLbl}` : engLbl;
+      const tip = localeLbl ? `${cur.asr_engine} · ${localeLbl}` : String(cur.asr_engine);
+      pairs.push(["转写引擎", val, tip]);
+    } else if (localeLbl) {
+      pairs.push(["语言", localeLbl, String(ctx.locale)]);
+    }
     if (cur.verified_at_ms) pairs.push(["校对时间", fmtTimeShort(cur.verified_at_ms)]);
     const fileParts = [];
     if (ctx.audio_format) fileParts.push(String(ctx.audio_format).toUpperCase());
     if (ctx.audio_bytes) fileParts.push(`${(Number(ctx.audio_bytes) / 1024 / 1024).toFixed(2)} MB`);
     if (fileParts.length) pairs.push(["音频文件", fileParts.join(" · ")]);
-    if (ctx.locale) pairs.push(["语言", ctx.locale]);
   } else if (cur.source === "clipboard") {
     pairs.push(["类型", _subFacetLabel(cur.clip_type) || "文本"]);
     if (cur.app_bundle) pairs.push(["来源应用", _shortBundle(cur.app_bundle)]);
@@ -3292,10 +3434,23 @@ function renderRawStreamPluginWorkspace(ch) {
     }
 
     const detailDerivedHtml = _renderDerivedMemoryBadge(cur);
-    const footMetaParts = [channelDisplayName(ch)];
+    const obsFileChars = cur.source === "notes.obsidian" ? Number((cur.context || {}).char_len || 0) : 0;
+    const bodyChars = Number(cur.body_char_len || displayBody.length || 0);
+    const obsHasDistinctCounts = obsFileChars > 0 && bodyChars > 0 && Math.abs(obsFileChars - bodyChars) > 100;
+    const footMetaParts = [channelSidebarName(ch)];
     if (cur.source === "voice" && cur.duration_seconds) footMetaParts.push(`时长 ${_fmtDurationSec(cur.duration_seconds)}`);
-    if (cur.body_char_len || displayBody.length) footMetaParts.push(`${fmtNum(cur.body_char_len || displayBody.length)} 字`);
+    if (bodyChars) {
+      footMetaParts.push(
+        obsHasDistinctCounts
+          ? `已索引正文 ${fmtNum(bodyChars)} 字 / 全文约 ${fmtNum(obsFileChars)} 字`
+          : `${fmtNum(bodyChars)} 字`
+      );
+    }
     if (cur.t_start) footMetaParts.push(`记录于 ${fmtTimeShort(cur.t_start)}`);
+    const detailActorLbl = cur.actor && cur.actor !== "owner" ? _chActorLabel(cur.actor) : "";
+    const fullBannerMsg = obsHasDistinctCounts
+      ? `当前显示前段预览（已索引正文 ${fmtNum(bodyChars)} 字，原文件全文约 ${fmtNum(obsFileChars)} 字，已归档于本地全文库）。`
+      : `当前显示前段预览（原文共 ${fmtNum(bodyChars || obsFileChars)} 字，已归档于本地全文库）。`;
 
     const detailActionsHtml = voiceMeta
       ? `
@@ -3340,7 +3495,7 @@ function renderRawStreamPluginWorkspace(ch) {
             <span style="word-break:break-word;">${esc(cur.title)}</span>
           </div>
           <div style="font-size:11.5px;color:var(--muted);margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            ${cur.actor && cur.actor !== "owner" ? `<span>${esc(cur.actor)}</span><span>·</span>` : ""}
+            ${detailActorLbl ? `<span>${esc(detailActorLbl)}</span><span>·</span>` : ""}
             ${cur.t_start ? `<span class="mono">${esc(fmtTimeShort(cur.t_start))}</span><span>·</span>` : ""}
             <span>${isAllow ? "已对 Agent 生效" : "仅本机私密隔离"}</span>
             ${voiceMeta && detailDerivedHtml ? detailDerivedHtml : ""}
@@ -3362,7 +3517,7 @@ function renderRawStreamPluginWorkspace(ch) {
           ` : ""}
           ${needsFullBody ? `
             <div class="hint-banner">
-              <span>当前显示前段预览（原文共 ${fmtNum(cur.body_char_len || 0)} 字，已归档于本地 Blob 存储）。</span>
+              <span>${esc(fullBannerMsg)}</span>
               <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="load-full-text" data-event-id="${esc(cur.id)}">${fullLoading[cur.id] ? "加载中…" : "加载完整原文"}</button>
             </div>
           ` : ""}
@@ -3370,7 +3525,7 @@ function renderRawStreamPluginWorkspace(ch) {
             <section class="md-surface-card ch-card" data-voice-edit-panel="1">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
                 <strong style="font-size:13px;">校对语音转写原文</strong>
-                <span style="font-size:11.5px;color:var(--muted);">保存后自动保留原始 ASR 备份，并同步更新全文召回索引</span>
+                <span style="font-size:11.5px;color:var(--muted);">保存后自动保留原始转写备份，并同步更新全文召回索引</span>
               </div>
               <textarea id="voiceVerifyTextarea" data-event-id="${esc(cur.id)}" rows="6" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid var(--md-sys-color-outline);background:var(--bg);color:var(--fg);font-size:13px;line-height:1.6;resize:vertical;">${esc(voiceDraftVal)}</textarea>
               <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:10px;">
@@ -3458,7 +3613,7 @@ function renderRawStreamPluginWorkspace(ch) {
             } else if (it.project) {
               leftSub += ` · ${it.project}`;
             } else if (it.actor && it.actor !== "owner") {
-              leftSub += ` · ${it.actor}`;
+              leftSub += ` · ${_chActorLabel(it.actor)}`;
             }
 
             const rowVoiceMeta = it.source === "voice" ? _voiceVerificationMeta(it) : null;
@@ -3479,7 +3634,7 @@ function renderRawStreamPluginWorkspace(ch) {
                     ${rowDerivedHtml}
                   </div>
                 ` : ""}
-                <div style="font-size:11.5px;color:var(--fg-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc((it.body_text || it.url || "").slice(0, 120))}</div>
+                <div style="font-size:11.5px;color:var(--fg-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;word-break:break-word;width:100%;">${esc((it.body_text || it.url || "").slice(0, 120))}</div>
                 <div style="font-size:10.5px;color:var(--muted);width:100%;display:flex;justify-content:space-between;gap:6px;">
                   <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(leftSub)}</span>
                   <span class="mono" style="flex:none;">${esc(fmtTimeShort(it.t_start))}</span>
@@ -3509,7 +3664,7 @@ function renderRawStreamPluginWorkspace(ch) {
         <div class="mid-head mid-head--compact">
           <div class="mid-head-top">
             <div style="display:flex;align-items:center;gap:6px;min-width:0;">
-              <span class="mid-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(channelDisplayName(ch))}</span>
+              <span class="mid-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(channelDisplayName(ch))}">${esc(channelSidebarName(ch))}</span>
               <span class="origin-badge ${isPlugin ? "community" : "first-party"}">${isPlugin ? "社区" : "官方"}</span>
               ${ds.configured ? `<span class="dot ${ds.running ? "ok" : "amber"}" title="${ds.running ? "守护进程运行中" : "守护进程未启动"}"></span>` : ""}
             </div>
