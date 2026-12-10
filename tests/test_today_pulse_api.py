@@ -489,3 +489,151 @@ def test_today_pulse_performance_under_50ms(tmp_path: Path) -> None:
             assert r_warm.status_code == 200
         warm_ms = statistics.median(warm_samples)
         assert warm_ms < 50.0, f"Warm /api/v1/today/pulse median took {warm_ms:.2f}ms (samples={warm_samples}, expected < 50ms)"
+
+
+def test_today_pulse_recent_feed_recalls_and_enriched_diffs(tmp_path: Path) -> None:
+    """Verify Plan A+ backend enrichments: merged recent_feed, recent_recalls (+ remote audit), and rich dream diffs."""
+    import json
+
+    hub_dir = tmp_path / "hub_plan_a_plus"
+    store = HubStore(hub_dir)
+    now_ms = int(time.time() * 1000)
+
+    ev_chat = store.ingest_event(
+        RawEventIn(
+            source="ai_chat",
+            kind="chat_turn",
+            t_start=now_ms - 60_000,
+            actor="user",
+            project="proj-a",
+            content={"title": "Design review", "text": "Keep cards crisp and single-layer."},
+            provenance={"connector": "test", "source_id": "chat-1"},
+            privacy={"tier": "shareable"},
+        )
+    )["event"]["id"]
+    ev_browser = store.ingest_event(
+        RawEventIn(
+            source="browser",
+            kind="page_visit",
+            t_start=now_ms - 120_000,
+            actor="user",
+            project="proj-a",
+            content={"title": "Spec", "text": "Read typography baseline notes."},
+            provenance={"connector": "test", "source_id": "web-1"},
+            privacy={"tier": "shareable"},
+        )
+    )["event"]["id"]
+
+    m_priv = store.save_manual_memory(
+        MemoryCurationIn(
+            title="Private preference",
+            body="Private local-only workflow note for local machine only.",
+            kind="preference",
+            project="proj-a",
+            evidence_ids=[ev_browser],
+        )
+    )
+    with store._tx(True) as conn:
+        conn.execute("UPDATE memories SET privacy_tier = 'local_only' WHERE id = ?", (m_priv["id"],))
+    store.record_memory_usage([m_priv["id"]])
+
+    batch = store.commit_curation_batch(
+        CurationBatchIn(
+            curator_agent="test-curator",
+            decisions=[
+                {
+                    "project": "proj-a",
+                    "topic": "single_layer_cards",
+                    "statement": "All dashboard panels remain single-layer Z1 surfaces without nested gray boxes.",
+                    "authority": "user_confirmed",
+                    "evidence_ids": [ev_chat],
+                }
+            ],
+        )
+    )
+    dec_id = batch["committed"]["decisions"][0]
+
+    # Seed dream diffs for both the memory and decision
+    store.record_dream_diff_batch(
+        dream_run_key="run_plan_a_plus",
+        changes=[
+            {
+                "target_kind": "memory",
+                "target_id": m_priv["id"],
+                "change_type": "added",
+                "title": m_priv["title"],
+                "summary": "Short summary",
+                "evidence_ids": [ev_browser],
+            },
+            {
+                "target_kind": "decision",
+                "target_id": dec_id,
+                "change_type": "added",
+                "title": "single_layer_cards",
+                "summary": "Short decision summary",
+                "evidence_ids": [ev_chat],
+            },
+        ],
+    )
+
+    # Seed one remote MCP recall audit entry in remote_mcp_audit.jsonl
+    audit_path = hub_dir / "remote_mcp_audit.jsonl"
+    audit_path.write_text(
+        json.dumps(
+            {
+                "ts_ms": now_ms + 5000,
+                "grant_id": "gr_1",
+                "agent_label": "Claude.ai",
+                "tool": "recall_memory",
+                "status": "ok",
+                "latency_ms": 22.0,
+                "result_count": 4,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # 1. /api/v1/today/pulse -> recent_feed + recent_recalls
+    r_pulse = client.get("/api/v1/today/pulse")
+    assert r_pulse.status_code == 200
+    pulse = r_pulse.json()
+
+    feed = pulse["recent_feed"]
+    by_id = {item["id"]: item for item in feed}
+    assert m_priv["id"] in by_id and dec_id in by_id
+    assert by_id[m_priv["id"]]["target_type"] == "memory"
+    assert by_id[m_priv["id"]]["privacy"] == "local_only"
+    assert by_id[m_priv["id"]]["primary_source"] == "browser"
+    assert by_id[m_priv["id"]]["project"] == "proj-a"
+    assert by_id[m_priv["id"]]["evidence_count"] == 1
+    assert by_id[dec_id]["target_type"] == "decision"
+    assert by_id[dec_id]["kind"] == "decision"
+    assert by_id[dec_id]["privacy"] == "shareable"
+    assert by_id[dec_id]["primary_source"] == "ai_chat"
+    assert by_id[dec_id]["verified"] is True
+    assert "single-layer Z1" in by_id[dec_id]["body"]
+
+    recalls = pulse["recent_recalls"]
+    assert len(recalls) == 2
+    assert recalls[0]["source"] == "remote_mcp"
+    assert recalls[0]["agent"] == "Claude.ai"
+    assert recalls[0]["count"] == 4
+    assert recalls[1]["source"] == "local"
+    assert recalls[1]["memory_id"] == m_priv["id"]
+
+    # 2. /api/v1/feed/memory-diffs -> enriched body, privacy, project, primary_source
+    r_diffs = client.get("/api/v1/feed/memory-diffs")
+    assert r_diffs.status_code == 200
+    diff_items = r_diffs.json()["batches"][0]["items"]
+    diff_by_target = {it["target_id"]: it for it in diff_items}
+    assert diff_by_target[m_priv["id"]]["body"] == "Private local-only workflow note for local machine only."
+    assert diff_by_target[m_priv["id"]]["privacy"] == "local_only"
+    assert diff_by_target[m_priv["id"]]["project"] == "proj-a"
+    assert diff_by_target[m_priv["id"]]["primary_source"] == "browser"
+    assert "single-layer Z1" in diff_by_target[dec_id]["body"]
+    assert diff_by_target[dec_id]["privacy"] == "shareable"
+    assert diff_by_target[dec_id]["project"] == "proj-a"
+    assert diff_by_target[dec_id]["primary_source"] == "ai_chat"

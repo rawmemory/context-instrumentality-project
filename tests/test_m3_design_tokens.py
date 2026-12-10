@@ -495,9 +495,12 @@ def test_four_level_elevation_scrims_and_visual_craft_guards() -> None:
     assert "var(--md-sys-elevation-1), var(--md-sys-focus-ring)" in _extract_rule_block(css, ".mv2-search-pill:focus-within")
     assert "outline: none" in _extract_rule_block(css, ".chub-input:focus")
 
-    # 6. macOS Knowledge clearance, Today rhythm, Graph popover/legend, checkboxes & zero var(--mono)
+    # 6. macOS Knowledge clearance, Plan A+ Today layout, Graph popover/legend, checkboxes & zero var(--mono)
     assert "body.native-macos .kn-topbar { padding-top: 22px; }" in css
-    assert "margin-top: 16px" in _extract_rule_block(css, "#hb-pillars-host .rm-pillars-bar")
+    assert "grid-template-columns: minmax(0, 1fr) 336px" in _extract_rule_block(css, ".hb-grid")
+    assert "--card-shadow" in _extract_rule_block(css, ".hb-fcard")
+    assert "--card-shadow" in _extract_rule_block(css, ".hb-rail-card")
+    assert ".hb-omni" not in css and "#hb-pillars-host" not in css
     assert "margin: 14px 0 14px" in _extract_rule_block(css, ".dream-strip.hb-settings-card")
     assert "min-width: 176px" in _extract_rule_block(css, ".mg-edge-pop")
     assert ".mg-leg-dot.amber" in css and ".mg-leg-line.solid" in css

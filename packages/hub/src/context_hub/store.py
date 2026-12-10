@@ -7079,9 +7079,16 @@ class HubStore:
                     )
         return inserted
 
-    def _dream_diff_dict(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    def _dream_diff_dict(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        primary_sources: dict[tuple[str, str], str] | None = None,
+    ) -> dict[str, Any]:
         ev_ids = json.loads(row["evidence_ids_json"] or "[]")
         evidence_previews: list[dict[str, Any]] = []
+        preview_primary_source: str | None = None
         for eid in ev_ids[:4]:
             r = conn.execute(
                 "SELECT id, source, privacy_tier, t_start, title, body_text FROM raw_events WHERE id = ? AND deleted = 0",
@@ -7089,6 +7096,9 @@ class HubStore:
             ).fetchone()
             if r is None or r["privacy_tier"] == "local_only":
                 continue
+            src_str = str(r["source"] or "").strip()
+            if src_str and (preview_primary_source is None or (preview_primary_source == "notes.manual" and src_str != "notes.manual")):
+                preview_primary_source = src_str
             raw_snippet = (r["body_text"] or r["title"] or "").strip()[:240]
             clean_snippet, _ = redact_sensitive_text(raw_snippet)
             evidence_previews.append(
@@ -7101,22 +7111,96 @@ class HubStore:
             )
         keys = set(row.keys())
         target_kind = str(row["target_kind"] or "")
+        target_id = str(row["target_id"] or "")
         memory_kind: str | None = None
+        body_text = ""
+        privacy_tier = "shareable"
+        project_val: str | None = None
+
         if target_kind == "decision":
             memory_kind = "decision"
-        elif target_kind == "memory":
-            joined_kind = row["joined_memory_kind"] if "joined_memory_kind" in keys else None
-            if joined_kind:
-                memory_kind = str(joined_kind)
+            if "joined_decision_body" in keys:
+                body_text = str(row["joined_decision_body"] or "").strip()
+                if row["joined_decision_privacy"]:
+                    privacy_tier = str(row["joined_decision_privacy"])
+                if row["joined_decision_project"]:
+                    project_val = str(row["joined_decision_project"]).strip() or None
             else:
-                mrow = conn.execute(
-                    "SELECT kind FROM memories WHERE id = ?",
-                    (row["target_id"],),
+                drow = conn.execute(
+                    "SELECT statement, privacy_tier, project FROM decisions WHERE id = ?",
+                    (target_id,),
                 ).fetchone()
-                if mrow is not None and mrow["kind"]:
-                    memory_kind = str(mrow["kind"])
+                if drow is not None:
+                    body_text = str(drow["statement"] or "").strip()
+                    if drow["privacy_tier"]:
+                        privacy_tier = str(drow["privacy_tier"])
+                    if drow["project"]:
+                        project_val = str(drow["project"]).strip() or None
+        elif target_kind == "memory":
+            if "joined_memory_kind" in keys:
+                joined_kind = row["joined_memory_kind"]
+                if joined_kind:
+                    memory_kind = str(joined_kind)
                 elif str(row["change_type"] or "") == "procedural_promoted":
                     memory_kind = "procedure"
+                if "joined_memory_body" in keys and row["joined_memory_body"]:
+                    body_text = str(row["joined_memory_body"]).strip()
+                if "joined_memory_privacy" in keys and row["joined_memory_privacy"]:
+                    privacy_tier = str(row["joined_memory_privacy"])
+                if "joined_memory_project" in keys and row["joined_memory_project"]:
+                    project_val = str(row["joined_memory_project"]).strip() or None
+            else:
+                mrow = conn.execute(
+                    "SELECT kind, body, privacy_tier, project FROM memories WHERE id = ?",
+                    (target_id,),
+                ).fetchone()
+                if mrow is not None:
+                    if mrow["kind"]:
+                        memory_kind = str(mrow["kind"])
+                    body_text = str(mrow["body"] or "").strip()
+                    if mrow["privacy_tier"]:
+                        privacy_tier = str(mrow["privacy_tier"])
+                    if mrow["project"]:
+                        project_val = str(mrow["project"]).strip() or None
+                elif str(row["change_type"] or "") == "procedural_promoted":
+                    memory_kind = "procedure"
+
+        if not body_text:
+            body_text = str(row["summary"] or row["after_snapshot"] or "").strip()
+        if len(body_text) > 500:
+            body_text = body_text[:500]
+        if privacy_tier != "local_only":
+            privacy_tier = "shareable"
+
+        primary_source: str | None = preview_primary_source
+        if not primary_source and primary_sources is not None:
+            primary_source = primary_sources.get((target_kind, target_id))
+        elif not primary_source and target_id:
+            if target_kind == "memory":
+                srow = conn.execute(
+                    """SELECT r.source
+                       FROM memory_evidence me
+                       JOIN raw_events r ON r.id = me.raw_id
+                       WHERE me.memory_id = ? AND r.source IS NOT NULL AND TRIM(r.source) != ''
+                       ORDER BY CASE WHEN r.source = 'notes.manual' THEN 1 ELSE 0 END ASC, r.t_start DESC
+                       LIMIT 1""",
+                    (target_id,),
+                ).fetchone()
+                if srow is not None and srow["source"]:
+                    primary_source = str(srow["source"]).strip() or None
+            elif target_kind == "decision":
+                srow = conn.execute(
+                    """SELECT r.source
+                       FROM decision_evidence de
+                       JOIN raw_events r ON r.id = de.raw_id
+                       WHERE de.decision_id = ? AND r.source IS NOT NULL AND TRIM(r.source) != ''
+                       ORDER BY CASE WHEN r.source = 'notes.manual' THEN 1 ELSE 0 END ASC, r.t_start DESC
+                       LIMIT 1""",
+                    (target_id,),
+                ).fetchone()
+                if srow is not None and srow["source"]:
+                    primary_source = str(srow["source"]).strip() or None
+
         return {
             "id": row["id"],
             "dream_run_key": row["dream_run_key"],
@@ -7126,6 +7210,10 @@ class HubStore:
             "change_type": row["change_type"],
             "title": row["title"],
             "summary": row["summary"],
+            "body": body_text,
+            "privacy": privacy_tier,
+            "project": project_val,
+            "primary_source": primary_source,
             "before_snapshot": row["before_snapshot"],
             "after_snapshot": row["after_snapshot"],
             "evidence_ids": ev_ids,
@@ -7147,16 +7235,64 @@ class HubStore:
         where = "" if include_reverted else "WHERE d.status != 'reverted'"
         with self._tx(False) as conn:
             rows = conn.execute(
-                f"""SELECT d.*, m.kind AS joined_memory_kind
+                f"""SELECT d.*,
+                           m.kind AS joined_memory_kind,
+                           m.body AS joined_memory_body,
+                           m.privacy_tier AS joined_memory_privacy,
+                           m.project AS joined_memory_project,
+                           dec.statement AS joined_decision_body,
+                           dec.privacy_tier AS joined_decision_privacy,
+                           dec.project AS joined_decision_project
                     FROM dream_diffs d
                     LEFT JOIN memories m ON d.target_kind = 'memory' AND m.id = d.target_id
+                    LEFT JOIN decisions dec ON d.target_kind = 'decision' AND dec.id = d.target_id
                     {where}
                     ORDER BY d.created_at DESC, d.id DESC
                     LIMIT 120"""
             ).fetchall()
+            primary_sources: dict[tuple[str, str], str] = {}
+            mem_target_ids = sorted(
+                {str(r["target_id"]) for r in rows if str(r["target_kind"] or "") == "memory" and r["target_id"]}
+            )
+            dec_target_ids = sorted(
+                {str(r["target_id"]) for r in rows if str(r["target_kind"] or "") == "decision" and r["target_id"]}
+            )
+            if mem_target_ids:
+                ph = ",".join("?" for _ in mem_target_ids)
+                for sr in conn.execute(
+                    f"""SELECT me.memory_id,
+                               COALESCE(
+                                   MIN(CASE WHEN r.source IS NOT NULL AND TRIM(r.source) != '' AND r.source != 'notes.manual' THEN r.source END),
+                                   MIN(CASE WHEN r.source IS NOT NULL AND TRIM(r.source) != '' THEN r.source END)
+                               ) AS primary_source
+                        FROM memory_evidence me
+                        JOIN raw_events r ON r.id = me.raw_id
+                        WHERE me.memory_id IN ({ph})
+                        GROUP BY me.memory_id""",
+                    mem_target_ids,
+                ).fetchall():
+                    if sr["primary_source"]:
+                        primary_sources[("memory", str(sr["memory_id"]))] = str(sr["primary_source"]).strip()
+            if dec_target_ids:
+                ph = ",".join("?" for _ in dec_target_ids)
+                for sr in conn.execute(
+                    f"""SELECT de.decision_id,
+                               COALESCE(
+                                   MIN(CASE WHEN r.source IS NOT NULL AND TRIM(r.source) != '' AND r.source != 'notes.manual' THEN r.source END),
+                                   MIN(CASE WHEN r.source IS NOT NULL AND TRIM(r.source) != '' THEN r.source END)
+                               ) AS primary_source
+                        FROM decision_evidence de
+                        JOIN raw_events r ON r.id = de.raw_id
+                        WHERE de.decision_id IN ({ph})
+                        GROUP BY de.decision_id""",
+                    dec_target_ids,
+                ).fetchall():
+                    if sr["primary_source"]:
+                        primary_sources[("decision", str(sr["decision_id"]))] = str(sr["primary_source"]).strip()
+
             grouped: dict[str, dict[str, Any]] = {}
             for r in rows:
-                item = self._dream_diff_dict(conn, r)
+                item = self._dream_diff_dict(conn, r, primary_sources=primary_sources)
                 rk = item["dream_run_key"]
                 if rk not in grouped:
                     if len(grouped) >= max(1, min(limit_batches, 30)):

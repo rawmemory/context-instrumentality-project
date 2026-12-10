@@ -819,20 +819,19 @@ async function run() {
   const tab = w.document.getElementById('tab-today');
   tab.querySelector('[data-dc-action="toggle-settings"]')?.click();
   await new Promise((r) => setTimeout(r, 60));
-  const learnedTxt = tab.querySelector('#hb-learned-host')?.textContent || '';
-  const echoTxt = tab.querySelector('.hb-card--echo')?.textContent || '';
+  const feedTxt = tab.querySelector('#hb-feed-host')?.textContent || '';
   const schedTxt = tab.querySelector('.dc-sched-note')?.textContent || '';
-  console.log(JSON.stringify({ errs: w.__errs, learnedTxt, echoTxt, schedTxt }));
+  console.log(JSON.stringify({ errs: w.__errs, feedTxt, schedTxt }));
   process.exit(0);
 }
 run().catch((e) => { console.error(e); process.exit(1); });
 """
     out = _run_jsdom(tmp_path, script)
     assert out["errs"] == []
-    assert "QA Demo Manual" in out["learnedTxt"]
-    assert "近期新记忆都看过啦" not in out["learnedTxt"]
-    assert "手动记录" in out["echoTxt"]
-    assert "1 条对话" not in out["echoTxt"]
+    assert "QA Demo Manual" in out["feedTxt"]
+    assert "近期新记忆都看过啦" not in out["feedTxt"]
+    assert "手动记录" in out["feedTxt"]
+    assert "1 条对话" not in out["feedTxt"]
     assert "安装桌面客户端后自动启用" not in out["schedTxt"]
     assert "保存设置" in out["schedTxt"]
 

@@ -24,6 +24,7 @@ from context_hub.dream_runner import (
     save_dream_config,
 )
 from context_hub.mcp_server import default_data_dir
+from context_hub.remote_mcp import audit_file_path, read_remote_audit
 from context_hub.store import HubStore, HubStoreError
 
 
@@ -154,6 +155,8 @@ def _empty_today_pulse(now_dt: datetime.datetime | None = None) -> dict[str, Any
         },
         "echoes": [],
         "recent_memories": [],
+        "recent_feed": [],
+        "recent_recalls": [],
     }
 
 
@@ -161,8 +164,9 @@ def compute_today_pulse(
     conn: sqlite3.Connection,
     *,
     now_dt: datetime.datetime | None = None,
+    data_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Compute Plan B v2 Homepage pulse payload on a single read-only SQLite connection (zero N+1)."""
+    """Compute Homepage pulse payload on a single read-only SQLite connection (zero N+1)."""
     now_local = (now_dt or datetime.datetime.now().astimezone()).astimezone()
     now_ts_ms = int(now_local.timestamp() * 1000)
     week_ago_ms = now_ts_ms - 7 * 86_400_000
@@ -174,7 +178,7 @@ def compute_today_pulse(
         for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     }
 
-    # ---------------- 1. Recall, Echoes & Recent Memories ----------------
+    # ---------------- 1. Recall, Echoes, Recent Feed & Recent Recalls ----------------
     total_recalls = 0
     used_this_week = 0
     new_this_week = 0
@@ -183,6 +187,9 @@ def compute_today_pulse(
     top_memory: dict[str, Any] | None = None
     echo_rows: list[sqlite3.Row] = []
     recent_rows: list[sqlite3.Row] = []
+    feed_mem_rows: list[sqlite3.Row] = []
+    feed_dec_rows: list[sqlite3.Row] = []
+    recalled_mem_rows: list[sqlite3.Row] = []
 
     if "memories" in tables:
         m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
@@ -206,6 +213,10 @@ def compute_today_pulse(
         kind_expr = "COALESCE(kind, 'fact')" if "kind" in m_cols else "'fact'"
         title_expr = "COALESCE(title, '')" if "title" in m_cols else "''"
         body_expr = "COALESCE(body, '')" if "body" in m_cols else "''"
+        privacy_expr = "COALESCE(privacy_tier, 'shareable')" if "privacy_tier" in m_cols else "'shareable'"
+        trust_expr = "COALESCE(trust_level, '')" if "trust_level" in m_cols else "''"
+        manual_edited_expr = "COALESCE(manual_edited, 0)" if "manual_edited" in m_cols else "CAST(0 AS INTEGER)"
+        procedural_expr = "COALESCE(procedural, 0)" if "procedural" in m_cols else "CAST(0 AS INTEGER)"
 
         agg_row = conn.execute(
             f"""SELECT COUNT(*) AS cnt,
@@ -277,6 +288,10 @@ def compute_today_pulse(
                        {title_expr} AS title,
                        {body_expr} AS body,
                        {kind_expr} AS kind,
+                       {privacy_expr} AS privacy_tier,
+                       {trust_expr} AS trust_level,
+                       {manual_edited_expr} AS manual_edited,
+                       {procedural_expr} AS procedural,
                        {usage_expr} AS usage_count,
                        {last_used_expr} AS last_used_at,
                        {created_expr} AS created_at,
@@ -289,25 +304,89 @@ def compute_today_pulse(
             where_params,
         ).fetchall()
 
+        feed_mem_rows = conn.execute(
+            f"""SELECT id,
+                       {title_expr} AS title,
+                       substr({body_expr}, 1, 360) AS body,
+                       {kind_expr} AS kind,
+                       {privacy_expr} AS privacy_tier,
+                       {trust_expr} AS trust_level,
+                       {manual_edited_expr} AS manual_edited,
+                       {procedural_expr} AS procedural,
+                       {usage_expr} AS usage_count,
+                       {last_used_expr} AS last_used_at,
+                       {created_expr} AS created_at,
+                       {updated_expr} AS updated_at,
+                       {project_expr} AS project
+                FROM memories
+                WHERE {where_sql}
+                ORDER BY COALESCE(NULLIF({updated_expr}, 0), {created_expr}) DESC, {created_expr} DESC, id DESC
+                LIMIT 30""",
+            where_params,
+        ).fetchall()
+
+        if "last_used_at" in m_cols:
+            recalled_mem_rows = conn.execute(
+                f"""SELECT id,
+                           {title_expr} AS title,
+                           substr({body_expr}, 1, 160) AS body,
+                           {kind_expr} AS kind,
+                           {project_expr} AS project,
+                           {usage_expr} AS usage_count,
+                           {last_used_expr} AS last_used_at
+                    FROM memories
+                    WHERE {where_sql}
+                      AND {last_used_expr} IS NOT NULL
+                    ORDER BY {last_used_expr} DESC, {usage_expr} DESC, id ASC
+                    LIMIT 4""",
+                where_params,
+            ).fetchall()
+
     if "decisions" in tables:
         d_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
-        if "status" in d_cols:
-            decisions_count = int(
-                conn.execute("SELECT COUNT(*) FROM decisions WHERE status = 'active'").fetchone()[0] or 0
-            )
-        else:
-            decisions_count = int(conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] or 0)
+        d_where_sql = "status = 'active'" if "status" in d_cols else "1=1"
+        decisions_count = int(
+            conn.execute(f"SELECT COUNT(*) FROM decisions WHERE {d_where_sql}").fetchone()[0] or 0
+        )
+        d_topic_expr = "COALESCE(topic, '')" if "topic" in d_cols else "''"
+        d_stmt_expr = "COALESCE(statement, '')" if "statement" in d_cols else "''"
+        d_proj_expr = "project" if "project" in d_cols else "NULL"
+        d_priv_expr = "COALESCE(privacy_tier, 'shareable')" if "privacy_tier" in d_cols else "'shareable'"
+        d_auth_expr = "COALESCE(authority, '')" if "authority" in d_cols else "''"
+        d_trust_expr = "COALESCE(trust_level, '')" if "trust_level" in d_cols else "''"
+        d_created_expr = "COALESCE(created_at, 0)" if "created_at" in d_cols else "CAST(0 AS INTEGER)"
+        d_updated_expr = "COALESCE(updated_at, 0)" if "updated_at" in d_cols else "CAST(0 AS INTEGER)"
+        feed_dec_rows = conn.execute(
+            f"""SELECT id,
+                       {d_topic_expr} AS title,
+                       substr({d_stmt_expr}, 1, 360) AS body,
+                       {d_proj_expr} AS project,
+                       {d_priv_expr} AS privacy_tier,
+                       {d_auth_expr} AS authority,
+                       {d_trust_expr} AS trust_level,
+                       {d_created_expr} AS created_at,
+                       {d_updated_expr} AS updated_at
+                FROM decisions
+                WHERE {d_where_sql}
+                ORDER BY COALESCE(NULLIF({d_updated_expr}, 0), {d_created_expr}) DESC, {d_created_expr} DESC, id DESC
+                LIMIT 30"""
+        ).fetchall()
 
     ev_counts: dict[str, int] = {}
     ev_non_manual_counts: dict[str, int] = {}
-    mem_ids = sorted({str(r["id"]) for r in [*echo_rows, *recent_rows]})
+    mem_primary_sources: dict[str, str] = {}
+    mem_ids = sorted({str(r["id"]) for r in [*echo_rows, *recent_rows, *feed_mem_rows]})
     if mem_ids and "memory_evidence" in tables:
         ph = ",".join("?" for _ in mem_ids)
         if "raw_events" in tables:
             for er in conn.execute(
                 f"""SELECT me.memory_id,
                            COUNT(*) AS cnt,
-                           SUM(CASE WHEN COALESCE(r.source, '') != 'notes.manual' THEN 1 ELSE 0 END) AS non_manual_cnt
+                           SUM(CASE WHEN COALESCE(r.source, '') != 'notes.manual' THEN 1 ELSE 0 END) AS non_manual_cnt,
+                           COALESCE(
+                               MIN(CASE WHEN r.source IS NOT NULL AND TRIM(r.source) != '' AND r.source != 'notes.manual' THEN r.source END),
+                               MIN(CASE WHEN r.source IS NOT NULL AND TRIM(r.source) != '' THEN r.source END)
+                           ) AS primary_source
                     FROM memory_evidence me
                     LEFT JOIN raw_events r ON r.id = me.raw_id
                     WHERE me.memory_id IN ({ph})
@@ -317,6 +396,8 @@ def compute_today_pulse(
                 mid = str(er["memory_id"])
                 ev_counts[mid] = int(er["cnt"] or 0)
                 ev_non_manual_counts[mid] = int(er["non_manual_cnt"] or 0)
+                if er["primary_source"]:
+                    mem_primary_sources[mid] = str(er["primary_source"]).strip()
         else:
             for er in conn.execute(
                 f"SELECT memory_id, COUNT(*) AS cnt FROM memory_evidence WHERE memory_id IN ({ph}) GROUP BY memory_id",
@@ -326,6 +407,36 @@ def compute_today_pulse(
                 cnt = int(er["cnt"] or 0)
                 ev_counts[mid] = cnt
                 ev_non_manual_counts[mid] = cnt
+
+    dec_ev_counts: dict[str, int] = {}
+    dec_primary_sources: dict[str, str] = {}
+    dec_ids = sorted({str(r["id"]) for r in feed_dec_rows})
+    if dec_ids and "decision_evidence" in tables:
+        ph = ",".join("?" for _ in dec_ids)
+        if "raw_events" in tables:
+            for er in conn.execute(
+                f"""SELECT de.decision_id,
+                           COUNT(*) AS cnt,
+                           COALESCE(
+                               MIN(CASE WHEN r.source IS NOT NULL AND TRIM(r.source) != '' AND r.source != 'notes.manual' THEN r.source END),
+                               MIN(CASE WHEN r.source IS NOT NULL AND TRIM(r.source) != '' THEN r.source END)
+                           ) AS primary_source
+                    FROM decision_evidence de
+                    LEFT JOIN raw_events r ON r.id = de.raw_id
+                    WHERE de.decision_id IN ({ph})
+                    GROUP BY de.decision_id""",
+                dec_ids,
+            ).fetchall():
+                did = str(er["decision_id"])
+                dec_ev_counts[did] = int(er["cnt"] or 0)
+                if er["primary_source"]:
+                    dec_primary_sources[did] = str(er["primary_source"]).strip()
+        else:
+            for er in conn.execute(
+                f"SELECT decision_id, COUNT(*) AS cnt FROM decision_evidence WHERE decision_id IN ({ph}) GROUP BY decision_id",
+                dec_ids,
+            ).fetchall():
+                dec_ev_counts[str(er["decision_id"])] = int(er["cnt"] or 0)
 
     echoes = [
         {
@@ -348,9 +459,14 @@ def compute_today_pulse(
     recent_memories = [
         {
             "id": str(r["id"]),
+            "target_type": "memory",
             "title": str(r["title"] or ""),
             "body": str(r["body"] or ""),
             "kind": str(r["kind"] or "fact"),
+            "procedural": bool(int(r["procedural"] or 0)),
+            "privacy": "local_only" if str(r["privacy_tier"] or "") == "local_only" else "shareable",
+            "verified": bool(str(r["trust_level"] or "") == "user_direct" or int(r["manual_edited"] or 0) == 1),
+            "primary_source": mem_primary_sources.get(str(r["id"])),
             "usage_count": int(r["usage_count"] or 0),
             "last_used_at": int(r["last_used_at"]) if r["last_used_at"] is not None else None,
             "created_at": int(r["created_at"] or 0),
@@ -363,6 +479,138 @@ def compute_today_pulse(
         }
         for r in recent_rows
     ]
+
+    merged_feed: list[dict[str, Any]] = []
+    for r in feed_mem_rows:
+        mid = str(r["id"])
+        is_proc = bool(int(r["procedural"] or 0))
+        merged_feed.append(
+            {
+                "id": mid,
+                "target_type": "memory",
+                "kind": str(r["kind"] or "fact"),
+                "procedural": is_proc,
+                "title": str(r["title"] or ""),
+                "body": str(r["body"] or ""),
+                "privacy": "local_only" if str(r["privacy_tier"] or "") == "local_only" else "shareable",
+                "verified": bool(str(r["trust_level"] or "") == "user_direct" or int(r["manual_edited"] or 0) == 1),
+                "project": str(r["project"]) if r["project"] else None,
+                "primary_source": mem_primary_sources.get(mid),
+                "usage_count": int(r["usage_count"] or 0),
+                "last_used_at": int(r["last_used_at"]) if r["last_used_at"] is not None else None,
+                "created_at": int(r["created_at"] or 0),
+                "updated_at": int(r["updated_at"] or 0),
+                "evidence_count": ev_counts.get(mid, 0),
+                "is_manual_only": bool(ev_counts.get(mid, 0) > 0 and ev_non_manual_counts.get(mid, 0) == 0),
+            }
+        )
+    for r in feed_dec_rows:
+        did = str(r["id"])
+        merged_feed.append(
+            {
+                "id": did,
+                "target_type": "decision",
+                "kind": "decision",
+                "procedural": False,
+                "title": str(r["title"] or ""),
+                "body": str(r["body"] or ""),
+                "privacy": "local_only" if str(r["privacy_tier"] or "") == "local_only" else "shareable",
+                "verified": bool(
+                    str(r["authority"] or "") == "user_confirmed" or str(r["trust_level"] or "") == "user_direct"
+                ),
+                "project": str(r["project"]) if r["project"] else None,
+                "primary_source": dec_primary_sources.get(did),
+                "usage_count": 0,
+                "last_used_at": None,
+                "created_at": int(r["created_at"] or 0),
+                "updated_at": int(r["updated_at"] or 0),
+                "evidence_count": dec_ev_counts.get(did, 0),
+                "is_manual_only": False,
+            }
+        )
+    merged_feed.sort(
+        key=lambda it: (int(it["updated_at"] or it["created_at"] or 0), int(it["created_at"] or 0), str(it["id"])),
+        reverse=True,
+    )
+    recent_feed = merged_feed[:30]
+
+    recent_recalls: list[dict[str, Any]] = []
+    for r in recalled_mem_rows:
+        recent_recalls.append(
+            {
+                "source": "local",
+                "agent": "",
+                "memory_id": str(r["id"]),
+                "target_type": "memory",
+                "kind": str(r["kind"] or "fact"),
+                "title": str(r["title"] or ""),
+                "body": str(r["body"] or ""),
+                "project": str(r["project"]) if r["project"] else None,
+                "usage_count": int(r["usage_count"] or 0),
+                "count": 1,
+                "ts_ms": int(r["last_used_at"]),
+            }
+        )
+
+    if "remote_mcp_audit" in tables:
+        ra_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(remote_mcp_audit)").fetchall()}
+        if "ts_ms" in ra_cols:
+            ag_expr = "COALESCE(agent_label, '')" if "agent_label" in ra_cols else "''"
+            tool_expr = "COALESCE(tool, 'recall_memory')" if "tool" in ra_cols else "'recall_memory'"
+            cnt_expr = "COALESCE(result_count, 0)" if "result_count" in ra_cols else "CAST(0 AS INTEGER)"
+            st_cond = "WHERE status = 'ok'" if "status" in ra_cols else ""
+            for ar in conn.execute(
+                f"""SELECT ts_ms, {ag_expr} AS agent_label, {tool_expr} AS tool, {cnt_expr} AS result_count
+                    FROM remote_mcp_audit
+                    {st_cond}
+                    ORDER BY ts_ms DESC
+                    LIMIT 4"""
+            ).fetchall():
+                recent_recalls.append(
+                    {
+                        "source": "remote_mcp",
+                        "agent": str(ar["agent_label"] or "云端 Agent"),
+                        "tool": str(ar["tool"] or "recall_memory"),
+                        "memory_id": "",
+                        "target_type": "remote",
+                        "kind": "",
+                        "title": "",
+                        "body": "",
+                        "project": None,
+                        "usage_count": 0,
+                        "count": int(ar["result_count"] or 0),
+                        "ts_ms": int(ar["ts_ms"] or 0),
+                    }
+                )
+
+    if data_dir is not None:
+        with contextlib.suppress(Exception):
+            if audit_file_path(data_dir).is_file():
+                for ar in read_remote_audit(data_dir, limit=8):
+                    if ar.get("status") != "ok":
+                        continue
+                    tool_name = str(ar.get("tool") or "")
+                    if tool_name not in {"recall_memory", "search_knowledge_vault", "expand_evidence"}:
+                        continue
+                    recent_recalls.append(
+                        {
+                            "source": "remote_mcp",
+                            "agent": str(ar.get("agent_label") or "云端 Agent"),
+                            "tool": tool_name,
+                            "memory_id": "",
+                            "target_type": "remote",
+                            "kind": "",
+                            "title": "",
+                            "body": "",
+                            "project": None,
+                            "usage_count": 0,
+                            "count": int(ar.get("result_count") or 0),
+                            "ts_ms": int(ar.get("ts_ms") or 0),
+                        }
+                    )
+
+    recent_recalls.sort(key=lambda it: int(it.get("ts_ms") or 0), reverse=True)
+    recent_recalls = recent_recalls[:4]
 
     # ---------------- 2. 7-Day Rhythm, Streak, Links & Active Sources ----------------
     day_specs: list[tuple[datetime.date, int, int, bool]] = []
@@ -461,6 +709,8 @@ def compute_today_pulse(
         },
         "echoes": echoes,
         "recent_memories": recent_memories,
+        "recent_feed": recent_feed,
+        "recent_recalls": recent_recalls,
     }
 
 
@@ -514,6 +764,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                 return compute_today_pulse(conn)
 
         db_path = store.data_dir / "hub.sqlite3"
+        audit_path = audit_file_path(store.data_dir)
         now_local = datetime.datetime.now().astimezone()
         with pulse_ro["lock"]:
             try:
@@ -521,6 +772,11 @@ def build_dream_router(store: HubStore) -> APIRouter:
             except OSError:
                 _close_pulse_ro_locked()
                 return _empty_today_pulse(now_local)
+            try:
+                st_a = audit_path.stat()
+                audit_sig = (int(st_a.st_mtime_ns), int(st_a.st_size))
+            except OSError:
+                audit_sig = (0, 0)
 
             inode = (int(st.st_dev), int(st.st_ino))
             for attempt in range(2):
@@ -544,7 +800,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                     dv_row = conn.execute("PRAGMA data_version").fetchone()
                     dv = int(dv_row[0]) if dv_row is not None else 0
                     day_key = now_local.date().isoformat()
-                    cache_key = (inode, dv, day_key, now_local.hour)
+                    cache_key = (inode, dv, day_key, now_local.hour, audit_sig)
                     if pulse_ro["cache_key"] == cache_key and pulse_ro["cache_data"] is not None:
                         return pulse_ro["cache_data"]
 
@@ -556,12 +812,16 @@ def build_dream_router(store: HubStore) -> APIRouter:
                         dv_snap_row = conn.execute("PRAGMA data_version").fetchone()
                         if dv_snap_row is not None:
                             dv_snap = int(dv_snap_row[0])
-                        data = compute_today_pulse(conn, now_dt=now_local)
+                        data = compute_today_pulse(
+                            conn,
+                            now_dt=now_local,
+                            data_dir=store.data_dir if audit_sig != (0, 0) else None,
+                        )
                     finally:
                         if in_tx:
                             with contextlib.suppress(sqlite3.Error):
                                 conn.execute("COMMIT")
-                    pulse_ro["cache_key"] = (inode, dv_snap, day_key, now_local.hour)
+                    pulse_ro["cache_key"] = (inode, dv_snap, day_key, now_local.hour, audit_sig)
                     pulse_ro["cache_data"] = data
                     return data
                 except sqlite3.Error:

@@ -194,58 +194,41 @@ async function run() {
   const doc = w.document;
   await new Promise((r) => setTimeout(r, 260));
   const tab = doc.getElementById('tab-today');
-  const strip = tab.querySelector('.chub-strip');
-  const stripText = strip ? strip.textContent : '';
+  const statusCard = tab.querySelector('.hb-rail-card[data-rail-card="status"]');
+  const cardText = statusCard ? statusCard.textContent : '';
   const filledLabels = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
-  const srcPills = Array.from(tab.querySelectorAll('.chub-src-pill')).map((b) => b.textContent.trim());
-  const agentChips = Array.from(tab.querySelectorAll('.chub-agent-chip')).map((b) => b.textContent.trim());
-  const ctaText = tab.querySelector('.chub-strip-cta')?.textContent?.trim() || '';
+  const srcPills = Array.from(statusCard ? statusCard.querySelectorAll('[data-home-action="open-plugins"]') : []).map((b) => b.textContent.trim());
+  const agentChips = Array.from(statusCard ? statusCard.querySelectorAll('[data-home-action="chub-open-agents"]:not(.hb-connect-cta)') : []).map((b) => b.textContent.trim());
+  const ctaText = statusCard?.querySelector('.hb-connect-cta')?.textContent?.trim() || '';
 
-  // Jump to #knowledge via source pill
-  tab.querySelector('.chub-src-pill[data-source-id="knowledge"]')?.click();
-  const tabAfterKnowledge = w.eval('STATE.tab');
-
-  // Jump to #channels/browser via source pill
-  w.switchTab('today');
-  await new Promise((r) => setTimeout(r, 40));
-  tab.querySelector('.chub-src-pill[data-source-id="browser"]')?.click();
-  const tabAfterBrowser = w.eval('STATE.tab');
-  const chAfterBrowser = w.eval('STATE.selectedChannel');
-
-  // Jump to #vault via vault_t1 source pill
-  w.switchTab('today');
-  await new Promise((r) => setTimeout(r, 40));
-  tab.querySelector('.chub-src-pill[data-source-id="vault_t1"]')?.click();
-  const tabAfterVaultT1 = w.eval('STATE.tab');
+  // Jump to #plugins via active source pill
+  statusCard?.querySelector('[data-home-action="open-plugins"]')?.click();
+  const tabAfterSources = w.eval('STATE.tab');
 
   // Jump to #agents remote tab via cloud chip
   w.switchTab('today');
   await new Promise((r) => setTimeout(r, 40));
-  tab.querySelector('.chub-agent-chip.is-cloud')?.click();
+  tab.querySelector('.hb-pill-cloud')?.click();
   const tabAfterCloud = w.eval('STATE.tab');
   const chubTabAfterCloud = w.eval('CONNECT_HUB_STATE.tab');
 
   // Jump to #agents local tab via '+ 连接 Agent' button
   w.switchTab('today');
   await new Promise((r) => setTimeout(r, 40));
-  tab.querySelector('.chub-strip-cta')?.click();
+  tab.querySelector('.hb-connect-cta')?.click();
   const tabAfterCta = w.eval('STATE.tab');
   const chubTabAfterCta = w.eval('CONNECT_HUB_STATE.tab');
 
   console.log(JSON.stringify({
     errs: w.__errs,
-    hasStrip: Boolean(strip),
-    hasSourcesHeading: (stripText.includes('全部数据来源') || stripText.includes('全部 Context 来源')) && stripText.includes('4 个活跃来源'),
-    hasArrow: Boolean(tab.querySelector('.chub-strip-arrow')),
-    hasAgentsHeading: stripText.includes('已连接 Agent'),
+    hasStatusCard: Boolean(statusCard),
+    hasSourcesHeading: cardText.includes('活跃来源 (4)'),
+    hasAgentsHeading: cardText.includes('已连接 Agent'),
     filledLabels,
     srcPills,
     agentChips,
     ctaText,
-    tabAfterKnowledge,
-    tabAfterBrowser,
-    chAfterBrowser,
-    tabAfterVaultT1,
+    tabAfterSources,
     tabAfterCloud,
     chubTabAfterCloud,
     tabAfterCta,
@@ -257,17 +240,14 @@ run().catch((e) => { console.error(e); process.exit(1); });
 """
     out = _run_jsdom_script(tmp_path, "today_connect_strip", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
-    assert out["hasStrip"] is True
+    assert out["hasStatusCard"] is True
     assert out["hasSourcesHeading"] is True
-    assert out["hasArrow"] is True
     assert out["hasAgentsHeading"] is True
-    assert out["filledLabels"] == ["记住"]
-    assert out["srcPills"] == ["浏览器", "AI 对话", "知识库", "加密资料 T1"]
+    assert out["filledLabels"] == []
+    assert out["srcPills"] == ["浏览器", "AI 对话", "知识库", "+1"]
     assert out["agentChips"] == ["Antigravity", "Claude Code", "云端: 1"]
     assert out["ctaText"] == "+ 连接 Agent"
-    assert out["tabAfterKnowledge"] == "knowledge"
-    assert out["tabAfterBrowser"] == "channels" and out["chAfterBrowser"] == "browser"
-    assert out["tabAfterVaultT1"] == "vault"
+    assert out["tabAfterSources"] == "plugins"
     assert out["tabAfterCloud"] == "agents" and out["chubTabAfterCloud"] == "remote"
     assert out["tabAfterCta"] == "agents" and out["chubTabAfterCta"] == "local"
 

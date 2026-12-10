@@ -246,9 +246,9 @@ async function run() {
   const doc = w.document;
   await new Promise((r) => setTimeout(r, 220));
 
-  // 1. Today page shows 3-pillar bar -> clicking '知识' jumps to Knowledge tab
+  // 1. Plan A+ Today page omits redundant 3-pillar bar -> clicking sidebar '知识' jumps to Knowledge tab
   const todayPillars = Array.from(doc.querySelectorAll('#tab-today .rm-pillar-btn .rm-pillar-title')).map((e) => e.textContent.trim());
-  doc.querySelector('#tab-today [data-pillar-jump="knowledge"]')?.click();
+  doc.querySelector('#sidebarNav [data-sb-tab="knowledge"]')?.click() || w.switchTab('knowledge');
   await new Promise((r) => setTimeout(r, 150));
 
   const tab = doc.getElementById('tab-knowledge');
@@ -361,7 +361,7 @@ run().catch((err) => { console.error(err); process.exit(1); });
 
     assert out["errs"] == []
     assert out["xss"] == 0
-    assert out["todayPillars"] == ["关于我", "知识", "活跃项目"]
+    assert out["todayPillars"] == [], "Plan A+ Today page must omit redundant 3-pillar tabs"
     assert out["onKnowledgeTab"] is True
     assert out["bezierCount"] >= 4
     assert out["nodesBefore"] == 3

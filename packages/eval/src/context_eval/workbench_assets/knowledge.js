@@ -253,16 +253,17 @@ async function loadKnowledgeStatusBadge() {
     if (stVault && typeof stVault.configured === "boolean") {
       KN_STATE.vaultAvailable = true;
     }
-    const updateTodayPillars = () => {
+    const updateTodayRail = () => {
       if (STATE.tab === "today") {
-        const slot = document.getElementById("hb-pillars-host");
-        if (slot) slot.innerHTML = renderMemoryPillarsBarHtml("", { compact: false });
+        if (typeof renderTodayRailSlot === "function") {
+          renderTodayRailSlot();
+        }
       }
     };
-    updateTodayPillars();
+    updateTodayRail();
     if (stVault && stVault.configured && !KN_STATE.vaultOverview) {
       const ok = await loadKnowledgeVaultOverview({ skipRender: true });
-      if (ok) updateTodayPillars();
+      if (ok) updateTodayRail();
     }
   } catch (_) {}
 }

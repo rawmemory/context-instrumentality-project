@@ -7,7 +7,7 @@ if (new URLSearchParams(location.search).get("native") === "1") {
       const t = ev.target;
       if (!(t instanceof Element)) return;
       if (t.closest("button, a, input, textarea, select, label, summary, [role='button'], [role='switch'], [onclick], [data-action]")) return;
-      const inHeader = ev.clientY <= 34 || Boolean(t.closest(".sb-head, .mid-head, .detail-head, .tl-head, .ma-topbar"));
+      const inHeader = ev.clientY <= 34 || Boolean(t.closest(".sb-head, .mid-head, .detail-head, .tl-head, .ma-topbar, .hb-topbar"));
       if (!inHeader) return;
       ev.preventDefault();
       _dragHandler.postMessage(ev.detail >= 2 ? "zoom" : "drag");
@@ -315,25 +315,32 @@ if (typeof window !== "undefined" && !window.__rmDiagBound) {
 
 let _toastTimer = null;
 let _lastToastErrorMsg = "";
+let _toastActionCb = null;
 function showToast(msg, opts) {
   const el = document.getElementById("toast");
   if (!el) return;
   const text = String(msg ?? "");
   const isErr = _isErrorToastMessage(text, opts);
   el.classList.toggle("is-error", isErr);
+  _toastActionCb = null;
   if (isErr) {
     _lastToastErrorMsg = text;
     reportClientDiagnostic({ kind: "toast_error", message: text });
     el.innerHTML = `<span class="toast-msg">${esc(text)}</span><button type="button" class="toast-act" data-toast-report="1">上报现场</button>`;
+  } else if (opts && opts.actionLabel && typeof opts.onAction === "function") {
+    _toastActionCb = opts.onAction;
+    el.innerHTML = `<span class="toast-msg">${esc(text)}</span><button type="button" class="toast-act" data-toast-action="1">${esc(opts.actionLabel)}</button>`;
   } else {
     el.textContent = text;
   }
   el.classList.add("show");
   clearTimeout(_toastTimer);
+  const dur = isErr ? 5200 : ((opts && opts.actionLabel) ? 4800 : 2600);
   _toastTimer = setTimeout(() => {
     el.classList.remove("show");
     el.classList.remove("is-error");
-  }, isErr ? 5200 : 2600);
+    _toastActionCb = null;
+  }, dur);
 }
 
 function dismissNonErrorToast() {
@@ -341,11 +348,25 @@ function dismissNonErrorToast() {
   if (!el || !el.classList.contains("show") || el.classList.contains("is-error")) return;
   clearTimeout(_toastTimer);
   el.classList.remove("show");
+  _toastActionCb = null;
 }
 
 if (typeof document !== "undefined" && !document.__rmToastDiagBound) {
   document.__rmToastDiagBound = true;
   document.addEventListener("click", (ev) => {
+    const actBtn = ev.target && ev.target.closest ? ev.target.closest("[data-toast-action]") : null;
+    if (actBtn) {
+      const fn = _toastActionCb;
+      _toastActionCb = null;
+      const toastEl = document.getElementById("toast");
+      if (toastEl) {
+        clearTimeout(_toastTimer);
+        toastEl.classList.remove("show");
+        toastEl.classList.remove("is-error");
+      }
+      if (typeof fn === "function") fn();
+      return;
+    }
     const btn = ev.target && ev.target.closest ? ev.target.closest("[data-toast-report]") : null;
     if (!btn) return;
     const toastEl = document.getElementById("toast");
@@ -1108,6 +1129,9 @@ async function reloadAll(announce) {
         safeRender(renderPlugins, "tab-plugins");
         if (typeof prefetchSubscribedRegistries === "function") prefetchSubscribedRegistries(false);
       }
+      if (STATE.tab === "today" && typeof renderTodayRailSlot === "function") {
+        renderTodayRailSlot();
+      }
       scheduleSidebarRender();
     });
     const pMem = loadMemoryLibrary();
@@ -1120,6 +1144,9 @@ async function reloadAll(announce) {
     const pCh = fetch(chUrl).then(r => r.json()).then(ch => {
       STATE.channels = ch;
       scheduleSidebarRender();
+      if (STATE.tab === "today" && typeof renderTodayRailSlot === "function") {
+        renderTodayRailSlot();
+      }
       if (STATE.tab === "plugins") safeRender(renderPlugins, "tab-plugins");
       if (STATE.tab === "channels") {
         safeRender(renderChannels, "tab-channels");
@@ -1136,6 +1163,9 @@ async function reloadAll(announce) {
     const pVt = fetch("/api/vault/status").then(r => r.json()).then(vt => {
       STATE.vault = vt;
       if (STATE.tab === "vault") safeRender(renderVault, "tab-vault");
+      if (STATE.tab === "today" && typeof renderTodayRailSlot === "function") {
+        renderTodayRailSlot();
+      }
       scheduleSidebarRender();
       if (vt && vt.unlocked) loadAutofillPreview();
     });

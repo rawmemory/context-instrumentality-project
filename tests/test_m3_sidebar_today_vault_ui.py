@@ -285,7 +285,7 @@ setTimeout(() => {
 
 
 def test_rec146_today_single_layer_and_m3_button_hierarchy_jsdom(tmp_path: Path) -> None:
-    """REC-192 / REC-146: Plan B v2 minimalist Bento homepage, single Filled CTA, and delegated interactions."""
+    """Plan A+ Homepage: unified topbar, independent editorial feed cards, 2 single-layer right-rail cards, and delegated interactions."""
     script = r"""
 const fs = require('fs');
 const { JSDOM } = require('jsdom');
@@ -321,7 +321,7 @@ const dom = new JSDOM(data.html, {
             total_recalls: 461,
             used_this_week: 16,
             used_this_week_memories: 16,
-            new_this_week_memories: 3,
+            new_this_week_memories: 14,
             active_memories: 27,
             memories_count: 23,
             decisions_count: 4,
@@ -347,48 +347,69 @@ const dom = new JSDOM(data.html, {
             links_total: 102866,
             active_sources_count: 8,
           },
-          echoes: [
-            {
-              id: 'mem_e1',
-              title: '技术评审先给结论',
-              body: '写架构方案时先给结论和取舍表格，再展开实现细节。',
-              kind: 'preference',
-              usage_count: 19,
-              last_used_at: Date.now() - 7200000,
-              created_at: Date.now() - 864000000,
-              project: null,
-              evidence_count: 5,
-            },
-            {
-              id: 'mem_e2',
-              title: 'XSS Guard <img src=x onerror="window.__xssTriggered=true">',
-              body: '优先复用单层表面与克制中性灰阶。',
-              kind: 'workflow',
-              usage_count: 7,
-              last_used_at: Date.now() - 172800000,
-              created_at: Date.now() - 1728000000,
-              project: 'alpha-core',
-              evidence_count: 2,
-            },
-          ],
-          recent_memories: [
+          echoes: [],
+          recent_memories: [],
+          recent_feed: [
             {
               id: 'mem_r1',
-              title: '默认采用本地优先存储',
-              body: '所有原始记录留在本地数据库，不经云端中转。',
+              target_type: 'decision',
               kind: 'decision',
+              title: 'local_first_storage_decision',
+              body: '所有原始记录留在本地数据库，不经云端中转。',
+              privacy: 'shareable',
+              verified: true,
+              project: 'alpha-core',
+              primary_source: 'ai_chat',
               usage_count: 5,
               last_used_at: Date.now() - 1800000,
               created_at: Date.now() - 3600000,
               updated_at: Date.now() - 3600000,
-              project: null,
               evidence_count: 3,
+            },
+            {
+              id: 'mem_r2',
+              target_type: 'memory',
+              kind: 'preference',
+              title: 'XSS Guard <img src=x onerror="window.__xssTriggered=true">',
+              body: '优先复用单层表面与克制中性灰阶。',
+              privacy: 'local_only',
+              verified: true,
+              project: null,
+              primary_source: 'browser',
+              usage_count: 7,
+              last_used_at: Date.now() - 7200000,
+              created_at: Date.now() - 7200000,
+              updated_at: Date.now() - 7200000,
+              evidence_count: 2,
+            },
+          ],
+          recent_recalls: [
+            {
+              source: 'remote_mcp',
+              agent: 'Antigravity',
+              tool: 'recall_memory',
+              count: 3,
+              ts_ms: Date.now() - 720000,
+            },
+            {
+              source: 'local',
+              agent: '',
+              memory_id: 'mem_r1',
+              target_type: 'decision',
+              kind: 'decision',
+              title: 'local_first_storage_decision',
+              body: '所有原始记录留在本地数据库，不经云端中转。',
+              usage_count: 5,
+              ts_ms: Date.now() - 3600000,
             },
           ],
         });
       }
-      if (u.startsWith('/api/timeline/memory/create')) {
-        return ok({ ok: true, id: 'mem_created_1' });
+      if (u.startsWith('/api/timeline/memory/annotate')) {
+        return ok({ ok: true, id: body?.target_id || 'mem_d1' });
+      }
+      if (u.startsWith('/api/timeline/memory/restore')) {
+        return ok({ ok: true });
       }
       if (u.startsWith('/api/timeline/memory')) {
         return ok({ items: [], summary: { returned: 0, memories_active: 27, today_day_key: '2026-12-07' } });
@@ -401,8 +422,12 @@ const dom = new JSDOM(data.html, {
         }
         const prevT = Number(win.__ackThrough || 0);
         const prevI = Array.isArray(win.__ackIds) ? win.__ackIds.slice() : [];
-        win.__ackThrough = Number((body && body.through_ms) || Date.now());
-        return ok({ ok: true, acknowledged_through_ms: win.__ackThrough, acknowledged_ids: win.__ackIds || [], previous_through_ms: prevT, previous_ids: prevI });
+        if (Array.isArray(body && body.ids) && body.ids.length) {
+          win.__ackIds = Array.from(new Set([...prevI, ...body.ids]));
+        } else {
+          win.__ackThrough = Number((body && body.through_ms) || Date.now());
+        }
+        return ok({ ok: true, acknowledged_through_ms: win.__ackThrough || 0, acknowledged_ids: win.__ackIds || [], previous_through_ms: prevT, previous_ids: prevI });
       }
       if (u.startsWith('/api/v1/feed/memory-diffs/') && u.endsWith('/annotate')) {
         return ok({ ok: true, id: 'diff_add', user_annotation: body?.annotation || '' });
@@ -412,10 +437,11 @@ const dom = new JSDOM(data.html, {
       }
       if (u.startsWith('/api/v1/feed/memory-diffs')) {
         const ackThrough = Number(win.__ackThrough || 0);
-        const reviewedAdd = ackThrough > 0 && diffCreatedAt <= ackThrough;
+        const ackIds = new Set(Array.isArray(win.__ackIds) ? win.__ackIds : []);
+        const reviewedAdd = ackIds.has('diff_add') || (ackThrough > 0 && diffCreatedAt <= ackThrough);
         return ok({
           acknowledged_through_ms: ackThrough,
-          acknowledged_ids: win.__ackIds || [],
+          acknowledged_ids: Array.from(ackIds),
           unread_count: reviewedAdd ? 0 : 1,
           batches: [
             {
@@ -425,10 +451,16 @@ const dom = new JSDOM(data.html, {
                 {
                   id: 'diff_add',
                   memory_id: 'mem_d1',
+                  target_id: 'mem_d1',
+                  target_kind: 'memory',
                   memory_kind: 'preference',
                   change_type: 'added',
-                  title: '优先使用单层卡片与高对比度按钮',
-                  summary: '每屏只保留一个高饱和主按钮，避免嵌套边框。',
+                  title: '优先使用单层卡片与克制中性灰阶',
+                  summary: '避免嵌套边框与视觉噪音。',
+                  body: '每屏保持克制的按钮层级与单层中性灰边界，减少阅读负担。',
+                  privacy: 'shareable',
+                  project: 'alpha-core',
+                  primary_source: 'ai_chat',
                   created_at: diffCreatedAt,
                   reviewed: reviewedAdd,
                   evidence_count: 3,
@@ -471,9 +503,9 @@ const dom = new JSDOM(data.html, {
       if (u.startsWith('/api/v1/dream/runs')) return ok({ runs: [] });
       if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
       if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
-      if (u.startsWith('/api/agents/status')) return ok({ clients: [], connected_count: 1, installed_count: 1 });
+      if (u.startsWith('/api/agents/status')) return ok({ clients: [{ id: 'antigravity', name: 'Antigravity', connected: true }], connected_count: 1, installed_count: 1 });
       if (u.startsWith('/api/plugins')) return ok({ plugins: [] });
-      if (u.startsWith('/api/vault/status')) return ok({ initialized: true, unlocked: false, pending_requests: [], pending_requests_count: 0 });
+      if (u.startsWith('/api/vault/status')) return ok({ initialized: true, unlocked: false, pending_requests: [{ id: 'vr_1' }], pending_requests_count: 1 });
       if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
       return ok({});
     };
@@ -486,73 +518,60 @@ async function run() {
   await new Promise((r) => setTimeout(r, 320));
   const tab = doc.getElementById('tab-today');
 
-  // 1. Minimalist Header + Schedule Pill
-  const dateTxt = tab.querySelector('.hb-date')?.textContent?.trim() || '';
-  const greetingTxt = tab.querySelector('.hb-greeting')?.textContent?.trim() || '';
-  const hasVerboseSub = tab.textContent.includes('越来越懂你');
+  // 1. Unified single-line Topbar + removed legacy chrome (ZERO .hb-omni, ZERO #hb-pillars-host, ZERO .hb-card--echo)
+  const pageTitle = tab.querySelector('.hb-page-title')?.textContent?.trim() || '';
+  const dateTxt = tab.querySelector('.hb-page-date')?.textContent?.trim() || '';
+  const segLabels = Array.from(tab.querySelectorAll('.hb-filter-seg .md-seg-btn')).map((b) => b.textContent.replace(/\s+/g, ' ').trim());
   const schedPillTxt = tab.querySelector('.hb-sched-pill')?.textContent?.trim() || '';
-  const drawerInitiallyClosed = !tab.querySelector('.dc-drawer');
+  const ackBtnTxt = tab.querySelector('[data-home-action="ack-all-diffs"]')?.textContent?.trim() || '';
+  const hasOmni = Boolean(tab.querySelector('.hb-omni') || doc.getElementById('hbOmniInput'));
+  const hasPillarsHost = Boolean(doc.getElementById('hb-pillars-host'));
+  const hasEchoCard = Boolean(tab.querySelector('.hb-card--echo') || tab.textContent.includes('记忆回响'));
+  const inlineHandlerCount = tab.querySelectorAll('[onclick],[onchange],[oninput],[onkeydown]').length;
+  const filledAtRest = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
 
-  // Click schedule pill -> opens .dc-drawer; run-now button inside is tonal (not filled); lifecycle drawer lives inside
+  // 2. Schedule pill -> opens .dc-drawer with lifecycle toggle and tonal run-now
+  const drawerInitiallyClosed = !tab.querySelector('.dc-drawer');
   tab.querySelector('.hb-sched-pill')?.click();
   const drawerOpened = Boolean(tab.querySelector('.dc-drawer'));
   const drawerHasLifecycleToggle = Boolean(tab.querySelector('.dc-drawer .dc-lc-toggle'));
   const runNowBtn = tab.querySelector('[data-dc-action="run-now"]');
   const runNowIsTonal = Boolean(runNowBtn?.classList.contains('md-btn--tonal'));
   const runNowIsFilled = Boolean(runNowBtn?.classList.contains('md-btn--filled'));
-  // Close drawer again
   tab.querySelector('.hb-sched-pill')?.click();
   const drawerClosedAgain = !tab.querySelector('.dc-drawer');
 
-  // 2. Sole Filled Primary CTA ('记住') + Omni-Capture Enter submission + CmdK button
-  const filledLabels = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
-  const omniInput = doc.getElementById('hbOmniInput');
-  const omniPlaceholder = omniInput?.getAttribute('placeholder') || '';
-  tab.querySelector('[data-home-action="open-cmdk"]')?.click();
-  const cmdkOpened = !doc.getElementById('cmdkModal')?.classList.contains('hidden');
-  if (typeof w.closeCmdK === 'function') w.closeCmdK();
+  // 3. Independent .hb-fcard feed cards & Right Sticky Rail (strictly 2 single-layer cards)
+  const pendingCardCount = tab.querySelectorAll('.hb-fcard').length;
+  const firstCardBody = tab.querySelector('.hb-fcard .hb-fcard-body')?.textContent?.trim() || '';
+  const railCardCount = tab.querySelectorAll('.hb-rail-col .hb-rail-card').length;
+  const recallHero = tab.querySelector('.hb-kpi-num')?.textContent?.trim() || '';
+  const recallSub = tab.querySelector('.hb-kpi-sub')?.textContent?.trim() || '';
+  const rhythmColCount = tab.querySelectorAll('.hb-rhythm-col').length;
+  const lastRhythmLabel = Array.from(tab.querySelectorAll('.hb-rhythm-lbl')).pop()?.textContent?.trim() || '';
+  const railHasVaultAction = tab.querySelector('#hb-rail-host')?.textContent?.includes('1 条资料库授权待确认') || false;
+  const recallLogCount = tab.querySelectorAll('.hb-log-row').length;
 
-  omniInput.value = '汇报进展时先写结果，再列下一步';
-  omniInput.dispatchEvent(new w.Event('input', { bubbles: true }));
-  omniInput.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  // 4. Filter switching: 近期全部 -> verifies snake_case title humanization & local_only privacy label
+  tab.querySelector('[data-home-action="set-filter"][data-filter="all"]')?.click();
+  const allCardsCount = tab.querySelectorAll('.hb-fcard').length;
+  const allFeedText = tab.querySelector('#hb-feed-host')?.textContent || '';
+  const leakedSnakeCase = allFeedText.includes('local_first_storage_decision');
+  const leakedRawPrivacy = allFeedText.includes('local_only') || allFeedText.includes('shareable');
+  tab.querySelector('[data-home-action="set-filter"][data-filter="decision"]')?.click();
+  const decCardsCount = tab.querySelectorAll('.hb-fcard').length;
+  tab.querySelector('[data-home-action="set-filter"][data-filter="pending"]')?.click();
+
+  // 5. Card ⋯ pop-menu + privacy toggle + inline 改一句 editor (sole Filled '保存' ONLY inside active edit)
+  tab.querySelector('.hb-fcard[data-row-key="diff:diff_add"] [data-home-action="toggle-card-menu"]')?.click();
+  const menuOpen = Boolean(tab.querySelector('.hb-card-pop'));
+  const menuItems = Array.from(tab.querySelectorAll('.hb-card-pop .pop-item')).map((b) => b.textContent.trim());
+  tab.querySelector('.hb-card-pop [data-home-action="toggle-row-privacy"]')?.click();
   await new Promise((r) => setTimeout(r, 80));
-  const omniClearedAfterPost = doc.getElementById('hbOmniInput')?.value === '';
-  const omniPost = w.__posts.find((p) => p.url === '/api/timeline/memory/create');
+  const privacyPost = w.__posts.find((p) => p.url === '/api/timeline/memory/annotate' && p.body?.privacy_tier === 'local_only');
 
-  // 3. 3-Card Bento checks
-  const bentoCardCount = tab.querySelectorAll('.hb-bento .hb-card').length;
-  const recallHero = tab.querySelector('.hb-hero-num')?.textContent?.trim() || '';
-  const recallDelta = tab.querySelector('.hb-delta-pill')?.textContent?.trim() || '';
-  const recallSub = tab.querySelector('.hb-hero-sub')?.textContent?.trim() || '';
-  const dotCols = Array.from(tab.querySelectorAll('.hb-dot-col'));
-  const dotLabels = dotCols.map((c) => c.querySelector('.hb-dot-lbl')?.textContent?.trim() || '');
-  const activeCrestDots = tab.querySelectorAll('.hb-dot-p.is-now').length;
-  const echoBefore = tab.querySelector('.hb-echo-quote')?.textContent?.trim() || '';
-  tab.querySelector('[data-home-action="next-echo"]')?.click();
-  const echoAfter = tab.querySelector('.hb-echo-quote')?.textContent?.trim() || '';
-  tab.querySelector('[data-home-action="copy-echo"]')?.click();
-  await new Promise((r) => setTimeout(r, 40));
-
-  // 4. REC-194: Extra middle flywheel/nudge bar must NOT be rendered on default Homepage
-  const hasMiddleNudgeBar = Boolean(
-    tab.querySelector('.hb-flywheel')
-    || tab.querySelector('.hb-nudge')
-    || tab.textContent.includes('发现新默契'),
-  );
-
-  // 5. Bottom '新记住' 30-second daily review inbox: unread pill, inline 改一句/忘掉, 全部没问题 ✓ + 撤销 + 查看最近已看
-  const secTitle = tab.querySelector('.hb-sec-title')?.textContent?.trim() || '';
-  const unreadPillTxt = tab.querySelector('.hb-unread-pill')?.textContent?.trim() || '';
-  const ackBtnTxt = tab.querySelector('[data-home-action="ack-all-diffs"]')?.textContent?.trim() || '';
-  const rowCount = tab.querySelectorAll('.hb-list .hb-row').length;
-  tab.querySelector('.hb-row[data-row-key="diff:diff_add"] .hb-row-head')?.click();
-  const expandedEl = tab.querySelector('.hb-row[data-row-key="diff:diff_add"] .hb-row-expand');
-  const rowExpanded = Boolean(expandedEl);
-  const forgetBtn = expandedEl?.querySelector('[data-home-action="forget-row"]');
-  const forgetIsDanger = Boolean(forgetBtn?.classList.contains('md-btn--danger'));
-
-  // Inline annotation submit via Enter
-  expandedEl?.querySelector('[data-home-action="start-edit"]')?.click();
+  tab.querySelector('.hb-fcard[data-row-key="diff:diff_add"] [data-home-action="start-edit"]')?.click();
+  const filledWhileEditing = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
   const editInp = tab.querySelector('[data-home-edit-key="diff:diff_add"]');
   editInp.value = '已确认，长期生效';
   editInp.dispatchEvent(new w.Event('input', { bubbles: true }));
@@ -560,66 +579,67 @@ async function run() {
   await new Promise((r) => setTimeout(r, 80));
   const annotatePost = w.__posts.find((p) => p.url.includes('/api/v1/feed/memory-diffs/diff_add/annotate'));
 
-  // Click '全部没问题 ✓' -> transitions to calm zero state with 撤销 & 查看最近已看 ▾
+  // 6. Click '全部没问题 ✓' -> Inbox Zero + 撤销 + 查看最近已看
   tab.querySelector('[data-home-action="ack-all-diffs"]')?.click();
   await new Promise((r) => setTimeout(r, 80));
   const ackPost = w.__posts.find((p) => p.url === '/api/v1/feed/memory-diffs/ack' && !(p.body && p.body.reset));
   const zeroStateVisible = Boolean(tab.querySelector('[data-inbox-state="zero"]'));
   const zeroStateText = tab.querySelector('[data-inbox-state="zero"]')?.textContent?.trim() || '';
   tab.querySelector('[data-home-action="toggle-reviewed-peek"]')?.click();
-  const reviewedPeekCount = tab.querySelectorAll('.hb-reviewed-peek .hb-row').length;
+  const reviewedPeekCount = tab.querySelectorAll('.hb-reviewed-stack .hb-fcard').length;
 
-  // Click '撤销' -> resets watermark and restores unread row
+  // Click '撤销' -> restores pending card
   tab.querySelector('[data-home-action="undo-ack-diffs"]')?.click();
   await new Promise((r) => setTimeout(r, 80));
   const undoAckPost = w.__posts.find((p) => p.url === '/api/v1/feed/memory-diffs/ack' && p.body && p.body.reset === true);
-  const restoredUnreadCount = tab.querySelectorAll('.hb-list .hb-inbox-row').length;
+  const restoredUnreadCount = tab.querySelectorAll('.hb-feed-list .hb-fcard').length;
 
-  // Forget row via danger/inline forget button
-  tab.querySelector('.hb-row[data-row-key="diff:diff_add"] [data-home-action="forget-row"]')?.click();
+  // 7. Forget row via ⋯ menu -> revert POST
+  tab.querySelector('.hb-fcard[data-row-key="diff:diff_add"] [data-home-action="toggle-card-menu"]')?.click();
+  tab.querySelector('.hb-card-pop [data-home-action="forget-row"]')?.click();
   await new Promise((r) => setTimeout(r, 80));
   const revertPost = w.__posts.find((p) => p.url.includes('/api/v1/feed/memory-diffs/diff_add/revert'));
 
-  // Click top memory link -> jumps to memory tab
-  tab.querySelector('[data-home-action="open-memory"]')?.click();
+  // 8. Click '全景 →' -> jumps to memory tab
+  tab.querySelector('[data-home-action="open-all-memories"]')?.click();
   const tabAfterJump = w.eval('STATE').tab;
 
   console.log(JSON.stringify({
     errs: w.__errs,
     xssTriggered: w.__xssTriggered,
+    pageTitle,
     dateTxt,
-    greetingTxt,
-    hasVerboseSub,
+    segLabels,
     schedPillTxt,
+    ackBtnTxt,
+    hasOmni,
+    hasPillarsHost,
+    hasEchoCard,
+    inlineHandlerCount,
+    filledAtRest,
     drawerInitiallyClosed,
     drawerOpened,
     drawerHasLifecycleToggle,
     runNowIsTonal,
     runNowIsFilled,
     drawerClosedAgain,
-    filledLabels,
-    omniPlaceholder,
-    cmdkOpened,
-    omniClearedAfterPost,
-    omniPostTargetType: omniPost?.body?.target_type || '',
-    omniPostBody: omniPost?.body?.body || '',
-    bentoCardCount,
+    pendingCardCount,
+    firstCardBody,
+    railCardCount,
     recallHero,
-    recallDelta,
     recallSub,
-    dotColCount: dotCols.length,
-    lastDotLabel: dotLabels[dotLabels.length - 1] || '',
-    activeCrestDots,
-    echoBefore,
-    echoAfter,
-    copiedEchoCount: w.__copied.length,
-    hasMiddleNudgeBar,
-    secTitle,
-    unreadPillTxt,
-    ackBtnTxt,
-    rowCount,
-    rowExpanded,
-    forgetIsDanger,
+    rhythmColCount,
+    lastRhythmLabel,
+    railHasVaultAction,
+    recallLogCount,
+    allCardsCount,
+    leakedSnakeCase,
+    leakedRawPrivacy,
+    decCardsCount,
+    menuOpen,
+    menuItems,
+    privacyPostCalled: Boolean(privacyPost),
+    filledWhileEditing,
     annotateNote: annotatePost?.body?.annotation || '',
     ackCalled: Boolean(ackPost),
     zeroStateVisible,
@@ -637,37 +657,37 @@ run().catch((e) => { console.error(e); process.exit(1); });
     out = _run_jsdom_script(tmp_path, "today", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
     assert out["xssTriggered"] is False
-    assert out["greetingTxt"] in {"凌晨好", "早上好", "下午好", "晚上好"}
-    assert out["hasVerboseSub"] is False
+    assert out["pageTitle"] == "今天"
     assert not re.search(r"\b20\d{2}\b", out["dateTxt"]), f"Date banner should omit year: {out['dateTxt']}"
+    assert out["segLabels"] == ["待确认 1", "近期全部", "偏好", "决策"]
     assert "23:30 自动整理" in out["schedPillTxt"]
+    assert out["ackBtnTxt"] == "全部没问题 ✓"
+    assert out["hasOmni"] is False, "Plan A+ must remove legacy middle omni input bar"
+    assert out["hasPillarsHost"] is False, "Plan A+ must remove redundant 3-pillar tabs on Today"
+    assert out["hasEchoCard"] is False, "Plan A+ must remove 记忆回响 flashcard"
+    assert out["inlineHandlerCount"] == 0, "Zero inline on* handlers allowed on Today"
+    assert out["filledAtRest"] == [], f"Expected zero Filled buttons at rest on Today, got {out['filledAtRest']}"
     assert out["drawerInitiallyClosed"] is True
     assert out["drawerOpened"] is True
     assert out["drawerHasLifecycleToggle"] is True
     assert out["runNowIsTonal"] is True and out["runNowIsFilled"] is False
     assert out["drawerClosedAgain"] is True
-    assert out["filledLabels"] == ["记住"], f"Expected sole Filled button ['记住'], got {out['filledLabels']}"
-    assert out["omniPlaceholder"] == "记一条给 AI，或搜一下…"
-    assert out["cmdkOpened"] is True
-    assert out["omniClearedAfterPost"] is True
-    assert out["omniPostTargetType"] == "fact"
-    assert out["omniPostBody"] == "汇报进展时先写结果，再列下一步"
-    assert out["bentoCardCount"] == 3
+    assert out["pendingCardCount"] == 1
+    assert "单层中性灰边界" in out["firstCardBody"]
+    assert out["railCardCount"] == 2, f"Expected strictly 2 single-layer right-rail cards, got {out['railCardCount']}"
     assert out["recallHero"] == "461"
-    assert out["recallDelta"] == "本周 16 条"
-    assert out["recallSub"] == "27 条生效记忆"
-    assert out["dotColCount"] == 7 and out["lastDotLabel"] == "今"
-    assert out["activeCrestDots"] == 1
-    assert "先给结论" in out["echoBefore"]
-    assert "单层表面" in out["echoAfter"] and out["echoAfter"] != out["echoBefore"]
-    assert out["copiedEchoCount"] == 1
-    assert out["hasMiddleNudgeBar"] is False, "Default Homepage must not render extra middle nudge/flywheel bar"
-    assert out["secTitle"] == "新记住"
-    assert out["unreadPillTxt"] == "1 条未看"
-    assert out["ackBtnTxt"] == "全部没问题 ✓"
-    assert 1 <= out["rowCount"] <= 10
-    assert out["rowExpanded"] is True
-    assert out["forgetIsDanger"] is True
+    assert "27 条生效" in out["recallSub"] and "连续 212 天" in out["recallSub"]
+    assert out["rhythmColCount"] == 7 and out["lastRhythmLabel"] == "今"
+    assert out["railHasVaultAction"] is True
+    assert out["recallLogCount"] == 2
+    assert out["allCardsCount"] == 3
+    assert out["leakedSnakeCase"] is False, "snake_case title must be humanized on Today feed cards"
+    assert out["leakedRawPrivacy"] is False, "Raw privacy enum must not leak on Today feed cards"
+    assert out["decCardsCount"] == 1
+    assert out["menuOpen"] is True
+    assert out["menuItems"] == ["改一句", "切换为仅本机", "在记忆全景查看", "忘掉"]
+    assert out["privacyPostCalled"] is True
+    assert out["filledWhileEditing"] == ["保存"]
     assert out["annotateNote"] == "已确认，长期生效"
     assert out["ackCalled"] is True
     assert out["zeroStateVisible"] is True

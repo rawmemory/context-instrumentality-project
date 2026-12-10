@@ -52,6 +52,11 @@ function _isQuickStartVisible() {
   const connectedCount = (ag && ag.connected_count) || 0;
   const justConnected = Boolean(STATE.quickStartJustConnected && connectedCount > 0);
   if (!ag || (connectedCount > 0 && !justConnected)) return false;
+  const pulseActive = Number(
+    (typeof TODAY_PULSE_STATE !== "undefined" && TODAY_PULSE_STATE && TODAY_PULSE_STATE.data && TODAY_PULSE_STATE.data.recall && TODAY_PULSE_STATE.data.recall.active_memories) || 0,
+  );
+  const tlActive = Number((STATE.timeline && STATE.timeline.summary && STATE.timeline.summary.memories_active) || 0);
+  if ((pulseActive > 0 || tlActive > 0) && !justConnected) return false;
   return true;
 }
 
@@ -396,8 +401,11 @@ function bindFeedDiffEvents(host) {
 }
 
 function renderFeedDiffSlot() {
-  if (typeof renderHomeLearnedSlot === "function") {
-    renderHomeLearnedSlot();
+  if (typeof renderTodayTopbarSlots === "function") {
+    renderTodayTopbarSlots();
+  }
+  if (typeof renderTodayFeedSlot === "function") {
+    renderTodayFeedSlot();
     return;
   }
   const host = document.getElementById("feed-diff-host");
@@ -814,10 +822,6 @@ function renderDreamHeaderPillHtml() {
     >
       <span class="hb-dot ${dotCls}"></span>
       <span class="tnum">${esc(label)}</span>
-      <svg class="hb-gear-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="12" cy="12" r="3"></circle>
-        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
-      </svg>
     </button>
   `;
 }
@@ -1362,21 +1366,22 @@ async function restoreTimelineItem(id, artifactType) {
   }
 }
 
-// ==================== Homepage Plan B v2: 记忆复利 · 轻便当 (REC-192) ====================
+// ==================== Homepage Plan A+: Unified Topbar, Independent Feed & Sticky Control Rail ====================
 const TODAY_PULSE_STATE = {
   loaded: false,
   loading: false,
   data: null,
-  echoIdx: 0,
-  omniText: "",
-  submittingOmni: false,
-  expandedRowKey: "",
+  filter: "pending",
+  filterUserChosen: false,
+  feedLimit: 15,
   editingRowKey: "",
   editDraft: "",
+  openMenuKey: "",
   busyRowKey: "",
   showReviewedPeek: false,
   lastAckUndo: null,
   ackingAll: false,
+  justRememberedIds: new Set(),
 };
 
 const _HOME_KIND_LABELS = {
@@ -1392,13 +1397,23 @@ const _HOME_KIND_LABELS = {
   manual: "备忘",
 };
 
-function _homeGreeting() {
-  const h = new Date().getHours();
-  if (h < 5) return "凌晨好";
-  if (h < 12) return "早上好";
-  if (h < 18) return "下午好";
-  return "晚上好";
-}
+const _HOME_SOURCE_LABELS = {
+  ai_chat: "AI 对话",
+  browser: "浏览器",
+  clipboard: "剪贴板",
+  voice: "语音记录",
+  window: "窗口焦点",
+  calendar: "日历日程",
+  "calendar.local": "日历日程",
+  knowledge: "本地知识库",
+  knowledge_vault: "本地知识库",
+  notes: "本地笔记",
+  "notes.obsidian": "本地笔记",
+  "notes.manual": "手动记录",
+};
+
+const _HB_MORE_DOTS_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>`;
+const _HB_CHECK_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
 
 function _homeShortDate() {
   const d = new Date();
@@ -1406,25 +1421,13 @@ function _homeShortDate() {
   return `${d.getMonth() + 1} 月 ${d.getDate()} 日 · ${weekdays[d.getDay()]}`;
 }
 
-function _homeRelTime(tsMs) {
-  const n = Number(tsMs || 0);
-  if (!n) return "已记住";
-  const diff = Math.max(0, Date.now() - n);
-  const mins = Math.floor(diff / 60000);
-  if (mins < 5) return "刚刚用过";
-  if (mins < 60) return `${mins} 分钟前用过`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs} 小时前用过`;
-  const days = Math.floor(hrs / 24);
-  if (days === 1) return "昨天用过";
-  if (days < 30) return `${days} 天前用过`;
-  const dt = new Date(n);
-  return `${dt.getMonth() + 1} 月 ${dt.getDate()} 日用过`;
-}
-
-function _homeRowTime(tsMs) {
+function _homeCardRelTime(tsMs) {
   const n = Number(tsMs || 0);
   if (!n) return "";
+  const diff = Math.max(0, Date.now() - n);
+  const mins = Math.floor(diff / 60000);
+  if (mins < 1) return "刚刚";
+  if (mins < 60) return `${mins} 分钟前`;
   const dt = new Date(n);
   const now = new Date();
   const pad = (x) => String(x).padStart(2, "0");
@@ -1432,17 +1435,79 @@ function _homeRowTime(tsMs) {
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const itemDayStart = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
   const dayDiff = Math.round((todayStart - itemDayStart) / 86400000);
-  if (dayDiff === 0) return hhmm;
-  if (dayDiff === 1) return dt.getHours() >= 18 ? `昨晚 ${hhmm}` : `昨天 ${hhmm}`;
-  return `${pad(dt.getMonth() + 1)}/${pad(dt.getDate())}`;
+  if (dayDiff === 0) {
+    const hrs = Math.max(1, Math.floor(mins / 60));
+    return `${hrs} 小时前`;
+  }
+  if (dayDiff === 1) return `昨天 ${hhmm}`;
+  if (dayDiff < 7) return `${dayDiff} 天前`;
+  return `${dt.getMonth() + 1} 月 ${dt.getDate()} 日`;
+}
+
+function _homeCompactRelTime(tsMs) {
+  const n = Number(tsMs || 0);
+  if (!n) return "";
+  const diff = Math.max(0, Date.now() - n);
+  const mins = Math.floor(diff / 60000);
+  if (mins < 1) return "刚刚";
+  if (mins < 60) return `${mins}m 前`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h 前`;
+  const days = Math.floor(hrs / 24);
+  if (days < 30) return `${days}d 前`;
+  const dt = new Date(n);
+  return `${dt.getMonth() + 1}/${dt.getDate()}`;
 }
 
 function _homeKindLabel(kind, changeType) {
   const k = String(kind || "").toLowerCase();
   if (_HOME_KIND_LABELS[k]) return _HOME_KIND_LABELS[k];
-  if (changeType === "promoted") return "常驻原则";
+  if (changeType === "procedural_promoted" || changeType === "promoted") return "常驻原则";
   if (changeType === "decayed") return "降权";
   return "记忆";
+}
+
+function _homeKindMeta(kind, procedural, changeType) {
+  const k = String(kind || "").toLowerCase();
+  if (procedural || k === "procedure" || k === "procedural" || changeType === "procedural_promoted" || changeType === "promoted") {
+    return { label: "常驻原则", cls: "is-proc" };
+  }
+  if (k === "decision") return { label: "决策", cls: "is-dec" };
+  if (k === "preference") return { label: "偏好", cls: "is-pref" };
+  if (k === "fact" || k === "episode_note") return { label: _homeKindLabel(k, changeType), cls: "is-fact" };
+  if (k === "commitment") return { label: "承诺", cls: "is-comm" };
+  if (k === "workflow") return { label: "工作流", cls: "is-work" };
+  return { label: _homeKindLabel(k, changeType), cls: "is-pref" };
+}
+
+function _homeSourceLabel(rawSource, isManualOnly) {
+  const s = String(rawSource || "").trim();
+  if (s && _HOME_SOURCE_LABELS[s]) return _HOME_SOURCE_LABELS[s];
+  if (s) {
+    const chList = (typeof STATE !== "undefined" && STATE.channels && Array.isArray(STATE.channels.channels))
+      ? STATE.channels.channels
+      : [];
+    const found = chList.find((c) => c && c.source === s);
+    if (found) {
+      return typeof channelDisplayName === "function" ? channelDisplayName(found) : (found.product_name || found.label || "数据源");
+    }
+    const base = s.split(".")[0];
+    if (_HOME_SOURCE_LABELS[base]) return _HOME_SOURCE_LABELS[base];
+  }
+  return isManualOnly ? "手动记录" : "AI 对话";
+}
+
+function _homeCleanBody(rawBody) {
+  return String(rawBody || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^\s*(?:[-*•>]|(?:\d+\.))\s+/gm, "")
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/__(.+?)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\n{2,}/g, "\n")
+    .trim();
 }
 
 function _defaultSevenDays() {
@@ -1472,12 +1537,12 @@ async function loadTodayPulse(force) {
     if (res.ok) {
       TODAY_PULSE_STATE.data = await res.json();
       TODAY_PULSE_STATE.loaded = true;
-      renderHomeBentoSlot();
-      renderHomeLearnedSlot();
-      renderConnectTopologyStripSlot();
+      renderTodayTopbarSlots();
+      renderTodayFeedSlot();
+      renderTodayRailSlot();
     }
   } catch (_) {
-    // Non-blocking: homepage cards stay graceful if pulse is unavailable.
+    // Non-blocking: homepage stays graceful if pulse is unavailable.
   } finally {
     TODAY_PULSE_STATE.loading = false;
   }
@@ -1491,28 +1556,43 @@ function _homeHumanTitle(rawTitle, body) {
   return s || "未命名记忆";
 }
 
-function _collectHomeInboxState() {
+function _homeVisibilityText(privacy, topoModel, project) {
+  if (privacy === "local_only") return "仅本机";
+  if (topoModel && topoModel.localPaused) return "已暂停对 Agent 生效";
+  const names = (topoModel && Array.isArray(topoModel.connectedNames)) ? topoModel.connectedNames : [];
+  if (names.length > 0) {
+    const shown = names.slice(0, 2).join(" · ");
+    return `对 ${shown}${names.length > 2 ? " 等" : ""} 生效`;
+  }
+  if (!project) return "全局生效";
+  return "Agent 可见";
+}
+
+function _collectHomeFeedState() {
   const unreadRows = [];
   const reviewedRows = [];
-  const seenMem = new Set();
-  const seenTitles = new Set();
+  const unreadByMemId = new Map();
+  const seenDiffMem = new Set();
+  const seenDiffTitles = new Set();
+
   const ackThrough = Number(FEED_DIFF_STATE.acknowledgedThroughMs || 0);
   const ackIds = new Set(Array.isArray(FEED_DIFF_STATE.acknowledgedIds) ? FEED_DIFF_STATE.acknowledgedIds.map(String) : []);
-
   const batches = Array.isArray(FEED_DIFF_STATE.batches) ? FEED_DIFF_STATE.batches : [];
+
   for (const batch of batches) {
     const items = Array.isArray(batch && batch.items) ? batch.items : [];
     for (const it of items) {
-      if (!it || it.reverted) continue;
+      if (!it || it.reverted || it.status === "reverted") continue;
       if (it.change_type === "decayed") continue;
       const diffId = String(it.id || "");
       const memId = String(it.memory_id || it.target_id || "");
-      const body = String(it.summary || it.body || "").trim();
-      const title = _homeHumanTitle(it.title, body);
-      if (memId && seenMem.has(memId)) continue;
-      if (seenTitles.has(title)) continue;
-      if (memId) seenMem.add(memId);
-      seenTitles.add(title);
+      const rawBody = String(it.body || it.summary || "").trim();
+      const cleanBody = _homeCleanBody(rawBody);
+      const title = _homeHumanTitle(it.title, cleanBody || rawBody);
+      if (memId && seenDiffMem.has(memId)) continue;
+      if (!memId && seenDiffTitles.has(title)) continue;
+      if (memId) seenDiffMem.add(memId);
+      seenDiffTitles.add(title);
 
       const tsMs = Number(it.created_at || (batch && batch.created_at) || 0);
       const isReviewed = Boolean(
@@ -1520,46 +1600,97 @@ function _collectHomeInboxState() {
         || (diffId && ackIds.has(diffId))
         || (ackThrough > 0 && tsMs > 0 && tsMs <= ackThrough),
       );
+      const artifactType = (it.target_kind === "decision" || it.target_type === "decision" || it.artifact_type === "decision")
+        ? "decision"
+        : "memory";
+      const rawKind = String(it.memory_kind || it.kind || (artifactType === "decision" ? "decision" : "fact")).toLowerCase();
+      const procedural = Boolean(it.procedural || rawKind === "procedure" || rawKind === "procedural" || it.change_type === "procedural_promoted");
+      const previewSrc = (Array.isArray(it.evidence_previews) && it.evidence_previews.length && it.evidence_previews[0].source)
+        ? String(it.evidence_previews[0].source)
+        : "";
+      const primarySource = String(it.primary_source || previewSrc || "").trim();
+      const privacy = (it.privacy === "local_only" || it.privacy_tier === "local_only") ? "local_only" : "shareable";
       const row = {
         rowKey: `diff:${diffId}`,
         source: "diff",
         diffId,
         memoryId: memId,
-        artifactType: it.artifact_type || "memory",
-        kindLabel: _homeKindLabel(it.memory_kind || it.kind || ((it.target_type === "decision" || it.artifact_type === "decision") ? "decision" : ""), it.change_type),
+        artifactType,
+        rawKind,
+        procedural,
+        changeType: String(it.change_type || ""),
+        kindMeta: _homeKindMeta(rawKind, procedural, it.change_type),
         title,
-        body,
+        body: cleanBody,
+        rawBody,
+        privacy,
+        project: String(it.project || "").trim(),
+        primarySource,
+        isManualOnly: primarySource === "notes.manual",
         note: String(it.user_annotation || "").trim(),
         tsMs,
-        evidenceCount: Number(it.evidence_count || (Array.isArray(it.evidence_previews) ? it.evidence_previews.length : 0) || 0),
+        evidenceCount: Number(
+          it.evidence_count
+          || (Array.isArray(it.evidence_ids) ? it.evidence_ids.length : 0)
+          || (Array.isArray(it.evidence_previews) ? it.evidence_previews.length : 0)
+          || 0,
+        ),
         usageCount: Number(it.usage_count || 0),
         reviewed: isReviewed,
+        hasUnreadDiff: !isReviewed,
       };
       if (isReviewed) {
-        if (reviewedRows.length < 3) reviewedRows.push(row);
-      } else if (unreadRows.length < 10) {
+        if (reviewedRows.length < 6) reviewedRows.push(row);
+      } else {
         unreadRows.push(row);
+        if (memId) unreadByMemId.set(memId, row);
       }
     }
   }
 
-  const pulseRecent = Array.isArray(TODAY_PULSE_STATE.data && TODAY_PULSE_STATE.data.recent_memories)
-    ? TODAY_PULSE_STATE.data.recent_memories
-    : [];
+  const pulseData = TODAY_PULSE_STATE.data || {};
+  const feedSource = Array.isArray(pulseData.recent_feed) && pulseData.recent_feed.length
+    ? pulseData.recent_feed
+    : (Array.isArray(pulseData.recent_memories) ? pulseData.recent_memories : []);
   const justRemSet = TODAY_PULSE_STATE.justRememberedIds instanceof Set
     ? TODAY_PULSE_STATE.justRememberedIds
     : new Set();
   const nowEpochMs = Date.now();
-  for (const m of pulseRecent) {
+
+  const allRows = [];
+  const seenAllMem = new Set();
+  const seenAllTitles = new Set();
+
+  // Include unread diffs first so recent updates stay visible across all tabs
+  for (const r of unreadRows) {
+    if (r.memoryId) seenAllMem.add(r.memoryId);
+    seenAllTitles.add(r.title);
+    allRows.push(r);
+  }
+
+  for (const m of feedSource) {
     if (!m || !m.id) continue;
     const memId = String(m.id);
-    const body = String(m.body || "").trim();
-    const title = _homeHumanTitle(m.title, body);
-    if (seenMem.has(memId) || seenTitles.has(title)) continue;
-    seenMem.add(memId);
-    seenTitles.add(title);
-    const tsMs = Number(m.created_at || m.updated_at || 0);
-    const isManualOnly = Boolean(m.is_manual_only);
+    const rawBody = String(m.body || "").trim();
+    const cleanBody = _homeCleanBody(rawBody);
+    const title = _homeHumanTitle(m.title, cleanBody || rawBody);
+    const tsMs = Number(m.updated_at || m.created_at || 0);
+    const isManualOnly = Boolean(m.is_manual_only || m.primary_source === "notes.manual");
+    const artifactType = m.target_type === "decision" || m.kind === "decision" ? "decision" : "memory";
+    const rawKind = String(m.kind || (artifactType === "decision" ? "decision" : "fact")).toLowerCase();
+    const procedural = Boolean(m.procedural || rawKind === "procedure" || rawKind === "procedural");
+    const privacy = (m.privacy === "local_only" || m.privacy_tier === "local_only") ? "local_only" : "shareable";
+
+    const existingUnread = unreadByMemId.get(memId);
+    if (existingUnread) {
+      // Hydrate missing fields on the unread diff card from the live memory/decision record
+      if (!existingUnread.body && cleanBody) existingUnread.body = cleanBody;
+      if (!existingUnread.project && m.project) existingUnread.project = String(m.project);
+      if (!existingUnread.primarySource && m.primary_source) existingUnread.primarySource = String(m.primary_source);
+      if (m.privacy || m.privacy_tier) existingUnread.privacy = privacy;
+      continue;
+    }
+
     const isRecentManualUnread = (
       (justRemSet.has(memId) || (isManualOnly && tsMs > 0 && (nowEpochMs - tsMs) < 24 * 3600 * 1000))
       && !ackIds.has(memId)
@@ -1570,320 +1701,702 @@ function _collectHomeInboxState() {
       source: "memory",
       diffId: "",
       memoryId: memId,
-      artifactType: "memory",
-      kindLabel: _homeKindLabel(m.kind, ""),
+      artifactType,
+      rawKind,
+      procedural,
+      changeType: "",
+      kindMeta: _homeKindMeta(rawKind, procedural, ""),
       title,
-      body,
+      body: cleanBody,
+      rawBody,
+      privacy,
+      project: String(m.project || "").trim(),
+      primarySource: String(m.primary_source || (isManualOnly ? "notes.manual" : "")).trim(),
+      isManualOnly,
       note: "",
       tsMs,
       evidenceCount: Number(m.evidence_count || 0),
-      isManualOnly,
       usageCount: Number(m.usage_count || 0),
       reviewed: !isRecentManualUnread,
+      hasUnreadDiff: isRecentManualUnread,
     };
-    if (isRecentManualUnread && unreadRows.length < 10) {
+    if (isRecentManualUnread && !seenDiffMem.has(memId)) {
+      seenDiffMem.add(memId);
       unreadRows.push(row);
-    } else if (reviewedRows.length < 3) {
+    } else if (reviewedRows.length < 4 && !seenDiffMem.has(memId)) {
       reviewedRows.push(row);
+    }
+    if (!seenAllMem.has(memId) && !seenAllTitles.has(title)) {
+      seenAllMem.add(memId);
+      seenAllTitles.add(title);
+      allRows.push(row);
     }
   }
 
+  // Fallback to timeline items when pulse payload has no recent_feed yet
   const tlItems = Array.isArray(STATE.timeline && STATE.timeline.items) ? STATE.timeline.items : [];
   for (const it of tlItems) {
-    if (reviewedRows.length >= 3) break;
+    if (allRows.length >= 30) break;
     if (!it || it.dismissed) continue;
     if (it.artifact_type !== "memory" && it.artifact_type !== "decision") continue;
     const memId = String(it.id || "");
-    const body = String(it.body || "").trim();
-    const title = _homeHumanTitle(it.title, body);
-    if (!memId || seenMem.has(memId) || seenTitles.has(title)) continue;
-    seenMem.add(memId);
-    seenTitles.add(title);
-    reviewedRows.push({
+    const rawBody = String(it.body || "").trim();
+    const cleanBody = _homeCleanBody(rawBody);
+    const title = _homeHumanTitle(it.title, cleanBody || rawBody);
+    if (!memId || seenAllMem.has(memId) || seenAllTitles.has(title)) continue;
+    seenAllMem.add(memId);
+    seenAllTitles.add(title);
+    const rawKind = String(it.memory_kind || (it.artifact_type === "decision" ? "decision" : "fact")).toLowerCase();
+    const procedural = Boolean(it.procedural || rawKind === "procedure" || rawKind === "procedural");
+    const row = {
       rowKey: `mem:${memId}`,
       source: "memory",
       diffId: "",
       memoryId: memId,
       artifactType: it.artifact_type,
-      kindLabel: it.kind_label || _homeKindLabel(it.memory_kind, ""),
+      rawKind,
+      procedural,
+      changeType: "",
+      kindMeta: _homeKindMeta(rawKind, procedural, ""),
       title,
-      body,
+      body: cleanBody,
+      rawBody,
+      privacy: it.privacy_tier === "local_only" ? "local_only" : "shareable",
+      project: String(it.project || "").trim(),
+      primarySource: String(it.primary_source || "").trim(),
+      isManualOnly: false,
       note: String((it.feedback && it.feedback.note) || "").trim(),
       tsMs: Number(it.t_end_ms || it.t_ms || 0),
       evidenceCount: Number(it.evidence_count || 0),
       usageCount: Number(it.usage_count || 0),
       reviewed: true,
-    });
+      hasUnreadDiff: false,
+    };
+    allRows.push(row);
+    if (reviewedRows.length < 4) reviewedRows.push(row);
   }
 
-  return { unreadRows, reviewedRows };
+  allRows.sort((a, b) => Number(b.tsMs || 0) - Number(a.tsMs || 0));
+  const preferenceRows = allRows.filter((r) => r.rawKind === "preference");
+  const decisionRows = allRows.filter((r) => r.artifactType === "decision" || r.rawKind === "decision");
+
+  return { unreadRows, reviewedRows, allRows, preferenceRows, decisionRows };
 }
 
 function _collectHomeRecentRows() {
-  const { unreadRows, reviewedRows } = _collectHomeInboxState();
-  return [...unreadRows, ...reviewedRows];
-}
-
-function renderHomeBentoHtml() {
-  const pulse = TODAY_PULSE_STATE.data || {};
-  const rec = pulse.recall || {};
-  const rhy = pulse.rhythm || {};
-  const echoes = Array.isArray(pulse.echoes) ? pulse.echoes : [];
-
-  const totalRecalls = Number(rec.total_recalls || 0);
-  const usedWeek = Number(rec.used_this_week_memories ?? rec.used_this_week ?? 0);
-  const activeMemories = Number(rec.active_memories || 0);
-  const topMem = rec.top_memory && rec.top_memory.id ? rec.top_memory : null;
-
-  const days = Array.isArray(rhy.days) && rhy.days.length === 7 ? rhy.days : _defaultSevenDays();
-  const streakDays = Number(rhy.streak_days || 0);
-  const linksTotal = Number(rhy.links_total || 0);
-  const activeSources = Number(rhy.active_sources_count || 0);
-
-  const safeEchoIdx = echoes.length ? ((TODAY_PULSE_STATE.echoIdx % echoes.length) + echoes.length) % echoes.length : 0;
-  const echo = echoes.length ? echoes[safeEchoIdx] : null;
-  const echoQuote = echo ? String(echo.body || echo.title || "").trim() : "";
-
-  const dotColsHtml = days.map((d) => {
-    const lv = Math.max(0, Math.min(5, Number(d.level || 0)));
-    const isToday = Boolean(d.is_today);
-    const tip = `${d.day_key || ""} · ${fmtNum(d.count || 0)} 条`;
-    const dots = [];
-    for (let row = 5; row >= 1; row--) {
-      const active = row <= lv;
-      const isCrest = isToday && active && row === lv;
-      let cls = "hb-dot-p";
-      if (isCrest) {
-        cls += " is-now";
-      } else if (active) {
-        cls += ` is-on lv-${lv}`;
-      }
-      dots.push(`<span class="${cls}"></span>`);
-    }
-    return `
-      <div class="hb-dot-col ${isToday ? "is-today" : ""}" title="${esc(tip)}" aria-label="${esc(tip)}">
-        ${dots.join("")}
-        <span class="hb-dot-lbl">${esc(d.label || "")}</span>
-      </div>
-    `;
-  }).join("");
-
-  const topMemTitle = topMem ? _homeHumanTitle(topMem.title, topMem.body) : "";
-  const card1Footer = topMem
-    ? `<button type="button" class="hb-top-link" data-home-action="open-memory" data-id="${esc(topMem.id)}" data-kind="${esc(topMem.kind || "memory")}" data-title="${esc(topMemTitle)}" title="${esc(topMemTitle)}">
-         <span class="hb-foot-trunc">最常想起 · <span class="hb-foot-em">${esc(topMemTitle)}</span></span>
-         ${topMem.usage_count > 0 ? `<span class="hb-top-cnt tnum">${fmtNum(topMem.usage_count)} 次</span>` : ""}
-       </button>`
-    : `<span class="hb-foot-muted">尚无调用记录</span>`;
-
-  const card3Body = echo
-    ? `<div class="hb-echo-ctx">${esc(_homeRelTime(echo.last_used_at))}</div>
-       <button type="button" class="hb-echo-quote" data-home-action="open-memory" data-id="${esc(echo.id)}" data-kind="${esc(echo.kind || "memory")}" data-title="${esc(echo.title || "")}" title="${esc(echoQuote)}">${esc(echoQuote)}</button>`
-    : `<div class="hb-echo-ctx">等待第一条记忆</div>
-       <div class="hb-echo-empty">在上方记一条偏好或结论，AI 会在下次对话自动想起。</div>`;
-
-  const card3FootLeft = echo
-    ? (echo.usage_count > 0
-      ? `<span class="tnum">用过 ${fmtNum(echo.usage_count)} 次</span>`
-      : (echo.is_manual_only
-        ? `<span>手动记录</span>`
-        : (echo.evidence_count > 0 ? `<span class="tnum">${fmtNum(echo.evidence_count)} 条对话</span>` : `<span>已生效</span>`)))
-    : `<span>尚无记忆</span>`;
-
-  return `
-    <div class="hb-bento">
-      <article class="hb-card hb-card--recall">
-        <div class="hb-card-head">
-          <span class="hb-eyebrow">AI 自动想起你</span>
-          ${usedWeek > 0 ? `<span class="hb-delta-pill tnum">本周 ${fmtNum(usedWeek)} 条</span>` : ""}
-        </div>
-        <div class="hb-recall-body">
-          <div class="hb-hero-metric">
-            <span class="hb-hero-num tnum">${fmtNum(totalRecalls)}</span>
-            <span class="hb-hero-unit">次</span>
-          </div>
-          <div class="hb-hero-sub tnum">${fmtNum(activeMemories)} 条生效记忆</div>
-        </div>
-        <div class="hb-card-foot">${card1Footer}</div>
-      </article>
-
-      <article class="hb-card hb-card--rhythm">
-        <div class="hb-card-head">
-          <span class="hb-eyebrow">7 日节律</span>
-          <span class="hb-meta-r tnum">连续 ${fmtNum(streakDays)} 天</span>
-        </div>
-        <div class="hb-rhythm-body">
-          <div class="hb-dot-matrix" role="img" aria-label="近 7 日活跃节律">${dotColsHtml}</div>
-        </div>
-        <div class="hb-card-foot">
-          <span class="tnum">${fmtNum(linksTotal)} 条关联</span>
-          <span class="tnum">${fmtNum(activeSources)} 个来源</span>
-        </div>
-      </article>
-
-      <article class="hb-card hb-card--echo">
-        <div class="hb-card-head">
-          <span class="hb-eyebrow"><span class="hb-spark" aria-hidden="true">✦</span>记忆回响</span>
-          <button type="button" class="hb-inline-act" data-home-action="next-echo" ${echoes.length <= 1 ? "disabled" : ""}>换一条 ↻</button>
-        </div>
-        <div class="hb-echo-body">${card3Body}</div>
-        <div class="hb-card-foot">
-          ${card3FootLeft}
-          ${echo ? `<button type="button" class="hb-inline-act" data-home-action="copy-echo">复制 ↗</button>` : ""}
-        </div>
-      </article>
-    </div>
-  `;
-}
-
-function renderHomeBentoSlot() {
-  const host = document.getElementById("hb-bento-host");
-  if (!host) return;
-  host.innerHTML = renderHomeBentoHtml();
-}
-
-function _renderHomeInboxRow(row, opts) {
-  const inlineActions = Boolean(opts && opts.inlineActions);
-  const isOpen = TODAY_PULSE_STATE.expandedRowKey === row.rowKey;
-  const isEditing = TODAY_PULSE_STATE.editingRowKey === row.rowKey;
-  const isBusy = TODAY_PULSE_STATE.busyRowKey === row.rowKey;
-  const timeText = _homeRowTime(row.tsMs);
-  const metaParts = [];
-  if (row.isManualOnly) metaParts.push("手动记录");
-  else if (row.evidenceCount > 0) metaParts.push(`${fmtNum(row.evidenceCount)} 条对话`);
-  if (row.usageCount > 0) metaParts.push(`用过 ${fmtNum(row.usageCount)} 次`);
-  if (timeText) metaParts.push(timeText);
-  const metaLine = metaParts.join(" · ");
-  const showBody = row.body && row.body !== row.title;
-
-  const expandHtml = isOpen
-    ? `<div class="hb-row-expand">
-         ${showBody ? `<div class="hb-row-body">${esc(row.body)}</div>` : ""}
-         ${row.note ? `<div class="hb-row-note">批注 · ${esc(row.note)}</div>` : ""}
-         ${isEditing
-           ? `<div class="hb-edit-row">
-                <input
-                  class="hb-edit-input"
-                  type="text"
-                  data-home-edit-key="${esc(row.rowKey)}"
-                  value="${esc(TODAY_PULSE_STATE.editDraft)}"
-                  placeholder="写一句补充或纠正，回车保存…"
-                  aria-label="批注内容"
-                />
-                <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-home-action="save-edit" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>${isBusy ? "保存中…" : "保存"}</button>
-                <button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="cancel-edit">取消</button>
-              </div>`
-           : `<div class="hb-row-foot">
-                <span class="hb-row-meta tnum">${esc(metaLine)}</span>
-                <div class="hb-row-acts">
-                  <button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="start-edit" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>改一句</button>
-                  <button type="button" class="md-btn md-btn--danger md-btn--compact" data-home-action="forget-row" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>${isBusy ? "处理中…" : "忘掉"}</button>
-                </div>
-              </div>`}
-       </div>`
-    : "";
-
-  if (inlineActions) {
-    return `
-      <div class="hb-row hb-inbox-row ${isOpen ? "is-open" : ""}" data-row-key="${esc(row.rowKey)}">
-        <div class="hb-inbox-top">
-          <button type="button" class="hb-row-head hb-inbox-main" data-home-action="toggle-row" data-row-key="${esc(row.rowKey)}" aria-expanded="${isOpen ? "true" : "false"}">
-            <span class="hb-row-l">
-              <span class="hb-kind-tag">${esc(row.kindLabel)}</span>
-              <span class="hb-row-title">${esc(row.title)}</span>
-            </span>
-          </button>
-          <div class="hb-inbox-acts">
-            <button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="start-edit" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>改一句</button>
-            <button type="button" class="md-btn md-btn--text md-btn--compact hb-inbox-forget" data-home-action="forget-row" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>${isBusy ? "处理中…" : "忘掉"}</button>
-          </div>
-        </div>
-        ${expandHtml}
-      </div>
-    `;
+  const { unreadRows, reviewedRows, allRows } = _collectHomeFeedState();
+  const byKey = new Map();
+  for (const r of [...unreadRows, ...allRows, ...reviewedRows]) {
+    if (r && r.rowKey && !byKey.has(r.rowKey)) byKey.set(r.rowKey, r);
   }
+  return Array.from(byKey.values());
+}
 
+function _resolveActiveHomeFilter(unreadCount) {
+  if (TODAY_PULSE_STATE.filterUserChosen) {
+    return TODAY_PULSE_STATE.filter || "pending";
+  }
+  if (unreadCount > 0) return "pending";
+  if (FEED_DIFF_STATE.loaded || TODAY_PULSE_STATE.loaded) return "all";
+  return "pending";
+}
+
+function renderTodayTopbarFiltersHtml(feedState) {
+  const st = feedState || _collectHomeFeedState();
+  const unreadCnt = st.unreadRows.length;
+  const activeFilter = _resolveActiveHomeFilter(unreadCnt);
+  const tabs = [
+    { key: "pending", label: "待确认", count: unreadCnt },
+    { key: "all", label: "近期全部", count: 0 },
+    { key: "preference", label: "偏好", count: 0 },
+    { key: "decision", label: "决策", count: 0 },
+  ];
   return `
-    <div class="hb-row hb-reviewed-row ${isOpen ? "is-open" : ""}" data-row-key="${esc(row.rowKey)}">
-      <button type="button" class="hb-row-head" data-home-action="toggle-row" data-row-key="${esc(row.rowKey)}" aria-expanded="${isOpen ? "true" : "false"}">
-        <span class="hb-row-l">
-          <span class="hb-kind-tag">${esc(row.kindLabel)}</span>
-          <span class="hb-row-title">${esc(row.title)}</span>
-        </span>
-        <span class="hb-row-r">
-          ${timeText ? `<span class="tnum">${esc(timeText)}</span>` : ""}
-          <span class="hb-chev" aria-hidden="true">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
-          </span>
-        </span>
-      </button>
-      ${expandHtml}
+    <div class="md-seg hb-filter-seg" role="tablist" aria-label="今日记忆筛选">
+      ${tabs.map((t) => `
+        <button
+          type="button"
+          class="md-seg-btn ${activeFilter === t.key ? "on" : ""}"
+          role="tab"
+          aria-selected="${activeFilter === t.key ? "true" : "false"}"
+          data-home-action="set-filter"
+          data-filter="${esc(t.key)}"
+        >
+          <span>${esc(t.label)}</span>
+          ${t.count > 0 ? `<span class="hb-seg-cnt tnum">${fmtNum(t.count)}</span>` : ""}
+        </button>
+      `).join("")}
     </div>
   `;
 }
 
-function renderHomeLearnedHtml() {
-  const { unreadRows, reviewedRows } = _collectHomeInboxState();
-  const unreadCnt = unreadRows.length;
-  const checkSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
+function renderTodayTopbarAckHtml(feedState) {
+  const st = feedState || _collectHomeFeedState();
+  if (st.unreadRows.length <= 0) return "";
+  return `
+    <button
+      type="button"
+      class="md-btn md-btn--tonal md-btn--compact hb-ack-all-btn"
+      data-home-action="ack-all-diffs"
+      ${TODAY_PULSE_STATE.ackingAll ? "disabled" : ""}
+    >${TODAY_PULSE_STATE.ackingAll ? "处理中…" : "全部没问题 ✓"}</button>
+  `;
+}
 
-  let bodyHtml = "";
-  if (unreadCnt > 0) {
-    bodyHtml = `
-      <div class="hb-list">
-        ${unreadRows.map((row) => _renderHomeInboxRow(row, { inlineActions: true })).join("")}
+function renderTodayTopbarSlots() {
+  const st = _collectHomeFeedState();
+  const segHost = document.getElementById("hb-topbar-seg-host");
+  if (segHost) segHost.innerHTML = renderTodayTopbarFiltersHtml(st);
+  const ackHost = document.getElementById("hb-header-ack-host");
+  if (ackHost) ackHost.innerHTML = renderTodayTopbarAckHtml(st);
+}
+
+function _renderHomeFeedCard(row, topoModel) {
+  const isEditing = TODAY_PULSE_STATE.editingRowKey === row.rowKey;
+  const menuOpen = TODAY_PULSE_STATE.openMenuKey === row.rowKey;
+  const isBusy = TODAY_PULSE_STATE.busyRowKey === row.rowKey;
+  const kindMeta = row.kindMeta || _homeKindMeta(row.rawKind, row.procedural, row.changeType);
+
+  const srcLabel = _homeSourceLabel(row.primarySource, row.isManualOnly);
+  const timeText = _homeCardRelTime(row.tsMs);
+  const provParts = [srcLabel];
+  if (row.project) provParts.push(row.project);
+  if (timeText) provParts.push(timeText);
+  const provenanceLine = provParts.join(" · ");
+
+  const scopeText = _homeVisibilityText(row.privacy, topoModel, row.project);
+  const showBody = Boolean(row.body && row.body !== row.title);
+  const footerLinkLabel = (row.primarySource === "knowledge" || row.primarySource === "knowledge_vault")
+    ? "知识页详情"
+    : ((row.primarySource === "ai_chat" || row.evidenceCount > 0) ? "来源对话" : "查看详情");
+  const showConfirmBtn = Boolean(row.hasUnreadDiff && !row.reviewed);
+  const dangerLabel = row.source === "diff" ? "忘掉" : "归档";
+
+  return `
+    <article class="hb-fcard ${isEditing ? "is-editing" : ""} ${menuOpen ? "has-menu-open" : ""}" data-row-key="${esc(row.rowKey)}" data-kind="${esc(row.rawKind)}">
+      <div class="hb-fcard-meta">
+        <div class="hb-fcard-meta-l">
+          <span class="hb-kind-pill ${kindMeta.cls}">${esc(kindMeta.label)}</span>
+          <span class="hb-fcard-provenance">${esc(provenanceLine)}</span>
+        </div>
+        <span class="hb-fcard-scope ${row.privacy === "local_only" ? "is-local" : ""}">${esc(scopeText)}</span>
       </div>
-    `;
-  } else if (reviewedRows.length === 0 && !TODAY_PULSE_STATE.lastAckUndo) {
-    bodyHtml = `<div class="hb-list hb-list--empty">在上方记一条偏好或决定，或等今晚自动整理后，新记住的内容会出现在这里。</div>`;
-  } else {
-    bodyHtml = `
-      <div class="hb-list">
-        <div class="hb-inbox-zero" data-inbox-state="zero">
-          <div class="hb-inbox-zero-l">
-            <span class="hb-zero-check">${checkSvg}</span>
-            <span>近期新记忆都看过啦</span>
-          </div>
-          <div class="hb-inbox-zero-acts">
-            ${TODAY_PULSE_STATE.lastAckUndo ? `<button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="undo-ack-diffs" ${TODAY_PULSE_STATE.ackingAll ? "disabled" : ""}>撤销</button>` : ""}
-            ${reviewedRows.length > 0 ? `<button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="toggle-reviewed-peek" aria-expanded="${TODAY_PULSE_STATE.showReviewedPeek ? "true" : "false"}">${TODAY_PULSE_STATE.showReviewedPeek ? `收起已看 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-1.5px;"><polyline points="18 15 12 9 6 15"/></svg>` : `查看最近已看 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-1.5px;"><polyline points="6 9 12 15 18 9"/></svg>`}</button>` : ""}
+
+      <div class="hb-fcard-title">${esc(row.title)}</div>
+
+      ${showBody ? `<div class="hb-fcard-body">${esc(row.body)}</div>` : ""}
+
+      ${row.note ? `<div class="hb-fcard-note">批注 · ${esc(row.note)}</div>` : ""}
+
+      ${isEditing ? `
+        <div class="hb-fcard-editor">
+          <textarea
+            class="hb-edit-textarea"
+            rows="2"
+            data-home-edit-key="${esc(row.rowKey)}"
+            placeholder="写一句补充或纠正（回车保存，Esc 取消）…"
+            aria-label="批注内容"
+          >${esc(TODAY_PULSE_STATE.editDraft)}</textarea>
+          <div class="hb-editor-acts">
+            <button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="cancel-edit">取消</button>
+            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-home-action="save-edit" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>${isBusy ? "保存中…" : "保存"}</button>
           </div>
         </div>
-        ${TODAY_PULSE_STATE.showReviewedPeek && reviewedRows.length > 0 ? `
-          <div class="hb-reviewed-peek">
-            ${reviewedRows.map((row) => _renderHomeInboxRow(row, { inlineActions: false })).join("")}
+      ` : `
+        <div class="hb-fcard-foot">
+          <button
+            type="button"
+            class="hb-fcard-link"
+            data-home-action="open-memory"
+            data-id="${esc(row.memoryId)}"
+            data-kind="${esc(row.artifactType)}"
+            data-title="${esc(row.title)}"
+          >${esc(footerLinkLabel)} →</button>
+
+          <div class="hb-fcard-acts">
+            <button
+              type="button"
+              class="md-btn md-btn--text md-btn--compact hb-act-edit"
+              data-home-action="start-edit"
+              data-row-key="${esc(row.rowKey)}"
+              ${isBusy ? "disabled" : ""}
+            >改一句</button>
+            ${showConfirmBtn ? `
+              <button
+                type="button"
+                class="hb-act-confirm"
+                data-home-action="confirm-row"
+                data-row-key="${esc(row.rowKey)}"
+                ${isBusy ? "disabled" : ""}
+              >没问题 ✓</button>
+            ` : ""}
+            <div class="pop-wrap">
+              <button
+                type="button"
+                class="md-icon-btn hb-act-more"
+                data-home-action="toggle-card-menu"
+                data-row-key="${esc(row.rowKey)}"
+                aria-haspopup="menu"
+                aria-expanded="${menuOpen ? "true" : "false"}"
+                aria-label="更多操作"
+                title="更多操作"
+              >${_HB_MORE_DOTS_SVG}</button>
+              ${menuOpen ? `
+                <div class="pop-menu hb-card-pop" role="menu">
+                  <button type="button" class="pop-item" role="menuitem" data-home-action="start-edit" data-row-key="${esc(row.rowKey)}">改一句</button>
+                  ${row.memoryId ? `
+                    <button type="button" class="pop-item" role="menuitem" data-home-action="toggle-row-privacy" data-row-key="${esc(row.rowKey)}">${row.privacy === "local_only" ? "允许 AI 读取" : "切换为仅本机"}</button>
+                    <button type="button" class="pop-item" role="menuitem" data-home-action="open-memory" data-id="${esc(row.memoryId)}" data-kind="${esc(row.artifactType)}" data-title="${esc(row.title)}">在记忆全景查看</button>
+                  ` : ""}
+                  <div class="pop-sep" role="separator"></div>
+                  <button type="button" class="pop-item md-btn--danger hb-pop-danger" role="menuitem" data-home-action="forget-row" data-row-key="${esc(row.rowKey)}">${esc(dangerLabel)}</button>
+                </div>
+              ` : ""}
+            </div>
+          </div>
+        </div>
+      `}
+    </article>
+  `;
+}
+
+function renderTodayFeedHtml() {
+  const qsHtml = renderQuickStartCard();
+  const st = _collectHomeFeedState();
+  const topo = _resolveConnectTopologyModel();
+  const activeFilter = _resolveActiveHomeFilter(st.unreadRows.length);
+
+  if (activeFilter === "pending") {
+    if (st.unreadRows.length > 0) {
+      const visible = st.unreadRows.slice(0, TODAY_PULSE_STATE.feedLimit);
+      const remaining = Math.max(0, st.unreadRows.length - visible.length);
+      return `
+        ${qsHtml}
+        <div class="hb-feed-list" data-feed-filter="pending">
+          ${visible.map((row) => _renderHomeFeedCard(row, topo)).join("")}
+          ${remaining > 0 ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact hb-load-more" data-home-action="show-more-feed">显示更多（还有 ${fmtNum(remaining)} 条）</button>` : ""}
+        </div>
+      `;
+    }
+
+    const hasHistory = st.reviewedRows.length > 0 || Boolean(TODAY_PULSE_STATE.lastAckUndo);
+    return `
+      ${qsHtml}
+      <div class="hb-feed-list" data-feed-filter="pending">
+        <div class="hb-zero-card" data-inbox-state="zero">
+          <div class="hb-zero-l">
+            <span class="hb-zero-check">${_HB_CHECK_SVG}</span>
+            <div class="hb-zero-copy">
+              <div class="hb-zero-title">${hasHistory ? "近期新记忆都看过啦" : "暂无待确认的新记忆"}</div>
+              <div class="hb-zero-sub">${hasHistory ? "已确认的记忆会自动供已连接 Agent 按需召回。" : "正常使用已连接的 AI 助手后，高信号偏好与决策会自动沉淀到这里。"}</div>
+            </div>
+          </div>
+          <div class="hb-zero-acts">
+            ${TODAY_PULSE_STATE.lastAckUndo ? `<button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="undo-ack-diffs" ${TODAY_PULSE_STATE.ackingAll ? "disabled" : ""}>撤销</button>` : ""}
+            ${st.reviewedRows.length > 0 ? `<button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="toggle-reviewed-peek" aria-expanded="${TODAY_PULSE_STATE.showReviewedPeek ? "true" : "false"}">${TODAY_PULSE_STATE.showReviewedPeek ? "收起已看" : "查看最近已看"}</button>` : ""}
+            ${st.allRows.length > 0 ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-home-action="set-filter" data-filter="all">看近期全部</button>` : ""}
+          </div>
+        </div>
+        ${TODAY_PULSE_STATE.showReviewedPeek && st.reviewedRows.length > 0 ? `
+          <div class="hb-reviewed-stack">
+            ${st.reviewedRows.map((row) => _renderHomeFeedCard(row, topo)).join("")}
           </div>
         ` : ""}
       </div>
     `;
   }
 
-  return `
-    <section class="hb-learned" aria-label="每日新记住">
-      <div class="hb-sec-head">
-        <div class="hb-sec-head-l">
-          <h2 class="hb-sec-title">新记住</h2>
-          ${unreadCnt > 0 ? `<span class="hb-unread-pill tnum">${fmtNum(unreadCnt)} 条未看</span>` : ""}
-        </div>
-        <div class="hb-sec-head-r">
-          ${unreadCnt > 0 ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-home-action="ack-all-diffs" ${TODAY_PULSE_STATE.ackingAll ? "disabled" : ""}>${TODAY_PULSE_STATE.ackingAll ? "处理中…" : "全部没问题 ✓"}</button>` : ""}
-          <button type="button" class="hb-sec-more" data-home-action="open-all-memories">全部 →</button>
+  const list = activeFilter === "preference"
+    ? st.preferenceRows
+    : (activeFilter === "decision" ? st.decisionRows : st.allRows);
+
+  if (!list.length) {
+    const emptyMsg = activeFilter === "preference"
+      ? "暂无近期偏好记忆，正常与 AI 协作后会自动提炼。"
+      : (activeFilter === "decision"
+        ? "暂无近期工程或产品决策记录。"
+        : "还没有沉淀任何记忆，接入 AI 助手并开始对话后会自动生成。");
+    return `
+      ${qsHtml}
+      <div class="hb-feed-list" data-feed-filter="${esc(activeFilter)}">
+        <div class="hb-empty-card">
+          <div class="hb-zero-title">${esc(emptyMsg)}</div>
+          <div class="hb-zero-acts">
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-home-action="open-all-memories">前往记忆全景 →</button>
+          </div>
         </div>
       </div>
-      ${bodyHtml}
-    </section>
+    `;
+  }
+
+  const visible = list.slice(0, TODAY_PULSE_STATE.feedLimit);
+  const remaining = Math.max(0, list.length - visible.length);
+  return `
+    ${qsHtml}
+    <div class="hb-feed-list" data-feed-filter="${esc(activeFilter)}">
+      ${visible.map((row) => _renderHomeFeedCard(row, topo)).join("")}
+      ${remaining > 0 ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact hb-load-more" data-home-action="show-more-feed">显示更多（还有 ${fmtNum(remaining)} 条）</button>` : ""}
+    </div>
   `;
+}
+
+function renderTodayFeedSlot() {
+  const host = document.getElementById("hb-feed-host");
+  if (!host) return;
+  host.innerHTML = renderTodayFeedHtml();
+}
+
+function _buildRailActionItems(topoModel) {
+  const items = [];
+
+  // 1. Pending Knowledge Vault materials
+  const knSt = (typeof KN_STATE !== "undefined" && KN_STATE && KN_STATE.status) ? KN_STATE.status : null;
+  const knVault = knSt && knSt.vault;
+  const knOv = (typeof KN_STATE !== "undefined" && KN_STATE && KN_STATE.vaultOverview) ? KN_STATE.vaultOverview : null;
+  const knPending = typeof _knTotalPendingCount === "function"
+    ? _knTotalPendingCount(knOv, knVault)
+    : Number((knVault && knVault.configured && knVault.pending_vault_total) || 0);
+  if (knPending > 0) {
+    const pageCnt = Number((knOv && knOv.counts && knOv.counts.total) || (knVault && knVault.page_count) || 0);
+    items.push({
+      dotCls: "amber",
+      title: `${fmtNum(knPending)} 篇新素材待收录知识库`,
+      sub: pageCnt > 0 ? `已有 ${fmtNum(pageCnt)} 篇结构化知识页` : "来自近期对话与网页摘录",
+      tab: "knowledge",
+      key: "knowledge-pending",
+    });
+  } else if (knVault && knVault.configured === false) {
+    items.push({
+      dotCls: "muted",
+      title: "绑定本地知识库目录",
+      sub: "开启双链笔记与素材按需整理",
+      tab: "knowledge",
+      key: "knowledge-setup",
+    });
+  }
+
+  // 2. Pending Encrypted Vault authorization requests
+  const vaultPending = Number(
+    (STATE.vault && (
+      typeof STATE.vault.pending_requests_count === "number"
+        ? STATE.vault.pending_requests_count
+        : (Array.isArray(STATE.vault.pending_requests) ? STATE.vault.pending_requests.length : 0)
+    )) || 0,
+  );
+  if (vaultPending > 0) {
+    items.push({
+      dotCls: "amber",
+      title: `${fmtNum(vaultPending)} 条资料库授权待确认`,
+      sub: "前往加密资料库审批高敏请求",
+      tab: "vault",
+      key: "vault-pending",
+    });
+  }
+
+  // 3. Failing connectors & healthy sources summary
+  const chList = (STATE.channels && Array.isArray(STATE.channels.channels)) ? STATE.channels.channels : [];
+  const realChannels = chList.filter((c) => c && c.category !== "reserved" && c.category !== "planned" && c.source !== "vault");
+  let failingCount = 0;
+  let latestSyncMs = 0;
+  let activeChCount = 0;
+  for (const ch of realChannels) {
+    const cnt = Number((ch.counts && ch.counts.total) || 0);
+    const lastT = Number((ch.counts && ch.counts.last_t_start) || (ch.last_run && ch.last_run.finished_at) || 0);
+    if (cnt > 0) activeChCount += 1;
+    if (lastT > latestSyncMs) latestSyncMs = lastT;
+    const runBad = Boolean(
+      ch.last_run
+      && (ch.last_run.ok === false || ["failed", "error", "auth_required"].includes(String(ch.last_run.status || "").toLowerCase())),
+    );
+    const daemonBad = Boolean(
+      ch.daemon_status && ["failed", "error"].includes(String(ch.daemon_status.status || "").toLowerCase()),
+    );
+    if (runBad || daemonBad) failingCount += 1;
+  }
+  if (failingCount > 0) {
+    items.push({
+      dotCls: "error",
+      title: `${fmtNum(failingCount)} 个数据源同步异常`,
+      sub: "查看连接器状态与授权设置",
+      tab: "plugins",
+      key: "sources-error",
+    });
+  }
+
+  const healthyCount = Math.max(Number((topoModel && topoModel.activeSourceCount) || 0), activeChCount);
+  items.push({
+    dotCls: healthyCount > 0 ? "ok" : "muted",
+    title: healthyCount > 0 ? `${fmtNum(healthyCount)} 个数据源采集正常` : "开启本地上下文采集",
+    sub: latestSyncMs > 0 ? `最近同步 · ${_homeCardRelTime(latestSyncMs)}` : "按需开启浏览器、剪贴板与对话来源",
+    tab: "plugins",
+    key: "sources-healthy",
+  });
+
+  return items;
+}
+
+function renderTodayRailHtml() {
+  const topo = _resolveConnectTopologyModel();
+  const pulse = TODAY_PULSE_STATE.data || {};
+  const rec = pulse.recall || {};
+  const rhy = pulse.rhythm || {};
+
+  // ---- Card 1: Connection & Status + Actionable Shortcuts ----
+  const visibleSources = topo.sourcePills.slice(0, 3);
+  const extraSources = Math.max(0, topo.activeSourceCount - visibleSources.length);
+  const srcChipsHtml = visibleSources.length
+    ? visibleSources.map((src) => `
+        <button
+          type="button"
+          class="hb-pill-neutral"
+          data-home-action="open-plugins"
+          data-source-id="${esc(src.id)}"
+          title="查看数据源与连接器"
+        >${esc(src.label)}</button>
+      `).join("") + (extraSources > 0
+        ? `<button type="button" class="hb-pill-neutral tnum" data-home-action="open-plugins" title="查看全部数据源">+${fmtNum(extraSources)}</button>`
+        : "")
+    : `<button type="button" class="hb-pill-neutral" data-home-action="open-plugins">配置来源</button>`;
+
+  const agentChips = [];
+  if (topo.connectedNames.length) {
+    topo.connectedNames.slice(0, 3).forEach((name) => {
+      agentChips.push(
+        `<button type="button" class="hb-pill-ok" data-home-action="chub-open-agents" data-chub-tab="local">${esc(name)}</button>`,
+      );
+    });
+    const extraLocal = Math.max(0, Math.max(topo.localConnectedCount, topo.connectedNames.length) - 3);
+    if (extraLocal > 0) {
+      agentChips.push(
+        `<button type="button" class="hb-pill-neutral tnum" data-home-action="chub-open-agents" data-chub-tab="local">+${fmtNum(extraLocal)}</button>`,
+      );
+    }
+  } else if (topo.localConnectedCount > 0) {
+    agentChips.push(
+      `<button type="button" class="hb-pill-ok tnum" data-home-action="chub-open-agents" data-chub-tab="local">本机 ${fmtNum(topo.localConnectedCount)} 个</button>`,
+    );
+  }
+  if (topo.remoteRunning || topo.remoteActiveGrants > 0) {
+    const cloudTxt = topo.remoteActiveGrants > 0 ? `云端: ${fmtNum(topo.remoteActiveGrants)}` : "云端在线";
+    agentChips.push(
+      `<button type="button" class="hb-pill-cloud" data-home-action="chub-open-agents" data-chub-tab="remote">${esc(cloudTxt)}</button>`,
+    );
+  }
+  if (!agentChips.length) {
+    agentChips.push(
+      `<button type="button" class="hb-pill-neutral" data-home-action="chub-open-agents" data-chub-tab="local">尚未接入</button>`,
+    );
+  }
+
+  const actionRows = _buildRailActionItems(topo);
+  const actionRowsHtml = actionRows.map((a) => `
+    <button type="button" class="hb-action-row" data-home-action="open-tab" data-tab="${esc(a.tab)}" data-rail-item="${esc(a.key)}">
+      <span class="hb-action-row-l">
+        <span class="hb-dot ${esc(a.dotCls)}"></span>
+        <span class="hb-action-row-copy">
+          <span class="hb-action-row-title">${esc(a.title)}</span>
+          <span class="hb-action-row-sub">${esc(a.sub)}</span>
+        </span>
+      </span>
+      <span class="hb-action-row-go" aria-hidden="true">→</span>
+    </button>
+  `).join("");
+
+  // ---- Card 2: AI Recall Dashboard + Recent Agent Recalls ----
+  const totalRecalls = Number(rec.total_recalls || 0);
+  const activeMemories = Number(rec.active_memories || 0);
+  const newThisWeek = Number(rec.new_this_week_memories || 0);
+  const usedWeek = Number(rec.used_this_week_memories ?? rec.used_this_week ?? 0);
+  const streakDays = Number(rhy.streak_days || 0);
+  const days = Array.isArray(rhy.days) && rhy.days.length === 7 ? rhy.days : _defaultSevenDays();
+
+  const weekBadgeHtml = newThisWeek > 0
+    ? `<span class="hb-pill-ok tnum">本周 +${fmtNum(newThisWeek)} 条</span>`
+    : (usedWeek > 0 ? `<span class="hb-pill-ok tnum">本周 ${fmtNum(usedWeek)} 次</span>` : "");
+
+  const rhythmColsHtml = days.map((d) => {
+    const lv = Math.max(0, Math.min(5, Number(d.level || 0)));
+    const isToday = Boolean(d.is_today);
+    const tip = `${d.day_key || ""} · ${fmtNum(d.count || 0)} 条`;
+    let dots = "";
+    for (let i = 5; i >= 1; i--) {
+      const cls = i <= lv ? (isToday ? "hb-rdot is-today" : "hb-rdot is-on") : "hb-rdot";
+      dots += `<span class="${cls}"></span>`;
+    }
+    return `
+      <div class="hb-rhythm-col" title="${esc(tip)}" aria-label="${esc(tip)}">
+        <div class="hb-rhythm-dots">${dots}</div>
+        <span class="hb-rhythm-lbl ${isToday ? "is-today" : ""}">${esc(d.label || "")}</span>
+      </div>
+    `;
+  }).join("");
+
+  const recentRecalls = Array.isArray(pulse.recent_recalls) ? pulse.recent_recalls.slice(0, 3) : [];
+  const recallsHtml = recentRecalls.length
+    ? recentRecalls.map((item) => {
+        const timeTxt = _homeCompactRelTime(item.ts_ms);
+        if (item.source === "remote_mcp") {
+          const toolSummary = item.tool === "search_knowledge_vault"
+            ? "检索知识库"
+            : (item.count > 0 ? `召回 ${fmtNum(item.count)} 条记忆` : "召回记忆");
+          return `
+            <button type="button" class="hb-log-row" data-home-action="chub-open-agents" data-chub-tab="remote">
+              <span class="hb-log-text"><strong>${esc(item.agent || "云端 Agent")}</strong> ${esc(toolSummary)}</span>
+              <span class="hb-log-time tnum">${esc(timeTxt)}</span>
+            </button>
+          `;
+        }
+        const hTitle = _homeHumanTitle(item.title, item.body);
+        const kLbl = _homeKindLabel(item.kind, "");
+        const lead = item.agent
+          ? `<strong>${esc(item.agent)}</strong> ${esc(hTitle)}`
+          : `<strong>召回${esc(kLbl)}</strong> ${esc(hTitle)}`;
+        return `
+          <button
+            type="button"
+            class="hb-log-row"
+            data-home-action="open-memory"
+            data-id="${esc(item.memory_id || "")}"
+            data-kind="${esc(item.target_type || "memory")}"
+            data-title="${esc(hTitle)}"
+            title="${esc(hTitle)}"
+          >
+            <span class="hb-log-text">${lead}</span>
+            <span class="hb-log-time tnum">${esc(timeTxt)}</span>
+          </button>
+        `;
+      }).join("")
+    : `<div class="hb-rail-empty">接入 AI 助手后，每次自动召回会记录在这里。</div>`;
+
+  return `
+    <div class="hb-rail-card" data-rail-card="status">
+      <div class="hb-rail-sec">
+        <div class="hb-rail-head">
+          <span class="hb-rail-title">连接与状态</span>
+          <span class="hb-status-tag ${topo.localPaused ? "is-paused" : "is-ok"}">
+            <span class="hb-dot ${topo.localPaused ? "amber" : "ok"}"></span>
+            ${topo.localPaused ? "已暂停注入" : "正常运转"}
+          </span>
+        </div>
+
+        <div class="hb-kv-row">
+          <span class="hb-kv-lbl tnum">活跃来源 (${fmtNum(topo.activeSourceCount)})</span>
+          <div class="hb-kv-chips">${srcChipsHtml}</div>
+        </div>
+
+        <div class="hb-kv-row">
+          <span class="hb-kv-lbl">已连接 Agent</span>
+          <div class="hb-kv-chips">${agentChips.join("")}</div>
+        </div>
+
+        <div class="hb-rail-foot-row">
+          <span class="hb-rail-meta">${topo.localPaused ? "Agent 注入已暂停" : "私密记录仅留本机"}</span>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact hb-connect-cta" data-home-action="chub-open-agents" data-chub-tab="local">+ 连接 Agent</button>
+        </div>
+      </div>
+
+      <div class="hb-rail-sec hb-rail-sec--actions">
+        <div class="hb-rail-head">
+          <span class="hb-rail-title">待处理与快捷入口</span>
+        </div>
+        <div class="hb-action-list">${actionRowsHtml}</div>
+      </div>
+    </div>
+
+    <div class="hb-rail-card" data-rail-card="recall">
+      <div class="hb-rail-sec">
+        <div class="hb-rail-head">
+          <span class="hb-rail-title">AI 召回看板</span>
+          ${weekBadgeHtml}
+        </div>
+        <div class="hb-kpi-row">
+          <div class="hb-kpi-main">
+            <div class="hb-kpi-val">
+              <span class="hb-kpi-num tnum">${fmtNum(totalRecalls)}</span>
+              <span class="hb-kpi-unit">次</span>
+            </div>
+            <div class="hb-kpi-sub tnum">${fmtNum(activeMemories)} 条生效 · 连续 ${fmtNum(streakDays)} 天</div>
+          </div>
+          <div class="hb-rhythm-grid" role="img" aria-label="近 7 日活跃节律">${rhythmColsHtml}</div>
+        </div>
+      </div>
+
+      <div class="hb-rail-sec hb-rail-sec--recalls">
+        <div class="hb-rail-head">
+          <span class="hb-rail-title">最近 Agent 调用</span>
+          <button type="button" class="hb-rail-link" data-home-action="open-all-memories">全景 →</button>
+        </div>
+        <div class="hb-log-list">${recallsHtml}</div>
+      </div>
+    </div>
+  `;
+}
+
+function renderTodayRailSlot() {
+  const host = document.getElementById("hb-rail-host");
+  if (!host) return;
+  host.innerHTML = renderTodayRailHtml();
+}
+
+async function confirmHomeRow(rowKey) {
+  const rows = _collectHomeRecentRows();
+  const row = rows.find((r) => r.rowKey === rowKey);
+  if (!row || TODAY_PULSE_STATE.busyRowKey) return;
+  const ackId = row.diffId || row.memoryId;
+  if (!ackId) return;
+
+  const prevThrough = Number(FEED_DIFF_STATE.acknowledgedThroughMs || 0);
+  const prevIds = Array.isArray(FEED_DIFF_STATE.acknowledgedIds) ? FEED_DIFF_STATE.acknowledgedIds.slice() : [];
+
+  TODAY_PULSE_STATE.busyRowKey = rowKey;
+  TODAY_PULSE_STATE.openMenuKey = "";
+  renderTodayFeedSlot();
+  try {
+    const res = await fetch("/api/v1/feed/memory-diffs/ack", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: [ackId] }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "确认失败");
+    TODAY_PULSE_STATE.lastAckUndo = {
+      previous_through_ms: typeof data.previous_through_ms === "number" ? data.previous_through_ms : prevThrough,
+      previous_ids: Array.isArray(data.previous_ids) ? data.previous_ids : prevIds,
+    };
+    if (Array.isArray(data.acknowledged_ids)) {
+      FEED_DIFF_STATE.acknowledgedIds = data.acknowledged_ids.map(String);
+    } else if (!FEED_DIFF_STATE.acknowledgedIds.includes(ackId)) {
+      FEED_DIFF_STATE.acknowledgedIds = [...FEED_DIFF_STATE.acknowledgedIds, ackId];
+    }
+    if (TODAY_PULSE_STATE.justRememberedIds instanceof Set) {
+      TODAY_PULSE_STATE.justRememberedIds.delete(row.memoryId);
+    }
+    if (!TODAY_PULSE_STATE.filterUserChosen) {
+      TODAY_PULSE_STATE.filterUserChosen = true;
+      TODAY_PULSE_STATE.filter = "pending";
+    }
+    showToast("已确认", { actionLabel: "撤销", onAction: () => undoAckHomeDiffs() });
+    await loadFeedMemoryDiffs(true);
+  } catch (err) {
+    showToast("操作失败：" + String((err && err.message) || err));
+  } finally {
+    TODAY_PULSE_STATE.busyRowKey = "";
+    renderTodayTopbarSlots();
+    renderTodayFeedSlot();
+  }
 }
 
 async function ackAllHomeDiffs() {
   if (TODAY_PULSE_STATE.ackingAll) return;
-  const { unreadRows } = _collectHomeInboxState();
+  const { unreadRows } = _collectHomeFeedState();
   const maxTs = Math.max(unreadRows.reduce((m, r) => Math.max(m, Number(r.tsMs || 0)), 0), Date.now());
   const prevThrough = Number(FEED_DIFF_STATE.acknowledgedThroughMs || 0);
   const prevIds = Array.isArray(FEED_DIFF_STATE.acknowledgedIds) ? FEED_DIFF_STATE.acknowledgedIds.slice() : [];
 
   TODAY_PULSE_STATE.ackingAll = true;
-  renderHomeLearnedSlot();
+  TODAY_PULSE_STATE.openMenuKey = "";
+  renderTodayTopbarSlots();
+  renderTodayFeedSlot();
   try {
     const res = await fetch("/api/v1/feed/memory-diffs/ack", {
       method: "POST",
@@ -1903,16 +2416,18 @@ async function ackAllHomeDiffs() {
     if (TODAY_PULSE_STATE.justRememberedIds instanceof Set) {
       TODAY_PULSE_STATE.justRememberedIds.clear();
     }
-    TODAY_PULSE_STATE.expandedRowKey = "";
+    TODAY_PULSE_STATE.filterUserChosen = true;
+    TODAY_PULSE_STATE.filter = "pending";
     TODAY_PULSE_STATE.editingRowKey = "";
     TODAY_PULSE_STATE.editDraft = "";
-    showToast("近期新记忆都已确认");
+    showToast("近期新记忆都已确认", { actionLabel: "撤销", onAction: () => undoAckHomeDiffs() });
     await loadFeedMemoryDiffs(true);
   } catch (err) {
     showToast("操作失败：" + String((err && err.message) || err));
   } finally {
     TODAY_PULSE_STATE.ackingAll = false;
-    renderHomeLearnedSlot();
+    renderTodayTopbarSlots();
+    renderTodayFeedSlot();
   }
 }
 
@@ -1920,7 +2435,8 @@ async function undoAckHomeDiffs() {
   const undo = TODAY_PULSE_STATE.lastAckUndo;
   if (!undo || TODAY_PULSE_STATE.ackingAll) return;
   TODAY_PULSE_STATE.ackingAll = true;
-  renderHomeLearnedSlot();
+  renderTodayTopbarSlots();
+  renderTodayFeedSlot();
   try {
     const res = await fetch("/api/v1/feed/memory-diffs/ack", {
       method: "POST",
@@ -1940,80 +2456,14 @@ async function undoAckHomeDiffs() {
       ? data.acknowledged_ids.map(String)
       : (Array.isArray(undo.previous_ids) ? undo.previous_ids.slice() : []);
     TODAY_PULSE_STATE.lastAckUndo = null;
-    showToast("已撤销，恢复未看列表");
+    showToast("已撤销，恢复待确认列表");
     await loadFeedMemoryDiffs(true);
   } catch (err) {
     showToast("撤销失败：" + String((err && err.message) || err));
   } finally {
     TODAY_PULSE_STATE.ackingAll = false;
-    renderHomeLearnedSlot();
-  }
-}
-
-function renderHomeLearnedSlot() {
-  const host = document.getElementById("hb-learned-host");
-  if (!host) return;
-  host.innerHTML = renderHomeLearnedHtml();
-}
-
-async function submitHomeOmniCapture() {
-  const inputEl = document.getElementById("hbOmniInput");
-  const raw = inputEl ? inputEl.value : TODAY_PULSE_STATE.omniText;
-  const text = String(raw || "").trim();
-  if (!text) {
-    if (inputEl) inputEl.focus();
-    return;
-  }
-  if (TODAY_PULSE_STATE.submittingOmni) return;
-  TODAY_PULSE_STATE.submittingOmni = true;
-  TODAY_PULSE_STATE.omniText = text;
-  const btn = document.querySelector("#tab-today [data-home-action='omni-submit']");
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = "记住中…";
-  }
-  const firstLine = text.split(/\r?\n/)[0].trim();
-  const title = firstLine.length > 42 ? firstLine.slice(0, 42) + "…" : firstLine;
-  try {
-    const res = await fetch("/api/timeline/memory/create", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        target_type: "fact",
-        title,
-        body: text,
-        scope: STATE.project ? "project" : "global",
-        project: STATE.project || null,
-        privacy_tier: "shareable",
-        tags: [],
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "保存失败");
-    if (data && data.id) {
-      if (!(TODAY_PULSE_STATE.justRememberedIds instanceof Set)) {
-        TODAY_PULSE_STATE.justRememberedIds = new Set();
-      }
-      TODAY_PULSE_STATE.justRememberedIds.add(String(data.id));
-    }
-    TODAY_PULSE_STATE.omniText = "";
-    if (inputEl) inputEl.value = "";
-    showToast("已记住");
-    await Promise.all([
-      loadTodayPulse(true),
-      loadFeedMemoryDiffs(true),
-      typeof loadMemoryLibrary === "function" ? loadMemoryLibrary({ silent: true }) : Promise.resolve(),
-    ]);
-    if (typeof renderSidebar === "function") renderSidebar();
-  } catch (err) {
-    showToast("保存失败：" + String(err.message || err));
-  } finally {
-    TODAY_PULSE_STATE.submittingOmni = false;
-    const submitBtn = document.querySelector("#tab-today [data-home-action='omni-submit']");
-    if (submitBtn) {
-      submitBtn.disabled = false;
-      submitBtn.textContent = "记住";
-    }
+    renderTodayTopbarSlots();
+    renderTodayFeedSlot();
   }
 }
 
@@ -2026,12 +2476,12 @@ async function submitHomeRowAnnotation(rowKey) {
   const inputEl = editInputs.find((n) => n.getAttribute("data-home-edit-key") === rowKey) || null;
   const note = String(inputEl ? inputEl.value : TODAY_PULSE_STATE.editDraft).trim();
   if (!note) {
-    showToast("请输入批注内容");
+    showToast("请输入补充或纠正内容");
     if (inputEl) inputEl.focus();
     return;
   }
   TODAY_PULSE_STATE.busyRowKey = rowKey;
-  renderHomeLearnedSlot();
+  renderTodayFeedSlot();
   try {
     if (row.source === "diff") {
       const res = await fetch(`/api/v1/feed/memory-diffs/${encodeURIComponent(row.diffId)}/annotate`, {
@@ -2042,7 +2492,7 @@ async function submitHomeRowAnnotation(rowKey) {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "保存失败");
     } else {
-      const mergedBody = row.body ? `${row.body}\n\n[批注] ${note}` : note;
+      const mergedBody = row.rawBody ? `${row.rawBody}\n\n[批注] ${note}` : note;
       const res = await fetch("/api/timeline/memory/annotate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2066,7 +2516,64 @@ async function submitHomeRowAnnotation(rowKey) {
     showToast("保存失败：" + String(err.message || err));
   } finally {
     TODAY_PULSE_STATE.busyRowKey = "";
-    renderHomeLearnedSlot();
+    renderTodayTopbarSlots();
+    renderTodayFeedSlot();
+  }
+}
+
+async function toggleHomeRowPrivacy(rowKey) {
+  const rows = _collectHomeRecentRows();
+  const row = rows.find((r) => r.rowKey === rowKey);
+  if (!row || !row.memoryId || TODAY_PULSE_STATE.busyRowKey) return;
+  const nextTier = row.privacy === "local_only" ? "shareable" : "local_only";
+  TODAY_PULSE_STATE.busyRowKey = rowKey;
+  TODAY_PULSE_STATE.openMenuKey = "";
+  renderTodayFeedSlot();
+  try {
+    const res = await fetch("/api/timeline/memory/annotate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        artifact_type: row.artifactType || "memory",
+        target_id: row.memoryId,
+        privacy_tier: nextTier,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "切换失败");
+    showToast(nextTier === "local_only" ? "已切换为仅本机" : "已允许 AI 读取");
+    await Promise.all([
+      loadFeedMemoryDiffs(true),
+      loadTodayPulse(true),
+      typeof loadMemoryLibrary === "function" ? loadMemoryLibrary({ silent: true }) : Promise.resolve(),
+    ]);
+  } catch (err) {
+    showToast("切换可见范围失败：" + String((err && err.message) || err));
+  } finally {
+    TODAY_PULSE_STATE.busyRowKey = "";
+    renderTodayFeedSlot();
+  }
+}
+
+async function restoreForgottenHomeRow(memoryId, artifactType) {
+  if (!memoryId) return;
+  try {
+    const res = await fetch("/api/timeline/memory/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ artifact_type: artifactType || "memory", target_id: memoryId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "恢复失败");
+    showToast("已撤销，恢复生效");
+    await Promise.all([
+      loadFeedMemoryDiffs(true),
+      loadTodayPulse(true),
+      typeof loadMemoryLibrary === "function" ? loadMemoryLibrary({ silent: true }) : Promise.resolve(),
+    ]);
+    if (typeof renderSidebar === "function") renderSidebar();
+  } catch (err) {
+    showToast("恢复失败：" + String((err && err.message) || err));
   }
 }
 
@@ -2075,7 +2582,8 @@ async function forgetHomeRow(rowKey) {
   const row = rows.find((r) => r.rowKey === rowKey);
   if (!row || TODAY_PULSE_STATE.busyRowKey) return;
   TODAY_PULSE_STATE.busyRowKey = rowKey;
-  renderHomeLearnedSlot();
+  TODAY_PULSE_STATE.openMenuKey = "";
+  renderTodayFeedSlot();
   try {
     if (row.source === "diff") {
       const res = await fetch(`/api/v1/feed/memory-diffs/${encodeURIComponent(row.diffId)}/revert`, {
@@ -2100,12 +2608,19 @@ async function forgetHomeRow(rowKey) {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "操作失败");
     }
-    if (TODAY_PULSE_STATE.expandedRowKey === rowKey) TODAY_PULSE_STATE.expandedRowKey = "";
     if (TODAY_PULSE_STATE.editingRowKey === rowKey) {
       TODAY_PULSE_STATE.editingRowKey = "";
       TODAY_PULSE_STATE.editDraft = "";
     }
-    showToast("已忘掉");
+    const toastMsg = row.source === "diff" ? "已忘掉" : "已归档";
+    if (row.memoryId) {
+      showToast(toastMsg, {
+        actionLabel: "撤销",
+        onAction: () => restoreForgottenHomeRow(row.memoryId, row.artifactType),
+      });
+    } else {
+      showToast(toastMsg);
+    }
     await Promise.all([
       loadFeedMemoryDiffs(true),
       loadTodayPulse(true),
@@ -2116,7 +2631,9 @@ async function forgetHomeRow(rowKey) {
     showToast("操作失败：" + String(err.message || err));
   } finally {
     TODAY_PULSE_STATE.busyRowKey = "";
-    renderHomeLearnedSlot();
+    renderTodayTopbarSlots();
+    renderTodayFeedSlot();
+    renderTodayRailSlot();
   }
 }
 
@@ -2173,7 +2690,8 @@ async function loadConnectOverview(force) {
           CONNECT_HUB_STATE.customPublicUrl = String(rem.public_url);
         }
       }
-      renderConnectTopologyStripSlot();
+      renderTodayRailSlot();
+      renderTodayFeedSlot();
       if (data.local && data.local.paused && typeof STATE !== "undefined" && STATE.tab === "today" && document.getElementById("quickStartCard")) {
         renderToday();
       }
@@ -2276,140 +2794,31 @@ function _resolveConnectTopologyModel() {
   };
 }
 
-function renderConnectTopologyStripHtml() {
-  if (_isQuickStartVisible()) return "";
-  const m = _resolveConnectTopologyModel();
-  const extraSources = Math.max(0, m.activeSourceCount - m.sourcePills.length);
-  const sourcePillsHtml = m.sourcePills.length
-    ? m.sourcePills.map((src) => `
-        <button
-          type="button"
-          class="chub-src-pill ${src.active ? "is-active" : ""}"
-          data-home-action="chub-jump-source"
-          data-source-id="${esc(src.id)}"
-          title="查看 ${esc(src.label)}"
-        >${esc(src.label)}</button>
-      `).join("") + (extraSources > 0
-        ? `<button type="button" class="chub-src-pill" data-home-action="chub-jump-source" data-source-id="__channels__" title="查看全部数据来源">+${fmtNum(extraSources)}</button>`
-        : "")
-    : `
-      <button type="button" class="chub-src-pill" data-home-action="chub-jump-source" data-source-id="__channels__">数据来源</button>
-      <button type="button" class="chub-src-pill" data-home-action="chub-jump-source" data-source-id="knowledge">知识库</button>
-    `;
-
-  const agentChips = [];
-  if (m.localPaused) {
-    agentChips.push(
-      `<button type="button" class="chub-agent-chip is-paused" data-home-action="chub-open-agents" data-chub-tab="local">已暂停注入</button>`,
-    );
-  }
-  if (m.connectedNames.length) {
-    m.connectedNames.slice(0, 3).forEach((name) => {
-      agentChips.push(
-        `<button type="button" class="chub-agent-chip is-connected" data-home-action="chub-open-agents" data-chub-tab="local">${esc(name)}</button>`,
-      );
-    });
-    const extraLocal = Math.max(0, Math.max(m.localConnectedCount, m.connectedNames.length) - 3);
-    if (extraLocal > 0) {
-      agentChips.push(
-        `<button type="button" class="chub-agent-chip" data-home-action="chub-open-agents" data-chub-tab="local">+${fmtNum(extraLocal)}</button>`,
-      );
-    }
-  } else if (m.localConnectedCount > 0) {
-    agentChips.push(
-      `<button type="button" class="chub-agent-chip is-connected" data-home-action="chub-open-agents" data-chub-tab="local">本机 ${fmtNum(m.localConnectedCount)} 个</button>`,
-    );
-  }
-
-  if (m.remoteRunning || m.remoteActiveGrants > 0) {
-    const cloudTxt = m.remoteActiveGrants > 0 ? `云端: ${fmtNum(m.remoteActiveGrants)}` : "云端在线";
-    agentChips.push(
-      `<button type="button" class="chub-agent-chip is-cloud" data-home-action="chub-open-agents" data-chub-tab="remote">${esc(cloudTxt)}</button>`,
-    );
-  }
-
-  if (!agentChips.length) {
-    agentChips.push(`<span class="chub-agent-chip is-empty">尚未接入 Agent</span>`);
-  }
-
-  return `
-    <section class="chub-strip" aria-label="数据来源与 Agent 连接总览">
-      <div class="chub-strip-side chub-strip-sources" style="flex-direction:column;align-items:flex-start;gap:6px;">
-        <div class="chub-strip-meta">
-          <span class="chub-strip-lbl">全部数据来源</span>
-          <span class="chub-strip-cnt tnum">${fmtNum(m.activeSourceCount)} 个活跃来源</span>
-        </div>
-        <div class="chub-strip-pills" style="flex-wrap:nowrap;">${sourcePillsHtml}</div>
-      </div>
-
-      <span class="chub-strip-arrow" aria-hidden="true">→</span>
-
-      <div class="chub-strip-side chub-strip-agents" style="flex-direction:column;align-items:flex-start;gap:6px;">
-        <div class="chub-strip-meta">
-          <span class="chub-strip-lbl">已连接 Agent</span>
-        </div>
-        <div class="chub-strip-pills" style="flex-wrap:nowrap;">${agentChips.join("")}</div>
-      </div>
-
-      <button type="button" class="md-btn md-btn--outlined md-btn--compact chub-strip-cta" data-home-action="chub-open-agents" data-chub-tab="local">+ 连接 Agent</button>
-    </section>
-  `;
-}
-
-function renderConnectTopologyStripSlot() {
-  const host = document.getElementById("hb-connect-strip-host");
-  if (!host) return;
-  host.innerHTML = renderConnectTopologyStripHtml();
-}
-
 function renderToday() {
   const el = document.getElementById("tab-today");
   if (!el) return;
 
-  const prevInput = document.getElementById("hbOmniInput");
-  if (prevInput) {
-    TODAY_PULSE_STATE.omniText = prevInput.value;
-  }
-
+  const feedState = _collectHomeFeedState();
   const html = `
     <div class="hb-shell">
-      <header class="hb-head">
-        <div class="hb-head-left">
-          <div class="hb-date">${esc(_homeShortDate())}</div>
-          <h1 class="hb-greeting">${esc(_homeGreeting())}</h1>
+      <header class="hb-topbar">
+        <div class="hb-topbar-l">
+          <h1 class="hb-page-title">今天</h1>
+          <span class="hb-page-date">${esc(_homeShortDate())}</span>
+          <div id="hb-topbar-seg-host">${renderTodayTopbarFiltersHtml(feedState)}</div>
         </div>
-        <div id="hb-header-sched-host" class="hb-head-right">${renderDreamHeaderPillHtml()}</div>
+        <div class="hb-topbar-r">
+          <div id="hb-header-sched-host">${renderDreamHeaderPillHtml()}</div>
+          <div id="hb-header-ack-host">${renderTodayTopbarAckHtml(feedState)}</div>
+        </div>
       </header>
 
       <div id="dream-status-host">${renderDreamStatusHtml()}</div>
 
-      <div id="hb-pillars-host">${typeof renderMemoryPillarsBarHtml === "function" ? renderMemoryPillarsBarHtml("", { compact: false }) : ""}</div>
-
-      <div id="hb-connect-strip-host">${renderConnectTopologyStripHtml()}</div>
-
-      ${renderQuickStartCard()}
-
-      <div class="hb-omni">
-        <svg class="hb-omni-ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 20h9"></path>
-          <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
-        </svg>
-        <input
-          id="hbOmniInput"
-          class="hb-omni-input"
-          type="text"
-          value="${esc(TODAY_PULSE_STATE.omniText)}"
-          placeholder="记一条给 AI，或搜一下…"
-          autocomplete="off"
-          aria-label="记一条给 AI，或搜一下"
-        />
-        <button type="button" class="hb-omni-kbd" data-home-action="open-cmdk" title="全局搜索 (⌘K)" aria-label="全局搜索">⌘K</button>
-        <button type="button" class="md-btn md-btn--filled md-btn--compact hb-omni-btn" data-home-action="omni-submit" ${TODAY_PULSE_STATE.submittingOmni ? "disabled" : ""}>${TODAY_PULSE_STATE.submittingOmni ? "记住中…" : "记住"}</button>
+      <div class="hb-grid">
+        <section id="hb-feed-host" class="hb-feed-col" aria-label="近期记忆动态">${renderTodayFeedHtml()}</section>
+        <aside id="hb-rail-host" class="hb-rail-col" aria-label="状态与召回看板">${renderTodayRailHtml()}</aside>
       </div>
-
-      <div id="hb-bento-host">${renderHomeBentoHtml()}</div>
-
-      <div id="hb-learned-host">${renderHomeLearnedHtml()}</div>
     </div>
   `;
 
@@ -2445,12 +2854,27 @@ function _bindTodayActions(host) {
   if (!host || host.dataset.tlBound === "1") return;
   host.dataset.tlBound = "1";
 
+  if (typeof document !== "undefined" && !document.__hbPopCloseBound) {
+    document.__hbPopCloseBound = true;
+    document.addEventListener("click", (ev) => {
+      if (!TODAY_PULSE_STATE.openMenuKey) return;
+      const t = ev.target;
+      if (t instanceof Element && (t.closest("#tab-today .pop-wrap") || !document.contains(t))) return;
+      TODAY_PULSE_STATE.openMenuKey = "";
+      renderTodayFeedSlot();
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && TODAY_PULSE_STATE.openMenuKey) {
+        TODAY_PULSE_STATE.openMenuKey = "";
+        renderTodayFeedSlot();
+      }
+    });
+  }
+
   host.addEventListener("input", (ev) => {
     const t = ev.target;
     if (!(t instanceof Element)) return;
-    if (t.id === "hbOmniInput") {
-      TODAY_PULSE_STATE.omniText = t.value;
-    } else if (t.hasAttribute("data-home-edit-key")) {
+    if (t.hasAttribute("data-home-edit-key")) {
       TODAY_PULSE_STATE.editDraft = t.value;
     }
   });
@@ -2459,41 +2883,46 @@ function _bindTodayActions(host) {
     const t = ev.target;
     if (!(t instanceof Element)) return;
     if (ev.isComposing || ev.keyCode === 229) return;
-    if (t.id === "hbOmniInput" && ev.key === "Enter") {
-      ev.preventDefault();
-      submitHomeOmniCapture();
-    } else if (t.hasAttribute("data-home-edit-key")) {
+    if (t.hasAttribute("data-home-edit-key")) {
       const rk = t.getAttribute("data-home-edit-key") || "";
-      if (ev.key === "Enter") {
+      if (ev.key === "Enter" && !ev.shiftKey) {
         ev.preventDefault();
         submitHomeRowAnnotation(rk);
       } else if (ev.key === "Escape") {
         ev.preventDefault();
         TODAY_PULSE_STATE.editingRowKey = "";
         TODAY_PULSE_STATE.editDraft = "";
-        renderHomeLearnedSlot();
+        renderTodayFeedSlot();
       }
     }
   });
 
   host.addEventListener("click", (ev) => {
-    const pillarBtn = ev.target instanceof Element ? ev.target.closest("[data-pillar-jump]") : null;
-    if (pillarBtn && host.contains(pillarBtn)) {
-      if (typeof _knOpenPillar === "function") {
-        _knOpenPillar(pillarBtn.dataset.pillarJump || "knowledge");
-      }
-      return;
-    }
     const homeBtn = ev.target instanceof Element ? ev.target.closest("[data-home-action]") : null;
     if (homeBtn && host.contains(homeBtn)) {
       const hAct = homeBtn.dataset.homeAction;
-      if (hAct === "omni-submit") {
-        submitHomeOmniCapture();
+      if (hAct === "set-filter") {
+        const nextF = homeBtn.dataset.filter || "all";
+        TODAY_PULSE_STATE.filter = nextF;
+        TODAY_PULSE_STATE.filterUserChosen = true;
+        TODAY_PULSE_STATE.feedLimit = 15;
+        TODAY_PULSE_STATE.openMenuKey = "";
+        renderTodayTopbarSlots();
+        renderTodayFeedSlot();
+      } else if (hAct === "show-more-feed") {
+        TODAY_PULSE_STATE.feedLimit += 15;
+        renderTodayFeedSlot();
       } else if (hAct === "open-cmdk") {
         if (typeof openCmdK === "function") openCmdK();
       } else if (hAct === "open-all-memories") {
         switchTab("memory");
+      } else if (hAct === "open-plugins") {
+        switchTab("plugins");
+      } else if (hAct === "open-tab") {
+        const targetTab = homeBtn.dataset.tab || "plugins";
+        switchTab(targetTab);
       } else if (hAct === "open-memory") {
+        TODAY_PULSE_STATE.openMenuKey = "";
         const mid = homeBtn.dataset.id || "";
         const mkind = homeBtn.dataset.kind || "memory";
         const mtitle = homeBtn.dataset.title || "";
@@ -2504,61 +2933,37 @@ function _bindTodayActions(host) {
         } else {
           switchTab("memory");
         }
+      } else if (hAct === "confirm-row") {
+        confirmHomeRow(homeBtn.dataset.rowKey || "");
       } else if (hAct === "ack-all-diffs") {
         ackAllHomeDiffs();
       } else if (hAct === "undo-ack-diffs") {
         undoAckHomeDiffs();
       } else if (hAct === "toggle-reviewed-peek") {
         TODAY_PULSE_STATE.showReviewedPeek = !TODAY_PULSE_STATE.showReviewedPeek;
-        renderHomeLearnedSlot();
-      } else if (hAct === "next-echo") {
-        const echoes = Array.isArray(TODAY_PULSE_STATE.data && TODAY_PULSE_STATE.data.echoes)
-          ? TODAY_PULSE_STATE.data.echoes
-          : [];
-        if (echoes.length > 1) {
-          TODAY_PULSE_STATE.echoIdx = (TODAY_PULSE_STATE.echoIdx + 1) % echoes.length;
-          renderHomeBentoSlot();
-        }
-      } else if (hAct === "copy-echo") {
-        const echoes = Array.isArray(TODAY_PULSE_STATE.data && TODAY_PULSE_STATE.data.echoes)
-          ? TODAY_PULSE_STATE.data.echoes
-          : [];
-        const echo = echoes.length ? echoes[TODAY_PULSE_STATE.echoIdx % echoes.length] : null;
-        const txt = echo ? String(echo.body || echo.title || "").trim() : "";
-        if (txt) {
-          if (typeof copyTextVal === "function") {
-            copyTextVal(txt, "已复制");
-          } else if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-            navigator.clipboard.writeText(txt).then(() => showToast("已复制")).catch(() => {});
-          }
-        }
-      } else if (hAct === "toggle-row") {
+        renderTodayFeedSlot();
+      } else if (hAct === "toggle-card-menu") {
+        ev.stopPropagation();
         const rk = homeBtn.dataset.rowKey || "";
-        if (TODAY_PULSE_STATE.expandedRowKey === rk) {
-          TODAY_PULSE_STATE.expandedRowKey = "";
-          if (TODAY_PULSE_STATE.editingRowKey === rk) {
-            TODAY_PULSE_STATE.editingRowKey = "";
-            TODAY_PULSE_STATE.editDraft = "";
-          }
-        } else {
-          TODAY_PULSE_STATE.expandedRowKey = rk;
-        }
-        renderHomeLearnedSlot();
+        TODAY_PULSE_STATE.openMenuKey = TODAY_PULSE_STATE.openMenuKey === rk ? "" : rk;
+        renderTodayFeedSlot();
       } else if (hAct === "start-edit") {
         const rk = homeBtn.dataset.rowKey || "";
         const row = _collectHomeRecentRows().find((r) => r.rowKey === rk);
-        TODAY_PULSE_STATE.expandedRowKey = rk;
+        TODAY_PULSE_STATE.openMenuKey = "";
         TODAY_PULSE_STATE.editingRowKey = rk;
         TODAY_PULSE_STATE.editDraft = (row && row.note) || "";
-        renderHomeLearnedSlot();
+        renderTodayFeedSlot();
         const inp = host.querySelector("[data-home-edit-key]");
         if (inp && typeof inp.focus === "function") inp.focus();
       } else if (hAct === "cancel-edit") {
         TODAY_PULSE_STATE.editingRowKey = "";
         TODAY_PULSE_STATE.editDraft = "";
-        renderHomeLearnedSlot();
+        renderTodayFeedSlot();
       } else if (hAct === "save-edit") {
         submitHomeRowAnnotation(homeBtn.dataset.rowKey || "");
+      } else if (hAct === "toggle-row-privacy") {
+        toggleHomeRowPrivacy(homeBtn.dataset.rowKey || "");
       } else if (hAct === "forget-row") {
         forgetHomeRow(homeBtn.dataset.rowKey || "");
       } else if (hAct === "chub-jump-source") {

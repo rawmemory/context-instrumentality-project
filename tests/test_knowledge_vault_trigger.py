@@ -949,16 +949,16 @@ const w = dom.window;
 async function run() {
   await new Promise((r) => setTimeout(r, 150));
 
-  // 1. P1 #3 / U3: `#today` pillar immediately reflects Vault pending count (NOT ghost legacy draft_count=5)
-  const todayHost = w.document.getElementById('hb-pillars-host');
-  const todayPillarTextConfigured = todayHost ? todayHost.textContent : '';
+  // 1. P1 #3 / U3: `#today` right rail immediately reflects Vault pending count (NOT ghost legacy draft_count=5)
+  const todayRail = w.document.getElementById('hb-rail-host');
+  const todayPillarTextConfigured = todayRail ? todayRail.textContent : '';
 
   // Also test unconfigured Vault suppresses ghost legacy draft_count=5 on `#today`
   statusPayload = { ...statusPayload, vault: { configured: false, vault_path: '', trigger_mode: 'manual' } };
   overviewPayload = { ...overviewPayload, configured: false };
   w.eval('KN_STATE.vaultOverview = null');
   await w.loadKnowledgeStatusBadge();
-  const todayPillarTextUnconfigured = todayHost ? todayHost.textContent : '';
+  const todayPillarTextUnconfigured = todayRail ? todayRail.textContent : '';
 
   // Restore configured empty Vault (0 pages, days_since_update: 0)
   statusPayload = { ...statusPayload, vault: { configured: true, vault_path: '/tmp/my-vault', trigger_mode: 'daily', page_count: 0, pending_vault_total: 1 } };
@@ -1142,7 +1142,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
 
     assert out["errs"] == []
     # P1 #3 / U3
-    assert "2 篇待收录" in out["todayPillarTextConfigured"]
+    assert "2 篇新素材待收录知识库" in out["todayPillarTextConfigured"]
     assert "5 待收口" not in out["todayPillarTextConfigured"]
     assert "绑定本地知识库" in out["todayPillarTextUnconfigured"]
     assert "5 待收口" not in out["todayPillarTextUnconfigured"]

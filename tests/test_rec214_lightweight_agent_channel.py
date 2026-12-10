@@ -880,7 +880,7 @@ async function run() {
   w.switchTab('today');
   await new Promise((r) => setTimeout(r, 120));
   const todayTab = doc.getElementById('tab-today');
-  const todayPausedChip = todayTab.querySelector('.chub-agent-chip.is-paused')?.textContent?.trim() || '';
+  const todayPausedChip = todayTab.querySelector('.hb-status-tag.is-paused')?.textContent?.trim() || '';
   const todayFilledLabels = Array.from(todayTab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
 
   console.log(JSON.stringify({
@@ -931,7 +931,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["modalClosed"] is True
     assert out["hygienePausedClass"] is True
     assert out["todayPausedChip"] == "已暂停注入"
-    assert out["todayFilledLabels"] == ["记住"]
+    assert out["todayFilledLabels"] == []
     assert "POST /api/v1/connect/local/slim-down" in out["calledUrls"]
     assert "POST /api/v1/connect/local/layers" in out["calledUrls"]
     assert "GET /api/v1/connect/local/claude_code/injection-preview" in out["calledUrls"]
