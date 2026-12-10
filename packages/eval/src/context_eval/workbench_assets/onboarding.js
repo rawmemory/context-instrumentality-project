@@ -90,6 +90,9 @@ async function openOnboardingOverlay(startStep) {
   } else if (ONBOARDING_STATE.completed) {
     ONBOARDING_STATE.step = 1;
   }
+  if (typeof STATE !== "undefined" && STATE && STATE.cmdkOpen && typeof closeCmdK === "function") {
+    closeCmdK();
+  }
   ONBOARDING_STATE.open = true;
   _refreshOnboardingNativePerms();
   renderOnboardingOverlay();
@@ -364,7 +367,7 @@ function _bindOnboardingEvents(host) {
       const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(activeEl && activeEl.isContentEditable);
       if (ev.key === "Escape") {
         ev.preventDefault();
-        ev.stopPropagation();
+        ev.stopImmediatePropagation();
         closeOnboardingOverlay(true);
       } else if (ev.key === "Enter" && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !inField && tag !== "BUTTON" && tag !== "A") {
         if (ONBOARDING_STATE.step < 4) {

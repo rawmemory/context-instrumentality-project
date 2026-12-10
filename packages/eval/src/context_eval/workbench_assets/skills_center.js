@@ -12,6 +12,7 @@ const SKILLS_CENTER_STATE = {
   saving: false,
   syncing: false,
   createSlug: "",
+  createSlugDirty: false,
   createMarkdown: "",
   codeBlocks: [],
 };
@@ -126,26 +127,32 @@ function _getSelectedSkillItem() {
 }
 
 function _renderInlineMarkdownSafe(rawText) {
-  let s = esc(String(rawText || ""));
+  // Strip NUL bytes up front so untrusted text can never collide with internal placeholders
+  let s = String(rawText || "").replace(/\u0000/g, "");
   const placeholders = [];
   const stash = (html) => {
     const idx = placeholders.length;
     placeholders.push(html);
     return `\u0000PH${idx}\u0000`;
   };
-  // 1. Stash inline code spans first so formatting/links never inspect inside code
-  s = s.replace(/`([^`]+)`/g, (_m, inner) => stash(`<code class="skc-inline-code">${inner}</code>`));
-  // 2. Stash safe external links BEFORE bold/italic, disallowing quotes/tags/control/placeholder chars in URL
+  const restore = (str) => str.replace(/\u0000PH(\d+)\u0000/g, (_m, idx) => placeholders[Number(idx)] || "");
+  const formatPlainInline = (txt) => {
+    let out = esc(txt);
+    out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    out = out.replace(/(^|[\s(（])\*([^*\n]+)\*(?=[\s)）.,，。;:!?]|$)/g, "$1<em>$2</em>");
+    return restore(out);
+  };
+  // 1. Stash inline code spans first (escaped strictly once) so formatting/links never inspect inside code
+  s = s.replace(/`([^`]+)`/g, (_m, inner) => stash(`<code class="skc-inline-code">${esc(inner)}</code>`));
+  // 2. Stash safe external links from raw text BEFORE escaping so '&' in URLs is escaped strictly once
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)<>'"\u0000`]+)\)/g, (_m, label, url) => {
     const safeUrl = typeof safeExternalUrl === "function" ? safeExternalUrl(url) : url;
-    if (!safeUrl || /["'<>`\u0000]/.test(safeUrl)) return label;
-    return stash(`<a class="skc-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    if (!safeUrl || !/^https?:\/\//i.test(safeUrl) || /["'<>`\u0000]/.test(safeUrl)) return label;
+    const renderedLabel = formatPlainInline(label);
+    return stash(`<a class="skc-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`);
   });
-  // 3. Apply bold & italic safely on remaining plain text only
-  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  s = s.replace(/(^|[\s(（])\*([^*\n]+)\*(?=[\s)）.,，。;:!?]|$)/g, "$1<em>$2</em>");
-  // 4. Restore stashed inline elements (only once — placeholders cannot nest into hrefs)
-  return s.replace(/\u0000PH(\d+)\u0000/g, (_m, idx) => placeholders[Number(idx)] || "");
+  // 3. Escape remaining plain text, apply bold/italic, and restore all stashed inline elements
+  return formatPlainInline(s);
 }
 
 function renderSkillMarkdownSafe(markdownBody) {
@@ -161,6 +168,13 @@ function renderSkillMarkdownSafe(markdownBody) {
       inList = "";
     }
   };
+  const isHrLine = (t) => /^(-{3,}|\*{3,}|_{3,})$/.test(t);
+  const isTableStartAt = (idx) => (
+    idx + 1 < lines.length
+    && lines[idx].trim().includes("|")
+    && lines[idx + 1].includes("-")
+    && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[idx + 1])
+  );
 
   while (i < lines.length) {
     const line = lines[i];
@@ -172,9 +186,10 @@ function renderSkillMarkdownSafe(markdownBody) {
       continue;
     }
 
-    // Fenced code block
+    // Fenced code block (dedent common leading whitespace on indented blocks under lists)
     if (trimmed.startsWith("```")) {
       closeList();
+      const fenceIndent = (line.match(/^[ \t]*/) || [""])[0].length;
       const lang = trimmed.slice(3).trim().slice(0, 24);
       const buf = [];
       i += 1;
@@ -183,7 +198,17 @@ function renderSkillMarkdownSafe(markdownBody) {
         i += 1;
       }
       if (i < lines.length) i += 1;
-      const codeStr = buf.join("\n");
+      const nonEmptyIndents = buf
+        .filter((ln) => ln.trim().length > 0)
+        .map((ln) => (ln.match(/^[ \t]*/) || [""])[0].length);
+      const stripLen = fenceIndent > 0 && nonEmptyIndents.length ? Math.min(...nonEmptyIndents) : 0;
+      const codeStr = stripLen > 0
+        ? buf.map((ln) => {
+            if (!ln.trim()) return "";
+            const lead = (ln.match(/^[ \t]*/) || [""])[0].length;
+            return ln.slice(Math.min(stripLen, lead));
+          }).join("\n")
+        : buf.join("\n");
       const blockIdx = SKILLS_CENTER_STATE.codeBlocks.length;
       SKILLS_CENTER_STATE.codeBlocks.push(codeStr);
       out.push(`
@@ -199,19 +224,19 @@ function renderSkillMarkdownSafe(markdownBody) {
     }
 
     // Horizontal rule
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+    if (isHrLine(trimmed)) {
       closeList();
       out.push(`<hr class="skc-hr" />`);
       i += 1;
       continue;
     }
 
-    // Headings
-    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    // Headings (H1-H6)
+    const hMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
     if (hMatch) {
       closeList();
       const lvl = hMatch[1].length;
-      const tag = lvl === 1 ? "h2" : (lvl === 2 ? "h3" : "h4");
+      const tag = lvl === 1 ? "h2" : (lvl === 2 ? "h3" : (lvl === 3 ? "h4" : (lvl === 4 ? "h5" : "h6")));
       out.push(`<${tag} class="skc-md-h${lvl}">${_renderInlineMarkdownSafe(hMatch[2])}</${tag}>`);
       i += 1;
       continue;
@@ -229,15 +254,17 @@ function renderSkillMarkdownSafe(markdownBody) {
       continue;
     }
 
-    // Ordered list
-    const olMatch = trimmed.match(/^\d+[.)]\s+(.+)$/);
+    // Ordered list (preserve explicit numbering via start="N" across code blocks / sub-bullets)
+    const olMatch = trimmed.match(/^(\d+)[.)]\s+(.+)$/);
     if (olMatch) {
+      const startNum = parseInt(olMatch[1], 10);
       if (inList !== "ol") {
         closeList();
         inList = "ol";
-        out.push(`<ol class="skc-md-ol">`);
+        const startAttr = Number.isFinite(startNum) && startNum > 1 ? ` start="${startNum}"` : "";
+        out.push(`<ol class="skc-md-ol"${startAttr}>`);
       }
-      out.push(`<li>${_renderInlineMarkdownSafe(olMatch[1])}</li>`);
+      out.push(`<li>${_renderInlineMarkdownSafe(olMatch[2])}</li>`);
       i += 1;
       continue;
     }
@@ -256,7 +283,7 @@ function renderSkillMarkdownSafe(markdownBody) {
     }
 
     // Markdown table (simple GFM pipe rows)
-    if (trimmed.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+    if (isTableStartAt(i)) {
       closeList();
       const parseCells = (row) => row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
       const headers = parseCells(lines[i]);
@@ -277,20 +304,25 @@ function renderSkillMarkdownSafe(markdownBody) {
       continue;
     }
 
-    // Regular paragraph (coalesce consecutive plain lines)
+    // Regular paragraph (coalesce consecutive plain lines, breaking at any block boundary)
     closeList();
     const pLines = [trimmed];
     i += 1;
-    while (
-      i < lines.length
-      && lines[i].trim()
-      && !lines[i].trim().startsWith("#")
-      && !lines[i].trim().startsWith(">")
-      && !lines[i].trim().startsWith("```")
-      && !/^[-*+]\s+/.test(lines[i].trim())
-      && !/^\d+[.)]\s+/.test(lines[i].trim())
-    ) {
-      pLines.push(lines[i].trim());
+    while (i < lines.length) {
+      const nextTrim = lines[i].trim();
+      if (
+        !nextTrim
+        || /^#{1,6}\s+/.test(nextTrim)
+        || nextTrim.startsWith(">")
+        || nextTrim.startsWith("```")
+        || isHrLine(nextTrim)
+        || /^[-*+]\s+/.test(nextTrim)
+        || /^\d+[.)]\s+/.test(nextTrim)
+        || isTableStartAt(i)
+      ) {
+        break;
+      }
+      pLines.push(nextTrim);
       i += 1;
     }
     out.push(`<p class="skc-md-p">${pLines.map(_renderInlineMarkdownSafe).join("<br />")}</p>`);
@@ -322,8 +354,21 @@ async function _saveEditedSkill() {
     if (!res.ok) throw new Error(_skcFmtApiErr(data.detail, "保存失败"));
     SKILLS_CENTER_STATE.mode = "preview";
     showToast(`已保存 ${item.id}/SKILL.md，新规则立即生效`);
-    await loadSkillsLibrary(true);
-    if (typeof loadDreamControlStatus === "function") loadDreamControlStatus(true);
+    if (item.id === "context-curator") {
+      const freshMd = String((data && data.skill && data.skill.raw_markdown) || md);
+      if (typeof DREAM_CTRL_STATE !== "undefined" && DREAM_CTRL_STATE) {
+        DREAM_CTRL_STATE.skillMarkdown = freshMd;
+      }
+      const dcTa = document.getElementById("dc_skill_editor_ta");
+      if (dcTa) dcTa.value = freshMd;
+    }
+    await Promise.all([
+      loadSkillsLibrary(true),
+      typeof loadDreamControlStatus === "function" ? loadDreamControlStatus(true) : Promise.resolve(),
+      item.id === "context-curator" && typeof loadDreamCuratorSkill === "function"
+        ? loadDreamCuratorSkill(true)
+        : Promise.resolve(),
+    ]);
   } catch (err) {
     showToast("保存失败：" + String(err.message || err));
   } finally {
@@ -358,6 +403,7 @@ async function _createImportedSkill() {
     SKILLS_CENTER_STATE.selectedId = createdId;
     SKILLS_CENTER_STATE.mode = "preview";
     SKILLS_CENTER_STATE.createSlug = "";
+    SKILLS_CENTER_STATE.createSlugDirty = false;
     SKILLS_CENTER_STATE.createMarkdown = "";
     showToast(`已添加自定义 Skill：${createdId}`);
     await loadSkillsLibrary(true);
@@ -381,8 +427,21 @@ async function _resetSelectedSkill() {
     if (!res.ok) throw new Error(_skcFmtApiErr(data.detail, "恢复默认失败"));
     SKILLS_CENTER_STATE.mode = "preview";
     showToast(`已将 ${item.id} 恢复为系统默认`);
-    await loadSkillsLibrary(true);
-    if (typeof loadDreamControlStatus === "function") loadDreamControlStatus(true);
+    if (item.id === "context-curator") {
+      const freshMd = String((data && data.skill && data.skill.raw_markdown) || "");
+      if (typeof DREAM_CTRL_STATE !== "undefined" && DREAM_CTRL_STATE) {
+        DREAM_CTRL_STATE.skillMarkdown = freshMd;
+      }
+      const dcTa = document.getElementById("dc_skill_editor_ta");
+      if (dcTa) dcTa.value = freshMd;
+    }
+    await Promise.all([
+      loadSkillsLibrary(true),
+      typeof loadDreamControlStatus === "function" ? loadDreamControlStatus(true) : Promise.resolve(),
+      item.id === "context-curator" && typeof loadDreamCuratorSkill === "function"
+        ? loadDreamCuratorSkill(true)
+        : Promise.resolve(),
+    ]);
   } catch (err) {
     showToast("恢复默认失败：" + String(err.message || err));
   } finally {
@@ -415,13 +474,37 @@ async function _deleteSelectedCustomSkill() {
 
 async function _syncAllSkillsToAgents() {
   if (SKILLS_CENTER_STATE.syncing) return;
+  const currentItem = _getSelectedSkillItem();
+  const currentSlug = currentItem ? String(currentItem.id || "") : "";
   SKILLS_CENTER_STATE.syncing = true;
   if (typeof renderAgents === "function") renderAgents();
   try {
-    const res = await fetch("/api/v1/skills/sync-agents", { method: "POST" });
+    const res = await fetch("/api/v1/skills/sync-agents", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(currentSlug ? { slug: currentSlug } : {}),
+    });
     const data = await res.json();
     if (!res.ok) throw new Error(_skcFmtApiErr(data.detail, "同步失败"));
-    showToast(data.message || "已同步到已连接 AI");
+    const syncedArr = Array.isArray(data.synced) ? data.synced : [];
+    const singleCnt = typeof data.single_mode_agents === "number"
+      ? data.single_mode_agents
+      : syncedArr.filter((x) => x && x.mode === "single").length;
+    const allCnt = typeof data.all_mode_agents === "number"
+      ? data.all_mode_agents
+      : syncedArr.filter((x) => x && x.mode === "all").length;
+    const reqSynced = typeof data.requested_slug_synced === "boolean"
+      ? data.requested_slug_synced
+      : (currentSlug
+        ? (currentSlug === "raw-memory" ? syncedArr.length > 0 : allCnt > 0)
+        : null);
+    let toastMsg = data.message || "已同步到已连接 AI";
+    if (currentSlug && reqSynced === false && singleCnt > 0) {
+      toastMsg = `已同步 raw-memory 到 ${singleCnt} 个单 Skill 模式 AI 客户端（${currentSlug} 仅在本机生效）`;
+    } else if (currentSlug && reqSynced === true && singleCnt > 0 && allCnt > 0 && currentSlug !== "raw-memory") {
+      toastMsg = `已将 ${currentSlug} 同步到 ${allCnt} 个全量模式 AI 客户端（另 ${singleCnt} 个单 Skill 模式仅同步 raw-memory）`;
+    }
+    showToast(toastMsg);
     await loadSkillsLibrary(true);
     if (typeof loadAgents === "function") loadAgents();
   } catch (err) {
@@ -457,6 +540,9 @@ function handleSkillsCenterClick(actBtn) {
     if (typeof renderAgents === "function") renderAgents();
   } else if (act === "cancel-create") {
     SKILLS_CENTER_STATE.mode = "preview";
+    SKILLS_CENTER_STATE.createSlug = "";
+    SKILLS_CENTER_STATE.createSlugDirty = false;
+    SKILLS_CENTER_STATE.createMarkdown = "";
     if (typeof renderAgents === "function") renderAgents();
   } else if (act === "pick-import-file") {
     const inp = document.getElementById("skc_import_file");
@@ -514,6 +600,7 @@ function handleSkillsCenterInput(el) {
     SKILLS_CENTER_STATE.draftMarkdown = String(el.value || "");
   } else if (kind === "create-slug") {
     SKILLS_CENTER_STATE.createSlug = String(el.value || "");
+    SKILLS_CENTER_STATE.createSlugDirty = Boolean(SKILLS_CENTER_STATE.createSlug.trim());
   } else if (kind === "create-md") {
     SKILLS_CENTER_STATE.createMarkdown = String(el.value || "");
   }
@@ -526,7 +613,7 @@ function handleSkillsCenterFileChange(inputEl) {
   reader.onload = () => {
     const text = String(reader.result || "");
     SKILLS_CENTER_STATE.createMarkdown = text;
-    if (!SKILLS_CENTER_STATE.createSlug) {
+    if (!SKILLS_CENTER_STATE.createSlugDirty || !SKILLS_CENTER_STATE.createSlug) {
       const base = String(file.name || "")
         .replace(/\.md$/i, "")
         .replace(/\.markdown$/i, "")
@@ -538,13 +625,17 @@ function handleSkillsCenterFileChange(inputEl) {
         .slice(0, 48);
       if (base && /^[a-z0-9]/.test(base)) {
         SKILLS_CENTER_STATE.createSlug = base;
+      } else {
+        SKILLS_CENTER_STATE.createSlug = "";
       }
+      SKILLS_CENTER_STATE.createSlugDirty = false;
     }
     SKILLS_CENTER_STATE.mode = "create";
     showToast(`已载入 ${file.name}，确认后点击「保存并添加」即可`);
     if (typeof renderAgents === "function") renderAgents();
   };
   reader.readAsText(file, "utf-8");
+  try { inputEl.value = ""; } catch (_) {}
 }
 
 function renderSkillsCenterTabHtml() {
@@ -688,10 +779,24 @@ function renderSkillsCenterTabHtml() {
           <div class="skc-md-inner">
             ${props.length ? `
               <div class="skc-fm-table" aria-label="Skill 元信息">
-                ${props.map((p) => `
+                ${props.map((p) => {
+                  const isLightDefault = (
+                    (!selected.model_policy || selected.model_policy.default_route !== "strong")
+                    && !String(p.value || "").includes("主力档优先")
+                    && !(
+                      typeof DREAM_CTRL_STATE !== "undefined"
+                      && DREAM_CTRL_STATE
+                      && DREAM_CTRL_STATE.data
+                      && DREAM_CTRL_STATE.data.config
+                      && DREAM_CTRL_STATE.data.config.model_tier === "standard"
+                    )
+                  );
+                  const showLightSuffix = p.key === "model_policy" && Boolean(selected.resolved_lightweight_model) && isLightDefault;
+                  return `
                   <span class="skc-fm-k">${esc(p.key)}</span>
-                  <span class="skc-fm-v">${esc(p.value)}${p.key === "model_policy" && selected.resolved_lightweight_model ? `（当前自动匹配 <code>${esc(selected.resolved_lightweight_model)}</code>）` : ""}</span>
-                `).join("")}
+                  <span class="skc-fm-v">${esc(p.value)}${showLightSuffix ? `（当前自动匹配 <code>${esc(selected.resolved_lightweight_model)}</code>）` : ""}</span>
+                `;
+                }).join("")}
               </div>
             ` : ""}
             <article class="skc-md-prose">${mdHtml}</article>

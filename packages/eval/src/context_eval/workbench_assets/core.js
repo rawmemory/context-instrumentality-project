@@ -322,13 +322,15 @@ function showToast(msg, opts) {
   if (!el) return;
   const text = String(msg ?? "");
   const isErr = _isErrorToastMessage(text, opts);
+  const hasAction = Boolean(opts && opts.actionLabel && typeof opts.onAction === "function");
   el.classList.toggle("is-error", isErr);
+  el.classList.toggle("has-action", isErr || hasAction);
   _toastActionCb = null;
   if (isErr) {
     _lastToastErrorMsg = text;
     reportClientDiagnostic({ kind: "toast_error", message: text });
     el.innerHTML = `<span class="toast-msg">${esc(text)}</span><button type="button" class="toast-act" data-toast-report="1">上报现场</button>`;
-  } else if (opts && opts.actionLabel && typeof opts.onAction === "function") {
+  } else if (hasAction) {
     _toastActionCb = opts.onAction;
     el.innerHTML = `<span class="toast-msg">${esc(text)}</span><button type="button" class="toast-act" data-toast-action="1">${esc(opts.actionLabel)}</button>`;
   } else {
@@ -336,10 +338,11 @@ function showToast(msg, opts) {
   }
   el.classList.add("show");
   clearTimeout(_toastTimer);
-  const dur = isErr ? 5200 : ((opts && opts.actionLabel) ? 4800 : 2600);
+  const dur = isErr ? 5200 : (hasAction ? 4800 : 2600);
   _toastTimer = setTimeout(() => {
     el.classList.remove("show");
     el.classList.remove("is-error");
+    el.classList.remove("has-action");
     _toastActionCb = null;
   }, dur);
 }
@@ -349,6 +352,7 @@ function dismissNonErrorToast() {
   if (!el || !el.classList.contains("show") || el.classList.contains("is-error")) return;
   clearTimeout(_toastTimer);
   el.classList.remove("show");
+  el.classList.remove("has-action");
   _toastActionCb = null;
 }
 
@@ -364,6 +368,7 @@ if (typeof document !== "undefined" && !document.__rmToastDiagBound) {
         clearTimeout(_toastTimer);
         toastEl.classList.remove("show");
         toastEl.classList.remove("is-error");
+        toastEl.classList.remove("has-action");
       }
       if (typeof fn === "function") fn();
       return;
@@ -374,6 +379,7 @@ if (typeof document !== "undefined" && !document.__rmToastDiagBound) {
     if (toastEl) {
       toastEl.classList.remove("show");
       toastEl.classList.remove("is-error");
+      toastEl.classList.remove("has-action");
     }
     if (typeof openFeedbackModal === "function") {
       const tabName = (typeof STATE !== "undefined" && STATE && STATE.tab) ? STATE.tab : "today";

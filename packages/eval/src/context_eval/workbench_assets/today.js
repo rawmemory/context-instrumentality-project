@@ -1238,7 +1238,7 @@ function bindDreamStatusEvents(host) {
       if (typeof openSkillsCenter === "function") openSkillsCenter("context-curator");
     } else if (act === "toggle-skill-editor") {
       DREAM_CTRL_STATE.showSkillEditor = !DREAM_CTRL_STATE.showSkillEditor;
-      if (DREAM_CTRL_STATE.showSkillEditor) loadDreamCuratorSkill(false);
+      if (DREAM_CTRL_STATE.showSkillEditor) loadDreamCuratorSkill(true);
       renderDreamStatusSlot();
     } else if (act === "save-skill") {
       saveDreamCuratorSkill();
@@ -2168,47 +2168,53 @@ function _collectHomeFeedState() {
     }
   }
 
-  // Fallback to timeline items when pulse payload has no recent_feed yet
-  const tlItems = Array.isArray(STATE.timeline && STATE.timeline.items) ? STATE.timeline.items : [];
-  for (const it of tlItems) {
-    if (allRows.length >= 30) break;
-    if (!it || it.dismissed) continue;
-    if (it.artifact_type !== "memory" && it.artifact_type !== "decision") continue;
-    const memId = String(it.id || "");
-    const rawBody = String(it.body || "").trim();
-    const cleanBody = _homeCleanBody(rawBody);
-    const title = _homeHumanTitle(it.title, cleanBody || rawBody);
-    if (!memId || seenAllMem.has(memId) || seenAllTitles.has(title)) continue;
-    seenAllMem.add(memId);
-    seenAllTitles.add(title);
-    const rawKind = String(it.memory_kind || (it.artifact_type === "decision" ? "decision" : "fact")).toLowerCase();
-    const procedural = Boolean(it.procedural || rawKind === "procedure" || rawKind === "procedural");
-    const row = {
-      rowKey: `mem:${memId}`,
-      source: "memory",
-      diffId: "",
-      memoryId: memId,
-      artifactType: it.artifact_type,
-      rawKind,
-      procedural,
-      changeType: "",
-      kindMeta: _homeKindMeta(rawKind, procedural, ""),
-      title,
-      body: cleanBody,
-      rawBody,
-      privacy: it.privacy_tier === "local_only" ? "local_only" : "shareable",
-      project: String(it.project || "").trim(),
-      primarySource: String(it.primary_source || "").trim(),
-      isManualOnly: false,
-      note: String((it.feedback && it.feedback.note) || "").trim(),
-      tsMs: Number(it.t_end_ms || it.t_ms || 0),
-      evidenceCount: Number(it.evidence_count || 0),
-      usageCount: Number(it.usage_count || 0),
-      reviewed: true,
-      hasUnreadDiff: false,
-    };
-    allRows.push(row);
-    if (reviewedRows.length < 4) reviewedRows.push(row);
+  const hasPulseFeed = Boolean(
+    TODAY_PULSE_STATE.loaded
+    && (Array.isArray(pulseData.recent_feed) || Array.isArray(pulseData.recent_memories)),
+  );
+  // Fallback to timeline items only when pulse payload has no recent_feed yet
+  if (!hasPulseFeed && !feedSource.length) {
+    const tlItems = Array.isArray(STATE.timeline && STATE.timeline.items) ? STATE.timeline.items : [];
+    for (const it of tlItems) {
+      if (allRows.length >= 30) break;
+      if (!it || it.dismissed) continue;
+      if (it.artifact_type !== "memory" && it.artifact_type !== "decision") continue;
+      const memId = String(it.id || "");
+      const rawBody = String(it.body || "").trim();
+      const cleanBody = _homeCleanBody(rawBody);
+      const title = _homeHumanTitle(it.title, cleanBody || rawBody);
+      if (!memId || seenAllMem.has(memId) || seenAllTitles.has(title)) continue;
+      seenAllMem.add(memId);
+      seenAllTitles.add(title);
+      const rawKind = String(it.memory_kind || (it.artifact_type === "decision" ? "decision" : "fact")).toLowerCase();
+      const procedural = Boolean(it.procedural || rawKind === "procedure" || rawKind === "procedural");
+      const row = {
+        rowKey: `mem:${memId}`,
+        source: "memory",
+        diffId: "",
+        memoryId: memId,
+        artifactType: it.artifact_type,
+        rawKind,
+        procedural,
+        changeType: "",
+        kindMeta: _homeKindMeta(rawKind, procedural, ""),
+        title,
+        body: cleanBody,
+        rawBody,
+        privacy: it.privacy_tier === "local_only" ? "local_only" : "shareable",
+        project: String(it.project || "").trim(),
+        primarySource: String(it.primary_source || "").trim(),
+        isManualOnly: false,
+        note: String((it.feedback && it.feedback.note) || "").trim(),
+        tsMs: Number(it.t_end_ms || it.t_ms || 0),
+        evidenceCount: Number(it.evidence_count || 0),
+        usageCount: Number(it.usage_count || 0),
+        reviewed: true,
+        hasUnreadDiff: false,
+      };
+      allRows.push(row);
+      if (reviewedRows.length < 4) reviewedRows.push(row);
+    }
   }
 
   allRows.sort((a, b) => Number(b.tsMs || 0) - Number(a.tsMs || 0));
@@ -3046,13 +3052,18 @@ async function toggleHomeRowPrivacy(rowKey) {
   }
 }
 
-async function restoreForgottenHomeRow(memoryId, artifactType) {
-  if (!memoryId) return;
+async function restoreForgottenHomeRow(memoryId, artifactType, diffId) {
+  if (!memoryId && !diffId) return;
   try {
+    const payload = {
+      artifact_type: artifactType || "memory",
+      target_id: memoryId || "",
+    };
+    if (diffId) payload.diff_id = String(diffId);
     const res = await fetch("/api/timeline/memory/restore", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ artifact_type: artifactType || "memory", target_id: memoryId }),
+      body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || "恢复失败");
@@ -3062,6 +3073,9 @@ async function restoreForgottenHomeRow(memoryId, artifactType) {
       loadTodayPulse(true),
       typeof loadMemoryLibrary === "function" ? loadMemoryLibrary({ silent: true }) : Promise.resolve(),
     ]);
+    if (typeof renderTodayTopbarSlots === "function") renderTodayTopbarSlots();
+    if (typeof renderTodayFeedSlot === "function") renderTodayFeedSlot();
+    if (typeof renderTodayRailSlot === "function") renderTodayRailSlot();
     if (typeof renderSidebar === "function") renderSidebar();
   } catch (err) {
     showToast("恢复失败：" + String((err && err.message) || err));
@@ -3103,11 +3117,18 @@ async function forgetHomeRow(rowKey) {
       TODAY_PULSE_STATE.editingRowKey = "";
       TODAY_PULSE_STATE.editDraft = "";
     }
+    if (row.memoryId && STATE.timeline && Array.isArray(STATE.timeline.items)) {
+      STATE.timeline.items = STATE.timeline.items.filter((it) => !it || String(it.id || "") !== row.memoryId);
+    }
+    if (row.memoryId && TODAY_PULSE_STATE.justRememberedIds instanceof Set) {
+      TODAY_PULSE_STATE.justRememberedIds.delete(row.memoryId);
+    }
     const toastMsg = row.source === "diff" ? "已忘掉" : "已归档";
+    const diffIdForRestore = row.source === "diff" ? (row.diffId || "") : "";
     if (row.memoryId) {
       showToast(toastMsg, {
         actionLabel: "撤销",
-        onAction: () => restoreForgottenHomeRow(row.memoryId, row.artifactType),
+        onAction: () => restoreForgottenHomeRow(row.memoryId, row.artifactType, diffIdForRestore),
       });
     } else {
       showToast(toastMsg);

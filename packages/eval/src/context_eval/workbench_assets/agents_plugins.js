@@ -3158,6 +3158,7 @@ function promoteSelectedConnectorFeed(targetId, surface) {
 let _cmdkTimer = null;
 let _cmdkReqSeq = 0;
 function openCmdK() {
+  if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE && ONBOARDING_STATE.open) return;
   STATE.cmdkOpen = true;
   const modal = document.getElementById("cmdkModal");
   if (modal) modal.classList.remove("hidden");
@@ -3308,13 +3309,16 @@ function renderCmdK() {
 }
 
 document.addEventListener("keydown", (ev) => {
+  const obOpen = typeof ONBOARDING_STATE !== "undefined" && Boolean(ONBOARDING_STATE && ONBOARDING_STATE.open);
   if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
     ev.preventDefault();
+    if (obOpen) return;
     if (STATE.cmdkOpen) closeCmdK(); else openCmdK();
   } else if (!STATE.cmdkOpen) {
     return;
   } else if (ev.key === "Escape") {
     ev.preventDefault();
+    ev.stopImmediatePropagation();
     closeCmdK();
   } else if (ev.key === "ArrowDown") {
     ev.preventDefault();

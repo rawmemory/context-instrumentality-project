@@ -1044,7 +1044,9 @@
     display: inline-flex; align-items: center; gap: 10px;
   }
   .toast.show { opacity: 1; transform: none; }
-  .toast.show.is-error { pointer-events: auto; }
+  .toast.show.is-error,
+  .toast.show.has-action { pointer-events: auto; }
+  .toast.show .toast-act { pointer-events: auto; }
   .toast-msg { overflow: hidden; text-overflow: ellipsis; }
   .toast-act {
     border: 1px solid color-mix(in srgb, var(--card) 35%, transparent);
@@ -9385,6 +9387,13 @@
     font-weight: 650;
     color: var(--fg);
     margin: 14px 0 6px;
+  }
+  .skc-md-h5,
+  .skc-md-h6 {
+    font-size: 12.5px;
+    font-weight: 650;
+    color: var(--fg-2);
+    margin: 12px 0 5px;
   }
   .skc-md-p {
     margin: 0 0 11px;
