@@ -555,6 +555,16 @@
     return screenTop < 8 ? ((8 - y) / k - 18) : 0;
   }
 
+  function _stickyBackdropGeometry(tf, dy) {
+    const k = Number((tf && tf.k) || 1);
+    const y = Number((tf && tf.y) || 0);
+    const isSticky = dy > 0.1 && Number.isFinite(k) && k > 0;
+    const localTop = isSticky ? ((-y / k) - dy) : 8;
+    const rectY = isSticky ? Math.min(8, localTop - 6) : 8;
+    const rectH = Math.max(34, 42 - rectY);
+    return { isSticky, rectY, rectH };
+  }
+
   /**
    * Build crisp pure inline SVG markup (zero external libraries, zero inline event handlers).
    */
@@ -562,10 +572,32 @@
     const selectedId = opts && opts.selectedId ? String(opts.selectedId) : "";
     const transform = (opts && opts.transform) || { x: 0, y: 0, k: 1 };
     const colStickyDy = _stickyColOffsetY(transform);
+    const backdropGeom = _stickyBackdropGeometry(transform, colStickyDy);
+    const backdropSpanW = Math.max(Number(layout.width || 0), 1600) + 8000;
+
+    const colBackdrop = `
+      <rect
+        class="mg-col-backdrop"
+        x="-4000"
+        y="${backdropGeom.rectY.toFixed(1)}"
+        width="${backdropSpanW}"
+        height="${backdropGeom.rectH.toFixed(1)}"
+        fill="var(--md-sys-color-surface-container)"
+        fill-opacity="1"
+      />
+      <line
+        class="mg-col-backdrop-rule mg-col-rule"
+        x1="-4000"
+        y1="42"
+        x2="${backdropSpanW - 4000}"
+        y2="42"
+        stroke-opacity="${backdropGeom.isSticky ? "0.85" : "0"}"
+      />
+    `;
 
     const colHeaders = layout.columns.map((c) => `
       <g class="mg-col-head" transform="translate(${c.x}, 18)">
-        <rect x="-6" y="-8" width="${c.width + 12}" height="31" rx="6" fill="var(--md-sys-color-surface-container)" fill-opacity="0.94" />
+        <rect x="-6" y="-8" width="${c.width + 12}" height="31" rx="6" fill="var(--md-sys-color-surface-container)" fill-opacity="1" />
         <text class="mg-col-title" x="2" y="12">${_esc(c.title)}</text>
         <text class="mg-col-cnt" x="${c.width - 2}" y="12" text-anchor="end">${c.count}</text>
         <line class="mg-col-rule" x1="0" y1="21" x2="${c.width}" y2="21" />
@@ -660,7 +692,7 @@
         <g class="mg-viewport" transform="translate(${transform.x.toFixed(1)}, ${transform.y.toFixed(1)}) scale(${transform.k.toFixed(3)})">
           <g class="mg-edge-layer">${edgesHtml}</g>
           <g class="mg-node-layer">${nodesHtml}</g>
-          <g class="mg-col-layer" transform="translate(0, ${colStickyDy.toFixed(1)})">${colHeaders}</g>
+          <g class="mg-col-layer" transform="translate(0, ${colStickyDy.toFixed(1)})">${colBackdrop}${colHeaders}</g>
         </g>
       </svg>
     `;
@@ -767,6 +799,8 @@
     const svgEl = containerEl.querySelector(".mg-svg");
     const viewportEl = containerEl.querySelector(".mg-viewport");
     const colLayerEl = containerEl.querySelector(".mg-col-layer");
+    const colBackdropEl = containerEl.querySelector(".mg-col-backdrop");
+    const colBackdropRuleEl = containerEl.querySelector(".mg-col-backdrop-rule");
     if (!svgEl || !viewportEl) {
       return { layout, fitToView() {}, zoomBy() {}, setSelected() {}, destroy() {} };
     }
@@ -779,6 +813,14 @@
       if (colLayerEl) {
         const dy = _stickyColOffsetY(tf);
         colLayerEl.setAttribute("transform", `translate(0, ${dy.toFixed(1)})`);
+        const geom = _stickyBackdropGeometry(tf, dy);
+        if (colBackdropEl) {
+          colBackdropEl.setAttribute("y", geom.rectY.toFixed(1));
+          colBackdropEl.setAttribute("height", geom.rectH.toFixed(1));
+        }
+        if (colBackdropRuleEl) {
+          colBackdropRuleEl.setAttribute("stroke-opacity", geom.isSticky ? "0.85" : "0");
+        }
       }
       if (typeof cb.onZoomChange === "function") cb.onZoomChange(Math.round(tf.k * 100));
     };

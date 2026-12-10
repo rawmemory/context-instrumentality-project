@@ -415,6 +415,74 @@ function renderFeedDiffSlot() {
 }
 
 // ==================== Scheduled Daily Consolidation Status Bar & Drawer (REC-122 / REC-123 / REC-179) ====================
+const _DREAM_DISMISSED_CONFLICTS_KEY = "rawmemory_dream_dismissed_conflicts_v1";
+
+function _loadDismissedDreamConflicts() {
+  try {
+    const raw = localStorage.getItem(_DREAM_DISMISSED_CONFLICTS_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(arr) ? arr.map(String) : []);
+  } catch (_) {
+    return new Set();
+  }
+}
+
+function _saveDismissedDreamConflicts(setObj) {
+  try {
+    const arr = Array.from(setObj || []).slice(-100);
+    localStorage.setItem(_DREAM_DISMISSED_CONFLICTS_KEY, JSON.stringify(arr));
+  } catch (_) {}
+}
+
+function _dreamConflictKey(c) {
+  const a = String((c && c.item_a && c.item_a.id) || "");
+  const b = String((c && c.item_b && c.item_b.id) || "");
+  return a && b ? [a, b].sort().join("|") : `${a}|${b}|${String((c && c.reason) || "")}`;
+}
+
+function _dreamProjectLabel(proj) {
+  const p = String(proj || "").trim();
+  if (!p || p.toLowerCase() === "global" || p === "unassigned") return "全局";
+  return p;
+}
+
+function _readDreamSwitch(el, fallback) {
+  if (!el) return fallback;
+  if (el.tagName === "INPUT" && el.type === "checkbox") return Boolean(el.checked);
+  return el.classList.contains("on") || el.getAttribute("aria-checked") === "true";
+}
+
+function _humanizeDreamModelLabel(rawModel) {
+  const s = String(rawModel || "").trim();
+  if (!s || s === "default" || s === "auto-low") return "";
+  const isStage1 = /\(stage1-only\)/i.test(s);
+  const base = s.replace(/\(stage1-only\)/gi, "").trim();
+  const low = base.toLowerCase();
+  let label = base;
+  if (low === "default(low)") label = "轻度思考";
+  else if (/^gemini[-_0-9.]*carbon[-_]?low$/i.test(low)) label = "Gemini 轻量档";
+  else if (/^gemini[-_0-9.]*flash[-_]?lite/i.test(low)) label = "Gemini Flash Lite";
+  else if (/^gemini[-_0-9.]*flash/i.test(low)) label = "Gemini Flash";
+  else if (/^gpt[-_]?4o[-_]?mini/i.test(low)) label = "GPT-4o Mini";
+  else if (/^claude.*haiku/i.test(low)) label = "Claude Haiku";
+  else if (/^deepseek[-_]?chat/i.test(low)) label = "DeepSeek";
+  return isStage1 ? `${label}（仅初筛）` : label;
+}
+
+function _buildDreamTimeOptions(selectedVal) {
+  const norm = /^\d{2}:\d{2}$/.test(String(selectedVal || "")) ? String(selectedVal) : "23:30";
+  const opts = [];
+  for (let h = 0; h < 24; h++) {
+    const hh = String(h).padStart(2, "0");
+    opts.push(`${hh}:00`, `${hh}:30`);
+  }
+  if (!opts.includes(norm)) {
+    opts.push(norm);
+    opts.sort();
+  }
+  return opts.map((t) => `<option value="${esc(t)}" ${t === norm ? "selected" : ""}>${esc(t)}</option>`).join("");
+}
+
 const DREAM_CTRL_STATE = {
   loaded: false,
   loading: false,
@@ -428,6 +496,9 @@ const DREAM_CTRL_STATE = {
   lifecycleLoading: false,
   showLifecycle: false,
   lifecycleBusyId: "",
+  draftEnabled: null,
+  draftAutoTriage: null,
+  dismissedConflictKeys: _loadDismissedDreamConflicts(),
 };
 
 async function loadDreamLifecycle(force) {
@@ -564,6 +635,8 @@ async function loadDreamControlStatus(force) {
     if (cfgRes.ok) {
       DREAM_CTRL_STATE.data = await cfgRes.json();
       DREAM_CTRL_STATE.loaded = true;
+      DREAM_CTRL_STATE.draftEnabled = null;
+      DREAM_CTRL_STATE.draftAutoTriage = null;
       if (DREAM_CTRL_STATE.data && DREAM_CTRL_STATE.data.running_now) {
         _startDreamPoll();
       }
@@ -716,13 +789,13 @@ async function saveDreamSettingsForm() {
   const curTier = String(((DREAM_CTRL_STATE.data || {}).config || {}).model_tier || "skill_auto");
   const nextTier = (curTier === "standard" || curTier === "tiered") ? curTier : "skill_auto";
   const payload = {
-    enabled: enabledEl ? Boolean(enabledEl.checked) : true,
+    enabled: _readDreamSwitch(enabledEl, true),
     runner_mode: modeEl ? modeEl.value : "auto",
     model_tier: nextTier,
     extraction_goal: goalEl ? goalEl.value.trim() : "",
     schedule_hour: hour,
     schedule_minute: minute,
-    auto_triage_noise: triageEl ? Boolean(triageEl.checked) : true,
+    auto_triage_noise: _readDreamSwitch(triageEl, true),
   };
   if (baseUrlEl || modelEl || keyEnvEl) {
     payload.openai_compat = {
@@ -743,6 +816,8 @@ async function saveDreamSettingsForm() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "保存失败");
     DREAM_CTRL_STATE.data = { ...(DREAM_CTRL_STATE.data || {}), ...data };
+    DREAM_CTRL_STATE.draftEnabled = null;
+    DREAM_CTRL_STATE.draftAutoTriage = null;
     showToast("已保存每日自动整理设置");
     await loadDreamControlStatus(true);
   } catch (err) {
@@ -761,6 +836,7 @@ function _fmtDreamTs(ms) {
       day: "2-digit",
       hour: "2-digit",
       minute: "2-digit",
+      hour12: false,
     });
   } catch (_) {
     return "";
@@ -772,14 +848,19 @@ function renderDreamLifecycleSectionHtml() {
   const counts = (lc && lc.counts) || {};
   const expSoon = (lc && lc.expiring_soon) || [];
   const expRecent = (lc && lc.expired_recent) || [];
-  const conflicts = (lc && lc.conflict_candidates) || [];
+  const allConflicts = (lc && lc.conflict_candidates) || [];
+  const dismissedSet = DREAM_CTRL_STATE.dismissedConflictKeys instanceof Set
+    ? DREAM_CTRL_STATE.dismissedConflictKeys
+    : new Set();
+  const conflicts = allConflicts.filter((c) => !dismissedSet.has(_dreamConflictKey(c)));
+  const visibleConflictCount = allConflicts.length ? conflicts.length : Number(counts.conflict_candidates || 0);
   const procCands = (lc && lc.procedural_candidates) || [];
   const procActive = (lc && lc.procedural_active) || [];
 
   const summaryParts = [];
   if (counts.expiring_soon) summaryParts.push(`即将到期 ${counts.expiring_soon}`);
   if (counts.expired_recent) summaryParts.push(`已归档 ${counts.expired_recent}`);
-  if (counts.conflict_candidates) summaryParts.push(`冲突 ${counts.conflict_candidates}`);
+  if (visibleConflictCount) summaryParts.push(`冲突 ${visibleConflictCount}`);
   if (counts.procedural_candidates) summaryParts.push(`建议常驻 ${counts.procedural_candidates}`);
   if (counts.procedural_active) summaryParts.push(`常驻记忆 ${counts.procedural_active}`);
   const summaryTxt = DREAM_CTRL_STATE.lifecycleLoading && !lc
@@ -798,8 +879,8 @@ function renderDreamLifecycleSectionHtml() {
           ${expSoon.slice(0, 6).map((m) => `
             <div class="dc-lc-row">
               <div class="dc-lc-main">
-                <span class="dc-lc-name">${esc(m.title || "")}</span>
-                <span class="dc-lc-meta">剩余 ${Number(m.days_remaining || 0)} 天${m.project ? ` · ${esc(m.project)}` : ""}</span>
+                <span class="dc-lc-name">${esc(_homeHumanTitle(m.title || "", m.snippet || m.body || ""))}</span>
+                <span class="dc-lc-meta">剩余 ${Number(m.days_remaining || 0)} 天 · ${esc(_dreamProjectLabel(m.project))}</span>
               </div>
               <div class="dc-lc-acts">
                 <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-extend" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>延 7 天</button>
@@ -816,8 +897,8 @@ function renderDreamLifecycleSectionHtml() {
           ${expRecent.slice(0, 6).map((m) => `
             <div class="dc-lc-row">
               <div class="dc-lc-main">
-                <span class="dc-lc-name">${esc(m.title || "")}</span>
-                <span class="dc-lc-meta">${m.decay_reason === "ttl_expired" ? "已到期" : "久未用"}${m.project ? ` · ${esc(m.project)}` : ""}</span>
+                <span class="dc-lc-name">${esc(_homeHumanTitle(m.title || "", m.snippet || m.body || ""))}</span>
+                <span class="dc-lc-meta">${m.decay_reason === "ttl_expired" ? "已到期" : "久未用"} · ${esc(_dreamProjectLabel(m.project))}</span>
               </div>
               <div class="dc-lc-acts">
                 <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="lc-restore" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>恢复生效</button>
@@ -830,13 +911,27 @@ function renderDreamLifecycleSectionHtml() {
       sections.push(`
         <div class="dc-lc-group">
           <div class="dc-lc-group-title">待确认冲突</div>
-          ${conflicts.slice(0, 5).map((c) => `
-            <div class="dc-lc-row">
+          ${conflicts.slice(0, 5).map((c) => {
+            const itemA = c.item_a || {};
+            const itemB = c.item_b || {};
+            const titleA = _homeHumanTitle(itemA.title || "", itemA.snippet || "");
+            const titleB = _homeHumanTitle(itemB.title || "", itemB.snippet || "");
+            const projLbl = _dreamProjectLabel(c.project);
+            const cKey = _dreamConflictKey(c);
+            const targetId = String(itemA.id || itemB.id || "");
+            const targetKind = String(itemA.id ? (itemA.kind || "memory") : (itemB.kind || "memory"));
+            return `
+            <div class="dc-lc-row" data-conflict-key="${esc(cKey)}">
               <div class="dc-lc-main">
-                <span class="dc-lc-name">${esc((c.item_a && c.item_a.title) || "")} ↔ ${esc((c.item_b && c.item_b.title) || "")}</span>
-                <span class="dc-lc-meta">${esc(c.reason || "")}${c.project ? ` · ${esc(c.project)}` : ""}</span>
+                <span class="dc-lc-name">${esc(titleA)} ↔ ${esc(titleB)}</span>
+                <span class="dc-lc-meta">${esc(c.reason || "存在潜在冲突")} · ${esc(projLbl)}</span>
               </div>
-            </div>`).join("")}
+              <div class="dc-lc-acts">
+                ${targetId ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-inspect-conflict" data-mem-id="${esc(targetId)}" data-kind="${esc(targetKind)}" data-peer-title="${esc(titleB)}">查看</button>` : ""}
+                <button type="button" class="md-btn md-btn--text md-btn--compact" data-dc-action="lc-dismiss-conflict" data-conflict-key="${esc(cKey)}">忽略</button>
+              </div>
+            </div>`;
+          }).join("")}
         </div>`);
     }
 
@@ -848,7 +943,7 @@ function renderDreamLifecycleSectionHtml() {
           ${procCands.slice(0, 5).map((c) => `
             <div class="dc-lc-row">
               <div class="dc-lc-main">
-                <span class="dc-lc-name">${esc(c.title || "")}</span>
+                <span class="dc-lc-name">${esc(_homeHumanTitle(c.title || "", c.snippet || c.body || ""))}</span>
                 <span class="dc-lc-meta">跨 ${Number(c.distinct_days || 0)} 天出现 · 关联 ${Number(c.distinct_evidence_count || 0)} 条原文</span>
               </div>
               <div class="dc-lc-acts">
@@ -865,8 +960,8 @@ function renderDreamLifecycleSectionHtml() {
           ${procActive.slice(0, 6).map((p) => `
             <div class="dc-lc-row">
               <div class="dc-lc-main">
-                <span class="dc-lc-name">${esc(p.title || "")}</span>
-                <span class="dc-lc-meta">${p.project ? esc(p.project) : "全局"}</span>
+                <span class="dc-lc-name">${esc(_homeHumanTitle(p.title || "", p.snippet || p.body || ""))}</span>
+                <span class="dc-lc-meta">${esc(_dreamProjectLabel(p.project))}</span>
               </div>
               <div class="dc-lc-acts">
                 <button type="button" class="md-btn md-btn--danger md-btn--compact" data-dc-action="lc-demote" data-mem-id="${esc(p.memory_id || p.id)}" ${busyId === (p.memory_id || p.id) ? "disabled" : ""}>取消常驻</button>
@@ -940,14 +1035,15 @@ function _humanizeDreamRunnerLabel(raw) {
   if (lower === "cursor") return "Cursor";
   if (lower === "opencode") return "OpenCode";
   if (lower === "ollama") return "Ollama";
-  if (lower === "agy" || lower === "antigravity" || lower === "local-runner" || lower === "local_runner" || lower === "local-ai") {
+  if (lower === "agy" || lower === "antigravity") return "Antigravity";
+  if (lower === "local-runner" || lower === "local_runner" || lower === "local-ai") {
     return "本地 AI 工具";
   }
   if (/runner/i.test(s)) {
     const cleaned = s.replace(/\bcli\s*runner\b|\brunner\b/gi, "").replace(/[-_\s]+$/g, "").trim();
     if (!cleaned) return "本地 AI 工具";
     if (!/\s/.test(cleaned)) return _humanizeDreamRunnerLabel(cleaned);
-    return cleaned.replace(/\bagy\b/gi, "本地 AI");
+    return cleaned.replace(/\bagy\b/gi, "Antigravity");
   }
   return s;
 }
@@ -962,10 +1058,11 @@ function _sanitizeDreamRunText(raw) {
   return s
     .replace(/\bCLI\s*Runner\b/gi, "本地 AI 工具")
     .replace(/\bRunner\b/gi, "本地 AI 工具")
-    .replace(/\bagy\b/gi, "本地 AI")
+    .replace(/\bagy\b/gi, "Antigravity")
     .replace(/\bclaude_code\b/gi, "Claude Code")
     .replace(/\bclaude\b/g, "Claude")
     .replace(/\bcodex\b/g, "Codex")
+    .replace(/Antigravity\s+本地 AI 工具/g, "Antigravity")
     .replace(/本地 AI\s+本地 AI 工具/g, "本地 AI 工具");
 }
 
@@ -1029,9 +1126,10 @@ function renderDreamStatusHtml() {
   const activeLightModel = activeRunnerObj && activeRunnerObj.lightweight_model && activeRunnerObj.lightweight_model !== "auto-low"
     ? activeRunnerObj.lightweight_model
     : "";
+  const activeLightModelLabel = _humanizeDreamModelLabel(activeLightModel);
   const routeTxt = skillPolicy.default_route === "strong"
     ? "优先主力档"
-    : (activeLightModel ? `优先云端轻量档（${activeLightModel}）` : "优先云端轻量档");
+    : (activeLightModelLabel ? `优先云端轻量档（${activeLightModelLabel}）` : "优先云端轻量档");
   const escAllow = !(skillPolicy.escalation_policy && skillPolicy.escalation_policy.allow_strong_escalation === false);
   const policySummary = modelTier === "standard"
     ? "当前已通过配置锁定主力档（未受 Skill 轻量约束）"
@@ -1061,14 +1159,15 @@ function renderDreamStatusHtml() {
            const runnerLbl = _humanizeDreamRunnerLabel(r.runner_kind || "");
            const runTierLbl = r.model_tier && tierShortMap[r.model_tier] ? tierShortMap[r.model_tier] : "";
            const rawModelUsed = String(r.model_used || "").trim();
-           const runModelTxt = !rawModelUsed || rawModelUsed === "default"
-             ? ""
-             : (rawModelUsed === "default(low)" ? "轻度思考" : rawModelUsed.replace("(stage1-only)", "（仅初筛）"));
+           const runModelTxt = _humanizeDreamModelLabel(rawModelUsed);
            const totalTok = Number(r.input_tokens || 0) + Number(r.output_tokens || 0);
            const tokTxt = totalTok > 0
-             ? (totalTok >= 1000 ? `${(totalTok / 1000).toFixed(1)}k 词元` : `${totalTok} 词元`)
+             ? (totalTok >= 10000
+                 ? `约 ${(totalTok / 10000).toFixed(1)} 万字`
+                 : (totalTok >= 1000 ? `约 ${(totalTok / 1000).toFixed(1)} 千字` : `约 ${totalTok} 字`))
              : "";
-           const modelBadge = [runTierLbl, runModelTxt, tokTxt].filter(Boolean).join(" · ");
+           const dedupTier = (runTierLbl && runModelTxt && runModelTxt.includes(runTierLbl)) ? "" : runTierLbl;
+           const modelBadge = [dedupTier, runModelTxt, tokTxt].filter(Boolean).join(" · ");
            const planSum = String(r.plan_summary || "").trim();
            return `<div class="dc-run-row" title="${esc(planSum || delta)}">
              <span class="mono">${esc(_fmtDreamTs(r.started_at))}</span>
@@ -1085,28 +1184,49 @@ function renderDreamStatusHtml() {
     ? `<div class="dc-skill-editor">
          <textarea id="dc_skill_editor_ta" class="dc-skill-ta" rows="12" ${DREAM_CTRL_STATE.skillLoading ? "disabled" : ""}>${esc(DREAM_CTRL_STATE.skillLoading ? "正在读取 Skill…" : (DREAM_CTRL_STATE.skillMarkdown || ""))}</textarea>
          <div class="dc-skill-editor-foot">
-           <span class="dc-field-hint">修改顶部 <code>model_policy</code> 可调整各工具的模型约束，修改正文可自定义提取原则，保存后立即生效。</span>
+           <span class="dc-field-hint">修改顶部「模型策略」区块可调整各工具的模型约束，修改正文可自定义提取原则，保存后立即生效。</span>
            <div style="display:flex;gap:6px;">
              ${skillMeta.is_user_override ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="reset-skill" ${DREAM_CTRL_STATE.skillSaving ? "disabled" : ""}>恢复默认</button>` : ""}
-             <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="save-skill" ${DREAM_CTRL_STATE.skillSaving ? "disabled" : ""}>${DREAM_CTRL_STATE.skillSaving ? "保存中…" : "保存 Skill"}</button>
+             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="save-skill" ${DREAM_CTRL_STATE.skillSaving ? "disabled" : ""}>${DREAM_CTRL_STATE.skillSaving ? "保存中…" : "保存 Skill"}</button>
            </div>
          </div>
        </div>`
     : "";
 
+  const isEnabledOn = DREAM_CTRL_STATE.draftEnabled !== null ? Boolean(DREAM_CTRL_STATE.draftEnabled) : Boolean(cfg.enabled);
+  const isTriageOn = DREAM_CTRL_STATE.draftAutoTriage !== null ? Boolean(DREAM_CTRL_STATE.draftAutoTriage) : Boolean(cfg.auto_triage_noise);
+
   const drawerHtml = `<div class="dc-drawer">
        <div class="dc-form-grid">
          <label class="dc-chk-row">
-           <input id="dc_enabled" type="checkbox" ${cfg.enabled ? "checked" : ""} />
+           <button
+             id="dc_enabled"
+             type="button"
+             class="md-switch ${isEnabledOn ? "on" : ""}"
+             role="switch"
+             aria-checked="${isEnabledOn ? "true" : "false"}"
+             aria-label="开启每日定时整理"
+             data-dc-action="toggle-switch"
+           ></button>
            <span>开启每日定时整理（电脑休眠错过时，唤醒后自动补跑）</span>
          </label>
          <label class="dc-chk-row">
-           <input id="dc_auto_triage" type="checkbox" ${cfg.auto_triage_noise ? "checked" : ""} />
+           <button
+             id="dc_auto_triage"
+             type="button"
+             class="md-switch ${isTriageOn ? "on" : ""}"
+             role="switch"
+             aria-checked="${isTriageOn ? "true" : "false"}"
+             aria-label="自动忽略无意义切屏与随手浏览"
+             data-dc-action="toggle-switch"
+           ></button>
            <span>自动忽略无意义切屏与随手浏览（原始记录仍保留可搜）</span>
          </label>
          <div class="dc-field">
            <label for="dc_time">每日运行时间</label>
-           <input id="dc_time" type="time" value="${esc(timeVal)}" />
+           <select id="dc_time" aria-label="每日运行时间">
+             ${_buildDreamTimeOptions(timeVal)}
+           </select>
          </div>
          <div class="dc-field">
            <label for="dc_runner_mode">整理使用的 AI 工具</label>
@@ -1157,12 +1277,12 @@ function renderDreamStatusHtml() {
          <span class="dc-sched-note">${sched.launchagent_installed && cfg.enabled
            ? "✓ 每日后台定时已生效"
            : (!cfg.enabled
-             ? "每日定时整理已暂停（勾选上方开关并保存即可启用）"
+             ? "每日定时整理已暂停（开启上方开关并保存即可启用）"
              : (sched.engine_host_mode === "app-owned"
                ? "点击「保存设置」立即启用后台每日定时"
                : "点击「保存设置」启用 macOS 后台每日定时"))}</span>
          <div style="display:flex;gap:6px;">
-           <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="save-settings" ${DREAM_CTRL_STATE.saving ? "disabled" : ""}>${DREAM_CTRL_STATE.saving ? "保存中…" : "保存设置"}</button>
+           <button type="button" class="md-btn md-btn--filled md-btn--compact" data-dc-action="save-settings" ${DREAM_CTRL_STATE.saving ? "disabled" : ""}>${DREAM_CTRL_STATE.saving ? "保存中…" : "保存设置"}</button>
          </div>
        </div>
        ${renderDreamLifecycleSectionHtml()}
@@ -1179,6 +1299,7 @@ function renderDreamStatusHtml() {
         </div>
         <div class="dc-actions">
           <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="run-now" ${isRunning || !hasAuto ? "disabled" : ""}>${isRunning ? "整理中…" : "立即整理"}</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="toggle-settings" title="收起整理设置">收起</button>
         </div>
       </div>
       ${errHint}
@@ -1256,6 +1377,35 @@ function bindDreamStatusEvents(host) {
       extendDreamLifecycleMemory(btn.getAttribute("data-mem-id") || "", { restore: true });
     } else if (act === "lc-promote") {
       promoteDreamLifecycleMemory(btn.getAttribute("data-mem-id") || "", true);
+    } else if (act === "toggle-switch") {
+      const nextOn = !btn.classList.contains("on");
+      btn.classList.toggle("on", nextOn);
+      btn.setAttribute("aria-checked", nextOn ? "true" : "false");
+      if (btn.id === "dc_enabled") DREAM_CTRL_STATE.draftEnabled = nextOn;
+      else if (btn.id === "dc_auto_triage") DREAM_CTRL_STATE.draftAutoTriage = nextOn;
+    } else if (act === "lc-inspect-conflict") {
+      const mid = btn.getAttribute("data-mem-id") || "";
+      const kind = btn.getAttribute("data-kind") || "memory";
+      const peerTitle = btn.getAttribute("data-peer-title") || "";
+      if (mid && typeof navigateToMemoryItem === "function") {
+        navigateToMemoryItem(mid, kind);
+        if (peerTitle && typeof showToast === "function") {
+          showToast(`已定位到冲突条目，可对照「${peerTitle.slice(0, 24)}」进行编辑或归档`);
+        }
+      } else {
+        switchTab("memory");
+      }
+    } else if (act === "lc-dismiss-conflict") {
+      const cKey = btn.getAttribute("data-conflict-key") || "";
+      if (cKey) {
+        if (!(DREAM_CTRL_STATE.dismissedConflictKeys instanceof Set)) {
+          DREAM_CTRL_STATE.dismissedConflictKeys = new Set();
+        }
+        DREAM_CTRL_STATE.dismissedConflictKeys.add(cKey);
+        _saveDismissedDreamConflicts(DREAM_CTRL_STATE.dismissedConflictKeys);
+        renderDreamStatusSlot();
+        if (typeof showToast === "function") showToast("已忽略该条冲突提示");
+      }
     } else if (act === "lc-demote") {
       promoteDreamLifecycleMemory(btn.getAttribute("data-mem-id") || "", false);
     }
@@ -1594,6 +1744,7 @@ const TODAY_PULSE_STATE = {
   editingRowKey: "",
   editDraft: "",
   openMenuKey: "",
+  openMenuDropup: false,
   busyRowKey: "",
   showReviewedPeek: false,
   lastAckUndo: null,
@@ -1679,11 +1830,11 @@ function _homeCompactRelTime(tsMs) {
   const diff = Math.max(0, Date.now() - n);
   const mins = Math.floor(diff / 60000);
   if (mins < 1) return "刚刚";
-  if (mins < 60) return `${mins}m 前`;
+  if (mins < 60) return `${mins} 分钟前`;
   const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h 前`;
+  if (hrs < 24) return `${hrs} 小时前`;
   const days = Math.floor(hrs / 24);
-  if (days < 30) return `${days}d 前`;
+  if (days < 30) return `${days} 天前`;
   const dt = new Date(n);
   return `${dt.getMonth() + 1}/${dt.getDate()}`;
 }
@@ -2000,7 +2151,7 @@ function _homeVisibilityText(privacy, topoModel, project) {
     return `对 ${shown}${names.length > 2 ? " 等" : ""} 生效`;
   }
   if (!project) return "全局生效";
-  return "Agent 可见";
+  return "Agent 可用";
 }
 
 function _collectHomeFeedState() {
@@ -2056,6 +2207,7 @@ function _collectHomeFeedState() {
         changeType: String(it.change_type || ""),
         kindMeta: _homeKindMeta(rawKind, procedural, it.change_type),
         title,
+        titleDerivedFromBody: typeof isSnakeCaseTitle === "function" && isSnakeCaseTitle(it.title),
         body: cleanBody,
         rawBody,
         privacy,
@@ -2142,6 +2294,7 @@ function _collectHomeFeedState() {
       changeType: "",
       kindMeta: _homeKindMeta(rawKind, procedural, ""),
       title,
+      titleDerivedFromBody: typeof isSnakeCaseTitle === "function" && isSnakeCaseTitle(m.title),
       body: cleanBody,
       rawBody,
       privacy,
@@ -2199,6 +2352,7 @@ function _collectHomeFeedState() {
         changeType: "",
         kindMeta: _homeKindMeta(rawKind, procedural, ""),
         title,
+        titleDerivedFromBody: typeof isSnakeCaseTitle === "function" && isSnakeCaseTitle(it.title),
         body: cleanBody,
         rawBody,
         privacy: it.privacy_tier === "local_only" ? "local_only" : "shareable",
@@ -2307,7 +2461,17 @@ function _renderHomeFeedCard(row, topoModel) {
   const provenanceLine = provParts.join(" · ");
 
   const scopeText = _homeVisibilityText(row.privacy, topoModel, row.project);
-  const showBody = Boolean(row.body && row.body !== row.title);
+  let displayBody = row.body || "";
+  if (row.titleDerivedFromBody && displayBody && row.title) {
+    if (displayBody === row.title) {
+      displayBody = "";
+    } else if (displayBody.startsWith(row.title)) {
+      const rest = displayBody.slice(row.title.length).replace(/^[：:，,。！？!?；;—–\-\s]+/, "").trim();
+      if (rest.length >= 10) displayBody = rest;
+      else if (!rest) displayBody = "";
+    }
+  }
+  const showBody = Boolean(displayBody && displayBody !== row.title);
   const closedProvLabel = (row.primarySource === "knowledge" || row.primarySource === "knowledge_vault")
     ? "来源知识页"
     : ((row.evidenceCount === 0 && row.isManualOnly) ? "查看详情" : "查看来源原话");
@@ -2327,7 +2491,7 @@ function _renderHomeFeedCard(row, topoModel) {
 
       <div class="hb-fcard-title">${esc(row.title)}</div>
 
-      ${showBody ? `<div class="hb-fcard-body">${esc(row.body)}</div>` : ""}
+      ${showBody ? `<div class="hb-fcard-body">${esc(displayBody)}</div>` : ""}
 
       ${row.note ? `<div class="hb-fcard-note">批注 · ${esc(row.note)}</div>` : ""}
 
@@ -2386,13 +2550,12 @@ function _renderHomeFeedCard(row, topoModel) {
                 title="更多操作"
               >${_HB_MORE_DOTS_SVG}</button>
               ${menuOpen ? `
-                <div class="pop-menu hb-card-pop" role="menu">
-                  <button type="button" class="pop-item" role="menuitem" data-home-action="start-edit" data-row-key="${esc(row.rowKey)}">改一句</button>
+                <div class="pop-menu hb-card-pop${TODAY_PULSE_STATE.openMenuDropup ? " is-dropup" : ""}" role="menu">
                   ${row.memoryId ? `
                     <button type="button" class="pop-item" role="menuitem" data-home-action="toggle-row-privacy" data-row-key="${esc(row.rowKey)}">${row.privacy === "local_only" ? "允许 AI 读取" : "切换为仅本机"}</button>
                     <button type="button" class="pop-item" role="menuitem" data-home-action="open-memory" data-id="${esc(row.memoryId)}" data-kind="${esc(row.artifactType)}" data-title="${esc(row.title)}">在记忆全景查看</button>
+                    <div class="pop-sep" role="separator"></div>
                   ` : ""}
-                  <div class="pop-sep" role="separator"></div>
                   <button type="button" class="pop-item md-btn--danger hb-pop-danger" role="menuitem" data-home-action="forget-row" data-row-key="${esc(row.rowKey)}">${esc(dangerLabel)}</button>
                 </div>
               ` : ""}
@@ -3485,8 +3648,29 @@ function _bindTodayActions(host) {
       } else if (hAct === "toggle-card-menu") {
         ev.stopPropagation();
         const rk = homeBtn.dataset.rowKey || "";
-        TODAY_PULSE_STATE.openMenuKey = TODAY_PULSE_STATE.openMenuKey === rk ? "" : rk;
+        const willOpen = TODAY_PULSE_STATE.openMenuKey !== rk;
+        TODAY_PULSE_STATE.openMenuKey = willOpen ? rk : "";
+        let shouldDropup = false;
+        if (willOpen && typeof homeBtn.getBoundingClientRect === "function" && typeof window !== "undefined") {
+          const rect = homeBtn.getBoundingClientRect();
+          const vh = window.innerHeight || document.documentElement.clientHeight || 900;
+          shouldDropup = (rect.bottom + 185) > vh;
+        }
+        TODAY_PULSE_STATE.openMenuDropup = shouldDropup;
         renderTodayFeedSlot();
+        if (willOpen && typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            const pop = host.querySelector(".hb-fcard.has-menu-open .hb-card-pop");
+            if (pop && typeof pop.getBoundingClientRect === "function") {
+              const pRect = pop.getBoundingClientRect();
+              const vh2 = window.innerHeight || document.documentElement.clientHeight || 900;
+              if (!pop.classList.contains("is-dropup") && pRect.bottom > vh2 - 8) {
+                pop.classList.add("is-dropup");
+                TODAY_PULSE_STATE.openMenuDropup = true;
+              }
+            }
+          });
+        }
       } else if (hAct === "start-edit") {
         const rk = homeBtn.dataset.rowKey || "";
         const row = _collectHomeRecentRows().find((r) => r.rowKey === rk);

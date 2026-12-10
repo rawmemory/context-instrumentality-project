@@ -78,6 +78,11 @@ const STATE = {
   tab: "today",
   sidebarMoreOpen: false,
   sidebarProjectsExpanded: false,
+  memAtlasGlobalCounts: null,
+  memAtlasGlobalProfiles: null,
+  memAtlasGlobalActiveTotal: null,
+  globalOverviewProjects: null,
+  globalOverviewProjectProfiles: null,
   debugSub: "query",
   memSub: "fidelity",
   project: "",
@@ -395,10 +400,47 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
-const _SNAKE_CASE_TITLE_RE = /^[a-z0-9]+(?:_[a-z0-9]+)+$/;
+const _SNAKE_CASE_TITLE_RE = /^[a-z0-9]+(?:_[a-z0-9]+)+$/i;
+const _PREFIXED_SNAKE_TITLE_RE = /^\[([^\]]{1,36})\]\s+([a-z0-9]+(?:_[a-z0-9]+)+)$/i;
+
+function isSnakeCaseTitle(rawTitle) {
+  const raw = String(rawTitle || "").trim();
+  if (!raw) return false;
+  return _SNAKE_CASE_TITLE_RE.test(raw) || _PREFIXED_SNAKE_TITLE_RE.test(raw);
+}
+
+function _humanizeSnakeFallback(snakeKey) {
+  return String(snakeKey || "")
+    .split(/_+/)
+    .filter(Boolean)
+    .map((w) => (w.length <= 3 && /^(ai|ui|ux|qa|os|db|ip|id|hr|ok|v\d+|l\d+)$/i.test(w))
+      ? w.toUpperCase()
+      : (w.charAt(0).toUpperCase() + w.slice(1)))
+    .join(" ");
+}
+
+function _trimHeadlineClean(text, maxLen) {
+  const s = String(text || "").trim();
+  if (s.length <= maxLen) return s;
+  let cut = s.slice(0, maxLen).trimEnd();
+  // Avoid cutting in the middle of an ASCII word
+  if (/[A-Za-z0-9]$/.test(cut) && /^[A-Za-z0-9]/.test(s.slice(cut.length))) {
+    const lastSpace = cut.lastIndexOf(" ");
+    if (lastSpace >= Math.floor(maxLen * 0.55)) {
+      cut = cut.slice(0, lastSpace).trimEnd();
+    }
+  }
+  cut = cut.replace(/[，,、：:（(「『【\[\-\s]+$/g, "").trim();
+  return cut ? cut + "…" : s.slice(0, maxLen - 1).trimEnd() + "…";
+}
+
 function formatReadableTitle(rawTitle, body) {
   const raw = String(rawTitle || "").trim();
-  if (!raw || !_SNAKE_CASE_TITLE_RE.test(raw)) return raw;
+  if (!raw) return raw;
+  const prefMatch = raw.match(_PREFIXED_SNAKE_TITLE_RE);
+  const isPureSnake = _SNAKE_CASE_TITLE_RE.test(raw);
+  if (!isPureSnake && !prefMatch) return raw;
+  const snakePart = prefMatch ? prefMatch[2] : raw;
   const bodyClean = String(body || "")
     .replace(/\r\n?/g, "\n")
     .replace(/```[\s\S]*?```/g, " ")
@@ -408,16 +450,30 @@ function formatReadableTitle(rawTitle, body) {
     .replace(/__(.+?)__/g, "$1")
     .replace(/`([^`]+)`/g, "$1")
     .trim();
-  if (!bodyClean) return raw;
+  if (!bodyClean) return _humanizeSnakeFallback(snakePart);
   const firstLine = bodyClean.split("\n").map((ln) => ln.trim()).find(Boolean) || "";
-  if (!firstLine) return raw;
-  const firstClause = firstLine.split(/[。！？!?；;]/)[0].trim() || firstLine;
-  const trimmed = firstClause.replace(/[，,、：:\s]+$/g, "").trim();
-  if (!trimmed) return raw;
-  return trimmed.length > 36 ? trimmed.slice(0, 35).trimEnd() + "…" : trimmed;
+  if (!firstLine) return _humanizeSnakeFallback(snakePart);
+  const firstSentence = (firstLine.split(/[。！？!?；;]/)[0] || firstLine).trim();
+  const cleanSent = firstSentence.replace(/[，,、：:\s]+$/g, "").trim();
+  if (!cleanSent) return _humanizeSnakeFallback(snakePart);
+  // Prefer a natural pre-colon subject if concise and self-contained
+  const colonIdx = cleanSent.search(/[：:]/);
+  if (colonIdx >= 8 && colonIdx <= 42) {
+    const beforeColon = cleanSent.slice(0, colonIdx).trim();
+    if (beforeColon.length >= 8) return beforeColon;
+  }
+  if (cleanSent.length <= 42) return cleanSent;
+  // Prefer the first complete comma clause if it makes a crisp headline without ellipsis
+  const commaIdx = cleanSent.search(/[，,]/);
+  if (commaIdx >= 8 && commaIdx <= 42) {
+    const beforeComma = cleanSent.slice(0, commaIdx).trim();
+    if (beforeComma.length >= 8) return beforeComma;
+  }
+  return _trimHeadlineClean(cleanSent, 40);
 }
 if (typeof window !== "undefined") {
   window.formatReadableTitle = formatReadableTitle;
+  window.isSnakeCaseTitle = isSnakeCaseTitle;
 }
 function safeExternalUrl(raw) {
   const s = String(raw || "").trim();
@@ -799,7 +855,7 @@ function channelIconSvg(source) {
 }
 
 function privacyLabel(tier) {
-  if (tier === "shareable") return "Agent 可见";
+  if (tier === "shareable") return "Agent 可用";
   if (tier === "redacted") return "脱敏可见";
   return "仅本机私密";
 }
@@ -1092,6 +1148,10 @@ async function refreshTimelineAndOverview() {
     const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
     const ov = await fetch("/api/debug/overview" + qs).then(r => r.json());
     STATE.overview = ov;
+    if (!STATE.project && ov && Array.isArray(ov.projects)) {
+      STATE.globalOverviewProjects = ov.projects;
+      if (ov.project_profiles) STATE.globalOverviewProjectProfiles = ov.project_profiles;
+    }
     if (typeof loadMemoryLibrary === "function") {
       await loadMemoryLibrary({ silent: true });
     } else if (typeof renderMemory === "function") {
@@ -1182,6 +1242,10 @@ async function reloadAll(announce) {
     });
     const pOv = fetch("/api/debug/overview" + qs).then(r => r.json()).then(ov => {
       STATE.overview = ov;
+      if (!STATE.project && ov && Array.isArray(ov.projects)) {
+        STATE.globalOverviewProjects = ov.projects;
+        if (ov.project_profiles) STATE.globalOverviewProjectProfiles = ov.project_profiles;
+      }
       if (STATE.tab === "profiles") safeRender(renderProfiles, "tab-profiles");
       if (STATE.tab === "debug") {
         if (STATE.debugSub === "memory") safeRender(renderFidelityDebug, "tab-debug-fidelity");
@@ -1282,6 +1346,15 @@ function _bindSidebarEvents() {
     if (!sel || !aside.contains(sel)) return;
     setProjectScope(sel.value);
   });
+  const scrollEl = aside.querySelector(".sb-scroll");
+  if (scrollEl && scrollEl.dataset.sbScrollBound !== "1") {
+    scrollEl.dataset.sbScrollBound = "1";
+    const syncScroll = () => {
+      scrollEl.classList.toggle("is-scrolled", (scrollEl.scrollTop || 0) > 2);
+    };
+    scrollEl.addEventListener("scroll", syncScroll, { passive: true });
+    syncScroll();
+  }
 }
 
 function renderSidebar() {
@@ -1355,10 +1428,13 @@ function renderSidebar() {
   const atlasProfiles = atlas.project_profiles && typeof atlas.project_profiles === "object"
     ? atlas.project_profiles
     : {};
-  const ovProfiles = ov.project_profiles && typeof ov.project_profiles === "object"
-    ? ov.project_profiles
-    : {};
+  const ovProfiles = (STATE.globalOverviewProjectProfiles && typeof STATE.globalOverviewProjectProfiles === "object")
+    ? STATE.globalOverviewProjectProfiles
+    : (ov.project_profiles && typeof ov.project_profiles === "object" ? ov.project_profiles : {});
   const profiledSet = new Set();
+  if (Array.isArray(STATE.memAtlasGlobalProfiles)) {
+    STATE.memAtlasGlobalProfiles.forEach(k => { if (k && k !== "unassigned") profiledSet.add(String(k)); });
+  }
   if (Array.isArray(atlasProfiles)) {
     atlasProfiles.forEach(p => { if (p && (p.project || p.slug)) profiledSet.add(String(p.project || p.slug)); });
   } else {
@@ -1369,15 +1445,25 @@ function renderSidebar() {
   } else {
     Object.keys(ovProfiles).forEach(k => { if (k && k !== "unassigned") profiledSet.add(k); });
   }
+  // Keep sidebar project ranking anchored to global counts; never overwrite with project-filtered STATE.memAtlas
   const artifactCounts = {};
-  [...(Array.isArray(atlas.memories) ? atlas.memories : []), ...(Array.isArray(atlas.decisions) ? atlas.decisions : [])]
-    .forEach(item => {
-      const p = String((item && (item.project || (item.effective_scope && item.effective_scope.project))) || "").trim();
-      if (p && p !== "unassigned") artifactCounts[p] = (artifactCounts[p] || 0) + 1;
+  if (STATE.memAtlasGlobalCounts && typeof STATE.memAtlasGlobalCounts === "object") {
+    Object.entries(STATE.memAtlasGlobalCounts).forEach(([k, v]) => {
+      if (k && k !== "unassigned" && Number(v) > 0) artifactCounts[k] = Number(v);
     });
+  } else if (!STATE.project) {
+    [...(Array.isArray(atlas.memories) ? atlas.memories : []), ...(Array.isArray(atlas.decisions) ? atlas.decisions : [])]
+      .forEach(item => {
+        const p = String((item && (item.project || (item.effective_scope && item.effective_scope.project))) || "").trim();
+        if (p && p !== "unassigned") artifactCounts[p] = (artifactCounts[p] || 0) + 1;
+      });
+  }
 
+  const ovProjects = Array.isArray(STATE.globalOverviewProjects) && STATE.globalOverviewProjects.length
+    ? STATE.globalOverviewProjects
+    : (ov.projects || []);
   const projMap = new Map();
-  (ov.projects || []).forEach((p, idx) => {
+  ovProjects.forEach((p, idx) => {
     const name = String((p && p.project) || "").trim();
     if (!name || name === "unassigned") return;
     projMap.set(name, {
@@ -1475,7 +1561,10 @@ function renderSidebar() {
     <div class="sb-proj-section">
       <div class="sb-sec sb-proj-head">
         <span>项目</span>
-        ${STATE.project ? `<button type="button" class="sb-proj-clear" data-sb-action="clear-project" title="查看全部项目">全部</button>` : ""}
+        <div style="display:inline-flex;align-items:center;gap:4px;">
+          ${STATE.project ? `<button type="button" class="sb-proj-clear" data-sb-action="clear-project" title="查看全部项目">全部</button>` : ""}
+          ${hasMoreProjs && projExpanded ? `<button type="button" class="sb-proj-clear" data-sb-action="toggle-projects" title="收起全部项目">收起</button>` : ""}
+        </div>
       </div>
       <div class="sb-proj-list" role="list">
         ${visibleProjs.length
@@ -1497,6 +1586,7 @@ function renderSidebar() {
     </div>
   `;
   if (prevNavScroll) navEl.scrollTop = prevNavScroll;
+  navEl.classList.toggle("is-scrolled", (navEl.scrollTop || 0) > 2);
 
   const upd = STATE.appUpdate;
   const curVerTag = upd && upd.current_version ? _formatVersionTag(upd.current_version) : "";
@@ -1522,7 +1612,7 @@ function renderSidebar() {
     </select>
     ${updPillHtml}
     <div class="sb-foot-row">
-      <button type="button" class="sb-engine-status sb-engine-btn" data-sb-action="check-update" title="${esc(curVerTag ? `本地引擎就绪 · ${curVerTag} · 点击检查更新` : "点击检查更新")}">${STATE.appUpdateChecking ? "正在检查更新…" : "本地引擎就绪"}</button>
+      <button type="button" class="sb-engine-status sb-engine-btn" data-sb-action="check-update" title="${esc(curVerTag ? `本地引擎就绪 · ${curVerTag} · 点击检查更新` : "点击检查更新")}"><span class="sb-engine-dot" aria-hidden="true"></span><span>${STATE.appUpdateChecking ? "正在检查更新…" : "本地引擎就绪"}</span></button>
       <div class="sb-foot-btns">
         <button type="button" class="sb-debug-btn" data-sb-action="open-onboarding" title="打开新手引导与配置体检">
           <span>引导</span>
@@ -1585,6 +1675,8 @@ function _bindFeedbackModalEvents() {
       closeFeedbackModal();
     } else if (act === "set-category") {
       setFeedbackCategory(btn.dataset.category || "bug");
+    } else if (act === "toggle-include-diag") {
+      toggleFeedbackDiag(!FEEDBACK_UI.includeDiag);
     } else if (act === "toggle-diag-preview") {
       toggleFeedbackDiagPreview();
     } else if (act === "copy-fallback") {
@@ -1848,7 +1940,14 @@ function renderFeedbackModal() {
       <div class="fb-diag-box">
         <div class="fb-diag-top">
           <label class="fb-diag-chk">
-            <input type="checkbox" data-fb-field="include-diag" ${FEEDBACK_UI.includeDiag ? "checked" : ""} />
+            <button
+              type="button"
+              class="md-switch ${FEEDBACK_UI.includeDiag ? "on" : ""}"
+              role="switch"
+              aria-checked="${FEEDBACK_UI.includeDiag ? "true" : "false"}"
+              aria-label="附带本机脱敏环境摘要"
+              data-fb-action="toggle-include-diag"
+            ></button>
             <span>附带本机脱敏环境摘要（强烈推荐，定位快 10 倍）</span>
           </label>
           <button type="button" class="fd-link-btn" data-fb-action="toggle-diag-preview">
