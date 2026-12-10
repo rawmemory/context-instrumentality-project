@@ -652,6 +652,7 @@ class TimelineAnnotateIn(BaseModel):
 class TimelineRestoreIn(BaseModel):
     artifact_type: Literal["decision", "memory", "episode"]
     target_id: str = Field(..., min_length=1, max_length=256)
+    diff_id: str | None = Field(default=None, max_length=256)
 
 
 class TimelineCreateIn(BaseModel):
@@ -1997,6 +1998,15 @@ def build_channels_and_vault_router(
         "im_by_key": None,
         "recomputing": False,
     }
+    health_ro_db: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "conn": None,
+        "inode": None,
+        "cache_key": None,
+        "cache_data": None,
+        "cache_ts": 0.0,
+    }
+    _context_health_ttl_s = 30.0
     plugin_meta_cache: dict[str, Any] = {
         "lock": threading.Lock(),
         "key": None,
@@ -2041,9 +2051,52 @@ def build_channels_and_vault_router(
             proc_topo_cache["ts"] = 0.0
             proc_topo_cache["gen"] = int(proc_topo_cache["gen"]) + 1
 
+    def _invalidate_context_health_cache() -> None:
+        with health_ro_db["lock"]:
+            health_ro_db["cache_key"] = None
+            health_ro_db["cache_data"] = None
+            health_ro_db["cache_ts"] = 0.0
+
+    def _context_health_disk_sig() -> tuple[Any, ...]:
+        pdir = plugin_mgr.plugins_dir
+        state_file = plugin_mgr.state_path
+        try:
+            pdir_sig = int(pdir.stat().st_mtime_ns) if pdir.is_dir() else 0
+        except OSError:
+            pdir_sig = 0
+        try:
+            pst = state_file.stat() if state_file.is_file() else None
+            st_sig = (int(pst.st_mtime_ns), int(pst.st_size)) if pst is not None else (0, 0)
+        except OSError:
+            st_sig = (0, 0)
+        manifest_sigs: list[tuple[str, int]] = []
+        if pdir.is_dir():
+            with contextlib.suppress(OSError):
+                for entry in sorted(pdir.iterdir()):
+                    if not entry.is_dir() or entry.name.startswith("."):
+                        continue
+                    mp = entry / "manifest.json"
+                    with contextlib.suppress(OSError):
+                        if mp.is_file():
+                            manifest_sigs.append((entry.name, int(mp.stat().st_mtime_ns)))
+        md_root = store.markdown.root
+        mem_md = md_root / "MEMORY.md"
+        mem_dir = md_root / "memories"
+        try:
+            mst = mem_md.stat() if mem_md.is_file() else None
+            mem_md_sig = (int(mst.st_mtime_ns), int(mst.st_size)) if mst is not None else (0, 0)
+        except OSError:
+            mem_md_sig = (0, 0)
+        try:
+            mem_dir_sig = int(mem_dir.stat().st_mtime_ns) if mem_dir.is_dir() else 0
+        except OSError:
+            mem_dir_sig = 0
+        return (pdir_sig, st_sig, tuple(manifest_sigs), mem_md_sig, mem_dir_sig)
+
     def _invalidate_plugin_caches(*, invalidate_procs: bool = False) -> None:
         with plugin_meta_cache["lock"]:
             plugin_meta_cache["key"] = None
+        _invalidate_context_health_cache()
         if invalidate_procs:
             _invalidate_proc_topo_cache()
 
@@ -2061,6 +2114,7 @@ def build_channels_and_vault_router(
                 channels_ro_db["im_by_key_sig"] = None
         if not keys or "ai_chat" in keys:
             _invalidate_ai_chat_cache(root / "hub.sqlite3")
+        _invalidate_context_health_cache()
 
     def _get_ro_conn_locked(
         ro_slot: dict[str, Any],
@@ -2726,8 +2780,30 @@ def build_channels_and_vault_router(
         }
 
     @router.get("/api/v2/context/health")
-    def v2_context_health() -> dict[str, Any]:
-        return store.get_context_health(plugins=plugin_mgr.list_plugins())
+    def v2_context_health(refresh: bool = False) -> dict[str, Any]:
+        db_path = root / "hub.sqlite3"
+        disk_sig = _context_health_disk_sig()
+        now_mono = time.monotonic()
+        with health_ro_db["lock"]:
+            _, db_sig = _get_ro_conn_locked(health_ro_db, db_path)
+            if (
+                not refresh
+                and db_sig is not None
+                and health_ro_db["cache_data"] is not None
+                and health_ro_db["cache_key"] == (db_sig, disk_sig)
+                and (now_mono - float(health_ro_db["cache_ts"] or 0.0)) < _context_health_ttl_s
+            ):
+                return health_ro_db["cache_data"]
+            plugins_meta = plugin_mgr.list_plugins_health_summary()
+            data = store.get_context_health(plugins=plugins_meta)
+            _, db_sig_after = _get_ro_conn_locked(health_ro_db, db_path)
+            if db_sig is not None and db_sig_after == db_sig:
+                disk_sig_after = _context_health_disk_sig()
+                if disk_sig_after == disk_sig:
+                    health_ro_db["cache_key"] = (db_sig_after, disk_sig_after)
+                    health_ro_db["cache_data"] = data
+                    health_ro_db["cache_ts"] = time.monotonic()
+            return data
 
     @router.get("/api/menubar/pulse")
     def menubar_pulse(
@@ -7013,6 +7089,13 @@ def build_channels_and_vault_router(
                 proj = row["project"]
                 snapshot = f"{row['title'] or ''}: {row['summary'] or ''}"
 
+        restored_diff: dict[str, Any] | None = None
+        if payload.diff_id and payload.diff_id.strip():
+            restored_diff = store.unrevert_dream_diff(
+                payload.diff_id.strip(),
+                expected_target_id=payload.target_id,
+            )
+
         if payload.artifact_type in {"decision", "memory"}:
             _safe_sync_markdown(proj)
 
@@ -7024,7 +7107,15 @@ def build_channels_and_vault_router(
             project=proj,
             snapshot_summary=snapshot,
         )
-        return {"ok": True, "artifact_type": payload.artifact_type, "target_id": payload.target_id, "feedback": fb}
+        out_res: dict[str, Any] = {
+            "ok": True,
+            "artifact_type": payload.artifact_type,
+            "target_id": payload.target_id,
+            "feedback": fb,
+        }
+        if restored_diff is not None:
+            out_res["diff"] = restored_diff
+        return out_res
 
     @router.post("/api/timeline/memory/create")
     def timeline_memory_create(payload: TimelineCreateIn) -> dict[str, Any]:
@@ -7524,6 +7615,7 @@ def build_channels_and_vault_router(
             updated += 1
         _invalidate_im_sessions_cache(root / "hub.sqlite3")
         _invalidate_connector_feeds_cache(root / "hub.sqlite3")
+        _invalidate_context_health_cache()
         return {"ok": True, "target_id": body.target_id, "tier": body.tier, "updated": updated}
 
     @router.delete("/api/channels/chat/feed/{target_id}")
@@ -7741,6 +7833,7 @@ def build_channels_and_vault_router(
         _invalidate_im_sessions_cache(root / "hub.sqlite3")
         _invalidate_ai_chat_cache(root / "hub.sqlite3")
         _invalidate_connector_feeds_cache(root / "hub.sqlite3")
+        _invalidate_context_health_cache()
         return {"ok": True, "event_id": body.event_id, "tier": body.tier}
 
     @router.post("/api/channels/source/event/promote")
@@ -8264,6 +8357,7 @@ def build_channels_and_vault_router(
             except Exception:
                 continue
         _invalidate_ai_chat_cache(db_path)
+        _invalidate_context_health_cache()
         for p in projects or {None}:
             _safe_sync_markdown(p)
         return {"ok": True, "session_id": body.session_id, "tier": body.tier, "updated": updated}

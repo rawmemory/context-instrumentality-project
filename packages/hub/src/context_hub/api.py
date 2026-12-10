@@ -713,9 +713,11 @@ def create_app(
     def dream_get_config(_: str = Depends(require_owner)) -> dict[str, Any]:
         cfg = load_dream_config(store.data_dir)
         skill = load_curator_skill(store.data_dir)
+        latest_ok = store.get_latest_dream_run(status="succeeded")
+        sticky = str(latest_ok.get("runner_kind") or "") if latest_ok else None
         return {
             "config": cfg,
-            "runners": detect_dream_runners(store.data_dir, config=cfg),
+            "runners": detect_dream_runners(store.data_dir, config=cfg, preferred_sticky_runner=sticky),
             "curator_skill": {
                 "name": skill["name"],
                 "version": skill["version"],
@@ -731,7 +733,7 @@ def create_app(
                 "privacy_paused": is_capture_privacy_paused(store.data_dir),
             },
             "latest_run": store.get_latest_dream_run(),
-            "latest_succeeded_run": store.get_latest_dream_run(status="succeeded"),
+            "latest_succeeded_run": latest_ok,
         }
 
     @app.get("/api/v1/dream/skill")
@@ -759,16 +761,21 @@ def create_app(
         _: str = Depends(require_owner),
     ) -> dict[str, Any]:
         cfg = save_dream_config(store.data_dir, body.model_dump(exclude_none=True))
+        latest_ok = store.get_latest_dream_run(status="succeeded")
+        sticky = str(latest_ok.get("runner_kind") or "") if latest_ok else None
         return {
             "ok": True,
             "config": cfg,
-            "runners": detect_dream_runners(store.data_dir, config=cfg),
+            "runners": detect_dream_runners(store.data_dir, config=cfg, preferred_sticky_runner=sticky),
             "next_scheduled_run_ms": compute_next_scheduled_run_ms(cfg),
         }
 
     @app.get("/api/v1/dream/runners")
     def dream_get_runners(_: str = Depends(require_owner)) -> dict[str, Any]:
-        return detect_dream_runners(store.data_dir)
+        cfg = load_dream_config(store.data_dir)
+        latest_ok = store.get_latest_dream_run(status="succeeded")
+        sticky = str(latest_ok.get("runner_kind") or "") if latest_ok else None
+        return detect_dream_runners(store.data_dir, config=cfg, preferred_sticky_runner=sticky)
 
     @app.get("/api/v1/dream/runs")
     def dream_get_runs(

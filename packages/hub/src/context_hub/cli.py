@@ -1550,7 +1550,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "dream":
         action = args.dream_action
         if action == "detect":
-            print(json.dumps(detect_dream_runners(args.data_dir), ensure_ascii=False, indent=2))
+            data_dir = Path(args.data_dir).expanduser()
+            sticky: str | None = None
+            if (data_dir / "hub.sqlite3").is_file():
+                try:
+                    ro_store = HubStore(data_dir, read_only=True)
+                    try:
+                        latest_ok = ro_store.get_latest_dream_run(status="succeeded")
+                        sticky = str(latest_ok.get("runner_kind") or "") if latest_ok else None
+                    finally:
+                        ro_store.close()
+                except Exception:
+                    sticky = None
+            cfg = load_dream_config(data_dir)
+            print(
+                json.dumps(
+                    detect_dream_runners(data_dir, config=cfg, preferred_sticky_runner=sticky),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
             return 0
         if action == "config":
             patch: dict[str, object] = {}

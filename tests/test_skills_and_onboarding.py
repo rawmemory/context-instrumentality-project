@@ -125,14 +125,26 @@ def test_onboarding_state_existing_user_guard_and_quick_intro(tmp_path: Path, mo
     assert qi_data["ok"] is True
     assert qi_data["created_count"] == 3
 
-    # 4. Because active memories now exist (> 0), existing-user guard ensures auto-show turns False!
+    # 4. Mid-flow fresh user (explicitly_saved=True) keeps should_auto_show=True until completing Step 4
     st1 = client.get("/api/v1/onboarding/state").json()
     assert st1["summary"]["active_memories"] >= 3
-    assert st1["should_auto_show"] is False
+    assert st1["should_auto_show"] is True
 
-    # 5. Explicitly marking completed persists cleanly
+    # 5. Explicitly marking completed persists cleanly and disables auto-show
     done = client.post("/api/v1/onboarding/state", json={"completed": True, "current_step": 4}).json()
     assert done["completed"] is True
+    assert client.get("/api/v1/onboarding/state").json()["should_auto_show"] is False
+
+    # 6. Pre-existing user (never saved onboarding state, already has connected agents) is never auto-interrupted
+    existing_dir = tmp_path / "existing_user"
+    monkeypatch.setattr(
+        "context_eval.workbench_skills_onboarding.get_agents_connect_status",
+        lambda *_a, **_kw: {"connected_count": 1, "installed_count": 1, "clients": []},
+    )
+    existing_client = TestClient(create_workbench_app(existing_dir, enable_plugin_scheduler=False))
+    st_existing = existing_client.get("/api/v1/onboarding/state").json()
+    assert st_existing["completed"] is True
+    assert st_existing["should_auto_show"] is False
 
 
 def test_skills_tab_structure_map_and_onboarding_ui_jsdom(tmp_path: Path) -> None:

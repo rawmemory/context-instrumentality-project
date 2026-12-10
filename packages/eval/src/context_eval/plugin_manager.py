@@ -1357,8 +1357,9 @@ class PluginManager:
         out: dict[str, dict[str, int]] = {}
         if not db_path.is_file():
             return out
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         try:
+            conn.execute("PRAGMA query_only = ON")
             for src, total, shareable, local_only in conn.execute(
                 """SELECT source,
                           COUNT(*) AS total,
@@ -1468,6 +1469,40 @@ class PluginManager:
         counts_map: dict[str, dict[str, int]] | None = None,
     ) -> list[dict[str, Any]]:
         return list(self.list_plugins_detailed(counts_map=counts_map)["plugins"])
+
+    def list_plugins_health_summary(self) -> list[dict[str, Any]]:
+        """Lightweight plugin metadata for Context Health (zero SQLite scans, PID probes, or log reads)."""
+        if not self.plugins_dir.is_dir():
+            return []
+        state = self._load_state()
+        last_runs = state.get("last_runs") or {}
+        plugins: list[dict[str, Any]] = []
+        for entry in sorted(self.plugins_dir.iterdir()):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            mpath = entry / "manifest.json"
+            if not mpath.is_file():
+                continue
+            try:
+                manifest = self._load_manifest(entry)
+            except Exception:
+                continue
+            privacy_override = self.get_plugin_privacy_override(manifest.id, state=state)
+            last_run = last_runs.get(manifest.id)
+            plugins.append(
+                {
+                    "id": manifest.id,
+                    "name": manifest.name,
+                    "source_namespace": manifest.source_namespace,
+                    "schema_version": manifest.schema_version,
+                    "consumption_mode": manifest.consumption_mode,
+                    "default_privacy": manifest.default_privacy,
+                    "effective_privacy": privacy_override or manifest.default_privacy,
+                    "enabled": self._is_enabled(manifest.id, state),
+                    "last_run": last_run if isinstance(last_run, dict) else None,
+                }
+            )
+        return plugins
 
     def get_plugin(self, plugin_id: str) -> dict[str, Any]:
         pdir = self._plugin_dir(plugin_id)

@@ -68,6 +68,10 @@ class SkillUpdateIn(BaseModel):
     markdown: str = Field(..., min_length=10, max_length=64_000)
 
 
+class SkillSyncAgentsIn(BaseModel):
+    slug: str | None = Field(default=None, max_length=64)
+
+
 class OnboardingStatePatchIn(BaseModel):
     completed: bool | None = None
     dismissed: bool | None = None
@@ -186,19 +190,39 @@ def build_skills_and_onboarding_router(
         sticky = str(latest_ok.get("runner_kind") or "") if latest_ok else None
         detect = detect_dream_runners(root, config=cfg, preferred_sticky_runner=sticky)
         active_runner = str(detect.get("active_runner") or detect.get("recommended_runner") or "")
+        curator_item = next((x for x in items if x.get("id") == "context-curator"), None)
+        curator_policy = (curator_item or {}).get("model_policy") if isinstance(curator_item, dict) else {}
+        default_route = str((curator_policy or {}).get("default_route") or "cloud_lightweight").strip().lower()
+        model_tier = str(cfg.get("model_tier") or "cloud_lightweight").strip().lower()
+        is_strong_priority = (default_route == "strong") or (model_tier == "standard")
+
         active_light = ""
+        active_primary = ""
         if active_runner and active_runner != "manual":
             r_map = {r["kind"]: r for r in (detect.get("runners") or []) if isinstance(r, dict)}
             r_exe = str((r_map.get(active_runner) or {}).get("executable") or "")
-            mdl, _ = resolve_cli_model_for_stage(
-                active_runner,
-                stage="lightweight",
-                config=cfg,
-                executable=r_exe,
-                data_dir=root,
-                allow_probe=False,
-            )
-            active_light = mdl or ""
+            if is_strong_priority:
+                mdl_strong, _ = resolve_cli_model_for_stage(
+                    active_runner,
+                    stage="strong",
+                    config=cfg,
+                    executable=r_exe,
+                    data_dir=root,
+                    allow_probe=False,
+                )
+                active_primary = mdl_strong or ""
+                active_light = ""
+            else:
+                mdl, _ = resolve_cli_model_for_stage(
+                    active_runner,
+                    stage="lightweight",
+                    config=cfg,
+                    executable=r_exe,
+                    data_dir=root,
+                    allow_probe=False,
+                )
+                active_light = mdl or ""
+                active_primary = active_light
 
         enriched: list[dict[str, Any]] = []
         for sk in items:
@@ -209,8 +233,10 @@ def build_skills_and_onboarding_router(
                 "can_reset": sk["kind"] == "builtin" and bool(sk.get("is_user_override")),
                 "can_delete": sk["kind"] == "custom",
             }
-            if sid == "context-curator" and active_light:
+            if sid == "context-curator":
                 sk_copy["resolved_lightweight_model"] = active_light
+                if active_primary:
+                    sk_copy["resolved_primary_model"] = active_primary
             enriched.append(sk_copy)
 
         return {
@@ -276,8 +302,9 @@ def build_skills_and_onboarding_router(
         )
 
     @router.post("/api/v1/skills/sync-agents")
-    def sync_skills_to_agents() -> dict[str, Any]:
+    def sync_skills_to_agents(body: SkillSyncAgentsIn | None = None) -> dict[str, Any]:
         """Re-write up-to-date Raw Memory SKILL.md files to every currently connected local AI client."""
+        requested_slug = str(body.slug or "").strip().lower() if (body and body.slug) else ""
         home = Path.home()
         st = get_agents_connect_status(root, home_dir=home, store=store)
         clients = st.get("clients") if isinstance(st.get("clients"), list) else []
@@ -299,13 +326,37 @@ def build_skills_and_onboarding_router(
             eff_mode = "all" if raw_mode in {"all", "partial"} else "single"
             written = _install_skills(spec, home_dir=home, skills_mode=eff_mode, data_dir=root)
             synced.append({"id": cid, "name": spec.name, "mode": eff_mode, "skills": written})
+
+        single_mode_agents = sum(1 for item in synced if item["mode"] == "single")
+        all_mode_agents = sum(1 for item in synced if item["mode"] == "all")
+        written_names: set[str] = {
+            str(nm) for item in synced for nm in (item.get("skills") or []) if str(nm)
+        }
+        synced_slugs: list[str] = []
+        for sid, match_names in _SKILL_ID_TO_AGENT_INSTALL_NAMES.items():
+            if any(m in written_names for m in match_names):
+                synced_slugs.append(sid)
+        requested_slug_synced: bool | None = None
+        if requested_slug:
+            match_names = _SKILL_ID_TO_AGENT_INSTALL_NAMES.get(requested_slug, (requested_slug,))
+            requested_slug_synced = any(m in written_names for m in match_names)
+
+        if not synced:
+            msg = "当前暂无支持 Skill 同步的已连接本机 AI 客户端（可一键复制 Markdown 粘贴给任意 AI）"
+        elif requested_slug and requested_slug_synced is False and single_mode_agents > 0:
+            msg = f"已同步 raw-memory 到 {single_mode_agents} 个单 Skill 模式 AI 客户端（{requested_slug} 仅在本机生效）"
+        else:
+            msg = f"已将最新 Skill 同步到 {len(synced)} 个已连接 AI 客户端"
+
         return {
             "ok": True,
             "synced_count": len(synced),
+            "single_mode_agents": single_mode_agents,
+            "all_mode_agents": all_mode_agents,
+            "synced_slugs": synced_slugs,
+            "requested_slug_synced": requested_slug_synced,
             "synced": synced,
-            "message": f"已将最新 Skill 同步到 {len(synced)} 个已连接 AI 客户端"
-            if synced
-            else "当前暂无支持 Skill 同步的已连接本机 AI 客户端（可一键复制 Markdown 粘贴给任意 AI）",
+            "message": msg,
         }
 
     # ==================== First-Run Onboarding API ====================
@@ -351,10 +402,11 @@ def build_skills_and_onboarding_router(
         dream_cfg = load_dream_config(root)
 
         # Smart non-intrusive existing-user guard:
-        # Never auto-pop onboarding for existing users who already have active memories or connected agents.
+        # Never auto-pop onboarding for pre-existing users who already have active memories or connected agents,
+        # while allowing brand-new users mid-flow (`explicitly_saved == True`) to complete Steps 3 -> 4 cleanly.
         is_existing_user = (active_memories > 0 or active_decisions > 0 or connected_agents > 0)
         effective_completed = bool(persisted["completed"] or (is_existing_user and not persisted["explicitly_saved"]))
-        should_auto_show = (not effective_completed) and (not persisted["dismissed"]) and (not is_existing_user)
+        should_auto_show = (not effective_completed) and (not persisted["dismissed"])
 
         return {
             "ok": True,

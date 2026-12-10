@@ -2384,7 +2384,7 @@ class KnowledgeCardStore:
         if not ev_snippets:
             return None
 
-        skill = load_knowledge_skill(self.root, materialize_user_copy=True)
+        skill = load_knowledge_skill(self.root, materialize_user_copy=False)
         prompt = (
             f"{HEADLESS_DREAM_SENTINEL}\n"
             "请严格遵循以下 <KNOWLEDGE_SKILL> 规范执行单条个人知识提炼。\n\n"
@@ -2451,7 +2451,7 @@ class KnowledgeCardStore:
                 + "\n</CANDIDATE>"
             )
 
-        skill = load_knowledge_skill(self.root, materialize_user_copy=True)
+        skill = load_knowledge_skill(self.root, materialize_user_copy=False)
         prompt = (
             f"{HEADLESS_DREAM_SENTINEL}\n"
             "请严格遵循以下 <KNOWLEDGE_SKILL> 规范，**单次合批**审阅多个候选上下文（覆盖语音录音、深度网页、AI讨论与精选会话），逐一判断是否值得成卡并输出。\n"
@@ -4006,7 +4006,7 @@ class KnowledgeCardStore:
                     "SELECT DISTINCT project FROM knowledge_cards WHERE status != 'dismissed' AND project IS NOT NULL AND project != '' ORDER BY project ASC"
                 ).fetchall()
             ]
-        skill_info = load_knowledge_skill(self.root, materialize_user_copy=True)
+        skill_info = load_knowledge_skill(self.root, materialize_user_copy=False)
         return {
             "draft_count": draft_cnt,
             "archived_count": arch_cnt,

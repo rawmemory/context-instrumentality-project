@@ -2507,6 +2507,7 @@ def run_daily_dream(
                 "ok": True,
                 "status": "dry_run",
                 "run_key": run_key,
+                "active_goal": active_goal,
                 "runner_kind": selected_runner,
                 "candidate_runners": candidate_kinds,
                 "runner_ready": bool(candidate_kinds),

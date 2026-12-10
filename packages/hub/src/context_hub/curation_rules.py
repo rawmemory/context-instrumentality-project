@@ -190,6 +190,41 @@ def _safe_model_token(val: Any) -> str:
     return tok
 
 
+def _coerce_yaml_bool(val: Any, *, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"true", "1", "yes", "on", "y"}:
+            return True
+        if low in {"false", "0", "no", "off", "n", ""}:
+            return False
+        return default
+    return default
+
+
+def _normalize_skill_text(text: str) -> str:
+    return str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _is_effective_user_override(skill_id: str, user_raw_md: str) -> bool:
+    """Return True only when a built-in user copy actually differs from the bundled default."""
+    if skill_id not in _BUILTIN_SPEC_BY_ID:
+        return False
+    default_src = _resolve_default_builtin_skill_path(skill_id)
+    if default_src is not None and default_src.is_file():
+        try:
+            default_md = default_src.read_text(encoding="utf-8")
+        except OSError:
+            return True
+        return _normalize_skill_text(user_raw_md) != _normalize_skill_text(default_md)
+    if skill_id == "context-curator":
+        return _normalize_skill_text(user_raw_md) != _normalize_skill_text(_FALLBACK_RULES)
+    return True
+
+
 def _sanitize_skill_model_policy(raw_policy: Any) -> dict[str, Any]:
     """Sanitize `model_policy` parsed from `context-curator/SKILL.md` frontmatter."""
     out: dict[str, Any] = {
@@ -252,10 +287,14 @@ def _sanitize_skill_model_policy(raw_policy: Any) -> dict[str, Any]:
     esc_raw = raw_policy.get("escalation_policy")
     if isinstance(esc_raw, dict):
         if "allow_strong_escalation" in esc_raw:
-            out["escalation_policy"]["allow_strong_escalation"] = bool(esc_raw["allow_strong_escalation"])
+            out["escalation_policy"]["allow_strong_escalation"] = _coerce_yaml_bool(
+                esc_raw["allow_strong_escalation"],
+                default=out["escalation_policy"]["allow_strong_escalation"],
+            )
         if "skip_second_pass_when_low_signal" in esc_raw:
-            out["escalation_policy"]["skip_second_pass_when_low_signal"] = bool(
-                esc_raw["skip_second_pass_when_low_signal"]
+            out["escalation_policy"]["skip_second_pass_when_low_signal"] = _coerce_yaml_bool(
+                esc_raw["skip_second_pass_when_low_signal"],
+                default=out["escalation_policy"]["skip_second_pass_when_low_signal"],
             )
         if isinstance(esc_raw.get("escalate_only_when"), list):
             conds = [str(x or "").strip()[:80] for x in esc_raw["escalate_only_when"] if str(x or "").strip()]
@@ -288,12 +327,17 @@ def load_curator_skill(data_dir: Path | None = None, *, materialize_user_copy: b
     if active_path is not None and active_path.is_file():
         raw_md = active_path.read_text(encoding="utf-8")
         meta, body_md = parse_skill_frontmatter(raw_md)
+        is_override = (
+            user_override is not None
+            and active_path == user_override
+            and _is_effective_user_override("context-curator", raw_md)
+        )
         return {
             "name": str(meta.get("name") or "context-curator"),
             "version": str(meta.get("version") or "3.0"),
             "description": str(meta.get("description") or ""),
             "source_path": str(active_path),
-            "is_user_override": bool(user_override is not None and active_path == user_override),
+            "is_user_override": is_override,
             "default_goal": str(meta.get("default_goal") or _DEFAULT_CURATOR_GOAL).strip(),
             "model_policy": _sanitize_skill_model_policy(meta.get("model_policy")),
             "raw_markdown": raw_md,
@@ -460,12 +504,13 @@ def get_skill_entry(skill_id: str, data_dir: Path | None = None) -> dict[str, An
     user_path = (Path(data_dir).expanduser() / "skills" / sid / "SKILL.md") if data_dir is not None else None
     is_builtin = sid in _BUILTIN_SPEC_BY_ID
     if user_path is not None and user_path.is_file():
+        raw_md = user_path.read_text(encoding="utf-8")
         return _build_skill_record(
             sid,
-            raw_md=user_path.read_text(encoding="utf-8"),
+            raw_md=raw_md,
             source_path=str(user_path),
             is_builtin=is_builtin,
-            is_user_override=is_builtin,
+            is_user_override=_is_effective_user_override(sid, raw_md) if is_builtin else False,
         )
     if is_builtin:
         default_src = _resolve_default_builtin_skill_path(sid)
@@ -611,11 +656,16 @@ def load_knowledge_skill(data_dir: Path | None = None, *, materialize_user_copy:
     active_path = user_override if (user_override is not None and user_override.is_file()) else default_src
     if active_path is not None and active_path.is_file():
         raw_md = active_path.read_text(encoding="utf-8")
+        is_override = (
+            user_override is not None
+            and active_path == user_override
+            and _is_effective_user_override("raw-memory-knowledge", raw_md)
+        )
         return {
             "name": "raw-memory-knowledge",
             "version": "v1.0",
             "source_path": str(active_path),
-            "is_user_override": str(user_override is not None and active_path == user_override).lower(),
+            "is_user_override": str(is_override).lower(),
             "raw_markdown": raw_md,
             "body_markdown": _strip_frontmatter(raw_md),
         }

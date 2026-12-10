@@ -63,6 +63,27 @@ from .tokenizer import (
 
 _current_now_ms = now_ms
 
+_SECRET_PII_TAGS: tuple[str, ...] = (
+    "openai_key",
+    "anthropic_key",
+    "github_token",
+    "github_pat",
+    "aws_key",
+    "private_key",
+    "bearer_jwt",
+)
+_SECRET_PII_TAGS_SQL = " OR ".join(
+    f"INSTR(LOWER(COALESCE(json_extract(event_json, '$.privacy.pii_tags'), '')), '{tag}') > 0"
+    for tag in _SECRET_PII_TAGS
+)
+_RAW_EMPTY_CONTENT_PRED_SQL = (
+    "deleted = 0 AND LENGTH(TRIM(COALESCE(title, ''))) = 0 "
+    "AND LENGTH(TRIM(COALESCE(body_text, ''))) = 0"
+)
+_RAW_SECRET_LEAK_PRED_SQL = (
+    f"deleted = 0 AND privacy_tier != 'local_only' AND ({_SECRET_PII_TAGS_SQL})"
+)
+
 
 class HubStoreError(ValueError):
     def __init__(self, message: str, status: int = 400):
@@ -681,6 +702,19 @@ class HubStore:
             "CREATE INDEX IF NOT EXISTS idx_raw_valid_until "
             "ON raw_events(valid_until) WHERE deleted = 0 AND valid_until IS NOT NULL"
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_active_source_health "
+            "ON raw_events(source, privacy_tier, created_at, t_start) WHERE deleted = 0"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_active_empty_content "
+            f"ON raw_events(source) WHERE {_RAW_EMPTY_CONTENT_PRED_SQL}"
+        )
+        with suppress(sqlite3.Error):
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_raw_active_secret_leaks "
+                f"ON raw_events(id) WHERE {_RAW_SECRET_LEAK_PRED_SQL}"
+            )
         conn.execute(
             """CREATE TABLE IF NOT EXISTS raw_fts_rowids (
                 raw_id TEXT NOT NULL,
@@ -7863,6 +7897,30 @@ class HubStore:
             self.sync_markdown_memory_layer()
         return {"ok": True, "action_taken": action_taken, "diff": diff_out}
 
+    def unrevert_dream_diff(
+        self,
+        diff_id: str,
+        *,
+        expected_target_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Restore a reverted dream_diffs row back to 'pending' (e.g., when undoing '忘掉')."""
+        did = str(diff_id or "").strip()
+        if not did:
+            return None
+        with self._tx(True) as conn:
+            row = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (did,)).fetchone()
+            if row is None:
+                return None
+            if expected_target_id and str(row["target_id"] or "") != str(expected_target_id):
+                return None
+            if str(row["status"] or "") == "reverted":
+                conn.execute(
+                    "UPDATE dream_diffs SET status = 'pending', reverted_at = NULL WHERE id = ?",
+                    (did,),
+                )
+                row = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (did,)).fetchone()
+            return self._dream_diff_dict(conn, row) if row is not None else None
+
     def prune_and_reindex(
         self,
         *,
@@ -10749,30 +10807,108 @@ class HubStore:
 
         with self._tx(False) as conn:
             m_cols = self._memory_columns(conn)
-            for row in conn.execute(
-                """SELECT source,
-                          COUNT(*) AS total,
-                          SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
-                          SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only,
-                          SUM(CASE WHEN LENGTH(TRIM(COALESCE(body_text, ''))) = 0
-                                    AND LENGTH(TRIM(COALESCE(title, ''))) = 0 THEN 1 ELSE 0 END) AS empty_cnt,
-                          MAX(COALESCE(created_at, t_start)) AS last_ts
-                   FROM raw_events
-                   WHERE deleted = 0
-                   GROUP BY source"""
-            ).fetchall():
-                src = str(row["source"] or "")
-                t = int(row["total"] or 0)
-                e = int(row["empty_cnt"] or 0)
-                total_raw += t
-                total_empty_raw += e
-                raw_stats[src] = {
-                    "raw_total": t,
-                    "shareable_total": int(row["shareable"] or 0),
-                    "local_only_total": int(row["local_only"] or 0),
-                    "empty_cnt": e,
-                    "last_event_at_ms": int(row["last_ts"] or 0),
-                }
+            raw_indexes = {
+                str(r[1]) for r in conn.execute("PRAGMA index_list(raw_events)").fetchall()
+            }
+            used_indexed_health = False
+            if (
+                "idx_raw_active_source_health" in raw_indexes
+                and "idx_raw_active_empty_content" in raw_indexes
+                and "idx_raw_active_secret_leaks" in raw_indexes
+            ):
+                try:
+                    empty_by_src: dict[str, int] = {}
+                    for erow in conn.execute(
+                        f"""SELECT source, COUNT(*) AS empty_cnt
+                            FROM raw_events INDEXED BY idx_raw_active_empty_content
+                            WHERE {_RAW_EMPTY_CONTENT_PRED_SQL}
+                            GROUP BY source"""
+                    ).fetchall():
+                        empty_by_src[str(erow["source"] or "")] = int(erow["empty_cnt"] or 0)
+
+                    for row in conn.execute(
+                        """SELECT source,
+                                  COUNT(*) AS total,
+                                  SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
+                                  SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only,
+                                  MAX(COALESCE(created_at, t_start)) AS last_ts
+                           FROM raw_events INDEXED BY idx_raw_active_source_health
+                           WHERE deleted = 0
+                           GROUP BY source"""
+                    ).fetchall():
+                        src = str(row["source"] or "")
+                        t = int(row["total"] or 0)
+                        e = int(empty_by_src.get(src, 0))
+                        total_raw += t
+                        total_empty_raw += e
+                        raw_stats[src] = {
+                            "raw_total": t,
+                            "shareable_total": int(row["shareable"] or 0),
+                            "local_only_total": int(row["local_only"] or 0),
+                            "empty_cnt": e,
+                            "last_event_at_ms": int(row["last_ts"] or 0),
+                        }
+                    secret_tier_leaks = int(
+                        conn.execute(
+                            f"""SELECT COUNT(*)
+                                FROM raw_events INDEXED BY idx_raw_active_secret_leaks
+                                WHERE {_RAW_SECRET_LEAK_PRED_SQL}"""
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    used_indexed_health = True
+                except sqlite3.OperationalError:
+                    raw_stats.clear()
+                    total_raw = 0
+                    total_empty_raw = 0
+                    secret_tier_leaks = 0
+                    used_indexed_health = False
+
+            if not used_indexed_health:
+                # Single-pass fallback for unmigrated/read-only DBs: combines source stats, empty check,
+                # and secret-tag leak detection into one scan with title-first and fast INSTR short-circuits.
+                for row in conn.execute(
+                    f"""SELECT source,
+                               COUNT(*) AS total,
+                               SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
+                               SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only,
+                               SUM(CASE WHEN LENGTH(TRIM(COALESCE(title, ''))) = 0
+                                         AND LENGTH(TRIM(COALESCE(body_text, ''))) = 0 THEN 1 ELSE 0 END) AS empty_cnt,
+                               MAX(COALESCE(created_at, t_start)) AS last_ts,
+                               SUM(CASE WHEN privacy_tier != 'local_only'
+                                         AND INSTR(COALESCE(event_json, ''), 'pii_tags') > 0
+                                         AND (
+                                             INSTR(event_json, 'openai_key') > 0
+                                             OR INSTR(event_json, 'anthropic_key') > 0
+                                             OR INSTR(event_json, 'github_token') > 0
+                                             OR INSTR(event_json, 'github_pat') > 0
+                                             OR INSTR(event_json, 'aws_key') > 0
+                                             OR INSTR(event_json, 'private_key') > 0
+                                             OR INSTR(event_json, 'bearer_jwt') > 0
+                                             OR event_json LIKE '%_key%'
+                                             OR event_json LIKE '%github_token%'
+                                             OR event_json LIKE '%github_pat%'
+                                             OR event_json LIKE '%bearer_jwt%'
+                                         )
+                                         AND ({_SECRET_PII_TAGS_SQL})
+                                    THEN 1 ELSE 0 END) AS secret_leaks
+                        FROM raw_events
+                        WHERE deleted = 0
+                        GROUP BY source"""
+                ).fetchall():
+                    src = str(row["source"] or "")
+                    t = int(row["total"] or 0)
+                    e = int(row["empty_cnt"] or 0)
+                    total_raw += t
+                    total_empty_raw += e
+                    secret_tier_leaks += int(row["secret_leaks"] or 0)
+                    raw_stats[src] = {
+                        "raw_total": t,
+                        "shareable_total": int(row["shareable"] or 0),
+                        "local_only_total": int(row["local_only"] or 0),
+                        "empty_cnt": e,
+                        "last_event_at_ms": int(row["last_ts"] or 0),
+                    }
 
             for row in conn.execute(
                 """SELECT primary_source,
@@ -10795,17 +10931,17 @@ class HubStore:
             decayed_filter = "AND COALESCE(m.decayed, 0) = 0" if "decayed" in m_cols else ""
             for row in conn.execute(
                 f"""SELECT src_map.source,
-                           COUNT(DISTINCT m.id) AS mem_cnt,
-                           COALESCE(SUM({usage_expr}), 0) AS recalled_sum
+                           COUNT(*) AS mem_cnt,
+                           COALESCE(SUM(src_map.usage_cnt), 0) AS recalled_sum
                     FROM (
-                        SELECT DISTINCT me.memory_id, r.source
-                        FROM memory_evidence me
-                        JOIN raw_events r ON r.id = me.raw_id
-                        WHERE r.deleted = 0
+                        SELECT DISTINCT m.id AS memory_id, r.source, {usage_expr} AS usage_cnt
+                        FROM memories m
+                        CROSS JOIN memory_evidence me ON me.memory_id = m.id
+                        CROSS JOIN raw_events r ON r.id = me.raw_id
+                        WHERE m.deleted = 0 AND COALESCE(m.needs_review, 0) = 0 {decayed_filter}
+                          AND r.deleted = 0
                     ) src_map
-                    JOIN memories m ON m.id = src_map.memory_id
-                    WHERE m.deleted = 0 AND COALESCE(m.needs_review, 0) = 0 {decayed_filter}
-                    GROUP BY src_map.source"""
+                    GROUP BY +src_map.source"""
             ).fetchall():
                 src = str(row["source"] or "")
                 mem_stats[src] = {
@@ -10815,11 +10951,11 @@ class HubStore:
 
             for row in conn.execute(
                 """SELECT r.source, COUNT(DISTINCT d.id) AS dec_cnt
-                   FROM decision_evidence de
-                   JOIN raw_events r ON r.id = de.raw_id
-                   JOIN decisions d ON d.id = de.decision_id
-                   WHERE r.deleted = 0 AND d.status = 'active'
-                   GROUP BY r.source"""
+                   FROM decisions d
+                   CROSS JOIN decision_evidence de ON de.decision_id = d.id
+                   CROSS JOIN raw_events r ON r.id = de.raw_id
+                   WHERE d.status = 'active' AND r.deleted = 0
+                   GROUP BY +r.source"""
             ).fetchall():
                 dec_stats[str(row["source"] or "")] = int(row["dec_cnt"] or 0)
 
@@ -10878,23 +11014,6 @@ class HubStore:
                              JOIN raw_events r ON r.id = de.raw_id
                              WHERE de.decision_id = d.id AND r.deleted = 0 AND r.privacy_tier != 'local_only'
                          )"""
-                ).fetchone()[0]
-                or 0
-            )
-            secret_tags_sql = (
-                "json_extract(event_json, '$.privacy.pii_tags') LIKE '%openai_key%' "
-                "OR json_extract(event_json, '$.privacy.pii_tags') LIKE '%anthropic_key%' "
-                "OR json_extract(event_json, '$.privacy.pii_tags') LIKE '%github_token%' "
-                "OR json_extract(event_json, '$.privacy.pii_tags') LIKE '%github_pat%' "
-                "OR json_extract(event_json, '$.privacy.pii_tags') LIKE '%aws_key%' "
-                "OR json_extract(event_json, '$.privacy.pii_tags') LIKE '%private_key%' "
-                "OR json_extract(event_json, '$.privacy.pii_tags') LIKE '%bearer_jwt%'"
-            )
-            secret_tier_leaks = int(
-                conn.execute(
-                    f"""SELECT COUNT(*) FROM raw_events
-                        WHERE deleted = 0 AND privacy_tier != 'local_only'
-                          AND ({secret_tags_sql})"""
                 ).fetchone()[0]
                 or 0
             )

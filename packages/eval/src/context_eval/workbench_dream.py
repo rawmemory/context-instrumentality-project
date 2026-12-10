@@ -892,7 +892,9 @@ def build_dream_router(store: HubStore) -> APIRouter:
         patch = body.model_dump(exclude_none=True)
         cfg = save_dream_config(store.data_dir, patch)
         synced = _try_sync_launchagent(store.data_dir, cfg)
-        runners = detect_dream_runners(store.data_dir, config=cfg)
+        latest_ok = store.get_latest_dream_run(status="succeeded")
+        sticky = str(latest_ok.get("runner_kind") or "") if latest_ok else None
+        runners = detect_dream_runners(store.data_dir, config=cfg, preferred_sticky_runner=sticky)
         return {
             "ok": True,
             "config": cfg,
@@ -904,7 +906,9 @@ def build_dream_router(store: HubStore) -> APIRouter:
     @router.get("/api/v1/dream/runners")
     def get_dream_runners() -> dict[str, Any]:
         cfg = load_dream_config(store.data_dir)
-        return detect_dream_runners(store.data_dir, config=cfg)
+        latest_ok = store.get_latest_dream_run(status="succeeded")
+        sticky = str(latest_ok.get("runner_kind") or "") if latest_ok else None
+        return detect_dream_runners(store.data_dir, config=cfg, preferred_sticky_runner=sticky)
 
     @router.get("/api/v1/dream/runs")
     def get_dream_runs(limit: int = Query(default=15, ge=1, le=50)) -> dict[str, Any]:
