@@ -315,9 +315,10 @@ async function run() {
     wrappedMixed.some((ln) => ln.includes('architecture')) &&
     !wrappedMixed.some((ln) => ln.endsWith('Mem') || ln.endsWith('19/2'));
 
-  // 6. Clicking '关于我' in 3-pillar header jumps back to Memory Atlas cleanly
-  tab.querySelector('[data-pillar-jump="about"]')?.click();
-  const backToMemoryAbout = w.eval('STATE').tab === 'memory' && w.eval('STATE').maLens === 'about';
+  // 6. Knowledge omits redundant 3-pillar bar and sidebar returns cleanly to Memory Atlas
+  const hasRedundantPillarJump = Boolean(tab.querySelector('[data-pillar-jump="about"]'));
+  doc.querySelector('#sidebarNav [data-sb-tab="memory"]')?.click() || w.switchTab('memory');
+  const backToMemoryAbout = !hasRedundantPillarJump && w.eval('STATE').tab === 'memory';
 
   console.log(JSON.stringify({
     errs: w.__errs,

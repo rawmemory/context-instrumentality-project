@@ -1155,7 +1155,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert "今日已整理" in out["hudTextTodayUpdated"]
     assert "0 天未整理" not in out["hudTextTodayUpdated"]
     assert out["rafCallsAfterSettledMount"] == 0
-    assert out["pillarBadgeText"] == "3"
+    assert out["pillarBadgeText"] == ""
     assert out["inboxBtnText"] == "待整理 3"
     assert out["listHasTitleHud"] is True
     assert out["listHasSearchInput"] is True

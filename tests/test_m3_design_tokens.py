@@ -410,7 +410,7 @@ def test_rec186_cross_tab_margin_and_responsive_spacing_rules() -> None:
     mq_1280 = re.search(r"@media\s*\(max-width:\s*1280px\)\s*\{([\s\S]*?)\n  \}", css)
     assert mq_1280 is not None, "Missing @media (max-width: 1280px) responsive Memory Atlas block"
     mq_body = mq_1280.group(1)
-    assert "minmax(430px, 1.22fr) minmax(390px, 1fr)" in mq_body
+    assert "minmax(0, 1.2fr) minmax(290px, 0.85fr)" in mq_body
     assert "padding: 10px 20px" in mq_body
     assert "padding: 18px 20px 36px" in mq_body
     assert "font-size: 16.5px" in mq_body and "overflow-wrap: anywhere" in mq_body
@@ -433,12 +433,11 @@ def test_rec186_cross_tab_margin_and_responsive_spacing_rules() -> None:
     agent_grid = _extract_rule_block(css, ".agent-grid")
     assert "gap: 12px" in agent_grid
 
-    # 5. AI Chat single-line horizontally scrollable provider chip strip
+    # 5. Filter chip strips wrap cleanly without right-edge clipping
     mid_chips = _extract_rule_block(css, ".mid-head > div:has(> .md-chip)")
-    assert "flex-wrap: nowrap !important" in mid_chips
-    assert "overflow-x: auto" in mid_chips
-    assert "scrollbar-width: none" in mid_chips
-    assert ".mid-head > div:has(> .md-chip) > .md-chip { flex: none; }" in css
+    assert "flex-wrap: wrap !important" in mid_chips
+    assert "overflow-x: visible" in mid_chips
+    assert "flex: none" in _extract_rule_block(css, ".mid-head > div:has(> .md-chip) > .md-chip")
 
     # 6. Sidebar expanded bottom fade mask & 18px bottom padding
     sb_scroll = _extract_rule_block(css, ".sb-scroll")
@@ -504,7 +503,7 @@ def test_four_level_elevation_scrims_and_visual_craft_guards() -> None:
     assert "margin: 14px 0 14px" in _extract_rule_block(css, ".dream-strip.hb-settings-card")
     assert "min-width: 176px" in _extract_rule_block(css, ".mg-edge-pop")
     assert ".mg-leg-dot.amber" in css and ".mg-leg-line.solid" in css
-    assert "accent-color: var(--md-sys-color-primary)" in css
+    assert "accent-color: var(--switch-on)" in css
     assert "var(--mono)" not in css
 
     # 7. HTML shell hygiene: pure .md-icon-btn in sidebar, no meta-comment, M3 debug seg & modal buttons

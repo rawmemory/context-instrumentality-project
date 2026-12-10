@@ -310,7 +310,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
 """
     out = _run_jsdom_script(tmp_path, "atlas_m3", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
-    assert out["lensTabs"] == ["关于我", "知识", "活跃项目", "历史"]
+    assert out["lensTabs"] == ["关于我", "活跃项目", "历史"]
     assert out["noStackedProfileBanner"] is True
     assert out["hasCalmRail"] is True and out["hasSelectedLeaf"] is True
     assert out["filledTree"] == ["+ 记一条"]

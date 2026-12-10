@@ -1786,6 +1786,10 @@
   .agent-stat-lbl { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
   .agent-grid {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px;
+    align-items: start;
+  }
+  #tab-plugins .agent-grid,
+  .agent-grid:has(> .market-card) {
     align-items: stretch;
   }
   .agent-card {

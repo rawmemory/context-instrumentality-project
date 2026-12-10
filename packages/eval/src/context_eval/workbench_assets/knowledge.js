@@ -91,12 +91,33 @@ function _knSourceDisplayLabel(rawLabel, rawSource) {
   const channels = (typeof STATE !== "undefined" && STATE.channels && Array.isArray(STATE.channels.channels))
     ? STATE.channels.channels
     : [];
+  const installedPlugins = (typeof STATE !== "undefined" && STATE.plugins && Array.isArray(STATE.plugins.installed))
+    ? STATE.plugins.installed
+    : [];
   for (let i = 0; i < candidates.length; i += 1) {
     const slug = candidates[i];
     const low = slug.toLowerCase();
-    const matched = channels.find((c) => c && String(c.source || "").toLowerCase() === low);
+    const matched = channels.find((c) => {
+      if (!c) return false;
+      const cSrc = String(c.source || "").toLowerCase();
+      return cSrc === low || cSrc.split(".").pop() === low;
+    });
     if (matched && typeof channelSidebarName === "function") {
       const mapped = channelSidebarName(matched);
+      if (mapped) return mapped;
+    }
+    const matchedPlug = installedPlugins.find((p) => {
+      if (!p) return false;
+      const ns = String(p.source_namespace || "").toLowerCase();
+      return ns === low || ns.split(".").pop() === low;
+    });
+    if (matchedPlug && typeof channelSidebarName === "function") {
+      const mapped = channelSidebarName({
+        source: matchedPlug.source_namespace || low,
+        name: matchedPlug.name || "",
+        product_name: matchedPlug.name || "",
+        is_plugin: true,
+      });
       if (mapped) return mapped;
     }
     if (typeof channelSidebarName === "function") {
@@ -105,7 +126,6 @@ function _knSourceDisplayLabel(rawLabel, rawSource) {
     }
   }
   const fallbackMap = {
-    wechat: "微信",
     comma: "Comma",
     ai_chat: "AI 对话",
     voice: "语音记录",

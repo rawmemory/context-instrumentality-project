@@ -685,7 +685,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["leakedRawPrivacy"] is False, "Raw privacy enum must not leak on Today feed cards"
     assert out["decCardsCount"] == 1
     assert out["menuOpen"] is True
-    assert out["menuItems"] == ["改一句", "切换为仅本机", "在记忆全景查看", "忘掉"]
+    assert out["menuItems"] == ["切换为仅本机", "在记忆全景查看", "忘掉"]
     assert out["privacyPostCalled"] is True
     assert out["filledWhileEditing"] == ["保存"]
     assert out["annotateNote"] == "已确认，长期生效"

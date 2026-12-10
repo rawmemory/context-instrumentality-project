@@ -722,9 +722,9 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["afterFilled"] == ["同步"]
     assert out["afterDanger"] == ["删除"]
     assert [c["status"] for c in out["rowChips"]] == ["machine_asr", "human_verified"]
-    assert "amber" in out["rowChips"][0]["cls"] and out["rowChips"][0]["text"] == "机器转写 · ASR"
+    assert "amber" in out["rowChips"][0]["cls"] and out["rowChips"][0]["text"] == "机器转写"
     assert "ok" in out["rowChips"][1]["cls"] and out["rowChips"][1]["text"] == "✓ 已人工校对"
-    assert out["detailChipBefore"] == "机器转写 · ASR"
+    assert out["detailChipBefore"] == "机器转写"
     assert out["detailChipAfter"] == "✓ 已人工校对"
     assert out["verifyPosts"] == [{"verified": True, "verified_text": "蓝鲸把周三的会议改到九点"}]
     assert out["hasAsrBackupDetails"] is True
