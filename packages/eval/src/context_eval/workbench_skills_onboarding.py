@@ -182,7 +182,9 @@ def build_skills_and_onboarding_router(
         items = list_all_skills(root)
         synced_map, connected_clients = _compute_synced_clients_map(root, store=store)
         cfg = load_dream_config(root)
-        detect = detect_dream_runners(root, config=cfg)
+        latest_ok = store.get_latest_dream_run(status="succeeded")
+        sticky = str(latest_ok.get("runner_kind") or "") if latest_ok else None
+        detect = detect_dream_runners(root, config=cfg, preferred_sticky_runner=sticky)
         active_runner = str(detect.get("active_runner") or detect.get("recommended_runner") or "")
         active_light = ""
         if active_runner and active_runner != "manual":
