@@ -3629,7 +3629,7 @@ def build_channels_and_vault_router(
 
     @router.post("/api/v2/events/batch", status_code=201)
     def v2_ingest_batch(body: BatchIngestV2In) -> dict[str, Any]:
-        counts = {"created": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
+        counts = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
         touched_episodes: set[str] = set()
         event_ids: list[str] = []
         for raw_item in body.events:
@@ -3641,14 +3641,15 @@ def build_channels_and_vault_router(
                     counts["deleted_skipped"] += 1
                     continue
                 raise HTTPException(status_code=exc.status, detail=str(exc)) from None
-            counts[res["status"]] += 1
+            st_key = str(res.get("status") or "existing")
+            counts[st_key] = counts.get(st_key, 0) + 1
             counts["links_created"] += res.get("links_created", 0)
             if res.get("episode_id"):
                 touched_episodes.add(res["episode_id"])
             ev_obj = res.get("event")
             if isinstance(ev_obj, dict) and ev_obj.get("id"):
                 event_ids.append(str(ev_obj["id"]))
-        if counts["created"] > 0:
+        if counts["created"] > 0 or counts["updated"] > 0:
             _invalidate_event_caches()
         payload: dict[str, Any] = {
             **counts,

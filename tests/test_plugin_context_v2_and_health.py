@@ -1252,3 +1252,42 @@ def test_upgrade_from_legacy_db_without_content_hash_or_valid_until(tmp_path: Pa
     finally:
         store.close()
 
+
+def test_workbench_v2_events_batch_counts_updated_events(tmp_path: Path) -> None:
+    """POST /api/v2/events/batch must return created/existing/updated counts without KeyError on content_hash change."""
+    app = create_workbench_app(tmp_path)
+    client = TestClient(app)
+    ts = now_ms() - 60_000
+    ev1 = _make_event(
+        source="notes.obsidian",
+        connector="obsidian-test",
+        source_id="note-batch-1",
+        title="Architecture Draft",
+        text="Initial version of the architecture note.",
+        t_start=ts,
+    ).model_dump(mode="json")
+    r1 = client.post("/api/v2/events/batch", json={"events": [ev1]})
+    assert r1.status_code == 201, r1.text
+    assert r1.json()["created"] == 1
+    assert r1.json()["updated"] == 0
+
+    r2 = client.post("/api/v2/events/batch", json={"events": [ev1]})
+    assert r2.status_code == 201, r2.text
+    assert r2.json()["existing"] == 1
+    assert r2.json()["updated"] == 0
+
+    ev2 = _make_event(
+        source="notes.obsidian",
+        connector="obsidian-test",
+        source_id="note-batch-1",
+        title="Architecture Draft",
+        text="Updated version with new architectural conclusion.",
+        t_start=ts,
+    ).model_dump(mode="json")
+    r3 = client.post("/api/v2/events/batch", json={"events": [ev2]})
+    assert r3.status_code == 201, r3.text
+    assert r3.json()["updated"] == 1
+    assert r3.json()["created"] == 0
+    assert r3.json()["existing"] == 0
+
+
