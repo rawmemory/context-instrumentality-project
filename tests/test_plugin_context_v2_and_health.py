@@ -1198,3 +1198,57 @@ setTimeout(async () => {
     inline_re = re.compile(r"\bon(?:click|change|input|keydown|dblclick)\s*=", re.IGNORECASE)
     for fn in ("agents_plugins.js", "today.js", "memory_atlas.js", "vault.js"):
         assert not inline_re.search((assets / fn).read_text(encoding="utf-8"))
+
+
+def test_upgrade_from_legacy_db_without_content_hash_or_valid_until(tmp_path: Path) -> None:
+    """Upgrading an existing hub.sqlite3 that lacks content_hash/valid_until must migrate cleanly without OperationalError."""
+    import sqlite3
+
+    db_path = tmp_path / "hub.sqlite3"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE raw_events (
+            id TEXT PRIMARY KEY,
+            schema_version TEXT NOT NULL,
+            source TEXT NOT NULL,
+            connector TEXT NOT NULL,
+            source_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            t_start INTEGER NOT NULL,
+            t_end INTEGER,
+            actor TEXT,
+            project TEXT,
+            kind TEXT NOT NULL,
+            privacy_tier TEXT NOT NULL,
+            episode_id TEXT,
+            title TEXT NOT NULL,
+            body_text TEXT NOT NULL,
+            body_blob_sha256 TEXT,
+            body_char_len INTEGER NOT NULL DEFAULT 0,
+            locator TEXT,
+            event_json TEXT,
+            deleted INTEGER NOT NULL DEFAULT 0,
+            revision INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(source, connector, source_id)
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = HubStore(tmp_path)
+    try:
+        with store._tx(False) as rconn:
+            cols = {row[1] for row in rconn.execute("PRAGMA table_info(raw_events)").fetchall()}
+            assert "content_hash" in cols
+            assert "valid_until" in cols
+            idx = rconn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_raw_valid_until'"
+            ).fetchone()
+            assert idx is not None
+    finally:
+        store.close()
+

@@ -109,7 +109,6 @@ CREATE INDEX IF NOT EXISTS idx_raw_episode_time ON raw_events(episode_id, t_star
 CREATE INDEX IF NOT EXISTS idx_raw_privacy_time ON raw_events(privacy_tier, deleted, t_start DESC);
 CREATE INDEX IF NOT EXISTS idx_raw_device_interval ON raw_events(device_id, source, t_start, t_end);
 CREATE INDEX IF NOT EXISTS idx_raw_source_session ON raw_events(source, json_extract(event_json, '$.context.session_id'), t_end DESC);
-CREATE INDEX IF NOT EXISTS idx_raw_valid_until ON raw_events(valid_until) WHERE deleted = 0 AND valid_until IS NOT NULL;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS raw_fts USING fts5(
     raw_id UNINDEXED,
