@@ -1328,15 +1328,15 @@
   }
   .sb-engine-status {
     min-width: 0; flex: 1 1 auto;
-    font-size: 11.5px; color: var(--muted);
+    font-size: 11px; color: var(--muted);
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .sb-engine-btn {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 3px 7px;
-    margin-left: -4px;
+    gap: 5px;
+    padding: 3px 5px;
+    margin-left: -2px;
     border-radius: var(--md-sys-shape-corner-full);
     text-align: left;
     transition: background-color .12s, color .12s;
@@ -1346,8 +1346,8 @@
     color: var(--fg);
   }
   .sb-engine-dot {
-    width: 6.5px;
-    height: 6.5px;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
     flex: none;
     background: var(--md-sys-color-ok);
@@ -1428,12 +1428,12 @@
   }
   .sb-scope-sel:hover { border-color: var(--md-sys-color-outline); color: var(--fg); }
   .sb-foot-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 6px;
-    padding: 2px 4px; font-size: 11.5px; color: var(--muted);
+    display: flex; align-items: center; justify-content: space-between; gap: 2px;
+    padding: 2px 0; font-size: 11px; color: var(--muted);
   }
   .sb-debug-btn {
-    display: inline-flex; align-items: center; gap: 4px;
-    padding: 3px 8px; border-radius: var(--md-sys-shape-corner-full); font-size: 11.5px; color: var(--muted);
+    display: inline-flex; align-items: center; gap: 3px;
+    padding: 3px 5px; border-radius: var(--md-sys-shape-corner-full); font-size: 11px; color: var(--muted);
     white-space: nowrap; flex-shrink: 0;
     transition: background-color .12s, color .12s;
   }
