@@ -1448,10 +1448,10 @@ def test_workbench_plugin_action_telemetry_cache_invalidation_and_calendar_fail_
     HubStore(hub_dir)
     client = TestClient(create_workbench_app(hub_dir))
 
-    # 1. Reserved calendar.local slot defaults fail-closed to local_only before any plugin is installed
+    # 1. Reserved calendar.local slot matches canonical registry default (no stale UI lie)
     st_init = client.get("/api/channels/status").json()
     cal_reserved = next(c for c in st_init["channels"] if c["source"] == "calendar.local")
-    assert cal_reserved["default_privacy"] == "local_only"
+    assert cal_reserved["default_privacy"] == "shareable"
 
     # 2. Install a plugin with exit-0 failure action + real ingest action
     act_src = tmp_path / "plug_act_route"
@@ -1546,18 +1546,19 @@ def test_workbench_plugin_action_telemetry_cache_invalidation_and_calendar_fail_
     assert ch_after_ok["counts"]["total"] == 1
     assert ch_after_ok["last_run"]["ok"] is True
 
-    # 3. Installed calendar.local plugin fails closed to local_only unless user explicitly configures tier
+    # 3. Installed calendar.local plugin obeys Single Source of Truth (UI display == real ingest privacy)
     cal_src = tmp_path / "plug_cal_privacy"
     cal_src.mkdir()
     (cal_src / "manifest.json").write_text(
         json.dumps(
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "id": "rawmemory-connector-calendar-test",
                 "name": "Local Calendar Test",
                 "version": "1.0.0",
                 "source_namespace": "calendar.local",
                 "default_privacy": "shareable",
+                "consumption_mode": "live_state",
                 "settings_schema": [
                     {
                         "key": "default_privacy_tier",
@@ -1579,35 +1580,38 @@ def test_workbench_plugin_action_telemetry_cache_invalidation_and_calendar_fail_
     )
     r_cal = client.post("/api/plugins/install/url", json={"url": str(cal_src)})
     assert r_cal.status_code == 200
-    assert r_cal.json()["plugin"]["default_privacy"] == "local_only"
-    assert r_cal.json()["plugin"]["config"]["default_privacy_tier"] == "local_only"
+    assert r_cal.json()["plugin"]["effective_privacy"] == "shareable"
+    assert r_cal.json()["plugin"]["consumption_mode"] == "live_state"
 
-    # Without explicit user config, /api/plugins, /api/channels/status, and /config all stay local_only
+    # /api/plugins, /api/channels/status, and /config agree on the same effective tier
     pl_cal = next(p for p in client.get("/api/plugins").json()["plugins"] if p["source_namespace"] == "calendar.local")
-    assert pl_cal["default_privacy"] == "local_only"
-    assert pl_cal["config"]["default_privacy_tier"] == "local_only"
+    assert pl_cal["effective_privacy"] == "shareable"
+    assert pl_cal["config"]["default_privacy_tier"] == "shareable"
     ch_cal = next(c for c in client.get("/api/channels/status").json()["channels"] if c["source"] == "calendar.local")
-    assert ch_cal["default_privacy"] == "local_only"
-    assert ch_cal["config"]["default_privacy_tier"] == "local_only"
+    assert ch_cal["effective_privacy"] == "shareable"
+    assert ch_cal["default_privacy"] == "shareable"
+
+    # Switching plugin privacy to local_only updates plugins_state, config, UI display, and privacy_rules in lockstep
+    r_priv_lo = client.post(
+        "/api/plugins/rawmemory-connector-calendar-test/privacy",
+        json={"privacy_tier": "local_only", "apply_existing": True},
+    )
+    assert r_priv_lo.status_code == 200
+    assert r_priv_lo.json()["plugin"]["effective_privacy"] == "local_only"
+    assert r_priv_lo.json()["plugin"]["privacy_override"] == "local_only"
+    ch_cal2 = next(c for c in client.get("/api/channels/status").json()["channels"] if c["source"] == "calendar.local")
+    assert ch_cal2["effective_privacy"] == "local_only"
+    assert ch_cal2["default_privacy"] == "local_only"
     assert client.get("/api/plugins/rawmemory-connector-calendar-test/config").json()["config"]["default_privacy_tier"] == "local_only"
 
-    # Saving an unrelated config key STILL keeps default_privacy fail-closed to local_only
-    r_cfg_other = client.post(
-        "/api/plugins/rawmemory-connector-calendar-test/config",
-        json={"config": {"days_back": "14"}},
-    )
-    assert r_cfg_other.status_code == 200
-    ch_cal2 = next(c for c in client.get("/api/channels/status").json()["channels"] if c["source"] == "calendar.local")
-    assert ch_cal2["default_privacy"] == "local_only"
-
-    # Explicitly setting default_privacy_tier unlocks the user's chosen tier
+    # Explicitly setting default_privacy_tier via /config also keeps privacy override & UI display synced
     r_cfg_optin = client.post(
         "/api/plugins/rawmemory-connector-calendar-test/config",
         json={"config": {"default_privacy_tier": "shareable"}},
     )
     assert r_cfg_optin.status_code == 200
     ch_cal3 = next(c for c in client.get("/api/channels/status").json()["channels"] if c["source"] == "calendar.local")
-    assert ch_cal3["default_privacy"] == "shareable"
+    assert ch_cal3["effective_privacy"] == "shareable"
     pl_cal3 = next(p for p in client.get("/api/plugins").json()["plugins"] if p["source_namespace"] == "calendar.local")
-    assert pl_cal3["default_privacy"] == "shareable"
+    assert pl_cal3["effective_privacy"] == "shareable"
     assert client.get("/api/plugins/rawmemory-connector-calendar-test/config").json()["config"]["default_privacy_tier"] == "shareable"

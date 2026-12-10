@@ -8,6 +8,8 @@ const CHANNEL_LABELS = {
   vault: "加密资料库",
   "notes.obsidian": "Obsidian 笔记",
   "calendar.local": "日历日程",
+  "dev.github": "GitHub",
+  "dev.git": "Git",
   "email.local": "邮件",
   location: "位置轨迹",
 };

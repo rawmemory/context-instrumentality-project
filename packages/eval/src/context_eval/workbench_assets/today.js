@@ -1413,8 +1413,12 @@ const _HOME_SOURCE_LABELS = {
   knowledge: "本地知识库",
   knowledge_vault: "本地知识库",
   notes: "本地笔记",
-  "notes.obsidian": "本地笔记",
+  "notes.obsidian": "Obsidian",
   "notes.manual": "手动记录",
+  "dev.github": "GitHub",
+  "dev.git": "Git",
+  "email.local": "邮件",
+  "tasks.local": "待办事项",
   manual: "手动记录",
 };
 
@@ -2264,6 +2268,39 @@ function renderTodayFeedSlot() {
   host.innerHTML = renderTodayFeedHtml();
 }
 
+const CONTEXT_HEALTH_STATE = {
+  loaded: false,
+  loading: false,
+  data: null,
+};
+
+async function loadContextHealth(force) {
+  if (CONTEXT_HEALTH_STATE.loading) return CONTEXT_HEALTH_STATE.data;
+  if (CONTEXT_HEALTH_STATE.loaded && !force) return CONTEXT_HEALTH_STATE.data;
+  CONTEXT_HEALTH_STATE.loading = true;
+  try {
+    const res = await fetch("/api/v2/context/health");
+    if (!res || !res.ok) return CONTEXT_HEALTH_STATE.data;
+    const data = await res.json().catch(() => null);
+    if (data && (data.dimensions || data.by_source || Array.isArray(data.alerts))) {
+      CONTEXT_HEALTH_STATE.data = data;
+      CONTEXT_HEALTH_STATE.loaded = true;
+      if (typeof STATE !== "undefined" && STATE) {
+        STATE.contextHealth = data;
+      }
+      renderTodayRailSlot();
+      if (typeof STATE !== "undefined" && STATE && STATE.tab === "plugins" && typeof renderPlugins === "function") {
+        renderPlugins();
+      }
+    }
+  } catch (_) {
+    // Non-blocking: degrades quietly when health endpoint is unavailable.
+  } finally {
+    CONTEXT_HEALTH_STATE.loading = false;
+  }
+  return CONTEXT_HEALTH_STATE.data;
+}
+
 function _buildRailActionItems(topoModel) {
   const items = [];
 
@@ -2341,6 +2378,25 @@ function _buildRailActionItems(topoModel) {
     });
   }
 
+  // 3b. Actionable Context Health alerts (only surfaced when a real issue/backlog exists)
+  const healthAlerts = (CONTEXT_HEALTH_STATE.data && Array.isArray(CONTEXT_HEALTH_STATE.data.alerts))
+    ? CONTEXT_HEALTH_STATE.data.alerts
+    : [];
+  const visibleHealthAlerts = healthAlerts
+    .filter((al) => al && !(al.dimension === "ingestion" && failingCount > 0))
+    .slice(0, 2);
+  for (const al of visibleHealthAlerts) {
+    const isDream = al.action === "open_dream";
+    items.push({
+      dotCls: al.severity === "error" ? "error" : "amber",
+      title: String(al.title || "数据源待处理"),
+      sub: String(al.detail || "点击查看详情"),
+      tab: isDream ? "today" : "plugins",
+      homeAction: isDream ? "open-dream-settings" : "open-tab",
+      key: `health-${String(al.id || "alert")}`,
+    });
+  }
+
   const healthyCount = Math.max(Number((topoModel && topoModel.activeSourceCount) || 0), activeChCount);
   items.push({
     dotCls: healthyCount > 0 ? "ok" : "muted",
@@ -2408,7 +2464,7 @@ function renderTodayRailHtml() {
 
   const actionRows = _buildRailActionItems(topo);
   const actionRowsHtml = actionRows.map((a) => `
-    <button type="button" class="hb-action-row" data-home-action="open-tab" data-tab="${esc(a.tab)}" data-rail-item="${esc(a.key)}">
+    <button type="button" class="hb-action-row" data-home-action="${esc(a.homeAction || "open-tab")}" data-tab="${esc(a.tab)}" data-rail-item="${esc(a.key)}">
       <span class="hb-action-row-l">
         <span class="hb-dot ${esc(a.dotCls)}"></span>
         <span class="hb-action-row-copy">
@@ -2933,12 +2989,19 @@ function _resolveConnectTopologyModel() {
 
   let sourceItems = [];
   if (ovSources && Array.isArray(ovSources.items) && ovSources.items.length) {
-    sourceItems = ovSources.items.map((it) => ({
-      id: String(it.id || ""),
-      label: String(it.label || it.id || ""),
-      active: Boolean(it.active),
-      count: Number(it.count || 0),
-    })).filter((it) => it.id && it.label);
+    sourceItems = ovSources.items.map((it) => {
+      const id = String(it.id || "");
+      const rawLbl = String(it.label || "").trim();
+      const rawFallback = id.replace(/_/g, " ").replace(/\./g, " · ");
+      const needsHumanize = !rawLbl || rawLbl === id || rawLbl === rawFallback;
+      const lbl = needsHumanize && id ? _homeSourceLabel(id, id === "notes.manual") : (rawLbl || id);
+      return {
+        id,
+        label: String(lbl || id),
+        active: Boolean(it.active),
+        count: Number(it.count || 0),
+      };
+    }).filter((it) => it.id && it.label);
   } else {
     const chList = ((typeof STATE !== "undefined" && STATE.channels && Array.isArray(STATE.channels.channels))
       ? STATE.channels.channels
@@ -2947,10 +3010,12 @@ function _resolveConnectTopologyModel() {
       .filter((c) => c && c.category !== "reserved" && c.category !== "planned" && c.source !== "vault")
       .forEach((c) => {
         const cnt = Number((c.counts && c.counts.total) || 0);
-        const lbl = typeof channelDisplayName === "function" ? channelDisplayName(c) : (c.label || c.source);
+        const srcId = String(c.source || "");
+        const disp = typeof channelDisplayName === "function" ? channelDisplayName(c) : (c.label || srcId);
+        const lbl = (!disp || disp === srcId) && srcId ? _homeSourceLabel(srcId, false) : disp;
         sourceItems.push({
-          id: String(c.source || ""),
-          label: String(lbl || c.source || ""),
+          id: srcId,
+          label: String(lbl || srcId),
           active: cnt > 0,
           count: cnt,
         });
@@ -3063,6 +3128,9 @@ function renderToday() {
   if (!CONNECT_HUB_STATE.loaded) {
     loadConnectOverview(false);
   }
+  if (!CONTEXT_HEALTH_STATE.loaded) {
+    loadContextHealth(false);
+  }
   if (typeof loadKnowledgeStatusBadge === "function" && (!KN_STATE || !KN_STATE.status)) {
     loadKnowledgeStatusBadge();
   }
@@ -3139,6 +3207,15 @@ function _bindTodayActions(host) {
       } else if (hAct === "open-tab") {
         const targetTab = homeBtn.dataset.tab || "plugins";
         switchTab(targetTab);
+      } else if (hAct === "open-dream-settings") {
+        DREAM_CTRL_STATE.showSettings = true;
+        if (!DREAM_CTRL_STATE.loaded) loadDreamControlStatus(false);
+        loadDreamLifecycle(false);
+        renderDreamStatusSlot();
+        const slot = document.getElementById("dream-status-host");
+        if (slot && typeof slot.scrollIntoView === "function") {
+          slot.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
       } else if (hAct === "toggle-card-provenance") {
         toggleHomeCardProvenance(
           homeBtn.dataset.rowKey || "",

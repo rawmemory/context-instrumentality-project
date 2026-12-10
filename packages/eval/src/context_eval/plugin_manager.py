@@ -152,7 +152,7 @@ class PluginActionSpec(BaseModel):
 
 
 class ConnectorManifest(BaseModel):
-    schema_version: Literal[1] = 1
+    schema_version: Literal[1, 2] = 1
     id: str = Field(..., min_length=2, max_length=64)
     name: str = Field(..., min_length=1, max_length=120)
     version: str = Field(default="0.1.0", min_length=1, max_length=40)
@@ -165,6 +165,10 @@ class ConnectorManifest(BaseModel):
     source_namespace: str = Field(..., min_length=2, max_length=100)
     icon: Literal["chat", "rss", "globe", "mail", "calendar", "doc", "tasks", "code", "plug"] = "plug"
     default_privacy: Literal["local_only", "redacted", "shareable"] = "local_only"
+    consumption_mode: Literal["narrative", "live_state", "hybrid"] = "narrative"
+    default_ttl_hours: int | None = Field(default=None, ge=1, le=2160)
+    max_body_chars: int = Field(default=32768, ge=512, le=262144)
+    rate_cap_per_sync: int = Field(default=500, ge=10, le=10000)
     ui_views: list[
         Literal["im_threads", "social_feed", "article_reader", "other_feeds", "raw_stream"]
     ] = Field(default_factory=lambda: ["raw_stream"])
@@ -234,6 +238,7 @@ def build_sanitized_plugin_env(
     plugin_dir: Path,
     config_path: Path,
     state_dir: Path | None = None,
+    plugin_privacy: str | None = None,
     passthrough_keys: list[str] | None = None,
     extra: dict[str, str] | None = None,
     source_env: dict[str, str] | None = None,
@@ -263,6 +268,8 @@ def build_sanitized_plugin_env(
     )
     if state_dir is not None:
         env["RAW_MEMORY_PLUGIN_STATE_DIR"] = str(state_dir)
+    if plugin_privacy in {"local_only", "redacted", "shareable"}:
+        env["RAW_MEMORY_PLUGIN_PRIVACY"] = plugin_privacy
     if extra:
         for k, v in extra.items():
             if not is_blocked_plugin_env_key(k):
@@ -478,6 +485,7 @@ class PluginManager:
             "meta": {},
             "registries": [],
             "last_runs": {},
+            "privacy_overrides": {},
             "_corrupt": False,
         }
         with self._state_lock:
@@ -491,8 +499,54 @@ class PluginManager:
                 "meta": dict(obj.get("meta") or {}),
                 "registries": list(obj.get("registries") or []),
                 "last_runs": dict(obj.get("last_runs") or {}),
+                "privacy_overrides": dict(obj.get("privacy_overrides") or {}),
                 "_corrupt": False,
             }
+
+    def get_plugin_privacy_override(
+        self,
+        plugin_id: str,
+        *,
+        state: dict[str, Any] | None = None,
+    ) -> Literal["local_only", "redacted", "shareable"] | None:
+        st = state if state is not None else self._load_state()
+        if st.get("_corrupt"):
+            return None
+        val = str((st.get("privacy_overrides") or {}).get(plugin_id) or "").strip().lower()
+        if val in ("local_only", "redacted", "shareable"):
+            return val  # type: ignore[return-value]
+        return None
+
+    def set_plugin_privacy_override(
+        self,
+        plugin_id: str,
+        tier: Literal["local_only", "redacted", "shareable"] | None,
+    ) -> dict[str, Any]:
+        pdir = self._plugin_dir(plugin_id)
+        self._load_manifest(pdir)
+        if tier is not None and tier not in ("local_only", "redacted", "shareable"):
+            raise ValueError(f"Invalid privacy tier: {tier!r}")
+        with self._state_lock:
+            state = self._load_state()
+            overrides = dict(state.get("privacy_overrides") or {})
+            if tier is None:
+                overrides.pop(plugin_id, None)
+            else:
+                overrides[plugin_id] = tier
+            state["privacy_overrides"] = overrides
+            self._save_state(state)
+        return self.get_plugin(plugin_id)
+
+    def get_effective_privacy(
+        self,
+        manifest: ConnectorManifest,
+        *,
+        state: dict[str, Any] | None = None,
+    ) -> Literal["local_only", "redacted", "shareable"]:
+        override = self.get_plugin_privacy_override(manifest.id, state=state)
+        if override is not None:
+            return override
+        return manifest.default_privacy
 
     def _is_enabled(self, plugin_id: str, state: dict[str, Any] | None = None) -> bool:
         st = state if state is not None else self._load_state()
@@ -721,6 +775,7 @@ class PluginManager:
             plugin_dir=pdir,
             config_path=cfg_path,
             state_dir=state_dir,
+            plugin_privacy=self.get_effective_privacy(manifest),
             passthrough_keys=manifest.env_passthrough,
         )
         with log_path.open("a", encoding="utf-8") as log_fh:
@@ -858,6 +913,7 @@ class PluginManager:
                 plugin_dir=pdir,
                 config_path=cfg_path,
                 state_dir=state_dir,
+                plugin_privacy=self.get_effective_privacy(manifest),
                 passthrough_keys=manifest.env_passthrough,
             )
 
@@ -1353,9 +1409,13 @@ class PluginManager:
         dstat = self.daemon_status(manifest.id, cleanup_stale=False)
         lpath = self._log_file(manifest.id)
         log_tail = self._read_log_tail(lpath, max_lines=25) if lpath.is_file() else ""
+        privacy_override = self.get_plugin_privacy_override(manifest.id, state=state)
+        effective_privacy = privacy_override or manifest.default_privacy
         return {
             **manifest.model_dump(),
             "enabled": enabled,
+            "privacy_override": privacy_override,
+            "effective_privacy": effective_privacy,
             "install_dir": str(pdir),
             "config_path": str(self.resolve_config_path(manifest)),
             "state_dir": str(self.resolve_state_dir(manifest.id, create=False)),
@@ -1469,6 +1529,7 @@ class PluginManager:
             state["enabled"].pop(plugin_id, None)
             state["meta"].pop(plugin_id, None)
             state.setdefault("last_runs", {}).pop(plugin_id, None)
+            state.setdefault("privacy_overrides", {}).pop(plugin_id, None)
             self._save_state(state)
         return {"ok": True, "uninstalled": plugin_id}
 
@@ -1907,6 +1968,22 @@ class PluginManager:
         return {"ok": len(errors) == 0, "errors": errors, "warnings": warnings, "manifest": manifest_dict}
 
     @staticmethod
+    def verify_plugin(
+        source_dir: Path,
+        *,
+        run_fixture_sync: bool = True,
+        timeout_s: float = 25.0,
+    ) -> dict[str, Any]:
+        """Run full Plugin Protocol v2 static, security, signal-hygiene & sandbox conformance verification."""
+        from .plugin_conformance import verify_plugin_conformance
+
+        return verify_plugin_conformance(
+            source_dir,
+            run_fixture_sync=run_fixture_sync,
+            timeout_s=timeout_s,
+        )
+
+    @staticmethod
     def pack_plugin_dir(source_dir: Path, out_dir: Path | None = None) -> dict[str, Any]:
         src = Path(source_dir).expanduser().resolve()
         check = PluginManager.validate_plugin_dir(src)
@@ -1946,6 +2023,7 @@ class PluginManager:
             "source_namespace": manifest.source_namespace,
             "icon": manifest.icon,
             "default_privacy": manifest.default_privacy,
+            "consumption_mode": manifest.consumption_mode,
             "ui_views": manifest.ui_views,
             "platforms": manifest.platforms,
             "repository": repo,

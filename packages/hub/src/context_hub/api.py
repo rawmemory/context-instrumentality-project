@@ -345,6 +345,10 @@ def create_app(
     def health() -> dict[str, Any]:
         return {"status": "ok", "version": "0.2.0", "data_dir": str(data_dir)}
 
+    @app.get("/api/v2/context/health")
+    def context_health() -> dict[str, Any]:
+        return store.get_context_health()
+
     @app.get("/api/v2/stats")
     def stats(role: str = Depends(resolve_role)) -> dict[str, Any]:
         return {**store.stats(), "role": role}

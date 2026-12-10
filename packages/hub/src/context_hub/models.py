@@ -126,6 +126,7 @@ class Provenance(BaseModel):
     source_id: str = Field(..., min_length=1, max_length=512)
     version: str | None = None
     source_hash: str | None = None
+    content_hash: str | None = None
     locator: str | None = None
     extra: dict[str, Any] = Field(default_factory=dict)
 
@@ -133,6 +134,7 @@ class Provenance(BaseModel):
 class Privacy(BaseModel):
     tier: PrivacyTier | None = None
     pii_tags: list[str] = Field(default_factory=list)
+    locked: bool | None = None
 
 
 class EventLinkInput(BaseModel):
@@ -149,6 +151,7 @@ class RawEventIn(BaseModel):
     t_start: int
     t_end: int | None = None
     t_observed: int | None = None
+    valid_until: int | None = None
     tz: str | None = None
     tz_source: Literal["recorded", "utc_fallback"] | None = None
     device_id: str | None = None

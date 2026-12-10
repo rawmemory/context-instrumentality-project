@@ -263,16 +263,37 @@ def _format_recall_plain(
         if r_lines:
             sections.append(("Evidence", r_lines))
 
-    kv = payload.get("knowledge_vault")
-    if isinstance(kv, dict) and kv.get("items"):
-        k_lines: list[str] = []
-        for item in kv["items"]:
+    live_items = payload.get("live_context") or []
+    if live_items:
+        lc_lines: list[str] = []
+        for item in live_items:
             if not isinstance(item, dict):
                 continue
-            kid = str(item.get("path") or item.get("id") or "note")
+            lid = str(item.get("id") or "")
+            if lid:
+                hit_ids.append(lid)
+            dt = _short_date(item.get("t_start") or item.get("valid_until"))
+            src = str(item.get("source") or "live")
+            st = str(item.get("state") or "").strip()
+            st_tag = f"/{st}" if st else ""
+            title = _compact_snip(item.get("title") or "", 70)
+            snip = _compact_snip(item.get("snippet") or "", snip_cap)
+            prefix = f"{dt} " if dt else ""
+            lc_lines.append(f"- {prefix}[{lid}] ({src}{st_tag}) {title}" + (f" — {snip}" if snip else ""))
+        if lc_lines:
+            sections.append(("Live Context", lc_lines))
+
+    kv = payload.get("knowledge_vault")
+    kv_entries = (kv.get("hits") or kv.get("items") or []) if isinstance(kv, dict) else []
+    if kv_entries:
+        k_lines: list[str] = []
+        for item in kv_entries:
+            if not isinstance(item, dict):
+                continue
+            kid = str(item.get("rel_path") or item.get("path") or item.get("id") or "note")
             hit_ids.append(kid)
             title = _compact_snip(item.get("title") or kid, 70)
-            snip = _compact_snip(item.get("snippet") or item.get("summary") or "", snip_cap)
+            snip = _compact_snip(item.get("summary") or item.get("snippet") or "", snip_cap)
             k_lines.append(f"- [{kid}] (knowledge) {title}: {snip}")
         if k_lines:
             sections.append(("Knowledge", k_lines))

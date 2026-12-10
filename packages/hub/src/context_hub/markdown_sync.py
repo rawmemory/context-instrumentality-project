@@ -398,6 +398,9 @@ class MarkdownSync:
         children_profiles: list[dict[str, Any]] | None = None,
     ) -> str:
         rel_path = Path("projects") / f"{_slug(project, 64)}.md"
+        decisions = [d for d in decisions if str(d.get("privacy_tier") or "shareable") != "local_only"]
+        episodes = [ep for ep in episodes if str(ep.get("privacy_tier") or "shareable") != "local_only"]
+        memories = [m for m in memories if str(m.get("privacy_tier") or "shareable") != "local_only"]
         active = [d for d in decisions if d["status"] == "active"]
         active_topics = {str(d.get("topic") or "").strip().lower() for d in active}
         # Only display genuine superseded/historical entries (never duplicate retracted echoes of an active topic)
@@ -504,6 +507,8 @@ class MarkdownSync:
         decisions: list[dict[str, Any]],
     ) -> str:
         rel_path = Path("daily") / f"{date_str}.md"
+        episodes = [ep for ep in episodes if str(ep.get("privacy_tier") or "shareable") != "local_only"]
+        decisions = [d for d in decisions if str(d.get("privacy_tier") or "shareable") != "local_only"]
         fm = {
             "type": "daily",
             "date": date_str,
@@ -552,7 +557,7 @@ class MarkdownSync:
             "manual": "manual",
         }
         for mem in memories:
-            if mem.get("deleted") or mem.get("needs_review"):
+            if mem.get("deleted") or mem.get("needs_review") or mem.get("privacy_tier") == "local_only":
                 continue
             target_bucket = "manual" if mem.get("origin") == "manual" else kind_map.get(mem.get("kind", "fact"), "facts")
             buckets[target_bucket][1].append(mem)
@@ -599,13 +604,24 @@ class MarkdownSync:
         max_bytes: int = MEMORY_INDEX_MAX_BYTES,
     ) -> str:
         """Materialize top-level `markdown/MEMORY.md` entry point (hard-capped at <=200 lines / 24KB)."""
+        active_decisions = [
+            d for d in active_decisions if str(d.get("privacy_tier") or "shareable") != "local_only"
+        ]
+        visible_mems_all = [
+            m
+            for m in memories
+            if not m.get("deleted")
+            and not m.get("needs_review")
+            and not m.get("decayed")
+            and str(m.get("privacy_tier") or "shareable") != "local_only"
+        ]
         rel_path = Path("MEMORY.md")
         fm = {
             "type": "memory_index",
             "updated_at": _iso_utc(generated_at_ms),
             "projects": len(projects),
             "active_decisions": len(active_decisions),
-            "memories": len(memories),
+            "memories": len(visible_mems_all),
             "pending_curation_episodes": pending_curation,
             "max_lines": max_lines,
         }
@@ -687,11 +703,7 @@ class MarkdownSync:
             lines += ["", "## 长期记忆分类索引", "", *existing_cats, ""]
         else:
             lines.append("")
-        visible_mems = [
-            m
-            for m in memories
-            if not m.get("deleted") and not m.get("needs_review") and not m.get("decayed")
-        ]
+        visible_mems = visible_mems_all
         proc_mems = [m for m in visible_mems if m.get("procedural")]
         reg_mems = [m for m in visible_mems if not m.get("procedural")]
         if proc_mems:

@@ -185,6 +185,22 @@ def verify_plugin_conformance(
     else:
         _record("manifest_schema", True, f"{manifest.id} v{manifest.version} ({manifest.source_namespace})")
 
+    # 1b. Protocol v2 Contract Validation (`consumption_mode`, TTL, body cap, rate cap)
+    metrics["schema_version"] = manifest.schema_version
+    metrics["consumption_mode"] = manifest.consumption_mode
+    metrics["default_ttl_hours"] = manifest.default_ttl_hours
+    metrics["max_body_chars"] = manifest.max_body_chars
+    metrics["rate_cap_per_sync"] = manifest.rate_cap_per_sync
+    if manifest.consumption_mode == "live_state" and manifest.default_ttl_hours is None:
+        warnings.append(
+            "consumption_mode='live_state' 建议在 manifest.json 设置 default_ttl_hours 或在事件上显式写入 valid_until"
+        )
+    _record(
+        "protocol_v2_contract",
+        True,
+        f"mode={manifest.consumption_mode} max_body_chars={manifest.max_body_chars} rate_cap={manifest.rate_cap_per_sync}",
+    )
+
     # 2. Static security, path-traversal, and syntax checks
     sec_issues: list[str] = []
     py_checked = 0
@@ -273,6 +289,7 @@ def verify_plugin_conformance(
                     plugin_dir=src,
                     config_path=cfg_path,
                     state_dir=state_dir,
+                    plugin_privacy=manifest.default_privacy,
                     passthrough_keys=manifest.env_passthrough,
                     extra=extra_env,
                 )
@@ -339,7 +356,54 @@ def verify_plugin_conformance(
                         else:
                             _record("privacy_default", True, "All events obey default_privacy=local_only")
 
-                    # Pass 2: Immediate re-sync MUST be 100% idempotent (created == 0)
+                    # Verify non-empty signal hygiene & rate/body bounds
+                    if sandbox.ingested_events:
+                        empty_signal_ids: list[str] = []
+                        oversized_ids: list[str] = []
+                        for ev_raw in sandbox.ingested_events:
+                            c_obj = ev_raw.get("content") if isinstance(ev_raw.get("content"), dict) else {}
+                            ex_txt = " ".join(
+                                str(x.get("text") or "").strip()
+                                for x in (c_obj.get("excerpts") or [])
+                                if isinstance(x, dict)
+                            ).strip()
+                            title_s = str(c_obj.get("title") or "").strip()
+                            body_s = str(
+                                c_obj.get("text")
+                                or c_obj.get("transcript")
+                                or c_obj.get("summary")
+                                or ex_txt
+                                or ""
+                            ).strip()
+                            sid_lbl = str((ev_raw.get("provenance") or {}).get("source_id") or "?")
+                            if not title_s and not body_s:
+                                empty_signal_ids.append(sid_lbl)
+                            if len(body_s) > manifest.max_body_chars:
+                                oversized_ids.append(sid_lbl)
+                        if empty_signal_ids:
+                            _record(
+                                "signal_hygiene",
+                                False,
+                                f"Emitted empty-signal events with blank title & body: {empty_signal_ids[:3]}",
+                            )
+                        elif len(sandbox.ingested_events) > manifest.rate_cap_per_sync:
+                            _record(
+                                "signal_hygiene",
+                                False,
+                                f"Emitted {len(sandbox.ingested_events)} events in one sync (exceeds rate_cap_per_sync={manifest.rate_cap_per_sync})",
+                            )
+                        else:
+                            if oversized_ids:
+                                warnings.append(
+                                    f"有 {len(oversized_ids)} 条事件正文超过 max_body_chars={manifest.max_body_chars}，建议截断或分块"
+                                )
+                            _record(
+                                "signal_hygiene",
+                                True,
+                                f"All {len(sandbox.ingested_events)} events carry non-empty signal within rate_cap={manifest.rate_cap_per_sync}",
+                            )
+
+                    # Pass 2: Immediate re-sync MUST be 100% idempotent (created == 0 and updated == 0)
                     prev_batches = len(sandbox.batch_results)
                     p2 = subprocess.run(
                         cmd,
@@ -351,17 +415,43 @@ def verify_plugin_conformance(
                         check=False,
                     )
                     created_p2 = sum(int(r.get("created") or 0) for r in sandbox.batch_results[prev_batches:])
+                    updated_p2 = sum(int(r.get("updated") or 0) for r in sandbox.batch_results[prev_batches:])
                     metrics["pass2_created"] = created_p2
+                    metrics["pass2_updated"] = updated_p2
                     if p2.returncode != 0:
                         _record("idempotency_pass2", False, f"Pass 2 failed with exit={p2.returncode}")
-                    elif created_p2 != 0:
+                    elif created_p2 != 0 or updated_p2 != 0:
                         _record(
                             "idempotency_pass2",
                             False,
-                            f"Non-idempotent sync: Pass 2 created {created_p2} duplicate events (expected 0)",
+                            f"Non-idempotent sync: Pass 2 created={created_p2}, updated={updated_p2} (expected 0/0)",
                         )
                     else:
-                        _record("idempotency_pass2", True, "2nd sync created 0 duplicates (100% idempotent)")
+                        _record("idempotency_pass2", True, "2nd sync created 0 duplicates and 0 spurious updates")
+
+                    # Pass 3: Verify content_hash update contract when an existing event's content changes
+                    if sandbox.ingested_events:
+                        sample_ev = json.loads(json.dumps(sandbox.ingested_events[0]))
+                        c_mut = sample_ev.setdefault("content", {})
+                        orig_text = str(c_mut.get("text") or c_mut.get("summary") or c_mut.get("title") or "")
+                        c_mut["text"] = f"{orig_text}\n[conformance-v2-content-hash-update]".strip()
+                        prov_mut = sample_ev.setdefault("provenance", {})
+                        prov_mut.pop("content_hash", None)
+                        prov_mut.pop("source_hash", None)
+                        upd_res = sandbox.store.ingest_event(RawEventIn.model_validate(sample_ev))
+                        metrics["content_hash_update_status"] = upd_res.get("status")
+                        if upd_res.get("status") == "updated":
+                            _record(
+                                "content_hash_upsert",
+                                True,
+                                "Modified event content triggers in-place content_hash update (status=updated)",
+                            )
+                        else:
+                            _record(
+                                "content_hash_upsert",
+                                False,
+                                f"Expected status='updated' on modified content, got {upd_res.get('status')!r}",
+                            )
             finally:
                 sandbox.stop()
     elif run_fixture_sync:

@@ -351,31 +351,50 @@ def resolve_privacy_tier(
     ):
         return "local_only", list(dict.fromkeys(all_tags + ["sensitive_domain"]))
 
-    # Explicit tier provided on the event takes precedence (except secret firewall above)
+    # Locked explicit tier provided on the event takes precedence (except hard firewalls above)
     explicit = privacy.get("tier")
-    if explicit in ("local_only", "redacted", "shareable"):
+    is_locked = bool(privacy.get("locked"))
+    if is_locked and explicit in ("local_only", "redacted", "shareable"):
         return explicit, all_tags
 
-    # Otherwise evaluate user-configured rules ordered by priority (lower number = higher priority)
     source = str(event.get("source") or "")
     source_root = source.split(".")[0]
     connector = str((event.get("provenance") or {}).get("connector") or "")
     project = str(event.get("project") or (event.get("context") or {}).get("project") or "")
 
-    sorted_rules = sorted(rules, key=lambda r: (r.get("priority", 100), r.get("id", "")))
-    for rule in sorted_rules:
-        scope = rule.get("scope")
-        val = str(rule.get("match_value") or "").lower()
-        tier = rule.get("default_tier")
-        if tier not in ("local_only", "redacted", "shareable"):
-            continue
-        if scope == "domain" and domain and (domain == val or domain.endswith("." + val)):
-            return tier, all_tags
-        if scope == "project" and project and project.lower() == val:
-            return tier, all_tags
-        if scope == "connector" and connector and connector.lower() == val:
-            return tier, all_tags
-        if scope == "source" and (source.lower() == val or source_root.lower() == val):
-            return tier, all_tags
+    def _match_rules(rule_list: list[dict[str, Any]]) -> PrivacyTier | None:
+        for rule in rule_list:
+            scope = rule.get("scope")
+            val = str(rule.get("match_value") or "").lower()
+            tier = rule.get("default_tier")
+            if tier not in ("local_only", "redacted", "shareable"):
+                continue
+            if scope == "domain" and domain and (domain == val or domain.endswith("." + val)):
+                return tier
+            if scope == "project" and project and project.lower() == val:
+                return tier
+            if scope == "connector" and connector and connector.lower() == val:
+                return tier
+            if scope == "source" and (source.lower() == val or source_root.lower() == val):
+                return tier
+        return None
+
+    sorted_rules = sorted(rules, key=lambda r: (int(r.get("priority", 100)), str(r.get("id", ""))))
+    # Explicit user-configured high-priority overrides (priority < 100) govern ingest BEFORE
+    # boilerplate plugin `privacy.tier` so plugin-level UI switches act as single source of truth.
+    high_priority_rules = [r for r in sorted_rules if int(r.get("priority", 100)) < 100]
+    hp_tier = _match_rules(high_priority_rules)
+    if hp_tier is not None:
+        return hp_tier, all_tags
+
+    # Explicit tier provided on the event takes precedence over default-priority (>=100) channel policies
+    if explicit in ("local_only", "redacted", "shareable"):
+        return explicit, all_tags
+
+    # Otherwise evaluate remaining rules (priority >= 100, including seeded channel defaults)
+    default_rules = [r for r in sorted_rules if int(r.get("priority", 100)) >= 100]
+    def_tier = _match_rules(default_rules)
+    if def_tier is not None:
+        return def_tier, all_tags
 
     return "local_only", all_tags

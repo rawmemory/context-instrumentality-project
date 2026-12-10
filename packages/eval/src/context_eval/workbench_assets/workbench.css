@@ -1818,6 +1818,27 @@
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     min-width: 0; color: var(--fg-2);
   }
+  .pl-mode-chip {
+    flex: none; font-size: 10.5px; height: 20px; padding: 0 7px;
+    background: var(--md-sys-color-surface-container);
+    color: var(--md-sys-color-on-surface-variant);
+    border-color: var(--md-sys-color-outline-variant);
+  }
+  .pl-funnel-line {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    margin-top: 7px; font-size: 11.5px; color: var(--md-sys-color-on-surface-variant);
+    line-height: 1.4;
+  }
+  .pl-starving-chip {
+    height: 19px; font-size: 10.5px; padding: 0 7px;
+  }
+  .pl-priv-switch {
+    height: 28px; padding: 0 5px 0 10px;
+    font-size: 11.5px; color: var(--md-sys-color-on-surface-variant); gap: 7px;
+  }
+  .pl-priv-switch .md-switch { width: 32px; height: 18px; border-width: 1px; }
+  .pl-priv-switch .md-switch::after { width: 12px; height: 12px; top: 2px; left: 2px; }
+  .pl-priv-switch .md-switch.on::after { width: 14px; height: 14px; top: 1px; transform: translateX(13px); }
   .pl-alert-card {
     border-color: color-mix(in srgb, var(--md-sys-color-warn) 38%, var(--md-sys-color-card-border));
     display: flex; flex-direction: column; gap: 8px;

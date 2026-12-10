@@ -82,7 +82,8 @@ _CHANNEL_PRIORITY: dict[str, int] = {
     "dev.github": 85,
     "dev.git": 82,
     "vault": 80,
-    "clipcontext": 72,
+    "clipboard": 72,
+    "calendar.local": 68,
     "browser": 55,
     "window": 35,
 }
@@ -527,17 +528,51 @@ def prepare_daily_dream_brief(
     vault_receipts: list[dict[str, Any]] = []
     lookback_expanded = False
 
-    ep_query_sql = f"""SELECT * FROM episodes
+    future_cal_end_ms = window_end_ms + 14 * 86_400_000
+    sync_floor_ms = now - 180 * 86_400_000
+    ep_query_sql = f"""WITH ranked AS (
+                SELECT episodes.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY primary_source
+                           ORDER BY CASE
+                               WHEN primary_source NOT IN ('ai_chat', 'window', 'browser', 'clipboard', 'voice')
+                                    AND COALESCE(created_at, 0) > COALESCE(t_end, 0)
+                               THEN created_at
+                               ELSE COALESCE(t_end, created_at)
+                           END DESC
+                       ) AS src_rn
+                FROM episodes
                 WHERE status = 'pending_curation'
                   AND primary_source NOT IN ('notes.manual', 'vault')
-                  AND COALESCE(t_end, created_at) >= ?
-                  AND COALESCE(t_end, created_at) <= ?
+                  AND (
+                      COALESCE(t_end, created_at) >= ?
+                      OR (
+                          primary_source NOT IN ('ai_chat', 'window', 'browser', 'clipboard', 'voice')
+                          AND created_at >= ?
+                          AND COALESCE(t_end, created_at) >= ?
+                      )
+                  )
+                  AND (
+                      COALESCE(t_end, created_at) <= ?
+                      OR (primary_source = 'calendar.local' AND COALESCE(t_end, created_at) <= ?)
+                  )
                   {priv_clause}
-                ORDER BY COALESCE(t_end, created_at) DESC
-                LIMIT 200"""
+            )
+            SELECT * FROM ranked
+            WHERE src_rn <= 80
+            ORDER BY CASE
+                WHEN primary_source NOT IN ('ai_chat', 'window', 'browser', 'clipboard', 'voice')
+                     AND COALESCE(created_at, 0) > COALESCE(t_end, 0)
+                THEN created_at
+                ELSE COALESCE(t_end, created_at)
+            END DESC
+            LIMIT 600"""
 
     with store._tx(False) as conn:
-        ep_rows = conn.execute(ep_query_sql, (window_start_ms, window_end_ms)).fetchall()
+        ep_rows = conn.execute(
+            ep_query_sql,
+            (window_start_ms, window_start_ms, sync_floor_ms, window_end_ms, future_cal_end_ms),
+        ).fetchall()
 
     # On first-ever Dream (run_count == 0) or explicit `--force`, widen lookback up to 180 days
     # when the default 72h window has 0 episodes so fresh installs with historical AI chats work.
@@ -557,67 +592,133 @@ def prepare_daily_dream_brief(
                     )
                     triaged_noise += int(extra_triage.get("triaged_count") or 0)
                 with store._tx(False) as conn:
-                    expanded_rows = conn.execute(ep_query_sql, (expanded_start_ms, window_end_ms)).fetchall()
+                    expanded_rows = conn.execute(
+                        ep_query_sql,
+                        (
+                            expanded_start_ms,
+                            expanded_start_ms,
+                            sync_floor_ms,
+                            window_end_ms,
+                            future_cal_end_ms,
+                        ),
+                    ).fetchall()
                 if expanded_rows:
                     ep_rows = expanded_rows
                     window_start_ms = expanded_start_ms
                     vault_since_ms = min(vault_since_ms, expanded_start_ms)
                     lookback_expanded = True
 
+    ep_cap = max(1, min(int(max_episodes), 80))
+    packed_per_source: dict[str, int] = {}
+
     with store._tx(False) as conn:
-        scored_eps: list[tuple[tuple[int, int], Any]] = []
+        # Group eligible pending episodes by primary_source, ordered newest first within each group.
+        groups: dict[str, list[Any]] = {}
         for ep in ep_rows:
-            src = str(ep["primary_source"] or "")
-            prio = _CHANNEL_PRIORITY.get(src, 60)
-            scored_eps.append(((prio, int(ep["t_end"] or ep["created_at"] or 0)), ep))
-        scored_eps.sort(key=lambda pair: pair[0], reverse=True)
-
-        for _, ep in scored_eps:
-            if len(episodes_packed) >= max(1, min(int(max_episodes), 80)):
-                break
-            raw_rows = conn.execute(
-                f"""SELECT r.id, r.source, r.kind, r.actor, r.title, r.body_text, r.t_start, r.privacy_tier
-                    FROM episode_events ee
-                    CROSS JOIN raw_events r ON r.id = ee.raw_id
-                    WHERE ee.episode_id = ? AND r.deleted = 0
-                      {'' if allow_local_only else "AND r.privacy_tier != 'local_only'"}
-                    ORDER BY +r.t_start ASC
-                    LIMIT 200""",
-                (ep["id"],),
-            ).fetchall()
-
-            is_voice_or_im = str(ep["primary_source"] or "").lower() not in {
-                "ai_chat",
-                "browser",
-                "clipboard",
-                "window",
-                "vault",
-                "notes.manual",
-                "calendar.local",
-                "location",
-            } and not str(ep["primary_source"] or "").lower().startswith(("dev.", "notes."))
-            samples, outcome = pack_episode_samples(
-                raw_rows,
-                max_samples=16 if is_voice_or_im else 10,
-                max_snippet_len=420 if is_voice_or_im else 340,
+            src = str(ep["primary_source"] or "unknown")
+            groups.setdefault(src, []).append(ep)
+        for rows in groups.values():
+            rows.sort(
+                key=lambda r: (
+                    max(int(r["t_end"] or 0), int(r["created_at"] or 0)),
+                    int(r["t_end"] or 0),
+                ),
+                reverse=True,
             )
-            if not samples:
-                continue
-            for sp in samples:
-                all_evidence_ids.add(sp["id"])
+        ordered_sources = sorted(
+            groups.keys(),
+            key=lambda s: (
+                _CHANNEL_PRIORITY.get(s, 65),
+                max(int(groups[s][0]["t_end"] or 0), int(groups[s][0]["created_at"] or 0))
+                if groups[s]
+                else 0,
+            ),
+            reverse=True,
+        )
+        cursors: dict[str, int] = {s: 0 for s in ordered_sources}
 
-            episodes_packed.append(
-                {
-                    "id": str(ep["id"]),
-                    "project": str(ep["project"] or ""),
-                    "primary_source": str(ep["primary_source"] or ""),
-                    "t_start": _format_ts_local(int(ep["t_start"] or 0)),
-                    "t_end": _format_ts_local(int(ep["t_end"] or 0)),
-                    "title": _clean_excerpt(str(ep["title"] or ""), max_len=120),
-                    "outcome": outcome,
-                    "samples": samples,
-                }
-            )
+        def _try_pack_next_from_source(src: str) -> bool:
+            rows = groups[src]
+            idx = cursors[src]
+            while idx < len(rows):
+                ep = rows[idx]
+                idx += 1
+                raw_rows = conn.execute(
+                    f"""SELECT r.id, r.source, r.kind, r.actor, r.title, r.body_text, r.t_start, r.privacy_tier
+                        FROM episode_events ee
+                        CROSS JOIN raw_events r ON r.id = ee.raw_id
+                        WHERE ee.episode_id = ? AND r.deleted = 0
+                          {'' if allow_local_only else "AND r.privacy_tier != 'local_only'"}
+                        ORDER BY +r.t_start ASC
+                        LIMIT 200""",
+                    (ep["id"],),
+                ).fetchall()
+
+                is_voice_or_im = str(ep["primary_source"] or "").lower() not in {
+                    "ai_chat",
+                    "browser",
+                    "clipboard",
+                    "window",
+                    "vault",
+                    "notes.manual",
+                    "calendar.local",
+                    "location",
+                } and not str(ep["primary_source"] or "").lower().startswith(("dev.", "notes."))
+                samples, outcome = pack_episode_samples(
+                    raw_rows,
+                    max_samples=16 if is_voice_or_im else 10,
+                    max_snippet_len=420 if is_voice_or_im else 340,
+                )
+                if not samples:
+                    continue
+                cursors[src] = idx
+                for sp in samples:
+                    all_evidence_ids.add(sp["id"])
+                episodes_packed.append(
+                    {
+                        "id": str(ep["id"]),
+                        "project": str(ep["project"] or ""),
+                        "primary_source": str(ep["primary_source"] or ""),
+                        "t_start": _format_ts_local(int(ep["t_start"] or 0)),
+                        "t_end": _format_ts_local(int(ep["t_end"] or 0)),
+                        "title": _clean_excerpt(str(ep["title"] or ""), max_len=120),
+                        "outcome": outcome,
+                        "samples": samples,
+                    }
+                )
+                packed_per_source[src] = packed_per_source.get(src, 0) + 1
+                return True
+            cursors[src] = idx
+            return False
+
+        # Fair Multi-Source Quota Scheduling:
+        # Phase 1: Round-robin across all active sources (giving every active non-empty source
+        # guaranteed floor slots >= 2 whenever budget allows) while capping any single source at
+        # max(1, int(ep_cap * 0.55)) when multiple sources have pending items.
+        # Phase 2: Redistribute unused slots only if all other sources are exhausted.
+        single_source_cap = max(1, int(ep_cap * 0.55)) if len(ordered_sources) > 1 else ep_cap
+        if ordered_sources:
+            progressed = True
+            while len(episodes_packed) < ep_cap and progressed:
+                progressed = False
+                for src in ordered_sources:
+                    if len(episodes_packed) >= ep_cap:
+                        break
+                    if packed_per_source.get(src, 0) >= single_source_cap:
+                        continue
+                    if cursors[src] < len(groups[src]) and _try_pack_next_from_source(src):
+                        progressed = True
+
+            # Phase 2: Fill remaining capacity only if other sources have been exhausted
+            if len(episodes_packed) < ep_cap:
+                progressed_overflow = True
+                while len(episodes_packed) < ep_cap and progressed_overflow:
+                    progressed_overflow = False
+                    for src in ordered_sources:
+                        if len(episodes_packed) >= ep_cap:
+                            break
+                        if cursors[src] < len(groups[src]) and _try_pack_next_from_source(src):
+                            progressed_overflow = True
 
         # Safe redacted Vault catalog receipts (never plaintext PII)
         v_rows = conn.execute(
@@ -749,6 +850,7 @@ def prepare_daily_dream_brief(
         "lookback_expanded": lookback_expanded,
         "has_work": has_work,
         "episodes_count": len(episodes_packed),
+        "source_distribution": dict(packed_per_source),
         "triaged_noise_count": triaged_noise,
         "vault_receipts_count": len(vault_receipts),
         "pending_annotations_count": len(pending_annotations),

@@ -93,6 +93,7 @@ const STATE = {
   wxFeeds: null,
   wxSelectedFeedId: null,
   plugins: null,
+  contextHealth: null,
   pluginsSub: "market",
   pluginOriginFilter: "all",
   pluginRegistryCatalogs: {},

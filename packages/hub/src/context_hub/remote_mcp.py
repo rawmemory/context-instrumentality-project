@@ -1048,6 +1048,12 @@ def _execute_cloud_tool(
                     raw_payload["project_profile"] = store.get_project_profile(
                         store.project_resolver.resolve({"project": p_str})
                     )
+                if sc in ("auto", "recent"):
+                    raw_payload["live_context"] = store.get_live_working_context(
+                        limit=12,
+                        project=p_str or None,
+                        agent=True,
+                    )
 
             dropped_raw_ids = {
                 str(r.get("id") or "")
@@ -1080,6 +1086,7 @@ def _execute_cloud_tool(
                 + len(payload.get("memories") or [])
                 + len(payload.get("episodes") or [])
                 + len(payload.get("raw_evidence") or [])
+                + len(payload.get("live_context") or [])
                 + len((payload.get("knowledge_vault") or {}).get("hits") or [])
             )
             return payload, False, "ok", res_count

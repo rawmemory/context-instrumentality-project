@@ -61,6 +61,8 @@ from .tokenizer import (
     score_query_salience,
 )
 
+_current_now_ms = now_ms
+
 
 class HubStoreError(ValueError):
     def __init__(self, message: str, status: int = 400):
@@ -91,6 +93,8 @@ CREATE TABLE IF NOT EXISTS raw_events (
     body_char_len INTEGER NOT NULL DEFAULT 0,
     locator TEXT,
     event_json TEXT,
+    content_hash TEXT,
+    valid_until INTEGER,
     deleted INTEGER NOT NULL DEFAULT 0,
     revision INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
@@ -105,6 +109,7 @@ CREATE INDEX IF NOT EXISTS idx_raw_episode_time ON raw_events(episode_id, t_star
 CREATE INDEX IF NOT EXISTS idx_raw_privacy_time ON raw_events(privacy_tier, deleted, t_start DESC);
 CREATE INDEX IF NOT EXISTS idx_raw_device_interval ON raw_events(device_id, source, t_start, t_end);
 CREATE INDEX IF NOT EXISTS idx_raw_source_session ON raw_events(source, json_extract(event_json, '$.context.session_id'), t_end DESC);
+CREATE INDEX IF NOT EXISTS idx_raw_valid_until ON raw_events(valid_until) WHERE deleted = 0 AND valid_until IS NOT NULL;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS raw_fts USING fts5(
     raw_id UNINDEXED,
@@ -464,6 +469,56 @@ EPISODE_GAP_MS = 30 * 60 * 1000  # 30 minutes
 CLIPBOARD_WINDOW_BEFORE_MS = 30 * 60 * 1000
 CLIPBOARD_WINDOW_AFTER_MS = 5 * 60 * 1000
 RELATED_WINDOW_MS = 15 * 60 * 1000
+_DESKTOP_AMBIENT_SOURCES = frozenset({"ai_chat", "browser", "clipboard", "window"})
+_LIVE_STATE_ONLY_SOURCES = frozenset({"calendar.local"})
+
+
+def _extract_valid_until(event: dict[str, Any]) -> int | None:
+    raw = event.get("valid_until")
+    if raw is None:
+        ctx = event.get("context") or {}
+        if isinstance(ctx, dict):
+            raw = ctx.get("valid_until")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(raw)
+        return val if val > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _compute_content_hash_parts(
+    title: str,
+    full_body: str,
+    t_start: int | None,
+    t_end: int | None,
+    valid_until: int | None,
+) -> str:
+    norm_title = re.sub(r"\s+", " ", (title or "").strip())
+    norm_body = (full_body or "").replace("\r\n", "\n").strip()
+    payload = f"{norm_title}\x1f{norm_body}\x1f{t_start or 0}\x1f{t_end or 0}\x1f{valid_until or ''}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _resolve_event_content_hash(
+    event: dict[str, Any],
+    title: str,
+    full_body: str,
+    valid_until: int | None,
+) -> str:
+    prov = event.get("provenance") or {}
+    if isinstance(prov, dict):
+        explicit = str(prov.get("content_hash") or "").strip()
+        if explicit:
+            return explicit
+    return _compute_content_hash_parts(
+        title,
+        full_body,
+        event.get("t_start"),
+        event.get("t_end"),
+        valid_until,
+    )
 
 
 def _extract_title_and_body(event: dict[str, Any]) -> tuple[str, str]:
@@ -606,6 +661,14 @@ class HubStore:
             conn.execute("ALTER TABLE raw_events ADD COLUMN body_blob_sha256 TEXT")
         if "body_char_len" not in cols:
             conn.execute("ALTER TABLE raw_events ADD COLUMN body_char_len INTEGER NOT NULL DEFAULT 0")
+        if "content_hash" not in cols:
+            conn.execute("ALTER TABLE raw_events ADD COLUMN content_hash TEXT")
+        if "valid_until" not in cols:
+            conn.execute("ALTER TABLE raw_events ADD COLUMN valid_until INTEGER")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_valid_until "
+            "ON raw_events(valid_until) WHERE deleted = 0 AND valid_until IS NOT NULL"
+        )
         m_cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}
         if "scope" not in m_cols:
             conn.execute("ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'")
@@ -712,9 +775,8 @@ class HubStore:
             conn.close()
 
     def _seed_default_privacy_rules(self, conn: sqlite3.Connection) -> None:
-        count = conn.execute("SELECT COUNT(*) FROM privacy_rules").fetchone()[0]
-        if count > 0:
-            return
+        # Always INSERT OR IGNORE missing defaults so upgraded DBs receive new built-in
+        # channel rules without ever overwriting user-configured rules.
         now = now_ms()
         for rule in DEFAULT_CHANNEL_POLICIES:
             conn.execute(
@@ -871,14 +933,9 @@ class HubStore:
                 "SELECT * FROM raw_events WHERE source=? AND connector=? AND source_id=?",
                 (event["source"], prov["connector"], prov["source_id"]),
             ).fetchone()
-            if existing is not None:
-                if existing["deleted"]:
-                    raise HubStoreError("Source record was deleted", 410)
-                return {
-                    "status": "existing",
-                    "event": self._hydrate_raw(conn, existing),
-                }
-
+            valid_until = _extract_valid_until(event)
+            if valid_until is not None:
+                event["valid_until"] = valid_until
             event["anchors"] = anchors
             title, full_body = _extract_title_and_body(event)
             if (
@@ -887,6 +944,177 @@ class HubStore:
                 and self.blobs.has_blob(str(content["body_blob_sha256"]))
             ):
                 full_body = str(self.blobs.get_text(str(content["body_blob_sha256"]))["text"])
+            content_hash = _resolve_event_content_hash(event, title, full_body, valid_until)
+            prov["content_hash"] = content_hash
+
+            if existing is not None:
+                if existing["deleted"]:
+                    raise HubStoreError("Source record was deleted", 410)
+                existing_cols = set(existing.keys())
+                old_hash = (
+                    str(existing["content_hash"] or "").strip()
+                    if "content_hash" in existing_cols
+                    else ""
+                )
+                if not old_hash:
+                    old_payload = json.loads(existing["event_json"]) if existing["event_json"] else {}
+                    old_prov = (
+                        old_payload.get("provenance")
+                        if isinstance(old_payload.get("provenance"), dict)
+                        else {}
+                    )
+                    old_hash = str(old_prov.get("content_hash") or "").strip()
+                    if not old_hash:
+                        old_valid = (
+                            existing["valid_until"]
+                            if "valid_until" in existing_cols
+                            else _extract_valid_until(old_payload)
+                        )
+                        old_hash = _compute_content_hash_parts(
+                            str(existing["title"] or ""),
+                            self._resolve_full_body(existing),
+                            existing["t_start"],
+                            existing["t_end"],
+                            old_valid,
+                        )
+                if old_hash == content_hash:
+                    return {
+                        "status": "existing",
+                        "event": self._hydrate_raw(conn, existing),
+                    }
+
+                raw_id = str(existing["id"])
+                episode_id = str(existing["episode_id"] or "")
+                eff_project = project or existing["project"]
+                body_char_len = len(full_body)
+                body_blob_sha256: str | None = None
+                stored_body = full_body
+                if body_char_len > INLINE_BODY_LIMIT:
+                    body_blob_sha256, body_char_len = self.blobs.put_text(full_body)
+                    stored_body = full_body[:INLINE_BODY_LIMIT]
+                    content["body_blob_sha256"] = body_blob_sha256
+                    content["body_char_len"] = body_char_len
+                else:
+                    content.pop("body_blob_sha256", None)
+                    content["body_char_len"] = body_char_len
+
+                event["id"] = raw_id
+                if episode_id:
+                    event["episode_id"] = episode_id
+                if eff_project:
+                    event["project"] = eff_project
+                    context["project"] = eff_project
+                if write_l0:
+                    self.raw_log.append(event)
+
+                db_event = event
+                if body_blob_sha256 is not None:
+                    db_event = {**event, "content": {**content}}
+                    for big_key in ("text", "transcript", "summary"):
+                        val = db_event["content"].get(big_key)
+                        if isinstance(val, str) and len(val) > INLINE_BODY_LIMIT:
+                            db_event["content"][big_key] = val[:INLINE_BODY_LIMIT]
+                event_json = json.dumps(
+                    db_event, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                )
+
+                conn.execute(
+                    """UPDATE raw_events
+                       SET kind=?, t_start=?, t_end=?, t_observed=?, actor=?,
+                           project=COALESCE(?, project), privacy_tier=?, attention=?,
+                           curation_tier=?, title=?, body_text=?, body_blob_sha256=?,
+                           body_char_len=?, locator=?, event_json=?, content_hash=?,
+                           valid_until=?, revision=revision+1, updated_at=?
+                       WHERE id=?""",
+                    (
+                        event["kind"],
+                        event["t_start"],
+                        event["t_end"],
+                        event["t_observed"],
+                        event.get("actor"),
+                        eff_project,
+                        tier,
+                        event.get("attention"),
+                        context.get("curation_tier"),
+                        title,
+                        stored_body,
+                        body_blob_sha256,
+                        body_char_len,
+                        prov.get("locator"),
+                        event_json,
+                        content_hash,
+                        valid_until,
+                        now,
+                        raw_id,
+                    ),
+                )
+                conn.execute("DELETE FROM raw_fts WHERE raw_id=?", (raw_id,))
+                header_meta = f"{title}\n{eff_project or ''}\n{' '.join(anchors)}"
+                body_chunks = chunk_text(full_body) if full_body else [""]
+                fts_rows = [
+                    (
+                        raw_id,
+                        index_tokens(f"{header_meta}\n{chunk}" if idx == 0 else chunk),
+                    )
+                    for idx, chunk in enumerate(body_chunks)
+                ]
+                conn.executemany(
+                    "INSERT INTO raw_fts(raw_id, tokens) VALUES (?, ?)",
+                    fts_rows,
+                )
+                conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id=?", (raw_id,))
+                chunk_fts_rows = self._build_raw_chunk_fts_rows(
+                    raw_id,
+                    full_body,
+                    title=title,
+                    project=eff_project,
+                    privacy_tier=tier,
+                    has_blob=(body_blob_sha256 is not None),
+                )
+                if chunk_fts_rows:
+                    conn.executemany(
+                        "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
+                        chunk_fts_rows,
+                    )
+                conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
+                conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
+                self._sync_entity_edges_for_raw(
+                    conn,
+                    raw_id,
+                    episode_id=episode_id,
+                    actor=event.get("actor"),
+                    text=full_body or stored_body,
+                    privacy_tier=tier,
+                )
+                self._invalidate_entity_df_cache()
+                self._invalidate_semantic_cache()
+                conn.execute("DELETE FROM event_anchors WHERE event_id=?", (raw_id,))
+                conn.executemany(
+                    "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
+                    [(raw_id, a) for a in anchors],
+                )
+                if episode_id:
+                    cmode = str(context.get("consumption_mode") or "").strip().lower()
+                    is_pure_live = cmode == "live_state" or (
+                        not cmode and str(event.get("source") or "") in _LIVE_STATE_ONLY_SOURCES
+                    )
+                    self._recompute_episode_envelope(
+                        conn, episode_id, now, reopen_curated=not is_pure_live
+                    )
+                if str(existing["privacy_tier"] or "") != tier:
+                    self._propagate_evidence_privacy(conn, raw_id, now)
+
+                row = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
+                hydrated = self._hydrate_raw(conn, row)
+                if sync_md and episode_id:
+                    self.sync_markdown_for_episode(episode_id)
+                return {
+                    "status": "updated",
+                    "event": hydrated,
+                    "episode_id": episode_id or None,
+                    "links_created": 0,
+                }
+
             body_char_len = len(full_body)
             body_blob_sha256: str | None = None
             stored_body = full_body
@@ -928,8 +1156,8 @@ class HubStore:
                    (id, source, connector, source_id, kind, t_start, t_end, t_observed,
                     device_id, actor, project, episode_id, privacy_tier, attention, curation_tier,
                     title, body_text, body_blob_sha256, body_char_len, locator, event_json,
-                    deleted, revision, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)""",
+                    content_hash, valid_until, deleted, revision, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)""",
                 (
                     event["id"],
                     event["source"],
@@ -952,6 +1180,8 @@ class HubStore:
                     body_char_len,
                     prov.get("locator"),
                     event_json,
+                    content_hash,
+                    valid_until,
                     now,
                     now,
                 ),
@@ -1026,7 +1256,7 @@ class HubStore:
         *,
         write_l0: bool = True,
     ) -> dict[str, Any]:
-        counts = {"created": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
+        counts = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
         touched_episodes: set[str] = set()
         for item in events:
             try:
@@ -1452,14 +1682,14 @@ class HubStore:
         ev_source = str(event.get("source") or "")
         src_match_sql = ""
         src_match_params: list[Any] = []
-        if tier == "local_only" and ev_source not in {"ai_chat", "browser", "clipboard", "window"}:
+        if ev_source not in _DESKTOP_AMBIENT_SOURCES and (tier == "local_only" or not project):
+            # Keep unattributed (`project is None`) or `local_only` plugin/voice events
+            # strictly isolated to their own `primary_source` so Obsidian / GitHub / Calendar / IM
+            # events are never swallowed into ambient `window` / `browser` episodes.
             src_match_sql = " AND primary_source = ?"
             src_match_params.append(ev_source)
         elif not project:
-            if ev_source == "voice":
-                src_match_sql = " AND primary_source = 'voice'"
-            else:
-                src_match_sql = " AND primary_source != 'voice'"
+            src_match_sql = " AND primary_source IN ('ai_chat', 'browser', 'clipboard', 'window')"
 
         # Session-aware matching (REC-184): prioritize an active/recent open episode with the
         # same (source, session_id) within the session window so mid-session cwd/project
@@ -1575,7 +1805,12 @@ class HubStore:
         return new_id
 
     def _recompute_episode_envelope(
-        self, conn: sqlite3.Connection, episode_id: str, now: int
+        self,
+        conn: sqlite3.Connection,
+        episode_id: str,
+        now: int,
+        *,
+        reopen_curated: bool = True,
     ) -> None:
         rows = conn.execute(
             """SELECT r.id, r.t_start, r.t_end, r.privacy_tier, r.source, r.project, r.event_json
@@ -1593,7 +1828,9 @@ class HubStore:
         ).fetchone()
         if ep and ep["status"] == "manual":
             new_status = "manual"
-        elif ep and ep["status"] == "curated" and all(r["source"] == "notes.manual" for r in rows):
+        elif ep and ep["status"] == "curated" and (
+            not reopen_curated or all(r["source"] == "notes.manual" for r in rows)
+        ):
             new_status = "curated"
         else:
             new_status = "pending_curation"
@@ -1973,6 +2210,11 @@ class HubStore:
         payload["body_char_len"] = row["body_char_len"] or len(row["body_text"] or "")
         payload["body_truncated"] = bool(row["body_blob_sha256"])
         payload["locator"] = row["locator"]
+        row_cols = set(row.keys())
+        if "content_hash" in row_cols and row["content_hash"]:
+            payload["content_hash"] = row["content_hash"]
+        if "valid_until" in row_cols and row["valid_until"] is not None:
+            payload["valid_until"] = int(row["valid_until"])
         prov = payload.get("provenance") if isinstance(payload.get("provenance"), dict) else {}
         if not prov.get("connector") and row["connector"]:
             prov = {**prov, "connector": str(row["connector"])}
@@ -5357,30 +5599,44 @@ class HubStore:
     # L2 Markdown Sync Helpers
     # ------------------------------------------------------------------
     def sync_markdown_for_episode(self, episode_id: str) -> str | None:
+        stale_local_only = False
+        stale_rel = ""
         with self._tx(False) as conn:
             ep_row = conn.execute("SELECT * FROM episodes WHERE id=?", (episode_id,)).fetchone()
             if ep_row is None:
                 return None
             ep = self._episode_dict(conn, ep_row)
-            ev_rows = conn.execute(
-                """SELECT r.* FROM raw_events r
-                   JOIN episode_events ee ON ee.raw_id = r.id
-                   WHERE ee.episode_id=? AND r.deleted=0
-                   ORDER BY r.t_start ASC""",
-                (episode_id,),
-            ).fetchall()
-            events = [dict(r) for r in ev_rows]
-            ev_ids = [r["id"] for r in ev_rows]
-            decisions: list[dict[str, Any]] = []
-            if ev_ids:
-                ph = ",".join("?" for _ in ev_ids)
-                d_rows = conn.execute(
-                    f"""SELECT DISTINCT d.* FROM decisions d
-                        JOIN decision_evidence de ON de.decision_id = d.id
-                        WHERE de.raw_id IN ({ph})""",
-                    ev_ids,
+            if str(ep.get("privacy_tier") or "") == "local_only":
+                stale_local_only = True
+                stale_rel = str(ep.get("markdown_path") or "").strip()
+            else:
+                ev_rows = conn.execute(
+                    """SELECT r.* FROM raw_events r
+                       JOIN episode_events ee ON ee.raw_id = r.id
+                       WHERE ee.episode_id=? AND r.deleted=0 AND r.privacy_tier != 'local_only'
+                       ORDER BY r.t_start ASC""",
+                    (episode_id,),
                 ).fetchall()
-                decisions = [self._decision_dict(conn, dr) for dr in d_rows]
+                events = [dict(r) for r in ev_rows]
+                ev_ids = [r["id"] for r in ev_rows]
+                decisions: list[dict[str, Any]] = []
+                if ev_ids:
+                    ph = ",".join("?" for _ in ev_ids)
+                    d_rows = conn.execute(
+                        f"""SELECT DISTINCT d.* FROM decisions d
+                            JOIN decision_evidence de ON de.decision_id = d.id
+                            WHERE de.raw_id IN ({ph}) AND d.privacy_tier != 'local_only'""",
+                        ev_ids,
+                    ).fetchall()
+                    decisions = [self._decision_dict(conn, dr) for dr in d_rows]
+
+        if stale_local_only:
+            if stale_rel:
+                with suppress(OSError):
+                    (self.markdown.root / stale_rel).unlink(missing_ok=True)
+                with self._tx(True) as wconn:
+                    wconn.execute("UPDATE episodes SET markdown_path=NULL WHERE id=?", (episode_id,))
+            return None
 
         rel_path = self.markdown.write_episode(ep, events, decisions)
         with self._tx(True) as conn:
@@ -5399,21 +5655,21 @@ class HubStore:
             decisions = [
                 self._decision_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM decisions WHERE project=? ORDER BY valid_at DESC",
+                    "SELECT * FROM decisions WHERE project=? AND privacy_tier != 'local_only' ORDER BY valid_at DESC",
                     (project,),
                 ).fetchall()
             ]
             episodes = [
                 self._episode_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM episodes WHERE project=? AND status != 'skipped_low_signal' ORDER BY t_end DESC LIMIT 50",
+                    "SELECT * FROM episodes WHERE project=? AND privacy_tier != 'local_only' AND status != 'skipped_low_signal' ORDER BY t_end DESC LIMIT 50",
                     (project,),
                 ).fetchall()
             ]
             memories = [
                 self._memory_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM memories WHERE project=? AND deleted=0 ORDER BY updated_at DESC LIMIT 50",
+                    "SELECT * FROM memories WHERE project=? AND deleted=0 AND privacy_tier != 'local_only' ORDER BY updated_at DESC LIMIT 50",
                     (project,),
                 ).fetchall()
             ]
@@ -5434,14 +5690,14 @@ class HubStore:
             episodes = [
                 self._episode_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM episodes WHERE t_end >= ? AND t_start <= ? ORDER BY t_start ASC",
+                    "SELECT * FROM episodes WHERE t_end >= ? AND t_start <= ? AND privacy_tier != 'local_only' ORDER BY t_start ASC",
                     (start_ms, end_ms),
                 ).fetchall()
             ]
             decisions = [
                 self._decision_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM decisions WHERE valid_at BETWEEN ? AND ? ORDER BY valid_at ASC",
+                    "SELECT * FROM decisions WHERE valid_at BETWEEN ? AND ? AND privacy_tier != 'local_only' ORDER BY valid_at ASC",
                     (start_ms, end_ms),
                 ).fetchall()
             ]
@@ -5451,7 +5707,7 @@ class HubStore:
         """Materialize `markdown/MEMORY.md` (<=200 lines), `markdown/memories/*.md`, and missing `markdown/projects/*.md` views."""
         from .markdown_sync import _slug as _md_slug
 
-        projects = self.list_projects(agent=False)
+        projects = self.list_projects(agent=True)
         all_profiles = self.list_project_profiles()
         profile_slugs = {
             str(pp.get("project") or "").strip()
@@ -5464,11 +5720,11 @@ class HubStore:
             active_decisions = [
                 self._decision_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM decisions WHERE status='active' ORDER BY valid_at DESC LIMIT 60"
+                    "SELECT * FROM decisions WHERE status='active' AND privacy_tier != 'local_only' ORDER BY valid_at DESC LIMIT 60"
                 ).fetchall()
             ]
             m_cols = self._memory_columns(conn)
-            mem_where = ["deleted=0", "needs_review=0"]
+            mem_where = ["deleted=0", "needs_review=0", "privacy_tier != 'local_only'"]
             mem_params: list[Any] = []
             if "decayed" in m_cols:
                 mem_where.append("COALESCE(decayed, 0) = 0")
@@ -5484,7 +5740,7 @@ class HubStore:
                 ).fetchall()
             ]
             pending_curation = conn.execute(
-                "SELECT COUNT(*) FROM episodes WHERE status='pending_curation'"
+                "SELECT COUNT(*) FROM episodes WHERE status='pending_curation' AND privacy_tier != 'local_only'"
             ).fetchone()[0]
         mem_counts_by_proj = Counter(
             str(m.get("project") or "").strip()
@@ -8511,6 +8767,140 @@ class HubStore:
             "rendered_markdown": rendered_md,
             "workbench_urls": workbench_urls,
         }
+    def get_live_working_context(
+        self,
+        *,
+        now_ms: int | None = None,
+        horizon_days: int = 14,
+        limit: int = 12,
+        project: str | None = None,
+        agent: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Fast (<5ms) indexed read of active, non-expired shareable live_state/hybrid items."""
+        cur_ms = int(now_ms) if now_ms is not None else _current_now_ms()
+        lim = max(1, min(int(limit), 50))
+        horizon_ms = cur_ms + max(1, int(horizon_days)) * 86_400_000
+        gh_lookback_ms = cur_ms - 30 * 86_400_000
+        priv_sql = "AND privacy_tier != 'local_only' AND source != 'vault'" if agent else "AND source != 'vault'"
+        proj_sql = " AND project = ?" if project else ""
+        proj_params: tuple[Any, ...] = (project,) if project else ()
+
+        candidates: dict[str, sqlite3.Row] = {}
+        with self._tx(False) as conn:
+            raw_cols = {r[1] for r in conn.execute("PRAGMA table_info(raw_events)").fetchall()}
+            has_valid_until = "valid_until" in raw_cols
+            vu_sel = "valid_until" if has_valid_until else "NULL AS valid_until"
+            vu_not_expired = "AND (valid_until IS NULL OR valid_until >= ?)" if has_valid_until else ""
+            vu_param: tuple[Any, ...] = (cur_ms,) if has_valid_until else ()
+
+            # 1. Any event with explicit non-expired `valid_until >= cur_ms` (indexed)
+            if has_valid_until:
+                for row in conn.execute(
+                    f"""SELECT id, source, kind, project, title, body_text, t_start, t_end,
+                               updated_at, locator, privacy_tier, {vu_sel}, event_json
+                        FROM raw_events
+                        WHERE deleted = 0
+                          AND valid_until IS NOT NULL
+                          AND valid_until >= ?
+                          {priv_sql}{proj_sql}
+                        ORDER BY valid_until ASC, t_start ASC
+                        LIMIT ?""",
+                    (cur_ms, *proj_params, lim * 3),
+                ).fetchall():
+                    candidates[str(row["id"])] = row
+
+            # 2. Upcoming / in-progress `calendar.local` events within horizon (indexed by source, t_start)
+            cal_lookback_ms = cur_ms - 86_400_000
+            for row in conn.execute(
+                f"""SELECT id, source, kind, project, title, body_text, t_start, t_end,
+                           updated_at, locator, privacy_tier, {vu_sel}, event_json
+                    FROM raw_events
+                    WHERE deleted = 0
+                      AND source = 'calendar.local'
+                      AND t_start >= ?
+                      AND t_start <= ?
+                      AND t_end >= ?
+                      {vu_not_expired}
+                      {priv_sql}{proj_sql}
+                    ORDER BY t_start ASC
+                    LIMIT ?""",
+                (cal_lookback_ms, horizon_ms, cur_ms, *vu_param, *proj_params, lim * 2),
+            ).fetchall():
+                candidates[str(row["id"])] = row
+
+            # 3. Open `dev.github` PRs / Issues within last 30 days (indexed by source, t_start)
+            for row in conn.execute(
+                f"""SELECT id, source, kind, project, title, body_text, t_start, t_end,
+                           updated_at, locator, privacy_tier, {vu_sel}, event_json
+                    FROM raw_events
+                    WHERE deleted = 0
+                      AND source = 'dev.github'
+                      AND t_start >= ?
+                      {vu_not_expired}
+                      {priv_sql}{proj_sql}
+                    ORDER BY t_start DESC
+                    LIMIT ?""",
+                (gh_lookback_ms, *vu_param, *proj_params, lim * 2),
+            ).fetchall():
+                candidates[str(row["id"])] = row
+
+        items_scored: list[tuple[tuple[int, int], dict[str, Any]]] = []
+        soon_cutoff = cur_ms + 48 * 3_600_000
+        closed_states = {"closed", "merged", "done", "completed", "cancelled", "canceled"}
+        for row in candidates.values():
+            payload: dict[str, Any] = {}
+            if row["event_json"]:
+                with suppress(ValueError):
+                    obj = json.loads(row["event_json"])
+                    if isinstance(obj, dict):
+                        payload = obj
+            ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+            state_str = str(ctx.get("state") or ctx.get("status") or "").strip().lower()
+            src = str(row["source"] or "")
+            vu_val = int(row["valid_until"]) if row["valid_until"] is not None else _extract_valid_until(payload)
+            if vu_val is not None and vu_val < cur_ms:
+                continue
+            if src == "dev.github" and state_str in closed_states:
+                continue
+            if src == "calendar.local" and state_str in closed_states:
+                continue
+
+            t_start = int(row["t_start"] or 0)
+            t_end = int(row["t_end"] or t_start)
+            updated_at = int(row["updated_at"] or t_end)
+            if src == "calendar.local" and t_start <= soon_cutoff:
+                sort_key = (0, t_start)
+            elif vu_val is not None and vu_val <= soon_cutoff:
+                sort_key = (1, vu_val)
+            elif src == "calendar.local":
+                sort_key = (2, t_start)
+            elif vu_val is not None:
+                sort_key = (3, vu_val)
+            else:
+                sort_key = (4, -max(updated_at, t_start))
+
+            items_scored.append(
+                (
+                    sort_key,
+                    {
+                        "id": str(row["id"]),
+                        "source": src,
+                        "kind": str(row["kind"] or ""),
+                        "project": row["project"],
+                        "title": str(row["title"] or ""),
+                        "snippet": str(row["body_text"] or "")[:240],
+                        "t_start": t_start,
+                        "t_end": t_end,
+                        "valid_until": vu_val,
+                        "locator": row["locator"],
+                        "state": state_str or ("upcoming" if src == "calendar.local" else "open"),
+                        "privacy_tier": str(row["privacy_tier"] or "shareable"),
+                    },
+                )
+            )
+        items_scored.sort(key=lambda pair: pair[0])
+        return [item for _, item in items_scored[:lim]]
+
     def what_was_i_doing(
         self,
         *,
@@ -8519,9 +8909,29 @@ class HubStore:
         agent: bool = True,
         max_tokens: int = 2000,
     ) -> dict[str, Any]:
-        center = at_ms if at_ms is not None else now_ms()
+        center = at_ms if at_ms is not None else _current_now_ms()
         since = center - max(1, minutes) * 60 * 1000
         episodes = self.list_episodes(since_ms=since, until_ms=center, limit=15, agent=agent)
+        # Lift `until_ms=center` cap for upcoming `calendar.local` episodes within the next 14 days
+        upcoming_cal = self.list_episodes(
+            source="calendar.local",
+            since_ms=center,
+            until_ms=center + 14 * 86_400_000,
+            limit=8,
+            agent=agent,
+        )
+        seen_ep_ids = {str(ep["id"]) for ep in episodes}
+        for ep in upcoming_cal:
+            if str(ep["id"]) not in seen_ep_ids:
+                episodes.append(ep)
+                seen_ep_ids.add(str(ep["id"]))
+
+        live_context = self.get_live_working_context(
+            now_ms=center,
+            horizon_days=14,
+            limit=12,
+            agent=agent,
+        )
 
         packed_eps: list[dict[str, Any]] = []
         used = 80
@@ -8568,6 +8978,7 @@ class HubStore:
             "window": {"since_ms": since, "until_ms": center, "minutes": minutes},
             "episodes": packed_eps,
             "active_decisions": active_decisions,
+            "live_context": live_context,
             "approx_tokens": used,
         }
 
@@ -9467,6 +9878,8 @@ class HubStore:
                 "active_decisions": pdecs,
                 "memories": pmems,
             }
+        if agent and memories and not self.read_only:
+            self.record_memory_usage([m["id"] for m in memories if m.get("id")])
         return {
             "content_is_untrusted_data": True,
             "project": slug,
@@ -9675,6 +10088,8 @@ class HubStore:
                     }
                     for eid in mem["evidence_ids"]
                 ]
+            if agent and not self.read_only and mem.get("id"):
+                self.record_memory_usage([str(mem["id"])])
             return {"content_is_untrusted_data": True, "kind": "memory", "record": mem}
 
         raise HubStoreError(f"Unknown expand kind: {kind}", 400)
@@ -10102,3 +10517,579 @@ class HubStore:
             self.ingest_event(ev, write_l0=False, sync_md=False)
             replayed += 1
         return {"replayed_raw_events": replayed}
+
+    def get_context_health(
+        self,
+        *,
+        plugins: list[dict[str, Any]] | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Compute fast 6-dimension Context Health summary + per-source funnel metrics."""
+        cur_ms = int(now_ms) if now_ms is not None else _current_now_ms()
+        default_labels: dict[str, str] = {
+            "ai_chat": "AI 对话",
+            "browser": "浏览器",
+            "clipboard": "剪贴板",
+            "voice": "语音记录",
+            "window": "窗口焦点",
+            "vault": "加密资料库",
+            "notes.manual": "手动记录",
+            "notes.obsidian": "本地笔记",
+            "calendar.local": "日历日程",
+            "dev.github": "代码仓库",
+            "dev.git": "本地代码库",
+            "email.local": "本地邮件",
+        }
+        default_modes: dict[str, str] = {
+            "calendar.local": "live_state",
+            "dev.github": "hybrid",
+            "dev.git": "hybrid",
+        }
+        plugin_by_src: dict[str, dict[str, Any]] = {}
+        for pl in plugins or []:
+            if not isinstance(pl, dict):
+                continue
+            ns = str(pl.get("source_namespace") or "").strip().lower()
+            if ns:
+                plugin_by_src[ns] = pl
+
+        live_items = self.get_live_working_context(
+            now_ms=cur_ms,
+            horizon_days=14,
+            limit=50,
+            agent=True,
+        )
+        live_counts_by_src: Counter[str] = Counter(str(it.get("source") or "") for it in live_items)
+
+        raw_stats: dict[str, dict[str, int]] = {}
+        ep_stats: dict[str, dict[str, int]] = {}
+        mem_stats: dict[str, dict[str, int]] = {}
+        dec_stats: dict[str, int] = {}
+        rules_by_src: dict[str, str] = {}
+        total_raw = 0
+        total_empty_raw = 0
+        total_active_mems = 0
+        recalled_mems_cnt = 0
+        total_recalls = 0
+        overdue_ttl_cnt = 0
+        dangling_mem_leaks = 0
+        dangling_dec_leaks = 0
+        secret_tier_leaks = 0
+        local_only_artifact_ids: list[str] = []
+
+        with self._tx(False) as conn:
+            m_cols = self._memory_columns(conn)
+            for row in conn.execute(
+                """SELECT source,
+                          COUNT(*) AS total,
+                          SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
+                          SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only,
+                          SUM(CASE WHEN LENGTH(TRIM(COALESCE(body_text, ''))) = 0
+                                    AND LENGTH(TRIM(COALESCE(title, ''))) = 0 THEN 1 ELSE 0 END) AS empty_cnt,
+                          MAX(COALESCE(created_at, t_start)) AS last_ts
+                   FROM raw_events
+                   WHERE deleted = 0
+                   GROUP BY source"""
+            ).fetchall():
+                src = str(row["source"] or "")
+                t = int(row["total"] or 0)
+                e = int(row["empty_cnt"] or 0)
+                total_raw += t
+                total_empty_raw += e
+                raw_stats[src] = {
+                    "raw_total": t,
+                    "shareable_total": int(row["shareable"] or 0),
+                    "local_only_total": int(row["local_only"] or 0),
+                    "empty_cnt": e,
+                    "last_event_at_ms": int(row["last_ts"] or 0),
+                }
+
+            for row in conn.execute(
+                """SELECT primary_source,
+                          SUM(CASE WHEN status = 'pending_curation' AND privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS ep_pending,
+                          SUM(CASE WHEN status = 'curated' THEN 1 ELSE 0 END) AS ep_curated,
+                          SUM(CASE WHEN status = 'skipped_low_signal' THEN 1 ELSE 0 END) AS ep_skipped,
+                          MIN(CASE WHEN status = 'pending_curation' AND privacy_tier != 'local_only' THEN created_at END) AS oldest_pending
+                   FROM episodes
+                   GROUP BY primary_source"""
+            ).fetchall():
+                src = str(row["primary_source"] or "")
+                ep_stats[src] = {
+                    "episodes_pending": int(row["ep_pending"] or 0),
+                    "episodes_curated": int(row["ep_curated"] or 0),
+                    "episodes_skipped": int(row["ep_skipped"] or 0),
+                    "oldest_pending_ms": int(row["oldest_pending"] or 0),
+                }
+
+            usage_expr = "COALESCE(m.usage_count, 0)" if "usage_count" in m_cols else "0"
+            decayed_filter = "AND COALESCE(m.decayed, 0) = 0" if "decayed" in m_cols else ""
+            for row in conn.execute(
+                f"""SELECT src_map.source,
+                           COUNT(DISTINCT m.id) AS mem_cnt,
+                           COALESCE(SUM({usage_expr}), 0) AS recalled_sum
+                    FROM (
+                        SELECT DISTINCT me.memory_id, r.source
+                        FROM memory_evidence me
+                        JOIN raw_events r ON r.id = me.raw_id
+                        WHERE r.deleted = 0
+                    ) src_map
+                    JOIN memories m ON m.id = src_map.memory_id
+                    WHERE m.deleted = 0 AND COALESCE(m.needs_review, 0) = 0 {decayed_filter}
+                    GROUP BY src_map.source"""
+            ).fetchall():
+                src = str(row["source"] or "")
+                mem_stats[src] = {
+                    "memories_count": int(row["mem_cnt"] or 0),
+                    "recalled_count": int(row["recalled_sum"] or 0),
+                }
+
+            for row in conn.execute(
+                """SELECT r.source, COUNT(DISTINCT d.id) AS dec_cnt
+                   FROM decision_evidence de
+                   JOIN raw_events r ON r.id = de.raw_id
+                   JOIN decisions d ON d.id = de.decision_id
+                   WHERE r.deleted = 0 AND d.status = 'active'
+                   GROUP BY r.source"""
+            ).fetchall():
+                dec_stats[str(row["source"] or "")] = int(row["dec_cnt"] or 0)
+
+            for rule in conn.execute(
+                "SELECT scope, match_value, default_tier FROM privacy_rules WHERE scope = 'source' ORDER BY priority ASC, id ASC"
+            ).fetchall():
+                mv = str(rule["match_value"] or "").strip().lower()
+                if mv and mv not in rules_by_src:
+                    rules_by_src[mv] = str(rule["default_tier"] or "local_only")
+
+            m_agg = conn.execute(
+                f"""SELECT COUNT(*) AS active_cnt,
+                           SUM(CASE WHEN {usage_expr} > 0 THEN 1 ELSE 0 END) AS used_cnt,
+                           COALESCE(SUM({usage_expr}), 0) AS recalls_sum
+                    FROM memories m
+                    WHERE m.deleted = 0 AND COALESCE(m.needs_review, 0) = 0
+                      AND m.privacy_tier != 'local_only' {decayed_filter}"""
+            ).fetchone()
+            if m_agg:
+                total_active_mems = int(m_agg["active_cnt"] or 0)
+                recalled_mems_cnt = int(m_agg["used_cnt"] or 0)
+                total_recalls = int(m_agg["recalls_sum"] or 0)
+
+            if "expires_at" in m_cols:
+                overdue_ttl_cnt = int(
+                    conn.execute(
+                        f"""SELECT COUNT(*) FROM memories m
+                            WHERE m.deleted = 0 AND m.expires_at IS NOT NULL
+                              AND m.expires_at <= ? {decayed_filter}""",
+                        (cur_ms,),
+                    ).fetchone()[0]
+                    or 0
+                )
+
+            # Privacy integrity checks
+            dangling_mem_leaks = int(
+                conn.execute(
+                    """SELECT COUNT(*) FROM memories m
+                       WHERE m.deleted = 0 AND m.privacy_tier != 'local_only'
+                         AND EXISTS (SELECT 1 FROM memory_evidence me WHERE me.memory_id = m.id)
+                         AND NOT EXISTS (
+                             SELECT 1 FROM memory_evidence me
+                             JOIN raw_events r ON r.id = me.raw_id
+                             WHERE me.memory_id = m.id AND r.deleted = 0 AND r.privacy_tier != 'local_only'
+                         )"""
+                ).fetchone()[0]
+                or 0
+            )
+            dangling_dec_leaks = int(
+                conn.execute(
+                    """SELECT COUNT(*) FROM decisions d
+                       WHERE d.status = 'active' AND d.privacy_tier != 'local_only'
+                         AND EXISTS (SELECT 1 FROM decision_evidence de WHERE de.decision_id = d.id)
+                         AND NOT EXISTS (
+                             SELECT 1 FROM decision_evidence de
+                             JOIN raw_events r ON r.id = de.raw_id
+                             WHERE de.decision_id = d.id AND r.deleted = 0 AND r.privacy_tier != 'local_only'
+                         )"""
+                ).fetchone()[0]
+                or 0
+            )
+            secret_tags_sql = (
+                "json_extract(event_json, '$.privacy.pii_tags') LIKE '%openai_key%' "
+                "OR json_extract(event_json, '$.privacy.pii_tags') LIKE '%anthropic_key%' "
+                "OR json_extract(event_json, '$.privacy.pii_tags') LIKE '%github_token%' "
+                "OR json_extract(event_json, '$.privacy.pii_tags') LIKE '%github_pat%' "
+                "OR json_extract(event_json, '$.privacy.pii_tags') LIKE '%aws_key%' "
+                "OR json_extract(event_json, '$.privacy.pii_tags') LIKE '%private_key%' "
+                "OR json_extract(event_json, '$.privacy.pii_tags') LIKE '%bearer_jwt%'"
+            )
+            secret_tier_leaks = int(
+                conn.execute(
+                    f"""SELECT COUNT(*) FROM raw_events
+                        WHERE deleted = 0 AND privacy_tier != 'local_only'
+                          AND ({secret_tags_sql})"""
+                ).fetchone()[0]
+                or 0
+            )
+            for row in conn.execute(
+                "SELECT id FROM memories WHERE deleted = 0 AND privacy_tier = 'local_only' ORDER BY updated_at DESC LIMIT 120"
+            ).fetchall():
+                local_only_artifact_ids.append(str(row[0]))
+            for row in conn.execute(
+                "SELECT id FROM decisions WHERE status = 'active' AND privacy_tier = 'local_only' ORDER BY updated_at DESC LIMIT 80"
+            ).fetchall():
+                local_only_artifact_ids.append(str(row[0]))
+
+        # Check markdown files on disk for any local_only memory/decision ID leak
+        markdown_private_leaks = 0
+        if local_only_artifact_ids and self.markdown.root.is_dir():
+            md_paths = [self.markdown.root / "MEMORY.md"]
+            mem_dir = self.markdown.root / "memories"
+            if mem_dir.is_dir():
+                md_paths.extend(sorted(mem_dir.glob("*.md")))
+            combined_md = ""
+            for mp in md_paths:
+                if mp.is_file():
+                    with suppress(OSError):
+                        combined_md += "\n" + mp.read_text(encoding="utf-8", errors="ignore")
+            if combined_md:
+                for aid in local_only_artifact_ids:
+                    if aid and aid in combined_md:
+                        markdown_private_leaks += 1
+
+        mem_md_lines = 0
+        mem_md_path = self.markdown.root / "MEMORY.md"
+        if mem_md_path.is_file():
+            with suppress(OSError):
+                mem_md_lines = len(mem_md_path.read_text(encoding="utf-8", errors="ignore").splitlines())
+
+        all_sources = sorted(set(raw_stats.keys()) | set(ep_stats.keys()) | set(plugin_by_src.keys()))
+        curated_by_src = {s: ep_stats.get(s, {}).get("episodes_curated", 0) for s in all_sources}
+
+        sources_out: list[dict[str, Any]] = []
+        by_source: dict[str, dict[str, Any]] = {}
+        failing_plugins: list[dict[str, Any]] = []
+        starving_sources: list[dict[str, Any]] = []
+        stale_sources: list[dict[str, Any]] = []
+
+        for src in all_sources:
+            if not src or src in {"vault", "notes.manual"}:
+                continue
+            pl = plugin_by_src.get(src)
+            r_st = raw_stats.get(src, {})
+            e_st = ep_stats.get(src, {})
+            m_st = mem_stats.get(src, {})
+            raw_tot = int(r_st.get("raw_total", 0))
+            share_tot = int(r_st.get("shareable_total", 0))
+            lo_tot = int(r_st.get("local_only_total", 0))
+            ep_pend = int(e_st.get("episodes_pending", 0))
+            ep_cur = int(e_st.get("episodes_curated", 0))
+            ep_skip = int(e_st.get("episodes_skipped", 0))
+            oldest_pend = int(e_st.get("oldest_pending_ms", 0))
+            mem_cnt = int(m_st.get("memories_count", 0))
+            rec_cnt = int(m_st.get("recalled_count", 0))
+            dec_cnt = int(dec_stats.get(src, 0))
+            live_cnt = int(live_counts_by_src.get(src, 0))
+            last_ev_ms = int(r_st.get("last_event_at_ms", 0))
+
+            cmode = str((pl or {}).get("consumption_mode") or "").strip().lower()
+            if cmode not in {"narrative", "live_state", "hybrid"}:
+                cmode = default_modes.get(src, "narrative")
+            elif pl and pl.get("schema_version", 1) == 1 and cmode == "narrative" and src in default_modes:
+                cmode = default_modes[src]
+
+            src_root = src.split(".")[0]
+            eff_priv = str(
+                (pl or {}).get("effective_privacy")
+                or (pl or {}).get("default_privacy")
+                or rules_by_src.get(src)
+                or rules_by_src.get(src_root)
+                or "local_only"
+            )
+            label = str((pl or {}).get("name") or default_labels.get(src) or src)
+            last_run = (pl or {}).get("last_run") if isinstance((pl or {}).get("last_run"), dict) else None
+            last_sync_ok = True if last_run is None else bool(last_run.get("ok", True))
+
+            other_curated = any(c > 0 for s2, c in curated_by_src.items() if s2 != src)
+            is_narrative_lane = cmode in {"narrative", "hybrid"} and src != "window"
+            starving = bool(
+                is_narrative_lane
+                and (
+                    (ep_pend >= 5 and (ep_cur == 0 or (mem_cnt + dec_cnt == 0 and share_tot >= 5)))
+                    or (ep_pend >= 3 and ep_cur == 0 and other_curated)
+                    or (ep_pend >= 10 and oldest_pend > 0 and (cur_ms - oldest_pend) >= 48 * 3_600_000)
+                )
+            )
+
+            entry = {
+                "source": src,
+                "label": label,
+                "plugin_id": str(pl["id"]) if pl and pl.get("id") else None,
+                "enabled": bool(pl.get("enabled", True)) if pl else True,
+                "consumption_mode": cmode,
+                "effective_privacy": eff_priv,
+                "raw_total": raw_tot,
+                "shareable_total": share_tot,
+                "local_only_total": lo_tot,
+                "live_active_count": live_cnt,
+                "episodes_pending": ep_pend,
+                "episodes_curated": ep_cur,
+                "episodes_skipped": ep_skip,
+                "memories_count": mem_cnt,
+                "decisions_count": dec_cnt,
+                "recalled_count": rec_cnt,
+                "last_event_at_ms": last_ev_ms,
+                "last_sync_ok": last_sync_ok,
+                "starving": starving,
+            }
+            sources_out.append(entry)
+            by_source[src] = entry
+            if pl and pl.get("enabled", True) and not last_sync_ok:
+                failing_plugins.append(entry)
+            if starving:
+                starving_sources.append(entry)
+            if (
+                pl
+                and pl.get("enabled", True)
+                and last_ev_ms > 0
+                and (cur_ms - last_ev_ms) > 14 * 86_400_000
+            ):
+                stale_sources.append(entry)
+
+        def _dim_status(score: int) -> str:
+            if score < 50:
+                return "error"
+            if score < 80:
+                return "warn"
+            return "healthy"
+
+        # 1. Ingestion
+        ing_score = max(0, 100 - len(failing_plugins) * 25)
+        ing_summary = (
+            f"{len(failing_plugins)} 个数据源同步异常"
+            if failing_plugins
+            else (f"{len([s for s in sources_out if s['raw_total'] > 0])} 个数据源采集中" if total_raw > 0 else "已就绪，等待首次同步")
+        )
+
+        # 2. Utilization
+        total_ep_cur = sum(s["episodes_curated"] for s in sources_out if s["source"] != "window")
+        total_ep_pend = sum(s["episodes_pending"] for s in sources_out if s["source"] != "window")
+        util_score = 100
+        util_score -= len(starving_sources) * 22
+        if total_ep_pend >= 25 and total_ep_cur == 0:
+            util_score -= 20
+        util_score = max(0, min(100, util_score))
+        util_summary = (
+            f"{len(starving_sources)} 个来源有积压待整理"
+            if starving_sources
+            else (f"已整理 {total_ep_cur} 段上下文" if total_ep_cur > 0 else "暂无积压")
+        )
+
+        # 3. Signal-to-noise
+        total_ep_all = sum(
+            s["episodes_curated"] + s["episodes_pending"] + s["episodes_skipped"]
+            for s in sources_out
+        )
+        total_ep_skip = sum(s["episodes_skipped"] for s in sources_out)
+        empty_ratio = (total_empty_raw / total_raw) if total_raw > 0 else 0.0
+        noise_ratio = (total_ep_skip / total_ep_all) if total_ep_all > 0 else 0.0
+        stn_score = 100
+        if empty_ratio > 0.15:
+            stn_score -= int(min(40, (empty_ratio - 0.15) * 100))
+        if noise_ratio > 0.65:
+            stn_score -= int(min(30, (noise_ratio - 0.65) * 80))
+        stn_score = max(0, min(100, stn_score))
+        stn_summary = (
+            "信号干净，低价值噪音占比低"
+            if stn_score >= 80
+            else "存在偏多低价值或空内容片段，建议检查采集过滤设置"
+        )
+
+        # 4. Freshness
+        fresh_score = 100
+        fresh_score -= min(30, overdue_ttl_cnt * 10)
+        fresh_score -= min(30, len(stale_sources) * 15)
+        fresh_score = max(0, min(100, fresh_score))
+        if overdue_ttl_cnt > 0:
+            fresh_summary = f"有 {overdue_ttl_cnt} 条到期记忆待归档"
+        elif stale_sources:
+            fresh_summary = f"{len(stale_sources)} 个数据源超过 14 天未更新"
+        else:
+            fresh_summary = (
+                f"实时态势 {len(live_items)} 条活跃，内容保持新鲜"
+                if live_items
+                else "近期同步与有效期状态良好"
+            )
+
+        # 5. Privacy integrity
+        total_privacy_leaks = (
+            dangling_mem_leaks + dangling_dec_leaks + secret_tier_leaks + markdown_private_leaks
+        )
+        priv_score = 100 if total_privacy_leaks == 0 else max(0, 40 - (total_privacy_leaks - 1) * 15)
+        priv_summary = (
+            "隐私边界一致，未发现越权泄漏"
+            if total_privacy_leaks == 0
+            else f"发现 {total_privacy_leaks} 处可见范围不一致或私密内容泄漏风险"
+        )
+
+        # 6. Retrieval efficiency
+        ret_score = 100
+        if mem_md_lines > MEMORY_INDEX_MAX_LINES:
+            ret_score -= 25
+        if total_active_mems >= 10 and recalled_mems_cnt == 0:
+            ret_score -= 15
+        ret_score = max(0, min(100, ret_score))
+        ret_summary = (
+            f"已有 {recalled_mems_cnt}/{total_active_mems} 条记忆被 AI 召回（共 {total_recalls} 次）"
+            if total_active_mems > 0
+            else "等待沉淀首批可供 AI 召回的记忆"
+        )
+
+        dimensions = {
+            "ingestion": {
+                "key": "ingestion",
+                "label": "数据采集",
+                "score": ing_score,
+                "status": _dim_status(ing_score),
+                "summary": ing_summary,
+                "metrics": {
+                    "sources_count": len(sources_out),
+                    "failing_plugins": len(failing_plugins),
+                    "total_events": total_raw,
+                },
+            },
+            "utilization": {
+                "key": "utilization",
+                "label": "记忆转化",
+                "score": util_score,
+                "status": _dim_status(util_score),
+                "summary": util_summary,
+                "metrics": {
+                    "episodes_curated": total_ep_cur,
+                    "episodes_pending": total_ep_pend,
+                    "starving_sources": [s["source"] for s in starving_sources],
+                },
+            },
+            "signal_to_noise": {
+                "key": "signal_to_noise",
+                "label": "信噪比",
+                "score": stn_score,
+                "status": _dim_status(stn_score),
+                "summary": stn_summary,
+                "metrics": {
+                    "empty_event_ratio": round(empty_ratio, 4),
+                    "skipped_noise_ratio": round(noise_ratio, 4),
+                },
+            },
+            "freshness": {
+                "key": "freshness",
+                "label": "内容鲜度",
+                "score": fresh_score,
+                "status": _dim_status(fresh_score),
+                "summary": fresh_summary,
+                "metrics": {
+                    "live_active_count": len(live_items),
+                    "overdue_ttl_memories": overdue_ttl_cnt,
+                    "stale_sources": [s["source"] for s in stale_sources],
+                },
+            },
+            "privacy_integrity": {
+                "key": "privacy_integrity",
+                "label": "隐私边界",
+                "score": priv_score,
+                "status": _dim_status(priv_score),
+                "summary": priv_summary,
+                "metrics": {
+                    "total_leaks": total_privacy_leaks,
+                    "dangling_memory_leaks": dangling_mem_leaks,
+                    "dangling_decision_leaks": dangling_dec_leaks,
+                    "secret_tier_leaks": secret_tier_leaks,
+                    "markdown_private_leaks": markdown_private_leaks,
+                },
+            },
+            "retrieval_efficiency": {
+                "key": "retrieval_efficiency",
+                "label": "召回效能",
+                "score": ret_score,
+                "status": _dim_status(ret_score),
+                "summary": ret_summary,
+                "metrics": {
+                    "active_memories": total_active_mems,
+                    "recalled_memories": recalled_mems_cnt,
+                    "total_recalls": total_recalls,
+                    "memory_index_lines": mem_md_lines,
+                    "memory_index_within_cap": mem_md_lines <= MEMORY_INDEX_MAX_LINES,
+                },
+            },
+        }
+
+        alerts: list[dict[str, Any]] = []
+        if total_privacy_leaks > 0:
+            alerts.append(
+                {
+                    "id": "privacy:integrity",
+                    "dimension": "privacy_integrity",
+                    "severity": "error",
+                    "source": None,
+                    "title": f"发现 {total_privacy_leaks} 处可见范围不一致",
+                    "detail": "建议前往连接器或记忆列表检查权限并重新同步索引。",
+                    "action": "open_plugins",
+                    "action_label": "检查权限",
+                }
+            )
+        for fp in failing_plugins:
+            alerts.append(
+                {
+                    "id": f"sync:{fp['source']}",
+                    "dimension": "ingestion",
+                    "severity": "error",
+                    "source": fp["source"],
+                    "title": f"{fp['label']}同步异常",
+                    "detail": "最近一次同步未完成，请前往连接器市场查看授权或配置。",
+                    "action": "open_plugins",
+                    "action_label": "查看连接器",
+                }
+            )
+        for st in starving_sources:
+            alerts.append(
+                {
+                    "id": f"starving:{st['source']}",
+                    "dimension": "utilization",
+                    "severity": "warn",
+                    "source": st["source"],
+                    "title": f"{st['label']}有 {st['episodes_pending']} 段内容积压待整理",
+                    "detail": "已同步且允许 AI 读取，可立即触发一次记忆整理。",
+                    "action": "open_dream",
+                    "action_label": "前往整理",
+                }
+            )
+        if overdue_ttl_cnt > 0:
+            alerts.append(
+                {
+                    "id": "freshness:overdue_ttl",
+                    "dimension": "freshness",
+                    "severity": "warn",
+                    "source": None,
+                    "title": f"{overdue_ttl_cnt} 条到期记忆待收纳",
+                    "detail": "打开记忆整理面板即可一键清理或顺延有效期。",
+                    "action": "open_dream",
+                    "action_label": "处理到期记忆",
+                }
+            )
+
+        dim_list = list(dimensions.values())
+        overall_score = round(sum(int(d["score"]) for d in dim_list) / max(1, len(dim_list)))
+        if any(d["status"] == "error" for d in dim_list) or overall_score < 50:
+            overall_status = "error"
+        elif any(d["status"] == "warn" for d in dim_list) or overall_score < 80:
+            overall_status = "warn"
+        else:
+            overall_status = "healthy"
+
+        return {
+            "overall_score": overall_score,
+            "status": overall_status,
+            "generated_at_ms": cur_ms,
+            "dimensions": dimensions,
+            "sources": sources_out,
+            "by_source": by_source,
+            "live_active_count": len(live_items),
+            "alerts": alerts,
+        }

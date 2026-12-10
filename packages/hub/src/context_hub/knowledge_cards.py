@@ -109,7 +109,7 @@ _LAST_GOOD_RUNNER: str | None = None
 VALID_KNOWLEDGE_RUNNER_MODES = frozenset({"auto", "deterministic", *CLI_RUNNER_ORDER, "openai_compat"})
 
 _EXCLUDED_SOURCES = frozenset({"window", "vault", "notes.manual"})
-_AUTO_SCAN_EXCLUDED_SOURCES = frozenset({"window", "vault", "notes.manual", "dev.github", "dev.git", "calendar.local"})
+_AUTO_SCAN_EXCLUDED_SOURCES = frozenset({"window", "vault", "notes.manual"})
 
 _SOURCE_LABELS: dict[str, str] = {
     "ai_chat": "AI 对话",
@@ -1536,13 +1536,16 @@ class KnowledgeCardStore:
             ep_rows = hub_conn.execute(
                 f"""WITH ranked AS (
                         SELECT e.id, e.title, e.summary, e.project, e.primary_source,
-                               e.t_start, e.t_end, e.privacy_tier,
+                               e.t_start, e.t_end, e.created_at, e.privacy_tier,
                                ROW_NUMBER() OVER (
                                    PARTITION BY e.primary_source
-                                   ORDER BY e.t_end DESC
+                                   ORDER BY CASE
+                                       WHEN COALESCE(e.created_at, 0) > COALESCE(e.t_end, 0) THEN e.created_at
+                                       ELSE COALESCE(e.t_end, e.created_at)
+                                   END DESC
                                ) AS src_rn
                         FROM episodes e
-                        WHERE e.t_end >= ?
+                        WHERE (e.t_end >= ? OR e.created_at >= ?)
                           AND e.primary_source NOT IN ({excl_sql})
                           {priv_sql}
                     )
@@ -1553,9 +1556,12 @@ class KnowledgeCardStore:
                             WHERE ee.episode_id = r.id AND rv.deleted = 0) AS ev_cnt
                     FROM ranked r
                     WHERE r.src_rn <= ?
-                    ORDER BY r.t_end DESC
+                    ORDER BY CASE
+                        WHEN COALESCE(r.created_at, 0) > COALESCE(r.t_end, 0) THEN r.created_at
+                        ELSE COALESCE(r.t_end, r.created_at)
+                    END DESC
                     LIMIT ?""",
-                (since_ms, per_src_cap, max(limit * 3, 80)),
+                (since_ms, since_ms, per_src_cap, max(limit * 3, 80)),
             ).fetchall()
 
             for ep in ep_rows:

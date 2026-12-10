@@ -55,13 +55,14 @@ from context_hub.models import (
     DecisionCurationIn,
     MemoryCurationIn,
     Privacy,
+    PrivacyRuleIn,
     Provenance,
     RawEventIn,
     classify_transcript_verification,
     new_ulid,
     now_ms,
 )
-from context_hub.privacy import sanitize_http_url, sanitize_raw_event_urls
+from context_hub.privacy import detect_secrets, sanitize_http_url, sanitize_raw_event_urls
 from context_hub.store import HubStore, HubStoreError
 from context_hub.tokenizer import index_tokens
 from context_vault import VaultApprovalBroker, VaultAuthError, VaultStore, default_vault_dir
@@ -181,6 +182,7 @@ class ChatDistillItemIn(BaseModel):
     scope: Literal["global", "project", "ephemeral"] = "project"
     project: str | None = Field(default=None, max_length=160)
     privacy_tier: Literal["local_only", "redacted", "shareable"] = "shareable"
+    promote_evidence: bool = False
     tags: list[str] = Field(default_factory=list)
     expires_in_days: int | None = Field(default=None, ge=0, le=3650)
 
@@ -219,6 +221,7 @@ class SourceEventPromoteIn(BaseModel):
     scope: Literal["global", "project", "ephemeral"] = "global"
     project: str | None = Field(default=None, max_length=160)
     privacy_tier: Literal["local_only", "redacted", "shareable"] = "shareable"
+    promote_evidence: bool = False
     tags: list[str] = Field(default_factory=list)
 
 
@@ -282,6 +285,11 @@ class PluginUrlInstallIn(BaseModel):
 
 class PluginEnableIn(BaseModel):
     enabled: bool
+
+
+class PluginPrivacyIn(BaseModel):
+    privacy_tier: Literal["shareable", "local_only", "redacted"]
+    apply_existing: bool = True
 
 
 class PluginConfigIn(BaseModel):
@@ -1793,37 +1801,39 @@ class _DarwinLibProcSampler:
 
 
 _VALID_PRIVACY_TIERS = frozenset({"local_only", "redacted", "shareable"})
+_HARD_SECRET_PII_TAGS = frozenset(
+    {
+        "openai_key",
+        "anthropic_key",
+        "github_token",
+        "github_pat",
+        "aws_key",
+        "private_key",
+        "bearer_jwt",
+        "secret",
+        "password",
+        "credential",
+        "api_key",
+        "access_token",
+    }
+)
 
 
-def _explicit_calendar_privacy_tier(pl: dict[str, Any]) -> str | None:
-    """Return a user-persisted `default_privacy_tier` from disk config when valid."""
-    cfg_path_raw = str(pl.get("config_path") or "").strip()
-    if cfg_path_raw:
-        cfg_path = Path(cfg_path_raw)
-        if not cfg_path.is_file():
-            return None
-        raw, corrupt = read_json_dict_safe(cfg_path)
-        if corrupt or not isinstance(raw, dict):
-            return None
-        tier = str(raw.get("default_privacy_tier") or "").strip().lower()
-        return tier if tier in _VALID_PRIVACY_TIERS else None
-    cfg = pl.get("config") if isinstance(pl.get("config"), dict) else {}
-    tier = str(cfg.get("default_privacy_tier") or "").strip().lower()
-    return tier if tier in _VALID_PRIVACY_TIERS else None
-
-
-def _apply_calendar_fail_closed_privacy(pl: dict[str, Any]) -> dict[str, Any]:
-    """Fail-closed `calendar.local` default privacy to `local_only` unless explicitly configured."""
-    if str(pl.get("source_namespace") or "").strip().lower() != "calendar.local":
-        return pl
-    explicit = _explicit_calendar_privacy_tier(pl)
-    effective = explicit if explicit is not None else "local_only"
-    out = dict(pl)
-    out["default_privacy"] = effective
-    cfg = out.get("config")
-    if isinstance(cfg, dict) and explicit is None and "default_privacy_tier" in cfg:
-        out["config"] = {**cfg, "default_privacy_tier": "local_only"}
-    return out
+def _raw_row_has_secret_lock(row: Any) -> bool:
+    """Return True if a raw_events row contains a detected raw credential that must stay local_only."""
+    try:
+        payload = json.loads(row["event_json"] or "{}") if row["event_json"] else {}
+    except (TypeError, ValueError, KeyError):
+        payload = {}
+    pii_tags = (payload.get("privacy") or {}).get("pii_tags") or []
+    if any(str(t).casefold() in _HARD_SECRET_PII_TAGS for t in pii_tags):
+        return True
+    row_cols = set(row.keys())
+    text_parts = [
+        str(row["title"] or "") if "title" in row_cols else "",
+        str(row["body_text"] or "") if "body_text" in row_cols else "",
+    ]
+    return bool(detect_secrets("\n".join(text_parts)))
 
 
 def build_channels_and_vault_router(
@@ -2636,10 +2646,13 @@ def build_channels_and_vault_router(
         *,
         source: str | None = None,
     ) -> int:
+        if new_tier not in _VALID_PRIVACY_TIERS:
+            return 0
         now = now_ms()
         updated = 0
+        matched_ids: list[str] = []
         touched_episodes: set[str] = set()
-        with store._tx(True) as conn:
+        with store._tx(False) as conn:
             if source:
                 rows = conn.execute(
                     "SELECT id, episode_id, event_json FROM raw_events WHERE deleted=0 AND source=? AND json_extract(event_json, '$.context.session_id') = ?",
@@ -2655,32 +2668,48 @@ def build_channels_and_vault_router(
                 ctx = payload.get("context") or {}
                 if str(ctx.get("session_id") or "") != session_id:
                     continue
-                payload["privacy"] = {**(payload.get("privacy") or {}), "tier": new_tier}
-                if project:
-                    payload["project"] = project
-                conn.execute(
-                    """UPDATE raw_events
-                       SET privacy_tier=?, project=COALESCE(?, project), event_json=?,
-                           revision=revision+1, updated_at=?
-                       WHERE id=?""",
-                    (
-                        new_tier,
-                        project,
-                        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-                        now,
-                        r["id"],
-                    ),
-                )
-                store._propagate_evidence_privacy(conn, r["id"], now)
+                matched_ids.append(str(r["id"]))
                 if r["episode_id"]:
                     touched_episodes.add(str(r["episode_id"]))
+
+        if not matched_ids:
+            return 0
+
+        # Route through HubStore.update_raw_privacy so raw_chunks_fts, entity_edges,
+        # semantic_vectors, and derived artifact privacy stay 100% consistent.
+        with store.batch_write():
+            for rid in matched_ids:
+                store.update_raw_privacy(rid, new_tier)  # type: ignore[arg-type]
                 updated += 1
-            if project and touched_episodes:
-                for ep_id in touched_episodes:
-                    conn.execute(
-                        "UPDATE episodes SET project=?, updated_at=? WHERE id=?",
-                        (project, now, ep_id),
-                    )
+            if project:
+                with store._tx(True) as conn:
+                    for rid in matched_ids:
+                        row = conn.execute(
+                            "SELECT event_json FROM raw_events WHERE id=? AND deleted=0",
+                            (rid,),
+                        ).fetchone()
+                        if row is None:
+                            continue
+                        payload = json.loads(row["event_json"] or "{}")
+                        payload["project"] = project
+                        conn.execute(
+                            "UPDATE raw_events SET project=?, event_json=?, updated_at=? WHERE id=?",
+                            (
+                                project,
+                                json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                                now,
+                                rid,
+                            ),
+                        )
+                        conn.execute(
+                            "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
+                            (rid, f"project:{project}"),
+                        )
+                    for ep_id in touched_episodes:
+                        conn.execute(
+                            "UPDATE episodes SET project=?, updated_at=? WHERE id=?",
+                            (project, now, ep_id),
+                        )
         return updated
 
     # ---------------- MV3 Browser Extension Direct v2 Bridge (works on :8765 Workbench too!) ----------------
@@ -2695,6 +2724,10 @@ def build_channels_and_vault_router(
             "engine_host_mode": host_mode,
             "pid": os.getpid(),
         }
+
+    @router.get("/api/v2/context/health")
+    def v2_context_health() -> dict[str, Any]:
+        return store.get_context_health(plugins=plugin_mgr.list_plugins())
 
     @router.get("/api/menubar/pulse")
     def menubar_pulse(
@@ -3750,8 +3783,6 @@ def build_channels_and_vault_router(
         for sp in specs:
             counts = inv.get(sp["source"], {"total": 0, "shareable": 0, "local_only": 0, "last_t_start": 0})
             entry = {**sp, "is_plugin": False, "counts": counts}
-            if sp["source"] == "calendar.local":
-                entry["default_privacy"] = "local_only"
             enriched.append(entry)
             seen_sources.add(sp["source"])
 
@@ -3763,10 +3794,7 @@ def build_channels_and_vault_router(
             }
             for src, c in inv.items()
         }
-        installed_plugins = [
-            _apply_calendar_fail_closed_privacy(pl)
-            for pl in plugin_mgr.list_plugins(counts_map=plugin_counts_map)
-        ]
+        installed_plugins = plugin_mgr.list_plugins(counts_map=plugin_counts_map)
         active_core_sources = {
             sp["source"] for sp in specs if sp.get("category") not in {"reserved", "planned"}
         }
@@ -3794,7 +3822,10 @@ def build_channels_and_vault_router(
                     "source": src,
                     "icon": pl.get("icon", "plug"),
                     "category": "plugin",
-                    "default_privacy": pl.get("default_privacy", "local_only"),
+                    "default_privacy": pl.get("effective_privacy") or pl.get("default_privacy", "local_only"),
+                    "effective_privacy": pl.get("effective_privacy") or pl.get("default_privacy", "local_only"),
+                    "privacy_override": pl.get("privacy_override"),
+                    "consumption_mode": pl.get("consumption_mode", "narrative"),
                     "collector_name": None,
                     "description": pl.get("description", ""),
                     "disclaimer": pl.get("disclaimer", ""),
@@ -4912,6 +4943,32 @@ def build_channels_and_vault_router(
                 else (now + 7 * 86_400_000 if eff_scope == "ephemeral" else None)
             )
 
+            # When owner distills local_only evidence into a shareable/redacted memory or decision,
+            # upgrade the backing evidence atomically via update_raw_privacy (respecting raw secret firewall)
+            # so entity_edges, raw_chunks_fts, and expand_evidence stay 100% consistent (zero 404s).
+            privacy_rank = {"local_only": 0, "redacted": 1, "shareable": 2}
+            if privacy_rank.get(item.privacy_tier, 0) > 0:
+                ph_ev = ",".join("?" for _ in ev_ids)
+                with store._tx(False) as conn:
+                    ev_rows = conn.execute(
+                        f"SELECT id, title, body_text, privacy_tier, event_json FROM raw_events WHERE deleted = 0 AND id IN ({ph_ev})",
+                        ev_ids,
+                    ).fetchall()
+                to_upgrade = [
+                    str(r["id"])
+                    for r in ev_rows
+                    if privacy_rank.get(str(r["privacy_tier"] or "local_only"), 0)
+                    < privacy_rank.get(item.privacy_tier, 0)
+                    and not _raw_row_has_secret_lock(r)
+                ]
+                if to_upgrade:
+                    with store.batch_write():
+                        for eid in to_upgrade:
+                            store.update_raw_privacy(eid, item.privacy_tier)
+                    _invalidate_im_sessions_cache(root / "hub.sqlite3")
+                    _invalidate_ai_chat_cache(root / "hub.sqlite3")
+                    _invalidate_connector_feeds_cache(root / "hub.sqlite3")
+
             if item.target_type == "decision":
                 dec_proj = proj or "unassigned"
                 batch = CurationBatchIn(
@@ -6028,7 +6085,7 @@ def build_channels_and_vault_router(
             "recorded_at_ms": int(rec.get("recorded_at_ms") or 0),
         }
 
-    def _safe_sync_markdown(project: str | None) -> None:
+    def _safe_sync_markdown(project: str | None = None) -> None:
         try:
             if project and project != "unassigned":
                 store.sync_markdown_for_project(project)
@@ -7625,7 +7682,7 @@ def build_channels_and_vault_router(
                 for src, c in cached_inv.items()
             }
         detailed = plugin_mgr.list_plugins_detailed(counts_map=counts_map)
-        plugins = [_apply_calendar_fail_closed_privacy(pl) for pl in detailed["plugins"]]
+        plugins = detailed["plugins"]
         return {
             "plugins_dir": str(plugin_mgr.plugins_dir),
             "workbench_url": _resolve_workbench_url(request),
@@ -7642,12 +7699,10 @@ def build_channels_and_vault_router(
         try:
             raw = base64.b64decode(body.content_b64.encode("ascii"))
             expected = (body.expected_sha256 or "").strip() or None
-            installed = _apply_calendar_fail_closed_privacy(
-                plugin_mgr.install_from_zip_bytes(
-                    raw,
-                    origin=f"upload:{body.filename}",
-                    expected_sha256=expected,
-                )
+            installed = plugin_mgr.install_from_zip_bytes(
+                raw,
+                origin=f"upload:{body.filename}",
+                expected_sha256=expected,
             )
             _invalidate_doctors()
             _invalidate_plugin_caches(invalidate_procs=True)
@@ -7659,9 +7714,7 @@ def build_channels_and_vault_router(
     def plugins_install_url(body: PluginUrlInstallIn) -> dict[str, Any]:
         try:
             expected = (body.expected_sha256 or "").strip() or None
-            installed = _apply_calendar_fail_closed_privacy(
-                plugin_mgr.install_from_url(body.url, expected_sha256=expected)
-            )
+            installed = plugin_mgr.install_from_url(body.url, expected_sha256=expected)
             _invalidate_doctors()
             _invalidate_plugin_caches(invalidate_procs=True)
             return {"ok": True, "plugin": installed}
@@ -7694,7 +7747,7 @@ def build_channels_and_vault_router(
         now = now_ms()
         with store._tx(False) as conn:
             row = conn.execute(
-                "SELECT id, project, privacy_tier FROM raw_events WHERE id = ? AND deleted = 0",
+                "SELECT id, project, privacy_tier, title, body_text, event_json FROM raw_events WHERE id = ? AND deleted = 0",
                 (body.event_id,),
             ).fetchone()
         if row is None:
@@ -7703,10 +7756,21 @@ def build_channels_and_vault_router(
         text = body.body.strip()
         if not title or not text:
             raise HTTPException(status_code=400, detail="Title and body are required")
-        # Never silently escalate a local_only/redacted raw event into a shareable memory.
+        # Never silently escalate a local_only/redacted raw event unless owner explicitly opts in
+        # with `promote_evidence=True` (and even then, never bypass the raw secret firewall).
         privacy_rank = {"local_only": 0, "redacted": 1, "shareable": 2}
         raw_tier = str(row["privacy_tier"] or "local_only")
         req_tier = str(body.privacy_tier or "local_only")
+        if (
+            body.promote_evidence
+            and privacy_rank.get(req_tier, 0) > privacy_rank.get(raw_tier, 0)
+            and not _raw_row_has_secret_lock(row)
+        ):
+            store.update_raw_privacy(body.event_id, req_tier)  # type: ignore[arg-type]
+            raw_tier = req_tier
+            _invalidate_im_sessions_cache(root / "hub.sqlite3")
+            _invalidate_ai_chat_cache(root / "hub.sqlite3")
+            _invalidate_connector_feeds_cache(root / "hub.sqlite3")
         effective_tier = (
             raw_tier if privacy_rank.get(raw_tier, 0) <= privacy_rank.get(req_tier, 0) else req_tier
         )
@@ -8585,9 +8649,67 @@ def build_channels_and_vault_router(
     @router.post("/api/plugins/{plugin_id}/enable")
     def plugins_set_enabled(plugin_id: str, body: PluginEnableIn) -> dict[str, Any]:
         try:
-            pl = _apply_calendar_fail_closed_privacy(plugin_mgr.set_enabled(plugin_id, body.enabled))
+            pl = plugin_mgr.set_enabled(plugin_id, body.enabled)
             _invalidate_plugin_caches(invalidate_procs=True)
             return {"ok": True, "plugin": pl}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/plugins/{plugin_id}/privacy")
+    def plugins_set_privacy(plugin_id: str, body: PluginPrivacyIn) -> dict[str, Any]:
+        """Single-source-of-truth plugin privacy toggle: override state + privacy_rules + optional backfill."""
+        try:
+            pdir = plugin_mgr._plugin_dir(plugin_id)
+            manifest = plugin_mgr._load_manifest(pdir)
+            pl = plugin_mgr.set_plugin_privacy_override(plugin_id, body.privacy_tier)
+            if any(f.key == "default_privacy_tier" for f in manifest.settings_schema):
+                plugin_mgr.save_config(plugin_id, {"default_privacy_tier": body.privacy_tier})
+                pl = plugin_mgr.get_plugin(plugin_id)
+            rule = store.upsert_privacy_rule(
+                PrivacyRuleIn(
+                    scope="source",
+                    match_value=manifest.source_namespace,
+                    default_tier=body.privacy_tier,
+                    priority=10,
+                    description=f"Plugin privacy override for {manifest.id}",
+                )
+            )
+            updated_events = 0
+            if body.apply_existing:
+                with store._tx(False) as conn:
+                    rows = conn.execute(
+                        """SELECT id, title, body_text, privacy_tier, event_json
+                           FROM raw_events
+                           WHERE deleted = 0 AND source = ? AND privacy_tier != ?""",
+                        (manifest.source_namespace, body.privacy_tier),
+                    ).fetchall()
+                target_ids = [
+                    str(r["id"])
+                    for r in rows
+                    if body.privacy_tier == "local_only" or not _raw_row_has_secret_lock(r)
+                ]
+                if target_ids:
+                    with store.batch_write():
+                        for rid in target_ids:
+                            store.update_raw_privacy(rid, body.privacy_tier)
+                            updated_events += 1
+                    _safe_sync_markdown(None)
+            _invalidate_plugin_caches()
+            _invalidate_im_sessions_cache(root / "hub.sqlite3")
+            _invalidate_ai_chat_cache(root / "hub.sqlite3")
+            _invalidate_connector_feeds_cache(root / "hub.sqlite3")
+            with channels_ro_db["state_lock"]:
+                channels_ro_db["cache_key"] = None
+                channels_ro_db["im_by_key_sig"] = None
+            pl = plugin_mgr.get_plugin(plugin_id)
+            return {
+                "ok": True,
+                "plugin": pl,
+                "rule": rule,
+                "updated_events": updated_events,
+            }
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -8608,17 +8730,6 @@ def build_channels_and_vault_router(
     def plugins_get_config(plugin_id: str) -> dict[str, Any]:
         try:
             cfg = plugin_mgr.get_config(plugin_id)
-            pdir = plugin_mgr._plugin_dir(plugin_id)
-            manifest = plugin_mgr._load_manifest(pdir)
-            if manifest.source_namespace == "calendar.local" and "default_privacy_tier" in cfg:
-                explicit = _explicit_calendar_privacy_tier(
-                    {
-                        "config_path": str(plugin_mgr.resolve_config_path(manifest)),
-                        "config": cfg,
-                    }
-                )
-                if explicit is None:
-                    cfg = {**cfg, "default_privacy_tier": "local_only"}
             return {"ok": True, "plugin_id": plugin_id, "config": cfg}
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -8626,7 +8737,21 @@ def build_channels_and_vault_router(
     @router.post("/api/plugins/{plugin_id}/config")
     def plugins_save_config(plugin_id: str, body: PluginConfigIn) -> dict[str, Any]:
         try:
+            pdir = plugin_mgr._plugin_dir(plugin_id)
+            manifest = plugin_mgr._load_manifest(pdir)
             saved = plugin_mgr.save_config(plugin_id, body.config)
+            raw_tier = str((body.config or {}).get("default_privacy_tier") or "").strip().lower()
+            if raw_tier in _VALID_PRIVACY_TIERS:
+                plugin_mgr.set_plugin_privacy_override(plugin_id, raw_tier)  # type: ignore[arg-type]
+                store.upsert_privacy_rule(
+                    PrivacyRuleIn(
+                        scope="source",
+                        match_value=manifest.source_namespace,
+                        default_tier=raw_tier,  # type: ignore[arg-type]
+                        priority=10,
+                        description=f"Plugin config privacy override for {manifest.id}",
+                    )
+                )
             _invalidate_plugin_caches()
             return {"ok": True, "plugin_id": plugin_id, "config": saved}
         except FileNotFoundError as exc:

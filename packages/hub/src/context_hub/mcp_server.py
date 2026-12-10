@@ -98,6 +98,7 @@ def _redact_expanded_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "episodes",
         "recent_episodes",
         "raw_evidence",
+        "live_context",
         "knowledge_vault",
         "items",
         "project_profile",
@@ -203,6 +204,12 @@ def execute_recall(
     elif p_str:
         pack["project_profile"] = store.get_project_profile(
             store.project_resolver.resolve({"project": p_str})
+        )
+    if sc in ("auto", "recent"):
+        pack["live_context"] = store.get_live_working_context(
+            limit=12,
+            project=p_str or None,
+            agent=True,
         )
     _attach_knowledge_vault(pack)
     return _redact_expanded_payload(pack) if redact_outbound else pack

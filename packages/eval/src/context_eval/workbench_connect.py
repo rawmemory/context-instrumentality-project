@@ -46,6 +46,7 @@ from .agent_connect import (
     slim_down_agent_client,
     slim_down_all_agents,
 )
+from .plugin_manager import PluginManager
 
 # Strictly platform-neutral source labels
 _CORE_SOURCE_LABELS: dict[str, str] = {
@@ -57,6 +58,16 @@ _CORE_SOURCE_LABELS: dict[str, str] = {
     "calendar": "日历日程",
     "notes": "本地笔记",
     "notes.manual": "手动记录",
+}
+
+_CONNECTOR_SOURCE_LABELS: dict[str, str] = {
+    "notes.obsidian": "Obsidian",
+    "calendar.local": "日历日程",
+    "dev.github": "GitHub",
+    "dev.git": "Git",
+    "email.local": "邮件",
+    "tasks.local": "待办事项",
+    "location": "位置轨迹",
 }
 
 CLOUD_AGENT_PRESETS: list[dict[str, Any]] = [
@@ -225,16 +236,24 @@ def _build_sources_summary(data_dir: Path, store: HubStore) -> dict[str, Any]:
         seen_ids.add(src_id)
 
     # Include any additional non-vault connector sources neutrally
+    plugin_labels: dict[str, str] = {}
+    with contextlib.suppress(Exception):
+        plugin_labels = PluginManager(data_dir).source_label_map()
     for src_id, cnt in sorted(by_source.items()):
         if src_id in seen_ids or src_id == "vault":
             continue
         c_val = int(cnt or 0)
         if c_val <= 0:
             continue
+        friendly_label = (
+            _CONNECTOR_SOURCE_LABELS.get(src_id)
+            or plugin_labels.get(src_id)
+            or src_id.replace("_", " ").replace(".", " · ")
+        )
         items.append(
             {
                 "id": src_id,
-                "label": src_id.replace("_", " ").replace(".", " · "),
+                "label": friendly_label,
                 "active": True,
                 "count": c_val,
             }

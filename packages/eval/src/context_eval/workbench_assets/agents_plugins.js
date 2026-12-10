@@ -1963,11 +1963,29 @@ function renderAgents() {
 }
 
 // ==================== Connector Hub & Community Marketplace (Obsidian / Magpie Style) ====================
+async function loadContextHealthForPlugins() {
+  try {
+    const res = await fetch("/api/v2/context/health");
+    if (!res || !res.ok) return;
+    const data = await res.json().catch(() => null);
+    if (data && (data.dimensions || data.by_source || Array.isArray(data.sources))) {
+      STATE.contextHealth = data;
+      if (typeof CONTEXT_HEALTH_STATE !== "undefined" && CONTEXT_HEALTH_STATE) {
+        CONTEXT_HEALTH_STATE.data = data;
+        CONTEXT_HEALTH_STATE.loaded = true;
+      }
+      if (STATE.tab === "plugins") renderPlugins();
+      if (STATE.tab === "today" && typeof renderTodayRailSlot === "function") renderTodayRailSlot();
+    }
+  } catch (_) {}
+}
+
 async function loadPlugins() {
   try {
     STATE.plugins = await fetch("/api/plugins").then(r => r.json());
     renderPlugins();
     renderSidebar();
+    loadContextHealthForPlugins();
     await prefetchSubscribedRegistries(false);
   } catch (err) {
     console.error(err);
@@ -2059,9 +2077,47 @@ const _MARKET_CATEGORY_LABELS = {
   other: "扩展连接器",
 };
 
+function _defaultConsumptionModeFor(sourceNs) {
+  const ns = String(sourceNs || "").trim().toLowerCase();
+  if (ns === "calendar.local") return "live_state";
+  if (ns === "dev.github" || ns === "dev.git") return "hybrid";
+  return "narrative";
+}
+
+function _consumptionModeLabel(mode) {
+  const m = String(mode || "").trim().toLowerCase();
+  if (m === "live_state") return "实时态势";
+  if (m === "hybrid") return "实时 + 沉淀";
+  return "长期沉淀";
+}
+
+function _renderPluginContextFunnelHtml(item) {
+  if (!item || !item.installed) return "";
+  const h = item.health && typeof item.health === "object" ? item.health : null;
+  const rawTot = Number((h && h.raw_total) ?? item.counts_total ?? 0);
+  if (!h && rawTot <= 0) return "";
+  const mode = (h && h.consumption_mode) || item.consumption_mode || _defaultConsumptionModeFor(item.source_namespace);
+  const derived = Number((h && h.memories_count) || 0) + Number((h && h.decisions_count) || 0);
+  const recalled = Number((h && h.recalled_count) || 0);
+  const liveActive = Number((h && h.live_active_count) || 0);
+  const starving = Boolean(h && h.starving);
+  let text = "";
+  if (mode === "live_state") {
+    text = rawTot > 0
+      ? `实时态势 · ${fmtNum(liveActive)} 条活跃 · 已同步 ${fmtNum(rawTot)} 条`
+      : `实时态势 · ${fmtNum(liveActive)} 条活跃`;
+  } else {
+    text = `已同步 ${fmtNum(rawTot)} 条 · 衍生 ${fmtNum(derived)} 条记忆 · 被 AI 召回 ${fmtNum(recalled)} 次`;
+  }
+  return `<div class="pl-funnel-line"><span>${esc(text)}</span>${starving ? `<span class="chip amber pl-starving-chip">有积压待整理</span>` : ""}</div>`;
+}
+
 function _collectUnifiedConnectors() {
   const allChannels = ((STATE.channels || {}).channels || []);
   const installedPlugins = ((STATE.plugins || {}).plugins || []);
+  const healthBySrc = (STATE.contextHealth && STATE.contextHealth.by_source && typeof STATE.contextHealth.by_source === "object")
+    ? STATE.contextHealth.by_source
+    : {};
   const installedById = {};
   installedPlugins.forEach(p => { installedById[p.id] = p; });
   const marketById = {};
@@ -2078,6 +2134,7 @@ function _collectUnifiedConnectors() {
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     })
     .forEach(ch => {
+      const mode = ch.consumption_mode || _defaultConsumptionModeFor(ch.source);
       out.push({
         id: `official:${ch.source}`,
         origin: "official",
@@ -2089,6 +2146,10 @@ function _collectUnifiedConnectors() {
         source_namespace: ch.source,
         icon: ch.source,
         default_privacy: ch.default_privacy || "shareable",
+        effective_privacy: ch.effective_privacy || ch.default_privacy || "shareable",
+        privacy_override: null,
+        consumption_mode: mode,
+        health: healthBySrc[ch.source] || null,
         installed: true,
         enabled: true,
         counts_total: (ch.counts || {}).total || 0,
@@ -2110,10 +2171,16 @@ function _collectUnifiedConnectors() {
     const mkt = marketById[pid] || null;
     const base = inst || mkt;
     if (!base) return;
+    const ns = (inst && inst.source_namespace) || (mkt && mkt.source_namespace) || "";
     const hasUpdate = Boolean(inst && mkt && _cmpSemver(mkt.version, inst.version) > 0);
     const instSha = String((inst && inst.sha256) || "").trim().toLowerCase();
     const mktSha = String((mkt && mkt.sha256) || "").trim().toLowerCase();
     const shaVerified = Boolean(inst && instSha && (!mktSha || instSha === mktSha));
+    const defaultPriv = (inst && inst.default_privacy) || (mkt && mkt.default_privacy) || "local_only";
+    const effPriv = (inst && (inst.effective_privacy || inst.default_privacy)) || defaultPriv;
+    const mode = (inst && inst.consumption_mode && !(inst.schema_version === 1 && inst.consumption_mode === "narrative" && _defaultConsumptionModeFor(ns) !== "narrative"))
+      ? inst.consumption_mode
+      : ((mkt && mkt.consumption_mode) || _defaultConsumptionModeFor(ns));
     out.push({
       id: pid,
       origin: "community",
@@ -2123,9 +2190,13 @@ function _collectUnifiedConnectors() {
       author: (inst && inst.author) || (mkt && mkt.author) || "Community",
       description: (inst && inst.description) || (mkt && mkt.description) || "",
       disclaimer: (inst && inst.disclaimer) || (mkt && mkt.disclaimer) || "",
-      source_namespace: (inst && inst.source_namespace) || (mkt && mkt.source_namespace) || "",
+      source_namespace: ns,
       icon: (inst && inst.icon) || (mkt && mkt.icon) || "plug",
-      default_privacy: (inst && inst.default_privacy) || (mkt && mkt.default_privacy) || "local_only",
+      default_privacy: defaultPriv,
+      effective_privacy: effPriv,
+      privacy_override: (inst && inst.privacy_override) || null,
+      consumption_mode: mode,
+      health: ns ? (healthBySrc[ns] || null) : null,
       ui_views: (inst && inst.ui_views) || (mkt && mkt.ui_views) || ["raw_stream"],
       installed: Boolean(inst),
       enabled: Boolean(inst && inst.enabled),
@@ -2231,6 +2302,26 @@ async function togglePluginEnabled(pluginId, enabled) {
     showToast(enabled ? "已启用该连接器" : "已停用该连接器");
   } catch (err) {
     showToast(String(err.message || err));
+  }
+}
+
+async function togglePluginPrivacy(pluginId, nextTier) {
+  const tier = nextTier === "shareable" ? "shareable" : "local_only";
+  try {
+    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/privacy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ privacy_tier: tier, apply_existing: true }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "更新可见范围失败");
+    await reloadAll(false);
+    await loadContextHealthForPlugins();
+    const upd = Number(data.updated_events || 0);
+    const suffix = upd > 0 ? ` · 已同步更新 ${fmtNum(upd)} 条历史记录` : "";
+    showToast((tier === "shareable" ? "已允许 AI 读取该数据源" : "已设为仅本机可见") + suffix);
+  } catch (err) {
+    showToast("切换可见范围失败：" + String((err && err.message) || err));
   }
 }
 
@@ -2491,6 +2582,9 @@ function _bindPluginsEvents(host) {
     } else if (act === "toggle-enabled") {
       ev.stopPropagation();
       togglePluginEnabled(btn.dataset.pluginId || "", btn.dataset.enabled === "1");
+    } else if (act === "toggle-privacy") {
+      ev.stopPropagation();
+      togglePluginPrivacy(btn.dataset.pluginId || "", btn.dataset.nextTier || "local_only");
     } else if (act === "toggle-daemon") {
       togglePluginDaemon(btn.dataset.pluginId || "", btn.dataset.start === "1");
     } else if (act === "validate-dir") {
@@ -2666,6 +2760,8 @@ function renderPlugins() {
     if (detailItem) {
       const isOff = detailItem.origin === "official";
       const ds = detailItem.daemon_status || {};
+      const detailPriv = detailItem.effective_privacy || detailItem.default_privacy || "local_only";
+      const detailShareable = detailPriv !== "local_only";
       const syncAct = (detailItem.actions || []).find(a => a.id === "sync" || a.id === "sync_now") || (detailItem.actions || [])[0] || null;
       bodyHtml = `
         ${manualDrawerHtml}
@@ -2681,6 +2777,10 @@ function renderPlugins() {
                 <label class="md-switch-wrap" title="启用或停用该连接器">
                   <span>${detailItem.enabled ? "已启用" : "已停用"}</span>
                   <button type="button" class="md-switch ${detailItem.enabled ? "on" : ""}" role="switch" aria-checked="${detailItem.enabled ? "true" : "false"}" data-pl-action="toggle-enabled" data-plugin-id="${esc(detailItem.id)}" data-enabled="${detailItem.enabled ? "0" : "1"}"></button>
+                </label>
+                <label class="md-switch-wrap pl-priv-switch" title="切换该连接器内容是否允许 AI 读取">
+                  <span>允许 AI 读取</span>
+                  <button type="button" class="md-switch ${detailShareable ? "on" : ""}" role="switch" aria-checked="${detailShareable ? "true" : "false"}" data-pl-action="toggle-privacy" data-plugin-id="${esc(detailItem.id)}" data-next-tier="${detailShareable ? "local_only" : "shareable"}"></button>
                 </label>
                 ${detailItem.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}" data-sha256="${esc(detailItem.market_sha256 || "")}">升级至 v${esc(detailItem.latest_version)} ↑</button>` : ""}
                 ${detailItem.enabled ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">打开视图 →</button>` : ""}
@@ -2700,15 +2800,18 @@ function renderPlugins() {
               <div style="font-size:17px;font-weight:680;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <span>${esc(detailItem.name)}</span>
                 <span class="origin-badge ${isOff ? "first-party" : "community"}">${isOff ? "官方" : "社区"}</span>
+                <span class="chip pl-mode-chip">${esc(_consumptionModeLabel(detailItem.consumption_mode))}</span>
                 <span class="chip mono">${isOff ? "内置" : `v${esc(detailItem.version)}`}</span>
                 <span class="chip">${esc(detailItem.author)}</span>
               </div>
               <div style="font-size:13px;color:var(--fg-2);margin-top:6px;line-height:1.6;">${esc(_cleanPluginDesc(detailItem.description || ""))}</div>
+              ${_renderPluginContextFunnelHtml(detailItem)}
             </div>
           </div>
           <div style="display:flex;gap:7px;flex-wrap:wrap;">
             <span class="scope-tag">分类: ${esc(_MARKET_CATEGORY_LABELS[_marketCategoryFor(detailItem)] || "扩展连接器")}</span>
-            <span class="scope-tag">默认边界: ${privacyLabel(detailItem.default_privacy)}</span>
+            <span class="scope-tag">消费模式: ${esc(_consumptionModeLabel(detailItem.consumption_mode))}</span>
+            <span class="scope-tag">当前可见范围: ${detailShareable ? "允许 AI 读取" : "仅本机"}</span>
             ${detailItem.installed ? `<span class="scope-tag">已收录 ${fmtNum(detailItem.counts_total)} 条</span>` : ""}
             ${detailItem.installed && detailItem.last_run && detailItem.last_run.ok !== false ? _renderPluginLastRunHtml(detailItem.last_run, false) : ""}
             ${detailItem.sha256_verified
@@ -2751,12 +2854,15 @@ function renderPlugins() {
           <div class="agent-grid">
             ${filtered.map(item => {
               const isOff = item.origin === "official";
-              const isLocalOnly = item.default_privacy === "local_only";
+              const effPriv = item.effective_privacy || item.default_privacy || "local_only";
+              const isLocalOnly = effPriv === "local_only";
+              const isShareable = !isLocalOnly;
               const ds = item.daemon_status || {};
               const hasLastRunErr = Boolean(item.installed && item.last_run && item.last_run.ok === false);
               const cardStateCls = hasLastRunErr ? "is-warn" : (item.enabled ? "connected" : "");
               const cardBorderStyle = hasLastRunErr ? ' style="border-color:color-mix(in srgb, var(--md-sys-color-warn) 38%, var(--md-sys-color-card-border));"' : "";
               const catLbl = _MARKET_CATEGORY_LABELS[_marketCategoryFor(item)] || "扩展连接器";
+              const modeLbl = _consumptionModeLabel(item.consumption_mode);
               return `
                 <article class="agent-card market-card ${cardStateCls}"${cardBorderStyle}>
                   <div style="cursor:pointer;" data-pl-action="select-detail" data-plugin-id="${esc(item.id)}">
@@ -2765,6 +2871,7 @@ function renderPlugins() {
                         <span class="sb-ic">${channelIconSvg(item.icon || "plug")}</span>
                         <strong style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(item.name)}</strong>
                         <span class="origin-badge ${isOff ? "first-party" : "community"}">${isOff ? "官方" : "社区"}</span>
+                        <span class="chip pl-mode-chip">${esc(modeLbl)}</span>
                       </div>
                       <div style="display:flex;align-items:center;gap:6px;flex:none;">
                         ${!isOff && item.installed ? `<button type="button" class="md-switch ${item.enabled ? "on" : ""}" role="switch" aria-checked="${item.enabled}" data-pl-action="toggle-enabled" data-plugin-id="${esc(item.id)}" data-enabled="${item.enabled ? "0" : "1"}" title="启用或停用连接器"></button>` : `<span class="chip mono">${isOff ? "内置" : `v${esc(item.version)}`}</span>`}
@@ -2772,10 +2879,16 @@ function renderPlugins() {
                     </div>
                     <div style="font-size:11px;color:var(--muted);margin-top:4px;" title="${esc(item.source_namespace || "")}">${esc(item.author)} · ${esc(catLbl)}${item.installed && item.counts_total ? ` · ${fmtNum(item.counts_total)} 条` : ""}${ds.configured ? (ds.running ? ` · 运行中` : ` · 进程已停`) : ""}</div>
                     <div class="pl-card-desc">${esc(_cleanPluginDesc(item.description || ""))}</div>
+                    ${_renderPluginContextFunnelHtml(item)}
                     ${item.installed && item.last_run ? _renderPluginLastRunHtml(item.last_run, true) : ""}
                   </div>
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid var(--md-sys-color-outline-variant);flex-wrap:wrap;">
-                    <span class="chip ${isLocalOnly ? "amber" : "ok"}">${isLocalOnly ? "仅本机" : "Agent 可用"}</span>
+                    ${!isOff && item.installed ? `
+                      <label class="md-switch-wrap pl-priv-switch" title="开启后该连接器采集的内容可供 AI 助手读取">
+                        <span>允许 AI 读取</span>
+                        <button type="button" class="md-switch ${isShareable ? "on" : ""}" role="switch" aria-checked="${isShareable ? "true" : "false"}" data-pl-action="toggle-privacy" data-plugin-id="${esc(item.id)}" data-next-tier="${isShareable ? "local_only" : "shareable"}"></button>
+                      </label>
+                    ` : `<span class="chip ${isLocalOnly ? "amber" : "ok"}">${isLocalOnly ? "仅本机" : "允许 AI 读取"}</span>`}
                     <div style="display:flex;gap:6px;align-items:center;">
                       ${isOff ? `
                         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}" data-open-config="1">设置</button>
