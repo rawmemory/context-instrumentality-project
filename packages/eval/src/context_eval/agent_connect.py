@@ -762,8 +762,8 @@ def _extract_skill_frontmatter(markdown_text: str) -> str:
     return txt[:240]
 
 
-def _load_bundled_skills() -> dict[str, str]:
-    cli_path = find_cli_skill_path()
+def _load_bundled_skills(data_dir: Path | None = None) -> dict[str, str]:
+    cli_path = find_cli_skill_path(data_dir)
     cli_md = (
         cli_path.read_text(encoding="utf-8")
         if cli_path is not None and cli_path.is_file()
@@ -775,7 +775,7 @@ def _load_bundled_skills() -> dict[str, str]:
         if recall_path is not None and recall_path.is_file()
         else _FALLBACK_RECALL_SKILL
     )
-    curator_path = find_skill_path()
+    curator_path = find_skill_path(data_dir)
     curator_md = (
         curator_path.read_text(encoding="utf-8")
         if curator_path is not None and curator_path.is_file()
@@ -784,25 +784,25 @@ def _load_bundled_skills() -> dict[str, str]:
             "name: raw-memory-curator\n"
             "description: Curate pending personal Raw Memory episodes and run 4-phase AutoDream consolidation.\n"
             "---\n\n"
-            + load_curation_rules()["rules_markdown"]
+            + load_curation_rules(data_dir)["rules_markdown"]
         )
     )
-    knowledge_path = find_knowledge_skill_path()
+    knowledge_path = find_knowledge_skill_path(data_dir)
     knowledge_md = (
         knowledge_path.read_text(encoding="utf-8")
         if knowledge_path is not None and knowledge_path.is_file()
         else (
-            load_knowledge_skill().get("raw_markdown")
+            load_knowledge_skill(data_dir).get("raw_markdown")
             or (
                 "---\n"
                 "name: raw-memory-knowledge\n"
                 "description: Distill concrete, human-toned personal Knowledge Cards from raw multi-channel contexts.\n"
                 "---\n\n"
-                + load_knowledge_skill()["body_markdown"]
+                + load_knowledge_skill(data_dir)["body_markdown"]
             )
         )
     )
-    feedback_path = find_feedback_skill_path()
+    feedback_path = find_feedback_skill_path(data_dir)
     feedback_md = (
         feedback_path.read_text(encoding="utf-8")
         if feedback_path is not None and feedback_path.is_file()
@@ -925,11 +925,12 @@ def _install_skills(
     *,
     home_dir: Path,
     skills_mode: str = "single",
+    data_dir: Path | None = None,
 ) -> list[str]:
     if not spec.rel_skills_dir:
         return []
     base_dir = home_dir / spec.rel_skills_dir
-    bundled = _load_bundled_skills()
+    bundled = _load_bundled_skills(data_dir)
     mode = (skills_mode or "single").strip().lower()
     if mode == "none":
         _uninstall_skills(spec, home_dir=home_dir)
@@ -1634,7 +1635,8 @@ def _inspect_client_config(
             parse_error = str(exc)
 
     rule_info = _inspect_rule(spec, home_dir=home_dir)
-    skills_info = _inspect_skills(spec, home_dir=home_dir, bundled_skills=bundled_skills)
+    effective_bundled = bundled_skills if bundled_skills is not None else _load_bundled_skills(data_dir)
+    skills_info = _inspect_skills(spec, home_dir=home_dir, bundled_skills=effective_bundled)
     hook_info = _inspect_hook(spec, home_dir=home_dir, data_dir=data_dir)
     # Backward-compatible shared-rule guard (e.g. legacy untagged `~/.gemini/GEMINI.md`):
     # If `spec` has ONLY lightweight single CLI skill (no MCP/hook/legacy 4-skills) and a peer sharing
@@ -2043,7 +2045,7 @@ def install_agent_mcp(
 
     if eff_install_rule and _install_rule(spec, home_dir=home, data_dir=data_dir):
         installed_layers.append("rule")
-    if eff_skills_mode != "none" and _install_skills(spec, home_dir=home, skills_mode=eff_skills_mode):
+    if eff_skills_mode != "none" and _install_skills(spec, home_dir=home, skills_mode=eff_skills_mode, data_dir=data_dir):
         installed_layers.append("skills")
     if eff_install_hook and _install_hook(spec, home_dir=home, data_dir=data_dir):
         installed_layers.append("hook")
@@ -2171,7 +2173,7 @@ def set_agent_client_layers(
             if _uninstall_skills(spec, home_dir=home):
                 changed_layers.append("skills:none")
         else:
-            _install_skills(spec, home_dir=home, skills_mode=sm)
+            _install_skills(spec, home_dir=home, skills_mode=sm, data_dir=data_dir)
             changed_layers.append(f"skills:{sm}")
 
     if hook is not None and spec.rel_hook_path and spec.hook_kind:
@@ -2233,7 +2235,7 @@ def slim_down_agent_client(
 
     if target_mode == "cli":
         _uninstall_mcp_config(spec, home_dir=home)
-        _install_skills(spec, home_dir=home, skills_mode="single")
+        _install_skills(spec, home_dir=home, skills_mode="single", data_dir=data_dir)
     else:
         _install_mcp_config(
             spec,
@@ -2424,7 +2426,7 @@ def resume_all_agent_injections(
     home = Path(home_dir).expanduser() if home_dir else Path.home()
     clients_snap = p_state.get("clients") if isinstance(p_state.get("clients"), dict) else {}
     restored_ids: list[str] = []
-    bundled = _load_bundled_skills()
+    bundled = _load_bundled_skills(data_dir)
 
     for cid, saved in clients_snap.items():
         if not isinstance(saved, dict):
@@ -2450,7 +2452,7 @@ def resume_all_agent_injections(
         saved_skill_list = list(saved.get("installed_skills") or [])
         if spec.rel_skills_dir:
             if saved_skills_mode in {"single", "all"}:
-                _install_skills(spec, home_dir=home, skills_mode=saved_skills_mode)
+                _install_skills(spec, home_dir=home, skills_mode=saved_skills_mode, data_dir=data_dir)
             elif saved_skill_list:
                 base_dir = home / spec.rel_skills_dir
                 for sname in saved_skill_list:
@@ -2795,7 +2797,7 @@ def get_agents_connect_status(
     prof = profile if profile in VALID_MCP_PROFILES else DEFAULT_MCP_PROFILE
     cmd, args, ready = resolve_mcp_command(data_dir, profile=prof)
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=prof)
-    bundled_skills = _load_bundled_skills()
+    bundled_skills = _load_bundled_skills(data_dir)
     pause_state = get_agent_pause_state(data_dir)
     clients = [
         _inspect_client_config(

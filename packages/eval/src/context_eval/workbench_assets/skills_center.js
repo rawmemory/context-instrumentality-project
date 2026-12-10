@@ -1,0 +1,732 @@
+// ==================== Open Skills Library (Markdown Preview + 1-Click Copy + Bring-Your-Own-Skill) ====================
+const SKILLS_CENTER_STATE = {
+  loaded: false,
+  loading: false,
+  skillsDir: "",
+  items: [],
+  connectedClients: [],
+  selectedId: "context-curator",
+  query: "",
+  mode: "preview", // "preview" | "edit" | "create"
+  draftMarkdown: "",
+  saving: false,
+  syncing: false,
+  createSlug: "",
+  createMarkdown: "",
+  codeBlocks: [],
+};
+
+const _NEW_SKILL_STARTER = `---
+name: my-custom-skill
+description: 用一句话说明这个 Skill 帮 AI 做什么、什么时候触发。
+---
+
+# 我的自定义 Skill
+
+当用户提到相关场景时，按以下步骤执行：
+
+1. 先按需调用 \`raw-memory recall "<关键词>" --budget 800\` 获取个人背景。
+2. 输出保持简洁直接，优先给出可执行的结论与下一步。
+`;
+
+function _skcFmtApiErr(detail, fallback) {
+  if (!detail) return fallback;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    const msgs = detail
+      .map((d) => (d && typeof d === "object" ? d.msg || JSON.stringify(d) : String(d)))
+      .filter(Boolean);
+    return msgs.length ? msgs.join("；") : fallback;
+  }
+  return String(detail);
+}
+
+async function _skcCopyText(text, successMsg) {
+  const val = String(text || "");
+  if (!val) {
+    showToast("没有可复制的内容");
+    return false;
+  }
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(val);
+      showToast(successMsg || "已复制到剪贴板");
+      return true;
+    }
+  } catch (_) {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = val;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+    showToast(successMsg || "已复制到剪贴板");
+    return true;
+  } catch (_) {
+    showToast("复制失败，请手动选中复制");
+    return false;
+  }
+}
+
+async function loadSkillsLibrary(force = false) {
+  if (SKILLS_CENTER_STATE.loading && !force) return SKILLS_CENTER_STATE.items;
+  SKILLS_CENTER_STATE.loading = true;
+  try {
+    const res = await fetch("/api/v1/skills");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    SKILLS_CENTER_STATE.items = Array.isArray(data.items) ? data.items : [];
+    SKILLS_CENTER_STATE.skillsDir = String(data.skills_dir || "");
+    SKILLS_CENTER_STATE.connectedClients = Array.isArray(data.connected_clients) ? data.connected_clients : [];
+    SKILLS_CENTER_STATE.loaded = true;
+    if (
+      SKILLS_CENTER_STATE.items.length
+      && !SKILLS_CENTER_STATE.items.some((x) => x && x.id === SKILLS_CENTER_STATE.selectedId)
+    ) {
+      SKILLS_CENTER_STATE.selectedId = SKILLS_CENTER_STATE.items[0].id;
+    }
+  } catch (err) {
+    if (force) showToast("加载 Skills 列表失败：" + String(err.message || err));
+  } finally {
+    SKILLS_CENTER_STATE.loading = false;
+    if (STATE.tab === "agents" && typeof renderAgents === "function") {
+      renderAgents();
+    }
+    if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE && ONBOARDING_STATE.open && typeof renderOnboardingOverlay === "function") {
+      renderOnboardingOverlay();
+    }
+  }
+  return SKILLS_CENTER_STATE.items;
+}
+
+function openSkillsCenter(skillId) {
+  const chub = typeof _getChubState === "function" ? _getChubState() : null;
+  if (chub) chub.tab = "skills";
+  if (skillId) {
+    SKILLS_CENTER_STATE.selectedId = String(skillId);
+    SKILLS_CENTER_STATE.mode = "preview";
+  }
+  if (!SKILLS_CENTER_STATE.loaded) {
+    loadSkillsLibrary(false);
+  }
+  if (typeof switchTab === "function") {
+    switchTab("agents");
+  }
+  if (typeof renderAgents === "function") {
+    renderAgents();
+  }
+}
+
+function _getSelectedSkillItem() {
+  const list = SKILLS_CENTER_STATE.items || [];
+  return list.find((x) => x && x.id === SKILLS_CENTER_STATE.selectedId) || list[0] || null;
+}
+
+function _renderInlineMarkdownSafe(rawText) {
+  let s = esc(String(rawText || ""));
+  const placeholders = [];
+  const stash = (html) => {
+    const idx = placeholders.length;
+    placeholders.push(html);
+    return `\u0000PH${idx}\u0000`;
+  };
+  // 1. Stash inline code spans first so formatting/links never inspect inside code
+  s = s.replace(/`([^`]+)`/g, (_m, inner) => stash(`<code class="skc-inline-code">${inner}</code>`));
+  // 2. Stash safe external links BEFORE bold/italic, disallowing quotes/tags/control/placeholder chars in URL
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)<>'"\u0000`]+)\)/g, (_m, label, url) => {
+    const safeUrl = typeof safeExternalUrl === "function" ? safeExternalUrl(url) : url;
+    if (!safeUrl || /["'<>`\u0000]/.test(safeUrl)) return label;
+    return stash(`<a class="skc-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+  });
+  // 3. Apply bold & italic safely on remaining plain text only
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[\s(（])\*([^*\n]+)\*(?=[\s)）.,，。;:!?]|$)/g, "$1<em>$2</em>");
+  // 4. Restore stashed inline elements (only once — placeholders cannot nest into hrefs)
+  return s.replace(/\u0000PH(\d+)\u0000/g, (_m, idx) => placeholders[Number(idx)] || "");
+}
+
+function renderSkillMarkdownSafe(markdownBody) {
+  const lines = String(markdownBody || "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  SKILLS_CENTER_STATE.codeBlocks = [];
+
+  let i = 0;
+  let inList = ""; // "ul" | "ol" | ""
+  const closeList = () => {
+    if (inList) {
+      out.push(`</${inList}>`);
+      inList = "";
+    }
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      closeList();
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block
+    if (trimmed.startsWith("```")) {
+      closeList();
+      const lang = trimmed.slice(3).trim().slice(0, 24);
+      const buf = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        buf.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      const codeStr = buf.join("\n");
+      const blockIdx = SKILLS_CENTER_STATE.codeBlocks.length;
+      SKILLS_CENTER_STATE.codeBlocks.push(codeStr);
+      out.push(`
+        <div class="skc-code-wrap">
+          <div class="skc-code-head">
+            <span class="mono">${esc(lang || "text")}</span>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact skc-mini-copy" data-skc-action="copy-code-block" data-code-idx="${blockIdx}">复制代码</button>
+          </div>
+          <pre class="skc-code-pre"><code>${esc(codeStr)}</code></pre>
+        </div>
+      `);
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      closeList();
+      out.push(`<hr class="skc-hr" />`);
+      i += 1;
+      continue;
+    }
+
+    // Headings
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      closeList();
+      const lvl = hMatch[1].length;
+      const tag = lvl === 1 ? "h2" : (lvl === 2 ? "h3" : "h4");
+      out.push(`<${tag} class="skc-md-h${lvl}">${_renderInlineMarkdownSafe(hMatch[2])}</${tag}>`);
+      i += 1;
+      continue;
+    }
+
+    // Blockquote
+    if (trimmed.startsWith(">")) {
+      closeList();
+      const qLines = [];
+      while (i < lines.length && lines[i].trim().startsWith(">")) {
+        qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+        i += 1;
+      }
+      out.push(`<blockquote class="skc-md-quote">${qLines.map(_renderInlineMarkdownSafe).join("<br />")}</blockquote>`);
+      continue;
+    }
+
+    // Ordered list
+    const olMatch = trimmed.match(/^\d+[.)]\s+(.+)$/);
+    if (olMatch) {
+      if (inList !== "ol") {
+        closeList();
+        inList = "ol";
+        out.push(`<ol class="skc-md-ol">`);
+      }
+      out.push(`<li>${_renderInlineMarkdownSafe(olMatch[1])}</li>`);
+      i += 1;
+      continue;
+    }
+
+    // Unordered list
+    const ulMatch = trimmed.match(/^[-*+]\s+(.+)$/);
+    if (ulMatch) {
+      if (inList !== "ul") {
+        closeList();
+        inList = "ul";
+        out.push(`<ul class="skc-md-ul">`);
+      }
+      out.push(`<li>${_renderInlineMarkdownSafe(ulMatch[1])}</li>`);
+      i += 1;
+      continue;
+    }
+
+    // Markdown table (simple GFM pipe rows)
+    if (trimmed.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      closeList();
+      const parseCells = (row) => row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+      const headers = parseCells(lines[i]);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        bodyRows.push(parseCells(lines[i]));
+        i += 1;
+      }
+      out.push(`
+        <div class="skc-table-wrap">
+          <table class="skc-md-table">
+            <thead><tr>${headers.map((h) => `<th>${_renderInlineMarkdownSafe(h)}</th>`).join("")}</tr></thead>
+            <tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${_renderInlineMarkdownSafe(c)}</td>`).join("")}</tr>`).join("")}</tbody>
+          </table>
+        </div>
+      `);
+      continue;
+    }
+
+    // Regular paragraph (coalesce consecutive plain lines)
+    closeList();
+    const pLines = [trimmed];
+    i += 1;
+    while (
+      i < lines.length
+      && lines[i].trim()
+      && !lines[i].trim().startsWith("#")
+      && !lines[i].trim().startsWith(">")
+      && !lines[i].trim().startsWith("```")
+      && !/^[-*+]\s+/.test(lines[i].trim())
+      && !/^\d+[.)]\s+/.test(lines[i].trim())
+    ) {
+      pLines.push(lines[i].trim());
+      i += 1;
+    }
+    out.push(`<p class="skc-md-p">${pLines.map(_renderInlineMarkdownSafe).join("<br />")}</p>`);
+  }
+  closeList();
+  return out.join("\n");
+}
+
+async function _saveEditedSkill() {
+  if (SKILLS_CENTER_STATE.saving) return;
+  const item = _getSelectedSkillItem();
+  if (!item) return;
+  const ta = document.getElementById("skc_edit_ta");
+  const md = ta ? String(ta.value || "").trim() : String(SKILLS_CENTER_STATE.draftMarkdown || "").trim();
+  if (md.length < 10) {
+    showToast("Skill 内容过短（至少 10 个字符）");
+    return;
+  }
+  SKILLS_CENTER_STATE.draftMarkdown = md;
+  SKILLS_CENTER_STATE.saving = true;
+  if (typeof renderAgents === "function") renderAgents();
+  try {
+    const res = await fetch(`/api/v1/skills/${encodeURIComponent(item.id)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ markdown: md }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(_skcFmtApiErr(data.detail, "保存失败"));
+    SKILLS_CENTER_STATE.mode = "preview";
+    showToast(`已保存 ${item.id}/SKILL.md，新规则立即生效`);
+    await loadSkillsLibrary(true);
+    if (typeof loadDreamControlStatus === "function") loadDreamControlStatus(true);
+  } catch (err) {
+    showToast("保存失败：" + String(err.message || err));
+  } finally {
+    SKILLS_CENTER_STATE.saving = false;
+    if (typeof renderAgents === "function") renderAgents();
+  }
+}
+
+async function _createImportedSkill() {
+  if (SKILLS_CENTER_STATE.saving) return;
+  const slugEl = document.getElementById("skc_create_slug");
+  const ta = document.getElementById("skc_create_ta");
+  const slug = slugEl ? String(slugEl.value || "").trim() : String(SKILLS_CENTER_STATE.createSlug || "").trim();
+  const md = ta ? String(ta.value || "").trim() : String(SKILLS_CENTER_STATE.createMarkdown || "").trim();
+  if (md.length < 10) {
+    showToast("请输入或导入完整的 Markdown 内容（至少 10 个字符）");
+    return;
+  }
+  SKILLS_CENTER_STATE.createSlug = slug;
+  SKILLS_CENTER_STATE.createMarkdown = md;
+  SKILLS_CENTER_STATE.saving = true;
+  if (typeof renderAgents === "function") renderAgents();
+  try {
+    const res = await fetch("/api/v1/skills", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slug: slug || null, markdown: md }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(_skcFmtApiErr(data.detail, "创建失败"));
+    const createdId = (data.skill && data.skill.id) || slug;
+    SKILLS_CENTER_STATE.selectedId = createdId;
+    SKILLS_CENTER_STATE.mode = "preview";
+    SKILLS_CENTER_STATE.createSlug = "";
+    SKILLS_CENTER_STATE.createMarkdown = "";
+    showToast(`已添加自定义 Skill：${createdId}`);
+    await loadSkillsLibrary(true);
+  } catch (err) {
+    showToast("创建失败：" + String(err.message || err));
+  } finally {
+    SKILLS_CENTER_STATE.saving = false;
+    if (typeof renderAgents === "function") renderAgents();
+  }
+}
+
+async function _resetSelectedSkill() {
+  if (SKILLS_CENTER_STATE.saving) return;
+  const item = _getSelectedSkillItem();
+  if (!item || !item.can_reset) return;
+  SKILLS_CENTER_STATE.saving = true;
+  if (typeof renderAgents === "function") renderAgents();
+  try {
+    const res = await fetch(`/api/v1/skills/${encodeURIComponent(item.id)}/reset`, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(_skcFmtApiErr(data.detail, "恢复默认失败"));
+    SKILLS_CENTER_STATE.mode = "preview";
+    showToast(`已将 ${item.id} 恢复为系统默认`);
+    await loadSkillsLibrary(true);
+    if (typeof loadDreamControlStatus === "function") loadDreamControlStatus(true);
+  } catch (err) {
+    showToast("恢复默认失败：" + String(err.message || err));
+  } finally {
+    SKILLS_CENTER_STATE.saving = false;
+    if (typeof renderAgents === "function") renderAgents();
+  }
+}
+
+async function _deleteSelectedCustomSkill() {
+  if (SKILLS_CENTER_STATE.saving) return;
+  const item = _getSelectedSkillItem();
+  if (!item || !item.can_delete) return;
+  SKILLS_CENTER_STATE.saving = true;
+  if (typeof renderAgents === "function") renderAgents();
+  try {
+    const res = await fetch(`/api/v1/skills/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(_skcFmtApiErr(data.detail, "删除失败"));
+    SKILLS_CENTER_STATE.mode = "preview";
+    SKILLS_CENTER_STATE.selectedId = "context-curator";
+    showToast(`已删除自定义 Skill：${item.id}`);
+    await loadSkillsLibrary(true);
+  } catch (err) {
+    showToast("删除失败：" + String(err.message || err));
+  } finally {
+    SKILLS_CENTER_STATE.saving = false;
+    if (typeof renderAgents === "function") renderAgents();
+  }
+}
+
+async function _syncAllSkillsToAgents() {
+  if (SKILLS_CENTER_STATE.syncing) return;
+  SKILLS_CENTER_STATE.syncing = true;
+  if (typeof renderAgents === "function") renderAgents();
+  try {
+    const res = await fetch("/api/v1/skills/sync-agents", { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(_skcFmtApiErr(data.detail, "同步失败"));
+    showToast(data.message || "已同步到已连接 AI");
+    await loadSkillsLibrary(true);
+    if (typeof loadAgents === "function") loadAgents();
+  } catch (err) {
+    showToast("同步失败：" + String(err.message || err));
+  } finally {
+    SKILLS_CENTER_STATE.syncing = false;
+    if (typeof renderAgents === "function") renderAgents();
+  }
+}
+
+function handleSkillsCenterClick(actBtn) {
+  const act = actBtn.dataset.skcAction || "";
+  if (act === "select-skill") {
+    const sid = actBtn.dataset.skillId || "";
+    if (sid) {
+      SKILLS_CENTER_STATE.selectedId = sid;
+      SKILLS_CENTER_STATE.mode = "preview";
+      if (typeof renderAgents === "function") renderAgents();
+    }
+  } else if (act === "set-mode") {
+    const nextMode = actBtn.dataset.mode || "preview";
+    const item = _getSelectedSkillItem();
+    if (nextMode === "edit" && item) {
+      SKILLS_CENTER_STATE.draftMarkdown = String(item.raw_markdown || "");
+    }
+    SKILLS_CENTER_STATE.mode = nextMode;
+    if (typeof renderAgents === "function") renderAgents();
+  } else if (act === "start-create") {
+    SKILLS_CENTER_STATE.mode = "create";
+    if (!SKILLS_CENTER_STATE.createMarkdown) {
+      SKILLS_CENTER_STATE.createMarkdown = _NEW_SKILL_STARTER;
+    }
+    if (typeof renderAgents === "function") renderAgents();
+  } else if (act === "cancel-create") {
+    SKILLS_CENTER_STATE.mode = "preview";
+    if (typeof renderAgents === "function") renderAgents();
+  } else if (act === "pick-import-file") {
+    const inp = document.getElementById("skc_import_file");
+    if (inp) inp.click();
+  } else if (act === "copy-markdown") {
+    const item = _getSelectedSkillItem();
+    if (item) _skcCopyText(item.raw_markdown || "", `已复制 ${item.id}/SKILL.md，可直接粘贴到任意 AI 工具`);
+  } else if (act === "copy-path") {
+    const item = _getSelectedSkillItem();
+    if (item && item.source_path) _skcCopyText(item.source_path, "已复制本地 SKILL.md 文件路径");
+  } else if (act === "copy-skills-dir") {
+    if (SKILLS_CENTER_STATE.skillsDir) _skcCopyText(SKILLS_CENTER_STATE.skillsDir, "已复制本地 Skills 目录路径");
+  } else if (act === "copy-code-block") {
+    const idx = Number(actBtn.dataset.codeIdx || -1);
+    if (idx >= 0 && SKILLS_CENTER_STATE.codeBlocks[idx] !== undefined) {
+      _skcCopyText(SKILLS_CENTER_STATE.codeBlocks[idx], "已复制代码块");
+    }
+  } else if (act === "download-md") {
+    const item = _getSelectedSkillItem();
+    if (item) {
+      // Use anchor download click so native macOS WKWebView invokes WKDownload save panel instead of bouncing to Safari
+      const a = document.createElement("a");
+      a.href = `/api/v1/skills/${encodeURIComponent(item.id)}/download`;
+      a.download = `${item.id}-SKILL.md`;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    }
+  } else if (act === "save-edit") {
+    _saveEditedSkill();
+  } else if (act === "create-save") {
+    _createImportedSkill();
+  } else if (act === "reset-skill") {
+    _resetSelectedSkill();
+  } else if (act === "delete-skill") {
+    _deleteSelectedCustomSkill();
+  } else if (act === "sync-agents") {
+    _syncAllSkillsToAgents();
+  }
+}
+
+function handleSkillsCenterInput(el) {
+  const kind = el.getAttribute("data-skc-input") || "";
+  if (kind === "search") {
+    SKILLS_CENTER_STATE.query = String(el.value || "");
+    if (typeof renderAgents === "function") renderAgents();
+    const nextInp = document.querySelector('[data-skc-input="search"]');
+    if (nextInp && typeof nextInp.focus === "function") {
+      nextInp.focus();
+      const len = nextInp.value.length;
+      if (typeof nextInp.setSelectionRange === "function") nextInp.setSelectionRange(len, len);
+    }
+  } else if (kind === "edit-md") {
+    SKILLS_CENTER_STATE.draftMarkdown = String(el.value || "");
+  } else if (kind === "create-slug") {
+    SKILLS_CENTER_STATE.createSlug = String(el.value || "");
+  } else if (kind === "create-md") {
+    SKILLS_CENTER_STATE.createMarkdown = String(el.value || "");
+  }
+}
+
+function handleSkillsCenterFileChange(inputEl) {
+  const file = inputEl && inputEl.files && inputEl.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const text = String(reader.result || "");
+    SKILLS_CENTER_STATE.createMarkdown = text;
+    if (!SKILLS_CENTER_STATE.createSlug) {
+      const base = String(file.name || "")
+        .replace(/\.md$/i, "")
+        .replace(/\.markdown$/i, "")
+        .replace(/\.txt$/i, "")
+        .replace(/[-_]?skill$/i, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^[-_]+|[-_]+$/g, "")
+        .slice(0, 48);
+      if (base && /^[a-z0-9]/.test(base)) {
+        SKILLS_CENTER_STATE.createSlug = base;
+      }
+    }
+    SKILLS_CENTER_STATE.mode = "create";
+    showToast(`已载入 ${file.name}，确认后点击「保存并添加」即可`);
+    if (typeof renderAgents === "function") renderAgents();
+  };
+  reader.readAsText(file, "utf-8");
+}
+
+function renderSkillsCenterTabHtml() {
+  if (!SKILLS_CENTER_STATE.loaded && !SKILLS_CENTER_STATE.loading) {
+    loadSkillsLibrary(false);
+  }
+  const allItems = SKILLS_CENTER_STATE.items || [];
+  if (!SKILLS_CENTER_STATE.loaded && !allItems.length) {
+    return `<div class="empty md-surface-card">正在加载本地 Skills 规范库…</div>`;
+  }
+
+  const q = String(SKILLS_CENTER_STATE.query || "").trim().toLowerCase();
+  const filtered = q
+    ? allItems.filter((sk) => {
+        const hay = `${sk.id || ""} ${sk.name || ""} ${sk.title || ""} ${sk.summary || ""} ${sk.description || ""}`.toLowerCase();
+        return hay.includes(q);
+      })
+    : allItems;
+  const builtins = filtered.filter((x) => x.kind === "builtin");
+  const customs = filtered.filter((x) => x.kind === "custom");
+  const selected = _getSelectedSkillItem();
+  const mode = SKILLS_CENTER_STATE.mode || "preview";
+
+  const renderRailRow = (sk) => {
+    const isSel = mode !== "create" && selected && selected.id === sk.id;
+    const syncedN = Array.isArray(sk.synced_clients) ? sk.synced_clients.length : 0;
+    let badgeHtml = `<span class="skc-row-badge">内置</span>`;
+    if (sk.kind === "custom") {
+      badgeHtml = `<span class="skc-row-badge is-blue">自定义</span>`;
+    } else if (sk.is_user_override) {
+      badgeHtml = `<span class="skc-row-badge is-ok">已自定义</span>`;
+    } else if (syncedN > 0) {
+      badgeHtml = `<span class="skc-row-badge is-ok">已同步 ${syncedN} AI</span>`;
+    } else if (sk.id === "context-curator") {
+      badgeHtml = `<span class="skc-row-badge is-ok">生效中</span>`;
+    }
+    return `
+      <button type="button" class="skc-rail-row ${isSel ? "on" : ""}" data-skc-action="select-skill" data-skill-id="${esc(sk.id)}">
+        <div class="skc-rr-top">
+          <span class="skc-rr-name">${esc(sk.id)}</span>
+          ${badgeHtml}
+        </div>
+        <div class="skc-rr-sub">${esc(sk.summary || sk.description || "")}</div>
+      </button>
+    `;
+  };
+
+  let rightPaneHtml = "";
+  if (mode === "create") {
+    rightPaneHtml = `
+      <div class="skc-doc-bar">
+        <div class="skc-doc-crumb">
+          <strong class="skc-doc-filename">新建 / 导入自定义 Skill</strong>
+          <span class="chip">标准 SKILL.md · 不限来源</span>
+        </div>
+        <div class="skc-doc-actions">
+          <input id="skc_import_file" type="file" accept=".md,.markdown,.txt" class="hidden" data-skc-file="import" />
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="pick-import-file">导入本地 .md 文件</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="cancel-create">取消</button>
+          <button type="button" class="md-btn md-btn--filled md-btn--compact" data-skc-action="create-save" ${SKILLS_CENTER_STATE.saving ? "disabled" : ""}>${SKILLS_CENTER_STATE.saving ? "保存中…" : "保存并添加"}</button>
+        </div>
+      </div>
+      <div class="skc-portable-strip">
+        <span>可以把来自 skills.sh、cursor.directory、Claude Skills 或你自己写的任意 <code>SKILL.md</code> 放进来统一阅读、管理与复制。</span>
+      </div>
+      <div class="skc-create-body">
+        <div class="skc-create-slug-row">
+          <label for="skc_create_slug">Skill 英文标识（可选，留空自动读取 frontmatter 里的 <code>name</code>）</label>
+          <input id="skc_create_slug" type="text" data-skc-input="create-slug" value="${esc(SKILLS_CENTER_STATE.createSlug || "")}" placeholder="例如：weekly-product-digest" />
+        </div>
+        <div class="skc-editor-box">
+          <div class="skc-ed-bar">
+            <span>Markdown 原文（支持 YAML Frontmatter，保存前自动校验）</span>
+            <span class="mono">skills/&lt;name&gt;/SKILL.md</span>
+          </div>
+          <textarea id="skc_create_ta" class="skc-editor-ta" data-skc-input="create-md" spellcheck="false">${esc(SKILLS_CENTER_STATE.createMarkdown ?? _NEW_SKILL_STARTER)}</textarea>
+        </div>
+      </div>
+    `;
+  } else if (selected) {
+    const syncedList = Array.isArray(selected.synced_clients) ? selected.synced_clients : [];
+    const syncedNames = syncedList.map((c) => c.name).filter(Boolean).join(" · ");
+    const props = Array.isArray(selected.frontmatter_props) ? selected.frontmatter_props : [];
+    const mdHtml = mode === "preview" ? renderSkillMarkdownSafe(selected.body_markdown || selected.raw_markdown || "") : "";
+
+    rightPaneHtml = `
+      <div class="skc-doc-bar">
+        <div class="skc-doc-crumb">
+          <span class="skc-doc-filename">${esc(selected.id)}/SKILL.md</span>
+          ${selected.version ? `<span class="chip ok">v${esc(selected.version)}</span>` : ""}
+          <span class="chip">${selected.kind === "custom" ? "自定义" : (selected.is_user_override ? "已自定义" : "内置")}</span>
+        </div>
+        <div class="skc-doc-actions">
+          <div class="md-seg" role="tablist" aria-label="Skill 视图模式">
+            <button type="button" class="md-seg-btn ${mode === "preview" ? "on" : ""}" data-skc-action="set-mode" data-mode="preview">预览</button>
+            <button type="button" class="md-seg-btn ${mode === "edit" ? "on" : ""}" data-skc-action="set-mode" data-mode="edit">编辑</button>
+          </div>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="download-md">下载 .md</button>
+          <button type="button" class="md-btn md-btn--filled md-btn--compact" data-skc-action="copy-markdown">一键复制 Markdown</button>
+        </div>
+      </div>
+
+      <div class="skc-portable-strip">
+        <div class="skc-ps-left">
+          <span>不限工具 · 复制即可粘贴给任意 AI：</span>
+          <code class="skc-ps-path">${esc(selected.rel_path || `skills/${selected.id}/SKILL.md`)}</code>
+          <button type="button" class="skc-text-link" data-skc-action="copy-path">复制完整路径</button>
+        </div>
+        <div class="skc-ps-right">
+          ${selected.kind === "custom"
+            ? `<span class="skc-muted-lbl">自定义 Skill · 可一键复制或下载给任意 AI 使用</span>`
+            : `${syncedNames
+              ? `<span class="skc-synced-lbl">已同步 ${esc(syncedNames)}</span>`
+              : `<span class="skc-muted-lbl">可随时复制到外部 AI 使用</span>`}
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="sync-agents" ${SKILLS_CENTER_STATE.syncing ? "disabled" : ""}>${SKILLS_CENTER_STATE.syncing ? "同步中…" : "同步到已连 AI"}</button>`}
+        </div>
+      </div>
+
+      ${mode === "edit" ? `
+        <div class="skc-create-body">
+          <div class="skc-editor-box">
+            <div class="skc-ed-bar">
+              <span>编辑 Markdown 原文（支持 YAML Frontmatter，保存后立即生效）</span>
+              <span class="mono">${esc(selected.rel_path || "")}</span>
+            </div>
+            <textarea id="skc_edit_ta" class="skc-editor-ta" data-skc-input="edit-md" spellcheck="false">${esc(SKILLS_CENTER_STATE.draftMarkdown ?? selected.raw_markdown ?? "")}</textarea>
+          </div>
+          <div class="skc-edit-foot">
+            <div>
+              ${selected.can_reset ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="reset-skill" ${SKILLS_CENTER_STATE.saving ? "disabled" : ""}>恢复系统默认</button>` : ""}
+              ${selected.can_delete ? `<button type="button" class="md-btn md-btn--danger md-btn--compact" data-skc-action="delete-skill" ${SKILLS_CENTER_STATE.saving ? "disabled" : ""}>删除此自定义 Skill</button>` : ""}
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="set-mode" data-mode="preview">取消</button>
+              <button type="button" class="md-btn md-btn--filled md-btn--compact" data-skc-action="save-edit" ${SKILLS_CENTER_STATE.saving ? "disabled" : ""}>${SKILLS_CENTER_STATE.saving ? "保存中…" : "保存修改"}</button>
+            </div>
+          </div>
+        </div>
+      ` : `
+        <div class="skc-md-scroll">
+          <div class="skc-md-inner">
+            ${props.length ? `
+              <div class="skc-fm-table" aria-label="Skill 元信息">
+                ${props.map((p) => `
+                  <span class="skc-fm-k">${esc(p.key)}</span>
+                  <span class="skc-fm-v">${esc(p.value)}${p.key === "model_policy" && selected.resolved_lightweight_model ? `（当前自动匹配 <code>${esc(selected.resolved_lightweight_model)}</code>）` : ""}</span>
+                `).join("")}
+              </div>
+            ` : ""}
+            <article class="skc-md-prose">${mdHtml}</article>
+          </div>
+        </div>
+      `}
+    `;
+  } else {
+    rightPaneHtml = `<div class="empty">请从左侧选择一份 Skill，或点击「+ 新建 / 导入」添加你自己的 SKILL.md。</div>`;
+  }
+
+  return `
+    <section class="skc-shell" aria-label="Skills 开放规范库">
+      <aside class="skc-rail">
+        <div class="skc-rail-top">
+          <div class="skc-rail-head">
+            <strong class="skc-rail-title">Skills (${fmtNum(allItems.length)})</strong>
+            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-skc-action="start-create">+ 新建 / 导入</button>
+          </div>
+          <input type="search" class="skc-rail-search" data-skc-input="search" value="${esc(SKILLS_CENTER_STATE.query || "")}" placeholder="搜索 Skill 名称或用途…" />
+        </div>
+        <div class="skc-rail-list">
+          <div class="skc-rail-sec"><span>Raw Memory 内置（可复制 / 可改写）</span><span>${builtins.length}</span></div>
+          ${builtins.length ? builtins.map(renderRailRow).join("") : `<div class="skc-rail-empty">无匹配的内置 Skill</div>`}
+          <div class="skc-rail-sec" style="margin-top:10px;"><span>我的自定义 Skill（不限来源）</span><span>${customs.length}</span></div>
+          ${customs.length
+            ? customs.map(renderRailRow).join("")
+            : `<button type="button" class="skc-rail-add-empty" data-skc-action="start-create">+ 粘贴或导入外部 SKILL.md</button>`}
+        </div>
+        <div class="skc-rail-foot">
+          <span>开放标准 · SKILL.md</span>
+          <button type="button" class="skc-text-link" data-skc-action="copy-skills-dir">复制目录</button>
+        </div>
+      </aside>
+      <div class="skc-doc-pane">${rightPaneHtml}</div>
+    </section>
+  `;
+}

@@ -643,6 +643,7 @@ async function saveDreamCuratorSkill() {
     DREAM_CTRL_STATE.skillMarkdown = String((data.skill && data.skill.raw_markdown) || md);
     showToast("已保存整理 Skill，新模型与提取约束立即生效");
     await loadDreamControlStatus(true);
+    if (typeof loadSkillsLibrary === "function") loadSkillsLibrary(true);
   } catch (err) {
     showToast("保存 Skill 失败：" + String(err.message || err));
   } finally {
@@ -662,6 +663,7 @@ async function resetDreamCuratorSkill() {
     DREAM_CTRL_STATE.skillMarkdown = String((data.skill && data.skill.raw_markdown) || "");
     showToast("已恢复默认整理 Skill");
     await loadDreamControlStatus(true);
+    if (typeof loadSkillsLibrary === "function") loadSkillsLibrary(true);
   } catch (err) {
     showToast("恢复默认失败：" + String(err.message || err));
   } finally {
@@ -1124,7 +1126,10 @@ function renderDreamStatusHtml() {
                <span class="dc-skill-bar-title">模型与提取约束由整理 Skill 管理${skillMeta.is_user_override ? " · 已自定义" : ""}</span>
                <span class="dc-field-hint">${esc(policySummary)}</span>
              </div>
-             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="toggle-skill-editor">${DREAM_CTRL_STATE.showSkillEditor ? "收起 Skill" : "查看 / 编辑 Skill"}</button>
+             <div style="display:flex;gap:6px;flex:none;">
+               <button type="button" class="md-btn md-btn--text md-btn--compact" data-dc-action="open-skills-center">全部 Skills →</button>
+               <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="toggle-skill-editor">${DREAM_CTRL_STATE.showSkillEditor ? "收起 Skill" : "查看 / 编辑 Skill"}</button>
+             </div>
            </div>
            ${skillEditorHtml}
          </div>
@@ -1229,6 +1234,8 @@ function bindDreamStatusEvents(host) {
       renderDreamStatusSlot();
     } else if (act === "save-settings") {
       saveDreamSettingsForm();
+    } else if (act === "open-skills-center") {
+      if (typeof openSkillsCenter === "function") openSkillsCenter("context-curator");
     } else if (act === "toggle-skill-editor") {
       DREAM_CTRL_STATE.showSkillEditor = !DREAM_CTRL_STATE.showSkillEditor;
       if (DREAM_CTRL_STATE.showSkillEditor) loadDreamCuratorSkill(false);
@@ -3491,7 +3498,7 @@ function _bindTodayActions(host) {
         }
       } else if (hAct === "chub-open-agents") {
         const targetTab = homeBtn.dataset.chubTab || "";
-        if (targetTab && ["local", "remote", "portable"].includes(targetTab)) {
+        if (targetTab && ["local", "remote", "portable", "skills"].includes(targetTab)) {
           CONNECT_HUB_STATE.tab = targetTab;
         }
         switchTab("agents");

@@ -50,6 +50,7 @@ from .workbench_dream import build_dream_router
 from .workbench_feed_diffs import build_feed_diffs_router
 from .workbench_knowledge import build_knowledge_router
 from .workbench_memory_atlas import register_memory_atlas_routes
+from .workbench_skills_onboarding import build_skills_and_onboarding_router
 
 try:
     from .workbench_connect import build_connect_router
@@ -295,6 +296,13 @@ def create_workbench_app(
     app.include_router(build_diagnostics_router(root))
     app.include_router(build_dream_router(store))
     app.include_router(knowledge_router)
+    app.include_router(
+        build_skills_and_onboarding_router(
+            root=root,
+            store=store,
+            knowledge_store=knowledge_store,
+        )
+    )
     if build_connect_router is not None:
         app.include_router(build_connect_router(root))
     register_memory_atlas_routes(app, store=store, root=root)
@@ -454,7 +462,9 @@ _WORKBENCH_JS_MODULES: tuple[str, ...] = (
     "today.js",
     "memory_graph.js",
     "memory_atlas.js",
+    "skills_center.js",
     "agents_plugins.js",
+    "onboarding.js",
     "channels.js",
     "vault.js",
     "debug.js",

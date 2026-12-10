@@ -1211,6 +1211,10 @@ async function reloadAll(announce) {
       })
       .catch(() => {});
     await Promise.allSettled([pTl, pKn, pMem, pAg, pPl, pWf, pCh, pVt, pBm, pOv, pUpd]);
+    if (!STATE._onboardingBootChecked && typeof initOnboardingOnBoot === "function") {
+      STATE._onboardingBootChecked = true;
+      initOnboardingOnBoot();
+    }
     if (announce) showToast("已刷新本地状态");
   } finally {
     if (btn) btn.classList.remove("spin");
@@ -1255,6 +1259,8 @@ function _bindSidebarEvents() {
     } else if (act === "toggle-projects") {
       STATE.sidebarProjectsExpanded = !STATE.sidebarProjectsExpanded;
       renderSidebar();
+    } else if (act === "open-onboarding") {
+      if (typeof openOnboardingOverlay === "function") openOnboardingOverlay();
     } else if (act === "open-feedback") {
       openFeedbackModal();
     } else if (act === "open-update") {
@@ -1512,6 +1518,9 @@ function renderSidebar() {
     <div class="sb-foot-row">
       <button type="button" class="sb-engine-status sb-engine-btn" data-sb-action="check-update" title="${esc(curVerTag ? `本地引擎就绪 · ${curVerTag} · 点击检查更新` : "点击检查更新")}">${STATE.appUpdateChecking ? "正在检查更新…" : "本地引擎就绪"}</button>
       <div class="sb-foot-btns">
+        <button type="button" class="sb-debug-btn" data-sb-action="open-onboarding" title="打开新手引导与配置体检">
+          <span>引导</span>
+        </button>
         <button type="button" class="sb-debug-btn" data-sb-action="open-feedback" title="提交问题或建议">
           <span>反馈</span>
         </button>

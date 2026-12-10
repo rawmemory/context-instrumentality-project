@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 from pathlib import Path
 from typing import Any
@@ -36,8 +37,12 @@ ALWAYS_ON_MEMORY_RULE = """## Raw Memory · Personal Memory & Tiered Vault Proto
 """
 
 
-def find_cli_skill_path() -> Path | None:
-    """Resolve the ultra-minimal single `raw-memory` CLI SKILL.md (repo -> bundled wheel)."""
+def find_cli_skill_path(data_dir: Path | None = None) -> Path | None:
+    """Resolve the ultra-minimal single `raw-memory` CLI SKILL.md (user override -> repo -> bundled wheel)."""
+    if data_dir is not None:
+        user_override = Path(data_dir).expanduser() / "skills" / "raw-memory" / "SKILL.md"
+        if user_override.is_file():
+            return user_override
     here = Path(__file__).resolve()
     bundled = here.parent / "bundled_skills" / "raw-memory" / "SKILL.md"
     for parent in here.parents:
@@ -79,12 +84,20 @@ def find_recall_skill_path() -> Path | None:
     return None
 
 
-def find_feedback_skill_path() -> Path | None:
+def find_feedback_skill_path(data_dir: Path | None = None) -> Path | None:
+    """Resolve `raw-memory-feedback/SKILL.md` (user override -> repo -> bundled wheel)."""
+    if data_dir is not None:
+        user_override = Path(data_dir).expanduser() / "skills" / "raw-memory-feedback" / "SKILL.md"
+        if user_override.is_file():
+            return user_override
     here = Path(__file__).resolve()
+    bundled = here.parent / "bundled_skills" / "raw-memory-feedback" / "SKILL.md"
     for parent in here.parents:
         candidate = parent / "skills" / "raw-memory-feedback" / "SKILL.md"
         if candidate.is_file():
             return candidate
+    if bundled.is_file():
+        return bundled
     return None
 
 
@@ -320,6 +333,260 @@ def reset_curator_skill(data_dir: Path) -> dict[str, Any]:
     if user_override.is_file():
         user_override.unlink()
     return load_curator_skill(data_dir)
+
+
+# ---------------- Open Skills Library (Built-in + User Custom SKILL.md) ----------------
+BUILTIN_SKILL_SPECS: tuple[dict[str, str], ...] = (
+    {
+        "id": "context-curator",
+        "title": "记忆整理与模型路由",
+        "summary": "约束模型选用护栏与目标驱动动态规划，指导每轮个人记忆提炼与去重。",
+        "category": "builtin",
+        "role": "curation",
+    },
+    {
+        "id": "raw-memory",
+        "title": "AI 记忆召回与写入",
+        "summary": "教任意 AI 客户端在需要时低成本召回记忆、展开原文并在收到「记住」时立即落盘。",
+        "category": "builtin",
+        "role": "agent_cli",
+    },
+    {
+        "id": "raw-memory-knowledge",
+        "title": "知识图卡提炼规范",
+        "summary": "将语音、精读与深度对话提炼为说人话的踩坑备忘、原声灵感与书摘卡片。",
+        "category": "builtin",
+        "role": "knowledge",
+    },
+    {
+        "id": "raw-memory-feedback",
+        "title": "隐私脱敏问题反馈",
+        "summary": "协助草拟 Bug 或体验反馈并强制剥离私密记录，仅经用户确认后发送。",
+        "category": "builtin",
+        "role": "feedback",
+    },
+)
+BUILTIN_SKILL_IDS: tuple[str, ...] = tuple(spec["id"] for spec in BUILTIN_SKILL_SPECS)
+_BUILTIN_SPEC_BY_ID: dict[str, dict[str, str]] = {spec["id"]: spec for spec in BUILTIN_SKILL_SPECS}
+_SKILL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+def validate_skill_slug(slug: str) -> str:
+    """Strictly validate a portable Skill directory slug (prevents path traversal or flag injection)."""
+    raw = str(slug or "").strip().lower()
+    raw = re.sub(r"\s+", "-", raw)
+    if not raw or not _SKILL_SLUG_RE.fullmatch(raw):
+        raise ValueError("Skill 标识只能包含小写字母、数字、短横线或下划线，且必须以字母或数字开头（最多 48 位）")
+    return raw
+
+
+def _resolve_default_builtin_skill_path(skill_id: str) -> Path | None:
+    here = Path(__file__).resolve()
+    bundled = here.parent / "bundled_skills" / skill_id / "SKILL.md"
+    for parent in here.parents:
+        cand = parent / "skills" / skill_id / "SKILL.md"
+        if cand.is_file():
+            return cand
+    return bundled if bundled.is_file() else None
+
+
+def _build_skill_record(
+    skill_id: str,
+    *,
+    raw_md: str,
+    source_path: str,
+    is_builtin: bool,
+    is_user_override: bool,
+) -> dict[str, Any]:
+    meta, body = parse_skill_frontmatter(raw_md)
+    spec = _BUILTIN_SPEC_BY_ID.get(skill_id) or {}
+    name = str(meta.get("name") or skill_id).strip()
+    desc = str(meta.get("description") or spec.get("summary") or "").strip()
+    version = str(meta.get("version") or ("3.0" if skill_id == "context-curator" else "1.0")).strip()
+    title = spec.get("title") or name
+    summary = spec.get("summary") or desc or "自定义 SKILL.md 规范"
+
+    # Extract concise display properties from frontmatter for a clean Notion-style property header
+    frontmatter_props: list[dict[str, str]] = []
+    for k, v in meta.items():
+        ks = str(k or "").strip()
+        if not ks:
+            continue
+        if isinstance(v, (dict, list)):
+            if ks == "model_policy" and isinstance(v, dict):
+                san = _sanitize_skill_model_policy(v)
+                route_lbl = "云端轻量档优先" if san["default_route"] != "strong" else "主力档优先"
+                esc_lbl = (
+                    "仅高冲突时允许按需升级"
+                    if san["escalation_policy"]["allow_strong_escalation"]
+                    else "严格锁定轻量档不升级"
+                )
+                frontmatter_props.append({"key": ks, "value": f"{route_lbl} · {esc_lbl}"})
+            else:
+                frontmatter_props.append(
+                    {"key": ks, "value": yaml.safe_dump(v, allow_unicode=True, sort_keys=False).strip()[:240]}
+                )
+        else:
+            vs = str(v or "").strip()
+            if vs:
+                frontmatter_props.append({"key": ks, "value": vs[:300]})
+
+    out: dict[str, Any] = {
+        "id": skill_id,
+        "name": name,
+        "title": title,
+        "summary": summary,
+        "description": desc,
+        "version": version,
+        "kind": "builtin" if is_builtin else "custom",
+        "role": spec.get("role") or "custom",
+        "is_user_override": bool(is_user_override),
+        "source_path": source_path,
+        "rel_path": f"skills/{skill_id}/SKILL.md",
+        "frontmatter": meta,
+        "frontmatter_props": frontmatter_props,
+        "body_markdown": body,
+        "raw_markdown": raw_md,
+    }
+    if skill_id == "context-curator":
+        out["default_goal"] = str(meta.get("default_goal") or _DEFAULT_CURATOR_GOAL).strip()
+        out["model_policy"] = _sanitize_skill_model_policy(meta.get("model_policy"))
+    return out
+
+
+def get_skill_entry(skill_id: str, data_dir: Path | None = None) -> dict[str, Any] | None:
+    """Load a single built-in or user custom Skill entry by validated slug."""
+    sid = validate_skill_slug(skill_id)
+    user_path = (Path(data_dir).expanduser() / "skills" / sid / "SKILL.md") if data_dir is not None else None
+    is_builtin = sid in _BUILTIN_SPEC_BY_ID
+    if user_path is not None and user_path.is_file():
+        return _build_skill_record(
+            sid,
+            raw_md=user_path.read_text(encoding="utf-8"),
+            source_path=str(user_path),
+            is_builtin=is_builtin,
+            is_user_override=is_builtin,
+        )
+    if is_builtin:
+        default_src = _resolve_default_builtin_skill_path(sid)
+        if default_src is not None and default_src.is_file():
+            return _build_skill_record(
+                sid,
+                raw_md=default_src.read_text(encoding="utf-8"),
+                source_path=str(default_src),
+                is_builtin=True,
+                is_user_override=False,
+            )
+        if sid == "context-curator":
+            return _build_skill_record(
+                sid,
+                raw_md=_FALLBACK_RULES,
+                source_path="builtin",
+                is_builtin=True,
+                is_user_override=False,
+            )
+    return None
+
+
+def list_all_skills(data_dir: Path | None = None) -> list[dict[str, Any]]:
+    """List all built-in Raw Memory Skills followed by any user custom Skills under `<data_dir>/skills/`."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for sid in BUILTIN_SKILL_IDS:
+        entry = get_skill_entry(sid, data_dir)
+        if entry is not None:
+            items.append(entry)
+            seen.add(sid)
+
+    if data_dir is not None:
+        skills_root = Path(data_dir).expanduser() / "skills"
+        if skills_root.is_dir():
+            for child in sorted(skills_root.iterdir(), key=lambda p: p.name.lower()):
+                if not child.is_dir():
+                    continue
+                slug = child.name.strip().lower()
+                if slug in seen or not _SKILL_SLUG_RE.fullmatch(slug):
+                    continue
+                sk_file = child / "SKILL.md"
+                if not sk_file.is_file():
+                    continue
+                try:
+                    raw_md = sk_file.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                items.append(
+                    _build_skill_record(
+                        slug,
+                        raw_md=raw_md,
+                        source_path=str(sk_file),
+                        is_builtin=False,
+                        is_user_override=False,
+                    )
+                )
+                seen.add(slug)
+    return items
+
+
+def save_skill_entry(
+    data_dir: Path,
+    skill_id: str,
+    raw_markdown: str,
+    *,
+    create_only: bool = False,
+) -> dict[str, Any]:
+    """Validate and atomically save a built-in Skill override or user custom Skill."""
+    sid = validate_skill_slug(skill_id)
+    txt = str(raw_markdown or "").strip()
+    if len(txt) < 10:
+        raise ValueError("Skill 内容过短（至少 10 个字符）")
+    if len(txt) > 64_000:
+        raise ValueError("Skill 内容超过 64 KB 安全上限")
+    parse_skill_frontmatter(txt, strict=True)
+
+    target = Path(data_dir).expanduser() / "skills" / sid / "SKILL.md"
+    if create_only:
+        if sid in _BUILTIN_SPEC_BY_ID:
+            raise ValueError(f"`{sid}` 是内置 Skill 名称，请直接编辑它或为自定义 Skill 换一个名称")
+        if target.is_file():
+            raise ValueError(f"自定义 Skill `{sid}` 已存在，请更换名称或直接编辑原条目")
+
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    atomic_write_text(target, txt + "\n", mode=0o600)
+    saved = get_skill_entry(sid, data_dir)
+    assert saved is not None
+    return saved
+
+
+def reset_builtin_skill(data_dir: Path, skill_id: str) -> dict[str, Any]:
+    """Reset a customized built-in Skill back to its bundled default."""
+    sid = validate_skill_slug(skill_id)
+    if sid not in _BUILTIN_SPEC_BY_ID:
+        raise ValueError("仅内置 Skill 支持恢复默认，自定义 Skill 请直接删除或编辑")
+    target = Path(data_dir).expanduser() / "skills" / sid / "SKILL.md"
+    if target.is_file():
+        target.unlink()
+    entry = get_skill_entry(sid, data_dir)
+    if entry is None:
+        raise ValueError(f"未找到内置 Skill `{sid}`")
+    return entry
+
+
+def delete_custom_skill(data_dir: Path, skill_id: str) -> bool:
+    """Delete a user-created custom Skill directory safely (never deletes built-in Skills)."""
+    sid = validate_skill_slug(skill_id)
+    if sid in _BUILTIN_SPEC_BY_ID:
+        raise ValueError("内置 Skill 不可删除（如已修改，可点击「恢复默认」）")
+    skills_root = (Path(data_dir).expanduser() / "skills").resolve()
+    target_dir = (skills_root / sid).resolve()
+    if target_dir.parent != skills_root:
+        raise ValueError("非法路径")
+    sk_file = target_dir / "SKILL.md"
+    if not sk_file.is_file():
+        return False
+    sk_file.unlink()
+    with contextlib.suppress(OSError):
+        target_dir.rmdir()
+    return True
 
 
 def load_knowledge_skill(data_dir: Path | None = None, *, materialize_user_copy: bool = False) -> dict[str, str]:

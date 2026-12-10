@@ -1015,15 +1015,21 @@ function _bindAgentsEvents(host) {
       const chub = _getChubState();
       if (cAct === "set-tab") {
         const nextTab = chubBtn.dataset.chubTab || "local";
-        if (["local", "remote", "portable"].includes(nextTab)) {
+        if (["local", "remote", "portable", "skills"].includes(nextTab)) {
           chub.tab = nextTab;
           if (!chub.loaded && typeof loadConnectOverview === "function") {
             loadConnectOverview(false);
           }
+          if (nextTab === "skills" && typeof loadSkillsLibrary === "function" && !SKILLS_CENTER_STATE.loaded) {
+            loadSkillsLibrary(false);
+          }
           renderAgents();
         }
+      } else if (cAct === "jump-sources") {
+        if (typeof switchTab === "function") switchTab("plugins");
       } else if (cAct === "refresh-overview") {
         if (typeof loadConnectOverview === "function") loadConnectOverview(true);
+        if (chub.tab === "skills" && typeof loadSkillsLibrary === "function") loadSkillsLibrary(true);
         loadAgents();
       } else if (cAct === "install-all-local") {
         installAllDetectedAgents();
@@ -1071,6 +1077,12 @@ function _bindAgentsEvents(host) {
         const md = (chub.briefResult && chub.briefResult.markdown) || "";
         _chubCopyText(md, "已复制脱敏上下文包");
       }
+      return;
+    }
+
+    const skcBtn = ev.target instanceof Element ? ev.target.closest("[data-skc-action]") : null;
+    if (skcBtn && host.contains(skcBtn)) {
+      if (typeof handleSkillsCenterClick === "function") handleSkillsCenterClick(skcBtn);
       return;
     }
 
@@ -1127,6 +1139,10 @@ function _bindAgentsEvents(host) {
   host.addEventListener("change", (ev) => {
     const t = ev.target;
     if (!(t instanceof Element)) return;
+    if (t.getAttribute("data-skc-file") === "import") {
+      if (typeof handleSkillsCenterFileChange === "function") handleSkillsCenterFileChange(t);
+      return;
+    }
     const chub = _getChubState();
     const kind = t.getAttribute("data-chub-change");
     if (kind === "tunnel-mode") {
@@ -1146,6 +1162,10 @@ function _bindAgentsEvents(host) {
   host.addEventListener("input", (ev) => {
     const t = ev.target;
     if (!(t instanceof Element)) return;
+    if (t.hasAttribute("data-skc-input")) {
+      if (typeof handleSkillsCenterInput === "function") handleSkillsCenterInput(t);
+      return;
+    }
     const chub = _getChubState();
     const kind = t.getAttribute("data-chub-input");
     if (kind === "custom-url") {
@@ -1762,6 +1782,34 @@ function renderAgents() {
        </button>`
     : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="refresh-overview">刷新状态</button>`;
 
+  const skillsCount = (typeof SKILLS_CENTER_STATE !== "undefined" && SKILLS_CENTER_STATE && SKILLS_CENTER_STATE.loaded)
+    ? (SKILLS_CENTER_STATE.items || []).length
+    : 4;
+  const activeChannelsCount = ((STATE.channels && Array.isArray(STATE.channels.channels)) ? STATE.channels.channels : [])
+    .filter((c) => c && Number((c.counts && c.counts.total) || 0) > 0)
+    .length;
+  const archMapHtml = `
+    <section class="chub-arch-map" aria-label="系统结构与 Skill 位置">
+      <button type="button" class="chub-arch-node" data-chub-action="jump-sources">
+        <span class="chub-arch-step">01 · 数据来源</span>
+        <strong class="chub-arch-title">你的本地上下文</strong>
+        <span class="chub-arch-meta">${activeChannelsCount > 0 ? `${fmtNum(activeChannelsCount)} 个活跃来源` : "对话 / 网页 / 笔记 / 插件"}</span>
+      </button>
+      <span class="chub-arch-arrow" aria-hidden="true">→</span>
+      <button type="button" class="chub-arch-node is-center ${activeSubTab === "skills" ? "is-active" : ""}" data-chub-action="set-tab" data-chub-tab="skills">
+        <span class="chub-arch-step">02 · 开放规则层（Skill 所在位置）</span>
+        <strong class="chub-arch-title">Raw Memory · Skills (${fmtNum(skillsCount)})</strong>
+        <span class="chub-arch-meta">标准 SKILL.md · 可看可改 · 一键复制给任意 AI</span>
+      </button>
+      <span class="chub-arch-arrow" aria-hidden="true">→</span>
+      <button type="button" class="chub-arch-node ${activeSubTab !== "skills" ? "is-active" : ""}" data-chub-action="set-tab" data-chub-tab="local">
+        <span class="chub-arch-step">03 · 消费端</span>
+        <strong class="chub-arch-title">本机与云端 AI 助手</strong>
+        <span class="chub-arch-meta">已接入 ${fmtNum(connectedClientsCount)} 本机${remoteGrantsCnt > 0 ? ` · ${fmtNum(remoteGrantsCnt)} 云端` : ""}</span>
+      </button>
+    </section>
+  `;
+
   const tabBarHtml = `
     <div class="chub-tab-bar">
       <div class="md-seg" role="tablist" aria-label="Agent 接入通道">
@@ -1773,6 +1821,9 @@ function renderAgents() {
         </button>
         <button type="button" class="md-seg-btn ${activeSubTab === "portable" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "portable" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="portable">
           便携投喂 (Instinct / 无 MCP)
+        </button>
+        <button type="button" class="md-seg-btn ${activeSubTab === "skills" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "skills" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="skills">
+          Skills (${fmtNum(skillsCount)})
         </button>
       </div>
     </div>
@@ -1939,20 +1990,24 @@ function renderAgents() {
     </section>
   `;
 
-  const tabBodyHtml = activeSubTab === "remote"
-    ? _renderRemoteAgentsTabHtml(chub)
-    : (activeSubTab === "portable" ? _renderPortableBriefTabHtml(chub) : localTabBodyHtml);
+  const tabBodyHtml = activeSubTab === "skills"
+    ? (typeof renderSkillsCenterTabHtml === "function" ? renderSkillsCenterTabHtml() : "")
+    : (activeSubTab === "remote"
+      ? _renderRemoteAgentsTabHtml(chub)
+      : (activeSubTab === "portable" ? _renderPortableBriefTabHtml(chub) : localTabBodyHtml));
 
   el.innerHTML = `
     <div class="tl-head">
       <div>
         <h1 class="tl-title">接入 Agent</h1>
-        <div class="tl-sub">把本地记忆和资料库接到本机客户端、云端 Remote MCP 或无 MCP 助手，私密数据始终留在你的电脑。</div>
+        <div class="tl-sub">把本地记忆和资料库接到本机客户端、云端 Remote MCP 或任意支持 SKILL.md 的 AI 助手，私密数据始终留在你的电脑。</div>
       </div>
       <div class="tl-head-actions">
         ${headActionHtml}
       </div>
     </div>
+
+    ${archMapHtml}
 
     ${tabBarHtml}
 
