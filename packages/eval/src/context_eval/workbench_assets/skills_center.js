@@ -17,6 +17,30 @@ const SKILLS_CENTER_STATE = {
   codeBlocks: [],
 };
 
+const _SKC_FM_KEY_LABELS = {
+  name: "标识",
+  title: "名称",
+  description: "用途说明",
+  summary: "简介",
+  version: "版本",
+  default_goal: "默认整理目标",
+  model_policy: "模型策略",
+  triggers: "适用场景",
+  tags: "标签",
+  author: "作者",
+  license: "协议",
+  scope: "作用范围",
+  globs: "匹配路径",
+  alwaysApply: "始终生效",
+  always_apply: "始终生效",
+};
+
+function _skcFrontmatterKeyLabel(key) {
+  const k = String(key || "").trim();
+  if (!k) return "";
+  return _SKC_FM_KEY_LABELS[k] || _SKC_FM_KEY_LABELS[k.toLowerCase()] || k;
+}
+
 const _NEW_SKILL_STARTER = `---
 name: my-custom-skill
 description: 用一句话说明这个 Skill 帮 AI 做什么、什么时候触发。
@@ -688,30 +712,35 @@ function renderSkillsCenterTabHtml() {
     rightPaneHtml = `
       <div class="skc-doc-bar">
         <div class="skc-doc-crumb">
-          <strong class="skc-doc-filename">新建 / 导入自定义 Skill</strong>
+          <strong class="skc-doc-filename is-create-title">新建 / 导入自定义 Skill</strong>
           <span class="chip">标准 SKILL.md · 不限来源</span>
         </div>
         <div class="skc-doc-actions">
           <input id="skc_import_file" type="file" accept=".md,.markdown,.txt" class="hidden" data-skc-file="import" />
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="pick-import-file">导入本地 .md 文件</button>
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="cancel-create">取消</button>
-          <button type="button" class="md-btn md-btn--filled md-btn--compact" data-skc-action="create-save" ${SKILLS_CENTER_STATE.saving ? "disabled" : ""}>${SKILLS_CENTER_STATE.saving ? "保存中…" : "保存并添加"}</button>
         </div>
       </div>
       <div class="skc-portable-strip">
-        <span>可以把来自 skills.sh、cursor.directory、Claude Skills 或你自己写的任意 <code>SKILL.md</code> 放进来统一阅读、管理与复制。</span>
+        <span>支持导入 skills.sh、cursor.directory、Claude Skills 或自写任意 <code>SKILL.md</code>。</span>
       </div>
       <div class="skc-create-body">
         <div class="skc-create-slug-row">
-          <label for="skc_create_slug">Skill 英文标识（可选，留空自动读取 frontmatter 里的 <code>name</code>）</label>
+          <label for="skc_create_slug">Skill 英文标识（可选，留空自动读取顶部配置说明里的 <code>name</code>）</label>
           <input id="skc_create_slug" type="text" data-skc-input="create-slug" value="${esc(SKILLS_CENTER_STATE.createSlug || "")}" placeholder="例如：weekly-product-digest" />
         </div>
         <div class="skc-editor-box">
           <div class="skc-ed-bar">
-            <span>Markdown 原文（支持 YAML Frontmatter，保存前自动校验）</span>
+            <span>Markdown 原文（含顶部配置说明（可选），保存前自动校验）</span>
             <span class="mono">skills/&lt;name&gt;/SKILL.md</span>
           </div>
           <textarea id="skc_create_ta" class="skc-editor-ta" data-skc-input="create-md" spellcheck="false">${esc(SKILLS_CENTER_STATE.createMarkdown ?? _NEW_SKILL_STARTER)}</textarea>
+        </div>
+        <div class="skc-edit-foot">
+          <div class="skc-muted-lbl">保存后立即归档至本机 <code>skills/</code> 目录，可随时复制到任意 AI 工具</div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="cancel-create">取消</button>
+            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-skc-action="create-save" ${SKILLS_CENTER_STATE.saving ? "disabled" : ""}>${SKILLS_CENTER_STATE.saving ? "保存中…" : "保存并添加"}</button>
+          </div>
         </div>
       </div>
     `;
@@ -724,7 +753,7 @@ function renderSkillsCenterTabHtml() {
     rightPaneHtml = `
       <div class="skc-doc-bar">
         <div class="skc-doc-crumb">
-          <span class="skc-doc-filename">${esc(selected.id)}/SKILL.md</span>
+          <span class="skc-doc-filename" title="${esc(selected.id)}/SKILL.md">${esc(selected.id)}/SKILL.md</span>
           ${selected.version ? `<span class="chip ok">v${esc(selected.version)}</span>` : ""}
           <span class="chip">${selected.kind === "custom" ? "自定义" : (selected.is_user_override ? "已自定义" : "内置")}</span>
         </div>
@@ -734,23 +763,23 @@ function renderSkillsCenterTabHtml() {
             <button type="button" class="md-seg-btn ${mode === "edit" ? "on" : ""}" data-skc-action="set-mode" data-mode="edit">编辑</button>
           </div>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="download-md">下载 .md</button>
-          <button type="button" class="md-btn md-btn--filled md-btn--compact" data-skc-action="copy-markdown">一键复制 Markdown</button>
+          <button type="button" class="md-btn md-btn--filled md-btn--compact" data-skc-action="copy-markdown">复制 Markdown</button>
         </div>
       </div>
 
       <div class="skc-portable-strip">
         <div class="skc-ps-left">
-          <span>不限工具 · 复制即可粘贴给任意 AI：</span>
-          <code class="skc-ps-path">${esc(selected.rel_path || `skills/${selected.id}/SKILL.md`)}</code>
-          <button type="button" class="skc-text-link" data-skc-action="copy-path">复制完整路径</button>
+          <span>本地文件</span>
+          <code class="skc-ps-path" title="${esc(selected.source_path || selected.rel_path || `skills/${selected.id}/SKILL.md`)}">${esc(selected.rel_path || `skills/${selected.id}/SKILL.md`)}</code>
+          <button type="button" class="skc-text-link" data-skc-action="copy-path">复制路径</button>
         </div>
         <div class="skc-ps-right">
           ${selected.kind === "custom"
-            ? `<span class="skc-muted-lbl">自定义 Skill · 可一键复制或下载给任意 AI 使用</span>`
+            ? `<span class="skc-muted-lbl">可复制到任意 AI</span>`
             : `${syncedNames
-              ? `<span class="skc-synced-lbl">已同步 ${esc(syncedNames)}</span>`
-              : `<span class="skc-muted-lbl">可随时复制到外部 AI 使用</span>`}
-              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="sync-agents" ${SKILLS_CENTER_STATE.syncing ? "disabled" : ""}>${SKILLS_CENTER_STATE.syncing ? "同步中…" : "同步到已连 AI"}</button>`}
+              ? `<span class="skc-synced-lbl" title="已同步：${esc(syncedNames)}">已同步 ${esc(syncedNames)}</span>`
+              : `<span class="skc-muted-lbl">可复制到任意 AI</span>`}
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-skc-action="sync-agents" ${SKILLS_CENTER_STATE.syncing ? "disabled" : ""}>${SKILLS_CENTER_STATE.syncing ? "同步中…" : "同步到 AI"}</button>`}
         </div>
       </div>
 
@@ -758,7 +787,7 @@ function renderSkillsCenterTabHtml() {
         <div class="skc-create-body">
           <div class="skc-editor-box">
             <div class="skc-ed-bar">
-              <span>编辑 Markdown 原文（支持 YAML Frontmatter，保存后立即生效）</span>
+              <span>编辑 Markdown 原文（含顶部配置说明（可选），保存后立即生效）</span>
               <span class="mono">${esc(selected.rel_path || "")}</span>
             </div>
             <textarea id="skc_edit_ta" class="skc-editor-ta" data-skc-input="edit-md" spellcheck="false">${esc(SKILLS_CENTER_STATE.draftMarkdown ?? selected.raw_markdown ?? "")}</textarea>
@@ -793,8 +822,8 @@ function renderSkillsCenterTabHtml() {
                   );
                   const showLightSuffix = p.key === "model_policy" && Boolean(selected.resolved_lightweight_model) && isLightDefault;
                   return `
-                  <span class="skc-fm-k">${esc(p.key)}</span>
-                  <span class="skc-fm-v">${esc(p.value)}${showLightSuffix ? `（当前自动匹配 <code>${esc(selected.resolved_lightweight_model)}</code>）` : ""}</span>
+                  <span class="skc-fm-k">${esc(_skcFrontmatterKeyLabel(p.key))}</span>
+                  <span class="skc-fm-v">${_renderInlineMarkdownSafe(p.value)}${showLightSuffix ? `（当前自动匹配 <code class="skc-inline-code">${esc(selected.resolved_lightweight_model)}</code>）` : ""}</span>
                 `;
                 }).join("")}
               </div>

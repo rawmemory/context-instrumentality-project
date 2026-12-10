@@ -192,10 +192,16 @@ function _maskVaultText(raw) {
     const lMask = local.length <= 2 ? `${local.slice(0, 1)}***` : `${local.slice(0, 2)}***`;
     return `${lMask}@${domain}`;
   }
-  const chars = Array.from(s);
+  const core = s
+    .replace(/[)\]}）］】》」』。,，;；:：!！?？、\-—·\s]+$/g, "")
+    .replace(/^[(\[{（［【《「『\s]+/g, "");
+  if (!core) return "***";
+  const chars = Array.from(core);
   if (chars.length <= 2) return `${chars[0] || "*"}***`;
-  if (chars.length <= 4) return `${chars[0]}***${chars[chars.length - 1]}`;
-  return `${chars.slice(0, 2).join("")}***${chars[chars.length - 1]}`;
+  const tail = chars[chars.length - 1];
+  if (chars.length <= 4) return `${chars[0]}***${tail}`;
+  const head = chars.slice(0, 2).join("").replace(/[(\[{（［【《「『]+$/g, "") || chars[0];
+  return `${head}***${tail}`;
 }
 
 function _maskVaultBirthDate(raw) {
@@ -726,13 +732,41 @@ function _renderVaultModeAndPairingCard(v) {
   `;
 }
 
+function _renderVaultTierLegendHtml() {
+  return `
+    <div class="vault-tier-legend" role="note" aria-label="资料安全分级说明">
+      <span style="display:inline-flex;align-items:center;gap:6px;">
+        <span class="v-tier-btn is-direct" style="width:20px;height:20px;pointer-events:none;" aria-hidden="true">${_vaultLockIconSvg(true, 11)}</span>
+        <span><strong>T1 基础资料</strong>：AI 可直接读取</span>
+      </span>
+      <span style="display:inline-flex;align-items:center;gap:6px;">
+        <span class="v-tier-btn is-confirm" style="width:20px;height:20px;pointer-events:none;" aria-hidden="true">${_vaultLockIconSvg(false, 11)}</span>
+        <span><strong>T2 敏感信息</strong>：需本机确认</span>
+      </span>
+      <span style="display:inline-flex;align-items:center;gap:6px;">
+        <span class="v-tier-btn is-secret" style="width:20px;height:20px;pointer-events:none;" aria-hidden="true">${_vaultLockIconSvg(false, 11)}</span>
+        <span><strong>T3 高密凭据</strong>：仅盲填不外泄</span>
+      </span>
+    </div>
+  `;
+}
+
 function _renderLockedDirectPreview(v) {
   const byRec = (v.agent_readable && v.agent_readable.by_record) || [];
   if (!byRec.length) return "";
   const masked = STATE.vaultMasked !== false;
-  const rows = [];
+  const groupsMap = new Map();
+  let totalCount = 0;
   for (const rec of byRec) {
-    for (const [fk, val] of Object.entries(rec.fields || {})) {
+    const rawSubj = String(rec.subject_id || "self").trim() || "self";
+    const subjLabel = _formatVaultSubjectLabel(rawSubj);
+    const entries = Object.entries(rec.fields || {});
+    if (!entries.length) continue;
+    if (!groupsMap.has(rawSubj)) {
+      groupsMap.set(rawSubj, { subjectId: rawSubj, label: subjLabel, rows: [] });
+    }
+    const grp = groupsMap.get(rawSubj);
+    for (const [fk, val] of entries) {
       const lbl = _VAULT_FIELD_LABELS[fk] || fk;
       const displayVal = masked
         ? (fk === "birth_date" ? _maskVaultBirthDate(val) : _maskDirectPreviewVal(val))
@@ -740,26 +774,41 @@ function _renderLockedDirectPreview(v) {
       const btn = _vaultToggleBtnHtml({
         directUse: true,
         isSecret: false,
-        title: "可直接用 · 点击改为需确认",
+        title: "T1 基础资料（AI 可直接读取）· 点击改为 T2 需本机确认",
         action: "set-record-field-tier",
         attrs: `data-record-id="${esc(rec.record_id)}" data-field-key="${esc(fk)}" data-tier="approval_required" data-label="${esc(lbl)}"`,
       });
-      rows.push(`<div class="row" style="min-height:42px;">
+      grp.rows.push(`<div class="row" style="min-height:42px;">
         <div style="width:110px;flex:none;"><span class="chip">${esc(lbl)}</span></div>
         <div class="row-who" style="font-size:12.5px;">
           <div style="color:var(--fg);overflow-wrap:anywhere;word-break:normal;">${esc(displayVal)}</div>
         </div>
         <div class="row-right">${btn}</div>
       </div>`);
+      totalCount += 1;
     }
   }
-  if (!rows.length) return "";
+  if (!totalCount) return "";
+  const groups = Array.from(groupsMap.values()).sort((a, b) => {
+    if (a.subjectId === "self" && b.subjectId !== "self") return -1;
+    if (b.subjectId === "self" && a.subjectId !== "self") return 1;
+    return 0;
+  });
   return `
     <div class="sec-head">
-      <span class="sec-title">Agent 可直接读取（${rows.length}）</span>
-      <span style="font-size:11.5px;color:var(--muted);">已脱敏 · 解锁后可查看明文</span>
+      <span class="sec-title">Agent 可直接读取（${totalCount}）</span>
+      <span style="font-size:11.5px;color:var(--muted);">按主体分组 · 已脱敏，解锁后可查看明文</span>
     </div>
-    <div class="vault-card">${rows.join("")}</div>
+    ${_renderVaultTierLegendHtml()}
+    ${groups.map(g => `
+      <section class="vault-card vault-locked-group">
+        <div class="vault-locked-group-head">
+          <span>${esc(g.label)}</span>
+          <span class="chip">${fmtNum(g.rows.length)} 项</span>
+        </div>
+        ${g.rows.join("")}
+      </section>
+    `).join("")}
   `;
 }
 
@@ -790,7 +839,7 @@ function renderVault() {
           <div class="row-ic accent">${channelIconSvg("vault")}</div>
           <div>
             <div class="row-title">${v.initialized ? "解锁资料库" : "初始化加密资料库"}</div>
-            <div class="row-sub">${v.initialized ? "输入主口令或使用 Touch ID 查看与管理全部敏感资料" : "设置本地主口令，用于加密存储账号、证件与支付信息"}</div>
+            <div class="row-sub">${v.initialized ? (canTouchID ? "输入主口令或使用 Touch ID 查看与管理全部敏感资料" : "输入主口令查看与管理全部敏感资料") : "设置本地主口令，用于加密存储账号、证件与支付信息"}</div>
           </div>
         </div>
         ${canTouchID ? `

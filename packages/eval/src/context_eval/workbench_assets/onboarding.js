@@ -94,6 +94,7 @@ async function openOnboardingOverlay(startStep) {
     closeCmdK();
   }
   ONBOARDING_STATE.open = true;
+  document.body.classList.toggle("has-ob-open", true);
   _refreshOnboardingNativePerms();
   renderOnboardingOverlay();
 }
@@ -105,6 +106,7 @@ function closeOnboardingOverlay(markDismissed = false) {
   }
   ONBOARDING_STATE.extractRunning = false;
   ONBOARDING_STATE.open = false;
+  document.body.classList.toggle("has-ob-open", false);
   if (markDismissed && !ONBOARDING_STATE.completed) {
     ONBOARDING_STATE.dismissed = true;
     _persistOnboardingState({ dismissed: true, current_step: ONBOARDING_STATE.step });
@@ -202,6 +204,11 @@ async function _obCopySkillById(skillId) {
 
 async function _obRunFirstExtraction() {
   if (ONBOARDING_STATE.extractRunning) return;
+  const totalEvCnt = Number((ONBOARDING_STATE.summary || {}).total_events || 0);
+  if (totalEvCnt <= 0) {
+    showToast("当前本机暂无历史素材，可改用「20 秒手动写 1 条自我介绍」立即生效");
+    return;
+  }
   const goalEl = document.getElementById("ob_goal_input");
   const goal = goalEl ? String(goalEl.value || "").trim() : String(ONBOARDING_STATE.goalDraft || "").trim();
   ONBOARDING_STATE.goalDraft = goal;
@@ -386,9 +393,11 @@ function renderOnboardingOverlay() {
   _bindOnboardingEvents(host);
   if (!ONBOARDING_STATE.open) {
     host.classList.add("hidden");
+    document.body.classList.toggle("has-ob-open", false);
     return;
   }
   host.classList.remove("hidden");
+  document.body.classList.toggle("has-ob-open", true);
 
   const step = ONBOARDING_STATE.step || 1;
   const sum = ONBOARDING_STATE.summary || {};
@@ -545,7 +554,7 @@ function renderOnboardingOverlay() {
   } else if (step === 3) {
     bodyHtml = `
       <h1 class="ob-h1">一键连上你正在用的 AI 助手</h1>
-      <p class="ob-lead">点击「一键接入」，我们会自动为它配好记忆接口与开放 <code>SKILL.md</code>；如果你用其他任意 AI 工具，也可以直接一键复制 Skill 带走。</p>
+      <p class="ob-lead">点击「一键接入」自动配置记忆接口与 <code>SKILL.md</code>；使用其他 AI 工具，也可直接复制 Skill 带走。</p>
 
       <div class="ob-ag-grid">
         ${showClients.length ? showClients.map((c) => {
@@ -589,10 +598,19 @@ function renderOnboardingOverlay() {
       ? (totalEvCnt > 0 ? "extract" : "intro")
       : ONBOARDING_STATE.step4Mode;
     const previews = ONBOARDING_STATE.previewMemories || [];
+    const hasMemories = (Number(sum.active_memories || 0) > 0)
+      || (Number(sum.active_decisions || 0) > 0)
+      || (previews.length > 0);
+    const hasEvents = totalEvCnt > 0;
+    const extractBtnClass = !hasEvents
+      ? "md-btn--outlined"
+      : (hasMemories ? "md-btn--tonal" : "md-btn--filled");
+    const introBtnClass = hasMemories ? "md-btn--tonal" : "md-btn--filled";
+    const finishBtnClass = hasMemories ? "md-btn--filled" : "md-btn--tonal";
 
     bodyHtml = `
       <h1 class="ob-h1">最后一步：生成你的第一批专属记忆</h1>
-      <p class="ob-lead">告别空白工作台。你可以直接让 Agent 按 <code>context-curator/SKILL.md</code> 从已有记录里提炼，也可以花 20 秒手动写下 1 条偏好立刻生效。</p>
+      <p class="ob-lead">可直接让 Agent 按 <code>context-curator/SKILL.md</code> 从已有记录提炼，或花 20 秒手动写一条偏好立即生效。</p>
 
       <div class="ob-s4-switch">
         <div class="md-seg" role="tablist" aria-label="首批记忆生成方式">
@@ -610,8 +628,11 @@ function renderOnboardingOverlay() {
           </div>
           <input id="ob_goal_input" type="text" class="ob-goal-input" value="${esc(ONBOARDING_STATE.goalDraft || sum.curator_default_goal || "")}" placeholder="写一句自然语言目标，如：重点提炼我的工作偏好与正在推进的项目，跳过常规噪音" />
           <div class="ob-gb-foot">
-            <span class="ob-status-txt">${esc(ONBOARDING_STATE.extractStatusText || (totalEvCnt > 0 ? `本机已有 ${fmtNum(totalEvCnt)} 条素材，点击右侧按钮立即体验 Agent 动态提取` : "当前本机暂无历史素材，建议切到「20 秒手动写 1 条自我介绍」立刻见效"))}</span>
-            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ob-action="run-first-extract" ${ONBOARDING_STATE.extractRunning ? "disabled" : ""}>${ONBOARDING_STATE.extractRunning ? "提炼中…" : "立即提炼首批记忆"}</button>
+            <span class="ob-status-txt">${esc(ONBOARDING_STATE.extractStatusText || (hasEvents ? `本机已有 ${fmtNum(totalEvCnt)} 条素材，点击右侧按钮立即体验 Agent 动态提取` : "当前本机暂无历史素材，可先切到「20 秒手动写一条」立即生效"))}</span>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;flex:none;">
+              ${!hasEvents ? `<button type="button" class="md-btn ${introBtnClass} md-btn--compact" data-ob-action="set-step4-mode" data-mode="intro">改用 20 秒手动写一条</button>` : ""}
+              <button type="button" class="md-btn ${extractBtnClass} md-btn--compact" data-ob-action="run-first-extract" ${(!hasEvents || ONBOARDING_STATE.extractRunning) ? "disabled" : ""} ${!hasEvents ? 'title="当前本机暂无历史素材，请先扫描来源或改用 20 秒手动写一条"' : ""}>${ONBOARDING_STATE.extractRunning ? "提炼中…" : "立即提炼首批记忆"}</button>
+            </div>
           </div>
         </div>
       ` : `
@@ -632,7 +653,7 @@ function renderOnboardingOverlay() {
           </div>
           <div class="ob-gb-foot" style="margin-top:10px;">
             <span class="ob-status-txt">${esc(ONBOARDING_STATE.extractStatusText || "填完任意 1 项点保存，立刻写入本地记忆库并可被已连 AI 召回")}</span>
-            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ob-action="submit-intro" ${ONBOARDING_STATE.introSaving ? "disabled" : ""}>${ONBOARDING_STATE.introSaving ? "生成中…" : "立刻生成我的首批记忆"}</button>
+            <button type="button" class="md-btn ${introBtnClass} md-btn--compact" data-ob-action="submit-intro" ${ONBOARDING_STATE.introSaving ? "disabled" : ""}>${ONBOARDING_STATE.introSaving ? "生成中…" : (hasMemories ? "继续补充一条记忆" : "立刻生成我的首批记忆")}</button>
           </div>
         </div>
       `}
@@ -644,7 +665,7 @@ function renderOnboardingOverlay() {
               <div style="min-width:0;">
                 <span class="chip">${esc(m.kind === "preference" ? "偏好" : (m.kind === "workflow" ? "工作流" : "事实"))}</span>
                 <div class="ob-pi-title">${esc(m.title || "")}</div>
-                <div class="ob-pi-body">${esc(String(m.body || "").slice(0, 120))}</div>
+                ${m.body && String(m.body).trim() !== String(m.title || "").trim() ? `<div class="ob-pi-body">${esc(String(m.body || "").slice(0, 120))}</div>` : ""}
               </div>
               <span class="chip ok">✓ 已有原文出处</span>
             </div>
@@ -657,7 +678,7 @@ function renderOnboardingOverlay() {
         <button type="button" class="md-btn md-btn--outlined" data-ob-action="go-step" data-step="3">← 上一步</button>
         <button type="button" class="md-btn md-btn--outlined" data-ob-action="copy-test-prompt">复制测试句去问 AI</button>
       </div>
-      <button type="button" class="md-btn md-btn--filled" data-ob-action="finish">完成引导，进入我的工作台 →</button>
+      <button type="button" class="md-btn ${finishBtnClass}" data-ob-action="finish">完成引导，进入我的工作台 →</button>
     `;
   }
 
@@ -665,6 +686,14 @@ function renderOnboardingOverlay() {
     <div class="ob-backdrop">
       <div class="ob-top-bar">
         <div class="ob-brand-pill">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <rect x="2.5" y="2.5" width="10.5" height="10.5" rx="2.6" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-opacity="0.35" stroke-width="1.1"/>
+              <rect x="5.5" y="5.5" width="10.5" height="10.5" rx="2.6" fill="currentColor" fill-opacity="0.42" stroke="currentColor" stroke-opacity="0.52" stroke-width="1.1"/>
+              <rect x="8.5" y="8.5" width="10.5" height="10.5" rx="2.6" fill="currentColor" fill-opacity="0.68" stroke="currentColor" stroke-opacity="0.72" stroke-width="1.1"/>
+              <rect x="11.5" y="11.5" width="10" height="10" rx="2.6" fill="currentColor"/>
+            </svg>
+          </span>
           <strong>raw memory</strong>
           <span class="chip ok">本地引擎已就绪</span>
         </div>

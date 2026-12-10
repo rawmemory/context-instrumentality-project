@@ -124,6 +124,10 @@ def test_onboarding_state_existing_user_guard_and_quick_intro(tmp_path: Path, mo
     qi_data = qi.json()
     assert qi_data["ok"] is True
     assert qi_data["created_count"] == 3
+    titles = [m["title"] for m in qi_data["memories"]]
+    assert titles == ["当前身份与关注方向", "协作与回答偏好", "当前重点推进项目"]
+    for m in qi_data["memories"]:
+        assert m["title"] != m["body"]
 
     # 4. Mid-flow fresh user (explicitly_saved=True) keeps should_auto_show=True until completing Step 4
     st1 = client.get("/api/v1/onboarding/state").json()
@@ -182,7 +186,10 @@ w.fetch = async (url) => {
             version: '3.0', kind: 'builtin', is_user_override: false, can_reset: false, can_delete: false,
             rel_path: 'skills/context-curator/SKILL.md', source_path: '/tmp/skills/context-curator/SKILL.md',
             synced_clients: [{ id: 'antigravity', name: 'Antigravity' }],
-            frontmatter_props: [{ key: 'name', value: 'context-curator' }],
+            frontmatter_props: [
+              { key: 'name', value: 'context-curator' },
+              { key: 'description', value: 'Use `raw-memory` CLI (`recall`)' },
+            ],
             body_markdown: '# Title\n\n> Safe quote\n\n1. **Rule** with `code` and <img src=x onerror=alert(1)> and [click](https://example.com/`x`)\n\n```bash\nraw-memory recall test\n```',
             raw_markdown: '---\nname: context-curator\n---\n# Title\n',
           },
@@ -216,23 +223,31 @@ setTimeout(async () => {
   w.renderAgents();
   const agEl = w.document.getElementById('tab-agents');
   const hasArchMap = Boolean(agEl.querySelector('.chub-arch-map'));
-  const hasCopyBtn = agEl.textContent.includes('一键复制 Markdown');
+  const hasCopyBtn = agEl.textContent.includes('复制 Markdown');
   const hasCreateBtn = agEl.textContent.includes('+ 新建 / 导入');
+  const hasLocalizedFmKey = agEl.textContent.includes('标识') && agEl.textContent.includes('用途说明');
+  const hasInlineCodeInFm = Boolean(agEl.querySelector('.skc-fm-v code.skc-inline-code'));
   const hasXssImg = Boolean(agEl.querySelector('img[onerror]'));
   const hasCorruptAnchor = Boolean(agEl.querySelector('a[href*="<code"]'));
   const hasRenderedCode = Boolean(agEl.querySelector('.skc-code-pre'));
 
-  // 2. Verify Onboarding 4-step overlay opens cleanly & exposes Skills in Step 1, Step 3, Step 4
+  // 2. Verify Onboarding 4-step overlay opens cleanly, toggles body.has-ob-open, & exposes Skills in Step 1, Step 3, Step 4
   await w.openOnboardingOverlay(1);
   const obEl = w.document.getElementById('onboardingOverlay');
+  const obBodyClassOpen = w.document.body.classList.contains('has-ob-open');
+  const obHasBrandSvg = Boolean(obEl.querySelector('.ob-brand-pill svg'));
   const obStep1HasSkill = obEl.textContent.includes('SKILL.md');
   w.setOnboardingStep(3);
   const obStep3HasCopySkill = Boolean(obEl.querySelector('[data-ob-action="copy-skill"]'));
   w.setOnboardingStep(4);
   const obStep4HasExtract = Boolean(obEl.querySelector('[data-ob-action="run-first-extract"]'));
+  w.closeOnboardingOverlay(false);
+  const obBodyClassClosed = !w.document.body.classList.contains('has-ob-open');
 
   console.log(JSON.stringify({
-    errs, hasArchMap, hasCopyBtn, hasCreateBtn, hasXssImg, hasCorruptAnchor, hasRenderedCode,
+    errs, hasArchMap, hasCopyBtn, hasCreateBtn, hasLocalizedFmKey, hasInlineCodeInFm,
+    hasXssImg, hasCorruptAnchor, hasRenderedCode,
+    obBodyClassOpen, obBodyClassClosed, obHasBrandSvg,
     obStep1HasSkill, obStep3HasCopySkill, obStep4HasExtract,
   }));
   process.exit(0);
@@ -246,9 +261,14 @@ setTimeout(async () => {
     assert out["hasArchMap"] is True
     assert out["hasCopyBtn"] is True
     assert out["hasCreateBtn"] is True
+    assert out["hasLocalizedFmKey"] is True
+    assert out["hasInlineCodeInFm"] is True
     assert out["hasXssImg"] is False
     assert out["hasCorruptAnchor"] is False
     assert out["hasRenderedCode"] is True
+    assert out["obBodyClassOpen"] is True
+    assert out["obBodyClassClosed"] is True
+    assert out["obHasBrandSvg"] is True
     assert out["obStep1HasSkill"] is True
     assert out["obStep3HasCopySkill"] is True
     assert out["obStep4HasExtract"] is True

@@ -446,7 +446,7 @@ def build_skills_and_onboarding_router(
         created: list[dict[str, Any]] = []
         if role:
             res = store.remember_from_agent(
-                title=f"个人角色与背景：{role[:48]}",
+                title="当前身份与关注方向",
                 body=role,
                 kind="fact",
                 source_quote=f"首次引导自述 · 职业与角色：{role}",
@@ -456,7 +456,7 @@ def build_skills_and_onboarding_router(
             created.append(res.get("memory") or res)
         if prefs:
             res = store.remember_from_agent(
-                title=f"AI 协作偏好：{prefs[:48]}",
+                title="协作与回答偏好",
                 body=prefs,
                 kind="preference",
                 source_quote=f"首次引导自述 · 与 AI 协作偏好：{prefs}",
@@ -466,7 +466,7 @@ def build_skills_and_onboarding_router(
             created.append(res.get("memory") or res)
         if projs:
             res = store.remember_from_agent(
-                title=f"当前重点推进项目：{projs[:48]}",
+                title="当前重点推进项目",
                 body=projs,
                 kind="workflow",
                 source_quote=f"首次引导自述 · 当前重点项目：{projs}",

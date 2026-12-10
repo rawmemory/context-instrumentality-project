@@ -44,6 +44,21 @@ const _DEBUG_PILLAR_LABELS = {
   user_profile: "用户画像",
   temporal_reasoning: "时间推理",
   abstention: "拒答准确性",
+  abstention_robustness: "拒答与防幻觉鲁棒性",
+  assistant_recall_drilldown: "助手召回与证据下钻",
+  byo_agent_philosophy: "自带 Agent 算力理念",
+  byo_agent_workflow: "自带 Agent 整理工作流",
+  cross_channel_research: "跨渠道调研检索",
+  eval_methodology: "评测方法论",
+  implicit_preference: "隐性偏好理解",
+  knowledge_update: "知识更新与演进",
+  obsidian_kb: "Obsidian 知识库检索",
+  privacy_vault: "隐私边界与加密资料库",
+  research_due_diligence: "深度尽调与研判",
+  research_multi_doc: "多文档综合调研",
+  single_fact_identity: "单一事实与身份档案",
+  voice_personal_insight: "语音原声洞察",
+  general: "通用记忆",
 };
 
 const _DEBUG_DELTA_LABELS = {
@@ -72,8 +87,9 @@ function _fmtDebugActor(actor) {
 }
 
 function _fmtDebugPillar(slug) {
-  const key = String(slug || "").trim().toLowerCase();
-  return _DEBUG_PILLAR_LABELS[key] || String(slug || "").replace(/_/g, " ");
+  const raw = String(slug || "").trim();
+  const key = raw.toLowerCase().replace(/[\s-]+/g, "_");
+  return _DEBUG_PILLAR_LABELS[key] || raw.replace(/_/g, " ");
 }
 
 async function _safeDebugFetchJson(url, options) {
@@ -112,6 +128,21 @@ function _bindDebugEvents() {
       renderFidelityDebug();
     } else if (act === "run-query") {
       runDebugQuery();
+    } else if (act === "copy-context-pack") {
+      const md = String((STATE.lastQuery && STATE.lastQuery.pack && STATE.lastQuery.pack.rendered_markdown) || "");
+      if (!md) {
+        showToast("当前暂无可复制的上下文内容");
+        return;
+      }
+      if (typeof copyTextVal === "function") {
+        copyTextVal(md, "已复制 Agent 上下文包");
+      } else if (typeof _skcCopyText === "function") {
+        _skcCopyText(md, "已复制 Agent 上下文包");
+      } else if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(md)
+          .then(() => showToast("已复制 Agent 上下文包"))
+          .catch(() => showToast("复制失败，请手动选中复制"));
+      }
     } else if (act === "rate-query") {
       saveQueryRating(btn.dataset.rating || "good");
     } else if (act === "run-frozen") {
@@ -151,6 +182,107 @@ function renderExchangeBlock(q) {
     }).join("")}</div>`;
   }
   return `<div class="exchange"><div class="turn cited"><div class="turn-meta">命中证据 · ${esc(q.raw_id)} · ${esc(_fmtDebugActor(q.actor))} (${esc(q.source)})</div>${esc(q.quote)}</div></div>`;
+}
+
+function renderMergedExchangeBlocks(quotes) {
+  const list = Array.isArray(quotes) ? quotes : [];
+  if (!list.length) return `<div class="exchange"><div class="turn">无非隐私引用摘录</div></div>`;
+
+  const turnKeyOf = (t) => {
+    const rid = String((t && t.raw_id) || "").trim();
+    if (rid) return `id:${rid}`;
+    return `txt:${String((t && t.source) || "")}|${String((t && t.actor) || "")}|${String((t && t.quote) || "").slice(0, 120)}`;
+  };
+
+  const seqs = list.map((q) => {
+    const win = Array.isArray(q && q.exchange_window) ? q.exchange_window : [];
+    const rawTurns = win.length > 1
+      ? win
+      : [{ raw_id: q.raw_id, actor: q.actor, source: q.source, quote: q.quote, role: "cited" }];
+    return rawTurns.map((t) => ({
+      raw_id: t.raw_id,
+      actor: t.actor,
+      source: t.source,
+      quote: t.quote,
+      role: t.role === "cited" ? "cited" : (t.role || "next_context"),
+      _dedupKey: turnKeyOf(t),
+    }));
+  });
+
+  const citedKeys = new Set();
+  for (const seq of seqs) {
+    for (const t of seq) {
+      if (t.role === "cited") citedKeys.add(t._dedupKey);
+    }
+  }
+
+  const blocks = [];
+  const keyToBlock = new Map();
+
+  for (const seq of seqs) {
+    let targetBlock = null;
+    for (const t of seq) {
+      if (keyToBlock.has(t._dedupKey)) {
+        targetBlock = keyToBlock.get(t._dedupKey);
+        break;
+      }
+    }
+
+    if (!targetBlock) {
+      const freshTurns = [];
+      const seenLocal = new Set();
+      for (const t of seq) {
+        if (seenLocal.has(t._dedupKey) || keyToBlock.has(t._dedupKey)) continue;
+        seenLocal.add(t._dedupKey);
+        const turnCopy = { ...t, role: citedKeys.has(t._dedupKey) ? "cited" : t.role };
+        freshTurns.push(turnCopy);
+      }
+      if (freshTurns.length) {
+        const blk = { turns: freshTurns };
+        blocks.push(blk);
+        for (const t of freshTurns) keyToBlock.set(t._dedupKey, blk);
+      }
+      continue;
+    }
+
+    let lastAnchorIdx = -1;
+    const pendingBefore = [];
+    for (const t of seq) {
+      const k = t._dedupKey;
+      const existingIdx = targetBlock.turns.findIndex((x) => x._dedupKey === k);
+      if (existingIdx !== -1) {
+        if (citedKeys.has(k)) targetBlock.turns[existingIdx].role = "cited";
+        if (t.quote && String(t.quote).length > String(targetBlock.turns[existingIdx].quote || "").length) {
+          targetBlock.turns[existingIdx].quote = t.quote;
+        }
+        if (pendingBefore.length) {
+          targetBlock.turns.splice(existingIdx, 0, ...pendingBefore);
+          lastAnchorIdx = existingIdx + pendingBefore.length;
+          pendingBefore.length = 0;
+        } else {
+          lastAnchorIdx = existingIdx;
+        }
+      } else if (!keyToBlock.has(k)) {
+        const turnCopy = { ...t, role: citedKeys.has(k) ? "cited" : t.role };
+        keyToBlock.set(k, targetBlock);
+        if (lastAnchorIdx === -1) {
+          pendingBefore.push(turnCopy);
+        } else {
+          targetBlock.turns.splice(lastAnchorIdx + 1, 0, turnCopy);
+          lastAnchorIdx += 1;
+        }
+      }
+    }
+    if (pendingBefore.length) {
+      targetBlock.turns.push(...pendingBefore);
+    }
+  }
+
+  return blocks.map((blk) => `<div class="exchange">${blk.turns.map((t) => {
+    const cls = t.role === "cited" ? "cited" : "";
+    const tag = t.role === "cited" ? "命中证据" : (t.role === "prev_context" ? "上文" : "下文");
+    return `<div class="turn ${cls}"><div class="turn-meta">${tag} · ${esc(t.raw_id)} · ${esc(_fmtDebugActor(t.actor))} (${esc(t.source)})</div>${esc(t.quote)}</div>`;
+  }).join("")}</div>`).join("") || `<div class="exchange"><div class="turn">无非隐私引用摘录</div></div>`;
 }
 
 
@@ -216,7 +348,7 @@ function renderFidelityDebug(containerEl) {
       const unsup = (it.unsupported_claims || []).map(c => `<span class="chip bad">未证实: ${esc(c)}</span>`).join("");
       const sup = (it.supported_claims || []).map(c => `<span class="chip ok">${esc(c)}</span>`).join("");
       const noiseChips = (it.noise_flags || []).map(fl => `<span class="chip amber">${esc(fl)}</span>`).join("");
-      const quotes = (it.evidence_quotes || []).map(renderExchangeBlock).join("") || `<div class="exchange"><div class="turn">无非隐私引用摘录</div></div>`;
+      const quotes = renderMergedExchangeBlocks(it.evidence_quotes || []);
       const noteId = `note_${it.item_id}`;
       const kindLbl = _DEBUG_KIND_LABELS[String(it.item_kind || "").toLowerCase()] || it.item_kind;
       const statusLbl = _DEBUG_STATUS_LABELS[String(it.status || "").toLowerCase()] || it.status;
@@ -317,8 +449,46 @@ function _bindProfilesEvents(host) {
       if (!STATE.profileListExpanded) STATE.profileListExpanded = {};
       STATE.profileListExpanded[key] = !STATE.profileListExpanded[key];
       renderProfiles();
+    } else if (btn.dataset.profAction === "open-memory") {
+      const proj = btn.dataset.project || "";
+      if (!proj) return;
+      STATE.project = proj;
+      if (typeof switchTab === "function") switchTab("memory");
     }
   });
+}
+
+function _formatProfileInlineHtml(rawText) {
+  const html = _mdInline(esc(rawText || ""));
+  return html.replace(/<code>([\s\S]*?)<\/code>/g, (_m, inner) => {
+    const wrapped = inner
+      .split(/(\s+)/)
+      .map((part) => {
+        if (!part || /^\s+$/.test(part)) return part;
+        if (part.length <= 28 && /^(?:--?[a-zA-Z0-9_]+|[a-zA-Z0-9_|]+-[a-zA-Z0-9_|-]+)$/.test(part)) {
+          return `<span style="white-space:nowrap;">${part}</span>`;
+        }
+        return part;
+      })
+      .join("");
+    return `<code>${wrapped}</code>`;
+  });
+}
+
+function _renderProfileDomainChip(rawDomain) {
+  const d = String(rawDomain || "").trim();
+  if (!d) return "";
+  const linkIcon = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>`;
+  let href = "";
+  if (/^https?:\/\//i.test(d)) {
+    href = typeof safeExternalUrl === "function" ? safeExternalUrl(d) : d;
+  } else if (/^[a-z0-9.-]+\.[a-z]{2,}(\/[^\s"'<>]*)?$/i.test(d)) {
+    href = `https://${d}`;
+  }
+  if (href) {
+    return `<a class="chip accent prof-domain-chip" href="${esc(href)}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;gap:4px;text-decoration:none;" title="打开域名 ${esc(d)}">${linkIcon}<span>${esc(d)}</span></a>`;
+  }
+  return `<span class="chip accent prof-domain-chip" style="display:inline-flex;align-items:center;gap:4px;" title="${esc(d)}">${linkIcon}<span>${esc(d)}</span></span>`;
 }
 
 function _renderClampedProfileList(title, itemsHtml, expandKey) {
@@ -354,22 +524,27 @@ function renderProfiles() {
     ${headHtml}
     <div class="prof-grid">
       ${profs.map(p => {
-        const ptrItems = (p.status_pointers || []).map(sp => `<li><strong>${esc(sp.label)}</strong> — ${_mdInline(esc(sp.how_to_check))}</li>`);
-        const noteItems = (p.tech_notes || []).map(n => `<li>${_mdInline(esc(n))}</li>`);
+        const ptrItems = (p.status_pointers || []).map(sp => `<li><strong>${esc(sp.label)}</strong> — ${_formatProfileInlineHtml(sp.how_to_check)}</li>`);
+        const noteItems = (p.tech_notes || []).map(n => `<li>${_formatProfileInlineHtml(n)}</li>`);
         const ptrSec = _renderClampedProfileList("状态入口", ptrItems, `${p.project}:ptrs`);
         const noteSec = _renderClampedProfileList("技术备忘", noteItems, `${p.project}:notes`);
-        return `<div class="prof-card">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-            <strong style="font-size:14px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.display_name)}</strong>
-            <span class="chip mono accent" style="flex:none;">${esc(p.project)}</span>
+        return `<div class="prof-card" style="display:flex;flex-direction:column;">
+          <div style="flex:1;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+              <strong style="font-size:14px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.display_name)}</strong>
+              <span class="chip mono accent" style="flex:none;">${esc(p.project)}</span>
+            </div>
+            <div style="font-size:12.5px;color:var(--fg-2);margin-bottom:10px;line-height:1.55;">${_formatProfileInlineHtml(p.summary)}</div>
+            <div class="pill-row">
+              ${(p.domains || []).map(_renderProfileDomainChip).join("")}
+              ${(p.repos || []).map(r => `<span class="chip mono" title="${esc(r)}">${esc(r)}</span>`).join("")}
+            </div>
+            ${ptrSec}
+            ${noteSec}
           </div>
-          <div style="font-size:12.5px;color:var(--fg-2);margin-bottom:10px;line-height:1.55;">${_mdInline(esc(p.summary))}</div>
-          <div class="pill-row">
-            ${(p.domains || []).map(d => `<span class="chip accent" title="${esc(d)}">${esc(d)}</span>`).join("")}
-            ${(p.repos || []).map(r => `<span class="chip mono" title="${esc(r)}">${esc(r)}</span>`).join("")}
+          <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--md-sys-color-outline-variant);display:flex;justify-content:flex-end;">
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-prof-action="open-memory" data-project="${esc(p.project)}">查看项目记忆 →</button>
           </div>
-          ${ptrSec}
-          ${noteSec}
         </div>`;
       }).join("")}
     </div>
@@ -399,12 +574,13 @@ function renderQuery() {
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <strong>Agent 实际收到的上下文包</strong>
             <span class="chip mono">${res.latency_ms} ms</span>
-            <span class="chip mono">${pack.approx_tokens}/${pack.max_tokens} tok</span>
+            <span class="chip mono">${pack.approx_tokens}/${pack.max_tokens} tokens</span>
             <span class="chip accent mono">缓存前缀 ${pct(pack.cacheable_prefix_ratio)}</span>
             <span class="chip">项目档案 ${(pack.project_profiles || []).length}</span>
             ${sup.length ? `<span class="chip amber">已拦截过时决策 ${sup.length}</span>` : ""}
           </div>
-          <div style="display:flex;gap:5px;flex-wrap:wrap;">
+          <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dbg-action="copy-context-pack">复制上下文</button>
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dbg-action="rate-query" data-rating="good">命中准确</button>
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dbg-action="rate-query" data-rating="missed_info">漏了信息</button>
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dbg-action="rate-query" data-rating="stale_leak">混入过时</button>
@@ -610,7 +786,7 @@ function renderBenchmarks() {
   let personalHtml = "";
   if (pLatest) {
     const catRows = Object.entries(pLatest.by_category || {}).map(([cat, m]) =>
-      `<tr><td>${esc(_fmtDebugPillar(cat))}</td><td class="mono">${m.passed}/${m.total}</td><td><span class="chip ${m.pass_rate >= 0.999 ? "ok" : "amber"} mono">${pct(m.pass_rate)}</span></td></tr>`
+      `<tr><td title="${esc(cat)}">${esc(_fmtDebugPillar(cat))}</td><td class="mono">${m.passed}/${m.total}</td><td><span class="chip ${m.pass_rate >= 0.999 ? "ok" : "amber"} mono">${pct(m.pass_rate)}</span></td></tr>`
     ).join("");
     const failCases = (pLatest.cases || []).filter(c => !c.passed).slice(0, 6).map(c =>
       `<div class="turn"><span class="chip bad">${esc(c.case_id)}</span> ${esc(c.query)} · 缺: ${esc((c.missing_all||[]).concat(c.missing_any||[]).join(",") || "-")} · 禁: ${esc((c.forbidden_hits||[]).join(",") || "-")}</div>`

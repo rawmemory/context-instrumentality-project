@@ -567,7 +567,11 @@ function _resolveCloudPresets(overview) {
     if (!hit) return def;
     const rawSteps = Array.isArray(hit.steps) && hit.steps.length ? hit.steps.slice(0, 3) : def.steps;
     const steps = rawSteps
-      .map((st) => String(st || "").replace(/`/g, "").replace(/\bshareable\b/gi, "允许共享的").trim())
+      .map((st) => String(st || "")
+        .replace(/`/g, "")
+        .replace(/\s*\bshareable\b\s*的?/gi, "「允许共享」的")
+        .replace(/仅开放\s*「允许共享」的\s*/g, "仅开放「允许共享」的")
+        .trim())
       .filter(Boolean);
     const defaultScopes = Array.isArray(hit.default_scopes) && hit.default_scopes.length
       ? hit.default_scopes.map((s) => String(s || "").trim()).filter(Boolean)
@@ -757,27 +761,27 @@ function _formatChannelModeBadge(c, isGlobalPaused) {
   const tb = (c && c.token_bill && typeof c.token_bill === "object") ? c.token_bill : null;
   const mode = String((c && c.channel_mode) || "");
   if (isGlobalPaused && (c.paused || mode === "paused")) {
-    return { label: "0 tok · 已暂停", cls: "is-paused" };
+    return { label: "0 tokens · 已暂停", cls: "is-paused" };
   }
   if (!tb || !c.connected) return null;
   const tok = Number(tb.startup_tokens || 0);
   const tokStr = _fmtTokShort(tok);
   if (mode === "cli") {
-    return { label: `~${tokStr} tok · CLI 单 Skill`, cls: "is-light" };
+    return { label: `~${tokStr} tokens · CLI 单 Skill`, cls: "is-light" };
   }
   if (mode === "lite_mcp") {
-    return { label: `~${tokStr} tok · 极简 MCP`, cls: "is-light" };
+    return { label: `~${tokStr} tokens · 极简 MCP`, cls: "is-light" };
   }
   if (mode === "legacy_4layer" || tb.is_legacy_4layer) {
-    return { label: `~${tokStr} tok · 4层旧版`, cls: "is-heavy" };
+    return { label: `~${tokStr} tokens · 旧版多文件配置`, cls: "is-heavy" };
   }
   if (mode === "compact_mcp") {
-    return { label: `~${tokStr} tok · 精简 MCP`, cls: "is-heavy" };
+    return { label: `~${tokStr} tokens · 精简 MCP`, cls: "is-heavy" };
   }
   if (mode === "full_mcp") {
-    return { label: `~${tokStr} tok · 完整 MCP`, cls: "is-heavy" };
+    return { label: `~${tokStr} tokens · 完整 MCP`, cls: "is-heavy" };
   }
-  return tok > 0 ? { label: `~${tokStr} tok`, cls: tok <= 600 ? "is-light" : "is-heavy" } : null;
+  return tok > 0 ? { label: `~${tokStr} tokens`, cls: tok <= 600 ? "is-light" : "is-heavy" } : null;
 }
 
 function _renderClientDetailBlock(c, isPaused, chub) {
@@ -799,7 +803,7 @@ function _renderClientDetailBlock(c, isPaused, chub) {
       <div class="chub-layer-row">
         <div class="chub-layer-meta">
           <span class="chub-layer-name">${esc(skLabel)}</span>
-          <span class="chub-layer-tok tnum">${skInstalled ? `~${fmtNum(skTok)} tok` : "未启用"}</span>
+          <span class="chub-layer-tok tnum">${skInstalled ? `~${fmtNum(skTok)} tokens` : "未启用"}</span>
         </div>
         <button
           type="button"
@@ -829,7 +833,7 @@ function _renderClientDetailBlock(c, isPaused, chub) {
     <div class="chub-layer-row">
       <div class="chub-layer-meta">
         <span class="chub-layer-name">${esc(mcpLabel)}</span>
-        <span class="chub-layer-tok tnum">${mcpOn ? `~${fmtNum(mcpTok)} tok` : "未启用"}</span>
+        <span class="chub-layer-tok tnum">${mcpOn ? `~${fmtNum(mcpTok)} tokens` : "未启用"}</span>
       </div>
       <button
         type="button"
@@ -853,7 +857,7 @@ function _renderClientDetailBlock(c, isPaused, chub) {
       <div class="chub-layer-row">
         <div class="chub-layer-meta">
           <span class="chub-layer-name">单项目开场摘要</span>
-          <span class="chub-layer-tok tnum">${hookOn ? `~${fmtNum(hookTok)} tok` : "未启用"}</span>
+          <span class="chub-layer-tok tnum">${hookOn ? `~${fmtNum(hookTok)} tokens` : "未启用"}</span>
         </div>
         <button
           type="button"
@@ -878,7 +882,7 @@ function _renderClientDetailBlock(c, isPaused, chub) {
       <div class="chub-layer-row">
         <div class="chub-layer-meta">
           <span class="chub-layer-name">全局常驻规则</span>
-          <span class="chub-layer-tok tnum">${ruleOn ? `~${fmtNum(ruleTok)} tok` : "未启用"}</span>
+          <span class="chub-layer-tok tnum">${ruleOn ? `~${fmtNum(ruleTok)} tokens` : "未启用"}</span>
         </div>
         <button
           type="button"
@@ -941,7 +945,7 @@ function _renderInjectionPreviewModalHtml(chub) {
                 <section class="chub-preview-file">
                   <div class="chub-preview-file-head">
                     <strong>${esc(f.label || f.layer || "注入文件")}</strong>
-                    <span class="chub-scope-pill tnum">启动常驻 ~${fmtNum(f.startup_tokens || 0)} tok</span>
+                    <span class="chub-scope-pill tnum">启动常驻 ~${fmtNum(f.startup_tokens || 0)} tokens</span>
                   </div>
                   <div class="chub-preview-file-path mono">${esc(f.path || "")}</div>
                   ${f.note ? `<div class="chub-preview-file-note">${esc(f.note)}</div>` : ""}
@@ -1332,7 +1336,7 @@ function _renderRemoteAgentsTabHtml(chub) {
         <div class="chub-field">
           <label class="chub-field-lbl" for="chubTunnelMode">公网隧道模式</label>
           <select id="chubTunnelMode" class="chub-select" data-chub-change="tunnel-mode" ${running || chub.remoteBusy ? "disabled" : ""}>
-            <option value="cloudflared" ${tunnelMode === "cloudflared" ? "selected" : ""}>Cloudflare Tunnel (cloudflared)${remote.cloudflared_available === false ? "（未安装）" : ""}</option>
+            <option value="cloudflared" ${tunnelMode === "cloudflared" ? "selected" : ""}>Cloudflare Tunnel${remote.cloudflared_available === false ? "（未安装）" : ""}</option>
             <option value="tailscale" ${tunnelMode === "tailscale" ? "selected" : ""}>Tailscale Funnel${remote.tailscale_available === false ? "（未安装）" : ""}</option>
             <option value="custom" ${tunnelMode === "custom" ? "selected" : ""}>自定义 HTTPS 域名</option>
             <option value="none" ${tunnelMode === "none" ? "selected" : ""}>仅本机调试 :${port}</option>
@@ -1355,8 +1359,8 @@ function _renderRemoteAgentsTabHtml(chub) {
       </div>
 
       <div class="chub-env-hints">
-        <span>cloudflared：${remote.cloudflared_available ? "✓ 已就绪" : "未检测到（可通过 brew install cloudflared 安装）"}</span>
-        <span>tailscale：${remote.tailscale_available ? "✓ 已就绪" : "未检测到"}</span>
+        <span>Cloudflare Tunnel：${remote.cloudflared_available ? "✓ 已就绪" : "未检测到（可通过 brew install cloudflared 安装）"}</span>
+        <span>Tailscale：${remote.tailscale_available ? "✓ 已就绪" : "未检测到"}</span>
       </div>
 
       ${remote.last_error ? `<div class="chub-err-note">${esc(remote.last_error)}</div>` : ""}
@@ -1471,7 +1475,7 @@ function _renderPortableBriefTabHtml(chub) {
   const targets = [
     { id: "instinct", title: "Instinct", desc: "极简自然语言个人上下文投喂包" },
     { id: "generic_cloud", title: "通用云端 Bot", desc: "适配任意不支持 MCP 的网页 / 移动端 AI" },
-    { id: "agents_md", title: "Interoperable Context (AGENTS.md)", desc: "跨工具标准项目与偏好说明文档" },
+    { id: "agents_md", title: "跨工具通用上下文（AGENTS.md）", desc: "跨工具标准项目与偏好说明文档" },
   ];
 
   return `
@@ -1503,8 +1507,8 @@ function _renderPortableBriefTabHtml(chub) {
         <div class="chub-brief-ctrl-group">
           <span class="chub-field-lbl">2. 篇幅预算</span>
           <div class="md-seg" role="tablist" aria-label="上下文篇幅预算">
-            <button type="button" class="md-seg-btn ${preset === "compact" ? "on" : ""}" data-chub-action="set-brief-preset" data-brief-preset="compact">精简 1.5k</button>
-            <button type="button" class="md-seg-btn ${preset === "full" ? "on" : ""}" data-chub-action="set-brief-preset" data-brief-preset="full">完整 4k</button>
+            <button type="button" class="md-seg-btn ${preset === "compact" ? "on" : ""}" data-chub-action="set-brief-preset" data-brief-preset="compact">精简 1.5k tokens</button>
+            <button type="button" class="md-seg-btn ${preset === "full" ? "on" : ""}" data-chub-action="set-brief-preset" data-brief-preset="full">完整 4k tokens</button>
           </div>
         </div>
 
@@ -1530,8 +1534,7 @@ function _renderPortableBriefTabHtml(chub) {
       ${res ? `
         <div class="chub-brief-stats-bar">
           <div class="chub-brief-stats tnum">
-            <span>${fmtNum(memCnt)} 条记忆 · ${fmtNum(decCnt)} 条决策 · ${fmtNum(knCnt)} 篇知识</span>
-            ${approxTokens ? `<span>· ~${fmtNum(approxTokens)} tokens</span>` : ""}
+            <span>${fmtNum(memCnt)} 条记忆 · ${fmtNum(decCnt)} 条决策 · ${fmtNum(knCnt)} 篇知识${approxTokens ? ` · ~${fmtNum(approxTokens)} tokens` : ""}</span>
             <span class="chip ok">${scrubbed ? "已脱敏" : "仅允许共享"}</span>
           </div>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="copy-brief">复制全文</button>
@@ -1738,10 +1741,10 @@ function renderAgents() {
   const tokenBillPillTxt = isLocalPaused
     ? "每次新会话常驻：0 tokens（已暂停）"
     : (connectedClientsCount > 1 && maxClientTokens > 0 && totalStartupTokens > maxClientTokens
-      ? `多端常驻合计 ~${fmtNum(totalStartupTokens)} tokens（最高单端 ~${_fmtTokShort(maxClientTokens)}）${isHeavyStartup ? "· 偏重" : ""}`
-      : `每次新会话常驻：~${fmtNum(totalStartupTokens)} tokens${isHeavyStartup ? "（偏重）" : ""}`);
+      ? `多端常驻合计 ~${fmtNum(totalStartupTokens)} tokens（最高单端 ~${_fmtTokShort(maxClientTokens)}）${isHeavyStartup ? " · 偏重" : ""}`
+      : `每次新会话常驻：~${fmtNum(totalStartupTokens)} tokens${isHeavyStartup ? " · 偏重" : ""}`);
   const slimAllLabel = totalStartupTokens > afterSlimTotal && legacyBeforeSum > targetSlimSum
-    ? `切换轻量模式 (~${_fmtTokShort(totalStartupTokens)} → ~${_fmtTokShort(afterSlimTotal)} tok)`
+    ? `切换轻量模式 (~${_fmtTokShort(totalStartupTokens)} → ~${_fmtTokShort(afterSlimTotal)} tokens)`
     : "切换轻量模式";
 
   const hygieneBarHtml = `
@@ -1911,12 +1914,13 @@ function renderAgents() {
             ? (!needsUp ? `<span class="chip ok">已接入</span>` : `<span class="chip amber">可升级</span>`)
             : `<span class="chip"${isDetected ? "" : ' style="opacity:.68;"'}>未接入</span>`);
         const scopeLabel = _formatScopeSummary(c.scope_summary);
+        const compactBtns = Boolean(c.connected && isLegacy && !isLocalPaused && needsUp);
         const btnHtml = isClientPaused
           ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" disabled title="当前已暂停提供记忆，请先点击上方「恢复记忆接入」">已暂停</button>`
           : (c.connected
             ? `
-              ${isLegacy && !isLocalPaused ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="slim-down-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" ${chub.hygieneBusy ? "disabled" : ""}>切换轻量模式</button>` : ""}
-              ${needsUp ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">升级配置</button>` : ""}
+              ${isLegacy && !isLocalPaused ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="slim-down-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" ${chub.hygieneBusy ? "disabled" : ""}>${compactBtns ? "轻量模式" : "切换轻量模式"}</button>` : ""}
+              ${needsUp ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">${compactBtns ? "升级" : "升级配置"}</button>` : ""}
               <button type="button" class="md-btn md-btn--danger md-btn--compact" data-ag-action="uninstall-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">断开</button>
             `
             : `<button type="button" class="md-btn ${isDetected ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" ${isLocalPaused ? "disabled" : ""}>${isLocalPaused ? "已暂停" : "一键接入"}</button>`);
@@ -1940,9 +1944,9 @@ function renderAgents() {
               ${isDetailOpen ? _renderClientDetailBlock(c, isLocalPaused, chub) : ""}
             </div>
             <div class="ag-client-foot">
-              <div class="ag-client-foot-meta">
-                <span>${esc(c.restart_hint || "")}</span>
-                ${hasDetail ? `<button type="button" class="ag-detail-toggle" data-ag-action="toggle-client-detail" data-client-id="${esc(c.id)}" aria-expanded="${isDetailOpen ? "true" : "false"}">${isDetailOpen ? "收起详情 ▴" : "查看详情 ▾"}</button>` : ""}
+              <div class="ag-client-foot-meta" style="flex-wrap:nowrap;overflow:hidden;">
+                ${c.restart_hint ? `<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(c.restart_hint)}">${esc(c.restart_hint)}</span>` : ""}
+                ${hasDetail ? `<button type="button" class="ag-detail-toggle" style="flex:none;white-space:nowrap;" data-ag-action="toggle-client-detail" data-client-id="${esc(c.id)}" aria-expanded="${isDetailOpen ? "true" : "false"}">${isDetailOpen ? "收起详情 ▴" : "查看详情 ▾"}</button>` : ""}
               </div>
               <div style="display:flex;gap:6px;flex:none;">${btnHtml}</div>
             </div>
@@ -2158,9 +2162,15 @@ function _renderPluginContextFunnelHtml(item) {
   const starving = Boolean(h && h.starving);
   let text = "";
   if (mode === "live_state") {
-    text = rawTot > 0
-      ? `实时态势 · ${fmtNum(liveActive)} 条活跃 · 已同步 ${fmtNum(rawTot)} 条`
-      : `实时态势 · ${fmtNum(liveActive)} 条活跃`;
+    if (liveActive > 0) {
+      text = rawTot > 0
+        ? `实时状态 · ${fmtNum(liveActive)} 条活跃 · 已同步 ${fmtNum(rawTot)} 条`
+        : `实时状态 · ${fmtNum(liveActive)} 条活跃`;
+    } else {
+      text = rawTot > 0
+        ? `当前暂无活跃状态 · 已同步 ${fmtNum(rawTot)} 条`
+        : "当前暂无活跃状态";
+    }
   } else {
     text = `已同步 ${fmtNum(rawTot)} 条 · 衍生 ${fmtNum(derived)} 条记忆 · 被 AI 召回 ${fmtNum(recalled)} 次`;
   }
@@ -2286,7 +2296,7 @@ async function verifyPluginDirUi() {
     }).then(r => r.json());
     STATE.pluginVerifyResult = res;
     renderPlugins();
-    showToast(res.ok ? "✓ Conformance 检验全部通过" : "检验未通过，请查看下方门禁详情");
+    showToast(res.ok ? "✓ 规范自检全部通过" : "规范自检未通过，请查看下方门禁详情");
   } catch (err) {
     showToast("检验失败：" + String(err.message || err));
   }
@@ -2673,8 +2683,19 @@ function _bindPluginsEvents(host) {
   });
 }
 
+function _formatPluginDisplayName(item) {
+  const raw = String((item && item.name) || (item && item.id) || "").trim();
+  if (!item || item.origin === "official") return raw;
+  return raw.replace(/\s*[（(]\s*社区插件\s*[）)]\s*$/g, "").trim() || raw;
+}
+
 function _cleanPluginDesc(raw) {
   return String(raw || "")
+    .replace(/安全超时\s*JXA\s*自动化接口/gi, "本地安全读取日历与提醒")
+    .replace(/`?\bcalendar\.local\b`?(?:\s*数据源)?/gi, "本机日历数据")
+    .replace(/`?\bdev\.github\b`?(?:\s*数据源)?/gi, "GitHub 开发记录")
+    .replace(/`?\bnotes\.obsidian\b`?(?:\s*数据源)?/gi, "Obsidian 笔记数据")
+    .replace(/零硬编码\s*Token/gi, "本地授权，不存储明文密钥")
     .replace(/`?\blocal_only\b`?/gi, "仅本机")
     .replace(/`?\bshareable\b`?/gi, "允许 AI 读取")
     .replace(/`?\bredacted\b`?/gi, "脱敏共享")
@@ -2818,6 +2839,8 @@ function renderPlugins() {
       const detailPriv = detailItem.effective_privacy || detailItem.default_privacy || "local_only";
       const detailShareable = detailPriv !== "local_only";
       const syncAct = (detailItem.actions || []).find(a => a.id === "sync" || a.id === "sync_now") || (detailItem.actions || [])[0] || null;
+      const detailDisplayName = _formatPluginDisplayName(detailItem);
+      const detailFunnelHtml = _renderPluginContextFunnelHtml(detailItem);
       bodyHtml = `
         ${manualDrawerHtml}
         <section class="md-surface-card ap-card" style="display:flex;flex-direction:column;gap:14px;">
@@ -2826,7 +2849,7 @@ function renderPlugins() {
             <div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center;">
               ${isOff ? `
                 <button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">打开视图 →</button>
-                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置与向导</button>
+                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置</button>
                 ${detailItem.collector_name ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="sync-first-party" data-collector="${esc(detailItem.collector_name)}" data-namespace="${esc(detailItem.source_namespace)}">立即同步</button>` : ""}
               ` : (detailItem.installed ? `
                 <label class="md-switch-wrap" title="启用或停用该连接器">
@@ -2840,12 +2863,12 @@ function renderPlugins() {
                 ${detailItem.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}" data-sha256="${esc(detailItem.market_sha256 || "")}">升级至 v${esc(detailItem.latest_version)} ↑</button>` : ""}
                 ${detailItem.enabled ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">打开视图 →</button>` : ""}
                 ${detailItem.enabled ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置</button>` : ""}
-                ${detailItem.enabled && syncAct ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="plugin-action" data-plugin-id="${esc(detailItem.id)}" data-action-id="${esc(syncAct.id)}" data-label="${esc(syncAct.label)}">同步</button>` : ""}
+                ${detailItem.enabled && syncAct ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="plugin-action" data-plugin-id="${esc(detailItem.id)}" data-action-id="${esc(syncAct.id)}" data-label="${esc(syncAct.label)}">立即同步</button>` : ""}
                 ${ds.configured ? (ds.running
                   ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="toggle-daemon" data-plugin-id="${esc(detailItem.id)}" data-start="0">停止进程</button>`
                   : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="toggle-daemon" data-plugin-id="${esc(detailItem.id)}" data-start="1">启动进程</button>`) : ""}
                 <span style="width:1px;height:18px;background:var(--md-sys-color-outline-variant);margin:0 4px;" aria-hidden="true"></span>
-                <button type="button" class="md-btn md-btn--danger md-btn--compact" data-action="uninstall-plugin" data-plugin-id="${esc(detailItem.id)}" data-plugin-name="${esc(detailItem.name)}">卸载</button>
+                <button type="button" class="md-btn md-btn--danger md-btn--compact" data-action="uninstall-plugin" data-plugin-id="${esc(detailItem.id)}" data-plugin-name="${esc(detailDisplayName)}">卸载</button>
               ` : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}" data-sha256="${esc(detailItem.market_sha256 || "")}">一键安装 v${esc(detailItem.version)}</button>`)}
             </div>
           </div>
@@ -2853,21 +2876,20 @@ function renderPlugins() {
             <div class="row-ic" style="width:42px;height:42px;border-radius:11px;flex:none;">${channelIconSvg(detailItem.icon || "plug")}</div>
             <div>
               <div style="font-size:17px;font-weight:680;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span>${esc(detailItem.name)}</span>
+                <span>${esc(detailDisplayName)}</span>
                 <span class="origin-badge ${isOff ? "first-party" : "community"}">${isOff ? "官方" : "社区"}</span>
                 <span class="chip pl-mode-chip">${esc(_consumptionModeLabel(detailItem.consumption_mode))}</span>
                 <span class="chip mono">${isOff ? "内置" : `v${esc(detailItem.version)}`}</span>
                 <span class="chip">${esc(detailItem.author)}</span>
               </div>
               <div style="font-size:13px;color:var(--fg-2);margin-top:6px;line-height:1.6;">${esc(_cleanPluginDesc(detailItem.description || ""))}</div>
-              ${_renderPluginContextFunnelHtml(detailItem)}
+              ${detailFunnelHtml}
             </div>
           </div>
           <div style="display:flex;gap:7px;flex-wrap:wrap;">
             <span class="scope-tag">分类: ${esc(_MARKET_CATEGORY_LABELS[_marketCategoryFor(detailItem)] || "扩展连接器")}</span>
-            <span class="scope-tag">消费模式: ${esc(_consumptionModeLabel(detailItem.consumption_mode))}</span>
             <span class="scope-tag">当前可见范围: ${detailShareable ? "允许 AI 读取" : "仅本机"}</span>
-            ${detailItem.installed ? `<span class="scope-tag">已收录 ${fmtNum(detailItem.counts_total)} 条</span>` : ""}
+            ${detailItem.installed && !detailFunnelHtml ? `<span class="scope-tag">已收录 ${fmtNum(detailItem.counts_total)} 条</span>` : ""}
             ${detailItem.installed && detailItem.last_run && detailItem.last_run.ok !== false ? _renderPluginLastRunHtml(detailItem.last_run, false) : ""}
             ${detailItem.sha256_verified
               ? `<span class="scope-tag mono is-verified">✓ SHA-256 已校验</span>`
@@ -2876,7 +2898,7 @@ function renderPlugins() {
           </div>
           ${detailItem.source_namespace ? `<details style="font-size:11.5px;color:var(--muted);"><summary style="cursor:pointer;user-select:none;">技术标识</summary><div class="mono" style="margin-top:4px;">source_namespace: ${esc(detailItem.source_namespace)}</div></details>` : ""}
           ${detailItem.installed && detailItem.last_run && detailItem.last_run.ok === false ? _renderPluginLastRunHtml(detailItem.last_run, false) : ""}
-          ${detailItem.disclaimer ? `<div class="hint-banner"><div><strong>社区免责与权限说明：</strong>${esc(detailItem.disclaimer)}</div></div>` : ""}
+          ${detailItem.disclaimer ? `<div class="hint-banner"><div><strong>社区免责与权限说明：</strong>${esc(_cleanPluginDesc(detailItem.disclaimer))}</div></div>` : ""}
         </section>
       `;
     } else {
@@ -2887,7 +2909,7 @@ function renderPlugins() {
               <button type="button" class="md-seg-btn ${originFlt === t.key ? "on" : ""}" data-pl-action="set-origin" data-origin="${esc(t.key)}">${t.label}</button>
             `).join("")}
           </div>
-          <input id="pluginMarketSearchInput" type="text" style="flex:1;min-width:200px;height:32px;" value="${esc(STATE.pluginMarketQuery || "")}" placeholder="搜索连接器名称、命名空间或说明…" />
+          <input id="pluginMarketSearchInput" type="text" style="flex:1;min-width:200px;height:32px;" value="${esc(STATE.pluginMarketQuery || "")}" placeholder="搜索连接器名称或说明…" />
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <button type="button" class="md-btn md-btn--outlined" data-pl-action="refresh-registries">${STATE.pluginCatalogLoading ? "同步中…" : "刷新"}</button>
             <button type="button" class="md-btn ${STATE.pluginShowManual ? "md-btn--tonal" : "md-btn--outlined"}" data-pl-action="toggle-manual">管理源 / 手动安装</button>
@@ -2918,13 +2940,14 @@ function renderPlugins() {
               const cardBorderStyle = hasLastRunErr ? ' style="border-color:color-mix(in srgb, var(--md-sys-color-warn) 38%, var(--md-sys-color-card-border));"' : "";
               const catLbl = _MARKET_CATEGORY_LABELS[_marketCategoryFor(item)] || "扩展连接器";
               const modeLbl = _consumptionModeLabel(item.consumption_mode);
+              const displayName = _formatPluginDisplayName(item);
               return `
                 <article class="agent-card market-card ${cardStateCls}"${cardBorderStyle}>
                   <div style="cursor:pointer;" data-pl-action="select-detail" data-plugin-id="${esc(item.id)}">
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
                       <div style="display:flex;align-items:center;gap:7px;min-width:0;">
                         <span class="sb-ic">${channelIconSvg(item.icon || "plug")}</span>
-                        <strong style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(item.name)}</strong>
+                        <strong style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(displayName)}">${esc(displayName)}</strong>
                         <span class="origin-badge ${isOff ? "first-party" : "community"}">${isOff ? "官方" : "社区"}</span>
                         <span class="chip pl-mode-chip">${esc(modeLbl)}</span>
                       </div>
@@ -2932,7 +2955,10 @@ function renderPlugins() {
                         ${!isOff && item.installed ? `<button type="button" class="md-switch ${item.enabled ? "on" : ""}" role="switch" aria-checked="${item.enabled}" data-pl-action="toggle-enabled" data-plugin-id="${esc(item.id)}" data-enabled="${item.enabled ? "0" : "1"}" title="启用或停用连接器"></button>` : `<span class="chip mono">${isOff ? "内置" : `v${esc(item.version)}`}</span>`}
                       </div>
                     </div>
-                    <div style="font-size:11px;color:var(--muted);margin-top:4px;" title="${esc(item.source_namespace || "")}">${esc(item.author)} · ${esc(catLbl)}${item.installed && item.counts_total ? ` · ${fmtNum(item.counts_total)} 条` : ""}${ds.configured ? (ds.running ? ` · 运行中` : ` · 进程已停`) : ""}</div>
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted);margin-top:4px;" title="${esc(item.source_namespace || "")}">
+                      <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(item.author)} · ${esc(catLbl)}${item.installed && item.counts_total ? ` · ${fmtNum(item.counts_total)} 条` : ""}${ds.configured ? (ds.running ? ` · 运行中` : ` · 进程已停`) : ""}</span>
+                      <span class="pl-detail-cue" style="flex:none;color:var(--muted);white-space:nowrap;">详情 →</span>
+                    </div>
                     <div class="pl-card-desc">${esc(_cleanPluginDesc(item.description || ""))}</div>
                     ${_renderPluginContextFunnelHtml(item)}
                     ${item.installed && item.last_run ? _renderPluginLastRunHtml(item.last_run, true) : ""}
@@ -2982,19 +3008,19 @@ function renderPlugins() {
     }, null, 2);
 
     bodyHtml = `
-      <div class="tl-group-lbl">工具一：Conformance 检验 &amp; 打包 .rmplugin</div>
+      <div class="tl-group-lbl">工具一：规范自检 &amp; 打包 .rmplugin</div>
       <section class="md-surface-card ap-card">
         <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">静态安全扫描（manifest 规范、密钥/路径泄漏、语法检查，任一项失败立即终止）+ 临时本地 Hub 双轮幂等校验（二次同步零重复写入，非 OS 级进程隔离）。</div>
         <div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center;">
           <input id="plugAuthorDir" type="text" style="flex:1;min-width:240px;height:32px;" placeholder="/path/to/rawmemory-connector-xxx" value="${esc(scafRes ? scafRes.plugin_dir : "")}" />
           <button type="button" class="md-btn md-btn--outlined" data-pl-action="validate-dir">快速 Schema 校验</button>
-          <button type="button" class="md-btn md-btn--tonal" data-pl-action="verify-dir">运行 Conformance 检验</button>
+          <button type="button" class="md-btn md-btn--tonal" data-pl-action="verify-dir">运行规范自检</button>
           <button type="button" class="md-btn md-btn--filled" data-pl-action="pack-dir">打包 .rmplugin</button>
         </div>
         ${verRes ? `
           <div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;">
             <div class="mem-fb-note ${verRes.ok ? "ok" : "bad"}" style="margin-top:0;">
-              <strong>${verRes.ok ? "✓ Conformance 检验全部通过" : "✕ Conformance 检验未通过"}</strong>
+              <strong>${verRes.ok ? "✓ 规范自检全部通过" : "✕ 规范自检未通过"}</strong>
               ${verRes.metrics ? `<span>· pass1=${verRes.metrics.pass1_created ?? "-"} · pass2=${verRes.metrics.pass2_created ?? "-"}</span>` : ""}
             </div>
             ${(verRes.checks || []).map(ck => `
