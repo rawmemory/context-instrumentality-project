@@ -1336,3 +1336,233 @@ const dom = new JSDOM(data.html, {
     summary = json.loads(proc.stdout.strip().splitlines()[-1])
     assert summary["ok"] is True
 
+
+def test_cold_load_navigate_to_memory_item_switches_lens_and_expands_evidence_jsdom(tmp_path: Path) -> None:
+    """Cold-load navigateToMemoryItem(id, kind, { expandEvidence: true }) resolves exact lens, project, item, and open provenance once atlas loads."""
+    node_bin = shutil.which("node")
+    jsdom_dir = _find_jsdom_node_modules()
+    assert node_bin, "node binary required for JSDOM UI test"
+    assert jsdom_dir is not None, "jsdom package required under extensions/browser/node_modules"
+
+    wb_html = _render_workbench_html()
+    payload_path = tmp_path / "cold_nav_payload.json"
+    payload_path.write_text(json.dumps({"html": wb_html}), encoding="utf-8")
+
+    dom_script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const scrolledIds = [];
+const now = Date.now();
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#today',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.localStorage.setItem('rawmemory_quickstart_dismissed_v1', '1');
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    win.HTMLElement.prototype.scrollIntoView = function () {
+      const sid = this.getAttribute('data-id') || this.getAttribute('data-history-id') || '';
+      if (sid) scrolledIds.push(sid);
+    };
+    win.fetch = async (url) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/memory/atlas')) {
+        // Simulate asynchronous network latency on cold start
+        await new Promise((r) => setTimeout(r, 40));
+        return ok({
+          user_profile: { static_traits: ['偏好简洁直接回复'], dynamic_focus: [] },
+          project_profiles: {
+            'proj-alpha': { display_name: 'Alpha 服务' },
+            'proj-beta': { display_name: 'Beta 引擎' },
+          },
+          memories: [
+            {
+              id: 'mem_about_1',
+              kind: 'preference',
+              title: '全局简洁风格',
+              body: '所有回复避免客套。',
+              project: null,
+              scope: 'global',
+              privacy_tier: 'shareable',
+              evidence_count: 1,
+              updated_at: now - 5000,
+              evidence_sources: ['ai_chat'],
+            },
+            {
+              id: 'mem_proj_alpha_1',
+              kind: 'fact',
+              title: 'Alpha 默认端口 9000',
+              body: 'Alpha 服务默认监听 9000。',
+              project: 'proj-alpha',
+              scope: 'project',
+              privacy_tier: 'shareable',
+              evidence_count: 1,
+              updated_at: now - 10000,
+              evidence_sources: ['ai_chat'],
+            },
+            {
+              id: 'mem_proj_beta_2',
+              kind: 'preference',
+              title: 'Beta 引擎必须原地展开溯源',
+              body: '冷启动跨页跳转时应精准落到活跃项目 Beta 引擎并自动展开原话。',
+              project: 'proj-beta',
+              scope: 'project',
+              privacy_tier: 'shareable',
+              evidence_count: 1,
+              updated_at: now - 15000,
+              evidence_sources: ['ai_chat'],
+            },
+            {
+              id: 'mem_archived_3',
+              kind: 'fact',
+              title: '历史归档配置说明',
+              body: '旧版配置已归档。',
+              project: 'proj-alpha',
+              scope: 'project',
+              status: 'archived',
+              active: false,
+              privacy_tier: 'shareable',
+              evidence_count: 1,
+              updated_at: now - 900000000,
+              evidence_sources: ['ai_chat'],
+            },
+          ],
+          decisions: [],
+          summary: { active_memories: 3, active_decisions: 0 },
+        });
+      }
+      if (u.startsWith('/api/memory/provenance/mem_proj_beta_2')) {
+        return ok({
+          target_kind: 'memory',
+          target_id: 'mem_proj_beta_2',
+          evidence_total: 1,
+          evidence_groups: [
+            {
+              episode_id: 'ep_beta_1',
+              title: 'Beta 跳转对齐讨论',
+              primary_source: 'ai_chat',
+              primary_source_label: 'AI 对话',
+              t_start: now - 20000,
+              t_end: now - 19000,
+              events: [
+                {
+                  raw_id: 'ev_beta_raw_1',
+                  source: 'ai_chat',
+                  source_label: 'AI 对话',
+                  session_id: 'sess_beta_1',
+                  actor: 'self',
+                  snippet: '跳转到记忆全景时必须落到 Beta 引擎对应的那条记忆并展开原话。',
+                  t_start: now - 20000,
+                },
+              ],
+            },
+          ],
+          shared_artifacts: [],
+        });
+      }
+      if (u.startsWith('/api/memory/provenance/mem_archived_3')) {
+        return ok({
+          target_kind: 'memory',
+          target_id: 'mem_archived_3',
+          evidence_total: 1,
+          evidence_groups: [
+            {
+              episode_id: 'ep_arch_1',
+              title: '旧版归档记录',
+              primary_source: 'ai_chat',
+              events: [{ raw_id: 'ev_arch_1', source: 'ai_chat', actor: 'self', snippet: '旧版已归档。', t_start: now - 900000000 }],
+            },
+          ],
+          shared_artifacts: [],
+        });
+      }
+      return ok({ items: [], summary: {}, projects: [], clients: [], plugins: [], batches: [], runs: [], channels: [] });
+    };
+  },
+});
+
+(async () => {
+  const w = dom.window;
+  const doc = w.document;
+  const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+  await tick(120);
+
+  // Simulate genuine cold state: user clicks jump on #today before STATE.memAtlas has loaded!
+  w.eval('STATE.memAtlas = null; STATE.memLibrary = null; STATE.maLens = "about"; STATE.maLensExplicit = false; STATE.maActiveProject = ""; STATE.tab = "today";');
+  if (w.eval('STATE.tab') !== 'today' || w.eval('STATE.memAtlas') !== null) {
+    throw new Error('Expected cold start on #today with STATE.memAtlas === null');
+  }
+
+  // Trigger cold-load navigateToMemoryItem to a project memory with expandEvidence: true
+  w.navigateToMemoryItem('mem_proj_beta_2', 'memory', { expandEvidence: true });
+  const pendingBeforeLoad = w.eval('STATE.maPendingSelectTarget');
+  if (!pendingBeforeLoad || pendingBeforeLoad.id !== 'mem_proj_beta_2' || pendingBeforeLoad.expandEvidence !== true) {
+    throw new Error('Expected STATE.maPendingSelectTarget to capture cold target before atlas loads');
+  }
+
+  await tick(220);
+
+  if (w.eval('STATE.tab') !== 'memory') throw new Error('Expected tab=memory');
+  if (w.eval('STATE.maPendingSelectTarget') !== null) throw new Error('Expected maPendingSelectTarget cleared after load');
+  if (w.eval('STATE.maLens') !== 'projects') throw new Error('Expected maLens=projects, got ' + w.eval('STATE.maLens'));
+  if (w.eval('STATE.maActiveProject') !== 'proj-beta') throw new Error('Expected maActiveProject=proj-beta, got ' + w.eval('STATE.maActiveProject'));
+  if (w.eval('STATE.maSelectedKey') !== 'memory:mem_proj_beta_2') throw new Error('Expected maSelectedKey=memory:mem_proj_beta_2, got ' + w.eval('STATE.maSelectedKey'));
+  if (w.eval('STATE.maEvidenceOpen["mem_proj_beta_2"]') !== true) throw new Error('Expected evidence open for mem_proj_beta_2');
+
+  const memTab = doc.getElementById('tab-memory');
+  const activeRail = memTab.querySelector('.mv2-rail-item.is-selected[data-id="mem_proj_beta_2"]');
+  if (!activeRail) throw new Error('Expected .mv2-rail-item.is-selected[data-id="mem_proj_beta_2"]');
+  const sheetTitle = memTab.querySelector('.mv2-sheet-title')?.textContent?.trim() || '';
+  if (!sheetTitle.includes('Beta 引擎必须原地展开溯源')) {
+    throw new Error('Right sheet did not render mem_proj_beta_2, got: ' + sheetTitle);
+  }
+  const evQuotes = memTab.querySelectorAll('.ma-ev-quote');
+  if (evQuotes.length !== 1 || !evQuotes[0].textContent.includes('落到 Beta 引擎对应的那条记忆')) {
+    throw new Error('Expected expanded evidence quote on arrival, got count=' + evQuotes.length);
+  }
+  if (!scrolledIds.includes('mem_proj_beta_2')) {
+    throw new Error('Expected scrollIntoView called on mem_proj_beta_2, got: ' + JSON.stringify(scrolledIds));
+  }
+
+  // Also test cold-style jump to an archived item -> switches cleanly to history lens & expands row + evidence
+  w.eval('STATE.memAtlas = null; STATE.tab = "today";');
+  w.navigateToMemoryItem('mem_archived_3', 'memory', { expandEvidence: true });
+  await tick(220);
+  if (w.eval('STATE.maLens') !== 'history') throw new Error('Expected maLens=history for archived target, got ' + w.eval('STATE.maLens'));
+  if (w.eval('STATE.maHistoryExpandedKey') !== 'memory:mem_archived_3') throw new Error('Expected maHistoryExpandedKey=memory:mem_archived_3');
+  if (!memTab.querySelector('.mv2-history-item.is-open[data-history-id="mem_archived_3"] .ma-ev-quote')) {
+    throw new Error('Expected archived history item expanded with provenance quote');
+  }
+  if (w.__errs.length) {
+    throw new Error('JSDOM runtime errors: ' + JSON.stringify(w.__errs));
+  }
+  console.log(JSON.stringify({ ok: true, scrolledIds }));
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+
+    env = dict(os.environ)
+    env["NODE_PATH"] = str(jsdom_dir)
+    proc = subprocess.run(
+        [node_bin, "-e", dom_script, str(payload_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30.0,
+    )
+    assert proc.returncode == 0, f"Cold-load navigation JSDOM test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    summary = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert summary["ok"] is True
+
+

@@ -80,6 +80,7 @@ function _maStateInit() {
   if (typeof STATE.maGraphError !== "string") STATE.maGraphError = "";
   if (typeof STATE.maGraphZoomPct !== "number") STATE.maGraphZoomPct = 100;
   if (STATE.maSelectedEpisodeNode === undefined) STATE.maSelectedEpisodeNode = null;
+  if (STATE.maPendingSelectTarget === undefined) STATE.maPendingSelectTarget = null;
 }
 
 function _maSourceLabel(src) {
@@ -943,42 +944,133 @@ function _maMountGraphCanvas() {
   }
 }
 
-function navigateToMemoryItem(itemId, artifactKind) {
+function _maScrollSelectedItemIntoView(targetId) {
+  if (typeof document === "undefined") return;
+  const run = () => {
+    const root = document.getElementById("tab-memory");
+    if (!root) return;
+    const id = String(targetId || "");
+    let el = null;
+    if (id) {
+      const items = root.querySelectorAll(".mv2-rail-item[data-id], .mv2-history-item[data-history-id]");
+      for (const node of items) {
+        if (node.getAttribute("data-id") === id || node.getAttribute("data-history-id") === id) {
+          el = node;
+          break;
+        }
+      }
+    }
+    if (!el) {
+      el = root.querySelector(".mv2-rail-item.is-selected, .mv2-rail-item.on, .mv2-history-item.is-open");
+    }
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  };
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(run);
+  } else {
+    setTimeout(run, 0);
+  }
+}
+
+function _maApplySelectedTargetFromAtlas(target) {
+  if (!target || !target.id || !STATE.memAtlas) return null;
+  const id = String(target.id).trim();
+  if (!id) return null;
+  const allItems = _maAllItemsFromAtlas(STATE.memAtlas);
+  const found = allItems.find((x) => x.id === id) || null;
+  if (!found) return null;
+
+  STATE.maSelectedKey = found.key;
+  STATE.memSelectedId = found.id;
+  STATE.maExplicitSelection = true;
+  STATE.maSelectedProfileKey = null;
+  STATE.maReverseRawId = null;
+  STATE.maSelectedEpisodeNode = null;
+  STATE.maShowCompose = false;
+  STATE.maEditingId = null;
+
+  if (STATE.maQuery && STATE.maQuery.trim()) {
+    STATE.maQuery = "";
+  }
+  if (STATE.project && STATE.project !== (found.project || "")) {
+    _maClearSidebarProjectFilter();
+  }
+  if (STATE.maPrivacy === "agent" && found.privacy_tier === "local_only") {
+    STATE.maPrivacy = "all";
+  } else if (STATE.maPrivacy === "local_only" && found.privacy_tier !== "local_only") {
+    STATE.maPrivacy = "all";
+  }
+
+  if (found.inactive || found.is_dormant) {
+    STATE.maLens = "history";
+    STATE.maLensExplicit = true;
+    STATE.maHistoryExpandedKey = found.key;
+    STATE.maHistoryFilter = "all";
+  } else if (found.project) {
+    STATE.maLens = "projects";
+    STATE.maLensExplicit = true;
+    STATE.maActiveProject = found.project;
+  } else {
+    STATE.maLens = "about";
+    STATE.maLensExplicit = true;
+  }
+
+  if (target.expandEvidence) {
+    STATE.maEvidenceOpen[found.id] = true;
+  }
+  STATE.maPendingSelectTarget = null;
+  return found;
+}
+
+function navigateToMemoryItem(itemId, artifactKind, opts) {
   _maStateInit();
   const id = String(itemId || "").trim();
   if (!id) return;
   const kind = artifactKind === "decision" || id.startsWith("dec_") ? "decision" : "memory";
+  const expandEvidence = Boolean(opts && opts.expandEvidence);
+
   STATE.maViewMode = "tree";
   STATE.maReverseRawId = null;
   STATE.maSelectedEpisodeNode = null;
   STATE.maSelectedProfileKey = null;
   STATE.maShowCompose = false;
   STATE.maEditingId = null;
+  STATE.maMoreMenuOpen = false;
+  STATE.maProjectPopOpen = false;
   STATE.maSelectedKey = `${kind}:${id}`;
   STATE.memSelectedId = id;
   STATE.maExplicitSelection = true;
-
-  const allItems = _maAllItemsFromAtlas(STATE.memAtlas);
-  const found = allItems.find((x) => x.id === id);
-  if (found) {
-    if (found.inactive || found.is_dormant) {
-      STATE.maLens = "history";
-      STATE.maLensExplicit = true;
-      STATE.maHistoryExpandedKey = found.key;
-    } else if (found.project) {
-      STATE.maLens = "projects";
-      STATE.maLensExplicit = true;
-      STATE.maActiveProject = found.project;
-    } else {
-      STATE.maLens = "about";
-      STATE.maLensExplicit = true;
-    }
+  if (expandEvidence) {
+    STATE.maEvidenceOpen[id] = true;
   }
+
+  const target = { id, kind, expandEvidence };
+  STATE.maPendingSelectTarget = target;
+
+  const applied = _maApplySelectedTargetFromAtlas(target);
+  if (!applied) {
+    if (STATE.maQuery && STATE.maQuery.trim()) STATE.maQuery = "";
+    if (STATE.project) _maClearSidebarProjectFilter();
+  }
+
   if (STATE.tab !== "memory" && typeof switchTab === "function") {
     switchTab("memory");
+    if (applied) {
+      renderMemory();
+      loadMemoryProvenance(applied.artifact_type || kind, applied.id);
+      _maScrollSelectedItemIntoView(applied.id);
+    }
+  } else if (!STATE.memAtlas) {
+    if (!STATE.maLoading) loadMemoryLibrary();
+  } else if (!applied) {
+    if (!STATE.maLoading) loadMemoryLibrary({ silent: true });
+    renderMemory();
   } else {
     renderMemory();
-    loadMemoryProvenance(kind, id);
+    loadMemoryProvenance(applied.artifact_type || kind, applied.id);
+    _maScrollSelectedItemIntoView(applied.id);
   }
 }
 
@@ -1057,7 +1149,9 @@ function _maBuildAtlasQueryParams(opts) {
     params.set("offset", String(Number(opts.offset)));
   }
   if (STATE.maRedactPreview) params.set("redact_preview", "true");
-  if (STATE.maIncludeInactive || STATE.maLens === "history") params.set("include_inactive", "true");
+  if (STATE.maIncludeInactive || STATE.maLens === "history" || Boolean(STATE.maPendingSelectTarget)) {
+    params.set("include_inactive", "true");
+  }
   if (STATE.project) params.set("project", STATE.project);
   if (STATE.maQuery && STATE.maQuery.trim()) params.set("q", STATE.maQuery.trim());
   return params;
@@ -1191,6 +1285,13 @@ async function loadMemoryLibrary(opts) {
     const skipFocusId = _maSkipNextLibraryFocusRefresh;
     _maSkipNextLibraryFocusRefresh = null;
 
+    let appliedPendingTarget = null;
+    if (STATE.maPendingSelectTarget) {
+      const pending = STATE.maPendingSelectTarget;
+      appliedPendingTarget = _maApplySelectedTargetFromAtlas(pending);
+      STATE.maPendingSelectTarget = null;
+    }
+
     if (STATE.tab === "memory" && _maPendingFocusHashId) {
       const fid = _maPendingFocusHashId;
       _maPendingFocusHashId = null;
@@ -1261,6 +1362,9 @@ async function loadMemoryLibrary(opts) {
         }
       }
       renderMemory();
+      if (appliedPendingTarget) {
+        _maScrollSelectedItemIntoView(appliedPendingTarget.id);
+      }
       if (STATE.maViewMode === "graph" && !skipDupFocus) {
         loadMemoryGraph({ silent: Boolean(STATE.maGraphData) });
       }
@@ -1496,9 +1600,13 @@ function _maRenderBatchedRailList(bucketId, items, selectedKey, opts) {
   const list = Array.isArray(items) ? items : [];
   const totalCount = Number((opts && opts.totalCount) || list.length);
   const shouldWindow = totalCount > MA_WINDOWING_TOTAL_THRESHOLD || list.length > MA_GROUP_BATCH_SIZE;
-  const visibleLimit = shouldWindow
+  let visibleLimit = shouldWindow
     ? Math.max(MA_GROUP_BATCH_SIZE, Number((STATE.maGroupVisibleLimits || {})[bucketId] || MA_GROUP_BATCH_SIZE))
     : list.length;
+  if (shouldWindow && STATE.maExplicitSelection && selectedKey) {
+    const selIdx = list.findIndex((it) => it && it.key === selectedKey);
+    if (selIdx >= visibleLimit) visibleLimit = selIdx + 1;
+  }
   const slice = list.length > visibleLimit ? list.slice(0, visibleLimit) : list;
   const remaining = Math.max(0, list.length - slice.length);
   const isActive = (it) => !STATE.maShowCompose && !STATE.maReverseRawId && !STATE.maSelectedProfileKey && it.key === selectedKey;

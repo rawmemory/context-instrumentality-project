@@ -4931,7 +4931,8 @@
   }
   .hb-fcard:hover,
   .hb-fcard.is-editing,
-  .hb-fcard.has-menu-open {
+  .hb-fcard.has-menu-open,
+  .hb-fcard.has-prov-open {
     border-color: var(--md-sys-color-outline);
   }
   .hb-fcard.has-menu-open {
@@ -5035,13 +5036,141 @@
     color: var(--muted);
   }
   .hb-fcard-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     color: var(--muted);
     font-size: 12px;
-    padding: 2px 0;
+    font-weight: 500;
+    padding: 3px 6px 3px 0;
+    border-radius: 6px;
     transition: color 0.14s var(--ease);
   }
-  .hb-fcard-link:hover {
+  .hb-fcard-link:hover,
+  .hb-fcard-link.is-open {
     color: var(--fg);
+  }
+  .hb-prov-chev {
+    flex: none;
+    color: currentColor;
+    opacity: 0.78;
+    transition: transform 0.14s var(--ease), opacity 0.14s var(--ease);
+  }
+  .hb-fcard-link:hover .hb-prov-chev,
+  .hb-fcard-link.is-open .hb-prov-chev {
+    opacity: 1;
+  }
+  /* Inline single-layer provenance disclosure (ZERO nested shadowed boxes) */
+  .hb-prov-drawer {
+    margin-top: 6px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line-2);
+    background: transparent;
+    box-shadow: none;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .hb-prov-ep-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .hb-prov-ep-title {
+    font-size: 12px;
+    font-weight: 580;
+    color: var(--fg-2);
+    line-height: 1.4;
+  }
+  .hb-prov-ep-count {
+    font-size: 11.5px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .hb-prov-quotes {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .hb-prov-quote {
+    border-left: 2px solid var(--md-sys-color-outline);
+    padding: 1px 0 1px 11px;
+    background: transparent;
+    box-shadow: none;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .hb-prov-quote-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.35;
+  }
+  .hb-prov-quote-speaker {
+    font-weight: 580;
+    color: var(--fg-2);
+  }
+  .hb-prov-priv-local {
+    font-size: 11px;
+    font-weight: 540;
+    color: var(--md-sys-color-warn);
+  }
+  .hb-prov-quote-text {
+    font-size: 12.5px;
+    color: var(--fg-2);
+    line-height: 1.58;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+  .hb-prov-status,
+  .hb-prov-empty {
+    font-size: 12.5px;
+    color: var(--muted);
+    line-height: 1.55;
+  }
+  .hb-prov-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding-top: 2px;
+  }
+  .hb-prov-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .hb-prov-act {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 0;
+    font-size: 12px;
+    font-weight: 520;
+    color: var(--muted);
+    background: transparent;
+    border: 0;
+    transition: color 0.14s var(--ease);
+  }
+  .hb-prov-act:hover {
+    color: var(--fg);
+  }
+  .hb-prov-act.is-primary {
+    color: var(--fg-2);
+  }
+  .hb-prov-act.is-primary:hover {
+    color: var(--accent);
   }
   .hb-fcard-acts {
     display: inline-flex;
@@ -5543,7 +5672,7 @@
     padding-top: 22px;
   }
   .mv2-header-inner {
-    max-width: 980px;
+    max-width: 1120px;
     width: 100%;
     margin: 0 auto;
     display: flex;
@@ -5568,9 +5697,9 @@
     white-space: nowrap;
   }
   .mv2-title {
-    font-size: 22px;
-    font-weight: 600;
-    letter-spacing: -0.026em;
+    font-size: 20px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
     color: var(--fg);
     line-height: 1.2;
   }
@@ -5663,7 +5792,7 @@
     padding: 8px 32px 48px;
   }
   .mv2-stage {
-    max-width: 980px;
+    max-width: 1120px;
     width: 100%;
     margin: 0 auto;
     display: flex;
@@ -5742,11 +5871,11 @@
     color: var(--fg);
   }
 
-  /* Serene 2-Column Reading Split (Borderless 330px Calm Rail + Single-Layer Editorial Index Card) */
+  /* Serene 2-Column Reading Split (Borderless 340px Calm Rail + Single-Layer Editorial Index Card) */
   .mv2-split {
     margin-top: 18px;
     display: grid;
-    grid-template-columns: minmax(270px, 330px) minmax(0, 1fr);
+    grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
     gap: 24px;
     align-items: start;
   }

@@ -1239,3 +1239,290 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["popOpened"] is True
     assert out["popClosedByEsc"] is True
     assert out["popClosedByOutsideClick"] is True
+
+
+def test_today_inline_provenance_disclosure_and_layout_alignment_jsdom(tmp_path: Path) -> None:
+    """Clicking 查看来源原话 stays on #today, renders flat inline quotes, jumps honestly to channels/memory, and aligns 1120px width with #memory."""
+    css_src = _CSS_PATH.read_text(encoding="utf-8")
+    # Static alignment guard: #memory .mv2-header-inner & .mv2-stage match #today .hb-shell (1120px),
+    # .mv2-title matches .hb-page-title (20px / 650), and .hb-prov-* uses ZERO hardcoded hex colors.
+    mv2_header_m = re.search(r"\.mv2-header-inner\s*\{([^}]*)\}", css_src)
+    mv2_stage_m = re.search(r"\.mv2-stage\s*\{([^}]*)\}", css_src)
+    mv2_title_m = re.search(r"\.mv2-title\s*\{([^}]*)\}", css_src)
+    mv2_split_m = re.search(r"\.mv2-split\s*\{([^}]*)\}", css_src)
+    prov_drawer_m = re.search(r"\.hb-prov-drawer\s*\{([^}]*)\}", css_src)
+    assert mv2_header_m and "max-width: 1120px" in mv2_header_m.group(1)
+    assert mv2_stage_m and "max-width: 1120px" in mv2_stage_m.group(1)
+    assert mv2_title_m and "font-size: 20px" in mv2_title_m.group(1) and "font-weight: 650" in mv2_title_m.group(1)
+    assert mv2_split_m and "minmax(280px, 340px)" in mv2_split_m.group(1)
+    assert prov_drawer_m and "background: transparent" in prov_drawer_m.group(1) and "box-shadow: none" in prov_drawer_m.group(1)
+    prov_block_m = re.search(r"/\* Inline single-layer provenance disclosure[\s\S]*?\.hb-prov-act\.is-primary:hover\s*\{[^}]*\}", css_src)
+    assert prov_block_m is not None
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", prov_block_m.group(0)), "No hardcoded hex in .hb-prov-* CSS"
+
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#today',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.__fetches = [];
+    win.localStorage.setItem('rawmemory_quickstart_dismissed_v1', '1');
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    win.HTMLElement.prototype.scrollIntoView = function () {};
+    const nowMs = Date.now();
+    win.fetch = async (url) => {
+      const u = String(url);
+      win.__fetches.push(u);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/v1/today/pulse')) {
+        return ok({
+          recall: { total_recalls: 12, active_memories: 3, used_this_week_memories: 2, new_this_week_memories: 2 },
+          rhythm: { streak_days: 4, active_sources_count: 2, days: [] },
+          recent_feed: [
+            {
+              id: 'mem_chat_1',
+              target_type: 'memory',
+              kind: 'preference',
+              title: '优先保留原始对话溯源',
+              body: '在首页卡片上就地展开来源对话原话，不突然切走当前视图。',
+              project: 'raw-memory',
+              primary_source: 'ai_chat',
+              privacy: 'shareable',
+              evidence_count: 2,
+              updated_at: nowMs - 1800000,
+            },
+            {
+              id: 'mem_manual_1',
+              target_type: 'memory',
+              kind: 'manual',
+              title: '手动记下的发布前检查清单',
+              body: '发版前确认版本号与安装脚本一致。',
+              primary_source: 'notes.manual',
+              is_manual_only: true,
+              privacy: 'local_only',
+              evidence_count: 0,
+              updated_at: nowMs - 3600000,
+            },
+            {
+              id: 'mem_kn_1',
+              target_type: 'memory',
+              kind: 'fact',
+              title: '本地知识页引用规则',
+              body: '知识页保持本地自管目录结构。',
+              primary_source: 'knowledge_vault',
+              privacy: 'shareable',
+              evidence_count: 0,
+              updated_at: nowMs - 5400000,
+            },
+          ],
+          recent_memories: [],
+          recent_recalls: [],
+        });
+      }
+      if (u.startsWith('/api/v1/feed/memory-diffs')) return ok({ batches: [], unread_count: 0, acknowledged_ids: [], acknowledged_through_ms: 0 });
+      if (u.startsWith('/api/v1/connect/overview')) {
+        return ok({ sources: { active_count: 1, items: [{ id: 'ai_chat', label: 'AI 对话', active: true }] }, local: { connected_count: 1, connected_names: ['Codex'], paused: false }, remote: { running: false, active_grants_count: 0 } });
+      }
+      if (u.startsWith('/api/memory/provenance/mem_chat_1')) {
+        return ok({
+          target_kind: 'memory',
+          target_id: 'mem_chat_1',
+          evidence_total: 2,
+          evidence_groups: [
+            {
+              episode_id: 'ep_chat_1',
+              title: '首页溯源交互评审',
+              primary_source: 'ai_chat',
+              primary_source_label: 'AI 对话',
+              t_start: nowMs - 7200000,
+              t_end: nowMs - 7000000,
+              events: [
+                {
+                  raw_id: 'ev_turn_1',
+                  source: 'ai_chat',
+                  source_label: 'AI 对话',
+                  session_id: 'sess_today_01',
+                  actor: 'self',
+                  t_start: nowMs - 7200000,
+                  privacy_tier: 'shareable',
+                  body_preview: '点来源对话的时候我只想原地看原话，不要突然把我跳去记忆全景。',
+                },
+                {
+                  raw_id: 'ev_turn_2',
+                  source: 'ai_chat',
+                  source_label: 'AI 对话',
+                  session_id: 'sess_today_01',
+                  actor: 'assistant',
+                  t_start: nowMs - 7100000,
+                  privacy_tier: 'local_only',
+                  body_preview: '明白，改为卡片内原地展开来源原话，再提供显式的打开原始对话与记忆全景入口。',
+                },
+              ],
+            },
+          ],
+          shared_artifacts: [],
+        });
+      }
+      if (u.startsWith('/api/memory/provenance/mem_manual_1') || u.startsWith('/api/memory/provenance/mem_kn_1')) {
+        return ok({ target_kind: 'memory', evidence_total: 0, evidence_groups: [], shared_artifacts: [] });
+      }
+      if (u.startsWith('/api/channels/status')) {
+        return ok({ channels: [{ source: 'ai_chat', product_name: 'AI 对话', counts: { total: 2, shareable: 2, local_only: 0 } }], im_sessions: [], doctors: {} });
+      }
+      if (u.startsWith('/api/channels/ai_chat/sessions')) {
+        return ok({
+          total_sessions: 1,
+          total_turns: 2,
+          by_provider: { codex: 2 },
+          resolved_session_id: 'sess_today_01',
+          sessions: [{ session_id: 'sess_today_01', provider: 'codex', project: 'raw-memory', title: '首页溯源交互评审', preview: '点来源对话的时候', turn_count: 2, user_turns: 1, shareable_count: 2, local_only_count: 0, privacy_tier: 'shareable', last_t_start: nowMs - 7100000 }],
+        });
+      }
+      if (u.startsWith('/api/channels/ai_chat/session/sess_today_01/turns')) {
+        return ok({
+          session_id: 'sess_today_01',
+          total_turns: 2,
+          turns: [
+            { id: 'ev_turn_1', role: 'user', actor: 'self', provider: 'codex', turn_index: 0, t_start: nowMs - 7200000, privacy_tier: 'shareable', body_text: '点来源对话的时候我只想原地看原话，不要突然把我跳去记忆全景。' },
+            { id: 'ev_turn_2', role: 'assistant', actor: 'assistant', provider: 'codex', turn_index: 1, t_start: nowMs - 7100000, privacy_tier: 'local_only', body_text: '明白，改为卡片内原地展开来源原话，再提供显式的打开原始对话与记忆全景入口。' },
+          ],
+        });
+      }
+      if (u.startsWith('/api/v1/dream/config')) return ok({ config: { enabled: true }, scheduler: { schedule_label: '23:30' }, runners: {} });
+      if (u.startsWith('/api/v1/dream/lifecycle')) return ok({ summary: {}, procedural_candidates: [], active_procedural: [], expiring_soon: [], expired_or_decayed: [], conflicts: [] });
+      if (u.startsWith('/api/v1/dream/runs')) return ok({ runs: [] });
+      if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
+      if (u.startsWith('/api/agents/status')) return ok({ clients: [{ id: 'codex', name: 'Codex', connected: true }], connected_count: 1, installed_count: 1 });
+      if (u.startsWith('/api/vault/status')) return ok({ initialized: true, unlocked: false, pending_requests: [], pending_requests_count: 0 });
+      if (u.startsWith('/api/plugins')) return ok({ plugins: [] });
+      if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
+      return ok({});
+    };
+  },
+});
+
+(async () => {
+  const w = dom.window;
+  const doc = w.document;
+  const tick = (ms = 80) => new Promise((r) => setTimeout(r, ms));
+  await tick(260);
+
+  const tab = doc.getElementById('tab-today');
+  tab.querySelector('[data-home-action="set-filter"][data-filter="all"]')?.click();
+  await tick(40);
+
+  // Verify closed toggle labels per source type
+  const chatToggle = tab.querySelector('.hb-fcard[data-row-key="mem:mem_chat_1"] [data-home-action="toggle-card-provenance"]');
+  const manualToggle = tab.querySelector('.hb-fcard[data-row-key="mem:mem_manual_1"] [data-home-action="toggle-card-provenance"]');
+  const knToggle = tab.querySelector('.hb-fcard[data-row-key="mem:mem_kn_1"] [data-home-action="toggle-card-provenance"]');
+
+  const chatClosedLabel = chatToggle?.textContent?.trim() || '';
+  const manualClosedLabel = manualToggle?.textContent?.trim() || '';
+  const knClosedLabel = knToggle?.textContent?.trim() || '';
+
+  // Click 查看来源原话 -> MUST stay on #today, fetch provenance once, render humanized quotes + explicit drill-downs
+  const atlasCallsBeforeOpen = winFetchesCount('/api/memory/atlas');
+  chatToggle.click();
+  await tick(100);
+  const tabAfterOpen = w.eval('STATE.tab');
+  const atlasCallsAfterOpen = winFetchesCount('/api/memory/atlas');
+  const provCalls1 = winFetchesCount('/api/memory/provenance/mem_chat_1');
+  const chatOpenBtn = tab.querySelector('.hb-fcard[data-row-key="mem:mem_chat_1"] [data-home-action="toggle-card-provenance"]');
+  const chatOpenLabel = chatOpenBtn?.textContent?.trim() || '';
+  const drawer = tab.querySelector('.hb-fcard[data-row-key="mem:mem_chat_1"] .hb-prov-drawer');
+  const drawerText = drawer?.textContent || '';
+  const quoteCount = drawer ? drawer.querySelectorAll('.hb-prov-quote').length : 0;
+  const hasJumpDialogueBtn = Boolean(drawer?.querySelector('[data-action="jump-source"][data-source="ai_chat"][data-session-id="sess_today_01"][data-event-id="ev_turn_1"]'));
+  const hasOpenAtlasBtn = Boolean(drawer?.querySelector('[data-home-action="open-memory"][data-id="mem_chat_1"][data-expand-evidence="1"]'));
+  const leakedRawTokens = /\b(?:self|assistant|shareable|local_only)\b/.test(drawerText);
+
+  // Collapse and re-expand -> must reuse cache without refetching
+  chatOpenBtn.click();
+  await tick(20);
+  const drawerClosed = !tab.querySelector('.hb-fcard[data-row-key="mem:mem_chat_1"] .hb-prov-drawer');
+  tab.querySelector('.hb-fcard[data-row-key="mem:mem_chat_1"] [data-home-action="toggle-card-provenance"]').click();
+  await tick(40);
+  const provCalls2 = winFetchesCount('/api/memory/provenance/mem_chat_1');
+
+  // Manual-only empty evidence fallback stays on #today
+  tab.querySelector('.hb-fcard[data-row-key="mem:mem_manual_1"] [data-home-action="toggle-card-provenance"]').click();
+  await tick(80);
+  const manualFallbackText = tab.querySelector('.hb-fcard[data-row-key="mem:mem_manual_1"] .hb-prov-drawer')?.textContent?.trim() || '';
+
+  // Click 打开原始对话 → inside expanded drawer -> jumps cleanly to #channels ai_chat with .is-jump-focus
+  tab.querySelector('.hb-fcard[data-row-key="mem:mem_chat_1"] .hb-prov-drawer [data-action="jump-source"]').click();
+  await tick(160);
+  const tabAfterJump = w.eval('STATE.tab');
+  const chAfterJump = w.eval('STATE.selectedChannel');
+  const sessAfterJump = w.eval('STATE.aiSelectedSessionId');
+  const focusedTurn = Boolean(doc.querySelector('#tab-channels .ai-turn[data-turn-id="ev_turn_1"].is-jump-focus'));
+
+  function winFetchesCount(prefix) {
+    return w.__fetches.filter((u) => u.startsWith(prefix)).length;
+  }
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    chatClosedLabel,
+    manualClosedLabel,
+    knClosedLabel,
+    tabAfterOpen,
+    atlasCallsDelta: atlasCallsAfterOpen - atlasCallsBeforeOpen,
+    provCalls1,
+    provCalls2,
+    chatOpenLabel,
+    quoteCount,
+    drawerHasSpeakerMe: drawerText.includes('我'),
+    drawerHasSpeakerAi: drawerText.includes('AI'),
+    drawerHasChannelCn: drawerText.includes('AI 对话'),
+    drawerHasLocalOnlyCn: drawerText.includes('仅本机'),
+    drawerHasQuote: drawerText.includes('我只想原地看原话'),
+    hasJumpDialogueBtn,
+    hasOpenAtlasBtn,
+    leakedRawTokens,
+    drawerClosed,
+    manualFallbackText,
+    tabAfterJump,
+    chAfterJump,
+    sessAfterJump,
+    focusedTurn,
+  }));
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    out = _run_jsdom_script(tmp_path, "today_inline_prov", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert out["chatClosedLabel"] == "查看来源原话"
+    assert out["manualClosedLabel"] == "查看详情"
+    assert out["knClosedLabel"] == "来源知识页"
+    assert out["tabAfterOpen"] == "today"
+    assert out["atlasCallsDelta"] == 0
+    assert out["provCalls1"] == 1 and out["provCalls2"] == 1
+    assert out["chatOpenLabel"] == "收起原话"
+    assert out["quoteCount"] == 2
+    assert out["drawerHasSpeakerMe"] is True
+    assert out["drawerHasSpeakerAi"] is True
+    assert out["drawerHasChannelCn"] is True
+    assert out["drawerHasLocalOnlyCn"] is True
+    assert out["drawerHasQuote"] is True
+    assert out["hasJumpDialogueBtn"] is True
+    assert out["hasOpenAtlasBtn"] is True
+    assert out["leakedRawTokens"] is False
+    assert out["drawerClosed"] is True
+    assert "这条记忆来自手动记录或知识整理，暂无绑定的原始对话摘录。" in out["manualFallbackText"]
+    assert out["tabAfterJump"] == "channels"
+    assert out["chAfterJump"] == "ai_chat"
+    assert out["sessAfterJump"] == "sess_today_01"
+    assert out["focusedTurn"] is True
+
