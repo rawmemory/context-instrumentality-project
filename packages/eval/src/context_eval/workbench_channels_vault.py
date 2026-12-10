@@ -3632,23 +3632,24 @@ def build_channels_and_vault_router(
         counts = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
         touched_episodes: set[str] = set()
         event_ids: list[str] = []
-        for raw_item in body.events:
-            sanitized = _sanitize_v2_event(raw_item)
-            try:
-                res = store.ingest_event(sanitized, write_l0=True, sync_md=False)
-            except HubStoreError as exc:
-                if exc.status == 410:
-                    counts["deleted_skipped"] += 1
-                    continue
-                raise HTTPException(status_code=exc.status, detail=str(exc)) from None
-            st_key = str(res.get("status") or "existing")
-            counts[st_key] = counts.get(st_key, 0) + 1
-            counts["links_created"] += res.get("links_created", 0)
-            if res.get("episode_id"):
-                touched_episodes.add(res["episode_id"])
-            ev_obj = res.get("event")
-            if isinstance(ev_obj, dict) and ev_obj.get("id"):
-                event_ids.append(str(ev_obj["id"]))
+        with store.batch_write():
+            for raw_item in body.events:
+                sanitized = _sanitize_v2_event(raw_item)
+                try:
+                    res = store.ingest_event(sanitized, write_l0=True, sync_md=False)
+                except HubStoreError as exc:
+                    if exc.status == 410:
+                        counts["deleted_skipped"] += 1
+                        continue
+                    raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+                st_key = str(res.get("status") or "existing")
+                counts[st_key] = counts.get(st_key, 0) + 1
+                counts["links_created"] += res.get("links_created", 0)
+                if res.get("episode_id"):
+                    touched_episodes.add(res["episode_id"])
+                ev_obj = res.get("event")
+                if isinstance(ev_obj, dict) and ev_obj.get("id"):
+                    event_ids.append(str(ev_obj["id"]))
         if counts["created"] > 0 or counts["updated"] > 0:
             _invalidate_event_caches()
         payload: dict[str, Any] = {

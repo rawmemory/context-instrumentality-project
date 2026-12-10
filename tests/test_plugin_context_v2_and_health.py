@@ -1291,3 +1291,70 @@ def test_workbench_v2_events_batch_counts_updated_events(tmp_path: Path) -> None
     assert r3.json()["existing"] == 0
 
 
+def test_fast_fts_update_clears_legacy_untracked_rowids_and_skips_metadata_only_fts(tmp_path: Path) -> None:
+    """Updating a legacy event (without raw_fts_rowids) removes old FTS tokens via narrow MATCH; metadata-only valid_until backfill skips FTS rewrite."""
+    store = HubStore(tmp_path)
+    try:
+        ts = now_ms() - 120_000
+        ev1 = _make_event(
+            source="dev.github",
+            connector="github-v2",
+            source_id="pr-fast-fts-1",
+            title="Legacy QuantumTokenAlpha PR",
+            text="Original body containing QuantumTokenAlpha implementation details.",
+            t_start=ts,
+        )
+        r1 = store.ingest_event(ev1)
+        assert r1["status"] == "created"
+        raw_id = r1["event"]["id"]
+
+        # Simulate a pre-upgrade legacy row where raw_fts_rowids was not yet populated
+        with store._tx(True) as conn:
+            conn.execute("DELETE FROM raw_fts_rowids WHERE raw_id=?", (raw_id,))
+
+        # 1) Metadata-only backfill (adding valid_until while title/body identical)
+        ev_meta = _make_event(
+            source="dev.github",
+            connector="github-v2",
+            source_id="pr-fast-fts-1",
+            title="Legacy QuantumTokenAlpha PR",
+            text="Original body containing QuantumTokenAlpha implementation details.",
+            t_start=ts,
+            valid_until=now_ms() + 86_400_000,
+        )
+        r_meta = store.ingest_event(ev_meta)
+        assert r_meta["status"] == "updated"
+        assert r_meta["event"]["valid_until"] is not None
+
+        # 2) Content change must purge old QuantumTokenAlpha token and index NebulaTokenBeta
+        ev_edit = _make_event(
+            source="dev.github",
+            connector="github-v2",
+            source_id="pr-fast-fts-1",
+            title="Updated NebulaTokenBeta PR",
+            text="Rewritten body introducing NebulaTokenBeta architecture.",
+            t_start=ts,
+            valid_until=now_ms() + 86_400_000,
+        )
+        r_edit = store.ingest_event(ev_edit)
+        assert r_edit["status"] == "updated"
+
+        with store._tx(False) as conn:
+            old_hits = conn.execute(
+                'SELECT raw_id FROM raw_fts WHERE raw_fts MATCH \'"quantumtokenalpha"\''
+            ).fetchall()
+            new_hits = conn.execute(
+                'SELECT raw_id FROM raw_fts WHERE raw_fts MATCH \'"nebulatokenbeta"\''
+            ).fetchall()
+            tracked = conn.execute(
+                "SELECT fts_rowid FROM raw_fts_rowids WHERE raw_id=? AND tbl='raw_fts'",
+                (raw_id,),
+            ).fetchall()
+        assert old_hits == []
+        assert [r[0] for r in new_hits] == [raw_id]
+        assert len(tracked) >= 1
+    finally:
+        store.close()
+
+
+

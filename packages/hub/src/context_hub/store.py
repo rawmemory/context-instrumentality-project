@@ -124,6 +124,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS raw_chunks_fts USING fts5(
     tokenize='unicode61 remove_diacritics 2'
 );
 
+CREATE TABLE IF NOT EXISTS raw_fts_rowids (
+    raw_id TEXT NOT NULL,
+    tbl TEXT NOT NULL,
+    fts_rowid INTEGER NOT NULL,
+    PRIMARY KEY(raw_id, tbl, fts_rowid)
+);
+
 CREATE TABLE IF NOT EXISTS event_anchors (
     event_id TEXT NOT NULL REFERENCES raw_events(id) ON DELETE CASCADE,
     anchor TEXT NOT NULL,
@@ -668,6 +675,14 @@ class HubStore:
             "CREATE INDEX IF NOT EXISTS idx_raw_valid_until "
             "ON raw_events(valid_until) WHERE deleted = 0 AND valid_until IS NOT NULL"
         )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS raw_fts_rowids (
+                raw_id TEXT NOT NULL,
+                tbl TEXT NOT NULL,
+                fts_rowid INTEGER NOT NULL,
+                PRIMARY KEY(raw_id, tbl, fts_rowid)
+            )"""
+        )
         m_cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}
         if "scope" not in m_cols:
             conn.execute("ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'")
@@ -985,6 +1000,16 @@ class HubStore:
                 raw_id = str(existing["id"])
                 episode_id = str(existing["episode_id"] or "")
                 eff_project = project or existing["project"]
+                old_title = str(existing["title"] or "")
+                old_full_body = self._resolve_full_body(existing)
+                old_project = str(existing["project"] or "")
+                old_tier = str(existing["privacy_tier"] or "")
+                text_or_scope_changed = (
+                    old_title != title
+                    or old_full_body != full_body
+                    or old_project != str(eff_project or "")
+                    or old_tier != tier
+                )
                 body_char_len = len(full_body)
                 body_blob_sha256: str | None = None
                 stored_body = full_body
@@ -1047,46 +1072,46 @@ class HubStore:
                         raw_id,
                     ),
                 )
-                conn.execute("DELETE FROM raw_fts WHERE raw_id=?", (raw_id,))
-                header_meta = f"{title}\n{eff_project or ''}\n{' '.join(anchors)}"
-                body_chunks = chunk_text(full_body) if full_body else [""]
-                fts_rows = [
-                    (
+                if text_or_scope_changed:
+                    self._delete_raw_fts_rows(
+                        conn,
                         raw_id,
-                        index_tokens(f"{header_meta}\n{chunk}" if idx == 0 else chunk),
+                        old_title=old_title,
+                        old_body=old_full_body,
+                        old_project=old_project,
+                        include_raw_fts=True,
+                        include_chunks_fts=True,
                     )
-                    for idx, chunk in enumerate(body_chunks)
-                ]
-                conn.executemany(
-                    "INSERT INTO raw_fts(raw_id, tokens) VALUES (?, ?)",
-                    fts_rows,
-                )
-                conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id=?", (raw_id,))
-                chunk_fts_rows = self._build_raw_chunk_fts_rows(
-                    raw_id,
-                    full_body,
-                    title=title,
-                    project=eff_project,
-                    privacy_tier=tier,
-                    has_blob=(body_blob_sha256 is not None),
-                )
-                if chunk_fts_rows:
-                    conn.executemany(
-                        "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
-                        chunk_fts_rows,
+                    header_meta = f"{title}\n{eff_project or ''}\n{' '.join(anchors)}"
+                    body_chunks = chunk_text(full_body) if full_body else [""]
+                    fts_rows = [
+                        (
+                            raw_id,
+                            index_tokens(f"{header_meta}\n{chunk}" if idx == 0 else chunk),
+                        )
+                        for idx, chunk in enumerate(body_chunks)
+                    ]
+                    chunk_fts_rows = self._build_raw_chunk_fts_rows(
+                        raw_id,
+                        full_body,
+                        title=title,
+                        project=eff_project,
+                        privacy_tier=tier,
+                        has_blob=(body_blob_sha256 is not None),
                     )
-                conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
-                conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
-                self._sync_entity_edges_for_raw(
-                    conn,
-                    raw_id,
-                    episode_id=episode_id,
-                    actor=event.get("actor"),
-                    text=full_body or stored_body,
-                    privacy_tier=tier,
-                )
-                self._invalidate_entity_df_cache()
-                self._invalidate_semantic_cache()
+                    self._insert_raw_fts_rows(conn, raw_id, fts_rows, chunk_fts_rows)
+                    conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
+                    conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
+                    self._sync_entity_edges_for_raw(
+                        conn,
+                        raw_id,
+                        episode_id=episode_id,
+                        actor=event.get("actor"),
+                        text=full_body or stored_body,
+                        privacy_tier=tier,
+                    )
+                    self._invalidate_entity_df_cache()
+                    self._invalidate_semantic_cache()
                 conn.execute("DELETE FROM event_anchors WHERE event_id=?", (raw_id,))
                 conn.executemany(
                     "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
@@ -1098,9 +1123,12 @@ class HubStore:
                         not cmode and str(event.get("source") or "") in _LIVE_STATE_ONLY_SOURCES
                     )
                     self._recompute_episode_envelope(
-                        conn, episode_id, now, reopen_curated=not is_pure_live
+                        conn,
+                        episode_id,
+                        now,
+                        reopen_curated=(text_or_scope_changed and not is_pure_live),
                     )
-                if str(existing["privacy_tier"] or "") != tier:
+                if old_tier != tier:
                     self._propagate_evidence_privacy(conn, raw_id, now)
 
                 row = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
@@ -1195,10 +1223,6 @@ class HubStore:
                 )
                 for idx, chunk in enumerate(body_chunks)
             ]
-            conn.executemany(
-                "INSERT INTO raw_fts(raw_id, tokens) VALUES (?, ?)",
-                fts_rows,
-            )
             chunk_fts_rows = self._build_raw_chunk_fts_rows(
                 event["id"],
                 full_body,
@@ -1207,11 +1231,7 @@ class HubStore:
                 privacy_tier=tier,
                 has_blob=(body_blob_sha256 is not None),
             )
-            if chunk_fts_rows:
-                conn.executemany(
-                    "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
-                    chunk_fts_rows,
-                )
+            self._insert_raw_fts_rows(conn, event["id"], fts_rows, chunk_fts_rows)
             self._sync_entity_edges_for_raw(
                 conn,
                 event["id"],
@@ -2307,6 +2327,100 @@ class HubStore:
         return self._has_raw_chunks_fts_cache
 
     @staticmethod
+    def _fts_probe_queries(title: str, body: str, project: str = "") -> list[str]:
+        """Build safe narrow FTS5 MATCH queries per old chunk to locate legacy FTS rowids without scanning."""
+        chunks = chunk_text(body) if body else [""]
+        header = f"{title}\n{project}"
+        queries: list[str] = []
+        seen_q: set[str] = set()
+        for idx, piece in enumerate(chunks):
+            src = f"{header}\n{piece}" if idx == 0 else piece
+            toks = [t for t in index_tokens(src).split() if t.replace("_", "").isalnum()]
+            if not toks:
+                continue
+            long_toks = sorted({t for t in toks if len(t) >= 2}, key=len, reverse=True)
+            chosen = long_toks[:3] if long_toks else sorted(set(toks), key=len, reverse=True)[:3]
+            if not chosen:
+                continue
+            q = " AND ".join(f'"{t}"' for t in chosen)
+            if q not in seen_q:
+                seen_q.add(q)
+                queries.append(q)
+        return queries
+
+    def _insert_raw_fts_rows(
+        self,
+        conn: sqlite3.Connection,
+        raw_id: str,
+        fts_rows: list[tuple[str, str]],
+        chunk_fts_rows: list[tuple[str, str, str, str]],
+    ) -> None:
+        """Insert into raw_fts/raw_chunks_fts and track exact FTS rowids for O(1) future updates."""
+        tracked: list[tuple[str, str, int]] = []
+        for row in fts_rows:
+            cur = conn.execute("INSERT INTO raw_fts(raw_id, tokens) VALUES (?, ?)", row)
+            if cur.lastrowid is not None:
+                tracked.append((raw_id, "raw_fts", int(cur.lastrowid)))
+        if chunk_fts_rows and self._has_raw_chunks_fts(conn):
+            for crow in chunk_fts_rows:
+                cur = conn.execute(
+                    "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
+                    crow,
+                )
+                if cur.lastrowid is not None:
+                    tracked.append((raw_id, "raw_chunks_fts", int(cur.lastrowid)))
+        if tracked:
+            conn.executemany(
+                "INSERT OR IGNORE INTO raw_fts_rowids(raw_id, tbl, fts_rowid) VALUES (?, ?, ?)",
+                tracked,
+            )
+
+    def _delete_raw_fts_rows(
+        self,
+        conn: sqlite3.Connection,
+        raw_id: str,
+        *,
+        old_title: str = "",
+        old_body: str = "",
+        old_project: str = "",
+        include_raw_fts: bool = True,
+        include_chunks_fts: bool = True,
+    ) -> None:
+        """Delete raw_fts/raw_chunks_fts rows by tracked rowid (O(1)) or narrow FTS5 MATCH fallback."""
+        probe_queries: list[str] | None = None
+        tables: list[str] = []
+        if include_raw_fts:
+            tables.append("raw_fts")
+        if include_chunks_fts and self._has_raw_chunks_fts(conn):
+            tables.append("raw_chunks_fts")
+
+        for tbl in tables:
+            tracked_ids = [
+                int(r[0])
+                for r in conn.execute(
+                    "SELECT fts_rowid FROM raw_fts_rowids WHERE raw_id=? AND tbl=?",
+                    (raw_id, tbl),
+                ).fetchall()
+            ]
+            if tracked_ids:
+                conn.executemany(f"DELETE FROM {tbl} WHERE rowid=?", [(rid,) for rid in tracked_ids])
+                conn.execute("DELETE FROM raw_fts_rowids WHERE raw_id=? AND tbl=?", (raw_id, tbl))
+                continue
+            # Legacy row without tracked rowids: narrow inverted-index MATCH avoids 250k-row FTS5 full scan
+            if probe_queries is None:
+                probe_queries = self._fts_probe_queries(old_title, old_body, old_project)
+            matched_rowids: set[int] = set()
+            for q in probe_queries:
+                with suppress(sqlite3.OperationalError):
+                    for r in conn.execute(
+                        f"SELECT rowid FROM {tbl} WHERE {tbl} MATCH ? AND raw_id=?",
+                        (q, raw_id),
+                    ).fetchall():
+                        matched_rowids.add(int(r[0]))
+            if matched_rowids:
+                conn.executemany(f"DELETE FROM {tbl} WHERE rowid=?", [(rid,) for rid in matched_rowids])
+
+    @staticmethod
     def _build_raw_chunk_fts_rows(
         raw_id: str,
         full_body: str,
@@ -2704,7 +2818,15 @@ class HubStore:
                 ),
             )
             if new_tier == "local_only":
-                conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id=?", (raw_id,))
+                self._delete_raw_fts_rows(
+                    conn,
+                    raw_id,
+                    old_title=str(row["title"] or ""),
+                    old_body=self._resolve_full_body(row),
+                    old_project=str(row["project"] or ""),
+                    include_raw_fts=False,
+                    include_chunks_fts=True,
+                )
                 conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
                 conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
                 self._invalidate_entity_df_cache()
@@ -2712,10 +2834,20 @@ class HubStore:
             else:
                 full_body = self._resolve_full_body(row)
                 if row["body_blob_sha256"] or (row["body_char_len"] or 0) > INLINE_BODY_LIMIT:
-                    existing_chunks = conn.execute(
-                        "SELECT COUNT(*) FROM raw_chunks_fts WHERE raw_id=?", (raw_id,)
-                    ).fetchone()[0]
-                    if existing_chunks == 0:
+                    has_tracked_chunks = conn.execute(
+                        "SELECT 1 FROM raw_fts_rowids WHERE raw_id=? AND tbl='raw_chunks_fts' LIMIT 1",
+                        (raw_id,),
+                    ).fetchone()
+                    if has_tracked_chunks is None:
+                        self._delete_raw_fts_rows(
+                            conn,
+                            raw_id,
+                            old_title=str(row["title"] or ""),
+                            old_body=full_body,
+                            old_project=str(row["project"] or ""),
+                            include_raw_fts=False,
+                            include_chunks_fts=True,
+                        )
                         chunk_rows = self._build_raw_chunk_fts_rows(
                             raw_id,
                             full_body,
@@ -2725,10 +2857,7 @@ class HubStore:
                             has_blob=bool(row["body_blob_sha256"]),
                         )
                         if chunk_rows:
-                            conn.executemany(
-                                "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
-                                chunk_rows,
-                            )
+                            self._insert_raw_fts_rows(conn, raw_id, [], chunk_rows)
                 self._sync_entity_edges_for_raw(
                     conn,
                     raw_id,
@@ -2858,20 +2987,24 @@ class HubStore:
                 ]
                 header_meta = f"{new_title}\n{row['project'] or ''}\n{' '.join(anchors)}"
                 body_chunks = chunk_text(new_full_body) if new_full_body else [""]
-                conn.execute("DELETE FROM raw_fts WHERE raw_id=?", (raw_id,))
-                conn.executemany(
-                    "INSERT INTO raw_fts(raw_id, tokens) VALUES (?, ?)",
-                    [
-                        (
-                            raw_id,
-                            index_tokens(f"{header_meta}\n{chunk}" if idx == 0 else chunk),
-                        )
-                        for idx, chunk in enumerate(body_chunks)
-                    ],
+                self._delete_raw_fts_rows(
+                    conn,
+                    raw_id,
+                    old_title=str(row["title"] or ""),
+                    old_body=self._resolve_full_body(row),
+                    old_project=str(row["project"] or ""),
+                    include_raw_fts=True,
+                    include_chunks_fts=self._has_raw_chunks_fts(conn),
                 )
-                if self._has_raw_chunks_fts(conn):
-                    conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id=?", (raw_id,))
-                    chunk_rows = self._build_raw_chunk_fts_rows(
+                fts_rows = [
+                    (
+                        raw_id,
+                        index_tokens(f"{header_meta}\n{chunk}" if idx == 0 else chunk),
+                    )
+                    for idx, chunk in enumerate(body_chunks)
+                ]
+                chunk_rows = (
+                    self._build_raw_chunk_fts_rows(
                         raw_id,
                         new_full_body,
                         title=new_title,
@@ -2879,11 +3012,10 @@ class HubStore:
                         privacy_tier=str(row["privacy_tier"] or "local_only"),
                         has_blob=(new_blob_sha is not None),
                     )
-                    if chunk_rows:
-                        conn.executemany(
-                            "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
-                            chunk_rows,
-                        )
+                    if self._has_raw_chunks_fts(conn)
+                    else []
+                )
+                self._insert_raw_fts_rows(conn, raw_id, fts_rows, chunk_rows)
                 conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
                 self._sync_entity_edges_for_raw(
                     conn,
@@ -10501,6 +10633,7 @@ class HubStore:
                 """
                 DELETE FROM raw_fts;
                 DELETE FROM raw_chunks_fts;
+                DELETE FROM raw_fts_rowids;
                 DELETE FROM entity_edges WHERE item_kind='raw';
                 DELETE FROM semantic_vectors WHERE item_kind='raw';
                 DELETE FROM event_anchors;
