@@ -1,0 +1,27 @@
+{
+  "suite": "locomo-self-curated",
+  "metadata_present": true,
+  "labeled_item_ids": 0,
+  "labeled_session_ids": 0,
+  "count": 492,
+  "positive_count": 392,
+  "abstention_or_adversarial_count": 100,
+  "categories": {
+    "adversarial": 100,
+    "multi_hop": 100,
+    "open_domain": 92,
+    "single_hop": 100,
+    "temporal": 100
+  },
+  "positive_hits_at_5": 304,
+  "positive_hits_at_10": 325,
+  "estimated_context_tokens": 927703,
+  "estimated_full_history_tokens": 11840477,
+  "context_reduction_pct": 92.16,
+  "reader_inputs_sha256": "d7b0988478b76a7d01e563c176fb13fc2a1ac2590d29a908f0014ee0f3779aca",
+  "gold_key_sha256": "aa1384e50ef1fd51d63c9f2f4736f7b7bf585fdc344bdaeb720e139c7e6dae42",
+  "reader_outputs_present": false,
+  "judge_outputs_present": false,
+  "verified_against_source": 492,
+  "source_sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4"
+}

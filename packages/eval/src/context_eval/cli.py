@@ -16,6 +16,7 @@ from .academic_e2e import (
     run_api_reader_and_judge,
     score_academic_e2e,
 )
+from .academic_pack import SUITES, audit_pack, blind_copy
 from .e2e_judge import evaluate_e2e_convomem
 from .fidelity import inspect_compression_fidelity, render_fidelity_markdown
 from .frozen_bench import (
@@ -213,6 +214,8 @@ def main(argv: list[str] | None = None) -> int:
     bench_run.add_argument("--dataset", type=Path, default=None, help="Optional explicit dataset JSON path")
     bench_run.add_argument("--cache-dir", type=Path, default=DEFAULT_BENCH_CACHE)
     bench_run.add_argument("--engine-label", type=str, default="raw-memory")
+    bench_run.add_argument("--longmemeval-checkpoints", type=Path, help="Save and resume public LongMemEval retrieval by question")
+    bench_run.add_argument("--e2e-pack-dir", type=Path, help="Export blind input and separate answer key during retrieval")
     bench_run.add_argument("--semantic", action="store_true", help="Enable Hybrid BM25 + Local fastembed Semantic Vector RRF")
     bench_run.add_argument("--embed-model", type=str, default=None, help="Optional fastembed ONNX model name")
     bench_run.add_argument("--rerank", action="store_true", help="Enable v0.6 Multi-Chunk MaxSim + Temporal Window + Local Cross-Encoder Reranker")
@@ -260,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
 
     acad_e2e_cmd = sub.add_parser(
         "bench-e2e-academic",
-        help="Official-protocol Academic E2E LLM-as-a-Judge harness for LongMemEval-S and LoCoMo",
+        help="Academic blind QA and independent judging for LongMemEval and LoCoMo",
     )
     acad_sub = acad_e2e_cmd.add_subparsers(dest="acad_action", required=True)
 
@@ -290,9 +293,17 @@ def main(argv: list[str] | None = None) -> int:
     acad_prep.add_argument("--stratified-per-cat", type=int, default=None)
     acad_prep.add_argument("--no-rerank", action="store_true")
 
+    audit_cmd = acad_sub.add_parser("preflight", help="Check public question packs locally without model calls")
+    audit_cmd.add_argument("--pack-dir", type=Path, required=True)
+    audit_cmd.add_argument("--suite", choices=SUITES, required=True)
+    audit_cmd.add_argument("--expected-count", type=int)
+    audit_cmd.add_argument("--dataset", type=Path)
+    audit_cmd.add_argument("--blind-copy", type=Path, help="New output directory for opaque LongMemEval identifiers")
+    audit_cmd.add_argument("--json-out", type=Path)
+
     acad_run = acad_sub.add_parser(
         "run",
-        help="Execute blind Reader + independent Official Judge via OpenAI-compatible or Gemini API",
+        help="Execute blind Reader + independent Judge via OpenAI-compatible or Gemini API",
     )
     acad_run.add_argument("--pack-dir", type=Path, required=True)
     acad_run.add_argument(
@@ -309,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
     )
     acad_run.add_argument("--engine-label", type=str, default="raw-memory-v0.8.0")
+    acad_run.add_argument("--expected-count", type=int)
     acad_run.add_argument("--reader-model", type=str, default=None)
     acad_run.add_argument("--judge-model", type=str, default=None)
     acad_run.add_argument("--base-url", type=str, default=None)
@@ -485,6 +497,7 @@ def main(argv: list[str] | None = None) -> int:
                     engine_label=args.engine_label,
                     limit_convs=args.limit,
                     use_semantic=args.semantic,
+                    e2e_pack_dir=args.e2e_pack_dir,
                     embed_model=args.embed_model,
                     use_reranker=args.rerank,
                     rerank_model=args.rerank_model,
@@ -503,6 +516,8 @@ def main(argv: list[str] | None = None) -> int:
                     engine_label=args.engine_label,
                     limit_questions=args.limit,
                     use_semantic=args.semantic,
+                    checkpoint_dir=args.longmemeval_checkpoints,
+                    e2e_pack_dir=args.e2e_pack_dir,
                     embed_model=args.embed_model,
                     use_reranker=args.rerank,
                     rerank_model=args.rerank_model,
@@ -590,6 +605,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "bench-e2e-academic":
+        if args.acad_action == "preflight":
+            pack = args.pack_dir
+            if args.blind_copy is not None:
+                blind_copy(pack, args.blind_copy, suite=args.suite)
+                pack = args.blind_copy
+            result = audit_pack(
+                pack, suite=args.suite, expected_count=args.expected_count, dataset=args.dataset
+            )
+            rendered = json.dumps(result, indent=2) + "\n"
+            if args.json_out is not None:
+                from context_hub.atomic_io import atomic_write_text
+
+                atomic_write_text(args.json_out.expanduser(), rendered, mode=0o600)
+            sys.stdout.write(rendered)
+            return int(bool(result["labeled_item_ids"] or result["labeled_session_ids"]))
         if args.acad_action == "prepare":
             manifest = load_manifest()
             info = manifest["suites"][args.suite]
@@ -615,9 +645,16 @@ def main(argv: list[str] | None = None) -> int:
                     use_semantic=True,
                     use_reranker=not args.no_rerank,
                 )
+            from context_hub.atomic_io import atomic_write_json
+
+            atomic_write_json(args.out_dir / "pack_meta.json", {
+                k:v for k,v in meta.items() if k not in ("reader_inputs","gold_key")
+            })
             sys.stdout.write(json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
             return 0
         if args.acad_action == "run":
+            if args.expected_count is not None:
+                audit_pack(args.pack_dir, suite=args.suite, expected_count=args.expected_count)
             r_out, j_out, r_mod, j_mod = run_api_reader_and_judge(
                 args.pack_dir,
                 suite=args.suite,

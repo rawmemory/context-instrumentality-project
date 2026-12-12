@@ -1,0 +1,28 @@
+{
+  "suite": "longmemeval-m",
+  "metadata_present": true,
+  "labeled_item_ids": 0,
+  "labeled_session_ids": 0,
+  "count": 500,
+  "positive_count": 470,
+  "abstention_or_adversarial_count": 30,
+  "categories": {
+    "knowledge-update": 78,
+    "multi-session": 133,
+    "single-session-assistant": 56,
+    "single-session-preference": 30,
+    "single-session-user": 70,
+    "temporal-reasoning": 133
+  },
+  "positive_hits_at_5": 438,
+  "positive_hits_at_10": 449,
+  "estimated_context_tokens": 5195545,
+  "estimated_full_history_tokens": 637499191,
+  "context_reduction_pct": 99.19,
+  "reader_inputs_sha256": "b47f615d980e8513d08e989b431027d18bb1f55e3ba3a4016f5ed6cdada7de8c",
+  "gold_key_sha256": "bc20dea03a0cf5c2a7852507568500971ecb80991afaa67c3a8f97b76af4059b",
+  "reader_outputs_present": false,
+  "judge_outputs_present": false,
+  "verified_against_source": 500,
+  "source_sha256": "9d79e5524794a2e6900a3aa9cb7d9152c5a3e8319c9a87c25494ba1eacee495f"
+}

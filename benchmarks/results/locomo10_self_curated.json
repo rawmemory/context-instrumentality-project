@@ -1,0 +1,700 @@
+{
+  "suite": "locomo",
+  "mode": "self_curated+semantic+rerank",
+  "engine_label": "raw-memory-v0.10-self-curated",
+  "dataset_path": "locomo10.json",
+  "evaluated_at_ms": 1796483858101,
+  "total_questions": 1986,
+  "scored_questions": 1982,
+  "abstention_questions": 0,
+  "overall": {
+    "mrr": 0.6871,
+    "r@1": 0.5762,
+    "all_r@1": 0.4717,
+    "ndcg@1": 0.5762,
+    "r@5": 0.835,
+    "all_r@5": 0.726,
+    "ndcg@5": 0.6811,
+    "r@10": 0.8976,
+    "all_r@10": 0.7972,
+    "ndcg@10": 0.7054,
+    "ans_cov@5": 0.6145,
+    "ans_cov@10": 0.6857
+  },
+  "by_category": {
+    "adversarial": {
+      "count": 446,
+      "mrr": 0.6746,
+      "r@1": 0.5426,
+      "all_r@1": 0.5291,
+      "ndcg@1": 0.5426,
+      "r@5": 0.8565,
+      "all_r@5": 0.8498,
+      "ndcg@5": 0.7102,
+      "r@10": 0.9283,
+      "all_r@10": 0.9215,
+      "ndcg@10": 0.7339,
+      "ans_cov@5": 0.8565,
+      "ans_cov@10": 0.9283
+    },
+    "multi_hop": {
+      "count": 282,
+      "mrr": 0.6109,
+      "r@1": 0.4894,
+      "all_r@1": 0.0106,
+      "ndcg@1": 0.4894,
+      "r@5": 0.766,
+      "all_r@5": 0.2057,
+      "ndcg@5": 0.4546,
+      "r@10": 0.8475,
+      "all_r@10": 0.305,
+      "ndcg@10": 0.4956,
+      "ans_cov@5": 0.2482,
+      "ans_cov@10": 0.3617
+    },
+    "open_domain": {
+      "count": 92,
+      "mrr": 0.3829,
+      "r@1": 0.25,
+      "all_r@1": 0.1304,
+      "ndcg@1": 0.25,
+      "r@5": 0.5652,
+      "all_r@5": 0.3587,
+      "ndcg@5": 0.3574,
+      "r@10": 0.6522,
+      "all_r@10": 0.4891,
+      "ndcg@10": 0.3982,
+      "ans_cov@5": 0.1087,
+      "ans_cov@10": 0.1196
+    },
+    "single_hop": {
+      "count": 841,
+      "mrr": 0.7418,
+      "r@1": 0.635,
+      "all_r@1": 0.5969,
+      "ndcg@1": 0.635,
+      "r@5": 0.8847,
+      "all_r@5": 0.8644,
+      "ndcg@5": 0.7653,
+      "r@10": 0.937,
+      "all_r@10": 0.9215,
+      "ndcg@10": 0.7835,
+      "ans_cov@5": 0.679,
+      "ans_cov@10": 0.7432
+    },
+    "temporal": {
+      "count": 321,
+      "mrr": 0.7151,
+      "r@1": 0.6386,
+      "all_r@1": 0.567,
+      "ndcg@1": 0.6386,
+      "r@5": 0.8131,
+      "all_r@5": 0.7539,
+      "ndcg@5": 0.7122,
+      "r@10": 0.866,
+      "all_r@10": 0.8193,
+      "ndcg@10": 0.7333,
+      "ans_cov@5": 0.5763,
+      "ans_cov@10": 0.6449
+    }
+  },
+  "abstention_metrics": {},
+  "latency_p50_ms": 1313.621,
+  "latency_p95_ms": 2540.278,
+  "total_elapsed_s": 3003.31,
+  "sample_failures": [
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q1",
+      "category": "temporal",
+      "question": "When did Melanie paint a sunrise?",
+      "expected_answer": "2022",
+      "gold_ids": [
+        "D1:12"
+      ],
+      "retrieved_top_ids": [
+        "D1:14",
+        "D8:6",
+        "D17:14",
+        "D17:12",
+        "D1:15"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [1:56 pm on 8 May, 2023 (Mon)] Melanie: Yeah, I painted that lake sunrise last year [≈ 2022]! || [1:56 pm on 8 May, 2023] Melanie: Yeah, I painted that lake sunrise last year! It's special to me.",
+        "[L3 Memory] [1:51 pm on 15 July, 2023 (Sat)] Melanie shared a photo: a photo of a painting of a sunset with a palm tree || [1:51 pm on 15 July, 2023] Melanie: We love painting together lately, especially nature-inspired ones. Here's our latest work from last w",
+        "[L3 Memory] [10:31 am on 13 October, 2023 (Fri)] Melanie: I painted it because it was calming. || [10:31 am on 13 October, 2023] Melanie: Thanks, Caroline! I painted it because it was calming. I've done an abstract painting too, take a look! I love how art let"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q4",
+      "category": "multi_hop",
+      "question": "What is Caroline's identity?",
+      "expected_answer": "Transgender woman",
+      "gold_ids": [
+        "D1:5"
+      ],
+      "retrieved_top_ids": [
+        "D11:12",
+        "D13:13",
+        "D13:15",
+        "D3:3",
+        "D17:19"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [2:24 pm on 14 August, 2023 (Mon)] Caroline: Here's one- 'Embracing Identity' is all about finding comfort and love in being yourself. || [2:24 pm on 14 August, 2023] Caroline: Thanks, Melanie. Here's one- 'Embracing Identity' is all about finding ",
+        "[L3 Memory] [3:31 pm on 23 August, 2023 (Wed)] Caroline: Painting helps me explore my identity and be true to myself. || [3:31 pm on 23 August, 2023] Caroline: Thanks, Mel! I felt liberated and empowered doing it. Painting helps me explore my identity and be t",
+        "[L3 Memory] [3:31 pm on 23 August, 2023 (Wed)] Caroline: I want to live authentically and help others to do the same. || [3:31 pm on 23 August, 2023] Caroline: Thanks, Melanie. Art gives me a sense of freedom, but so does having supportive people around, promo"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q27",
+      "category": "open_domain",
+      "question": "Would Caroline pursue writing as a career option?",
+      "expected_answer": "LIkely no; though she likes reading, she wants to be a counselor",
+      "gold_ids": [
+        "D7:5",
+        "D7:9"
+      ],
+      "retrieved_top_ids": [
+        "D1:9",
+        "D7:7",
+        "D1:11",
+        "D4:11",
+        "D1:10"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [1:56 pm on 8 May, 2023 (Mon)] Caroline: Gonna continue my edu and check out career options, which is pretty exciting! || [1:56 pm on 8 May, 2023] Caroline: Gonna continue my edu and check out career options, which is pretty exciting!",
+        "[L3 Memory] [4:33 pm on 12 July, 2023 (Wed)] Caroline: So, I started looking into counseling and mental health career options, so I could help other people on their own journeys like I was helped. || [4:33 pm on 12 July, 2023] Caroline: I struggled with mental",
+        "[L3 Memory] [1:56 pm on 8 May, 2023 (Mon)] Caroline: I'm keen on counseling or working in mental health - I'd love to support those with similar issues. || [1:56 pm on 8 May, 2023] Caroline: I'm keen on counseling or working in mental health - I'd love to supp"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q34",
+      "category": "multi_hop",
+      "question": "What events has Caroline participated in to help children?",
+      "expected_answer": "Mentoring program, school speech",
+      "gold_ids": [
+        "D3:3",
+        "D9:2"
+      ],
+      "retrieved_top_ids": [
+        "D11:2",
+        "D6:4",
+        "D2:3",
+        "D13:1",
+        "D9:6"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [2:24 pm on 14 August, 2023 (Mon)] Caroline: The advocacy event was a cool experience - so much love and support, amazing! || [2:24 pm on 14 August, 2023] Caroline: Wow, sounds wonderful! Your love for your kids is so awesome. What concert was it? ",
+        "[L3 Memory] [8:18 pm on 6 July, 2023 (Thu)] Melanie shared a photo: a photography of two children playing in a water play area || [8:18 pm on 6 July, 2023] Melanie: That's awesome, Caroline! Congrats on following your dreams. Yesterday I took the kids to the m",
+        "[1:14 pm on 25 May, 2023] Melanie: Thanks, Caroline! The event was really thought-provoking. I'm starting to realize that self-care is really important. It's a journey for me, but when I look after myself, I'm able to better look after my family."
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q38",
+      "category": "multi_hop",
+      "question": "What activities has Melanie done with her family?",
+      "expected_answer": "Pottery, painting, camping, museum, swimming, hiking",
+      "gold_ids": [
+        "D1:18",
+        "D3:14",
+        "D6:4",
+        "D8:4",
+        "D8:6",
+        "D9:1"
+      ],
+      "retrieved_top_ids": [
+        "D3:22",
+        "D8:33",
+        "D4:10",
+        "D2:6",
+        "D10:22"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [7:55 pm on 9 June, 2023 (Fri)] Melanie: I cherish time with family. || [7:55 pm on 9 June, 2023] Melanie: Absolutely, Caroline! I cherish time with family. It's when I really feel alive and happy.",
+        "[L3 Memory] [1:51 pm on 15 July, 2023 (Sat)] Caroline: Family support's huge. || [1:51 pm on 15 July, 2023] Caroline: Awesome, Mel! Family support's huge. What else do you guys like doing together? (image: a photo of a family walking through a forest with a to",
+        "[L3 Memory] [10:37 am on 27 June, 2023 (Tue)] Melanie: Family time matters to me. || [10:37 am on 27 June, 2023] Melanie: Thanks, Caroline! Family time matters to me. What's up with you lately?"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q42",
+      "category": "open_domain",
+      "question": "Would Melanie be more interested in going to a national park or a theme park?",
+      "expected_answer": "National park; she likes the outdoors",
+      "gold_ids": [
+        "D10:12",
+        "D10:14"
+      ],
+      "retrieved_top_ids": [
+        "D15:2",
+        "D8:34",
+        "D15:3",
+        "D16:19",
+        "D12:18"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [3:19 pm on 28 August, 2023 (Mon)] Melanie: Since we last spoke, I took my kids to a park yesterday [≈ 2023-08-27 (Sun)]. || [3:19 pm on 28 August, 2023] Melanie: Hey Caroline! Since we last spoke, I took my kids to a park yesterday. They had fun e",
+        "[L3 Memory] [1:51 pm on 15 July, 2023 (Sat)] Melanie: We enjoy hiking in the mountains and exploring forests. || [1:51 pm on 15 July, 2023] Melanie: We enjoy hiking in the mountains and exploring forests. It's a cool way to connect with nature and each other.",
+        "[L3 Memory] [3:19 pm on 28 August, 2023 (Mon)] Caroline: Wow, your kids had so much fun at the park! || [3:19 pm on 28 August, 2023] Caroline: Wow, your kids had so much fun at the park! Being outdoors can be really enjoyable. A lot happened since our last cha"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q43",
+      "category": "multi_hop",
+      "question": "What kind of art does Caroline make?",
+      "expected_answer": "abstract art",
+      "gold_ids": [
+        "D11:12",
+        "D11:8",
+        "D9:14"
+      ],
+      "retrieved_top_ids": [
+        "D13:11",
+        "D16:5",
+        "D14:25",
+        "D17:21",
+        "D5:11"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [3:31 pm on 23 August, 2023 (Wed)] Caroline: I love creating art! || [3:31 pm on 23 August, 2023] Caroline: Painting's great for expressing myself. I love creating art! Here's a recent self-portrait I made last week. (image: a photo of a painting o",
+        "[L3 Memory] [12:09 am on 13 September, 2023 (Wed)] Caroline: It inspires me to keep making art, too. || [12:09 am on 13 September, 2023] Caroline: I'm inspired seeing my work make a difference for the LGBTQ+ community. Knowing I'm helping create a more loving ",
+        "[L3 Memory] [1:33 pm on 25 August, 2023 (Fri)] Caroline: Art can be a real mood-booster - I saw someone drawing on the ground the other day and it made me so happy. || [1:33 pm on 25 August, 2023] Caroline: Agreed, Mel! Art can be a real mood-booster - I saw s"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q55",
+      "category": "multi_hop",
+      "question": "What subject have Caroline and Melanie both painted?",
+      "expected_answer": "Sunsets",
+      "gold_ids": [
+        "D14:5",
+        "D8:6"
+      ],
+      "retrieved_top_ids": [
+        "D8:8",
+        "D14:30",
+        "D17:14",
+        "D9:15",
+        "D11:8"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [1:51 pm on 15 July, 2023 (Sat)] Melanie: We both helped with the painting - it was great bonding over it and chatting about nature. || [1:51 pm on 15 July, 2023] Melanie: Thanks, Caroline! We both helped with the painting - it was great bonding ov",
+        "[L3 Memory] [1:33 pm on 25 August, 2023 (Fri)] Melanie: Painting landscapes and still life is my favorite! || [1:33 pm on 25 August, 2023] Melanie: Painting landscapes and still life is my favorite! Nature's amazing, here's a painting I did recently. (image: a",
+        "[L3 Memory] [10:31 am on 13 October, 2023 (Fri)] Melanie: I've done an abstract painting too, take a look! || [10:31 am on 13 October, 2023] Melanie: Thanks, Caroline! I painted it because it was calming. I've done an abstract painting too, take a look! I love"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q61",
+      "category": "multi_hop",
+      "question": "What musical artists/bands has Melanie seen?",
+      "expected_answer": "Summer Sounds, Matt Patterson",
+      "gold_ids": [
+        "D11:3",
+        "D15:16"
+      ],
+      "retrieved_top_ids": [
+        "D15:28",
+        "D11:5",
+        "D15:12",
+        "D11:7",
+        "D14:35"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [3:19 pm on 28 August, 2023 (Mon)] Melanie: I'm a fan of both classical like Bach and Mozart, as well as modern music like Ed Sheeran's \"Perfect\". || [3:19 pm on 28 August, 2023] Melanie: I'm a fan of both classical like Bach and Mozart, as well as",
+        "[L3 Memory] [2:24 pm on 14 August, 2023 (Mon)] Melanie shared a photo: a photo of a band performing on stage with a sign that says all are welcome || [2:24 pm on 14 August, 2023] Melanie: Wow, that's awesome! How did it feel being part of that community? (imag",
+        "[L3 Memory] [3:19 pm on 28 August, 2023 (Mon)] Melanie shared a photo: a photo of a band playing on a stage in a park || [3:19 pm on 28 August, 2023] Melanie: That's so cool, Caroline! That's a great way to show off and be proud of everyone's skills. You know "
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q64",
+      "category": "open_domain",
+      "question": "Would Melanie likely enjoy the song \"The Four Seasons\" by Vivaldi?",
+      "expected_answer": "Yes; it's classical music",
+      "gold_ids": [
+        "D15:28"
+      ],
+      "retrieved_top_ids": [
+        "D15:24",
+        "D15:16",
+        "D8:34",
+        "D11:3",
+        "D10:12"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [3:19 pm on 28 August, 2023 (Mon)] Melanie: That's a gorgeous song, Caroline. || [3:19 pm on 28 August, 2023] Melanie: That's a gorgeous song, Caroline. It really fits with your journey and your determination to make a difference. Music can be so i",
+        "[L3 Memory] [3:19 pm on 28 August, 2023 (Mon)] Melanie: \"Summer Sounds\"- The playing an awesome pop song that got everyone dancing and singing. || [3:19 pm on 28 August, 2023] Melanie: \"Summer Sounds\"- The playing an awesome pop song that got everyone dancing ",
+        "[L3 Memory] [1:51 pm on 15 July, 2023 (Sat)] Melanie: We enjoy hiking in the mountains and exploring forests. || [1:51 pm on 15 July, 2023] Melanie: We enjoy hiking in the mountains and exploring forests. It's a cool way to connect with nature and each other."
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q66",
+      "category": "multi_hop",
+      "question": "What does Melanie do with her family on hikes?",
+      "expected_answer": "Roast marshmallows, tell stories",
+      "gold_ids": [
+        "D10:12",
+        "D16:4"
+      ],
+      "retrieved_top_ids": [
+        "D8:34",
+        "D4:8",
+        "D8:33",
+        "D8:35",
+        "D4:10"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [1:51 pm on 15 July, 2023 (Sat)] Melanie: We enjoy hiking in the mountains and exploring forests. || [1:51 pm on 15 July, 2023] Melanie: We enjoy hiking in the mountains and exploring forests. It's a cool way to connect with nature and each other.",
+        "[L3 Memory] [10:37 am on 27 June, 2023 (Tue)] Melanie: We explored nature, roasted marshmallows around the campfire and even went on a hike. || [10:37 am on 27 June, 2023] Melanie: It was an awesome time, Caroline! We explored nature, roasted marshmallows arou",
+        "[1:51 pm on 15 July, 2023] Caroline: Awesome, Mel! Family support's huge. What else do you guys like doing together? (image: a photo of a family walking through a forest with a toddler)"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q69",
+      "category": "open_domain",
+      "question": "What personality traits might Melanie say Caroline has?",
+      "expected_answer": "Thoughtful, authentic, driven",
+      "gold_ids": [
+        "D13:16",
+        "D16:18",
+        "D7:4"
+      ],
+      "retrieved_top_ids": [
+        "D2:17",
+        "D8:5",
+        "D19:10",
+        "D12:14",
+        "D18:11"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [1:14 pm on 25 May, 2023 (Thu)] Melanie: You have such a caring heart - they'll get all the love and stability they need! || [1:14 pm on 25 May, 2023] Melanie: No doubts, Caroline. You have such a caring heart - they'll get all the love and stabili",
+        "[L3 Memory] [1:51 pm on 15 July, 2023 (Sat)] Caroline: It's awesome to see how kids show their personalities through art. || [1:51 pm on 15 July, 2023] Caroline: Aww, that's so sweet! That cup is so cute. It's awesome to see how kids show their personalities t",
+        "[L3 Memory] [9:55 am on 22 October, 2023 (Sun)] Melanie: I'm so happy for you, Caroline. || [9:55 am on 22 October, 2023] Melanie: I'm so happy for you, Caroline. You found your true self and now you're helping others. You're so inspiring!"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q70",
+      "category": "multi_hop",
+      "question": "What transgender-specific events has Caroline attended?",
+      "expected_answer": "Poetry reading, conference",
+      "gold_ids": [
+        "D15:13",
+        "D17:19"
+      ],
+      "retrieved_top_ids": [
+        "D9:6",
+        "D3:1",
+        "D5:1",
+        "D7:1",
+        "D17:20"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [2:31 pm on 17 July, 2023 (Mon)] Caroline: We had a great time at the LGBT pride event last month [≈ 2023-06]. || [2:31 pm on 17 July, 2023] Caroline: I mentor a transgender teen just like me. We've been working on building up confidence and findin",
+        "[L3 Memory] [7:55 pm on 9 June, 2023 (Fri)] Caroline: I talked about my transgender journey and encouraged students to get involved in the LGBTQ community. || [7:55 pm on 9 June, 2023] Caroline: Hey Melanie! How's it going? I wanted to tell you about my school",
+        "[L3 Memory] [1:36 pm on 3 July, 2023 (Mon)] Caroline: Last week [≈ 2023-06-26 (Mon)] I went to an LGBTQ+ pride parade. || [1:36 pm on 3 July, 2023] Caroline: Since we last spoke, some big things have happened. Last week I went to an LGBTQ+ pride parade. Everyo"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q75",
+      "category": "multi_hop",
+      "question": "How many children does Melanie have?",
+      "expected_answer": "3",
+      "gold_ids": [
+        "D18:1",
+        "D18:7"
+      ],
+      "retrieved_top_ids": [
+        "D10:8",
+        "D6:4",
+        "D18:5",
+        "D8:32",
+        "D3:14"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [8:56 pm on 20 July, 2023 (Thu)] Melanie shared a photo: a photo of three children playing on the beach with a kite || [8:56 pm on 20 July, 2023] Melanie: Wow, fantastic, Caroline! Bet the atmosphere was incredible. Oh yeah, we went to the beach re",
+        "[L3 Memory] [8:18 pm on 6 July, 2023 (Thu)] Melanie shared a photo: a photography of two children playing in a water play area || [8:18 pm on 6 July, 2023] Melanie: That's awesome, Caroline! Congrats on following your dreams. Yesterday I took the kids to the m",
+        "[L3 Memory] [6:55 pm on 20 October, 2023 (Fri)] Melanie shared a photo: a photo of two children standing on a rocky cliff overlooking a canyon || [6:55 pm on 20 October, 2023] Melanie: Yeah, you're right, Caroline. Family's super important to me. Especially af"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q81",
+      "category": "open_domain",
+      "question": "Would Caroline want to move back to her home country soon?",
+      "expected_answer": "No; she's in the process of adopting children.",
+      "gold_ids": [
+        "D19:1",
+        "D19:3"
+      ],
+      "retrieved_top_ids": [
+        "D3:13",
+        "D4:3",
+        "D3:14",
+        "D2:10",
+        "D8:29"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [7:55 pm on 9 June, 2023 (Fri)] Caroline: They've been there through everything, I've known these friends for 4 years, since I moved from my home country. || [7:55 pm on 9 June, 2023] Caroline: Yeah, I'm really lucky to have them. They've been ther",
+        "[L3 Memory] [10:37 am on 27 June, 2023 (Tue)] Caroline: This necklace is super special to me - a gift from my grandma in my home country, Sweden. || [10:37 am on 27 June, 2023] Caroline: Thanks, Melanie! This necklace is super special to me - a gift from my gr",
+        "[7:55 pm on 9 June, 2023] Melanie: I'm lucky to have my husband and kids; they keep me motivated. (image: a photo of a man and a little girl standing in front of a waterfall)"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q89",
+      "category": "single_hop",
+      "question": "What does Melanie think about Caroline's decision to adopt?",
+      "expected_answer": "she thinks Caroline is doing something amazing and will be an awesome mom",
+      "gold_ids": [
+        "D2:15"
+      ],
+      "retrieved_top_ids": [
+        "D13:1",
+        "D17:3",
+        "D19:3",
+        "D8:9",
+        "D19:2"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [3:31 pm on 23 August, 2023 (Wed)] Caroline: It's a big decision, but I think I'm ready to give all my love to a child. || [3:31 pm on 23 August, 2023] Caroline: Hi Melanie! Hope you're doing good. Guess what I did this week? I took the first step ",
+        "[L3 Memory] [10:31 am on 13 October, 2023 (Fri)] Caroline: It's been a dream to adopt and provide a safe, loving home for kids who need it. || [10:31 am on 13 October, 2023] Caroline: Thanks, Melanie! I'm stoked to start this new chapter. It's been a dream to ",
+        "[L3 Memory] [9:55 am on 22 October, 2023 (Sun)] Caroline: For me, adoption is a way of giving back and showing love and acceptance. || [9:55 am on 22 October, 2023] Caroline: Thanks so much, Melanie! It's beautiful! It really brings home how much love's in fam"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q96",
+      "category": "single_hop",
+      "question": "What kind of counseling and mental health services is Caroline interested in pursuing?",
+      "expected_answer": "working with trans people, helping them accept themselves and supporting their mental health",
+      "gold_ids": [
+        "D4:13"
+      ],
+      "retrieved_top_ids": [
+        "D4:11",
+        "D1:11",
+        "D7:5",
+        "D6:3",
+        "D4:12"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [10:37 am on 27 June, 2023 (Tue)] Caroline: Lately, I've been looking into counseling and mental health as a career. || [10:37 am on 27 June, 2023] Caroline: Lately, I've been looking into counseling and mental health as a career. I want to help pe",
+        "[L3 Memory] [1:56 pm on 8 May, 2023 (Mon)] Caroline: I'm keen on counseling or working in mental health - I'd love to support those with similar issues. || [1:56 pm on 8 May, 2023] Caroline: I'm keen on counseling or working in mental health - I'd love to supp",
+        "[L3 Memory] [4:33 pm on 12 July, 2023 (Wed)] Caroline: I'm still looking into counseling and mental health jobs. || [4:33 pm on 12 July, 2023] Caroline: Thanks, Mell! I'm still looking into counseling and mental health jobs. It's important to me that people ha"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q116",
+      "category": "single_hop",
+      "question": "What inspired Caroline's painting for the art show?",
+      "expected_answer": "visiting an LGBTQ center and wanting to capture unity and strength",
+      "gold_ids": [
+        "D9:16"
+      ],
+      "retrieved_top_ids": [
+        "D16:5",
+        "D9:15",
+        "D9:14",
+        "D14:33",
+        "D17:21"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [12:09 am on 13 September, 2023 (Wed)] Caroline: It inspires me to keep making art, too. || [12:09 am on 13 September, 2023] Caroline: I'm inspired seeing my work make a difference for the LGBTQ+ community. Knowing I'm helping create a more loving ",
+        "[2:31 pm on 17 July, 2023] Melanie: Wow, Caroline, that painting is awesome! Those colors are so vivid and the whole thing looks really unified. What inspired you?",
+        "[L3 Memory] [2:31 pm on 17 July, 2023 (Mon)] Caroline: Check out my painting for the art show! || [2:31 pm on 17 July, 2023] Caroline: Check out my painting for the art show! Hope you like it. (image: a photography of a painting of a tree with a bright sun in "
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q122",
+      "category": "single_hop",
+      "question": "Why did Melanie choose to use colors and patterns in her pottery project?",
+      "expected_answer": "She wanted to catch the eye and make people smile.",
+      "gold_ids": [
+        "D12:6"
+      ],
+      "retrieved_top_ids": [
+        "D12:5",
+        "D16:9",
+        "D12:4",
+        "D5:6",
+        "D16:10"
+      ],
+      "retrieved_top_snippets": [
+        "[1:50 pm on 17 August, 2023] Caroline: That bowl is awesome, Mel! What gave you the idea for all the colors and patterns?",
+        "[L3 Memory] [12:09 am on 13 September, 2023 (Wed)] Caroline: I love that you chose pottery for your art. || [12:09 am on 13 September, 2023] Caroline: Melanie, those bowls are amazing! They each have such cool designs. I love that you chose pottery for your ar",
+        "[L3 Memory] [1:50 pm on 17 August, 2023 (Thu)] Melanie shared a photo: a photo of a bowl with a colorful design on it || [1:50 pm on 17 August, 2023] Melanie: Here it is. Pretty proud of it! It was a great experience. Thoughts? (image: a photo of a bowl with a"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q142",
+      "category": "single_hop",
+      "question": "How do Melanie and Caroline describe their journey through life together?",
+      "expected_answer": "An ongoing adventure of learning and growing.",
+      "gold_ids": [
+        "D17:25"
+      ],
+      "retrieved_top_ids": [
+        "D3:8",
+        "D17:26",
+        "D3:9",
+        "D8:37",
+        "D4:15"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [7:55 pm on 9 June, 2023 (Fri)] Melanie: Let's keep motivating and helping each other out as we journey through life. || [7:55 pm on 9 June, 2023] Melanie: Thanks, Caroline, for letting me join your journey. I'm so proud to be part of the differenc",
+        "[L3 Memory] [10:31 am on 13 October, 2023 (Fri)] Melanie: Glad we can be on this trip together. || [10:31 am on 13 October, 2023] Melanie: Yep, Caroline. Life's about learning and exploring. Glad we can be on this trip together.",
+        "[L3 Memory] [7:55 pm on 9 June, 2023 (Fri)] Caroline: We can tackle life's challenges together! || [7:55 pm on 9 June, 2023] Caroline: Yeah Mel, let's spread love and understanding! Thanks for the support and encouragement. We can tackle life's challenges toge"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q149",
+      "category": "single_hop",
+      "question": "What do Melanie's family give her?",
+      "expected_answer": "Strength and motivation",
+      "gold_ids": [
+        "D18:9"
+      ],
+      "retrieved_top_ids": [
+        "D19:4",
+        "D3:10",
+        "D10:24",
+        "D18:12",
+        "D10:22"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [9:55 am on 22 October, 2023 (Sun)] Melanie: Giving a home to needy kids is such a loving way to build a family. || [9:55 am on 22 October, 2023] Melanie: Wow, Caroline, that's awesome. Giving a home to needy kids is such a loving way to build a fa",
+        "[L3 Memory] [7:55 pm on 9 June, 2023 (Fri)] Melanie: I want to be couragous for my family- they motivate me and give me love. || [7:55 pm on 9 June, 2023] Melanie: Yes, Caroline! We can do it. Your courage is inspiring. I want to be couragous for my family- th",
+        "[L3 Memory] [8:56 pm on 20 July, 2023 (Thu)] Melanie: I'm really lucky to have my family; they bring so much joy and love. || [8:56 pm on 20 July, 2023] Melanie: Thanks, Caroline! I'm really lucky to have my family; they bring so much joy and love."
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q156",
+      "category": "adversarial",
+      "question": "What is Melanie excited about in her adoption process?",
+      "expected_answer": "creating a family for kids who need one",
+      "gold_ids": [
+        "D2:14"
+      ],
+      "retrieved_top_ids": [
+        "D19:2",
+        "D2:13",
+        "D19:1",
+        "D2:15",
+        "D13:17"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [9:55 am on 22 October, 2023 (Sun)] Melanie: Adoption sounds awesome. || [9:55 am on 22 October, 2023] Melanie: Congrats, Caroline! Adoption sounds awesome. I'm so happy for you. These figurines I bought yesterday remind me of family love. Tell me,",
+        "[1:14 pm on 25 May, 2023] Melanie: That's great, Caroline! Loving the inclusivity and support. Anything you're excited for in the adoption process?",
+        "[L3 Memory] [9:55 am on 22 October, 2023 (Sun)] Caroline: I passed the adoption agency interviews last Friday [≈ 2023-10-20 (Fri)]! || [9:55 am on 22 October, 2023] Caroline: Woohoo Melanie! I passed the adoption agency interviews last Friday! I'm so excited a"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q163",
+      "category": "adversarial",
+      "question": "What kind of counseling and mental health services is Melanie interested in pursuing?",
+      "expected_answer": "working with trans people, helping them accept themselves and supporting their mental health",
+      "gold_ids": [
+        "D4:13"
+      ],
+      "retrieved_top_ids": [
+        "D4:12",
+        "D7:5",
+        "D1:11",
+        "D6:3",
+        "D4:15"
+      ],
+      "retrieved_top_snippets": [
+        "[10:37 am on 27 June, 2023] Melanie: Sounds great! What kind of counseling and mental health services do you want to persue?",
+        "[L3 Memory] [4:33 pm on 12 July, 2023 (Wed)] Caroline: I'm still looking into counseling and mental health jobs. || [4:33 pm on 12 July, 2023] Caroline: Thanks, Mell! I'm still looking into counseling and mental health jobs. It's important to me that people ha",
+        "[L3 Memory] [1:56 pm on 8 May, 2023 (Mon)] Caroline: I'm keen on counseling or working in mental health - I'd love to support those with similar issues. || [1:56 pm on 8 May, 2023] Caroline: I'm keen on counseling or working in mental health - I'd love to supp"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q173",
+      "category": "adversarial",
+      "question": "What inspired Caroline's sculpture for the art show?",
+      "expected_answer": "visiting an LGBTQ center and wanting to capture unity and strength",
+      "gold_ids": [
+        "D9:16"
+      ],
+      "retrieved_top_ids": [
+        "D16:5",
+        "D17:21",
+        "D14:33",
+        "D9:14",
+        "D16:6"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [12:09 am on 13 September, 2023 (Wed)] Caroline: It inspires me to keep making art, too. || [12:09 am on 13 September, 2023] Caroline: I'm inspired seeing my work make a difference for the LGBTQ+ community. Knowing I'm helping create a more loving ",
+        "[L3 Memory] [10:31 am on 13 October, 2023 (Fri)] Caroline: It inspired me to make some art. || [10:31 am on 13 October, 2023] Caroline: The room was electric with energy and support! The posters were amazing, so much pride and strength! It inspired me to make ",
+        "[L3 Memory] [1:33 pm on 25 August, 2023 (Fri)] Caroline: I'm putting together an LGBTQ art show next month [≈ 2023-09] and I'm gonna show my paintings. || [1:33 pm on 25 August, 2023] Caroline: I'm putting together an LGBTQ art show next month and I'm gonna sh"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "locomo",
+      "item_id": "conv-26#q177",
+      "category": "adversarial",
+      "question": "Why did Caroline choose to use colors and patterns in her pottery project?",
+      "expected_answer": "She wanted to catch the eye and make people smile.",
+      "gold_ids": [
+        "D12:6"
+      ],
+      "retrieved_top_ids": [
+        "D16:9",
+        "D12:5",
+        "D16:11",
+        "D16:13",
+        "D12:4"
+      ],
+      "retrieved_top_snippets": [
+        "[L3 Memory] [12:09 am on 13 September, 2023 (Wed)] Caroline: I love that you chose pottery for your art. || [12:09 am on 13 September, 2023] Caroline: Melanie, those bowls are amazing! They each have such cool designs. I love that you chose pottery for your ar",
+        "[1:50 pm on 17 August, 2023] Caroline: That bowl is awesome, Mel! What gave you the idea for all the colors and patterns?",
+        "[L3 Memory] [12:09 am on 13 September, 2023 (Wed)] Caroline: I haven't done pottery yet, but I'm game for trying new art. || [12:09 am on 13 September, 2023] Caroline: I haven't done pottery yet, but I'm game for trying new art. I might try it sometime! Check "
+      ],
+      "reason": "miss_at_5"
+    }
+  ]
+}

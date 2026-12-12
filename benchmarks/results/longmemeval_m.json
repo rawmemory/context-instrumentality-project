@@ -1,0 +1,744 @@
+{
+  "suite": "longmemeval-m",
+  "mode": "hub_retrieval+semantic+rerank",
+  "engine_label": "raw-memory-v0.10-lme-m",
+  "dataset_path": "longmemeval_m_cleaned.json",
+  "evaluated_at_ms": 1796538583525,
+  "total_questions": 500,
+  "scored_questions": 470,
+  "abstention_questions": 30,
+  "overall": {
+    "sess_r@1": 0.783,
+    "sess_r@5": 0.9319,
+    "sess_r@10": 0.9553,
+    "sess_all_r@5": 0.7851,
+    "sess_all_r@10": 0.8574,
+    "sess_ndcg@5": 0.8175,
+    "sess_ndcg@10": 0.8376,
+    "sess_mrr": 0.8499,
+    "turn_r@1": 0.6255,
+    "turn_r@5": 0.8511,
+    "turn_r@10": 0.9043,
+    "turn_ndcg@5": 0.6759,
+    "turn_ndcg@10": 0.7076,
+    "turn_mrr": 0.7286,
+    "ans_cov@5": 0.6128,
+    "ans_cov@10": 0.6702
+  },
+  "by_category": {
+    "knowledge-update": {
+      "count": 72,
+      "sess_r@1": 0.9444,
+      "sess_r@5": 1.0,
+      "sess_r@10": 1.0,
+      "sess_all_r@5": 0.9722,
+      "sess_all_r@10": 0.9861,
+      "sess_ndcg@5": 0.954,
+      "sess_ndcg@10": 0.9566,
+      "sess_mrr": 0.9722,
+      "turn_r@1": 0.6944,
+      "turn_r@5": 0.9861,
+      "turn_r@10": 1.0,
+      "turn_ndcg@5": 0.8204,
+      "turn_ndcg@10": 0.8394,
+      "turn_mrr": 0.8293,
+      "ans_cov@5": 0.875,
+      "ans_cov@10": 0.9167
+    },
+    "multi-session": {
+      "count": 121,
+      "sess_r@1": 0.7851,
+      "sess_r@5": 0.9504,
+      "sess_r@10": 0.9669,
+      "sess_all_r@5": 0.6446,
+      "sess_all_r@10": 0.7769,
+      "sess_ndcg@5": 0.7805,
+      "sess_ndcg@10": 0.8176,
+      "sess_mrr": 0.8603,
+      "turn_r@1": 0.6529,
+      "turn_r@5": 0.8843,
+      "turn_r@10": 0.9421,
+      "turn_ndcg@5": 0.6214,
+      "turn_ndcg@10": 0.6625,
+      "turn_mrr": 0.7574,
+      "ans_cov@5": 0.5041,
+      "ans_cov@10": 0.5868
+    },
+    "single-session-assistant": {
+      "count": 56,
+      "sess_r@1": 0.9821,
+      "sess_r@5": 1.0,
+      "sess_r@10": 1.0,
+      "sess_all_r@5": 1.0,
+      "sess_all_r@10": 1.0,
+      "sess_ndcg@5": 0.9934,
+      "sess_ndcg@10": 0.9934,
+      "sess_mrr": 0.9911,
+      "turn_r@1": 0.6607,
+      "turn_r@5": 0.875,
+      "turn_r@10": 0.9464,
+      "turn_ndcg@5": 0.7789,
+      "turn_ndcg@10": 0.8025,
+      "turn_mrr": 0.7567,
+      "ans_cov@5": 0.9107,
+      "ans_cov@10": 0.9643
+    },
+    "single-session-preference": {
+      "count": 30,
+      "sess_r@1": 0.3,
+      "sess_r@5": 0.7333,
+      "sess_r@10": 0.8,
+      "sess_all_r@5": 0.7333,
+      "sess_all_r@10": 0.8,
+      "sess_ndcg@5": 0.5351,
+      "sess_ndcg@10": 0.5574,
+      "sess_mrr": 0.4786,
+      "turn_r@1": 0.2,
+      "turn_r@5": 0.4667,
+      "turn_r@10": 0.6333,
+      "turn_ndcg@5": 0.2988,
+      "turn_ndcg@10": 0.3657,
+      "turn_mrr": 0.3323,
+      "ans_cov@5": 0.0,
+      "ans_cov@10": 0.0
+    },
+    "single-session-user": {
+      "count": 64,
+      "sess_r@1": 0.75,
+      "sess_r@5": 0.9375,
+      "sess_r@10": 0.9688,
+      "sess_all_r@5": 0.9375,
+      "sess_all_r@10": 0.9688,
+      "sess_ndcg@5": 0.8579,
+      "sess_ndcg@10": 0.8684,
+      "sess_mrr": 0.8353,
+      "turn_r@1": 0.7812,
+      "turn_r@5": 0.9219,
+      "turn_r@10": 0.9531,
+      "turn_ndcg@5": 0.856,
+      "turn_ndcg@10": 0.8657,
+      "turn_mrr": 0.8454,
+      "ans_cov@5": 0.9219,
+      "ans_cov@10": 0.9375
+    },
+    "temporal-reasoning": {
+      "count": 127,
+      "sess_r@1": 0.7323,
+      "sess_r@5": 0.8898,
+      "sess_r@10": 0.9291,
+      "sess_all_r@5": 0.6535,
+      "sess_all_r@10": 0.7559,
+      "sess_ndcg@5": 0.7442,
+      "sess_ndcg@10": 0.7711,
+      "sess_mrr": 0.8034,
+      "turn_r@1": 0.5669,
+      "turn_r@5": 0.7874,
+      "turn_r@10": 0.8346,
+      "turn_ndcg@5": 0.5988,
+      "turn_ndcg@10": 0.6352,
+      "turn_mrr": 0.6666,
+      "ans_cov@5": 0.4252,
+      "ans_cov@10": 0.5039
+    }
+  },
+  "abstention_metrics": {
+    "refuting_sess_r@5": 0.9,
+    "refuting_sess_r@10": 0.9333,
+    "zero_hit_rate": 0.0
+  },
+  "latency_p50_ms": 12711.911,
+  "latency_p95_ms": 20882.496,
+  "total_elapsed_s": 53751.88,
+  "sample_failures": [
+    {
+      "suite": "longmemeval-m",
+      "item_id": "118b2229",
+      "category": "single-session-user",
+      "question": "How long is my daily commute to work?",
+      "expected_answer": "45 minutes each way",
+      "gold_ids": [
+        "answer_40a90d51"
+      ],
+      "retrieved_top_ids": [
+        "4d2c2c88_1",
+        "4524c250_2",
+        "4f3b36d4_7",
+        "ultrachat_143028",
+        "3009ba66_1"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/05/30 (Tue) 10:01] assistant: The daily commute struggle is real! I'd be happy to help you optimize your daily commute and potentially reduce your expenses.\n\n**Avoiding Crowds:**\n\n1. **Consider alternative travel t",
+        "[2023/05/30 (Tue) 12:58] user: I work a standard 9-to-5 job, Monday to Friday. I prefer to focus on my personal projects in the evening, usually after dinner. As for other commitments, I have a yoga class on Tuesdays at ",
+        "[2023/05/30 (Tue) 10:01] user: I'm trying to optimize my daily commute. I've been taking the 7:15 am train from Oakdale station to downtown every weekday for a while now. I've noticed it's always crowded on Mondays and F"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "5d3d2817",
+      "category": "single-session-user",
+      "question": "What was my previous occupation?",
+      "expected_answer": "Marketing specialist at a small startup",
+      "gold_ids": [
+        "answer_235eb6fb"
+      ],
+      "retrieved_top_ids": [
+        "ultrachat_86122",
+        "a15fe646",
+        "sharegpt_NYTjlfE_0",
+        "sharegpt_8lpX5R7_0",
+        "sharegpt_htSCqmh_171"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/05/20 (Sat) 08:20] user: Can you graph this data for the previous three countries?",
+        "[2023/05/22 (Mon) 19:51] user: Can I still exercise even if I experience some muscle soreness from the previous workouts?",
+        "[2023/05/24 (Wed) 04:54] user: and what about Employer Identification Number"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "726462e0",
+      "category": "single-session-user",
+      "question": "What was the discount I got on my first purchase from the new clothing brand?",
+      "expected_answer": "10%",
+      "gold_ids": [
+        "answer_f38f679b"
+      ],
+      "retrieved_top_ids": [
+        "9b45e884",
+        "86e069f0",
+        "c04c626c_2",
+        "25f85a28_2",
+        "7fa98614_1"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/05/21 (Sun) 06:11] user: I'm also thinking of exploring other platforms like Instagram and Twitter to promote my writing services. Do you have any tips on how to get started with those platforms, especially since I",
+        "[2023/05/21 (Sun) 23:24] user: I need help ordering pet food online. Can you tell me what's the best way to get a discount on my pet food purchases? I recently got a 10% discount on my first purchase using Petco's loyalt",
+        "[2023/05/24 (Wed) 06:36] user: I'll check out those options. Also, I've been thinking of buying a new handbag from Coach, and I remember I have 200 points on their loyalty program that I can redeem for discounts on futur"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "d52b4f67",
+      "category": "single-session-user",
+      "question": "Where did I attend my cousin's wedding?",
+      "expected_answer": "The Grand Ballroom",
+      "gold_ids": [
+        "answer_0df6aa4b"
+      ],
+      "retrieved_top_ids": [
+        "e72acbf9_3",
+        "1e2feff5",
+        "e9c1ef4b_1",
+        "ultrachat_44819",
+        "ca1f6079_1"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/05/27 (Sat) 23:11] user: I'm thinking of including a photo of my cousin Emma's wedding, which was just last weekend. Can I get some ideas on how to caption it?",
+        "[2023/05/28 (Sun) 16:40] user: I think the Lavender Dreams Skincare Set sounds like a great idea. I was just at my cousin's wedding at the Grand Ballroom last weekend, and my mom looked absolutely stunning, I want to get",
+        "[2023/05/26 (Fri) 04:32] user: Can you suggest some ideas for a fun and engaging playlist for my cousin Emily's wedding reception? I'd like it to be a mix of modern and classic songs that will get everyone on the dance f"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "d3ab962e",
+      "category": "multi-session",
+      "question": "What is the total distance of the hikes I did on two consecutive weekends?",
+      "expected_answer": "8 miles",
+      "gold_ids": [
+        "answer_5237bb0b_1",
+        "answer_5237bb0b_2"
+      ],
+      "retrieved_top_ids": [
+        "d2fee04d",
+        "b807492f_1",
+        "d82e4af9_2",
+        "3de0912a_2",
+        "20fa75e8_6"
+      ],
+      "retrieved_top_snippets": [
+        "[2022/09/24 (Sat) 23:20] user: Yeah, I'll definitely look into that. I've been doing some hiking in the Bay Area lately, and I've been trying to challenge myself with longer and more difficult hikes. Speaking of which, I",
+        "[2022/09/24 (Sat) 16:12] user: I live in Denver, Colorado. I'm a beginner, but I've been doing some walking with my partner on the weekends, so I'm not completely new to outdoor activities. I'd prefer trails that are wit",
+        "[2022/09/24 (Sat) 23:20] user: Yeah, it was definitely a challenge, but the views were totally worth it. I think what surprised me was how much the elevation gain affected me, even though I've been doing a lot of hiking "
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "92a0aa75",
+      "category": "multi-session",
+      "question": "How long have I been working in my current role?",
+      "expected_answer": "1 year and 5 months",
+      "gold_ids": [
+        "answer_6cb8f792_1",
+        "answer_6cb8f792_2"
+      ],
+      "retrieved_top_ids": [
+        "2fd5e208",
+        "936b0969_3",
+        "2a0c336c",
+        "sharegpt_jjOK6l1_69",
+        "dafc2440_2"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/05/29 (Mon) 19:05] user: I'm planning to dedicate 5-6 hours a week to studying for the next 3 months. I'm also thinking of applying the skills I learn to a project at work, so that should help me stay motivated. Sp",
+        "[2023/05/29 (Mon) 02:35] user: I'm trying to plan out my schedule for the next few months and was wondering if you could help me with that. By the way, I just realized that there are approximately 4 weeks in a month, whi",
+        "[2023/05/23 (Tue) 12:19] user: Explain your thought process on how you arrived at these project timelines you estimated in this project charter:\n\n1. Requirements gathering and analysis - 2 weeks \n2. Design and developmen"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "c18a7dc8",
+      "category": "multi-session",
+      "question": "How many years older am I than when I graduated from college?",
+      "expected_answer": "7",
+      "gold_ids": [
+        "answer_2e2085fa_1",
+        "answer_2e2085fa_2"
+      ],
+      "retrieved_top_ids": [
+        "69811d4a",
+        "cf021b36_3",
+        "sharegpt_KILkkOY_0",
+        "ultrachat_109456",
+        "sharegpt_DKeBlrz_0"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/05/22 (Mon) 06:42] user: Can you explain these concept to a 12 year old?",
+        "[2023/05/21 (Sun) 08:49] user: I think I'll add the pearl earrings my parents gave me when I graduated from high school. I remember wearing them on the day of my stats final three weeks ago and feeling really confident. ",
+        "[2023/05/27 (Sat) 05:23] user: I'm looking for some gift ideas for my cousin Alex, who graduated with a degree in engineering from college about two weeks ago. He's been job hunting, so maybe something that'll help him w"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "8e91e7d9",
+      "category": "multi-session",
+      "question": "What is the total number of siblings I have?",
+      "expected_answer": "4",
+      "gold_ids": [
+        "answer_477ae455_1",
+        "answer_477ae455_2"
+      ],
+      "retrieved_top_ids": [
+        "fa526fc0_2",
+        "05b84f71_3",
+        "d810a3bd_1",
+        "sharegpt_mdzguFy_0",
+        "sharegpt_DFhTsRc_19"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/05/23 (Tue) 04:12] user: I'll make sure to include a note about kids in the invitation. That reminds me, I should also invite my aunt, she's been busy with her new twin girls, Ava and Lily, and it would be great to",
+        "[2023/05/29 (Mon) 20:44] user: Courtney was a teen mom having her child at 16 who's mother was a teen mom having Courtney at age 14 and that relationship robbed her of her childhood because she found herself feeling like",
+        "[2023/05/27 (Sat) 13:05] assistant: Creating a guest list and sending out invitations are crucial steps in planning a successful family gathering. Here's a step-by-step guide to help you get started:\n\n**Creating a Guest "
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "gpt4_7f6b06db",
+      "category": "temporal-reasoning",
+      "question": "What is the order of the three trips I took in the past three months, from earliest to latest?",
+      "expected_answer": "I went on a day hike to Muir Woods National Monument with my family, then I went on a road trip with friends to Big Sur and Monterey, and finally I started my solo camping trip to Yosemite National Park.",
+      "gold_ids": [
+        "answer_5d8c99d3_1",
+        "answer_5d8c99d3_2",
+        "answer_5d8c99d3_3"
+      ],
+      "retrieved_top_ids": [
+        "60fa773f",
+        "sharegpt_wwEDnDb_0",
+        "9bdbfc62_1",
+        "fe05973d_2",
+        "a554ed79_3"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/04/18 (Tue) 03:17] user: I've spent around 20 hours researching and dealing with travel agencies over the past three months, so I want to make sure I'm making the most of my trip. I'm considering booking some activ",
+        "[2023/03/24 (Fri) 04:56] user: Okay, I know your training doesn't go past 2021 but I just looked it up. It'll be July 24-30, 2023 this year. Please plan an itinerary that will get us to Oshkosh on the 23th of July leavin",
+        "[2023/03/30 (Thu) 11:30] user: I'm planning a trip to Maui with my family soon and I'm looking for some recommendations on kid-friendly activities and accommodations. We've already booked our flights and accommodations s"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "5e1b23de",
+      "category": "temporal-reasoning",
+      "question": "How many months ago did I attend the photography workshop?",
+      "expected_answer": "3",
+      "gold_ids": [
+        "answer_c18d480b_1"
+      ],
+      "retrieved_top_ids": [
+        "5e3c5a6b",
+        "3ae8da7b",
+        "211bb1c2_1",
+        "de26a9d4",
+        "bd8708e2_1"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/11/01 (Wed) 15:01] user: I think I'll try to attend at least one workshop or seminar per month to keep learning and improving my skills. I've already registered for an online course on data analysis that starts nex",
+        "[2023/11/01 (Wed) 13:43] user: I'm looking for some advice on how to improve my bird photography skills. I recently attended a workshop, but I'm still struggling to capture clear images of birds in flight. Can you provid",
+        "[2023/11/01 (Wed) 15:01] user: I'll definitely check out some of those resources. I've already had some practice with public speaking from a workshop I attended last month, which was really helpful."
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "gpt4_e061b84g",
+      "category": "temporal-reasoning",
+      "question": "I mentioned participating in a sports event two weeks ago. What was the event?",
+      "expected_answer": "The company's annual charity soccer tournament.",
+      "gold_ids": [
+        "answer_8c64ce26_1",
+        "answer_8c64ce26_2",
+        "answer_8c64ce26_3"
+      ],
+      "retrieved_top_ids": [
+        "932ea3bf_1",
+        "b0da5097_2",
+        "d85d5a0e_1",
+        "ultrachat_566966",
+        "c8c3084d_3"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/06/17 (Sat) 14:02] user: Were there any notable athletic achievements or events that Lenin participated in?",
+        "[2023/06/17 (Sat) 07:00] user: Yeah, I actually already participated in the Turbocharged event on March 17th and placed 3rd in the amateur drift competition. It was an amazing experience!",
+        "[2023/06/17 (Sat) 03:41] user: I think I'd like to explore the sports and fitness niche, specifically focusing on soccer. As you know, I've already had some success engaging with soccer fans during the World Cup, so I'm "
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "71017277",
+      "category": "temporal-reasoning",
+      "question": "I received a piece of jewelry last Saturday from whom?",
+      "expected_answer": "my aunt",
+      "gold_ids": [
+        "answer_0b4a8adc_1"
+      ],
+      "retrieved_top_ids": [
+        "521e7154",
+        "7237c430_1",
+        "6e0b1800_1",
+        "3b655772_1",
+        "3c51bd6e_2"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/03/04 (Sat) 19:46] user: I didn't think of keeping a jewelry journal. That's a great idea. I think I remember wearing my silver necklace with the small crystal pendant to work on a day when I received several compl",
+        "[2023/03/04 (Sat) 19:46] user: I'm thinking of donating some of my costume jewelry from college days. Do you know of any local charities that accept jewelry donations?",
+        "[2023/03/04 (Sat) 15:33] user: I like the idea of getting her a nice piece of jewelry. I actually just got my sister a lovely silver necklace with a small pendant from that new jewelry store downtown, and she loved it. S"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "gpt4_59149c78",
+      "category": "temporal-reasoning",
+      "question": "I mentioned that I participated in an art-related event two weeks ago. Where was that event held at?",
+      "expected_answer": "The Metropolitan Museum of Art.",
+      "gold_ids": [
+        "answer_d00ba6d1_1",
+        "answer_d00ba6d1_2"
+      ],
+      "retrieved_top_ids": [
+        "b8832e94",
+        "46133663",
+        "e2b5e2cc_1",
+        "6eb55dc4_2",
+        "b27ed82b_2"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/01/15 (Sun) 20:59] user: You mentioned the \"Flowers for Sick Souls\" exhibition at MoMA, but I actually attended \"Art in Bloom\" at MoMA last month, not \"Flowers for Sick Souls\". I'm not sure if they're the same thin",
+        "[2023/01/15 (Sun) 20:59] user: I'm trying to plan out my next few weekends and I was wondering if you could give me some information on upcoming art exhibitions in NYC?",
+        "[2023/01/15 (Sun) 20:59] assistant: I apologize for the confusion! I'm glad you corrected me. \"Art in Bloom\" is not a regular exhibition at MoMA, and I couldn't find any information about it being a recurring event. It's"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "gpt4_4929293b",
+      "category": "temporal-reasoning",
+      "question": "What was the the life event of one of my relatives that I participated in a week ago?",
+      "expected_answer": "my cousin's wedding",
+      "gold_ids": [
+        "answer_add9b013_1",
+        "answer_add9b013_2"
+      ],
+      "retrieved_top_ids": [
+        "sharegpt_jpWKfZu_0",
+        "64b847a7_2",
+        "2ab5aae4_1",
+        "ultrachat_56151",
+        "8b69d1ae"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/06/15 (Thu) 23:05] user: What is this feeling? Feeling that I felt things seems to have happened before",
+        "[2023/06/15 (Thu) 19:01] user: I'm looking for some recipe ideas for this week's family dinner. By the way, I finally mastered my mom's famous chicken parmesan last Wednesday, so I'm feeling pretty confident in the kitch",
+        "[2023/06/15 (Thu) 06:04] user: I think I'll also ask them to help with setting up a \"memory lane\" area with photos of my mom's gardening journey. They might have some great ideas for how to display the photos and make it"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "gpt4_468eb064",
+      "category": "temporal-reasoning",
+      "question": "Who did I meet with during the lunch last Tuesday?",
+      "expected_answer": "Emma",
+      "gold_ids": [
+        "answer_9b09d95b_1"
+      ],
+      "retrieved_top_ids": [
+        "2604ee12_1",
+        "954d4451_1",
+        "2b6e051e_2",
+        "927040f1_4",
+        "ultrachat_404154"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/04/10 (Mon) 22:29] user: I'll definitely try to make food tracking a daily habit, and I'll also see if any of my friends are interested in joining me. Do you have any tips for making healthier food choices when eat",
+        "[2023/04/11 (Tue) 11:07] assistant: I'm happy to help! However, I think there may be some confusion. I'm an AI, and I don't have the ability to recall or access any previous conversations you may have had with your CEO o",
+        "[2023/04/11 (Tue) 15:07] user: I've got some fresh produce like strawberries, blueberries, avocados, and some frozen chicken breasts and ground beef from Walmart. I also picked up a few bottles of wine, a 12-pack of soda"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "9a707b82",
+      "category": "temporal-reasoning",
+      "question": "I mentioned cooking something for my friend a couple of days ago. What was it?",
+      "expected_answer": "a chocolate cake",
+      "gold_ids": [
+        "answer_dba89488_1",
+        "answer_dba89488_2"
+      ],
+      "retrieved_top_ids": [
+        "2d003fe4_1",
+        "efae71d5_1",
+        "cd92ac85_2",
+        "sharegpt_6wdNedZ_0",
+        "ultrachat_429349"
+      ],
+      "retrieved_top_snippets": [
+        "[2022/04/10 (Sun) 09:44] user: I'm looking for some new recipe ideas for meal prep. I just made chicken fajitas with sautéed onions and bell peppers today, and I'm thinking of trying something similar next week. Do you h",
+        "[2022/04/10 (Sun) 15:07] user: I think Alex would love the Smoky Potato Salad with Bacon and Chives. Do you have any suggestions for some homemade pierogies to go with it?",
+        "[2022/04/10 (Sun) 15:59] user: I'm trying to organize a potluck dinner for the \"Book Lovers\" group on Facebook, and I need some recipe ideas. Can you suggest some popular dishes that are easy to make and can be served in"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "eac54add",
+      "category": "temporal-reasoning",
+      "question": "What was the significant buisiness milestone I mentioned four weeks ago?",
+      "expected_answer": "I signed a contract with my first client.",
+      "gold_ids": [
+        "answer_0d4d0348_1",
+        "answer_0d4d0348_2"
+      ],
+      "retrieved_top_ids": [
+        "ultrachat_209103",
+        "de8b799a",
+        "sharegpt_AScF7Wc_0",
+        "sharegpt_XiAvoy2_7",
+        "ultrachat_256706"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/03/01 (Wed) 08:02] user: Based on previous instructions outline detailed features",
+        "[2023/03/01 (Wed) 06:01] user: give me a detailed script and itinerary for the fourth video above",
+        "[2023/03/01 (Wed) 03:29] user: Can you provide statistics or anecdotal evidence of the positive impact the project had on the community?"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "6e984302",
+      "category": "temporal-reasoning",
+      "question": "I mentioned an investment for a competition four weeks ago? What did I buy?",
+      "expected_answer": "I got my own set of sculpting tools.",
+      "gold_ids": [
+        "answer_88841f27_1",
+        "answer_88841f27_2"
+      ],
+      "retrieved_top_ids": [
+        "b184aab6",
+        "08958375",
+        "4f29941e_2",
+        "45724042",
+        "c85869d4_3"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/03/04 (Sat) 22:23] user: I'm especially interested in the Chase Sapphire Preferred, but I've also heard good things about the Capital One Venture. Can you tell me more about how the points transfer process works fo",
+        "[2023/03/04 (Sat) 06:55] user: I've already listed it on Craigslist and Facebook Marketplace for $4,000, considering its condition and mileage. I'm hoping to get a serious buyer soon.",
+        "[2023/03/04 (Sat) 04:16] user: I'm looking to find some new educational content on YouTube, specifically on personal finance and investing. I've been really into Dave Ramsey and Graham Stephan lately, but I'd love some m"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "gpt4_8279ba03",
+      "category": "temporal-reasoning",
+      "question": "What kitchen appliance did I buy 10 days ago?",
+      "expected_answer": "a smoker",
+      "gold_ids": [
+        "answer_56521e66_1"
+      ],
+      "retrieved_top_ids": [
+        "4c9f6bf5_2",
+        "03362ec8_1",
+        "2ec60f51_1",
+        "f12125b0_1",
+        "15d8b869_2"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/03/15 (Wed) 13:23] user: I'm looking for a vacuum that's similar in quality to the kitchen appliance I bought at Target, which was a bit of a splurge for me. I was able to get it for a more affordable price because",
+        "[2023/03/15 (Wed) 13:23] user: I'm looking to buy a new vacuum cleaner. Do you have any recommendations or deals on brands similar to the kitchen appliance I bought at Target on February 1st when I redeemed that $10 off ",
+        "[2023/03/15 (Wed) 13:23] assistant: I'm happy to help you with vacuum cleaner recommendations! However, I have to clarify that I'm a large language model, I don't have access to your personal shopping history or specific"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "gpt4_b5700ca0",
+      "category": "temporal-reasoning",
+      "question": "Where did I attend the religious activity last week?",
+      "expected_answer": "the Episcopal Church",
+      "gold_ids": [
+        "answer_a17423e8_1"
+      ],
+      "retrieved_top_ids": [
+        "e55f8e0e",
+        "7cfea92e",
+        "c6a2e4cc",
+        "sharegpt_2yaKUmC_0",
+        "5711de02_2"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/04/06 (Thu) 18:52] user: I like the cultural exchange theme idea. I recall attending a similar event at my church last month, a St. Joseph's Day celebration, where we had a potluck with traditional dishes from vari",
+        "[2023/04/06 (Thu) 04:26] user: I've been feeling like I'm in a period of spiritual growth and exploration, but it's scary and uncomfortable at times. I've been attending spiritual retreats and reading books on atheism an",
+        "[2023/04/06 (Thu) 18:52] user: I'm thinking about organizing a community potluck dinner at my church, and I was wondering if you could give me some ideas for themes or activities that might make it more engaging and fun "
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "gpt4_68e94288",
+      "category": "temporal-reasoning",
+      "question": "What was the social media activity I participated 5 days ago?",
+      "expected_answer": "You participated in a social media challenge called #PlankChallenge.",
+      "gold_ids": [
+        "answer_9793daa4_1",
+        "answer_9793daa4_2"
+      ],
+      "retrieved_top_ids": [
+        "sharegpt_ToxFax1_559",
+        "735b8775",
+        "fa08bf49_1",
+        "sharegpt_RkJKdGr_0",
+        "7157bff1_2"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/03/15 (Wed) 05:27] user: I'm trying to get more visibility on my social media platforms. I post fitness-related content and have seen a recent surge in followers on Instagram. By the way, the podcast episode I was ",
+        "[2023/03/15 (Wed) 12:12] user: I'm already doing some of these, like tweeting regularly and engaging with others. What are some ways to measure the success of my Twitter strategy?",
+        "[2023/03/15 (Wed) 16:17] user: I'm looking to run another Facebook ad campaign soon and I want to make sure I'm targeting the right audience. Can you help me identify the most effective targeting options for my business?"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "gpt4_5438fa52",
+      "category": "temporal-reasoning",
+      "question": "Which event happened first, my attendance at a cultural festival or the start of my Spanish classes?",
+      "expected_answer": "Spanish classes",
+      "gold_ids": [
+        "answer_b10f3828_1",
+        "answer_b10f3828_2"
+      ],
+      "retrieved_top_ids": [
+        "975f35cc",
+        "409dfa26_1",
+        "ultrachat_295343",
+        "sharegpt_sDQdT8x_73",
+        "f705db14"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/05/28 (Sun) 04:40] user: I'm looking for some cultural events happening in the city this weekend. Do you have any recommendations?",
+        "[2023/05/28 (Sun) 20:05] user: I'm also curious about other classical music festivals happening in the city. Are there any upcoming festivals or events that I shouldn't miss? By the way, I've been to a few concerts recen",
+        "[2023/05/28 (Sun) 22:05] user: I remember attending a literary festival in the city about a month before that, where I got to listen to a panel discussion on \"Diversity in Literature\" featuring three authors from differe"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "06878be2",
+      "category": "single-session-preference",
+      "question": "Can you suggest some accessories that would complement my current photography setup?",
+      "expected_answer": "The user would prefer suggestions of Sony-compatible accessories or high-quality photography gear that can enhance their photography experience. They may not prefer suggestions of other brands' equipment or low-quality gear.",
+      "gold_ids": [
+        "answer_555dfb94"
+      ],
+      "retrieved_top_ids": [
+        "5d161e05_1",
+        "e5f1884d_1",
+        "fe82a033_2",
+        "77f64936",
+        "f0ddc559"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/05/28 (Sun) 11:34] user: I'm thinking of adding some decorative elements to my display to make it more visually appealing. Do you have any recommendations for decorative items that would complement my cameras and r",
+        "[2023/05/28 (Sun) 11:34] assistant: What a great idea! Adding decorative elements can elevate your display and make it more visually appealing. Here are some recommendations for decorative items that would complement you",
+        "[2023/05/22 (Mon) 04:51] assistant: When it comes to photography gear, it's always a good idea to pack light and prioritize the essentials. Here are some recommendations for must-have gear and accessories to bring along "
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "75832dbd",
+      "category": "single-session-preference",
+      "question": "Can you recommend some recent publications or conferences that I might find interesting?",
+      "expected_answer": "The user would prefer suggestions related to recent research papers, articles, or conferences that focus on artificial intelligence in healthcare, particularly those that involve deep learning for medical image analysis. They would not be interested in general AI topics or those unrelated to healthcare.",
+      "gold_ids": [
+        "answer_d87a6ef8"
+      ],
+      "retrieved_top_ids": [
+        "b1181a6f",
+        "0eb5508d",
+        "d83f75a8_1",
+        "7f92b3af",
+        "e41b78c7_2"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/05/21 (Sun) 14:28] user: I'm looking for some book recommendations. I've been attending a lot of literary events lately and I'm interested in exploring more authors and genres. Do you have any suggestions based on ",
+        "[2023/05/21 (Sun) 04:52] user: I've been meaning to organize my notes from recent events. Can you help me create a timeline of the conferences and trade shows I attended in January and February?",
+        "[2023/05/26 (Fri) 06:21] user: I'll definitely check out some of these recommendations. I've been listening to \"Stuff You Should Know\" on and off for a few months now, and I really enjoy it. I've learned some interesting"
+      ],
+      "reason": "miss_at_5"
+    },
+    {
+      "suite": "longmemeval-m",
+      "item_id": "32260d93",
+      "category": "single-session-preference",
+      "question": "Can you recommend a show or movie for me to watch tonight?",
+      "expected_answer": "The user would prefer recommendations for stand-up comedy specials on Netflix, especially those that are known for their storytelling. They may not prefer recommendations for other genres or platforms.",
+      "gold_ids": [
+        "answer_0250ae1c"
+      ],
+      "retrieved_top_ids": [
+        "d683507a_2",
+        "bb4ee4d1",
+        "064d006d_1",
+        "ultrachat_306380",
+        "f29704ac_2"
+      ],
+      "retrieved_top_snippets": [
+        "[2023/05/26 (Fri) 12:24] user: I think my sister would love a movie night! She's really into animated movies, so maybe we could watch something like \"Frozen\" or \"Moana\". We could even set up a special movie area with bla",
+        "[2023/05/26 (Fri) 20:10] user: How about recommending some classic sci-fi movies? I've been thinking of re-watching Back to the Future (1985) and I'd love some more suggestions. By the way, I've been keeping track of the",
+        "[2023/05/26 (Fri) 20:10] user: I'm thinking of watching some classic sci-fi movies that explore the theme of time travel. Can you recommend some films that are similar to Back to the Future?"
+      ],
+      "reason": "miss_at_5"
+    }
+  ]
+}

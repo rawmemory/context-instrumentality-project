@@ -23,9 +23,11 @@ Answer-Span Coverage, and Latency) plus inspectable failure cases for human debu
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import math
 import re
+import sys
 import time
 import urllib.request
 from collections import defaultdict
@@ -931,6 +933,11 @@ def evaluate_locomo(
                     )
         finally:
             store.close()
+        if len(data) > 1:
+            sys.stderr.write(
+                f"[locomo:{mode}] conv {conv_idx + 1}/{len(data)} done | scored={scored_q} | elapsed={time.perf_counter() - t_wall0:.1f}s\n"
+            )
+            sys.stderr.flush()
     finally:
         if embed_cache is not None:
             embed_cache.close()
@@ -974,6 +981,160 @@ def evaluate_locomo(
 # ---------------------------------------------------------------------------
 # LongMemEval Adapter (ICLR 2025: LongMemEval-S & LongMemEval-Oracle)
 # ---------------------------------------------------------------------------
+def opaque_reference(source_id: str) -> str:
+    """Remove label-bearing session prefixes and abstention suffixes from blind files."""
+    return "ref_" + hashlib.sha256(source_id.encode()).hexdigest()
+
+
+def pack_longmemeval_e2e_context(
+    *,
+    qid: str,
+    question: str,
+    q_date: str,
+    q_date_ms: int,
+    answer: str,
+    qtype: str,
+    is_abs: bool,
+    ranked_sessions: list[str],
+    ranked_turns: list[str],
+    sess_ids: list[str],
+    sess_dates: list[str],
+    sess_to_raw_ids: dict[str, list[str]],
+    raw_to_sess: dict[str, str],
+    raw_to_meta: dict[str, tuple[str, str, str, str]],
+    raw_to_text: dict[str, str],
+    gold_sess_ids: set[str],
+    gold_turn_ids: set[str],
+    top_sessions: int = 10,
+    top_turns: int = 12,
+    max_context_chars: int = 36_000,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build v0.10 blind `reader_inputs` row and `gold_key` entry for a LongMemEval question."""
+    from context_hub.graph import analyze_query_structure
+    from context_hub.temporal import annotate_relative_dates, ensure_date_has_weekday
+
+    q_plan = analyze_query_structure(question)
+    eff_top_sessions = (
+        max(top_sessions, 14)
+        if (q_plan.is_multi_hop or q_plan.is_open_inference)
+        else top_sessions
+    )
+    eff_top_turns = (
+        max(top_turns, 18)
+        if (q_plan.is_multi_hop or q_plan.is_open_inference)
+        else top_turns
+    )
+    eff_max_chars = (
+        max(max_context_chars, 44_000)
+        if (q_plan.is_multi_hop or q_plan.is_open_inference)
+        else max_context_chars
+    )
+
+    sess_to_date = dict(zip(sess_ids, sess_dates, strict=False))
+    top_hit_set = set(ranked_turns[:eff_top_turns])
+    full_detail_sids = set(ranked_sessions[:3])
+    chosen_rids: set[str] = set()
+    for rid in ranked_turns[:eff_top_turns]:
+        sid = raw_to_sess.get(rid)
+        if not sid:
+            continue
+        s_rids = sess_to_raw_ids.get(sid, [])
+        if rid in s_rids:
+            idx = s_rids.index(rid)
+            for nb_idx in (idx - 1, idx, idx + 1):
+                if 0 <= nb_idx < len(s_rids):
+                    chosen_rids.add(s_rids[nb_idx])
+    for sid in ranked_sessions[:3]:
+        for rid in sess_to_raw_ids.get(sid, []):
+            chosen_rids.add(rid)
+    for sid in ranked_sessions[3:eff_top_sessions]:
+        for rid in sess_to_raw_ids.get(sid, []):
+            if raw_to_meta.get(rid, ("user", "", "", ""))[0] == "user":
+                chosen_rids.add(rid)
+
+    rank_ordered_sids: list[str] = []
+    for sid in ranked_sessions[:eff_top_sessions]:
+        if sid not in rank_ordered_sids:
+            rank_ordered_sids.append(sid)
+    for rid in ranked_turns[:eff_top_turns]:
+        sid = raw_to_sess.get(rid)
+        if sid and sid not in rank_ordered_sids:
+            rank_ordered_sids.append(sid)
+
+    selected_blocks: list[tuple[int, str, str]] = []
+    used_chars = 0
+    for sid in rank_ordered_sids:
+        sdate = sess_to_date.get(sid, "")
+        s_ms = _parse_longmemeval_datetime_ms(sdate, 0)
+        sdate_display = ensure_date_has_weekday(sdate, s_ms)
+        is_full_s = sid in full_detail_sids
+        lines = [f"=== Session ({sdate_display}) ==="]
+        for rid in sess_to_raw_ids.get(sid, []):
+            if rid not in chosen_rids:
+                continue
+            role_r, _, content_r, _ = raw_to_meta[rid]
+            if rid in top_hit_set:
+                cap_len = 4500
+            elif is_full_s:
+                cap_len = 1600 if role_r == "user" else 2800
+            else:
+                cap_len = 900 if role_r == "user" else 500
+            anchored_c = annotate_relative_dates(content_r[:cap_len], s_ms)
+            lines.append(f"{role_r}: {anchored_c}")
+        if len(lines) > 1:
+            block = "\n".join(lines)
+            if used_chars + len(block) > eff_max_chars and selected_blocks:
+                u_lines = [f"=== Session ({sdate_display}) ==="]
+                for rid in sess_to_raw_ids.get(sid, []):
+                    role_r, _, content_r, _ = raw_to_meta.get(rid, ("user", "", "", ""))
+                    if rid in top_hit_set:
+                        u_lines.append(
+                            f"{role_r}: {annotate_relative_dates(content_r[:1400], s_ms)}"
+                        )
+                    elif role_r == "user":
+                        u_lines.append(
+                            f"user: {annotate_relative_dates(content_r[:650], s_ms)}"
+                        )
+                block = "\n".join(u_lines)
+                if len(u_lines) <= 1 or used_chars + len(block) > eff_max_chars + 4500:
+                    continue
+            selected_blocks.append((s_ms, sid, block))
+            used_chars += len(block)
+
+    selected_blocks.sort(key=lambda kv: kv[0])
+    context_text = "\n\n".join(b for _, _, b in selected_blocks)
+    packed_sids = [sid for _, sid, _ in selected_blocks]
+    sess_m = compute_ranking_metrics(ranked_sessions, gold_sess_ids, ks=(5, 10))
+    turn_m = compute_ranking_metrics(ranked_turns, gold_turn_ids, ks=(5, 10))
+    q_date_display = ensure_date_has_weekday(q_date, q_date_ms)
+    full_chars = sum(len(t) + 20 for t in raw_to_text.values())
+    ctx_tokens = max(1, len(context_text) // 4)
+
+    reader_row = {
+        "item_id": opaque_reference(qid),
+        "question": question,
+        "question_date": q_date_display,
+        "context_text": context_text,
+        "context_tokens": ctx_tokens,
+        "packed_session_ids": [opaque_reference(sid) for sid in packed_sids],
+    }
+    gold_entry = {
+        "item_id": opaque_reference(qid),
+        "source_item_id": qid,
+        "category": qtype,
+        "is_abstention": is_abs,
+        "question": question,
+        "question_date": q_date,
+        "gold_answer": answer,
+        "retrieval_hit_at_5": bool(sess_m["r@5"] > 0 and not is_abs),
+        "retrieval_hit_at_10": bool(sess_m["r@10"] > 0 and not is_abs),
+        "turn_r5": turn_m["r@5"],
+        "context_tokens": ctx_tokens,
+        "full_history_tokens": max(1, full_chars // 4),
+    }
+    return reader_row, gold_entry
+
+
 def evaluate_longmemeval(
     dataset_path: Path,
     *,
@@ -988,6 +1149,7 @@ def evaluate_longmemeval(
     use_reranker: bool = False,
     rerank_model: str | None = None,
     e2e_pack_dir: Path | None = None,
+    checkpoint_dir: Path | None = None,
 ) -> StandardBenchmarkReport:
     """Evaluate Raw Memory on LongMemEval-S or LongMemEval-Oracle.
 
@@ -1001,6 +1163,32 @@ def evaluate_longmemeval(
     """
     t_wall0 = time.perf_counter()
     data = iter_json_array(dataset_path, limit=limit_questions)
+    if checkpoint_dir is not None:
+        from context_hub.atomic_io import atomic_write_json
+        from context_hub.semantic import DEFAULT_EMBED_MODEL, DEFAULT_RERANK_MODEL
+
+        from .academic_pack import digest
+
+        checkpoint_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        config = {
+            "format": 1,
+            "dataset_sha256": digest(dataset_path),
+            "suite": split_name,
+            "engine_label": engine_label,
+            "top_k": top_k,
+            "pack": e2e_pack_dir is not None,
+            "max_failures": max_failures,
+            "embedding": (embed_model or DEFAULT_EMBED_MODEL) if use_semantic else None,
+            "reranker": (rerank_model or DEFAULT_RERANK_MODEL) if use_reranker else None,
+        }
+        state_file = checkpoint_dir / "retrieval_config.json"
+        if state_file.exists() and json.loads(state_file.read_text(encoding="utf-8")) != config:
+            raise ValueError(
+                "Retrieval checkpoint does not match this dataset or engine configuration"
+            )
+        atomic_write_json(state_file, config)
+    cached_elapsed = 0.0
+    visited: set[str] = set()
 
     embed_cache = None
     if use_semantic:
@@ -1018,437 +1206,448 @@ def evaluate_longmemeval(
     e2e_gold_map: dict[str, dict[str, Any]] = {}
     total_q = 0
 
+    def persist(
+        checkpoint: Path | None, qid: str, qtype: str, question_t0: float, metrics: dict[str, float]
+    ) -> None:
+        if checkpoint is not None:
+            failure = failures[-1] if failures and failures[-1].item_id == qid else None
+            atomic_write_json(
+                checkpoint,
+                {
+                    "id": qid,
+                    "category": qtype,
+                    "metrics": metrics,
+                    "latency_ms": latencies[-1],
+                    "elapsed_s": time.perf_counter() - question_t0,
+                    "failure": failure.model_dump() if failure else None,
+                    "reader": e2e_reader_rows[-1] if e2e_pack_dir is not None else None,
+                    "gold": e2e_gold_map[opaque_reference(qid)]
+                    if e2e_pack_dir is not None
+                    else None,
+                },
+            )
+
     try:
-      for item in data:
-        total_q += 1
-        qid = str(item["question_id"])
-        qtype = str(item["question_type"])
-        is_abs = qid.endswith("_abs")
-        question = str(item["question"])
-        answer = item.get("answer")
-        sess_ids: list[str] = list(item["haystack_session_ids"])
-        sess_dates: list[str] = list(item["haystack_dates"])
-        sessions_raw: list[list[dict[str, Any]]] = list(item["haystack_sessions"])
-        gold_sess_ids = set(item.get("answer_session_ids") or [])
+        for item in data:
+            total_q += 1
+            qid = str(item["question_id"])
+            if qid in visited:
+                raise ValueError("Duplicate LongMemEval question ID")
+            visited.add(qid)
+            qtype = str(item["question_type"])
+            is_abs = qid.endswith("_abs")
+            checkpoint = (
+                checkpoint_dir / (opaque_reference(qid) + ".json")
+                if checkpoint_dir is not None
+                else None
+            )
+            if checkpoint is not None and checkpoint.exists():
+                cached = json.loads(checkpoint.read_text(encoding="utf-8"))
+                if cached["id"] != qid or cached["category"] != qtype:
+                    raise ValueError("Mismatched retrieval checkpoint item")
+                latencies.append(cached["latency_ms"])
+                cached_elapsed += cached["elapsed_s"]
+                if is_abs:
+                    abs_rows.append(cached["metrics"])
+                else:
+                    pos_rows.append(cached["metrics"])
+                    by_cat_rows[qtype].append(cached["metrics"])
+                if cached["failure"] and len(failures) < max_failures:
+                    failures.append(BenchmarkFailureSample.model_validate(cached["failure"]))
+                if e2e_pack_dir is not None:
+                    reader = cached["reader"]
+                    e2e_reader_rows.append(reader)
+                    e2e_gold_map[reader["item_id"]] = cached["gold"]
+                continue
+            question_t0 = time.perf_counter()
+            question = str(item["question"])
+            answer = item.get("answer")
+            sess_ids: list[str] = list(item["haystack_session_ids"])
+            sess_dates: list[str] = list(item["haystack_dates"])
+            sessions_raw: list[list[dict[str, Any]]] = list(item["haystack_sessions"])
+            gold_sess_ids = set(item.get("answer_session_ids") or [])
 
-        sessions_payload: list[dict[str, Any]] = []
-        gold_turn_ids: set[str] = set()
-        raw_to_sess: dict[str, str] = {}
-        raw_to_text: dict[str, str] = {}
-        raw_to_meta: dict[str, tuple[str, str, str, str]] = {}  # (role, sdate, content, prev_content)
-        ep_to_sess: dict[str, str] = {}
-        sess_to_raw_ids: dict[str, list[str]] = defaultdict(list)
+            sessions_payload: list[dict[str, Any]] = []
+            gold_turn_ids: set[str] = set()
+            raw_to_sess: dict[str, str] = {}
+            raw_to_text: dict[str, str] = {}
+            raw_to_meta: dict[
+                str, tuple[str, str, str, str]
+            ] = {}  # (role, sdate, content, prev_content)
+            ep_to_sess: dict[str, str] = {}
+            sess_to_raw_ids: dict[str, list[str]] = defaultdict(list)
 
-        for sidx, (sid, sdate, turns) in enumerate(
-            zip(sess_ids, sess_dates, sessions_raw, strict=False)
-        ):
-            t_sess = _parse_longmemeval_datetime_ms(sdate, sidx)
-            ep_id = f"{sid}__s{sidx}"
-            ep_to_sess[ep_id] = sid
-            turns_payload: list[dict[str, Any]] = []
-            prev_content = ""
-            for tidx, turn in enumerate(turns):
-                rid = f"t_{sidx}_{tidx}"
-                role = str(turn.get("role") or "user")
-                actor = "self" if role == "user" else "assistant"
-                content = str(turn.get("content") or "")
-                stamped = f"[{sdate}] {role}: {content}"
-                raw_to_sess[rid] = sid
-                raw_to_text[rid] = stamped
-                raw_to_meta[rid] = (role, sdate, content, prev_content)
-                prev_content = content[:260]
-                sess_to_raw_ids[sid].append(rid)
-                if turn.get("has_answer"):
-                    gold_turn_ids.add(rid)
-                turns_payload.append(
+            for sidx, (sid, sdate, turns) in enumerate(
+                zip(sess_ids, sess_dates, sessions_raw, strict=False)
+            ):
+                t_sess = _parse_longmemeval_datetime_ms(sdate, sidx)
+                ep_id = f"{sid}__s{sidx}"
+                ep_to_sess[ep_id] = sid
+                turns_payload: list[dict[str, Any]] = []
+                prev_content = ""
+                for tidx, turn in enumerate(turns):
+                    rid = f"t_{sidx}_{tidx}"
+                    role = str(turn.get("role") or "user")
+                    actor = "self" if role == "user" else "assistant"
+                    content = str(turn.get("content") or "")
+                    stamped = f"[{sdate}] {role}: {content}"
+                    raw_to_sess[rid] = sid
+                    raw_to_text[rid] = stamped
+                    raw_to_meta[rid] = (role, sdate, content, prev_content)
+                    prev_content = content[:260]
+                    sess_to_raw_ids[sid].append(rid)
+                    if turn.get("has_answer"):
+                        gold_turn_ids.add(rid)
+                    turns_payload.append(
+                        {
+                            "id": rid,
+                            "source_id": f"{ep_id}#t{tidx}",
+                            "t_start": t_sess + tidx * 10_000,
+                            "actor": actor,
+                            "title": f"Session {sid} ({sdate})",
+                            "text": stamped,
+                            "locator": f"longmemeval://{qid}/{sid}#t{tidx}",
+                        }
+                    )
+                sessions_payload.append(
                     {
-                        "id": rid,
-                        "source_id": f"{ep_id}#t{tidx}",
-                        "t_start": t_sess + tidx * 10_000,
-                        "actor": actor,
+                        "episode_id": ep_id,
                         "title": f"Session {sid} ({sdate})",
-                        "text": stamped,
-                        "locator": f"longmemeval://{qid}/{sid}#t{tidx}",
+                        "summary": "",
+                        "status": "pending_curation",
+                        "t_start": t_sess,
+                        "t_end": t_sess + max(1, len(turns_payload)) * 10_000,
+                        "turns": turns_payload,
                     }
                 )
-            sessions_payload.append(
-                {
-                    "episode_id": ep_id,
-                    "title": f"Session {sid} ({sdate})",
-                    "summary": "",
-                    "status": "pending_curation",
-                    "t_start": t_sess,
-                    "t_end": t_sess + max(1, len(turns_payload)) * 10_000,
-                    "turns": turns_payload,
-                }
-            )
 
-        q_date_ms = _parse_longmemeval_datetime_ms(item.get("question_date"), len(sess_ids))
-        store = HubStore(Path("/tmp/raw-memory-bench-unused"), in_memory=True)
-        try:
-            store.ingest_sessions_bulk(sessions_payload, project=f"lme-{qid}")
-            if use_semantic:
-                # Stage 1: Multi-chunk topic-preserving Episode MaxSim when reranker/v0.6 is active,
-                # or single-vector episode embedding for v0.5 semantic-only mode.
-                store.index_semantic(
-                    kinds=("episode_chunk",) if use_reranker else ("episode",),
-                    model_name=embed_model,
+            q_date_ms = _parse_longmemeval_datetime_ms(item.get("question_date"), len(sess_ids))
+            store = HubStore(Path("/tmp/raw-memory-bench-unused"), in_memory=True)
+            try:
+                store.ingest_sessions_bulk(sessions_payload, project=f"lme-{qid}")
+                if use_semantic:
+                    # Stage 1: Multi-chunk topic-preserving Episode MaxSim when reranker/v0.6 is active,
+                    # or single-vector episode embedding for v0.5 semantic-only mode.
+                    store.index_semantic(
+                        kinds=("episode_chunk",) if use_reranker else ("episode",),
+                        model_name=embed_model,
+                        embed_cache=embed_cache,
+                    )
+
+                t0 = time.perf_counter()
+                is_large_haystack = len(sessions_payload) > 120
+                searched = store.search_context(
+                    question,
+                    reference_time_ms=q_date_ms,
+                    limit=max(top_k * 2, 36 if is_large_haystack else 24),
+                    agent=True,
+                    max_tokens=32_000,
+                    use_semantic=use_semantic,
+                    embed_model=embed_model,
                     embed_cache=embed_cache,
+                    use_reranker=use_reranker,
+                    rerank_model=rerank_model,
+                    rerank_kinds=("episode",) if use_reranker else (),
                 )
 
-            t0 = time.perf_counter()
-            is_large_haystack = len(sessions_payload) > 120
-            searched = store.search_context(
-                question,
-                reference_time_ms=q_date_ms,
-                limit=max(top_k * 2, 36 if is_large_haystack else 24),
-                agent=True,
-                max_tokens=32_000,
-                use_semantic=use_semantic,
-                embed_model=embed_model,
-                embed_cache=embed_cache,
-                use_reranker=use_reranker,
-                rerank_model=rerank_model,
-                rerank_kinds=("episode",) if use_reranker else (),
-            )
+                raw_hits = searched.get("raw_matches") or []
+                ep_hits = searched.get("episodes") or []
+                tw_meta = searched.get("temporal_window")
 
-            raw_hits = searched.get("raw_matches") or []
-            ep_hits = searched.get("episodes") or []
-            tw_meta = searched.get("temporal_window")
-
-            # Derive session ranking: `ep_hits` from `store.search_context` ALREADY fuses
-            # BM25 + Multi-Chunk MaxSim + Temporal Window + Stage-1.5 Session-Chunk Cross-Encoder.
-            sess_scores: dict[str, float] = {}
-            rrf_k = 15.0
-            for rank, ep in enumerate(ep_hits):
-                sid = ep_to_sess.get(ep["id"], ep["id"])
-                sess_scores[sid] = sess_scores.get(sid, 0.0) + (2.00 if use_semantic else 1.15) / (
-                    rrf_k + rank + 1
-                )
-            if not use_semantic:
-                seen_raw_sess: dict[str, int] = {}
-                for rank, hit in enumerate(raw_hits):
-                    sid = raw_to_sess.get(hit["id"])
-                    if sid:
-                        cnt = seen_raw_sess.get(sid, 0)
-                        if cnt < 2:
-                            decay = 1.0 if cnt == 0 else 0.25
-                            sess_scores[sid] = sess_scores.get(sid, 0.0) + (
-                                0.90 * decay / (rrf_k + rank + 1)
-                            )
-                            seen_raw_sess[sid] = cnt + 1
-            ranked_sessions = [
-                sid for sid, _ in sorted(sess_scores.items(), key=lambda kv: kv[1], reverse=True)
-            ][: max(top_k, 12)]
-
-            bm25_turns = [h["id"] for h in raw_hits]
-            if use_semantic and embed_cache is not None:
-                # Stage 2: Turn-level dense semantic reranking inside top candidate sessions
-                from context_hub.semantic import (
-                    DEFAULT_EMBED_MODEL,
-                    calibrate_rerank_blend,
-                    cosine_top_k,
-                    query_targets_assistant,
-                    rerank_candidates,
-                    reranker_available,
-                    rrf_fuse_lists,
-                    select_rerank_model,
-                )
-
-                active_model = embed_model or DEFAULT_EMBED_MODEL
-                from context_hub.temporal import (
-                    TemporalWindow,
-                    extract_event_timestamps_ms,
-                    temporal_proximity_score,
-                )
-
-                tw_obj = (
-                    TemporalWindow(
-                        start_ms=int(tw_meta["start_ms"]),
-                        end_ms=int(tw_meta["end_ms"]),
-                        center_ms=int(tw_meta["center_ms"]),
-                        specificity=str(tw_meta.get("specificity") or "range"),
-                        matched_phrase=str(tw_meta.get("matched_phrase") or ""),
-                    )
-                    if tw_meta
-                    else None
-                )
-                sess_date_ms_map = {
-                    sid: _parse_longmemeval_datetime_ms(sdate, idx)
-                    for idx, (sid, sdate) in enumerate(zip(sess_ids, sess_dates, strict=False))
-                }
-                cand_sess_n = (14 if is_large_haystack else 10) if use_reranker else 8
-                cand_rids: list[str] = []
-                seen_r: set[str] = set()
-                cand_sids_list = list(ranked_sessions[:cand_sess_n])
-                # Guarantee exact-date sessions inside a point-in-time window enter Stage-2 turns
-                if tw_obj is not None and tw_obj.specificity == "point":
-                    for sid, s_ms in sess_date_ms_map.items():
-                        prox_s = temporal_proximity_score(s_ms, s_ms, tw_obj)
-                        if prox_s >= 0.65 and sid not in cand_sids_list:
-                            cand_sids_list.append(sid)
-                        if prox_s >= 0.80:
-                            sess_scores[sid] = sess_scores.get(sid, 0.0) + 0.10 * prox_s
-                for sid in cand_sids_list:
-                    for rid in sess_to_raw_ids.get(sid, []):
-                        if rid not in seen_r:
-                            seen_r.add(rid)
-                            cand_rids.append(rid)
-                for rid in bm25_turns[:20]:
-                    if rid not in seen_r:
-                        seen_r.add(rid)
-                        cand_rids.append(rid)
-
-                if cand_rids:
-                    cand_texts = [raw_to_text.get(rid, "")[:1400] for rid in cand_rids]
-                    q_vec = embed_cache.embed_texts([question], model_name=active_model)[0]
-                    cand_mat = embed_cache.embed_texts(cand_texts, model_name=active_model)
-                    sem_turn_pairs = cosine_top_k(
-                        q_vec, cand_rids, cand_mat, top_k=max(top_k * 3, 30)
-                    )
-                    sem_turns = [rid for rid, _ in sem_turn_pairs]
-                    turn_lists: list[tuple[list[str], float]] = [
-                        (bm25_turns, 0.95),
-                        (sem_turns, 1.45),
-                    ]
-                    if tw_obj is not None:
-                        tw_turn_scored: list[tuple[str, float]] = []
-                        for rid, sc in sem_turn_pairs:
-                            sid_t = raw_to_sess.get(rid, "")
-                            t_ms_t = sess_date_ms_map.get(sid_t, 0)
-                            prox_t = temporal_proximity_score(t_ms_t, t_ms_t, tw_obj)
-                            # Bi-temporal: check resolved event timestamps mentioned inside the turn
-                            ev_times = extract_event_timestamps_ms(
-                                raw_to_meta.get(rid, ("user", "", "", ""))[2], t_ms_t
-                            )
-                            for ev_ms in ev_times:
-                                prox_t = max(prox_t, temporal_proximity_score(ev_ms, ev_ms, tw_obj))
-                            if prox_t > 0.15:
-                                tw_turn_scored.append((rid, 0.55 * sc + 0.45 * prox_t))
-                        tw_turn_scored.sort(key=lambda kv: kv[1], reverse=True)
-                        tw_turn_ids = [rid for rid, _ in tw_turn_scored]
-                        if tw_turn_ids:
-                            turn_lists.append(
-                                (tw_turn_ids, 1.45 if tw_obj.specificity == "point" else 0.70)
-                            )
-                    fused_turns = rrf_fuse_lists(turn_lists, k=20.0)
-
-                    # Stage 3: Local ONNX Cross-Encoder with confidence-adaptive calibrated blend
-                    if use_reranker and reranker_available() and fused_turns:
-                        ce_pool = fused_turns[:28]
-                        ce_pairs: list[tuple[str, str]] = []
-                        for rid in ce_pool:
-                            role, sdate, content, prev_c = raw_to_meta.get(
-                                rid, ("user", "", raw_to_text.get(rid, ""), "")
-                            )
-                            if role == "user":
-                                # Keep user turns crisp & unpolluted by verbose prior assistant monologues
-                                doc = f"User ({sdate}): {content[:950]}"
-                            else:
-                                doc = f"Assistant ({sdate}): {content[:950]}"
-                                # Only attach prior user turn when it was a question (avoids copying
-                                # user fact statements into assistant replies and stealing Turn R@1!)
-                                if prev_c and "?" in prev_c:
-                                    doc += f"\n[In reply to question]: {prev_c[:150]}"
-                            ce_pairs.append((rid, doc))
-                        rmodel = select_rerank_model(question, rerank_model)
-                        ce_scored = rerank_candidates(question, ce_pairs, model_name=rmodel)
-                        if ce_scored:
-                            # First-person authority prior (RFC-0003): human-authored turns are
-                            # primary ground truth unless the query explicitly recalls a prior
-                            # assistant response/recommendation.
-                            asks_assistant = query_targets_assistant(question)
-                            role_bonuses: dict[str, float] = {}
-                            for rid in ce_pool:
-                                role_r = raw_to_meta.get(rid, ("user", "", "", ""))[0]
-                                b_val = 0.0
-                                if asks_assistant and role_r == "assistant":
-                                    b_val += 0.14
-                                elif not asks_assistant and role_r == "user":
-                                    b_val += 0.16
-                                if tw_obj is not None and tw_obj.specificity == "point":
-                                    sid_r = raw_to_sess.get(rid, "")
-                                    t_ms_r = sess_date_ms_map.get(sid_r, 0)
-                                    prox_r = temporal_proximity_score(t_ms_r, t_ms_r, tw_obj)
-                                    if prox_r > 0.2:
-                                        b_val += 0.34 * prox_r
-                                if b_val > 0.0:
-                                    role_bonuses[rid] = b_val
-                            blended_turns = calibrate_rerank_blend(
-                                fused_turns[:28],
-                                ce_scored,
-                                extra_bonuses=role_bonuses,
-                                high_ce_weight=0.80,
-                                low_ce_weight=0.42,
-                            )
-                            ranked_turns = [rid for rid, _ in blended_turns][:top_k]
-                            # Feed calibrated top Cross-Encoder turn evidence back into session ranking
-                            seen_ce_sess: dict[str, int] = {}
-                            for rank, (rid, bscore) in enumerate(blended_turns[:12]):
-                                sid = raw_to_sess.get(rid)
-                                if sid:
-                                    cnt = seen_ce_sess.get(sid, 0)
-                                    if cnt < 2:
-                                        decay = 1.0 if cnt == 0 else 0.25
-                                        sess_scores[sid] = sess_scores.get(sid, 0.0) + (
-                                            (1.10 + 0.60 * bscore) * decay / (rrf_k + rank + 1)
-                                        )
-                                        seen_ce_sess[sid] = cnt + 1
-                        else:
-                            ranked_turns = fused_turns[:top_k]
-                    else:
-                        ranked_turns = fused_turns[:top_k]
-
-                    # Refine session ranking with deduplicated semantic turns
-                    seen_sem_sess: dict[str, int] = {}
-                    for rank, rid in enumerate(sem_turns[:12]):
-                        sid = raw_to_sess.get(rid)
+                # Derive session ranking: `ep_hits` from `store.search_context` ALREADY fuses
+                # BM25 + Multi-Chunk MaxSim + Temporal Window + Stage-1.5 Session-Chunk Cross-Encoder.
+                sess_scores: dict[str, float] = {}
+                rrf_k = 15.0
+                for rank, ep in enumerate(ep_hits):
+                    sid = ep_to_sess.get(ep["id"], ep["id"])
+                    sess_scores[sid] = sess_scores.get(sid, 0.0) + (
+                        2.00 if use_semantic else 1.15
+                    ) / (rrf_k + rank + 1)
+                if not use_semantic:
+                    seen_raw_sess: dict[str, int] = {}
+                    for rank, hit in enumerate(raw_hits):
+                        sid = raw_to_sess.get(hit["id"])
                         if sid:
-                            cnt = seen_sem_sess.get(sid, 0)
+                            cnt = seen_raw_sess.get(sid, 0)
                             if cnt < 2:
                                 decay = 1.0 if cnt == 0 else 0.25
                                 sess_scores[sid] = sess_scores.get(sid, 0.0) + (
-                                    0.75 * decay / (rrf_k + rank + 1)
+                                    0.90 * decay / (rrf_k + rank + 1)
                                 )
-                                seen_sem_sess[sid] = cnt + 1
-                    ranked_sessions = [
-                        sid
-                        for sid, _ in sorted(sess_scores.items(), key=lambda kv: kv[1], reverse=True)
-                    ][:top_k]
+                                seen_raw_sess[sid] = cnt + 1
+                ranked_sessions = [
+                    sid
+                    for sid, _ in sorted(sess_scores.items(), key=lambda kv: kv[1], reverse=True)
+                ][: max(top_k, 12)]
+
+                bm25_turns = [h["id"] for h in raw_hits]
+                if use_semantic and embed_cache is not None:
+                    # Stage 2: Turn-level dense semantic reranking inside top candidate sessions
+                    from context_hub.semantic import (
+                        DEFAULT_EMBED_MODEL,
+                        calibrate_rerank_blend,
+                        cosine_top_k,
+                        query_targets_assistant,
+                        rerank_candidates,
+                        reranker_available,
+                        rrf_fuse_lists,
+                        select_rerank_model,
+                    )
+
+                    active_model = embed_model or DEFAULT_EMBED_MODEL
+                    from context_hub.temporal import (
+                        TemporalWindow,
+                        extract_event_timestamps_ms,
+                        temporal_proximity_score,
+                    )
+
+                    tw_obj = (
+                        TemporalWindow(
+                            start_ms=int(tw_meta["start_ms"]),
+                            end_ms=int(tw_meta["end_ms"]),
+                            center_ms=int(tw_meta["center_ms"]),
+                            specificity=str(tw_meta.get("specificity") or "range"),
+                            matched_phrase=str(tw_meta.get("matched_phrase") or ""),
+                        )
+                        if tw_meta
+                        else None
+                    )
+                    sess_date_ms_map = {
+                        sid: _parse_longmemeval_datetime_ms(sdate, idx)
+                        for idx, (sid, sdate) in enumerate(zip(sess_ids, sess_dates, strict=False))
+                    }
+                    cand_sess_n = (14 if is_large_haystack else 10) if use_reranker else 8
+                    cand_rids: list[str] = []
+                    seen_r: set[str] = set()
+                    cand_sids_list = list(ranked_sessions[:cand_sess_n])
+                    # Guarantee exact-date sessions inside a point-in-time window enter Stage-2 turns
+                    if tw_obj is not None and tw_obj.specificity == "point":
+                        for sid, s_ms in sess_date_ms_map.items():
+                            prox_s = temporal_proximity_score(s_ms, s_ms, tw_obj)
+                            if prox_s >= 0.65 and sid not in cand_sids_list:
+                                cand_sids_list.append(sid)
+                            if prox_s >= 0.80:
+                                sess_scores[sid] = sess_scores.get(sid, 0.0) + 0.10 * prox_s
+                    for sid in cand_sids_list:
+                        for rid in sess_to_raw_ids.get(sid, []):
+                            if rid not in seen_r:
+                                seen_r.add(rid)
+                                cand_rids.append(rid)
+                    for rid in bm25_turns[:20]:
+                        if rid not in seen_r:
+                            seen_r.add(rid)
+                            cand_rids.append(rid)
+
+                    if cand_rids:
+                        cand_texts = [raw_to_text.get(rid, "")[:1400] for rid in cand_rids]
+                        q_vec = embed_cache.embed_texts([question], model_name=active_model)[0]
+                        cand_mat = embed_cache.embed_texts(cand_texts, model_name=active_model)
+                        sem_turn_pairs = cosine_top_k(
+                            q_vec, cand_rids, cand_mat, top_k=max(top_k * 3, 30)
+                        )
+                        sem_turns = [rid for rid, _ in sem_turn_pairs]
+                        turn_lists: list[tuple[list[str], float]] = [
+                            (bm25_turns, 0.95),
+                            (sem_turns, 1.45),
+                        ]
+                        if tw_obj is not None:
+                            tw_turn_scored: list[tuple[str, float]] = []
+                            for rid, sc in sem_turn_pairs:
+                                sid_t = raw_to_sess.get(rid, "")
+                                t_ms_t = sess_date_ms_map.get(sid_t, 0)
+                                prox_t = temporal_proximity_score(t_ms_t, t_ms_t, tw_obj)
+                                # Bi-temporal: check resolved event timestamps mentioned inside the turn
+                                ev_times = extract_event_timestamps_ms(
+                                    raw_to_meta.get(rid, ("user", "", "", ""))[2], t_ms_t
+                                )
+                                for ev_ms in ev_times:
+                                    prox_t = max(
+                                        prox_t, temporal_proximity_score(ev_ms, ev_ms, tw_obj)
+                                    )
+                                if prox_t > 0.15:
+                                    tw_turn_scored.append((rid, 0.55 * sc + 0.45 * prox_t))
+                            tw_turn_scored.sort(key=lambda kv: kv[1], reverse=True)
+                            tw_turn_ids = [rid for rid, _ in tw_turn_scored]
+                            if tw_turn_ids:
+                                turn_lists.append(
+                                    (tw_turn_ids, 1.45 if tw_obj.specificity == "point" else 0.70)
+                                )
+                        fused_turns = rrf_fuse_lists(turn_lists, k=20.0)
+
+                        # Stage 3: Local ONNX Cross-Encoder with confidence-adaptive calibrated blend
+                        if use_reranker and reranker_available() and fused_turns:
+                            ce_pool = fused_turns[:28]
+                            ce_pairs: list[tuple[str, str]] = []
+                            for rid in ce_pool:
+                                role, sdate, content, prev_c = raw_to_meta.get(
+                                    rid, ("user", "", raw_to_text.get(rid, ""), "")
+                                )
+                                if role == "user":
+                                    # Keep user turns crisp & unpolluted by verbose prior assistant monologues
+                                    doc = f"User ({sdate}): {content[:950]}"
+                                else:
+                                    doc = f"Assistant ({sdate}): {content[:950]}"
+                                    # Only attach prior user turn when it was a question (avoids copying
+                                    # user fact statements into assistant replies and stealing Turn R@1!)
+                                    if prev_c and "?" in prev_c:
+                                        doc += f"\n[In reply to question]: {prev_c[:150]}"
+                                ce_pairs.append((rid, doc))
+                            rmodel = select_rerank_model(question, rerank_model)
+                            ce_scored = rerank_candidates(question, ce_pairs, model_name=rmodel)
+                            if ce_scored:
+                                # First-person authority prior (RFC-0003): human-authored turns are
+                                # primary ground truth unless the query explicitly recalls a prior
+                                # assistant response/recommendation.
+                                asks_assistant = query_targets_assistant(question)
+                                role_bonuses: dict[str, float] = {}
+                                for rid in ce_pool:
+                                    role_r = raw_to_meta.get(rid, ("user", "", "", ""))[0]
+                                    b_val = 0.0
+                                    if asks_assistant and role_r == "assistant":
+                                        b_val += 0.14
+                                    elif not asks_assistant and role_r == "user":
+                                        b_val += 0.16
+                                    if tw_obj is not None and tw_obj.specificity == "point":
+                                        sid_r = raw_to_sess.get(rid, "")
+                                        t_ms_r = sess_date_ms_map.get(sid_r, 0)
+                                        prox_r = temporal_proximity_score(t_ms_r, t_ms_r, tw_obj)
+                                        if prox_r > 0.2:
+                                            b_val += 0.34 * prox_r
+                                    if b_val > 0.0:
+                                        role_bonuses[rid] = b_val
+                                blended_turns = calibrate_rerank_blend(
+                                    fused_turns[:28],
+                                    ce_scored,
+                                    extra_bonuses=role_bonuses,
+                                    high_ce_weight=0.80,
+                                    low_ce_weight=0.42,
+                                )
+                                ranked_turns = [rid for rid, _ in blended_turns][:top_k]
+                                # Feed calibrated top Cross-Encoder turn evidence back into session ranking
+                                seen_ce_sess: dict[str, int] = {}
+                                for rank, (rid, bscore) in enumerate(blended_turns[:12]):
+                                    sid = raw_to_sess.get(rid)
+                                    if sid:
+                                        cnt = seen_ce_sess.get(sid, 0)
+                                        if cnt < 2:
+                                            decay = 1.0 if cnt == 0 else 0.25
+                                            sess_scores[sid] = sess_scores.get(sid, 0.0) + (
+                                                (1.10 + 0.60 * bscore) * decay / (rrf_k + rank + 1)
+                                            )
+                                            seen_ce_sess[sid] = cnt + 1
+                            else:
+                                ranked_turns = fused_turns[:top_k]
+                        else:
+                            ranked_turns = fused_turns[:top_k]
+
+                        # Refine session ranking with deduplicated semantic turns
+                        seen_sem_sess: dict[str, int] = {}
+                        for rank, rid in enumerate(sem_turns[:12]):
+                            sid = raw_to_sess.get(rid)
+                            if sid:
+                                cnt = seen_sem_sess.get(sid, 0)
+                                if cnt < 2:
+                                    decay = 1.0 if cnt == 0 else 0.25
+                                    sess_scores[sid] = sess_scores.get(sid, 0.0) + (
+                                        0.75 * decay / (rrf_k + rank + 1)
+                                    )
+                                    seen_sem_sess[sid] = cnt + 1
+                        ranked_sessions = [
+                            sid
+                            for sid, _ in sorted(
+                                sess_scores.items(), key=lambda kv: kv[1], reverse=True
+                            )
+                        ][:top_k]
+                    else:
+                        ranked_turns = bm25_turns[:top_k]
+                        ranked_sessions = ranked_sessions[:top_k]
                 else:
                     ranked_turns = bm25_turns[:top_k]
                     ranked_sessions = ranked_sessions[:top_k]
-            else:
-                ranked_turns = bm25_turns[:top_k]
-                ranked_sessions = ranked_sessions[:top_k]
 
-            latencies.append((time.perf_counter() - t0) * 1000.0)
-            ranked_texts = [raw_to_text.get(rid, "") for rid in ranked_turns]
+                latencies.append((time.perf_counter() - t0) * 1000.0)
+                ranked_texts = [raw_to_text.get(rid, "") for rid in ranked_turns]
 
-            sess_m = compute_ranking_metrics(ranked_sessions, gold_sess_ids, ks=(1, 5, 10))
-            if e2e_pack_dir is not None:
-                sess_to_date_map = dict(zip(sess_ids, sess_dates, strict=False))
-                top_hit_set = set(ranked_turns[:top_k])
-                chosen_rids: set[str] = set()
-                for rid in ranked_turns[:top_k]:
-                    sid_c = raw_to_sess.get(rid)
-                    if not sid_c:
-                        continue
-                    s_rids = sess_to_raw_ids.get(sid_c, [])
-                    if rid in s_rids:
-                        idx_c = s_rids.index(rid)
-                        for nb_i in (idx_c - 1, idx_c, idx_c + 1):
-                            if 0 <= nb_i < len(s_rids):
-                                chosen_rids.add(s_rids[nb_i])
-                for sid_c in ranked_sessions[:5]:
-                    for rid in sess_to_raw_ids.get(sid_c, []):
-                        chosen_rids.add(rid)
-                # Allocate budget in retrieval-rank priority FIRST so rank-#1 sessions never get
-                # starved by older low-rank distractors, then render selected sessions chronologically.
-                rank_ordered_sids: list[str] = []
-                for sid_c in ranked_sessions[:5]:
-                    if sid_c not in rank_ordered_sids:
-                        rank_ordered_sids.append(sid_c)
-                for rid in ranked_turns[:top_k]:
-                    sid_c = raw_to_sess.get(rid)
-                    if sid_c and sid_c not in rank_ordered_sids:
-                        rank_ordered_sids.append(sid_c)
-                selected_blocks: list[tuple[int, str]] = []
-                used_c = 0
-                for sid_c in rank_ordered_sids:
-                    sd_c = sess_to_date_map.get(sid_c, "")
-                    bl_lines = [f"=== Session ({sd_c}) ==="]
-                    for rid in sess_to_raw_ids.get(sid_c, []):
-                        if rid not in chosen_rids:
-                            continue
-                        rr_role, _, rr_content, _ = raw_to_meta[rid]
-                        if rid in top_hit_set:
-                            cap_l = 4000
-                        elif rr_role == "user":
-                            cap_l = 1200
-                        else:
-                            cap_l = 1800
-                        bl_lines.append(f"{rr_role}: {rr_content[:cap_l]}")
-                    if len(bl_lines) > 1:
-                        blk_str = "\n".join(bl_lines)
-                        if used_c + len(blk_str) > 36_000 and selected_blocks:
-                            continue
-                        selected_blocks.append(
-                            (_parse_longmemeval_datetime_ms(sd_c, 0), blk_str)
-                        )
-                        used_c += len(blk_str)
-                selected_blocks.sort(key=lambda kv: kv[0])
-                ctx_text = "\n\n".join(b for _, b in selected_blocks)
-                full_chars = sum(len(t) + 12 for t in raw_to_text.values())
-                e2e_reader_rows.append(
-                    {
-                        "item_id": qid,
-                        "question": question,
-                        "question_date": str(item.get("question_date") or ""),
-                        "context_text": ctx_text,
-                        "context_tokens": max(1, len(ctx_text) // 4),
-                    }
-                )
-                e2e_gold_map[qid] = {
-                    "item_id": qid,
-                    "category": qtype,
-                    "is_abstention": is_abs,
-                    "question": question,
-                    "question_date": str(item.get("question_date") or ""),
-                    "gold_answer": str(answer or ""),
-                    "retrieval_hit_at_5": bool(sess_m["r@5"] > 0 or is_abs),
-                    "retrieval_hit_at_10": bool(sess_m["r@10"] > 0 or is_abs),
-                    "context_tokens": max(1, len(ctx_text) // 4),
-                    "full_history_tokens": max(1, full_chars // 4),
-                }
-            if is_abs:
-                abs_rows.append(
-                    {
-                        "refuting_sess_r@5": sess_m["r@5"],
-                        "refuting_sess_r@10": sess_m["r@10"],
-                        "zero_hit_rate": 1.0 if not ranked_turns else 0.0,
-                    }
-                )
-                continue
-
-            turn_m = compute_ranking_metrics(ranked_turns, gold_turn_ids, ks=(1, 5, 10))
-            row = {
-                "sess_r@1": sess_m["r@1"],
-                "sess_r@5": sess_m["r@5"],
-                "sess_r@10": sess_m["r@10"],
-                "sess_all_r@5": sess_m["all_r@5"],
-                "sess_all_r@10": sess_m["all_r@10"],
-                "sess_ndcg@5": sess_m["ndcg@5"],
-                "sess_ndcg@10": sess_m["ndcg@10"],
-                "sess_mrr": sess_m["mrr"],
-                "turn_r@1": turn_m["r@1"],
-                "turn_r@5": turn_m["r@5"],
-                "turn_r@10": turn_m["r@10"],
-                "turn_ndcg@5": turn_m["ndcg@5"],
-                "turn_ndcg@10": turn_m["ndcg@10"],
-                "turn_mrr": turn_m["mrr"],
-                "ans_cov@5": 1.0 if answer_span_present(answer, ranked_texts[:5]) else 0.0,
-                "ans_cov@10": 1.0 if answer_span_present(answer, ranked_texts[:10]) else 0.0,
-            }
-            pos_rows.append(row)
-            by_cat_rows[qtype].append(row)
-
-            if row["sess_r@5"] == 0.0 and len(failures) < max_failures:
-                failures.append(
-                    BenchmarkFailureSample(
-                        suite=split_name,
-                        item_id=qid,
-                        category=qtype,
+                sess_m = compute_ranking_metrics(ranked_sessions, gold_sess_ids, ks=(1, 5, 10))
+                if e2e_pack_dir is not None:
+                    r_row, g_entry = pack_longmemeval_e2e_context(
+                        qid=qid,
                         question=question,
-                        expected_answer=str(answer or ""),
-                        gold_ids=sorted(gold_sess_ids),
-                        retrieved_top_ids=ranked_sessions[:5],
-                        retrieved_top_snippets=[t[:220] for t in ranked_texts[:3]],
-                        reason="miss_at_5" if ranked_sessions else "zero_hits",
+                        q_date=str(item.get("question_date") or ""),
+                        q_date_ms=q_date_ms,
+                        answer=str(answer or ""),
+                        qtype=qtype,
+                        is_abs=is_abs,
+                        ranked_sessions=ranked_sessions,
+                        ranked_turns=ranked_turns,
+                        sess_ids=sess_ids,
+                        sess_dates=sess_dates,
+                        sess_to_raw_ids=sess_to_raw_ids,
+                        raw_to_sess=raw_to_sess,
+                        raw_to_meta=raw_to_meta,
+                        raw_to_text=raw_to_text,
+                        gold_sess_ids=gold_sess_ids,
+                        gold_turn_ids=gold_turn_ids,
+                        top_sessions=10,
+                        top_turns=max(top_k, 12),
                     )
+                    e2e_reader_rows.append(r_row)
+                    e2e_gold_map[g_entry["item_id"]] = g_entry
+                if is_abs:
+                    abs_rows.append(
+                        {
+                            "refuting_sess_r@5": sess_m["r@5"],
+                            "refuting_sess_r@10": sess_m["r@10"],
+                            "zero_hit_rate": 1.0 if not ranked_turns else 0.0,
+                        }
+                    )
+                    persist(checkpoint, qid, qtype, question_t0, abs_rows[-1])
+                    continue
+
+                turn_m = compute_ranking_metrics(ranked_turns, gold_turn_ids, ks=(1, 5, 10))
+                row = {
+                    "sess_r@1": sess_m["r@1"],
+                    "sess_r@5": sess_m["r@5"],
+                    "sess_r@10": sess_m["r@10"],
+                    "sess_all_r@5": sess_m["all_r@5"],
+                    "sess_all_r@10": sess_m["all_r@10"],
+                    "sess_ndcg@5": sess_m["ndcg@5"],
+                    "sess_ndcg@10": sess_m["ndcg@10"],
+                    "sess_mrr": sess_m["mrr"],
+                    "turn_r@1": turn_m["r@1"],
+                    "turn_r@5": turn_m["r@5"],
+                    "turn_r@10": turn_m["r@10"],
+                    "turn_ndcg@5": turn_m["ndcg@5"],
+                    "turn_ndcg@10": turn_m["ndcg@10"],
+                    "turn_mrr": turn_m["mrr"],
+                    "ans_cov@5": 1.0 if answer_span_present(answer, ranked_texts[:5]) else 0.0,
+                    "ans_cov@10": 1.0 if answer_span_present(answer, ranked_texts[:10]) else 0.0,
+                }
+                pos_rows.append(row)
+                by_cat_rows[qtype].append(row)
+
+                if row["sess_r@5"] == 0.0 and len(failures) < max_failures:
+                    failures.append(
+                        BenchmarkFailureSample(
+                            suite=split_name,
+                            item_id=qid,
+                            category=qtype,
+                            question=question,
+                            expected_answer=str(answer or ""),
+                            gold_ids=sorted(gold_sess_ids),
+                            retrieved_top_ids=ranked_sessions[:5],
+                            retrieved_top_snippets=[t[:220] for t in ranked_texts[:3]],
+                            reason="miss_at_5" if ranked_sessions else "zero_hits",
+                        )
+                    )
+                persist(checkpoint, qid, qtype, question_t0, row)
+            finally:
+                store.close()
+            if total_q % 25 == 0:
+                sys.stderr.write(
+                    f"[{split_name}] processed={total_q} scored={len(pos_rows)} elapsed={time.perf_counter() - t_wall0:.1f}s\n"
                 )
-        finally:
-            store.close()
+                sys.stderr.flush()
     finally:
         if embed_cache is not None:
             embed_cache.close()
@@ -1486,7 +1685,7 @@ def evaluate_longmemeval(
         abstention_metrics=_mean_metrics(abs_rows),
         latency_p50_ms=_percentile(latencies, 50),
         latency_p95_ms=_percentile(latencies, 95),
-        total_elapsed_s=round(time.perf_counter() - t_wall0, 2),
+        total_elapsed_s=round(cached_elapsed + time.perf_counter() - t_wall0, 2),
         sample_failures=failures,
     )
 
