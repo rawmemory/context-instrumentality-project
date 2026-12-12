@@ -108,9 +108,11 @@ Determine which client you are currently running inside and pick its `client_id`
 | Claude Desktop | `claude_desktop` | `lite` — 3-tool Lite MCP (≤500 tok) |
 | Gemini CLI | `gemini_cli` | `cli` — Single `raw-memory` Skill (~50 tok, 0 MCP) |
 | OpenCode | `opencode` | `cli` — Single `raw-memory` Skill (~50 tok, 0 MCP) |
+| DeepSeek Harness | `deepseek_harness` | `cli` in `~/.dsh/skills`. Optional Cordis patch for the chosen profile. |
+| WorkBuddy | `workbuddy` | `cli` in `~/.workbuddy/skills`. Optional `lite` stdio connector template. |
 | Zed | `zed` | `lite` — 3-tool Lite MCP (≤500 tok) |
 
-> **Why Lightweight by Default?** Coding Agents (`antigravity`, `claude_code`, `codex`, `cursor`, `windsurf`, `gemini_cli`, `opencode`) get ONLY a single ultra-thin `raw-memory` Skill (`~50 tokens` startup metadata, zero `mcpServers`, zero `CLAUDE.md`/`GEMINI.md` edits, zero `SessionStart` hooks) and call `raw-memory recall` / `raw-memory expand` / `raw-memory remember` on demand via CLI. Non-terminal desktop/editor clients (`claude_desktop`, `zed`) default to the 3-tool `lite` MCP (`recall`, `expand`, `remember`, `<=500 tokens` total schema). Power users can still opt into the 7-tool `compact` MCP (`recall_memory`, `remember`, `expand_evidence`, `find_related`, `consolidate_memory`, `vault_read`, `vault_request`) or per-project hooks anytime.
+> **Why Lightweight by Default?** Coding Agents (`antigravity`, `claude_code`, `codex`, `cursor`, `windsurf`, `gemini_cli`, `opencode`, `deepseek_harness`, `workbuddy`) get ONLY a single ultra-thin `raw-memory` Skill (`~50 tokens` startup metadata, zero `mcpServers`, zero `CLAUDE.md`/`GEMINI.md` edits, zero `SessionStart` hooks) and call `raw-memory recall` / `raw-memory expand` / `raw-memory remember` on demand via CLI. Non-terminal desktop/editor clients (`claude_desktop`, `zed`) default to the 3-tool `lite` MCP (`recall`, `expand`, `remember`, `<=500 tokens` total schema). Power users can still opt into the 7-tool `compact` MCP (`recall_memory`, `remember`, `expand_evidence`, `find_related`, `consolidate_memory`, `vault_read`, `vault_request`) or per-project hooks anytime.
 
 ### Option 4A · Workbench `:8765` Is Running (Preferred)
 

@@ -15,6 +15,7 @@ Defaults (REC-214):
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -28,6 +29,8 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.cli import PAUSE_SNAPSHOT_FILENAME, _render_hook_context_output
@@ -70,7 +73,7 @@ class AgentClientSpec:
     id: str
     name: str
     vendor: str
-    format: str  # "json" | "toml"
+    format: str  # "json" | "toml" | "skill"
     rel_config_path: str  # relative to home_dir
     restart_hint: str
     desc: str
@@ -201,6 +204,33 @@ DEFAULT_AGENT_CLIENTS: tuple[AgentClientSpec, ...] = (
         config_schema="opencode_mcp",
         detect_rel_paths=(".config/opencode", ".config/opencode/opencode.json"),
         detect_bins=("opencode",),
+    ),
+    AgentClientSpec(
+        id="deepseek_harness",
+        name="DeepSeek Harness",
+        vendor="DeepSeek",
+        format="skill",
+        rel_config_path=".dsh/skills/raw-memory/SKILL.md",
+        restart_hint="新开 Harness 会话。需要 MCP 时，将补丁应用到自己选择的配置。",
+        desc="轻量技能按需读取本地记忆，保留现有配置与模块。",
+        rel_skills_dir=".dsh/skills",
+        config_schema="cordis_patch",
+        detect_rel_paths=(".dsh",),
+        detect_bins=("dsh",),
+        detect_app_paths=("/Applications/DeepSeek Harness.app",),
+    ),
+    AgentClientSpec(
+        id="workbuddy",
+        name="WorkBuddy",
+        vendor="Tencent",
+        format="skill",
+        rel_config_path=".workbuddy/skills/raw-memory/SKILL.md",
+        restart_hint="打开新对话即可使用。无法运行本地命令时，可在连接器里导入极简 MCP。",
+        desc="记住写作偏好、项目背景和会议决定，换个助手也能接着用。",
+        rel_skills_dir=".workbuddy/skills",
+        config_schema="manual_mcp",
+        detect_rel_paths=(".workbuddy", "Library/Application Support/WorkBuddy AI"),
+        detect_app_paths=("/Applications/WorkBuddy AI.app",),
     ),
     AgentClientSpec(
         id="zed",
@@ -518,11 +548,11 @@ def _strip_codex_raw_memory_sections(text: str) -> str:
     return (result + "\n") if result else ""
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
+def _atomic_write_text(path: Path, content: str, *, backup: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_file():
+    if backup and path.is_file():
         bak = path.with_name(path.name + ".rawmemory.bak")
-        if not bak.exists():
+        if not bak.exists() and not bak.is_symlink():
             shutil.copy2(path, bak)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
@@ -842,7 +872,7 @@ def _inspect_skills(
     expected = bundled_skills if bundled_skills is not None else _load_bundled_skills()
 
     cli_skill_path = base_dir / SINGLE_CLI_SKILL_NAME / "SKILL.md"
-    cli_present = cli_skill_path.is_file()
+    cli_present = not _linked_skill(home_dir, cli_skill_path.parent) and cli_skill_path.is_file()
     cli_outdated = False
     startup_tokens = 0
 
@@ -853,7 +883,7 @@ def _inspect_skills(
             exp_cli = expected.get(SINGLE_CLI_SKILL_NAME)
             if exp_cli is not None and cur_cli.strip() != exp_cli.strip():
                 cli_outdated = True
-        except OSError:
+        except (OSError, UnicodeError):
             cli_outdated = True
 
     legacy_present: list[str] = []
@@ -861,14 +891,14 @@ def _inspect_skills(
     legacy_outdated: list[str] = []
     for name in SKILL_NAMES:
         skill_path = base_dir / name / "SKILL.md"
-        if not skill_path.is_file():
+        if _linked_skill(home_dir, skill_path.parent) or not skill_path.is_file():
             legacy_missing.append(name)
             continue
         legacy_present.append(name)
         try:
             cur_text = skill_path.read_text(encoding="utf-8")
             startup_tokens += estimate_text_tokens(_extract_skill_frontmatter(cur_text))
-        except OSError:
+        except (OSError, UnicodeError):
             legacy_outdated.append(name)
             continue
         exp_text = expected.get(name)
@@ -920,6 +950,78 @@ def _inspect_skills(
     }
 
 
+def _linked_skill(home: Path, folder: Path) -> bool:
+    current = home
+    for part in folder.relative_to(home).parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return (folder / "SKILL.md").is_symlink() or (folder / ".raw-memory.sha256").is_symlink()
+
+
+def _check_skill_targets(
+    spec: AgentClientSpec,
+    home: Path,
+    data_dir: Path | None,
+    *,
+    installing: bool = False,
+) -> None:
+    """Check *all* relevant files before changing the first layer. Never adopt a foreign skill."""
+    if not spec.rel_skills_dir:
+        return
+    expected = None
+    for name in ALL_MANAGED_SKILL_NAMES:
+        folder = home / spec.rel_skills_dir / name
+        skill = folder / "SKILL.md"
+        marker = folder / ".raw-memory.sha256"
+        if not installing and not (skill.exists() or skill.is_symlink()):
+            continue
+        error = f"保留自定义文件或链接，未更改 {skill}"
+        if _linked_skill(home, folder):
+            raise ValueError(error)
+        if not skill.exists():
+            if marker.exists() and (
+                not marker.is_file() or marker.stat().st_size > 128
+                or not re.fullmatch(rb"[0-9a-f]{64}\n?", marker.read_bytes())
+            ):
+                raise ValueError(error)
+            continue
+        if not skill.is_file() or skill.stat().st_size > 4 * 1024 * 1024:
+            raise ValueError(error)
+        content = skill.read_bytes()
+        if marker.exists():
+            if (not marker.is_file() or marker.stat().st_size > 128
+                    or marker.read_bytes().strip() != hashlib.sha256(content).hexdigest().encode()):
+                raise ValueError(error)
+        else:
+            # Exact pre-receipt installations are the only safe legacy migration.
+            expected = expected or _load_bundled_skills(data_dir)
+            if content != expected[name].encode("utf-8"):
+                raise ValueError(error)
+
+
+def _put_skill(folder: Path, body: str) -> None:
+    target = folder / "SKILL.md"
+    marker = folder / ".raw-memory.sha256"
+    payload = body.encode("utf-8")
+    if not target.is_file() or target.read_bytes() != payload:
+        _atomic_write_text(target, body, backup=False)
+    receipt = hashlib.sha256(payload).hexdigest() + "\n"
+    if not marker.is_file() or marker.read_bytes() != receipt.encode():
+        _atomic_write_text(marker, receipt, backup=False)
+
+
+def _remove_skill(folder: Path) -> bool:
+    target = folder / "SKILL.md"
+    if not target.is_file():
+        return False
+    target.unlink()
+    (folder / ".raw-memory.sha256").unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        folder.rmdir()  # Leave notes, examples and backups in place.
+    return True
+
+
 def _install_skills(
     spec: AgentClientSpec,
     *,
@@ -929,47 +1031,32 @@ def _install_skills(
 ) -> list[str]:
     if not spec.rel_skills_dir:
         return []
-    base_dir = home_dir / spec.rel_skills_dir
-    bundled = _load_bundled_skills(data_dir)
     mode = (skills_mode or "single").strip().lower()
+    if mode not in {"none", "single", "all"}:
+        raise ValueError(f"Unsupported skills_mode: {mode!r}")
     if mode == "none":
-        _uninstall_skills(spec, home_dir=home_dir)
+        _uninstall_skills(spec, home_dir=home_dir, data_dir=data_dir)
         return []
-
-    installed: list[str] = []
-    if mode == "single":
-        # Remove any legacy 4-skill directories so single-skill mode stays crisp & unambiguous
-        for legacy_name in SKILL_NAMES:
-            legacy_dir = base_dir / legacy_name
-            if legacy_dir.is_dir():
-                shutil.rmtree(legacy_dir)
-        target = base_dir / SINGLE_CLI_SKILL_NAME / "SKILL.md"
-        _atomic_write_text(target, bundled[SINGLE_CLI_SKILL_NAME])
-        installed.append(SINGLE_CLI_SKILL_NAME)
-        return installed
-
-    # Legacy 4-skill bundle ("all")
-    cli_dir = base_dir / SINGLE_CLI_SKILL_NAME
-    if cli_dir.is_dir():
-        shutil.rmtree(cli_dir)
-    for name in SKILL_NAMES:
-        target = base_dir / name / "SKILL.md"
-        _atomic_write_text(target, bundled[name])
-        installed.append(name)
-    return installed
+    _check_skill_targets(spec, home_dir, data_dir, installing=True)
+    base = home_dir / spec.rel_skills_dir
+    names = (SINGLE_CLI_SKILL_NAME,) if mode == "single" else SKILL_NAMES
+    bundled = _load_bundled_skills(data_dir)
+    for name in names:
+        _put_skill(base / name, bundled[name])
+    for name in ALL_MANAGED_SKILL_NAMES:
+        if name not in names:
+            _remove_skill(base / name)
+    return list(names)
 
 
-def _uninstall_skills(spec: AgentClientSpec, *, home_dir: Path) -> list[str]:
+def _uninstall_skills(
+    spec: AgentClientSpec, *, home_dir: Path, data_dir: Path | None = None
+) -> list[str]:
     if not spec.rel_skills_dir:
         return []
-    base_dir = home_dir / spec.rel_skills_dir
-    removed: list[str] = []
-    for name in ALL_MANAGED_SKILL_NAMES:
-        skill_dir = base_dir / name
-        if skill_dir.is_dir():
-            shutil.rmtree(skill_dir)
-            removed.append(name)
-    return removed
+    _check_skill_targets(spec, home_dir, data_dir)
+    base = home_dir / spec.rel_skills_dir
+    return [name for name in ALL_MANAGED_SKILL_NAMES if _remove_skill(base / name)]
 
 
 # ---------------- Layer 4: Opt-In Per-Project SessionStart Hooks (Claude Code & Antigravity) ----------------
@@ -1521,7 +1608,7 @@ def _inspect_client_config(
             return build_mcp_server_entry(data_dir, workbench_url, profile=prof_name)
         return expected_entry
 
-    if file_exists:
+    if file_exists and spec.format != "skill":
         try:
             raw = cfg_path.read_text(encoding="utf-8")
             if spec.format == "json":
@@ -1667,11 +1754,16 @@ def _inspect_client_config(
                     "shared_rule_owners": sorted(owning_peers),
                 }
     mcp_info = {
+        "supported": spec.format != "skill",
         "connected": mcp_connected,
         "up_to_date": mcp_up_to_date,
         "profile": existing_profile,
         "path": str(cfg_path),
     }
+
+    if spec.format == "skill":
+        mcp_info["path"] = ""
+        mcp_info["manual_snippet"] = manual_mcp_snippet(spec, build_mcp_server_entry(data_dir, workbench_url))
 
     p_state = pause_state if pause_state is not None else get_agent_pause_state(data_dir)
     is_paused_global = bool(p_state.get("paused"))
@@ -1793,6 +1885,18 @@ def _find_client_spec(client_id: str) -> AgentClientSpec:
     raise KeyError(f"Unknown client_id: {client_id}")
 
 
+def manual_mcp_snippet(spec: AgentClientSpec, entry: dict[str, Any]) -> str:
+    """Expose an opt-in template without choosing a desktop account or CLI profile."""
+    if spec.config_schema == "cordis_patch":
+        row = {
+            "id": "raw-memory-lite",
+            "name": "@deepseek-ai/dsh-mcp-client",
+            "config": {"serverName": MCP_SERVER_NAME, "transport": "stdio", **entry},
+        }
+        return yaml.safe_dump([{"insert": [row]}], allow_unicode=True, sort_keys=False)
+    return json.dumps({"mcpServers": {MCP_SERVER_NAME: entry}}, ensure_ascii=False, indent=2)
+
+
 def _install_mcp_config(
     spec: AgentClientSpec,
     *,
@@ -1801,6 +1905,8 @@ def _install_mcp_config(
     workbench_url: str,
     profile: str,
 ) -> dict[str, Any]:
+    if spec.format == "skill":
+        raise ValueError(f"{spec.name} 请使用轻量 Skill 或在所选配置中手动导入极简 MCP 模板。")
     cfg_path = home_dir / spec.rel_config_path
     prof = profile if profile in VALID_MCP_PROFILES else DEFAULT_MCP_PROFILE
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=prof)
@@ -1849,6 +1955,8 @@ def _install_mcp_config(
 
 
 def _uninstall_mcp_config(spec: AgentClientSpec, *, home_dir: Path) -> bool:
+    if spec.format == "skill":
+        return False
     cfg_path = home_dir / spec.rel_config_path
     if not cfg_path.is_file():
         return False
@@ -2026,6 +2134,8 @@ def install_agent_mcp(
         eff_install_hook = False if install_hook is None else bool(install_hook)
         eff_skills_mode = "none"
 
+    if eff_skills_mode != "none":
+        _check_skill_targets(spec, home, data_dir, installing=True)
     installed_layers: list[str] = []
     if eff_install_mcp and eff_mcp_profile:
         entry = _install_mcp_config(
@@ -2082,6 +2192,7 @@ def uninstall_agent_mcp(
     prof = profile if profile in VALID_MCP_PROFILES else DEFAULT_MCP_PROFILE
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=prof)
 
+    _check_skill_targets(spec, home, data_dir)
     removed_layers: list[str] = []
     if _uninstall_mcp_config(spec, home_dir=home):
         removed_layers.append("mcp")
@@ -2097,7 +2208,7 @@ def uninstall_agent_mcp(
     elif _uninstall_rule(spec, home_dir=home, force_strip=True):
         removed_layers.append("rule")
 
-    if _uninstall_skills(spec, home_dir=home):
+    if _uninstall_skills(spec, home_dir=home, data_dir=data_dir):
         removed_layers.append("skills")
     if _uninstall_hook(spec, home_dir=home):
         removed_layers.append("hook")
@@ -2134,6 +2245,8 @@ def set_agent_client_layers(
     allow_host_probe = home_dir is None
     home = Path(home_dir).expanduser() if home_dir else Path.home()
 
+    if skills_mode is not None:
+        _check_skill_targets(spec, home, data_dir, installing=skills_mode != "none")
     changed_layers: list[str] = []
     shared_rule_affected_peers: list[str] = []
 
@@ -2170,7 +2283,7 @@ def set_agent_client_layers(
         if sm not in {"none", "single", "all"}:
             raise ValueError(f"Unsupported skills_mode: {sm!r}")
         if sm == "none":
-            if _uninstall_skills(spec, home_dir=home):
+            if _uninstall_skills(spec, home_dir=home, data_dir=data_dir):
                 changed_layers.append("skills:none")
         else:
             _install_skills(spec, home_dir=home, skills_mode=sm, data_dir=data_dir)
@@ -2216,6 +2329,7 @@ def slim_down_agent_client(
     home = Path(home_dir).expanduser() if home_dir else Path.home()
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=DEFAULT_MCP_PROFILE)
 
+    _check_skill_targets(spec, home, data_dir, installing=True)
     before = _inspect_client_config(
         spec,
         home_dir=home,
@@ -2244,7 +2358,7 @@ def slim_down_agent_client(
             workbench_url=workbench_url,
             profile="lite",
         )
-        _uninstall_skills(spec, home_dir=home)
+        _uninstall_skills(spec, home_dir=home, data_dir=data_dir)
 
     if preserved_peers:
         _remove_shared_rule_owner_only(spec, home_dir=home)
@@ -2342,6 +2456,8 @@ def pause_all_agent_injections(
         }
 
     home = Path(home_dir).expanduser() if home_dir else Path.home()
+    for spec in DEFAULT_AGENT_CLIENTS:
+        _check_skill_targets(spec, home, data_dir)
     st = get_agents_connect_status(data_dir, workbench_url=workbench_url, home_dir=home)
 
     # Snapshot EVERY client BEFORE stripping any file (critical for shared `.gemini/GEMINI.md`!)
@@ -2388,11 +2504,11 @@ def pause_all_agent_injections(
     }
     atomic_write_json(snap_path, payload)
 
-    # Strip all managed Raw Memory injections across all 9 clients cleanly
+    # Strip all managed Raw Memory injections across all clients cleanly
     for spec in DEFAULT_AGENT_CLIENTS:
         _uninstall_mcp_config(spec, home_dir=home)
         _uninstall_rule(spec, home_dir=home, force_strip=True)
-        _uninstall_skills(spec, home_dir=home)
+        _uninstall_skills(spec, home_dir=home, data_dir=data_dir)
         _uninstall_hook(spec, home_dir=home)
 
     return {
@@ -2428,6 +2544,10 @@ def resume_all_agent_injections(
     restored_ids: list[str] = []
     bundled = _load_bundled_skills(data_dir)
 
+    for spec in DEFAULT_AGENT_CLIENTS:
+        if spec.id in clients_snap and (clients_snap[spec.id] or {}).get("installed_skills"):
+            _check_skill_targets(spec, home, data_dir, installing=True)
+
     for cid, saved in clients_snap.items():
         if not isinstance(saved, dict):
             continue
@@ -2457,7 +2577,7 @@ def resume_all_agent_injections(
                 base_dir = home / spec.rel_skills_dir
                 for sname in saved_skill_list:
                     if sname in bundled:
-                        _atomic_write_text(base_dir / sname / "SKILL.md", bundled[sname])
+                        _put_skill(base_dir / sname, bundled[sname])
 
         if saved.get("hook"):
             _install_hook(spec, home_dir=home, data_dir=data_dir)

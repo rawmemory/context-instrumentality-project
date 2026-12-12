@@ -829,7 +829,19 @@ function _renderClientDetailBlock(c, isPaused, chub) {
   const mcpLabel = mcpOn && mcpProf && mcpProf !== "lite"
     ? (mcpProf === "compact" ? "精简 MCP（7 工具）" : (mcpProf === "full" ? "完整 MCP" : "MCP 服务"))
     : "极简 MCP（3 工具）";
-  controls.push(`
+  if (mcpL.supported === false) {
+    controls.push(`
+      <div class="chub-layer-row">
+        <div class="chub-layer-meta">
+          <span class="chub-layer-name">手动接入极简 MCP</span>
+          <span class="chub-layer-tok">按需选用，需在对应客户端管理和停用</span>
+        </div>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact"
+          data-chub-action="copy-text" data-copy-value="${esc(mcpL.manual_snippet || "")}"
+          data-copy-label="已复制极简 MCP 配置">复制模板</button>
+      </div>
+    `);
+  } else controls.push(`
     <div class="chub-layer-row">
       <div class="chub-layer-meta">
         <span class="chub-layer-name">${esc(mcpLabel)}</span>

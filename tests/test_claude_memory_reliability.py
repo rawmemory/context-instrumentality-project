@@ -410,6 +410,10 @@ def test_agent_connect_4_layer_atomic_install_and_surgical_uninstall(tmp_path: P
 
     recall_skill = fake_home / ".codex" / "skills" / "raw-memory-recall" / "SKILL.md"
     recall_skill.write_text("---\nname: raw-memory-recall\n---\nstale version\n", encoding="utf-8")
+    # Simulate a previously installed release. An invalid digest denotes a user edit,
+    # which must survive upgrades (test_agent_skill_channels).
+    import hashlib
+    recall_skill.with_name(".raw-memory.sha256").write_text(hashlib.sha256(recall_skill.read_bytes()).hexdigest())
     st_stale = {c["id"]: c for c in get_agents_connect_status(hub_dir, home_dir=fake_home)["clients"]}
     codex_sk_s = st_stale["codex"]["layers"]["skills"]
     assert codex_sk_s["installed"] is True

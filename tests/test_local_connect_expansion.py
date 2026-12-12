@@ -26,14 +26,14 @@ from context_eval.workbench import create_workbench_app
 from context_hub.store import HubStore
 
 
-def test_registry_has_9_clients_with_clean_detection_and_scope_summary(tmp_path: Path) -> None:
+def test_registry_has_11_clients_with_clean_detection_and_scope_summary(tmp_path: Path) -> None:
     hub_dir = tmp_path / "hub_reg"
     fake_home = tmp_path / "empty_home"
     fake_home.mkdir()
     HubStore(hub_dir).close()
 
     ids = [spec.id for spec in DEFAULT_AGENT_CLIENTS]
-    assert len(ids) == 9
+    assert len(ids) == 11
     assert set(ids) == {
         "antigravity",
         "claude_code",
@@ -44,10 +44,12 @@ def test_registry_has_9_clients_with_clean_detection_and_scope_summary(tmp_path:
         "gemini_cli",
         "opencode",
         "zed",
+        "workbuddy",
+        "deepseek_harness",
     }
 
     st = get_agents_connect_status(hub_dir, home_dir=fake_home)
-    assert st["total_count"] == 9
+    assert st["total_count"] == 11
     assert st["detected_count"] == 0
     assert st["connected_count"] == 0
     assert st["connected_names"] == []
