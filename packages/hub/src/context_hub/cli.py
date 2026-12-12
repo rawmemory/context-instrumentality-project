@@ -887,7 +887,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     dream_bf.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS)
     dream_bf.add_argument("--mode", default="rebuild", choices=("rebuild", "incremental"))
-    dream_bf.add_argument("--no-preserve-manual", action="store_true", help="Also replace manual_edited memories during rebuild")
+    protection = dream_bf.add_mutually_exclusive_group()
+    protection.add_argument("--preserve-manual", dest="no_preserve_manual", action="store_false",
+                            help="Protect manually saved or edited memories (default)")
+    protection.add_argument("--no-preserve-manual", action="store_true",
+                            help="Also replace manual_edited memories during rebuild")
+    dream_bf.set_defaults(no_preserve_manual=False)
     dream_bf.add_argument("--since", default=None, help="Optional inclusive start date YYYY-MM-DD")
     dream_bf.add_argument("--until", default=None, help="Optional inclusive end date YYYY-MM-DD")
     dream_bf.add_argument("--runner", default=None, help="Runner: vertex_ai|openai_compat|agy|claude|codex|gemini")
@@ -898,12 +903,13 @@ def main(argv: list[str] | None = None) -> int:
     dream_bf.add_argument("--shard-episodes", type=int, default=32, help="Max episodes per chronological Map shard")
     dream_bf.add_argument("--shard-chars", type=int, default=46000, help="Max character budget per Map shard")
     dream_bf.add_argument("--shadow-clone", type=Path, default=None, help="Clone live DB via SQLite Online Backup into this directory and run there safely")
+    dream_bf.add_argument("--aggregate-only", action="store_true", help="Print counts without evidence, project names, titles or profile text")
     dream_bf.add_argument("--resume", default=None, help="Resume an interrupted backfill run_key using saved shard checkpoints")
     dream_bf.add_argument("--max-shards", type=int, default=None, help="Optional cap on number of shards (for smoke runs)")
     dream_bf.add_argument("--no-reconcile-projects", action="store_true", help="Skip ProjectResolver normalization pre-pass")
     dream_bf.add_argument("--no-repair-tainted", action="store_true", help="Skip splitting legacy privacy-tainted or voice-swallowed episodes")
     dream_bf.add_argument("--no-triage-noise", action="store_true", help="Skip deterministic ambient noise triage pre-pass")
-    dream_bf.add_argument("--allow-local-only", action="store_true", help="Include local_only records (ONLY permitted on local runners; blocked on remote cloud runners)")
+    dream_bf.add_argument("--allow-local-only", action="store_true", help="Include local_only only with a trusted, explicitly configured openai_compat loopback model")
     dream_bf.add_argument("--dry-run", action="store_true", help="Preview shard plan without calling any model or mutating DB")
 
     dream_triage = dream_sub.add_parser(
@@ -1669,6 +1675,46 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
+        if action == "backfill":
+            from .dream_checkpoints import aggregate_report
+
+            clone_info = None
+            target_dir = args.data_dir
+            if args.shadow_clone is not None:
+                clone_info = clone_hub_for_shadow_dream(
+                    args.data_dir, args.shadow_clone, resume_run_key=args.resume
+                )
+                target_dir = args.shadow_clone
+            target_store = HubStore(target_dir, read_only=bool(args.dry_run))
+            try:
+                res = run_historical_dream_backfill(
+                    target_store,
+                    mode=args.mode,
+                    preserve_manual=not bool(args.no_preserve_manual),
+                    since_date=args.since,
+                    until_date=args.until,
+                    runner_override=args.runner,
+                    vertex_project=args.vertex_project,
+                    vertex_location=args.vertex_location,
+                    vertex_model=args.vertex_model,
+                    shard_max_episodes=args.shard_episodes,
+                    shard_max_chars=args.shard_chars,
+                    concurrency=args.concurrency,
+                    auto_triage_noise=not bool(args.no_triage_noise),
+                    reconcile_projects=not bool(args.no_reconcile_projects),
+                    repair_tainted_episodes=not bool(args.no_repair_tainted),
+                    allow_local_only=bool(args.allow_local_only),
+                    dry_run=bool(args.dry_run),
+                    resume_run_key=args.resume,
+                    max_shards=args.max_shards,
+                )
+                if clone_info is not None:
+                    res["shadow_clone"] = clone_info
+                output = aggregate_report(res) if args.aggregate_only else res
+                print(json.dumps(output, ensure_ascii=False, indent=2))
+                return 0 if res.get("ok") else 1
+            finally:
+                target_store.close()
         store = HubStore(args.data_dir)
         try:
             if action == "prepare":
@@ -1710,41 +1756,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0 if res.get("ok") else 1
-            if action == "backfill":
-                target_store = store
-                clone_info: dict[str, Any] | None = None
-                if args.shadow_clone is not None:
-                    clone_info = clone_hub_for_shadow_dream(args.data_dir, args.shadow_clone)
-                    target_store = HubStore(args.shadow_clone)
-                try:
-                    res = run_historical_dream_backfill(
-                        target_store,
-                        mode=args.mode,
-                        preserve_manual=not bool(args.no_preserve_manual),
-                        since_date=args.since,
-                        until_date=args.until,
-                        runner_override=args.runner,
-                        vertex_project=args.vertex_project,
-                        vertex_location=args.vertex_location,
-                        vertex_model=args.vertex_model,
-                        shard_max_episodes=args.shard_episodes,
-                        shard_max_chars=args.shard_chars,
-                        concurrency=args.concurrency,
-                        auto_triage_noise=not bool(args.no_triage_noise),
-                        reconcile_projects=not bool(args.no_reconcile_projects),
-                        repair_tainted_episodes=not bool(args.no_repair_tainted),
-                        allow_local_only=bool(args.allow_local_only),
-                        dry_run=bool(args.dry_run),
-                        resume_run_key=args.resume,
-                        max_shards=args.max_shards,
-                    )
-                    if clone_info is not None:
-                        res["shadow_clone"] = clone_info
-                    print(json.dumps(res, ensure_ascii=False, indent=2))
-                    return 0 if res.get("ok") else 1
-                finally:
-                    if target_store is not store:
-                        target_store.close()
             if action == "triage-chats":
                 res = triage_chat_conversations(
                     store,

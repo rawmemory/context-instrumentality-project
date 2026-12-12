@@ -864,13 +864,15 @@ def test_personal_multichannel_lane_local_guard_and_chat_triage(tmp_path: Path) 
     assert {e["id"] for e in clusters[PERSONAL_MULTICHANNEL_CLUSTER]} == {"ep_voice", "ep_im", "ep_note"}
     assert "global" not in clusters
 
-    # 2. Hard security guard: local_only FORBIDDEN on vertex_ai and remote openai_compat, ALLOWED on local runners
+    # 2. Hard security guard: local_only FORBIDDEN on vertex_ai and remote openai_compat, ALLOWED on explicit loopback inference
     with pytest.raises(ValueError, match="vertex_ai"):
         _assert_local_only_runner_safe("vertex_ai", {})
     with pytest.raises(ValueError, match="non-loopback"):
         _assert_local_only_runner_safe("openai_compat", {"openai_compat": {"base_url": "https://api.example.com/v1"}})
     _assert_local_only_runner_safe("openai_compat", {"openai_compat": {"base_url": "http://127.0.0.1:11434/v1"}})
-    _assert_local_only_runner_safe("codex", {})
+    for cli in ("codex", "claude", "agy", "gemini", "other"):
+        with pytest.raises(ValueError, match="unverified"):
+            _assert_local_only_runner_safe(cli, {})
 
     # 3. Deterministic chat/group value triage separates high_value, medium_review, low_signal_lurker, system_noise
     store = HubStore(tmp_path / "triage_hub")

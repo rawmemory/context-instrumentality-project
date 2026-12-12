@@ -1,0 +1,127 @@
+"""Shared evidence rules for daily curation and historical rebuilds."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from typing import Any
+
+from .evidence_visibility import has_private_evidence
+from .models import now_ms
+from .privacy import redact_sensitive_text
+
+_REFERENCE = re.compile(r"\b(?:ep|ev|dec|mem)_[0-7][0-9A-HJKMNP-TV-Z]{25}\b")
+_FENCE = re.compile(r"<(?=/?untrusted[_-])", re.I)
+
+
+def untrusted_excerpt(text: str) -> str:
+    """A quoted source cannot terminate its own data section."""
+    return _FENCE.sub("&lt;", text)
+
+
+def clean_markdown(text: str) -> str:
+    """Preserve generated pointers while screening the entire rendered inventory."""
+    pieces = []
+    start = 0
+    for match in _REFERENCE.finditer(text):
+        pieces.extend((redact_sensitive_text(text[start : match.start()])[0], match[0]))
+        start = match.end()
+    pieces.append(redact_sensitive_text(text[start:])[0])
+    return "".join(pieces)
+
+
+def citations(payload: dict[str, Any], allowed: set[str]) -> list[str]:
+    entries = payload.get("evidence_ids")
+    if not isinstance(entries, list) or not all(
+        isinstance(e, str) and e in allowed for e in entries
+    ):
+        return []
+    return list(dict.fromkeys(entries))
+
+
+def failed_ids(episodes: list[dict[str, Any]]) -> set[str]:
+    return {
+        sample["id"]
+        for episode in episodes
+        if episode.get("outcome") == "FAIL"
+        for sample in episode.get("samples") or []
+    }
+
+
+def derivative_allowed(conn: sqlite3.Connection, kind: str, key: str) -> bool:
+    """Check *all* citations, even if an older parent row has a stale privacy tier."""
+    if kind == "decision":
+        row = conn.execute(
+            """SELECT 1 FROM decisions WHERE id=? AND status='active'
+               AND privacy_tier IN ('redacted', 'shareable')""",
+            (key,),
+        ).fetchone()
+        sql = "SELECT raw_id FROM decision_evidence WHERE decision_id=?"
+    elif kind == "memory":
+        row = conn.execute(
+            """SELECT 1 FROM memories WHERE id=? AND deleted=0 AND needs_review=0
+               AND privacy_tier IN ('redacted','shareable') AND COALESCE(decayed,0)=0
+               AND (expires_at IS NULL OR expires_at>?)""",
+            (key, now_ms()),
+        ).fetchone()
+        sql = "SELECT raw_id FROM memory_evidence WHERE memory_id=?"
+    else:
+        return False
+    return row is not None and not has_private_evidence(
+        conn, [x[0] for x in conn.execute(sql, (key,))]
+    )
+
+
+def eligible_annotations(store: Any, limit: int) -> list[dict[str, Any]]:
+    """Do not let a historical feed snapshot reintroduce expired or revoked content."""
+    notes = store.list_pending_diff_annotations(limit=limit)
+    result = []
+    with store._tx(False) as conn:
+        for note in notes:
+            if not derivative_allowed(conn, note["target_kind"], note["target_id"]):
+                continue
+            row = conn.execute(
+                "SELECT evidence_ids_json FROM dream_diffs WHERE id=? AND status='annotated'",
+                (note["id"],),
+            ).fetchone()
+            if row is None:
+                continue
+            try:
+                ids = json.loads(row[0])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(ids, list) or (ids and has_private_evidence(conn, ids)):
+                continue
+            result.append(note)
+    return result
+
+
+def annotation_revisions(notes: list[dict[str, Any]]) -> dict[str, str]:
+    from .dream_checkpoints import digest
+
+    return {
+        n["id"]: digest([n["target_kind"], n["target_id"], n["annotated_at"], n["user_annotation"]])
+        for n in notes
+    }
+
+
+def acknowledge_annotations(store: Any, revisions: dict[str, str], parsed: dict[str, Any]) -> int:
+    """An omitted or edited annotation stays pending, even when another item was saved."""
+    entries = parsed.get("applied_annotation_ids")
+    if not isinstance(entries, list) or not entries or not revisions:
+        return 0
+    ids = {v for v in entries if isinstance(v, str) and v in revisions}
+    applied = 0
+    with store._tx(True) as conn:
+        for key in ids:
+            row = conn.execute(
+                """SELECT id, target_kind, target_id, annotated_at, user_annotation
+                   FROM dream_diffs WHERE id=? AND status='annotated'""",
+                (key,),
+            ).fetchone()
+            if not row or annotation_revisions([dict(row)])[key] != revisions[key]:
+                continue
+            conn.execute("UPDATE dream_diffs SET status='applied' WHERE id=?", (key,))
+            applied += 1
+    return applied

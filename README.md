@@ -172,6 +172,7 @@ Compact profile exposes **7 high-signal tools** designed to prevent context rot 
 ## Documentation, Community & Security
 
 - **RFCs & Specs**: [RFC-0002 (Hub & Agent-as-Curator)](docs/rfc/0002-hub-v2-agent-curator.md) · [RFC-0003 (Reflexive Meta Benchmark)](docs/rfc/0003-meta-memory-benchmark.md) · [Event Schema](schema/context-event.schema.json) · [Connector Plugin SDK](docs/PLUGIN_SDK.md) · [Roadmap](ROADMAP.md)
+- [Rehearse a historical rebuild on an isolated snapshot](docs/HISTORICAL_DREAM.md) and review the evidence before applying changes.
 - **Research Library**: [Research Index](docs/research/README.md) · [28 Open-Source Projects Digest](docs/research/projects-digest.md) · [22 Papers & Blogs Digest](docs/research/papers-blogs-digest.md)
 - **Community & Governance**: [Contributing Guide](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [GitHub Discussions](https://github.com/rawmemory/context-instrumentality-project/discussions)
 

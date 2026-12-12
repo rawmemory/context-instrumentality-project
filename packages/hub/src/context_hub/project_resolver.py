@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -437,6 +438,7 @@ class ProjectResolver:
         anchors: list[str] | None = None,
         *,
         prefer_path: bool = False,
+        resolve_path: Callable[[str | None], str | None] = project_from_path,
     ) -> str | None:
         context = event.get("context") or {}
         content = event.get("content") or {}
@@ -449,7 +451,7 @@ class ProjectResolver:
                 context.get("repo_root"),
             ):
                 if isinstance(cand, str):
-                    from_p = project_from_path(cand)
+                    from_p = resolve_path(cand)
                     if from_p:
                         return self._apply_alias(from_p)
             return None
@@ -458,7 +460,7 @@ class ProjectResolver:
             for cand in (event.get("project"), context.get("project")):
                 if isinstance(cand, str) and cand.strip():
                     if "/" in cand and cand.startswith("/"):
-                        from_p = project_from_path(cand)
+                        from_p = resolve_path(cand)
                         if from_p:
                             return self._apply_alias(from_p)
                     slug = normalize_project_slug(cand)
@@ -504,7 +506,7 @@ class ProjectResolver:
                 if slug:
                     return self._apply_alias(slug)
             elif anchor.startswith("path:"):
-                from_p = project_from_path(anchor[len("path:") :])
+                from_p = resolve_path(anchor[len("path:") :])
                 if from_p:
                     return self._apply_alias(from_p)
 

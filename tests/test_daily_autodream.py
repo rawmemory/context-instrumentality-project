@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -309,7 +308,7 @@ def test_run_daily_dream_gates_and_mocked_openai_compat_end_to_end(tmp_path: Pat
         def read(self) -> bytes:
             return json.dumps(fake_payload, ensure_ascii=False).encode("utf-8")
 
-    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _FakeResp())
+    monkeypatch.setattr("context_hub.dream_runner._open_model_request", lambda req, timeout=None: _FakeResp())
 
     # Dry run first: makes no DB dream_runs entry
     dry = run_daily_dream(store, trigger="manual", dry_run=True)

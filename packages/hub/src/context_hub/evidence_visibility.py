@@ -27,10 +27,9 @@ def eligible_voice(row: sqlite3.Row) -> dict[str, Any] | None:
 
 def has_private_evidence(conn: sqlite3.Connection, ev_ids: list[str]) -> bool:
     """Reject the entire derivative if a citation is absent, expired, private, noisy or revoked."""
-    ids = set(ev_ids)
-    if not ids or any(not isinstance(i, str) or not i.strip() for i in ids):
+    if not ev_ids or any(not isinstance(i, str) or not i.strip() for i in ev_ids):
         return True
-    source = list(ids)
+    source = list(set(ev_ids))
     for start in range(0, len(source), 250):
         chunk = source[start : start + 250]
         marks = ",".join("?" for _ in chunk)
@@ -76,3 +75,27 @@ def voice_event(row: sqlite3.Row) -> dict[str, Any] | None:
         "spans": spans if isinstance(spans, list) else [],
         "privacy_tier": row["privacy_tier"],
     }
+
+
+def curation_rows(
+    conn: sqlite3.Connection,
+    episode_id: str,
+    *,
+    allow_local_only: bool = False,
+) -> list[sqlite3.Row]:
+    """Screen evidence before selecting the head, corrections and final feedback.
+
+    A LIMIT on ascending rows discarded the user's last word on long sessions.
+    Read one episode at a time. Fetch the JSON payload only for the voice gate.
+    """
+    privacy = "" if allow_local_only else "AND r.privacy_tier IN ('redacted','shareable')"
+    rows = conn.execute(
+        f"""SELECT r.id, r.source, r.kind, r.actor, r.title, r.body_text, r.t_start,
+                   r.privacy_tier, CASE WHEN r.source='voice' THEN r.event_json END AS event_json
+            FROM episode_events ee CROSS JOIN raw_events r ON r.id = ee.raw_id
+            WHERE ee.episode_id = ? AND r.deleted = 0 AND r.source != 'vault' AND r.source NOT LIKE 'vault.%'
+              AND (r.valid_until IS NULL OR r.valid_until > ?) {privacy}
+            ORDER BY +r.t_start ASC, r.rowid ASC""",
+        (episode_id, now_ms()),
+    )
+    return screened_rows(rows.fetchall())

@@ -26,7 +26,7 @@ Unites the strongest verified mechanics from all three Raw Memory memory archite
    - Strict `local_only` privacy boundary + outbound redaction + untrusted-data fences.
    - Clean atomic rebuild: updates matching `(project, topic)` decisions in-place (zero phantom
      `retracted` clones), preserves `manual_edited` / `origin='manual'` items, and runs
-     deterministic post-Reduce claim-evidence grounding (`~99%` compression fidelity).
+     post-Reduce citation validation against the selected evidence.
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -51,7 +52,21 @@ from pathlib import Path
 from typing import Any
 
 from .atomic_io import atomic_write_json, atomic_write_text
-from .evidence_visibility import screened_rows
+from .curation_safety import (
+    acknowledge_annotations,
+    annotation_revisions,
+    citations,
+    clean_markdown,
+    derivative_allowed,
+    eligible_annotations,
+    failed_ids,
+    untrusted_excerpt,
+)
+from .dream_checkpoints import (
+    clone_hub_for_shadow_dream as clone_hub_for_shadow_dream,
+)
+from .dream_checkpoints import digest, read_checkpoint, run_directory, write_checkpoint
+from .evidence_visibility import curation_rows, has_private_evidence
 from .models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -64,7 +79,7 @@ from .models import (
     new_ulid,
     now_ms,
 )
-from .privacy import detect_outbound_sensitive, redact_sensitive_text
+from .privacy import detect_outbound_sensitive, redact_agent_payload, redact_sensitive_text
 from .project_resolver import _GENERIC_DIRS, normalize_project_slug
 from .store import HubStore
 from .tokenizer import index_tokens
@@ -124,21 +139,15 @@ def _is_personal_multichannel_source(source: str | None) -> bool:
 
 def _assert_local_only_runner_safe(runner_kind: str, config: dict[str, Any]) -> None:
     """Enforce hard security boundary: `local_only` private records MUST NEVER leave the machine to cloud APIs."""
-    rk = (runner_kind or "").strip().lower()
-    if rk == "vertex_ai":
-        raise ValueError(
-            "Security guardrail: `allow_local_only=True` is forbidden on remote cloud runner `vertex_ai`. "
-            "Use a local Agent runner (`codex`, `claude`, `agy`, `gemini`) or a loopback local `openai_compat` endpoint."
-        )
-    if rk == "openai_compat":
-        from .dream_runner import _is_loopback_url
+    from .dream_runner import _private_model_route
 
-        base_url = str(((config.get("openai_compat") or {}).get("base_url")) or "").strip()
-        if not base_url or not _is_loopback_url(base_url):
-            raise ValueError(
-                "Security guardrail: `allow_local_only=True` is forbidden on non-loopback `openai_compat` endpoints. "
-                "Local-only distillation requires a local loopback model (e.g. Ollama/MLX on 127.0.0.1) or local Agent CLI."
-            )
+    kind = (runner_kind or "").strip().lower()
+    if not _private_model_route(kind, config):
+        raise ValueError(
+            f"Security guardrail: local_only is forbidden on non-loopback or unverified runner {kind!r}. "
+            "Configure a trusted loopback openai_compat model."
+        )
+
 
 # ----------------------------------------------------------------------
 # FrontierMemory v3: Negation-Safe Bilingual Outcome & Signal Classifiers
@@ -266,7 +275,7 @@ def _redact_only(text: str) -> str:
 
 def _clean_excerpt(text: str, max_len: int = 360) -> str:
     head = (text or "").strip()[: max(2400, max_len * 5)]
-    redacted = _redact_only(head)
+    redacted = untrusted_excerpt(_redact_only(head))
     redacted = re.sub(r"\s+", " ", redacted).strip()
     if len(redacted) > max_len:
         return redacted[: max_len - 1].rstrip() + "…"
@@ -386,10 +395,8 @@ def pack_episode_samples(
 
     user_turns = [item for item in filtered if item["actor"] in {"self", "user", "owner", "me"}]
     outcome = "UNKNOWN"
-    if len(user_turns) >= 2:
+    if user_turns:
         outcome = classify_episode_outcome(user_turns[-1]["_raw_for_cls"])
-    elif len(user_turns) == 1 and len(filtered) >= 2:
-        outcome = classify_episode_outcome(user_turns[0]["_raw_for_cls"])
 
     cap = max(3, int(max_samples))
     if len(filtered) <= cap:
@@ -754,57 +761,6 @@ def call_vertex_ai_json(
 # ----------------------------------------------------------------------
 
 
-def clone_hub_for_shadow_dream(src_data_dir: Path, dst_data_dir: Path) -> dict[str, Any]:
-    """Create a WAL-consistent SQLite online backup clone for zero-risk shadow historical runs."""
-    src = Path(src_data_dir).expanduser().resolve()
-    dst = Path(dst_data_dir).expanduser().resolve()
-    if dst == src:
-        raise ValueError("Shadow clone destination must differ from source data_dir")
-    src_db = src / "hub.sqlite3"
-    if not src_db.is_file():
-        raise FileNotFoundError(f"Source hub database not found: {src_db}")
-
-    dst.mkdir(parents=True, exist_ok=True, mode=0o700)
-    dst_db = dst / "hub.sqlite3"
-    for suffix in ("", "-wal", "-shm"):
-        p = Path(f"{dst_db}{suffix}")
-        if p.exists():
-            p.unlink()
-
-    t0 = time.monotonic()
-    src_conn = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=30)
-    dst_conn = sqlite3.connect(str(dst_db), timeout=30)
-    try:
-        src_conn.backup(dst_conn, pages=2048)
-    finally:
-        dst_conn.close()
-        src_conn.close()
-
-    copied_meta: list[str] = []
-    for fname in ("project_aliases.json", "dream_config.json", "consolidation_state.json"):
-        sf = src / fname
-        if sf.is_file():
-            shutil.copy2(sf, dst / fname)
-            copied_meta.append(fname)
-
-    src_md = src / "markdown"
-    if src_md.is_dir():
-        before_md = dst / "before_markdown"
-        if before_md.exists():
-            shutil.rmtree(before_md)
-        shutil.copytree(src_md, before_md)
-
-    elapsed_s = round(time.monotonic() - t0, 2)
-    return {
-        "ok": True,
-        "src_data_dir": str(src),
-        "dst_data_dir": str(dst),
-        "db_bytes": dst_db.stat().st_size,
-        "copied_meta": copied_meta,
-        "elapsed_s": elapsed_s,
-    }
-
-
 # ----------------------------------------------------------------------
 # 3-in-1 Prompts: Cluster Map, Cluster Bi-Temporal Reduce, Global Reduce
 # ----------------------------------------------------------------------
@@ -1060,6 +1016,9 @@ CRITICAL SYNTHESIS INVARIANTS:
 Return ONLY ONE valid JSON object matching this exact schema:
 {
   "summary": "2-3 sentence summary of the 3-in-1 historical consolidation",
+  "applied_annotation_ids": ["diff_... only for corrections actually incorporated"],
+  "keep_memory_ids": ["prior mem_... whose exact original content should remain active, without rewriting it"],
+  "keep_profile_slugs": ["existing current profiles to preserve without rewriting"],
   "memories": [
     {"date": "YYYY-MM-DD", "kind": "preference|fact|commitment|workflow|person", "scope": "global|project", "project": "slug-or-null", "confidence": "confirmed|tentative", "title": "...", "body": "...", "evidence_ids": ["ev_..."]}
   ],
@@ -1067,7 +1026,7 @@ Return ONLY ONE valid JSON object matching this exact schema:
     {"date": "YYYY-MM-DD", "project": "slug-or-global", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
   ],
   "superseded_decisions": [
-    {"date": "YYYY-MM-DD", "project": "slug-or-global", "topic": "...", "summary": "Why/when superseded"}
+    {"date": "YYYY-MM-DD", "project": "slug-or-global", "topic": "...", "summary": "Why/when superseded", "evidence_ids": ["ev_..."]}
   ],
   "project_profiles": [
     {
@@ -1116,87 +1075,8 @@ def _parse_date_to_ms(date_str: str | None, fallback_ms: int) -> int:
     return fallback_ms
 
 
-_CLAIM_TOKEN_RE = re.compile(
-    r"(?:[A-Z][A-Za-z0-9_.-]{2,32}|[a-z][a-z0-9_-]*\.[a-z]{2,8}|/[a-zA-Z0-9_./-]{2,32}|\b\d{2,6}(?:\.\d+)?%?\b)"
-)
-_CLAIM_STOPWORDS = frozenset(
-    {
-        "the", "and", "for", "with", "from", "this", "that", "into", "using", "http", "https",
-        "json", "yaml", "html", "null", "true", "false", "global", "project", "user", "agent",
-        "why", "how", "apply", "confirmed", "tentative", "rule", "workflow", "pitfall",
-    }
-)
-
-
-def _enrich_evidence_ids_for_claims(
-    store: HubStore,
-    *,
-    text: str,
-    existing_ids: list[str],
-    project: str | None,
-    allow_local_only: bool = False,
-    max_ids: int = 16,
-) -> list[str]:
-    """Deterministically attach missing verified non-local_only evidence IDs for merged claims."""
-    ids = list(dict.fromkeys(existing_ids))[:max_ids]
-    if not ids or len(ids) >= max_ids:
-        return ids
-
-    claims = [tok.strip(".,;:()[]{}\"'`") for tok in _CLAIM_TOKEN_RE.findall(text or "")]
-    claims = [c for c in dict.fromkeys(claims) if len(c) >= 2 and c.lower() not in _CLAIM_STOPWORDS]
-    if not claims:
-        return ids
-
-    priv_sql = "" if allow_local_only else "AND r.privacy_tier != 'local_only'"
-    with store._tx(False) as conn:
-        ph = ",".join("?" for _ in ids)
-        ev_rows = conn.execute(
-            f"SELECT id, title, body_text FROM raw_events WHERE id IN ({ph}) AND deleted = 0",
-            ids,
-        ).fetchall()
-        covered_blob = "\n".join(f"{r['title'] or ''} {r['body_text'] or ''}" for r in ev_rows).lower()
-        missing = [c for c in claims if c.lower() not in covered_blob]
-        if not missing:
-            return ids
-
-        for claim in missing:
-            if len(ids) >= max_ids:
-                break
-            if claim.lower() in covered_blob:
-                continue
-            q_tok = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", " ", claim).strip()
-            if not q_tok:
-                continue
-            fts_q = " ".join(f'"{part}"' for part in q_tok.split()[:3])
-            hit = None
-            if project and project != "global":
-                with contextlib.suppress(sqlite3.Error):
-                    hit = conn.execute(
-                        f"""SELECT r.id, r.title, r.body_text
-                            FROM raw_fts f
-                            JOIN raw_events r ON r.id = f.raw_id
-                            WHERE raw_fts MATCH ? AND r.deleted = 0 AND r.project = ? {priv_sql}
-                            ORDER BY r.t_start DESC LIMIT 1""",
-                        (fts_q, project),
-                    ).fetchone()
-            if hit is None:
-                with contextlib.suppress(sqlite3.Error):
-                    hit = conn.execute(
-                        f"""SELECT r.id, r.title, r.body_text
-                            FROM raw_fts f
-                            JOIN raw_events r ON r.id = f.raw_id
-                            WHERE raw_fts MATCH ? AND r.deleted = 0 {priv_sql}
-                            ORDER BY r.t_start DESC LIMIT 1""",
-                        (fts_q,),
-                    ).fetchone()
-            if hit is not None:
-                hid = str(hit["id"])
-                if hid not in ids:
-                    ids.append(hid)
-                    covered_blob += f"\n{hit['title'] or ''} {hit['body_text'] or ''}".lower()
-    return ids[:max_ids]
-
-
+# A term match in an unrelated episode does not establish support for a
+# reduced claim. Keep only the explicit citations in the selected input.
 def _snapshot_l3_state(store: HubStore) -> dict[str, Any]:
     with store._tx(False) as conn:
         ep_counts = {
@@ -1317,10 +1197,11 @@ def _validate_cluster_shard_output(
         eid = str(ep.get("episode_id") or "").strip()
         if eid not in valid_ep_ids or eid in seen_eps:
             continue
-        evs = [str(x) for x in (ep.get("evidence_ids") or []) if str(x) in valid_ev_ids]
-        if not evs:
-            evs = list(ep_ev_map.get(eid) or [])
-        if not evs:
+        allowed = set(ep_ev_map.get(eid) or []) & valid_ev_ids
+        evs = list(dict.fromkeys(str(x) for x in (ep.get("evidence_ids") or [])))
+        if not evs or not set(evs).issubset(allowed):
+            # The fallback below is grounded in the episode itself. Never attach
+            # an unrelated citation to a model-generated summary.
             continue
         seen_eps.add(eid)
         proj_raw = ep.get("project")
@@ -1340,7 +1221,7 @@ def _validate_cluster_shard_output(
     for eid in sorted(valid_ep_ids):
         if eid in seen_eps:
             continue
-        evs = list(ep_ev_map.get(eid) or [])
+        evs = [x for x in ep_ev_map.get(eid, []) if x in valid_ev_ids]
         if not evs:
             continue
         meta = ep_meta[eid]
@@ -1560,7 +1441,7 @@ def _make_generic_json_caller(
         return _call_vertex, f"autodream:vertex_ai:{vcfg['model']}"
 
     if runner_kind == "openai_compat":
-        from .dream_runner import _is_loopback_url
+        from .dream_runner import _is_loopback_url, _open_model_request
 
         oai = config.get("openai_compat") or {}
         base_url = str(oai.get("base_url") or "").strip().rstrip("/")
@@ -1595,7 +1476,7 @@ def _make_generic_json_caller(
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=float(config.get("timeout_seconds") or 240)) as resp:
+            with _open_model_request(req, timeout=float(config.get("timeout_seconds") or 240)) as resp:
                 obj = json.loads(resp.read().decode("utf-8", errors="replace"))
             content = str(obj["choices"][0]["message"]["content"])
             parsed = _extract_json_object_strict(content)
@@ -1743,9 +1624,38 @@ def _materialize_wiki_v6_bundle(
     valid_ev_ids: set[str],
     db_path: Path | None,
 ) -> dict[str, Any]:
-    """Materialize a Wiki-First v6 flat semantic card directory + deterministic MEMORY.md + lint check."""
-    if wiki_dir.exists():
-        shutil.rmtree(wiki_dir)
+    """Stage and validate the entire projection before touching the previous index."""
+    if wiki_dir.is_symlink() or wiki_dir.parent.is_symlink() or (wiki_dir.exists() and not wiki_dir.is_dir()):
+        raise ValueError("Unsafe Wiki directory")
+    wiki_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(prefix=".wiki-check-", dir=wiki_dir.parent) as raw:
+        stage = Path(raw) / "wiki"
+        result = _write_wiki_candidate(
+            wiki_dir=stage, as_of_date=as_of_date, cards=cards, skills=skills,
+            valid_ev_ids=valid_ev_ids, db_path=db_path,
+        )
+        result.update(wiki_dir=str(wiki_dir), published=False)
+        if not result["lint_ok"] or not result["cards_count"]:
+            result["skipped"] = "invalid_or_empty"
+            return result
+        backup = wiki_dir.with_name(f".wiki-before-{new_ulid('')}")
+        if wiki_dir.exists():
+            os.rename(wiki_dir, backup)
+            result["previous_dir"] = str(backup)
+        try:
+            os.rename(stage, wiki_dir)
+        except BaseException:
+            if backup.exists() and not wiki_dir.exists():
+                os.rename(backup, wiki_dir)
+            raise
+        result["published"] = True
+        return result
+
+
+def _write_wiki_candidate(
+    *, wiki_dir: Path, as_of_date: str, cards: list[dict[str, Any]],
+    skills: list[dict[str, str]], valid_ev_ids: set[str], db_path: Path | None,
+) -> dict[str, Any]:
     wiki_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     allowed_types = {"user", "insight", "feedback", "project", "reference"}
@@ -1779,11 +1689,10 @@ def _materialize_wiki_v6_bundle(
         ctype = str(card.get("type") or "").strip().lower()
         if ctype not in allowed_types:
             continue
-        raw_evs = [str(e) for e in (card.get("evidence_ids") or []) if str(e) in valid_ev_ids]
-        evs = [e for e in raw_evs if e not in sensitive_ev_ids] or raw_evs
+        evs = citations(card, valid_ev_ids - sensitive_ev_ids)
         name = _clean_excerpt(str(card.get("name") or ""), 100)
         desc = _clean_excerpt(str(card.get("description") or ""), 140)
-        body = str(card.get("body") or "").strip()
+        body = _redact_only(str(card.get("body") or "").strip())
         if not evs or not name or not desc or not body:
             continue
         status = str(card.get("status") or ("active" if ctype == "project" else "confirmed")).strip().lower()
@@ -1830,7 +1739,7 @@ def _materialize_wiki_v6_bundle(
         skills_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         for sk in skills[:15]:
             s_slug = _safe_filename_slug(str(sk.get("name") or "skill"), 44)
-            s_md = str(sk.get("markdown") or "").strip()
+            s_md = _redact_only(str(sk.get("markdown") or "").strip())
             if not s_md:
                 continue
             atomic_write_text(skills_dir / f"{s_slug}.md", s_md + "\n")
@@ -1841,8 +1750,7 @@ def _materialize_wiki_v6_bundle(
 
     lint_result: dict[str, Any] = {"ok": True, "errors": [], "warnings": []}
     if db_path is not None and db_path.is_file() and written_cards:
-        with contextlib.suppress(Exception):
-            lint_result = lint_wiki_v6(wiki_dir, db_path=db_path)
+        lint_result = lint_wiki_v6(wiki_dir, db_path=db_path)
 
     return {
         "wiki_dir": str(wiki_dir),
@@ -1862,29 +1770,29 @@ def _reconcile_rebuild_decisions(
     superseded_notes: list[dict[str, Any]],
     curator_agent: str,
     allow_local_only: bool,
+    full_replacement: bool = True,
 ) -> dict[str, int]:
     """Commit rebuild decisions cleanly WITHOUT creating phantom `retracted` clones of active topics.
 
     - Matching `(project, topic)` active decision -> updated in-place (preserves clean decision history).
     - Genuinely new `(project, topic)` -> inserted as active.
-    - Old active auto-curated decisions not kept in the new active set -> marked `superseded` if listed
-      in `superseded_notes`, otherwise cleanly removed as stale auto-curated duplicates so project views
-      never show active decisions crossed out below themselves.
+    - Omissions carry no authority to delete history. Supersession needs a dated,
+      evidence-backed note and the affected decision must not be owner-maintained.
     """
     now_t = now_ms()
     superseded_keys = {
         (
             str(sd.get("project") or "global").strip().lower(),
             str(sd.get("topic") or "").strip().lower(),
-        )
+        ): _parse_date_to_ms(str(sd.get("date") or ""), 0)
         for sd in superseded_notes
-        if isinstance(sd, dict)
+        if isinstance(sd, dict) and sd.get("evidence_ids")
     }
 
     updated_n = 0
     inserted_n = 0
     superseded_n = 0
-    cleaned_n = 0
+    preserved_n = 0
 
     with store._tx(True) as conn:
         existing_active = conn.execute(
@@ -1896,15 +1804,39 @@ def _reconcile_rebuild_decisions(
             by_key[k].append(row)
 
         matched_ids: set[str] = set()
-        for dec_in in new_decisions:
+        seen_keys: set[tuple[str, str]] = set()
+        for dec_in in sorted(new_decisions, key=lambda d: d.valid_at or 0, reverse=True):
             ev_ids, tier = store._verify_evidence_ids(conn, dec_in.evidence_ids, allow_local_only=allow_local_only)
-            trust_level, _ = store._evaluate_evidence_trust(conn, ev_ids, dec_in.statement)
+            trust_level, injected = store._evaluate_evidence_trust(conn, ev_ids, dec_in.statement)
+            if injected or (dec_in.authority == "user_confirmed" and trust_level == "untrusted_external"):
+                raise ValueError("Untrusted evidence cannot create a confirmed decision")
             valid_at = dec_in.valid_at or now_t
             k = (dec_in.project.strip().lower(), dec_in.topic.strip().lower())
+            if k in seen_keys:
+                continue
+            seen_keys.add(k)
             existing_rows = by_key.get(k) or []
 
             if existing_rows:
                 keep = existing_rows[0]
+                if str(keep["curated_by"] or "").casefold() in {"manual", "owner"}:
+                    matched_ids.add(str(keep["id"]))
+                    continue
+                # The write timestamp is often years later than the source event.
+                # Never demote evidence chronology based on model-supplied dates.
+                prior = conn.execute(
+                    """SELECT MAX(r.t_start) FROM decision_evidence de JOIN raw_events r ON r.id=de.raw_id
+                       WHERE de.decision_id=? AND r.deleted=0""", (keep["id"],)
+                ).fetchone()[0] or 0
+                marks = ",".join("?" for _ in ev_ids)
+                incoming = conn.execute(
+                    f"SELECT MAX(t_start) FROM raw_events WHERE id IN ({marks})", ev_ids
+                ).fetchone()[0] or 0
+                if (incoming < prior or (incoming == prior and int(keep["valid_at"]) >= valid_at)
+                        or (not full_replacement and int(keep["valid_at"]) > valid_at)):
+                    matched_ids.add(str(keep["id"]))
+                    preserved_n += 1
+                    continue
                 keep_id = str(keep["id"])
                 matched_ids.add(keep_id)
                 conn.execute(
@@ -1972,30 +1904,28 @@ def _reconcile_rebuild_decisions(
         # Handle old active decisions that are no longer active
         for row in existing_active:
             rid = str(row["id"])
-            if rid in matched_ids:
+            if (not full_replacement or rid in matched_ids
+                    or str(row["curated_by"] or "").casefold() in {"manual", "owner"}):
                 continue
             rk = (str(row["project"] or "global").strip().lower(), str(row["topic"] or "").strip().lower())
-            if rk in superseded_keys:
+            if now_t >= superseded_keys.get(rk, 0) > int(row["valid_at"]):
                 conn.execute(
                     """UPDATE decisions
                        SET status='superseded', invalid_at=COALESCE(invalid_at, ?),
                            curated_by=?, revision=revision+1, updated_at=?
                        WHERE id=?""",
-                    (now_t, curator_agent, now_t, rid),
+                    (superseded_keys[rk], curator_agent, now_t, rid),
                 )
                 superseded_n += 1
             else:
-                # Cleanly drop obsolete auto-curated duplicate rows so project history stays spotless
-                conn.execute("DELETE FROM decision_evidence WHERE decision_id=?", (rid,))
-                conn.execute("DELETE FROM decisions_fts WHERE decision_id=?", (rid,))
-                conn.execute("DELETE FROM decisions WHERE id=?", (rid,))
-                cleaned_n += 1
+                preserved_n += 1
 
     return {
         "updated": updated_n,
         "inserted": inserted_n,
         "superseded": superseded_n,
-        "cleaned_stale": cleaned_n,
+        "cleaned_stale": 0,
+        "preserved": preserved_n,
     }
 
 
@@ -2264,8 +2194,13 @@ def run_historical_dream_backfill(
     started_wall = time.monotonic()
     cfg = load_dream_config(store.data_dir)
     today_str, _, _ = local_calendar_day_bounds_ms()
-    run_key = (resume_run_key or "").strip() or f"backfill-v3-{today_str}-{mode}"
-    run_dir = store.data_dir / "dream_runs" / run_key
+    resume = resume_run_key is not None
+    run_key = resume_run_key if resume_run_key is not None else f"backfill-v3-{today_str}-{mode}-{new_ulid('')[-10:]}"
+    run_dir = run_directory(store.data_dir, run_key, resume=resume)
+    limited = since_date is not None or until_date is not None or max_shards is not None
+    full_replacement = mode == "rebuild" and not limited
+    if max_shards is not None and max_shards <= 0:
+        raise ValueError("max_shards must be positive")
     clusters_dir = run_dir / "clusters"
     if not dry_run:
         clusters_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2276,12 +2211,14 @@ def run_historical_dream_backfill(
         req_runner = (runner_override or "").strip().lower()
         if req_runner:
             selected_runner = req_runner
+        elif dry_run:
+            selected_runner = "preview"
         else:
             det = detect_dream_runners(store.data_dir, config=cfg)
             selected_runner = det["active_runner"]
 
     # Hard security guard: `local_only` data MUST NEVER leave the machine to cloud APIs
-    if allow_local_only and llm_caller is None:
+    if allow_local_only and not dry_run and llm_caller is None:
         _assert_local_only_runner_safe(selected_runner, cfg)
 
     since_ms: int | None = None
@@ -2290,23 +2227,27 @@ def run_historical_dream_backfill(
         _, since_ms, _ = local_calendar_day_bounds_ms(since_date)
     if until_date:
         _, _, until_ms = local_calendar_day_bounds_ms(until_date)
+    if since_ms is not None and until_ms is not None and since_ms > until_ms:
+        raise ValueError("--since must not be later than --until")
 
     lock = DreamRunLock(store.data_dir, run_key=run_key, max_stale_seconds=3600)
     if not dry_run and not lock.acquire():
         return {"ok": False, "status": "locked", "run_key": run_key, "message": "另一个 AutoDream 整理任务正在运行中"}
 
+    run_id: str | None = None
+    applied = False
     try:
         before_snapshot = _snapshot_l3_state(store)
 
         # Stage 0: Privacy-tainted & voice-swallowed episode repair + project hygiene + ambient noise triage + Wiki-v6 prescreen
         tainted_repair_stats: dict[str, Any] = {}
-        if repair_tainted_episodes:
+        if repair_tainted_episodes and not limited:
             tainted_repair_stats = store.split_privacy_tainted_episodes(dry_run=dry_run)
         reconcile_stats: dict[str, Any] = {}
         triaged_noise_total = 0
-        if not dry_run:
+        if not dry_run and not limited:
             if reconcile_projects:
-                reconcile_stats = store.reconcile_projects()
+                reconcile_stats = store.reconcile_projects(curation_only=True)
             if auto_triage_noise:
                 while True:
                     tr = store.triage_low_signal_episodes(
@@ -2380,25 +2321,14 @@ def run_historical_dream_backfill(
                 params,
             ).fetchall()
 
-            raw_priv_sql = "" if allow_local_only else "AND r.privacy_tier != 'local_only'"
             for ep in ep_rows:
-                raw_rows = conn.execute(
-                    f"""SELECT r.id, r.source, r.kind, r.actor, r.title, r.body_text, r.t_start, r.privacy_tier,
-                               CASE WHEN r.source='voice' THEN r.event_json END AS event_json
-                        FROM episode_events ee
-                        CROSS JOIN raw_events r ON r.id = ee.raw_id
-                        WHERE ee.episode_id = ? AND r.deleted = 0
-                          AND (r.valid_until IS NULL OR r.valid_until > ?) {raw_priv_sql}
-                        ORDER BY +r.t_start ASC
-                        LIMIT 200""",
-                    (ep["id"], now_ms()),
-                ).fetchall()
-                raw_rows = screened_rows(raw_rows)
-                # Episode titles can come from an excluded first segment.
-                ep_title = str(ep["title"] or "")
-                if ep["primary_source"] == "voice" or ep["privacy_tier"] == "local_only":
-                    ep_title = str(raw_rows[0]["title"] or "") if raw_rows else ""
-
+                raw_rows = curation_rows(conn, ep["id"], allow_local_only=allow_local_only)
+                # Session boundaries can straddle the requested day.
+                if since_ms is not None or until_ms is not None:
+                    raw_rows = [r for r in raw_rows if
+                                (since_ms is None or r["t_start"] >= since_ms) and
+                                (until_ms is None or r["t_start"] <= until_ms)]
+                ep_title = str(raw_rows[0]["title"] or "") if raw_rows else ""
 
                 is_auto, _auto_reason = is_automation_or_heartbeat_episode(
                     ep_title=ep_title,
@@ -2480,12 +2410,12 @@ def run_historical_dream_backfill(
                     "title": str(r["title"]),
                     "body": _clean_excerpt(str(r["body"] or ""), 240),
                 }
-                for r in preserved_manual_rows
+                for r in preserved_manual_rows if derivative_allowed(conn, "memory", r["id"])
             ]
 
             prior_mems: list[dict[str, Any]] = []
             for mr in conn.execute(
-                """SELECT id, kind, scope, project, title, body, created_at
+                """SELECT id, kind, scope, project, title, body, created_at, revision
                    FROM memories
                    WHERE deleted = 0 AND privacy_tier != 'local_only'
                      AND COALESCE(manual_edited, 0) = 0 AND COALESCE(origin, 'curated') != 'manual'
@@ -2500,10 +2430,12 @@ def run_historical_dream_backfill(
                         (mr["id"],),
                     ).fetchall()
                 ]
-                if mevs:
+                if mevs and derivative_allowed(conn, "memory", mr["id"]):
                     all_valid_ev_ids.update(mevs)
                     prior_mems.append(
                         {
+                            "id": str(mr["id"]),
+                            "revision": mr["revision"],
                             "date": _format_date_local(int(mr["created_at"] or 0)),
                             "kind": str(mr["kind"]),
                             "scope": str(mr["scope"]),
@@ -2529,7 +2461,7 @@ def run_historical_dream_backfill(
                         (dr["id"],),
                     ).fetchall()
                 ]
-                if devs:
+                if devs and derivative_allowed(conn, "decision", dr["id"]):
                     all_valid_ev_ids.update(devs)
                     prior_decs.append(
                         {
@@ -2547,8 +2479,9 @@ def run_historical_dream_backfill(
                     "summary": _clean_excerpt(str(pr["summary"] or ""), 300),
                 }
                 for pr in conn.execute(
-                    "SELECT project, display_name, summary FROM project_profiles ORDER BY project"
+                    "SELECT project, display_name, summary, evidence_ids_json FROM project_profiles ORDER BY project"
                 ).fetchall()
+                if not has_private_evidence(conn, json.loads(pr["evidence_ids_json"] or "[]"))
             ]
 
         # Project/Domain-first clustering BEFORE sharding (FrontierMemory v3)
@@ -2594,6 +2527,8 @@ def run_historical_dream_backfill(
             "mode": mode,
             "runner_kind": selected_runner,
             "preserve_manual": preserve_manual,
+            "replacement_scope": "full" if full_replacement else "additive",
+            "planned_episodes": sum(len(sh) for shs in cluster_shards.values() for sh in shs),
             "preserved_manual_count": len(preserved_manual_list),
             "episodes_eligible": len(episodes_packed),
             "episodes_automation_triaged": len(automation_ep_ids),
@@ -2625,7 +2560,7 @@ def run_historical_dream_backfill(
 
         # Mark whole-session automation/heartbeat & empty episodes as skipped_low_signal (L0 intact!)
         to_skip_ids = list(dict.fromkeys([*automation_ep_ids, *empty_ep_ids]))
-        if to_skip_ids:
+        if to_skip_ids and not limited:
             now_t = now_ms()
             with store._tx(True) as conn:
                 for i in range(0, len(to_skip_ids), 200):
@@ -2652,6 +2587,12 @@ def run_historical_dream_backfill(
             )
 
         all_planned_eps = [ep for shs in cluster_shards.values() for sh in shs for ep in sh]
+        rejected = failed_ids(all_planned_eps)
+        if limited:
+            # Never accept the id of an unprocessed shard or carry unrelated baseline
+            # claims into a date-scoped job just because they exist in the database.
+            all_valid_ev_ids = {sp["id"] for ep in all_planned_eps for sp in ep["samples"]}
+            prior_mems, prior_decs, prior_profiles = [], [], []
         run_row = store.start_dream_run(
             run_key=run_key,
             trigger="manual",
@@ -2665,6 +2606,22 @@ def run_historical_dream_backfill(
 
         usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "thoughts_tokens": 0, "cached_tokens": 0}
         usage_lock = threading.Lock()
+        reused_checkpoints = 0
+        route = digest({
+            "version": "checkpoint-v1", "runner": selected_runner, "today": today_str,
+            "config": cfg, "model": vertex_model, "location": vertex_location,
+            "project": vertex_project, "allow_local_only": allow_local_only,
+            "mode": mode, "preserve_manual": preserve_manual,
+        })
+
+        def _cached(path: Path, inputs: str) -> dict | None:
+            nonlocal reused_checkpoints
+            found = read_checkpoint(path, inputs, resume=resume)
+            if found is not None:
+                with usage_lock:
+                    reused_checkpoints += 1
+            return found
+
         shard_errors: list[dict[str, Any]] = []
         llm_calls = 0
 
@@ -2684,25 +2641,13 @@ def run_historical_dream_backfill(
         def _run_cluster_shard(
             c_slug: str, idx_1: int, total_c: int, ep_list: list[dict[str, Any]]
         ) -> tuple[str, int, dict[str, Any]]:
-            c_dir = clusters_dir / _safe_filename_slug(c_slug, 48)
+            c_dir = clusters_dir / f"{_safe_filename_slug(c_slug, 40)}-{digest(c_slug)[:12]}"
             c_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             ckpt = c_dir / f"shard_{idx_1:03d}.json"
             valid_ep_ids = {e["id"] for e in ep_list}
             ep_ev_map = {e["id"]: [s["id"] for s in e["samples"]] for e in ep_list}
             valid_ev_ids = {sid for lst in ep_ev_map.values() for sid in lst}
             ep_meta = {e["id"]: e for e in ep_list}
-
-            if ckpt.is_file():
-                with contextlib.suppress(OSError, ValueError):
-                    cached = json.loads(ckpt.read_text(encoding="utf-8"))
-                    if (
-                        isinstance(cached, dict)
-                        and cached.get("cluster") == c_slug
-                        and cached.get("shard_index") == idx_1
-                        and cached.get("episodes")
-                        and not cached.get("fallback")
-                    ):
-                        return c_slug, idx_1, cached
 
             shard_md = _pack_cluster_shard_markdown(
                 cluster_slug=c_slug,
@@ -2715,6 +2660,10 @@ def run_historical_dream_backfill(
                 if c_slug == PERSONAL_MULTICHANNEL_CLUSTER
                 else _CLUSTER_MAP_SYSTEM_PROMPT
             )
+            shard_md = clean_markdown(shard_md)
+            signature = digest([route, map_sys_prompt, shard_md, ep_ev_map])
+            if (prior := _cached(ckpt, signature)) is not None:
+                return c_slug, idx_1, prior
             try:
                 parsed, u = caller(map_sys_prompt, shard_md, 24576)
                 _add_usage(u)
@@ -2748,7 +2697,7 @@ def run_historical_dream_backfill(
                 "episode_count": len(ep_list),
                 **validated,
             }
-            atomic_write_json(ckpt, record, mode=0o600)
+            write_checkpoint(ckpt, signature, record)
             return c_slug, idx_1, record
 
         eff_workers = (
@@ -2778,6 +2727,8 @@ def run_historical_dream_backfill(
                     )
                     sys.stderr.flush()
 
+        if shard_errors:
+            raise RuntimeError("Map incomplete. Resume the failed shards before updating memory.")
         # Stage 2b: Per-Cluster Bi-Temporal Playbook Reduce (only for multi-shard clusters!)
         cluster_playbooks: dict[str, dict[str, Any]] = {}
         multi_clusters = [c for c, m in shard_by_cluster.items() if len(m) > 1]
@@ -2801,14 +2752,14 @@ def run_historical_dream_backfill(
                 }
 
         def _reduce_one_cluster(c_slug: str) -> tuple[str, dict[str, Any]]:
-            c_dir = clusters_dir / _safe_filename_slug(c_slug, 48)
+            c_dir = clusters_dir / f"{_safe_filename_slug(c_slug, 40)}-{digest(c_slug)[:12]}"
             ckpt = c_dir / "playbook.json"
-            if ckpt.is_file():
-                with contextlib.suppress(OSError, ValueError):
-                    cached = json.loads(ckpt.read_text(encoding="utf-8"))
-                    if isinstance(cached, dict) and cached.get("cluster") == c_slug and not cached.get("fallback"):
-                        return c_slug, cached
             ordered_shards = [shard_by_cluster[c_slug][i] for i in sorted(shard_by_cluster[c_slug])]
+
+            signature = digest([route, c_slug, ordered_shards,
+                                _PERSONAL_CHANNEL_REDUCE_SYSTEM_PROMPT, _CLUSTER_REDUCE_SYSTEM_PROMPT])
+            if (prior := _cached(ckpt, signature)) is not None:
+                return c_slug, prior
 
             def _shard_summary(s: dict[str, Any], tot: int) -> dict[str, Any]:
                 return {
@@ -2830,12 +2781,6 @@ def run_historical_dream_backfill(
                 epoch_outs: list[dict[str, Any]] = []
                 for b_idx, b_shards in enumerate(buckets, 1):
                     ep_ckpt = c_dir / f"epoch_{b_idx:02d}.json"
-                    if ep_ckpt.is_file():
-                        with contextlib.suppress(OSError, ValueError):
-                            ec = json.loads(ep_ckpt.read_text(encoding="utf-8"))
-                            if isinstance(ec, dict) and ec.get("epoch_index") == b_idx:
-                                epoch_outs.append(ec)
-                                continue
                     ep_payload = {
                         "cluster_slug": c_slug,
                         "as_of_date": today_str,
@@ -2847,6 +2792,11 @@ def run_historical_dream_backfill(
                         if c_slug == PERSONAL_MULTICHANNEL_CLUSTER
                         else _CLUSTER_REDUCE_SYSTEM_PROMPT
                     )
+                    ep_payload = redact_agent_payload(ep_payload)
+                    epoch_signature = digest([route, reduce_sys_prompt, ep_payload])
+                    if (prior_epoch := _cached(ep_ckpt, epoch_signature)) is not None:
+                        epoch_outs.append(prior_epoch)
+                        continue
                     try:
                         ep_parsed, ep_u = caller(reduce_sys_prompt, json.dumps(ep_payload, ensure_ascii=False), 24576)
                         _add_usage(ep_u)
@@ -2871,7 +2821,7 @@ def run_historical_dream_backfill(
                             "global_spillover": [g for s in b_shards for g in (s.get("global_spillover") or [])][:12],
                             "user_focus_hints": [f for s in b_shards for f in (s.get("user_focus_hints") or [])][-6:],
                         }
-                    atomic_write_json(ep_ckpt, ep_rec, mode=0o600)
+                    write_checkpoint(ep_ckpt, epoch_signature, ep_rec)
                     epoch_outs.append(ep_rec)
 
                 payload = {
@@ -2906,7 +2856,7 @@ def run_historical_dream_backfill(
                 else _CLUSTER_REDUCE_SYSTEM_PROMPT
             )
             try:
-                parsed, u = caller(final_cluster_reduce_prompt, json.dumps(payload, ensure_ascii=False), 24576)
+                parsed, u = caller(final_cluster_reduce_prompt, json.dumps(redact_agent_payload(payload), ensure_ascii=False), 24576)
                 _add_usage(u)
                 out = {"cluster": c_slug, **parsed}
             except Exception as exc:  # noqa: BLE001
@@ -2926,7 +2876,8 @@ def run_historical_dream_backfill(
                     "user_focus_hints": [f for s in ordered_shards for f in (s.get("user_focus_hints") or [])][-8:],
                     "fallback": True,
                 }
-            atomic_write_json(ckpt, out, mode=0o600)
+            if not shard_errors:
+                write_checkpoint(ckpt, signature, out)
             return c_slug, out
 
         if multi_clusters:
@@ -2941,6 +2892,9 @@ def run_historical_dream_backfill(
                     cluster_playbooks[cs] = pb
 
         # Aggregate global spillover & reusable skills across all cluster playbooks
+        if shard_errors:
+            raise RuntimeError("Cluster reduce incomplete. Resume before updating memory.")
+        cluster_playbooks = dict(sorted(cluster_playbooks.items()))
         all_spillover: list[dict[str, Any]] = []
         all_skills: list[dict[str, str]] = []
         for c_slug, pb in cluster_playbooks.items():
@@ -2958,7 +2912,7 @@ def run_historical_dream_backfill(
                 )
 
         # Stage 3: Global Bi-Temporal Anti-Rot Reduce + Wiki-v6 Synthesis
-        pending_annotations = store.list_pending_diff_annotations(limit=30)
+        pending_annotations = [] if limited else eligible_annotations(store, 30)
         global_reduce_payload = {
             "as_of_date": today_str,
             "mode": mode,
@@ -2977,6 +2931,7 @@ def run_historical_dream_backfill(
             },
             "pending_user_annotations": [
                 {
+                    "id": a["id"],
                     "target_kind": a["target_kind"],
                     "target_id": a["target_id"],
                     "title": a["title"],
@@ -3015,16 +2970,17 @@ def run_historical_dream_backfill(
             f"({len(cluster_playbooks)} cluster playbooks, elapsed={round(time.monotonic() - started_wall, 1)}s)\n"
         )
         sys.stderr.flush()
-        if final_ckpt.is_file() and resume_run_key:
-            final_raw = json.loads(final_ckpt.read_text(encoding="utf-8"))
-        else:
+        global_reduce_payload = redact_agent_payload(global_reduce_payload)
+        final_signature = digest([route, _GLOBAL_REDUCE_SYSTEM_PROMPT, global_reduce_payload])
+        final_raw = _cached(final_ckpt, final_signature)
+        if final_raw is None:
             final_raw, u_fin = caller(
                 _GLOBAL_REDUCE_SYSTEM_PROMPT,
                 json.dumps(global_reduce_payload, ensure_ascii=False),
                 65536,
             )
             _add_usage(u_fin)
-            atomic_write_json(final_ckpt, final_raw, mode=0o600)
+            write_checkpoint(final_ckpt, final_signature, final_raw)
 
         # Verify & evidence-ground all Stage-3 outputs strictly against non-local_only IDs
         allowed_kinds = {"preference", "fact", "commitment", "workflow", "person"}
@@ -3032,7 +2988,7 @@ def run_historical_dream_backfill(
         for m in final_raw.get("memories") or []:
             if not isinstance(m, dict):
                 continue
-            evs = [str(x) for x in (m.get("evidence_ids") or []) if str(x) in all_valid_ev_ids]
+            evs = citations(m, all_valid_ev_ids)
             title = str(m.get("title") or "").strip()
             body = str(m.get("body") or "").strip()
             if not evs or not title or not body:
@@ -3050,15 +3006,10 @@ def run_historical_dream_backfill(
             if scope == "global":
                 proj = None
             conf = str(m.get("confidence") or "confirmed").strip().lower()
+            if kind in {"preference", "workflow", "commitment"} and rejected.intersection(evs):
+                continue
             tags = ["autodream_v3", conf] if conf in {"confirmed", "tentative"} else ["autodream_v3"]
-            grounded_evs = _enrich_evidence_ids_for_claims(
-                store,
-                text=f"{title}\n{body}",
-                existing_ids=list(dict.fromkeys(evs)),
-                project=proj,
-                allow_local_only=allow_local_only,
-                max_ids=16,
-            )
+            grounded_evs = evs[:16]
             final_memories_in.append(
                 MemoryCurationIn(
                     kind=kind,  # type: ignore[arg-type]
@@ -3076,10 +3027,10 @@ def run_historical_dream_backfill(
         for d in final_raw.get("decisions") or []:
             if not isinstance(d, dict):
                 continue
-            evs = [str(x) for x in (d.get("evidence_ids") or []) if str(x) in all_valid_ev_ids]
+            evs = citations(d, all_valid_ev_ids)
             topic = str(d.get("topic") or "").strip()
             stmt = str(d.get("statement") or "").strip()
-            if not evs or not topic or not stmt:
+            if not evs or rejected.intersection(evs) or not topic or not stmt:
                 continue
             proj_raw = str(d.get("project") or "global").strip()
             proj = (
@@ -3089,14 +3040,7 @@ def run_historical_dream_backfill(
             )
             ev_latest = max((ev_ts_map.get(e, 0) for e in evs), default=0)
             valid_at = _parse_date_to_ms(str(d.get("date") or ""), ev_latest or now_t)
-            grounded_dec_evs = _enrich_evidence_ids_for_claims(
-                store,
-                text=f"{topic}\n{stmt}",
-                existing_ids=list(dict.fromkeys(evs)),
-                project=proj if proj != "global" else None,
-                allow_local_only=allow_local_only,
-                max_ids=16,
-            )
+            grounded_dec_evs = evs[:16]
             final_decisions_in.append(
                 DecisionCurationIn(
                     project=proj,
@@ -3112,7 +3056,7 @@ def run_historical_dream_backfill(
             if not isinstance(pp, dict):
                 continue
             slug = normalize_project_slug(str(pp.get("project") or ""))
-            evs = [str(x) for x in (pp.get("evidence_ids") or []) if str(x) in all_valid_ev_ids]
+            evs = citations(pp, all_valid_ev_ids)
             if not slug or slug in _CLUSTER_FOLD_TO_GLOBAL or slug == PERSONAL_MULTICHANNEL_CLUSTER or not evs:
                 continue
             raw_par = pp.get("parent_project")
@@ -3152,7 +3096,7 @@ def run_historical_dream_backfill(
         final_user_profile: UserProfileIn | None = None
         up_obj = final_raw.get("user_profile")
         if isinstance(up_obj, dict):
-            up_evs = [str(x) for x in (up_obj.get("evidence_ids") or []) if str(x) in all_valid_ev_ids]
+            up_evs = citations(up_obj, all_valid_ev_ids)
             static_traits = [str(t).strip()[:300] for t in (up_obj.get("static_traits") or []) if str(t).strip()][:12]
             dyn_items: list[DynamicFocusItem] = []
             for fc in up_obj.get("dynamic_focus") or []:
@@ -3172,7 +3116,7 @@ def run_historical_dream_backfill(
                         updated_at=now_t,
                     )
                 )
-            if (static_traits or dyn_items) and up_evs:
+            if (static_traits or dyn_items) and up_evs and not rejected.intersection(up_evs):
                 final_user_profile = UserProfileIn(
                     profile_key="self",
                     static_traits=static_traits,
@@ -3184,123 +3128,156 @@ def run_historical_dream_backfill(
         if not final_memories_in and not final_decisions_in:
             raise RuntimeError("Global Reduce produced zero evidence-verified memories or decisions; aborting before mutating DB")
 
-        # Stage 4: Clean Atomic Commit (zero phantom retracted decisions!)
-        replaced_memories_n = 0
-        replaced_profiles_n = 0
-        if mode == "rebuild":
-            with store._tx(False) as conn:
-                if preserve_manual:
-                    old_mem_ids = [
-                        str(r[0])
-                        for r in conn.execute(
-                            """SELECT id FROM memories
-                               WHERE deleted = 0 AND privacy_tier != 'local_only'
-                                 AND COALESCE(manual_edited, 0) = 0 AND COALESCE(origin, 'curated') != 'manual'"""
-                        ).fetchall()
-                    ]
-                else:
-                    old_mem_ids = [
-                        str(r[0])
-                        for r in conn.execute(
-                            "SELECT id FROM memories WHERE deleted = 0 AND privacy_tier != 'local_only'"
-                        ).fetchall()
-                    ]
-            for mid in old_mem_ids:
-                store.delete_memory(mid)
-                replaced_memories_n += 1
-            if final_project_profiles:
-                keep_slugs = {pp.project for pp in final_project_profiles}
-                with store._tx(True) as conn:
-                    existing_p = [str(r[0]) for r in conn.execute("SELECT project FROM project_profiles").fetchall()]
-                    for slug in existing_p:
-                        if slug not in keep_slugs:
-                            conn.execute("DELETE FROM project_profiles WHERE project = ?", (slug,))
-                            replaced_profiles_n += 1
-
-        all_episode_curations: list[EpisodeCurationIn] = []
-        seen_ep_commit: set[str] = set()
-        for c_map in shard_by_cluster.values():
-            for idx_k in sorted(c_map):
-                for ep in c_map[idx_k].get("episodes") or []:
-                    eid = str(ep["episode_id"])
-                    if eid in seen_ep_commit:
-                        continue
-                    seen_ep_commit.add(eid)
-                    all_episode_curations.append(
-                        EpisodeCurationIn(
-                            episode_id=eid,
-                            title=str(ep["title"])[:160],
-                            summary=str(ep["summary"])[:600],
-                            overview=str(ep.get("overview") or "")[:1200],
-                            project=ep.get("project") or None,
-                            evidence_ids=list(ep["evidence_ids"]),
-                        )
-                    )
-
-        sys.stderr.write(
-            f"[backfill-v3] Stage 4 Clean Atomic Commit: {len(all_episode_curations)} episodes, "
-            f"{len(final_memories_in)} memories, {len(final_decisions_in)} decisions, "
-            f"{len(final_project_profiles)} project profiles, {len(final_raw.get('wiki_cards') or [])} wiki cards\n"
+        reviewed = {r["id"]: r["revision"] for r in prior_mems}
+        keep_memory_ids = {k for k in final_raw.get("keep_memory_ids") or []
+                           if isinstance(k, str) and k in reviewed}
+        keep_profiles = {r["project"] for r in prior_profiles}.intersection(
+            s for s in final_raw.get("keep_profile_slugs") or [] if isinstance(s, str)
         )
-        sys.stderr.flush()
 
-        episodes_committed = 0
-        for i in range(0, len(all_episode_curations), 200):
-            chunk = all_episode_curations[i : i + 200]
-            res_ep = store.commit_curation_batch(
-                CurationBatchIn(
+        # Only the database mutation belongs in this short transaction. Never hold
+        # a writer lock across model calls, file generation or validation work.
+        with store.batch_write():
+            # Stage 4: Clean Atomic Commit (zero phantom retracted decisions!)
+            replaced_memories_n = 0
+            replaced_profiles_n = 0
+            if full_replacement:
+                with store._tx(False) as conn:
+                    if preserve_manual:
+                        # Never prune a row the model could not see (e.g. beyond
+                        # the inventory limit) or one that changed while it worked.
+                        old_mem_ids = [
+                            r["id"] for r in conn.execute(
+                                """SELECT id, revision FROM memories
+                                   WHERE deleted=0 AND privacy_tier!='local_only'
+                                     AND COALESCE(manual_edited,0)=0 AND COALESCE(origin,'curated')!='manual'"""
+                            )
+                            if r["id"] not in keep_memory_ids and reviewed.get(r["id"]) == r["revision"]
+                        ]
+                    else:
+                        old_mem_ids = [
+                            str(r[0])
+                            for r in conn.execute(
+                                "SELECT id FROM memories WHERE deleted = 0 AND privacy_tier != 'local_only'"
+                            ).fetchall()
+                        ]
+                for mid in old_mem_ids if final_memories_in else []:
+                    store.delete_memory(mid, sync_md=False)
+                    replaced_memories_n += 1
+                if final_project_profiles:
+                    keep_slugs = keep_profiles | {pp.project for pp in final_project_profiles}
+                    with store._tx(True) as conn:
+                        existing_p = [str(r[0]) for r in conn.execute(
+                            "SELECT project FROM project_profiles "
+                            "WHERE lower(coalesce(updated_by,'')) NOT IN ('owner', 'manual')"
+                        ).fetchall()]
+                        for slug in existing_p:
+                            if slug not in keep_slugs and slug in {r["project"] for r in prior_profiles}:
+                                conn.execute("DELETE FROM project_profiles WHERE project = ?", (slug,))
+                                replaced_profiles_n += 1
+
+            all_episode_curations: list[EpisodeCurationIn] = []
+            seen_ep_commit: set[str] = set()
+            for c_map in shard_by_cluster.values():
+                for idx_k in sorted(c_map):
+                    for ep in c_map[idx_k].get("episodes") or []:
+                        eid = str(ep["episode_id"])
+                        if eid in seen_ep_commit:
+                            continue
+                        seen_ep_commit.add(eid)
+                        all_episode_curations.append(
+                            EpisodeCurationIn(
+                                episode_id=eid,
+                                title=str(ep["title"])[:160],
+                                summary=str(ep["summary"])[:600],
+                                overview=str(ep.get("overview") or "")[:1200],
+                                project=ep.get("project") or None,
+                                evidence_ids=list(ep["evidence_ids"]),
+                            )
+                        )
+
+            sys.stderr.write(
+                f"[backfill-v3] Stage 4 Clean Atomic Commit: {len(all_episode_curations)} episodes, "
+                f"{len(final_memories_in)} memories, {len(final_decisions_in)} decisions, "
+                f"{len(final_project_profiles)} project profiles, {len(final_raw.get('wiki_cards') or [])} wiki cards\n"
+            )
+            sys.stderr.flush()
+
+            episodes_committed = 0
+            for i in range(0, len(all_episode_curations), 200):
+                chunk = all_episode_curations[i : i + 200]
+                res_ep = store.commit_curation_batch(
+                    CurationBatchIn(
+                        curator_agent=curator_agent,
+                        episodes=chunk,
+                        notes=f"3-in-1 AutoDream backfill episode batch {i // 200 + 1} ({run_key})",
+                    ),
+                    allow_local_only=allow_local_only,
+                    sync_md=False,
+                )
+                episodes_committed += len(res_ep["committed"]["episodes"])
+
+            summary_text = str(final_raw.get("summary") or f"3-in-1 Historical AutoDream ({mode}, {len(cluster_shards)} clusters)")[:400]
+
+            # Clean decision upsert (in-place update on matching (project, topic) -> ZERO phantom retracted ghosts!)
+            if mode == "rebuild":
+                dec_commit_stats = _reconcile_rebuild_decisions(
+                    store,
+                    new_decisions=final_decisions_in,
+                    superseded_notes=[sd for sd in final_raw.get("superseded_decisions") or []
+                                      if isinstance(sd, dict) and citations(sd, all_valid_ev_ids - rejected)],
+                    full_replacement=full_replacement,
                     curator_agent=curator_agent,
-                    episodes=chunk,
-                    notes=f"3-in-1 AutoDream backfill episode batch {i // 200 + 1} ({run_key})",
-                ),
-                allow_local_only=allow_local_only,
-                sync_md=False,
-            )
-            episodes_committed += len(res_ep["committed"]["episodes"])
+                    allow_local_only=allow_local_only,
+                )
+                res_l3 = store.commit_curation_batch(
+                    CurationBatchIn(
+                        curator_agent=curator_agent,
+                        memories=final_memories_in,
+                        notes=summary_text,
+                    ),
+                    allow_local_only=allow_local_only,
+                    enforce_trust_gate=True,
+                    sync_md=False,
+                )
+                decisions_committed_n = dec_commit_stats["updated"] + dec_commit_stats["inserted"]
+            else:
+                res_l3 = store.commit_curation_batch(
+                    CurationBatchIn(
+                        curator_agent=curator_agent,
+                        decisions=final_decisions_in,
+                        memories=final_memories_in,
+                        notes=summary_text,
+                    ),
+                    allow_local_only=allow_local_only,
+                    enforce_trust_gate=True,
+                    sync_md=False,
+                )
+                decisions_committed_n = len(res_l3["committed"]["decisions"])
+                dec_commit_stats = {"inserted": decisions_committed_n, "updated": 0, "superseded": 0, "cleaned_stale": 0}
 
-        summary_text = str(final_raw.get("summary") or f"3-in-1 Historical AutoDream ({mode}, {len(cluster_shards)} clusters)")[:400]
+            if limited:
+                # A slice has no authority to replace the user's full profiles or wiki.
+                final_project_profiles = []
+                final_user_profile = None
+            if preserve_manual:
+                owners = {"owner", "manual"}
+                personal = store.get_user_profile() or {}
+                if str(personal.get("updated_by") or "").casefold() in owners:
+                    final_user_profile = None
+                protected = {p["project"] for p in store.list_project_profiles()
+                             if str(p.get("updated_by") or "").casefold() in owners}
+                final_project_profiles = [p for p in final_project_profiles if p.project not in protected]
+            for pp in final_project_profiles:
+                store.upsert_project_profile(pp)
+            if final_user_profile is not None:
+                store.upsert_user_profile(final_user_profile)
 
-        # Clean decision upsert (in-place update on matching (project, topic) -> ZERO phantom retracted ghosts!)
-        if mode == "rebuild":
-            dec_commit_stats = _reconcile_rebuild_decisions(
-                store,
-                new_decisions=final_decisions_in,
-                superseded_notes=final_raw.get("superseded_decisions") or [],
-                curator_agent=curator_agent,
-                allow_local_only=allow_local_only,
-            )
-            res_l3 = store.commit_curation_batch(
-                CurationBatchIn(
-                    curator_agent=curator_agent,
-                    memories=final_memories_in,
-                    notes=summary_text,
-                ),
-                allow_local_only=allow_local_only,
-                enforce_trust_gate=False,
-                sync_md=False,
-            )
-            decisions_committed_n = dec_commit_stats["updated"] + dec_commit_stats["inserted"]
-        else:
-            res_l3 = store.commit_curation_batch(
-                CurationBatchIn(
-                    curator_agent=curator_agent,
-                    decisions=final_decisions_in,
-                    memories=final_memories_in,
-                    notes=summary_text,
-                ),
-                allow_local_only=allow_local_only,
-                enforce_trust_gate=False,
-                sync_md=False,
-            )
-            decisions_committed_n = len(res_l3["committed"]["decisions"])
-            dec_commit_stats = {"inserted": decisions_committed_n, "updated": 0, "superseded": 0, "cleaned_stale": 0}
-
-        for pp in final_project_profiles:
-            store.upsert_project_profile(pp)
-        if final_user_profile is not None:
-            store.upsert_user_profile(final_user_profile)
-
-        consumed_ann = store.mark_feed_annotations_applied([str(a["id"]) for a in pending_annotations])
+            consumed_ann = acknowledge_annotations(
+                store, annotation_revisions(pending_annotations), final_raw
+            ) if not limited else 0
+        applied = True
+        atomic_write_json(run_dir / "committed.json", {"run_id": run_id}, mode=0o600)
         prune_res = store.prune_and_reindex(
             curator_agent=curator_agent,
             summary=summary_text,
@@ -3310,12 +3287,12 @@ def run_historical_dream_backfill(
         store.sync_markdown_memory_layer(refresh_projects=True)
 
         # Materialize minimalist Wiki-v6 flat card bundle under `markdown/wiki/` + run `lint_wiki_v6()`
-        wiki_bundle_stats = _materialize_wiki_v6_bundle(
+        wiki_bundle_stats = {"skipped": "partial_scope", "cards_count": 0} if limited else _materialize_wiki_v6_bundle(
             wiki_dir=store.data_dir / "markdown" / "wiki",
             as_of_date=today_str,
             cards=final_raw.get("wiki_cards") or [],
             skills=all_skills,
-            valid_ev_ids=all_valid_ev_ids,
+            valid_ev_ids=all_valid_ev_ids - rejected,
             db_path=None if store.in_memory else store.db_path,
         )
 
@@ -3347,6 +3324,8 @@ def run_historical_dream_backfill(
             "runner_kind": selected_runner,
             "elapsed_s": elapsed_s,
             "llm_calls": llm_calls,
+            "reused_checkpoints": reused_checkpoints,
+            "replacement_scope": plan_summary["replacement_scope"],
             "usage": usage_totals,
             "clusters_count": len(cluster_shards),
             "shards_count": len(map_jobs),
@@ -3354,6 +3333,7 @@ def run_historical_dream_backfill(
             "shard_errors": shard_errors,
             "replaced": {
                 "memories": replaced_memories_n,
+                "kept_prior_memories": len(keep_memory_ids),
                 "decisions": dec_commit_stats,
                 "project_profiles": replaced_profiles_n,
             },
@@ -3390,6 +3370,16 @@ def run_historical_dream_backfill(
             _render_backfill_report_md(report, before_snapshot, after_snapshot),
         )
         return report
+    except Exception as exc:
+        if run_id is not None:
+            # Keep prompt content and provider errors out of the long-lived ledger.
+            with contextlib.suppress(Exception):
+                store.finish_dream_run(
+                    run_id, status="failed", runner_kind=selected_runner,
+                    error_code="post_commit" if applied else "backfill_failed",
+                    error_message=type(exc).__name__,
+                )
+        raise
     finally:
         lock.release()
 

@@ -22,12 +22,14 @@ import re
 import sqlite3
 import statistics
 from collections import Counter, defaultdict
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from .atomic_io import atomic_write_text
 from .audio_narrative import classify_ambient_media_signal
 from .markdown_sync import MEMORY_INDEX_MAX_BYTES, MEMORY_INDEX_MAX_LINES
+from .models import now_ms
 from .privacy import detect_outbound_sensitive
 from .project_resolver import _GENERIC_DIRS, normalize_project_slug
 
@@ -222,20 +224,21 @@ def run_stage1_prescreen(
     Includes all `privacy_tier='shareable'` channels PLUS safe `source='vault' AND
     privacy_tier='redacted' AND kind='vault_receipt'` pointers. Strictly excludes `local_only`.
     """
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    rows = conn.execute(
-        """
-        SELECT id, source, actor, project, kind, privacy_tier, t_start, title, body_text, event_json
-        FROM raw_events
-        WHERE deleted = 0
-          AND (
-            privacy_tier = 'shareable'
-            OR (source = 'vault' AND privacy_tier = 'redacted' AND kind = 'vault_receipt')
-          )
-        ORDER BY t_start ASC
-        """
-    ).fetchall()
-    conn.close()
+    def iter_rows():
+        # Stream one row at a time. Only two source types need the full event JSON.
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            fields = {r[1] for r in db.execute("PRAGMA table_info(raw_events)")}
+            expiry = "AND (valid_until IS NULL OR valid_until>?)" if "valid_until" in fields else ""
+            yield from db.execute(
+                f"""SELECT id, source, actor, project, kind, privacy_tier, t_start, title, body_text,
+                           CASE WHEN source IN ('voice','dev.github') THEN event_json END
+                    FROM raw_events
+                    WHERE deleted=0 {expiry} AND (
+                        (privacy_tier='shareable' AND source!='vault' AND source NOT LIKE 'vault.%')
+                        OR (source='vault' AND privacy_tier='redacted' AND kind='vault_receipt')
+                    ) ORDER BY t_start ASC""",
+                (now_ms(),) if expiry else (),
+            )
 
     if as_of_date:
         as_of_dt = datetime.date.fromisoformat(as_of_date)
@@ -253,7 +256,7 @@ def run_stage1_prescreen(
     ocr_noise_counts: Counter[str] = Counter()
     voice_noise_counts: Counter[str] = Counter()
     recent_ocr_by_channel: dict[str, set[str]] = defaultdict(set)
-    human_ai_turns: list[tuple[str, str, int | None, str, str]] = []
+    human_ai_turns: list[tuple[str, int | None, int, bool]] = []
     vault_catalog: list[dict[str, str]] = []
 
     proj_stats: dict[str, dict[str, Any]] = defaultdict(
@@ -272,7 +275,7 @@ def run_stage1_prescreen(
         }
     )
 
-    for eid, src, actor, proj, kind, tier, t_start, title, body, ev_json in rows:
+    for eid, src, actor, proj, kind, tier, t_start, title, body, ev_json in iter_rows():
         body = body or ""
         title = title or ""
         dt = _to_tz_dt(t_start, tz_offset_hours)
@@ -310,7 +313,7 @@ def run_stage1_prescreen(
             if is_pseudo:
                 pseudo_counts[reason] += 1
                 continue
-            human_ai_turns.append((eid, day, hour, proj_norm, body))
+            human_ai_turns.append((day, hour, len(body.strip()), bool(re.search(r"[\u4e00-\u9fff]", body))))
             if not is_generic:
                 st = proj_stats[proj_norm]
                 st["pure_self_ai"] += 1
@@ -359,16 +362,16 @@ def run_stage1_prescreen(
                 recent_buf.add(norm_ocr)
 
     # Objective communication & 24h rhythm fingerprint
-    lengths = [len(b.strip()) for _, _, _, _, b in human_ai_turns]
-    cn_turns = sum(1 for _, _, _, _, b in human_ai_turns if re.search(r"[\u4e00-\u9fff]", b))
-    hours: Counter[int] = Counter(h for _, _, h, _, _ in human_ai_turns if h is not None)
+    lengths = [n for _, _, n, _ in human_ai_turns]
+    cn_turns = sum(zh for _, _, _, zh in human_ai_turns)
+    hours: Counter[int] = Counter(h for _, h, _, _ in human_ai_turns if h is not None)
     late_night = sum(hours[h] for h in (22, 23, 0, 1, 2, 3))
     short_le_60 = sum(1 for x in lengths if x <= 60)
 
     comm_fingerprint = {
         "pure_human_ai_turns": len(human_ai_turns),
         "excluded_pseudo_self": dict(pseudo_counts),
-        "distinct_active_days": len({d for _, d, _, _, _ in human_ai_turns}),
+        "distinct_active_days": len({d for d, _, _, _ in human_ai_turns}),
         "chinese_ratio": round(cn_turns / max(1, len(human_ai_turns)), 4),
         "median_chars": int(statistics.median(lengths)) if lengths else 0,
         "short_le_60_ratio": round(short_le_60 / max(1, len(human_ai_turns)), 4),
@@ -381,7 +384,7 @@ def run_stage1_prescreen(
     min_ai_req = max(1, int(min_project_ai_turns))
     min_gh_req = max(1, int(min_project_gh_work))
     all_active_days = len(
-        {d for _, d, _, _, _ in human_ai_turns if d != "unknown"}
+        {d for d, _, _, _ in human_ai_turns if d != "unknown"}
         | {d for st in proj_stats.values() for d in st["work_days"] if d != "unknown"}
     )
 
@@ -448,7 +451,7 @@ def run_stage1_prescreen(
 
     return {
         "as_of": as_of_dt.isoformat(),
-        "total_events_scanned": len(rows),
+        "total_events_scanned": sum(source_totals.values()),
         "channels": {
             src: {
                 "total": source_totals[src],

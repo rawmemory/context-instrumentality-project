@@ -9,6 +9,7 @@ import re
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import contextmanager, suppress
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +58,7 @@ from .privacy import (
     redact_sensitive_text,
     resolve_privacy_tier,
 )
-from .project_resolver import ProjectResolver, is_noise_project_slug
+from .project_resolver import ProjectResolver, is_noise_project_slug, project_from_path
 from .raw_log import RawLog
 from .tokenizer import (
     extract_salient_query_units,
@@ -4224,8 +4225,9 @@ class HubStore:
             raise HubStoreError("At least one valid evidence_id is required", 400)
         ph = ",".join("?" for _ in unique_ids)
         rows = conn.execute(
-            f"SELECT id, privacy_tier FROM raw_events WHERE id IN ({ph}) AND deleted = 0",
-            unique_ids,
+            f"SELECT id, privacy_tier FROM raw_events WHERE id IN ({ph}) AND deleted = 0 "
+            "AND (valid_until IS NULL OR valid_until>?)",
+            [*unique_ids, now_ms()],
         ).fetchall()
         found = {r["id"]: r["privacy_tier"] for r in rows}
         missing = [eid for eid in unique_ids if eid not in found]
@@ -4522,7 +4524,7 @@ class HubStore:
             ).fetchone()
             if existing is None:
                 raise HubStoreError("Memory not found", 404)
-            if origin == "curated" and existing["origin"] == "manual":
+            if origin == "curated" and (existing["origin"] == "manual" or existing["manual_edited"]):
                 raise HubStoreError("Curator cannot overwrite manually authored memory", 409)
             if mem_in.expected_revision is not None and existing["revision"] != mem_in.expected_revision:
                 raise HubStoreError("Memory revision conflict", 409)
@@ -4901,7 +4903,7 @@ class HubStore:
         self.sync_markdown_memory_layer()
         return {"id": decision_id, "status": "retracted", "reason": reason}
 
-    def delete_memory(self, memory_id: str) -> dict[str, Any]:
+    def delete_memory(self, memory_id: str, *, sync_md: bool = True) -> dict[str, Any]:
         """Soft-delete a noisy or redundant memory and remove it from FTS & MEMORY.md."""
         now = now_ms()
         with self._tx(True) as conn:
@@ -4920,9 +4922,10 @@ class HubStore:
             conn.execute("DELETE FROM semantic_vectors WHERE item_kind='memory' AND item_id=?", (memory_id,))
             self._invalidate_entity_df_cache()
             self._invalidate_semantic_cache()
-        if project:
-            self.sync_markdown_for_project(project)
-        self.sync_markdown_memory_layer()
+        if sync_md:
+            if project:
+                self.sync_markdown_for_project(project)
+            self.sync_markdown_memory_layer()
         return {"id": memory_id, "deleted": True}
 
     # ------------------------------------------------------------------
@@ -10838,7 +10841,7 @@ class HubStore:
                 for r in conn.execute("SELECT * FROM collector_status ORDER BY collector").fetchall()
             ]
 
-    def reconcile_projects(self) -> dict[str, Any]:
+    def reconcile_projects(self, *, curation_only: bool = False) -> dict[str, Any]:
         """Re-normalize project attribution across raw_events, episodes, decisions & memories.
 
         Uses the updated `ProjectResolver` (including `$HOME/.git` guards, system-path filters,
@@ -10859,28 +10862,36 @@ class HubStore:
                 "WHERE deleted = 0 AND project IS NOT NULL AND project != ''"
             ).fetchone()[0]
 
-            # 1. Re-resolve all non-deleted raw_events
-            anchors_by_ev: dict[str, list[str]] = defaultdict(list)
-            for row in conn.execute("SELECT event_id, anchor FROM event_anchors"):
-                anchors_by_ev[row["event_id"]].append(row["anchor"])
+            # Keep one bounded page of full JSON in memory. The anchor primary key
+            # gives a covering lookup by event_id. Cache path probes only for this run.
+            path_lookup = lru_cache(maxsize=8192)(project_from_path)
+            raw_filter = "AND privacy_tier IN ('shareable','redacted')" if curation_only else ""
 
-            raw_rows = conn.execute(
-                "SELECT id, project, event_json FROM raw_events WHERE deleted = 0"
-            ).fetchall()
+            def pages():
+                cursor = -(2**63)
+                while True:
+                    rows = conn.execute(
+                        f"""SELECT rowid AS seq, id, project, event_json,
+                                   (SELECT json_group_array(anchor) FROM event_anchors
+                                    WHERE event_id=raw_events.id AND anchor NOT LIKE 'project:%') AS hints
+                            FROM raw_events WHERE deleted=0 {raw_filter} AND rowid>?
+                            ORDER BY rowid LIMIT 256""", (cursor,)
+                    ).fetchall()
+                    if not rows:
+                        return
+                    cursor = rows[-1]["seq"]
+                    yield from rows
+
             new_proj_by_raw: dict[str, str | None] = {}
-            for r in raw_rows:
+            for r in pages():
                 ev_id = r["id"]
                 old_proj = r["project"]
                 try:
                     ev_obj = json.loads(r["event_json"] or "{}")
                 except ValueError:
                     ev_obj = {}
-                # Strip stale project:* anchors before re-resolving so polluted slugs don't stick
-                non_proj_anchors = [
-                    a for a in anchors_by_ev.get(ev_id, []) if not a.startswith("project:")
-                ]
                 new_proj = self.project_resolver.resolve(
-                    ev_obj, non_proj_anchors, prefer_path=True
+                    ev_obj, json.loads(r["hints"]), prefer_path=True, resolve_path=path_lookup
                 )
                 new_proj_by_raw[ev_id] = new_proj
                 if new_proj != old_proj:
@@ -10904,8 +10915,9 @@ class HubStore:
             for row in conn.execute("SELECT episode_id, raw_id FROM episode_events"):
                 ep_members[row["episode_id"]].append(row["raw_id"])
 
+            episode_filter = "WHERE status!='manual' AND privacy_tier!='local_only'" if curation_only else ""
             ep_rows = conn.execute(
-                "SELECT id, title, summary, overview, project, entities_json, status FROM episodes"
+                f"SELECT id, title, summary, overview, project, entities_json, status FROM episodes {episode_filter}"
             ).fetchall()
             for ep in ep_rows:
                 old_ep_proj = ep["project"]
@@ -10947,7 +10959,9 @@ class HubStore:
                     episodes_updated += 1
 
             # 3. Reconcile decisions.project
-            for dec in conn.execute("SELECT id, project, topic, statement FROM decisions").fetchall():
+            dec_filter = ("WHERE privacy_tier!='local_only' AND lower(coalesce(curated_by,'')) "
+                          "NOT IN ('owner','manual')") if curation_only else ""
+            for dec in conn.execute(f"SELECT id, project, topic, statement FROM decisions {dec_filter}").fetchall():
                 old_d = dec["project"]
                 new_d = self.project_resolver.apply_alias(old_d) or old_d
                 if new_d != old_d:
@@ -10963,8 +10977,10 @@ class HubStore:
                     decisions_updated += 1
 
             # 4. Reconcile memories.project
+            mem_filter = ("AND privacy_tier!='local_only' AND coalesce(manual_edited,0)=0 AND "
+                          "coalesce(origin,'curated')!='manual'") if curation_only else ""
             for mem in conn.execute(
-                "SELECT id, project, title, body, tags_json FROM memories WHERE deleted = 0"
+                f"SELECT id, project, title, body, tags_json FROM memories WHERE deleted = 0 {mem_filter}"
             ).fetchall():
                 old_m = mem["project"]
                 if not old_m:
@@ -10996,7 +11012,8 @@ class HubStore:
                 "WHERE deleted = 0 AND project IS NOT NULL AND project != ''"
             ).fetchone()[0]
 
-        self.sync_markdown_memory_layer()
+        if not curation_only:
+            self.sync_markdown_memory_layer()
         return {
             "distinct_projects_before": before_projects,
             "distinct_projects_after": after_projects,
