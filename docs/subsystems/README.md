@@ -34,3 +34,31 @@ channel or run `raw-collectors sync --collector audio`. The collector never requ
   installation can occur later. Audio submissions remain machine transcripts until the owner verifies them.
 - Run `uv run pytest tests/test_audio*.py tests/test_phase3_audio_collector.py tests/test_voice_transcript_verification.py`.
   Device battery, call interruptions and background delivery still require a paired-device run.
+
+### Voice curation and mobile sync (REC-220, REC-221, REC-222)
+
+- Daily and historical sampling use `evidence_visibility.py` before selecting voice excerpts. Both preserve L0.
+  `audio-narrative` is editable in Open Skills. Daily extraction can return optional `audio_moments` and
+  `nightly_closings` alongside normal evidenced commitments and people. `audio_curation.py` verifies literal
+  quotes and keeps local descriptions keyed by evidence and transcript digest. The exporter rebuilds scene
+  times, recording IDs and offsets from current L0. No speaker identity is inferred from the recording device.
+- Run `raw-memory export-mobile --output-dir <Documents>/RawMemory` for a one-time export. Use a dedicated
+  empty folder. `mobile_publish.py` stages files locally, checks the Hub did not change, prunes only files
+  matching the local receipt and publishes the SHA-256 manifest last. Modified or unrelated files are preserved.
+  Existing data on a disconnected device cannot be revoked until it syncs.
+- Append `--enable-sync` to opt into the existing collector watcher and daily AutoDream. Add
+  `--process-queues` to consume feedback from the sibling `AgentBridge` directory. Use `--agent local`
+  for deterministic read-only answers. The collector checks queues on each tick and regenerates the snapshot
+  after feedback, after curation or at five-minute intervals. `raw-memory export-mobile --disable-sync`
+  disables future automatic sync. Discovery alone never enables uploads.
+- Only an explicit `--agent claude` enables external synthesis through the owner's CLI. It requires that
+  CLI's API key in the process environment and a version supporting bare mode. The CLI receives the redacted
+  question and verified excerpts via stdin, with no tools, hooks, user settings or MCP. No shell or vault
+  request is executed by this bridge. Requests for actions are held for desktop review. Model calls may
+  incur provider charges. The default local mode never launches a provider.
+- `mobile_feedback.py` handles privacy requests first. It persists exact request IDs and commitment ordering
+  alongside the affected records. `mobile_bridge.py` checks the entire evidence set again at publication and
+  withdraws unchanged, locally issued replies when evidence changes or the seven-day retention period expires.
+  The mobile snapshot contains neither the local receipts nor any Vault catalog entries.
+
+Verify with `uv run pytest tests/test_voice_dream_pipeline.py tests/test_audio_narrative_fidelity.py tests/test_mobile_export_and_bridge.py`.

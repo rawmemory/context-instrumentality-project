@@ -526,7 +526,16 @@ def main(argv: list[str] | None = None) -> int:
             max_files_per_provider=args.max_files,
             data_dir=resolved_data_dir,
         )
-        _on_tick = make_watch_tick_logger(resolved_data_dir, stream=sys.stderr)
+        log_tick = make_watch_tick_logger(resolved_data_dir, stream=sys.stderr)
+
+        def _on_tick(reports: list[Any]) -> None:
+            log_tick(reports)
+            if isinstance(sink, DirectHubSink):
+                from context_hub.mobile_sync import sync_if_enabled
+
+                mobile = sync_if_enabled(sink.store)
+                if mobile and not mobile["ok"]:
+                    print("Mobile sync incomplete. Check mobile settings and file availability.", file=sys.stderr)
 
         watch_collectors(
             cols,

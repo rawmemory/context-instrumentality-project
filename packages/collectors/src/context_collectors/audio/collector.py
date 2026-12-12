@@ -372,7 +372,8 @@ def _build_voice_event(
         "capture_mode": capture_mode,
         "speech_ratio": speech_ratio,
         "markers": manifest.get("markers") if isinstance(manifest.get("markers"), list) else None,
-        "ambient_media": manifest.get("ambientMedia") is True or None,
+        "ambient_media": manifest.get("ambientMedia") is True or manifest.get("ambient_media") is True or None,
+        "speaker_classification": "ambient_media" if manifest.get("speakerClassification") == "ambient_media" else None,
         "coarse_location_label": coarse_loc,
         "time_zone": tz_id,
         "time_zone_source": "recorded" if tz_id else "utc_fallback",
@@ -399,7 +400,7 @@ def _build_voice_event(
         t_start=t_start,
         t_end=t_end,
         device_id=device_id or str(manifest.get("deviceID") or default_device_id()),
-        actor="self",
+        actor="unknown",
         project=manifest.get("project") if source_device == "manual" else None,
         attention=min(1.0, round(0.35 + (speech_seconds or duration_s) / 90.0, 3)),
         content={

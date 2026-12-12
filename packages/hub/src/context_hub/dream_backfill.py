@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any
 
 from .atomic_io import atomic_write_json, atomic_write_text
+from .evidence_visibility import screened_rows
 from .models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -2372,7 +2373,7 @@ def run_historical_dream_backfill(
 
         with store._tx(False) as conn:
             ep_rows = conn.execute(
-                f"""SELECT id, title, project, primary_source, t_start, t_end, status, created_at
+                f"""SELECT id, title, project, primary_source, t_start, t_end, status, created_at, privacy_tier
                     FROM episodes
                     WHERE {where_sql}
                     ORDER BY COALESCE(t_start, created_at) ASC, id ASC""",
@@ -2382,17 +2383,25 @@ def run_historical_dream_backfill(
             raw_priv_sql = "" if allow_local_only else "AND r.privacy_tier != 'local_only'"
             for ep in ep_rows:
                 raw_rows = conn.execute(
-                    f"""SELECT r.id, r.source, r.kind, r.actor, r.title, r.body_text, r.t_start, r.privacy_tier
+                    f"""SELECT r.id, r.source, r.kind, r.actor, r.title, r.body_text, r.t_start, r.privacy_tier,
+                               CASE WHEN r.source='voice' THEN r.event_json END AS event_json
                         FROM episode_events ee
                         CROSS JOIN raw_events r ON r.id = ee.raw_id
-                        WHERE ee.episode_id = ? AND r.deleted = 0 {raw_priv_sql}
+                        WHERE ee.episode_id = ? AND r.deleted = 0
+                          AND (r.valid_until IS NULL OR r.valid_until > ?) {raw_priv_sql}
                         ORDER BY +r.t_start ASC
                         LIMIT 200""",
-                    (ep["id"],),
+                    (ep["id"], now_ms()),
                 ).fetchall()
+                raw_rows = screened_rows(raw_rows)
+                # Episode titles can come from an excluded first segment.
+                ep_title = str(ep["title"] or "")
+                if ep["primary_source"] == "voice" or ep["privacy_tier"] == "local_only":
+                    ep_title = str(raw_rows[0]["title"] or "") if raw_rows else ""
+
 
                 is_auto, _auto_reason = is_automation_or_heartbeat_episode(
-                    ep_title=str(ep["title"] or ""),
+                    ep_title=ep_title,
                     primary_source=str(ep["primary_source"] or ""),
                     raw_rows=raw_rows,
                 )
@@ -2425,7 +2434,7 @@ def run_historical_dream_backfill(
                         "t_end": t1_ep,
                         "date_start": _format_date_local(t0_ep),
                         "date_end": _format_date_local(t1_ep),
-                        "title": _clean_excerpt(str(ep["title"] or ""), 120),
+                        "title": _clean_excerpt(ep_title, 120),
                         "outcome": outcome,
                         "directives": _extract_episode_directives(samples),
                         "samples": samples,

@@ -2,7 +2,7 @@
 
 Provides:
 - Open Skills Library API (`/api/v1/skills*`):
-  - Lists all 4 built-in Raw Memory Skills + unlimited user custom Skills stored under
+  - Lists all built-in Raw Memory Skills + unlimited user custom Skills stored under
     `<data_dir>/skills/<slug>/SKILL.md` (zero vendor lock-in: 1-click Copy Markdown, Download `.md`,
     Create/Import external `SKILL.md`, Edit with strict YAML validation, Reset built-in, Sync to connected Agents).
 - First-Run Onboarding API (`/api/v1/onboarding/*`):

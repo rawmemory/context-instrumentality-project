@@ -1097,6 +1097,62 @@ def main(argv: list[str] | None = None) -> int:
         help="Emit the full linter report as JSON",
     )
 
+    exp_mob = sub.add_parser(
+        "export-mobile",
+        help="Export strictly redacted read-only mobile snapshot (MEMORY.md, memory_v2.json, timeline, mobile_fts.sqlite)",
+    )
+    exp_mob.add_argument(
+        "--data-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Local Hub data directory (default: ~/.local/share/context-hub-v2)",
+    )
+    exp_mob.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Target mobile snapshot directory (defaults to native iCloud Drive Record for Agent/Documents/RawMemory)",
+    )
+    exp_mob.add_argument(
+        "--bridge-dir",
+        type=Path,
+        default=None,
+        help="Optional AgentBridge directory to consume pending mobile feedback queues before export",
+    )
+    exp_mob.add_argument("--max-days", type=int, default=30, help="Maximum recent timeline days to export")
+    exp_mob.add_argument(
+        "--process-queues",
+        action="store_true",
+        help="Also consume remember_queue, commitment_acks, and privacy_overrides before exporting",
+    )
+    mobile_mode = exp_mob.add_mutually_exclusive_group()
+    mobile_mode.add_argument("--enable-sync", action="store_true",
+                             help="Remember this destination for the collector and AutoDream")
+    mobile_mode.add_argument("--disable-sync", action="store_true",
+                             help="Disable automatic mobile sync without exporting or deleting anything")
+    exp_mob.add_argument("--agent", choices=("off","local","claude"), default="off",
+                         help="Opt into inbox processing with --enable-sync. claude sends verified excerpts to your configured CLI provider")
+    exp_mob.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+
+    mob_bridge = sub.add_parser(
+        "mobile-bridge",
+        help="Process pending read-and-draft AgentBridge inbox tasks from mobile into outbox",
+    )
+    mob_bridge.add_argument(
+        "--data-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Local Hub data directory (default: ~/.local/share/context-hub-v2)",
+    )
+    mob_bridge.add_argument(
+        "--bridge-dir",
+        type=Path,
+        required=True,
+        help="Path to Documents/AgentBridge directory",
+    )
+    mob_bridge.add_argument("--max-tasks", type=int, default=10, help="Maximum inbox tasks per run")
+    mob_bridge.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+
     args = parser.parse_args(argv)
 
     if args.command == "serve":
@@ -1783,6 +1839,64 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.command == "reconcile-projects":
         print(json.dumps(store.reconcile_projects(), ensure_ascii=False, indent=2))
+    elif args.command == "export-mobile":
+        from .mobile_export import (
+            discover_default_mobile_export_dir,
+            export_mobile_snapshot,
+            process_mobile_feedback_queues,
+        )
+
+        try:
+            from .mobile_sync import configure_mobile_sync
+            if args.disable_sync:
+                configure_mobile_sync(store, None)
+                print(json.dumps({"ok":True, "sync_enabled":False}))
+                return 0
+            if args.agent != "off" and not args.enable_sync:
+                print(json.dumps({"ok":False, "error":"--agent requires --enable-sync"}))
+                return 1
+            out_dir = args.output_dir or discover_default_mobile_export_dir()
+            if out_dir is None:
+                err = "No --output-dir specified and no native iCloud Drive Record for Agent container found."
+                print(json.dumps({"ok": False, "error": err}, ensure_ascii=False, indent=2))
+                return 1
+            queue_report = None
+            bdir = None
+            if args.process_queues or args.bridge_dir is not None or args.agent != "off":
+                bdir = args.bridge_dir or (Path(out_dir).parent / "AgentBridge")
+                queue_report = process_mobile_feedback_queues(store, bdir)
+                if not queue_report["ok"]:
+                    print(json.dumps(queue_report))
+                    return 1
+            res = export_mobile_snapshot(store, out_dir, max_days=args.max_days)
+            if args.enable_sync:
+                configure_mobile_sync(store, out_dir, bridge=bdir, max_days=args.max_days, agent=args.agent)
+                res.update(sync_enabled=True, agent=args.agent)
+            if queue_report is not None:
+                res["feedback_queues"] = queue_report
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        finally:
+            store.close()
+    elif args.command == "mobile-bridge":
+        from .mobile_bridge import process_mobile_agent_inbox
+        from .mobile_export import process_mobile_feedback_queues
+
+        try:
+            q_res = process_mobile_feedback_queues(store, args.bridge_dir)
+            b_res = process_mobile_agent_inbox(store, args.bridge_dir, max_tasks=args.max_tasks) if q_res["ok"] else {"ok":False}
+            completed = q_res["ok"] and b_res["ok"]
+            print(
+                json.dumps(
+                    {"ok": completed, "feedback_queues": q_res, "agent_bridge": b_res},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0 if completed else 1
+        finally:
+            store.close()
+    else:
+        store.close()
     return 0
 
 

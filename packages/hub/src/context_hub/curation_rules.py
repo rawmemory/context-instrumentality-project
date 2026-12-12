@@ -396,6 +396,13 @@ BUILTIN_SKILL_SPECS: tuple[dict[str, str], ...] = (
         "role": "agent_cli",
     },
     {
+        "id": "audio-narrative",
+        "title": "语音片段与口头承诺",
+        "summary": "过滤外放与静音，核对原话和说话人，整理语音时间线与明确的约定。",
+        "category": "builtin",
+        "role": "curation",
+    },
+    {
         "id": "raw-memory-knowledge",
         "title": "知识图卡提炼规范",
         "summary": "将语音、精读与深度对话提炼为说人话的踩坑备忘、原声灵感与书摘卡片。",

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import json
 import re
 import sqlite3
 import statistics
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from .atomic_io import atomic_write_text
+from .audio_narrative import classify_ambient_media_signal
 from .markdown_sync import MEMORY_INDEX_MAX_BYTES, MEMORY_INDEX_MAX_LINES
 from .privacy import detect_outbound_sensitive
 from .project_resolver import _GENERIC_DIRS, normalize_project_slug
@@ -249,6 +251,7 @@ def run_stage1_prescreen(
     sensitive_hits: Counter[str] = Counter()
     pseudo_counts: Counter[str] = Counter()
     ocr_noise_counts: Counter[str] = Counter()
+    voice_noise_counts: Counter[str] = Counter()
     recent_ocr_by_channel: dict[str, set[str]] = defaultdict(set)
     human_ai_turns: list[tuple[str, str, int | None, str, str]] = []
     vault_catalog: list[dict[str, str]] = []
@@ -283,6 +286,17 @@ def run_stage1_prescreen(
             trunc_4k[src] += 1
         if detect_outbound_sensitive(body) or detect_outbound_sensitive(title):
             sensitive_hits[src] += 1
+
+        if src == "voice":
+            try:
+                ctx = json.loads(ev_json).get("context", {})
+            except (TypeError, ValueError, AttributeError):
+                voice_noise_counts["malformed_metadata"] += 1
+                continue
+            signal = classify_ambient_media_signal({"body_text": body, "context": ctx})
+            if signal["is_low_signal"]:
+                voice_noise_counts[signal["reason"]] += 1
+                continue
 
         if src == "vault" and tier == "redacted" and kind == "vault_receipt":
             vault_catalog.append({"id": eid, "kind": kind, "title": title})
@@ -446,6 +460,7 @@ def run_stage1_prescreen(
         },
         "total_sensitive_in_corpus": sum(sensitive_hits.values()),
         "excluded_ocr_noise": dict(ocr_noise_counts),
+        "excluded_voice_noise": dict(voice_noise_counts),
         "vault_redacted_pointers": vault_catalog,
         "communication_fingerprint": comm_fingerprint,
         "project_membership_gate": {

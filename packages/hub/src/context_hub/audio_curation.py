@@ -1,0 +1,117 @@
+"""Apply the optional audio-narrative payload. The model never selects files or timestamps."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from .atomic_io import atomic_write_json
+from .audio_narrative import build_fallback_timeline_days, verify_moment_quote_in_l0
+from .cloud_files import local_file_stat, safe_directory
+from .evidence_visibility import safe_text, voice_event
+from .models import now_ms
+
+if TYPE_CHECKING:
+    from .store import HubStore
+
+
+def transcript_hash(text: str) -> str:
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+def _prior_moments(path: Path) -> dict[str, dict[str, Any]]:
+    if local_file_stat(path):
+        try:
+            doc = json.loads(path.read_text("utf-8"))
+            return {
+                m["evidence_id"]: m
+                for s in doc["scenes"]
+                for m in s["moments"]
+                if isinstance(m.get("evidence_id"), str) and m.get("transcript_hash")
+            }
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return {}
+
+
+def save_audio_moments(store: HubStore, result: dict[str, Any], allowed: set[str]) -> int:
+    proposals = result.get("audio_moments")
+    if not isinstance(proposals, list):
+        return 0
+    candidates = {
+        m["evidence_id"]: m
+        for m in proposals
+        if isinstance(m, dict)
+        and isinstance(m.get("evidence_id"), str)
+        and m["evidence_id"] in allowed
+    }
+    if not candidates:
+        return 0
+    voices = []
+    with store._tx(False) as conn:
+        for eid in candidates:
+            row = conn.execute(
+                """SELECT * FROM raw_events WHERE id=? AND source='voice' AND deleted=0
+                      AND (valid_until IS NULL OR valid_until>?)""",
+                (eid, now_ms()),
+            ).fetchone()
+            if row and (event := voice_event(row)):
+                voices.append(event)
+    days = build_fallback_timeline_days(voices, max_days=len(voices))
+    transcripts = {e["id"]: e["body_text"] for e in voices}
+    target = store.data_dir / "mobile_narratives"
+    target.mkdir(mode=0o700, exist_ok=True)
+    if not safe_directory(target):
+        return 0
+    saved = 0
+    for date, day in days.items():
+        path = target / f"{date}.json"
+        if path.is_symlink() or (path.exists() and not local_file_stat(path)):
+            continue
+        moments = _prior_moments(path)
+        accepted: set[str] = set()
+        for scene in day["scenes"]:
+            for anchor in scene["moments"]:
+                eid = anchor["evidence_id"]
+                candidate = candidates[eid]
+                quote = str(candidate.get("verbatim_quote") or "").strip().strip("“”\"'「」『』")
+                ok, reason = verify_moment_quote_in_l0(quote, transcripts[eid])
+                if not ok or reason == "empty_optional" or safe_text(quote) != quote:
+                    continue
+                moments[eid] = {
+                    "evidence_id": eid,
+                    "transcript_hash": transcript_hash(transcripts[eid]),
+                    "headline": safe_text(candidate.get("headline") or anchor["headline"])[:16],
+                    "summary": safe_text(candidate.get("summary") or quote)[:320],
+                    "scene_title": safe_text(candidate.get("scene_title"))[:36],
+                    "verbatim_quote": quote,
+                }
+                accepted.add(eid)
+        if not accepted:
+            continue
+        closing = None
+        closings = result.get("nightly_closings")
+        for c in closings if isinstance(closings, list) else []:
+            ids = c.get("evidence_ids") if isinstance(c, dict) else None
+            if (
+                isinstance(ids, list)
+                and ids
+                and all(isinstance(i, str) and i in accepted for i in ids)
+            ):
+                closing = safe_text(c.get("text"))[:480]
+                break
+        # Only a description overlay. All audio anchors, dates, IDs and grouping are
+        # rebuilt from the current eligible L0 events at export time.
+        atomic_write_json(
+            path,
+            {
+                "schema_version": 1,
+                "date": date,
+                "nightly_closing": closing,
+                "scenes": [{"moments": list(moments.values())}],
+            },
+        )
+        saved += len(accepted)
+    return saved

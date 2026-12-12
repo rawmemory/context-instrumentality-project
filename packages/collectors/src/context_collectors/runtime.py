@@ -633,17 +633,9 @@ def run_collector(
 
 def is_privacy_paused(data_dir: Path) -> bool:
     """Return True when Raw Memory privacy pause is currently active via `<data_dir>/privacy_pause.json`."""
-    pause_path = Path(data_dir).expanduser() / "privacy_pause.json"
-    if not pause_path.is_file():
-        return False
-    try:
-        raw = json.loads(pause_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return False
-        until_ms = int(raw.get("paused_until_ms") or 0)
-        return until_ms > now_ms()
-    except (OSError, ValueError, TypeError):
-        return False
+    from context_hub.dream_runner import is_capture_privacy_paused
+
+    return is_capture_privacy_paused(data_dir)
 
 
 def watch_collectors(

@@ -360,6 +360,24 @@ CREATE TABLE IF NOT EXISTS collector_status (
     updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS mobile_response_receipts (
+    bridge TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    response_sha TEXT NOT NULL,
+    sources_json TEXT NOT NULL,
+    source_sha TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(bridge, task_id)
+);
+
+CREATE TABLE IF NOT EXISTS mobile_receipts (
+    operation TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    sent_at_ms INTEGER NOT NULL,
+    request_id TEXT NOT NULL,
+    PRIMARY KEY (operation, subject)
+);
+
 CREATE TABLE IF NOT EXISTS collector_checkpoints (
     collector TEXT NOT NULL,
     source_key TEXT NOT NULL,
@@ -959,8 +977,9 @@ class HubStore:
         matches = conn.execute(
             """SELECT * FROM raw_events WHERE source='voice' AND deleted=0
                AND t_start BETWEEN ? AND ? AND t_end > ? AND connector IN (?,?,?)
-               AND COALESCE(json_extract(event_json, '$.context.source_device'), 'apple_watch') != ?
-               ORDER BY t_start, id""", (start - 86_400_000, end-1, start, *transports, device)
+               AND COALESCE(json_extract(event_json, '$.context.source_device'), 'apple_watch') = ?
+               ORDER BY t_start, id""", (start - 86_400_000, end-1, start, *transports,
+                                           "iphone" if device == "apple_watch" else "apple_watch")
         ).fetchall()
         winner = None
         for previous in matches:
@@ -8341,9 +8360,10 @@ class HubStore:
         Strictly conservative:
         - Never touches L0 `raw_events` (immutable source of truth remains searchable via FTS5).
         - Never touches episodes with ANY human-authored / high-signal source (ai_chat, notes.*,
-          voice, dev.*, vault, clipcontext, im.*, calendar, etc.).
+          active speech, dev.*, vault, clipcontext, im.*, calendar, etc.).
         - Only triages settled episodes (older than `min_age_minutes`) composed exclusively of
-          trivial window-focus switches or passive browser navigations without clipped content.
+          trivial window-focus switches or passive browser navigations without clipped content,
+          or voice-only sessions entirely made up of ambient playback / silence.
         """
         now = now_ms()
         cutoff = now - max(1, int(min_age_minutes)) * 60_000
@@ -8369,7 +8389,9 @@ class HubStore:
             ).fetchall()
             for ep in ep_rows:
                 evs = conn.execute(
-                    """SELECT r.source, r.kind, r.body_char_len, LENGTH(r.body_text) AS blen
+                    """SELECT r.source, r.kind, r.body_char_len, LENGTH(r.body_text) AS blen,
+                              r.privacy_tier, CASE WHEN r.source='voice' THEN r.body_text END AS body_text,
+                              CASE WHEN r.source='voice' THEN r.event_json END AS event_json
                        FROM episode_events ee
                        CROSS JOIN raw_events r ON r.id = ee.raw_id
                        WHERE ee.episode_id = ? AND r.deleted = 0""",
@@ -8379,6 +8401,12 @@ class HubStore:
                     triaged_ids.append(str(ep["id"]))
                     continue
                 sources = {str(e["source"] or "") for e in evs}
+                if sources == {"voice"}:
+                    from .evidence_visibility import eligible_voice
+
+                    if all(e["privacy_tier"] == "shareable" and eligible_voice(e) is None for e in evs):
+                        triaged_ids.append(str(ep["id"]))
+                    continue
                 if not sources.issubset({"window", "browser"}):
                     continue
                 has_substantive = False
@@ -8401,7 +8429,7 @@ class HubStore:
                     chunk = triaged_ids[i : i + 200]
                     ph = ",".join("?" for _ in chunk)
                     conn.execute(
-                        f"UPDATE episodes SET status = 'skipped_low_signal', updated_at = ? WHERE id IN ({ph})",
+                        f"UPDATE episodes SET status = 'skipped_low_signal', updated_at = ? WHERE status='pending_curation' AND id IN ({ph})",
                         [now, *chunk],
                     )
         return {"triaged_count": len(triaged_ids), "triaged_ids": triaged_ids[:50]}

@@ -13,7 +13,7 @@ from context_eval.workbench import _render_workbench_html, create_workbench_app
 from context_hub.curation_rules import BUILTIN_SKILL_IDS
 
 
-def test_all_four_builtin_skills_bundled_in_sync() -> None:
+def test_all_builtin_skills_bundled_in_sync() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     for sid in BUILTIN_SKILL_IDS:
         repo_f = repo_root / "skills" / sid / "SKILL.md"
@@ -27,12 +27,13 @@ def test_open_skills_library_crud_security_and_download(tmp_path: Path) -> None:
     app = create_workbench_app(tmp_path, enable_plugin_scheduler=False)
     client = TestClient(app)
 
-    # 1. List all 4 built-in skills cleanly
+    # 1. List all built-in skills cleanly
     r_list = client.get("/api/v1/skills")
     assert r_list.status_code == 200
     data = r_list.json()
     assert data["ok"] is True
-    assert data["builtin_count"] == 4
+    assert data["builtin_count"] == len(BUILTIN_SKILL_IDS) == 5
+    assert "audio-narrative" in BUILTIN_SKILL_IDS
     assert data["custom_count"] == 0
     ids = [it["id"] for it in data["items"]]
     assert ids == list(BUILTIN_SKILL_IDS)
