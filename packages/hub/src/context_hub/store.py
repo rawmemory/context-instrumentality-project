@@ -13,6 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from . import evidence_withdrawal as withdrawal
 from .anchors import (
     canonicalize_url,
     extract_anchors,
@@ -181,6 +182,14 @@ CREATE TABLE IF NOT EXISTS links (
 );
 CREATE INDEX IF NOT EXISTS idx_links_src ON links(src_id);
 CREATE INDEX IF NOT EXISTS idx_links_dst ON links(dst_id);
+
+CREATE TABLE IF NOT EXISTS withdrawal_jobs (
+    kind TEXT NOT NULL,
+    item TEXT NOT NULL,
+    ticket TEXT NOT NULL,
+    changed_at INTEGER NOT NULL,
+    PRIMARY KEY(kind, item)
+);
 
 CREATE TABLE IF NOT EXISTS episodes (
     id TEXT PRIMARY KEY,
@@ -628,6 +637,7 @@ class HubStore:
         self.read_only = read_only
         self._mem_conn: sqlite3.Connection | None = None
         self._batch_conn: sqlite3.Connection | None = None
+        self._withdrawal_pending: set[sqlite3.Connection] = set()
         self._batch_privacy_rules: list[dict[str, Any]] | None = None
         self._mem_cols_cache: set[str] | None = None
         self._has_raw_chunks_fts_cache: bool | None = None
@@ -661,6 +671,7 @@ class HubStore:
         if not read_only:
             with self._tx(write=True) as conn:
                 self._seed_default_privacy_rules(conn)
+            withdrawal.flush_updates(self)
 
     def close(self) -> None:
         if self._batch_conn is not None and self._batch_conn is not self._mem_conn:
@@ -680,39 +691,14 @@ class HubStore:
         if self._batch_conn is not None:
             yield self
             return
-        if self._mem_conn is not None:
-            conn = self._mem_conn
-            conn.execute("BEGIN IMMEDIATE")
+        with self._tx(True, batch=True) as conn:
             self._batch_conn = conn
             self._batch_privacy_rules = None
             try:
                 yield self
-                conn.commit()
-            except BaseException:
-                conn.rollback()
-                raise
             finally:
                 self._batch_conn = None
                 self._batch_privacy_rules = None
-            return
-        conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("BEGIN IMMEDIATE")
-        self._batch_conn = conn
-        self._batch_privacy_rules = None
-        try:
-            yield self
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
-        finally:
-            self._batch_conn = None
-            self._batch_privacy_rules = None
-            conn.close()
 
     @staticmethod
     def _migrate_schema(conn: sqlite3.Connection) -> list[str]:
@@ -820,10 +806,24 @@ class HubStore:
         return dropped_redundant
 
     @contextmanager
-    def _tx(self, write: bool = False):
+    def _tx(self, write: bool = False, *, batch: bool = False):
         if self._batch_conn is not None:
             yield self._batch_conn
             return
+        with self._transaction(write, batch=batch) as conn:
+            try:
+                yield conn
+            finally:
+                pending = conn in self._withdrawal_pending
+                if pending:
+                    self._withdrawal_pending.discard(conn)
+        # Only the outermost committed write may publish a tombstone or
+        # materialize the new Markdown. Rolled-back jobs disappear with SQLite.
+        if pending:
+            withdrawal.flush_updates(self)
+
+    @contextmanager
+    def _transaction(self, write: bool, *, batch: bool):
         if self._mem_conn is not None:
             conn = self._mem_conn
             try:
@@ -856,9 +856,12 @@ class HubStore:
             finally:
                 conn.close()
             return
-        conn = sqlite3.connect(str(self.db_path), timeout=20, isolation_level=None)
+        conn = sqlite3.connect(str(self.db_path), timeout=30 if batch else 20, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
+            if batch:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
@@ -2017,10 +2020,12 @@ class HubStore:
         t_end = max(r["t_end"] for r in rows)
         tier = strictest_tier([r["privacy_tier"] for r in rows])
         ep = conn.execute(
-            "SELECT status, project FROM episodes WHERE id=?", (episode_id,)
+            "SELECT status, project, boundary_reason FROM episodes WHERE id=?", (episode_id,)
         ).fetchone()
         if ep and ep["status"] == "manual":
             new_status = "manual"
+            if ep["boundary_reason"] == "evidence_withdrawn":
+                tier = "local_only"
         elif ep and ep["status"] == "curated" and (
             not reopen_curated or all(r["source"] == "notes.manual" for r in rows)
         ):
@@ -2070,6 +2075,7 @@ class HubStore:
                 """SELECT e.id, e.project, e.primary_source, e.title
                    FROM episodes e
                    WHERE e.privacy_tier = 'local_only'
+                     AND NOT (e.status='manual' AND e.boundary_reason='evidence_withdrawn')
                      AND EXISTS (
                        SELECT 1 FROM episode_events ee
                        JOIN raw_events r ON r.id = ee.raw_id
@@ -2082,6 +2088,7 @@ class HubStore:
                 """SELECT e.id, e.project, e.primary_source, e.title
                    FROM episodes e
                    WHERE e.primary_source != 'voice'
+                     AND NOT (e.status='manual' AND e.boundary_reason='evidence_withdrawn')
                      AND EXISTS (
                        SELECT 1 FROM episode_events ee
                        JOIN raw_events r ON r.id = ee.raw_id
@@ -3260,6 +3267,7 @@ class HubStore:
         raw_ids: list[str],
         *,
         now: int | None = None,
+        record_tombstones: bool = True,
     ) -> dict[str, Any]:
         """Atomically soft-delete active raw_events and clean every derived index/graph table."""
         ts = now if now is not None else now_ms()
@@ -3296,13 +3304,20 @@ class HubStore:
             }
 
         has_chunks_fts = self._has_raw_chunks_fts(conn)
+        withdrawal.plan_updates(self, conn, active_ids, ts, tombstone=record_tombstones)
         affected_mems_set: set[str] = set()
         affected_decs_set: set[str] = set()
 
         for start in range(0, len(active_ids), 400):
             chunk = active_ids[start : start + 400]
             ph = ",".join("?" for _ in chunk)
+            affected_episodes.update(
+                str(r[0]) for r in conn.execute(
+                    f"SELECT DISTINCT episode_id FROM episode_events WHERE raw_id IN ({ph})", chunk
+                )
+            )
             conn.execute(f"DELETE FROM raw_fts WHERE raw_id IN ({ph})", chunk)
+            conn.execute(f"DELETE FROM raw_fts_rowids WHERE raw_id IN ({ph})", chunk)
             if has_chunks_fts:
                 conn.execute(f"DELETE FROM raw_chunks_fts WHERE raw_id IN ({ph})", chunk)
             conn.execute(
@@ -3345,7 +3360,8 @@ class HubStore:
                 m_chunk = affected_mems[start : start + 400]
                 ph_m = ",".join("?" for _ in m_chunk)
                 conn.execute(
-                    f"UPDATE memories SET needs_review=1, updated_at=? WHERE id IN ({ph_m})",
+                    f"UPDATE memories SET needs_review=1, privacy_tier='local_only', procedural=0, "
+                    f"procedural_promoted_at=NULL, revision=revision+1, updated_at=? WHERE id IN ({ph_m})",
                     [ts, *m_chunk],
                 )
                 conn.execute(f"DELETE FROM memories_fts WHERE memory_id IN ({ph_m})", m_chunk)
@@ -3361,26 +3377,9 @@ class HubStore:
         self._invalidate_entity_df_cache()
         self._invalidate_semantic_cache()
 
-        # Cascade invalidation: any decision left with zero remaining evidence is retracted
-        decisions_retracted = 0
-        for dec_id in sorted(affected_decs_set):
-            rem = conn.execute(
-                "SELECT COUNT(*) FROM decision_evidence WHERE decision_id=?", (dec_id,)
-            ).fetchone()[0]
-            if rem == 0:
-                cur = conn.execute(
-                    """UPDATE decisions
-                       SET status='retracted', invalid_at=COALESCE(invalid_at, ?),
-                           revision=revision+1, updated_at=?
-                       WHERE id=? AND status='active'""",
-                    (ts, ts, dec_id),
-                )
-                if cur.rowcount:
-                    decisions_retracted += 1
-                conn.execute("DELETE FROM decisions_fts WHERE decision_id=?", (dec_id,))
-
+        decisions_retracted = withdrawal.withdraw_decisions(conn, affected_decs_set, ts)
         for ep_id in sorted(affected_episodes):
-            self._recompute_episode_envelope(conn, ep_id, ts)
+            withdrawal.reset_episode(conn, ep_id, ts)
 
         return {
             "deleted_ids": active_ids,
@@ -3396,7 +3395,6 @@ class HubStore:
             res = self._soft_delete_raw_ids_in_tx(conn, [raw_id], now=now)
             if res["deleted"] == 0:
                 raise HubStoreError("Raw event not found", 404)
-        self.raw_log.record_tombstone(raw_id, now)
         return {
             "id": raw_id,
             "deleted": True,
@@ -3424,8 +3422,6 @@ class HubStore:
                     )
                 )
             result = self._soft_delete_raw_ids_in_tx(conn, removed, now=now)
-        for rid in result["deleted_ids"]:
-            self.raw_log.record_tombstone(rid, now)
         return int(result["deleted"])
 
     def delete_raw_batch(
@@ -3437,11 +3433,9 @@ class HubStore:
         """Atomically soft-delete a batch of raw_events with full FTS5/graph/episode cleanup."""
         now = now_ms()
         with self._tx(True) as conn:
-            res = self._soft_delete_raw_ids_in_tx(conn, raw_ids, now=now)
-        if record_tombstones:
-            for rid in res["deleted_ids"]:
-                self.raw_log.record_tombstone(rid, now)
-        return res
+            return self._soft_delete_raw_ids_in_tx(
+                conn, raw_ids, now=now, record_tombstones=record_tombstones
+            )
 
     def repair_raw_hygiene(self, *, dry_run: bool = False) -> dict[str, Any]:
         """Idempotent, non-destructive hygiene repair for live raw stores.
@@ -3725,10 +3719,6 @@ class HubStore:
                         redundant_dropped.append(idx_name)
                 self._migration_dropped_indexes = []
 
-        if empty_envelope_ids and not dry_run:
-            for rid in empty_envelope_ids:
-                self.raw_log.record_tombstone(rid, now)
-
         return {
             "dry_run": dry_run,
             "fts_orphans_found": len(fts_orphan_ids),
@@ -3748,6 +3738,7 @@ class HubStore:
     def _propagate_evidence_privacy(
         self, conn: sqlite3.Connection, raw_id: str, now: int
     ) -> None:
+        withdrawal.plan_updates(self, conn, [raw_id], now, tombstone=False)
         # Recompute Episodes
         ep_ids = [
             r[0]
@@ -3767,7 +3758,8 @@ class HubStore:
             ]
             ep_tier = strictest_tier(tiers)
             conn.execute(
-                "UPDATE episodes SET privacy_tier=?, updated_at=? WHERE id=?",
+                "UPDATE episodes SET privacy_tier=?, updated_at=? WHERE id=? "
+                "AND NOT (status='manual' AND boundary_reason='evidence_withdrawn')",
                 (ep_tier, now, ep_id),
             )
             if ep_tier == "local_only":
@@ -3799,7 +3791,8 @@ class HubStore:
                 ).fetchall()
             ]
             conn.execute(
-                "UPDATE decisions SET privacy_tier=?, updated_at=? WHERE id=?",
+                "UPDATE decisions SET privacy_tier=?, updated_at=? WHERE id=? "
+                "AND (status='active' OR privacy_tier!='local_only')",
                 (strictest_tier(tiers), now, dec_id),
             )
 
@@ -3829,7 +3822,7 @@ class HubStore:
                 )
             else:
                 conn.execute(
-                    "UPDATE memories SET privacy_tier=?, updated_at=? WHERE id=?",
+                    "UPDATE memories SET privacy_tier=?, updated_at=? WHERE id=? AND needs_review=0",
                     (mem_tier, now, mem_id),
                 )
             if mem_tier == "local_only":
@@ -6035,9 +6028,9 @@ class HubStore:
             if ep_row is None:
                 return None
             ep = self._episode_dict(conn, ep_row)
+            stale_rel = str(ep.get("markdown_path") or "").strip()
             if str(ep.get("privacy_tier") or "") == "local_only":
                 stale_local_only = True
-                stale_rel = str(ep.get("markdown_path") or "").strip()
             else:
                 ev_rows = conn.execute(
                     """SELECT r.* FROM raw_events r
@@ -6061,13 +6054,14 @@ class HubStore:
 
         if stale_local_only:
             if stale_rel:
-                with suppress(OSError):
-                    (self.markdown.root / stale_rel).unlink(missing_ok=True)
+                self.markdown.remove_generated_episode(stale_rel, episode_id)
                 with self._tx(True) as wconn:
                     wconn.execute("UPDATE episodes SET markdown_path=NULL WHERE id=?", (episode_id,))
             return None
 
         rel_path = self.markdown.write_episode(ep, events, decisions)
+        if stale_rel and stale_rel != rel_path:
+            self.markdown.remove_generated_episode(stale_rel, episode_id)
         with self._tx(True) as conn:
             conn.execute(
                 "UPDATE episodes SET markdown_path=? WHERE id=?", (rel_path, episode_id)
@@ -6099,7 +6093,7 @@ class HubStore:
             memories = [
                 self._memory_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM memories WHERE project=? AND deleted=0 AND privacy_tier != 'local_only' ORDER BY updated_at DESC LIMIT 50",
+                    "SELECT * FROM memories WHERE project=? AND deleted=0 AND needs_review=0 AND privacy_tier != 'local_only' ORDER BY updated_at DESC LIMIT 50",
                     (project,),
                 ).fetchall()
             ]
@@ -6133,7 +6127,7 @@ class HubStore:
             ]
         return self.markdown.write_daily(date_str, episodes, decisions)
 
-    def sync_markdown_memory_layer(self, *, refresh_projects: bool = False) -> list[str]:
+    def sync_markdown_memory_layer(self, *, refresh_projects: bool = False, existing_only: bool = False) -> list[str]:
         """Materialize `markdown/MEMORY.md` (<=200 lines), `markdown/memories/*.md`, and missing `markdown/projects/*.md` views."""
         from .markdown_sync import _slug as _md_slug
 
@@ -6188,9 +6182,9 @@ class HubStore:
             ),
             reverse=True,
         )
-        written = self.markdown.write_memory_views(memories)
+        written = self.markdown.write_memory_views(memories, existing_only=existing_only)
         seen_proj_slugs: set[str] = set()
-        for p in projects[:20]:
+        for p in ([] if existing_only else projects[:20]):
             pname = str(p.get("project") or "").strip()
             if not pname or pname == "unassigned":
                 continue
@@ -6201,6 +6195,8 @@ class HubStore:
             proj_file = self.markdown.root / "projects" / f"{slug}.md"
             if refresh_projects or not proj_file.is_file():
                 written.append(self.sync_markdown_for_project(pname))
+        if existing_only and not self.markdown.matches_generated(Path("MEMORY.md"), "memory_index"):
+            return written
         index_path = self.markdown.write_memory_index(
             projects=projects,
             active_decisions=active_decisions,

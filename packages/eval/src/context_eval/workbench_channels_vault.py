@@ -4433,14 +4433,9 @@ def build_channels_and_vault_router(
                 )
                 moved += 1
 
-            deleted_dedup_ids: list[str] = []
             if dedup_ids:
                 del_res = store._soft_delete_raw_ids_in_tx(conn, dedup_ids, now=now)
                 deduped = int(del_res["deleted"])
-                deleted_dedup_ids = list(del_res["deleted_ids"])
-
-        for rid in deleted_dedup_ids:
-            store.raw_log.record_tombstone(rid, now)
 
         aliases[src_sid] = dst_sid
         for old_n in src_names:
@@ -7662,8 +7657,6 @@ def build_channels_and_vault_router(
                 raise HTTPException(status_code=404, detail="Feed item not found")
             del_res = store._soft_delete_raw_ids_in_tx(conn, ids, now=now)
             deleted_ids = list(del_res["deleted_ids"])
-        for rid in deleted_ids:
-            store.raw_log.record_tombstone(rid, now)
         _invalidate_im_sessions_cache(root / "hub.sqlite3")
         _invalidate_connector_feeds_cache(root / "hub.sqlite3")
         return {"ok": True, "deleted": len(deleted_ids), "target_id": target_id, "deleted_at_ms": now}

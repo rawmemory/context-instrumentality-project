@@ -324,6 +324,44 @@ class MarkdownSync:
         if create:
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
 
+    def managed_path(self, relative: Path) -> Path | None:
+        """Never follow redirects out of the generated tree, including parent links."""
+        if self.root.is_symlink() or relative.is_absolute() or ".." in relative.parts:
+            return None
+        current = self.root
+        for part in relative.parts:
+            current = current / part
+            if current.is_symlink():
+                return None
+        return current
+
+    def matches_generated(self, relative: Path, kind: str, **fields: str) -> bool:
+        path = self.managed_path(relative)
+        if path is None or not path.is_file():
+            return False
+        try:
+            with path.open("r", encoding="utf-8") as file:
+                head = file.read(65536)
+            if not head.startswith("---\n") or "\n---\n" not in head[4:]:
+                return False
+            meta = yaml.safe_load(head[4:].split("\n---\n", 1)[0])
+        except (OSError, ValueError, RecursionError, yaml.YAMLError):
+            return False
+        return (isinstance(meta, dict) and meta.get("type") == kind
+                and all(str(meta.get(k)) == v for k, v in fields.items()))
+
+    def remove_generated_episode(self, rel_path: str, episode_id: str) -> None:
+        path = Path(rel_path)
+        if (path.parts[:1] == ("episodes",) and path.suffix == ".md"
+                and self.matches_generated(path, "episode", id=episode_id)):
+            (self.root / path).unlink(missing_ok=True)
+
+    def _write_managed(self, relative: Path, text: str) -> None:
+        path = self.managed_path(relative)
+        if path is None:
+            raise ValueError("Unsafe generated Markdown location")
+        _atomic_write(path, text)
+
     def write_episode(
         self,
         episode: dict[str, Any],
@@ -332,7 +370,7 @@ class MarkdownSync:
     ) -> str:
         t_start = int(episode["t_start"])
         dt = datetime.datetime.fromtimestamp(max(0, t_start) / 1000.0, tz=datetime.UTC)
-        short_id = episode["id"][-8:]
+        short_id = re.sub(r"[^\w-]", "_", episode["id"][-8:])
         filename = f"{dt.strftime('%Y-%m-%d')}-{_slug(episode['title'])}-{short_id}.md"
         rel_path = Path("episodes") / f"{dt.year:04d}" / f"{dt.month:02d}" / filename
 
@@ -384,7 +422,7 @@ class MarkdownSync:
                 f"  `raw_id: {ev['id']}` · `locator: {locator}`"
             )
 
-        _atomic_write(self.root / rel_path, _render_doc(fm, "\n".join(lines)))
+        self._write_managed(rel_path, _render_doc(fm, "\n".join(lines)))
         return rel_path.as_posix()
 
     def write_project(
@@ -400,7 +438,10 @@ class MarkdownSync:
         rel_path = Path("projects") / f"{_slug(project, 64)}.md"
         decisions = [d for d in decisions if str(d.get("privacy_tier") or "shareable") != "local_only"]
         episodes = [ep for ep in episodes if str(ep.get("privacy_tier") or "shareable") != "local_only"]
-        memories = [m for m in memories if str(m.get("privacy_tier") or "shareable") != "local_only"]
+        memories = [
+            m for m in memories
+            if not m.get("needs_review") and str(m.get("privacy_tier") or "shareable") != "local_only"
+        ]
         active = [d for d in decisions if d["status"] == "active"]
         active_topics = {str(d.get("topic") or "").strip().lower() for d in active}
         # Only display genuine superseded/historical entries (never duplicate retracted echoes of an active topic)
@@ -497,7 +538,7 @@ class MarkdownSync:
                 f"- `{_date_str(int(ep['t_start']))}` **{ep['title']}** (`{ep['status']}`) — {summary}"
             )
 
-        _atomic_write(self.root / rel_path, _render_doc(fm, "\n".join(lines)))
+        self._write_managed(rel_path, _render_doc(fm, "\n".join(lines)))
         return rel_path.as_posix()
 
     def write_daily(
@@ -537,10 +578,10 @@ class MarkdownSync:
         else:
             lines.append("_当日暂无记录。_")
 
-        _atomic_write(self.root / rel_path, _render_doc(fm, "\n".join(lines)))
+        self._write_managed(rel_path, _render_doc(fm, "\n".join(lines)))
         return rel_path.as_posix()
 
-    def write_memory_views(self, memories: list[dict[str, Any]]) -> list[str]:
+    def write_memory_views(self, memories: list[dict[str, Any]], *, existing_only: bool = False) -> list[str]:
         """Materialize categorized durable Memory views under `markdown/memories/`."""
         buckets: dict[str, tuple[str, list[dict[str, Any]]]] = {
             "preferences": ("用户偏好与协作习惯 (Preferences)", []),
@@ -565,6 +606,8 @@ class MarkdownSync:
         written: list[str] = []
         for bucket_name, (heading, items) in buckets.items():
             rel_path = Path("memories") / f"{bucket_name}.md"
+            if existing_only and not self.matches_generated(rel_path, "memory_view", category=bucket_name):
+                continue
             fm = {
                 "type": "memory_view",
                 "category": bucket_name,
@@ -586,7 +629,7 @@ class MarkdownSync:
                         + f"\n- 证据：{ev_ids or '_无_'}\n\n"
                         f"{m['body']}\n"
                     )
-            _atomic_write(self.root / rel_path, _render_doc(fm, "\n".join(lines)))
+            self._write_managed(rel_path, _render_doc(fm, "\n".join(lines)))
             written.append(rel_path.as_posix())
         return written
 
@@ -722,7 +765,7 @@ class MarkdownSync:
 
         full_doc = _render_doc(fm, "\n".join(lines))
         capped_doc, _ = cap_markdown_index(full_doc, max_lines=max_lines, max_bytes=max_bytes)
-        _atomic_write(self.root / rel_path, capped_doc)
+        self._write_managed(rel_path, capped_doc)
         return rel_path.as_posix()
 
     def list_files(self) -> list[dict[str, Any]]:

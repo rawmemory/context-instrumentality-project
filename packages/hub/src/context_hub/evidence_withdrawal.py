@@ -1,0 +1,202 @@
+"""Invalidate derivatives on evidence withdrawal and refresh local views after commit."""
+
+from __future__ import annotations
+
+import datetime
+import json
+import sqlite3
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from .markdown_sync import _slug
+from .models import new_ulid, strictest_tier
+from .tokenizer import index_tokens
+
+if TYPE_CHECKING:
+    from .store import HubStore
+
+
+def discard_episode_index(conn: sqlite3.Connection, episode_id: str) -> None:
+    """Use a literal prefix range. Episode IDs can include SQL wildcard characters."""
+    conn.execute("DELETE FROM episodes_fts WHERE episode_id=?", (episode_id,))
+    conn.execute("DELETE FROM entity_edges WHERE item_kind='episode' AND item_id=?", (episode_id,))
+    conn.execute("DELETE FROM semantic_vectors WHERE item_kind='episode' AND item_id=?", (episode_id,))
+    conn.execute(
+        "DELETE FROM semantic_vectors WHERE item_kind='episode_chunk' AND item_id>=? AND item_id<?",
+        (episode_id + "::", episode_id + ":;"),
+    )
+
+
+def reset_episode(conn: sqlite3.Connection, episode_id: str, now: int) -> None:
+    """Preserve surviving evidence. Summary text cannot be attributed sentence by sentence."""
+    ep = conn.execute("SELECT status FROM episodes WHERE id=?", (episode_id,)).fetchone()
+    if ep is None:
+        return
+    discard_episode_index(conn, episode_id)
+    if ep["status"] == "manual":
+        # Keep the owner's edit locally. Later grants on a different surviving
+        # citation must not promote an unreviewed manual summary.
+        conn.execute(
+            """UPDATE episodes SET privacy_tier='local_only', boundary_reason='evidence_withdrawn',
+                   revision=revision+1, updated_at=? WHERE id=?""", (now, episode_id),
+        )
+        return
+    rows = conn.execute(
+        """SELECT r.title,r.t_start,r.t_end,r.privacy_tier,r.source,r.project
+           FROM episode_events ee CROSS JOIN raw_events r ON r.id=ee.raw_id
+           WHERE ee.episode_id=? AND r.deleted=0 AND (r.valid_until IS NULL OR r.valid_until>?)
+           ORDER BY r.t_start, r.id""",
+        (episode_id, now),
+    ).fetchall()
+    title = (rows[0]["title"] or rows[0]["source"]) if rows else "已撤回"
+    projects = {r["project"] for r in rows}
+    project = next(iter(projects)) if len(projects) == 1 else None
+    tier = strictest_tier([r["privacy_tier"] for r in rows]) if rows else "local_only"
+    conn.execute(
+        """UPDATE episodes SET title=?, summary='', overview='', entities_json='[]', project=?,
+               primary_source=?, status=?, boundary_reason='evidence_withdrawn', privacy_tier=?,
+               curated_by=NULL, t_start=COALESCE(?, t_start), t_end=COALESCE(?, t_end),
+               revision=revision+1, updated_at=? WHERE id=?""",
+        (title, project, rows[0]["source"] if rows else "withdrawn",
+         "pending_curation" if rows else "skipped_low_signal", tier,
+         rows[0]["t_start"] if rows else None, max((r["t_end"] for r in rows), default=None),
+         now, episode_id),
+    )
+    if rows:
+        conn.execute("INSERT INTO episodes_fts(episode_id,tokens) VALUES(?,?)",
+                     (episode_id, index_tokens(f"{title}\n{project or ''}")))
+
+
+def withdraw_decisions(conn: sqlite3.Connection, decisions: set[str], now: int) -> int:
+    """Hold even partly supported statements locally until a fresh decision is curated."""
+    if not decisions:
+        return 0
+    args = (json.dumps(sorted(decisions)),)
+    count = conn.execute(
+        "SELECT COUNT(*) FROM decisions WHERE id IN (SELECT value FROM json_each(?)) AND status='active'",
+        args,
+    ).fetchone()[0]
+    conn.execute(
+        """UPDATE decisions SET privacy_tier='local_only',
+               status=CASE WHEN status='active' THEN 'retracted' ELSE status END,
+               invalid_at=COALESCE(invalid_at,?), revision=revision+1, updated_at=?
+           WHERE id IN (SELECT value FROM json_each(?))""", (now, now, *args),
+    )
+    conn.execute("DELETE FROM decisions_fts WHERE decision_id IN (SELECT value FROM json_each(?))", args)
+    for table in ("entity_edges", "semantic_vectors"):
+        conn.execute(
+            f"DELETE FROM {table} WHERE item_kind='decision' AND item_id IN (SELECT value FROM json_each(?))",
+            args,
+        )
+    return int(count)
+
+
+def _date(ts: int) -> str:
+    return datetime.datetime.fromtimestamp(max(0, ts)/1000, tz=datetime.UTC).date().isoformat()
+
+
+def plan_updates(store: HubStore, conn: sqlite3.Connection, ids: list[str], now: int, *, tombstone: bool) -> None:
+    """Queue only metadata in the same transaction as the source change.
+
+    Capture cross-episode decision links and old project/date references before
+    the underlying joins are removed. Do not create exports in a headless DB.
+    """
+    if not ids:
+        return
+    root = store.markdown.root
+    updates = {("tombstone", rid) for rid in ids} if tombstone else set()
+    if root.is_dir() and not root.is_symlink() and any(root.iterdir()):
+        raw_ids = json.dumps(ids)
+        updates.add(("index", "memory"))
+        decisions = list(conn.execute(
+            """SELECT DISTINCT d.id, d.project, d.valid_at
+               FROM decision_evidence de JOIN decisions d ON d.id=de.decision_id
+               WHERE de.raw_id IN (SELECT value FROM json_each(?))""", (raw_ids,),
+        ))
+        for row in decisions:
+            updates.add(("project", row["project"]))
+            updates.add(("day", _date(row["valid_at"])))
+        for row in conn.execute(
+            """SELECT DISTINCT m.project FROM memory_evidence me JOIN memories m ON m.id=me.memory_id
+               WHERE me.raw_id IN (SELECT value FROM json_each(?)) AND m.project IS NOT NULL""",
+            (raw_ids,),
+        ):
+            updates.add(("project", row[0]))
+        for row in conn.execute(
+            """SELECT p.project, p.parent_project FROM project_profiles p
+               WHERE EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(p.evidence_ids_json)
+                         THEN p.evidence_ids_json ELSE '[]' END)
+                            WHERE value IN (SELECT value FROM json_each(?)))""",
+            (raw_ids,),
+        ):
+            updates.add(("project", row["project"]))
+            if row["parent_project"]:
+                updates.add(("project", row["parent_project"]))
+        for row in conn.execute(
+            """WITH impacted(raw_id) AS (
+                   SELECT value FROM json_each(?) UNION
+                   SELECT raw_id FROM decision_evidence WHERE decision_id IN (SELECT value FROM json_each(?))
+               )
+               SELECT id,project,t_start,t_end,markdown_path FROM episodes
+               WHERE id IN (SELECT episode_id FROM episode_events WHERE raw_id IN impacted
+                            UNION SELECT episode_id FROM raw_events WHERE id IN impacted)""",
+            (raw_ids, json.dumps([d["id"] for d in decisions])),
+        ):
+            if row["markdown_path"]:
+                updates.add(("episode", row["id"]))
+            if row["project"]:
+                updates.add(("project", row["project"]))
+            start, end = _date(row["t_start"]), _date(row["t_end"])
+            updates.add(("day", start))
+            if start != end and not (root / "daily").is_symlink():
+                updates.update(("day", f.stem) for f in (root / "daily").glob("*.md") if start <= f.stem <= end)
+    if updates:
+        ticket = new_ulid("wd_")
+        conn.executemany(
+            """INSERT INTO withdrawal_jobs(kind, item, ticket, changed_at) VALUES (?,?,?,?)
+               ON CONFLICT(kind,item) DO UPDATE SET ticket=excluded.ticket, changed_at=excluded.changed_at""",
+            [(kind, key, ticket, now) for kind, key in sorted(updates)],
+        )
+        store._withdrawal_pending.add(conn)
+
+
+def flush_updates(store: HubStore) -> None:
+    """Replay committed work only. A failure leaves the queue for the next writable open."""
+    with store._tx(False) as conn:
+        rows = conn.execute(
+            "SELECT kind,item,ticket,changed_at FROM withdrawal_jobs ORDER BY changed_at,kind,item"
+        ).fetchall()
+    if not rows:
+        return
+    pending = {(r["kind"], r["item"]) for r in rows}
+    tombstones = [r for r in rows if r["kind"] == "tombstone"]
+    if tombstones:
+        # A crash may have followed the durable append but preceded the
+        # acknowledgement. Do not duplicate the existing L0 record on retry.
+        recorded = store.raw_log.deleted_ids()
+        for r in tombstones:
+            if r["item"] not in recorded:
+                store.raw_log.record_tombstone(r["item"], r["changed_at"])
+    md = store.markdown
+    if not md.root.is_symlink():
+        for kind, key in sorted(pending):
+            if kind == "episode":
+                store.sync_markdown_for_episode(key)
+            elif kind == "day" and md.matches_generated(Path("daily") / f"{key}.md", "daily", date=key):
+                store.sync_markdown_for_day(key)
+            elif kind == "project" and md.matches_generated(
+                Path("projects") / f"{_slug(key, 64)}.md", "project", project=key
+            ):
+                store.sync_markdown_for_project(key)
+        if ("index", "memory") in pending and (
+            md.matches_generated(Path("MEMORY.md"), "memory_index")
+            or any(md.matches_generated(Path("memories") / f"{name}.md", "memory_view")
+                   for name in ("facts", "preferences", "manual", "workflows"))
+        ):
+            store.sync_markdown_memory_layer(existing_only=True)
+    with store._tx(True) as conn:
+        # Do not acknowledge a newer withdrawal enqueued during materialization.
+        conn.executemany(
+            "DELETE FROM withdrawal_jobs WHERE kind=? AND item=? AND ticket=?",
+            [(r["kind"], r["item"], r["ticket"]) for r in rows],
+        )
