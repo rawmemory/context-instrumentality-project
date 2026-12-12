@@ -661,6 +661,44 @@ def _compute_dormancy_fields(
     return days_unused, is_dormant
 
 
+def _atlas_projection(cols: set[str], *, decision: bool, metadata_only: bool) -> str:
+    """Columns for sorting, active totals and facets. Keep payloads out of the sort.
+
+    Match _compute_dormancy_fields, including its fallback for pre-usage schemas.
+    Manual dismissals are overlaid after this query in the same request.
+    """
+    projection = "id, project, privacy_tier, updated_at, created_at"
+    dormant = ["created_at > 0", "created_at <= :cutoff"]
+    if "last_used_at" in cols:
+        dormant.append("(last_used_at IS NULL OR last_used_at <= :cutoff)")
+    else:
+        dormant.append("(updated_at IS NULL OR updated_at <= created_at + 1000 OR updated_at <= :cutoff)")
+    if decision:
+        projection += ", valid_at, superseded_by"
+        inactive = "COALESCE(NULLIF(status, ''), 'active') != 'active'"
+    else:
+        projection += ", kind"
+        inactive = "COALESCE(deleted, 0) != 0"
+        if "expires_at" in cols:
+            inactive += " OR (expires_at IS NOT NULL AND expires_at <= :now)"
+        if "decayed" in cols:
+            inactive += " OR COALESCE(decayed, 0) != 0"
+        dormant.append("COALESCE(kind, '') != 'procedure'")
+        if "procedural" in cols:
+            dormant.append("COALESCE(procedural, 0) = 0")
+    payload = projection if metadata_only else "*"
+    return f"{payload}, ({inactive}) AS _inactive, ({' AND '.join(dormant)}) AS _dormant"
+
+
+def _atlas_page_rows(
+    conn: sqlite3.Connection, table: Literal["memories", "decisions"], ids: list[str]
+) -> list[sqlite3.Row]:
+    """Hydrate only the visible page, retaining explicit sort order in one read transaction."""
+    rows = _batched_fetch(conn, f"SELECT * FROM {table} WHERE id IN ({{ph}})", ids)
+    by_id = {str(r["id"]): r for r in rows}
+    return [by_id[item_id] for item_id in ids]
+
+
 def _clear_dismiss_adjudication_if_needed(
     root: Path,
     *,
@@ -701,6 +739,7 @@ def _serialize_memory_item(
     shared_artifact_count: int,
     feedback: dict[str, Any] | None,
     redact_preview: bool,
+    search_text: bool = False,
 ) -> tuple[dict[str, Any], str]:
     mem_id = str(row["id"])
     kind = str(row["kind"] or "fact")
@@ -752,14 +791,16 @@ def _serialize_memory_item(
     proc_at_raw = _row_val(row, m_keys, "procedural_promoted_at")
 
     # Build post-redaction search haystack so `q` cannot act as an oracle on redacted PII.
-    ev_snippets: list[str] = []
-    for r in ev_rows:
-        et, _ = _maybe_redact(str(r["title"] or ""), redact_preview=redact_preview)
-        es, _ = _maybe_redact(str(r["snippet"] or ""), redact_preview=redact_preview)
-        ev_snippets.append(f"{et} {es}")
-    haystack = " ".join(
-        [title, body, proj or "global", kind, kind_meta["label"], " ".join(tags), " ".join(ev_sources), *ev_snippets]
-    ).casefold()
+    haystack = ""
+    if search_text:
+        ev_snippets: list[str] = []
+        for r in ev_rows:
+            et, _ = _maybe_redact(str(r["title"] or ""), redact_preview=redact_preview)
+            es, _ = _maybe_redact(str(r["snippet"] or ""), redact_preview=redact_preview)
+            ev_snippets.append(f"{et} {es}")
+        haystack = " ".join(
+            [title, body, proj or "global", kind, kind_meta["label"], " ".join(tags), " ".join(ev_sources), *ev_snippets]
+        ).casefold()
 
     created_at_val = int(row["created_at"] or 0)
     updated_at_val = int(row["updated_at"] or row["created_at"] or 0)
@@ -837,6 +878,7 @@ def _serialize_decision_item(
     supersedes: list[str],
     feedback: dict[str, Any] | None,
     redact_preview: bool,
+    search_text: bool = False,
 ) -> tuple[dict[str, Any], str]:
     dec_id = str(row["id"])
     proj = _norm_project(row["project"])
@@ -856,14 +898,16 @@ def _serialize_decision_item(
     trust_level = str(_row_val(row, d_keys, "trust_level", "user_direct") or "user_direct")
     invalid_raw = row["invalid_at"]
 
-    ev_snippets: list[str] = []
-    for r in ev_rows:
-        et, _ = _maybe_redact(str(r["title"] or ""), redact_preview=redact_preview)
-        es, _ = _maybe_redact(str(r["snippet"] or ""), redact_preview=redact_preview)
-        ev_snippets.append(f"{et} {es}")
-    haystack = " ".join(
-        [topic, statement, proj or "global", "decision", "决策", " ".join(ev_sources), *ev_snippets]
-    ).casefold()
+    haystack = ""
+    if search_text:
+        ev_snippets: list[str] = []
+        for r in ev_rows:
+            et, _ = _maybe_redact(str(r["title"] or ""), redact_preview=redact_preview)
+            es, _ = _maybe_redact(str(r["snippet"] or ""), redact_preview=redact_preview)
+            ev_snippets.append(f"{et} {es}")
+        haystack = " ".join(
+            [topic, statement, proj or "global", "decision", "决策", " ".join(ev_sources), *ev_snippets]
+        ).casefold()
 
     created_at_val = int(row["created_at"] or 0)
     updated_at_val = int(row["updated_at"] or row["created_at"] or row["valid_at"] or 0)
@@ -1038,6 +1082,9 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
             m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
             d_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
 
+            fast_page_path = not source_filter and not query_tokens
+            timing = {"now": now, "cutoff": now - _DORMANT_THRESHOLD_DAYS * _MS_PER_DAY}
+
             # Impossible intersection: asking specifically for `local_only` while forcing Agent redaction.
             if norm_privacy == "local_only" and redact_preview:
                 mem_rows_all: list[sqlite3.Row] = []
@@ -1058,8 +1105,11 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 order_parts.append("COALESCE(updated_at, created_at, 0) DESC")
                 order_parts.append("id ASC")
 
+                mem_projection = _atlas_projection(m_cols, decision=False, metadata_only=fast_page_path)
                 mem_rows_all = conn.execute(
-                    f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} ORDER BY {', '.join(order_parts)}"
+                    f"SELECT {mem_projection} FROM memories WHERE {' AND '.join(mem_where)} "
+                    f"ORDER BY {', '.join(order_parts)}",
+                    timing,
                 ).fetchall()
 
                 dec_where: list[str] = ["1=1"]
@@ -1068,9 +1118,11 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 elif norm_privacy == "local_only":
                     dec_where.append("privacy_tier = 'local_only'")
 
+                dec_projection = _atlas_projection(d_cols, decision=True, metadata_only=fast_page_path)
                 dec_rows_all = conn.execute(
-                    f"SELECT * FROM decisions WHERE {' AND '.join(dec_where)} "
-                    "ORDER BY COALESCE(updated_at, created_at, valid_at, 0) DESC, id ASC"
+                    f"SELECT {dec_projection} FROM decisions WHERE {' AND '.join(dec_where)} "
+                    "ORDER BY COALESCE(updated_at, created_at, valid_at, 0) DESC, id ASC",
+                    timing,
                 ).fetchall()
 
             # Partition active vs inactive within the privacy-allowed scope
@@ -1079,33 +1131,15 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
             dormant_mem_count = 0
             kept_mem_rows: list[tuple[sqlite3.Row, bool]] = []
             for m in mem_rows_all:
-                fb = adjs.get(f"memory:{m['id']}")
-                exp_val = _row_val(m, m_cols, "expires_at")
-                is_inactive = (
-                    bool(m["deleted"])
-                    or bool(exp_val is not None and int(exp_val) <= now)
-                    or bool(_row_val(m, m_cols, "decayed", 0))
-                    or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
-                )
+                fb = adjs.get(f"memory:{m['id']}") if adjs else None
+                is_inactive = m["_inactive"] or (fb and fb["verdict"] in _DISMISS_VERDICTS)
                 if is_inactive:
                     inactive_mem_count += 1
                     if not include_inactive:
                         continue
                 else:
                     active_mem_count += 1
-                    m_proc = bool(_row_val(m, m_cols, "procedural", 0)) or str(m["kind"] or "") == "procedure"
-                    m_lu_raw = _row_val(m, m_cols, "last_used_at")
-                    _, m_dormant = _compute_dormancy_fields(
-                        active=True,
-                        procedural=m_proc,
-                        created_at=int(m["created_at"] or 0),
-                        updated_at=int(m["updated_at"] or m["created_at"] or 0),
-                        last_used_at=int(m_lu_raw) if m_lu_raw is not None else None,
-                        has_last_used_col="last_used_at" in m_cols,
-                        now=now,
-                    )
-                    if m_dormant:
-                        dormant_mem_count += 1
+                    dormant_mem_count += m["_dormant"]
                 kept_mem_rows.append((m, not is_inactive))
 
             supersedes_map: dict[str, list[str]] = defaultdict(list)
@@ -1117,27 +1151,15 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 sup_by = str(d["superseded_by"] or "").strip()
                 if sup_by:
                     supersedes_map[sup_by].append(str(d["id"]))
-                fb = adjs.get(f"decision:{d['id']}")
-                st = str(d["status"] or "active")
-                is_inactive = st != "active" or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
+                fb = adjs.get(f"decision:{d['id']}") if adjs else None
+                is_inactive = d["_inactive"] or (fb and fb["verdict"] in _DISMISS_VERDICTS)
                 if is_inactive:
                     inactive_dec_count += 1
                     if not include_inactive:
                         continue
                 else:
                     active_dec_count += 1
-                    d_lu_raw = _row_val(d, d_cols, "last_used_at")
-                    _, d_dormant = _compute_dormancy_fields(
-                        active=True,
-                        procedural=False,
-                        created_at=int(d["created_at"] or 0),
-                        updated_at=int(d["updated_at"] or d["created_at"] or d["valid_at"] or 0),
-                        last_used_at=int(d_lu_raw) if d_lu_raw is not None else None,
-                        has_last_used_col="last_used_at" in d_cols,
-                        now=now,
-                    )
-                    if d_dormant:
-                        dormant_dec_count += 1
+                    dormant_dec_count += d["_dormant"]
                 kept_dec_rows.append((d, not is_inactive))
 
             def _pre_matches_row(art_type: str, row: sqlite3.Row) -> bool:
@@ -1159,8 +1181,11 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                             return False
                 return True
 
-            cand_mems = [(m, act) for m, act in kept_mem_rows if _pre_matches_row("memory", m)]
-            cand_decs = [(d, act) for d, act in kept_dec_rows if _pre_matches_row("decision", d)]
+            if proj_filter or kind_filter:
+                cand_mems = [(m, act) for m, act in kept_mem_rows if _pre_matches_row("memory", m)]
+                cand_decs = [(d, act) for d, act in kept_dec_rows if _pre_matches_row("decision", d)]
+            else:
+                cand_mems, cand_decs = kept_mem_rows, kept_dec_rows
 
             ev_priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
             ep_priv_sql = "AND privacy_tier != 'local_only'" if enforce_agent_privacy else ""
@@ -1246,7 +1271,6 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                         r2ep[rid] = [ep_id for ep_id in r2ep[rid] if ep_id in allowed_ep_set]
                 return m_map, d_map, raw_rows, r2ep, ep_meta
 
-            fast_page_path = (not source_filter) and (not query_tokens)
             by_project: dict[str, int] = {}
             by_kind: dict[str, int] = {}
             by_source: dict[str, int] = {}
@@ -1255,7 +1279,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
 
             if fast_page_path:
                 # Compute project/kind/privacy facets & deterministic page slice BEFORE touching raw_events!
-                combined_meta: list[tuple[int, int, str, str, sqlite3.Row]] = []
+                combined_meta: list[tuple[int, int, str, str]] = []
                 for m, act in cand_mems:
                     pk = _norm_project(m["project"]) or "global"
                     by_project[pk] = by_project.get(pk, 0) + 1
@@ -1264,7 +1288,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                     pt = str(m["privacy_tier"] or "local_only")
                     by_privacy[pt] = by_privacy.get(pt, 0) + 1
                     ts = int(m["updated_at"] or m["created_at"] or 0)
-                    combined_meta.append((0 if act else 1, -ts, str(m["id"]), "memory", m))
+                    combined_meta.append((0 if act else 1, -ts, str(m["id"]), "memory"))
 
                 for d, act in cand_decs:
                     pk = _norm_project(d["project"]) or "global"
@@ -1273,21 +1297,19 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                     pt = str(d["privacy_tier"] or "local_only")
                     by_privacy[pt] = by_privacy.get(pt, 0) + 1
                     ts = int(d["updated_at"] or d["created_at"] or d["valid_at"] or 0)
-                    combined_meta.append((0 if act else 1, -ts, str(d["id"]), "decision", d))
+                    combined_meta.append((0 if act else 1, -ts, str(d["id"]), "decision"))
 
                 total_matched = len(combined_meta)
                 is_paginated_subset = offset > 0 or total_matched > limit
                 if is_paginated_subset:
-                    combined_meta.sort(key=lambda x: (x[0], x[1], x[2]))
+                    combined_meta.sort(key=lambda entry: entry[:3])
                     page_entries = combined_meta[offset : offset + limit]
-                    page_mem_rows = [row for _, _, _, at, row in page_entries if at == "memory"]
-                    page_dec_rows = [row for _, _, _, at, row in page_entries if at == "decision"]
                 else:
-                    page_mem_rows = [m for m, _ in cand_mems]
-                    page_dec_rows = [d for d, _ in cand_decs]
-
-                page_mem_ids = [str(m["id"]) for m in page_mem_rows]
-                page_dec_ids = [str(d["id"]) for d in page_dec_rows]
+                    page_entries = combined_meta
+                page_mem_ids = [pk for _, _, pk, at in page_entries if at == "memory"]
+                page_dec_ids = [pk for _, _, pk, at in page_entries if at == "decision"]
+                page_mem_rows = _atlas_page_rows(conn, "memories", page_mem_ids)
+                page_dec_rows = _atlas_page_rows(conn, "decisions", page_dec_ids)
                 mem_ev_map, dec_ev_map, page_raw_rows, raw_to_episodes, ep_meta_map = (
                     _fetch_page_evidence_and_episodes(page_mem_ids, page_dec_ids)
                 )
@@ -1330,8 +1352,12 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
 
                 if is_paginated_subset:
                     # Enrich shared-evidence counts across ALL kept visible items via idx_mem_ev_raw / idx_dec_ev_raw
-                    kept_mem_id_set = {str(m["id"]) for m, _ in kept_mem_rows}
-                    kept_dec_id_set = {str(d["id"]) for d, _ in kept_dec_rows}
+                    all_cm_ids = [str(m["id"]) for m, _ in cand_mems]
+                    all_cd_ids = [str(d["id"]) for d, _ in cand_decs]
+                    kept_mem_id_set = (set(all_cm_ids) if cand_mems is kept_mem_rows
+                                       else {str(m["id"]) for m, _ in kept_mem_rows})
+                    kept_dec_id_set = (set(all_cd_ids) if cand_decs is kept_dec_rows
+                                       else {str(d["id"]) for d, _ in kept_dec_rows})
                     p_raw_list = sorted(page_raw_rows.keys())
                     if p_raw_list:
                         for sr in _batched_fetch(
@@ -1351,8 +1377,6 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                             if did in kept_dec_id_set:
                                 raw_to_owners[str(sr["raw_id"])].add(("decision", did))
                     # Fast lightweight source facet across all matched candidates (no body/episode reads)
-                    all_cm_ids = [str(m["id"]) for m, _ in cand_mems]
-                    all_cd_ids = [str(d["id"]) for d, _ in cand_decs]
                     for sr in _batched_fetch(
                         conn,
                         f"""SELECT r.source, COUNT(DISTINCT me.memory_id) AS cnt
@@ -1541,6 +1565,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                         shared_evidence_count=shared_ev,
                         shared_artifact_count=shared_art,
                         feedback=adjs.get(f"memory:{mid}"),
+                        search_text=bool(query_tokens),
                         redact_preview=redact_preview,
                     )
                     if not query_tokens or all(tok in haystack for tok in query_tokens):
@@ -1562,6 +1587,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                         shared_artifact_count=shared_art,
                         supersedes=supersedes_map.get(did, []),
                         feedback=adjs.get(f"decision:{did}"),
+                        search_text=bool(query_tokens),
                         redact_preview=redact_preview,
                     )
                     if not query_tokens or all(tok in haystack for tok in query_tokens):
@@ -3508,6 +3534,7 @@ def _build_flow_graph(
             shared_evidence_count=shared_ev,
             shared_artifact_count=0,
             feedback=adjs.get(f"memory:{mid}"),
+            search_text=bool(query_tokens),
             redact_preview=redact_preview,
         )
         if _matches(hay):
@@ -3532,6 +3559,7 @@ def _build_flow_graph(
             shared_artifact_count=0,
             supersedes=supersedes_map.get(did, []),
             feedback=adjs.get(f"decision:{did}"),
+            search_text=bool(query_tokens),
             redact_preview=redact_preview,
         )
         if _matches(hay):

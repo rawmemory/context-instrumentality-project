@@ -1020,6 +1020,22 @@ def test_performance_guardrails_no_n_plus_1_no_entity_edges_no_blobs_no_plugin_p
     )
     assert all("entity_edges" not in s.lower() for s in stmts_large)
 
+    # Even when a kind spans multiple pages, fetch payloads only for returned IDs.
+    for kind, table in (("memory", "memories"), ("decision", "decisions")):
+        page = {"kind": kind, "limit": 1, "offset": 0, "privacy": "agent"}
+        _, statements = _run_and_count("/api/memory/atlas", page)
+        reads = [
+            " ".join(sql.lower().split())
+            for sql in statements
+            if f" from {table} " in " ".join(sql.lower().split())
+        ]
+        bodies = [sql for sql in reads if sql.startswith("select * ")]
+        assert len(bodies) == 1 and " where id in (" in bodies[0]
+        assert "," not in bodies[0].split(" in (", 1)[1]
+        assert any("*" not in sql and "body" not in sql and "statement" not in sql for sql in reads)
+        _, empty_page = _run_and_count("/api/memory/atlas", {**page, "offset": 1_000})
+        assert not any(f"select * from {table} " in sql.lower() for sql in empty_page)
+
     # 4. Also assert blob-backed raw event exposes has_blob=True & truncated=True without reading blobs
     prov_beta_resp = client.get(
         f"/api/memory/provenance/{fx['mem_beta']}",
