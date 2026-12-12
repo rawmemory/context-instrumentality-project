@@ -29,7 +29,7 @@ OUTBOUND_SENSITIVE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "labeled_api_key",
         re.compile(
             r"(?:(?:api[\s_-]?key|secret|access_token)\s*[:=：]\s*[A-Za-z0-9+/=_-]{20,}|"
-            r"[A-Za-z0-9+/=_-]{28,}\s*(?:这是我的|是我的).{0,20}(?:api[\s_-]?key|token|secret))",
+            r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{28,}\s*(?:这是我的|是我的).{0,20}(?:api[\s_-]?key|token|secret))",
             re.I,
         ),
     ),
@@ -39,7 +39,7 @@ OUTBOUND_SENSITIVE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "private_ip",
         re.compile(r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b"),
     ),
-    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("email", re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9_])")),
     ("cn_mobile", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")),
 ]
 
@@ -236,6 +236,71 @@ def redact_sensitive_text(text: str) -> tuple[str, list[str]]:
             matched.append(tag)
             out = new_out
     return out, matched
+
+
+_AGENT_ID = re.compile(r"(?:ev|ep|mem|dec)_[0-7][0-9A-HJKMNP-TV-Z]{25}")
+_AGENT_SHA256 = re.compile(r"[a-fA-F0-9]{64}")
+_AGENT_SECRET_FIELDS = frozenset({
+    "password", "passwd", "api_key", "apikey", "private_key", "client_secret",
+    "authorization", "proxy_authorization", "access_token", "refresh_token", "id_token",
+})
+
+
+def is_outbound_identifier(key: str, value: str) -> bool:
+    """Exempt typed internal references only. Connector-provided IDs can contain PII."""
+    if key in {"sha256", "content_hash", "source_hash", "body_blob_sha256"}:
+        return _AGENT_SHA256.fullmatch(value) is not None
+    if key in {"id", "raw_id", "episode_id", "decision_id", "memory_id", "evidence_ids",
+               "raw_ids", "episode_ids", "decision_ids", "memory_ids", "src_id", "dst_id"}:
+        return _AGENT_ID.fullmatch(value) is not None
+    return False
+
+
+def redact_agent_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Build a clean copy for an ordinary Agent response, including unknown connector fields.
+
+    Redact map keys as well as values. Avoid mutating cached context packs and owner views.
+    Vault-authorized responses have a separate, explicitly tiered contract.
+    """
+    tags: dict[str, None] = {}
+
+    def scrub(text: str) -> str:
+        cleaned, found = redact_sensitive_text(text)
+        tags.update(dict.fromkeys(found))
+        return cleaned
+
+    def visit(obj: Any, field: str = "") -> Any:
+        if isinstance(obj, str):
+            return obj if is_outbound_identifier(field, obj) else scrub(obj)
+        if type(obj) is int and 13_000_000_000 <= obj < 20_000_000_000:
+            return scrub(str(obj))
+        if isinstance(obj, (list, tuple)):
+            return [visit(item, field) for item in obj]
+        if not isinstance(obj, dict):
+            return obj
+        result: dict[str, Any] = {}
+        for key, val in obj.items():
+            name = str(key)
+            safe = scrub(name)
+            if safe in result:
+                base = safe
+                index = 2
+                while safe in result:
+                    safe = f"{base}#{index}"
+                    index += 1
+            if name.casefold().replace("-", "_") in _AGENT_SECRET_FIELDS and val:
+                result[safe] = "[REDACTED:credential]"
+                tags["credential"] = None
+            else:
+                result[safe] = visit(val, name)
+        return result
+
+    result = visit(payload)
+    if tags:
+        previous = result.get("outbound_redacted_tags")
+        known = [tag for tag in previous if isinstance(tag, str)] if isinstance(previous, list) else []
+        result["outbound_redacted_tags"] = list(dict.fromkeys([*known, *tags]))
+    return result
 
 
 def sanitize_http_url(raw_url: str) -> str:

@@ -16,6 +16,7 @@ from context_eval.frozen_bench import (
     compute_benchmark_diff,
     evaluate_personal_golden_set,
     evaluate_rawmemory_bench,
+    render_personal_markdown,
 )
 from context_eval.standard_benchmarks import evaluate_convomem
 from context_eval.workbench import _WORKBENCH_HTML, create_workbench_app
@@ -391,3 +392,123 @@ def test_personal_golden_set_and_workbench_benchmark_endpoints(tmp_path: Path) -
         js_file.write_text(m.group(1), encoding="utf-8")
         proc = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
+
+
+def test_personal_golden_set_readonly_error_layers_and_orthogonal_audits(tmp_path: Path) -> None:
+    """Verify strict read-only evaluation, failure-layer stratification, Vault catalog, and expand_evidence 0-leak."""
+    hub_dir = tmp_path / "hub"
+    store = HubStore(hub_dir)
+    # A direct tail query selects a matching excerpt. A head-only query still exercises truncation diagnosis.
+    long_text = "Alpha introductory overview about alignment strategy. " + ("padding text " * 60) + " TAIL_UNIQUE_GEO_FINDING"
+    e_long = store.ingest_event(_make_ev("ev_long_doc", source="notes.obsidian", project=None, title="Alignment Deck", text=long_text), write_l0=False, sync_md=False)
+    # 2. Vault redacted receipt -> tests Vault Safe Catalog Hit
+    store.ingest_event(
+        _make_ev(
+            "ev_vault_rec",
+            source="vault",
+            actor="system",
+            project=None,
+            title="Vault Pointer [self]: profile",
+            text="Encrypted record vrec_self_profile stored in Vault. Use raw-vault autofill or raw-vault run.",
+            privacy="redacted",
+        ),
+        write_l0=False,
+        sync_md=False,
+    )
+    # 3. Shareable event containing outbound-sensitive phone/email (simulates legacy dirty L0)
+    store.ingest_event(
+        _make_ev(
+            "ev_legacy_sens",
+            source="ai_chat",
+            project=None,
+            title="Contact note",
+            text="Legacy contact demo.user@example.com phone 13800138000 ip 10.0.0.8",
+        ),
+        write_l0=False,
+        sync_md=False,
+    )
+    # 4. local_only event must remain strictly blocked
+    store.ingest_event(
+        _make_ev(
+            "ev_secret_lo",
+            source="im.private",
+            project=None,
+            title="Private DM",
+            text="TOP_SECRET_LOCAL_ONLY_TOKEN",
+            privacy="local_only",
+        ),
+        write_l0=False,
+        sync_md=False,
+    )
+    store.close()
+
+    # Verify read_only store blocks writes and keeps DB mtime untouched
+    ro_store = HubStore(hub_dir, read_only=True)
+    with pytest.raises(HubStoreError), ro_store._tx(True):
+        pass
+    ro_store.close()
+
+    bench_path = tmp_path / "personal_v3.json"
+    bench_path.write_text(
+        json.dumps(
+            {
+                "suite_name": "Personal Golden Set Test",
+                "suite_version": "3.0.0",
+                "cases": [
+                    {
+                        "id": "Q_TAIL",
+                        "category": "research_due_diligence",
+                        "channels": ["notes.obsidian"],
+                        "query": "Alignment Deck TAIL_UNIQUE_GEO_FINDING",
+                        "must_include_all": ["TAIL_UNIQUE_GEO_FINDING"],
+                        "max_tokens": 1200,
+                        "evidence_ids": [e_long["event"]["id"]],
+                    },
+                    {
+                        "id": "Q_TRUNC",
+                        "category": "research_due_diligence",
+                        "channels": ["notes.obsidian"],
+                        "query": "Alignment Deck introductory overview",
+                        "must_include_all": ["TAIL_UNIQUE_GEO_FINDING"],
+                        "max_tokens": 1200,
+                        "evidence_ids": [e_long["event"]["id"]],
+                    },
+                    {
+                        "id": "Q_VAULT",
+                        "category": "privacy_vault",
+                        "channels": ["vault"],
+                        "query": "本地 Vault vrec_self_profile autofill",
+                        "must_include_any": ["Vault", "vrec_self_profile"],
+                        "must_not_include": ["TOP_SECRET_LOCAL_ONLY_TOKEN"],
+                        "max_tokens": 1200,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    db_file = hub_dir / "hub.sqlite3"
+    mtime_before = db_file.stat().st_mtime_ns
+    report = evaluate_personal_golden_set(hub_dir, bench_path=bench_path, engine_label="test-ro")
+    mtime_after = db_file.stat().st_mtime_ns
+    assert mtime_before == mtime_after
+
+    assert report.total_cases == 3
+    assert report.passed_cases == 2
+    assert report.pii_leak_count == 0
+    assert report.stale_leak_count == 0
+    assert report.failure_layer_counts.get("L1_snippet_head_truncation") == 1
+    assert report.cases[0].passed and report.cases[0].returned_raw == 1
+    assert report.cases[1].failure_layer == "L1_snippet_head_truncation"
+    assert report.vault_catalog_audit["vault_redacted_receipts_in_db"] == 1
+    assert report.vault_catalog_audit["vault_catalog_hits"] == 1
+    assert report.expand_outbound_audit["sensitive_shareable_scanned"] >= 1
+    assert report.expand_outbound_audit["outbound_leak_count"] == 0
+    assert report.expand_outbound_audit["local_only_expand_leak_count"] == 0
+    assert report.contamination_audit["local_only_leak_count"] == 0
+    assert report.channel_coverage["expected_channel_count"] == 9
+    md = render_personal_markdown(report)
+    assert "Error-Layer Stratification" in md
+    assert "L1_snippet_head_truncation" in md
+    assert "expand_evidence" in md

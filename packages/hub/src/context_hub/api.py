@@ -37,7 +37,7 @@ from .models import (
     RawEventIn,
     now_ms,
 )
-from .privacy import sanitize_raw_event_urls
+from .privacy import redact_agent_payload, sanitize_raw_event_urls
 from .store import HubStore, HubStoreError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -349,6 +349,9 @@ def create_app(
             return "owner"
         raise HTTPException(status_code=401, detail="Bearer token required")
 
+    def view(payload: dict[str, Any], role: str) -> dict[str, Any]:
+        return redact_agent_payload(payload) if role == "agent" else payload
+
     def require_owner(role: str = Depends(resolve_role)) -> str:
         if role != "owner":
             raise HTTPException(status_code=403, detail="Owner privileges required")
@@ -391,7 +394,7 @@ def create_app(
             offset=offset,
             agent=(role == "agent"),
         )
-        return {"items": items}
+        return view({"items": items}, role)
 
     @app.post("/api/v2/events", status_code=201)
     def create_event(
@@ -409,7 +412,7 @@ def create_app(
 
     @app.get("/api/v2/events/{raw_id}")
     def get_event(raw_id: str, role: str = Depends(resolve_role)) -> dict[str, Any]:
-        return store.get_raw(raw_id, agent=(role == "agent"))
+        return view(store.get_raw(raw_id, agent=(role == "agent")), role)
 
     @app.get("/api/v2/events/{raw_id}/content")
     def get_event_content(
@@ -418,7 +421,7 @@ def create_app(
         limit: int = 8000,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return store.get_raw_content(raw_id, offset=offset, limit=limit, agent=(role == "agent"))
+        return view(store.get_raw_content(raw_id, offset=offset, limit=limit, agent=(role == "agent")), role)
 
     @app.post("/api/v2/events/revoke")
     def revoke_event_by_source(
@@ -451,7 +454,7 @@ def create_app(
         offset: int = 0,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return {
+        return view({
             "items": store.list_episodes(
                 project=project,
                 status=status,
@@ -462,16 +465,16 @@ def create_app(
                 offset=offset,
                 agent=(role == "agent"),
             )
-        }
+        }, role)
 
     @app.get("/api/v2/episodes/{episode_id}")
     def get_episode(episode_id: str, role: str = Depends(resolve_role)) -> dict[str, Any]:
-        return store.get_episode(episode_id, agent=(role == "agent"))
+        return view(store.get_episode(episode_id, agent=(role == "agent")), role)
 
     # ---------------- Decisions & Projects ----------------
     @app.get("/api/v2/projects")
     def list_projects(role: str = Depends(resolve_role)) -> dict[str, Any]:
-        return {"items": store.list_projects(agent=(role == "agent"))}
+        return view({"items": store.list_projects(agent=(role == "agent"))}, role)
 
     @app.get("/api/v2/projects/{project}/state")
     def project_state(
@@ -479,9 +482,9 @@ def create_app(
         include_history: bool = True,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return store.get_project_state(
+        return view(store.get_project_state(
             project, include_history=include_history, agent=(role == "agent")
-        )
+        ), role)
 
     @app.get("/api/v2/decisions")
     def list_decisions(
@@ -490,11 +493,11 @@ def create_app(
         limit: int = 50,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return {
+        return view({
             "items": store.list_decisions(
                 project=project, status=status, limit=limit, agent=(role == "agent")
             )
-        }
+        }, role)
 
     @app.post("/api/v2/decisions/{decision_id}/correct")
     def correct_decision(
@@ -502,14 +505,14 @@ def create_app(
         body: DecisionCorrectBody,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return store.correct_decision(
+        return view(store.correct_decision(
             decision_id,
             statement=body.statement,
             evidence_ids=body.evidence_ids,
             authority=body.authority,
             author=role,
             allow_local_only=(role == "owner"),
-        )
+        ), role)
 
     # ---------------- Memories ----------------
     @app.get("/api/v2/memories")
@@ -521,18 +524,18 @@ def create_app(
         offset: int = 0,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return {
+        return view({
             "items": store.list_memories(
                 q=q, project=project, kind=kind, limit=limit, offset=offset, agent=(role == "agent")
             )
-        }
+        }, role)
 
     @app.post("/api/v2/memories", status_code=201)
     def create_memory(
         body: MemoryCurationIn,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return store.save_manual_memory(body, author=role, allow_local_only=(role == "owner"))
+        return view(store.save_manual_memory(body, author=role, allow_local_only=(role == "owner")), role)
 
     # ---------------- Unified Hybrid Search & Related ----------------
     @app.get("/api/v2/search")
@@ -546,7 +549,7 @@ def create_app(
         max_tokens: int = 3000,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return store.search_context(
+        return view(store.search_context(
             q,
             sources=source,
             project=project,
@@ -555,7 +558,7 @@ def create_app(
             limit=limit,
             agent=(role == "agent"),
             max_tokens=max_tokens,
-        )
+        ), role)
 
     @app.get("/api/v2/related")
     def get_related(
@@ -565,7 +568,7 @@ def create_app(
         limit: int = 15,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return store.related(item_id=id, url=url, text=text, limit=limit, agent=(role == "agent"))
+        return view(store.related(item_id=id, url=url, text=text, limit=limit, agent=(role == "agent")), role)
 
     @app.get("/api/v2/context-pack")
     def context_pack(
@@ -577,14 +580,14 @@ def create_app(
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         base = str(request.base_url).rstrip("/")
-        return store.get_context_pack(
+        return view(store.get_context_pack(
             query=q,
             project=project,
             minutes=minutes,
             max_tokens=max_tokens,
             agent=(role == "agent"),
             workbench_base_url=base,
-        )
+        ), role)
 
     # ---------------- Agent-as-Curator Endpoints ----------------
     @app.get("/api/v2/curation/rules")
@@ -608,16 +611,16 @@ def create_app(
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         allow_local = include_local_only and role == "owner"
-        return store.get_curation_queue(
+        return view(store.get_curation_queue(
             limit=limit, project=project, source=source, include_local_only=allow_local
-        )
+        ), role)
 
     @app.post("/api/v2/curation/commit")
     def curation_commit(
         batch: CurationBatchIn,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return store.commit_curation_batch(batch, allow_local_only=(role == "owner"))
+        return view(store.commit_curation_batch(batch, allow_local_only=(role == "owner")), role)
 
     # ---------------- Markdown Artifacts ----------------
     @app.get("/api/v2/markdown")

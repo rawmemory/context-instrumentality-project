@@ -2436,30 +2436,26 @@ class HubStore:
         limit: int = 8000,
         agent: bool = False,
     ) -> dict[str, Any]:
-        """Read verbatim full or paginated body text (seamlessly backed by L0.5 blob store)."""
+        """Read a body page. Agent offsets refer to the redacted text, owner offsets to the original."""
         with self._tx(False) as conn:
             row = conn.execute(
-                "SELECT id, title, body_text, body_blob_sha256, body_char_len, privacy_tier, locator FROM raw_events WHERE id=? AND deleted=0",
+                "SELECT id, source, title, body_text, body_blob_sha256, body_char_len, privacy_tier, locator FROM raw_events WHERE id=? AND deleted=0",
                 (raw_id,),
             ).fetchone()
-            if row is None or (agent and row["privacy_tier"] == "local_only"):
+            if row is None or (agent and (row["privacy_tier"] == "local_only" or row["source"] == "vault")):
                 raise HubStoreError("Raw event not found", 404)
             blob_sha = row["body_blob_sha256"]
             inline_text = row["body_text"] or ""
             title = row["title"]
             locator = row["locator"]
 
-        if blob_sha and self.blobs.has_blob(blob_sha):
-            page = self.blobs.get_text(blob_sha, offset=offset, limit=limit)
-            return {
-                "content_is_untrusted_data": True,
-                "raw_id": raw_id,
-                "title": title,
-                "locator": locator,
-                "storage": "blob",
-                **page,
-            }
-
+        # Redact before slicing. A client requesting one digit at a time must not be
+        # able to reassemble a phone number or key hidden by a whole-page request.
+        has_blob = bool(blob_sha and self.blobs.has_blob(blob_sha))
+        if has_blob:
+            inline_text = str(self.blobs.get_text(blob_sha)["text"])
+        if agent:
+            inline_text = redact_sensitive_text(inline_text)[0]
         total = len(inline_text)
         start = max(0, min(offset, total))
         end = min(total, start + limit) if limit and limit > 0 else total
@@ -2469,8 +2465,8 @@ class HubStore:
             "raw_id": raw_id,
             "title": title,
             "locator": locator,
-            "storage": "inline",
-            "sha256": None,
+            "storage": "blob" if has_blob else "inline",
+            "sha256": blob_sha if has_blob else None,
             "text": slice_text,
             "offset": start,
             "returned_chars": len(slice_text),
@@ -3893,7 +3889,7 @@ class HubStore:
             events = [
                 self._hydrate_raw(conn, r)
                 for r in ev_rows
-                if not (agent and r["privacy_tier"] == "local_only")
+                if not (agent and (r["privacy_tier"] == "local_only" or r["source"] == "vault"))
             ]
             ev_id_set = [e["id"] for e in events]
             links: list[dict[str, Any]] = []
@@ -5851,10 +5847,13 @@ class HubStore:
             row = conn.execute(
                 "SELECT * FROM raw_events WHERE id=? AND deleted=0", (raw_id,)
             ).fetchone()
-            if row is None or (agent and row["privacy_tier"] == "local_only"):
+            if row is None or (agent and (row["privacy_tier"] == "local_only" or row["source"] == "vault")):
                 raise HubStoreError("Raw event not found", 404)
 
             def _compact(r: sqlite3.Row, role: str) -> dict[str, Any]:
+                body = str(r["body_text"] or "").replace("\n", " ").strip()
+                if agent:
+                    body = redact_sensitive_text(body)[0]
                 return {
                     "role": role,
                     "raw_id": r["id"],
@@ -5862,7 +5861,7 @@ class HubStore:
                     "source": str(r["source"]),
                     "t_start": int(r["t_start"]),
                     "title": str(r["title"] or ""),
-                    "quote": str(r["body_text"] or "").replace("\n", " ").strip()[:max_chars],
+                    "quote": body[:max_chars],
                 }
 
             ep_id = row["episode_id"]
@@ -5873,7 +5872,7 @@ class HubStore:
                     "turns": [_compact(row, "cited")],
                 }
 
-            priv_clause = "AND r.privacy_tier != 'local_only'" if agent else ""
+            priv_clause = "AND r.privacy_tier != 'local_only' AND r.source != 'vault'" if agent else ""
             siblings = conn.execute(
                 f"""SELECT r.* FROM raw_events r
                     JOIN episode_events ee ON ee.raw_id = r.id

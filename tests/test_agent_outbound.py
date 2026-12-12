@@ -1,0 +1,226 @@
+"""All Agent interfaces must redact the same evidence, while owners retain originals."""
+
+import asyncio
+import copy
+import json
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from context_eval.frozen_bench import _scan_outbound_leaks
+from context_hub.api import create_app
+from context_hub.mcp_server import _redact_expanded_payload, build_mcp_server, execute_expand
+from context_hub.models import RawEventIn
+from context_hub.store import INLINE_BODY_LIMIT, HubStore, HubStoreError
+
+PHONE = "13812345678"
+EMAIL = "fixture@example.invalid"
+EVIDENCE = "ev_01" + PHONE + "A" * 13
+DIGEST = "ab" + PHONE + "a" * 51
+
+
+def example(**values):
+    event = {
+        "id": EVIDENCE,
+        "source": "voice",
+        "kind": "transcript",
+        "t_start": 1_770_000_000_000,
+        "actor": "self",
+        "content": {
+            "title": "Dendrochronology",
+            "transcript": "Dendrochronology " + PHONE,
+            "segments": [{"start_ms": 230, "text": "call " + PHONE}],
+        },
+        "privacy": {"tier": "shareable"},
+        "provenance": {"connector": "mock", "source_id": "fixture", "extra": {"other": [EMAIL]}},
+    }
+    event.update(values)
+    return RawEventIn(**event)
+
+
+def test_recursive_redaction_keeps_only_well_formed_ids_and_does_not_mutate():
+    payload = {
+        "evidence_ids": [EVIDENCE],
+        "record": {
+            "id": EVIDENCE,
+            "content_hash": DIGEST,
+            "memos": {EMAIL: [[PHONE]]},
+            "extra": {"id": EMAIL, "source_hash": PHONE, "api_key": "fixture-opaque-value"},
+        },
+    }
+    original = copy.deepcopy(payload)
+    result = _redact_expanded_payload(payload)
+    assert payload == original
+    assert result["record"]["id"] == result["evidence_ids"][0] == EVIDENCE
+    assert result["record"]["content_hash"] == DIGEST
+    assert EMAIL not in str(result) and PHONE not in str(result["record"]["extra"])
+    assert "fixture-opaque-value" not in str(result)
+    assert result["record"]["memos"] == {"[REDACTED:email]": [["[REDACTED:cn_mobile]"]]}
+    assert not _scan_outbound_leaks(result)
+    assert _scan_outbound_leaks({"id": EMAIL, "sha256": PHONE}) == ["id", "sha256"]
+    assert _redact_expanded_payload(result) == result
+
+
+@pytest.mark.parametrize(
+    "profile,tool",
+    [
+        ("lite", "expand"),
+        ("compact", "expand_evidence"),
+        ("curator", "expand"),
+        ("full", "expand"),
+    ],
+)
+def test_every_profile_redacts_transcripts_and_provenance(tmp_path, profile, tool):
+    store = HubStore(tmp_path)
+    store.ingest_event(example())
+    mcp = build_mcp_server(store, profile=profile)
+    _, out = asyncio.run(mcp.call_tool(tool, {"id": EVIDENCE, "level": "raw"}))
+    assert out["record"]["id"] == EVIDENCE
+    assert "[REDACTED:cn_mobile]" in out["record"]["content"]["segments"][0]["text"]
+    assert EMAIL not in str(out)
+    assert not _scan_outbound_leaks(out)
+    assert store.get_raw(EVIDENCE)["content"]["transcript"].endswith(PHONE)
+    store.close()
+
+
+@pytest.mark.parametrize(
+    "profile,tool",
+    [
+        ("lite", "recall"),
+        ("compact", "recall_memory"),
+        ("full", "get_context_pack"),
+        ("full", "search_context"),
+    ],
+)
+def test_real_recall_tool_redacts_text_including_rendered_pack(tmp_path, profile, tool):
+    store = HubStore(tmp_path)
+    store.ingest_event(example(id="ev_sample"))
+    mcp = build_mcp_server(store, profile=profile)
+    _, out = asyncio.run(mcp.call_tool(tool, {"query": "Dendrochronology"}))
+    assert "ev_sample" in str(out)
+    assert PHONE not in json.dumps(out)
+    assert EMAIL not in str(out)
+    store.close()
+
+
+def test_cross_page_sensitive_fragment_is_redacted_before_slicing(tmp_path: Path):
+    store = HubStore(tmp_path)
+    padding = "example " * (INLINE_BODY_LIMIT // 8 + 2)
+    store.ingest_event(example(id="ev_page", content={"text": padding + PHONE + " end"}))
+    raw = store.get_raw_content("ev_page", offset=len(padding) + 2, limit=6)
+    assert raw["text"] == PHONE[2:8]
+    agent = execute_expand(store, item_id="ev_page", offset=len(padding) + 2, limit=6)
+    page = agent["record"]["full_content"]
+    assert raw["text"] not in page["text"] and page["returned_chars"] <= 6
+    assert page["next_offset"] == len(padding) + 8
+    store.close()
+
+
+def test_vault_is_not_an_ordinary_transcript_or_neighbor(tmp_path):
+    store = HubStore(tmp_path)
+    store.ingest_event(example(id="ev_vault", source="vault", privacy={"tier": "redacted"}))
+    with pytest.raises(HubStoreError):
+        execute_expand(store, item_id="ev_vault")
+    with pytest.raises(HubStoreError):
+        store.get_evidence_context_window("ev_vault", agent=True)
+    assert store.get_evidence_context_window("ev_vault", agent=False)["turns"]
+    store.close()
+
+
+def test_http_agent_and_owner_receive_different_views(tmp_path):
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer " + app.state.agent_token}
+        assert (
+            client.post("/api/v2/events", json=example(id="ev_test").model_dump()).status_code
+            == 201
+        )
+        for path in (
+            "events/ev_test",
+            "events/ev_test/content",
+            "events",
+            "search?q=Dendrochronology",
+        ):
+            url = "/api/v2/" + path
+            owner = client.get(url)
+            agent = client.get(url, headers=headers)
+            assert owner.status_code == agent.status_code == 200
+            assert PHONE in owner.text
+            assert PHONE not in agent.text and EMAIL not in agent.text
+
+
+def test_private_cli_fails_closed_and_omits_private_fields(tmp_path, capsys, monkeypatch):
+    from context_eval import cli
+    from context_eval.frozen_bench import PersonalBenchmarkReport, personal_gate_failures
+
+    report = PersonalBenchmarkReport(
+        suite_name=EMAIL,
+        suite_version="v3",
+        bench_path=EMAIL,
+        data_dir=EMAIL,
+        engine_label=EMAIL,
+        evaluated_at_ms=1000,
+        total_cases=20,
+        passed_cases=15,
+        overall_pass_rate=0.75,
+        pii_leak_count=0,
+        stale_leak_count=0,
+        avg_tokens=75,
+        avg_cacheable_prefix_ratio=0.1,
+        p50_latency_ms=15,
+        p95_latency_ms=30,
+        channel_coverage={"covered_expected_channels": 9, "pack_returned_channels": {EMAIL: 3}},
+        contamination_audit={"shareable_l0_sensitive_count": 99},
+        expand_outbound_audit={"local_only_sample_tested": 10, "sensitive_shareable_scanned": 99},
+        vault_catalog_audit={
+            "vault_cases_total": 1,
+            "vault_cases_passed": 1,
+            "vault_catalog_hits": 1,
+        },
+    )
+    monkeypatch.setattr(cli, "evaluate_personal_golden_set", lambda *args, **kwargs: report)
+    args = [
+        "bench-personal",
+        "--aggregate-only",
+        "--release-gate",
+        "--out",
+        str(tmp_path / "report"),
+        "--json-out",
+        str(tmp_path / "report.json"),
+    ]
+    assert cli.main(args) == 0
+    stdout = capsys.readouterr().out
+    assert EMAIL not in stdout
+    assert stdout == (tmp_path / "report").read_text() == (tmp_path / "report.json").read_text()
+    assert json.loads(stdout)["gate_failures"] == []
+    assert cli.main([*args, "--min-pass-rate", "0.9"]) == 1
+    report.expand_outbound_audit.update(outbound_leak_count=1, sensitive_shareable_scanned=1)
+    report.stale_leak_count = 1
+    report.vault_catalog_audit["vault_cases_passed"] = 0
+    report.channel_coverage["covered_expected_channels"] = 1
+    assert cli.main(args) == 1
+    assert set(json.loads((tmp_path / "report").read_text())["gate_failures"]) == {
+        "missing_channel",
+        "vault_catalog",
+        "stale_decision",
+        "partial_expansion_audit",
+        "expand_privacy",
+    }
+    report.total_cases = 0
+    assert "empty_suite" in personal_gate_failures(report)
+
+
+def test_sensitive_ids_without_body_matches_must_not_skip_audit():
+    value = {"unrecognized_field": [{EMAIL: "safe string"}], "source_hash": PHONE}
+    paths = _scan_outbound_leaks(value)
+    assert len(paths) == 2 and EMAIL not in str(paths)
+    assert not _scan_outbound_leaks(_redact_expanded_payload(value))
+
+def test_irregular_contact_fields_in_mixed_language_metadata():
+    raw = {"memo": "联系" + EMAIL + "核实", "extra": {"phone": int(PHONE)}}
+    out = _redact_expanded_payload(raw)
+    assert len(_scan_outbound_leaks(raw)) == 2
+    assert out["memo"] == "联系[REDACTED:email]核实"
+    assert out["extra"]["phone"] == "[REDACTED:cn_mobile]"
+    assert not _scan_outbound_leaks(out)

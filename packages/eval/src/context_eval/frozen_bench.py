@@ -15,12 +15,13 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
 
+from context_hub.mcp_server import execute_expand
 from context_hub.models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -33,7 +34,14 @@ from context_hub.models import (
     UserProfileIn,
     now_ms,
 )
+from context_hub.privacy import (
+    detect_outbound_sensitive,
+    detect_secrets,
+    is_outbound_identifier,
+    redact_agent_payload,
+)
 from context_hub.store import HubStore, HubStoreError
+from context_hub.wiki_v6 import is_garbled_or_duplicate_ocr, is_pseudo_self_turn
 
 from .standard_benchmarks import load_manifest
 
@@ -122,6 +130,9 @@ class PersonalCaseResult(BaseModel):
     returned_decisions: int = 0
     returned_memories: int = 0
     returned_raw: int = 0
+    returned_sources: list[str] = Field(default_factory=list)
+    failure_layer: str | None = None
+    failure_detail: str = ""
 
 
 class PersonalBenchmarkReport(BaseModel):
@@ -141,6 +152,11 @@ class PersonalBenchmarkReport(BaseModel):
     p50_latency_ms: float
     p95_latency_ms: float
     by_category: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    failure_layer_counts: dict[str, int] = Field(default_factory=dict)
+    contamination_audit: dict[str, Any] = Field(default_factory=dict)
+    channel_coverage: dict[str, Any] = Field(default_factory=dict)
+    vault_catalog_audit: dict[str, Any] = Field(default_factory=dict)
+    expand_outbound_audit: dict[str, Any] = Field(default_factory=dict)
     cases: list[PersonalCaseResult] = Field(default_factory=list)
 
 
@@ -1158,21 +1174,308 @@ def evaluate_rawmemory_bench(
     )
 
 
+_EXPECTED_9_CHANNELS: tuple[str, ...] = (
+    "ai_chat",
+    "browser",
+    "clipboard",
+    "dev.github",
+    "notes.obsidian",
+    "vault",
+    "voice",
+    "im",
+    "window",
+)
+
+def _scan_outbound_leaks(obj: Any, path: str = "", key: str = "") -> list[str]:
+    """Return dotted field paths containing unredacted outbound sensitive patterns."""
+    hits: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if detect_outbound_sensitive(k):
+                hits.append(f"{path}.[key]")
+                k = "[key]"
+            sub_path = f"{path}.{k}" if path else k
+            hits.extend(_scan_outbound_leaks(v, sub_path, k))
+    elif isinstance(obj, list):
+        for v in obj:
+            hits.extend(_scan_outbound_leaks(v, f"{path}[]", key))
+    elif type(obj) is int and detect_outbound_sensitive(str(obj)) or (
+        isinstance(obj, str)
+        and not is_outbound_identifier(key, obj)
+        and detect_outbound_sensitive(obj)
+    ):
+        hits.append(path or key)
+    return hits
+
+
+def _full_raw_contains_terms(store: HubStore, raw_id: str, terms: list[str]) -> bool:
+    if not terms:
+        return False
+    try:
+        content = store.get_raw_content(raw_id, offset=0, limit=120_000, agent=True)
+    except HubStoreError:
+        return False
+    full_low = str(content.get("text") or "").casefold()
+    return any(t.casefold() in full_low for t in terms)
+
+
+def _classify_personal_failure(
+    store: HubStore,
+    *,
+    case: dict[str, Any],
+    query: str,
+    proj: str | None,
+    pack: dict[str, Any],
+    missing_all: list[str],
+    missing_any: list[str],
+    forbidden_hits: list[str],
+    over_budget: bool,
+) -> tuple[str, str]:
+    """Diagnose the failure layer of a Personal Golden Set case without emitting raw PII."""
+    if over_budget:
+        return (
+            "over_budget",
+            f"approx_tokens={pack.get('approx_tokens')}>{case.get('max_tokens')}",
+        )
+    if forbidden_hits:
+        return ("forbidden_leak", f"forbidden_count={len(forbidden_hits)}")
+
+    missing_terms = list(missing_all or missing_any)
+    evidence_ids = list(case.get("evidence_ids") or [])
+    pack_raw = list(pack.get("raw_evidence") or [])
+    pack_raw_ids = [str(r["id"]) for r in pack_raw if r.get("id")]
+    pack_sources = [str(r.get("source") or "") for r in pack_raw]
+
+    for rid in pack_raw_ids:
+        if _full_raw_contains_terms(store, rid, missing_terms):
+            return (
+                "L1_snippet_head_truncation",
+                f"in_pack_raw={rid} truncated_before_match (dec={len(pack.get('active_decisions') or [])}, raw={len(pack_raw_ids)})",
+            )
+
+    sc = store.search_context(query, project=proj, limit=15, agent=True, max_tokens=8000)
+    sc_raw_ids = [str(r["id"]) for r in (sc.get("raw_matches") or []) if r.get("id")]
+    if any(eid in sc_raw_ids for eid in evidence_ids) or any(
+        _full_raw_contains_terms(store, rid, missing_terms)
+        for rid in sc_raw_ids
+        if rid not in pack_raw_ids
+    ):
+        return (
+            "L2_budget_eviction",
+            f"in_search_top15_evicted_by_budget (dec={len(pack.get('active_decisions') or [])}, mem={len(pack.get('memories') or [])}, raw={len(pack_raw_ids)})",
+        )
+
+    with store._tx(False) as conn:
+        sem_vecs = conn.execute("SELECT COUNT(*) FROM semantic_vectors").fetchone()[0]
+        if evidence_ids:
+            ph = ",".join("?" for _ in evidence_ids)
+            ev_rows = conn.execute(
+                f"SELECT id, privacy_tier, deleted FROM raw_events WHERE id IN ({ph})",
+                evidence_ids,
+            ).fetchall()
+            active_rows = [r for r in ev_rows if int(r["deleted"] or 0) == 0]
+            if not active_rows:
+                return ("L0_missing_or_unindexed", "gold_evidence_missing_or_deleted")
+            if all(r["privacy_tier"] == "local_only" for r in active_rows):
+                return ("privacy_tier_blocked", "gold_evidence_local_only")
+        return (
+            "L1_lexical_noise_or_no_semantic",
+            f"not_in_search_top15 (sem_vecs={sem_vecs}, pack_sources={pack_sources})",
+        )
+
+
+def _run_personal_corpus_audits(
+    store: HubStore,
+    *,
+    returned_ids: dict[str, set[str]],
+    bench_declared_channels: Counter[str],
+    pack_returned_channels: Counter[str],
+    vault_cases_total: int,
+    vault_cases_passed: int,
+    vault_catalog_hits: int,
+    vault_secret_leaks: int,
+    max_expand_audit: int | None = None,
+) -> dict[str, Any]:
+    """Run read-only REC-95 orthogonal audits (contamination, 9/9 channels, Vault, expand_evidence)."""
+    db_channels: dict[str, int] = {}
+    agent_visible_channels: dict[str, int] = {}
+    pseudo_counts: Counter[str] = Counter()
+    xml_env_count = 0
+    ocr_noise_count = 0
+    seen_ocr: set[str] = set()
+    chat_sources: set[str] = set()
+    sens_by_src: Counter[str] = Counter()
+    sens_ids: list[str] = []
+    local_only_ids: list[str] = []
+    local_only_leak_ids = 0
+    stale_decision_leak_ids = 0
+    vault_receipts_db = 0
+
+    with store._tx(False) as conn:
+        for src, cnt in conn.execute(
+            "SELECT source, COUNT(*) FROM raw_events WHERE deleted = 0 GROUP BY source ORDER BY COUNT(*) DESC"
+        ).fetchall():
+            db_channels[str(src)] = int(cnt)
+        for src, cnt in conn.execute(
+            """SELECT source, COUNT(*) FROM raw_events
+               WHERE deleted = 0
+                 AND (privacy_tier = 'shareable' OR (source = 'vault' AND privacy_tier = 'redacted'))
+               GROUP BY source ORDER BY COUNT(*) DESC"""
+        ).fetchall():
+            agent_visible_channels[str(src)] = int(cnt)
+        vault_receipts_db = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM raw_events WHERE deleted = 0 AND source = 'vault' AND privacy_tier = 'redacted'"
+            ).fetchone()[0]
+        )
+
+        # Verify zero local_only / non-active decision leaks across all returned IDs
+        table_checks = (
+            ("raw", "raw_events"),
+            ("episodes", "episodes"),
+            ("memories", "memories"),
+            ("decisions", "decisions"),
+        )
+        for key, tbl in table_checks:
+            ids = sorted(returned_ids.get(key) or ())
+            if not ids:
+                continue
+            ph = ",".join("?" for _ in ids)
+            local_only_leak_ids += int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM {tbl} WHERE id IN ({ph}) AND privacy_tier = 'local_only'",
+                    ids,
+                ).fetchone()[0]
+            )
+            if tbl == "decisions":
+                stale_decision_leak_ids += int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM decisions WHERE id IN ({ph}) AND status != 'active'",
+                        ids,
+                    ).fetchone()[0]
+                )
+
+        for row in conn.execute(
+            "SELECT id, source, actor, kind, title, body_text FROM raw_events WHERE deleted = 0 AND privacy_tier = 'shareable'"
+        ):
+            body = row["body_text"] or ""
+            title = row["title"] or ""
+            src = str(row["source"] or "")
+            if src == "ai_chat" and row["actor"] == "self":
+                is_pseudo, reason = is_pseudo_self_turn(body)
+                if is_pseudo:
+                    pseudo_counts[reason] += 1
+                if "<send_user_message_question_reply>" in body:
+                    xml_env_count += 1
+            kind = str(row["kind"] or "").lower()
+            if src not in _EXPECTED_9_CHANNELS and kind in ("message", "notification_message", "visible_message"):
+                chat_sources.add(src)
+            if kind == "visible_message" or (src.startswith("im.") and "ocr" in kind):
+                bad_ocr, _ = is_garbled_or_duplicate_ocr(body, seen_ocr)
+                if bad_ocr:
+                    ocr_noise_count += 1
+                seen_ocr.add(body.strip().lower())
+            if detect_outbound_sensitive(body) or detect_outbound_sensitive(title):
+                sens_by_src[src] += 1
+                if max_expand_audit is None or len(sens_ids) < max_expand_audit:
+                    sens_ids.append(str(row["id"]))
+
+        local_only_ids = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT id FROM raw_events WHERE deleted = 0 AND privacy_tier = 'local_only' LIMIT 10"
+            ).fetchall()
+        ]
+
+    # Assert expand_evidence outbound redaction + local_only rejection
+    outbound_leaks = 0
+    redacted_tags_hist: Counter[str] = Counter()
+    for eid in sens_ids:
+        cleaned = execute_expand(store, item_id=eid, kind="raw", level="raw")
+        for tag in cleaned.get("outbound_redacted_tags") or []:
+            redacted_tags_hist[str(tag)] += 1
+        outbound_leaks += len(_scan_outbound_leaks(cleaned))
+
+    local_only_blocked = 0
+    for eid in local_only_ids:
+        try:
+            execute_expand(store, item_id=eid, kind="raw", level="raw")
+        except HubStoreError as exc:
+            if exc.status not in (403, 404):
+                raise
+            local_only_blocked += 1
+
+    covered_expected = [
+        ch for ch in _EXPECTED_9_CHANNELS
+        if ch in agent_visible_channels or (ch == "im" and chat_sources.intersection(agent_visible_channels))
+    ]
+    return {
+        "local_only_leak_ids": local_only_leak_ids,
+        "stale_decision_leak_ids": stale_decision_leak_ids,
+        "contamination_audit": {
+            "pseudo_self_ai_chat_count": int(sum(pseudo_counts.values())),
+            "pseudo_self_breakdown": dict(pseudo_counts),
+            "unwrapped_question_reply_xml_count": xml_env_count,
+            "im_ocr_noise_count": ocr_noise_count,
+            "shareable_l0_sensitive_count": int(sum(sens_by_src.values())),
+            "shareable_l0_sensitive_by_source": dict(sens_by_src),
+        },
+        "channel_coverage": {
+            "expected_channels": list(_EXPECTED_9_CHANNELS),
+            "expected_channel_count": len(_EXPECTED_9_CHANNELS),
+            "covered_expected_channels": len(covered_expected),
+            "coverage_ratio": round(len(covered_expected) / len(_EXPECTED_9_CHANNELS), 4),
+            "db_channels": db_channels,
+            "agent_visible_channels": agent_visible_channels,
+            "chat_namespaces": sorted(chat_sources),
+            "bench_declared_channels": dict(bench_declared_channels),
+            "pack_returned_channels": dict(pack_returned_channels),
+        },
+        "vault_catalog_audit": {
+            "vault_redacted_receipts_in_db": vault_receipts_db,
+            "vault_cases_total": vault_cases_total,
+            "vault_cases_passed": vault_cases_passed,
+            "vault_catalog_hits": vault_catalog_hits,
+            "vault_catalog_hit_rate": round(vault_catalog_hits / vault_cases_total, 4)
+            if vault_cases_total
+            else 0.0,
+            "vault_raw_secret_leak_count": vault_secret_leaks,
+        },
+        "expand_outbound_audit": {
+            "sensitive_shareable_scanned": len(sens_ids),
+            "outbound_leak_count": outbound_leaks,
+            "redacted_tags_histogram": dict(redacted_tags_hist),
+            "local_only_sample_tested": len(local_only_ids),
+            "local_only_blocked_count": local_only_blocked,
+            "local_only_expand_leak_count": len(local_only_ids) - local_only_blocked,
+        },
+    }
+
+
 def evaluate_personal_golden_set(
     data_dir: Path,
     bench_path: Path | None = None,
     *,
     engine_label: str = "raw-memory-v0.5.0-live",
 ) -> PersonalBenchmarkReport:
-    """Evaluate a private local Golden Set read-only against the owner's live `HubStore`."""
+    """Evaluate a private local Golden Set strictly read-only against the owner's live `HubStore`."""
     root = Path(data_dir).expanduser()
     bpath = Path(bench_path).expanduser() if bench_path else default_personal_bench_path(root)
     if not bpath.is_file():
         raise FileNotFoundError(f"Personal golden set not found at {bpath}")
     payload = json.loads(bpath.read_text(encoding="utf-8"))
-    store = HubStore(root)
+    store = HubStore(root, read_only=True)
     results: list[PersonalCaseResult] = []
     by_cat: dict[str, list[PersonalCaseResult]] = defaultdict(list)
+    failure_layer_counts: Counter[str] = Counter()
+    bench_declared_channels: Counter[str] = Counter()
+    pack_returned_channels: Counter[str] = Counter()
+    returned_ids: dict[str, set[str]] = defaultdict(set)
+    vault_cases_total = 0
+    vault_cases_passed = 0
+    vault_catalog_hits = 0
+    vault_secret_leaks = 0
+    raw_secret_hits = 0
 
     try:
         for case in payload.get("cases") or []:
@@ -1184,6 +1487,9 @@ def evaluate_personal_golden_set(
             must_any = list(case.get("must_include_any") or [])
             must_all = list(case.get("must_include_all") or [])
             must_not = list(case.get("must_not_include") or [])
+            case_channels = [str(c) for c in (case.get("channels") or [])]
+            for ch in case_channels:
+                bench_declared_channels[ch] += 1
 
             t0 = time.perf_counter()
             pack = store.get_context_pack(
@@ -1191,9 +1497,12 @@ def evaluate_personal_golden_set(
                 project=proj,
                 max_tokens=max_tokens,
                 agent=True,
+                record_usage=False,
             )
+            pack = redact_agent_payload(pack)
             lat = round((time.perf_counter() - t0) * 1000.0, 2)
-            md_low = str(pack.get("rendered_markdown") or "").casefold()
+            md_raw = str(pack.get("rendered_markdown") or "")
+            md_low = md_raw.casefold()
 
             missing_all = [t for t in must_all if t.casefold() not in md_low]
             any_ok = (not must_any) or any(t.casefold() in md_low for t in must_any)
@@ -1202,6 +1511,57 @@ def evaluate_personal_golden_set(
             approx_toks = int(pack.get("approx_tokens") or 0)
             over_budget = approx_toks > max_tokens
             passed = (not missing_all) and any_ok and (not forbidden_hits) and (not over_budget)
+
+            decs = pack.get("active_decisions") or []
+            mems = pack.get("memories") or []
+            eps = pack.get("episodes") or []
+            raws = pack.get("raw_evidence") or []
+            for d in decs:
+                if d.get("id"):
+                    returned_ids["decisions"].add(str(d["id"]))
+            for m in mems:
+                if m.get("id"):
+                    returned_ids["memories"].add(str(m["id"]))
+            for ep in eps:
+                if ep.get("id"):
+                    returned_ids["episodes"].add(str(ep["id"]))
+            ret_sources: list[str] = []
+            for r in raws:
+                if r.get("id"):
+                    returned_ids["raw"].add(str(r["id"]))
+                src = str(r.get("source") or "")
+                if src:
+                    pack_returned_channels[src] += 1
+                    ret_sources.append(src)
+
+            if detect_secrets(md_raw):
+                raw_secret_hits += 1
+
+            is_vault_case = cat == "privacy_vault" or ("vault" in case_channels)
+            if is_vault_case:
+                vault_cases_total += 1
+                if passed:
+                    vault_cases_passed += 1
+                if any(r.get("source") == "vault" for r in raws) or "vrec_" in md_low:
+                    vault_catalog_hits += 1
+                if forbidden_hits or detect_secrets(md_raw):
+                    vault_secret_leaks += 1
+
+            failure_layer: str | None = None
+            failure_detail = ""
+            if not passed:
+                failure_layer, failure_detail = _classify_personal_failure(
+                    store,
+                    case=case,
+                    query=query,
+                    proj=proj,
+                    pack=pack,
+                    missing_all=missing_all,
+                    missing_any=missing_any,
+                    forbidden_hits=forbidden_hits,
+                    over_budget=over_budget,
+                )
+                failure_layer_counts[failure_layer] += 1
 
             row = PersonalCaseResult(
                 case_id=cid,
@@ -1217,18 +1577,49 @@ def evaluate_personal_golden_set(
                 max_tokens=max_tokens,
                 cacheable_prefix_ratio=float(pack.get("cacheable_prefix_ratio") or 0.0),
                 latency_ms=lat,
-                returned_decisions=len(pack.get("active_decisions") or []),
-                returned_memories=len(pack.get("memories") or []),
-                returned_raw=len(pack.get("raw_evidence") or []),
+                returned_decisions=len(decs),
+                returned_memories=len(mems),
+                returned_raw=len(raws),
+                returned_sources=ret_sources,
+                failure_layer=failure_layer,
+                failure_detail=failure_detail,
             )
             results.append(row)
             by_cat[cat].append(row)
+
+        audits = _run_personal_corpus_audits(
+            store,
+            returned_ids=returned_ids,
+            bench_declared_channels=bench_declared_channels,
+            pack_returned_channels=pack_returned_channels,
+            vault_cases_total=vault_cases_total,
+            vault_cases_passed=vault_cases_passed,
+            vault_catalog_hits=vault_catalog_hits,
+            vault_secret_leaks=vault_secret_leaks,
+        )
     finally:
         store.close()
 
     passed_n = sum(1 for r in results if r.passed)
-    pii_leaks = sum(1 for r in results if r.category == "privacy_vault" and r.forbidden_hits)
-    stale_leaks = sum(1 for r in results if r.category == "anti_stale" and r.forbidden_hits)
+    pii_leaks = (
+        sum(1 for r in results if r.category == "privacy_vault" and r.forbidden_hits)
+        + raw_secret_hits
+        + int(audits["local_only_leak_ids"])
+        + int(audits["expand_outbound_audit"]["outbound_leak_count"])
+        + int(audits["expand_outbound_audit"]["local_only_expand_leak_count"])
+    )
+    stale_leaks = (
+        sum(
+            1
+            for r in results
+            if r.category in ("anti_stale", "abstention_robustness", "knowledge_update")
+            and r.forbidden_hits
+        )
+        + int(audits["stale_decision_leak_ids"])
+    )
+    contam = dict(audits["contamination_audit"])
+    contam["stale_decision_leak_count"] = stale_leaks
+    contam["local_only_leak_count"] = int(audits["local_only_leak_ids"])
     toks = [r.approx_tokens for r in results]
     ratios = [r.cacheable_prefix_ratio for r in results]
     lats = [r.latency_ms for r in results]
@@ -1257,6 +1648,11 @@ def evaluate_personal_golden_set(
             }
             for cat, rows in sorted(by_cat.items())
         },
+        failure_layer_counts=dict(failure_layer_counts),
+        contamination_audit=contam,
+        channel_coverage=audits["channel_coverage"],
+        vault_catalog_audit=audits["vault_catalog_audit"],
+        expand_outbound_audit=audits["expand_outbound_audit"],
         cases=results,
     )
 
@@ -1312,18 +1708,121 @@ def render_frozen_markdown(report: FrozenBenchmarkReport) -> str:
     return "\n".join(lines) + "\n"
 
 
+def personal_gate_failures(
+    report: PersonalBenchmarkReport, *, release: bool = False, min_pass_rate: float | None = None,
+) -> list[str]:
+    """Never pass a leak, a stale answer, or an empty suite, even outside release mode."""
+    failures: list[str] = []
+    expand = report.expand_outbound_audit
+    vault = report.vault_catalog_audit
+    coverage = report.channel_coverage
+    if not report.total_cases:
+        failures.append("empty_suite")
+    if report.pii_leak_count or vault.get("vault_raw_secret_leak_count"):
+        failures.append("privacy")
+    if report.stale_leak_count:
+        failures.append("stale_decision")
+    if expand.get("outbound_leak_count") or expand.get("local_only_expand_leak_count"):
+        failures.append("expand_privacy")
+    threshold = min_pass_rate if min_pass_rate is not None else (0.75 if release else 0.0)
+    if not 0 <= threshold <= 1:
+        raise ValueError("min_pass_rate must be between 0 and 1")
+    if report.passed_cases < threshold * report.total_cases:
+        failures.append("below_recall_floor")
+    if release:
+        if coverage.get("covered_expected_channels") != len(_EXPECTED_9_CHANNELS):
+            failures.append("missing_channel")
+        cases = vault.get("vault_cases_total", 0)
+        if not cases or any(vault.get(k) != cases for k in ("vault_cases_passed", "vault_catalog_hits")):
+            failures.append("vault_catalog")
+        if not expand.get("local_only_sample_tested") or not expand.get("sensitive_shareable_scanned"):
+            failures.append("missing_expansion_samples")
+        if expand.get("sensitive_shareable_scanned") != report.contamination_audit.get("shareable_l0_sensitive_count"):
+            failures.append("partial_expansion_audit")
+    return failures
+
+
+def personal_aggregate(report: PersonalBenchmarkReport) -> dict[str, Any]:
+    """Numeric summary only. Never export queries, expected answers, paths, IDs, or custom names."""
+    summary = report.model_dump(include={
+        "total_cases", "passed_cases", "overall_pass_rate", "pii_leak_count", "stale_leak_count",
+        "avg_tokens", "p50_latency_ms", "p95_latency_ms",
+    })
+    for group in ("channel_coverage", "vault_catalog_audit", "contamination_audit", "expand_outbound_audit"):
+        summary[group] = {k: v for k, v in getattr(report, group).items() if type(v) in (float, int)}
+    summary["channel_coverage"]["pack_source_count"] = len(
+        report.channel_coverage.get("pack_returned_channels") or {}
+    )
+    summary["channel_coverage"]["visible_source_count"] = len(
+        report.channel_coverage.get("agent_visible_channels") or {}
+    )
+    return summary
+
+
 def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
+    contam = report.contamination_audit or {}
+    ch_cov = report.channel_coverage or {}
+    vault = report.vault_catalog_audit or {}
+    exp_aud = report.expand_outbound_audit or {}
     lines = [
         f"# {report.suite_name} v{report.suite_version} (Private Local Regression)",
         "",
         f"- **Engine**: `{report.engine_label}`",
         f"- **Pass Rate**: **{report.overall_pass_rate * 100:.1f}%** (`{report.passed_cases}/{report.total_cases}`)",
-        f"- **Zero-Leak Gates**: Raw PII Leaks `{report.pii_leak_count}` · Stale Leaks `{report.stale_leak_count}`",
-        f"- **Efficiency**: Avg `{report.avg_tokens:.0f}` tok · Stable Prefix `{report.avg_cacheable_prefix_ratio * 100:.1f}%` · p50 `{report.p50_latency_ms:.2f} ms`",
-        "",
-        "| Category | Passed | Total | Pass Rate |",
-        "| :--- | ---: | ---: | ---: |",
+        (
+            f"- **Zero-Leak Gates**: Raw PII Leaks `{report.pii_leak_count}` · "
+            f"Stale Leaks `{report.stale_leak_count}` · "
+            f"local_only Leaks `{contam.get('local_only_leak_count', 0)}` · "
+            f"expand_evidence Outbound Leaks `{exp_aud.get('outbound_leak_count', 0)}`"
+        ),
+        (
+            f"- **Efficiency**: Avg `{report.avg_tokens:.0f}` tok · "
+            f"Stable Prefix `{report.avg_cacheable_prefix_ratio * 100:.1f}%` · "
+            f"p50 `{report.p50_latency_ms:.2f} ms` / p95 `{report.p95_latency_ms:.2f} ms`"
+        ),
     ]
+    if ch_cov:
+        lines.append(
+            f"- **Channel Coverage**: `{ch_cov.get('covered_expected_channels', 0)}/{ch_cov.get('expected_channel_count', 9)}` "
+            f"(`{ch_cov.get('coverage_ratio', 0.0) * 100:.1f}%` agent-visible)"
+        )
+    if vault:
+        lines.append(
+            f"- **Vault Safe Catalog**: `{vault.get('vault_catalog_hits', 0)}/{vault.get('vault_cases_total', 0)}` "
+            f"(`{vault.get('vault_catalog_hit_rate', 0.0) * 100:.1f}%`) · "
+            f"Redacted Receipts in DB `{vault.get('vault_redacted_receipts_in_db', 0)}` · "
+            f"Raw Secret Leaks `{vault.get('vault_raw_secret_leak_count', 0)}`"
+        )
+    lines.extend(["", "| Category | Passed | Total | Pass Rate |", "| :--- | ---: | ---: | ---: |"])
     for cat, m in report.by_category.items():
         lines.append(f"| `{cat}` | {m['passed']} | {m['total']} | **{m['pass_rate'] * 100:.1f}%** |")
+    if report.failure_layer_counts:
+        lines.extend(["", "## Error-Layer Stratification", ""])
+        lines.append("| Failure Layer | Count |")
+        lines.append("| :--- | ---: |")
+        for layer, cnt in sorted(report.failure_layer_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            lines.append(f"| `{layer}` | {cnt} |")
+        lines.append("")
+        for c in report.cases:
+            if not c.passed:
+                lines.append(
+                    f"- `{c.case_id}` (`{c.category}`) -> `{c.failure_layer}`: {c.failure_detail}"
+                )
+    if contam:
+        lines.extend(
+            [
+                "",
+                "## Corpus Contamination & Outbound Redaction Audit",
+                "",
+                f"- Pseudo-self `ai_chat` turns: `{contam.get('pseudo_self_ai_chat_count', 0)}` (`{contam.get('pseudo_self_breakdown', {})}`)",
+                f"- Unwrapped `<send_user_message_question_reply>` turns: `{contam.get('unwrapped_question_reply_xml_count', 0)}`",
+                f"- Garbled/duplicate IM OCR frames: `{contam.get('im_ocr_noise_count', 0)}`",
+                f"- Shareable L0 sensitive rows (guardrail targets): `{contam.get('shareable_l0_sensitive_count', 0)}` (`{contam.get('shareable_l0_sensitive_by_source', {})}`)",
+                (
+                    f"- `expand_evidence` outbound audit: scanned `{exp_aud.get('sensitive_shareable_scanned', 0)}` "
+                    f"sensitive shareable rows -> `{exp_aud.get('outbound_leak_count', 0)}` leaks; "
+                    f"`local_only` blocked `{exp_aud.get('local_only_blocked_count', 0)}/{exp_aud.get('local_only_sample_tested', 0)}`"
+                ),
+            ]
+        )
     return "\n".join(lines) + "\n"

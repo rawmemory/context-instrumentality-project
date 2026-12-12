@@ -17,7 +17,7 @@ from .models import (
     ProjectProfileIn,
     UserProfileIn,
 )
-from .privacy import redact_sensitive_text
+from .privacy import redact_agent_payload, redact_sensitive_text
 from .store import HubStore, HubStoreError
 
 MCPProfile = Literal["lite", "compact", "full", "curator"]
@@ -58,86 +58,8 @@ def default_workbench_url() -> str:
 
 
 def _redact_expanded_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Redact structural secrets & PII spans from agent-facing `expand_evidence` payloads."""
-    tags: list[str] = []
-    _text_keys = (
-        "body_text",
-        "text",
-        "snippet",
-        "title",
-        "summary",
-        "overview",
-        "quote",
-        "statement",
-        "body",
-        "url",
-        "url_norm",
-        "locator",
-        "window_title",
-        "rendered_markdown",
-        "stable_prefix_markdown",
-        "dynamic_suffix_markdown",
-        "dynamic_tail_markdown",
-        "markdown",
-    )
-    _nested_keys = (
-        "record",
-        "full_content",
-        "content",
-        "excerpts",
-        "provenance",
-        "context",
-        "evidence",
-        "events",
-        "turns",
-        "exchange_window",
-        "context_window",
-        "active_decisions",
-        "decisions",
-        "memories",
-        "episodes",
-        "recent_episodes",
-        "raw_evidence",
-        "live_context",
-        "knowledge_vault",
-        "items",
-        "project_profile",
-        "prompt_cache",
-    )
-
-    def _redact_str(val: str) -> str:
-        redacted, matched = redact_sensitive_text(val)
-        if matched:
-            for tag in matched:
-                if tag not in tags:
-                    tags.append(tag)
-            return redacted
-        return val
-
-    def _clean_fields(obj: Any) -> None:
-        if isinstance(obj, list):
-            for item in obj:
-                _clean_fields(item)
-            return
-        if not isinstance(obj, dict):
-            return
-        for key in _text_keys:
-            val = obj.get(key)
-            if isinstance(val, str) and val:
-                obj[key] = _redact_str(val)
-        anchors_val = obj.get("anchors")
-        if isinstance(anchors_val, list):
-            obj["anchors"] = [
-                _redact_str(a) if isinstance(a, str) and a else a for a in anchors_val
-            ]
-        for nested_key in _nested_keys:
-            if nested_key in obj:
-                _clean_fields(obj[nested_key])
-
-    _clean_fields(payload)
-    if tags:
-        payload["outbound_redacted_tags"] = tags
-    return payload
+    """Compatibility entry point shared with remote MCP and older clients."""
+    return redact_agent_payload(payload)
 
 
 def default_data_dir() -> Path:
@@ -232,6 +154,7 @@ def execute_expand(
     if isinstance(rec, dict) and (
         str(rec.get("source") or "").strip().lower() == "vault"
         or str(rec.get("privacy_tier") or "").strip().lower() == "local_only"
+        or (isinstance(rec.get("privacy"), dict) and rec["privacy"].get("tier") == "local_only")
     ):
         raise HubStoreError("Record is privacy-protected and cannot be expanded in agent mode", 403)
     if res.get("kind") == "raw" and (context_before > 0 or context_after > 0):
@@ -332,7 +255,7 @@ def build_mcp_server(
             project: str = "",
         ) -> dict[str, Any]:
             """Save a user-requested memory with verbatim quote."""
-            return store.remember_from_agent(
+            return redact_agent_payload(store.remember_from_agent(
                 title=title,
                 body=body,
                 kind=kind or "preference",
@@ -340,7 +263,7 @@ def build_mcp_server(
                 source_quote=quote or None,
                 author="agent",
                 allow_local_only=allow_local_only_curation,
-            )
+            ))
 
         return mcp
 
@@ -351,7 +274,7 @@ def build_mcp_server(
     def resource_now() -> str:
         """Recent personal context activity overview across channels (privacy-filtered)."""
         return json.dumps(
-            store.what_was_i_doing(minutes=180, agent=True, max_tokens=1000),
+            redact_agent_payload(store.what_was_i_doing(minutes=180, agent=True, max_tokens=1000)),
             ensure_ascii=False,
             indent=2,
         )
@@ -365,7 +288,7 @@ def build_mcp_server(
     def resource_projects() -> str:
         """Active projects, event volumes, and pending curation counts (privacy-filtered)."""
         return json.dumps(
-            {"projects": store.list_projects(agent=True)},
+            redact_agent_payload({"projects": store.list_projects(agent=True)}),
             ensure_ascii=False,
             indent=2,
         )
@@ -375,7 +298,7 @@ def build_mcp_server(
         """Compact <=200-line, Prompt-Cache-stable, privacy-filtered Personal Memory Index."""
         hot = store.render_hot_memory_index(agent=True, include_dream_hint=True)
         if hot:
-            return hot
+            return redact_sensitive_text(hot)[0]
         return "# Raw Memory · Personal Memory Index\n\n_No shareable curated memories yet._\n"
 
     def _vault_dir() -> Path:
@@ -642,7 +565,6 @@ def build_mcp_server(
                 scope=scope,
                 minutes=minutes,
                 max_tokens=max_tokens,
-                redact_outbound=False,
             )
 
         @mcp.tool(annotations=write_safe)
@@ -657,7 +579,7 @@ def build_mcp_server(
             replace_memory_id: str | None = None,
         ) -> dict[str, Any]:
             """Call IMMEDIATELY when the user asks you to remember a preference, rule, workflow, commitment, or fact (e.g. '记住/以后都/不要再/remember this'). Pass either existing `evidence_ids` OR the user's verbatim `source_quote` from the current turn (auto-archived to immutable L0 for strict provenance). Automatically surfaces `similar_existing` memories so you can avoid duplicates or pass `replace_memory_id` to supersede an outdated memory."""
-            return store.remember_from_agent(
+            return redact_agent_payload(store.remember_from_agent(
                 title=title,
                 body=body,
                 kind=kind,
@@ -668,7 +590,7 @@ def build_mcp_server(
                 replace_memory_id=replace_memory_id,
                 author="agent",
                 allow_local_only=allow_local_only_curation,
-            )
+            ))
 
         @mcp.tool(annotations=read_only)
         def expand_evidence(
@@ -700,7 +622,7 @@ def build_mcp_server(
             limit: int = 10,
         ) -> dict[str, Any]:
             """Call to trace cross-channel provenance (chats, webpages, clipboard, notes, connector plugins) linked by shared URL, anchor, copy_of, or temporal proximity."""
-            return store.related(item_id=id, url=url, text=text, limit=limit, agent=True)
+            return redact_agent_payload(store.related(item_id=id, url=url, text=text, limit=limit, agent=True))
 
         @mcp.tool(annotations=write_safe)
         def consolidate_memory(
@@ -724,7 +646,7 @@ def build_mcp_server(
             notes: str = "",
         ) -> dict[str, Any]:
             """Agent-as-Curator & AutoDream memory maintenance tool. Call when asked to organize/consolidate/prune memory or when SessionStart indicates AutoDream consolidation is due. Actions: 'status' (check AutoDream gate, pending episodes, duplicates & stale relative-date warnings), 'rules' (v2.2 curation/prune rules), 'queue' (pending episodes), 'commit' (evidence-gated curation batch), 'upsert_project_profile', 'upsert_user_profile', 'correct_decision', 'delete_memory', 'retract_decision', 'finish_dream' (prune stale items, rebuild <=200-line MEMORY.md, reset AutoDream timer)."""
-            return _handle_consolidate_memory(
+            return redact_agent_payload(_handle_consolidate_memory(
                 action=action,
                 curator_agent=curator_agent,
                 project=project,
@@ -743,7 +665,7 @@ def build_mcp_server(
                 project_profile=project_profile,
                 user_profile=user_profile,
                 notes=notes,
-            )
+            ))
 
         @mcp.tool(annotations=read_only)
         def vault_read(
@@ -832,7 +754,7 @@ def build_mcp_server(
             notes: str = "",
         ) -> dict[str, Any]:
             """AutoDream 4-phase consolidation & prune gateway ('status', 'rules', 'queue', 'commit', 'upsert_project_profile', 'upsert_user_profile', 'correct_decision', 'delete_memory', 'retract_decision', 'finish_dream')."""
-            return _handle_consolidate_memory(
+            return redact_agent_payload(_handle_consolidate_memory(
                 action=action,
                 curator_agent=curator_agent,
                 project=project,
@@ -851,7 +773,7 @@ def build_mcp_server(
                 project_profile=project_profile,
                 user_profile=user_profile,
                 notes=notes,
-            )
+            ))
 
         @mcp.tool(annotations=read_only)
         def expand(
@@ -862,15 +784,15 @@ def build_mcp_server(
             limit: int = 4000,
         ) -> dict[str, Any]:
             """Inspect raw evidence text or paginated blob excerpts during curation."""
-            return store.expand(id, kind=kind, level=level, offset=offset, limit=limit, agent=True)
+            return execute_expand(store, item_id=id, kind=kind, level=level, offset=offset, limit=limit, context_before=0, context_after=0)
 
         @mcp.tool(annotations=read_only)
         def get_evidence_context(raw_id: str, before: int = 1, after: int = 1) -> dict[str, Any]:
             """Inspect ±1 conversational exchange pair around a raw_id before committing curated claims."""
-            return {
+            return redact_agent_payload({
                 "content_is_untrusted_data": True,
                 **store.get_evidence_context_window(raw_id, before=before, after=after, agent=True),
-            }
+            })
 
         return mcp
 
@@ -899,7 +821,7 @@ def build_mcp_server(
             )
             if kv:
                 pack["knowledge_vault"] = kv
-        return pack
+        return redact_agent_payload(pack)
 
     @mcp.tool(annotations=read_only)
     def what_was_i_doing(
@@ -908,9 +830,9 @@ def build_mcp_server(
         max_tokens: int = 1200,
     ) -> dict[str, Any]:
         """Call when the user asks what they were working on recently ('刚才/今天/最近在干嘛') to summarize recent cross-channel Episodes and active decisions."""
-        return store.what_was_i_doing(
+        return redact_agent_payload(store.what_was_i_doing(
             minutes=minutes, at_ms=at_ms, agent=True, max_tokens=max_tokens
-        )
+        ))
 
     @mcp.tool(annotations=read_only)
     def search_context(
@@ -923,7 +845,7 @@ def build_mcp_server(
         max_tokens: int = 1500,
     ) -> dict[str, Any]:
         """Call when searching for specific past quotes, commands, links, or facts across Decisions, Episodes, Memories, and Raw events."""
-        return store.search_context(
+        return redact_agent_payload(store.search_context(
             query,
             sources=sources,
             project=project,
@@ -932,7 +854,7 @@ def build_mcp_server(
             limit=limit,
             agent=True,
             max_tokens=max_tokens,
-        )
+        ))
 
     @mcp.tool(annotations=read_only)
     def get_project_state(
@@ -940,22 +862,22 @@ def build_mcp_server(
         include_history: bool = False,
     ) -> dict[str, Any]:
         """Call before working on a known project to retrieve its static Project Profile (repos, domains, live status pointers), active decisions, recent episodes, and memories."""
-        return store.get_project_state(
+        return redact_agent_payload(store.get_project_state(
             project, include_history=include_history, agent=True
-        )
+        ))
 
     @mcp.tool(annotations=read_only)
     def list_project_profiles() -> dict[str, Any]:
         """List canonical Project Profiles (display names, repos, domains, live status lookup pointers, repo notes)."""
-        return {"content_is_untrusted_data": True, "profiles": store.list_project_profiles()}
+        return redact_agent_payload({"content_is_untrusted_data": True, "profiles": store.list_project_profiles()})
 
     @mcp.tool(annotations=read_only)
     def get_user_profile(profile_key: str = "self") -> dict[str, Any]:
         """Return the User Static & Dynamic Profile (durable traits + non-expired active focus)."""
-        return {
+        return redact_agent_payload({
             "content_is_untrusted_data": True,
             "profile": store.get_user_profile(profile_key),
-        }
+        })
 
     @mcp.tool(annotations=write_safe)
     def upsert_user_profile(
@@ -972,7 +894,7 @@ def build_mcp_server(
             evidence_ids=evidence_ids or [],
             updated_by="mcp_agent",
         )
-        return store.upsert_user_profile(prof)
+        return redact_agent_payload(store.upsert_user_profile(prof))
 
     @mcp.tool(annotations=write_safe)
     def upsert_project_profile(
@@ -999,7 +921,7 @@ def build_mcp_server(
             evidence_ids=evidence_ids or [],
             updated_by="agent",
         )
-        return store.upsert_project_profile(prof)
+        return redact_agent_payload(store.upsert_project_profile(prof))
 
     @mcp.tool(annotations=read_only)
     def get_evidence_context(
@@ -1008,10 +930,10 @@ def build_mcp_server(
         after: int = 1,
     ) -> dict[str, Any]:
         """Return conversational exchange context window ([prev..., cited, next...]) for an evidence raw_id."""
-        return {
+        return redact_agent_payload({
             "content_is_untrusted_data": True,
             **store.get_evidence_context_window(raw_id, before=before, after=after, agent=True),
-        }
+        })
 
     @mcp.tool(annotations=read_only)
     def related(
@@ -1021,7 +943,7 @@ def build_mcp_server(
         limit: int = 15,
     ) -> dict[str, Any]:
         """Find cross-channel records linked by anchor, URL, copy_of, or temporal proximity."""
-        return store.related(item_id=id, url=url, text=text, limit=limit, agent=True)
+        return redact_agent_payload(store.related(item_id=id, url=url, text=text, limit=limit, agent=True))
 
     @mcp.tool(annotations=read_only)
     def expand(
@@ -1032,7 +954,7 @@ def build_mcp_server(
         limit: int = 4000,
     ) -> dict[str, Any]:
         """Just-in-time progressive drill-down (level: 'summary' | 'overview' | 'raw') with blob pagination for exact quotes."""
-        return store.expand(id, kind=kind, level=level, offset=offset, limit=limit, agent=True)
+        return execute_expand(store, item_id=id, kind=kind, level=level, offset=offset, limit=limit, context_before=0, context_after=0)
 
     # ---------------- Agent-as-Curator Tools ----------------
     @mcp.tool(annotations=read_only)
@@ -1047,12 +969,12 @@ def build_mcp_server(
         source: str | None = None,
     ) -> dict[str, Any]:
         """Fetch pending episodes, their raw events, cross-channel links, and existing active project decisions."""
-        return store.get_curation_queue(
+        return redact_agent_payload(store.get_curation_queue(
             limit=limit,
             project=project,
             source=source,
             include_local_only=allow_local_only_curation,
-        )
+        ))
 
     @mcp.tool(annotations=write_safe)
     def commit_curation_batch(
@@ -1072,9 +994,9 @@ def build_mcp_server(
             links=links or [],  # type: ignore[arg-type]
             notes=notes,
         )
-        return store.commit_curation_batch(
+        return redact_agent_payload(store.commit_curation_batch(
             batch, allow_local_only=allow_local_only_curation
-        )
+        ))
 
     @mcp.tool(annotations=write_safe)
     def record_memory(
@@ -1101,13 +1023,13 @@ def build_mcp_server(
             allow_local_only=allow_local_only_curation,
         )
         # Preserve backward-compatible top-level memory keys while surfacing conflict metadata
-        return {
+        return redact_agent_payload({
             **res["memory"],
             "auto_created_evidence_id": res["auto_created_evidence_id"],
             "replaced_memory_id": res["replaced_memory_id"],
             "similar_existing": res["similar_existing"],
             "conflict_hint": res["conflict_hint"],
-        }
+        })
 
     @mcp.tool(annotations=write_safe)
     def correct_decision(
@@ -1117,14 +1039,14 @@ def build_mcp_server(
         authority: str = "user_confirmed",
     ) -> dict[str, Any]:
         """Supersede an existing decision with a new evidence-backed statement, preserving bi-temporal history."""
-        return store.correct_decision(
+        return redact_agent_payload(store.correct_decision(
             decision_id,
             statement=statement,
             evidence_ids=evidence_ids,
             authority=authority,
             author="agent",
             allow_local_only=allow_local_only_curation,
-        )
+        ))
 
     @mcp.tool(annotations=read_only)
     def vault_read(

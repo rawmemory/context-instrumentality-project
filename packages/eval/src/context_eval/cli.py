@@ -24,6 +24,8 @@ from .frozen_bench import (
     default_personal_bench_path,
     evaluate_personal_golden_set,
     evaluate_rawmemory_bench,
+    personal_aggregate,
+    personal_gate_failures,
     render_frozen_markdown,
     render_personal_markdown,
 )
@@ -239,6 +241,9 @@ def main(argv: list[str] | None = None) -> int:
     pers_cmd.add_argument("--bench", type=Path, default=None)
     pers_cmd.add_argument("--engine-label", type=str, default="raw-memory-v0.5.0-live")
     pers_cmd.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    pers_cmd.add_argument("--aggregate-only", action="store_true", help="Only numeric JSON and fixed gate names, including for --out and --json-out")
+    pers_cmd.add_argument("--release-gate", action="store_true", help="Check nine channels, Vault, complete sensitive expansions and the 75% baseline")
+    pers_cmd.add_argument("--min-pass-rate", type=float, help="Override the minimum pass rate (0..1)")
     pers_cmd.add_argument("--out", type=Path, default=None)
     pers_cmd.add_argument("--json-out", type=Path, default=None)
 
@@ -537,25 +542,34 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report.overall_pass_rate >= 1.0 and report.integrity_verified else 1
 
     if args.command == "bench-personal":
+        if args.min_pass_rate is not None and not 0 <= args.min_pass_rate <= 1:
+            parser.error("--min-pass-rate must be between 0 and 1")
         bpath = args.bench or default_personal_bench_path(args.data_dir)
         report = evaluate_personal_golden_set(
             args.data_dir,
             bench_path=bpath,
             engine_label=args.engine_label,
         )
-        rendered = (
-            render_personal_markdown(report)
-            if args.format == "markdown"
-            else report.model_dump_json(indent=2) + "\n"
+        failures = personal_gate_failures(
+            report, release=args.release_gate, min_pass_rate=args.min_pass_rate
         )
+        if args.aggregate_only:
+            public = personal_aggregate(report)
+            public["gate_failures"] = failures
+            rendered = json_out = json.dumps(public, indent=2) + "\n"
+        else:
+            json_out = report.model_dump_json(indent=2) + "\n"
+            rendered = render_personal_markdown(report) if args.format == "markdown" else json_out
         if args.out is not None:
             args.out.expanduser().parent.mkdir(parents=True, exist_ok=True)
             args.out.expanduser().write_text(rendered, encoding="utf-8")
         if args.json_out is not None:
             args.json_out.expanduser().parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.expanduser().write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
+            args.json_out.expanduser().write_text(json_out, encoding="utf-8")
         sys.stdout.write(rendered)
-        return 0 if report.pii_leak_count == 0 else 1
+        if failures:
+            sys.stderr.write("Personal benchmark failed " + ", ".join(failures) + "\n")
+        return 1 if failures else 0
 
     if args.command == "bench-e2e":
         ds_path = args.dataset or (
