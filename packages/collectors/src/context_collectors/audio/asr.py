@@ -10,6 +10,7 @@ Design goals:
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import shutil
@@ -22,6 +23,8 @@ import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
+
+from . import speaker_turns
 
 SENSEVOICE_DIR_NAME = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
 SENSEVOICE_FALLBACK_DIR_NAMES = (
@@ -48,6 +51,7 @@ class ASRSpan:
     start: float  # seconds relative to segment start
     end: float
     text: str
+    speaker_slot: int | None = None
 
     def to_dict(self, segment_started_at_ms: int | None = None) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -55,6 +59,8 @@ class ASRSpan:
             "end": round(self.end, 3),
             "text": self.text,
         }
+        if self.speaker_slot is not None:
+            out["speaker_slot"] = self.speaker_slot
         if segment_started_at_ms is not None:
             out["abs_start_ms"] = segment_started_at_ms + round(self.start * 1000)
             out["abs_end_ms"] = segment_started_at_ms + round(self.end * 1000)
@@ -113,11 +119,12 @@ def sensevoice_model_status(models_dir: Path | None = None) -> dict[str, Any]:
         "model_path": str(chosen_model) if chosen_model else None,
         "tokens_path": str(tokens) if tokens else None,
         "silero_vad_ready": vad.is_file(),
+        "speaker_model_present": (root / speaker_turns.MODEL_NAME).is_file(),
         "vad_path": str(vad) if vad.is_file() else None,
     }
 
 
-def _download_file(url: str, dest: Path) -> None:
+def _download_file(url: str, dest: Path, *, sha256: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".dl-", delete=False) as tmp:
         tmp_path = Path(tmp.name)
@@ -127,13 +134,16 @@ def _download_file(url: str, dest: Path) -> None:
             shutil.copyfileobj(resp, out, length=1024 * 256)
             out.flush()
             os.fsync(out.fileno())
+        with tmp_path.open("rb") as received:
+            if hashlib.file_digest(received, "sha256").hexdigest() != sha256:
+                raise ValueError("Unexpected model digest")
         os.replace(tmp_path, dest)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
 
 
-def ensure_sensevoice_models(models_dir: Path | None = None) -> dict[str, Any]:
+def ensure_sensevoice_models(models_dir: Path | None = None, *, speaker_model: bool = False) -> dict[str, Any]:
     """Download official SenseVoice-Small (int8) + Silero-VAD ONNX models if missing."""
     root = Path(models_dir) if models_dir else default_models_dir()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -141,7 +151,8 @@ def ensure_sensevoice_models(models_dir: Path | None = None) -> dict[str, Any]:
 
     if not status["sensevoice_ready"]:
         archive_path = root / f"{SENSEVOICE_DIR_NAME}.tar.bz2"
-        _download_file(SENSEVOICE_ARCHIVE_URL, archive_path)
+        _download_file(SENSEVOICE_ARCHIVE_URL, archive_path,
+                       sha256="7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e")
         try:
             with tarfile.open(archive_path, "r:bz2") as tar:
                 # Safe extraction confined strictly under `root`
@@ -149,7 +160,7 @@ def ensure_sensevoice_models(models_dir: Path | None = None) -> dict[str, Any]:
                 members = []
                 for m in tar.getmembers():
                     target = (root / m.name).resolve()
-                    if not target.is_relative_to(resolved_root):
+                    if not (m.isdir() or m.isfile()) or not target.is_relative_to(resolved_root):
                         raise ValueError(f"Unsafe archive path: {m.name}")
                     members.append(m)
                 tar.extractall(root, members=members)
@@ -158,7 +169,13 @@ def ensure_sensevoice_models(models_dir: Path | None = None) -> dict[str, Any]:
 
     vad_path = root / "silero_vad.onnx"
     if not vad_path.is_file():
-        _download_file(SILERO_VAD_URL, vad_path)
+        _download_file(SILERO_VAD_URL, vad_path,
+                       sha256="9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6")
+    if speaker_model and not speaker_turns.model_verified(root):
+        dest = root / speaker_turns.MODEL_NAME
+        if dest.exists() or dest.is_symlink():
+            raise ValueError("Existing speaker model does not match its pinned SHA-256")
+        _download_file(speaker_turns.MODEL_URL, dest, sha256=speaker_turns.MODEL_SHA256)
 
     return sensevoice_model_status(root)
 
@@ -296,6 +313,7 @@ class SenseVoiceASR:
         self.max_speech_duration = max_speech_duration
         self._recognizer: Any = None
         self._vad_config: Any = None
+        self._speaker_extractor: Any = None
 
     def _ensure_loaded(self) -> None:
         if self._recognizer is not None:
@@ -328,6 +346,7 @@ class SenseVoiceASR:
             cfg.sample_rate = 16000
             cfg.num_threads = 1
             self._vad_config = cfg
+            self._speaker_extractor = speaker_turns.load_extractor(self.models_dir, self.num_threads)
 
     def _segment_with_vad(self, samples: Any, sr: int) -> list[tuple[float, float, Any]]:
         """Slice waveform into speech chunks via Silero-VAD, or fixed 20s windows if VAD absent."""
@@ -394,6 +413,7 @@ class SenseVoiceASR:
         spans: list[ASRSpan] = []
         speech_seconds = 0.0
         detected_langs: set[str] = set()
+        turns = speaker_turns.AnonymousTurns(self._speaker_extractor)
 
         for start_s, end_s, seg_samples in vad_segments:
             dur = max(0.0, end_s - start_s)
@@ -407,7 +427,8 @@ class SenseVoiceASR:
             if lang:
                 detected_langs.add(lang.strip("<>|"))
             if txt:
-                spans.append(ASRSpan(start=start_s, end=end_s, text=txt))
+                slot = turns.identify(seg_samples, sr)
+                spans.append(ASRSpan(start=start_s, end=end_s, text=txt, speaker_slot=slot))
 
         full_text = " ".join(s.text for s in spans).strip()
         locale = ",".join(sorted(detected_langs)) if detected_langs else (self.language or "auto")

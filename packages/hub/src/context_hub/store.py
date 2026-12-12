@@ -32,7 +32,12 @@ from .blob_store import (
     chunk_text_with_offsets,
     extract_query_centered_snippet,
 )
-from .evidence_visibility import has_private_evidence, visible_profiles, withheld_project_refs
+from .evidence_visibility import (
+    eligible_voice,
+    has_private_evidence,
+    visible_profiles,
+    withheld_project_refs,
+)
 from .markdown_sync import (
     MEMORY_INDEX_MAX_LINES,
     MarkdownSync,
@@ -65,6 +70,7 @@ from .privacy import (
 )
 from .project_resolver import ProjectResolver, is_noise_project_slug, project_from_path
 from .raw_log import RawLog
+from .speaker_review import automatic
 from .tokenizer import (
     extract_salient_query_units,
     fts_match_query,
@@ -1156,6 +1162,12 @@ class HubStore:
 
         # Normalize / resolve human-readable project slug
         context = event.setdefault("context", {})
+        if event["source"] == "voice":
+            # A transport cannot decide that a review happened on this Hub.
+            context.pop("speaker_assessment", None)
+            if automatic(context):
+                for key in ("self_speaker_present", "verified_by", "verified_at_ms"):
+                    context.pop(key, None)
         project = self.project_resolver.resolve(event, anchors)
         if project:
             event["project"] = project
@@ -1292,20 +1304,32 @@ class HubStore:
                 # A matching text digest says nothing about microphone choice,
                 # verified status, a newly attached playback file or media tags.
                 metadata_changed = signal_changed = False
-                if event["source"] == "voice" and prov["connector"] in RECORDING_TRANSPORTS:
+                if event["source"] == "voice" and (prov["connector"] in RECORDING_TRANSPORTS
+                                                    or automatic(old_ctx) or automatic(context)):
+                    if automatic(old_ctx) and not switched_capture:
+                        context["capture_mode"] = old_ctx["capture_mode"]
                     if not switched_capture and old_hash == content_hash:
                         for key in ("ambient_media", "speaker_classification", "markers", "snr_db",
                                     "snr_source", "speech_seconds", "audio_relative_path", "speech_ratio"):
                             if key in old_ctx and key not in context:
                                 context[key] = old_ctx[key]
-                    metadata_changed = any(
+                    policy_changed = (
+                        context.get("capture_mode") != old_ctx.get("capture_mode")
+                        or (automatic(old_ctx) and old_payload.get("content", {}).get("spans") != content.get("spans"))
+                        or (automatic(old_ctx) and old_ctx.get("markers") != context.get("markers"))
+                    )
+                    if (not policy_changed and old_ctx.get("speaker_assessment") and not switched_capture
+                            and old_hash == content_hash):
+                        context["speaker_assessment"] = old_ctx["speaker_assessment"]
+                    metadata_changed = policy_changed or any(
                         old_ctx.get(key) != context.get(key)
                         for key in ("transcript_status", "ambient_media", "speaker_classification",
                                     "markers", "speech_ratio", "speech_seconds", "snr_db", "snr_source",
                                     "audio_relative_path", "audio_sha256", "audio_bytes", "audio_format")
                     )
+                    signal_changed = policy_changed or (switched_capture and automatic(old_ctx))
                     if metadata_changed:
-                        signal_changed = (
+                        signal_changed = signal_changed or (
                             classify_ambient_media_signal({"context": old_ctx, "body_text": full_body})["is_low_signal"]
                             != classify_ambient_media_signal({"context": context, "body_text": full_body})["is_low_signal"]
                         )
@@ -3375,6 +3399,7 @@ class HubStore:
             tier = str(row["privacy_tier"] or "local_only")
             if text_changed:
                 context["transcript_edited_at_ms"] = now
+                context.pop("speaker_assessment", None)
                 fingerprint = _compute_content_hash_parts(
                     new_title, new_full_body, row["t_start"], row["t_end"], row["valid_until"]
                 )
@@ -4409,8 +4434,10 @@ class HubStore:
             raise HubStoreError("At least one valid evidence_id is required", 400)
         ph = ",".join("?" for _ in unique_ids)
         rows = conn.execute(
-            f"SELECT id, privacy_tier FROM raw_events WHERE id IN ({ph}) AND deleted = 0 "
-            "AND (valid_until IS NULL OR valid_until>?)",
+            f"""SELECT id, privacy_tier,source,
+                       CASE WHEN source='voice' THEN body_text END AS body_text,
+                       CASE WHEN source='voice' THEN event_json END AS event_json
+                FROM raw_events WHERE id IN ({ph}) AND deleted = 0 AND (valid_until IS NULL OR valid_until>?)""",
             [*unique_ids, now_ms()],
         ).fetchall()
         found = {r["id"]: r["privacy_tier"] for r in rows}
@@ -4425,6 +4452,9 @@ class HubStore:
                 "Evidence gate rejected local_only raw evidence in agent-scoped curation",
                 403,
             )
+        if any(row["source"] == "voice" and row["privacy_tier"] != "local_only"
+               and eligible_voice(row) is None for row in rows):
+            raise HubStoreError("Voice evidence is low-signal or lacks grounded attribution", 403)
         return unique_ids, strictest_tier(list(found.values()))
 
     def _evaluate_evidence_trust(
@@ -8734,9 +8764,7 @@ class HubStore:
                     continue
                 sources = {str(e["source"] or "") for e in evs}
                 if sources == {"voice"}:
-                    from .evidence_visibility import eligible_voice
-
-                    if all(e["privacy_tier"] == "shareable" and eligible_voice(e) is None for e in evs):
+                    if all(e["privacy_tier"] == "shareable" and eligible_voice(e,purpose="review") is None for e in evs):
                         triaged_ids.append(str(ep["id"]))
                     continue
                 if not sources.issubset({"window", "browser"}):

@@ -83,6 +83,7 @@ from .models import (
 )
 from .privacy import detect_outbound_sensitive, redact_agent_payload, redact_sensitive_text
 from .project_resolver import _GENERIC_DIRS, normalize_project_slug
+from .speaker_review import review_hint
 from .store import HubStore
 from .tokenizer import index_tokens
 from .wiki_v6 import (
@@ -388,6 +389,7 @@ def pack_episode_samples(
                 "t_start": int(rr["t_start"] or 0),
                 "title": title,
                 "snippet": snippet,
+                **({"review_hint": review_hint(rr, snippet)} if src == "voice" else {}),
                 "_raw_for_cls": body_raw[:700],
             }
         )

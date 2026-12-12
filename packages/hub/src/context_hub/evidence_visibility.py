@@ -9,9 +9,10 @@ from typing import Any
 from .audio_narrative import classify_ambient_media_signal
 from .models import now_ms
 from .privacy import redact_sensitive_text
+from .speaker_review import permitted
 
 
-def eligible_voice(row: sqlite3.Row) -> dict[str, Any] | None:
+def eligible_voice(row: sqlite3.Row, *, purpose: str = "memory") -> dict[str, Any] | None:
     try:
         payload = json.loads(row["event_json"])
         ctx = payload.get("context", {})
@@ -20,7 +21,7 @@ def eligible_voice(row: sqlite3.Row) -> dict[str, Any] | None:
     if not isinstance(ctx, dict) or row["privacy_tier"] not in {"shareable", "redacted"}:
         return None
     voice = {"body_text": row["body_text"], "context": ctx}
-    if classify_ambient_media_signal(voice)["is_low_signal"]:
+    if not permitted(ctx, purpose=purpose) or classify_ambient_media_signal(voice)["is_low_signal"]:
         return None
     return ctx
 
@@ -138,13 +139,14 @@ def safe_text(value: Any) -> str:
     return redact_sensitive_text(str(value or ""))[0]
 
 
-def screened_rows(rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
+def screened_rows(rows: list[sqlite3.Row], *, review_voice: bool = False) -> list[sqlite3.Row]:
     """Apply identical voice policy before sampling in daily and historical curation."""
-    return [row for row in rows if row["source"] != "voice" or eligible_voice(row) is not None]
+    purpose = "review" if review_voice else "memory"
+    return [row for row in rows if row["source"] != "voice" or eligible_voice(row, purpose=purpose) is not None]
 
 
 def voice_event(row: sqlite3.Row) -> dict[str, Any] | None:
-    ctx = eligible_voice(row)
+    ctx = eligible_voice(row, purpose="moment")
     if ctx is None:
         return None
     content = json.loads(row["event_json"]).get("content")
@@ -166,6 +168,7 @@ def curation_rows(
     episode_id: str,
     *,
     allow_local_only: bool = False,
+    review_voice: bool = False,
 ) -> list[sqlite3.Row]:
     """Screen evidence before selecting the head, corrections and final feedback.
 
@@ -188,4 +191,4 @@ def curation_rows(
             ORDER BY +r.t_start ASC, r.rowid ASC""",
         (episode_id, now_ms()),
     )
-    return screened_rows(rows.fetchall())
+    return screened_rows(rows.fetchall(), review_voice=review_voice)

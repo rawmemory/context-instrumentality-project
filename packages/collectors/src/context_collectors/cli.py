@@ -328,9 +328,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional per-provider file cap for AI chat watch (default: unlimited)",
     )
 
-    sub.add_parser(
+    asr_download = sub.add_parser(
         "download-asr-models",
         help="Download local offline SenseVoice-Small (int8) + Silero-VAD ONNX models into user cache",
+    )
+
+    asr_download.add_argument(
+        "--speaker-model", action="store_true", help="Add pinned 3D-Speaker for anonymous local turns"
     )
 
     sub.add_parser(
@@ -456,7 +460,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "download-asr-models":
-        status = ensure_sensevoice_models()
+        status = ensure_sensevoice_models(speaker_model=args.speaker_model)
         print(json.dumps(status, ensure_ascii=False, indent=2))
         return 0
 

@@ -1,0 +1,275 @@
+"""Anonymous turn evidence, context judgments and promotion constraints for automatic audio."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from context_hub.dream_runner import (
+    _apply_structured_dream_payload,
+    _build_stage2_synthesis_prompt,
+    prepare_daily_dream_brief,
+)
+from context_hub.evidence_visibility import curation_rows
+from context_hub.mobile_export import export_mobile_snapshot
+from context_hub.models import now_ms
+from context_hub.store import HubStore, HubStoreError
+
+Q = "我周五带样品过去，你几点方便？"
+A = "我下午三点有空。"
+
+
+def add(store, *, name="test", question=Q, answer=A, slots=(1, 2), tier="shareable", **ctx):
+    t = now_ms() - 600_000
+    spans = [
+        {"text": text, "speaker_slot": slot, "start": i * 6.0, "end": i * 6.0 + 4}
+        for i, (text, slot) in enumerate(zip([question, answer], slots, strict=False))
+        if text
+    ]
+    return store.ingest_event(
+        dict(
+            source="voice",
+            kind="transcript_segment",
+            actor="unknown",
+            t_start=t,
+            t_end=t + 13000,
+            privacy={"tier": tier},
+            provenance={"connector": "record-for-agent/icloud-drive", "source_id": name},
+            context={"capture_mode": "always_on", "source_device": "iphone", **ctx},
+            content={"title": question, "text": (question + " " + answer).strip(), "spans": spans},
+        )
+    )["event"]
+
+
+@pytest.fixture
+def hub(tmp_path):
+    store = HubStore(tmp_path / "hub")
+    try:
+        yield store
+    finally:
+        store.close()
+
+
+def brief(store):
+    return prepare_daily_dream_brief(store, allow_local_only=False, expand_on_empty=False)
+
+
+def review(key, **kw):
+    return {**dict(evidence_id=key, verdict="dialogue", quote=Q, reply_quote=A), **kw}
+
+
+def propose(key, *judgments):
+    return dict(
+        summary="整理",
+        audio_attributions=list(judgments),
+        audio_moments=[
+            dict(evidence_id=key, headline="看样品", verbatim_quote=Q, summary="约好下午三点。")
+        ],
+        memories=[
+            dict(kind=kind, title="样品" + kind, body=Q, evidence_ids=[key])
+            for kind in ("person", "commitment", "preference")
+        ],
+        decisions=[dict(project="launch", topic="样品", statement=Q, evidence_ids=[key])],
+        user_profile={"static_traits": [Q], "evidence_ids": [key]},
+    )
+
+
+def apply(store, pack, parsed):
+    return _apply_structured_dream_payload(
+        store, parsed=parsed, brief=pack, curator_agent="autodream:test", allow_local_only=False
+    )
+
+
+def exported(store, tmp_path):
+    path = tmp_path / "mobile"
+    export_mobile_snapshot(store, path)
+    return "\n".join(f.read_text() for f in path.rglob("*.json"))
+
+
+def test_pending_voice_is_l0_only_and_its_slots_survive_both_daily_prompts(hub, tmp_path):
+    item = add(hub, speaker_assessment={"verdict": "dialogue"}, self_speaker_present=True)
+    k = item["id"]
+    assert Q in hub.get_raw(k)["body_text"]
+    assert "speaker_assessment" not in hub.get_raw(k)["context"]
+    assert Q not in exported(hub, tmp_path)
+    with hub._tx(False) as db:
+        assert not curation_rows(db, item["episode_id"])
+    with pytest.raises(HubStoreError):
+        hub.remember_from_agent(title="行动", body=Q, evidence_ids=[k])
+    pack = brief(hub)
+    assert pack["valid_evidence_ids"] == [k]
+    digest = dict(
+        episode_id=item["episode_id"],
+        evidence_ids=[k],
+        title="样品",
+        project="",
+        signal_score=4,
+        summary="约时间",
+        candidate_notes=[],
+    )
+    for prompt in (
+        pack["prompt_text"],
+        _build_stage2_synthesis_prompt(pack, {"episodes": [digest]}),
+    ):
+        assert "audio_attributions" in prompt and "S1" in prompt and "S2" in prompt
+        assert Q in prompt and A in prompt
+    assert "embedding" not in json.dumps(pack["episodes_packed"])
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "same_slot",
+        "invented",
+        "reversed",
+        "conflict",
+        "uncertain",
+        "media",
+        "malformed",
+        "no_context",
+        "substring",
+    ],
+)
+def test_weak_or_contradictory_judgments_do_not_promote_anything(hub, tmp_path, case):
+    k = add(hub, slots=(1, 1) if case == "same_slot" else (1, 2))["id"]
+    judgments = {
+        "missing": [],
+        "invented": [review(k, quote="大家都说周日见")],
+        "reversed": [review(k, quote=A, reply_quote=Q)],
+        "conflict": [review(k), review(k, verdict="ambient_media")],
+        "uncertain": [review(k, verdict="uncertain")],
+        "media": [review(k, verdict="ambient_media")],
+        "malformed": [review(k, reply_quote=[A])],
+        "no_context": [review(k, reply_quote="")],
+        "substring": [review(k, quote="我")],
+    }.get(case, [review(k)])
+    apply(hub, brief(hub), propose(k, *judgments))
+    assert not hub.list_memories() and not hub.get_user_profile()
+    assert Q not in exported(hub, tmp_path)
+    with hub._tx(False) as db:
+        assert not db.execute("select 1 from decisions").fetchone()
+        assert not curation_rows(db, hub.get_raw(k)["episode_id"])
+    if case == "media":
+        assert k not in brief(hub)["valid_evidence_ids"]
+
+
+def test_unnamed_dialogue_is_a_moment_but_does_not_identify_the_owner(hub, tmp_path):
+    k = add(hub)["id"]
+    apply(hub, brief(hub), propose(k, review(k)))
+    assert Q in exported(hub, tmp_path)
+    assert hub.get_raw(k)["actor"] == "unknown"
+    assert not hub.get_user_profile()
+    assert not hub.list_memories()
+    with hub._tx(False) as db:
+        assert not db.execute("select 1 from decisions").fetchone()
+    hub.verify_voice_transcript(k, verified_text="新转写没有复核说话人。")
+    assert "speaker_assessment" not in hub.get_raw(k)["context"]
+    assert Q not in exported(hub, tmp_path)
+
+
+def test_deliberately_marked_note_with_confirmed_quote_supports_commitments_and_people(
+    hub, tmp_path
+):
+    item = add(hub, answer="", slots=(1,), markers=[{"offset": 2}])
+    k = item["id"]
+    apply(hub, brief(hub), propose(k, review(k, verdict="personal_note", reply_quote="")))
+    assert {m["kind"] for m in hub.list_memories()} == {"person", "commitment", "preference"}
+    assert Q in exported(hub, tmp_path)
+    profile = list((tmp_path / "mobile" / "people").glob("*.md"))
+    assert len(profile) == 1 and Q in profile[0].read_text()
+    with hub._tx(False) as db:
+        assert curation_rows(db, item["episode_id"])
+        assert (
+            db.execute("SELECT COUNT(*) FROM entity_edges WHERE item_kind='memory'").fetchone()[0]
+            > 0
+        )
+    hub.delete_raw(k)
+    assert Q not in exported(hub, tmp_path)
+    assert not profile[0].exists()
+
+
+def test_unmarked_monologue_and_private_calls_are_never_made_owner_facts(hub, tmp_path):
+    k = add(hub, answer="", slots=(1,))["id"]
+    pack = brief(hub)
+    apply(hub, pack, propose(k, review(k, verdict="personal_note", reply_quote="")))
+    assert not hub.list_memories() and Q not in exported(hub, tmp_path)
+    private = add(hub, name="private", tier="local_only", markers=[{"offset": 2}])["id"]
+    assert private not in brief(hub)["valid_evidence_ids"]
+
+
+def test_anonymous_turns_are_per_recording_and_abstain_when_unreliable():
+    from context_collectors.audio.speaker_turns import AnonymousTurns
+
+    class Stub:
+        def __init__(self, vectors):
+            self.vectors = iter(vectors)
+
+        def create_stream(self):
+            return self
+
+        def accept_waveform(self, rate, samples):
+            assert rate == 16000
+
+        def input_finished(self):
+            pass
+
+        def is_ready(self, stream):
+            return True
+
+        def compute(self, stream):
+            return next(self.vectors)
+
+    samples = range(32000)
+    fake = Stub(
+        [
+            [1, 0, 0],
+            [0, 1, 0],
+            [0.99, 0.01, 0],
+            [0.4, 0, 0.92],
+            [0.66, 0.66, 0.33],
+            [0, 0, 0],
+            [0, float("nan"), 0],
+            [0, 1, 0],
+        ]
+    )
+    turns = AnonymousTurns(fake)
+    assert turns.identify(range(4500), 16000) is None
+    assert [turns.identify(samples, 16000) for _ in range(7)] == [1, 2, 1, None, None, None, None]
+    assert AnonymousTurns(fake).identify(samples, 16000) == 1
+    assert AnonymousTurns(None).identify(samples, 16000) is None
+
+
+def test_corrupt_speaker_model_never_executes_or_replaces_user_file(tmp_path, monkeypatch):
+    import io
+
+    from context_collectors.audio import asr, speaker_turns
+
+    path = tmp_path / speaker_turns.MODEL_NAME
+    path.write_bytes(b"offline")
+    assert not speaker_turns.model_verified(tmp_path)
+    assert speaker_turns.load_extractor(tmp_path, 1) is None
+    monkeypatch.setattr(asr.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(b"bad"))
+    with pytest.raises(ValueError, match="digest"):
+        asr._download_file("https://example.test/model", path, sha256=speaker_turns.MODEL_SHA256)
+    assert path.read_bytes() == b"offline"
+    assert not list(tmp_path.glob(".dl-*"))
+
+
+def test_model_output_cannot_use_a_private_voice_or_an_unshown_quote(hub, tmp_path):
+    k = add(hub, question="发言" * 320 + Q, answer="", markers=[{"offset": 2}])["id"]
+    pack = brief(hub)
+    assert Q not in pack["episodes_packed"][0]["samples"][0]["snippet"]
+    apply(hub, pack, propose(k, review(k, verdict="personal_note")))
+    assert not hub.list_memories()
+    assert "speaker_assessment" not in hub.get_raw(k)["context"]
+
+
+def test_correction_between_review_and_commit_rejects_stale_assessment(hub):
+    k = add(hub)["id"]
+    pack = brief(hub)
+    hub.verify_voice_transcript(k, verified_text="时间待确认。")
+    with pytest.raises(RuntimeError, match="changed"):
+        apply(hub, pack, propose(k, review(k)))
+    assert "speaker_assessment" not in hub.get_raw(k)["context"]
