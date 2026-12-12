@@ -12,9 +12,11 @@ RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-v0.5.0-beta.7}"
 BASE_URL="${RAWMEMORY_BASE_URL:-https://github.com/rawmemory/context-instrumentality-project/releases/download/${RELEASE_TAG}}"
 FALLBACK_BASE_URL="${RAWMEMORY_FALLBACK_BASE_URL:-https://rawmemory.app/install-assets}"
 LOCAL_DIR=""
+WHEELHOUSE=""
 DATA_DIR="${CONTEXT_HUB_DATA_DIR:-$HOME/.local/share/context-hub-v2}"
 APPS_DIR="${RAWMEMORY_APPS_DIR:-/Applications}"
 APPS_DIR_CUSTOM=0
+if [ -n "${RAWMEMORY_APPS_DIR:-}" ]; then APPS_DIR_CUSTOM=1; fi
 BIN_DIR="${RAWMEMORY_BIN_DIR:-$HOME/.local/bin}"
 SKIP_CLIP=0
 SKIP_SKILL=0
@@ -29,7 +31,6 @@ CLIP_EXPECTED_VERSION="0.1.5"
 CLIP_EXPECTED_BUILD="7"
 SKILL_FILE="record-for-agent-skill-v0.2.1-beta.1.zip"
 DIAG_FILE="diagnostics.sh"
-COMMUNITY_REGISTRY_URL="https://rawmemory.app/registry.json"
 
 derive_release_filenames() {
   local tag="$1"
@@ -55,6 +56,7 @@ Options:
   --tag <tag>           Release tag to fetch (default: v0.5.0-beta.7)
   --base-url <url>      Custom download base URL
   --local-dir <dir>     Install from local staged assets directory (offline-friendly)
+  --wheelhouse <dir>    Use only local dependency wheels with --local-dir (requires uv and Python 3.12)
   --data-dir <dir>      Data & isolated runtime dir (default: ~/.local/share/context-hub-v2)
   --apps-dir <dir>      Target Applications dir (default: /Applications)
   --bin-dir <dir>       CLI symlink dir (default: ~/.local/bin)
@@ -80,6 +82,10 @@ while [ $# -gt 0 ]; do
       ;;
     --local-dir)
       LOCAL_DIR="$2"
+      shift 2
+      ;;
+    --wheelhouse)
+      WHEELHOUSE="${2:?--wheelhouse expects a directory}"
       shift 2
       ;;
     --data-dir)
@@ -140,6 +146,14 @@ fail() {
   exit 1
 }
 
+if ! [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+  fail "Invalid release tag"
+fi
+if [ -n "$WHEELHOUSE" ]; then
+  [ -n "$LOCAL_DIR" ] && [ -d "$LOCAL_DIR" ] && [ -d "$WHEELHOUSE" ] || fail "Offline installation requires both --local-dir and --wheelhouse directories"
+  export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never
+fi
+
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 if [ "$OS" != "Darwin" ] && [ "$DRY_RUN" -eq 0 ]; then
@@ -175,13 +189,72 @@ fi
 WORK_DIR="$(mktemp -d /tmp/rawmemory-install.XXXXXX)"
 MOUNT_DIR=""
 
+# Every replacement is staged on its destination volume. Keep the previous
+# installation until all required components pass, including the CLI smoke test.
+SLOT_COUNT=0
+COMMITTED=0
+INSTALL_LOCK=""
+SLOT=""
+declare -a SLOTS TARGETS
+
+prepare_slot() {
+  local dest="$1" parent
+  parent="$(dirname "$dest")"
+  mkdir -p "$parent"
+  SLOT="$(mktemp -d "$parent/.rawmemory-stage.XXXXXX")"
+  SLOTS[SLOT_COUNT]="$SLOT"
+  TARGETS[SLOT_COUNT]="$dest"
+  SLOT_COUNT=$((SLOT_COUNT + 1))
+}
+
+activate_slot() {
+  local dest="$1" staged="${2:-$SLOT/next}"
+  if [ "$staged" != create-runtime ] && [ ! -e "$staged" ] && [ ! -L "$staged" ]; then
+    fail "No staged replacement for $dest"
+  fi
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    mv "$dest" "$SLOT/previous" || return 1
+  else
+    touch "$SLOT/was-absent" || return 1
+  fi
+  if [ "$staged" != create-runtime ]; then
+    mv "$staged" "$dest" || return 1
+  fi
+}
+
 cleanup() {
+  local rc=$? i slot dest
+  trap - EXIT INT TERM HUP
+  set +e
+  for ((i = SLOT_COUNT - 1; i >= 0; i--)); do
+    slot="${SLOTS[$i]}"
+    dest="${TARGETS[$i]}"
+    if [ "$COMMITTED" -eq 0 ]; then
+      if [ -e "$slot/previous" ] || [ -L "$slot/previous" ] || [ -f "$slot/was-absent" ]; then
+        if [ -e "$dest" ] || [ -L "$dest" ]; then
+          mv "$dest" "$slot/failed" || { warn "Recover previous installation from $slot"; continue; }
+        fi
+        if [ ! -f "$slot/was-absent" ]; then
+          mv "$slot/previous" "$dest" || { warn "Recover previous installation from $slot"; continue; }
+        fi
+      fi
+    fi
+    rm -rf "$slot"
+  done
   if [ -n "$MOUNT_DIR" ] && [ -d "$MOUNT_DIR" ]; then
     hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || hdiutil detach "$MOUNT_DIR" -force -quiet 2>/dev/null || true
   fi
+  if [ -n "$INSTALL_LOCK" ]; then
+    rm -f "$INSTALL_LOCK/pid"
+    rmdir "$INSTALL_LOCK" || warn "Inspect install lock: $INSTALL_LOCK"
+  fi
   rm -rf "$WORK_DIR"
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 find_uv() {
   if command -v uv >/dev/null 2>&1; then
@@ -203,6 +276,9 @@ ensure_uv() {
     printf '%s\n' "$found"
     return 0
   fi
+  if [ -n "$WHEELHOUSE" ]; then
+    fail "Offline installation requires an existing uv executable"
+  fi
   log "Installing uv (manages isolated Python 3.12 runtime cleanly without Homebrew)..."
   # Prefer GitHub Releases directly to avoid Cloudflare 403 on shared VPN/proxy IPs; fall back to astral.sh or Homebrew.
   if curl --http1.1 -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 "https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh" | sh >/dev/null 2>&1; then
@@ -220,16 +296,13 @@ ensure_uv() {
   fail "Failed to install uv automatically. Please run 'brew install uv' (or see https://docs.astral.sh/uv/) and re-run this installer."
 }
 
-verify_sha256_if_available() {
+verify_sha256() {
   local file_path="$1"
   local sha_path="$2"
-  if [ ! -f "$sha_path" ]; then
-    return 0
-  fi
   local expected actual
   expected="$(awk '{print $1; exit}' "$sha_path")"
-  if [ -z "$expected" ]; then
-    return 0
+  if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    fail "Invalid SHA-256 for $(basename "$file_path")"
   fi
   actual="$(shasum -a 256 "$file_path" | awk '{print $1}')"
   if [ "$expected" != "$actual" ]; then
@@ -249,7 +322,9 @@ fetch_asset() {
       cp "$LOCAL_DIR/$filename" "$dst"
       if [ -f "$LOCAL_DIR/${filename}.sha256" ]; then
         cp "$LOCAL_DIR/${filename}.sha256" "$sha_dst"
-        verify_sha256_if_available "$dst" "$sha_dst"
+        verify_sha256 "$dst" "$sha_dst"
+      else
+        warn "Local asset has no SHA-256 sidecar: $filename"
       fi
       printf '%s\n' "$dst"
       return 0
@@ -279,7 +354,9 @@ fetch_asset() {
   fi
   if curl --http1.1 -fsL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 20 -o "$sha_dst" "${BASE_URL}/${filename}.sha256" 2>/dev/null \
     || curl --http1.1 -fsL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 20 -o "$sha_dst" "${FALLBACK_BASE_URL}/${filename}.sha256" 2>/dev/null; then
-    verify_sha256_if_available "$dst" "$sha_dst"
+    verify_sha256 "$dst" "$sha_dst"
+  else
+    fail "No SHA-256 for downloaded asset: $filename"
   fi
   printf '%s\n' "$dst"
 }
@@ -299,18 +376,71 @@ ok "Using uv: $UV_BIN ($("$UV_BIN" --version))"
 mkdir -p "$DATA_DIR" "$BIN_DIR" "$APPS_DIR"
 chmod 700 "$DATA_DIR" 2>/dev/null || true
 
+if ! mkdir "$DATA_DIR/.rawmemory-install.lock" 2>/dev/null; then
+  fail "Cannot lock $DATA_DIR/.rawmemory-install.lock. Check the installer PID and previous run before retrying."
+fi
+INSTALL_LOCK="$DATA_DIR/.rawmemory-install.lock"
+printf '%s\n' "$$" > "$INSTALL_LOCK/pid"
+
+# Operator-selected roots may be on external volumes. Never follow unexpected
+# links *inside* managed subdirectories to a different installation or project.
+for component in runtime extensions extensions/browser; do
+  [ ! -L "$DATA_DIR/$component" ] || fail "Refusing to modify symlinked $component"
+done
+if [ "$SKIP_SKILL" -eq 0 ] && [ -L "$DATA_DIR/skills" ]; then
+  fail "Refusing to modify symlinked skills"
+fi
+
 RUNTIME_DIR="$DATA_DIR/runtime"
 RUNTIME_PY="$RUNTIME_DIR/bin/python"
 
+# Preflight the complete required download before touching any previous runtime.
+WHEEL_PATH="$(fetch_asset "$WHEEL_FILE" 1)"
+MV3_ZIP="$(fetch_asset "$MV3_FILE" 1)"
+EXT_DST="$DATA_DIR/extensions/browser/dist"
+prepare_slot "$EXT_DST"
+EXT_SLOT="$SLOT"
+mkdir -p "$EXT_SLOT/next"
+unzip -q -o "$MV3_ZIP" -d "$EXT_SLOT/next"
+[ -f "$EXT_SLOT/next/manifest.json" ] && [ ! -L "$EXT_SLOT/next/manifest.json" ] || fail "Missing MV3 manifest"
+if [ "$ARCH" = "arm64" ]; then
+  DMG_PATH="$(fetch_asset "$DMG_FILE" 1)"
+  MOUNT_DIR="$WORK_DIR/mnt-rawmemory"
+  mkdir -p "$MOUNT_DIR"
+  hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MOUNT_DIR" >/dev/null
+  [ -d "$MOUNT_DIR/Raw Memory.app" ] && [ ! -L "$MOUNT_DIR/Raw Memory.app" ] || fail "Raw Memory.app not found inside DMG"
+  prepare_slot "$APPS_DIR/Raw Memory.app"
+  APP_SLOT="$SLOT"
+  ditto --noextattr --norsrc "$MOUNT_DIR/Raw Memory.app" "$APP_SLOT/Raw Memory.app"
+  codesign --verify --deep --strict "$APP_SLOT/Raw Memory.app"
+  hdiutil detach "$MOUNT_DIR" -quiet
+  MOUNT_DIR=""
+fi
+
+# Install at the final path so console-script shebangs never refer to a
+# temporary directory. Preserve locally installed extras in the copied venv.
+[ ! -L "$RUNTIME_DIR" ] || fail "Refusing to replace a symlinked runtime"
+prepare_slot "$RUNTIME_DIR"
+if [ -d "$RUNTIME_DIR" ]; then
+  [ -x "$RUNTIME_PY" ] || fail "Existing runtime is not a usable Python environment"
+  cp -cR "$RUNTIME_DIR" "$SLOT/next" 2>/dev/null || {
+    rm -rf "$SLOT/next"
+    cp -R "$RUNTIME_DIR" "$SLOT/next"
+  }
+  activate_slot "$RUNTIME_DIR"
+elif [ -e "$RUNTIME_DIR" ]; then
+  fail "Runtime path is not a directory"
+else
+  activate_slot "$RUNTIME_DIR" create-runtime
+fi
 if [ ! -x "$RUNTIME_PY" ]; then
   log "Creating isolated Python 3.12 runtime at ${RUNTIME_DIR}..."
   "$UV_BIN" venv --python 3.12 "$RUNTIME_DIR"
 fi
 
-WHEEL_PATH="$(fetch_asset "$WHEEL_FILE" 1)"
 log "Installing Raw Memory engine wheel into isolated runtime..."
 PIP_INDEX_ARGS=""
-if [ -z "${UV_DEFAULT_INDEX:-}" ] && [ -z "${UV_INDEX_URL:-}" ]; then
+if [ -z "${UV_DEFAULT_INDEX:-}" ] && [ -z "${UV_INDEX_URL:-}" ] && [ -z "${UV_OFFLINE:-}" ]; then
   # Fast mirror detection for users on direct China networks (auto-falls back to official PyPI on any error)
   PYPI_MS="$(LC_ALL=C curl -fsSI -o /dev/null -w '%{time_total}' --max-time 3 https://pypi.org/simple/pip/ 2>/dev/null)" || PYPI_MS="9.0"
   ALIYUN_MS="$(LC_ALL=C curl -fsSI -o /dev/null -w '%{time_total}' --max-time 2 https://mirrors.aliyun.com/pypi/simple/pip/ 2>/dev/null)" || ALIYUN_MS="9.0"
@@ -328,7 +458,10 @@ if [ -z "${UV_DEFAULT_INDEX:-}" ] && [ -z "${UV_INDEX_URL:-}" ]; then
     fi
   fi
 fi
-if [ -n "$PIP_INDEX_ARGS" ]; then
+if [ -n "$WHEELHOUSE" ]; then
+  "$UV_BIN" pip install --offline --no-index --find-links "$WHEELHOUSE" --only-binary :all: \
+    --python "$RUNTIME_PY" --reinstall-package context-instrumentality "$WHEEL_PATH"
+elif [ -n "$PIP_INDEX_ARGS" ]; then
   # shellcheck disable=SC2086
   "$UV_BIN" pip install $PIP_INDEX_ARGS --python "$RUNTIME_PY" --reinstall-package context-instrumentality "$WHEEL_PATH" \
     || "$UV_BIN" pip install --python "$RUNTIME_PY" --reinstall-package context-instrumentality "$WHEEL_PATH"
@@ -337,50 +470,35 @@ else
 fi
 ok "Installed context-instrumentality into ${RUNTIME_DIR}"
 
-# Symlink CLIs into $BIN_DIR
+# Verify before publishing links or quitting an already-running application.
 for cli in raw-memory raw-memory-eval raw-collectors raw-vault; do
-  if [ -x "$RUNTIME_DIR/bin/$cli" ]; then
-    ln -sf "$RUNTIME_DIR/bin/$cli" "$BIN_DIR/$cli"
-  fi
+  "$RUNTIME_DIR/bin/$cli" --help >/dev/null
+done
+ok "Verified all four isolated CLI binaries"
+for cli in raw-memory raw-memory-eval raw-collectors raw-vault; do
+  [ ! -d "$BIN_DIR/$cli" ] || fail "CLI destination is a directory: $BIN_DIR/$cli"
+  prepare_slot "$BIN_DIR/$cli"
+  ln -s "$RUNTIME_DIR/bin/$cli" "$SLOT/next"
+  activate_slot "$BIN_DIR/$cli"
 done
 ok "Linked CLIs into ${BIN_DIR} (raw-memory, raw-memory-eval, raw-collectors, raw-vault)"
 
-# 3. Stage Read for Agent MV3 Browser Extension
-MV3_ZIP="$(fetch_asset "$MV3_FILE" 1)"
-EXT_DST="$DATA_DIR/extensions/browser/dist"
-rm -rf "$EXT_DST"
-mkdir -p "$EXT_DST"
-unzip -q -o "$MV3_ZIP" -d "$EXT_DST"
+# 3. Activate the already verified extension and desktop bundle.
+SLOT="$EXT_SLOT"
+activate_slot "$EXT_DST"
 ok "Staged Read for Agent MV3 extension at ${EXT_DST}"
-
-# 4. Install Raw Memory.app (Apple Silicon)
 if [ "$ARCH" = "arm64" ]; then
-  DMG_PATH="$(fetch_asset "$DMG_FILE" 1)"
-  MOUNT_DIR="$WORK_DIR/mnt-rawmemory"
-  mkdir -p "$MOUNT_DIR"
-  log "Mounting ${DMG_FILE}..."
-  hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MOUNT_DIR" >/dev/null
-  if [ ! -d "$MOUNT_DIR/Raw Memory.app" ]; then
-    fail "Raw Memory.app not found inside DMG"
-  fi
-
-  # Gracefully quit existing app only when updating live system/user Applications
   if [ "$APPS_DIR_CUSTOM" -eq 0 ]; then
     osascript -e 'quit app "Raw Memory"' 2>/dev/null || true
     sleep 1
     killall RawMemoryApp 2>/dev/null || true
   fi
-
-  rm -rf "$APPS_DIR/Raw Memory.app"
-  ditto --noextattr --norsrc "$MOUNT_DIR/Raw Memory.app" "$APPS_DIR/Raw Memory.app"
-  hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || true
-  MOUNT_DIR=""
-
-  xattr -cr "$APPS_DIR/Raw Memory.app" 2>/dev/null || true
+  SLOT="$APP_SLOT"
+  activate_slot "$APPS_DIR/Raw Memory.app" "$APP_SLOT/Raw Memory.app"
   codesign --verify --deep --strict "$APPS_DIR/Raw Memory.app"
   ok "Installed & verified: $APPS_DIR/Raw Memory.app"
 else
-  warn "Skipping Raw Memory.app DMG install (beta desktop binary is arm64; detected $ARCH). CLI & Workbench remain fully available via: ${BIN_DIR}/raw-memory-eval workbench"
+  warn "Skipping Raw Memory.app (Apple Silicon only). Start Workbench via ${BIN_DIR}/raw-memory-eval workbench"
 fi
 
 # 5. Install Clip for Agent.app (optional companion, enabled by default)
@@ -397,25 +515,23 @@ if [ "$SKIP_CLIP" -eq 0 ] && [ "$ARCH" = "arm64" ]; then
   fi
   if [ "$CLIP_UP_TO_DATE" -eq 0 ]; then
     if CLIP_ZIP="$(fetch_asset "$CLIP_FILE" 0)"; then
-      CLIP_STAGE="$WORK_DIR/clip-stage"
+      prepare_slot "$CLIP_APP_DST"
+      CLIP_STAGE="$SLOT/extracted"
       mkdir -p "$CLIP_STAGE"
-      if unzip -q -o "$CLIP_ZIP" -d "$CLIP_STAGE" && [ -d "$CLIP_STAGE/Clip for Agent.app" ]; then
+      if unzip -q -o "$CLIP_ZIP" -d "$CLIP_STAGE" \
+        && [ -d "$CLIP_STAGE/Clip for Agent.app" ] && [ ! -L "$CLIP_STAGE/Clip for Agent.app" ] \
+        && ditto --noextattr --norsrc "$CLIP_STAGE/Clip for Agent.app" "$SLOT/Clip for Agent.app" \
+        && codesign --verify --deep --strict "$SLOT/Clip for Agent.app"; then
         if [ "$APPS_DIR_CUSTOM" -eq 0 ]; then
           osascript -e 'quit app "Clip for Agent"' 2>/dev/null || true
           sleep 0.8
           killall ClipContext 2>/dev/null || true
           killall "Clip for Agent" 2>/dev/null || true
         fi
-        if rm -rf "$CLIP_APP_DST" 2>/dev/null \
-          && ditto --noextattr --norsrc "$CLIP_STAGE/Clip for Agent.app" "$CLIP_APP_DST" \
-          && { xattr -cr "$CLIP_APP_DST" 2>/dev/null || true; } \
-          && codesign --verify --deep --strict "$CLIP_APP_DST"; then
-          ok "Installed & verified: $CLIP_APP_DST"
-        else
-          warn "Could not replace optional $CLIP_APP_DST (check permissions or quit Clip for Agent); continuing Raw Memory install."
-        fi
+        activate_slot "$CLIP_APP_DST" "$SLOT/Clip for Agent.app"
+        ok "Installed & verified: $CLIP_APP_DST"
       else
-        warn "Clip for Agent.app not found inside ${CLIP_FILE}; skipping."
+        warn "Optional Clip bundle failed validation. Previous installation retained."
       fi
     else
       warn "Optional asset ${CLIP_FILE} unavailable; skipping Clip for Agent."
@@ -423,39 +539,79 @@ if [ "$SKIP_CLIP" -eq 0 ] && [ "$ARCH" = "arm64" ]; then
   fi
 fi
 
+# Detect local edits, scripts, extra files and links before updating a skill.
+# Sort the hashes, including relative paths, independent of find order.
+skill_digest() (
+  export LC_ALL=C
+  cd "$1" || return 1
+  find . -mindepth 1 ! -type d ! -path './.rawmemory-package.sha256' -print0 |
+    while IFS= read -r -d '' entry; do
+      [ -f "$entry" ] && [ ! -L "$entry" ] || exit 1
+      shasum -a 256 "$entry" || exit 1
+    done | sort | shasum -a 256 | awk '{print $1}'
+)
+
+skill_is_managed() {
+  local dir="$1" expected actual
+  [ ! -L "$dir" ] || return 1
+  [ -e "$dir" ] || return 0
+  [ -d "$dir" ] && [ ! -L "$dir/.rawmemory-package.sha256" ] || return 1
+  if [ -f "$dir/.rawmemory-package.sha256" ]; then
+    expected="$(cat "$dir/.rawmemory-package.sha256")" || return 1
+  else
+    # The unmodified v0.2.1-beta.1 shipped with the v0.5.0-beta.7 installer.
+    expected=573e79ce9f0ecbd984292ba4518897a8554b4b22327ebfdf75aae3d3bbe45715
+  fi
+  actual="$(skill_digest "$dir")" || return 1
+  [ "$actual" = "$expected" ]
+}
+
 # 6. Stage Record for Agent local audio skill
 if [ "$SKIP_SKILL" -eq 0 ]; then
   if SKILL_ZIP="$(fetch_asset "$SKILL_FILE" 0)"; then
     SKILL_BASE="$DATA_DIR/skills"
-    mkdir -p "$SKILL_BASE"
-    rm -rf "$SKILL_BASE/record-for-agent"
-    unzip -q -o "$SKILL_ZIP" -d "$SKILL_BASE"
-    ok "Staged Record for Agent skill at ${SKILL_BASE}/record-for-agent"
+    prepare_slot "$SKILL_BASE/record-for-agent"
+    SKILL_STAGE="$SLOT/extracted/record-for-agent"
+    if unzip -q -o "$SKILL_ZIP" -d "$SLOT/extracted" \
+      && [ -f "$SKILL_STAGE/SKILL.md" ] && [ ! -L "$SKILL_STAGE" ] && [ ! -L "$SKILL_STAGE/SKILL.md" ]; then
+      if ! skill_is_managed "$SKILL_BASE/record-for-agent"; then
+        warn "Local or modified Record for Agent skill retained at $SKILL_BASE/record-for-agent"
+      elif [ -L "$SKILL_STAGE/.rawmemory-package.sha256" ] || ! SKILL_HASH="$(skill_digest "$SKILL_STAGE")"; then
+        warn "Unexpected skill files. Previous installation retained."
+      else
+        printf '%s\n' "$SKILL_HASH" > "$SKILL_STAGE/.rawmemory-package.sha256"
+        activate_slot "$SKILL_BASE/record-for-agent" "$SKILL_STAGE"
+        ok "Staged Record for Agent skill at ${SKILL_BASE}/record-for-agent"
+      fi
+    else
+      warn "Invalid optional skill archive. Previous installation retained."
+    fi
   else
     warn "Optional asset ${SKILL_FILE} unavailable; skipping Record for Agent skill."
   fi
 fi
 
 # 7. Install scrubbed diagnostics helper
-if DIAG_PATH="$(fetch_asset "$DIAG_FILE" 0)"; then
-  cp "$DIAG_PATH" "$BIN_DIR/rawmemory-diagnostics"
-  chmod 755 "$BIN_DIR/rawmemory-diagnostics"
-  ok "Installed diagnostics exporter: ${BIN_DIR}/rawmemory-diagnostics"
-elif [ -n "$LOCAL_DIR" ] && [ -f "$(dirname "$LOCAL_DIR")/diagnostics.sh" ]; then
-  cp "$(dirname "$LOCAL_DIR")/diagnostics.sh" "$BIN_DIR/rawmemory-diagnostics"
-  chmod 755 "$BIN_DIR/rawmemory-diagnostics"
+if ! DIAG_PATH="$(fetch_asset "$DIAG_FILE" 0)"; then
+  DIAG_PATH=""
+  if [ -n "$LOCAL_DIR" ] && [ -f "$(dirname "$LOCAL_DIR")/diagnostics.sh" ]; then
+    DIAG_PATH="$(dirname "$LOCAL_DIR")/diagnostics.sh"
+  fi
+fi
+if [ -n "$DIAG_PATH" ]; then
+  [ ! -d "$BIN_DIR/rawmemory-diagnostics" ] || fail "Diagnostics path is a directory"
+  prepare_slot "$BIN_DIR/rawmemory-diagnostics"
+  cp "$DIAG_PATH" "$SLOT/next"
+  chmod 755 "$SLOT/next"
+  activate_slot "$BIN_DIR/rawmemory-diagnostics"
   ok "Installed diagnostics exporter: ${BIN_DIR}/rawmemory-diagnostics"
 fi
 
-# 8. CLI smoke verification
-"$RUNTIME_DIR/bin/raw-memory" --help >/dev/null
-"$RUNTIME_DIR/bin/raw-vault" --help >/dev/null
-"$RUNTIME_DIR/bin/raw-collectors" --help >/dev/null
-ok "Verified isolated CLI binaries (raw-memory / raw-collectors / raw-vault)"
+COMMITTED=1
 
 # 8b. Install nightly AutoDream LaunchAgent on live default macOS installs (non-fatal)
 if [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ "$DATA_DIR" = "$HOME/.local/share/context-hub-v2" ]; then
-  if "$RUNTIME_PY" -c "from pathlib import Path; from context_collectors.service import sync_dream_launchagent; sync_dream_launchagent(data_dir=Path('$DATA_DIR'), load=True)" >/dev/null 2>&1; then
+  if "$RUNTIME_PY" -c "import sys; from pathlib import Path; from context_collectors.service import sync_dream_launchagent; sync_dream_launchagent(data_dir=Path(sys.argv[1]), load=True)" "$DATA_DIR" >/dev/null 2>&1; then
     ok "Configured nightly AutoDream schedule (app.rawmemory.dream.plist)"
   fi
 fi
@@ -507,12 +663,16 @@ if [ "$SKIP_CLIP" -eq 0 ] && [ -d "$APPS_DIR/Clip for Agent.app" ]; then
 echo "  · 剪贴板伴侣：已安装 Clip for Agent（快捷键 ⌘⇧C）"
 fi
 echo "  · 更多连接器 / 完整文档 / 问题反馈：https://rawmemory.app/beta"
+if [ -x "$BIN_DIR/rawmemory-diagnostics" ]; then
 echo "  · 隐私脱敏诊断导出：${BIN_DIR}/rawmemory-diagnostics"
+fi
 echo "============================================================"
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *)
     ZSHRC_HAS_BIN=0
+    # Literal shell variable or tilde in the user's startup file.
+    # shellcheck disable=SC2016
     if [ -f "$HOME/.zshrc" ] && grep -qsF "$BIN_DIR" "$HOME/.zshrc"; then
       ZSHRC_HAS_BIN=1
     elif [ -f "$HOME/.zshrc" ] && [ "$BIN_DIR" = "$HOME/.local/bin" ] && grep -qsE '(\$HOME|~)/\.local/bin' "$HOME/.zshrc"; then
