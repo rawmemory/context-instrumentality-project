@@ -28,6 +28,7 @@ from .blob_store import (
     chunk_text_with_offsets,
     extract_query_centered_snippet,
 )
+from .evidence_visibility import has_private_evidence, visible_profiles, withheld_project_refs
 from .markdown_sync import (
     MEMORY_INDEX_MAX_LINES,
     MarkdownSync,
@@ -4952,9 +4953,20 @@ class HubStore:
             "updated_at": row["updated_at"],
         }
 
+    @staticmethod
+    def _check_agent_profile_update(
+        conn: sqlite3.Connection, old: sqlite3.Row | None, evidence_ids: list[str],
+    ) -> None:
+        # Recheck both sides under the same write lock. A new list of public
+        # citations does not authorize replacing a profile hidden from this agent.
+        if (old is not None and not visible_profiles(conn, [old])) or has_private_evidence(conn, evidence_ids):
+            raise HubStoreError("Profile update requires visible, current source evidence", 403)
+
     def upsert_project_profile(
         self,
         profile_in: ProjectProfileIn | dict[str, Any],
+        *,
+        agent: bool = False,
     ) -> dict[str, Any]:
         """Create or update a canonical Project Profile (identity, parent hierarchy, repos, live status pointers)."""
         model = (
@@ -4977,6 +4989,13 @@ class HubStore:
             parent_slug = None
         now = now_ms()
         with self._tx(True) as conn:
+            if agent:
+                existing = conn.execute(
+                    "SELECT * FROM project_profiles WHERE project=?", (slug,)
+                ).fetchone()
+                self._check_agent_profile_update(conn, existing, model.evidence_ids)
+                if parent_slug and withheld_project_refs(conn, {parent_slug}):
+                    raise HubStoreError("Parent project is not visible", 403)
             if parent_slug:
                 # Cycle check against existing project_profiles hierarchy
                 existing_parents = {
@@ -5037,8 +5056,10 @@ class HubStore:
                 out["parent_project"] = self.project_resolver.parent_of(slug)
             return out
 
-    def get_project_profile(self, project: str) -> dict[str, Any] | None:
+    def get_project_profile(self, project: str, *, agent: bool = False) -> dict[str, Any] | None:
         slug = self.project_resolver.resolve({"project": project}) or project.strip()
+        if agent:
+            return next((p for p in self.list_project_profiles(agent=True) if p["project"] == slug), None)
         with self._tx(False) as conn:
             row = conn.execute(
                 "SELECT * FROM project_profiles WHERE project=?", (slug,)
@@ -5057,22 +5078,34 @@ class HubStore:
             out["children"] = sorted(set(children_db) | set(self.project_resolver.children_of(slug)))
             return out
 
-    def list_project_profiles(self) -> list[dict[str, Any]]:
+    def list_project_profiles(self, *, agent: bool = False) -> list[dict[str, Any]]:
         with self._tx(False) as conn:
             rows = conn.execute(
                 "SELECT * FROM project_profiles ORDER BY updated_at DESC, project ASC"
             ).fetchall()
-            items = [self._profile_dict(r) for r in rows]
-        for item in items:
-            if not item["parent_project"]:
-                item["parent_project"] = self.project_resolver.parent_of(item["project"])
+            permitted = visible_profiles(conn, rows) if agent else rows
+            items = [self._profile_dict(r) for r in permitted]
+            hierarchy = self.project_resolver.hierarchy_map()
+            for item in items:
+                if not item["parent_project"]:
+                    item["parent_project"] = self.project_resolver.parent_of(item["project"])
+            hidden: set[str] = set()
+            if agent:
+                hidden = {r["project"] for r in rows} - {r["project"] for r in permitted}
+                names = {i["parent_project"] for i in items if i.get("parent_project")}
+                hidden.update(withheld_project_refs(
+                    conn, names | set(hierarchy) | set(hierarchy.values()), check_profiles=False
+                ))
+                for item in items:
+                    if item.get("parent_project") in hidden:
+                        item["parent_project"] = None
         children_map: dict[str, set[str]] = {}
         for item in items:
             par = item.get("parent_project")
             if par and par != item["project"]:
                 children_map.setdefault(str(par), set()).add(str(item["project"]))
-        for child, par in self.project_resolver.hierarchy_map().items():
-            if par != child:
+        for child, par in hierarchy.items():
+            if par != child and child not in hidden and par not in hidden:
                 children_map.setdefault(par, set()).add(child)
         for item in items:
             item["children"] = sorted(children_map.get(str(item["project"]), set()))
@@ -5100,7 +5133,9 @@ class HubStore:
             "updated_at": row["updated_at"],
         }
 
-    def upsert_user_profile(self, profile_in: UserProfileIn | dict[str, Any]) -> dict[str, Any]:
+    def upsert_user_profile(
+        self, profile_in: UserProfileIn | dict[str, Any], *, agent: bool = False
+    ) -> dict[str, Any]:
         """Create or update User Static Traits + TTL-bounded Dynamic Focus."""
         model = (
             profile_in
@@ -5120,6 +5155,13 @@ class HubStore:
         ]
         traits = [t.strip() for t in model.static_traits if t.strip()]
         with self._tx(True) as conn:
+            if agent:
+                existing = conn.execute(
+                    "SELECT * FROM user_profiles WHERE profile_key=?", (model.profile_key.strip(),)
+                ).fetchone()
+                self._check_agent_profile_update(conn, existing, model.evidence_ids)
+                if withheld_project_refs(conn, {f["project"] for f in focus_items if f["project"]}):
+                    raise HubStoreError("Focus project is not visible", 403)
             if model.evidence_ids:
                 self._verify_evidence_ids(conn, model.evidence_ids, allow_local_only=True)
             conn.execute(
@@ -5148,17 +5190,20 @@ class HubStore:
             return self._user_profile_dict(row)
 
     def get_user_profile(
-        self, profile_key: str = "self", *, include_expired: bool = False
+        self, profile_key: str = "self", *, include_expired: bool = False, agent: bool = False
     ) -> dict[str, Any] | None:
         with self._tx(False) as conn:
             row = conn.execute(
                 "SELECT * FROM user_profiles WHERE profile_key=?", (profile_key.strip(),)
             ).fetchone()
-            return (
-                self._user_profile_dict(row, include_expired=include_expired)
-                if row is not None
-                else None
-            )
+            if row is None or (agent and not visible_profiles(conn, [row])):
+                return None
+            profile = self._user_profile_dict(row, include_expired=include_expired)
+            if agent:
+                focus = profile["dynamic_focus"]
+                hidden = withheld_project_refs(conn, {f["project"] for f in focus if f.get("project")})
+                profile["dynamic_focus"] = [f for f in focus if f.get("project") not in hidden]
+            return profile
 
     # ------------------------------------------------------------------
     # Local Semantic Vector Index (SQLite + fastembed ONNX + numpy)
@@ -6030,8 +6075,9 @@ class HubStore:
         return rel_path
 
     def sync_markdown_for_project(self, project: str) -> str:
-        profile = self.get_project_profile(project)
-        all_profiles = self.list_project_profiles()
+        all_profiles = self.list_project_profiles(agent=True)
+        slug = self.project_resolver.resolve({"project": project}) or project.strip()
+        profile = next((p for p in all_profiles if p["project"] == slug), None)
         children_profiles = [
             cp for cp in all_profiles if cp.get("parent_project") == project and cp.get("project") != project
         ]
@@ -6092,13 +6138,13 @@ class HubStore:
         from .markdown_sync import _slug as _md_slug
 
         projects = self.list_projects(agent=True)
-        all_profiles = self.list_project_profiles()
+        all_profiles = self.list_project_profiles(agent=True)
         profile_slugs = {
             str(pp.get("project") or "").strip()
             for pp in all_profiles
             if str(pp.get("project") or "").strip()
         }
-        user_profile = self.get_user_profile()
+        user_profile = self.get_user_profile(agent=True)
         now = now_ms()
         with self._tx(False) as conn:
             active_decisions = [
@@ -6198,20 +6244,9 @@ class HubStore:
             if str(p.get("project") or "").strip() not in {"", "unassigned", "vault"}
         ]
         shareable_proj_names = {str(p["project"]) for p in projects}
-        raw_project_profiles = self.list_project_profiles()
-        raw_user_profile = self.get_user_profile()
+        raw_project_profiles = self.list_project_profiles(agent=True)
+        raw_user_profile = self.get_user_profile(agent=True)
         now = now_ms()
-
-        def _has_private_evidence(conn: sqlite3.Connection, ev_ids: list[str]) -> bool:
-            clean_ids = [str(x).strip() for x in ev_ids if str(x).strip()]
-            if not clean_ids:
-                return False
-            ph = ",".join("?" for _ in clean_ids)
-            hit = conn.execute(
-                f"SELECT 1 FROM raw_events WHERE id IN ({ph}) AND (privacy_tier='local_only' OR source='vault') LIMIT 1",
-                clean_ids,
-            ).fetchone()
-            return hit is not None
 
         def _attach_episode_highlights(conn: sqlite3.Connection, ep: dict[str, Any]) -> dict[str, Any]:
             if ep.get("summary") or ep.get("overview"):
@@ -6318,21 +6353,15 @@ class HubStore:
                 pname = str(pp.get("project") or "").strip()
                 if pname not in shareable_proj_names:
                     continue
-                if _has_private_evidence(conn, pp.get("evidence_ids") or []):
-                    continue
                 project_profiles.append(pp)
 
             user_profile = raw_user_profile
             if user_profile is not None:
-                if _has_private_evidence(conn, user_profile.get("evidence_ids") or []):
-                    user_profile = None
-                else:
-                    clean_focus = [
-                        f
-                        for f in (user_profile.get("dynamic_focus") or [])
-                        if str((f or {}).get("project") or "").strip() not in private_only_projects
-                    ]
-                    user_profile = {**user_profile, "dynamic_focus": clean_focus}
+                clean_focus = [
+                    f for f in (user_profile.get("dynamic_focus") or [])
+                    if str((f or {}).get("project") or "").strip() not in private_only_projects
+                ]
+                user_profile = {**user_profile, "dynamic_focus": clean_focus}
 
             recent_episodes = [
                 _attach_episode_highlights(conn, self._episode_dict(conn, r))
@@ -8556,10 +8585,10 @@ class HubStore:
             else None
         )
         projects = self.list_projects(agent=agent)
-        project_profiles = self.list_project_profiles()
+        project_profiles = self.list_project_profiles(agent=agent)
         active_decisions = self.list_decisions(status="active", limit=35, agent=agent)
         memories = self.list_memories(limit=60, agent=agent)
-        user_profile = self.get_user_profile()
+        user_profile = self.get_user_profile(agent=agent)
 
         dream_notice = ""
         if include_dream_hint:
@@ -8886,15 +8915,15 @@ class HubStore:
                 ]
 
         # Load User Static/Dynamic Profile + Project Profile for Prompt-Cache-friendly Stable Prefix
-        user_profile = self.get_user_profile("self")
+        user_profile = self.get_user_profile("self", agent=agent)
         project_profiles_out: list[dict[str, Any]] = []
         if normalized_project:
-            prof = self.get_project_profile(normalized_project)
+            prof = self.get_project_profile(normalized_project, agent=agent)
             if prof:
                 project_profiles_out.append(prof)
         elif query and query.strip():
             q_low = query.strip().casefold()
-            for prof in self.list_project_profiles():
+            for prof in self.list_project_profiles(agent=agent):
                 hay = " ".join(
                     [
                         prof["project"],
@@ -10355,7 +10384,8 @@ class HubStore:
         )
         episodes = self.list_episodes(project=slug, limit=20, agent=agent)
         memories = self.list_memories(project=slug, limit=20, agent=agent)
-        profile = self.get_project_profile(slug)
+        profiles = {p["project"]: p for p in self.list_project_profiles(agent=agent)}
+        profile = profiles.get(slug)
         parent_slug = (
             (profile.get("parent_project") if profile else None)
             or self.project_resolver.parent_of(slug)
@@ -10364,11 +10394,18 @@ class HubStore:
             set(profile.get("children") or [] if profile else [])
             | set(self.project_resolver.children_of(slug))
         )
+        if agent:
+            refs = set(child_slugs) | ({parent_slug} if parent_slug else set())
+            with self._tx(False) as conn:
+                hidden = withheld_project_refs(conn, refs)
+            if parent_slug in hidden:
+                parent_slug = None
+            child_slugs = [child for child in child_slugs if child not in hidden]
         children_projects: list[dict[str, Any]] = []
         for cslug in child_slugs:
             if cslug == slug:
                 continue
-            cprof = self.get_project_profile(cslug)
+            cprof = profiles.get(cslug)
             cdecs = self.list_decisions(project=cslug, status="active", limit=20, agent=agent)
             cmems = self.list_memories(project=cslug, limit=20, agent=agent)
             children_projects.append(
@@ -10382,7 +10419,7 @@ class HubStore:
             )
         inherited_parent_context: dict[str, Any] | None = None
         if parent_slug and parent_slug != slug:
-            pprof = self.get_project_profile(parent_slug)
+            pprof = profiles.get(parent_slug)
             pdecs = self.list_decisions(project=parent_slug, status="active", limit=15, agent=agent)
             pmems = self.list_memories(project=parent_slug, limit=10, agent=agent)
             inherited_parent_context = {

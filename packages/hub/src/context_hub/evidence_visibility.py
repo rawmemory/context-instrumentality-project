@@ -1,4 +1,4 @@
-"""One outbound evidence policy for the mobile snapshot and the read-only task bridge."""
+"""Recheck source permissions whenever a derivative crosses an outbound boundary."""
 
 from __future__ import annotations
 
@@ -27,9 +27,19 @@ def eligible_voice(row: sqlite3.Row) -> dict[str, Any] | None:
 
 def has_private_evidence(conn: sqlite3.Connection, ev_ids: list[str]) -> bool:
     """Reject the entire derivative if a citation is absent, expired, private, noisy or revoked."""
-    if not ev_ids or any(not isinstance(i, str) or not i.strip() for i in ev_ids):
+    if (
+        not isinstance(ev_ids, list)
+        or not ev_ids
+        or any(not isinstance(i, str) or not i.strip() for i in ev_ids)
+    ):
         return True
-    source = list(set(ev_ids))
+    refs = set(ev_ids)
+    return not refs.issubset(_visible_evidence_ids(conn, refs))
+
+
+def _visible_evidence_ids(conn: sqlite3.Connection, ids: set[str]) -> set[str]:
+    source = sorted(ids)
+    allowed: set[str] = set()
     for start in range(0, len(source), 250):
         chunk = source[start : start + 250]
         marks = ",".join("?" for _ in chunk)
@@ -43,11 +53,81 @@ def has_private_evidence(conn: sqlite3.Connection, ev_ids: list[str]) -> bool:
                   AND (valid_until IS NULL OR valid_until>?)""",
             [*chunk, now_ms()],
         ).fetchall()
-        if len(rows) != len(chunk) or any(
-            r["source"] == "voice" and eligible_voice(r) is None for r in rows
-        ):
-            return True
-    return False
+        allowed.update(
+            row["id"] for row in rows if row["source"] != "voice" or eligible_voice(row) is not None
+        )
+    return allowed
+
+
+def visible_profiles(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
+    """Profile text is not attributed per sentence. One withheld citation hides the row.
+
+    Deliberately entered owner settings predate citations. An agent-generated
+    summary, a malformed citation list or even one invalid ID cannot use that exception.
+    """
+    candidates: list[tuple[sqlite3.Row, set[str]]] = []
+    ids: set[str] = set()
+    for row in rows:
+        try:
+            refs = json.loads(row["evidence_ids_json"])
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(refs, list) or any(not isinstance(r, str) or not r.strip() for r in refs):
+            continue
+        if not refs and str(row["updated_by"] or "").casefold() not in {"owner", "manual"}:
+            continue
+        ids.update(refs)
+        candidates.append((row, set(refs)))
+    allowed = _visible_evidence_ids(conn, ids)
+    return [row for row, refs in candidates if refs <= allowed]
+
+
+def withheld_project_refs(
+    conn: sqlite3.Connection, slugs: set[str], *, check_profiles: bool = True
+) -> set[str]:
+    """Hide hierarchy / focus pointers to private-only projects in a bounded batch.
+
+    Unknown projects are valid manual settings. Do not turn this into a full scan
+    of raw_events on each recall.
+    """
+    if not slugs:
+        return set()
+    names = json.dumps(sorted(slugs))
+    hidden: set[str] = set()
+    if check_profiles:
+        profiles = conn.execute(
+            "SELECT project, evidence_ids_json, updated_by FROM project_profiles "
+            "WHERE project IN (SELECT value FROM json_each(?))",
+            (names,),
+        ).fetchall()
+        hidden = {r["project"] for r in profiles} - {
+            r["project"] for r in visible_profiles(conn, profiles)
+        }
+    # Prefer a visible raw event. Expired or deleted material cannot establish visibility.
+    clauses = {
+        "raw_events": "deleted=0 AND source!='vault' AND source NOT LIKE 'vault.%' "
+        "AND (valid_until IS NULL OR valid_until>:now)",
+        "episodes": "1",
+        "decisions": "status='active'",
+        "memories": "deleted=0 AND needs_review=0",
+    }
+    any_seen = " OR ".join(
+        f"EXISTS(SELECT 1 FROM {table} WHERE project=p.name)" for table in clauses
+    )
+    visible = " OR ".join(
+        f"EXISTS(SELECT 1 FROM {table} WHERE project=p.name "
+        f"AND privacy_tier IN ('redacted','shareable') AND {condition})"
+        for table, condition in clauses.items()
+    )
+    hidden.update(
+        r[0]
+        for r in conn.execute(
+            "WITH p(name) AS (SELECT value FROM json_each(:slugs)) "
+            f"SELECT name FROM p WHERE NOT ({visible}) AND ({any_seen})",
+            {"slugs": names, "now": now_ms()},
+        )
+    )
+    return hidden
 
 
 def safe_text(value: Any) -> str:

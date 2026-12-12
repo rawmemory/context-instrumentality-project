@@ -43,6 +43,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from context_hub.evidence_visibility import visible_profiles, withheld_project_refs
 from context_hub.models import classify_transcript_verification, now_ms
 from context_hub.privacy import redact_sensitive_text
 from context_hub.store import HubStore
@@ -316,18 +317,6 @@ def _batched_fetch(
     return out
 
 
-def _filter_agent_safe_raw_ids(conn: sqlite3.Connection, raw_ids: list[str]) -> set[str]:
-    if not raw_ids:
-        return set()
-    uniq = list(dict.fromkeys(str(rid) for rid in raw_ids if rid))
-    rows = _batched_fetch(
-        conn,
-        "SELECT id FROM raw_events WHERE id IN ({ph}) AND deleted = 0 AND privacy_tier != 'local_only'",
-        uniq,
-    )
-    return {str(r["id"]) for r in rows}
-
-
 def fetch_derived_artifact_counts(
     conn: sqlite3.Connection,
     raw_ids: list[str],
@@ -410,22 +399,22 @@ def _load_profiles(
         else []
     )
 
-    # Batch-check evidence_ids referenced by profiles when enforcing Agent privacy.
-    all_profile_ev_ids: list[str] = []
-    user_ev_raw: list[str] = []
-    if user_row is not None:
-        user_ev_raw = [str(e) for e in _parse_json_list(user_row["evidence_ids_json"]) if e]
-        all_profile_ev_ids.extend(user_ev_raw)
-    proj_ev_map: dict[str, list[str]] = {}
-    for pr in proj_rows:
-        slug = str(pr["project"])
-        evs = [str(e) for e in _parse_json_list(pr["evidence_ids_json"]) if e]
-        proj_ev_map[slug] = evs
-        all_profile_ev_ids.extend(evs)
-
-    safe_raw_ids: set[str] | None = (
-        _filter_agent_safe_raw_ids(conn, all_profile_ev_ids) if enforce_agent_privacy else None
-    )
+    hidden: set[str] = set()
+    if enforce_agent_privacy:
+        initial = {r["project"] for r in proj_rows}
+        proj_rows = visible_profiles(conn, proj_rows)
+        hidden = initial - {r["project"] for r in proj_rows}
+        if user_row is not None and not visible_profiles(conn, [user_row]):
+            user_row = None
+        refs = {
+            r["parent_project"] for r in proj_rows if "parent_project" in set(r.keys()) and r["parent_project"]
+        }
+        if user_row is not None:
+            refs.update(
+                str(f["project"]) for f in _parse_json_list(user_row["dynamic_focus_json"])
+                if isinstance(f, dict) and f.get("project")
+            )
+        hidden.update(withheld_project_refs(conn, refs, check_profiles=False))
 
     user_profile: dict[str, Any] | None = None
     if user_row is not None:
@@ -440,7 +429,7 @@ def _load_profiles(
 
         focus: list[dict[str, Any]] = []
         for item in raw_focus:
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or _norm_project(item.get("project")) in hidden:
                 continue
             exp = item.get("expires_at")
             is_exp = exp is not None and int(exp) <= now
@@ -457,11 +446,7 @@ def _load_profiles(
                     "updated_at": int(item["updated_at"]) if item.get("updated_at") is not None else None,
                 }
             )
-        ev_ids = (
-            [eid for eid in user_ev_raw if eid in safe_raw_ids]
-            if safe_raw_ids is not None
-            else user_ev_raw
-        )
+        ev_ids = [str(e) for e in _parse_json_list(user_row["evidence_ids_json"]) if e]
         user_profile = {
             "profile_key": str(user_row["profile_key"]),
             "static_traits": traits,
@@ -493,11 +478,7 @@ def _load_profiles(
             how, c2 = _maybe_redact(str(sp.get("how_to_check") or ""), redact_preview=redact_preview)
             redacted_p = redacted_p or c1 or c2
             status_pointers.append({"label": lbl, "how_to_check": how})
-        ev_ids = (
-            [eid for eid in proj_ev_map[slug] if eid in safe_raw_ids]
-            if safe_raw_ids is not None
-            else proj_ev_map[slug]
-        )
+        ev_ids = [str(e) for e in _parse_json_list(pr["evidence_ids_json"]) if e]
         parent_proj = (
             str(pr["parent_project"]).strip() or None
             if "parent_project" in set(pr.keys()) and pr["parent_project"]
@@ -506,10 +487,12 @@ def _load_profiles(
         project_profiles[slug] = {
             "project": slug,
             "display_name": dname,
-            "parent_project": parent_proj,
+            "parent_project": None if parent_proj in hidden else parent_proj,
             "summary": summary,
-            "repos": [str(r) for r in _parse_json_list(pr["repos_json"]) if str(r).strip()],
-            "domains": [str(d) for d in _parse_json_list(pr["domains_json"]) if str(d).strip()],
+            "repos": [_maybe_redact(str(r), redact_preview=redact_preview)[0]
+                      for r in _parse_json_list(pr["repos_json"]) if str(r).strip()],
+            "domains": [_maybe_redact(str(d), redact_preview=redact_preview)[0]
+                        for d in _parse_json_list(pr["domains_json"]) if str(d).strip()],
             "status_pointers": status_pointers,
             "tech_notes": tech_notes,
             "evidence_ids": ev_ids,

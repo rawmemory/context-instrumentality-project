@@ -128,7 +128,7 @@ def _infer_project_from_cwd(store: HubStore, cwd: Path) -> str | None:
         if slug and slug != "unassigned":
             known_projects.add(slug)
 
-    for prof in store.list_project_profiles():
+    for prof in store.list_project_profiles(agent=True):
         slug = str(prof.get("project") or "").strip()
         if not slug or slug == "unassigned":
             continue

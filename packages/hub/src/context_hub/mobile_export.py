@@ -348,8 +348,8 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         if str(p.get("project") or "").strip() not in {"", "unassigned", "vault"}
     ]
     shareable_proj_names = {str(p["project"]) for p in shareable_projects}
-    raw_project_profiles = store.list_project_profiles()
-    raw_user_profile = store.get_user_profile()
+    raw_project_profiles = store.list_project_profiles(agent=True)
+    raw_user_profile = store.get_user_profile(agent=True)
 
     with store._tx(False) as conn:
         m_cols = store._memory_columns(conn)

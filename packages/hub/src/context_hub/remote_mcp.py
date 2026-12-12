@@ -1039,7 +1039,7 @@ def _execute_cloud_tool(
                 raw_payload = store.get_project_state(p_str, include_history=False, agent=True)
             elif sc == "recent" and not q_str and not p_str:
                 raw_payload = store.what_was_i_doing(minutes=minutes, agent=True, max_tokens=max_tokens)
-                raw_payload["user_profile"] = store.get_user_profile()
+                raw_payload["user_profile"] = store.get_user_profile(agent=True)
             else:
                 raw_payload = store.get_context_pack(
                     query=q_str or None,
@@ -1049,10 +1049,10 @@ def _execute_cloud_tool(
                     agent=True,
                 )
                 if not q_str and not p_str:
-                    raw_payload["user_profile"] = store.get_user_profile()
+                    raw_payload["user_profile"] = store.get_user_profile(agent=True)
                 elif p_str:
                     raw_payload["project_profile"] = store.get_project_profile(
-                        store.project_resolver.resolve({"project": p_str})
+                        store.project_resolver.resolve({"project": p_str}), agent=True
                     )
                 if sc in ("auto", "recent"):
                     raw_payload["live_context"] = store.get_live_working_context(
@@ -2572,7 +2572,7 @@ def build_portable_context_brief(
             if (project and project.strip())
             else None
         )
-        user_profile = hub.get_user_profile() or {}
+        user_profile = hub.get_user_profile(agent=True) or {}
         raw_traits = [
             _clean(t) for t in (user_profile.get("static_traits") or []) if str(t or "").strip()
         ]
@@ -2591,7 +2591,7 @@ def build_portable_context_brief(
             if not norm_project or p.get("project") == norm_project
         ]
         profiles_by_proj = {
-            str(p.get("project") or ""): p for p in hub.list_project_profiles()
+            str(p.get("project") or ""): p for p in hub.list_project_profiles(agent=True)
         }
 
         decisions = [

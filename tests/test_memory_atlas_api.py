@@ -803,9 +803,11 @@ def test_strict_privacy_agent_and_redact_preview_zero_leaks(tmp_path: Path) -> N
     assert all(m["privacy_tier"] != "local_only" and not m["needs_review"] for m in d_agent["memories"])
     assert all(d["privacy_tier"] != "local_only" for d in d_agent["decisions"])
     assert "local_only" not in d_agent["facets"]["by_privacy"]
-    # Profile evidence_ids also strip local_only raw_ids
-    assert fx["ev_local"] not in d_agent["user_profile"]["evidence_ids"]
-    assert fx["ev_local"] not in d_agent["project_profiles"]["proj-alpha"]["evidence_ids"]
+    # The text cannot be partitioned by citation. Mixed profiles are withheld in full.
+    assert d_agent["user_profile"] is None
+    assert "proj-alpha" not in d_agent["project_profiles"]
+    assert "proj-beta" in d_agent["project_profiles"]
+    assert fx["ev_local"] not in r_agent.text
 
     # 2. /api/memory/atlas with redact_preview=true (even if privacy=all!): zero local_only + PII redacted
     r_red = client.get("/api/memory/atlas", params={"privacy": "all", "redact_preview": "true"})

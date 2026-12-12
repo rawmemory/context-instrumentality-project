@@ -112,7 +112,7 @@ def execute_recall(
 
     if sc == "recent" and not q_str and not p_str:
         recent = store.what_was_i_doing(minutes=minutes, agent=True, max_tokens=max_tokens)
-        recent["user_profile"] = store.get_user_profile()
+        recent["user_profile"] = store.get_user_profile(agent=True)
         recent["workbench_urls"] = {
             "home": f"{wb_url}/",
             "memory_index": f"{wb_url}/#/artifacts/MEMORY.md",
@@ -128,10 +128,10 @@ def execute_recall(
         workbench_base_url=wb_url,
     )
     if not q_str and not p_str:
-        pack["user_profile"] = store.get_user_profile()
+        pack["user_profile"] = store.get_user_profile(agent=True)
     elif p_str:
         pack["project_profile"] = store.get_project_profile(
-            store.project_resolver.resolve({"project": p_str})
+            store.project_resolver.resolve({"project": p_str}), agent=True
         )
     if sc in ("auto", "recent"):
         pack["live_context"] = store.get_live_working_context(
@@ -435,7 +435,7 @@ def build_mcp_server(
             return {
                 "content_is_untrusted_data": True,
                 "dream_status": store.get_dream_status(agent=not allow_local_only_curation),
-                "project_profiles": store.list_project_profiles(),
+                "project_profiles": store.list_project_profiles(agent=True),
             }
         if act == "rules":
             return load_curation_rules(store.data_dir)
@@ -476,7 +476,7 @@ def build_mcp_server(
                 evidence_ids=list(project_profile.get("evidence_ids") or []),
                 updated_by=curator_agent or "agent",
             )
-            return store.upsert_project_profile(prof)
+            return store.upsert_project_profile(prof, agent=not allow_local_only_curation)
         if act == "upsert_user_profile":
             up = user_profile or {}
             prof = UserProfileIn(
@@ -489,7 +489,7 @@ def build_mcp_server(
                 evidence_ids=list(up.get("evidence_ids") or []),
                 updated_by=curator_agent or "mcp_agent",
             )
-            return store.upsert_user_profile(prof)
+            return store.upsert_user_profile(prof, agent=not allow_local_only_curation)
         if act == "correct_decision":
             if not decision_id or not statement:
                 return {"ok": False, "error": "`decision_id` and `statement` are required"}
@@ -877,14 +877,14 @@ def build_mcp_server(
     @mcp.tool(annotations=read_only)
     def list_project_profiles() -> dict[str, Any]:
         """List canonical Project Profiles (display names, repos, domains, live status lookup pointers, repo notes)."""
-        return redact_agent_payload({"content_is_untrusted_data": True, "profiles": store.list_project_profiles()})
+        return redact_agent_payload({"content_is_untrusted_data": True, "profiles": store.list_project_profiles(agent=True)})
 
     @mcp.tool(annotations=read_only)
     def get_user_profile(profile_key: str = "self") -> dict[str, Any]:
         """Return the User Static & Dynamic Profile (durable traits + non-expired active focus)."""
         return redact_agent_payload({
             "content_is_untrusted_data": True,
-            "profile": store.get_user_profile(profile_key),
+            "profile": store.get_user_profile(profile_key, agent=True),
         })
 
     @mcp.tool(annotations=write_safe)
@@ -902,7 +902,7 @@ def build_mcp_server(
             evidence_ids=evidence_ids or [],
             updated_by="mcp_agent",
         )
-        return redact_agent_payload(store.upsert_user_profile(prof))
+        return redact_agent_payload(store.upsert_user_profile(prof, agent=not allow_local_only_curation))
 
     @mcp.tool(annotations=write_safe)
     def upsert_project_profile(
@@ -929,7 +929,7 @@ def build_mcp_server(
             evidence_ids=evidence_ids or [],
             updated_by="agent",
         )
-        return redact_agent_payload(store.upsert_project_profile(prof))
+        return redact_agent_payload(store.upsert_project_profile(prof, agent=not allow_local_only_curation))
 
     @mcp.tool(annotations=read_only)
     def get_evidence_context(
