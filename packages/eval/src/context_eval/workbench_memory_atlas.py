@@ -49,6 +49,8 @@ from context_hub.privacy import redact_sensitive_text
 from context_hub.store import HubStore
 from context_hub.tokenizer import index_tokens
 
+from .workbench_profile_review import register_profile_review
+
 _VOICE_VERIFY_COLS_SQL = (
     "json_extract(r.event_json, '$.context.asr_engine') AS asr_engine, "
     "json_extract(r.event_json, '$.context.transcript_status') AS transcript_status_raw, "
@@ -449,6 +451,7 @@ def _load_profiles(
         ev_ids = [str(e) for e in _parse_json_list(user_row["evidence_ids_json"]) if e]
         user_profile = {
             "profile_key": str(user_row["profile_key"]),
+            "needs_review": bool(dict(user_row).get("needs_review")),
             "static_traits": traits,
             "dynamic_focus": focus,
             "evidence_ids": ev_ids,
@@ -497,6 +500,7 @@ def _load_profiles(
             "tech_notes": tech_notes,
             "evidence_ids": ev_ids,
             "updated_by": str(pr["updated_by"] or "owner"),
+            "needs_review": bool(dict(pr).get("needs_review")),
             "updated_at": int(pr["updated_at"] or 0),
             "redacted": redacted_p,
         }
@@ -1027,6 +1031,7 @@ def _build_supersession_chain(
 def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
     """Create the Memory Atlas & Deep Provenance APIRouter."""
     router = APIRouter(tags=["memory-atlas"])
+    register_profile_review(router, store)
     root_path = Path(root).expanduser()
 
     # IMPORTANT (LESSONS.md L3): Static `/api/memory/atlas` and `/api/memory/graph` MUST be registered BEFORE `/api/memory/provenance/{target_id}`.

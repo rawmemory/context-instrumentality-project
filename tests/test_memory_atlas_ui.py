@@ -715,3 +715,80 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
         timeout=30.0,
     )
     assert res.returncode == 0, f"JSDOM test failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+
+
+def test_review_dialog_has_no_implicit_consent_or_html(tmp_path: Path) -> None:
+    jsdom = _find_jsdom_node_modules()
+    node = shutil.which("node")
+    assert node and jsdom
+    # Load only the real module under test. No requests to a running Workbench.
+    probe = tmp_path / "profile-review.cjs"
+    probe.write_text(
+        r"""
+const { JSDOM } = require("jsdom");
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const dom = new JSDOM("<body></body>", {runScripts: "outside-only"});
+const w = dom.window;
+w.HTMLDialogElement.prototype.showModal = function() { this.open = true; };
+w.HTMLDialogElement.prototype.close = function() { this.open = false; this.dispatchEvent(new w.Event("close")); };
+w.esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+w.STATE = { maPrivacy: "all" };
+w.eval(fs.readFileSync(process.argv[2], "utf8"));
+const injection = '</textarea><img src=x onerror="alert(0)">';
+const data = {user_profile:{needs_review:true,static_traits:['old words']},
+              project_profiles:{demo:{display_name:injection,needs_review:true}}};
+const doc = w.document;
+const submitted = [];
+w.fetch = async (url, opts) => {
+  if (opts.method === "POST") {
+    submitted.push(JSON.parse(opts.body));
+    return {ok:false,status:409,json:async () => ({detail:"changed"})};
+  }
+  return {ok:true,json:async () => ({
+    can_confirm:true, fingerprint:"e".repeat(64),
+    evidence:[{source:"voice",time:1,text:injection}],
+    fields:[{label:"长期画像",value:injection}],
+  })};
+};
+w.loadMemoryLibrary = async () => {};
+(async () => {
+  const part = w._maPartitionData(data, [], data.project_profiles);
+  assert.equal(part.profileTraits.length, 0);
+  doc.body.innerHTML = w._maReviewNotice(data, data.project_profiles);
+  assert.equal(doc.querySelectorAll("button").length, 2);
+  await w._maOpenProfileReview(doc.querySelector("button[data-kind=self]"));
+  assert.equal(doc.querySelector("img"), null);
+  assert.equal(doc.querySelector("textarea").value, injection);
+  const send = doc.querySelector("button[type=submit]");
+  const check = doc.querySelector("input[type=checkbox]");
+  assert(send.disabled);
+  check.click();
+  assert(!send.disabled);
+  doc.querySelector("textarea").value = "corrected";
+  doc.querySelector("textarea").dispatchEvent(new w.Event("input",{bubbles:true}));
+  assert(send.disabled && !check.checked);
+  assert.equal(submitted.length, 0);
+  check.click();
+  send.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(submitted, [{kind:"self",key:"self",fingerprint:"e".repeat(64),confirmed:true,values:["corrected"]}]);
+  assert.equal(doc.querySelector("textarea"), null);
+  assert(send.hidden);
+  assert.equal(doc.querySelector(".ma-review-content").textContent, "changed");
+  doc.querySelector("[data-close]").click();
+  assert.equal(doc.querySelector("dialog"), null);
+  w.STATE.maPrivacy = "agent";
+  assert.equal(w._maReviewNotice(data, data.project_profiles), "");
+  w.STATE.maPrivacy = "all";
+  w.STATE.maRedactPreview = true;
+  assert.equal(w._maReviewNotice(data, data.project_profiles), "");
+  dom.window.close();
+})().catch(e => {console.error(e);process.exitCode = 1;});
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [node, str(probe), str(_ASSETS_DIR / "memory_atlas.js")],
+        env={**os.environ, "NODE_PATH": str(jsdom)}, check=True, timeout=12,
+    )

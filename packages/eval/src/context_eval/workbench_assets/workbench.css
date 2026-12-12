@@ -3037,6 +3037,86 @@
     overflow: hidden;
     background: transparent;
   }
+  .ma-review-notice {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 14px;
+    margin: 6px auto;
+    padding: 8px 14px;
+    width: min(1120px, calc(100% - 64px));
+    box-sizing: border-box;
+    border-left: 3px solid var(--accent);
+    background: var(--md-sys-color-surface-card);
+    color: var(--fg-2);
+    font-size: 13px;
+  }
+  .ma-review-notice > div {
+    display: flex;
+    flex: 1 1 200px;
+    gap: 6px;
+    overflow-x: auto;
+    min-width: 0;
+  }
+  .ma-review-notice .md-btn {
+    flex: none;
+    display: block;
+    white-space: nowrap;
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ma-review-dialog {
+    width: min(480px, calc(100vw - 44px));
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    padding: 0;
+    border: 1px solid var(--md-sys-color-card-border);
+    border-radius: 18px;
+    color: var(--fg);
+    background: var(--md-sys-color-surface-card);
+    box-shadow: 0 16px 52px rgba(0,0,0,.19);
+  }
+  .ma-review-dialog.ma-review-open { width: min(820px, calc(100vw - 44px)); }
+  @media (min-width: 790px) {
+    .ma-review-compare { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 24px; align-items: start; }
+    .ma-review-evidence { position: sticky; top: 0; max-height: 46vh; overflow: auto; }
+  }
+  .ma-review-dialog::backdrop { background: rgba(17,25,42,.48); }
+  .ma-review-dialog form { display: flex; flex-direction: column; max-height: min(82vh, 860px); }
+  .ma-review-dialog header, .ma-review-dialog footer {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    align-items: center;
+    padding: 14px 24px;
+  }
+  .ma-review-dialog header { border-bottom: 1px solid var(--line); }
+  .ma-review-dialog footer { border-top: 1px solid var(--line); justify-content: flex-end; flex-wrap: wrap; }
+  .ma-review-dialog button[hidden] { display: none; }
+  .ma-review-dialog h2 { margin: 0; font-size: 19px; }
+  .ma-review-dialog h3 { margin: 18px 0 8px; font-size: 15px; }
+  .ma-review-content { padding: 14px 24px 22px; font-size: 14px; line-height: 1.6; overflow: auto; overflow-wrap: anywhere; }
+  .ma-review-content p { margin: 0; white-space: pre-wrap; }
+  .ma-review-content blockquote { margin: 8px 0; padding: 10px 14px; border-radius: 10px; background: var(--md-sys-color-surface-container); }
+  .ma-review-help, .ma-review-content blockquote div, .ma-review-field span { color: var(--fg-2); font-size: 13px; }
+  .ma-review-field { display: grid; gap: 4px; margin-bottom: 12px; }
+  .ma-review-field textarea {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 8px 10px;
+    border-radius: 9px;
+    border: 1px solid var(--md-sys-color-outline-variant);
+    color: inherit;
+    font: inherit;
+    background: transparent;
+    resize: vertical;
+  }
+  .ma-review-field textarea:focus { border-color: var(--accent); outline: 2px solid var(--accent); }
+  .ma-review-agree { display: flex; gap: 8px; padding-top: 8px; cursor: pointer; align-items: flex-start; }
+  .ma-review-agree input { margin: 4px 0 0; accent-color: var(--accent); width: 16px; height: 16px; }
+  .ma-review-error:not(:empty) { color: var(--md-sys-color-error); padding: 8px 24px; }
   .ma-loading-center {
     flex: 1;
     display: flex;

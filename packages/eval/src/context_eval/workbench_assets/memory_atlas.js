@@ -504,8 +504,8 @@ function _maPartitionData(atlas, allItems, projectProfiles) {
     });
 
   const userProfile = (atlas && atlas.user_profile && typeof atlas.user_profile === "object") ? atlas.user_profile : {};
-  const rawTraits = Array.isArray(userProfile.static_traits) ? userProfile.static_traits.filter(Boolean) : [];
-  const rawFocus = Array.isArray(userProfile.dynamic_focus) ? userProfile.dynamic_focus.filter((f) => f && f.text) : [];
+  const rawTraits = !userProfile.needs_review && Array.isArray(userProfile.static_traits) ? userProfile.static_traits.filter(Boolean) : [];
+  const rawFocus = !userProfile.needs_review && Array.isArray(userProfile.dynamic_focus) ? userProfile.dynamic_focus.filter((f) => f && f.text) : [];
 
   const aboutHabitsAll = activeAll.filter((it) => !it.project && it.scope !== "ephemeral" && !it.expires_at);
   const aboutHabits = activeFiltered.filter((it) => !it.project && it.scope !== "ephemeral" && !it.expires_at);
@@ -3114,6 +3114,7 @@ function renderMemory() {
   const html = `
     <div class="ma-shell mv2-shell ${isGraph ? "is-graph" : ""}">
       ${headerHtml}
+      ${isGraph ? "" : _maReviewNotice(atlas, projectProfiles)}
       ${bodyHtml}
     </div>
   `;
@@ -3425,6 +3426,140 @@ async function _maLoadRawFullText(rawId) {
   }
 }
 
+
+// A withheld profile is only available to the owner in this dedicated review.
+function _maReviewNotice(atlas, profiles) {
+  if (STATE.maRedactPreview || STATE.maPrivacy === "agent") return "";
+  const items = [];
+  if (atlas.user_profile && atlas.user_profile.needs_review && !STATE.project) {
+    items.push({ kind: "self", key: "self", label: "个人画像" });
+  }
+  Object.entries(profiles).forEach(([key, p]) => {
+    if (p.needs_review) items.push({ kind: "project", key, label: p.display_name || key });
+  });
+  if (!items.length) return "";
+  return `<aside class="ma-review-notice" aria-label="待复核档案">
+    <span>原文有更新，${items.length} 份档案已暂停给 Agent 使用</span>
+    <div>${items.map((item) => `<button type="button" class="md-btn md-btn--tonal md-btn--compact"
+      data-ma-action="review-profile" data-kind="${item.kind}" data-key="${esc(item.key)}"
+      title="复核${esc(item.label)}">复核${esc(item.label)}</button>`).join("")}</div>
+  </aside>`;
+}
+
+async function _maOpenProfileReview(btn) {
+  if (STATE.maRedactPreview || STATE.maPrivacy === "agent") return;
+  const kind = btn.dataset.kind;
+  const key = btn.dataset.key;
+  const url = "/api/memory/profile-review";
+  const modal = document.createElement("dialog");
+  modal.className = "ma-review-dialog";
+  modal.setAttribute("aria-labelledby", "ma-review-title");
+  modal.innerHTML = `<form>
+    <header>
+      <h2 id="ma-review-title">复核${kind === "self" ? "个人画像" : "项目档案"}</h2>
+      <button type="button" class="md-btn md-btn--text" data-close aria-label="关闭">${_MA_SVG.closeX}</button>
+    </header>
+    <div class="ma-review-content" aria-live="polite">正在核对最新原文…</div>
+    <div class="ma-review-error" role="alert"></div>
+    <footer>
+      <button type="button" class="md-btn md-btn--text" data-close>稍后处理</button>
+      <button type="submit" class="md-btn md-btn--filled" disabled hidden>保存并允许 Agent 读取</button>
+    </footer>
+  </form>`;
+  const form = modal.querySelector("form");
+  const area = modal.querySelector(".ma-review-content");
+  const error = modal.querySelector(".ma-review-error");
+  const send = modal.querySelector('[type="submit"]');
+  const cancel = modal.querySelectorAll("[data-close]");
+  let saving = false;
+  cancel.forEach((el) => el.addEventListener("click", () => { if (!saving) modal.close(); }));
+  modal.addEventListener("cancel", (e) => { if (saving) e.preventDefault(); });
+  modal.addEventListener("keydown", (e) => e.stopPropagation());
+  modal.addEventListener("close", () => {
+    modal.remove();
+    if (btn.isConnected) btn.focus();
+  }, { once: true });
+  document.body.appendChild(modal);
+  modal.showModal();
+  try {
+    const response = await fetch(url + "?" + new URLSearchParams({ kind, key }), { cache: "no-store" });
+    const data = await response.json();
+    if (!modal.open) return;
+    if (!response.ok || !data.can_confirm) {
+      area.textContent = data.message || data.detail || "档案已更新，请关闭后重新核对。";
+      if (response.status === 409) loadMemoryLibrary({ silent: true });
+      return;
+    }
+    area.innerHTML = `
+      <p class="ma-review-help">对照原文修改档案。确认后，自动整理会保留你保存的版本。</p>
+      <div class="ma-review-compare">
+      <section class="ma-review-evidence"><h3>当前原文摘录</h3>
+      ${data.evidence.map((ev) => `<blockquote>
+        <div>${esc(_maSourceLabel(ev.source))} · ${esc(new Date(ev.time).toLocaleString("zh-CN"))}</div>
+        <p>${esc(ev.text)}</p>
+      </blockquote>`).join("")}
+      </section>
+      <section><h3>${kind === "self" ? "个人画像" : `项目档案 · ${esc(key)}`}</h3>
+      ${data.parent ? `<p>所属项目 · ${esc(data.parent)}</p>` : ""}
+      ${data.fields.map((v) => `<label class="ma-review-field">
+        <span>${esc(v.label)}</span><textarea rows="${Math.min(6, Math.max(2, Math.ceil(v.value.length / 32)))}"
+          spellcheck="false">${esc(v.value)}</textarea>
+      </label>`).join("")}
+      </section>
+      </div>
+      <label class="ma-review-agree"><input type="checkbox" required>
+        我已核对，允许已连接的 Agent 读取以上档案</label>`;
+    modal.classList.add("ma-review-open");
+    const consent = area.querySelector('input[type="checkbox"]');
+    send.hidden = false;
+    consent.addEventListener("change", () => { send.disabled = !consent.checked; });
+    area.addEventListener("input", (evt) => {
+      if (evt.target === consent) return;
+      consent.checked = false;
+      send.disabled = true;
+    });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!consent.checked || saving || send.disabled) return;
+      saving = true;
+      send.disabled = true;
+      const values = [...area.querySelectorAll("textarea")].map((el) => el.value);
+      Array.from(form.elements).forEach((el) => { el.disabled = true; });
+      error.textContent = "";
+      try {
+        const res = await fetch(url, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind, key, confirmed: true, fingerprint: data.fingerprint, values }),
+        });
+        if (!res.ok) {
+          const result = await res.json();
+          if (res.status === 403 || res.status === 409) {
+            modal.classList.remove("ma-review-open");
+            area.textContent = result.detail || "原文已变化，请重新核对。";
+            send.hidden = true;
+            loadMemoryLibrary({ silent: true });
+          } else {
+            error.textContent = typeof result.detail === "string" ? result.detail : "请检查各项内容。";
+          }
+          return;
+        }
+        modal.close();
+        showToast("档案已保存，Agent 可以读取更新后的版本。");
+        await loadMemoryLibrary({ silent: true });
+      } catch (_) {
+        error.textContent = "保存结果未确认，请重新打开档案检查。";
+      } finally {
+        saving = false;
+        Array.from(form.elements).forEach((el) => { el.disabled = false; });
+        consent.checked = false;
+        send.disabled = true;
+      }
+    });
+  } catch (_) {
+    area.textContent = "未能加载当前原文，稍后可重新打开核对。";
+  }
+}
+
 function _maBindEvents(host) {
   if (!host || host.dataset.maBound === "1") return;
   host.dataset.maBound = "1";
@@ -3446,6 +3581,10 @@ function _maBindEvents(host) {
     }
     const act = btn.dataset.maAction || "";
 
+    if (act === "review-profile") {
+      _maOpenProfileReview(btn);
+      return;
+    }
     if (act === "set-lens") {
       const nextLens = btn.dataset.value || "about";
       if (nextLens === "knowledge") {

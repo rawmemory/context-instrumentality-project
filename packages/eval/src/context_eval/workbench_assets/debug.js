@@ -534,6 +534,7 @@ function renderProfiles() {
               <strong style="font-size:14px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.display_name)}</strong>
               <span class="chip mono accent" style="flex:none;">${esc(p.project)}</span>
             </div>
+            ${p.needs_review ? '<p class="chip amber">原文已更新，请在「记忆」页复核后再供 Agent 使用</p>' : ""}
             <div style="font-size:12.5px;color:var(--fg-2);margin-bottom:10px;line-height:1.55;">${_formatProfileInlineHtml(p.summary)}</div>
             <div class="pill-row">
               ${(p.domains || []).map(_renderProfileDomainChip).join("")}
