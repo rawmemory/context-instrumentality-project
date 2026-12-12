@@ -768,6 +768,18 @@ def test_plugin_v2_privacy_toggle_rules_seed_and_conformance(tmp_path: Path) -> 
         )
     )["event"]["id"]
 
+    ev_private = store.ingest_event(
+        _make_event(
+            source="notes.v2demo",
+            connector="rawmemory-connector-v2-demo",
+            source_id="existing-private",
+            title="Owner only",
+            text="Private fixture retained across plugin toggles",
+            t_start=ts + 1100,
+            privacy_tier="local_only",
+            locked=True,
+        )
+    )["event"]["id"]
     # Toggle plugin privacy to shareable with apply_existing=True
     r_priv = client.post(
         "/api/plugins/rawmemory-connector-v2-demo/privacy",
@@ -783,6 +795,8 @@ def test_plugin_v2_privacy_toggle_rules_seed_and_conformance(tmp_path: Path) -> 
     # Regular existing event upgraded to shareable; raw secret stays hard-locked local_only!
     assert store.get_raw(ev_norm, agent=True)["privacy"]["tier"] == "shareable"
     assert store.get_raw(ev_secret, agent=False)["privacy"]["tier"] == "local_only"
+    assert store.get_raw(ev_private, agent=False)["privacy"]["tier"] == "local_only"
+    assert store.get_raw(ev_private, agent=False)["privacy"]["locked"] is True
 
     # New boilerplate plugin event emitting `privacy.tier='local_only'` (unlocked) is governed by the user's shareable rule!
     ev_new = store.ingest_event(
@@ -1358,3 +1372,92 @@ def test_fast_fts_update_clears_legacy_untracked_rowids_and_skips_metadata_only_
 
 
 
+
+def test_locked_evidence_survives_same_body_and_changed_body_retries(tmp_path: Path) -> None:
+    store = HubStore(tmp_path)
+    ts = now_ms()
+
+    def deliver(body: str, *, private: bool = False) -> dict:
+        return store.ingest_event(
+            _make_event(
+                source="notes.fixture", source_id="one", title="Boundary", text=body, t_start=ts,
+                privacy_tier="local_only" if private else "shareable", locked=private,
+            )
+        )
+
+    original = deliver("stable fixture")
+    evidence_id = original["event"]["id"]
+    store.remember_from_agent(
+        title="Traceable fact", body="stable fixture", kind="fact", evidence_ids=[evidence_id],
+    )
+    assert len(store.list_memories(agent=True)) == 1
+    restricted = deliver("stable fixture", private=True)
+    assert restricted["status"] == "updated"
+    assert restricted["event"]["privacy"]["locked"] is True
+    assert not store.list_memories(agent=True)
+    assert not store.list_raw(agent=True)
+    assert deliver("stable fixture", private=True)["status"] == "existing"
+    assert deliver("stable fixture")["event"]["privacy"]["tier"] == "local_only"
+    edited = deliver("revised fixture")
+    assert edited["event"]["privacy"]["tier"] == "local_only"
+    assert edited["event"]["privacy"]["locked"] is True
+    assert not store.list_memories(agent=True)
+    assert not store.list_raw(agent=True)
+    store.update_raw_privacy(evidence_id, "shareable")
+    assert len(store.list_memories(agent=True)) == 1
+
+
+def test_session_grants_skip_hard_secrets_and_revoke_blocks_replay(tmp_path: Path) -> None:
+    store = HubStore(tmp_path)
+    client = TestClient(create_workbench_app(tmp_path))
+    ts = now_ms()
+    for idx, text in enumerate(["ordinary session fixture", "protected session fixture"]):
+        event = _make_event(
+            source="chat.fixture", source_id=f"item-{idx}", title="Synthetic", text=text,
+            t_start=ts + idx, privacy_tier="local_only", context={"session_id": "sample-001"},
+        )
+        if idx:
+            event.privacy.pii_tags = ["credential"]
+        store.ingest_event(event)
+    for allow, expected in [(True, 1), (False, 0)]:
+        res = client.post(
+            "/api/channels/chat/allowlist",
+            json={"source": "chat.fixture", "session_id": "sample-001", "allow": allow},
+        )
+        assert res.status_code == 200, res.text
+        assert len(store.list_raw(agent=True)) == expected
+        if allow:
+            assert store.list_raw(agent=True)[0]["body_text"] == "ordinary session fixture"
+    store.ingest_event(_make_event(
+        source="chat.fixture", source_id="item-0", title="Synthetic", text="replayed with new text",
+        t_start=ts, privacy_tier="shareable", context={"session_id": "sample-001"},
+    ))
+    assert not store.list_raw(agent=True)
+
+def test_malformed_consent_cannot_enable_capture_or_grant_history(tmp_path: Path) -> None:
+    from context_collectors.chat import (
+        load_chat_allowlist,
+        parse_chat_export_file,
+        save_chat_allowlist,
+    )
+
+    path = tmp_path / "consent.json"
+    archive = tmp_path / "sample.csv"
+    archive.write_text("时间,发送者,类型,内容\n2026-11-26 15:00:00,测试,文本,历史标记\n", encoding="utf-8-sig")
+    event = parse_chat_export_file(archive)[0]
+    sid = event.context["session_id"]
+    assert event.privacy.locked is True and event.privacy.tier == "local_only"
+    for malformed in (
+        {"ambient_ocr_enabled": "false"}, {"default_allowed_tier": "unknown"},
+        {"session_tiers": {sid: False}}, {"allow_sessions": sid}, {"watch_dirs": 23},
+    ):
+        path.write_text(json.dumps({"allow_sessions": [sid], **malformed}), encoding="utf-8")
+        policy = load_chat_allowlist(path)
+        assert policy["allow_sessions"] == []
+        assert not policy["ambient_ocr_enabled"] and not policy["articles_default_shareable"]
+        assert parse_chat_export_file(archive, allowlist=policy)[0].privacy.tier == "local_only"
+    assert list(tmp_path.glob("consent.json.corrupt-*"))
+    save_chat_allowlist(path, {"allow_sessions": [sid], "default_allowed_tier": "local_only"})
+    assert parse_chat_export_file(archive, allowlist=load_chat_allowlist(path))[0].privacy.tier == "local_only"
+    save_chat_allowlist(path, {"allow_sessions": [sid], "default_allowed_tier": "shareable"})
+    assert parse_chat_export_file(archive, allowlist=load_chat_allowlist(path))[0].privacy.tier == "shareable"

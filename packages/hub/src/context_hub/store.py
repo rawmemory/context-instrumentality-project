@@ -49,7 +49,14 @@ from .models import (
     now_ms,
     strictest_tier,
 )
-from .privacy import DEFAULT_CHANNEL_POLICIES, redact_sensitive_text, resolve_privacy_tier
+from .privacy import (
+    DEFAULT_CHANNEL_POLICIES,
+    HARD_SECRET_PII_TAGS,
+    detect_secrets,
+    privacy_is_locked,
+    redact_sensitive_text,
+    resolve_privacy_tier,
+)
 from .project_resolver import ProjectResolver, is_noise_project_slug
 from .raw_log import RawLog
 from .tokenizer import (
@@ -1069,7 +1076,10 @@ class HubStore:
                 if self._batch_conn is not None:
                     self._batch_privacy_rules = rules
             tier, pii_tags = resolve_privacy_tier(event, rules)
+            privacy = {**(event.get("privacy") or {}), "tier": tier, "pii_tags": pii_tags}
             event["privacy"] = {"tier": tier, "pii_tags": pii_tags}
+            if privacy_is_locked(privacy):
+                event["privacy"]["locked"] = True
 
             prov = event["provenance"]
             if is_low_signal_browser_record(event):
@@ -1113,8 +1123,13 @@ class HubStore:
                     if "content_hash" in existing_cols
                     else ""
                 )
+                old_payload = json.loads(existing["event_json"]) if existing["event_json"] else {}
+                old_privacy = old_payload.get("privacy") or {}
+                old_lock = privacy_is_locked(old_privacy)
+                if old_lock:
+                    tier = strictest_tier([existing["privacy_tier"], tier])
+                    event["privacy"].update(tier=tier, locked=True)
                 if not old_hash:
-                    old_payload = json.loads(existing["event_json"]) if existing["event_json"] else {}
                     old_prov = (
                         old_payload.get("provenance")
                         if isinstance(old_payload.get("provenance"), dict)
@@ -1135,6 +1150,20 @@ class HubStore:
                             old_valid,
                         )
                 if old_hash == content_hash:
+                    # Content identity is independent of permission. A late restriction must
+                    # immediately reach dependent memories, even when the text never changed.
+                    if event["privacy"].get("locked") and (
+                        not old_lock or tier != existing["privacy_tier"]
+                        or not set(pii_tags).issubset(old_privacy.get("pii_tags") or [])
+                    ):
+                        restricted = strictest_tier([existing["privacy_tier"], tier])
+                        refreshed = self._update_raw_privacy_tx(
+                            conn, existing["id"], restricted, now, lock=True, tags=pii_tags,
+                        )
+                        return {
+                            "status": "updated", "event": refreshed, "episode_id": existing["episode_id"],
+                            "links_created": 0,
+                        }
                     return {
                         "status": "existing",
                         "event": self._hydrate_raw(conn, existing),
@@ -2939,13 +2968,16 @@ class HubStore:
         )
         return items
 
-    def update_raw_privacy(self, raw_id: str, new_tier: PrivacyTier) -> dict[str, Any]:
+    def update_raw_privacy(
+        self, raw_id: str, new_tier: PrivacyTier, *, lock: bool | None = None,
+    ) -> dict[str, Any]:
         now = now_ms()
         with self._tx(True) as conn:
-            return self._update_raw_privacy_tx(conn, raw_id, new_tier, now)
+            return self._update_raw_privacy_tx(conn, raw_id, new_tier, now, lock=lock)
 
     def _update_raw_privacy_tx(
         self, conn: sqlite3.Connection, raw_id: str, new_tier: PrivacyTier, now: int,
+        *, lock: bool | None = None, tags: list[str] | None = None,
     ) -> dict[str, Any]:
         row = conn.execute(
             "SELECT * FROM raw_events WHERE id=? AND deleted=0", (raw_id,)
@@ -2953,7 +2985,17 @@ class HubStore:
         if row is None:
             raise HubStoreError("Raw event not found", 404)
         payload = json.loads(row["event_json"])
-        payload["privacy"] = {**(payload.get("privacy") or {}), "tier": new_tier}
+        privacy = {**(payload.get("privacy") or {}), "tier": new_tier}
+        if tags:
+            privacy["pii_tags"] = list(dict.fromkeys([*(privacy.get("pii_tags") or []), *tags]))
+        if new_tier != "local_only" and (
+            any(str(tag).casefold() in HARD_SECRET_PII_TAGS for tag in privacy.get("pii_tags") or [])
+            or detect_secrets(str(row["title"] or "") + "\n" + self._resolve_full_body(row))
+        ):
+            raise HubStoreError("Credential evidence cannot be shared", 403)
+        if lock is not None:
+            privacy["locked"] = lock
+        payload["privacy"] = privacy
         conn.execute(
             """UPDATE raw_events
                SET privacy_tier=?, event_json=?, revision=revision+1, updated_at=?

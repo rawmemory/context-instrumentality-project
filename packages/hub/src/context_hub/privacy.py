@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .anchors import canonicalize_url
-from .models import PrivacyTier, RawEventIn
+from .models import PrivacyTier, RawEventIn, strictest_tier
 
 # High-confidence secret detectors: never allow raw secrets to become shareable
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -186,6 +186,20 @@ DEFAULT_CHANNEL_POLICIES: list[dict[str, Any]] = [
 ]
 
 
+HARD_SECRET_PII_TAGS = frozenset(
+    {"secret", "password", "credential", "api_key", "access_token", *(tag for tag, _ in SECRET_PATTERNS)}
+)
+
+
+def privacy_is_locked(privacy: dict[str, Any]) -> bool:
+    """Recognize both explicit restrictions and older records that only carried a privacy tag."""
+    tags = {str(tag).casefold() for tag in privacy.get("pii_tags") or []}
+    return bool(
+        privacy.get("locked") or tags & HARD_SECRET_PII_TAGS
+        or (privacy.get("tier") == "local_only" and tags & {"unlisted_im_chat", "sensitive_domain"})
+    )
+
+
 def detect_secrets(text: str) -> list[str]:
     if not text:
         return []
@@ -336,10 +350,7 @@ def resolve_privacy_tier(
     all_tags = list(dict.fromkeys(existing_tags + secret_tags))
 
     # Hard firewall: detected raw credentials are ALWAYS locked to local_only
-    if secret_tags or any(
-        tag.casefold() in {"secret", "password", "credential", "api_key", "access_token"}
-        for tag in all_tags
-    ):
+    if any(tag.casefold() in HARD_SECRET_PII_TAGS for tag in all_tags):
         return "local_only", all_tags
 
     # Sensitive domains default to local_only unless explicitly overridden as redacted
@@ -351,11 +362,8 @@ def resolve_privacy_tier(
     ):
         return "local_only", list(dict.fromkeys(all_tags + ["sensitive_domain"]))
 
-    # Locked explicit tier provided on the event takes precedence (except hard firewalls above)
     explicit = privacy.get("tier")
-    is_locked = bool(privacy.get("locked"))
-    if is_locked and explicit in ("local_only", "redacted", "shareable"):
-        return explicit, all_tags
+    is_locked = privacy_is_locked(privacy)
 
     source = str(event.get("source") or "")
     source_root = source.split(".")[0]
@@ -384,6 +392,10 @@ def resolve_privacy_tier(
     # boilerplate plugin `privacy.tier` so plugin-level UI switches act as single source of truth.
     high_priority_rules = [r for r in sorted_rules if int(r.get("priority", 100)) < 100]
     hp_tier = _match_rules(high_priority_rules)
+    if is_locked:
+        # A source rule may restrict an item further but never broaden its individual grant.
+        limit = explicit if explicit in ("local_only", "redacted", "shareable") else "local_only"
+        return strictest_tier([limit, hp_tier]) if hp_tier else limit, all_tags
     if hp_tier is not None:
         return hp_tier, all_tags
 

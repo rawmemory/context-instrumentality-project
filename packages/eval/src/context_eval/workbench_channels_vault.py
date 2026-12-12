@@ -64,7 +64,13 @@ from context_hub.models import (
     new_ulid,
     now_ms,
 )
-from context_hub.privacy import detect_secrets, sanitize_http_url, sanitize_raw_event_urls
+from context_hub.privacy import (
+    HARD_SECRET_PII_TAGS,
+    detect_secrets,
+    privacy_is_locked,
+    sanitize_http_url,
+    sanitize_raw_event_urls,
+)
 from context_hub.store import HubStore, HubStoreError
 from context_hub.tokenizer import index_tokens
 from context_vault import VaultApprovalBroker, VaultAuthError, VaultStore, default_vault_dir
@@ -137,10 +143,10 @@ class AIChatSessionPrivacyIn(BaseModel):
 
 
 class ChatAllowlistUpdateIn(BaseModel):
-    session_id: str
+    session_id: str = Field(..., min_length=1, max_length=256)
     allow: bool
     project: str | None = None
-    tier: str = "shareable"
+    tier: Literal["shareable", "redacted", "local_only"] = "shareable"
     source: str | None = None
 
 
@@ -1804,32 +1810,18 @@ class _DarwinLibProcSampler:
 
 
 _VALID_PRIVACY_TIERS = frozenset({"local_only", "redacted", "shareable"})
-_HARD_SECRET_PII_TAGS = frozenset(
-    {
-        "openai_key",
-        "anthropic_key",
-        "github_token",
-        "github_pat",
-        "aws_key",
-        "private_key",
-        "bearer_jwt",
-        "secret",
-        "password",
-        "credential",
-        "api_key",
-        "access_token",
-    }
-)
 
 
-def _raw_row_has_secret_lock(row: Any) -> bool:
-    """Return True if a raw_events row contains a detected raw credential that must stay local_only."""
+def _raw_row_has_secret_lock(row: Any, *, include_individual: bool = False) -> bool:
+    """Always enforce the credential firewall. Broad source grants also respect per-item limits."""
     try:
-        payload = json.loads(row["event_json"] or "{}") if row["event_json"] else {}
-    except (TypeError, ValueError, KeyError):
-        payload = {}
-    pii_tags = (payload.get("privacy") or {}).get("pii_tags") or []
-    if any(str(t).casefold() in _HARD_SECRET_PII_TAGS for t in pii_tags):
+        payload = json.loads(row["event_json"])
+        privacy = payload.get("privacy") or {}
+        if include_individual and privacy_is_locked(privacy):
+            return True
+        if any(str(t).casefold() in HARD_SECRET_PII_TAGS for t in privacy.get("pii_tags") or []):
+            return True
+    except (TypeError, ValueError, KeyError, AttributeError):
         return True
     row_cols = set(row.keys())
     text_parts = [
@@ -2711,18 +2703,20 @@ def build_channels_and_vault_router(
         with store._tx(False) as conn:
             if source:
                 rows = conn.execute(
-                    "SELECT id, episode_id, event_json FROM raw_events WHERE deleted=0 AND source=? AND json_extract(event_json, '$.context.session_id') = ?",
+                    "SELECT id, episode_id, title, body_text, event_json FROM raw_events WHERE deleted=0 AND source=? AND json_extract(event_json, '$.context.session_id') = ?",
                     (source, session_id),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id, episode_id, event_json FROM raw_events WHERE deleted=0 AND json_extract(event_json, '$.context.session_id') = ?",
+                    "SELECT id, episode_id, title, body_text, event_json FROM raw_events WHERE deleted=0 AND json_extract(event_json, '$.context.session_id') = ?",
                     (session_id,),
                 ).fetchall()
             for r in rows:
                 payload = json.loads(r["event_json"] or "{}")
                 ctx = payload.get("context") or {}
                 if str(ctx.get("session_id") or "") != session_id:
+                    continue
+                if new_tier != "local_only" and _raw_row_has_secret_lock(r):
                     continue
                 matched_ids.append(str(r["id"]))
                 if r["episode_id"]:
@@ -2735,7 +2729,7 @@ def build_channels_and_vault_router(
         # semantic_vectors, and derived artifact privacy stay 100% consistent.
         with store.batch_write():
             for rid in matched_ids:
-                store.update_raw_privacy(rid, new_tier)  # type: ignore[arg-type]
+                store.update_raw_privacy(rid, new_tier, lock=new_tier != "shareable")  # type: ignore[arg-type]
                 updated += 1
             if project:
                 with store._tx(True) as conn:
@@ -4520,28 +4514,26 @@ def build_channels_and_vault_router(
         allowed = set(cur.get("allow_sessions") or [])
         pmap = dict(cur.get("project_map") or {})
         stiers = dict(cur.get("session_tiers") or {})
-        clean_tier = body.tier if body.tier in {"shareable", "redacted"} else "shareable"
-        if body.allow:
+        new_tier = body.tier if body.allow else "local_only"
+        if new_tier != "local_only":
             allowed.add(body.session_id)
-            stiers[body.session_id] = clean_tier
+            stiers[body.session_id] = new_tier
         else:
             allowed.discard(body.session_id)
-            stiers.pop(body.session_id, None)
+            stiers[body.session_id] = "local_only"
         if body.project:
             pmap[body.session_id] = body.project.strip()
-        elif body.session_id in pmap and not body.allow:
+        elif body.session_id in pmap and new_tier == "local_only":
             pmap.pop(body.session_id, None)
         saved = save_chat_allowlist(
             allowlist_path,
             {
                 **cur,
                 "allow_sessions": sorted(allowed),
-                "default_allowed_tier": clean_tier,
                 "session_tiers": stiers,
                 "project_map": pmap,
             },
         )
-        new_tier = clean_tier if body.allow else "local_only"
         updated = _apply_session_policy_to_store(
             body.session_id, new_tier, pmap.get(body.session_id), source=body.source
         )
@@ -4617,7 +4609,7 @@ def build_channels_and_vault_router(
                 stiers[sid] = eff_tier
             else:
                 allowed.discard(sid)
-                stiers.pop(sid, None)
+                stiers[sid] = "local_only"
             if clean_proj is not None:
                 pmap[sid] = clean_proj
 
@@ -8815,7 +8807,10 @@ def build_channels_and_vault_router(
                 target_ids = [
                     str(r["id"])
                     for r in rows
-                    if body.privacy_tier == "local_only" or not _raw_row_has_secret_lock(r)
+                    if body.privacy_tier == "local_only"
+                    or not _raw_row_has_secret_lock(
+                        r, include_individual=r["privacy_tier"] != "shareable",
+                    )
                 ]
                 if target_ids:
                     with store.batch_write():

@@ -38,7 +38,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
+from context_hub.atomic_io import atomic_write_json, backup_corrupt_file, read_json_dict_safe
 from context_hub.models import EventLinkInput, PrivacyTier, RawEventIn
 
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
@@ -105,6 +105,28 @@ def default_chat_inbox_dir(data_dir: Path | None = None) -> Path:
     return root.expanduser() / "inbox" / "chat"
 
 
+def _valid_chat_policy(data: dict[str, Any]) -> bool:
+    tiers = ("local_only", "redacted", "shareable")
+    if data.get("default_allowed_tier", "shareable") not in tiers:
+        return False
+    for key in ("allow_sessions", "ambient_watch_titles", "ambient_exclude_titles", "self_names", "watch_dirs"):
+        value = data.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(entry, str) for entry in value):
+            return False
+    for key in ("session_tiers", "session_aliases", "project_map", "session_display_names"):
+        value = data.get(key, {})
+        if not isinstance(value, dict) or not all(isinstance(item, str) for item in value.values()):
+            return False
+    if not all(tier in tiers for tier in data.get("session_tiers", {}).values()):
+        return False
+    return all(isinstance(data.get(flag, False), bool) for flag in (
+        "ambient_ocr_enabled", "ocr_capture_all_local_only", "ambient_notif_enabled",
+        "notif_capture_all_local_only", "enable_clipboard_bridge", "capture_moments_enabled",
+        "capture_articles_enabled", "articles_default_shareable", "capture_favorites_enabled",
+        "capture_channels_enabled", "capture_miniprogram_enabled",
+    ))
+
+
 def load_chat_allowlist(path: Path | None) -> dict[str, Any]:
     """Load optional `chat_allowlist.json` controlling which IM sessions may leave `local_only`."""
     default: dict[str, Any] = {
@@ -123,70 +145,72 @@ def load_chat_allowlist(path: Path | None) -> dict[str, Any]:
         "notif_capture_all_local_only": False,
         "capture_moments_enabled": True,
         "capture_articles_enabled": True,
-        "articles_default_shareable": True,
+        "articles_default_shareable": False,
         "capture_favorites_enabled": True,
         "capture_channels_enabled": False,
         "capture_miniprogram_enabled": False,
         "session_aliases": {},
         "session_display_names": {},
     }
-    if not path or not path.is_file():
+    if not path or (not path.is_symlink() and not path.exists()):
         return default
-    data, _ = read_json_dict_safe(path)
-    if isinstance(data, dict):
-        return {
-            "allow_sessions": [str(x) for x in (data.get("allow_sessions") or []) if str(x).strip()],
-            "default_allowed_tier": str(data.get("default_allowed_tier") or "shareable"),
-            "session_tiers": {
-                str(k): str(v)
-                for k, v in (data.get("session_tiers") or {}).items()
-                if str(k).strip() and str(v) in {"local_only", "redacted", "shareable"}
-            },
-            "project_map": {
-                str(k): str(v)
-                for k, v in (data.get("project_map") or {}).items()
-                if str(k).strip() and str(v).strip()
-            },
-            "self_names": [str(x).strip() for x in (data.get("self_names") or []) if str(x).strip()],
-            "watch_dirs": [str(x).strip() for x in (data.get("watch_dirs") or []) if str(x).strip()],
-            "enable_clipboard_bridge": bool(data.get("enable_clipboard_bridge", False)),
-            "ambient_ocr_enabled": bool(data.get("ambient_ocr_enabled", False)),
-            "ocr_capture_all_local_only": bool(data.get("ocr_capture_all_local_only", False)),
-            "ambient_notif_enabled": bool(data.get("ambient_notif_enabled", False)),
-            "ambient_watch_titles": [
-                str(x).strip() for x in (data.get("ambient_watch_titles") or []) if str(x).strip()
-            ],
-            "ambient_exclude_titles": [
-                str(x).strip() for x in (data.get("ambient_exclude_titles") or []) if str(x).strip()
-            ],
-            "notif_capture_all_local_only": bool(data.get("notif_capture_all_local_only", False)),
-            "capture_moments_enabled": bool(data.get("capture_moments_enabled", True)),
-            "capture_articles_enabled": bool(data.get("capture_articles_enabled", True)),
-            "articles_default_shareable": bool(data.get("articles_default_shareable", True)),
-            "capture_favorites_enabled": bool(data.get("capture_favorites_enabled", True)),
-            "capture_channels_enabled": bool(data.get("capture_channels_enabled", False)),
-            "capture_miniprogram_enabled": bool(data.get("capture_miniprogram_enabled", False)),
-            "session_aliases": {
-                str(k).strip(): str(v).strip()
-                for k, v in (data.get("session_aliases") or {}).items()
-                if str(k).strip() and str(v).strip()
-            },
-            "session_display_names": {
-                str(k).strip(): str(v).strip()
-                for k, v in (data.get("session_display_names") or {}).items()
-                if str(k).strip() and str(v).strip()
-            },
-        }
-    return default
+    data, corrupt = (None, True) if path.is_symlink() else read_json_dict_safe(path)
+    if corrupt or not isinstance(data, dict) or not _valid_chat_policy(data):
+        if not corrupt and path.is_file():
+            backup_corrupt_file(path)
+        return {k: False if isinstance(v, bool) else v for k, v in default.items()}
+    return {
+        "allow_sessions": [str(x) for x in (data.get("allow_sessions") or []) if str(x).strip()],
+        "default_allowed_tier": str(data.get("default_allowed_tier") or "shareable"),
+        "session_tiers": {
+            str(k): str(v)
+            for k, v in (data.get("session_tiers") or {}).items()
+            if str(k).strip() and str(v) in {"local_only", "redacted", "shareable"}
+        },
+        "project_map": {
+            str(k): str(v)
+            for k, v in (data.get("project_map") or {}).items()
+            if str(k).strip() and str(v).strip()
+        },
+        "self_names": [str(x).strip() for x in (data.get("self_names") or []) if str(x).strip()],
+        "watch_dirs": [str(x).strip() for x in (data.get("watch_dirs") or []) if str(x).strip()],
+        "enable_clipboard_bridge": bool(data.get("enable_clipboard_bridge", False)),
+        "ambient_ocr_enabled": bool(data.get("ambient_ocr_enabled", False)),
+        "ocr_capture_all_local_only": bool(data.get("ocr_capture_all_local_only", False)),
+        "ambient_notif_enabled": bool(data.get("ambient_notif_enabled", False)),
+        "ambient_watch_titles": [
+            str(x).strip() for x in (data.get("ambient_watch_titles") or []) if str(x).strip()
+        ],
+        "ambient_exclude_titles": [
+            str(x).strip() for x in (data.get("ambient_exclude_titles") or []) if str(x).strip()
+        ],
+        "notif_capture_all_local_only": bool(data.get("notif_capture_all_local_only", False)),
+        "capture_moments_enabled": bool(data.get("capture_moments_enabled", True)),
+        "capture_articles_enabled": bool(data.get("capture_articles_enabled", True)),
+        "articles_default_shareable": bool(data.get("articles_default_shareable", False)),
+        "capture_favorites_enabled": bool(data.get("capture_favorites_enabled", True)),
+        "capture_channels_enabled": bool(data.get("capture_channels_enabled", False)),
+        "capture_miniprogram_enabled": bool(data.get("capture_miniprogram_enabled", False)),
+        "session_aliases": {
+            str(k).strip(): str(v).strip()
+            for k, v in (data.get("session_aliases") or {}).items()
+            if str(k).strip() and str(v).strip()
+        },
+        "session_display_names": {
+            str(k).strip(): str(v).strip()
+            for k, v in (data.get("session_display_names") or {}).items()
+            if str(k).strip() and str(v).strip()
+        },
+    }
 
 
 def save_chat_allowlist(path: Path, allowlist: dict[str, Any]) -> dict[str, Any]:
     """Persist `chat_allowlist.json` safely with normalized structure."""
     target = Path(path).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not _valid_chat_policy(allowlist):
+        raise ValueError("Invalid chat consent configuration")
     default_tier = str(allowlist.get("default_allowed_tier") or "shareable")
-    if default_tier not in {"shareable", "redacted"}:
-        default_tier = "shareable"
     normalized = {
         "allow_sessions": sorted(
             {str(x).strip() for x in (allowlist.get("allow_sessions") or []) if str(x).strip()}
@@ -221,7 +245,7 @@ def save_chat_allowlist(path: Path, allowlist: dict[str, Any]) -> dict[str, Any]
         "notif_capture_all_local_only": bool(allowlist.get("notif_capture_all_local_only", False)),
         "capture_moments_enabled": bool(allowlist.get("capture_moments_enabled", True)),
         "capture_articles_enabled": bool(allowlist.get("capture_articles_enabled", True)),
-        "articles_default_shareable": bool(allowlist.get("articles_default_shareable", True)),
+        "articles_default_shareable": bool(allowlist.get("articles_default_shareable", False)),
         "capture_favorites_enabled": bool(allowlist.get("capture_favorites_enabled", True)),
         "capture_channels_enabled": bool(allowlist.get("capture_channels_enabled", False)),
         "capture_miniprogram_enabled": bool(allowlist.get("capture_miniprogram_enabled", False)),
@@ -309,17 +333,12 @@ def _resolve_session_policy(
     tier: PrivacyTier = "local_only"
 
     session_tiers = allowlist.get("session_tiers") or {}
-    explicit_tier: str | None = None
-    for k, v in session_tiers.items():
-        if k.casefold() in keys and v in {"local_only", "redacted", "shareable"}:
-            explicit_tier = str(v)
-            break
+    tier_map = {str(k).casefold(): str(v) for k, v in session_tiers.items()}
+    explicit_tier = tier_map.get(session_id.casefold(), tier_map.get(session_name.casefold()))
 
-    if explicit_tier is not None:
-        tier = explicit_tier  # type: ignore[assignment]
-    elif keys & allowed_set:
-        cand = str(allowlist.get("default_allowed_tier") or "shareable")
-        tier = cand if cand in {"local_only", "redacted", "shareable"} else "shareable"  # type: ignore[assignment]
+    if keys & allowed_set:
+        cand = explicit_tier or str(allowlist.get("default_allowed_tier", "shareable"))
+        tier = cand if cand in {"local_only", "redacted", "shareable"} else "local_only"  # type: ignore[assignment]
 
     project = explicit_project
     if not project:
@@ -836,6 +855,7 @@ def _records_to_raw_events(
                 },
                 privacy={
                     "tier": tier,
+                    "locked": tier != "shareable",
                     "pii_tags": [] if tier != "local_only" else ["unlisted_im_chat"],
                 },
             )
