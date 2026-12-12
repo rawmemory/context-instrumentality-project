@@ -190,3 +190,84 @@ def test_new_citations_checked_even_if_previous_profile_is_public(mixed):
     assert mixed.get_project_profile("public-lab", agent=True)["summary"] == "Verified correction"
     mixed.update_raw_privacy("ev_coarse", "local_only")
     assert mixed.get_project_profile("public-lab", agent=True) is None
+
+
+def test_batch_privacy_lookups_scale_with_references_and_honor_revocation():
+    """Bound SQLite work, independent of scheduler delays and the size of the live archive."""
+    import sqlite3
+    from contextlib import closing
+
+    from context_hub.evidence_visibility import has_private_evidence
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            CREATE TABLE raw_events (
+                id TEXT PRIMARY KEY, source TEXT, privacy_tier TEXT, deleted INTEGER, valid_until INTEGER,
+                event_json TEXT, body_text TEXT, t_start INTEGER
+            );
+            CREATE INDEX by_privacy ON raw_events(privacy_tier, deleted, t_start DESC);
+            WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 20000)
+            INSERT INTO raw_events SELECT 'evt-' || x, 'notes.manual','shareable', 0, NULL, '{}', '', x FROM n;
+        """)
+        ticks = 0
+
+        def step():
+            nonlocal ticks
+            ticks += 1
+            return 0
+
+        refs = [f"evt-{j}" for j in range(1, 263)]
+        conn.set_progress_handler(step, 100)
+        assert not has_private_evidence(conn, refs)
+        conn.set_progress_handler(None, 0)
+        assert ticks < 300, "Small evidence checks must not rescan every allowed row"
+        for clause in ("deleted=1", "privacy_tier='local_only'", "source='vault.fields'", "valid_until=1"):
+            conn.execute(f"UPDATE raw_events SET {clause} WHERE id='evt-133'")
+            assert has_private_evidence(conn, refs)
+            conn.rollback()
+            assert not has_private_evidence(conn, refs)
+        assert has_private_evidence(conn, [*refs, "missing"])
+
+
+def test_project_preview_uses_one_profile_check_and_no_implicit_usage(tmp_path, monkeypatch):
+    from context_hub.models import MemoryCurationIn
+
+    store = HubStore(tmp_path)
+    try:
+        ev = _raw(store, "ev_reference")
+        store.upsert_project_profile({"project": PROJECT, "summary": "River delta", "evidence_ids": [ev]})
+        mem = store.save_manual_memory(
+            MemoryCurationIn(
+                title="Site access", body="Wear a blue badge near the water",
+                project=PROJECT, kind="fact", evidence_ids=[ev],
+            )
+        )
+        calls = []
+        underlying = store.list_project_profiles
+
+        def counted(*args, **kwargs):
+            calls.append(kwargs["agent"])
+            return underlying(*args, **kwargs)
+
+        def count():
+            with store._tx(False) as conn:
+                return conn.execute("SELECT usage_count FROM memories WHERE id=?", (mem["id"],)).fetchone()[0]
+
+        monkeypatch.setattr(store, "list_project_profiles", counted)
+        initial = count()
+        preview = store.get_context_pack(project=PROJECT, agent=True, record_usage=False)
+        assert mem["id"] in {i["id"] for i in preview["memories"]}
+        assert count() == initial
+        assert calls == [True]
+        assert "River delta" in preview["rendered_markdown"]
+        store.get_context_pack(project=PROJECT, agent=True)
+        assert count() == initial + 1
+        store.get_project_state(PROJECT)
+        assert count() == initial + 2
+        store.update_raw_privacy(ev, "local_only")
+        revoked = store.get_context_pack(project=PROJECT, agent=True)
+        assert "River delta" not in str(revoked)
+        assert count() == initial + 2
+    finally:
+        store.close()

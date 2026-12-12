@@ -42,16 +42,18 @@ def _visible_evidence_ids(conn: sqlite3.Connection, ids: set[str]) -> set[str]:
     allowed: set[str] = set()
     for start in range(0, len(source), 250):
         chunk = source[start : start + 250]
-        marks = ",".join("?" for _ in chunk)
+        # A long IN list plus privacy predicates can make SQLite walk the entire
+        # visibility index. Drive a point lookup per citation, even without ANALYZE.
         rows = conn.execute(
-            f"""SELECT id,source,privacy_tier,
-                       CASE WHEN source='voice' THEN event_json END AS event_json,
-                       CASE WHEN source='voice' THEN body_text END AS body_text
-                FROM raw_events WHERE id IN ({marks}) AND deleted=0
-                  AND privacy_tier IN ('shareable','redacted')
-                  AND source!='vault' AND source NOT LIKE 'vault.%'
-                  AND (valid_until IS NULL OR valid_until>?)""",
-            [*chunk, now_ms()],
+            """SELECT r.id, r.source, r.privacy_tier,
+                      CASE WHEN r.source='voice' THEN r.event_json END AS event_json,
+                      CASE WHEN r.source='voice' THEN r.body_text END AS body_text
+               FROM json_each(?) AS refs CROSS JOIN raw_events AS r
+               WHERE r.id=refs.value AND r.deleted=0
+                 AND r.privacy_tier IN ('shareable','redacted')
+                 AND r.source!='vault' AND r.source NOT LIKE 'vault.%'
+                 AND (r.valid_until IS NULL OR r.valid_until>?)""",
+            (json.dumps(chunk), now_ms()),
         ).fetchall()
         allowed.update(
             row["id"] for row in rows if row["source"] != "voice" or eligible_voice(row) is not None

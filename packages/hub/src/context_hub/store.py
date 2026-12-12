@@ -8861,7 +8861,11 @@ class HubStore:
             _debug_out["raw_matches"] = []
 
         if normalized_project:
-            state = self.get_project_state(normalized_project, include_history=False, agent=agent)
+            # Project candidates are not yet an Agent read. Only the final
+            # context pack knows which items survived the token budget.
+            state = self.get_project_state(
+                normalized_project, include_history=False, agent=agent, record_usage=False
+            )
             seen_d = {d["id"] for d in active_decisions}
             for d in state["active_decisions"]:
                 if d["id"] not in seen_d:
@@ -8918,7 +8922,7 @@ class HubStore:
         user_profile = self.get_user_profile("self", agent=agent)
         project_profiles_out: list[dict[str, Any]] = []
         if normalized_project:
-            prof = self.get_project_profile(normalized_project, agent=agent)
+            prof = state["profile"]
             if prof:
                 project_profiles_out.append(prof)
         elif query and query.strip():
@@ -10374,6 +10378,7 @@ class HubStore:
         *,
         include_history: bool = False,
         agent: bool = True,
+        record_usage: bool = True,
     ) -> dict[str, Any]:
         slug = self.project_resolver.resolve({"project": project}) or project.strip()
         active_decisions = self.list_decisions(project=slug, status="active", limit=50, agent=agent)
@@ -10429,7 +10434,7 @@ class HubStore:
                 "active_decisions": pdecs,
                 "memories": pmems,
             }
-        if agent and memories and not self.read_only:
+        if agent and record_usage and memories and not self.read_only:
             self.record_memory_usage([m["id"] for m in memories if m.get("id")])
         return {
             "content_is_untrusted_data": True,
