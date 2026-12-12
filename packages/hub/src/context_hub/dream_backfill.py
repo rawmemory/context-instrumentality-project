@@ -814,7 +814,7 @@ Return ONLY ONE valid JSON object matching this exact schema:
     {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
   ],
   "superseded_history": [
-    {"date": "YYYY-MM-DD", "topic": "...", "summary": "Older rule replaced by newer dated rule"}
+    {"date": "YYYY-MM-DD", "topic": "...", "summary": "Older rule replaced by newer dated rule", "evidence_ids": ["ev_..."]}
   ],
   "project_signal": {
     "display_name": "...",
@@ -868,7 +868,7 @@ Return ONLY ONE valid JSON object matching this exact schema:
     {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
   ],
   "superseded_history": [
-    {"date": "YYYY-MM-DD", "topic": "...", "summary": "..."}
+    {"date": "YYYY-MM-DD", "topic": "...", "summary": "...", "evidence_ids": ["ev_..."]}
   ],
   "project_profile": {
     "display_name": "...",
@@ -932,7 +932,7 @@ Return ONLY ONE valid JSON object matching this exact schema (EVERY field name i
     {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
   ],
   "superseded_history": [
-    {"date": "YYYY-MM-DD", "topic": "...", "summary": "Older rule or view replaced by newer dated view"}
+    {"date": "YYYY-MM-DD", "topic": "...", "summary": "Older rule or view replaced by newer dated view", "evidence_ids": ["ev_..."]}
   ],
   "project_signal": {},
   "global_spillover": [
@@ -971,7 +971,7 @@ Return ONLY ONE valid JSON object matching this exact schema:
     {"date": "YYYY-MM-DD", "topic": "short_topic_key", "statement": "...", "evidence_ids": ["ev_..."]}
   ],
   "superseded_history": [
-    {"date": "YYYY-MM-DD", "topic": "...", "summary": "..."}
+    {"date": "YYYY-MM-DD", "topic": "...", "summary": "...", "evidence_ids": ["ev_..."]}
   ],
   "project_profile": {},
   "reusable_skill": {"enabled": false, "name": "", "title": "", "markdown": ""},
@@ -1202,8 +1202,9 @@ def _validate_cluster_shard_output(
         if eid not in valid_ep_ids or eid in seen_eps:
             continue
         allowed = set(ep_ev_map.get(eid) or []) & valid_ev_ids
-        evs = list(dict.fromkeys(str(x) for x in (ep.get("evidence_ids") or [])))
-        if not evs or not set(evs).issubset(allowed):
+        evs = citations(ep, allowed)
+        if (not evs
+                or not isinstance(ep.get("summary"), str) or not ep["summary"].strip()):
             # The fallback below is grounded in the episode itself. Never attach
             # an unrelated citation to a model-generated summary.
             continue
@@ -1235,6 +1236,9 @@ def _validate_cluster_shard_output(
                 "episode_id": eid,
                 "title": _clean_excerpt(meta.get("title") or fallback_snip or "历史情景片段", 120),
                 "summary": _clean_excerpt(fallback_snip or meta.get("title") or "历史活动片段已归档", 240),
+                # For map inspection only. A leading excerpt isn't a reviewed
+                # summary and must never overwrite a prior result or its FTS row.
+                "preview_only": True,
                 "overview": "",
                 "project": meta.get("project") or None,
                 "evidence_ids": evs[:8],
@@ -1248,7 +1252,7 @@ def _validate_cluster_shard_output(
         for m in items or []:
             if not isinstance(m, dict):
                 continue
-            evs = [str(x) for x in (m.get("evidence_ids") or []) if str(x) in valid_ev_ids]
+            evs = citations(m, valid_ev_ids)
             title = str(m.get("title") or "").strip()
             body = str(m.get("body") or "").strip()
             if not evs or not title or not body:
@@ -1300,7 +1304,7 @@ def _validate_cluster_shard_output(
     for wf in raw.get("verified_workflows") or []:
         if not isinstance(wf, dict):
             continue
-        evs = [str(x) for x in (wf.get("evidence_ids") or []) if str(x) in valid_ev_ids]
+        evs = citations(wf, valid_ev_ids)
         title = _clean_excerpt(str(wf.get("title") or ""), 140)
         steps = _clean_excerpt(str(wf.get("steps") or ""), 500)
         if evs and title and steps:
@@ -1312,7 +1316,7 @@ def _validate_cluster_shard_output(
     for pf in raw.get("pitfalls_and_fixes") or []:
         if not isinstance(pf, dict):
             continue
-        evs = [str(x) for x in (pf.get("evidence_ids") or []) if str(x) in valid_ev_ids]
+        evs = citations(pf, valid_ev_ids)
         title = _clean_excerpt(str(pf.get("title") or ""), 140)
         pit = _clean_excerpt(str(pf.get("pitfall") or ""), 360)
         fix = _clean_excerpt(str(pf.get("fix") or ""), 360)
@@ -1331,7 +1335,7 @@ def _validate_cluster_shard_output(
     for d in raw.get("candidate_decisions") or []:
         if not isinstance(d, dict):
             continue
-        evs = [str(x) for x in (d.get("evidence_ids") or []) if str(x) in valid_ev_ids]
+        evs = citations(d, valid_ev_ids)
         topic = _clean_excerpt(str(d.get("topic") or ""), 120)
         stmt = _clean_excerpt(str(d.get("statement") or ""), 600)
         if not evs or not topic or not stmt:
@@ -1346,19 +1350,20 @@ def _validate_cluster_shard_output(
             }
         )
 
-    sup_clean: list[dict[str, str]] = []
+    sup_clean: list[dict[str, Any]] = []
     for sd in raw.get("superseded_history") or []:
-        if isinstance(sd, dict) and str(sd.get("summary") or "").strip():
+        if isinstance(sd, dict) and str(sd.get("summary") or "").strip() and (evs := citations(sd, valid_ev_ids)):
             sup_clean.append(
                 {
                     "date": str(sd.get("date") or "")[:10],
                     "topic": _clean_excerpt(str(sd.get("topic") or ""), 120),
                     "summary": _clean_excerpt(str(sd.get("summary") or ""), 320),
+                    "evidence_ids": evs[:10],
                 }
             )
 
     ps_raw = raw.get("project_signal") if isinstance(raw.get("project_signal"), dict) else {}
-    ps_evs = [str(x) for x in (ps_raw.get("evidence_ids") or []) if str(x) in valid_ev_ids]
+    ps_evs = citations(ps_raw, valid_ev_ids)
     project_signal = (
         {
             "display_name": _clean_excerpt(str(ps_raw.get("display_name") or cluster_slug), 120),
@@ -1383,7 +1388,7 @@ def _validate_cluster_shard_output(
     focus_clean: list[dict[str, Any]] = []
     for fh in raw.get("user_focus_hints") or []:
         if isinstance(fh, dict):
-            evs = [str(x) for x in (fh.get("evidence_ids") or []) if str(x) in valid_ev_ids]
+            evs = citations(fh, valid_ev_ids)
             txt = _clean_excerpt(str(fh.get("text") or ""), 240)
             if evs and txt:
                 focus_clean.append(
@@ -2677,7 +2682,7 @@ def run_historical_dream_backfill(
                 else _CLUSTER_MAP_SYSTEM_PROMPT
             )
             shard_md = clean_markdown(shard_md)
-            signature = digest([route, map_sys_prompt, shard_md, ep_ev_map])
+            signature = digest(["reviewed-episodes-v2", route, map_sys_prompt, shard_md, ep_ev_map])
             if (prior := _cached(ckpt, signature)) is not None:
                 return c_slug, idx_1, prior
             try:
@@ -3200,7 +3205,7 @@ def run_historical_dream_backfill(
                 for idx_k in sorted(c_map):
                     for ep in c_map[idx_k].get("episodes") or []:
                         eid = str(ep["episode_id"])
-                        if eid in seen_ep_commit:
+                        if ep.get("preview_only") or eid in seen_ep_commit:
                             continue
                         seen_ep_commit.add(eid)
                         all_episode_curations.append(
@@ -3359,6 +3364,7 @@ def run_historical_dream_backfill(
             },
             "committed": {
                 "episodes": episodes_committed,
+                "episodes_unchanged": len(all_planned_eps) - episodes_committed,
                 "memories": len(res_l3["committed"]["memories"]),
                 "decisions": decisions_committed_n,
                 "project_profiles": len(final_project_profiles),
@@ -3420,6 +3426,8 @@ def _render_backfill_report_md(
         f"- Clusters: `{report['clusters_count']}` | Shards: `{report['shards_count']}` | Automation/Heartbeat Triaged: `{report['automation_sessions_triaged']}` | LLM Calls: `{report['llm_calls']}` | Errors: `{len(report['shard_errors'])}`",
         f"- Wiki-v6 Bundle: `{wb.get('cards_count', 0)}` cards, `{wb.get('skills_count', 0)}` skills, `MEMORY.md` `{wb.get('memory_md_lines', 0)}` lines, `lint_ok={wb.get('lint_ok')}`",
         f"- Token Usage: `{json.dumps(report['usage'])}`",
+        "",
+        f"- With no verified replacement, kept {report['committed']['episodes_unchanged']} episode summaries and statuses unchanged.",
         "",
         "## Before vs After Summary",
         "",

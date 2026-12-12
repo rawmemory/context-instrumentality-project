@@ -542,7 +542,12 @@ def test_historical_map_reduce_backfill_privacy_manual_preservation_and_shadow_c
     )
     assert rep["ok"] is True and rep["status"] == "succeeded"
     assert rep["automation_sessions_triaged"] == 1
-    assert rep["committed"]["episodes"] == 2
+    # The second model summary cited a fabricated ID. Its source excerpt is
+    # available in the shard preview but must not advance the curation state.
+    assert rep["committed"]["episodes"] == 1
+    assert rep["committed"]["episodes_unchanged"] >= 1
+    with shadow_store._tx(False) as db:
+        assert db.execute("SELECT status FROM episodes WHERE id=?", (ep2_id,)).fetchone()[0] == "pending_curation"
     assert rep["committed"]["memories"] == 1  # Hallucinated memory dropped!
     assert rep["committed"]["decisions"] == 1
     assert rep["replaced"]["decisions"]["updated"] == 1  # In-place update -> ZERO phantom retracted!

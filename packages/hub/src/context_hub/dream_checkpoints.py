@@ -54,7 +54,7 @@ def _evidence_digest(conn: sqlite3.Connection, cutoff: int) -> str:
     """Detect revisions, deletion, or a stricter grant since the clone, ignoring new rows."""
     h = hashlib.sha256()
     rows = conn.execute(
-        "SELECT rowid, id, privacy_tier, deleted, valid_until, content_hash FROM raw_events "
+        "SELECT rowid, id, privacy_tier, deleted, valid_until, content_hash, revision FROM raw_events "
         "WHERE rowid <= ? ORDER BY rowid",
         (cutoff,),
     )

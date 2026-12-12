@@ -2206,6 +2206,7 @@ class HubStore:
         now: int,
         *,
         reopen_curated: bool = True,
+        promote_projects: bool = True,
     ) -> None:
         rows = conn.execute(
             """SELECT r.id, r.t_start, r.t_end, r.privacy_tier, r.source, r.project, r.event_json
@@ -2238,7 +2239,7 @@ class HubStore:
             (t_start, t_end, tier, new_status, now, int(len(rows) > 1), episode_id),
         )
         ep_project = ep["project"] if ep else None
-        if ep_project:
+        if ep_project and promote_projects:
             for r in rows:
                 if r["project"] is not None:
                     continue
@@ -2274,7 +2275,7 @@ class HubStore:
                 """SELECT e.id, e.project, e.primary_source, e.title
                    FROM episodes e
                    WHERE e.privacy_tier = 'local_only'
-                     AND NOT (e.status='manual' AND e.boundary_reason='evidence_withdrawn')
+                     AND e.status!='manual'
                      AND EXISTS (
                        SELECT 1 FROM episode_events ee
                        JOIN raw_events r ON r.id = ee.raw_id
@@ -2287,11 +2288,12 @@ class HubStore:
                 """SELECT e.id, e.project, e.primary_source, e.title
                    FROM episodes e
                    WHERE e.primary_source != 'voice'
-                     AND NOT (e.status='manual' AND e.boundary_reason='evidence_withdrawn')
+                     AND e.status!='manual'
                      AND EXISTS (
                        SELECT 1 FROM episode_events ee
                        JOIN raw_events r ON r.id = ee.raw_id
                        WHERE ee.episode_id = e.id AND r.deleted = 0 AND r.source = 'voice'
+                         AND r.privacy_tier!='local_only' AND r.episode_id=e.id
                          AND (r.project IS NULL OR e.project IS NULL OR r.project != e.project)
                      )"""
             ).fetchall()
@@ -2316,7 +2318,7 @@ class HubStore:
                     voice_swallowed_ep_count += 1
 
                 ev_rows = conn.execute(
-                    """SELECT r.id, r.source, r.project, r.privacy_tier, r.t_start, r.t_end, r.title
+                    """SELECT r.id, r.source, r.project, r.privacy_tier, r.t_start, r.t_end, r.title, r.episode_id
                        FROM episode_events ee
                        JOIN raw_events r ON r.id = ee.raw_id
                        WHERE ee.episode_id = ? AND r.deleted = 0
@@ -2335,7 +2337,11 @@ class HubStore:
                     r_src = str(r["source"] or "")
                     r_tier = str(r["privacy_tier"] or "shareable")
                     r_proj = str(r["project"] or "")
-                    if has_swallowed_voice and r_src == "voice":
+                    # Reorganize only canonical, shareable sources. A reference
+                    # from another summary cannot change the original grouping.
+                    if r_tier == "local_only" or r["episode_id"] != ep_id:
+                        remain_count += 1
+                    elif has_swallowed_voice and r_src == "voice":
                         key = ("voice", r_tier, r_proj)
                         split_groups.setdefault(key, []).append(r)
                         rescued_voice_events += 1
@@ -2356,7 +2362,7 @@ class HubStore:
                             "UPDATE episodes SET primary_source=?, privacy_tier=?, updated_at=? WHERE id=?",
                             (only_key[0], only_key[1], now, ep_id),
                         )
-                        self._recompute_episode_envelope(conn, ep_id, now)
+                        self._recompute_episode_envelope(conn, ep_id, now, promote_projects=False)
                     continue
 
                 for (grp_src, grp_tier, grp_proj), grp_rows in split_groups.items():
@@ -2417,7 +2423,7 @@ class HubStore:
                         conn.execute("DELETE FROM episodes_fts WHERE episode_id=?", (ep_id,))
                         conn.execute("DELETE FROM episodes WHERE id=?", (ep_id,))
                     else:
-                        self._recompute_episode_envelope(conn, ep_id, now)
+                        self._recompute_episode_envelope(conn, ep_id, now, promote_projects=False)
 
         return {
             "dry_run": dry_run,
