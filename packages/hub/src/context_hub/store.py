@@ -23,6 +23,7 @@ from .anchors import (
     is_low_signal_browser_record,
 )
 from .atomic_io import atomic_write_json, read_json_dict_safe
+from .audio_narrative import classify_ambient_media_signal
 from .blob_store import (
     INLINE_BODY_LIMIT,
     MAX_BLOB_FTS_CHUNKS,
@@ -72,6 +73,7 @@ from .tokenizer import (
     normalize_text,
     score_query_salience,
 )
+from .voice_quality import RECORDING_TRANSPORTS, capture_score, coverage_by_windows, covered
 
 _current_now_ms = now_ms
 
@@ -134,6 +136,20 @@ CREATE TABLE IF NOT EXISTS raw_events (
     updated_at INTEGER NOT NULL,
     UNIQUE(source, connector, source_id)
 );
+-- Preserve transport identities of replaced audio even after soft deletion.
+CREATE TABLE IF NOT EXISTS voice_private_windows (
+    source_id TEXT COLLATE NOCASE NOT NULL,
+    t_start INTEGER NOT NULL,
+    t_end INTEGER NOT NULL,
+    PRIMARY KEY (source_id, t_start, t_end)
+);
+CREATE INDEX IF NOT EXISTS idx_voice_private_windows_end ON voice_private_windows(t_end);
+
+CREATE TABLE IF NOT EXISTS voice_capture_aliases (
+    source_id TEXT PRIMARY KEY COLLATE NOCASE,
+    raw_id TEXT NOT NULL REFERENCES raw_events(id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_raw_time ON raw_events(t_start DESC, id);
 CREATE INDEX IF NOT EXISTS idx_raw_source_time ON raw_events(source, t_start DESC);
 CREATE INDEX IF NOT EXISTS idx_raw_project_time ON raw_events(project, t_start DESC);
@@ -974,6 +990,43 @@ class HubStore:
     # ------------------------------------------------------------------
     # L0 + L1 Ingest, Deterministic Linking, and Episode Segmentation
     # ------------------------------------------------------------------
+    def _protect_voice_interval(
+        self, conn: sqlite3.Connection, event: dict[str, Any], now: int, *, metadata_only: bool = False
+    ) -> int:
+        """No transcript required. Keep only identity and times for VAD-suppressed intervals."""
+        start, end = event["t_start"], event["t_end"]
+        source_id = event["provenance"]["source_id"]
+        if metadata_only:
+            if start <= 0 or not start < end <= start + 86_400_000:
+                raise HubStoreError("Invalid private recording interval", 400)
+            conn.execute(
+                "INSERT OR IGNORE INTO voice_private_windows(source_id,t_start,t_end) VALUES (?,?,?)",
+                (source_id, start, end),
+            )
+        elif event["privacy"]["tier"] != "local_only":
+            if conn.execute(
+                """SELECT 1 FROM voice_private_windows
+                   WHERE source_id=? OR (t_end>? AND t_start<?) LIMIT 1""",
+                (source_id, start, max(end, start+1)),
+            ).fetchone() is None:
+                return 0
+            event["privacy"].update(tier="local_only", locked=True)
+        # A late, stricter interval outranks an earlier import on either transport.
+        # Ignore adjacent intervals and avoid revising an already locked record.
+        private_ids = [
+            row["id"] for row in conn.execute(
+                """SELECT id FROM raw_events WHERE source='voice' AND deleted=0
+                   AND connector IN (?,?,?)
+                   AND ((t_start<? AND t_end>?) OR source_id=? COLLATE NOCASE
+                        OR id IN (SELECT raw_id FROM voice_capture_aliases WHERE source_id=?))
+                   AND (privacy_tier!='local_only' OR json_extract(event_json, '$.privacy.locked') IS NOT 1)""",
+                (*RECORDING_TRANSPORTS, end, start, source_id, source_id),
+            )
+        ]
+        for raw_id in private_ids:
+            self._update_raw_privacy_tx(conn, raw_id, "local_only", now, lock=True)
+        return len(private_ids)
+
     def _match_voice_delivery(
         self, conn: sqlite3.Connection, event: dict[str, Any], now: int,
     ) -> tuple[sqlite3.Row | None, bool]:
@@ -985,25 +1038,27 @@ class HubStore:
         """
         prov = event["provenance"]
         source_id = prov["source_id"]
-        transports = ("record-for-agent/library", "record-for-agent/cloudkit-inbox",
-                      "record-for-agent/icloud-drive")
+        transports = RECORDING_TRANSPORTS
+        self._protect_voice_interval(conn, event, now)
         row = conn.execute(
             """SELECT * FROM raw_events WHERE source='voice' AND connector IN (?,?,?)
                AND source_id IN (?,?,?) ORDER BY deleted DESC, created_at, id LIMIT 1""",
             (*transports, source_id, source_id.lower(), source_id.upper()),
         ).fetchone()
-        private = event["privacy"]["tier"] == "local_only"
+        is_alias = row is None
+        if is_alias:
+            row = conn.execute(
+                """SELECT r.* FROM voice_capture_aliases a JOIN raw_events r ON r.id=a.raw_id
+                   WHERE a.source_id=? AND r.source='voice'""", (source_id,),
+            ).fetchone()
         if row is not None:
             if row["deleted"]:
                 raise HubStoreError("Source record was deleted", 410)
             # Never undo an owner's privacy override just because a transport re-sent a segment.
             if row["privacy_tier"] == "local_only":
                 event["privacy"]["tier"] = "local_only"
-            elif private:
-                self._update_raw_privacy_tx(conn, row["id"], "local_only", now)
-                row = conn.execute("SELECT * FROM raw_events WHERE id=?", (row["id"],)).fetchone()
             old = json.loads(row["event_json"])
-            keep = (row["connector"] != prov["connector"]
+            keep = (is_alias or row["connector"] != prov["connector"]
                     or (old.get("context", {}).get("transcript_status") == "human_verified"
                         and event["context"].get("transcript_status") != "human_verified"))
             prov["source_id"] = row["source_id"]
@@ -1015,26 +1070,54 @@ class HubStore:
         if end <= start or device not in {"apple_watch", "iphone"}:
             return None, False
         matches = conn.execute(
-            """SELECT * FROM raw_events WHERE source='voice' AND deleted=0
+            """SELECT * FROM raw_events WHERE source='voice'
                AND t_start BETWEEN ? AND ? AND t_end > ? AND connector IN (?,?,?)
-               AND COALESCE(json_extract(event_json, '$.context.source_device'), 'apple_watch') = ?
+               AND (deleted=1 OR COALESCE(json_extract(event_json, '$.context.source_device'), 'apple_watch') = ?)
                ORDER BY t_start, id""", (start - 86_400_000, end-1, start, *transports,
                                            "iphone" if device == "apple_watch" else "apple_watch")
         ).fetchall()
-        winner = None
+        active = []
         for previous in matches:
-            overlap = min(end, previous["t_end"]) - max(start, previous["t_start"])
-            if overlap <= 0:
+            if previous["deleted"]:
+                if covered(start, end, previous["t_start"], previous["t_end"]) >= 0.95:
+                    raise HubStoreError("Source record was deleted", 410)
+                # Never expose any text that may overlap an owner's withdrawal.
+                event["privacy"].update(tier="local_only", locked=True)
                 continue
-            if private and previous["privacy_tier"] != "local_only":
-                self._update_raw_privacy_tx(conn, previous["id"], "local_only", now)
             if previous["privacy_tier"] == "local_only":
-                event["privacy"]["tier"] = "local_only"
-            if overlap >= 0.65 * (end - start):
-                winner = previous
-        if winner is not None:
-            winner = conn.execute("SELECT * FROM raw_events WHERE id=?", (winner["id"],)).fetchone()
-        return winner, winner is not None
+                event["privacy"].update(tier="local_only", locked=True)
+            active.append(previous)
+        if coverage_by_windows(start, end, [(r["t_start"], r["t_end"]) for r in active]) < 0.95:
+            return None, False
+        # Existing partitions own their evidence IDs. Only equivalent one-to-one
+        # inputs can change playback identity without losing other citations.
+        winner = active[0]
+        same_window = len(active) == 1 and covered(winner["t_start"], winner["t_end"], start, end) >= 0.95
+        if same_window:
+            old = json.loads(winner["event_json"] or "{}")
+            old_context = old.get("context") or {}
+            verified = classify_transcript_verification(
+                source="voice", kind=winner["kind"], context=old_context, provenance=old.get("provenance")
+            )
+            old_score = capture_score(old_context, int(winner["body_char_len"] or len(winner["body_text"] or "")))
+            new_score = capture_score(event["context"], len(_extract_title_and_body(event)[1]))
+            upgrade = (
+                new_score > old_score and (verified or {}).get("status") != "human_verified"
+                and not old_context.get("transcript_edited_at_ms")
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO voice_capture_aliases(source_id,raw_id) VALUES(?,?)",
+                (winner["source_id"] if upgrade else source_id, winner["id"]),
+            )
+            if upgrade:
+                # The normal update path preserves the evidence ID and rechecks
+                # downstream claims when the selected transcript changes.
+                event["privacy"]["tier"] = strictest_tier(
+                    [event["privacy"]["tier"], winner["privacy_tier"]]
+                )
+                return winner, False
+        winner = conn.execute("SELECT * FROM raw_events WHERE id=?", (winner["id"],)).fetchone()
+        return winner, True
 
     def ingest_event(
         self,
@@ -1051,6 +1134,15 @@ class HubStore:
         if event["t_end"] < event["t_start"]:
             raise HubStoreError("t_end must be >= t_start", 400)
         event.setdefault("t_observed", now)
+
+        if event["source"] == "voice" and event["kind"] == "private_recording_interval":
+            if (event["provenance"]["connector"] not in RECORDING_TRANSPORTS
+                    or event["privacy"].get("tier") != "local_only"
+                    or not event["privacy"].get("locked") or event.get("content")):
+                raise HubStoreError("Invalid private recording interval", 400)
+            with self._tx(True) as conn:
+                changed = self._protect_voice_interval(conn, event, now, metadata_only=True)
+            return {"status": "existing", "restricted": changed}
 
         # Normalize URL if present
         content = event.setdefault("content", {})
@@ -1120,10 +1212,7 @@ class HubStore:
                     context["curation_tier"] = "low_signal"
                 if event.get("attention") is None or float(event["attention"]) > 0.12:
                     event["attention"] = 0.12
-            if event["source"] == "voice" and prov["connector"] in (
-                "record-for-agent/library", "record-for-agent/cloudkit-inbox",
-                "record-for-agent/icloud-drive",
-            ):
+            if event["source"] == "voice" and prov["connector"] in RECORDING_TRANSPORTS:
                 existing, keep = self._match_voice_delivery(conn, event, now)
                 if keep:
                     return {"status": "existing", "event": self._hydrate_raw(conn, existing)}
@@ -1197,7 +1286,30 @@ class HubStore:
                             existing["t_end"],
                             old_valid,
                         )
-                if old_hash == content_hash:
+                switched_capture = (
+                    event["source"] == "voice" and existing["source_id"] != prov["source_id"]
+                )
+                # A matching text digest says nothing about microphone choice,
+                # verified status, a newly attached playback file or media tags.
+                metadata_changed = signal_changed = False
+                if event["source"] == "voice" and prov["connector"] in RECORDING_TRANSPORTS:
+                    if not switched_capture and old_hash == content_hash:
+                        for key in ("ambient_media", "speaker_classification", "markers", "snr_db",
+                                    "snr_source", "speech_seconds", "audio_relative_path", "speech_ratio"):
+                            if key in old_ctx and key not in context:
+                                context[key] = old_ctx[key]
+                    metadata_changed = any(
+                        old_ctx.get(key) != context.get(key)
+                        for key in ("transcript_status", "ambient_media", "speaker_classification",
+                                    "markers", "speech_ratio", "speech_seconds", "snr_db", "snr_source",
+                                    "audio_relative_path", "audio_sha256", "audio_bytes", "audio_format")
+                    )
+                    if metadata_changed:
+                        signal_changed = (
+                            classify_ambient_media_signal({"context": old_ctx, "body_text": full_body})["is_low_signal"]
+                            != classify_ambient_media_signal({"context": context, "body_text": full_body})["is_low_signal"]
+                        )
+                if old_hash == content_hash and not switched_capture and not metadata_changed:
                     # Content identity is independent of permission. A late restriction must
                     # immediately reach dependent memories, even when the text never changed.
                     if event["privacy"].get("locked") and (
@@ -1231,6 +1343,7 @@ class HubStore:
                 changed_words = old_title != title or old_full_body != full_body
                 changed_claim = (
                     changed_words
+                    or signal_changed
                     or old_project != str(eff_project or "")
                     or existing["actor"] != event.get("actor")
                     or (is_pure_live and (
@@ -1305,6 +1418,11 @@ class HubStore:
                         raw_id,
                     ),
                 )
+                if switched_capture:
+                    conn.execute(
+                        "UPDATE raw_events SET connector=?,source_id=?,device_id=? WHERE id=?",
+                        (prov["connector"], prov["source_id"], event.get("device_id"), raw_id),
+                    )
                 if text_or_scope_changed:
                     self._delete_raw_fts_rows(
                         conn,
@@ -2548,6 +2666,12 @@ class HubStore:
                 "SELECT id FROM raw_events WHERE source=? AND connector=? AND source_id=? AND deleted=0",
                 (source, connector, source_id),
             ).fetchone()
+            if row is None and source == "voice" and connector in RECORDING_TRANSPORTS:
+                row = conn.execute(
+                    """SELECT r.id FROM voice_capture_aliases a JOIN raw_events r ON r.id=a.raw_id
+                       WHERE a.source_id=? AND r.source='voice' AND r.deleted=0""",
+                    (source_id,),
+                ).fetchone()
         if row is None:
             return {"deleted": False, "source_id": source_id}
         return self.delete_raw(row["id"])
@@ -3258,7 +3382,7 @@ class HubStore:
                 # A text replacement invalidates fine-grained text/time alignments.
                 # The immutable recording and the original L0 event retain those.
                 for obj in (content, context):
-                    for key in ("transcript_segments", "asr_segments", "segments", "words", "excerpts"):
+                    for key in ("transcript_segments", "asr_segments", "segments", "words", "excerpts", "spans"):
                         obj.pop(key, None)
                 content.pop("summary", None)
                 secret_tags = detect_secrets(f"{new_title}\n{new_full_body}")

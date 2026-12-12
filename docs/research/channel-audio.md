@@ -4,6 +4,8 @@
 
 > 本文基于对已并入本仓库的 `channels/audio/record-for-agent`（源自 `record-for-agent-source` 分支 `ui-iteration`）的**只读源码分析**整理而成，梳理音频端数据流、SQLite 表模型、已有 MCP 与跨渠道接入时的核心缺口。
 
+> 目前的采集、双端去重、私密时间窗与修订规则见[音频证据说明](../AUDIO_EVIDENCE.md)。下文保留初期接入调研记录。
+
 ---
 
 ## 一、 核心结论与接入拍板（TL;DR）

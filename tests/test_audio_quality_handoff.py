@@ -1,0 +1,366 @@
+"""Equivalent simultaneous captures should agree regardless of delivery order."""
+
+import json
+
+import pytest
+
+from context_collectors.audio import AudioCollector, AudioPaths
+from context_collectors.runtime import DirectHubSink, HubCheckpointStore
+from context_hub.mcp_server import execute_expand
+from context_hub.mobile_export import export_mobile_snapshot
+from context_hub.store import HubStore, HubStoreError
+
+T0 = 1796950000000
+WINDOW = 60000
+TRANSPORT = "record-for-agent/icloud-drive"
+LOW = "低信噪比的版本，识别为周三交书稿。"
+HIGH = "高信噪比的版本，确认是周四交书稿。"
+
+
+def manifest(name, device, text, snr, **extra):
+    return dict(
+        id=name,
+        startedAt=T0,
+        endedAt=T0 + WINDOW,
+        sourceDevice=device,
+        transcript=text,
+        snrDb=snr,
+        timeZone="Asia/Shanghai",
+        **extra,
+    )
+
+
+@pytest.fixture
+def rig(tmp_path):
+    root = tmp_path / "Recordings"
+    day = root / "2026-12-11"
+    day.mkdir(parents=True)
+    store = HubStore(tmp_path / "db")
+    sink = DirectHubSink(store)
+    cp = HubCheckpointStore(store)
+    collector = AudioCollector(
+        paths=AudioPaths(icloud_recordings_dirs=[root]), asr_mode="existing_only"
+    )
+
+    def sync(*entries):
+        for item in entries:
+            (day / (item["id"] + ".json")).write_text(json.dumps(item))
+        result = collector.sync(sink, cp)
+        assert not result.skipped_errors
+
+    try:
+        yield store, sync
+    finally:
+        store.close()
+
+
+def voices(store):
+    with store._tx(False) as db:
+        return [
+            dict(r)
+            for r in db.execute("SELECT * FROM raw_events WHERE source='voice' AND deleted=0")
+        ]
+
+
+@pytest.mark.parametrize("arrival", ["together", "watch_first", "phone_first"])
+@pytest.mark.parametrize("better", ["iphone", "apple_watch"])
+def test_later_better_recording_wins_without_changing_evidence_identity(
+    rig, tmp_path, arrival, better
+):
+    store, sync = rig
+    watch = manifest(
+        "w",
+        "apple_watch",
+        HIGH if better == "apple_watch" else LOW,
+        25 if better == "apple_watch" else 3,
+    )
+    phone = manifest(
+        "p", "iphone", HIGH if better == "iphone" else LOW, 25 if better == "iphone" else 3
+    )
+    winner = "p" if better == "iphone" else "w"
+    if arrival == "together":
+        sync(watch, phone)
+        key = voices(store)[0]["id"]
+    else:
+        first, second = (phone, watch) if arrival == "phone_first" else (watch, phone)
+        sync(first)
+        key = voices(store)[0]["id"]
+        if first["id"] != winner:
+            store.remember_from_agent(title="交付日期", body=LOW, kind="fact", evidence_ids=[key])
+        sync(second)
+        assert not store.list_memories(agent=True)
+    rows = voices(store)
+    assert len(rows) == 1 and rows[0]["id"] == key
+    row = rows[0]
+    assert row["body_text"] == HIGH and row["source_id"] == winner
+    out = execute_expand(store, item_id=key)
+    assert HIGH in str(out) and LOW not in str(out)
+    ctx = out["record"]["context"]
+    assert ctx["snr_db"] == 25 and ctx["source_device"] == better
+    assert out["record"]["provenance"]["source_id"] == winner
+    assert ctx["audio_relative_path"].endswith("/" + winner + ".m4a")
+    export_mobile_snapshot(store, tmp_path / "phone")
+    day_files = list((tmp_path / "phone").rglob("*.json"))
+    assert any(f'"segment_id": "{winner}"' in p.read_text() for p in day_files)
+    assert all(LOW not in p.read_text() for p in day_files)
+    sync(phone, watch)
+    assert voices(store) == rows
+
+
+def test_old_transport_identity_can_restrict_and_withdraw_its_replacement(rig):
+    store, sync = rig
+    watch = manifest("oldwatch", "apple_watch", LOW, 3)
+    phone = manifest("newphone", "iphone", HIGH, 26)
+    sync(watch)
+    key = voices(store)[0]["id"]
+    sync(phone)
+    assert store.get_raw(key)["body_text"] == HIGH
+    sync({**watch, "privacyTier": "local_only"})
+    assert store.get_raw(key)["privacy"]["tier"] == "local_only"
+    assert store.get_raw(key)["privacy"]["locked"]
+    assert store.get_raw(key)["body_text"] == HIGH
+    assert store.delete_raw_by_source("voice", TRANSPORT, "oldwatch")["deleted"]
+    sync({**phone, "transcript": HIGH + "！"}, {**watch, "transcript": LOW + "！"})
+    assert voices(store) == []
+
+
+def test_edited_winner_is_not_overwritten_by_high_snr_or_private_retry(rig):
+    store, sync = rig
+    sync(manifest("w", "apple_watch", LOW, 4))
+    key = voices(store)[0]["id"]
+    verified = "周五交书稿，这次已经确认。"
+    store.verify_voice_transcript(key, verified_text=verified)
+    sync(manifest("p", "iphone", HIGH, 50, privacyTier="local_only"))
+    assert len(voices(store)) == 1
+    assert store.get_raw(key)["body_text"] == verified
+    with pytest.raises(HubStoreError):
+        store.get_raw(key, agent=True)
+
+
+def test_vad_matched_power_snr_does_not_invent_measurements():
+    np = pytest.importorskip("numpy")
+    from context_collectors.audio.asr import estimate_snr_db
+
+    sr = 16000
+    rng = np.random.default_rng(1)
+    x = rng.normal(scale=0.01, size=sr * 3).astype(np.float32)
+    x[sr : sr * 2] += np.sin(np.arange(sr) * (2 * np.pi * 430 / sr)) * (0.1 * 2**0.5)
+    parts = [(1.0, 2.0, x[sr : sr * 2])]
+    assert estimate_snr_db(x, sr, parts) == pytest.approx(20.0, abs=1)
+    assert estimate_snr_db(x, sr, []) is None
+    assert estimate_snr_db(x, sr, [(0.0, 3.0, x)]) is None
+    assert estimate_snr_db(x * 0, sr, parts) is None
+    x[4] = float("nan")
+    assert estimate_snr_db(x, sr, parts) is None
+
+
+def fragments(*, first_score=25, remaining_score=25, marker=False):
+    return [
+        dict(
+            manifest(
+                f"w{i}", "apple_watch", HIGH + str(i), first_score if i == 0 else remaining_score
+            ),
+            startedAt=T0 + WINDOW * i,
+            endedAt=T0 + WINDOW * (i + 1),
+            markers=[{"offset": 12}] if i == 0 and marker else [],
+        )
+        for i in range(10)
+    ]
+
+
+def long_recording(**fields):
+    return dict(manifest("p", "iphone", LOW, 12), endedAt=T0 + WINDOW * 10, **fields)
+
+
+@pytest.mark.parametrize("arrival", ["together", "shorts_first", "long_first"])
+def test_complete_asymmetric_recordings_are_represented_once(rig, arrival):
+    store, sync = rig
+    parts = fragments()
+    long = long_recording()
+    if arrival == "together":
+        sync(long, *parts)
+    elif arrival == "shorts_first":
+        for part in parts:
+            sync(part)
+        sync(long)
+    else:
+        sync(long)
+        sync(*parts)
+    expected = {"p"} if arrival == "long_first" else {f"w{i}" for i in range(10)}
+    assert {r["source_id"] for r in voices(store)} == expected
+    assert sum(r["t_end"] - r["t_start"] for r in voices(store)) == WINDOW * 10
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_complete_partitions_compare_the_whole_coverage_and_respect_markers(rig, marked):
+    store, sync = rig
+    sync(long_recording(), *fragments(first_score=25, remaining_score=2, marker=marked))
+    expected = {f"w{i}" for i in range(10)} if marked else {"p"}
+    assert {r["source_id"] for r in voices(store)} == expected
+
+
+def test_union_does_not_double_count_overlapping_short_fragments(rig):
+    store, sync = rig
+    parts = fragments()
+    parts[3].update(startedAt=T0, endedAt=T0 + WINDOW)
+    sync(*parts, long_recording())
+    assert "p" in {r["source_id"] for r in voices(store)}
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_complete_private_interval_protects_every_short_segment(rig, late):
+    store, sync = rig
+    parts = fragments()
+    private = long_recording(privacyTier="local_only")
+    if late:
+        sync(*parts)
+        sync(private)
+    else:
+        sync(*parts, private)
+    assert len(voices(store)) == 10
+    assert {r["privacy_tier"] for r in voices(store)} == {"local_only"}
+
+
+@pytest.mark.parametrize("ordering", ["first", "together", "last"])
+def test_silent_privacy_boundary_survives_vad_and_late_transcript(rig, ordering, tmp_path):
+    store, sync = rig
+    silent = long_recording(privacyTier="local_only", transcript=None, speechRatio=0.01)
+    parts = fragments()
+    outside = dict(
+        manifest("next", "apple_watch", "边界外的语音", 4),
+        startedAt=T0 + WINDOW * 10,
+        endedAt=T0 + WINDOW * 11,
+    )
+    if ordering == "last":
+        sync(*parts, outside)
+        key = voices(store)[0]["id"]
+        store.remember_from_agent(title="私密之前", body=HIGH, kind="fact", evidence_ids=[key])
+        sync(silent)
+        assert not store.list_memories(agent=True)
+    elif ordering == "first":
+        sync(silent)
+        assert not voices(store)
+        sync(*parts, outside)
+    else:
+        sync(*parts, outside, silent)
+    rows = voices(store)
+    assert len(rows) == 11
+    assert [r["source_id"] for r in rows if r["privacy_tier"] != "local_only"] == ["next"]
+    export_mobile_snapshot(store, tmp_path / "mirror")
+    assert all(HIGH not in f.read_text() for f in (tmp_path / "mirror").rglob("*.json"))
+
+
+def test_restriction_on_previously_known_partial_interval_covers_other_mic(rig):
+    store, sync = rig
+    short = fragments()[0]
+    sync(short)
+    sync(long_recording())
+    assert len(voices(store)) == 2
+    sync(dict(short, privacyTier="local_only"))
+    assert {r["privacy_tier"] for r in voices(store)} == {"local_only"}
+
+
+def test_replaying_unseen_peer_after_deletion_cannot_revive_recording(rig):
+    store, sync = rig
+    sync(manifest("a", "iphone", LOW, 1))
+    store.delete_raw(voices(store)[0]["id"])
+    sync(manifest("b", "apple_watch", HIGH, 56))
+    assert not voices(store)
+
+
+def test_companion_checkpoint_rechecks_privacy_and_corrections_without_engine_change(rig, tmp_path):
+    import sqlite3
+
+    store, _ = rig
+    library = tmp_path / "Library"
+    library.mkdir()
+    collector = AudioCollector(paths=AudioPaths(library_dir=library), asr_mode="existing_only")
+    sink = DirectHubSink(store)
+    cp = HubCheckpointStore(store)
+    with sqlite3.connect(library / "library.sqlite3") as db:
+        db.executescript("""
+            CREATE TABLE recordings(id PRIMARY KEY, started_at, ended_at, manifest_json, session_id, sequence);
+            CREATE TABLE transcripts(recording_id PRIMARY KEY, transcript_json);
+        """)
+        db.execute("INSERT INTO recordings VALUES('w', ?, ?, '{}', 'day', 1)", (T0, T0 + WINDOW))
+        db.execute(
+            "INSERT INTO transcripts VALUES('w', ?)", (json.dumps(dict(text=LOW, engine="same")),)
+        )
+        db.commit()
+        assert collector.sync(sink, cp).created == 1
+        old = voices(store)[0]
+        db.execute(
+            "UPDATE transcripts SET transcript_json=?",
+            (json.dumps(dict(text=HIGH, engine="same", humanVerified=True)),),
+        )
+        db.commit()
+        collector.sync(sink, cp)
+        current = voices(store)[0]
+        assert current["id"] == old["id"] and current["body_text"] == HIGH
+        assert collector.sync(sink, cp).events_emitted == 0
+        db.execute(
+            "UPDATE recordings SET manifest_json=?", (json.dumps(dict(privacyTier="local_only")),)
+        )
+        db.commit()
+        collector.sync(sink, cp)
+        assert voices(store)[0]["privacy_tier"] == "local_only"
+        assert collector.sync(sink, cp).events_emitted == 0
+
+
+def test_origin_asr_and_old_spans_do_not_survive_in_agent_response(rig):
+    store, _ = rig
+    raw = store.ingest_event(
+        dict(
+            source="voice",
+            kind="transcript_segment",
+            t_start=T0,
+            t_end=T0 + WINDOW,
+            content={
+                "title": LOW,
+                "text": LOW,
+                "transcript": LOW,
+                "spans": [{"start": 2, "text": LOW}],
+            },
+            context={
+                "asr_engine": "other",
+                "transcript_status": "machine_asr",
+                "original_apple_transcript": "最先到达的旧转写",
+            },
+            provenance={"connector": TRANSPORT, "source_id": "checked"},
+        )
+    )["event"]["id"]
+    store.verify_voice_transcript(raw, verified_text=HIGH)
+    result = str(execute_expand(store, item_id=raw))
+    assert "最先到达的旧转写" not in result and LOW not in result and HIGH in result
+    assert "最先到达的旧转写" in str(store.get_raw(raw, agent=False))
+
+
+def test_same_text_late_ambient_tag_quarantines_its_prior_memory(rig, tmp_path):
+    store, sync = rig
+    old = manifest("early", "apple_watch", HIGH, 18)
+    sync(old)
+    key = voices(store)[0]["id"]
+    store.remember_from_agent(title="交付日期", body=HIGH, kind="fact", evidence_ids=[key])
+    assert store.list_memories(agent=True)
+    sync(dict(old, ambientMedia=True))
+    assert store.get_raw(key)["context"]["ambient_media"] is True
+    assert not store.list_memories(agent=True)
+    export_mobile_snapshot(store, tmp_path / "mobile")
+    assert all(HIGH not in f.read_text() for f in (tmp_path / "mobile").rglob("*.json"))
+
+
+def test_same_text_owner_verification_survives_later_retry(rig):
+    store, sync = rig
+    old = manifest("verified", "apple_watch", HIGH, 14)
+    sync(old)
+    sync(dict(old, humanVerified=True))
+    key = voices(store)[0]["id"]
+    assert store.get_raw(key)["context"]["transcript_status"] == "human_verified"
+    sync(dict(old, transcript=LOW))
+    assert store.get_raw(key)["body_text"] == HIGH
+
+
+def test_unknown_or_conflicting_privacy_fields_default_private(rig):
+    store, sync = rig
+    sync(manifest("a", "apple_watch", HIGH, 14, privacyTier="shareable", privacy_tier="local_only"))
+    assert voices(store)[0]["privacy_tier"] == "local_only"

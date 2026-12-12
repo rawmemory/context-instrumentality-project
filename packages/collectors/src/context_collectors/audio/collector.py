@@ -13,8 +13,8 @@ Solves all 5 integration gaps documented in `docs/research/channel-audio.md`:
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
-import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +23,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from context_hub.cloud_files import local_file_stat
 from context_hub.models import Privacy, RawEventIn
+from context_hub.voice_quality import (
+    capture_score,
+    coverage_by_windows,
+    covered,
+    finite_snr,
+    partition_priority,
+)
 
 from ..runtime import (
     CheckpointBackend,
@@ -153,42 +160,11 @@ def _normalize_source_device(manifest: dict[str, Any]) -> str:
     return raw or "apple_watch"
 
 
-def _overlap_ratio_ms(a_start: int, a_end: int, b_start: int, b_end: int) -> float:
-    dur_a = max(1, a_end - a_start)
-    overlap = min(a_end, b_end) - max(a_start, b_start)
-    if overlap <= 0:
-        return 0.0
-    # A minute covered by a longer clip may be dropped, never the other nine minutes.
-    return overlap / float(dur_a)
-
-
-def _segment_quality_score(
-    *,
-    has_markers: bool,
-    speech_seconds: float | None,
-    text_len: int,
-    source_device: str,
-    snr_db: Any = None,
-) -> float:
-    score = 0.0
-    if has_markers:
-        score += 10_000.0
-    if speech_seconds is not None and speech_seconds > 0:
-        score += float(speech_seconds) * 10.0
-    score += float(text_len)
-    if isinstance(snr_db, (int, float)) and math.isfinite(snr_db):
-        score += min(60, max(-20, snr_db)) * 5.0
-    if source_device == "iphone":
-        # Slight tie-break in favor of iPhone built-in mic when quality is otherwise equal
-        score += 0.5
-    return round(score, 3)
-
-
 def deduplicate_overlapping_device_segments(
     candidates: list[dict[str, Any]],
     *,
     prior_windows: list[dict[str, Any]] | None = None,
-    min_overlap_ratio: float = 0.65,
+    min_overlap_ratio: float = 0.95,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Arbitrate overlapping iPhone vs Apple Watch segments on wall-clock timestamps.
 
@@ -198,10 +174,21 @@ def deduplicate_overlapping_device_segments(
     existing_windows: list[dict[str, Any]] = [
         dict(w) for w in (prior_windows or []) if isinstance(w, dict)
     ]
-    # Evaluate highest-quality candidates first so the strongest capture always wins.
+    # Apply the complete privacy interval before rejecting anything. One long
+    # suppressed segment may cover several independent, higher-quality clips.
+    private_windows = [(int(w.get("t_start") or 0), int(w.get("t_end") or 0))
+                       for w in candidates if w.get("is_local_only")]
+    for cand in candidates:
+        if any(covered(int(cand.get("t_start") or 0), int(cand.get("t_end") or 0), a, b) > 0
+               for a, b in private_windows):
+            cand["is_local_only"] = True
+            if "event" in cand:
+                cand["event"].privacy = Privacy(tier="local_only", locked=True)
+    # Pick coherent multi-clip partitions before individual score tie breaks.
     ordered = sorted(
         candidates,
         key=lambda c: (
+            -partition_priority(c, candidates, min_overlap_ratio),
             -float(c.get("score") or 0.0),
             int(c.get("t_start") or 0),
             str(c.get("recording_id") or ""),
@@ -219,7 +206,8 @@ def deduplicate_overlapping_device_segments(
         t_end = max(t_start + 1, int(cand.get("t_end") or t_start))
         score = float(cand.get("score") or 0.0)
 
-        matched_winner: dict[str, Any] | None = None
+        matches: list[dict[str, Any]] = []
+        intervals: list[tuple[int, int]] = []
         if t_start > 0:
             for win in accepted_windows:
                 if str(win.get("recording_id") or "") == rid:
@@ -227,28 +215,21 @@ def deduplicate_overlapping_device_segments(
                 if str(win.get("source_device") or "apple_watch") == dev:
                     continue
                 w_start = int(win.get("t_start") or 0)
-                if w_start <= 0:
-                    continue
                 w_end = max(w_start + 1, int(win.get("t_end") or w_start))
-                if _overlap_ratio_ms(t_start, t_end, w_start, w_end) >= min_overlap_ratio and (
-                    win.get("_from_prior_pass") or float(win.get("score") or 0.0) >= score
+                if w_start <= 0 or w_end <= t_start or w_start >= t_end:
+                    continue
+                if win.get("_from_prior_pass") and (
+                    cand.get("is_local_only") or win.get("score_policy") != 2
+                    or float(win.get("score") or 0.0) < score
                 ):
-                    # A private late arrival must reach the Hub to tighten a prior winner.
-                    # It resolves the winning identity in the same transaction as privacy propagation.
-                    if win.get("_from_prior_pass") and cand.get("is_local_only"):
-                        break
-                    matched_winner = win
-                    break
+                    # Only the Hub can replace a prior evidence ID or withdraw
+                    # dependent memories after receiving a privacy revision.
+                    continue
+                matches.append(win)
+                intervals.append((w_start, w_end))
 
-        if matched_winner is not None:
-            # Propagate strictest privacy if a superseded local_only overlaps an in-batch winner
-            if cand.get("is_local_only"):
-                win_rid = str(matched_winner.get("recording_id") or "")
-                for w_cand in winners:
-                    if str(w_cand.get("recording_id") or "") == win_rid and "event" in w_cand:
-                        w_cand["event"].privacy = Privacy(tier="local_only", locked=True)
-                        w_cand["is_local_only"] = True
-                        break
+        if matches and coverage_by_windows(t_start, t_end, intervals) >= min_overlap_ratio:
+            matched_winner = matches[0]
             superseded.append(
                 {
                     **cand,
@@ -266,6 +247,7 @@ def deduplicate_overlapping_device_segments(
                 "t_start": t_start,
                 "t_end": t_end,
                 "score": score,
+                "score_policy": 2,
             }
         )
 
@@ -277,6 +259,33 @@ def deduplicate_overlapping_device_segments(
     ]
     cleaned_windows.sort(key=lambda w: int(w.get("t_start") or 0))
     return winners, superseded, cleaned_windows[-250:]
+
+
+def _manifest_private(manifest: dict[str, Any]) -> bool:
+    for key in ("privacyTier", "privacy_tier"):
+        value = manifest.get(key)
+        if value is not None and (not isinstance(value, str) or value.strip().lower() not in {"", "shareable"}):
+            return True
+    return False
+
+
+def _send_private_window(
+    manifest: dict[str, Any], sink: HubSink, report: SyncReport, recording_id: str, connector: str,
+) -> None:
+    """Protect a private interval even if VAD, missing audio or ASR suppresses the transcript."""
+    if not _manifest_private(manifest):
+        return
+    start = _parse_iso_or_ms(manifest.get("startedAt"))
+    end = _parse_iso_or_ms(manifest.get("endedAt"))
+    if not 0 < start < end:
+        return
+    marker = RawEventIn(
+        source="voice", kind="private_recording_interval", t_start=start, t_end=end,
+        provenance={"connector": connector, "source_id": recording_id},
+        privacy=Privacy(tier="local_only", locked=True),
+    )
+    result = sink.emit_batch("audio", [marker])
+    report.spooled += result.get("spooled", 0)
 
 
 def _build_voice_event(
@@ -293,6 +302,7 @@ def _build_voice_event(
     device_id: str | None = None,
     audio_path: Path | None = None,
     speech_seconds: float | None = None,
+    estimated_snr: float | None = None,
     existing_tr: dict[str, Any] | None = None,
     audio_relative_path: str | None = None,
 ) -> RawEventIn:
@@ -329,7 +339,7 @@ def _build_voice_event(
     title = f"[语音 {dt_label}] {snippet}" if dt_label else f"[语音] {snippet}"
 
     is_human_verified = bool(
-        manifest.get("humanVerified") or (existing_tr or {}).get("humanVerified")
+        manifest.get("humanVerified") is True or (existing_tr or {}).get("humanVerified") is True
     )
     source_device = _normalize_source_device(manifest)
     capture_mode = (
@@ -347,14 +357,7 @@ def _build_voice_event(
         ).strip()
         or None
     )
-    raw_privacy = (
-        str(manifest.get("privacyTier") or manifest.get("privacy_tier") or "").strip().lower()
-    )
-    explicit_privacy = (
-        Privacy(tier="local_only", locked=True)
-        if raw_privacy not in {"", "shareable"}
-        else Privacy()
-    )
+    explicit_privacy = Privacy(tier="local_only", locked=True) if _manifest_private(manifest) else Privacy()
 
     context: dict[str, Any] = {
         "session_id": str(manifest.get("sessionID") or group_id),
@@ -380,6 +383,10 @@ def _build_voice_event(
     }
     if speech_seconds is not None:
         context["speech_seconds"] = speech_seconds
+    measured = finite_snr(estimated_snr)
+    snr = measured if measured is not None else finite_snr(manifest.get("snrDb", manifest.get("snrDB")))
+    if snr is not None:
+        context.update(snr_db=snr, snr_source="local_vad" if measured is not None else "manifest")
     if (
         isinstance(loc, dict)
         and loc.get("latitude") is not None
@@ -529,6 +536,7 @@ class AudioCollector:
         cp = checkpoints.get(self.name, source_key)
         cursor = dict((cp or {}).get("cursor") or {})
         processed: dict[str, str] = dict(cursor.get("processed") or {})
+        revisions: dict[str, str] = dict(cursor.get("revisions") or {})
 
         st = db_path.stat()
         with open_readonly_sqlite(db_path) as conn:
@@ -550,29 +558,42 @@ class AudioCollector:
             existing_tr = json.loads(row["transcript_json"]) if row["transcript_json"] else None
             apple_text = str((existing_tr or {}).get("text") or "").strip()
 
-            want_sensevoice = transcriber is not None and (
-                self.upgrade_apple_transcripts or not apple_text
-            )
-            desired_sig = (
-                f"asr:{transcriber.engine_name}"
-                if want_sensevoice and transcriber
-                else (
-                    f"existing:{(existing_tr or {}).get('engine', 'apple')}"
-                    if apple_text
-                    else "none"
-                )
-            )
-            if prior_sig == desired_sig or (
-                prior_sig and prior_sig.startswith("asr:") and not want_sensevoice
-            ):
-                continue
-
             manifest = json.loads(row["manifest_json"])
             manifest.setdefault("startedAt", row["started_at"])
             manifest.setdefault("endedAt", row["ended_at"])
             manifest.setdefault("sessionID", row["session_id"])
             manifest.setdefault("sequence", row["sequence"])
             t_start = _parse_iso_or_ms(manifest["startedAt"])
+            # Engine names do not identify user edits, sharing changes or late
+            # corrections. Store a one-way revision digest in the local cursor.
+            revision = hashlib.sha256(
+                json.dumps([manifest, existing_tr], sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            verified = bool(apple_text) and (
+                (existing_tr or {}).get("humanVerified") is True or manifest.get("humanVerified") is True
+            )
+            want_sensevoice = transcriber is not None and not verified and (
+                self.upgrade_apple_transcripts or not apple_text
+            )
+            desired_sig = (
+                f"asr:{transcriber.engine_name}"
+                if want_sensevoice and transcriber
+                else (
+                    f"existing:{(existing_tr or {}).get('engine') or 'apple-speech-transcriber'}"
+                    if apple_text
+                    else "none"
+                )
+            )
+            if prior_sig == desired_sig and revisions.get(rid) == revision:
+                continue
+            if prior_sig and prior_sig.startswith("asr:") and not want_sensevoice and not verified:
+                # Do not downgrade a locally upgraded transcript when ASR is
+                # temporarily absent. Still process restrictions immediately.
+                if revisions.get(rid) != revision:
+                    _send_private_window(manifest, sink, report, rid, "record-for-agent/library")
+                continue
+            if not apple_text or want_sensevoice:
+                _send_private_window(manifest, sink, report, rid, "record-for-agent/library")
             audio_file = _locate_audio_file(library_dir, rid, manifest)
 
             text = ""
@@ -580,6 +601,7 @@ class AudioCollector:
             engine = "none"
             locale = "zh-CN"
             speech_s: float | None = None
+            estimated_snr: float | None = None
             asr_succeeded = False
 
             if want_sensevoice and transcriber is not None and audio_file is not None:
@@ -598,6 +620,7 @@ class AudioCollector:
                     engine = asr_res.engine
                     locale = asr_res.locale
                     speech_s = asr_res.speech_seconds
+                    estimated_snr = getattr(asr_res, "snr_db", None)
                 except Exception as exc:  # noqa: BLE001
                     report.skipped_errors += 1
                     report.errors.append(f"asr:{rid[:8]}: {exc}")
@@ -636,6 +659,7 @@ class AudioCollector:
 
             handled_this_pass += 1
             processed[rid] = f"asr:{engine}" if asr_succeeded else f"existing:{engine}"
+            revisions[rid] = revision
 
             if not text.strip():
                 # Pure silence — checkpointed so we don't waste CPU re-running ASR
@@ -654,6 +678,7 @@ class AudioCollector:
                     original_apple_transcript=apple_text if apple_text else None,
                     audio_path=audio_file,
                     speech_seconds=speech_s,
+                    estimated_snr=estimated_snr,
                     existing_tr=None if asr_succeeded else existing_tr,
                 )
             )
@@ -673,7 +698,7 @@ class AudioCollector:
             inode=st.st_ino,
             file_size=st.st_size,
             mtime_ns=st.st_mtime_ns,
-            cursor={"processed": processed, "total_known": len(rows)},
+            cursor={"processed": processed, "revisions": revisions, "total_known": len(rows)},
         )
         report.watermark = f"library_processed={len(processed)}/{len(rows)}"
 
@@ -724,6 +749,8 @@ class AudioCollector:
                 manifest = json.loads(meta_path.read_text(encoding="utf-8"))
                 rid = str(manifest.get("id") or meta_path.stem)
                 t_start = _parse_iso_or_ms(manifest.get("startedAt"))
+                if not str(manifest.get("transcript") or "").strip():
+                    _send_private_window(manifest, sink, report, rid, "record-for-agent/cloudkit-inbox")
                 audio_file: Path | None = None
                 for cand_name in (
                     manifest.get("fileName"),
@@ -742,10 +769,13 @@ class AudioCollector:
                 engine = str(manifest.get("asr_engine") or "inbox-metadata")
                 locale = str(manifest.get("locale") or "zh-CN")
                 speech_s: float | None = None
+                estimated_snr: float | None = None
                 ran_asr = False
 
                 needs_asr = bool(
-                    audio_file is not None and (self.upgrade_apple_transcripts or not text)
+                    audio_file is not None and (not text or (
+                        self.upgrade_apple_transcripts and manifest.get("humanVerified") is not True
+                    ))
                 )
                 if needs_asr and transcriber is None:
                     if not text:
@@ -769,6 +799,7 @@ class AudioCollector:
                         engine = asr_res.engine
                         locale = asr_res.locale
                         speech_s = asr_res.speech_seconds
+                        estimated_snr = getattr(asr_res, "snr_db", None)
                         if not manifest.get("endedAt") and asr_res.audio_seconds > 0:
                             manifest["endedAt"] = t_start + round(asr_res.audio_seconds * 1000)
                     except Exception as exc:  # noqa: BLE001
@@ -796,6 +827,7 @@ class AudioCollector:
                             locator=f"record-for-agent://inbox/{rid}",
                             audio_path=audio_file,
                             speech_seconds=speech_s,
+                            estimated_snr=estimated_snr,
                         )
                     )
                 pending_checkpoints.append(
@@ -885,6 +917,11 @@ class AudioCollector:
             if (
                 cp
                 and (cp.get("cursor") or {}).get("assets") == assets
+                and not (
+                    ((cp.get("cursor") or {}).get("skipped") == "silence_vad"
+                     or (cp.get("cursor") or {}).get("has_transcript") is False)
+                    and not (cp.get("cursor") or {}).get("privacy_checked")
+                )
                 and int(cp.get("inode") or 0) == st.st_ino
                 and int(cp.get("file_size") or 0) == st.st_size
                 and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
@@ -917,6 +954,8 @@ class AudioCollector:
                     if ".txt" in assets and local_file_stat(txt_path):
                         text = txt_path.read_text(encoding="utf-8").strip()
 
+                if not text:
+                    _send_private_window(manifest, sink, report, rid, "record-for-agent/icloud-drive")
                 if (
                     isinstance(raw_ratio, (int, float))
                     and not isinstance(raw_ratio, bool)
@@ -932,7 +971,7 @@ class AudioCollector:
                         inode=st.st_ino,
                         file_size=st.st_size,
                         mtime_ns=st.st_mtime_ns,
-                        cursor={"assets": assets, "recording_id": rid, "skipped": "silence_vad"},
+                        cursor={"assets": assets, "recording_id": rid, "skipped": "silence_vad", "privacy_checked": True},
                     )
                     continue
 
@@ -952,6 +991,8 @@ class AudioCollector:
                         audio_file = c
                         break
                 if audio_file and not audio_matches_manifest(audio_file, manifest):
+                    if text:
+                        _send_private_window(manifest, sink, report, rid, "record-for-agent/icloud-drive")
                     stats["icloud_unverified"] = stats.get("icloud_unverified", 0) + 1
                     report.skipped_errors += 1
                     continue
@@ -962,11 +1003,14 @@ class AudioCollector:
                 )
                 locale = str(manifest.get("locale") or "zh-CN")
                 speech_s: float | None = None
+                estimated_snr: float | None = None
                 ran_asr = False
                 original_apple = text or None
 
                 needs_asr = bool(
-                    audio_file is not None and (self.upgrade_apple_transcripts or not text)
+                    audio_file is not None and (not text or (
+                        self.upgrade_apple_transcripts and manifest.get("humanVerified") is not True
+                    ))
                 )
                 if needs_asr and transcriber is None:
                     if not text:
@@ -988,6 +1032,7 @@ class AudioCollector:
                         engine = asr_res.engine
                         locale = asr_res.locale
                         speech_s = asr_res.speech_seconds
+                        estimated_snr = getattr(asr_res, "snr_db", None)
                         if not manifest.get("endedAt") and asr_res.audio_seconds > 0:
                             manifest["endedAt"] = t_start + round(asr_res.audio_seconds * 1000)
                     except Exception as exc:  # noqa: BLE001
@@ -1018,6 +1063,7 @@ class AudioCollector:
                             "recording_id": rid,
                             "engine": f"asr:{engine}",
                             "has_transcript": False,
+                            "privacy_checked": True,
                         },
                     )
                     continue
@@ -1034,6 +1080,7 @@ class AudioCollector:
                     original_apple_transcript=original_apple if ran_asr else None,
                     audio_path=audio_file,
                     speech_seconds=speech_s,
+                    estimated_snr=estimated_snr,
                     audio_relative_path=audio_rel,
                 )
                 candidates.append(
@@ -1041,15 +1088,9 @@ class AudioCollector:
                         "recording_id": rid,
                         "source_device": source_device,
                         "t_start": t_start,
-                        "t_end": t_end,
+                        "t_end": ev.t_end or t_end,
                         "is_local_only": ev.privacy.tier == "local_only",
-                        "score": _segment_quality_score(
-                            has_markers=has_markers,
-                            speech_seconds=speech_s,
-                            text_len=len(text.strip()),
-                            source_device=source_device,
-                            snr_db=manifest.get("snrDb", manifest.get("snrDB")),
-                        ),
+                        "score": capture_score(ev.context, len(text.strip())),
                         "event": ev,
                         "source_key": source_key,
                         "stat": st,

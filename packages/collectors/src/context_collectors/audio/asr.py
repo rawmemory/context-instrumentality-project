@@ -10,6 +10,7 @@ Design goals:
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
@@ -69,6 +70,7 @@ class ASRResult:
     audio_seconds: float = 0.0
     speech_seconds: float = 0.0
     elapsed_ms: int = 0
+    snr_db: float | None = None
 
     @property
     def rtf(self) -> float:
@@ -229,6 +231,44 @@ def decode_audio_to_pcm16k(audio_path: Path) -> tuple[Any, int]:
         wav_path.unlink(missing_ok=True)
 
 
+def estimate_snr_db(samples: Any, sr: int, speech: list[tuple[float, float, Any]]) -> float | None:
+    """Approximate SNR from speech and background in the same decoded recording.
+
+    Use 20 ms median frame powers to reduce sensitivity to individual clicks.
+    No noise reference, insufficient voice, invalid data or digital silence
+    means there is no estimate, rather than an artificially perfect recording.
+    """
+    if not speech or sr <= 0:
+        return None
+    import numpy as np
+
+    size = max(1, sr // 50)
+    n = len(samples) // size
+    if n < 20:
+        return None
+    frames = np.asarray(samples[: n * size], dtype=np.float32).reshape(n, size)
+    powers = np.einsum("ij,ij->i", frames, frames, dtype=np.float64) / size
+    if not np.isfinite(powers).all():
+        return None
+    active = np.zeros(n, dtype=bool)
+    background = np.ones(n, dtype=bool)
+    for start_s, end_s, _ in speech:
+        if not math.isfinite(start_s) or not math.isfinite(end_s) or end_s <= start_s:
+            return None
+        left = min(n, max(0, math.ceil(start_s * sr / size)))
+        right = max(0, min(n, int(end_s * sr / size)))
+        active[left:right] = True
+        # Exclude 60 ms on both sides of an uncertain VAD boundary.
+        background[max(0, left - 3):right + 3] = False
+    if int(active.sum()) < 10 or int(background.sum()) < 10:
+        return None
+    noise = float(np.median(powers[background]))
+    signal = float(np.median(powers[active])) - noise
+    if noise < 1e-10 or signal <= 0.0:
+        return None
+    return round(min(60.0, max(-20.0, 10.0 * math.log10(signal / noise))), 2)
+
+
 class SenseVoiceASR:
     """Offline multilingual ASR powered by `sherpa-onnx` SenseVoice-Small + Silero-VAD."""
 
@@ -378,5 +418,6 @@ class SenseVoiceASR:
             locale=locale,
             audio_seconds=round(audio_seconds, 2),
             speech_seconds=round(speech_seconds, 2),
+            snr_db=estimate_snr_db(samples, sr, vad_segments) if self._vad_config is not None else None,
             elapsed_ms=round((time.perf_counter() - t0) * 1000),
         )
