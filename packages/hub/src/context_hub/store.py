@@ -916,6 +916,67 @@ class HubStore:
     # ------------------------------------------------------------------
     # L0 + L1 Ingest, Deterministic Linking, and Episode Segmentation
     # ------------------------------------------------------------------
+    def _match_voice_delivery(
+        self, conn: sqlite3.Connection, event: dict[str, Any], now: int,
+    ) -> tuple[sqlite3.Row | None, bool]:
+        """Match one stable recording over supported transports; never replay a tombstone.
+
+        Files and the old companion can arrive in either order. Reusing the first evidence ID
+        keeps its citations, owner edits and retention decisions intact. A private duplicate
+        must still restrict the existing evidence and all downstream memories.
+        """
+        prov = event["provenance"]
+        source_id = prov["source_id"]
+        transports = ("record-for-agent/library", "record-for-agent/cloudkit-inbox",
+                      "record-for-agent/icloud-drive")
+        row = conn.execute(
+            """SELECT * FROM raw_events WHERE source='voice' AND connector IN (?,?,?)
+               AND source_id IN (?,?,?) ORDER BY deleted DESC, created_at, id LIMIT 1""",
+            (*transports, source_id, source_id.lower(), source_id.upper()),
+        ).fetchone()
+        private = event["privacy"]["tier"] == "local_only"
+        if row is not None:
+            if row["deleted"]:
+                raise HubStoreError("Source record was deleted", 410)
+            # Never undo an owner's privacy override just because a transport re-sent a segment.
+            if row["privacy_tier"] == "local_only":
+                event["privacy"]["tier"] = "local_only"
+            elif private:
+                self._update_raw_privacy_tx(conn, row["id"], "local_only", now)
+                row = conn.execute("SELECT * FROM raw_events WHERE id=?", (row["id"],)).fetchone()
+            old = json.loads(row["event_json"])
+            keep = (row["connector"] != prov["connector"]
+                    or (old.get("context", {}).get("transcript_status") == "human_verified"
+                        and event["context"].get("transcript_status") != "human_verified"))
+            prov["source_id"] = row["source_id"]
+            return row, keep
+
+        # Overlap in consecutive batches, including beyond the collector's recent window.
+        start, end = event["t_start"], event["t_end"]
+        device = event["context"].get("source_device")
+        if end <= start or device not in {"apple_watch", "iphone"}:
+            return None, False
+        matches = conn.execute(
+            """SELECT * FROM raw_events WHERE source='voice' AND deleted=0
+               AND t_start BETWEEN ? AND ? AND t_end > ? AND connector IN (?,?,?)
+               AND COALESCE(json_extract(event_json, '$.context.source_device'), 'apple_watch') != ?
+               ORDER BY t_start, id""", (start - 86_400_000, end-1, start, *transports, device)
+        ).fetchall()
+        winner = None
+        for previous in matches:
+            overlap = min(end, previous["t_end"]) - max(start, previous["t_start"])
+            if overlap <= 0:
+                continue
+            if private and previous["privacy_tier"] != "local_only":
+                self._update_raw_privacy_tx(conn, previous["id"], "local_only", now)
+            if previous["privacy_tier"] == "local_only":
+                event["privacy"]["tier"] = "local_only"
+            if overlap >= 0.65 * (end - start):
+                winner = previous
+        if winner is not None:
+            winner = conn.execute("SELECT * FROM raw_events WHERE id=?", (winner["id"],)).fetchone()
+        return winner, winner is not None
+
     def ingest_event(
         self,
         raw_in: RawEventIn | dict[str, Any],
@@ -997,10 +1058,19 @@ class HubStore:
                     context["curation_tier"] = "low_signal"
                 if event.get("attention") is None or float(event["attention"]) > 0.12:
                     event["attention"] = 0.12
-            existing = conn.execute(
-                "SELECT * FROM raw_events WHERE source=? AND connector=? AND source_id=?",
-                (event["source"], prov["connector"], prov["source_id"]),
-            ).fetchone()
+            if event["source"] == "voice" and prov["connector"] in (
+                "record-for-agent/library", "record-for-agent/cloudkit-inbox",
+                "record-for-agent/icloud-drive",
+            ):
+                existing, keep = self._match_voice_delivery(conn, event, now)
+                if keep:
+                    return {"status": "existing", "event": self._hydrate_raw(conn, existing)}
+                tier = event["privacy"]["tier"]
+            else:
+                existing = conn.execute(
+                    "SELECT * FROM raw_events WHERE source=? AND connector=? AND source_id=?",
+                    (event["source"], prov["connector"], prov["source_id"]),
+                ).fetchone()
             valid_until = _extract_valid_until(event)
             if valid_until is not None:
                 event["valid_until"] = valid_until
@@ -2853,76 +2923,81 @@ class HubStore:
     def update_raw_privacy(self, raw_id: str, new_tier: PrivacyTier) -> dict[str, Any]:
         now = now_ms()
         with self._tx(True) as conn:
-            row = conn.execute(
-                "SELECT * FROM raw_events WHERE id=? AND deleted=0", (raw_id,)
-            ).fetchone()
-            if row is None:
-                raise HubStoreError("Raw event not found", 404)
-            payload = json.loads(row["event_json"])
-            payload["privacy"] = {**(payload.get("privacy") or {}), "tier": new_tier}
-            conn.execute(
-                """UPDATE raw_events
-                   SET privacy_tier=?, event_json=?, revision=revision+1, updated_at=?
-                   WHERE id=?""",
-                (
-                    new_tier,
-                    json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
-                    now,
-                    raw_id,
-                ),
+            return self._update_raw_privacy_tx(conn, raw_id, new_tier, now)
+
+    def _update_raw_privacy_tx(
+        self, conn: sqlite3.Connection, raw_id: str, new_tier: PrivacyTier, now: int,
+    ) -> dict[str, Any]:
+        row = conn.execute(
+            "SELECT * FROM raw_events WHERE id=? AND deleted=0", (raw_id,)
+        ).fetchone()
+        if row is None:
+            raise HubStoreError("Raw event not found", 404)
+        payload = json.loads(row["event_json"])
+        payload["privacy"] = {**(payload.get("privacy") or {}), "tier": new_tier}
+        conn.execute(
+            """UPDATE raw_events
+               SET privacy_tier=?, event_json=?, revision=revision+1, updated_at=?
+               WHERE id=?""",
+            (
+                new_tier,
+                json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                now,
+                raw_id,
+            ),
+        )
+        if new_tier == "local_only":
+            self._delete_raw_fts_rows(
+                conn,
+                raw_id,
+                old_title=str(row["title"] or ""),
+                old_body=self._resolve_full_body(row),
+                old_project=str(row["project"] or ""),
+                include_raw_fts=False,
+                include_chunks_fts=True,
             )
-            if new_tier == "local_only":
-                self._delete_raw_fts_rows(
-                    conn,
-                    raw_id,
-                    old_title=str(row["title"] or ""),
-                    old_body=self._resolve_full_body(row),
-                    old_project=str(row["project"] or ""),
-                    include_raw_fts=False,
-                    include_chunks_fts=True,
-                )
-                conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
-                conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
-                self._invalidate_entity_df_cache()
-                self._invalidate_semantic_cache()
-            else:
-                full_body = self._resolve_full_body(row)
-                if row["body_blob_sha256"] or (row["body_char_len"] or 0) > INLINE_BODY_LIMIT:
-                    has_tracked_chunks = conn.execute(
-                        "SELECT 1 FROM raw_fts_rowids WHERE raw_id=? AND tbl='raw_chunks_fts' LIMIT 1",
-                        (raw_id,),
-                    ).fetchone()
-                    if has_tracked_chunks is None:
-                        self._delete_raw_fts_rows(
-                            conn,
-                            raw_id,
-                            old_title=str(row["title"] or ""),
-                            old_body=full_body,
-                            old_project=str(row["project"] or ""),
-                            include_raw_fts=False,
-                            include_chunks_fts=True,
-                        )
-                        chunk_rows = self._build_raw_chunk_fts_rows(
-                            raw_id,
-                            full_body,
-                            title=str(row["title"] or ""),
-                            project=row["project"],
-                            privacy_tier=new_tier,
-                            has_blob=bool(row["body_blob_sha256"]),
-                        )
-                        if chunk_rows:
-                            self._insert_raw_fts_rows(conn, raw_id, [], chunk_rows)
-                self._sync_entity_edges_for_raw(
-                    conn,
-                    raw_id,
-                    episode_id=str(row["episode_id"] or ""),
-                    actor=str(row["actor"] or ""),
-                    text=full_body,
-                    privacy_tier=new_tier,
-                )
-            self._propagate_evidence_privacy(conn, raw_id, now)
-            updated = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
-            return self._hydrate_raw(conn, updated)
+            conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
+            conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
+            self._invalidate_entity_df_cache()
+            self._invalidate_semantic_cache()
+        else:
+            full_body = self._resolve_full_body(row)
+            if row["body_blob_sha256"] or (row["body_char_len"] or 0) > INLINE_BODY_LIMIT:
+                has_tracked_chunks = conn.execute(
+                    "SELECT 1 FROM raw_fts_rowids WHERE raw_id=? AND tbl='raw_chunks_fts' LIMIT 1",
+                    (raw_id,),
+                ).fetchone()
+                if has_tracked_chunks is None:
+                    self._delete_raw_fts_rows(
+                        conn,
+                        raw_id,
+                        old_title=str(row["title"] or ""),
+                        old_body=full_body,
+                        old_project=str(row["project"] or ""),
+                        include_raw_fts=False,
+                        include_chunks_fts=True,
+                    )
+                    chunk_rows = self._build_raw_chunk_fts_rows(
+                        raw_id,
+                        full_body,
+                        title=str(row["title"] or ""),
+                        project=row["project"],
+                        privacy_tier=new_tier,
+                        has_blob=bool(row["body_blob_sha256"]),
+                    )
+                    if chunk_rows:
+                        self._insert_raw_fts_rows(conn, raw_id, [], chunk_rows)
+            self._sync_entity_edges_for_raw(
+                conn,
+                raw_id,
+                episode_id=str(row["episode_id"] or ""),
+                actor=str(row["actor"] or ""),
+                text=full_body,
+                privacy_tier=new_tier,
+            )
+        self._propagate_evidence_privacy(conn, raw_id, now)
+        updated = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
+        return self._hydrate_raw(conn, updated)
 
     def verify_voice_transcript(
         self,
@@ -4590,7 +4665,7 @@ class HubStore:
             if not allow_local_only and old_row["privacy_tier"] == "local_only":
                 raise HubStoreError("Cannot replace a local_only memory from agent mode", 403)
 
-        valid_kinds = {"preference", "fact", "workflow", "manual", "entity", "procedure", "commitment"}
+        valid_kinds = {"preference", "fact", "workflow", "manual", "entity", "person", "procedure", "commitment"}
         mem_kind = kind if kind in valid_kinds else "manual"
         mem = MemoryCurationIn(
             title=clean_title,

@@ -14,3 +14,23 @@ Authoritative map of Raw Memory's subsystems, source-of-truth files, core invari
 | **Encrypted Vault for Agent** | `packages/vault/src/context_vault/`<br>`native/RawMemoryApp/Sources/RawMemoryApp/VaultApprovalManager.swift` | Per-record AES-256-GCM encryption in isolated SQLite vault; 3-tier local consumption (`agent_readable` T1 projection, `approval_required` T2 owner-authenticated single-use release, `blind_only` T3 hard-blocked from plaintext — consumed strictly via redacted `blind_exec`, `blind_copy` concealed clipboard with TTL auto-clear, `blind_http` strict `allowed_hosts` HTTPS proxy, or origin-bound single-use `blind_grant` / MV3 pull); native macOS Touch ID (`touchIDAuthenticationAllowableReuseDuration = 0`, non-synchronizable Keychain) & concealed clipboard copy (`ConcealedType` / `TransientType`). | `uv run pytest tests/test_new_channels_and_vault.py tests/test_vault_tiered_consumption.py tests/test_vault_delivery_and_http_proxy.py` |
 | **Native macOS Desktop Shell (`Raw Memory.app`)** | `native/RawMemoryApp/Sources/RawMemoryApp/`<br>`native/RawMemoryApp/scripts/build_app.sh` | Neutral menu-bar shell (`LSUIElement`), 0ms event-driven focus sensor, dual-layer AppKit drag (`TitlebarDragNSView` + `windowDrag` JS bridge), explicit Edit menu & `⌘R` reload, clean ad-hoc signing (`SIGN_IDENTITY="-"`) for public releases. | `make app` |
 | **Meta Eval & Benchmarks** | `packages/eval/src/context_eval/fidelity.py`<br>`packages/eval/src/context_eval/frozen_bench.py`<br>`packages/eval/src/context_eval/standard_benchmarks.py` | Reproducible LoCoMo / LongMemEval / RFC-0003 benchmarks & Claim-to-Evidence fidelity checks with zero external LLM calls. | `uv run pytest tests/test_standard_benchmarks_and_workbench.py` |
+
+### Recording identity and delivery (REC-61, REC-87, REC-219)
+
+`context_collectors/audio/icloud.py` inventories native `Documents/Recordings/<day>` using metadata only.
+`raw-collectors doctor --collector audio` distinguishes resident files from legacy stubs and macOS
+File Provider dataless entries. Download the desired date folder in Finder, then scan from the voice
+channel or run `raw-collectors sync --collector audio`. The collector never requests a bulk iCloud download.
+`CONTEXT_AUDIO_ICLOUD_DIR` optionally selects the Recordings root(s), separated by the OS path separator.
+
+- A valid transcript can precede audio. Silence, an absent transcription engine, a pending download,
+  a failed digest and a failed delivery have distinct retry semantics. A change to the sibling audio
+  or text invalidates the sidecar checkpoint. File delivery is acknowledged only after the sink returns.
+- The library, companion and native transports share one recording identity. Replayed UUIDs retain
+  the original evidence ID and verified transcript. A privacy downgrade also applies to prior copies.
+  A capture can only suppress another device's recording if it covers at least 65% of that recording.
+  In-batch quality ranking uses markers, speech, text and optional reported SNR.
+- Workbench uploads publish the audio before its receipt, under the active Hub's inbox. Offline model
+  installation can occur later. Audio submissions remain machine transcripts until the owner verifies them.
+- Run `uv run pytest tests/test_audio*.py tests/test_phase3_audio_collector.py tests/test_voice_transcript_verification.py`.
+  Device battery, call interruptions and background delivery still require a paired-device run.

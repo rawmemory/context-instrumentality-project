@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import contextlib
 import ctypes
 import errno
@@ -17,6 +18,7 @@ import re
 import secrets
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import unicodedata
@@ -30,7 +32,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from context_collectors.ai_chat.collector import AIChatCollector
-from context_collectors.audio.collector import AudioCollector, discover_audio_paths
+from context_collectors.audio.collector import AudioCollector, AudioPaths, discover_audio_paths
 from context_collectors.browser import (
     BrowserHistoryCollector,
     default_browser_config_path,
@@ -226,7 +228,7 @@ class SourceEventPromoteIn(BaseModel):
 
 
 class RevealPathIn(BaseModel):
-    target: Literal["browser_ext", "audio_inbox", "audio_library", "plugins_dir"]
+    target: Literal["browser_ext", "audio_inbox", "audio_library", "audio_icloud", "plugins_dir"]
 
 
 class VoiceUploadIn(BaseModel):
@@ -3959,6 +3961,7 @@ def build_channels_and_vault_router(
             "browser_ext": Path(_discover_extension_dist_path(root)) if _discover_extension_dist_path(root) else None,
             "audio_inbox": audio_paths.inbox_dir,
             "audio_library": audio_paths.library_dir,
+            "audio_icloud": next(iter(audio_paths.icloud_recordings_dirs), None),
             "plugins_dir": plugin_mgr.plugins_dir,
         }
         target_path = allowed.get(body.target)
@@ -4018,7 +4021,7 @@ def build_channels_and_vault_router(
                     source_id=f"voice-manual:{digest}",
                     locator=safe_name,
                 ),
-                privacy=Privacy(tier=body.privacy_tier),
+                privacy=Privacy(tier=body.privacy_tier, locked=body.privacy_tier != "shareable"),
             )
             res = store.ingest_batch([ev])
             _invalidate_event_caches()
@@ -4032,22 +4035,50 @@ def build_channels_and_vault_router(
 
         if not body.content_b64:
             raise HTTPException(status_code=400, detail="音频文件缺少内容")
-        raw_bytes = base64.b64decode(body.content_b64)
+        try:
+            raw_bytes = base64.b64decode(body.content_b64, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise HTTPException(status_code=400, detail="无法读取音频内容") from exc
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="音频文件为空")
         if len(raw_bytes) > 50 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="单个音频文件不能超过 50 MB")
-        audio_inbox = discover_audio_paths().inbox_dir or (root / "inbox" / "audio")
-        audio_inbox.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
-        stem = Path(safe_name).stem[:80] or "audio"
-        dest = audio_inbox / f"{stem}_{digest}{suffix}"
-        tmp_dest = audio_inbox / f".{dest.name}.{os.getpid()}.{now_ms()}.tmp"
-        try:
-            tmp_dest.write_bytes(raw_bytes)
-            os.replace(tmp_dest, dest)
-        except Exception:
-            tmp_dest.unlink(missing_ok=True)
-            raise
-        rep = run_collector(AudioCollector(), DirectHubSink(store), HubCheckpointStore(store))
+        # Keep isolated workbenches out of the user's live inbox. AudioCollector discovers
+        # JSON receipts, so write the audio first and publish its receipt last.
+        audio_inbox = Path(os.environ.get("CONTEXT_AUDIO_INBOX_DIR") or (root / "inbox" / "audio")).expanduser()
+        audio_inbox.mkdir(parents=True, exist_ok=True, mode=0o700)
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        stem = f"upload-{digest}"
+        dest = audio_inbox / f"{stem}{suffix}"
+        receipt_path = dest.with_suffix(".json")
+        if dest.is_symlink() or receipt_path.is_symlink() or audio_inbox.is_symlink():
+            raise HTTPException(status_code=400, detail="音频目录或文件不可用")
+        previous, corrupt = read_json_dict_safe(receipt_path)
+        if corrupt:
+            raise HTTPException(status_code=409, detail="音频元数据损坏，已保留备份")
+        previous = previous or {}
+        tier = body.privacy_tier
+        if previous.get("privacyTier") == "local_only":
+            tier = "local_only"
+        with tempfile.NamedTemporaryFile(dir=audio_inbox, delete=False) as tmp:
+            tmp_dest = Path(tmp.name)
+            try:
+                tmp.write(raw_bytes)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                os.replace(tmp_dest, dest)
+            finally:
+                tmp_dest.unlink(missing_ok=True)
+        atomic_write_json(receipt_path, {
+            "id": stem, "fileName": dest.name, "sha256": digest, "byteCount": len(raw_bytes),
+            "startedAt": previous.get("startedAt") or now_ms(), "privacyTier": tier,
+            "sourceDevice": "manual", "project": (body.project or "").strip() or None,
+        })
+        rep = run_collector(
+            AudioCollector(paths=AudioPaths(inbox_dir=audio_inbox)),
+            DirectHubSink(store), HubCheckpointStore(store),
+        )
+        _invalidate_event_caches()
         return {
             "ok": True,
             "mode": "audio_inbox",

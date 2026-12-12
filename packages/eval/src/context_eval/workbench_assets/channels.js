@@ -127,6 +127,10 @@ function _channelReadinessInfo(ch) {
     const aDoc = docs.audio || {};
     const lib = aDoc.library || {};
     const inbox = aDoc.inbox || {};
+    const clouds = aDoc.icloud_recordings || [];
+    const pending = clouds.reduce((n, c) => n + Number(c.audio_pending_download || 0), 0);
+    const pendingMeta = clouds.reduce((n, c) => n + Number(c.metadata_pending_download || 0), 0);
+    const resident = clouds.reduce((n, c) => n + Number(c.audio_local || 0), 0);
     const asr = aDoc.asr || {};
     const asrReady = Boolean(asr.sherpa_onnx_installed && asr.sensevoice_ready);
     const hasInbox = Number(inbox.file_count || 0) > 0;
@@ -1773,7 +1777,9 @@ async function uploadVoiceFile(input) {
       showToast(`已导入转写稿「${d.title}」（已进入语音记录流）`);
     } else {
       const rep = d.report || {};
-      showToast(`音频已放入收件箱 · 本次转写新增 ${rep.created || 0} 段`);
+      if (rep.skipped_errors || rep.status === "error") showToast("音频已保存，转写失败，稍后将重试");
+      else if ((rep.message || "").includes("skipped_no_asr=")) showToast("音频已保存，等待本机离线转写模型");
+      else showToast(`音频已放入收件箱 · 本次转写新增 ${rep.created || 0} 段`);
     }
   } catch (err) {
     showToast("语音导入失败：" + String(err.message || err));
@@ -2508,6 +2514,10 @@ function renderFirstPartySettingsDrawer(ch) {
     const aDoc = docs.audio || {};
     const lib = aDoc.library || {};
     const inbox = aDoc.inbox || {};
+    const clouds = aDoc.icloud_recordings || [];
+    const pending = clouds.reduce((n, c) => n + Number(c.audio_pending_download || 0), 0);
+    const pendingMeta = clouds.reduce((n, c) => n + Number(c.metadata_pending_download || 0), 0);
+    const resident = clouds.reduce((n, c) => n + Number(c.audio_local || 0), 0);
     const asr = aDoc.asr || {};
     const asrReady = Boolean(asr.sherpa_onnx_installed && asr.sensevoice_ready);
     return `
@@ -2524,10 +2534,17 @@ function renderFirstPartySettingsDrawer(ch) {
             <div class="list-pad">
               <div style="font-size:13.5px;font-weight:650;margin-bottom:6px;">Record for Agent 是怎么工作的？</div>
               <div style="font-size:12px;color:var(--fg-2);line-height:1.7;">
-                语音记录支持两条完全本地化的来源通道：<strong>① Apple Watch / iPhone 伴随录音库</strong>（自动拼接连续 60 秒片段并保留绝对时间戳与地理坐标），以及 <strong>② 本地音频/转写稿直传</strong>（支持直接导入会议录音或 <code>.txt/.md</code> 纪要）。所有音频均在本机通过离线语音识别模型转写，不上云。
+                可以从 iCloud Drive、伴随录音库或本地文件导入。语音识别在本机运行。已有转写可直接入库。
               </div>
             </div>
           </div>
+          ${clouds.length ? `
+            <div class="agent-card">
+              <strong>iCloud Drive · Record for Agent</strong>
+              <div>本机有 ${fmtNum(resident)} 段录音，另有 ${fmtNum(pending)} 段录音、${fmtNum(pendingMeta)} 份清单待下载。</div>
+              ${pending || pendingMeta ? '<div>请在访达中选择需要的日期文件夹，点击“立即下载”。下载后会自动重试，也可手动扫描。</div>' : ''}
+              <div><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="reveal-path" data-target="audio_icloud">在访达中打开录音目录</button></div>
+            </div>` : ""}
 
           <div class="agent-grid" style="margin-bottom:0;">
             <div class="agent-card ${lib.available ? "connected" : ""}">
@@ -2554,7 +2571,7 @@ function renderFirstPartySettingsDrawer(ch) {
                   <span class="chip ${asrReady ? "ok" : "amber"}">${asrReady ? "离线语音转写已就绪" : "支持文本 / 待下载模型"}</span>
                 </div>
                 <div style="font-size:12px;color:var(--fg-2);margin-top:6px;">
-                  选择本地 <code>.txt / .md</code> 转写稿立即入库，或选择 <code>.m4a / .wav / .mp3 / .caf</code> 音频投放到收件箱（当前收件箱待处理 <strong>${fmtNum(inbox.file_count || 0)}</strong> 个文件）。
+                  选择本地 <code>.txt / .md</code> 转写稿立即入库，或选择 <code>.m4a / .wav / .mp3 / .caf</code> 音频投放到收件箱（收件箱共 <strong>${fmtNum(inbox.pending_sidecars || 0)}</strong> 份清单）。
                 </div>
                 ${!asrReady ? `<details style="margin-top:8px;"><summary style="cursor:pointer;font-size:11.5px;color:var(--muted);">进阶：命令行安装离线语音模型</summary><pre class="code-pre" style="margin-top:6px;font-size:11px;">uv run context-collectors download-asr-models</pre></details>` : ""}
               </div>
