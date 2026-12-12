@@ -8868,6 +8868,41 @@ class HubStore:
         }
     )
 
+    @staticmethod
+    def _complementary_excerpts(
+        rows: list[dict[str, Any]], units: list[tuple[str, str, str | tuple[str, ...]]],
+        protected: set[str],
+    ) -> list[dict[str, Any]]:
+        """Preserve the best match. Use two remaining short-pack slots for distinct terms.
+
+        Score the actual visible excerpt. Do not reward long bodies merely
+        because an unreturned paragraph happens to contain another term.
+        """
+        terms = {term for kind, term, _ in units
+                 if (kind == "en" and len(term) >= 3) or (kind == "zh" and len(term) >= 2)}
+        if len(rows) < 3 or len(terms) < 3:
+            return rows
+        ranked = rows.copy()
+        spans = []
+        for row in ranked:
+            visible = normalize_text(str(row.get("snippet") or row.get("body_text") or "")[:320])
+            spans.append({term for term in terms if term in visible})
+        covered = spans[0].copy()
+        for slot in (1, 2):
+            # Do not cross a conjunctive hit or a linked speech continuation.
+            best = slot
+            for idx in range(slot, min(12, len(ranked))):
+                if ranked[idx].get("id") in protected:
+                    break
+                if (len(spans[idx]) >= max(2, len(spans[slot]))
+                        and len(spans[idx] - covered) > len(spans[best] - covered)):
+                    best = idx
+            if best != slot:
+                ranked.insert(slot, ranked.pop(best))
+                spans.insert(slot, spans.pop(best))
+            covered.update(spans[slot])
+        return ranked
+
     @classmethod
     def _filter_raw_evidence_for_pack(
         cls,
@@ -8960,15 +8995,17 @@ class HubStore:
         best_matched = max(item[1] for item in scored)
         if best_cov >= 0.55 and best_matched >= 2.5:
             cov_floor = max(0.28, 0.42 * best_cov)
-            return [
-                item[0]
+            scored = [
+                item
                 for item in scored
                 if item[4]
                 or item[3] >= 0.42
                 or item[1] >= 2.5
                 or item[2] >= cov_floor
             ]
-        return [item[0] for item in scored]
+        return cls._complementary_excerpts(
+            [item[0] for item in scored], units, {item[0]["id"] for item in scored if item[4]},
+        )
 
     # ------------------------------------------------------------------
     # L4 High-Level Agent Consumption Queries & Context Pack

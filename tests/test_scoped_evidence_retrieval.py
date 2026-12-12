@@ -192,3 +192,40 @@ def test_compact_pack_keeps_exact_offsets_for_three_complementary_quotes(tmp_pat
         assert offset > 0 and text[offset:].startswith(record["snippet"])
         assert "ringwood agate" in record["snippet"]
     store.close()
+
+
+def test_short_context_covers_complementary_terms_without_moving_the_leading_hit():
+    # Repeating the same pair six times mustn't crowd out an equally strong
+    # excerpt about the remaining terms of a comparison.
+    rows = [
+        dict(id=f"x{i}", source="ai_chat", title="", snippet="Mica gallery and slate source")
+        for i in range(6)
+    ]
+    rows += [
+        dict(
+            id="comparison",
+            source="notes.fixture",
+            title="",
+            snippet="slate archive and quartz reference",
+        ),
+        dict(id="unrelated", source="browser", title="", snippet="random homepage"),
+    ]
+    ranked = HubStore._filter_raw_evidence_for_pack(
+        rows, query="mica gallery slate quartz archive reference"
+    )
+    assert [r["id"] for r in ranked[:2]] == ["x0", "comparison"]
+    assert [r["id"] for r in ranked[2:]] == [f"x{i}" for i in range(1, 6)]
+    assert [r["id"] for r in rows[:2]] == ["x0", "x1"]
+
+
+def test_query_diversity_keeps_strong_conjunctive_and_spoken_neighbors_first():
+    rows = [
+        dict(id="x0", source="ai_chat", snippet="mica gallery"),
+        dict(id="voice", source="voice", snippet="a continuation"),
+        dict(id="all", source="ai_chat", snippet="excerpt near an exact mention"),
+        dict(id="x3", source="notes.fixture", snippet="mica quartz slate gallery"),
+    ]
+    ranked = HubStore._filter_raw_evidence_for_pack(
+        rows, query="mica gallery slate quartz", and_raw_ids={"all"}, voice_window_ids={"voice"}
+    )
+    assert ranked == rows
