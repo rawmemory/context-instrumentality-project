@@ -5993,7 +5993,7 @@ def build_channels_and_vault_router(
     def vault_delete_record(record_id: str) -> dict[str, Any]:
         _require_unlocked()
         try:
-            return vault.delete_record(record_id, actor="workbench_owner")
+            return vault.delete_record(record_id, actor="workbench_owner", hub_store=store)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
 

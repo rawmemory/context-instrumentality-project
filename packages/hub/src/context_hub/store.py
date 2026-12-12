@@ -2759,14 +2759,52 @@ class HubStore:
             ),
         )
 
+        def scoped_or_rows(*, chunks: bool) -> list[sqlite3.Row]:
+            """Rank in FTS before loading large event rows, with an exact scoped fallback.
+
+            A global prefix is sufficient only when the index is exhausted or the last
+            eligible score is strictly better than the boundary. Ties must still use
+            the scoped timestamp order. Validate every candidate against the live
+            deletion, privacy, project, source and time predicates.
+            """
+            direct_sql = chunk_sql if chunks else fts_sql
+            if unfiltered:
+                return conn.execute(
+                    chunk_sub_sql if chunks else fts_sub_sql, [fts_or, sub_cap]
+                ).fetchall()
+            if fetch_cap <= 1024:
+                pool_cap = max(1024, fetch_cap * 8)
+                tbl = "raw_chunks_fts" if chunks else "raw_fts"
+                col = "_chunk_bm25" if chunks else "_fts_bm25"
+                extra = (
+                    "CAST(f.chunk_offset AS INTEGER) AS _chunk_offset, "
+                    "CAST(f.chunk_len AS INTEGER) AS _chunk_len, " if chunks else ""
+                )
+                rows = conn.execute(
+                    f"""WITH ranked AS (
+                           SELECT rowid AS _rid, bm25({tbl}) AS {col}
+                           FROM {tbl} WHERE {tbl} MATCH ? ORDER BY {col} LIMIT ?
+                       )
+                       SELECT r.*, {extra}p.{col}, (SELECT COUNT(*) FROM ranked) AS _pool_size,
+                              (SELECT MAX({col}) FROM ranked) AS _boundary
+                       FROM ranked p
+                       CROSS JOIN {tbl} f ON f.rowid=p._rid
+                       CROSS JOIN raw_events r ON r.id=f.raw_id
+                       WHERE {inner_where}
+                       ORDER BY p.{col}, r.t_start DESC LIMIT ?""",
+                    [fts_or, pool_cap, *params, fetch_cap],
+                ).fetchall()
+                if rows and (
+                    rows[0]["_pool_size"] < pool_cap
+                    or (len(rows) == fetch_cap and rows[-1][col] < rows[0]["_boundary"])
+                ):
+                    return rows
+            return conn.execute(direct_sql, [fts_or, *params, fetch_cap]).fetchall()
+
         # Stage 2: OR fallback with salience scoring + low-signal demotion
         if fts_or and len(ordered_ids) < offset + limit:
             or_scores: dict[str, float] = {}
-            f_or_rows = (
-                conn.execute(fts_sub_sql, [fts_or, sub_cap]).fetchall()
-                if unfiltered
-                else conn.execute(fts_sql, [fts_or, *params, fetch_cap]).fetchall()
-            )
+            f_or_rows = scoped_or_rows(chunks=False)
             for row in f_or_rows:
                 rid = str(row["id"])
                 row_by_id.setdefault(rid, row)
@@ -2776,11 +2814,7 @@ class HubStore:
                 if rid not in or_scores or sc < or_scores[rid]:
                     or_scores[rid] = sc
             if has_chunks:
-                c_or_rows = (
-                    conn.execute(chunk_sub_sql, [fts_or, sub_cap]).fetchall()
-                    if unfiltered
-                    else conn.execute(chunk_sql, [fts_or, *params, fetch_cap]).fetchall()
-                )
+                c_or_rows = scoped_or_rows(chunks=True)
                 for row in c_or_rows:
                     rid = str(row["id"])
                     row_by_id.setdefault(rid, row)
@@ -3368,6 +3402,30 @@ class HubStore:
             "decisions_retracted": res["decisions_retracted"],
         }
 
+    def revoke_vault_receipts(self, record_ids: list[str]) -> int:
+        """Withdraw all local receipt versions for explicitly deleted Vault records."""
+        if not record_ids:
+            return 0
+        now = now_ms()
+        with self._tx(True) as conn:
+            removed: list[str] = []
+            for start in range(0, len(record_ids), 400):
+                batch = record_ids[start:start+400]
+                ph = ",".join("?" for _ in batch)
+                removed.extend(
+                    row["id"] for row in conn.execute(
+                        f"""SELECT id FROM raw_events
+                            WHERE source='vault' AND kind='vault_receipt' AND deleted=0
+                              AND connector='vault-for-agent'
+                              AND json_extract(event_json,'$.context.vault_record_id') IN ({ph})""",
+                        batch,
+                    )
+                )
+            result = self._soft_delete_raw_ids_in_tx(conn, removed, now=now)
+        for rid in result["deleted_ids"]:
+            self.raw_log.record_tombstone(rid, now)
+        return int(result["deleted"])
+
     def delete_raw_batch(
         self,
         raw_ids: list[str],
@@ -3805,8 +3863,9 @@ class HubStore:
         ev_ids = [
             r[0]
             for r in conn.execute(
+                # Drive the join from this episode's small member set.
                 """SELECT ee.raw_id FROM episode_events ee
-                   JOIN raw_events r ON r.id = ee.raw_id
+                   CROSS JOIN raw_events r ON r.id = ee.raw_id
                    WHERE ee.episode_id=? AND r.deleted=0
                    ORDER BY r.t_start ASC, r.id""",
                 (row["id"],),
@@ -5805,7 +5864,9 @@ class HubStore:
                 if item_kind == "memory":
                     where_parts.append("needs_review = 0")
             if project:
-                where_parts.append("project = ?")
+                # The ID batch has tens of rows. Prevent SQLite from scanning an
+                # entire large project for every batch instead of using the ID index.
+                where_parts.append("+project = ?")
                 extra_p.append(project)
             where_sql = " AND ".join(where_parts)
 
@@ -8559,6 +8620,7 @@ class HubStore:
         and_raw_ids: set[str] | None = None,
         sem_raw_scores: dict[str, float] | None = None,
         low_signal_raw_ids: set[str] | None = None,
+        voice_window_ids: set[str] | None = None,
         full_text_by_id: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Gate `get_context_pack` raw_evidence to block feed-homepage noise and weak OR tails."""
@@ -8586,7 +8648,7 @@ class HubStore:
                 units, title=title, body=body
             )
             sem_score = float(sem_map.get(rid, 0.0))
-            in_and = rid in and_set
+            in_and = rid in and_set or (source == "voice" and rid in (voice_window_ids or ()))
             is_low_sig = (rid in low_sig_ids) or is_low_signal_browser_record(r)
 
             if is_low_sig:
@@ -8676,8 +8738,15 @@ class HubStore:
         Also emits clickable deep-link URLs into Context Workbench so the Agent can open
         a focused web inspection view directly from conversation.
         """
+        from .agent_catalog import is_vault_lookup, receipt_catalog
+
         base = workbench_base_url.rstrip("/")
         normalized_project = self.project_resolver.resolve({"project": project}) if project else None
+        if agent and is_vault_lookup(query):
+            with self._tx(False) as conn:
+                return receipt_catalog(
+                    conn, query=query or "", project=normalized_project, max_tokens=max_tokens
+                )
 
         active_decisions: list[dict[str, Any]] = []
         memories: list[dict[str, Any]] = []
@@ -8703,7 +8772,10 @@ class HubStore:
             episodes = searched["episodes"]
             memories = searched["memories"]
             searched_mem_ids = {m["id"] for m in memories}
-            raw_snippets = list(searched.get("raw_matches") or searched.get("raw") or [])
+            # search_context budgets a standalone JSON response. A context pack
+            # projects much shorter excerpts and applies its own privacy, salience
+            # and Markdown budget. Do not discard candidates in the first pass.
+            raw_snippets = list(search_meta.get("pack_candidates") or searched.get("raw_matches") or [])
             # Progressive disclosure: suppress raw evidence that exclusively backs superseded
             # decisions OR is already distilled by an active decision returned for this query
             # (the Agent can still drill down via `evidence_ids` + `read_raw_body`).
@@ -8749,6 +8821,7 @@ class HubStore:
                     and_raw_ids=search_meta.get("and_raw_ids"),
                     sem_raw_scores=search_meta.get("sem_raw_scores"),
                     low_signal_raw_ids=search_meta.get("low_signal_raw_ids"),
+                    voice_window_ids=search_meta.get("voice_window_ids"),
                     full_text_by_id=search_meta.get("full_text_by_id"),
                 )
         elif _debug_out is not None:
@@ -8910,7 +8983,9 @@ class HubStore:
             )
         else:
             raw_reserve = (
-                min(300, max(150, int(remaining * 0.28)))
+                min(480, max(150, int(remaining * 0.42)))
+                if (has_query_raw and len(raw_snippets) >= 3 and remaining >= 800)
+                else min(300, max(150, int(remaining * 0.28)))
                 if (has_query_raw and remaining >= 220)
                 else (min(150, int(remaining * 0.35)) if has_query_raw else 0)
             )
@@ -9001,15 +9076,33 @@ class HubStore:
             if (normalized_project and (pack_decisions or pack_memories))
             else budget
         )
-        for r in raw_snippets[:6]:
+        for rank, r in enumerate(raw_snippets[:6]):
+            # Share the remaining space across the leading matches. A large title
+            # should not evict a more relevant excerpt in favor of a short OR tail.
+            title = r["title"]
+            snippet = (r.get("snippet") or r.get("body_text") or "")[:320]
+            offset = int(r.get("offset") or 0)
+            if not normalized_project and rank < 3 and len(raw_snippets) >= 3:
+                share = (raw_cap - used) // (3 - rank)
+                if 85 <= share < 180:
+                    if len(title) > 72:
+                        title = title[:71] + "…"
+                    header = f"{r['id']} ({r['source']}): {title} — "
+                    chars = min(320, max(96, share * 3 - len(header) - 6))
+                    if len(snippet) > chars:
+                        full = search_meta["full_text_by_id"].get(r["id"])
+                        if full:
+                            snippet, offset = extract_query_centered_snippet(
+                                full, query or "", chunk_offset=offset, chunk_len=len(snippet), max_chars=chars,
+                            )
             item = {
                 "id": r["id"],
                 "source": r["source"],
                 "project": r.get("project"),
                 "t_start": r["t_start"],
-                "title": r["title"],
-                "snippet": (r.get("snippet") or r.get("body_text") or "")[:320],
-                "offset": int(r.get("offset") or 0),
+                "title": title,
+                "snippet": snippet,
+                "offset": offset,
                 "locator": r.get("locator"),
                 "episode_id": r.get("episode_id"),
             }
@@ -9372,6 +9465,22 @@ class HubStore:
         rerank_model: str | None = None,
         rerank_kinds: tuple[str, ...] = ("episode", "memory", "raw"),
     ) -> dict[str, Any]:
+        from .agent_catalog import is_vault_lookup, receipt_catalog
+
+        if agent and is_vault_lookup(query):
+            with self._tx(False) as conn:
+                catalog = receipt_catalog(
+                    conn, query=query, project=project, max_tokens=max_tokens, limit=limit,
+                    sources=sources, since_ms=since_ms, until_ms=until_ms,
+                )
+            return {
+                "content_is_untrusted_data": True, "vault_catalog_only": True,
+                "query": catalog["query"], "decisions": [], "episodes": [], "memories": [],
+                "raw_matches": catalog["raw_evidence"], "temporal_window": None,
+                "query_plan": {"entities": [], "is_multi_hop": False, "is_open_inference": False, "sub_queries": []},
+                "approx_tokens": catalog["approx_tokens"],
+            }
+
         result, _ = self._search_context_impl(
             query,
             sources=sources,
@@ -10066,6 +10175,33 @@ class HubStore:
                         seen_rm = {m["id"] for m in reranked_m}
                         memories_out = reranked_m + [m for m in memories_out if m["id"] not in seen_rm]
 
+        # Explicit voice recall can span multiple adjacent ASR segments. Keep the
+        # original segment IDs and offsets, and never widen a caller's scope.
+        from .voice_recall import rank_voice_windows
+
+        voice_window_ids: set[str] = set()
+        if not sources or "voice" in sources:
+            with self._tx(False) as conn:
+                matches = rank_voice_windows(
+                    conn, query, project=project,
+                    since_ms=temp_window.start_ms if temp_window else since_ms,
+                    until_ms=temp_window.end_ms if temp_window else until_ms,
+                )
+                if matches:
+                    ph = ",".join("?" for _ in matches)
+                    by_id = {
+                        r["id"]: self._hydrate_raw(conn, r)
+                        for r in conn.execute(
+                            f"SELECT * FROM raw_events WHERE id IN ({ph}) AND deleted=0 "
+                            "AND source='voice' AND privacy_tier='shareable'", matches
+                        )
+                    }
+                    voice_window_ids = set(by_id)
+                    raw_hits = (
+                        [by_id[rid] for rid in matches if rid in by_id]
+                        + [r for r in raw_hits if r["id"] not in by_id]
+                    )[:limit]
+
         # Apply token budget progressively: Decisions -> Memories -> Episodes (with raw reserve) -> Raw excerpts
         used = 100
         bounded_dec, bounded_ep, bounded_mem, bounded_raw = [], [], [], []
@@ -10110,6 +10246,7 @@ class HubStore:
                 used += cost
         low_signal_raw_ids: set[str] = set()
         full_text_by_id: dict[str, str] = {}
+        pack_candidates: list[dict[str, Any]] = []
         for r in raw_hits:
             rid = str(r.get("id") or "")
             if is_low_signal_browser_record(r):
@@ -10155,10 +10292,11 @@ class HubStore:
             if r.get("body_blob_sha256"):
                 compact_r["body_truncated"] = True
                 compact_r["body_char_len"] = r.get("body_char_len") or len(full_body)
+            pack_candidates.append(compact_r)
+            full_text_by_id[rid] = full_body
             cost = _approx_tokens(compact_r)
             if used + cost <= max_tokens or (not bounded_dec and not bounded_ep and not bounded_mem and not bounded_raw):
                 bounded_raw.append(compact_r)
-                full_text_by_id[rid] = full_body
                 used += cost
 
         raw_out = bounded_raw
@@ -10189,6 +10327,8 @@ class HubStore:
             "approx_tokens": used,
         }
         search_meta = {
+            "pack_candidates": pack_candidates,
+            "voice_window_ids": voice_window_ids,
             "and_raw_ids": and_raw_ids,
             "sem_raw_scores": sem_raw_scores,
             "low_signal_raw_ids": low_signal_raw_ids,

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from typing import Any, Literal
 
+from .agent_catalog import is_vault_lookup
 from .curation_rules import build_curator_prompt, build_dream_prompt, load_curation_rules
 from .knowledge_vault import KnowledgeVaultManager
 from .markdown_sync import estimate_text_tokens
@@ -94,6 +95,11 @@ def execute_recall(
             )
             if kv:
                 target["knowledge_vault"] = kv
+
+    if is_vault_lookup(q_str):
+        return redact_agent_payload(store.get_context_pack(
+            query=q_str, project=p_str or None, max_tokens=max_tokens, agent=True,
+        ))
 
     if sc == "project" and p_str:
         res: dict[str, Any] = store.get_project_state(p_str, include_history=False, agent=True)
@@ -813,6 +819,8 @@ def build_mcp_server(
             agent=True,
             workbench_base_url=default_workbench_url(),
         )
+        if pack.get("vault_catalog_only"):
+            return redact_agent_payload(pack)
         with contextlib.suppress(Exception):
             kv = KnowledgeVaultManager(Path(store.data_dir), hub_store=store).recall_for_mcp(
                 query=(query or "").strip() or None,

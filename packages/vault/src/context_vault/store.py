@@ -1643,7 +1643,9 @@ class VaultStore:
             self._audit(conn, record_id, "get", actor, f"Decrypted {row['label']}", now)
             return {**self._meta_dict(conn, row), "secret": payload}
 
-    def delete_record(self, record_id: str, *, actor: str = "owner") -> dict[str, Any]:
+    def delete_record(
+        self, record_id: str, *, actor: str = "owner", hub_store: HubStore | None = None
+    ) -> dict[str, Any]:
         now = now_ms()
         with self._tx(True) as conn:
             row = conn.execute(
@@ -1670,6 +1672,8 @@ class VaultStore:
                 (now, record_id),
             )
             self._audit(conn, record_id, "delete", actor, f"Deleted {row['label']}", now)
+        if hub_store is not None:
+            hub_store.revoke_vault_receipts([record_id])
         return {"id": record_id, "deleted": True}
 
     # ------------------------------------------------------------------
@@ -2085,9 +2089,14 @@ class VaultStore:
                     privacy={"tier": "redacted", "pii_tags": []},
                 )
             )
-        if not events:
-            return {"synced": 0, "created": 0, "existing": 0}
-        res = hub_store.ingest_batch(events, write_l0=True)
+        res = hub_store.ingest_batch(events, write_l0=True) if events else {}
+        # Also reconcile deletions made while the Hub was disconnected. Absence
+        # from a list or a locked Vault is never evidence of deletion.
+        with self._tx(False) as conn:
+            deleted = [
+                row["id"] for row in conn.execute("SELECT id FROM vault_records WHERE deleted=1")
+            ]
+        hub_store.revoke_vault_receipts(deleted)
         return {
             "synced": len(events),
             "created": int(res.get("created", 0)),

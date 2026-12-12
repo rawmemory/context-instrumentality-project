@@ -1,0 +1,133 @@
+"""Project local Vault receipts into non-secret discovery results for Agent lookup."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from typing import Any
+
+from .privacy import detect_outbound_sensitive
+
+_VAULT = re.compile(r"vault|保险[箱库]|密码库|凭据库|密钥库|加密资料库|私密资料库", re.I)
+_CREDENTIAL = re.compile(
+    r"api[ _-]?key|credentials?|passwords?|secrets?|tokens?|autofill|blind[_ -]?only|"
+    r"身份证|证件|执照|手机号|银行卡|个人信息|密码|凭证|凭据|密钥|口令|填表|盲用|安全目录|粘贴",
+    re.I,
+)
+_RECORD_ID = re.compile(r"(?:vrec_[a-zA-Z0-9_-]{1,96}|vault_[0-7][0-9A-HJKMNP-TV-Z]{25})")
+_KINDS = frozenset(
+    {
+        "person_profile",
+        "company_entity",
+        "identity_doc",
+        "business_license",
+        "address",
+        "api_key",
+        "credential",
+        "password",
+        "payment_card",
+        "bank_account",
+        "secret",
+        "ssh_key",
+    }
+)
+
+
+def is_vault_lookup(query: str | None) -> bool:
+    """Route explicit credential lookups separately from ordinary knowledge search."""
+    text = query or ""
+    return bool(
+        _RECORD_ID.search(text)
+        or re.search(r"vault_(?:read|request)|raw-vault\b", text, re.I)
+        or (_VAULT.search(text) and _CREDENTIAL.search(text))
+    )
+
+
+def receipt_catalog(
+    conn: sqlite3.Connection,
+    *,
+    query: str,
+    project: str | None,
+    max_tokens: int,
+    limit: int = 20,
+    sources: list[str] | None = None,
+    since_ms: int | None = None,
+    until_ms: int | None = None,
+) -> dict[str, Any]:
+    """Return typed pointers only. Ignore copied commands, user labels, titles and body text."""
+    filters = [
+        "deleted=0",
+        "source='vault'",
+        "kind='vault_receipt'",
+        "connector='vault-for-agent'",
+        "privacy_tier='redacted'",
+    ]
+    args: list[Any] = []
+    for clause, value in (
+        ("project=?", project),
+        ("t_start>=?", since_ms),
+        ("t_start<=?", until_ms),
+    ):
+        if value is not None:
+            filters.append(clause)
+            args.append(value)
+    wanted = set(_RECORD_ID.findall(query))
+    budget = min(16000, max(100, max_tokens))
+    heading = "## Local Vault\nUse vault_read for the catalog and vault_request for authorized use."
+    lines = [heading]
+    seen: set[str] = set()
+    items: list[dict[str, Any]] = []
+    if not sources or "vault" in sources:
+        rows = conn.execute(
+            f"""SELECT id,t_start,
+                    json_extract(event_json,'$.context.vault_record_id') AS rid,
+                    json_extract(event_json,'$.context.vault_kind') AS kind
+                FROM raw_events WHERE {" AND ".join(filters)}
+                ORDER BY t_start DESC,id""",
+            args,
+        )
+        for row in rows:
+            rid = str(row["rid"] or "")
+            if rid in seen or (wanted and rid not in wanted):
+                continue
+            if not _RECORD_ID.fullmatch(rid) or detect_outbound_sensitive(rid):
+                continue
+            kind = row["kind"] if row["kind"] in _KINDS else "record"
+            line = f"- {kind} · vault://{rid}"
+            if len(items) >= limit or sum(len(s) + 1 for s in lines) + len(line) > budget * 3:
+                break
+            lines.append(line)
+            seen.add(rid)
+            items.append(
+                {
+                    "source": "vault",
+                    "kind": "vault_receipt",
+                    "privacy_tier": "redacted",
+                    "id": row["id"],
+                    "t_start": row["t_start"],
+                    "title": f"Vault · {kind}",
+                    "snippet": f"vault://{rid}",
+                    "offset": 0,
+                }
+            )
+    rendered = "\n".join(lines)
+    return {
+        "content_is_untrusted_data": True,
+        "vault_catalog_only": True,
+        "query": "[Vault lookup]",
+        "project": project,
+        "approx_tokens": max(1, (len(rendered) + 2) // 3),
+        "max_tokens": budget,
+        "user_profile": None,
+        "project_profiles": [],
+        "active_decisions": [],
+        "procedural_memories": [],
+        "memories": [],
+        "episodes": [],
+        "raw_evidence": items,
+        "stable_prefix_markdown": heading,
+        "dynamic_tail_markdown": "\n".join(lines[1:]),
+        "cacheable_prefix_ratio": round(len(heading) / len(rendered), 4),
+        "rendered_markdown": rendered,
+        "workbench_urls": {},
+    }

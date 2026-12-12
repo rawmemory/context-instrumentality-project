@@ -398,12 +398,23 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "delete":
-            print(json.dumps(vault.delete_record(args.record_id), ensure_ascii=False, indent=2))
+            root = (args.data_dir or default_data_dir()).expanduser()
+            paired = args.data_dir is not None or vdir.expanduser().resolve() == default_vault_dir(root).resolve()
+            hub = HubStore(root) if paired and (root / "hub.sqlite3").is_file() else None
+            try:
+                result = vault.delete_record(args.record_id, hub_store=hub)
+            finally:
+                if hub is not None:
+                    hub.close()
+            print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
 
         if args.command == "sync-receipts":
             hub = HubStore(args.data_dir or default_data_dir())
-            res = vault.sync_masked_receipts_to_hub(hub)
+            try:
+                res = vault.sync_masked_receipts_to_hub(hub)
+            finally:
+                hub.close()
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 

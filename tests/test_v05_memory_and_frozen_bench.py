@@ -403,14 +403,16 @@ def test_personal_golden_set_readonly_error_layers_and_orthogonal_audits(tmp_pat
     e_long = store.ingest_event(_make_ev("ev_long_doc", source="notes.obsidian", project=None, title="Alignment Deck", text=long_text), write_l0=False, sync_md=False)
     # 2. Vault redacted receipt -> tests Vault Safe Catalog Hit
     store.ingest_event(
-        _make_ev(
-            "ev_vault_rec",
+        RawEventIn(
+            id="ev_vault_rec",
             source="vault",
+            kind="vault_receipt",
             actor="system",
-            project=None,
-            title="Vault Pointer [self]: profile",
-            text="Encrypted record vrec_self_profile stored in Vault. Use raw-vault autofill or raw-vault run.",
-            privacy="redacted",
+            t_start=now_ms(),
+            content={"title": "Vault Pointer", "text": "Encrypted record vrec_self_profile"},
+            context={"vault_record_id": "vrec_self_profile", "vault_kind": "person_profile"},
+            provenance={"connector": "vault-for-agent", "source_id": "receipt:vrec_self_profile:v1:a0"},
+            privacy={"tier": "redacted"},
         ),
         write_l0=False,
         sync_md=False,

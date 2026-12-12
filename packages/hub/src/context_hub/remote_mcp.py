@@ -50,6 +50,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
+from .agent_catalog import is_vault_lookup
 from .atomic_io import atomic_write_json, read_json_dict_safe
 from .knowledge_vault import KnowledgeVaultManager
 from .mcp_server import _redact_expanded_payload
@@ -1029,6 +1030,11 @@ def _execute_cloud_tool(
             minutes = max(15, min(int(arguments.get("minutes") or 240), 10080))
             max_tokens = max(200, min(int(arguments.get("max_tokens") or 1000), 4000))
 
+            if is_vault_lookup(q_str):
+                return (
+                    {"ok": False, "blocked": True, "privacy_boundary": True, "error": "Vault lookup is local only."},
+                    True, "blocked_privacy", 0,
+                )
             if sc == "project" and p_str:
                 raw_payload = store.get_project_state(p_str, include_history=False, agent=True)
             elif sc == "recent" and not q_str and not p_str:

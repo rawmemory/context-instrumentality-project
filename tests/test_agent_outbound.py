@@ -217,6 +217,7 @@ def test_sensitive_ids_without_body_matches_must_not_skip_audit():
     assert len(paths) == 2 and EMAIL not in str(paths)
     assert not _scan_outbound_leaks(_redact_expanded_payload(value))
 
+
 def test_irregular_contact_fields_in_mixed_language_metadata():
     raw = {"memo": "联系" + EMAIL + "核实", "extra": {"phone": int(PHONE)}}
     out = _redact_expanded_payload(raw)
@@ -224,3 +225,93 @@ def test_irregular_contact_fields_in_mixed_language_metadata():
     assert out["memo"] == "联系[REDACTED:email]核实"
     assert out["extra"]["phone"] == "[REDACTED:cn_mobile]"
     assert not _scan_outbound_leaks(out)
+
+
+def test_vault_lookup_uses_only_typed_local_pointers(tmp_path):
+    from context_hub.mcp_server import execute_recall
+    from context_hub.remote_mcp import _execute_cloud_tool
+
+    store = HubStore(tmp_path)
+    query = "Local Vault credentials and API keys"
+    untrusted = "private-marker-do-not-return"
+    for key, src, connector, kind, tier in [
+        ("receipt", "vault", "vault-for-agent", "vault_receipt", "redacted"),
+        ("clip", "clipboard", "paste", "text", "shareable"),
+        ("fake", "vault", "mock", "vault_receipt", "redacted"),
+        ("hidden", "vault", "vault-for-agent", "vault_receipt", "local_only"),
+    ]:
+        store.ingest_event(
+            example(
+                id="ev_" + key,
+                source=src,
+                kind=kind,
+                privacy={"tier": tier},
+                content={"text": query + " " + untrusted, "title": untrusted},
+                context={
+                    "vault_record_id": "vrec_" + key,
+                    "vault_kind": "credential",
+                    "notes": untrusted,
+                },
+                provenance={"connector": connector, "source_id": key},
+            )
+        )
+    for response in (execute_recall(store, query=query), store.search_context(query)):
+        assert response["vault_catalog_only"]
+        assert "vrec_receipt" in str(response)
+        assert untrusted not in str(response)
+        assert "vrec_hidden" not in str(response) and "vrec_fake" not in str(response)
+    assert not store.search_context(query, sources=["clipboard"])["raw_matches"]
+    assert not store.get_context_pack(query="vrec_nonexistent")["raw_evidence"]
+    assert not store.get_context_pack(query="Search my knowledge vault for architecture").get(
+        "vault_catalog_only"
+    )
+    for profile, name in [
+        ("lite", "recall"),
+        ("compact", "recall_memory"),
+        ("full", "get_context_pack"),
+    ]:
+        mcp = build_mcp_server(store, profile=profile)
+        _, response = asyncio.run(mcp.call_tool(name, {"query": query}))
+        assert response["vault_catalog_only"] and untrusted not in str(response)
+        assert not any(k in response for k in ("knowledge_vault", "live_context"))
+    payload, failed, reason, count = _execute_cloud_tool(
+        tmp_path, {"scopes": ["memories:read", "knowledge:read"]}, "recall_memory", {"query": query}
+    )
+    assert failed and reason == "blocked_privacy" and count == 0
+    assert "vrec_" not in str(payload)
+    store.close()
+
+
+@pytest.mark.parametrize("connected", [False, True])
+def test_deleted_vault_record_retires_receipts_without_affecting_other_records(tmp_path, connected):
+    from context_vault.store import VaultStore
+
+    store = HubStore(tmp_path)
+    vault = VaultStore(tmp_path / "vault")
+    password = "fixture-only-passphrase"
+    vault.init_vault(password)
+    ids = [
+        vault.put_record(
+            password,
+            kind="api_key",
+            label=f"fixture-{i}",
+            secret_payload={"value": f"fake-credential-{i}"},
+        )["id"]
+        for i in range(2)
+    ]
+    assert vault.sync_masked_receipts_to_hub(store)["created"] == 2
+    query = "Vault API key"
+    before = store.get_context_pack(query=query, agent=True)
+    assert all(i in str(before) for i in ids)
+    vault.delete_record(ids[0], hub_store=store if connected else None)
+    if not connected:
+        vault.sync_masked_receipts_to_hub(store)
+    after = store.get_context_pack(query=query, agent=True)
+    assert ids[0] not in str(after)
+    assert ids[1] in str(after)
+    assert len(store.list_raw(sources=["vault"], agent=True)) == 1
+    vault.delete_record(ids[1])
+    assert vault.sync_masked_receipts_to_hub(store)["synced"] == 0
+    assert not store.list_raw(sources=["vault"], agent=True)
+    assert not store.get_context_pack(query=query, agent=True)["raw_evidence"]
+    store.close()
