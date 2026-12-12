@@ -1,0 +1,41 @@
+{
+  "mode": "offline transport, oracle substituted for task model, no container or leaderboard",
+  "upstream_corpus_sha256": "8af6564e6252b583704589e07e18181881b490283d7c499db6892758f798cc7a",
+  "memory_sha256": "8f163570ef6ce026999ac50c6bd7a879feb7cf75ee2bb77e8be5735a3c3da7b9",
+  "memory_files": 3,
+  "memory_bytes": 3302,
+  "events": 14,
+  "memories": 1,
+  "atif_steps": 1,
+  "model_calls": 0,
+  "memory_format_reward": 1,
+  "smoke_task": {
+    "with_memory": {
+      "oracle_reward": 1.0,
+      "memory_loaded": true
+    },
+    "control": {
+      "oracle_reward": 1.0,
+      "memory_loaded": false
+    }
+  },
+  "plans_only": {
+    "generate": {
+      "tasks": 1,
+      "trial_locks": 1
+    },
+    "with": {
+      "tasks": 15,
+      "trial_locks": 45
+    },
+    "control": {
+      "tasks": 15,
+      "trial_locks": 45
+    }
+  },
+  "task_config_only": {
+    "tasks": 15,
+    "world_mcp": 3,
+    "word2vec_build_sec": 600.0
+  }
+}
