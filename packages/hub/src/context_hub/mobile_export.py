@@ -195,6 +195,29 @@ def _load_shareable_knowledge_cards(
                 if invalid or _has_private_evidence(hub_conn, card_ev_ids):
                     continue
 
+                # An archived card lives in a separate database. User corrections
+                # replace the words behind a stable source ID. Require a
+                # subsequent review before those statements can leave the Mac.
+                try:
+                    last_update = int(rd.get("updated_at") or rd.get("created_at") or 0)
+                    reviewed_at = int(rd.get("archived_at") or 0) if "archived_at" in rd else last_update
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if hub_conn.execute(
+                    """SELECT 1 FROM json_each(?) refs CROSS JOIN raw_events r
+                       WHERE r.id=refs.value AND COALESCE(
+                           json_extract(r.event_json,'$.context.transcript_edited_at_ms'),
+                           json_extract(r.event_json,'$.context.evidence_edited_at_ms'),
+                           CASE WHEN r.source='voice'
+                                AND json_extract(r.event_json,'$.context.raw_asr_transcript') IS NOT NULL
+                                THEN COALESCE(json_extract(r.event_json,'$.context.verified_at_ms'), r.updated_at)
+                           END
+                       ) >= ?
+                       LIMIT 1""",
+                    (json.dumps(card_ev_ids), reviewed_at),
+                ).fetchone():
+                    continue
+
                 title, _ = redact_sensitive_text(str(rd.get("title") or "").strip())
                 summary, _ = redact_sensitive_text(
                     str(rd.get("summary") or rd.get("conclusion") or "").strip()[:400]
@@ -208,7 +231,7 @@ def _load_shareable_knowledge_cards(
                         "summary": summary,
                         "topic": safe_text(rd.get("project") or rd.get("topic")).strip() or None,
                         "evidence_ids": sorted(set(card_ev_ids))[:16],
-                        "updated_at": int(rd.get("updated_at") or rd.get("created_at") or 0),
+                        "updated_at": last_update,
                     }
                 )
         finally:

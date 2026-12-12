@@ -683,3 +683,96 @@ def test_protect_manually_edited_content_during_daily_curation(sample):
         allow_local_only=False,
     )
     assert mem["id"] in {m["id"] for m in store.list_memories()}
+
+
+def test_late_change_to_evidence_rejects_entire_rebuild(sample):
+    store, ev, ep = sample
+    old = store.list_memories()
+    model = Model(ev, ep)
+
+    def reduce(system, user, budget):
+        payload, meta = model(system, user, budget)
+        if "memories" in payload:
+            ingest(store, text="Correction. Please delete build logs after release.")
+        return payload, meta
+
+    with pytest.raises(RuntimeError, match="evidence changed"):
+        run(store, reduce)
+    retained = store.list_memories()
+    assert [(m["id"], m["body"]) for m in retained] == [(m["id"], m["body"]) for m in old]
+    assert all(m["needs_review"] for m in retained)
+    assert store.list_memories(agent=True) == []
+    assert store.get_episode(ep)["status"] == "pending_curation"
+
+
+def test_daily_rejects_late_edits_to_prune_targets(sample):
+    from context_hub.dream_runner import _apply_structured_dream_payload, prepare_daily_dream_brief
+
+    store, _, _ = sample
+    mid = store.list_memories()[0]["id"]
+    brief = prepare_daily_dream_brief(store, target_date="2025-06-15", lookback_hours=48)
+    assert mid in brief["inventory_memory_ids"]
+    with store._tx(True) as conn:
+        conn.execute("UPDATE memories SET revision=revision+1,manual_edited=1,body='fixed' WHERE id=?", (mid,))
+    with pytest.raises(RuntimeError, match="inventory changed"):
+        _apply_structured_dream_payload(
+            store, parsed={"summary": "Prune", "delete_memory_ids": [mid]},
+            brief=brief, curator_agent="test", allow_local_only=False,
+        )
+    assert store.list_memories()[0]["body"] == "fixed"
+
+
+def test_daily_rolls_back_database_and_markdown_together(sample, monkeypatch):
+    from context_hub.dream_runner import _apply_structured_dream_payload, prepare_daily_dream_brief
+
+    store, ev, ep = sample
+    brief = prepare_daily_dream_brief(store, target_date="2025-06-15", lookback_hours=48)
+    before = store.list_memories()
+    files = {p: p.read_bytes() for p in store.markdown.root.rglob("*.md")}
+
+    def stop(*args, **kwargs):
+        raise RuntimeError("injected final failure")
+
+    monkeypatch.setattr(store, "record_dream_diff_batch", stop)
+    with pytest.raises(RuntimeError, match="injected final failure"):
+        _apply_structured_dream_payload(
+            store,
+            parsed={
+                "episodes": [{"episode_id": ep, "title": "New episode", "summary": "New summary", "evidence_ids": [ev]}],
+                "memories": [{"title": "Release folder", "body": "Keep logs here", "evidence_ids": [ev]}],
+                "delete_memory_ids": [before[0]["id"]],
+            },
+            brief=brief, curator_agent="test", allow_local_only=False,
+        )
+    assert store.list_memories() == before
+    assert store.get_episode(ep)["status"] == "pending_curation"
+    assert {p: p.read_bytes() for p in store.markdown.root.rglob("*.md")} == files
+
+
+def test_unrelated_reader_cannot_join_an_in_progress_batch(sample):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, _, _ = sample
+    before = store.list_memories()
+    with store.batch_write():
+        store.delete_memory(before[0]["id"], sync_md=False)
+        assert store.list_memories() == []
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            assert executor.submit(store.list_memories).result(timeout=5) == before
+    assert store.list_memories() == []
+
+
+def test_late_turn_does_not_get_marked_curated_before_it_can_be_read(sample):
+    from context_hub.dream_runner import _apply_structured_dream_payload, prepare_daily_dream_brief
+
+    store, ev, ep = sample
+    brief = prepare_daily_dream_brief(store, target_date="2025-06-15", lookback_hours=48)
+    assert ev in brief["valid_evidence_ids"]
+    new = ingest(store, 1, text="The plan has changed. Keep release notes only.")
+    assert new["episode_id"] == ep
+    with pytest.raises(RuntimeError, match="inventory changed"):
+        _apply_structured_dream_payload(
+            store, parsed={"episodes": [{"episode_id": ep, "title": "Logs", "summary": "Keep logs"}]},
+            brief=brief, curator_agent="test", allow_local_only=False,
+        )
+    assert store.get_episode(ep)["status"] == "pending_curation"

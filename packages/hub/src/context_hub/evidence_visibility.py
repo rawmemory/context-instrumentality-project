@@ -70,6 +70,8 @@ def visible_profiles(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[
     candidates: list[tuple[sqlite3.Row, set[str]]] = []
     ids: set[str] = set()
     for row in rows:
+        if "needs_review" in set(row.keys()) and row["needs_review"]:
+            continue
         try:
             refs = json.loads(row["evidence_ids_json"])
         except (ValueError, TypeError):
@@ -98,7 +100,7 @@ def withheld_project_refs(
     hidden: set[str] = set()
     if check_profiles:
         profiles = conn.execute(
-            "SELECT project, evidence_ids_json, updated_by FROM project_profiles "
+            "SELECT * FROM project_profiles "
             "WHERE project IN (SELECT value FROM json_each(?))",
             (names,),
         ).fetchall()
@@ -169,6 +171,9 @@ def curation_rows(
 
     A LIMIT on ascending rows discarded the user's last word on long sessions.
     Read one episode at a time. Fetch the JSON payload only for the voice gate.
+    A curated cross-reference still counts for withdrawal, but is not a second
+    observation. Only the source episode may supply a fresh sample. For older
+    events without a source episode, use one stable linked episode.
     """
     privacy = "" if allow_local_only else "AND r.privacy_tier IN ('redacted','shareable')"
     rows = conn.execute(
@@ -176,6 +181,9 @@ def curation_rows(
                    r.privacy_tier, CASE WHEN r.source='voice' THEN r.event_json END AS event_json
             FROM episode_events ee CROSS JOIN raw_events r ON r.id = ee.raw_id
             WHERE ee.episode_id = ? AND r.deleted = 0 AND r.source != 'vault' AND r.source NOT LIKE 'vault.%'
+              AND (r.episode_id = ee.episode_id OR (COALESCE(r.episode_id,'')='' AND ee.episode_id=(
+                  SELECT MIN(s.episode_id) FROM episode_events s WHERE s.raw_id=r.id
+              )))
               AND (r.valid_until IS NULL OR r.valid_until > ?) {privacy}
             ORDER BY +r.t_start ASC, r.rowid ASC""",
         (episode_id, now_ms()),

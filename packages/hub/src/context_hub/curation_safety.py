@@ -125,3 +125,41 @@ def acknowledge_annotations(store: Any, revisions: dict[str, str], parsed: dict[
             conn.execute("UPDATE dream_diffs SET status='applied' WHERE id=?", (key,))
             applied += 1
     return applied
+
+
+def evidence_revisions(conn: sqlite3.Connection, ids: set[str]) -> dict[str, int]:
+    """Snapshot the same SQLite view that supplied the prompt. No text leaves the DB here."""
+    if not ids:
+        return {}
+    rows = conn.execute(
+        """SELECT r.id, r.revision FROM json_each(?) refs CROSS JOIN raw_events r
+           WHERE r.id=refs.value AND r.deleted=0 AND (r.valid_until IS NULL OR r.valid_until>?)""",
+        (json.dumps(sorted(ids)), now_ms()),
+    )
+    versions = {r[0]: r[1] for r in rows}
+    if len(versions) != len(ids):
+        raise RuntimeError("Curation evidence changed or expired. Prepare a fresh run.")
+    return versions
+
+
+def check_curation_inputs(
+    conn: sqlite3.Connection,
+    *,
+    evidence: dict[str, int],
+    episodes: dict[str, int],
+    memories: dict[str, int] | None = None,
+    decisions: dict[str, int] | None = None,
+) -> None:
+    """Call under the writer lock after inference, before any upsert, prune or acknowledgement."""
+    if evidence_revisions(conn, set(evidence)) != evidence:
+        raise RuntimeError("Curation evidence changed during inference. Prepare a fresh run.")
+    for table, expected in (("episodes", episodes), ("memories", memories), ("decisions", decisions)):
+        if not expected:
+            continue
+        rows = conn.execute(
+            f"""SELECT item.id,item.revision FROM json_each(?) refs CROSS JOIN {table} item
+                WHERE item.id=refs.value""",
+            (json.dumps(sorted(expected)),),
+        )
+        if {r[0]: r[1] for r in rows} != expected:
+            raise RuntimeError("Curation inventory changed during inference. Prepare a fresh run.")

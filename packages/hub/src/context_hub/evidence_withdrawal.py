@@ -200,3 +200,52 @@ def flush_updates(store: HubStore) -> None:
             "DELETE FROM withdrawal_jobs WHERE kind=? AND item=? AND ticket=?",
             [(r["kind"], r["item"], r["ticket"]) for r in rows],
         )
+
+
+def withdraw_memories(conn: sqlite3.Connection, ids: set[str], now: int) -> None:
+    if not ids:
+        return
+    args = (json.dumps(sorted(ids)),)
+    conn.execute(
+        """UPDATE memories SET needs_review=1, privacy_tier='local_only', procedural=0,
+               procedural_promoted_at=NULL, revision=revision+1, updated_at=?
+           WHERE id IN (SELECT value FROM json_each(?))""",
+        (now, *args),
+    )
+    conn.execute("DELETE FROM memories_fts WHERE memory_id IN (SELECT value FROM json_each(?))", args)
+    for table in ("entity_edges", "semantic_vectors"):
+        conn.execute(
+            f"DELETE FROM {table} WHERE item_kind='memory' AND item_id IN (SELECT value FROM json_each(?))",
+            args,
+        )
+
+
+def correct_evidence(
+    store: HubStore, conn: sqlite3.Connection, raw_id: str, now: int, *, live_episode: str | None = None
+) -> None:
+    """The same source ID now refers to different words. Keep the provenance, revoke old conclusions."""
+    plan_updates(store, conn, [raw_id], now, tombstone=False)
+    episodes = conn.execute(
+        """SELECT ee.episode_id,e.status FROM episode_events ee JOIN episodes e ON e.id=ee.episode_id
+           WHERE ee.raw_id=?""", (raw_id,),
+    ).fetchall()
+    for row in episodes:
+        reset_episode(conn, row[0], now)
+        # A live-state record represents the latest value. Erase the obsolete
+        # summary without scheduling another narrative pass on each refresh.
+        if row[0] == live_episode and row[1] == "curated":
+            conn.execute("UPDATE episodes SET status='curated' WHERE id=?", (row[0],))
+    mems = {r[0] for r in conn.execute("SELECT memory_id FROM memory_evidence WHERE raw_id=?", (raw_id,))}
+    decs = {r[0] for r in conn.execute("SELECT decision_id FROM decision_evidence WHERE raw_id=?", (raw_id,))}
+    withdraw_memories(conn, mems, now)
+    withdraw_decisions(conn, decs, now)
+    for table in ("project_profiles", "user_profiles"):
+        conn.execute(
+            f"""UPDATE {table} SET needs_review=1
+                WHERE EXISTS (SELECT 1 FROM json_each(
+                    CASE WHEN json_valid(evidence_ids_json) THEN evidence_ids_json ELSE '[]' END
+                ) WHERE value=?)""",
+            (raw_id,),
+        )
+    store._invalidate_entity_df_cache()
+    store._invalidate_semantic_cache()

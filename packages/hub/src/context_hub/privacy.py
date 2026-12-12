@@ -281,6 +281,10 @@ def redact_agent_payload(payload: dict[str, Any]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, val in obj.items():
             name = str(key)
+            if name == "raw_asr_transcript":
+                # The pre-correction machine transcript remains available to
+                # the owner. Agents should quote only the current transcript.
+                continue
             safe = scrub(name)
             if safe in result:
                 base = safe

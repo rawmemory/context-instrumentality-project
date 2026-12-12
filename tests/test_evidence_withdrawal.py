@@ -262,3 +262,35 @@ def test_ordinary_privacy_changes_keep_owner_notes_outside_generated_views(hub):
     assert own.read_text() == "# Independent owner note"
     assert other.read_text() == "# Local notebook"
     assert MARK not in generated(hub)
+
+
+
+@pytest.mark.parametrize("source", ["ai_chat", "notes.obsidian", "calendar.local"])
+def test_correction_of_non_voice_source_also_withdraws_superseded_claims(hub, source):
+    curate(hub, source=source)
+    assert MARK in agent_view(hub)
+    hub.upsert_project_profile(dict(project=PROJECT, summary=MARK, evidence_ids=[EV], updated_by="curator"))
+    raw(hub, EV, "RevisedVisitLocation", source=source)
+    assert MARK not in agent_view(hub)
+    assert MARK not in generated(hub)
+    assert hub.get_project_profile(PROJECT, agent=True) is None
+    assert hub.get_project_profile(PROJECT)["needs_review"] is True
+    assert "RevisedVisitLocation" in str(hub.get_raw(EV, agent=True))
+    assert OTHER in hub.get_episode(EP, agent=True)["event_ids"]
+
+
+def test_cross_episode_citation_is_not_a_second_independent_observation(hub):
+    from context_hub.evidence_visibility import curation_rows
+
+    curate(hub, sync=False)
+    second = "ep_citation"
+    third = raw(hub, "ev_third", KEEP, second)
+    hub.commit_curation_batch(dict(
+        curator_agent="local-test", episodes=[episode_data(second, [third, EV])],
+    ), sync_md=False)
+    assert set(hub.get_episode(second)["event_ids"]) == {EV, third}
+    with hub._tx(False) as conn:
+        assert {r["id"] for r in curation_rows(conn, second)} == {third}
+        assert {r["id"] for r in curation_rows(conn, EP)} == {EV, OTHER}
+    hub.delete_raw(EV)
+    assert MARK not in str(hub.get_episode(second, agent=True))

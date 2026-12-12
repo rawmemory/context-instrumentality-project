@@ -38,9 +38,11 @@ from .curation_rules import _safe_model_token, get_skill_entry, load_curator_ski
 from .curation_safety import (
     acknowledge_annotations,
     annotation_revisions,
+    check_curation_inputs,
     clean_markdown,
     derivative_allowed,
     eligible_annotations,
+    evidence_revisions,
     failed_ids,
     untrusted_excerpt,
 )
@@ -807,6 +809,7 @@ def prepare_daily_dream_brief(
     )
     episodes_packed: list[dict[str, Any]] = []
     all_evidence_ids: set[str] = set()
+    episode_revisions: dict[str, int] = {}
     vault_receipts: list[dict[str, Any]] = []
     lookback_expanded = False
 
@@ -950,6 +953,7 @@ def prepare_daily_dream_brief(
                 if not samples:
                     continue
                 cursors[src] = idx
+                episode_revisions[ep["id"]] = ep["revision"]
                 for sp in samples:
                     all_evidence_ids.add(sp["id"])
                 episodes_packed.append(
@@ -1007,8 +1011,9 @@ def prepare_daily_dream_brief(
                  AND privacy_tier = 'redacted'
                  AND kind = 'vault_receipt'
                  AND t_start >= ? AND t_start <= ?
+                 AND (valid_until IS NULL OR valid_until>?)
                ORDER BY t_start DESC LIMIT 12""",
-            (vault_since_ms, window_end_ms),
+            (vault_since_ms, window_end_ms, now),
         ).fetchall()
         for vr in v_rows:
             ev_id = str(vr["id"])
@@ -1021,6 +1026,8 @@ def prepare_daily_dream_brief(
                     "snippet": _clean_excerpt(str(vr["body_text"] or ""), max_len=240),
                 }
             )
+
+        revisions = evidence_revisions(conn, all_evidence_ids)
 
     pending_annotations = eligible_annotations(store, 20)
     dream_status = store.get_dream_status(agent=not allow_local_only)
@@ -1179,6 +1186,10 @@ def prepare_daily_dream_brief(
         "annotation_revisions": annotation_revisions(pending_annotations),
         "pending_annotation_diff_ids": [str(a["id"]) for a in pending_annotations],
         "valid_evidence_ids": sorted(all_evidence_ids),
+        "evidence_revisions": revisions,
+        "episode_revisions": episode_revisions,
+        "memory_revisions": {m["id"]: m["revision"] for m in existing_memories[:30]},
+        "decision_revisions": {d["id"]: d["revision"] for d in existing_decisions[:20]},
         "inventory_memory_ids": [m["id"] for m in existing_memories[:30]
                                  if m.get("origin") != "manual" and not m.get("manual_edited")],
         "inventory_decision_ids": [d["id"] for d in existing_decisions[:20]
@@ -2117,6 +2128,29 @@ def _apply_structured_dream_payload(
     curator_agent: str,
     allow_local_only: bool,
 ) -> str:
+    """Apply one model reply against the exact input revisions it was given."""
+    with store.batch_write():
+        with store._tx(False) as conn:
+            revisions = brief["evidence_revisions"]
+            if set(revisions) != set(brief["valid_evidence_ids"]):
+                raise RuntimeError("Curation evidence changed. Prepare a fresh run.")
+            check_curation_inputs(
+                conn, evidence=revisions, episodes=brief["episode_revisions"],
+                memories=brief["memory_revisions"], decisions=brief["decision_revisions"],
+            )
+        return _commit_daily_dream(
+            store, parsed=parsed, brief=brief, curator_agent=curator_agent, allow_local_only=allow_local_only
+        )
+
+
+def _commit_daily_dream(
+    store: HubStore,
+    *,
+    parsed: dict[str, Any],
+    brief: dict[str, Any],
+    curator_agent: str,
+    allow_local_only: bool,
+) -> str:
     """Validate model JSON against real brief evidence IDs, commit atomically, and run Phase 4 prune/diff."""
     if not isinstance(parsed, dict) or not any(
         k in parsed for k in ("episodes", "decisions", "memories", "summary", "audio_moments", "delete_memory_ids", "retract_decision_ids")
@@ -2225,7 +2259,10 @@ def _apply_structured_dream_payload(
         if not slug or not pp_evs or rejected.intersection(pp_evs):
             continue
         old_profile = store.get_project_profile(slug) or {}
-        if str(old_profile.get("updated_by") or "").casefold() in {"owner", "manual"}:
+        if old_profile and (
+            str(old_profile.get("updated_by") or "").casefold() in {"owner", "manual"}
+            or store.get_project_profile(slug, agent=True) is None
+        ):
             continue
         ptrs = [
             StatusPointerIn(label=str(sp["label"]).strip()[:160], how_to_check=str(sp["how_to_check"]).strip()[:600])
@@ -2263,7 +2300,8 @@ def _apply_structured_dream_payload(
         ]
         prior_user = store.get_user_profile() or {}
         if (up_evs and (traits or dyn) and not rejected.intersection(up_evs)
-                and str(prior_user.get("updated_by") or "").casefold() not in {"owner", "manual"}):
+                and str(prior_user.get("updated_by") or "").casefold() not in {"owner", "manual"}
+                and (not prior_user or store.get_user_profile(agent=True) is not None)):
             store.upsert_user_profile(
                 UserProfileIn(
                     profile_key="self",
@@ -2284,7 +2322,10 @@ def _apply_structured_dream_payload(
     if parsed.get("audio_moments"):
         from .audio_curation import save_audio_moments
 
-        save_audio_moments(store, parsed, valid_ev)
+        def publish_audio() -> None:
+            save_audio_moments(store, parsed, valid_ev, expected_revisions=brief["evidence_revisions"])
+
+        store._after_commit(publish_audio)
     if memories_in or decisions_in:
         brief["annotations_consumed"] = acknowledge_annotations(
             store, brief.get("annotation_revisions") or {}, parsed

@@ -36,7 +36,9 @@ def _prior_moments(path: Path) -> dict[str, dict[str, Any]]:
     return {}
 
 
-def save_audio_moments(store: HubStore, result: dict[str, Any], allowed: set[str]) -> int:
+def save_audio_moments(
+    store: HubStore, result: dict[str, Any], allowed: set[str], *, expected_revisions: dict[str, int] | None = None
+) -> int:
     proposals = result.get("audio_moments")
     if not isinstance(proposals, list):
         return 0
@@ -57,6 +59,8 @@ def save_audio_moments(store: HubStore, result: dict[str, Any], allowed: set[str
                       AND (valid_until IS NULL OR valid_until>?)""",
                 (eid, now_ms()),
             ).fetchone()
+            if expected_revisions is not None and (not row or expected_revisions.get(eid) != row["revision"]):
+                continue
             if row and (event := voice_event(row)):
                 voices.append(event)
     days = build_fallback_timeline_days(voices, max_days=len(voices))

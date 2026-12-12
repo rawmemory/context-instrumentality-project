@@ -7,7 +7,9 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
@@ -422,6 +424,7 @@ CREATE TABLE IF NOT EXISTS project_profiles (
     tech_notes_json TEXT NOT NULL DEFAULT '[]',
     evidence_ids_json TEXT NOT NULL DEFAULT '[]',
     updated_by TEXT NOT NULL DEFAULT 'owner',
+    needs_review INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
 );
 
@@ -431,6 +434,7 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     dynamic_focus_json TEXT NOT NULL DEFAULT '[]',
     evidence_ids_json TEXT NOT NULL DEFAULT '[]',
     updated_by TEXT NOT NULL DEFAULT 'owner',
+    needs_review INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
 );
 
@@ -626,6 +630,15 @@ def _date_utc(ms: int) -> str:
     ).strftime("%Y-%m-%d")
 
 
+class _WriteBatch(threading.local):
+    """A synchronous transaction and its file publications belong to the calling thread."""
+
+    def __init__(self) -> None:
+        self.conn: sqlite3.Connection | None = None
+        self.privacy_rules: list[dict[str, Any]] | None = None
+        self.publish: list[Callable[[], None]] = []
+
+
 class HubStore:
     """Unified L0-L3 storage engine for Context Hub v2."""
 
@@ -636,9 +649,8 @@ class HubStore:
         self.in_memory = in_memory
         self.read_only = read_only
         self._mem_conn: sqlite3.Connection | None = None
-        self._batch_conn: sqlite3.Connection | None = None
+        self._batch = _WriteBatch()
         self._withdrawal_pending: set[sqlite3.Connection] = set()
-        self._batch_privacy_rules: list[dict[str, Any]] | None = None
         self._mem_cols_cache: set[str] | None = None
         self._has_raw_chunks_fts_cache: bool | None = None
         self._migration_dropped_indexes: list[str] = []
@@ -674,11 +686,11 @@ class HubStore:
             withdrawal.flush_updates(self)
 
     def close(self) -> None:
-        if self._batch_conn is not None and self._batch_conn is not self._mem_conn:
+        if self._batch.conn is not None and self._batch.conn is not self._mem_conn:
             with suppress(Exception):
-                self._batch_conn.close()
-            self._batch_conn = None
-            self._batch_privacy_rules = None
+                self._batch.conn.close()
+            self._batch.conn = None
+            self._batch.privacy_rules = None
         if self._mem_conn is not None:
             self._mem_conn.close()
             self._mem_conn = None
@@ -688,17 +700,29 @@ class HubStore:
         """Reuse a single SQLite connection & transaction across high-volume batch writes."""
         if self.read_only:
             raise HubStoreError("HubStore is open in read-only mode", status=403)
-        if self._batch_conn is not None:
+        if self._batch.conn is not None:
             yield self
             return
+        publish: list[Callable[[], None]] = []
         with self._tx(True, batch=True) as conn:
-            self._batch_conn = conn
-            self._batch_privacy_rules = None
+            self._batch.conn = conn
+            self._batch.publish = publish
+            self._batch.privacy_rules = None
             try:
                 yield self
             finally:
-                self._batch_conn = None
-                self._batch_privacy_rules = None
+                self._batch.conn = None
+                self._batch.privacy_rules = None
+                self._batch.publish = []
+        for materialize in publish:
+            materialize()
+
+    def _after_commit(self, materialize: Callable[[], None]) -> None:
+        """Never publish a Markdown view of an uncommitted or rolled-back curation."""
+        if self._batch.conn is None:
+            materialize()
+        else:
+            self._batch.publish.append(materialize)
 
     @staticmethod
     def _migrate_schema(conn: sqlite3.Connection) -> list[str]:
@@ -765,6 +789,10 @@ class HubStore:
         pp_cols = {row[1] for row in conn.execute("PRAGMA table_info(project_profiles)").fetchall()}
         if pp_cols and "parent_project" not in pp_cols:
             conn.execute("ALTER TABLE project_profiles ADD COLUMN parent_project TEXT")
+        for table in ("project_profiles", "user_profiles"):
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if cols and "needs_review" not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN needs_review INTEGER NOT NULL DEFAULT 0")
         dr_cols = {row[1] for row in conn.execute("PRAGMA table_info(dream_runs)").fetchall()}
         if dr_cols:
             if "model_tier" not in dr_cols:
@@ -807,8 +835,8 @@ class HubStore:
 
     @contextmanager
     def _tx(self, write: bool = False, *, batch: bool = False):
-        if self._batch_conn is not None:
-            yield self._batch_conn
+        if self._batch.conn is not None:
+            yield self._batch.conn
             return
         with self._transaction(write, batch=batch) as conn:
             try:
@@ -1069,8 +1097,8 @@ class HubStore:
             if project and f"project:{project}" not in anchors:
                 anchors.append(f"project:{project}")
 
-            if self._batch_conn is not None and self._batch_privacy_rules is not None:
-                rules = self._batch_privacy_rules
+            if self._batch.conn is not None and self._batch.privacy_rules is not None:
+                rules = self._batch.privacy_rules
             else:
                 rules = [
                     dict(r)
@@ -1078,8 +1106,8 @@ class HubStore:
                         "SELECT * FROM privacy_rules ORDER BY priority ASC, id ASC"
                     ).fetchall()
                 ]
-                if self._batch_conn is not None:
-                    self._batch_privacy_rules = rules
+                if self._batch.conn is not None:
+                    self._batch.privacy_rules = rules
             tier, pii_tags = resolve_privacy_tier(event, rules)
             privacy = {**(event.get("privacy") or {}), "tier": tier, "pii_tags": pii_tags}
             event["privacy"] = {"tier": tier, "pii_tags": pii_tags}
@@ -1130,6 +1158,21 @@ class HubStore:
                 )
                 old_payload = json.loads(existing["event_json"]) if existing["event_json"] else {}
                 old_privacy = old_payload.get("privacy") or {}
+                old_ctx = old_payload.get("context") or {}
+                # Machine retries, including differently formatted text, cannot
+                # supersede a human correction. A later restriction still wins.
+                if (event["source"] == "voice" and old_ctx.get("transcript_status") == "human_verified"
+                        and (old_ctx.get("verified_at_ms") or context.get("transcript_status") != "human_verified")):
+                    if tier == "local_only" and (
+                        existing["privacy_tier"] != "local_only"
+                        or (privacy_is_locked(privacy) and not privacy_is_locked(old_privacy))
+                    ):
+                        refreshed = self._update_raw_privacy_tx(
+                            conn, existing["id"], "local_only", now, lock=True, tags=pii_tags
+                        )
+                        return {"status": "updated", "event": refreshed, "episode_id": existing["episode_id"],
+                                "links_created": 0}
+                    return {"status": "existing", "event": self._hydrate_raw(conn, existing)}
                 old_lock = privacy_is_locked(old_privacy)
                 if old_lock:
                     tier = strictest_tier([existing["privacy_tier"], tier])
@@ -1181,12 +1224,25 @@ class HubStore:
                 old_full_body = self._resolve_full_body(existing)
                 old_project = str(existing["project"] or "")
                 old_tier = str(existing["privacy_tier"] or "")
-                text_or_scope_changed = (
-                    old_title != title
-                    or old_full_body != full_body
-                    or old_project != str(eff_project or "")
-                    or old_tier != tier
+                cmode = str(context.get("consumption_mode") or "").strip().lower()
+                is_pure_live = cmode == "live_state" or (
+                    not cmode and str(event.get("source") or "") in _LIVE_STATE_ONLY_SOURCES
                 )
+                changed_words = old_title != title or old_full_body != full_body
+                changed_claim = (
+                    changed_words
+                    or old_project != str(eff_project or "")
+                    or existing["actor"] != event.get("actor")
+                    or (is_pure_live and (
+                        existing["t_start"] != event["t_start"] or existing["t_end"] != event["t_end"]
+                        or existing["valid_until"] != valid_until
+                    ))
+                )
+                text_or_scope_changed = changed_claim or old_tier != tier
+                if changed_claim:
+                    context["evidence_edited_at_ms"] = now
+                elif old_ctx.get("evidence_edited_at_ms"):
+                    context["evidence_edited_at_ms"] = old_ctx["evidence_edited_at_ms"]
                 body_char_len = len(full_body)
                 body_blob_sha256: str | None = None
                 stored_body = full_body
@@ -1295,10 +1351,6 @@ class HubStore:
                     [(raw_id, a) for a in anchors],
                 )
                 if episode_id:
-                    cmode = str(context.get("consumption_mode") or "").strip().lower()
-                    is_pure_live = cmode == "live_state" or (
-                        not cmode and str(event.get("source") or "") in _LIVE_STATE_ONLY_SOURCES
-                    )
                     self._recompute_episode_envelope(
                         conn,
                         episode_id,
@@ -1307,6 +1359,11 @@ class HubStore:
                     )
                 if old_tier != tier:
                     self._propagate_evidence_privacy(conn, raw_id, now)
+                if changed_claim:
+                    conn.execute("DELETE FROM links WHERE src_id=? OR dst_id=?", (raw_id, raw_id))
+                    withdrawal.correct_evidence(self, conn, raw_id, now, live_episode=episode_id if is_pure_live else None)
+                    self._insert_explicit_links(conn, event, now)
+                    self._run_deterministic_linker(conn, event, title, stored_body, anchors, now)
 
                 row = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
                 hydrated = self._hydrate_raw(conn, row)
@@ -2034,9 +2091,9 @@ class HubStore:
             new_status = "pending_curation"
         conn.execute(
             """UPDATE episodes
-               SET t_start=?, t_end=?, privacy_tier=?, status=?, updated_at=?
+               SET t_start=?, t_end=?, privacy_tier=?, status=?, updated_at=?, revision=revision+?
                WHERE id=?""",
-            (t_start, t_end, tier, new_status, now, episode_id),
+            (t_start, t_end, tier, new_status, now, int(len(rows) > 1), episode_id),
         )
         ep_project = ep["project"] if ep else None
         if ep_project:
@@ -3190,17 +3247,47 @@ class HubStore:
             context["verified_by"] = actor_clean
             payload["content"] = content
             payload["context"] = context
+            fingerprint = row["content_hash"]
+            tier = str(row["privacy_tier"] or "local_only")
+            if text_changed:
+                context["transcript_edited_at_ms"] = now
+                fingerprint = _compute_content_hash_parts(
+                    new_title, new_full_body, row["t_start"], row["t_end"], row["valid_until"]
+                )
+                payload.setdefault("provenance", {})["content_hash"] = fingerprint
+                # A text replacement invalidates fine-grained text/time alignments.
+                # The immutable recording and the original L0 event retain those.
+                for obj in (content, context):
+                    for key in ("transcript_segments", "asr_segments", "segments", "words", "excerpts"):
+                        obj.pop(key, None)
+                content.pop("summary", None)
+                secret_tags = detect_secrets(f"{new_title}\n{new_full_body}")
+                if secret_tags:
+                    tier = "local_only"
+                    privacy = payload.setdefault("privacy", {})
+                    privacy.update(tier=tier, locked=True)
+                    privacy["pii_tags"] = list(dict.fromkeys([*(privacy.get("pii_tags") or []), *secret_tags]))
+                anchors = extract_anchors({**payload, "anchors": []})
+                if row["project"] and f"project:{row['project']}" not in anchors:
+                    anchors.append(f"project:{row['project']}")
+                payload["anchors"] = anchors
+                conn.execute("DELETE FROM event_anchors WHERE event_id=?", (raw_id,))
+                conn.executemany("INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
+                                 [(raw_id, a) for a in anchors])
+                conn.execute("DELETE FROM links WHERE src_id=? OR dst_id=?", (raw_id, raw_id))
 
             conn.execute(
                 """UPDATE raw_events
                    SET title=?, body_text=?, body_blob_sha256=?, body_char_len=?,
-                       event_json=?, revision=revision+1, updated_at=?
+                       content_hash=?, privacy_tier=?, event_json=?, revision=revision+1, updated_at=?
                    WHERE id=?""",
                 (
                     new_title,
                     new_stored_body,
                     new_blob_sha,
                     new_char_len,
+                    fingerprint,
+                    tier,
                     json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
                     now,
                     raw_id,
@@ -3208,12 +3295,6 @@ class HubStore:
             )
 
             if text_changed:
-                anchors = [
-                    str(a[0])
-                    for a in conn.execute(
-                        "SELECT anchor FROM event_anchors WHERE event_id=?", (raw_id,)
-                    ).fetchall()
-                ]
                 header_meta = f"{new_title}\n{row['project'] or ''}\n{' '.join(anchors)}"
                 body_chunks = chunk_text(new_full_body) if new_full_body else [""]
                 self._delete_raw_fts_rows(
@@ -3238,7 +3319,7 @@ class HubStore:
                         new_full_body,
                         title=new_title,
                         project=row["project"],
-                        privacy_tier=str(row["privacy_tier"] or "local_only"),
+                        privacy_tier=tier,
                         has_blob=(new_blob_sha is not None),
                     )
                     if self._has_raw_chunks_fts(conn)
@@ -3252,11 +3333,15 @@ class HubStore:
                     episode_id=str(row["episode_id"] or ""),
                     actor=str(row["actor"] or ""),
                     text=new_full_body,
-                    privacy_tier=str(row["privacy_tier"] or "local_only"),
+                    privacy_tier=tier,
                 )
                 conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
                 self._invalidate_entity_df_cache()
                 self._invalidate_semantic_cache()
+
+                if tier != row["privacy_tier"]:
+                    self._propagate_evidence_privacy(conn, raw_id, now)
+                withdrawal.correct_evidence(self, conn, raw_id, now)
 
             updated = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
             return self._hydrate_raw(conn, updated)
@@ -3354,26 +3439,7 @@ class HubStore:
                 [ts, *chunk],
             )
 
-        affected_mems = sorted(affected_mems_set)
-        if affected_mems:
-            for start in range(0, len(affected_mems), 400):
-                m_chunk = affected_mems[start : start + 400]
-                ph_m = ",".join("?" for _ in m_chunk)
-                conn.execute(
-                    f"UPDATE memories SET needs_review=1, privacy_tier='local_only', procedural=0, "
-                    f"procedural_promoted_at=NULL, revision=revision+1, updated_at=? WHERE id IN ({ph_m})",
-                    [ts, *m_chunk],
-                )
-                conn.execute(f"DELETE FROM memories_fts WHERE memory_id IN ({ph_m})", m_chunk)
-                conn.execute(
-                    f"DELETE FROM entity_edges WHERE item_kind='memory' AND item_id IN ({ph_m})",
-                    m_chunk,
-                )
-                conn.execute(
-                    f"DELETE FROM semantic_vectors WHERE item_kind='memory' AND item_id IN ({ph_m})",
-                    m_chunk,
-                )
-
+        withdrawal.withdraw_memories(conn, affected_mems_set, ts)
         self._invalidate_entity_df_cache()
         self._invalidate_semantic_cache()
 
@@ -3384,7 +3450,7 @@ class HubStore:
         return {
             "deleted_ids": active_ids,
             "deleted": len(active_ids),
-            "memories_flagged": len(affected_mems),
+            "memories_flagged": len(affected_mems_set),
             "decisions_retracted": decisions_retracted,
             "episodes_touched": len(affected_episodes),
         }
@@ -3758,7 +3824,7 @@ class HubStore:
             ]
             ep_tier = strictest_tier(tiers)
             conn.execute(
-                "UPDATE episodes SET privacy_tier=?, updated_at=? WHERE id=? "
+                "UPDATE episodes SET privacy_tier=?, updated_at=?, revision=revision+1 WHERE id=? "
                 "AND NOT (status='manual' AND boundary_reason='evidence_withdrawn')",
                 (ep_tier, now, ep_id),
             )
@@ -3791,7 +3857,7 @@ class HubStore:
                 ).fetchall()
             ]
             conn.execute(
-                "UPDATE decisions SET privacy_tier=?, updated_at=? WHERE id=? "
+                "UPDATE decisions SET privacy_tier=?, updated_at=?, revision=revision+1 WHERE id=? "
                 "AND (status='active' OR privacy_tier!='local_only')",
                 (strictest_tier(tiers), now, dec_id),
             )
@@ -3817,12 +3883,12 @@ class HubStore:
             m_cols = self._memory_columns(conn)
             if mem_tier == "local_only" and "procedural" in m_cols:
                 conn.execute(
-                    "UPDATE memories SET privacy_tier=?, procedural=0, procedural_promoted_at=NULL, updated_at=? WHERE id=?",
+                    "UPDATE memories SET privacy_tier=?, procedural=0, procedural_promoted_at=NULL, updated_at=?, revision=revision+1 WHERE id=?",
                     (mem_tier, now, mem_id),
                 )
             else:
                 conn.execute(
-                    "UPDATE memories SET privacy_tier=?, updated_at=? WHERE id=? AND needs_review=0",
+                    "UPDATE memories SET privacy_tier=?, updated_at=?, revision=revision+1 WHERE id=? AND needs_review=0",
                     (mem_tier, now, mem_id),
                 )
             if mem_tier == "local_only":
@@ -4468,7 +4534,8 @@ class HubStore:
 
         # Sync L2 Markdown artifacts outside the SQLite write lock
         written_md: list[str] = []
-        if sync_md:
+
+        def render() -> None:
             for ep_id in touched_episodes:
                 p = self.sync_markdown_for_episode(ep_id)
                 if p:
@@ -4478,6 +4545,9 @@ class HubStore:
             for d_str in touched_dates:
                 written_md.append(self.sync_markdown_for_day(d_str))
             written_md.extend(self.sync_markdown_memory_layer())
+
+        if sync_md:
+            self._after_commit(render)
 
         return {
             "run_id": run_id,
@@ -4892,9 +4962,7 @@ class HubStore:
                 (now, author, now, decision_id),
             )
             conn.execute("DELETE FROM decisions_fts WHERE decision_id=?", (decision_id,))
-        if project:
-            self.sync_markdown_for_project(project)
-        self.sync_markdown_memory_layer()
+        self._after_commit(lambda: self._sync_curated_change(project))
         return {"id": decision_id, "status": "retracted", "reason": reason}
 
     def delete_memory(self, memory_id: str, *, sync_md: bool = True) -> dict[str, Any]:
@@ -4917,10 +4985,13 @@ class HubStore:
             self._invalidate_entity_df_cache()
             self._invalidate_semantic_cache()
         if sync_md:
-            if project:
-                self.sync_markdown_for_project(project)
-            self.sync_markdown_memory_layer()
+            self._after_commit(lambda: self._sync_curated_change(project))
         return {"id": memory_id, "deleted": True}
+
+    def _sync_curated_change(self, project: str | None) -> None:
+        if project:
+            self.sync_markdown_for_project(project)
+        self.sync_markdown_memory_layer()
 
     # ------------------------------------------------------------------
     # Project Profiles (Static Entity Registry & Live Status Pointers)
@@ -4943,6 +5014,7 @@ class HubStore:
             "tech_notes": json.loads(row["tech_notes_json"] or "[]"),
             "evidence_ids": json.loads(row["evidence_ids_json"] or "[]"),
             "updated_by": row["updated_by"],
+            "needs_review": bool(row["needs_review"]) if "needs_review" in set(row.keys()) else False,
             "updated_at": row["updated_at"],
         }
 
@@ -5023,7 +5095,7 @@ class HubStore:
                      status_pointers_json=excluded.status_pointers_json,
                      tech_notes_json=excluded.tech_notes_json,
                      evidence_ids_json=excluded.evidence_ids_json,
-                     updated_by=excluded.updated_by,
+                     updated_by=excluded.updated_by, needs_review=0,
                      updated_at=excluded.updated_at""",
                 (
                     slug,
@@ -5123,6 +5195,7 @@ class HubStore:
             "dynamic_focus": focus,
             "evidence_ids": json.loads(row["evidence_ids_json"] or "[]"),
             "updated_by": row["updated_by"],
+            "needs_review": bool(row["needs_review"]) if "needs_review" in set(row.keys()) else False,
             "updated_at": row["updated_at"],
         }
 
@@ -5166,7 +5239,7 @@ class HubStore:
                      static_traits_json=excluded.static_traits_json,
                      dynamic_focus_json=excluded.dynamic_focus_json,
                      evidence_ids_json=excluded.evidence_ids_json,
-                     updated_by=excluded.updated_by,
+                     updated_by=excluded.updated_by, needs_review=0,
                      updated_at=excluded.updated_at""",
                 (
                     model.profile_key.strip(),
@@ -8307,7 +8380,7 @@ class HubStore:
                 created_at_ms=now,
             )
 
-        written = self.sync_markdown_memory_layer()
+        written: list[str] = []
         new_state = {
             "last_consolidated_at_ms": now,
             "curator_agent": curator_agent or "agent",
@@ -8318,7 +8391,12 @@ class HubStore:
             "last_decayed_memories": len(decayed_memories),
             "last_emitted_diffs": len(emitted_diffs),
         }
-        self._save_consolidation_state(new_state)
+
+        def publish() -> None:
+            written.extend(self.sync_markdown_memory_layer())
+            self._save_consolidation_state(new_state)
+
+        self._after_commit(publish)
         status = self.get_dream_status(agent=not allow_local_only)
         return {
             "ok": True,

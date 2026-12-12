@@ -1398,13 +1398,21 @@ def test_locked_evidence_survives_same_body_and_changed_body_retries(tmp_path: P
     assert not store.list_raw(agent=True)
     assert deliver("stable fixture", private=True)["status"] == "existing"
     assert deliver("stable fixture")["event"]["privacy"]["tier"] == "local_only"
+    # Changing consent alone leaves a supported fact usable again.
+    store.update_raw_privacy(evidence_id, "shareable")
+    assert len(store.list_memories(agent=True)) == 1
+    deliver("stable fixture", private=True)
+    assert not store.list_memories(agent=True)
     edited = deliver("revised fixture")
     assert edited["event"]["privacy"]["tier"] == "local_only"
     assert edited["event"]["privacy"]["locked"] is True
     assert not store.list_memories(agent=True)
     assert not store.list_raw(agent=True)
     store.update_raw_privacy(evidence_id, "shareable")
-    assert len(store.list_memories(agent=True)) == 1
+    # Permission to see the corrected original does not validate an obsolete conclusion.
+    assert store.get_raw(evidence_id, agent=True)["body_text"] == "revised fixture"
+    assert store.list_memories()[0]["needs_review"] is True
+    assert not store.list_memories(agent=True)
 
 
 def test_session_grants_skip_hard_secrets_and_revoke_blocks_replay(tmp_path: Path) -> None:

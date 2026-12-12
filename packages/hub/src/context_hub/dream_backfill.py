@@ -55,10 +55,12 @@ from .atomic_io import atomic_write_json, atomic_write_text
 from .curation_safety import (
     acknowledge_annotations,
     annotation_revisions,
+    check_curation_inputs,
     citations,
     clean_markdown,
     derivative_allowed,
     eligible_annotations,
+    evidence_revisions,
     failed_ids,
     untrusted_excerpt,
 )
@@ -66,7 +68,7 @@ from .dream_checkpoints import (
     clone_hub_for_shadow_dream as clone_hub_for_shadow_dream,
 )
 from .dream_checkpoints import digest, read_checkpoint, run_directory, write_checkpoint
-from .evidence_visibility import curation_rows, has_private_evidence
+from .evidence_visibility import curation_rows, visible_profiles
 from .models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -2273,7 +2275,7 @@ def run_historical_dream_backfill(
         }
         existing_profile_slugs = {
             str(pp["project"]).strip().lower()
-            for pp in store.list_project_profiles()
+            for pp in store.list_project_profiles(agent=True)
             if pp.get("project")
         }
 
@@ -2309,12 +2311,13 @@ def run_historical_dream_backfill(
         empty_ep_ids: list[str] = []
         outcome_counts: Counter[str] = Counter()
         all_valid_ev_ids: set[str] = set()
+        episode_revisions: dict[str, int] = {}
         ev_ts_map: dict[str, int] = {}
         vault_receipts: list[dict[str, Any]] = []
 
         with store._tx(False) as conn:
             ep_rows = conn.execute(
-                f"""SELECT id, title, project, primary_source, t_start, t_end, status, created_at, privacy_tier
+                f"""SELECT id, title, project, primary_source, t_start, t_end, status, created_at, privacy_tier, revision
                     FROM episodes
                     WHERE {where_sql}
                     ORDER BY COALESCE(t_start, created_at) ASC, id ASC""",
@@ -2348,6 +2351,7 @@ def run_historical_dream_backfill(
                 if not samples:
                     empty_ep_ids.append(str(ep["id"]))
                     continue
+                episode_revisions[ep["id"]] = ep["revision"]
                 for sp in samples:
                     all_valid_ev_ids.add(sp["id"])
                     ev_ts_map[sp["id"]] = int(sp["t_start"] or 0)
@@ -2375,7 +2379,9 @@ def run_historical_dream_backfill(
                 """SELECT id, title, body_text, t_start
                    FROM raw_events
                    WHERE deleted = 0 AND source = 'vault' AND privacy_tier = 'redacted' AND kind = 'vault_receipt'
-                   ORDER BY t_start DESC LIMIT 16"""
+                     AND (valid_until IS NULL OR valid_until>?)
+                   ORDER BY t_start DESC LIMIT 16""",
+                (now_ms(),),
             ).fetchall()
             for vr in v_rows:
                 vid = str(vr["id"])
@@ -2472,17 +2478,23 @@ def run_historical_dream_backfill(
                             "evidence_ids": devs[:8],
                         }
                     )
+            profile_rows = visible_profiles(
+                conn, conn.execute("SELECT * FROM project_profiles ORDER BY project").fetchall()
+            )
             prior_profiles = [
                 {
                     "project": str(pr["project"]),
                     "display_name": str(pr["display_name"]),
                     "summary": _clean_excerpt(str(pr["summary"] or ""), 300),
                 }
-                for pr in conn.execute(
-                    "SELECT project, display_name, summary, evidence_ids_json FROM project_profiles ORDER BY project"
-                ).fetchall()
-                if not has_private_evidence(conn, json.loads(pr["evidence_ids_json"] or "[]"))
+                for pr in profile_rows if json.loads(pr["evidence_ids_json"])
             ]
+            guard_refs = {e for pr in profile_rows for e in json.loads(pr["evidence_ids_json"])}
+            for m in preserved_manual_list:
+                guard_refs.update(row[0] for row in conn.execute(
+                    "SELECT raw_id FROM memory_evidence WHERE memory_id=?", (m["id"],)
+                ))
+            revisions = evidence_revisions(conn, all_valid_ev_ids | guard_refs)
 
         # Project/Domain-first clustering BEFORE sharding (FrontierMemory v3)
         clusters = _build_project_clusters(
@@ -2593,6 +2605,8 @@ def run_historical_dream_backfill(
             # claims into a date-scoped job just because they exist in the database.
             all_valid_ev_ids = {sp["id"] for ep in all_planned_eps for sp in ep["samples"]}
             prior_mems, prior_decs, prior_profiles = [], [], []
+            revisions = {e: revisions[e] for e in all_valid_ev_ids}
+            episode_revisions = {ep["id"]: episode_revisions[ep["id"]] for ep in all_planned_eps}
         run_row = store.start_dream_run(
             run_key=run_key,
             trigger="manual",
@@ -3138,6 +3152,8 @@ def run_historical_dream_backfill(
         # Only the database mutation belongs in this short transaction. Never hold
         # a writer lock across model calls, file generation or validation work.
         with store.batch_write():
+            with store._tx(False) as conn:
+                check_curation_inputs(conn, evidence=revisions, episodes=episode_revisions)
             # Stage 4: Clean Atomic Commit (zero phantom retracted decisions!)
             replaced_memories_n = 0
             replaced_profiles_n = 0
@@ -3169,7 +3185,7 @@ def run_historical_dream_backfill(
                     with store._tx(True) as conn:
                         existing_p = [str(r[0]) for r in conn.execute(
                             "SELECT project FROM project_profiles "
-                            "WHERE lower(coalesce(updated_by,'')) NOT IN ('owner', 'manual')"
+                            "WHERE needs_review=0 AND lower(coalesce(updated_by,'')) NOT IN ('owner', 'manual')"
                         ).fetchall()]
                         for slug in existing_p:
                             if slug not in keep_slugs and slug in {r["project"] for r in prior_profiles}:
@@ -3263,10 +3279,12 @@ def run_historical_dream_backfill(
             if preserve_manual:
                 owners = {"owner", "manual"}
                 personal = store.get_user_profile() or {}
-                if str(personal.get("updated_by") or "").casefold() in owners:
+                if personal and (str(personal.get("updated_by") or "").casefold() in owners
+                                 or store.get_user_profile(agent=True) is None):
                     final_user_profile = None
+                visible = {p["project"] for p in store.list_project_profiles(agent=True)}
                 protected = {p["project"] for p in store.list_project_profiles()
-                             if str(p.get("updated_by") or "").casefold() in owners}
+                             if p["project"] not in visible or str(p.get("updated_by") or "").casefold() in owners}
                 final_project_profiles = [p for p in final_project_profiles if p.project not in protected]
             for pp in final_project_profiles:
                 store.upsert_project_profile(pp)
