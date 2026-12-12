@@ -37,38 +37,59 @@ ALWAYS_ON_MEMORY_RULE = """## Raw Memory · Personal Memory & Tiered Vault Proto
 """
 
 
-def find_cli_skill_path(data_dir: Path | None = None) -> Path | None:
-    """Resolve the ultra-minimal single `raw-memory` CLI SKILL.md (user override -> repo -> bundled wheel)."""
-    if data_dir is not None:
-        user_override = Path(data_dir).expanduser() / "skills" / "raw-memory" / "SKILL.md"
-        if user_override.is_file():
-            return user_override
-    here = Path(__file__).resolve()
-    bundled = here.parent / "bundled_skills" / "raw-memory" / "SKILL.md"
-    for parent in here.parents:
-        candidate = parent / "skills" / "raw-memory" / "SKILL.md"
-        if candidate.is_file():
-            return candidate
-    if bundled.is_file():
-        return bundled
+def _source_checkout() -> Path | None:
+    """Only a source checkout can provide project-level defaults.
+
+    A wheel usually lives below <data_dir>/runtime. Searching every ancestor
+    would turn user overrides (or unrelated files) into the reset target.
+    """
+    package = Path(__file__).resolve().parent
+    if package.parts[-4:] == ("packages", "hub", "src", "context_hub"):
+        root = package.parents[3]
+        if (root / "pyproject.toml").is_file():
+            return root
     return None
+
+
+def _user_skill_path(data_dir: Path | None, slug: str) -> Path | None:
+    if data_dir is None:
+        return None
+    root = Path(data_dir).expanduser() / "skills"
+    folder = root / slug
+    path = folder / "SKILL.md"
+    if root.is_symlink() or folder.is_symlink() or path.is_symlink():
+        return None
+    return path
+
+
+def _editable_skill_path(data_dir: Path, slug: str) -> Path:
+    path = _user_skill_path(data_dir, slug)
+    if path is None:
+        raise ValueError("无法修改符号链接指向的 Skill，请在本地技能目录内直接保存文件")
+    return path
+
+
+def _resolve_default_builtin_skill_path(skill_id: str) -> Path | None:
+    root = _source_checkout()
+    if root is not None:
+        repo_copy = root / "skills" / skill_id / "SKILL.md"
+        if repo_copy.is_file():
+            return repo_copy
+    bundled = Path(__file__).resolve().parent / "bundled_skills" / skill_id / "SKILL.md"
+    return bundled if bundled.is_file() else None
+
+
+def _find_builtin_skill_path(skill_id: str, data_dir: Path | None) -> Path | None:
+    path = _user_skill_path(data_dir, skill_id)
+    return path if path is not None and path.is_file() else _resolve_default_builtin_skill_path(skill_id)
+
+
+def find_cli_skill_path(data_dir: Path | None = None) -> Path | None:
+    return _find_builtin_skill_path("raw-memory", data_dir)
 
 
 def find_curator_skill_path(data_dir: Path | None = None) -> Path | None:
-    """Resolve `context-curator/SKILL.md` with priority: user data_dir override -> repo -> bundled wheel."""
-    if data_dir is not None:
-        user_override = Path(data_dir).expanduser() / "skills" / "context-curator" / "SKILL.md"
-        if user_override.is_file():
-            return user_override
-    here = Path(__file__).resolve()
-    bundled = here.parent / "bundled_skills" / "context-curator" / "SKILL.md"
-    for parent in here.parents:
-        candidate = parent / "skills" / "context-curator" / "SKILL.md"
-        if candidate.is_file():
-            return candidate
-    if bundled.is_file():
-        return bundled
-    return None
+    return _find_builtin_skill_path("context-curator", data_dir)
 
 
 def find_skill_path(data_dir: Path | None = None) -> Path | None:
@@ -76,46 +97,21 @@ def find_skill_path(data_dir: Path | None = None) -> Path | None:
 
 
 def find_recall_skill_path() -> Path | None:
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        candidate = parent / "plugins" / "context-hub" / "skills" / "context-recall" / "SKILL.md"
+    root = _source_checkout()
+    if root is not None:
+        candidate = root / "plugins/context-hub/skills/context-recall/SKILL.md"
         if candidate.is_file():
             return candidate
-    return None
+    asset = Path(__file__).resolve().parent / "agent_assets/context-recall/SKILL.md"
+    return asset if asset.is_file() else None
 
 
 def find_feedback_skill_path(data_dir: Path | None = None) -> Path | None:
-    """Resolve `raw-memory-feedback/SKILL.md` (user override -> repo -> bundled wheel)."""
-    if data_dir is not None:
-        user_override = Path(data_dir).expanduser() / "skills" / "raw-memory-feedback" / "SKILL.md"
-        if user_override.is_file():
-            return user_override
-    here = Path(__file__).resolve()
-    bundled = here.parent / "bundled_skills" / "raw-memory-feedback" / "SKILL.md"
-    for parent in here.parents:
-        candidate = parent / "skills" / "raw-memory-feedback" / "SKILL.md"
-        if candidate.is_file():
-            return candidate
-    if bundled.is_file():
-        return bundled
-    return None
+    return _find_builtin_skill_path("raw-memory-feedback", data_dir)
 
 
 def find_knowledge_skill_path(data_dir: Path | None = None) -> Path | None:
-    """Resolve `raw-memory-knowledge/SKILL.md` with priority: user data_dir override -> repo -> bundled wheel."""
-    if data_dir is not None:
-        user_override = Path(data_dir).expanduser() / "skills" / "raw-memory-knowledge" / "SKILL.md"
-        if user_override.is_file():
-            return user_override
-    here = Path(__file__).resolve()
-    bundled = here.parent / "bundled_skills" / "raw-memory-knowledge" / "SKILL.md"
-    for parent in here.parents:
-        candidate = parent / "skills" / "raw-memory-knowledge" / "SKILL.md"
-        if candidate.is_file():
-            return candidate
-    if bundled.is_file():
-        return bundled
-    return None
+    return _find_builtin_skill_path("raw-memory-knowledge", data_dir)
 
 
 _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
@@ -303,27 +299,19 @@ def _sanitize_skill_model_policy(raw_policy: Any) -> dict[str, Any]:
     return out
 
 
-def _resolve_default_curator_skill_source() -> Path | None:
-    here = Path(__file__).resolve()
-    bundled = here.parent / "bundled_skills" / "context-curator" / "SKILL.md"
-    for parent in here.parents:
-        cand = parent / "skills" / "context-curator" / "SKILL.md"
-        if cand.is_file():
-            return cand
-    return bundled if bundled.is_file() else None
+def _skill_sources(data_dir: Path | None, slug: str, *, materialize: bool) -> tuple[Path | None, Path | None]:
+    default = _resolve_default_builtin_skill_path(slug)
+    override = _user_skill_path(data_dir, slug)
+    if materialize and override is not None and not override.exists() and default is not None:
+        override.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write_text(override, default.read_text(encoding="utf-8"), mode=0o600)
+    active = override if override is not None and override.is_file() else default
+    return active, override
 
 
 def load_curator_skill(data_dir: Path | None = None, *, materialize_user_copy: bool = False) -> dict[str, Any]:
     """Load the authoritative `context-curator` SKILL.md including its YAML `model_policy` & `default_goal`."""
-    default_src = _resolve_default_curator_skill_source()
-    user_override: Path | None = None
-    if data_dir is not None:
-        user_override = Path(data_dir).expanduser() / "skills" / "context-curator" / "SKILL.md"
-        if materialize_user_copy and not user_override.is_file() and default_src is not None:
-            user_override.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            atomic_write_text(user_override, default_src.read_text(encoding="utf-8"), mode=0o600)
-
-    active_path = user_override if (user_override is not None and user_override.is_file()) else default_src
+    active_path, user_override = _skill_sources(data_dir, "context-curator", materialize=materialize_user_copy)
     if active_path is not None and active_path.is_file():
         raw_md = active_path.read_text(encoding="utf-8")
         meta, body_md = parse_skill_frontmatter(raw_md)
@@ -365,7 +353,7 @@ def save_curator_skill(data_dir: Path, raw_markdown: str) -> dict[str, Any]:
         raise ValueError("Skill markdown exceeds 64 KB safety limit")
     # Validate YAML frontmatter strictly before writing so typos never silently revert policy
     parse_skill_frontmatter(txt, strict=True)
-    user_override = Path(data_dir).expanduser() / "skills" / "context-curator" / "SKILL.md"
+    user_override = _editable_skill_path(data_dir, "context-curator")
     user_override.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     atomic_write_text(user_override, txt + "\n", mode=0o600)
     return load_curator_skill(data_dir)
@@ -373,7 +361,7 @@ def save_curator_skill(data_dir: Path, raw_markdown: str) -> dict[str, Any]:
 
 def reset_curator_skill(data_dir: Path) -> dict[str, Any]:
     """Remove the user override for `context-curator/SKILL.md` so it reverts to the bundled Skill."""
-    user_override = Path(data_dir).expanduser() / "skills" / "context-curator" / "SKILL.md"
+    user_override = _editable_skill_path(data_dir, "context-curator")
     if user_override.is_file():
         user_override.unlink()
     return load_curator_skill(data_dir)
@@ -429,16 +417,6 @@ def validate_skill_slug(slug: str) -> str:
     if not raw or not _SKILL_SLUG_RE.fullmatch(raw):
         raise ValueError("Skill 标识只能包含小写字母、数字、短横线或下划线，且必须以字母或数字开头（最多 48 位）")
     return raw
-
-
-def _resolve_default_builtin_skill_path(skill_id: str) -> Path | None:
-    here = Path(__file__).resolve()
-    bundled = here.parent / "bundled_skills" / skill_id / "SKILL.md"
-    for parent in here.parents:
-        cand = parent / "skills" / skill_id / "SKILL.md"
-        if cand.is_file():
-            return cand
-    return bundled if bundled.is_file() else None
 
 
 def _build_skill_record(
@@ -508,7 +486,7 @@ def _build_skill_record(
 def get_skill_entry(skill_id: str, data_dir: Path | None = None) -> dict[str, Any] | None:
     """Load a single built-in or user custom Skill entry by validated slug."""
     sid = validate_skill_slug(skill_id)
-    user_path = (Path(data_dir).expanduser() / "skills" / sid / "SKILL.md") if data_dir is not None else None
+    user_path = _user_skill_path(data_dir, sid)
     is_builtin = sid in _BUILTIN_SPEC_BY_ID
     if user_path is not None and user_path.is_file():
         raw_md = user_path.read_text(encoding="utf-8")
@@ -552,19 +530,19 @@ def list_all_skills(data_dir: Path | None = None) -> list[dict[str, Any]]:
 
     if data_dir is not None:
         skills_root = Path(data_dir).expanduser() / "skills"
-        if skills_root.is_dir():
+        if not skills_root.is_symlink() and skills_root.is_dir():
             for child in sorted(skills_root.iterdir(), key=lambda p: p.name.lower()):
-                if not child.is_dir():
+                if child.is_symlink() or not child.is_dir():
                     continue
                 slug = child.name.strip().lower()
                 if slug in seen or not _SKILL_SLUG_RE.fullmatch(slug):
                     continue
                 sk_file = child / "SKILL.md"
-                if not sk_file.is_file():
+                if sk_file.is_symlink() or not sk_file.is_file():
                     continue
                 try:
                     raw_md = sk_file.read_text(encoding="utf-8")
-                except OSError:
+                except (OSError, UnicodeError):
                     continue
                 items.append(
                     _build_skill_record(
@@ -595,7 +573,7 @@ def save_skill_entry(
         raise ValueError("Skill 内容超过 64 KB 安全上限")
     parse_skill_frontmatter(txt, strict=True)
 
-    target = Path(data_dir).expanduser() / "skills" / sid / "SKILL.md"
+    target = _editable_skill_path(data_dir, sid)
     if create_only:
         if sid in _BUILTIN_SPEC_BY_ID:
             raise ValueError(f"`{sid}` 是内置 Skill 名称，请直接编辑它或为自定义 Skill 换一个名称")
@@ -614,7 +592,7 @@ def reset_builtin_skill(data_dir: Path, skill_id: str) -> dict[str, Any]:
     sid = validate_skill_slug(skill_id)
     if sid not in _BUILTIN_SPEC_BY_ID:
         raise ValueError("仅内置 Skill 支持恢复默认，自定义 Skill 请直接删除或编辑")
-    target = Path(data_dir).expanduser() / "skills" / sid / "SKILL.md"
+    target = _editable_skill_path(data_dir, sid)
     if target.is_file():
         target.unlink()
     entry = get_skill_entry(sid, data_dir)
@@ -628,11 +606,8 @@ def delete_custom_skill(data_dir: Path, skill_id: str) -> bool:
     sid = validate_skill_slug(skill_id)
     if sid in _BUILTIN_SPEC_BY_ID:
         raise ValueError("内置 Skill 不可删除（如已修改，可点击「恢复默认」）")
-    skills_root = (Path(data_dir).expanduser() / "skills").resolve()
-    target_dir = (skills_root / sid).resolve()
-    if target_dir.parent != skills_root:
-        raise ValueError("非法路径")
-    sk_file = target_dir / "SKILL.md"
+    sk_file = _editable_skill_path(data_dir, sid)
+    target_dir = sk_file.parent
     if not sk_file.is_file():
         return False
     sk_file.unlink()
@@ -643,24 +618,7 @@ def delete_custom_skill(data_dir: Path, skill_id: str) -> bool:
 
 def load_knowledge_skill(data_dir: Path | None = None, *, materialize_user_copy: bool = False) -> dict[str, str]:
     """Load the authoritative `raw-memory-knowledge` SKILL.md (auto-seeding editable user copy when requested)."""
-    here = Path(__file__).resolve()
-    bundled = here.parent / "bundled_skills" / "raw-memory-knowledge" / "SKILL.md"
-    repo_copy: Path | None = None
-    for parent in here.parents:
-        cand = parent / "skills" / "raw-memory-knowledge" / "SKILL.md"
-        if cand.is_file():
-            repo_copy = cand
-            break
-
-    default_src = repo_copy if (repo_copy is not None and repo_copy.is_file()) else (bundled if bundled.is_file() else None)
-    user_override: Path | None = None
-    if data_dir is not None:
-        user_override = Path(data_dir).expanduser() / "skills" / "raw-memory-knowledge" / "SKILL.md"
-        if materialize_user_copy and not user_override.is_file() and default_src is not None:
-            user_override.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            user_override.write_text(default_src.read_text(encoding="utf-8"), encoding="utf-8")
-
-    active_path = user_override if (user_override is not None and user_override.is_file()) else default_src
+    active_path, user_override = _skill_sources(data_dir, "raw-memory-knowledge", materialize=materialize_user_copy)
     if active_path is not None and active_path.is_file():
         raw_md = active_path.read_text(encoding="utf-8")
         is_override = (

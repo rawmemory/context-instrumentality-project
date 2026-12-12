@@ -13,14 +13,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import platform
+import re
 import shutil
 import subprocess
+import zipfile
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OUT_ROOT = REPO_ROOT / "dist" / "deliverables"
+RELEASE_VERSION = "0.5.0-beta.7"
 
 
 def _sha256(path: Path) -> str:
@@ -36,6 +40,24 @@ def _run(cmd: list[str], *, cwd: Path | None = None) -> None:
     subprocess.run(cmd, cwd=str(cwd or REPO_ROOT), check=True)
 
 
+def _check_packaged_skills(wheel: Path) -> None:
+    """Validate installed skill bytes, including the single-source recall plugin."""
+    expected = {
+        f"context_hub/bundled_skills/{path.parent.name}/SKILL.md": path
+        for path in (REPO_ROOT / "skills").glob("*/SKILL.md")
+    }
+    if not expected:
+        raise RuntimeError("Missing source SKILL.md files")
+    expected["context_hub/agent_assets/context-recall/SKILL.md"] = (
+        REPO_ROOT / "plugins/context-hub/skills/context-recall/SKILL.md"
+    )
+    with zipfile.ZipFile(wheel) as archive:
+        entries = archive.namelist()
+        for member, source in expected.items():
+            if entries.count(member) != 1 or archive.read(member) != source.read_bytes():
+                raise RuntimeError(f"{wheel.name} differs from source or is missing {member}")
+
+
 def build_python_packages() -> list[dict[str, Any]]:
     py_dir = OUT_ROOT / "python"
     if py_dir.exists():
@@ -46,6 +68,12 @@ def build_python_packages() -> list[dict[str, Any]]:
     wheels = sorted(py_dir.glob("*.whl"))
     if not wheels:
         raise RuntimeError("No Python wheel produced by `uv build`")
+
+    pep440 = re.sub(r"-beta\.(\d+)$", r"b\1", RELEASE_VERSION)
+    for wheel in wheels:
+        if not wheel.name.startswith(f"context_instrumentality-{pep440}-"):
+            raise RuntimeError(f"Wheel {wheel.name} does not match release {RELEASE_VERSION}")
+        _check_packaged_skills(wheel)
 
     artifacts: list[dict[str, Any]] = []
     for f in sorted(py_dir.iterdir()):
@@ -73,20 +101,29 @@ def build_browser_mv3() -> list[dict[str, Any]]:
 
     rel_dir = ext_root / "dist-release"
     artifacts: list[dict[str, Any]] = []
-    for f in sorted(rel_dir.glob("read-for-agent-mv3-v*.zip")):
-        dst = mv3_dir / f.name
-        shutil.copy2(f, dst)
-        digest = _sha256(dst)
-        (mv3_dir / f"{f.name}.sha256").write_text(f"{digest}  {f.name}\n", encoding="utf-8")
-        artifacts.append(
-            {
-                "kind": "browser_mv3_zip",
-                "path": str(dst.relative_to(OUT_ROOT)),
-                "unpacked_dir": str((ext_root / "dist").relative_to(REPO_ROOT)),
-                "bytes": dst.stat().st_size,
-                "sha256": digest,
-            }
-        )
+    source_manifest = json.loads((ext_root / "manifest.json").read_text(encoding="utf-8"))
+    if source_manifest.get("version_name") != RELEASE_VERSION:
+        raise RuntimeError("Browser version_name does not match release")
+    version = source_manifest["version"]
+    current = rel_dir / f"read-for-agent-mv3-v{version}.zip"
+    with zipfile.ZipFile(current) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        for key in ("version", "version_name", "manifest_version"):
+            if manifest.get(key) != source_manifest.get(key):
+                raise RuntimeError(f"Browser extension version mismatch for {key}")
+    dst = mv3_dir / current.name
+    shutil.copy2(current, dst)
+    digest = _sha256(dst)
+    (mv3_dir / f"{dst.name}.sha256").write_text(f"{digest}  {dst.name}\n", encoding="utf-8")
+    artifacts.append(
+        {
+            "kind": "browser_mv3_zip",
+            "path": str(dst.relative_to(OUT_ROOT)),
+            "unpacked_dir": str((ext_root / "dist").relative_to(REPO_ROOT)),
+            "bytes": dst.stat().st_size,
+            "sha256": digest,
+        }
+    )
     return artifacts
 
 
@@ -99,17 +136,20 @@ def build_macos_desktop_app() -> list[dict[str, Any]]:
     app_out = OUT_ROOT / "macos-app"
     _run(["bash", str(script), "--dmg", f"--out-dir={app_out}"])
     artifacts: list[dict[str, Any]] = []
-    for dmg in sorted(app_out.glob("RawMemory-v*.dmg")):
-        artifacts.append(
-            {
-                "kind": "macos_desktop_dmg",
-                "path": str(dmg.relative_to(OUT_ROOT)),
-                "app_bundle": str((app_out / "Raw Memory.app").relative_to(OUT_ROOT)),
-                "arch": platform.machine(),
-                "bytes": dmg.stat().st_size,
-                "sha256": _sha256(dmg),
-            }
-        )
+    version = os.environ.get("RAW_MEMORY_DMG_VERSION") or RELEASE_VERSION
+    if version != RELEASE_VERSION:
+        raise RuntimeError("Desktop version does not match release")
+    dmg = app_out / f"RawMemory-v{version}-darwin-{platform.machine()}.dmg"
+    artifacts.append(
+        {
+            "kind": "macos_desktop_dmg",
+            "path": str(dmg.relative_to(OUT_ROOT)),
+            "app_bundle": str((app_out / "Raw Memory.app").relative_to(OUT_ROOT)),
+            "arch": platform.machine(),
+            "bytes": dmg.stat().st_size,
+            "sha256": _sha256(dmg),
+        }
+    )
     return artifacts
 
 
@@ -126,11 +166,11 @@ def main() -> int:
     dmg_rel = (
         macos_artifacts[0]["path"]
         if macos_artifacts
-        else "macos-app/RawMemory-v0.5.0-beta.7-darwin-arm64.dmg"
+        else f"macos-app/RawMemory-v{RELEASE_VERSION}-darwin-arm64.dmg"
     )
 
     manifest: dict[str, Any] = {
-        "release_version": "0.5.0-beta.7",
+        "release_version": RELEASE_VERSION,
         "platform": platform.system(),
         "arch": platform.machine(),
         "python": platform.python_version(),
