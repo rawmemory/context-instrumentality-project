@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "name": {
+      "const": "raw-memory"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "author": {
+      "const": "Raw Memory"
+    },
+    "description": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "zh": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 240
+        },
+        "en": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 240
+        }
+      },
+      "required": [
+        "zh",
+        "en"
+      ]
+    },
+    "permissions": {
+      "const": [
+        "read-visible-memory-on-request",
+        "write-only-on-explicit-request",
+        "local-cli"
+      ]
+    },
+    "privacy": {
+      "const": {
+        "telemetry": false,
+        "automatic_collection": false,
+        "session_hooks": false,
+        "remote_servers": []
+      }
+    },
+    "channels": {
+      "type": "array",
+      "minItems": 9,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{1,31}$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 240
+          },
+          "client": {
+            "type": "string",
+            "pattern": "^[a-z_]+$"
+          },
+          "skills_dir": {
+            "type": "string",
+            "pattern": "^\\.[a-z]+(/[a-z]+)*/skills$"
+          },
+          "spec": {
+            "type": "string",
+            "pattern": "^https://[a-z0-9.-]+/[a-zA-Z0-9./_-]+$"
+          }
+        },
+        "required": [
+          "channel_id",
+          "name",
+          "client",
+          "skills_dir",
+          "spec"
+        ]
+      }
+    }
+  },
+  "required": [
+    "name",
+    "version",
+    "author",
+    "description",
+    "permissions",
+    "privacy",
+    "channels"
+  ]
+}

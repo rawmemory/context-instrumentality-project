@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Raw Memory">
+  <rect width="128" height="128" rx="30" fill="#133636"/>
+  <g stroke-width="11" fill="none" stroke-linejoin="round" stroke-linecap="round">
+    <path stroke="#def5e3" d="M35 94V33h33a21 21 0 1 1 0 42H54l36 20"/>
+    <path stroke="#8de8c7" d="M54 54h13"/>
+  </g>
+</svg>

@@ -1,0 +1,85 @@
+{
+  "name": "raw-memory",
+  "version": "0.1.0",
+  "author": "Raw Memory",
+  "description": {
+    "zh": "记住写作偏好和项目决定。换个助手也能找回原话、纠正过时记忆。",
+    "en": "Recall preferences and decisions across assistants, check the original words and replace outdated memories."
+  },
+  "permissions": [
+    "read-visible-memory-on-request",
+    "write-only-on-explicit-request",
+    "local-cli"
+  ],
+  "privacy": {
+    "telemetry": false,
+    "automatic_collection": false,
+    "session_hooks": false,
+    "remote_servers": []
+  },
+  "channels": [
+    {
+      "channel_id": "claude-plugin",
+      "name": "Claude Code",
+      "client": "claude_code",
+      "skills_dir": ".claude/skills",
+      "spec": "https://code.claude.com/docs/en/plugin-marketplaces"
+    },
+    {
+      "channel_id": "codex-plugin",
+      "name": "Codex",
+      "client": "codex",
+      "skills_dir": ".codex/skills",
+      "spec": "https://developers.openai.com/codex/plugins/build"
+    },
+    {
+      "channel_id": "antigravity-plugin",
+      "name": "Antigravity",
+      "client": "antigravity",
+      "skills_dir": ".gemini/config/skills",
+      "spec": "https://antigravity.google/docs/build-plugins/"
+    },
+    {
+      "channel_id": "deepseek-harness",
+      "name": "DeepSeek Harness",
+      "client": "deepseek_harness",
+      "skills_dir": ".dsh/skills",
+      "spec": "https://github.com/deepseek-ai/deepseek-harness/blob/47f943859b/docs/subsystems/skills.md"
+    },
+    {
+      "channel_id": "workbuddy-plugin",
+      "name": "WorkBuddy",
+      "client": "workbuddy",
+      "skills_dir": ".workbuddy/skills",
+      "spec": "https://open.workbuddy.cn/docs/skill"
+    },
+    {
+      "channel_id": "cursor",
+      "name": "Cursor",
+      "client": "cursor",
+      "skills_dir": ".cursor/skills",
+      "spec": "https://cursor.com/docs/plugins/building"
+    },
+    {
+      "channel_id": "gemini-cli",
+      "name": "Gemini CLI",
+      "client": "gemini_cli",
+      "skills_dir": ".gemini/skills",
+      "spec": "https://geminicli.com/docs/extensions/reference/"
+    },
+    {
+      "channel_id": "opencode",
+      "name": "OpenCode",
+      "client": "opencode",
+      "skills_dir": ".config/opencode/skills",
+      "spec": "https://opencode.ai/docs/skills/"
+    },
+    {
+      "channel_id": "windsurf",
+      "name": "Windsurf",
+      "client": "windsurf",
+      "skills_dir": ".codeium/windsurf/skills",
+      "spec": "https://docs.windsurf.com/windsurf/cascade/skills"
+    }
+  ]
+}
