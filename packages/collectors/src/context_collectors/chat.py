@@ -29,10 +29,12 @@ import contextlib
 import csv
 import datetime
 import hashlib
+import html
 import io
 import json
 import os
 import re
+import xml.etree.ElementTree as ET
 import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
@@ -321,6 +323,239 @@ def _is_chat_noise(text: str) -> bool:
     return bool(_SYSTEM_NOISE_RE.match(stripped))
 
 
+# Preserve U+200C (ZWNJ) and U+200D (ZWJ) so multi-codepoint emojis (e.g. 👨‍👩‍👧‍👦, 👨‍💻) stay intact!
+_INVISIBLE_AND_PUA_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff\ufffd\ue000-\uf8ff]+"
+)
+_HTML_ENTITY_HINT_RE = re.compile(r"&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z]{2,8});")
+_XML_ENVELOPE_PREFIX_RE = re.compile(
+    r"^(?:[A-Za-z0-9_@.-]{3,64}:\s*\n)?\s*(?:<\?xml[^>]*\?>\s*)?<(sysmsg|msg|appmsg)\b",
+    re.IGNORECASE,
+)
+_XML_ENTITY_ESCAPED_PREFIX_RE = re.compile(
+    r"^(?:[A-Za-z0-9_@.-]{3,64}:\s*\n)?\s*(?:&lt;\?xml\b[^&]*\?&gt;\s*)?&lt;(sysmsg|msg|appmsg)\b",
+    re.IGNORECASE,
+)
+_XML_STRUCTURE_HINT_RE = re.compile(
+    r"(?:</(?:sysmsg|msg|appmsg)>|/>|<\?xml\b|<(?:appmsg|revokemsg|emoji|img|location|videomsg|voicemsg|voipmsg|pat|refermsg)\b|\btype\s*=\s*['\"])",
+    re.IGNORECASE,
+)
+_XML_DOCTYPE_OR_ENTITY_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_XML_BARE_AMP_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
+_CDATA_SPLIT_RE = re.compile(r"(<!\[CDATA\[.*?\]\]>)", re.S)
+_MAX_XML_PAYLOAD_CHARS = 128_000
+
+
+def _decode_chat_bytes(raw_bytes: bytes) -> str:
+    """Decode exported chat archives cleanly across UTF-8, UTF-16, and GB18030 without mojibake."""
+    if not raw_bytes:
+        return ""
+    # Honor explicit BOMs decisively so a single bad byte never falls back to an unrelated charset
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return raw_bytes[3:].decode("utf-8", errors="replace")
+    if raw_bytes.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        with contextlib.suppress(UnicodeDecodeError):
+            return raw_bytes.decode("utf-32")
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw_bytes.decode("utf-16", errors="replace")
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        gb_text = raw_bytes.decode("gb18030")
+    except UnicodeDecodeError:
+        gb_text = None
+    if gb_text is not None:
+        # Guard against UTF-8 with 1 stray invalid byte decoding cleanly as full-file GB18030 mojibake
+        gb_pua = sum(1 for c in gb_text if 0xE000 <= ord(c) <= 0xF8FF)
+        utf8_lossy = raw_bytes.decode("utf-8", errors="replace")
+        utf8_bad = utf8_lossy.count("\ufffd")
+        if gb_pua == 0 or utf8_bad > gb_pua:
+            return gb_text
+        return utf8_lossy
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _strip_invisible_only(text: str) -> str:
+    return _INVISIBLE_AND_PUA_RE.sub("", text)
+
+
+def _unescape_explicit_html_entities(text: str) -> str:
+    """Decode only explicit semicolon-terminated entities (never `&copy=` / `&reg=` URL params)."""
+    if "&" not in text:
+        return text
+    return _HTML_ENTITY_HINT_RE.sub(lambda m: html.unescape(m.group(0)), text)
+
+
+def _strip_invisible_and_pua(text: str) -> str:
+    cleaned = _strip_invisible_only(text)
+    if "&" in cleaned:
+        cleaned = _unescape_explicit_html_entities(cleaned)
+        cleaned = _strip_invisible_only(cleaned)
+    return cleaned
+
+
+def _clean_chat_label(label: str) -> str:
+    cleaned = _strip_invisible_and_pua(label)
+    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
+    return re.sub(r" {2,}", " ", cleaned).strip()
+
+
+def _escape_bare_xml_amps(xml_text: str) -> str:
+    parts = _CDATA_SPLIT_RE.split(xml_text)
+    for i in range(0, len(parts), 2):
+        parts[i] = _XML_BARE_AMP_RE.sub("&amp;", parts[i])
+    return "".join(parts)
+
+
+def _linear_extract_xml_tag(xml_body: str, tag: str) -> str:
+    """O(n) tag extractor safe against quadratic regex backtracking on truncated/hostile XML."""
+    low = xml_body.casefold()
+    open_needle = f"<{tag.casefold()}>"
+    close_needle = f"</{tag.casefold()}>"
+    start = low.find(open_needle)
+    if start == -1:
+        return ""
+    val_start = start + len(open_needle)
+    end = low.find(close_needle, val_start)
+    if end == -1:
+        return ""
+    val = xml_body[val_start:end].strip()
+    if val.startswith("<![CDATA[") and val.endswith("]]>"):
+        val = val[9:-3]
+        return _strip_invisible_only(val).strip()
+    return _strip_invisible_and_pua(val).strip()
+
+
+def _extract_xml_message_payload(raw_text: str, *, _depth: int = 0) -> tuple[bool, str, str | None]:
+    """Handle raw IM XML payloads (`<sysmsg>`, `<msg>`, `<appmsg>`) without leaking XML markup.
+
+    Returns `(handled, cleaned_text, extracted_url)`. When `handled=True` and `cleaned_text=""`,
+    the payload is pure system/media XML noise (e.g. recall/pat/sticker/voip) and should be dropped.
+    """
+    if _depth > 2:
+        return False, raw_text, None
+    candidate = _strip_invisible_only(raw_text)
+    if _XML_ENTITY_ESCAPED_PREFIX_RE.match(candidate) and (
+        "&lt;/" in candidate or "/&gt;" in candidate
+    ):
+        candidate = _unescape_explicit_html_entities(candidate)
+    if _XML_DOCTYPE_OR_ENTITY_RE.search(candidate) and re.search(
+        r"<(?:sysmsg|msg|appmsg)\b", candidate, re.IGNORECASE
+    ):
+        return True, "", None
+    m = _XML_ENVELOPE_PREFIX_RE.match(candidate)
+    if not m:
+        return False, raw_text, None
+    xml_body = candidate[candidate.find("<") :].strip()
+    if not _XML_STRUCTURE_HINT_RE.search(xml_body):
+        return False, raw_text, None
+    if len(xml_body) > _MAX_XML_PAYLOAD_CHARS or _XML_DOCTYPE_OR_ENTITY_RE.search(xml_body):
+        return True, "", None
+
+    def _first_text(node: ET.Element, *paths: str) -> str:
+        for p in paths:
+            el = node.find(p)
+            if el is not None and el.text and el.text.strip():
+                # ET already unescaped XML entities once; strip invisible/PUA without double-unescaping
+                return _strip_invisible_only(el.text.strip())
+        return ""
+
+    root: ET.Element | None = None
+    try:
+        root = ET.fromstring(xml_body)
+    except ET.ParseError:
+        with contextlib.suppress(ET.ParseError):
+            root = ET.fromstring(_escape_bare_xml_amps(xml_body))
+
+    if root is None:
+        # Genuinely truncated/unparseable XML: linear extraction for <appmsg>, drop known noise
+        if re.search(r"<(?:sysmsg|revokemsg|pat|voipmsg)\b", xml_body, re.I):
+            return True, "", None
+        if re.search(r"<appmsg\b", xml_body, re.I):
+            title = _linear_extract_xml_tag(xml_body, "title")
+            des = _linear_extract_xml_tag(xml_body, "des")
+            url_cand = _linear_extract_xml_tag(xml_body, "url")
+            url = url_cand if re.match(r"^https?://", url_cand, re.I) else None
+            app_type = _linear_extract_xml_tag(xml_body, "type")
+            if app_type == "6" and title:
+                return True, f"[文件] {title}", url
+            if title or url:
+                prefix = "[分享链接]" if (url or app_type == "5") else "[分享]"
+                parts = [
+                    f"{prefix} {title}" if title else prefix,
+                    des if des and des != title else "",
+                    url or "",
+                ]
+                return True, "\n".join(p for p in parts if p).strip(), url
+        if re.search(r"<(?:emoji|img|videomsg|voicemsg)\b", xml_body, re.I):
+            return True, "", None
+        return False, raw_text, None
+
+    tag_name = root.tag.casefold().split("}")[-1]
+    if tag_name == "sysmsg" or root.find(".//revokemsg") is not None:
+        return True, "", None
+
+    appmsg = root if tag_name == "appmsg" else root.find(".//appmsg")
+    if appmsg is not None:
+        title = _first_text(appmsg, "title")
+        des = _first_text(appmsg, "des")
+        url = _first_text(appmsg, "url") or None
+        if url and not re.match(r"^https?://", url, re.I):
+            url = None
+        refer = appmsg.find("refermsg")
+        if refer is not None and title:
+            q_sender = _first_text(refer, "displayname")
+            q_body = _first_text(refer, "content")
+            if q_body:
+                q_handled, q_clean, _ = _extract_xml_message_payload(q_body, _depth=_depth + 1)
+                q_body = q_clean if q_handled else q_body
+            if q_body:
+                quote = f"{q_sender}: {q_body}" if q_sender else q_body
+                return True, f"[回复「{quote[:180]}」] {title}", url
+            return True, title, url
+        app_type = _first_text(appmsg, "type")
+        if app_type == "6" and title:
+            return True, f"[文件] {title}", url
+        if title or url:
+            prefix = "[分享链接]" if (url or app_type == "5") else "[分享]"
+            parts = [
+                f"{prefix} {title}" if title else prefix,
+                des if des and des != title else "",
+                url or "",
+            ]
+            return True, "\n".join(p for p in parts if p).strip(), url
+        return True, "", None
+
+    loc = root.find(".//location")
+    if loc is not None:
+        label = _strip_invisible_only(str(loc.attrib.get("poiname") or loc.attrib.get("label") or "")).strip()
+        if label:
+            return True, f"[位置] {label}", None
+
+    # Legitimate plain text like `<msg>hello world</msg>` with no child elements or attributes
+    if len(root) == 0 and not root.attrib and root.text and root.text.strip():
+        return False, raw_text, None
+    return True, "", None
+
+
+def _clean_chat_text(raw_text: str) -> tuple[str, str | None, bool]:
+    """Sanitize control/PUA/bidi artifacts, unescape explicit HTML entities, and clean raw XML envelopes.
+
+    Returns `(cleaned_text, extracted_url, xml_handled)`.
+    """
+    if not raw_text:
+        return "", None, False
+    handled, xml_clean, xml_url = _extract_xml_message_payload(raw_text)
+    if handled:
+        cleaned = _strip_invisible_only(xml_clean).strip()
+        clean_url = _strip_invisible_only(xml_url).strip() if xml_url else None
+        return cleaned, clean_url or None, True
+    cleaned = _strip_invisible_and_pua(raw_text).strip()
+    return cleaned, None, False
+
+
 def _resolve_session_policy(
     *,
     session_id: str,
@@ -353,7 +588,8 @@ def _resolve_session_policy(
 def _extract_rich_weflow_message(msg: dict[str, Any]) -> tuple[str, str | None, str | None, str]:
     """Extract `(text, shared_url, quote_text, msg_kind)` from a WeFlow or rich WeChat message dict."""
     msg_type = str(msg.get("type") or msg.get("msgType") or "text").strip().casefold()
-    base_text = str(msg.get("content") or msg.get("text") or "").strip()
+    raw_base = str(msg.get("content") or msg.get("text") or "").strip()
+    base_text, xml_url, _ = _clean_chat_text(raw_base)
 
     # 1. Voice message transcription
     transcript = str(
@@ -363,18 +599,20 @@ def _extract_rich_weflow_message(msg: dict[str, Any]) -> tuple[str, str | None, 
         base_text = f"[语音转写] {transcript}"
 
     # 2. Shared link / WeChat Official Account article / AppMsg card
-    shared_url = str(msg.get("url") or msg.get("linkUrl") or msg.get("link") or "").strip() or None
+    raw_explicit_url = str(msg.get("url") or msg.get("linkUrl") or msg.get("link") or "").strip() or None
+    shared_url = xml_url or (_strip_invisible_and_pua(raw_explicit_url).strip() if raw_explicit_url else None)
     link_title = str(msg.get("title") or msg.get("linkTitle") or "").strip()
     link_desc = str(msg.get("description") or msg.get("des") or "").strip()
     if isinstance(msg.get("linkCard"), dict):
         lc = msg["linkCard"]
-        shared_url = shared_url or (str(lc.get("url") or "").strip() or None)
+        lc_url = str(lc.get("url") or "").strip()
+        shared_url = shared_url or (_strip_invisible_and_pua(lc_url).strip() if lc_url else None)
         link_title = link_title or str(lc.get("title") or "").strip()
         link_desc = link_desc or str(lc.get("description") or "").strip()
     if shared_url and (not base_text or base_text in {"[链接]", "[卡片]"}):
         parts = [f"[分享链接] {link_title}" if link_title else "[分享链接]", link_desc, shared_url]
         base_text = "\n".join(p for p in parts if p)
-    elif shared_url and shared_url not in base_text:
+    elif shared_url and base_text and shared_url not in base_text:
         base_text = f"{base_text}\n{shared_url}".strip()
 
     # 3. File / Attachment reference
@@ -386,17 +624,21 @@ def _extract_rich_weflow_message(msg: dict[str, Any]) -> tuple[str, str | None, 
     quote_text: str | None = None
     refer = msg.get("referMsg") or msg.get("quotedMessage") or msg.get("quote")
     if isinstance(refer, dict):
-        q_sender = str(refer.get("senderName") or refer.get("sender") or refer.get("displayName") or "").strip()
-        q_body = str(refer.get("content") or refer.get("text") or "").strip()
+        q_sender = _clean_chat_label(str(refer.get("senderName") or refer.get("sender") or refer.get("displayName") or ""))
+        q_body_raw = str(refer.get("content") or refer.get("text") or "").strip()
+        q_body, _, _ = _clean_chat_text(q_body_raw)
         if q_body:
             quote_text = f"{q_sender}: {q_body}" if q_sender else q_body
     elif isinstance(refer, str) and refer.strip():
-        quote_text = refer.strip()
+        q_body, _, _ = _clean_chat_text(refer.strip())
+        quote_text = q_body or None
     if not quote_text:
-        qc = str(msg.get("quotedContent") or msg.get("quoteContent") or msg.get("quotedText") or "").strip()
-        qs = str(msg.get("quotedSender") or "").strip()
-        if qc:
-            quote_text = f"{qs}: {qc}" if qs else qc
+        qc_raw = str(msg.get("quotedContent") or msg.get("quoteContent") or msg.get("quotedText") or "").strip()
+        qs = _clean_chat_label(str(msg.get("quotedSender") or ""))
+        if qc_raw:
+            qc, _, _ = _clean_chat_text(qc_raw)
+            if qc:
+                quote_text = f"{qs}: {qc}" if qs else qc
 
     # 5. Location message fields (WeFlow localType=48)
     loc_poi = str(msg.get("locationPoiname") or msg.get("locationLabel") or "").strip()
@@ -410,7 +652,7 @@ def _extract_rich_weflow_message(msg: dict[str, Any]) -> tuple[str, str | None, 
     if not shared_url and base_text:
         m = _URL_IN_TEXT_RE.search(base_text)
         if m:
-            shared_url = m.group(0).rstrip(".,;:!?)'\"`")
+            shared_url = _strip_invisible_only(m.group(0)).rstrip(".,;:!?)'\"`")
 
     return base_text, shared_url, quote_text, msg_type or "text"
 
@@ -492,7 +734,7 @@ def looks_like_wechat_thread(text: str) -> bool:
     """Return True if `text` looks like a multi-message WeChat copy-paste or merged-forward thread."""
     if not text or len(text) < 20:
         return False
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in _strip_invisible_only(text).splitlines() if ln.strip()]
     if len(lines) < 2:
         return False
     if _MERGED_GROUP_HDR_RE.match(lines[0]) or _MERGED_DM_HDR_RE.match(lines[0]):
@@ -529,7 +771,7 @@ def parse_wechat_pasted_text(
     merged_self = {s.casefold() for s in (self_names or {"self", "me", "我"})}
     merged_self.update(s.casefold() for s in (policy.get("self_names") or []))
 
-    lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    lines = _INVISIBLE_AND_PUA_RE.sub("", raw_text).replace("\r\n", "\n").replace("\r", "\n").splitlines()
     detected_name = (session_name or "").strip()
     detected_group = is_group
     cur_date = reference_date or datetime.datetime.now(datetime.UTC).date()
@@ -653,12 +895,12 @@ def parse_wechat_pasted_text(
     if not parsed_msgs:
         return []
 
-    final_name = detected_name or Path(import_filename).stem or "微信会话"
+    final_name = _clean_chat_label(detected_name or Path(import_filename).stem) or "微信会话"
     if detected_group is None:
         distinct_senders = {m["sender"].casefold() for m in parsed_msgs}
         detected_group = len(distinct_senders) >= 3
     if session_id and session_id.strip():
-        final_sid = session_id.strip()
+        final_sid = _clean_chat_label(session_id) or session_id.strip()
     else:
         sid_hash = hashlib.sha1(final_name.encode("utf-8")).hexdigest()[:12]
         final_sid = f"wx_paste_{sid_hash}"
@@ -667,10 +909,6 @@ def parse_wechat_pasted_text(
     records: list[dict[str, Any]] = []
     for idx, msg in enumerate(parsed_msgs, 1):
         text = msg["text"]
-        shared_url = None
-        um = _URL_IN_TEXT_RE.search(text)
-        if um:
-            shared_url = um.group(0).rstrip(".,;:!?)'\"`")
         records.append(
             {
                 "platform_id": None,
@@ -680,7 +918,7 @@ def parse_wechat_pasted_text(
                 "sender": msg["sender"],
                 "is_self": msg["sender"].casefold() in merged_self,
                 "text": text,
-                "url": shared_url,
+                "url": None,
                 "quote_text": msg.get("quote_text"),
                 "msg_type": "text",
                 "session_id": final_sid,
@@ -712,22 +950,36 @@ class _WeChatHTMLMessageParser(HTMLParser):
         super().__init__()
         self.title = ""
         self._in_title = False
+        self._skip_depth = 0
         self._text_chunks: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
+        if t in {"script", "style", "noscript", "template", "svg"}:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
         if t == "title":
             self._in_title = True
         elif t in {"br", "p", "div", "li", "tr", "h1", "h2", "h3"}:
             self._text_chunks.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "title":
+        t = tag.lower()
+        if t in {"script", "style", "noscript", "template", "svg"}:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth > 0:
+            return
+        if t == "title":
             self._in_title = False
-        elif tag.lower() in {"p", "div", "li", "tr"}:
+        elif t in {"p", "div", "li", "tr"}:
             self._text_chunks.append("\n")
 
     def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
         if self._in_title:
             self.title += data
         else:
@@ -760,17 +1012,17 @@ def _records_to_raw_events(
     occurrence_counter: dict[tuple[str, int, str, str], int] = {}
 
     for fallback_idx, rec in enumerate(raw_records, 1):
-        text = str(rec.get("text") or "").strip()
+        text, xml_url, xml_handled = _clean_chat_text(str(rec.get("text") or ""))
         if _is_chat_noise(text):
             continue
         t_start = _parse_ts_ms(rec.get("ts"))
         if t_start <= 0:
             continue
 
-        sid = str(rec.get("session_id") or default_session_id)
-        sname = str(rec.get("session_name") or default_session_name)
+        sid = _clean_chat_label(str(rec.get("session_id") or default_session_id)) or str(default_session_id)
+        sname = _clean_chat_label(str(rec.get("session_name") or default_session_name)) or sid
         is_grp = bool(rec.get("is_group")) if "is_group" in rec else default_is_group
-        sender = str(rec.get("sender") or "unknown").strip()
+        sender = _clean_chat_label(str(rec.get("sender") or "unknown")) or "unknown"
         is_self = bool(rec.get("is_self")) or sender.casefold() in self_low
         actor = "self" if is_self else sender
         tier, resolved_proj = _resolve_session_policy(
@@ -809,8 +1061,15 @@ def _records_to_raw_events(
             "title": f"{sname} · {actor}",
             "text": text,
         }
-        if rec.get("url"):
-            content["url"] = str(rec["url"])
+        raw_rec_url = str(rec.get("url") or "").strip()
+        clean_rec_url = _strip_invisible_and_pua(raw_rec_url).strip() if raw_rec_url else None
+        eff_url = (xml_url or clean_rec_url) if xml_handled else (clean_rec_url or xml_url)
+        if not eff_url:
+            um_clean = _URL_IN_TEXT_RE.search(text)
+            if um_clean:
+                eff_url = _strip_invisible_only(um_clean.group(0)).rstrip(".,;:!?)'\"`")
+        if eff_url:
+            content["url"] = str(eff_url)
 
         context: dict[str, Any] = {
             "platform": detected_platform,
@@ -826,7 +1085,9 @@ def _records_to_raw_events(
         if local_id:
             context["local_id"] = local_id
         if rec.get("quote_text"):
-            context["quote_text"] = str(rec["quote_text"])[:400]
+            cleaned_quote, _, _ = _clean_chat_text(str(rec["quote_text"]))
+            if cleaned_quote:
+                context["quote_text"] = cleaned_quote[:400]
         if rec.get("msg_type") and rec["msg_type"] != "text":
             context["msg_type"] = str(rec["msg_type"])
 
@@ -916,7 +1177,7 @@ def _parse_chat_bytes(
                     continue
         return all_events
 
-    text_content = raw_bytes.decode("utf-8-sig", errors="replace")
+    text_content = _decode_chat_bytes(raw_bytes)
 
     if suffix in {".txt", ".md"}:
         return parse_wechat_pasted_text(
@@ -965,7 +1226,6 @@ def _parse_chat_bytes(
                 or row.get("消息内容")
                 or ""
             )
-            um = _URL_IN_TEXT_RE.search(msg_text)
             raw_records.append(
                 {
                     "platform_id": pid or None,
@@ -988,7 +1248,7 @@ def _parse_chat_bytes(
                     ),
                     "is_self": str(row.get("is_self") or row.get("isSend") or "").casefold() in {"1", "true", "yes"},
                     "text": msg_text,
-                    "url": row.get("url") or (um.group(0) if um else None),
+                    "url": row.get("url") or None,
                     "session_id": row.get("session_id") or row.get("session") or row.get("会话ID") or session_id,
                     "session_name": row.get("session_name") or row.get("session") or row.get("会话") or session_name,
                     "reply_to": row.get("reply_to") or "",
@@ -1034,7 +1294,6 @@ def _parse_chat_bytes(
                 sess_u = str(pl.get("session_username") or session_id)
                 send_u = str(pl.get("sender_username") or "unknown")
                 pid = str(pl.get("server_id") or obj.get("uid") or "").strip()
-                um = _URL_IN_TEXT_RE.search(mc_text)
                 raw_records.append(
                     {
                         "platform_id": pid or None,
@@ -1044,7 +1303,7 @@ def _parse_chat_bytes(
                         "sender": send_u,
                         "is_self": send_u.casefold() in self_low,
                         "text": mc_text,
-                        "url": um.group(0) if um else None,
+                        "url": None,
                         "session_id": sess_u,
                         "session_name": sess_u,
                         "is_group": "@chatroom" in sess_u,

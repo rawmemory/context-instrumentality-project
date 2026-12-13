@@ -1382,9 +1382,171 @@ def test_wechat_multisurface_feeds_stitching_privacy_and_chat_isolation(tmp_path
     assert al["capture_miniprogram_enabled"] is True
 
 
+def test_chat_export_decodes_gb18030_utf16_and_scrubs_xml_html_and_pua(tmp_path: Path) -> None:
+    """REC-245: non-UTF8 exports must not mojibake, raw <sysmsg>/<msg> XML must never leak, and HTML/PUA clean up."""
+    from context_collectors.chat import parse_chat_export_file
+
+    # 1. GB18030-encoded CSV export (common on Windows Excel/export tools)
+    gb_csv = tmp_path / "team_sync.csv"
+    csv_body = (
+        "timestamp,sender,content,session_name\n"
+        "2026-11-25 14:00:00,Alice,明天下午三点同步发布计划 &amp; 检查清单,产品同步群\n"
+        "2026-11-25 14:01:00,Bob,<sysmsg type=\"revokemsg\"><revokemsg><content>Alice 撤回了一条消息</content><revoketime>1764050460</revoketime></revokemsg></sysmsg>,产品同步群\n"
+        "2026-11-25 14:02:00,Alice,\"<msg><appmsg><title>架构设计文档</title><des>核心模块说明</des><url>https://example.org/doc?a=1&b=2</url></appmsg></msg>\",产品同步群\n"
+        "2026-11-25 14:03:00,Bob,<msg><emoji fromusername=\"u1\" md5=\"deadbeef\" /></msg>,产品同步群\n"
+    )
+    gb_csv.write_bytes(csv_body.encode("gb18030"))
+    csv_events = parse_chat_export_file(gb_csv)
+    assert len(csv_events) == 2
+    assert "\ufffd" not in csv_events[0].content["text"]
+    assert csv_events[0].content["text"] == "明天下午三点同步发布计划 & 检查清单"
+    assert csv_events[0].context["session_name"] == "产品同步群"
+    assert "[分享链接] 架构设计文档" in csv_events[1].content["text"]
+    assert "核心模块说明" in csv_events[1].content["text"]
+    assert csv_events[1].content["url"] == "https://example.org/doc?a=1&b=2"
+    assert all("<sysmsg" not in ev.content["text"] and "<emoji" not in ev.content["text"] for ev in csv_events)
+
+    # 2. UTF-16 LE BOM text export with PUA, bidi controls, and zero-width marks
+    u16_txt = tmp_path / "sync_notes.txt"
+    txt_body = (
+        "\u200bAlice\u202a 2026-11-25 15:10\n"
+        "好的\ue055，确认收到了\u200b。\n"
+        "Bob 2026-11-25 15:11\n"
+        "收到 &#39;beta.8&#39; 构建完成\n"
+    )
+    u16_txt.write_bytes(txt_body.encode("utf-16"))
+    txt_events = parse_chat_export_file(u16_txt)
+    assert len(txt_events) == 2
+    assert txt_events[0].actor == "Alice"
+    assert txt_events[0].content["text"] == "好的，确认收到了。"
+    assert "\ue055" not in txt_events[0].content["text"]
+    assert "\u200b" not in txt_events[0].content["text"]
+    assert txt_events[1].content["text"] == "收到 'beta.8' 构建完成"
+
+    # 3. HTML export must ignore <script> and <style> contents while extracting clean chat lines
+    html_export = tmp_path / "archive.html"
+    html_body = (
+        "<!doctype html><html><head><title>研发群</title>"
+        "<style>.msg { color: red; }</style>"
+        "<script>window.__DATA__ = { secret: 'noise' };</script>"
+        "</head><body>"
+        "<div>Alice 2026-11-25 16:00</div><div>本周完成接口压测</div>"
+        "<div>Bob 2026-11-25 16:01</div><div>太好了，晚点合并</div>"
+        "</body></html>"
+    )
+    html_export.write_bytes(html_body.encode("gb18030"))
+    html_events = parse_chat_export_file(html_export)
+    assert len(html_events) == 2
+    assert all("__DATA__" not in ev.content["text"] and "color: red" not in ev.content["text"] for ev in html_events)
+    assert html_events[0].content["text"] == "本周完成接口压测"
+
+    # 4. JSON export with session title newline, <appmsg> refermsg quote, and group sender prefix XML
+    json_export = tmp_path / "weflow_xml.json"
+    json_export.write_text(
+        json.dumps(
+            {
+                "session": {"accountId": "room_demo@chatroom", "displayName": "核心\n研发群\ue056", "isGroup": True},
+                "messages": [
+                    {
+                        "serverId": "srv_1",
+                        "createTime": 1764054000,
+                        "senderDisplayName": "Alice\nLead",
+                        "content": "wxid_demo:\n<msg><appmsg><title>已修复并发问题</title><refermsg><displayname>Bob</displayname><content>昨天日志有报错</content></refermsg></appmsg></msg>",
+                    },
+                    {
+                        "serverId": "srv_2",
+                        "createTime": 1764054060,
+                        "senderDisplayName": "Bob",
+                        "content": "wxid_demo:\n<sysmsg type=\"pat\"><pat><template>拍了拍</template></pat></sysmsg>",
+                    },
+                    {
+                        "serverId": "srv_3",
+                        "createTime": 1764054120,
+                        "senderDisplayName": "Bob",
+                        "content": "我们在代码里用 <msg> 表示普通结构体，这段不是 XML 噪声",
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    json_events = parse_chat_export_file(json_export)
+    assert len(json_events) == 2
+    assert json_events[0].context["session_name"] == "核心 研发群"
+    assert json_events[0].actor == "Alice Lead"
+    assert json_events[0].content["text"] == "[回复「Bob: 昨天日志有报错」] 已修复并发问题"
+    assert json_events[1].content["text"] == "我们在代码里用 <msg> 表示普通结构体，这段不是 XML 噪声"
 
 
+def test_chat_cleanup_preserves_zwj_url_params_plain_tags_and_blocks_xml_redos(tmp_path: Path) -> None:
+    """Regression suite for REC-245 review findings (ZWJ, plain <msg>, &copy= URL, ReDoS, BOM)."""
+    import time as _time
 
+    from context_collectors.chat import (
+        _clean_chat_text,
+        _decode_chat_bytes,
+        looks_like_wechat_thread,
+        parse_chat_export_file,
+    )
+
+    # 1. ZWJ emojis (👨‍👩‍👧‍👦, 👨‍💻) MUST stay intact in both text and labels
+    zwj_txt, _, _ = _clean_chat_text("👨‍👩‍👧‍👦 周末聚餐 👨‍💻\u200b\ue055")
+    assert zwj_txt == "👨‍👩‍👧‍👦 周末聚餐 👨‍💻"
+
+    # 2. Legitimate messages starting with <msg> / <sysmsg> or simple <msg>hello</msg> MUST NOT be dropped
+    for sample in (
+        "<msg> 这个标签在代码里怎么解析？",
+        "<sysmsg> 字段在协议里是什么意思？",
+        "<msg>hello world</msg>",
+    ):
+        cleaned, _, handled = _clean_chat_text(sample)
+        assert handled is False and cleaned == sample
+
+    # 3. URL query params like &copy=2&reg=3 MUST NOT turn into ©=2®=3 when &amp; is also present
+    url_msg, _, _ = _clean_chat_text("Check https://example.org/api?a=1&copy=2&reg=3 &amp; docs")
+    assert url_msg == "Check https://example.org/api?a=1&copy=2&reg=3 & docs"
+
+    # 4. Invisible-prefixed and HTML-entity-escaped <sysmsg> envelopes MUST be dropped cleanly
+    for hidden_xml in (
+        '\u200b<sysmsg type="revokemsg"><revokemsg><content>recalled</content></revokemsg></sysmsg>',
+        '&lt;sysmsg type="revokemsg"&gt;&lt;revokemsg/&gt;&lt;/sysmsg&gt;',
+        '<!DOCTYPE lolz [<!ENTITY a "xxxxxxxx">]><msg><appmsg><title>&a;</title></appmsg></msg>',
+    ):
+        cleaned, _, handled = _clean_chat_text(hidden_xml)
+        assert handled is True and cleaned == ""
+
+    # 5. <appmsg> with <thumburl> before <url> and entity-escaped &amp; picks real <url> unescaped once
+    xml_csv = tmp_path / "appmsg_urls.csv"
+    xml_csv.write_text(
+        "timestamp,sender,content,session_name\n"
+        '2026-11-25 14:00:00,Alice,"<msg><appmsg><title>Use &amp;lt;div&amp;gt; Guide</title>'
+        "<thumburl>https://cdn.example.org/thumb.jpg</thumburl>"
+        '<url>https://example.org/real?a=1&amp;b=2</url></appmsg></msg>",研发群\n'
+        '2026-11-25 14:01:00,Bob,"<msg><appmsg><title>R&D 已确认</title>'
+        "<refermsg><displayname>Alice</displayname><content>进展如何</content></refermsg></appmsg></msg>\",研发群\n"
+        '2026-11-25 14:02:00,Bob,"<msg><appmsg><title>Q4_P&L.xlsx</title><type>6</type></appmsg></msg>",研发群\n',
+        encoding="utf-8",
+    )
+    evs = parse_chat_export_file(xml_csv)
+    assert len(evs) == 3
+    assert evs[0].content["url"] == "https://example.org/real?a=1&b=2"
+    assert "&lt;div&gt;" in evs[0].content["text"]
+    assert evs[1].content["text"] == "[回复「Alice: 进展如何」] R&D 已确认"
+    assert evs[2].content["text"] == "[文件] Q4_P&L.xlsx"
+
+    # 6. Malformed repeated <title> XML MUST execute in linear time (<0.2s, zero ReDoS)
+    hostile_xml = "<msg><appmsg>" + "<title>" * 18000
+    t0 = _time.monotonic()
+    _, _, _ = _clean_chat_text(hostile_xml)
+    assert (_time.monotonic() - t0) < 0.25
+
+    # 7. Explicit UTF-8 BOM + 1 stray byte stays UTF-8 (does not mojibake as GB18030)
+    bom_corrupt = b"\xef\xbb\xbf" + "今天同步计划".encode() + b"\xc3a"
+    assert "今天同步计划" in _decode_chat_bytes(bom_corrupt)
+
+    # 8. looks_like_wechat_thread handles leading invisible/bidi characters
+    assert looks_like_wechat_thread("\u200bAlice 2026-11-25 14:30\n你好\nBob 2026-11-25 14:31\n收到")
 
 
 
