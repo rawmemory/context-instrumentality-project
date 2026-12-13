@@ -1384,6 +1384,7 @@ def export_static_memory_bundle(
     project_profiles: list[dict[str, Any]] | None = None,
     active_decisions: list[dict[str, Any]] | None = None,
     decisions_by_project: dict[str, list[dict[str, Any]]] | None = None,
+    lookup_only: set[str] | None = None,
     memories: list[dict[str, Any]] | None = None,
     episodes_by_project: dict[str, list[dict[str, Any]]] | None = None,
     recent_episodes: list[dict[str, Any]] | None = None,
@@ -1424,6 +1425,8 @@ def export_static_memory_bundle(
         d for d in _filter_shareable_decisions(list(active_decisions or [])) if d.get("status") == "active"
     ]
     vis_recent_episodes = _filter_shareable_episodes(list(recent_episodes or []))
+    index_decisions = [d for d in vis_active_decisions if not lookup_only or d.get("id") not in lookup_only]
+    index_memories = [m for m in vis_memories if not lookup_only or m.get("id") not in lookup_only]
 
     # Deduplicate active projects and compute stable unique slugs
     clean_projects: list[dict[str, Any]] = []
@@ -1528,8 +1531,8 @@ def export_static_memory_bundle(
             projects=clean_projects,
             project_slug_map=project_slug_map,
             project_profiles=prof_by_proj,
-            active_decisions=vis_active_decisions,
-            memories=vis_memories,
+            active_decisions=index_decisions,
+            memories=index_memories,
             user_profile=user_profile,
             existing_files=set(out_files.keys()),
             generated_at_ms=ts_ms,
@@ -1564,8 +1567,8 @@ def export_static_memory_bundle(
             projects=clean_projects,
             project_slug_map=project_slug_map,
             project_profiles=prof_by_proj,
-            active_decisions=vis_active_decisions,
-            memories=vis_memories,
+            active_decisions=index_decisions,
+            memories=index_memories,
             user_profile=user_profile,
             existing_files=remaining_secondary,
             generated_at_ms=ts_ms,

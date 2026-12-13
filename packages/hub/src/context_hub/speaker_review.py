@@ -16,6 +16,7 @@ from typing import Any
 from .audio_highlights import marked_turns, offsets, reviewed_words
 from .audio_narrative import classify_ambient_media_signal
 from .models import now_ms
+from .spoken_intent import personal_evidence, supports_use
 
 
 def automatic(ctx: dict[str, Any]) -> bool:
@@ -49,72 +50,6 @@ def _supports_note(payload: dict[str, Any], original: str, quote: str = "") -> b
     content = payload.get("content")
     spans = content.get("spans") if isinstance(content, dict) else None
     return any(quote in s["text"] for s in marked_turns(ctx, spans, original))
-
-
-# A bookmark can mean "interesting play" or "save this lecture". Require a
-# first-person or deliberate note cue in the cited words as well as the
-# curator's interpretation. Missing language support abstains safely.
-_PERSONAL = re.compile(
-    r"我(?![们們国國方队隊军軍校司])|自己|本人|备忘|備忘|提醒我|私[はがの]|自分|내가|저는|"
-    r"\b(?:i|me|my|myself|mine|yo|mi|mí|je|moi|mon|ma|mes|ich|mein|mir|mich|io|mio|mia|eu|meu|minha|я|мой|моя)\b",
-    re.IGNORECASE,
-)
-
-
-# Evidence of an intentional note or first-person undertaking must appear
-# in the quote. Past-tense commentary and "I" alone do not establish it.
-# This is a minimum evidence check. The editable skill decides meaning.
-_OWNER_INTENT = re.compile(
-    r"(?:自[己我]|本人).{0,9}(?:记|記|留|存|录|錄|提醒|提个醒|待办)|"
-    r"(?:提醒|留给|留給|记给|記給)(?:我|自己)|"
-    r"备忘|備忘|记下来|記下來|记一下|記一下|记个事|记一条|记住|記住|标记一下|"
-    r"(?:我|本人|自己).{0,10}(?:提醒|记录|紀錄|記錄|口述|笔记|筆記|待办|待辦|个人安排|收获|教训|想法|习惯|習慣|新决定)|"
-    r"我(?:已经|刚|剛|今天|这次|個人|个人)?(?:答应|答應|承诺|承諾|决定|決定|负责|負責|打算|准备|準備|想到|计划|計劃|需要|必须|得|要把|想给|想买|愿意|約好|约好)|"
-    r"(?<!让)(?<!讓)我来(?!介绍|讲|给大家|跟大家|展示|演示|分享|带大家|教|读)|"
-    r"我(?:在|到|从|打算)?(?:明[天早晚]|后天|後天|今晚|今夜|以后|以後|下次|今后|今後|下个?月|下周|下个?礼拜|"
-    r"本周|周[一二三四五六日天末]|星期[一二三四五六日天]|[一二三四五六七八九十\d]{1,3}号)|"
-    r"(?:由我|交给我)(?:来|负责|負責|处理|跟进)|"
-    r"\b(?:note to (?:my)?self|my (?:own )?(?:reminder|to.do|plan|decision)|remind me|"
-    r"i(?:'ve| have)? (?:promised?|decided|agreed|plan|intend|need|must|prefer|commit|want to remember)|"
-    r"i(?:'ll| will| am going to)\b.{0,65}\b(?:tomorrow|tonight|next|today|this|before|by|on))\b|"
-    r"(?:私[はが]|自分).{0,16}(?:予定|忘れ|メモ|約束|決め)|(?:내가|저는).{0,12}(?:기억|약속|계획)|"
-    r"\b(?:yo (?:prometí|decidí)|je (?:dois|promets)|ich (?:muss|werde)|eu (?:vou|prometi))\b",
-    re.IGNORECASE,
-)
-
-
-_END_SENTENCE = re.compile(r"[。！？!?;；.\n]")
-_NON_ASSERTION = re.compile(
-    r"(?:假设|假設|假如|如果|倘若|要是|万一|萬一|是否|是不是|难道|難道|"
-    r"有没有|有沒有|据说|據說|转述|轉述|听说|聽說|记不清|記不清)|"
-    r"\b(?:if|suppose|assuming|hypothetically|whether|did i|do i|have i|should i|would i)\b",
-    re.IGNORECASE,
-)
-_NEXT_QUESTION = re.compile(r"[,，]\s*(?:你|您|咱们|can you\b|will you\b)", re.IGNORECASE)
-
-
-def _personal_evidence(text: str, original: str = "") -> bool:
-    """Bind intent to an assertion in its original sentence, including omitted punctuation."""
-    intent = _OWNER_INTENT.search(text)
-    if not intent or not _PERSONAL.search(text):
-        return False
-    source = original or text
-    at = source.find(text)
-    if at < 0:
-        return False
-    point = at + intent.start()
-    # Fixed bounds keep even a damaged, unpunctuated day-long transcript cheap.
-    around = source[max(0, point - 420) : point]
-    prefix = _END_SENTENCE.split(around)[-1]
-    after = source[point : point + 421]
-    end = _END_SENTENCE.search(after)
-    clause = after[: end.start()] if end else after
-    if _NON_ASSERTION.search(prefix) or re.search(r"的话[，,]|的話[，,]", clause):
-        return False
-    if (end and end[0] in "?？") or clause.rstrip().endswith(("吗", "嗎", "么", "麼")):
-        # An independent promise can precede a question to the other person.
-        return bool(_NEXT_QUESTION.search(clause))
-    return True
 
 
 # Audience addresses, directions to the control room and public sales
@@ -262,7 +197,7 @@ def supported_assessment(payload: dict[str, Any], original: str, *, purpose: str
             return _valid_pair(payload, original, selected)
         return (
             _single_voice(payload)
-            and _personal_evidence(selected[0], original)
+            and supports_use(selected[0], original, purpose=purpose)
             and _supports_note(payload, original, selected[0])
         )
     if ctx["speaker_assessment"] == "dialogue":
@@ -271,11 +206,17 @@ def supported_assessment(payload: dict[str, Any], original: str, *, purpose: str
         return False
     if not _single_voice(payload):
         return False
+    if purpose == "index":
+        # Legacy assessments without bound words cannot authorize a startup prompt.
+        return False
     if _verified(ctx):
-        return _personal_evidence(original)
+        return supports_use(original, original, purpose=purpose)
     content = payload.get("content") or {}
     spans = content.get("spans") if isinstance(content, dict) else None
-    return any(_personal_evidence(t["text"], original) for t in marked_turns(ctx, spans, original))
+    return any(
+        supports_use(t["text"], original, purpose=purpose)
+        for t in marked_turns(ctx, spans, original)
+    )
 
 
 def _valid_pair(payload: dict[str, Any], original: str, selected: tuple[str, ...]) -> bool:
@@ -405,7 +346,7 @@ def review_hint(row: Any, excerpt: str) -> str:
         exchange = "; exchange: audience=participants, verdict=dialogue, quote_turn < reply_turn"
         if len(spans) == 2:
             exchange += "; reply_turn must be 2 if present"
-    elif marked and _single_voice(payload) and _personal_evidence(excerpt):
+    elif marked and _single_voice(payload) and personal_evidence(excerpt):
         valid.insert(0, "personal_note")
     return (
         f"auto audio, marked={int(marked)}, turns={turns or 'unavailable'}, "
@@ -511,7 +452,7 @@ def _judge(
             and j.get("reply_quote") in (None, "")
             and j.get("reply_turn") is None
         ):
-            if not _personal_evidence(excerpt[first[0] : first[1]], original):
+            if not personal_evidence(excerpt[first[0] : first[1]], original):
                 return "uncertain"
             bind(first)
             return verdict

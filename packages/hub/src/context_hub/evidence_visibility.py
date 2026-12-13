@@ -72,8 +72,33 @@ def _voice_allowed(event_json: str | None, text: str | None, tier: str) -> int:
     }) is not None)
 
 
+def _voice_in_index(event_json: str | None, text: str | None, tier: str) -> int:
+    row = {"event_json": event_json, "body_text": text, "privacy_tier": tier}
+    return int(eligible_voice(row, purpose="index") is not None)
+
+
 def register_evidence_policy(conn: sqlite3.Connection) -> None:
     conn.create_function("rm_voice_allowed", 3, _voice_allowed, deterministic=True)
+    conn.create_function("rm_voice_in_index", 3, _voice_in_index, deterministic=True)
+
+
+def lookup_only_ids(conn: sqlite3.Connection, items: list[dict[str, Any]]) -> set[str]:
+    """Full collections can keep inferred tasks. Their MEMORY.md must not preload them."""
+    ids = {eid for item in items for eid in item.get("evidence_ids", [])}
+    if not ids:
+        return set()
+    blocked = {
+        row[0]
+        for row in conn.execute(
+            """SELECT r.id FROM json_each(?) x CROSS JOIN raw_events r
+               WHERE r.id=x.value AND r.source='voice'
+               AND NOT rm_voice_in_index(r.event_json,r.body_text,r.privacy_tier)""",
+            (json.dumps(sorted(ids)),),
+        )
+    }
+    return {
+        m["id"] for m in items if not blocked.isdisjoint(m.get("evidence_ids", []))
+    }
 
 
 class Withheld(IntEnum):
@@ -86,8 +111,9 @@ class Withheld(IntEnum):
     RESTRICTED = 4
 
 
-def citation_reason_sql(at_ms: int) -> str:
+def citation_reason_sql(at_ms: int, *, for_index: bool = False) -> str:
     """Requires a LEFT JOIN on raw_events AS premise. Missing is restricted."""
+    check = "rm_voice_in_index" if for_index else "rm_voice_allowed"
     return f"""CASE
         WHEN premise.id IS NULL OR COALESCE(premise.deleted,1)!=0
              OR COALESCE(premise.privacy_tier,'') NOT IN ('shareable','redacted')
@@ -99,12 +125,14 @@ def citation_reason_sql(at_ms: int) -> str:
              THEN {int(Withheld.RESTRICTED)}
         WHEN premise.valid_until<={int(at_ms)} THEN {int(Withheld.EXPIRED)}
         WHEN premise.source='voice' THEN CASE
-             WHEN rm_voice_allowed(premise.event_json,premise.body_text,premise.privacy_tier)
+             WHEN {check}(premise.event_json,premise.body_text,premise.privacy_tier)
              THEN 0 ELSE {int(Withheld.VOICE)} END
         ELSE 0 END"""
 
 
-def evidence_sql(kind: str, alias: str = "", *, at_ms: int | None = None) -> str:
+def evidence_sql(
+    kind: str, alias: str = "", *, at_ms: int | None = None, for_index: bool = False
+) -> str:
     """An artifact is visible only if every source can currently be used.
 
     Correlate on the indexed artifact ID. Never collect the entire raw corpus
@@ -137,7 +165,7 @@ def evidence_sql(kind: str, alias: str = "", *, at_ms: int | None = None) -> str
         AND NOT EXISTS (
             SELECT 1 FROM {links} citation
             LEFT JOIN raw_events premise ON premise.id=citation.raw_id
-            WHERE {link} AND ({citation_reason_sql(now)})!=0
+            WHERE {link} AND ({citation_reason_sql(now, for_index=for_index)})!=0
         ))"""
 
 

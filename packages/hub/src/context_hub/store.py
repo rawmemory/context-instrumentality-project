@@ -46,6 +46,7 @@ from .evidence_visibility import (
     has_private_evidence,
     hide_withheld_successors,
     link_scope_sql,
+    lookup_only_ids,
     ordinary_source,
     raw_scope_sql,
     register_evidence_policy,
@@ -4385,12 +4386,13 @@ class HubStore:
         status: str | None = None,
         limit: int = 50,
         agent: bool = False,
+        for_index: bool = False,
     ) -> list[dict[str, Any]]:
         where = ["1=1"]
         params: list[Any] = []
-        if agent:
+        if agent or for_index:
             where.append("privacy_tier != 'local_only'")
-            where.append(evidence_sql("decision"))
+            where.append(evidence_sql("decision", for_index=for_index))
         if project:
             where.append("project = ?")
             params.append(project)
@@ -4475,16 +4477,17 @@ class HubStore:
         limit: int = 50,
         offset: int = 0,
         agent: bool = False,
+        for_index: bool = False,
         include_expired: bool = False,
         include_decayed: bool = False,
     ) -> list[dict[str, Any]]:
         where = ["m.deleted = 0"]
         params: list[Any] = []
-        if agent:
+        if agent or for_index:
             where.append("m.privacy_tier != 'local_only'")
             where.append("m.needs_review = 0")
-            where.append(evidence_sql("memory", "m"))
-        if agent and not include_expired:
+            where.append(evidence_sql("memory", "m", for_index=for_index))
+        if (agent or for_index) and not include_expired:
             where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
             params.append(now_ms())
         if project:
@@ -4496,7 +4499,7 @@ class HubStore:
         fts_q = fts_match_query(q)
         with self._tx(False) as conn:
             m_cols = self._memory_columns(conn)
-            if agent and not include_decayed and "decayed" in m_cols:
+            if (agent or for_index) and not include_decayed and "decayed" in m_cols:
                 where.append("COALESCE(m.decayed, 0) = 0")
             proc_order = "COALESCE(m.procedural, 0) DESC, " if "procedural" in m_cols else ""
             usage_order = "COALESCE(m.usage_count, 0) DESC, " if "usage_count" in m_cols else ""
@@ -6771,6 +6774,7 @@ class HubStore:
                     mem_params,
                 ).fetchall()
             ]
+            lookup_only = lookup_only_ids(conn, memories + active_decisions)
             pending_curation = conn.execute(
                 "SELECT COUNT(*) FROM episodes WHERE status='pending_curation' AND privacy_tier != 'local_only'"
             ).fetchone()[0]
@@ -6807,8 +6811,8 @@ class HubStore:
             return written
         index_path = self.markdown.write_memory_index(
             projects=projects,
-            active_decisions=active_decisions,
-            memories=memories,
+            active_decisions=[d for d in active_decisions if d["id"] not in lookup_only],
+            memories=[m for m in memories if m["id"] not in lookup_only],
             pending_curation=pending_curation,
             generated_at_ms=now,
             user_profile=user_profile,
@@ -6929,6 +6933,7 @@ class HubStore:
             ]
             hide_withheld_successors(conn, all_decisions)
             active_decisions = [d for d in all_decisions if d.get("status") == "active"]
+            lookup_only = lookup_only_ids(conn, memories + active_decisions)
             decisions_by_project: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for d in all_decisions:
                 dp = str(d.get("project") or "").strip()
@@ -7007,6 +7012,7 @@ class HubStore:
             project_profiles=project_profiles,
             active_decisions=active_decisions,
             decisions_by_project=dict(decisions_by_project),
+            lookup_only=lookup_only,
             memories=memories,
             episodes_by_project=episodes_by_project,
             recent_episodes=recent_episodes,
@@ -9266,8 +9272,8 @@ class HubStore:
         )
         projects = self.list_projects(agent=agent)
         project_profiles = self.list_project_profiles(agent=agent)
-        active_decisions = self.list_decisions(status="active", limit=35, agent=agent)
-        memories = self.list_memories(limit=60, agent=agent)
+        active_decisions = self.list_decisions(status="active", limit=35, agent=agent, for_index=True)
+        memories = self.list_memories(limit=60, agent=agent, for_index=True)
         user_profile = self.get_user_profile(agent=agent)
 
         dream_notice = ""

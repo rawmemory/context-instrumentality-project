@@ -42,6 +42,12 @@ channel or run `raw-collectors sync --collector audio`. The collector never requ
   `nightly_closings` alongside normal evidenced commitments and people. `audio_curation.py` verifies literal
   quotes and keeps local descriptions keyed by evidence and transcript digest. The exporter rebuilds scene
   times, recording IDs and offsets from current L0. No speaker identity is inferred from the recording device.
+- A highlighted or transcript-checked recording can still be a broadcast. `spoken_intent.py` checks the
+  original sentence including punctuation outside the selected quote. A validated conversation can remain a
+  moment. Cross-session use requires an additional personal cue such as a directed reminder, handoff or
+  concrete schedule. The automatic voice contribution to startup, local, static and mobile `MEMORY.md`
+  requires a bound, direct request to remember. An ordinary inferred task may still appear in Follow-ups and
+  targeted searches. Checking spelling alone does not authorize preloading.
 - Run `raw-memory export-mobile --output-dir <Documents>/RawMemory` for a one-time export. Use a dedicated
   empty folder. `mobile_publish.py` stages files locally, checks the Hub did not change, prunes only files
   matching the local receipt and publishes the SHA-256 manifest last. Modified or unrelated files are preserved.

@@ -653,3 +653,124 @@ def test_a_followup_question_does_not_negate_an_earlier_standalone_promise(hub, 
         ),
     )
     assert [m["body"] for m in hub.list_memories(agent=True)] == [text]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "我决定重新开始这个故事，给结局换一种写法。",
+        "我准备再发一批折扣码，想要的抓紧时间。",
+        "我下周会录制下一个单元，先看完这个示范。",
+        "我准备把今天用到的工具整理成一个合集。",
+        "我决定挑战七天不用电脑，结尾揭晓我的成绩。",
+        "I will share another lesson with you next week.",
+    ],
+)
+def test_future_tense_and_a_tap_are_insufficient_for_cross_session_use(hub, tmp_path, text):
+    key = add(hub, question=text, answer="", slots=(1,), markers=[{"offset": 1}])["id"]
+    apply(
+        hub,
+        brief(hub),
+        dict(
+            audio_attributions=[dict(evidence_id=key, verdict="personal_note", quote_turn=1)],
+            memories=[dict(kind="commitment", title="续集", body=text, evidence_ids=[key])],
+        ),
+    )
+    assert not hub.list_memories(agent=True)
+    assert not hub.list_memories()
+    assert text in hub.get_raw(key)["body_text"]
+    assert key not in hub.render_hot_memory_index()
+    export_mobile_snapshot(hub, tmp_path / "phone")
+    doc = json.loads((tmp_path / "phone/memory_v2.json").read_text())
+    assert not doc["commitments"]
+    with pytest.raises(HubStoreError):
+        hub.remember_from_agent(title="续集", body=text, kind="commitment", evidence_ids=[key])
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_searchable_task_needs_a_direct_note_for_preload_across_index_variants(
+    hub, tmp_path, direct
+):
+    text = ("给自己留条备忘，" if direct else "") + "我答应周三把封好的信带给小李。"
+    title = "紫藤信封转交"
+    key = add(hub, question=text, answer="", slots=(1,), markers=[{"offset": 1}])["id"]
+    apply(
+        hub,
+        brief(hub),
+        dict(
+            audio_attributions=[dict(evidence_id=key, verdict="personal_note", quote_turn=1)],
+            memories=[dict(kind="commitment", title=title, body=text, evidence_ids=[key])],
+            decisions=[
+                dict(project="letters", topic="交接选项", statement=text, evidence_ids=[key])
+            ],
+        ),
+    )
+    assert [m["body"] for m in hub.list_memories(q=title, agent=True)] == [text]
+    (memory,) = hub.list_memories(agent=True)
+    hub.sync_markdown_memory_layer()
+    folder = tmp_path / "phone"
+    export_mobile_snapshot(hub, folder)
+    hub.export_static_memory_bundle(tmp_path / "bundle")
+    assert json.loads((folder / "memory_v2.json").read_text())["commitments"][0]["body"] == text
+    for index in (
+        hub.render_hot_memory_index(),
+        (hub.markdown.root / "MEMORY.md").read_text(),
+        (tmp_path / "bundle/MEMORY.md").read_text(),
+        (folder / "MEMORY.md").read_text(),
+    ):
+        assert any(word in index for word in (title, text, memory["id"])) == direct
+        if not direct:
+            assert "交接选项" not in index
+    hub.delete_raw(key)
+    assert not hub.list_memories(agent=True)
+    assert title not in hub.render_hot_memory_index()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_checking_a_transcript_does_not_confirm_a_broadcast_as_mine(hub, tmp_path, legacy):
+    words = "我决定把这段花絮剪成下集的预告。"
+    key = add(hub, question=words, answer="", slots=(1,), markers=[{"offset": 1}])["id"]
+    hub.verify_voice_transcript(key, verified=True)
+    if legacy:
+        with hub._tx(True) as conn:
+            conn.execute(
+                """UPDATE raw_events SET event_json=json_set(event_json,
+                   '$.context.speaker_assessment','personal_note') WHERE id=?""",
+                (key,),
+            )
+    else:
+        apply(
+            hub,
+            brief(hub),
+            dict(
+                audio_attributions=[dict(evidence_id=key, verdict="personal_note", quote_turn=1)],
+                memories=[dict(kind="commitment", title="剪辑", body=words, evidence_ids=[key])],
+            ),
+        )
+    assert not hub.list_memories(agent=True)
+    with pytest.raises(HubStoreError):
+        hub.remember_from_agent(title="剪辑", kind="fact", body=words, evidence_ids=[key])
+    assert words not in hub.render_hot_memory_index()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "我周四会把笔记本交给小陆。",
+        "我答应周五把课堂笔记带给同桌。",
+        "我明晚去拿回我的口述材料。",
+        "I promised to send my notes to Sara on Tuesday.",
+    ],
+)
+def test_mentioning_a_notebook_or_transcript_is_not_a_request_to_preload(hub, text):
+    key = add(hub, question=text, answer="", slots=(1,), markers=[{"offset": 1}])["id"]
+    apply(
+        hub,
+        brief(hub),
+        dict(
+            audio_attributions=[dict(evidence_id=key, verdict="personal_note", quote_turn=1)],
+            memories=[dict(kind="commitment", title="资料归还", body=text, evidence_ids=[key])],
+        ),
+    )
+    assert hub.list_memories(agent=True)
+    assert "资料归还" not in hub.render_hot_memory_index()

@@ -38,7 +38,7 @@ from .audio_curation import transcript_hash
 from .audio_highlights import marked_turns, matches_reviewed_turn
 from .audio_narrative import build_fallback_timeline_days, validate_and_filter_timeline_day
 from .cloud_files import local_file_stat, safe_directory
-from .evidence_visibility import evidence_sql, safe_text, voice_event
+from .evidence_visibility import evidence_sql, lookup_only_ids, safe_text, voice_event
 from .evidence_visibility import has_private_evidence as _has_private_evidence
 from .markdown_sync import cap_markdown_index
 from .mobile_feedback import process_mobile_feedback_queues as process_mobile_feedback_queues
@@ -429,6 +429,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                     ORDER BY updated_at DESC, id LIMIT 200"""
             )
         ]
+        lookup_only = lookup_only_ids(conn, safe_memories + safe_decisions)
         safe_episodes = [
             store._episode_dict(conn, r, agent=True)
             for r in conn.execute(
@@ -722,28 +723,31 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         for p in project_profiles[:20]:
             md_lines.append(f"- `{p['project']}` ({p['display_name']}) — {p['summary'][:120]}")
         md_lines.append("")
-    if decisions_out:
+    def for_index(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [it for it in entries if it["id"] not in lookup_only]
+
+    if index_decisions := for_index(decisions_out):
         md_lines.append("## Active Decisions")
-        for d in decisions_out[:25]:
+        for d in index_decisions[:25]:
             md_lines.append(f"- **[{d['project']}] {d['topic']}**: {d['statement'][:160]}")
         md_lines.append("")
-    if people:
+    if index_people := for_index(people):
         md_lines.append("## People")
-        for person in people[:20]:
+        for person in index_people[:20]:
             md_lines.append(
                 f"- **{person['title']}** (`{person['markdown_path']}`): {person['body'][:120]}"
             )
         md_lines.append("")
     if commitments:
-        open_c = [c for c in commitments if not c["completed"]]
+        open_c = [c for c in for_index(commitments) if not c["completed"]]
         if open_c:
             md_lines.append("## Open Commitments")
             for c in open_c[:20]:
                 md_lines.append(f"- [ ] **{c['title']}**: {c['body'][:120]}")
             md_lines.append("")
-    if about_me or general_memories:
+    if indexed := for_index(about_me + general_memories):
         md_lines.append("## Durable Memories")
-        for m in (about_me + general_memories)[:30]:
+        for m in indexed[:30]:
             md_lines.append(f"- **[{m['kind']}] {m['title']}**: {m['body'][:140]}")
         md_lines.append("")
 
