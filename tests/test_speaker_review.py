@@ -499,3 +499,87 @@ def test_does_not_promote_a_conditional_commentary_or_an_old_unverified_label(hu
     assert text in hub.get_raw(key)["body_text"]
     with hub._tx(False) as db:
         assert not curation_rows(db, hub.get_raw(key)["episode_id"])
+
+
+@pytest.mark.parametrize("extra", [{"reply_turn": None}, {"reply_turn": None, "reply_quote": None}])
+def test_absent_reply_as_json_null_is_still_a_single_marked_note(hub, tmp_path, extra):
+    note = "我明早会把屏幕尺寸发给木工，给自己记一条。"
+    key = add(hub, question=note, answer="", markers=[{"offset": 2}])["id"]
+    item = dict(evidence_id=key, verdict="personal_note", audience="self", quote_turn=1)
+    payload = propose(key, item | extra)
+    payload.pop("user_profile")
+    payload.pop("decisions")
+    payload["memories"] = [dict(kind="commitment", title="发尺寸", body=note, evidence_ids=[key])]
+    payload["audio_moments"][0].update(verbatim_quote=note, headline="发尺寸")
+    apply(hub, brief(hub), payload)
+    assert hub.get_raw(key)["context"]["speaker_assessment"] == "personal_note"
+    assert [m["body"] for m in hub.list_memories(agent=True)] == [note]
+    assert note in exported(hub, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"reply_turn": False},
+        {"reply_turn": 0},
+        {"reply_turn": ""},
+        {"reply_turn": "null"},
+        {"reply_turn": 1},
+        {"reply_turn": None, "reply_quote": Q},
+        {"reply_turn": None, "quote_turn": False},
+        {"reply_turn": None, "quote": "我会处理另一件事"},
+        {"evidence_id": "S1[0:9]#1"},
+        {"audience": "public"},
+        {"audience": "participants"},
+        {"audience": "unknown"},
+        {"audience": ["self"]},
+    ],
+)
+def test_a_reply_or_conflicting_audience_cannot_establish_personal_authorship(hub, fields):
+    key = add(hub, answer="", markers=[{"offset": 2}])["id"]
+    item = dict(evidence_id=key, verdict="personal_note", quote_turn=1)
+    apply(hub, brief(hub), propose(key, item | fields))
+    assert not hub.list_memories() and not hub.list_decisions()
+    assert hub.get_raw(key)["context"].get("speaker_assessment") != "personal_note"
+
+
+@pytest.mark.parametrize(
+    "q,a,audience",
+    [
+        (Q, A, "public"),
+        (Q, A, "self"),
+        (Q, A, "unknown"),
+        (Q, A, {}),
+        ("接下来把问题交给台下的观众。", "您会再次报名吗？", "participants"),
+        ("这个实验怎么操作？", "请所有学员跟着屏幕再做一次。", "participants"),
+        ("买一件还是两件？", "今天前五十名付款的顾客都送礼品。", "participants"),
+        ("Do you see it now?", "Our viewers can see the slow motion replay.", "participants"),
+    ],
+)
+def test_public_or_inconsistent_audience_is_never_a_private_exchange(hub, tmp_path, q, a, audience):
+    key = add(hub, question=q, answer=a)["id"]
+    item = dict(evidence_id=key, verdict="dialogue", quote_turn=1, reply_turn=2, audience=audience)
+    apply(hub, brief(hub), propose(key, item))
+    assert hub.get_raw(key)["context"].get("speaker_assessment") != "dialogue"
+    assert q not in exported(hub, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [
+        [],
+        [dict(text=Q, speaker_slot=1)],
+        [
+            dict(text=Q, speaker_slot=1),
+            dict(text=A, speaker_slot=1),
+        ],
+    ],
+)
+def test_legacy_dialogue_requires_an_actual_exchange_on_the_current_source(spans):
+    from context_hub.speaker_review import supported_assessment
+
+    payload = dict(
+        context=dict(capture_mode="always_on", speaker_assessment="dialogue"),
+        content=dict(spans=spans),
+    )
+    assert not supported_assessment(payload, Q + " " + A, purpose="moment")

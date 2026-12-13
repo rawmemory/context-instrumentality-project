@@ -93,7 +93,13 @@ def _personal_evidence(text: str) -> bool:
 _PUBLIC_ADDRESS = re.compile(
     r"(?:各位|各位亲爱的|亲爱的|屏幕前的|直播间的|感谢这位|感谢各位|收音机前的)"
     r"(?:听众|听友|观众|网友|粉丝|朋友)|"
-    r"(?:听众|观众|听友)(?:们|朋友|参与|来电)|"
+    r"(?:听众|观众|听友)(?:们|朋友|参与|来电|提问|举手)|"
+    r"(?:台下|场内|现场|全场|屏幕前|电视机前|直播间里)的?(?:听众|观众|听友|来宾)|"
+    r"(?:(?:本|这次|今天的)访谈|收听.{0,8}栏目|通过电波|评论区.{0,8}(?:留言|都说|点赞|告诉)|镜头一转)|"
+    r"(?:全体|所有|各位|每一位)(?:学员|买家|观众|听众|粉丝|听友|来宾)|"
+    r"(?:前[一二三四五六七八九十百\d]{1,5}名|第[一二三\d]批).{0,5}(?:下单|付款|抢购)|"
+    r"(?:本场|慢镜头|大屏幕|精彩|比赛).{0,8}(?:回放|判罚|比分|解说)|"
+    r"\b(?:(?:our|the) (?:listeners|viewers|subscribers)|(?:watch|see|have|roll) (?:a |the )?(?:slow[- ]motion )?replay)\b|"
     r"(?:朋友们|家人们|宝贝们|宝宝们|粉丝们|老铁们|小伙伴们)[，,、\s]*(?:你们|大家|我给|我把|请看|下单|点开)|"
     r"(?:直播间|公屏|店播|弹幕|下期节目|本期节目|本集节目|场外观众|现场观众)|"
     r"(?:嘉宾|主持人)(?:席|朋友|刚才|刚开始|做客|发言|最喜欢|请|您)|"
@@ -218,8 +224,10 @@ def supported_assessment(payload: dict[str, Any], original: str, *, purpose: str
         return True
     if _PUBLIC_ADDRESS.search(original):
         return False
+    if ctx["speaker_assessment"] == "dialogue":
+        return _has_exchange(payload, original)
     if ctx["speaker_assessment"] != "personal_note":
-        return True
+        return False
     if not _single_voice(payload):
         return False
     if _verified(ctx):
@@ -227,6 +235,40 @@ def supported_assessment(payload: dict[str, Any], original: str, *, purpose: str
     content = payload.get("content") or {}
     spans = content.get("spans") if isinstance(content, dict) else None
     return any(_personal_evidence(t["text"]) for t in marked_turns(ctx, spans, original))
+
+
+def _has_exchange(payload: dict[str, Any], original: str) -> bool:
+    """Validate a saved dialogue even when its reviewed excerpt was late in the clip."""
+    content = payload.get("content")
+    spans = content.get("spans") if isinstance(content, dict) else None
+    if not isinstance(spans, list):
+        return False
+    last_slot = None
+    cursor = 0
+    for span in spans:
+        slot = span.get("speaker_slot") if isinstance(span, dict) else None
+        text = span.get("text") if isinstance(span, dict) else None
+        if (
+            type(slot) is not int
+            or not 1 <= slot <= 16
+            or not isinstance(text, str)
+            or not text.strip()
+        ):
+            last_slot = None
+            continue
+        start = original.find(text, cursor)
+        if start < 0:
+            last_slot = None
+            continue
+        if (
+            last_slot is not None
+            and slot != last_slot
+            and not any(ch.isalnum() for ch in original[cursor:start])
+        ):
+            return True
+        cursor = start + len(text)
+        last_slot = slot
+    return False
 
 
 def _turns(payload: dict[str, Any], excerpt: str) -> list[tuple[int, int, int]]:
@@ -278,7 +320,7 @@ def review_hint(row: Any, excerpt: str) -> str:
     if _PUBLIC_ADDRESS.search(original):
         valid.reverse()
     elif len({slot for _, _, slot in spans}) > 1:
-        valid.insert(0, "dialogue")
+        valid = ["ambient_media", "dialogue", "uncertain"]
     elif marked and _single_voice(payload) and _personal_evidence(excerpt):
         valid.insert(0, "personal_note")
     return (
@@ -351,6 +393,13 @@ def _judge(j: dict[str, Any], payload: dict[str, Any], excerpt: str, original: s
         return "ambient_media" if first else "uncertain"
     if public:
         return "uncertain"
+    # Older custom skills only provide a verdict. An explicit audience must
+    # agree with a positive verdict and can never override the source checks.
+    if "audience" in j:
+        if verdict == "personal_note" and j["audience"] != "self":
+            return "uncertain"
+        if verdict == "dialogue" and j["audience"] != "participants":
+            return "uncertain"
     if first is None:
         return None
     if verdict == "personal_note":
@@ -358,7 +407,7 @@ def _judge(j: dict[str, Any], payload: dict[str, Any], excerpt: str, original: s
             _supports_note(payload, original, excerpt[first[0] : first[1]])
             and _single_voice(payload)
             and j.get("reply_quote") in (None, "")
-            and "reply_turn" not in j
+            and j.get("reply_turn") is None
             and _personal_evidence(excerpt[first[0] : first[1]])
         ):
             return verdict
