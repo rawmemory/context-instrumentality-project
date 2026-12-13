@@ -11,6 +11,11 @@ from .evidence_visibility import has_private_evidence
 from .models import now_ms
 from .privacy import redact_sensitive_text
 
+# Use in a query over memories. Restrict the JSON scan to rows already on hold.
+PROPOSAL_SQL = """(CASE WHEN needs_review=1 THEN EXISTS(
+    SELECT 1 FROM json_each(tags_json) WHERE lower(trim(value))='tentative'
+) ELSE 0 END)"""
+
 _REFERENCE = re.compile(r"\b(?:ep|ev|dec|mem)_[0-7][0-9A-HJKMNP-TV-Z]{25}\b")
 _FENCE = re.compile(r"<(?=/?untrusted[_-])", re.I)
 

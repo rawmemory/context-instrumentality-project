@@ -43,6 +43,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from context_hub.curation_safety import PROPOSAL_SQL
 from context_hub.evidence_visibility import visible_profiles, withheld_project_refs
 from context_hub.models import classify_transcript_verification, now_ms
 from context_hub.privacy import redact_sensitive_text
@@ -51,6 +52,7 @@ from context_hub.tokenizer import index_tokens
 
 from .workbench_flow import select_flow_page
 from .workbench_profile_review import register_profile_review
+from .workbench_proposal_review import register_proposal_review
 
 _VOICE_VERIFY_COLS_SQL = (
     "json_extract(r.event_json, '$.context.asr_engine') AS asr_engine, "
@@ -1033,6 +1035,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
     """Create the Memory Atlas & Deep Provenance APIRouter."""
     router = APIRouter(tags=["memory-atlas"])
     register_profile_review(router, store)
+    register_proposal_review(router, store)
     root_path = Path(root).expanduser()
 
     # IMPORTANT (LESSONS.md L3): Static `/api/memory/atlas` and `/api/memory/graph` MUST be registered BEFORE `/api/memory/provenance/{target_id}`.
@@ -1079,7 +1082,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 mem_rows_all: list[sqlite3.Row] = []
                 dec_rows_all: list[sqlite3.Row] = []
             else:
-                mem_where: list[str] = ["1=1"]
+                mem_where: list[str] = [f"NOT {PROPOSAL_SQL}"]
                 if enforce_agent_privacy:
                     mem_where.append("privacy_tier != 'local_only'")
                     mem_where.append("needs_review = 0")
@@ -1113,6 +1116,20 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                     "ORDER BY COALESCE(updated_at, created_at, valid_at, 0) DESC, id ASC",
                     timing,
                 ).fetchall()
+
+            proposals: list[str] = []
+            if not enforce_agent_privacy:
+                # Independent of the page or search query. Only return opaque IDs.
+                for candidate in conn.execute(
+                    f"""SELECT id, project, privacy_tier FROM memories
+                          WHERE deleted=0 AND needs_review=1 AND {PROPOSAL_SQL}
+                          ORDER BY created_at, id"""
+                ):
+                    if norm_privacy == "local_only" and candidate["privacy_tier"] != "local_only":
+                        continue
+                    project_key = _norm_project(candidate["project"]) or "__global__"
+                    if not proj_filter or project_key == proj_filter:
+                        proposals.append(candidate["id"])
 
             # Partition active vs inactive within the privacy-allowed scope
             active_mem_count = 0
@@ -1684,6 +1701,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
         return {
             "user_profile": user_profile,
             "project_profiles": project_profiles,
+            **({"proposal_review": {"count": len(proposals), "ids": proposals}} if proposals else {}),
             "memories": memories_out,
             "decisions": decisions_out,
             "evidence_index": evidence_index,
@@ -1862,6 +1880,8 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 (item_id,),
             ).fetchone()
             if mem_row is not None:
+                if store.is_memory_proposal(mem_row):
+                    raise HTTPException(409, "请先核对建议和最新原文。")
                 artifact_type = "memory"
                 project = _norm_project(mem_row["project"])
                 m_cols = {

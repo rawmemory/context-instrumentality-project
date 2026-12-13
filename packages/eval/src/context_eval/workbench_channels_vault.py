@@ -52,6 +52,7 @@ from context_collectors.runtime import DirectHubSink, HubCheckpointStore, run_co
 from context_collectors.window import WindowFocusCollector
 from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.cli import is_agent_injection_paused
+from context_hub.curation_safety import PROPOSAL_SQL
 from context_hub.models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -6523,7 +6524,9 @@ def build_channels_and_vault_router(
             # 2. Typed Memories (preference, fact, commitment, workflow, person, episode_note, manual)
             want_memories = kind in {"all", "artifacts", "memory"} or kind in specific_mem_kinds
             if want_memories:
-                mem_sql = "SELECT * FROM memories WHERE 1=1"
+                # Pending and dismissed proposals have their own review flow. Filter
+                # before LIMIT so a large review queue cannot hide confirmed memories.
+                mem_sql = f"SELECT * FROM memories WHERE NOT {PROPOSAL_SQL}"
                 mem_params: list[Any] = []
                 if kind in specific_mem_kinds:
                     mem_sql += " AND kind = ?"
@@ -6789,6 +6792,8 @@ def build_channels_and_vault_router(
                 row = conn.execute("SELECT * FROM memories WHERE id=?", (payload.target_id,)).fetchone()
                 if row is None:
                     raise HTTPException(status_code=404, detail="Memory not found")
+                if store.is_memory_proposal(row):
+                    raise HTTPException(status_code=409, detail="请先在记忆库中核对建议和最新原文。")
                 proj = row["project"]
                 snapshot = f"{row['title']}: {row['body']}"
                 tags = _parse_tags_json(row["tags_json"])
@@ -6867,6 +6872,8 @@ def build_channels_and_vault_router(
                 row = conn.execute("SELECT * FROM memories WHERE id=?", (payload.target_id,)).fetchone()
                 if row is None:
                     raise HTTPException(status_code=404, detail="Memory not found")
+                if store.is_memory_proposal(row):
+                    raise HTTPException(status_code=409, detail="请先在记忆库中核对建议和最新原文。")
                 new_title = (payload.title if payload.title is not None else str(row["title"])).strip() or str(row["title"])
                 new_body = (payload.body if payload.body is not None else str(row["body"])).strip() or str(row["body"])
                 new_kind = payload.kind or str(row["kind"] or "fact")
@@ -7079,6 +7086,8 @@ def build_channels_and_vault_router(
                 row = conn.execute("SELECT * FROM memories WHERE id=?", (payload.target_id,)).fetchone()
                 if row is None:
                     raise HTTPException(status_code=404, detail="Memory not found")
+                if store.is_memory_proposal(row):
+                    raise HTTPException(status_code=409, detail="请先在记忆库中核对建议和最新原文。")
                 proj = row["project"]
                 snapshot = f"{row['title']}: {row['body']}"
                 tags = _parse_tags_json(row["tags_json"])

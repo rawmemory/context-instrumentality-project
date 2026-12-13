@@ -2009,7 +2009,8 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
   const priv = _maPrivacyMeta(cur.privacy_tier);
   const isAllow = cur.privacy_tier !== "local_only";
   const isEditing = STATE.maEditingId === cur.id;
-  const isVerified = cur.trust_level === "user_direct" || (cur.feedback && cur.feedback.verdict === "accurate");
+  const proposal = cur.needs_review && (cur.tags || []).some((tag) => tag.toLowerCase() === "tentative");
+  const isVerified = !cur.needs_review && (cur.trust_level === "user_direct" || (cur.feedback && cur.feedback.verdict === "accurate"));
   const cacheKey = _maProvCacheKey(cur.artifact_type, cur.id);
   const prov = STATE.maProvenanceCache[cacheKey] || null;
   const canBack = STATE.maHistory.length > 0;
@@ -2035,6 +2036,7 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
         </div>
 
         <div class="ma-detail-actions">
+          ${proposal ? _maReviewProposalBtn(cur.id) : `
           ${isEditing ? "" : `
             ${_maRenderCenterActionBtn(cur.artifact_type, cur.id, cur.title)}
             <button type="button" class="md-btn md-btn--text md-btn--compact mv2-util-btn" data-ma-action="toggle-edit" data-id="${esc(cur.id)}">编辑</button>
@@ -2077,6 +2079,7 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
               </div>
             ` : ""}
           </div>
+          `}
         </div>
       </div>
 
@@ -3114,6 +3117,7 @@ function renderMemory() {
   const html = `
     <div class="ma-shell mv2-shell ${isGraph ? "is-graph" : ""}">
       ${headerHtml}
+      ${isGraph ? "" : _maProposalNotice(atlas)}
       ${isGraph ? "" : _maReviewNotice(atlas, projectProfiles)}
       ${bodyHtml}
     </div>
@@ -3427,6 +3431,21 @@ async function _maLoadRawFullText(rawId) {
 }
 
 
+function _maReviewProposalBtn(key) {
+  if (STATE.maRedactPreview || STATE.maPrivacy === "agent") return "";
+  return `<button type="button" class="md-btn md-btn--tonal md-btn--compact"
+    data-ma-action="review-proposal" data-kind="memory" data-key="${esc(key)}">核对建议</button>`;
+}
+
+function _maProposalNotice(atlas) {
+  const proposal = atlas.proposal_review;
+  if (!proposal || !proposal.ids?.length || STATE.maRedactPreview || STATE.maPrivacy === "agent") return "";
+  return `<aside class="ma-review-notice" aria-label="待核对的记忆建议">
+    <span>${Number(proposal.count)} 条记忆建议待核对，确认前 Agent 不会使用</span>
+    <div>${_maReviewProposalBtn(proposal.ids[0])}</div>
+  </aside>`;
+}
+
 // A withheld profile is only available to the owner in this dedicated review.
 function _maReviewNotice(atlas, profiles) {
   if (STATE.maRedactPreview || STATE.maPrivacy === "agent") return "";
@@ -3446,22 +3465,29 @@ function _maReviewNotice(atlas, profiles) {
   </aside>`;
 }
 
-async function _maOpenProfileReview(btn) {
+async function _maOpenProfileReview(btn, nextKey) {
   if (STATE.maRedactPreview || STATE.maPrivacy === "agent") return;
   const kind = btn.dataset.kind;
-  const key = btn.dataset.key;
-  const url = "/api/memory/profile-review";
+  const key = nextKey || btn.dataset.key;
+  const proposal = kind === "memory";
+  const queue = proposal ? STATE.memAtlas?.proposal_review?.ids || [] : [];
+  const pos = queue.indexOf(key);
+  const browse = queue.length > 1 && pos >= 0;
+  const subject = proposal ? "记忆建议" : (kind === "self" ? "个人画像" : "项目档案");
+  const url = proposal ? "/api/memory/proposal-review" : "/api/memory/profile-review";
   const modal = document.createElement("dialog");
   modal.className = "ma-review-dialog";
   modal.setAttribute("aria-labelledby", "ma-review-title");
   modal.innerHTML = `<form>
     <header>
-      <h2 id="ma-review-title">复核${kind === "self" ? "个人画像" : "项目档案"}</h2>
+      <h2 id="ma-review-title">复核${subject}${browse ? ` · ${pos + 1}/${queue.length}` : ""}</h2>
+      ${browse ? `<button type="button" class="md-btn md-btn--text" data-next>下一条</button>` : ""}
       <button type="button" class="md-btn md-btn--text" data-close aria-label="关闭">${_MA_SVG.closeX}</button>
     </header>
     <div class="ma-review-content" aria-live="polite">正在核对最新原文…</div>
     <div class="ma-review-error" role="alert"></div>
     <footer>
+      ${proposal ? `<button type="button" class="md-btn md-btn--text md-btn--danger" data-discard hidden>放弃建议</button>` : ""}
       <button type="button" class="md-btn md-btn--text" data-close>稍后处理</button>
       <button type="submit" class="md-btn md-btn--filled" disabled hidden>保存并允许 Agent 读取</button>
     </footer>
@@ -3470,8 +3496,15 @@ async function _maOpenProfileReview(btn) {
   const area = modal.querySelector(".ma-review-content");
   const error = modal.querySelector(".ma-review-error");
   const send = modal.querySelector('[type="submit"]');
+  const discard = modal.querySelector("[data-discard]");
   const cancel = modal.querySelectorAll("[data-close]");
   let saving = false;
+  const next = modal.querySelector("[data-next]");
+  if (next) next.addEventListener("click", () => {
+    if (saving || next.disabled) return;
+    modal.close();
+    _maOpenProfileReview(btn, queue[(pos + 1) % queue.length]);
+  });
   cancel.forEach((el) => el.addEventListener("click", () => { if (!saving) modal.close(); }));
   modal.addEventListener("cancel", (e) => { if (saving) e.preventDefault(); });
   modal.addEventListener("keydown", (e) => e.stopPropagation());
@@ -3482,24 +3515,53 @@ async function _maOpenProfileReview(btn) {
   document.body.appendChild(modal);
   modal.showModal();
   try {
-    const response = await fetch(url + "?" + new URLSearchParams({ kind, key }), { cache: "no-store" });
+    const response = await fetch(url + "?" + new URLSearchParams(proposal ? { key } : { kind, key }), { cache: "no-store" });
     const data = await response.json();
     if (!modal.open) return;
+    if (proposal && response.ok && data.fingerprint) {
+      discard.hidden = false;
+      discard.addEventListener("click", async () => {
+        if (saving) return;
+        if (discard.dataset.ready !== "yes") {
+          discard.dataset.ready = "yes";
+          discard.textContent = "确认放弃，保留原文";
+          return;
+        }
+        saving = true;
+        Array.from(form.elements).forEach((el) => { el.disabled = true; });
+        try {
+          const res = await fetch(url, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ key, confirmed: false, dismiss: true, fingerprint: data.fingerprint }),
+          });
+          modal.close();
+          showToast(res.ok ? "已放弃建议，原文仍保留。" : "建议已更新，请重新核对。");
+          await loadMemoryLibrary({ silent: true });
+        } catch (_) {
+          modal.close();
+          showToast("操作结果未确认，请重新打开记忆库查看。");
+        }
+      });
+    }
     if (!response.ok || !data.can_confirm) {
       area.textContent = data.message || data.detail || "档案已更新，请关闭后重新核对。";
       if (response.status === 409) loadMemoryLibrary({ silent: true });
       return;
     }
     area.innerHTML = `
-      <p class="ma-review-help">对照原文修改档案。确认后，自动整理会保留你保存的版本。</p>
+      <p class="ma-review-help">${proposal
+        ? "这是一条待确认的推测。请对照原文修改，或放弃这条建议。"
+        : "对照原文修改档案。确认后，自动整理会保留你保存的版本。"}</p>
       <div class="ma-review-compare">
       <section class="ma-review-evidence"><h3>当前原文摘录</h3>
       ${data.evidence.map((ev) => `<blockquote>
-        <div>${esc(_maSourceLabel(ev.source))} · ${esc(new Date(ev.time).toLocaleString("zh-CN"))}</div>
+        <div>${esc([_maSourceLabel(ev.source), _maActorLabel(ev.actor),
+          new Date(ev.time).toLocaleString("zh-CN")].filter(Boolean).join(" · "))}</div>
         <p>${esc(ev.text)}</p>
       </blockquote>`).join("")}
       </section>
-      <section><h3>${kind === "self" ? "个人画像" : `项目档案 · ${esc(key)}`}</h3>
+      <section><h3>${subject}${kind === "project" ? ` · ${esc(key)}` : ""}</h3>
+      ${proposal ? `<p>生效范围 · ${data.scope === "ephemeral" ? "临时" : (data.project ? esc(data.project) : "全局")}</p>` : ""}
       ${data.parent ? `<p>所属项目 · ${esc(data.parent)}</p>` : ""}
       ${data.fields.map((v) => `<label class="ma-review-field">
         <span>${esc(v.label)}</span><textarea rows="${Math.min(6, Math.max(2, Math.ceil(v.value.length / 32)))}"
@@ -3508,13 +3570,21 @@ async function _maOpenProfileReview(btn) {
       </section>
       </div>
       <label class="ma-review-agree"><input type="checkbox" required>
-        我已核对，允许已连接的 Agent 读取以上档案</label>`;
+        我已核对，允许已连接的 Agent 读取以上${proposal ? "记忆" : "档案"}</label>`;
     modal.classList.add("ma-review-open");
     const consent = area.querySelector('input[type="checkbox"]');
     send.hidden = false;
     consent.addEventListener("change", () => { send.disabled = !consent.checked; });
     area.addEventListener("input", (evt) => {
+      if (discard) {
+        delete discard.dataset.ready;
+        discard.textContent = "放弃建议";
+      }
       if (evt.target === consent) return;
+      if (next) {
+        next.disabled = true;
+        next.title = "内容已修改，请先保存或关闭核对窗口";
+      }
       consent.checked = false;
       send.disabled = true;
     });
@@ -3529,7 +3599,7 @@ async function _maOpenProfileReview(btn) {
       try {
         const res = await fetch(url, {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ kind, key, confirmed: true, fingerprint: data.fingerprint, values }),
+          body: JSON.stringify({ ...(proposal ? {} : { kind }), key, confirmed: true, fingerprint: data.fingerprint, values }),
         });
         if (!res.ok) {
           const result = await res.json();
@@ -3537,6 +3607,7 @@ async function _maOpenProfileReview(btn) {
             modal.classList.remove("ma-review-open");
             area.textContent = result.detail || "原文已变化，请重新核对。";
             send.hidden = true;
+            if (discard) discard.hidden = true;
             loadMemoryLibrary({ silent: true });
           } else {
             error.textContent = typeof result.detail === "string" ? result.detail : "请检查各项内容。";
@@ -3544,13 +3615,14 @@ async function _maOpenProfileReview(btn) {
           return;
         }
         modal.close();
-        showToast("档案已保存，Agent 可以读取更新后的版本。");
+        showToast(proposal ? "记忆已确认，Agent 可以读取。" : "档案已保存，Agent 可以读取更新后的版本。");
         await loadMemoryLibrary({ silent: true });
       } catch (_) {
-        error.textContent = "保存结果未确认，请重新打开档案检查。";
+        error.textContent = "保存结果未确认，请重新打开核对。";
       } finally {
         saving = false;
         Array.from(form.elements).forEach((el) => { el.disabled = false; });
+        if (next && next.title) next.disabled = true;
         consent.checked = false;
         send.disabled = true;
       }
@@ -3581,7 +3653,7 @@ function _maBindEvents(host) {
     }
     const act = btn.dataset.maAction || "";
 
-    if (act === "review-profile") {
+    if (act === "review-profile" || act === "review-proposal") {
       _maOpenProfileReview(btn);
       return;
     }

@@ -4746,7 +4746,9 @@ class HubStore:
         refs = set(item.evidence_ids)
         for (key,) in conn.execute(
             """SELECT m.id FROM memory_evidence e JOIN memories m ON m.id=e.memory_id
-               WHERE e.raw_id=? AND m.project IS ? AND m.kind=? AND m.title=? AND m.body=?""",
+               WHERE e.raw_id=? AND m.project IS ? AND m.kind=? AND
+                ((m.title=? AND m.body=?) OR (m.origin='manual' AND m.manual_edited=1
+                 AND 'owner_reviewed' IN (SELECT value FROM json_each(m.tags_json))))""",
             (item.evidence_ids[0], item.project, item.kind, item.title.strip(), item.body.strip()),
         ):
             previous = {r[0] for r in conn.execute(
@@ -4755,6 +4757,13 @@ class HubStore:
             if previous == refs:
                 return True
         return False
+
+    @staticmethod
+    def is_memory_proposal(row: sqlite3.Row) -> bool:
+        if not row["needs_review"]:
+            return False
+        tags = json.loads(row["tags_json"] or "[]")
+        return any(str(t).strip().casefold() == "tentative" for t in tags)
 
     def _save_memory_tx(
         self,
@@ -4765,6 +4774,7 @@ class HubStore:
         curated_by: str | None,
         allow_local_only: bool,
         now: int,
+        reviewed_proposal: bool = False,
     ) -> str:
         ev_ids, tier = self._verify_evidence_ids(
             conn, mem_in.evidence_ids, allow_local_only=allow_local_only
@@ -4789,6 +4799,8 @@ class HubStore:
             ).fetchone()
             if existing is None:
                 raise HubStoreError("Memory not found", 404)
+            if self.is_memory_proposal(existing) and not reviewed_proposal:
+                raise HubStoreError("Review the proposed memory and its current sources before editing", 409)
             if origin == "curated" and (existing["origin"] == "manual" or existing["manual_edited"]):
                 raise HubStoreError("Curator cannot overwrite manually authored memory", 409)
             if origin == "curated" and (existing["needs_review"] or quarantine):
@@ -5042,11 +5054,13 @@ class HubStore:
         if replace_memory_id:
             with self._tx(False) as conn:
                 old_row = conn.execute(
-                    "SELECT id, privacy_tier FROM memories WHERE id=? AND deleted=0",
+                    "SELECT id, privacy_tier, needs_review FROM memories WHERE id=? AND deleted=0",
                     (replace_memory_id,),
                 ).fetchone()
             if old_row is None:
                 raise HubStoreError(f"Memory to replace not found: {replace_memory_id}", 404)
+            if old_row["needs_review"]:
+                raise HubStoreError("Cannot replace a memory awaiting review", 409)
             if not allow_local_only and old_row["privacy_tier"] == "local_only":
                 raise HubStoreError("Cannot replace a local_only memory from agent mode", 403)
 
@@ -7516,6 +7530,8 @@ class HubStore:
             if row is None:
                 raise HubStoreError(f"Memory not found: {memory_id}", 404)
             m_cols = self._memory_columns(conn)
+            if promote and self.is_memory_proposal(row):
+                raise HubStoreError("Review a proposed memory before promoting it", 409)
             mem_before = self._memory_dict(conn, row)
             has_local_only, ev_ids, ev_days = self._inspect_procedural_evidence(conn, memory_id)
 
@@ -11366,7 +11382,7 @@ class HubStore:
             mem_filter = ("AND privacy_tier!='local_only' AND coalesce(manual_edited,0)=0 AND "
                           "coalesce(origin,'curated')!='manual'") if curation_only else ""
             for mem in conn.execute(
-                f"SELECT id, project, title, body, tags_json FROM memories WHERE deleted = 0 {mem_filter}"
+                f"SELECT id, project, title, body, tags_json, needs_review FROM memories WHERE deleted = 0 {mem_filter}"
             ).fetchall():
                 old_m = mem["project"]
                 if not old_m:
@@ -11382,6 +11398,9 @@ class HubStore:
                     except ValueError:
                         tags = []
                     conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (mem["id"],))
+                    if mem["needs_review"]:
+                        memories_updated += 1
+                        continue
                     conn.execute(
                         "INSERT INTO memories_fts(memory_id, tokens) VALUES (?, ?)",
                         (
