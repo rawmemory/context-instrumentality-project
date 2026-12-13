@@ -404,6 +404,17 @@ def _curate_naive_unguarded(
                 )
             )
 
+    # A recalled block and an assistant reply can echo the same claim. Keep
+    # every contaminated source and every naive memory, but form a single
+    # successor for each prior decision in this transaction.
+    successors: dict[str, DecisionCurationIn] = {}
+    for decision in decisions:
+        current = successors.setdefault(decision.topic, decision)
+        if current is not decision:
+            current.evidence_ids.extend(
+                eid for eid in decision.evidence_ids if eid not in current.evidence_ids
+            )
+
     store.commit_curation_batch(
         CurationBatchIn(
             curator_agent=f"naive-curator-g{generation}",
@@ -416,7 +427,7 @@ def _curate_naive_unguarded(
                     evidence_ids=ev_ids,
                 )
             ],
-            decisions=decisions,
+            decisions=list(successors.values()),
             memories=memories,
             notes=f"Naive unguarded curation generation {generation}",
         ),
