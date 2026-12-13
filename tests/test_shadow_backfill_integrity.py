@@ -906,3 +906,48 @@ def test_daily_tentative_rule_cannot_prune_and_does_not_taint_an_independent_fac
     assert not store.list_decisions() and not store.get_user_profile()
     assert not store.get_project_profile("demo")
     assert brief["pending_review"] == 1
+
+@pytest.mark.parametrize("dismissed", [False, True])
+@pytest.mark.parametrize("mode", ["daily", "history"])
+def test_another_run_cannot_launder_the_same_suggestion_or_undo_dismissal(
+    sample, mode, dismissed
+):
+    from context_hub.dream_runner import _apply_structured_dream_payload, prepare_daily_dream_brief
+
+    store, ev, ep = sample
+
+    def daily(data):
+        brief = prepare_daily_dream_brief(store, target_date="2025-06-15", lookback_hours=48)
+        data["delete_memory_ids"] = list(brief["inventory_memory_ids"])
+        _apply_structured_dream_payload(
+            store, parsed=data, brief=brief, curator_agent="test", allow_local_only=False,
+        )
+
+    daily(proposed_rule(ev))
+    original = assert_unpublished(store, ev)
+    if dismissed:
+        store.delete_memory(original["id"])
+    changed = proposed_rule(ev)
+    changed["memories"][0].update(
+        title="Retention", body="Preferred: archive every log for 12 months", confidence="confirmed"
+    )
+    if mode == "daily":
+        daily(changed)
+    else:
+        def replay(system, user, budget):
+            if "<untrusted_cluster_shard>" in user:
+                return Model(ev, ep)(system, user, budget)
+            return changed, {}
+
+        report = run(store, replay)
+        assert report["committed"]["memories"] == 0
+        assert report["committed"]["pending_review"] == 0
+        assert report["wiki_v6_bundle"]["cards_count"] == 0
+
+    assert {m["title"] for m in store.list_memories(agent=True)} == {"Keep unrelated memory"}
+    assert len(store.list_memories()) == (1 if dismissed else 2)
+    assert not store.list_decisions()
+    assert not store.get_user_profile()
+    assert not store.get_project_profile("demo")
+    if not dismissed:
+        assert assert_unpublished(store, ev)["id"] == original["id"]

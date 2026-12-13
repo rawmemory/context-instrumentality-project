@@ -64,6 +64,7 @@ from .curation_safety import (
     eligible_annotations,
     evidence_revisions,
     failed_ids,
+    review_bound_sources,
     tentative_evidence,
     untrusted_excerpt,
 )
@@ -3017,13 +3018,15 @@ def run_historical_dream_backfill(
 
         # Verify & evidence-ground all Stage-3 outputs strictly against non-local_only IDs
         allowed_kinds = {"preference", "fact", "commitment", "workflow", "person"}
-        held = tentative_evidence(final_raw, all_valid_ev_ids)
+        with store._tx(False) as conn:
+            review_bound = review_bound_sources(conn, all_valid_ev_ids)
+        held = tentative_evidence(final_raw, all_valid_ev_ids, review_bound=review_bound)
         for cluster in shard_by_cluster.values():
             for shard in cluster.values():
                 held.update(tentative_evidence(shard, all_valid_ev_ids))
         for playbook in cluster_playbooks.values():
             held.update(tentative_evidence(playbook, all_valid_ev_ids))
-        promotable = all_valid_ev_ids - rejected - held
+        promotable = all_valid_ev_ids - rejected - held - review_bound
         final_memories_in: list[MemoryCurationIn] = []
         for m in final_raw.get("memories") or []:
             if not isinstance(m, dict):
@@ -3179,6 +3182,8 @@ def run_historical_dream_backfill(
         with store.batch_write():
             with store._tx(False) as conn:
                 check_curation_inputs(conn, evidence=revisions, episodes=episode_revisions)
+                if review_bound_sources(conn, all_valid_ev_ids) != review_bound:
+                    raise RuntimeError("Memory review changed during reconciliation. Prepare a fresh run.")
             # Stage 4: Clean Atomic Commit (zero phantom retracted decisions!)
             replaced_memories_n = 0
             replaced_profiles_n = 0
@@ -3219,13 +3224,14 @@ def run_historical_dream_backfill(
                                 conn.execute("DELETE FROM project_profiles WHERE project = ?", (slug,))
                                 replaced_profiles_n += 1
 
+            episode_hold = held | review_bound
             all_episode_curations: list[EpisodeCurationIn] = []
             seen_ep_commit: set[str] = set()
             for c_map in shard_by_cluster.values():
                 for idx_k in sorted(c_map):
                     for ep in c_map[idx_k].get("episodes") or []:
                         eid = str(ep["episode_id"])
-                        if ep.get("preview_only") or eid in seen_ep_commit or held.intersection(ep["evidence_ids"]):
+                        if ep.get("preview_only") or eid in seen_ep_commit or episode_hold.intersection(ep["evidence_ids"]):
                             continue
                         seen_ep_commit.add(eid)
                         all_episode_curations.append(

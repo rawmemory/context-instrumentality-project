@@ -45,7 +45,38 @@ def citations(payload: dict[str, Any], allowed: set[str]) -> list[str]:
     return list(dict.fromkeys(entries))
 
 
-def tentative_evidence(payload: dict[str, Any], allowed: set[str]) -> set[str]:
+def review_bound_sources(conn: sqlite3.Connection, refs: set[str]) -> set[str]:
+    """Identify sources already submitted to the owner, including dismissed suggestions.
+
+    A different phrasing or a new model confidence score is not new evidence.
+    A reviewed claim must retain the owner's wording. Independent new quotes
+    can still support future corrections without reviving the older claim.
+    """
+    if not refs:
+        return set()
+    condition = f"""({PROPOSAL_SQL} OR
+        (m.origin='manual' AND m.manual_edited=1
+         AND 'owner_reviewed' IN (SELECT value FROM json_each(m.tags_json))))"""
+    if len(refs) <= 256:
+        # One indexed probe per supplied source for interactive and small writes.
+        rows = conn.execute(
+            f"""SELECT e.raw_id FROM json_each(?) x CROSS JOIN memory_evidence e
+                 CROSS JOIN memories m WHERE e.raw_id=x.value AND m.id=e.memory_id
+                   AND {condition}""",
+            (json.dumps(sorted(refs)),),
+        )
+    else:
+        # A full history pass has many more raw events than curated records.
+        rows = conn.execute(
+            f"""SELECT e.raw_id FROM memories m CROSS JOIN memory_evidence e
+                 WHERE e.memory_id=m.id AND {condition}"""
+        )
+    return {r[0] for r in rows if r[0] in refs}
+
+
+def tentative_evidence(
+    payload: dict[str, Any], allowed: set[str], *, review_bound: set[str] | None = None
+) -> set[str]:
     """Carry uncertainty forward by evidence ID across map, reduce, and daily synthesis.
 
     Legacy prompts can omit confidence. An explicit tentative observation must
@@ -58,6 +89,7 @@ def tentative_evidence(payload: dict[str, Any], allowed: set[str]) -> set[str]:
         "global_spillover",
         "memories",
         "decisions",
+        "superseded_decisions",
         "project_profiles",
         "wiki_cards",
         "user_profile",
@@ -73,6 +105,8 @@ def tentative_evidence(payload: dict[str, Any], allowed: set[str]) -> set[str]:
             confidence = item.get("confidence")
             if isinstance(confidence, str) and confidence.strip().casefold() != "confirmed":
                 held.update(citations(item, allowed))
+            elif review_bound:
+                held.update(review_bound.intersection(citations(item, allowed)))
     return held
 
 

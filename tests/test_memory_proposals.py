@@ -266,3 +266,71 @@ def test_any_restricted_source_blocks_review_without_revealing_siblings(owner):
     after = inspect(client, key)
     assert not after["can_confirm"] and not after["evidence"] and not after["fields"]
     assert store.get_raw(ev)["id"] == ev
+
+@pytest.mark.parametrize("status", ["pending", "dismissed", "approved"])
+def test_automated_rewrite_using_the_same_source_does_not_bypass_review(owner, status):
+    client, store, ev, key = owner
+    if status == "dismissed":
+        store.delete_memory(key)
+    if status == "approved":
+        assert client.post(ENDPOINT, json=payload(client, key)).status_code == 200
+    result = store.commit_curation_batch(
+        dict(
+            curator_agent="nightly",
+            memories=[dict(
+                title="Rewritten claim", body=HYPOTHESIS, kind="fact", project="demo",
+                tags=["confirmed"], evidence_ids=[ev],
+            )],
+        ), sync_md=False,
+    )
+    assert not result["committed"]["memories"]
+    assert [m["body"] for m in store.list_memories(agent=True)] == (
+        [VERIFIED] if status == "approved" else []
+    )
+    with pytest.raises(HubStoreError):
+        store.commit_curation_batch(
+            dict(
+                curator_agent="nightly",
+                decisions=[dict(
+                    project="demo", topic="Claim", statement=HYPOTHESIS, evidence_ids=[ev],
+                )],
+            ), sync_md=False,
+        )
+    with pytest.raises(HubStoreError):
+        store.remember_from_agent(title="Claim", body=HYPOTHESIS, evidence_ids=[ev])
+    with pytest.raises(HubStoreError):
+        store.upsert_project_profile(
+            dict(project="demo", summary=HYPOTHESIS, evidence_ids=[ev]), agent=True
+        )
+    assert not store.list_decisions()
+    assert not store.get_project_profile("demo")
+    store.remember_from_agent(title="Independent rule", body="Archive per project.",
+                              source_quote="Please archive per project.")
+    assert any(m["title"] == "Independent rule" for m in store.list_memories(agent=True))
+
+
+def test_mixed_evidence_requires_new_review_but_independent_sources_are_usable(owner):
+    from context_hub.curation_safety import review_bound_sources
+
+    _, store, ev, key = owner
+    other = store.ingest_event(
+        dict(
+            source="voice", kind="transcript_segment", actor="self", t_start=now_ms() - 2000,
+            content={"text": "Today's reports include photographs."}, privacy={"tier": "shareable"},
+            provenance={"source_id": "fixture:2", "connector": "source"},
+        )
+    )["event"]["id"]
+    with store._tx(False) as db:
+        assert review_bound_sources(db, {ev, other}) == {ev}
+        assert review_bound_sources(db, {ev, other, *(f"x_{i}" for i in range(500))}) == {ev}
+    result = store.commit_curation_batch(
+        dict(curator_agent="nightly", memories=[
+            dict(title="Old + new", body=HYPOTHESIS, evidence_ids=[other, ev], tags=["confirmed"]),
+            dict(title="Photographs", body="Includes pictures", evidence_ids=[other]),
+        ]), sync_md=False,
+    )["committed"]
+    assert len(result["pending_review"]) == 1
+    assert [m["title"] for m in store.list_memories(agent=True)] == ["Photographs"]
+    [mixed] = [m for m in store.list_memories() if m["title"] == "Old + new"]
+    assert mixed["needs_review"] and mixed["tags"] == ["tentative"]
+    assert mixed["id"] != key

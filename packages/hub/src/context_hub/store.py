@@ -33,6 +33,7 @@ from .blob_store import (
     extract_query_centered_snippet,
 )
 from .conversation_signals import agent_episode_title, is_pseudo_self_turn, project_reply
+from .curation_safety import review_bound_sources
 from .evidence_visibility import (
     eligible_voice,
     has_private_evidence,
@@ -4516,6 +4517,25 @@ class HubStore:
         results: dict[str, list[str]] = {"episodes": [], "decisions": [], "memories": [], "links": []}
 
         with self._tx(True) as conn:
+            # Apply the same review boundary to the API, MCP and local curators.
+            # Snapshot the entire batch before any write so order cannot change it.
+            prior_review = review_bound_sources(
+                conn,
+                {
+                    ref for items in (model.episodes, model.decisions, model.memories)
+                    for item in items for ref in item.evidence_ids
+                },
+            )
+            held = prior_review | {
+                ref for item in model.memories
+                if any(t.strip().casefold() == "tentative" for t in item.tags)
+                for ref in item.evidence_ids
+            }
+            if held and any(
+                held.intersection(item.evidence_ids)
+                for items in (model.episodes, model.decisions) for item in items
+            ):
+                raise HubStoreError("Use fresh evidence to revise a reviewed source", 409)
             # 1. Curate Episodes
             for ep_in in model.episodes:
                 ep_row = conn.execute(
@@ -4666,8 +4686,13 @@ class HubStore:
             for mem_in in model.memories:
                 # A replay may repeat a proposal already seen, reviewed, or
                 # dismissed by the owner. Never resurrect its old text.
-                if "tentative" in mem_in.tags and not mem_in.id and self._already_proposed(conn, mem_in):
-                    continue
+                if held and held.intersection(mem_in.evidence_ids):
+                    if mem_in.id:
+                        raise HubStoreError("Reviewed sources cannot replace a memory", 409)
+                    if prior_review.issuperset(mem_in.evidence_ids) or self._already_proposed(conn, mem_in):
+                        continue
+                    tags = [t for t in mem_in.tags if t.strip().casefold() not in {"tentative", "confirmed"}]
+                    mem_in = mem_in.model_copy(update={"tags": [*tags, "tentative"]})
                 mem_id = self._save_memory_tx(
                     conn,
                     mem_in,
@@ -5107,6 +5132,8 @@ class HubStore:
         model = mem_in if isinstance(mem_in, MemoryCurationIn) else MemoryCurationIn.model_validate(mem_in)
         now = now_ms()
         with self._tx(True) as conn:
+            if not allow_local_only and review_bound_sources(conn, set(model.evidence_ids)):
+                raise HubStoreError("Use fresh evidence to revise a reviewed source", 409)
             mem_id = self._save_memory_tx(
                 conn,
                 model,
@@ -5241,7 +5268,9 @@ class HubStore:
     ) -> None:
         # Recheck both sides under the same write lock. A new list of public
         # citations does not authorize replacing a profile hidden from this agent.
-        if (old is not None and not visible_profiles(conn, [old])) or has_private_evidence(conn, evidence_ids):
+        if (old is not None and not visible_profiles(conn, [old])) or (
+            has_private_evidence(conn, evidence_ids) or review_bound_sources(conn, set(evidence_ids))
+        ):
             raise HubStoreError("Profile update requires visible, current source evidence", 403)
 
     def upsert_project_profile(

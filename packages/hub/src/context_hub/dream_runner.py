@@ -44,6 +44,7 @@ from .curation_safety import (
     eligible_annotations,
     evidence_revisions,
     failed_ids,
+    review_bound_sources,
     tentative_evidence,
     untrusted_excerpt,
 )
@@ -2201,6 +2202,7 @@ def _commit_daily_dream(
 
     with store._tx(True) as conn:
         valid_ev, moment_ev, revisions = apply_reviews(conn, brief, parsed)
+        review_bound = review_bound_sources(conn, valid_ev)
     limited = set(brief["valid_evidence_ids"]) - valid_ev
     valid_ep = set(brief.get("episode_ids") or [])
     ep_ev_map: dict[str, list[str]] = brief.get("episode_evidence_map") or {}
@@ -2212,7 +2214,7 @@ def _commit_daily_dream(
         return list(dict.fromkeys(entries))
 
     rejected = failed_ids(brief.get("episodes_packed") or [])
-    held = tentative_evidence(parsed, valid_ev)
+    held = tentative_evidence(parsed, valid_ev, review_bound=review_bound)
     brief["pending_review"] = 0
     visible_decisions = set(brief.get("inventory_decision_ids") or [])
     visible_memories = set(brief.get("inventory_memory_ids") or [])
@@ -2229,7 +2231,7 @@ def _commit_daily_dream(
             continue
         attached = [e for e in ep_ev_map.get(ep_id_s, []) if e in valid_ev]
         ep_evs = citations(ep, set(attached)) if "evidence_ids" in ep else attached
-        if not ep_evs or held.intersection(ep_evs):
+        if not ep_evs or (held | review_bound).intersection(ep_evs):
             continue
         episodes_in.append(
             EpisodeCurationIn(
