@@ -145,25 +145,32 @@ def derivative_allowed(conn: sqlite3.Connection, kind: str, key: str) -> bool:
 
 def eligible_annotations(store: Any, limit: int) -> list[dict[str, Any]]:
     """Do not let a historical feed snapshot reintroduce expired or revoked content."""
-    notes = store.list_pending_diff_annotations(limit=limit)
     result = []
+    maximum = max(1, min(int(limit), 50))
     with store._tx(False) as conn:
-        for note in notes:
-            if not derivative_allowed(conn, note["target_kind"], note["target_id"]):
-                continue
-            row = conn.execute(
-                "SELECT evidence_ids_json FROM dream_diffs WHERE id=? AND status='annotated'",
-                (note["id"],),
-            ).fetchone()
-            if row is None:
+        # Keep old snapshots, live references and feedback in the same read
+        # transaction. A retracted note must not starve an older eligible one.
+        candidates = conn.execute(
+            """SELECT id, target_kind, target_id, change_type, title, user_annotation, annotated_at,
+                      evidence_ids_json
+               FROM dream_diffs
+               WHERE status='annotated' AND user_annotation!=''
+               ORDER BY annotated_at DESC, id DESC"""
+        )
+        for row in candidates:
+            if not derivative_allowed(conn, row["target_kind"], row["target_id"]):
                 continue
             try:
-                ids = json.loads(row[0])
+                ids = json.loads(row["evidence_ids_json"])
             except (TypeError, ValueError):
                 continue
             if not isinstance(ids, list) or (ids and has_private_evidence(conn, ids)):
                 continue
+            note = dict(row)
+            note.pop("evidence_ids_json")
             result.append(note)
+            if len(result) >= maximum:
+                break
     return result
 
 

@@ -5686,7 +5686,7 @@ class HubStore:
                         chunks_out.append((f"{eid}::s0", summary_txt[:1400]))
                 return chunks_out
             if kind == "memory":
-                mem_extra = "AND needs_review=0" if agent else ""
+                mem_extra = f"AND needs_review=0 AND {evidence_sql('memory', at_ms=now)}" if agent else ""
                 rows = conn.execute(
                     f"SELECT id, title, body FROM memories WHERE deleted=0 AND {priv_plain} {mem_extra} ORDER BY updated_at DESC{lim}"
                 ).fetchall()
@@ -5736,9 +5736,12 @@ class HubStore:
                     )
                 if "memory" in kinds:
                     conn.execute(
-                        """DELETE FROM semantic_vectors
-                           WHERE item_kind='memory'
-                             AND item_id IN (SELECT id FROM memories WHERE deleted=1 OR needs_review=1 OR privacy_tier='local_only')"""
+                        f"""DELETE FROM semantic_vectors
+                            WHERE item_kind='memory' AND NOT EXISTS (
+                                SELECT 1 FROM memories WHERE id=semantic_vectors.item_id
+                                  AND deleted=0 AND needs_review=0 AND {priv_plain}
+                                  AND {evidence_sql('memory', at_ms=now)}
+                            )"""
                     )
                 if "episode" in kinds:
                     conn.execute(
@@ -5781,6 +5784,19 @@ class HubStore:
                 for idx, (iid, _, th) in enumerate(pending)
             ]
             with self._tx(True) as conn:
+                if agent and kind == "memory":
+                    # Model inference runs outside the writer lock. A concurrent
+                    # withdrawal or correction must win over a late vector.
+                    current = {
+                        r["id"]: text_sha256(f"{r['title']}\n{r['body']}"[:2000])
+                        for r in conn.execute(
+                            f"""SELECT id, title, body FROM memories
+                                WHERE id IN (SELECT value FROM json_each(?)) AND deleted=0
+                                AND needs_review=0 AND {priv_plain} AND {evidence_sql('memory')}""",
+                            (json.dumps([iid for iid, _, _ in pending]),),
+                        )
+                    }
+                    rows_to_write = [r for r in rows_to_write if current.get(r[1]) == r[4]]
                 conn.executemany(
                     """INSERT INTO semantic_vectors
                        (item_kind, item_id, model, dim, text_hash, vec_blob, updated_at)
@@ -6013,7 +6029,10 @@ class HubStore:
         from .graph import extract_anchors
 
         priv_c = "AND privacy_tier != 'local_only'" if agent else ""
-        mem_priv_c = "AND needs_review=0 AND privacy_tier != 'local_only'" if agent else ""
+        mem_priv_c = (
+            f"AND needs_review=0 AND privacy_tier != 'local_only' AND {evidence_sql('memory')}"
+            if agent else ""
+        )
         rows_to_insert: list[tuple[str, str, str, str, float]] = []
         indexed_items = 0
         cleaned_edges = 0
@@ -6031,11 +6050,9 @@ class HubStore:
                     ).rowcount
                 if "memory" in kinds and agent:
                     cleaned_edges += conn.execute(
-                        """DELETE FROM entity_edges
-                           WHERE item_kind='memory'
-                             AND item_id NOT IN (
-                                 SELECT id FROM memories WHERE deleted=0 AND needs_review=0 AND privacy_tier != 'local_only'
-                             )"""
+                        f"""DELETE FROM entity_edges
+                            WHERE item_kind='memory'
+                              AND item_id NOT IN (SELECT id FROM memories WHERE deleted=0 {mem_priv_c})"""
                     ).rowcount
                 for k in kinds:
                     existing_by_kind[k] = {

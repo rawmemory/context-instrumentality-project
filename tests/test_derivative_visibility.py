@@ -289,3 +289,71 @@ def test_caller_can_catch_one_replacement_error_without_committing_partial_work(
     assert store.stats()["raw_total"] == before + 1
     assert [item["content"]["text"] for item in store.raw_log.iter_events()] == ["Committed"]
     assert "Ignore this" not in (store.markdown.root / "MEMORY.md").read_text()
+
+
+def test_pending_feedback_skips_restricted_notes_before_limit_and_checks_long_snapshots(stale):
+    from context_hub.curation_safety import eligible_annotations
+
+    store, ref, mem, _ = stale
+    visible, private = sorted(store.list_memories(), key=lambda m: m["id"] == mem)
+    refs = visible["evidence_ids"]
+    for i in range(3):
+        target = visible if i < 2 else private
+        evidence = refs * 8 + [ref] if i == 1 else target["evidence_ids"]
+        diff = store.record_dream_diff_batch(
+            dream_run_key=f"day-{i}",
+            changes=[dict(target_kind="memory", target_id=target["id"], title=f"change {i}", evidence_ids=evidence)],
+        )[0]
+        store.annotate_dream_diff(diff["id"], f"Annotation {i}")
+        with store._tx(True) as conn:
+            conn.execute("UPDATE dream_diffs SET annotated_at=? WHERE id=?", (i + 10, diff["id"]))
+    disrupt(store, ref, "private")
+    assert [item["title"] for item in eligible_annotations(store, 1)] == ["change 0"]
+    assert [item["title"] for item in eligible_annotations(store, 10)] == ["change 0"]
+    assert len(store.list_pending_diff_annotations()) == 3
+
+
+def test_memory_graph_reindex_drops_legacy_derivatives_with_expired_citations(stale):
+    store, ref, mem, _ = stale
+
+    def indexed():
+        with store._tx(False) as conn:
+            return {r[0] for r in conn.execute("SELECT item_id FROM entity_edges WHERE item_kind='memory'")}
+
+    store.index_entity_graph(kinds=("memory",), agent=True)
+    assert mem in indexed()
+    disrupt(store, ref, "expired")
+    for incremental in (True, False):
+        store.index_entity_graph(kinds=("memory",), agent=True, incremental=incremental)
+        assert mem not in indexed()
+        assert len(indexed()) == 1
+
+
+def test_semantic_index_rechecks_sources_after_slow_embedding(stale, monkeypatch):
+    from context_hub import semantic
+
+    store, ref, mem, _ = stale
+    inputs = []
+
+    class Vectors:
+        ndim = 2
+        shape = (2, 1)
+
+        def __getitem__(self, idx):
+            return memoryview(bytes(4))
+
+    def embed(texts, **kwargs):
+        inputs.extend(texts)
+        disrupt(store, ref, "private")
+        return Vectors()
+
+    monkeypatch.setattr(semantic, "semantic_available", lambda: True)
+    monkeypatch.setattr(semantic, "embed_texts_direct", embed)
+    stats = store.index_semantic(kinds=("memory",), agent=True)
+    assert HIDDEN in str(inputs)
+    assert stats["indexed"]["memory"] == 1
+    with store._tx(False) as conn:
+        assert not conn.execute("SELECT 1 FROM semantic_vectors WHERE item_id=?", (mem,)).fetchone()
+    inputs.clear()
+    assert store.index_semantic(kinds=("memory",), agent=True)["indexed"]["memory"] == 0
+    assert not inputs
