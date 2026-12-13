@@ -215,10 +215,12 @@ final class EngineManager {
         }
         self.port = port
         let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
         cfg.timeoutIntervalForRequest = 4.0
         cfg.timeoutIntervalForResource = 10.0
         self.session = URLSession(configuration: cfg)
         let syncCfg = URLSessionConfiguration.ephemeral
+        syncCfg.connectionProxyDictionary = [:]
         syncCfg.timeoutIntervalForRequest = 30.0
         syncCfg.timeoutIntervalForResource = 90.0
         self.syncSession = URLSession(configuration: syncCfg)
