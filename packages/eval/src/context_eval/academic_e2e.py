@@ -465,7 +465,7 @@ def prepare_longmemeval_e2e_pack(
                                 sid_t = raw_to_sess.get(rid, "")
                                 t_ms_t = sess_date_ms_map.get(sid_t, 0)
                                 prox_t = turn_time_proximity(
-                                    raw_to_meta[rid][2], t_ms_t, tw_obj
+                                    raw_to_meta.get(rid, ("", "", "", ""))[2], t_ms_t, tw_obj
                                 )
                                 if prox_t > 0.15:
                                     tw_turn_scored.append((rid, 0.55 * sc + 0.45 * prox_t))
@@ -482,8 +482,11 @@ def prepare_longmemeval_e2e_pack(
                             ce_pool = fused_turns[:28]
                             blended_turns = _rerank_chat_turns(
                                 question, ce_pool, raw_to_meta,
-                                {rid: sess_date_ms_map[raw_to_sess[rid]] for rid in ce_pool},
-                                tw_obj, rerank_model,
+                                {
+                                    rid: sess_date_ms_map.get(raw_to_sess.get(rid, ""), 0)
+                                    for rid in ce_pool
+                                },
+                                tw_obj, rerank_model, raw_to_text=raw_to_text,
                             )
                             if blended_turns:
                                 ranked_turns = [rid for rid, _ in blended_turns][:top_turns]

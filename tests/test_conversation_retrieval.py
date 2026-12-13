@@ -158,10 +158,85 @@ def test_event_date_survives_reranking_without_discounting_recording_date() -> N
     direct = semantic.dialogue_evidence_bonus
     assert (
         direct("When?", event)
-        > direct("When?", "We went sailing.")
+        > direct("When?", "We went sailing together.")
         > direct("When?", "Did we sail?")
     )
-    assert direct("What?", "Look!", has_attachment=True) > direct("What?", "Look!")
+
+
+def test_direct_answers_resist_reactions_and_unrelated_photos() -> None:
+    bonus = semantic.dialogue_evidence_bonus
+    query = "Which lane was closed?"
+    answer = bonus(query, "The left lane was closed.")
+    assert answer == bonus(query, "I love it!", has_attachment=True) == 0
+    assert answer > bonus(query, "Wow, that's surprising!")
+    assert answer > bonus(query, "Was the right lane closed?")
+    assert bonus("What did the guide ask?", "Which lane was closed?") == 0
+    assert bonus("How did the guide react?", "Wow, that's surprising!") == 0
+    assert bonus("What did the photo show?", "Look!", has_attachment=True) > answer
+    assert bonus("Which route might suit us?", "We hike every weekend.", open_inference=True) > 0
+    assert bonus("Which route might suit us?", "I love it!", open_inference=True) == 0
+
+
+def test_temporal_order_is_distinct_from_incidental_time_words() -> None:
+    bonus = semantic.conversation_turn_bonus
+    dated = "I submitted it yesterday."
+    plain = "I submitted it."
+    for query in ("Which came first?", "How many visits before approval?", "When was it filed?"):
+        assert bonus(query, "self", dated) > bonus(query, "self", plain)
+    for query in ("Who approved my first drawing?", "What color was the door after painting?"):
+        assert bonus(query, "self", dated) == bonus(query, "self", plain)
+        assert semantic.dialogue_evidence_bonus(query, dated) == 0
+
+
+def test_assistant_attribution_and_quantity_evidence() -> None:
+    bonus = semantic.conversation_turn_bonus
+    shared = bonus("Remind me of our previous chat.", "assistant", "Summary")
+    explicit = bonus("What did you explain?", "assistant", "Summary")
+    assert 0 < shared < explicit
+    for query, value in (
+        ("What time did the train arrive?", "At 07:35."),
+        ("What percentage was refunded?", "It was 12%."),
+        ("What year was the archive opened?", "In 1998."),
+        ("How much money did I spend?", "About 20 euros."),
+        ("早上几点到的？", "早上8点。"),
+    ):
+        assert bonus(query, "user", value) > bonus(query, "user", "There were 12 entries.")
+        assert bonus(query, "assistant", value) == 0
+    assert bonus("How many routes?", "self", "Three.") > bonus("Which route?", "self", "Three.")
+
+
+def test_partial_turn_metadata_uses_raw_text_without_inventing_authority(monkeypatch) -> None:
+    def rank(query, pairs, **kwargs):
+        assert "Original note" in dict(pairs)["partial"]
+        return [(rid, 1.0) for rid, _ in pairs]
+
+    monkeypatch.setattr(semantic, "rerank_candidates", rank)
+    raw = {"partial": "Original note", "known": "Recorded note"}
+    metadata = {"known": ("user", "", "Recorded note", "")}
+    ranked = standard_benchmarks._rerank_chat_turns(
+        "Which note?", ["partial", "known", "absent"], metadata, {}, None, None, raw_to_text=raw
+    )
+    assert ranked[0][0] == "known"
+    reader, _ = standard_benchmarks.pack_longmemeval_e2e_context(
+        qid="example",
+        question="Which note?",
+        q_date="",
+        q_date_ms=0,
+        answer="",
+        qtype="recall",
+        is_abs=False,
+        ranked_sessions=["session"],
+        ranked_turns=["partial"],
+        sess_ids=["session"],
+        sess_dates=[""],
+        sess_to_raw_ids={"session": ["known", "partial", "absent"]},
+        raw_to_sess={},
+        raw_to_meta=metadata,
+        raw_to_text=raw,
+        gold_sess_ids=set(),
+        gold_turn_ids=set(),
+    )
+    assert "unknown: Original note" in reader["context_text"]
 
 
 def test_length_batches_preserve_score_assignment_and_stable_ties(monkeypatch) -> None:

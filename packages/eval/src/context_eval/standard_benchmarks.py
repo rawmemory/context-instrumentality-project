@@ -612,7 +612,10 @@ def _retrieve_locomo_ranked(
                 content = direct.split(": ", 1)[-1]
                 statement, image, _ = content.partition(" (image:")
                 evidence_bonuses[d] = dialogue_evidence_bonus(
-                    question, statement, has_attachment=bool(image)
+                    question,
+                    statement,
+                    has_attachment=bool(image),
+                    open_inference=q_plan.is_open_inference,
                 )
                 doc_parts = [cur_t]
                 obs_txt = obs_by_dia.get(d)
@@ -1080,7 +1083,11 @@ def pack_longmemeval_e2e_context(
         for rid in sess_to_raw_ids.get(sid, []):
             if rid not in chosen_rids:
                 continue
-            role_r, _, content_r, _ = raw_to_meta[rid]
+            role_r, _, content_r, _ = raw_to_meta.get(
+                rid, ("unknown", "", raw_to_text.get(rid, ""), "")
+            )
+            if not content_r:
+                continue
             if rid in top_hit_set:
                 cap_len = 4500
             elif is_full_s:
@@ -1094,7 +1101,11 @@ def pack_longmemeval_e2e_context(
             if used_chars + len(block) > eff_max_chars and selected_blocks:
                 u_lines = [f"=== Session ({sdate_display}) ==="]
                 for rid in sess_to_raw_ids.get(sid, []):
-                    role_r, _, content_r, _ = raw_to_meta.get(rid, ("user", "", "", ""))
+                    role_r, _, content_r, _ = raw_to_meta.get(
+                        rid, ("unknown", "", raw_to_text.get(rid, ""), "")
+                    )
+                    if not content_r:
+                        continue
                     if rid in top_hit_set:
                         u_lines.append(
                             f"{role_r}: {annotate_relative_dates(content_r[:1400], s_ms)}"
@@ -1150,6 +1161,8 @@ def _rerank_chat_turns(
     recorded_ms: dict[str, int],
     window: TemporalWindow | None,
     rerank_model: str | None,
+    *,
+    raw_to_text: dict[str, str] | None = None,
 ) -> list[tuple[str, float]]:
     """Shared by retrieval scoring and blind context packing. No labels enter this stage."""
     from context_hub.semantic import (
@@ -1163,8 +1176,9 @@ def _rerank_chat_turns(
 
     pairs = []
     bonuses = {}
+    fallback = raw_to_text or {}
     for rid in pool:
-        role, date, text, previous = metadata[rid]
+        role, date, text, previous = metadata.get(rid, ("unknown", "", fallback.get(rid, ""), ""))
         passage = text[:950]
         if role == "assistant":
             if query_targets_assistant(question):
@@ -1173,7 +1187,7 @@ def _rerank_chat_turns(
                 passage += f"\n[In reply to question]: {previous[:150]}"
         pairs.append((rid, f"{role.title()} ({date}): {passage}"))
         bonuses[rid] = conversation_turn_bonus(
-            question, role, text, recorded_ms=recorded_ms[rid], window=window
+            question, role, text, recorded_ms=recorded_ms.get(rid, 0), window=window
         )
 
     model = select_rerank_model(question, rerank_model)
@@ -1498,7 +1512,7 @@ def evaluate_longmemeval(
                                 sid_t = raw_to_sess.get(rid, "")
                                 t_ms_t = sess_date_ms_map.get(sid_t, 0)
                                 prox_t = turn_time_proximity(
-                                    raw_to_meta[rid][2], t_ms_t, tw_obj
+                                    raw_to_meta.get(rid, ("", "", "", ""))[2], t_ms_t, tw_obj
                                 )
                                 if prox_t > 0.15:
                                     tw_turn_scored.append((rid, 0.55 * sc + 0.45 * prox_t))
@@ -1515,8 +1529,11 @@ def evaluate_longmemeval(
                             ce_pool = fused_turns[:28]
                             blended_turns = _rerank_chat_turns(
                                 question, ce_pool, raw_to_meta,
-                                {rid: sess_date_ms_map[raw_to_sess[rid]] for rid in ce_pool},
-                                tw_obj, rerank_model,
+                                {
+                                    rid: sess_date_ms_map.get(raw_to_sess.get(rid, ""), 0)
+                                    for rid in ce_pool
+                                },
+                                tw_obj, rerank_model, raw_to_text=raw_to_text,
                             )
                             if blended_turns:
                                 ranked_turns = [rid for rid, _ in blended_turns][:top_k]

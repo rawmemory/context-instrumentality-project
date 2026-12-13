@@ -58,8 +58,39 @@ _PREFERENCE_RE = re.compile(
     re.I,
 )
 _TIME_QUESTION_RE = re.compile(
-    r"\b(?:when|what (?:date|day|year|month|time)|how (?:long|many (?:days|weeks|months|years))|"
-    r"first|earlier|later|before|after|most recently)\b|何时|什么时候|多久|最早|最近一次", re.I
+    r"(?:^|[.?!]\s+)\s*when\b|"
+    r"\b(?:(?:what|which) (?:date|day|year|month|time)|how (?:long|many (?:days|weeks|months|years))|"
+    r"how (?:many|much)\b[^?!.]{1,100}\b(?:before|after|since)|"
+    r"most recently|(?:first|earlier|later)(?=[?,:]|\s+(?:in|out of|between)\b|$))\b"
+    r"|何时|什么时候|多久|最早|最近一次",
+    re.I,
+)
+_QUANTITY_QUESTION_RE = re.compile(r"\b(?:how many|how much|what percentage)\b|多少|百分之几", re.I)
+_VALUE_PATTERNS = (
+    (
+        re.compile(r"\bwhat time\b|几点", re.I),
+        re.compile(r"\b\d{1,2}(?::[0-5]\d|\s*[ap]\.?m\.?)\b|\d{1,2}点", re.I),
+    ),
+    (re.compile(r"\bwhat year\b|哪一年", re.I), re.compile(r"\b(?:19|20)\d{2}\b|\d{4}年")),
+    (re.compile(r"\bpercentage\b|百分之几", re.I), re.compile(r"\d\s*(?:%|per ?cent)|百分之", re.I)),
+    (
+        re.compile(r"\b(?:cost|paid|price|money|spent|spend|fare|budget)\b|多少钱|花了多少", re.I),
+        re.compile(r"[$£€¥]\s*\d|\d\s*(?:dollars?|euros?|pounds?|元)", re.I),
+    ),
+)
+_VISUAL_QUESTION_RE = re.compile(
+    r"\b(?:photos?|pictures?|images?|screenshots?|depict(?:s|ed)?|look(?:s|ed)? like)\b|照片|图片|截图",
+    re.I,
+)
+_REACTION_RE = re.compile(
+    r"^(?:wow|sounds|(?:so )?glad|great|awesome|congrats|amazing|cool|nice|oh|yeah)\b"
+    r"|^(?:哇|听起来|太好了|恭喜)",
+    re.I,
+)
+_SPEECH_ACT_RE = re.compile(
+    r"\b(?:ask(?:ed|ing)?|questions?|repl(?:y|ied)|respond(?:ed)?|react(?:ed|ion)?|response|"
+    r"say|said|answer(?:ed)?)\b|问了|说了|回答|回应|反应",
+    re.I,
 )
 _FIRST_HAND_RE = re.compile(r"\b(?:I|we|my|our|me)\b|我", re.I)
 _SELF_RECALL_RE = re.compile(
@@ -97,11 +128,21 @@ def conversation_turn_bonus(
             bonus += 0.34 * proximity
     role = actor.casefold()
     if query_targets_assistant(query):
-        return bonus + (0.40 if role == "assistant" else 0.0)
+        # A shared discussion may have started with a user-supplied source.
+        # Reserve the strong authority prior for explicit attribution.
+        if role == "assistant":
+            bonus += 0.40 if _ASSISTANT_RECALL_RE.search(query) else 0.14
+        return bonus
     if role not in ("self", "user"):
         return bonus
     if _ADVICE_RE.search(query):
         return bonus + 0.28 + (0.20 if _PREFERENCE_RE.search(text) else 0.0)
+    if _QUANTITY_QUESTION_RE.search(query):
+        bonus += 0.08
+    # Require the requested unit. A timestamp in the session header or an
+    # unrelated number in a turn is not evidence for an amount.
+    if any(intent.search(query) and value.search(text) for intent, value in _VALUE_PATTERNS):
+        bonus += 0.10
     if _TIME_QUESTION_RE.search(query):
         return bonus + 0.24 + (0.10 if relative_date_phrases(text) else 0.0)
     return bonus + 0.16
@@ -117,13 +158,31 @@ def recall_passage(query: str, text: str, previous: str) -> str:
     return excerpt
 
 
-def dialogue_evidence_bonus(query: str, text: str, *, has_attachment: bool = False) -> float:
-    """Prefer direct testimony over reactions that repeat the same topic."""
-    statements = " ".join(s for s in re.split(r"(?<=[.!?])\s+", text) if not s.endswith("?"))
-    score = 0.10 if _FIRST_HAND_RE.search(statements) else 0.0
-    if has_attachment:
-        score += 0.06
-    if _TIME_QUESTION_RE.search(query) and relative_date_phrases(statements):
+def dialogue_evidence_bonus(
+    query: str, text: str, *, has_attachment: bool = False, open_inference: bool = False
+) -> float:
+    """Favor factual answers over conversational echoes without rewarding every pronoun."""
+    timed = bool(_TIME_QUESTION_RE.search(query))
+    text = text.strip()
+    statements = " ".join(
+        s for s in re.split(r"(?<=[.!?])\s+|(?<=[。！？])", text) if not s.endswith(("?", "？"))
+    )
+    firsthand = bool(_FIRST_HAND_RE.search(statements))
+    if not (timed or open_inference):
+        # A photograph need not answer a question about the surrounding discussion.
+        if has_attachment:
+            return 0.02 if _VISUAL_QUESTION_RE.search(query) else 0.0
+        if firsthand or _SPEECH_ACT_RE.search(query):
+            return 0.0
+        if text.endswith(("?", "？")) or (_REACTION_RE.search(text) and len(text) <= 160):
+            return -0.08
+        return 0.0
+
+    # Dated experiences and open-ended inferences benefit from personal context.
+    score = 0.06 if has_attachment else 0.0
+    if firsthand and (len(statements.split()) >= 4 or _CJK_RE.search(statements)):
+        score += 0.10
+    if timed and relative_date_phrases(statements):
         score += 0.12
     return score
 
