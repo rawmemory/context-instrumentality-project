@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from context_hub.audio_highlights import offsets as highlight_offsets
 from context_hub.cloud_files import local_file_stat
 from context_hub.models import Privacy, RawEventIn
 from context_hub.voice_quality import (
@@ -943,8 +944,9 @@ class AudioCollector:
                 if t_start <= 0 or t_end < t_start:
                     raise ValueError("invalid recording interval")
                 source_device = _normalize_source_device(manifest)
-                markers = manifest.get("markers")
-                has_markers = isinstance(markers, list) and len(markers) > 0
+                has_markers = bool(highlight_offsets(
+                    {"markers": manifest.get("markers"), "duration_seconds": (t_end - t_start) / 1000.0}
+                ))
 
                 # Skip pure-silence always-on segments early (saves ASR CPU & noise)
                 raw_ratio = manifest.get("speechRatio", manifest.get("speech_ratio"))

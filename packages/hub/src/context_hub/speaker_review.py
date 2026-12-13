@@ -13,6 +13,7 @@ from collections import defaultdict
 from itertools import pairwise
 from typing import Any
 
+from .audio_highlights import marked_turns, offsets
 from .audio_narrative import classify_ambient_media_signal
 from .models import now_ms
 
@@ -33,11 +34,21 @@ def permitted(ctx: dict[str, Any], *, purpose: str = "memory") -> bool:
     return purpose == "moment" and verdict == "dialogue"
 
 
+def _verified(ctx: dict[str, Any]) -> bool:
+    return ctx.get("transcript_status") == "human_verified" and bool(ctx.get("verified_at_ms"))
+
+
 def _intentional(ctx: dict[str, Any]) -> bool:
-    markers = ctx.get("markers")
-    return (isinstance(markers, list) and any(isinstance(m, dict) and m for m in markers)) or (
-        ctx.get("transcript_status") == "human_verified" and bool(ctx.get("verified_at_ms"))
-    )
+    return _verified(ctx) or bool(offsets(ctx))
+
+
+def _supports_note(payload: dict[str, Any], original: str, quote: str = "") -> bool:
+    ctx = payload.get("context") or {}
+    if _verified(ctx):
+        return True
+    content = payload.get("content")
+    spans = content.get("spans") if isinstance(content, dict) else None
+    return any(quote in s["text"] for s in marked_turns(ctx, spans, original))
 
 
 # A bookmark can mean "interesting play" or "save this lecture". Require a
@@ -170,7 +181,9 @@ def _turns(payload: dict[str, Any], excerpt: str) -> list[tuple[int, int, int]]:
     spans = content.get("spans") if isinstance(content, dict) else None
     turns = []
     cursor = 0
-    for span in spans[:100] if isinstance(spans, list) else []:
+    for span in spans if isinstance(spans, list) else []:
+        if len(turns) >= 100:
+            break
         if not isinstance(span, dict):
             continue
         slot = span.get("speaker_slot")
@@ -204,14 +217,16 @@ def review_hint(row: Any, excerpt: str) -> str:
     spans = _turns(payload, excerpt)
     turns = " ".join(f"S{speaker}[{start}:{end}]" for start, end, speaker in spans)
     valid = ["uncertain", "ambient_media"]
-    if _PUBLIC_ADDRESS.search(excerpt):
+    original = row["body_text"] if "body_text" in set(row.keys()) else excerpt
+    marked = _supports_note(payload, original)
+    if _PUBLIC_ADDRESS.search(original):
         valid.reverse()
     elif len({slot for _, _, slot in spans}) > 1:
         valid.insert(0, "dialogue")
-    elif _intentional(ctx) and _single_voice(payload) and _PERSONAL.search(excerpt):
+    elif marked and _single_voice(payload) and _PERSONAL.search(excerpt):
         valid.insert(0, "personal_note")
     return (
-        f"auto audio, marked={int(_intentional(ctx))}, turns={turns or 'unavailable'}, "
+        f"auto audio, marked={int(marked)}, turns={turns or 'unavailable'}, "
         f"verdict ∈ {' / '.join(valid)}"
     )
 
@@ -241,7 +256,7 @@ def _judge(j: dict[str, Any], payload: dict[str, Any], excerpt: str, original: s
     if verdict == "uncertain":
         return verdict
     first = _locate(j.get("quote"), excerpt, original)
-    public = bool(_PUBLIC_ADDRESS.search(excerpt))
+    public = bool(_PUBLIC_ADDRESS.search(original))
     if verdict == "ambient_media":
         return "ambient_media" if first else "uncertain"
     if public:
@@ -250,9 +265,8 @@ def _judge(j: dict[str, Any], payload: dict[str, Any], excerpt: str, original: s
         return None
     turns = _turns(payload, excerpt)
     if verdict == "personal_note":
-        ctx = payload.get("context") or {}
         if (
-            _intentional(ctx)
+            _supports_note(payload, original, excerpt[first[0] : first[1]])
             and _single_voice(payload)
             and j.get("reply_quote") in (None, "")
             and _PERSONAL.search(excerpt[first[0] : first[1]])

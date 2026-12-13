@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .atomic_io import atomic_write_json
+from .audio_highlights import matches_reviewed_turn
 from .audio_narrative import build_fallback_timeline_days, verify_moment_quote_in_l0
 from .cloud_files import local_file_stat, safe_directory
 from .evidence_visibility import safe_text, voice_event
@@ -37,7 +38,11 @@ def _prior_moments(path: Path) -> dict[str, dict[str, Any]]:
 
 
 def save_audio_moments(
-    store: HubStore, result: dict[str, Any], allowed: set[str], *, expected_revisions: dict[str, int] | None = None
+    store: HubStore,
+    result: dict[str, Any],
+    allowed: set[str],
+    *,
+    expected_revisions: dict[str, int] | None = None,
 ) -> int:
     proposals = result.get("audio_moments")
     if not isinstance(proposals, list):
@@ -59,11 +64,14 @@ def save_audio_moments(
                       AND (valid_until IS NULL OR valid_until>?)""",
                 (eid, now_ms()),
             ).fetchone()
-            if expected_revisions is not None and (not row or expected_revisions.get(eid) != row["revision"]):
+            if expected_revisions is not None and (
+                not row or expected_revisions.get(eid) != row["revision"]
+            ):
                 continue
             if row and (event := voice_event(row)):
                 voices.append(event)
     days = build_fallback_timeline_days(voices, max_days=len(voices))
+    by_id = {e["id"]: e for e in voices}
     transcripts = {e["id"]: e["body_text"] for e in voices}
     target = store.data_dir / "mobile_narratives"
     target.mkdir(mode=0o700, exist_ok=True)
@@ -82,7 +90,12 @@ def save_audio_moments(
                 candidate = candidates[eid]
                 quote = str(candidate.get("verbatim_quote") or "").strip().strip("“”\"'「」『』")
                 ok, reason = verify_moment_quote_in_l0(quote, transcripts[eid])
-                if not ok or reason == "empty_optional" or safe_text(quote) != quote:
+                if (
+                    not ok
+                    or reason == "empty_optional"
+                    or safe_text(quote) != quote
+                    or not matches_reviewed_turn(by_id[eid], quote)
+                ):
                     continue
                 moments[eid] = {
                     "evidence_id": eid,

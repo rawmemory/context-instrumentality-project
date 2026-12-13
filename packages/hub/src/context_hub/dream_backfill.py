@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any
 
 from .atomic_io import atomic_write_json, atomic_write_text
+from .audio_highlights import highlighted_excerpt
 from .curation_safety import (
     acknowledge_annotations,
     annotation_revisions,
@@ -376,8 +377,12 @@ def pack_episode_samples(
             if bad_ocr:
                 continue
             recent_ocr_norms.add(re.sub(r"\s+", "", body_raw).lower())
-        snippet = _clean_excerpt(body_raw, max_len=max_snippet_len)
-        title = _clean_excerpt(str(rr["title"] or ""), max_len=120)
+        focus = None
+        if src == "voice" and "event_json" in set(rr.keys()) and rr["event_json"]:
+            with contextlib.suppress(AttributeError, TypeError, ValueError):
+                focus = highlighted_excerpt(json.loads(rr["event_json"]), body_raw, max_snippet_len)
+        snippet = _clean_excerpt(focus or body_raw, max_len=max_snippet_len)
+        title = "" if focus else _clean_excerpt(str(rr["title"] or ""), max_len=120)
         if not snippet and not title:
             continue
         filtered.append(

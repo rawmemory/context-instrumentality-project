@@ -210,3 +210,13 @@ def test_short_overlap_cannot_discard_longer_unique_audio():
     ]
     winners, _, _ = deduplicate_overlapping_device_segments(captures)
     assert {w["recording_id"] for w in winners} == {"a", "b"}
+
+
+@pytest.mark.parametrize(
+    "bad_mark", [{"offsetSeconds": True}, {"offset": -1}, {"offsetSeconds": 62.0}, {"data": 1}]
+)
+def test_invalid_marker_does_not_bypass_silence_filter(tmp_path, bad_mark):
+    day, collector, sink, cp = _rig(tmp_path)
+    _sidecar(day, transcript=None, speechRatio=0.01, markers=[bad_mark])
+    result = collector.sync(sink, cp)
+    assert result.created == 0 and "silence_skipped=1" in str(result)

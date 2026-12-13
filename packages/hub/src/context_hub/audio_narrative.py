@@ -19,6 +19,7 @@ import unicodedata
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .audio_highlights import marked_turns, offsets
 from .privacy import redact_sensitive_text
 
 _PUNCT_SPACE_RE = re.compile(r"[\s\W_]+", re.UNICODE)
@@ -67,8 +68,7 @@ def classify_ambient_media_signal(event: dict[str, Any]) -> dict[str, Any]:
     ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
     text = str(event.get("body_text") or event.get("text") or "").strip()
     speech_ratio = ctx.get("speech_ratio")
-    markers = ctx.get("markers")
-    has_markers = isinstance(markers, list) and len(markers) > 0
+    has_markers = bool(offsets(ctx))
 
     if not text:
         return {"is_low_signal": True, "reason": "empty_transcript", "category": "silence"}
@@ -333,8 +333,10 @@ def _render_scene(day_str: str, index: int, events: list[dict[str, Any]]) -> dic
         ev_end = max(ev_t, int(ev.get("t_end") or ev_t))
         time_label = datetime.datetime.fromtimestamp(ev_t / 1000.0, tz=tz).strftime("%H:%M")
         raw_text = str(ev.get("body_text") or ev.get("text") or "").strip()
-        redacted_text, _ = redact_sensitive_text(raw_text)
-        quote = _extract_natural_quote(raw_text)
+        highlights = marked_turns(ctx, ev.get("spans"), raw_text)
+        focus = highlights[0]["text"] if highlights else raw_text
+        redacted_text, _ = redact_sensitive_text(focus)
+        quote = _extract_natural_quote(focus)
         if quote and (redact_sensitive_text(quote)[0] != quote or quote not in raw_text):
             quote = None
         headline_src = quote or redacted_text

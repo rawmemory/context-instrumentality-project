@@ -203,3 +203,141 @@ def test_partial_batch_keeps_deferred_voice_out_of_generated_titles(hub):
     key = next(iter(rows))
     assert key not in pack["valid_evidence_ids"]
     assert rows[key] not in pack["raw_episodes_md"]
+
+
+def late_note(hub, *, marker, prefix="本次讨论仅供参考。", slot=1):
+    t = now_ms() - 3600_000
+    note = "我周四把样品送去装订。"
+    spans = [
+        {"text": f"{i}号资料暂缓处理。", "start": i * 3, "end": i * 3 + 2, "speaker_slot": slot}
+        for i in range(125)
+    ]
+    spans.insert(0, dict(text=prefix, start=0, end=1, speaker_slot=slot))
+    spans.append(dict(text=note, start=480.3, end=484.5, speaker_slot=1))
+    body = " ".join(s["text"] for s in spans)
+    key = hub.ingest_event(
+        dict(
+            source="voice",
+            kind="transcript_segment",
+            actor="unknown",
+            t_start=t,
+            t_end=t + 600_000,
+            privacy={"tier": "shareable"},
+            provenance={"connector": "record-for-agent/icloud-drive", "source_id": "phone-1"},
+            context={
+                "session_id": "continuous",
+                "capture_mode": "always_on",
+                "source_device": "iphone",
+                "duration_seconds": 600,
+                "markers": [marker],
+            },
+            content={"title": "标题 " + prefix, "text": body, "spans": spans},
+        )
+    )["event"]["id"]
+    return key, note
+
+
+@pytest.mark.parametrize("with_narrative", [False, True])
+def test_late_phone_highlight_reaches_curator_and_exact_replay_position(
+    hub, tmp_path, with_narrative
+):
+    import json
+
+    from context_hub.mobile_export import export_mobile_snapshot
+
+    key, note = late_note(hub, marker={"kind": "highlight", "offsetSeconds": 484.6})
+    pack = prepare(hub)
+    sample = pack["episodes_packed"][0]["samples"][0]
+    assert note in sample["snippet"] and "S1[" in sample["review_hint"]
+    assert "本次讨论仅供参考" not in pack["raw_episodes_md"]
+    apply(
+        hub,
+        pack,
+        dict(
+            audio_attributions=[dict(evidence_id=key, verdict="personal_note", quote=note)],
+            audio_moments=[dict(evidence_id=key, headline="装订", verbatim_quote=note)]
+            if with_narrative
+            else [],
+            memories=[dict(kind="commitment", title="送样品", body=note, evidence_ids=[key])],
+        ),
+    )
+    assert len(hub.list_memories()) == 1
+    export_mobile_snapshot(hub, tmp_path / "mobile")
+    day = json.loads(next((tmp_path / "mobile" / "timeline").glob("*.json")).read_text())
+    hit = day["scenes"][0]["moments"][0]
+    assert hit["verbatim_quote"] in note and "装订" in hit["verbatim_quote"]
+    assert hit["audio_anchor"]["offset_seconds"] == 480.3
+    assert hit["audio_anchor"]["duration_seconds"] == 4.2
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        {},
+        {"offsetSeconds": True},
+        {"offsetSeconds": -5},
+        {"offsetSeconds": 9999},
+        {"anything": "highlight"},
+        {"offsetSeconds": 450},
+    ],
+)
+def test_invalid_or_distant_marker_cannot_attribute_a_different_sentence(hub, marker):
+    key, note = late_note(hub, marker=marker, prefix="我打算换一条路线。")
+    pack = prepare(hub)
+    sample = pack["episodes_packed"][0]["samples"][0]
+    assert "personal_note" not in sample["review_hint"]
+    apply(
+        hub,
+        pack,
+        dict(
+            audio_attributions=[
+                dict(evidence_id=key, verdict="personal_note", quote="我打算换一条路线。")
+            ],
+            memories=[dict(kind="commitment", title="路线", body="换条路线", evidence_ids=[key])],
+        ),
+    )
+    assert not hub.list_memories()
+
+
+def test_marker_cannot_hide_broadcast_or_second_speaker_from_an_earlier_part_of_the_clip(hub):
+    key, note = late_note(
+        hub, marker={"offsetSeconds": 484}, prefix="各位观众好，我给大家演示一下。", slot=2
+    )
+    pack = prepare(hub)
+    if key in pack["valid_evidence_ids"]:
+        sample = pack["episodes_packed"][0]["samples"][0]
+        assert "personal_note" not in sample["review_hint"]
+        apply(
+            hub,
+            pack,
+            dict(
+                audio_attributions=[dict(evidence_id=key, verdict="personal_note", quote=note)],
+                memories=[dict(kind="commitment", title="装订", body=note, evidence_ids=[key])],
+            ),
+        )
+    assert not hub.list_memories()
+
+
+def test_an_exact_quote_from_elsewhere_in_the_recording_cannot_override_the_marked_turn(
+    hub, tmp_path
+):
+    import json
+
+    from context_hub.mobile_export import export_mobile_snapshot
+
+    key, note = late_note(hub, marker={"offsetSeconds": 484.1})
+    pack = prepare(hub)
+    unrelated = "本次讨论仅供参考。"
+    apply(
+        hub,
+        pack,
+        dict(
+            audio_attributions=[dict(evidence_id=key, verdict="personal_note", quote=note)],
+            audio_moments=[dict(evidence_id=key, headline="前言", verbatim_quote=unrelated)],
+        ),
+    )
+    export_mobile_snapshot(hub, tmp_path / "mobile")
+    day = json.loads(next((tmp_path / "mobile" / "timeline").glob("*.json")).read_text())
+    hit = day["scenes"][0]["moments"][0]
+    assert hit["verbatim_quote"] in note
+    assert hit["audio_anchor"]["offset_seconds"] == 480.3

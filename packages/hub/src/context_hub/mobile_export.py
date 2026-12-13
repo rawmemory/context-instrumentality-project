@@ -34,6 +34,7 @@ from typing import Any
 
 from .atomic_io import atomic_write_json, atomic_write_text
 from .audio_curation import transcript_hash
+from .audio_highlights import marked_turns, matches_reviewed_turn
 from .audio_narrative import build_fallback_timeline_days, validate_and_filter_timeline_day
 from .cloud_files import local_file_stat, safe_directory
 from .evidence_visibility import has_private_evidence as _has_private_evidence
@@ -74,7 +75,8 @@ def _anchor_and_split_scenes(day: dict[str, Any], by_id: dict[str, dict[str, Any
             quote = moment["verbatim_quote"]
             if not anchor or not quote:
                 continue
-            for span in event["spans"]:
+            pinned = marked_turns(event["context"], event["spans"], event["body_text"])
+            for span in [*pinned, *event["spans"]]:
                 if not isinstance(span, dict) or quote not in str(span.get("text") or ""):
                     continue
                 try:
@@ -527,6 +529,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         "quotes_verified": 0,
         "quotes_stripped_unfaithful": 0,
     }
+    by_id = {e["id"]: e for e in voice_events}
     merged_days = fallback_days
     if safe_directory(narratives_dir):
         for day_key, day in merged_days.items():
@@ -551,6 +554,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                     or not set(prior) <= current
                     or any(
                         m.get("transcript_hash") != transcript_hash(l0_voice_texts[eid])
+                        or not matches_reviewed_turn(by_id[eid], str(m.get("verbatim_quote") or ""))
                         for eid, m in prior.items()
                     )
                 ):
@@ -571,7 +575,6 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                 day["nightly_closing"] = validated["nightly_closing"]
             except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
                 continue
-    by_id = {e["id"]: e for e in voice_events}
     for day in merged_days.values():
         _anchor_and_split_scenes(day, by_id)
     selected_day_keys = sorted(merged_days.keys(), reverse=True)[: max(1, max_days)]
