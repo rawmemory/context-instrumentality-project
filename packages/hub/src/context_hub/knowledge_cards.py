@@ -40,6 +40,7 @@ from typing import Any
 import yaml
 
 from .atomic_io import atomic_write_json, read_json_dict_safe
+from .conversation_signals import OCRWindow, project_reply
 from .curation_rules import load_knowledge_skill
 from .dream_runner import (
     CLI_RUNNER_ORDER,
@@ -73,7 +74,6 @@ from .tokenizer import (
 )
 from .wiki_v6 import (
     compute_file_sha256,
-    is_garbled_or_duplicate_ocr,
     is_pseudo_self_turn,
     safe_write_wiki_card,
 )
@@ -1093,7 +1093,7 @@ class KnowledgeCardStore:
 
     def _filter_clean_events(self, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
         cleaned: list[dict[str, Any]] = []
-        recent_ocr: set[str] = set()
+        frames = OCRWindow()
         for idx, r in enumerate(rows):
             src = str(r["source"] or "").strip()
             if not src or src in _EXCLUDED_SOURCES:
@@ -1106,16 +1106,17 @@ class KnowledgeCardStore:
             if HEADLESS_DREAM_SENTINEL in text:
                 continue
             actor = str(r["actor"] or "").strip()
-            if actor.lower() in {"self", "user", "owner"}:
-                is_pseudo, _ = is_pseudo_self_turn(text)
-                if is_pseudo:
-                    continue
-            if str(r["kind"] or "") in {"ocr", "screen_ocr"}:
-                is_bad, _ = is_garbled_or_duplicate_ocr(text, recent_ocr)
-                if is_bad:
-                    continue
-                recent_ocr.add(re.sub(r"\s+", "", text).lower())
             ev_obj = _safe_json_dict(r["event_json"])
+            if actor.lower() in {"self", "user", "owner", "me"}:
+                if src == "ai_chat":
+                    reply = project_reply(text, ev_obj)
+                    if reply is not None:
+                        text = body = reply.authored
+                        title = ""
+                if is_pseudo_self_turn(text)[0]:
+                    continue
+            if frames.screen_row(r, text)[0]:
+                continue
             ctx = ev_obj.get("context") if isinstance(ev_obj.get("context"), dict) else {}
             content = ev_obj.get("content") if isinstance(ev_obj.get("content"), dict) else {}
             role = str(

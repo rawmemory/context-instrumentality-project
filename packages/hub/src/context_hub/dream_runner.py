@@ -970,7 +970,10 @@ def prepare_daily_dream_brief(
                     continue
                 # Never leak the title of a private, screened or deferred segment.
                 ep_title = str(ep["title"] or "")
-                if ep["primary_source"] == "voice" or ep["privacy_tier"] == "local_only" or pending_audio or deferred:
+                if (
+                    ep["primary_source"] in {"voice", "ai_chat"} or ep["privacy_tier"] == "local_only"
+                    or pending_audio or deferred or any(s.get("agent_questions") for s in samples)
+                ):
                     ep_title = samples[0]["title"]
                 cursors[src] = idx
                 episode_revisions[ep["id"]] = ep["revision"]
@@ -1173,7 +1176,7 @@ def prepare_daily_dream_brief(
     for ep in episodes_packed:
         samples = ep.get("samples") or []
         first_sp = samples[0] if samples else {}
-        total_chars = sum(len(str(s.get("title") or "")) + len(str(s.get("snippet") or "")) for s in samples)
+        total_chars = sum(len(str(s.get("title") or "")) + len(render_sample(s)) for s in samples)
         episode_catalog.append(
             {
                 "episode_id": ep["id"],
@@ -2065,7 +2068,7 @@ def _build_planned_episodes_markdown(brief: dict[str, Any], plan: dict[str, Any]
             for sp in [*samples[:2], *(s for s in samples[2:] if s.get("review_hint"))]:
                 who = f" ({sp['actor']})" if sp["actor"] else ""
                 lines.append(
-                    f"- `{sp['id']}` [{sp['source']}{who} {sp['time']}] {sp['title']}: {render_sample(sp) if sp.get('review_hint') else _clean_excerpt(sp['snippet'], 110)}"
+                    f"- `{sp['id']}` [{sp['source']}{who} {sp['time']}] {sp['title']}: {render_sample(sp) if sp.get('review_hint') or sp.get('agent_questions') else _clean_excerpt(sp['snippet'], 110)}"
                 )
         else:
             for sp in samples:

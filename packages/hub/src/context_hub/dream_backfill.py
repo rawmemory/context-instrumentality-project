@@ -53,6 +53,7 @@ from typing import Any
 
 from .atomic_io import atomic_write_json, atomic_write_text
 from .audio_highlights import highlighted_excerpt
+from .conversation_signals import OCRWindow, project_reply
 from .curation_safety import (
     acknowledge_annotations,
     annotation_revisions,
@@ -84,11 +85,10 @@ from .models import (
 )
 from .privacy import detect_outbound_sensitive, redact_agent_payload, redact_sensitive_text
 from .project_resolver import _GENERIC_DIRS, normalize_project_slug
-from .speaker_review import review_hint
+from .speaker_review import render_sample, review_hint
 from .store import HubStore
 from .tokenizer import index_tokens
 from .wiki_v6 import (
-    is_garbled_or_duplicate_ocr,
     is_pseudo_self_turn,
     lint_wiki_v6,
     render_memory_md_v6,
@@ -331,7 +331,8 @@ def is_automation_or_heartbeat_episode(
         actor = str(rr["actor"] or "")
         body = str(rr["body_text"] or "")
         if src == "ai_chat" and actor == "self":
-            is_pseudo, _ = is_pseudo_self_turn(body)
+            reply = project_reply(body)
+            is_pseudo, _ = is_pseudo_self_turn(body if reply is None else reply.authored)
             if is_pseudo:
                 pseudo_self_turns += 1
             else:
@@ -362,27 +363,29 @@ def pack_episode_samples(
     decisions, and final PASS/FAIL resolution feedback.
     """
     filtered: list[dict[str, Any]] = []
-    recent_ocr_norms: set[str] = set()
+    frames = OCRWindow()
     for rr in raw_rows:
         body_raw = str(rr["body_text"] or "")
         src = str(rr["source"] or "")
         actor = str(rr["actor"] or "")
-        kind = str(rr["kind"] or "")
-        if src == "ai_chat" and actor == "self":
+        questions: list[str] = []
+        reply = None
+        if src == "ai_chat" and actor in {"self", "user", "owner", "me"}:
+            reply = project_reply(body_raw, rr["event_json"] if "event_json" in set(rr.keys()) else None)
+            if reply is not None:
+                body_raw = reply.authored
+                questions = [_clean_excerpt(q, max_len=120) for q in reply.questions[:6]]
             is_pseudo, _ = is_pseudo_self_turn(body_raw)
             if is_pseudo:
                 continue
-        if "ocr" in kind.lower():
-            bad_ocr, _ = is_garbled_or_duplicate_ocr(body_raw, recent_ocr_norms)
-            if bad_ocr:
-                continue
-            recent_ocr_norms.add(re.sub(r"\s+", "", body_raw).lower())
+        if frames.screen_row(rr, body_raw)[0]:
+            continue
         focus = None
         if src == "voice" and "event_json" in set(rr.keys()) and rr["event_json"]:
             with contextlib.suppress(AttributeError, TypeError, ValueError):
                 focus = highlighted_excerpt(json.loads(rr["event_json"]), body_raw, max_snippet_len)
         snippet = _clean_excerpt(focus or body_raw, max_len=max_snippet_len)
-        title = "" if focus else _clean_excerpt(str(rr["title"] or ""), max_len=120)
+        title = "" if focus or reply is not None else _clean_excerpt(str(rr["title"] or ""), max_len=120)
         if not snippet and not title:
             continue
         filtered.append(
@@ -394,6 +397,7 @@ def pack_episode_samples(
                 "t_start": int(rr["t_start"] or 0),
                 "title": title,
                 "snippet": snippet,
+                **({"agent_questions": questions} if questions else {}),
                 **({"review_hint": review_hint(rr, snippet)} if src == "voice" else {}),
                 "_raw_for_cls": body_raw[:700],
             }
@@ -1169,7 +1173,7 @@ def _pack_cluster_shard_markdown(
                 lines.append(f"Title: {ep['title']}")
             for sp in ep["samples"]:
                 who = f" ({sp['actor']})" if sp["actor"] else ""
-                lines.append(f"- `{sp['id']}` [{sp['source']}{who} {sp['time']}] {sp['title']}: {sp['snippet']}")
+                lines.append(f"- `{sp['id']}` [{sp['source']}{who} {sp['time']}] {sp['title']}: {render_sample(sp)}")
             lines.append("")
 
     _emit_pane(
@@ -2380,7 +2384,7 @@ def run_historical_dream_backfill(
                         "t_end": t1_ep,
                         "date_start": _format_date_local(t0_ep),
                         "date_end": _format_date_local(t1_ep),
-                        "title": _clean_excerpt(ep_title, 120),
+                        "title": samples[0]["title"],
                         "outcome": outcome,
                         "directives": _extract_episode_directives(samples),
                         "samples": samples,
@@ -2527,7 +2531,7 @@ def run_historical_dream_backfill(
             cur_s: list[dict[str, Any]] = []
             cur_ch = 0
             for ep in c_eps:
-                ep_ch = 160 + sum(len(s["title"]) + len(s["snippet"]) + 48 for s in ep["samples"])
+                ep_ch = 160 + sum(len(s["title"]) + len(render_sample(s)) + 48 for s in ep["samples"])
                 if cur_s and (len(cur_s) >= max_eps or cur_ch + ep_ch > max_ch):
                     c_sh.append(cur_s)
                     cur_s = []

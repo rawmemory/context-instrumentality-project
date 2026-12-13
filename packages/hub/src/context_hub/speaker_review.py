@@ -233,6 +233,10 @@ def review_hint(row: Any, excerpt: str) -> str:
 
 def render_sample(sample: dict[str, Any], snippet: str | None = None) -> str:
     text = sample["snippet"] if snippet is None else snippet
+    if questions := sample.get("agent_questions"):
+        prompts = " | ".join(q for q in questions if q)
+        if prompts:
+            return f"[User answers] {text}\n  [Agent questions, context only] {prompts}"
     hint = sample.get("review_hint")
     return f"{text}\n  ({hint})" if hint else text
 

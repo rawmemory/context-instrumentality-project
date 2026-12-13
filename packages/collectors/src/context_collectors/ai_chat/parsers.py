@@ -31,6 +31,10 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from context_hub.conversation_signals import project_reply
+from context_hub.conversation_signals import (
+    unwrap_question_reply_envelope as unwrap_question_reply_envelope,
+)
 from context_hub.models import RawEventIn
 from context_hub.privacy import SECRET_PATTERNS
 from context_hub.project_resolver import normalize_project_slug, project_from_path
@@ -833,6 +837,9 @@ def extract_signal_hints(
     """Attach lightweight deterministic high-signal cues without fabricating memories."""
     hints: list[str] = []
     if role == "user":
+        reply = project_reply(text, filtered=True)
+        if reply is not None:
+            text = reply.authored
         if _USER_CORRECTION_RE.search(text):
             hints.append("user_correction")
         if _USER_DECISION_RE.search(text):
@@ -939,40 +946,6 @@ def is_human_visible_turn(role: str, text: str) -> bool:
     return not stripped.startswith(blocked_prefixes)
 
 
-_QUESTION_REPLY_ENVELOPE_RE = re.compile(
-    r"<send_user_message_question_reply>\s*(.*?)\s*</send_user_message_question_reply>",
-    re.S | re.I,
-)
-
-
-def unwrap_question_reply_envelope(text: str) -> str:
-    """Convert `<send_user_message_question_reply>` JSON payloads into clean human-readable Q&A."""
-    if not text or "<send_user_message_question_reply>" not in text.lower():
-        return text
-
-    def _replace(match: re.Match[str]) -> str:
-        raw_json = match.group(1).strip()
-        try:
-            items = json.loads(raw_json)
-        except ValueError:
-            return ""
-        if not isinstance(items, list):
-            return ""
-        lines: list[str] = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            q = str(item.get("question") or "").strip()
-            a = str(item.get("answer") or "").strip()
-            if q and a:
-                lines.append(f"Q: {q}\nA: {a}")
-            elif a:
-                lines.append(f"A: {a}")
-        return "\n\n".join(lines)
-
-    return _QUESTION_REPLY_ENVELOPE_RE.sub(_replace, text).strip()
-
-
 def unwrap_workbuddy_user(text: str) -> str:
     if re.match(r"\s*<(?:system-reminder|additional_data)(?=[\s>])", text):
         match = re.search(r"<user_query>(.*?)</user_query>\s*$", text, re.S)
@@ -1036,7 +1009,9 @@ def make_chat_event(
     ) or project_from_path(cwd)
     ts = timestamp_ms if timestamp_ms is not None and timestamp_ms >= 0 else 0
     cleaned_text = text.strip()
-    first_line = cleaned_text.splitlines()[0][:100] if cleaned_text else f"{provider} turn"
+    reply = project_reply(cleaned_text, filtered=reflexive_filtered) if role == "user" else None
+    title_text = reply.authored if reply is not None else cleaned_text
+    first_line = title_text.splitlines()[0][:100] if title_text else f"{provider} turn"
     title = f"[{provider}] {first_line}"
 
     effective_is_subagent = bool(is_subagent) or origin == "subagent" or bool(parent_session_id)

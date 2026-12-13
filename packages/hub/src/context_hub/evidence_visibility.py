@@ -173,7 +173,7 @@ def curation_rows(
     """Screen evidence before selecting the head, corrections and final feedback.
 
     A LIMIT on ascending rows discarded the user's last word on long sessions.
-    Read one episode at a time. Fetch the JSON payload only for the voice gate.
+    Read one episode at a time. Fetch metadata for voice, screen frames and normalized chat replies.
     A curated cross-reference still counts for withdrawal, but is not a second
     observation. Only the source episode may supply a fresh sample. For older
     events without a source episode, use one stable linked episode.
@@ -181,7 +181,9 @@ def curation_rows(
     privacy = "" if allow_local_only else "AND r.privacy_tier IN ('redacted','shareable')"
     rows = conn.execute(
         f"""SELECT r.id, r.source, r.kind, r.actor, r.title, r.body_text, r.t_start,
-                   r.privacy_tier, CASE WHEN r.source='voice' THEN r.event_json END AS event_json
+                   r.privacy_tier, r.episode_id, CASE WHEN r.source='voice'
+                     OR r.kind IN ('ocr','chat_ocr','screen_ocr','visible_message')
+                     OR (r.source='ai_chat' AND r.body_text GLOB '[QA]: *') THEN r.event_json END AS event_json
             FROM episode_events ee CROSS JOIN raw_events r ON r.id = ee.raw_id
             WHERE ee.episode_id = ? AND r.deleted = 0 AND r.source != 'vault' AND r.source NOT LIKE 'vault.%'
               AND (r.episode_id = ee.episode_id OR (COALESCE(r.episode_id,'')='' AND ee.episode_id=(

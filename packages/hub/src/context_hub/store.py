@@ -32,6 +32,7 @@ from .blob_store import (
     chunk_text_with_offsets,
     extract_query_centered_snippet,
 )
+from .conversation_signals import agent_episode_title, is_pseudo_self_turn, project_reply
 from .evidence_visibility import (
     eligible_voice,
     has_private_evidence,
@@ -4091,7 +4092,9 @@ class HubStore:
     # ------------------------------------------------------------------
     # Episodes, Decisions, Memories Reads
     # ------------------------------------------------------------------
-    def _episode_dict(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    def _episode_dict(
+        self, conn: sqlite3.Connection, row: sqlite3.Row, *, agent: bool = False,
+    ) -> dict[str, Any]:
         ev_ids = [
             r[0]
             for r in conn.execute(
@@ -4105,7 +4108,7 @@ class HubStore:
         ]
         return {
             "id": row["id"],
-            "title": row["title"],
+            "title": agent_episode_title(row["title"], row["primary_source"]) if agent else row["title"],
             "summary": row["summary"],
             "overview": row["overview"],
             "project": row["project"],
@@ -4162,14 +4165,14 @@ class HubStore:
                 f"SELECT * FROM episodes WHERE {' AND '.join(where)} ORDER BY t_end DESC, id LIMIT ? OFFSET ?",
                 [*params, limit, max(0, offset)],
             ).fetchall()
-            return [self._episode_dict(conn, r) for r in rows]
+            return [self._episode_dict(conn, r, agent=agent) for r in rows]
 
     def get_episode(self, episode_id: str, *, agent: bool = False) -> dict[str, Any]:
         with self._tx(False) as conn:
             row = conn.execute("SELECT * FROM episodes WHERE id=?", (episode_id,)).fetchone()
             if row is None or (agent and row["privacy_tier"] == "local_only"):
                 raise HubStoreError("Episode not found", 404)
-            ep = self._episode_dict(conn, row)
+            ep = self._episode_dict(conn, row, agent=agent)
             ev_rows = conn.execute(
                 """SELECT r.* FROM raw_events r
                    JOIN episode_events ee ON ee.raw_id = r.id
@@ -6202,16 +6205,26 @@ class HubStore:
                 raise HubStoreError("Raw event not found", 404)
 
             def _compact(r: sqlite3.Row, role: str) -> dict[str, Any]:
-                body = str(r["body_text"] or "").replace("\n", " ").strip()
+                body = str(r["body_text"] or "").strip()
+                title = str(r["title"] or "")
                 if agent:
+                    if r["source"] == "ai_chat" and r["actor"] in {"self", "owner", "user", "me"}:
+                        reply = project_reply(body, r["event_json"])
+                        if reply is not None:
+                            title = reply.context_title
+                            body = reply.authored
+                        if is_pseudo_self_turn(body)[0]:
+                            title, body = "[Runtime message]", ""
                     body = redact_sensitive_text(body)[0]
+                    title = redact_sensitive_text(title)[0]
+                body = body.replace("\n", " ")
                 return {
                     "role": role,
                     "raw_id": r["id"],
                     "actor": str(r["actor"] or "unknown"),
                     "source": str(r["source"]),
                     "t_start": int(r["t_start"]),
-                    "title": str(r["title"] or ""),
+                    "title": title,
                     "quote": body[:max_chars],
                 }
 
@@ -6497,7 +6510,8 @@ class HubStore:
             if ep.get("summary") or ep.get("overview"):
                 return ep
             rows = conn.execute(
-                """SELECT r.source, r.actor, r.title, r.body_text
+                """SELECT r.source, r.actor, r.title, r.body_text,
+                          CASE WHEN r.source='ai_chat' AND r.body_text GLOB '[QA]: *' THEN r.event_json END AS event_json
                    FROM episode_events ee
                    JOIN raw_events r ON r.id = ee.raw_id
                    WHERE ee.episode_id = ? AND r.deleted = 0
@@ -6509,6 +6523,14 @@ class HubStore:
             highlights: list[str] = []
             for r in rows:
                 snippet = str(r["body_text"] or r["title"] or "").strip()
+                if r["source"] == "ai_chat" and r["actor"] in {"self", "owner", "user", "me"}:
+                    reply = project_reply(snippet, r["event_json"])
+                    if reply is not None:
+                        snippet = reply.authored
+                    if is_pseudo_self_turn(snippet)[0]:
+                        continue
+                    if reply is not None:
+                        snippet = f"[User answer] {snippet} · {reply.context_title}"
                 if not snippet:
                     continue
                 snippet, _ = redact_sensitive_text(re.sub(r"\s+", " ", snippet))
@@ -6609,7 +6631,7 @@ class HubStore:
                 user_profile = {**user_profile, "dynamic_focus": clean_focus}
 
             recent_episodes = [
-                _attach_episode_highlights(conn, self._episode_dict(conn, r))
+                _attach_episode_highlights(conn, self._episode_dict(conn, r, agent=True))
                 for r in conn.execute(
                     """SELECT * FROM episodes
                        WHERE privacy_tier != 'local_only' AND COALESCE(primary_source, '') != 'vault'
@@ -6628,7 +6650,7 @@ class HubStore:
                     (pname,),
                 ).fetchall()
                 episodes_by_project[pname] = [
-                    _attach_episode_highlights(conn, self._episode_dict(conn, r)) for r in rows
+                    _attach_episode_highlights(conn, self._episode_dict(conn, r, agent=True)) for r in rows
                 ]
 
         return _export_static_memory_bundle(
@@ -9424,6 +9446,7 @@ class HubStore:
                 "title": title,
                 "snippet": snippet,
                 "offset": offset,
+                **({"projection": r["projection"]} if r.get("projection") else {}),
                 "locator": r.get("locator"),
                 "episode_id": r.get("episode_id"),
             }
@@ -9972,7 +9995,7 @@ class HubStore:
                     f"ORDER BY bm25(episodes_fts), e.t_end DESC LIMIT ?"
                 )
                 e_rows = _fetch_two_stage(conn, e_sql, e_params, limit)
-                episodes_out = [self._episode_dict(conn, r) for r in e_rows]
+                episodes_out = [self._episode_dict(conn, r, agent=agent) for r in e_rows]
 
             # 3. Memories (two-stage AND -> BM25 OR backfill; TTL + decay-filtered when agent=True)
             m_cols_search = self._memory_columns(conn)
@@ -10124,7 +10147,7 @@ class HubStore:
                                     continue
                                 if until_ms is not None and r["t_start"] > until_ms:
                                     continue
-                                ep_map[r["id"]] = self._episode_dict(conn, r)
+                                ep_map[r["id"]] = self._episode_dict(conn, r, agent=agent)
                         fused_ep_ids = rrf_fuse_lists(
                             [([e["id"] for e in episodes_out], 0.85), ([eid for eid in sem_ep_ids if eid in ep_map], 1.55)],
                             k=18.0,
@@ -10191,7 +10214,7 @@ class HubStore:
                     for r in tw_rows:
                         eid = str(r["id"])
                         if eid not in ep_map:
-                            ep_map[eid] = self._episode_dict(conn, r)
+                            ep_map[eid] = self._episode_dict(conn, r, agent=agent)
                         prox = temporal_proximity_score(int(r["t_start"]), int(r["t_end"]), temp_window)
                         sem_sc = max(0.0, ep_sem_score_map.get(eid, 0.0))
                         lex_bonus = 0.18 / (1.0 + bm25_ep_rank[eid]) if eid in bm25_ep_rank else 0.0
@@ -10573,7 +10596,16 @@ class HubStore:
             if is_low_signal_browser_record(r):
                 low_signal_raw_ids.add(rid)
             full_body = self._resolve_full_body(r)
-            chunk_hint = best_chunk_by_raw.get(rid)
+            reply = None
+            if agent and r.get("source") == "ai_chat" and r.get("actor") in {"self", "owner", "user", "me"}:
+                reply = project_reply(full_body, r)
+                if reply is not None:
+                    full_body = reply.authored
+                if is_pseudo_self_turn(full_body)[0]:
+                    continue
+            # Offsets in an answer projection are relative to the displayed answer.
+            # Expanding the evidence ID still returns the original, redacted wire record.
+            chunk_hint = best_chunk_by_raw.get(rid) if reply is None else None
             c_off, c_len = (
                 (chunk_hint[0], chunk_hint[1])
                 if (chunk_hint and chunk_hint[0] > 0)
@@ -10594,7 +10626,8 @@ class HubStore:
                 "project": r.get("project"),
                 "episode_id": r.get("episode_id"),
                 "t_start": r["t_start"],
-                "title": r["title"],
+                "title": reply.context_title if reply is not None else r["title"],
+                **({"projection": "user_answer"} if reply is not None else {}),
                 "snippet": snippet_text,
                 "offset": snippet_offset,
                 "locator": r.get("locator"),

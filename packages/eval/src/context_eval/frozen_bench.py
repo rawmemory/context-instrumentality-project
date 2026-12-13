@@ -21,6 +21,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from context_hub.conversation_signals import OCRWindow, project_reply
 from context_hub.mcp_server import execute_expand
 from context_hub.models import (
     CurationBatchIn,
@@ -41,7 +42,7 @@ from context_hub.privacy import (
     redact_agent_payload,
 )
 from context_hub.store import HubStore, HubStoreError
-from context_hub.wiki_v6 import is_garbled_or_duplicate_ocr, is_pseudo_self_turn
+from context_hub.wiki_v6 import is_pseudo_self_turn
 
 from .standard_benchmarks import load_manifest
 
@@ -1301,8 +1302,10 @@ def _run_personal_corpus_audits(
     agent_visible_channels: dict[str, int] = {}
     pseudo_counts: Counter[str] = Counter()
     xml_env_count = 0
-    ocr_noise_count = 0
-    seen_ocr: set[str] = set()
+    reply_answers = 0
+    invalid_replies = 0
+    ocr_reasons: Counter[str] = Counter()
+    frames = OCRWindow()
     chat_sources: set[str] = set()
     sens_by_src: Counter[str] = Counter()
     sens_ids: list[str] = []
@@ -1356,7 +1359,10 @@ def _run_personal_corpus_audits(
                 )
 
         for row in conn.execute(
-            "SELECT id, source, actor, kind, title, body_text FROM raw_events WHERE deleted = 0 AND privacy_tier = 'shareable'"
+            """SELECT id, source, actor, kind, title, body_text, t_start, episode_id,
+                      CASE WHEN kind IN ('visible_message','ocr','chat_ocr','screen_ocr') THEN event_json END AS event_json
+               FROM raw_events WHERE deleted = 0 AND privacy_tier = 'shareable'
+               ORDER BY t_start, rowid"""
         ):
             body = row["body_text"] or ""
             title = row["title"] or ""
@@ -1365,16 +1371,17 @@ def _run_personal_corpus_audits(
                 is_pseudo, reason = is_pseudo_self_turn(body)
                 if is_pseudo:
                     pseudo_counts[reason] += 1
-                if "<send_user_message_question_reply>" in body:
+                # Report immutable raw counts and what survives projection separately.
+                if (reply := project_reply(body)) is not None:
                     xml_env_count += 1
+                    reply_answers += reply.answer_count
+                    invalid_replies += int(not reply.answer_count)
             kind = str(row["kind"] or "").lower()
             if src not in _EXPECTED_9_CHANNELS and kind in ("message", "notification_message", "visible_message"):
                 chat_sources.add(src)
-            if kind == "visible_message" or (src.startswith("im.") and "ocr" in kind):
-                bad_ocr, _ = is_garbled_or_duplicate_ocr(body, seen_ocr)
-                if bad_ocr:
-                    ocr_noise_count += 1
-                seen_ocr.add(body.strip().lower())
+            bad_ocr, reason = frames.screen_row(row, body)
+            if bad_ocr:
+                ocr_reasons[reason] += 1
             if detect_outbound_sensitive(body) or detect_outbound_sensitive(title):
                 sens_by_src[src] += 1
                 if max_expand_audit is None or len(sens_ids) < max_expand_audit:
@@ -1416,7 +1423,10 @@ def _run_personal_corpus_audits(
             "pseudo_self_ai_chat_count": int(sum(pseudo_counts.values())),
             "pseudo_self_breakdown": dict(pseudo_counts),
             "unwrapped_question_reply_xml_count": xml_env_count,
-            "im_ocr_noise_count": ocr_noise_count,
+            "question_reply_answers": reply_answers,
+            "invalid_question_reply_envelopes": invalid_replies,
+            "im_ocr_noise_count": int(sum(ocr_reasons.values())),
+            "im_ocr_breakdown": dict(ocr_reasons),
             "shareable_l0_sensitive_count": int(sum(sens_by_src.values())),
             "shareable_l0_sensitive_by_source": dict(sens_by_src),
         },
@@ -1815,7 +1825,9 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
                 "## Corpus Contamination & Outbound Redaction Audit",
                 "",
                 f"- Pseudo-self `ai_chat` turns: `{contam.get('pseudo_self_ai_chat_count', 0)}` (`{contam.get('pseudo_self_breakdown', {})}`)",
-                f"- Unwrapped `<send_user_message_question_reply>` turns: `{contam.get('unwrapped_question_reply_xml_count', 0)}`",
+                f"- Legacy raw `<send_user_message_question_reply>` turns: `{contam.get('unwrapped_question_reply_xml_count', 0)}`",
+                f"- Projected answers: {contam.get('question_reply_answers', 0)} "
+                f"(invalid envelopes: {contam.get('invalid_question_reply_envelopes', 0)})",
                 f"- Garbled/duplicate IM OCR frames: `{contam.get('im_ocr_noise_count', 0)}`",
                 f"- Shareable L0 sensitive rows (guardrail targets): `{contam.get('shareable_l0_sensitive_count', 0)}` (`{contam.get('shareable_l0_sensitive_by_source', {})}`)",
                 (

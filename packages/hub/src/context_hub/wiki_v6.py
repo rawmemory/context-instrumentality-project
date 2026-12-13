@@ -28,6 +28,9 @@ from typing import Any
 
 from .atomic_io import atomic_write_text
 from .audio_narrative import classify_ambient_media_signal
+from .conversation_signals import OCRWindow, project_reply
+from .conversation_signals import is_garbled_or_duplicate_ocr as is_garbled_or_duplicate_ocr
+from .conversation_signals import is_pseudo_self_turn as is_pseudo_self_turn
 from .markdown_sync import MEMORY_INDEX_MAX_BYTES, MEMORY_INDEX_MAX_LINES
 from .models import now_ms
 from .privacy import detect_outbound_sensitive
@@ -56,73 +59,6 @@ PLATITUDE_RE = re.compile(
     r"(强实证|反水分|重验证的评估风格|追求卓越|注重代码质量|注重可维护性|善于思考|结果导向|精益求精)",
     re.I,
 )
-
-_PSEUDO_SELF_PREFIXES = (
-    "<environment_context>",
-    "<subagent_notification>",
-    "<turn_aborted>",
-    "<permissions instructions>",
-    "<system-reminder>",
-    "<local-command-caveat>",
-    "<local-command-stdout>",
-    "<CONTEXT_SUMMARY>",
-    "<SYSTEM_MESSAGE>",
-    "<ADDITIONAL_METADATA>",
-    "<context_hub_memory>",
-    "<command-name>",
-    "<heartbeat>",
-    "<external_codex_apps_open_page>",
-    "<task-notification>",
-    "<raw_memory_headless_dream>",
-    "Automation:",
-    "A background task",
-    "# AGENTS.md instructions",
-)
-
-_OCR_NOISE_TOKEN_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9\s,.;:!?，。；：！？()（）\-_/']")
-
-
-def is_pseudo_self_turn(body: str) -> tuple[bool, str]:
-    """Identify injected system/automation messages mistakenly tagged as `actor='self'`."""
-    s = (body or "").lstrip()
-    if not s:
-        return True, "empty"
-    if s.startswith("Automation:"):
-        return True, "automation_cron"
-    if s.startswith(_PSEUDO_SELF_PREFIXES):
-        return True, "runtime_envelope"
-    return False, "human"
-
-
-def is_garbled_or_duplicate_ocr(
-    text: str,
-    recent_normalized: set[str] | None = None,
-) -> tuple[bool, str]:
-    """Filter low-confidence garbled OCR fragments and near-duplicate scrolling frames."""
-    raw = (text or "").strip()
-    if not raw:
-        return True, "empty"
-    norm = re.sub(r"\s+", "", raw).lower()
-    if len(norm) < 4:
-        return True, "too_short"
-    if recent_normalized is not None:
-        if norm in recent_normalized:
-            return True, "duplicate_frame"
-        # Sliding-window suffix/substring duplicate common in scrolling desktop OCR
-        for prev in recent_normalized:
-            if len(norm) >= 12 and (norm in prev or prev in norm):
-                return True, "sliding_duplicate"
-    # High symbol/noise density or fragmented single-char CJK tokens (classic low-conf OCR)
-    noise_chars = len(_OCR_NOISE_TOKEN_RE.findall(raw))
-    if noise_chars / max(1, len(raw)) > 0.25:
-        return True, "high_symbol_noise"
-    tokens = raw.split()
-    if len(tokens) >= 6:
-        single_cjk = sum(1 for tok in tokens if len(tok) == 1 and "\u4e00" <= tok <= "\u9fff")
-        if single_cjk / len(tokens) >= 0.45:
-            return True, "fragmented_ocr"
-    return False, "clean"
-
 
 def _to_tz_dt(val: int | float | str | None, tz_offset_hours: int = 8) -> datetime.datetime | None:
     if val is None:
@@ -225,13 +161,16 @@ def run_stage1_prescreen(
     privacy_tier='redacted' AND kind='vault_receipt'` pointers. Strictly excludes `local_only`.
     """
     def iter_rows():
-        # Stream one row at a time. Only two source types need the full event JSON.
+        # Stream one row at a time, loading context only when needed.
         with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             fields = {r[1] for r in db.execute("PRAGMA table_info(raw_events)")}
             expiry = "AND (valid_until IS NULL OR valid_until>?)" if "valid_until" in fields else ""
+            episode = "episode_id" if "episode_id" in fields else "NULL"
             yield from db.execute(
                 f"""SELECT id, source, actor, project, kind, privacy_tier, t_start, title, body_text,
-                           CASE WHEN source IN ('voice','dev.github') THEN event_json END
+                           {episode}, CASE WHEN source IN ('voice','dev.github')
+                             OR kind IN ('ocr','chat_ocr','screen_ocr','visible_message')
+                             OR (source='ai_chat' AND body_text GLOB '[QA]: *') THEN event_json END
                     FROM raw_events
                     WHERE deleted=0 {expiry} AND (
                         (privacy_tier='shareable' AND source!='vault' AND source NOT LIKE 'vault.%')
@@ -255,7 +194,7 @@ def run_stage1_prescreen(
     pseudo_counts: Counter[str] = Counter()
     ocr_noise_counts: Counter[str] = Counter()
     voice_noise_counts: Counter[str] = Counter()
-    recent_ocr_by_channel: dict[str, set[str]] = defaultdict(set)
+    frames = OCRWindow()
     human_ai_turns: list[tuple[str, int | None, int, bool]] = []
     vault_catalog: list[dict[str, str]] = []
 
@@ -275,7 +214,7 @@ def run_stage1_prescreen(
         }
     )
 
-    for eid, src, actor, proj, kind, tier, t_start, title, body, ev_json in iter_rows():
+    for eid, src, actor, proj, kind, tier, t_start, title, body, episode_id, ev_json in iter_rows():
         body = body or ""
         title = title or ""
         dt = _to_tz_dt(t_start, tz_offset_hours)
@@ -309,6 +248,9 @@ def run_stage1_prescreen(
         is_generic = proj_norm in _GENERIC_DIRS or proj_norm in {"unassigned", "readme"}
 
         if src == "ai_chat" and actor == "self":
+            view = project_reply(body, ev_json)
+            if view is not None:
+                body = view.authored
             is_pseudo, reason = is_pseudo_self_turn(body)
             if is_pseudo:
                 pseudo_counts[reason] += 1
@@ -350,16 +292,13 @@ def run_stage1_prescreen(
                 proj_stats[proj_norm]["notes_count"] += 1
         elif src in ("window", "browser") and day >= recent_cutoff and not is_generic:
             proj_stats[proj_norm]["recent_window_browser"] += 1
-        elif src.startswith("im.") or kind in ("ocr", "chat_ocr", "screen_ocr"):
-            recent_buf = recent_ocr_by_channel[src]
-            is_noise, ocr_reason = is_garbled_or_duplicate_ocr(body, recent_normalized=recent_buf)
+        else:
+            is_noise, ocr_reason = frames.screen(
+                body, source=src, kind=kind, actor=actor, timestamp=t_start,
+                event=ev_json, episode_id=episode_id,
+            )
             if is_noise:
                 ocr_noise_counts[ocr_reason] += 1
-            else:
-                norm_ocr = re.sub(r"\s+", "", body.strip()).lower()
-                if len(recent_buf) >= 200:
-                    recent_buf.clear()
-                recent_buf.add(norm_ocr)
 
     # Objective communication & 24h rhythm fingerprint
     lengths = [n for _, _, n, _ in human_ai_turns]
