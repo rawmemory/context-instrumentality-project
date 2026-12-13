@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -184,7 +185,8 @@ def test_two_clients_share_provenance_and_supersede_a_preference(tmp_path, built
     cli = home / ".local/bin/raw-memory"
     cli.parent.mkdir(parents=True)
     cli.write_text(
-        f"#!{sys.executable}\nfrom context_hub.cli import main\nraise SystemExit(main())\n"
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c "
+        "'from context_hub.cli import main; raise SystemExit(main())' \"$@\"\n"
     )
     cli.chmod(0o700)
 

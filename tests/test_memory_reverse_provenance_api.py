@@ -24,6 +24,7 @@ Covers:
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import time
@@ -583,10 +584,18 @@ def _seed_2k_scale_db(hub_dir: Path) -> dict[str, Any]:
 
 def test_2k_scale_atlas_pagination_graph_cap_and_channel_overhead(tmp_path: Path) -> None:
     meta = _seed_2k_scale_db(tmp_path)
-    client = TestClient(create_workbench_app(tmp_path))
+    client = TestClient(create_workbench_app(tmp_path, enable_plugin_scheduler=False))
+    try:
+        _run_2k_scale_atlas_checks(tmp_path, meta, client)
+    finally:
+        client.close()
 
-    # Warm SQLite page cache once
+
+def _run_2k_scale_atlas_checks(tmp_path: Path, meta: dict[str, Any], client: TestClient) -> None:
+    # Warm SQLite page cache and flush heap garbage accumulated from prior tests
+    # so unrelated Gen-2 GC sweeps don't distort the strict <100ms microbenchmark.
     _ = client.get("/api/memory/atlas", params={"limit": 100, "offset": 0})
+    gc.collect()
 
     # Shared GitHub Actions 2-vCPU VMs occasionally see ~110–165ms CPU steal spikes on 2.5k-row queries;
     # keep strict < 100ms / < 5ms budgets locally while avoiding noisy shared-VM CI flakes.
@@ -671,6 +680,7 @@ def test_2k_scale_atlas_pagination_graph_cap_and_channel_overhead(tmp_path: Path
 
     # 4. Graph Flow mode at 2,500 artifacts: strictly <= 80 nodes, truncated=True, < 100ms
     _ = client.get("/api/memory/graph", params={"mode": "flow"})
+    gc.collect()
     tg = time.perf_counter()
     r_graph = client.get("/api/memory/graph", params={"mode": "flow"})
     wall_graph_ms = (time.perf_counter() - tg) * 1000.0

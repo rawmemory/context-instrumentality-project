@@ -3481,19 +3481,23 @@ async function _maOpenProfileReview(btn, nextKey) {
   modal.innerHTML = `<form>
     <header>
       <h2 id="ma-review-title">复核${subject}${browse ? ` · ${pos + 1}/${queue.length}` : ""}</h2>
-      ${browse ? `<button type="button" class="md-btn md-btn--text" data-next>下一条</button>` : ""}
-      <button type="button" class="md-btn md-btn--text" data-close aria-label="关闭">${_MA_SVG.closeX}</button>
+      <div class="ma-review-head-actions">
+        ${browse ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-next>下一条</button>` : ""}
+        <button type="button" class="md-btn md-btn--text ma-review-close-btn" data-close aria-label="关闭">${_MA_SVG.closeX}</button>
+      </div>
     </header>
     <div class="ma-review-content" aria-live="polite">正在核对最新原文…</div>
+    <div class="ma-review-consent" hidden></div>
     <div class="ma-review-error" role="alert"></div>
     <footer>
       ${proposal ? `<button type="button" class="md-btn md-btn--text md-btn--danger" data-discard hidden>放弃建议</button>` : ""}
-      <button type="button" class="md-btn md-btn--text" data-close>稍后处理</button>
+      <button type="button" class="md-btn md-btn--text ma-review-later-btn" data-close>稍后处理</button>
       <button type="submit" class="md-btn md-btn--filled" disabled hidden>保存并允许 Agent 读取</button>
     </footer>
   </form>`;
   const form = modal.querySelector("form");
   const area = modal.querySelector(".ma-review-content");
+  const consentBox = modal.querySelector(".ma-review-consent");
   const error = modal.querySelector(".ma-review-error");
   const send = modal.querySelector('[type="submit"]');
   const discard = modal.querySelector("[data-discard]");
@@ -3587,11 +3591,12 @@ async function _maOpenProfileReview(btn, nextKey) {
           spellcheck="false">${esc(v.value)}</textarea>
       </label>`).join("")}
       </section>
-      </div>
-      <label class="ma-review-agree"><input type="checkbox" required>
-        我已核对，允许已连接的 Agent 读取以上${proposal ? "记忆" : "档案"}</label>`;
+      </div>`;
+    consentBox.innerHTML = `<label class="ma-review-agree"><input type="checkbox" required>
+        <span>我已核对，允许已连接的 Agent 读取以上${proposal ? "记忆" : "档案"}</span></label>`;
+    consentBox.hidden = false;
     modal.classList.add("ma-review-open");
-    const consent = area.querySelector('input[type="checkbox"]');
+    const consent = consentBox.querySelector('input[type="checkbox"]');
     send.hidden = false;
     consent.addEventListener("change", () => { send.disabled = !consent.checked; });
     area.addEventListener("input", (evt) => {
@@ -3627,6 +3632,8 @@ async function _maOpenProfileReview(btn, nextKey) {
           if (res.status === 403 || res.status === 409) {
             modal.classList.remove("ma-review-open");
             area.textContent = result.detail || "原文已变化，请重新核对。";
+            consentBox.hidden = true;
+            consentBox.innerHTML = "";
             send.hidden = true;
             if (discard) discard.hidden = true;
             loadMemoryLibrary({ silent: true });
