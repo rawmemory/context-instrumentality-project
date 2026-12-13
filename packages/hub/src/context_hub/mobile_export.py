@@ -249,9 +249,20 @@ def _load_shareable_knowledge_cards(
 
 
 def _search_pairs(doc: dict[str, Any]) -> str:
-    """FTS5 unicode61 treats adjacent Han text as a word. Add internal pairs for questions."""
+    """Add Han pairs and preserve item numbers embedded in unspaced text."""
     pairs: dict[str, None] = {}
     for col in ("title", "body", "project"):
+        # Keep the display text untouched. unicode61 would index
+        # "查ABC123状态" as one word and "REC-22今天" as "REC" and "22今天".
+        for ticket in re.finditer(
+            r"(?<![A-Za-z0-9])[A-Za-z]{2,32}[-_]?[0-9]{1,16}[A-Za-z0-9]{0,8}(?![A-Za-z0-9])",
+            doc.get(col) or "",
+        ):
+            source = ticket.string
+            left = source[ticket.start() - 1] if ticket.start() else ""
+            right = source[ticket.end():ticket.end() + 1]
+            if left.isalnum() or right.isalnum():
+                pairs.setdefault(ticket[0], None)
         for run in re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]{2,}", doc.get(col) or ""):
             for i in range(len(run) - 1):
                 pairs.setdefault(run[i : i + 2], None)
