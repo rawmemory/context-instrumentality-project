@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/eva-context-banner.png" alt="Raw Memory · Local-First Personal Memory Engine" width="100%" />
+  <a href="https://rawmemory.app"><img src="assets/raw-memory-banner.png" alt="Raw Memory — Local-First Personal Memory Engine &amp; macOS App" width="100%" /></a>
 </p>
 
 <h1 align="center">Raw Memory</h1>
@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rawmemory/context-instrumentality-project/actions/workflows/ci.yml"><img src="https://github.com/rawmemory/context-instrumentality-project/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/rawmemory/raw-memory/actions/workflows/ci.yml"><img src="https://github.com/rawmemory/raw-memory/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-brightgreen.svg" alt="MIT License" /></a>
-  <a href="https://github.com/rawmemory/context-instrumentality-project/releases"><img src="https://img.shields.io/github/v/release/rawmemory/context-instrumentality-project?include_prereleases&label=release" alt="Release" /></a>
+  <a href="https://github.com/rawmemory/raw-memory/releases"><img src="https://img.shields.io/github/v/release/rawmemory/raw-memory?include_prereleases&label=release" alt="Release" /></a>
   <a href="https://rawmemory.app"><img src="https://img.shields.io/badge/website-rawmemory.app-111111.svg" alt="Website" /></a>
   <a href="https://rawmemory.app/benchmarks"><img src="https://img.shields.io/badge/LongMemEval--S_E2E-89.6%25_($0_cloud)-16a34a.svg" alt="LongMemEval-S 89.6% E2E" /></a>
   <a href="https://rawmemory.app/benchmarks"><img src="https://img.shields.io/badge/LoCoMo_E2E-76.9%25_(All--5_80.6%25)-2563eb.svg" alt="LoCoMo 76.9% E2E" /></a>
@@ -20,8 +20,22 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> (<a href="https://rawmemory.app/zh/">中文官网</a>) · <a href="https://rawmemory.app/mcp">7-Tool MCP</a> · <a href="https://rawmemory.app/benchmarks">Benchmarks</a> · <a href="https://rawmemory.app/compare/">Compare</a> · <a href="https://rawmemory.app/beta">Beta Portal</a> · <a href="docs/PLUGIN_SDK.md">Plugin SDK</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://github.com/rawmemory">Raw Memory Org</a> · <a href="https://github.com/rawmemory/raw-memory/releases">macOS App (.dmg)</a> · <a href="https://rawmemory.app/mcp">CLI &amp; MCP</a> · <a href="https://rawmemory.app/benchmarks">Benchmarks</a> · <a href="https://github.com/rawmemory/awesome-personal-context">Awesome Catalog</a> · <a href="docs/PLUGIN_SDK.md">Plugin SDK</a>
 </p>
+
+---
+
+## What's Inside This Repository
+
+This is the **official flagship repository** of the [Raw Memory](https://github.com/rawmemory) organization, housing both the local memory engine and native desktop client in one version-synchronized workspace:
+
+| Component | Path | What it ships |
+| :--- | :--- | :--- |
+| **`Raw Memory.app` (macOS 14+)** | [`native/RawMemoryApp/`](native/RawMemoryApp/README.md) | Native SwiftUI menu bar shell, embedded Workbench, Focus capture & signed `.dmg` in [Releases](https://github.com/rawmemory/raw-memory/releases) |
+| **Core Engine &amp; CLI / MCP** | [`packages/hub/`](packages/hub/) · [`packages/collectors/`](packages/collectors/) | `L0–L4` SQLite FTS5 Hybrid BM25+RRF engine, Wiki Vault, `~47-token` CLI &amp; 7-Tool Compact MCP |
+| **Tiered Local Vault** | [`packages/vault/`](packages/vault/README.md) | Per-record AES-256-GCM encrypted vault with Touch ID approval &amp; origin-bound Blind Fill |
+| **Web Workbench &amp; Evals** | [`web/`](web/) · [`packages/eval/`](packages/eval/) · [`benchmarks/`](benchmarks/README.md) | Local `:8765` Workbench UI, Connect Agents Studio &amp; LoCoMo / LongMemEval harness |
+| **`Read for Agent` Extension** | [`extensions/browser/`](extensions/browser/README.md) | MV3 browser extension with Defuddle extraction, dwell gating &amp; Vault Blind Fill |
 
 ---
 
@@ -54,7 +68,7 @@ Most AI memory tools upload your life into an opaque cloud vector database and f
 Copy and paste this single paragraph into **Claude Code, Cursor, Codex, Antigravity, or Windsurf** — your agent downloads Raw Memory, verifies the local engine, runs a safe initial sync, and auto-connects the 7-tool Compact MCP:
 
 ```text
-Please download, install, and initialize Raw Memory for me: follow https://rawmemory.app/agent-install.md (or if web fetch is unavailable, run `curl -fsSL https://rawmemory.app/install | bash` on Apple Silicon macOS, or clone https://github.com/rawmemory/context-instrumentality-project and run `uv sync`), verify the local engine, run a safe initial sync, auto-connect Raw Memory's 7-tool Compact MCP to your current agent, and then guide me with 2–3 quick questions to generate my first memories, set up ongoing maintenance, and open the local Workbench.
+Please download, install, and initialize Raw Memory for me: follow https://rawmemory.app/agent-install.md (or if web fetch is unavailable, run `curl -fsSL https://rawmemory.app/install | bash` on Apple Silicon macOS, or clone https://github.com/rawmemory/raw-memory and run `uv sync`), verify the local engine, run a safe initial sync, auto-connect Raw Memory's 7-tool Compact MCP to your current agent, and then guide me with 2–3 quick questions to generate my first memories, set up ongoing maintenance, and open the local Workbench.
 ```
 
 > Inspect the exact non-destructive step-by-step runbook: **[`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)** · **[`rawmemory.app/agent-install.md`](https://rawmemory.app/agent-install.md)**
@@ -174,7 +188,18 @@ Compact profile exposes **7 high-signal tools** designed to prevent context rot 
 - **RFCs & Specs**: [RFC-0002 (Hub & Agent-as-Curator)](docs/rfc/0002-hub-v2-agent-curator.md) · [RFC-0003 (Reflexive Meta Benchmark)](docs/rfc/0003-meta-memory-benchmark.md) · [Event Schema](schema/context-event.schema.json) · [Connector Plugin SDK](docs/PLUGIN_SDK.md) · [Roadmap](ROADMAP.md)
 - [Rehearse a historical rebuild on an isolated snapshot](docs/HISTORICAL_DREAM.md) and review the evidence before applying changes.
 - **Research Library**: [Research Index](docs/research/README.md) · [28 Open-Source Projects Digest](docs/research/projects-digest.md) · [22 Papers & Blogs Digest](docs/research/papers-blogs-digest.md)
-- **Community & Governance**: [Contributing Guide](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [GitHub Discussions](https://github.com/rawmemory/context-instrumentality-project/discussions)
+- **Community & Governance**: [Contributing Guide](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [GitHub Discussions](https://github.com/rawmemory/raw-memory/discussions)
+
+---
+
+## Raw Memory Ecosystem
+
+| Repository | Scope | Description |
+| :--- | :---: | :--- |
+| **[rawmemory/raw-memory](https://github.com/rawmemory/raw-memory)** | Core + App | Flagship local-first memory engine, `Raw Memory.app`, `Read for Agent`, CLI/MCP &amp; Touch ID Vault *(you are here)* |
+| **[rawmemory/awesome-personal-context](https://github.com/rawmemory/awesome-personal-context)** | Open Research | Strictly curated, human-reviewed catalog of 73+ Personal Context systems across the 4-stage loop |
+| **[rawmemory/record-for-agent-skill](https://github.com/rawmemory/record-for-agent-skill)** | Official Skill | Zero-API SenseVoice transcription &amp; 3D-Speaker diarization skill for [Record for Agent (iOS/Watch)](https://apps.apple.com/us/app/record-for-agent/id6831018336) |
+| **[BENZEMA216/rawmemory-connectors](https://github.com/BENZEMA216/rawmemory-connectors)** · **[Registry](https://github.com/BENZEMA216/rawmemory-connectors-registry)** | Community | Independent `.rmplugin` connectors &amp; SHA-256 verified directory (isolated outside core for neutrality) |
 
 ## License
 

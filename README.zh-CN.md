@@ -1,13 +1,13 @@
 <p align="center">
-  <img src="assets/eva-context-banner.png" alt="Raw Memory · Context 补全计划" width="100%" />
+  <a href="https://rawmemory.app/zh/"><img src="assets/raw-memory-banner.png" alt="Raw Memory · 本地优先个人记忆引擎与 macOS 桌面客户端" width="100%" /></a>
 </p>
 
 <h1 align="center">Raw Memory · 本地优先个人原始数据与记忆引擎</h1>
 
 <p align="center">
-  <a href="https://github.com/rawmemory/context-instrumentality-project/actions/workflows/ci.yml"><img src="https://github.com/rawmemory/context-instrumentality-project/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/rawmemory/raw-memory/actions/workflows/ci.yml"><img src="https://github.com/rawmemory/raw-memory/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-brightgreen.svg" alt="MIT License" /></a>
-  <a href="https://github.com/rawmemory/context-instrumentality-project/releases"><img src="https://img.shields.io/github/v/release/rawmemory/context-instrumentality-project?include_prereleases&label=release" alt="Release" /></a>
+  <a href="https://github.com/rawmemory/raw-memory/releases"><img src="https://img.shields.io/github/v/release/rawmemory/raw-memory?include_prereleases&label=release" alt="Release" /></a>
   <a href="https://rawmemory.app/zh/"><img src="https://img.shields.io/badge/website-rawmemory.app%2Fzh-111111.svg" alt="中文官网" /></a>
   <a href="https://rawmemory.app/zh/benchmarks"><img src="https://img.shields.io/badge/LongMemEval--S_E2E-89.6%25_($0_cloud)-16a34a.svg" alt="LongMemEval-S 89.6% E2E" /></a>
   <a href="https://rawmemory.app/zh/benchmarks"><img src="https://img.shields.io/badge/LoCoMo_E2E-76.9%25_(All--5_80.6%25)-2563eb.svg" alt="LoCoMo 76.9% E2E" /></a>
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://rawmemory.app/zh/">中文官网</a> · <a href="https://rawmemory.app/zh/mcp">7 工具 MCP</a> · <a href="https://rawmemory.app/zh/benchmarks">公开评测</a> · <a href="https://rawmemory.app/compare/">竞品对比</a> · <a href="https://rawmemory.app/beta">核心内测页</a> · <a href="docs/PLUGIN_SDK.md">插件 SDK</a>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://github.com/rawmemory">Raw Memory 组织</a> · <a href="https://github.com/rawmemory/raw-memory/releases">macOS 客户端 (.dmg)</a> · <a href="https://rawmemory.app/zh/mcp">CLI &amp; MCP</a> · <a href="https://rawmemory.app/zh/benchmarks">公开评测</a> · <a href="https://github.com/rawmemory/awesome-personal-context/blob/main/README.zh-CN.md">个人上下文图谱</a> · <a href="docs/PLUGIN_SDK.md">插件 SDK</a>
 </p>
 
 ---
@@ -40,6 +40,20 @@
 
 ---
 
+## 本仓库包含的核心组件（引擎 + 原生桌面 App 一体仓）
+
+本仓库是 **[Raw Memory](https://github.com/rawmemory)** 组织的官方主仓，统一维护本地记忆引擎与原生桌面客户端（版本与安装包同步发布）：
+
+| 组件 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| **`Raw Memory.app`（macOS 14+）** | [`native/RawMemoryApp/`](native/RawMemoryApp/README.md) | 原生 SwiftUI 菜单栏客户端、嵌入式工作台与焦点采集，安装包见 [Releases](https://github.com/rawmemory/raw-memory/releases) |
+| **核心引擎与 CLI / MCP** | [`packages/hub/`](packages/hub/) · [`packages/collectors/`](packages/collectors/) | `L0–L4` SQLite FTS5 混合检索、Wiki Vault、`~47-token` CLI 与 7 工具 Compact MCP |
+| **分级加密私密库** | [`packages/vault/`](packages/vault/README.md) | 逐条 AES-256-GCM 加密存储、Touch ID 审批与域名绑定 Blind Fill |
+| **工作台与评测套件** | [`web/`](web/) · [`packages/eval/`](packages/eval/) · [`benchmarks/`](benchmarks/README.md) | 本地 `:8765` Workbench UI、一键接入 Agent Studio 与 LoCoMo / LongMemEval 基准 |
+| **`Read for Agent` 浏览器扩展** | [`extensions/browser/`](extensions/browser/README.md) | MV3 扩展，Defuddle 正文提纯、有效停留门控与 Vault 盲填 |
+
+---
+
 ## 快速安装（2 分钟开箱 · 本地永久 $0）
 
 ### 方式 1 · 复制一段话给你的 AI Agent 自动安装并初始化（推荐）
@@ -47,7 +61,7 @@
 直接把下面这段话粘贴给 **Claude Code、Cursor、Codex、Antigravity 或 Windsurf**，Agent 会自动完成下载、引擎检查、首次安全增量同步并接入 7 工具 Compact MCP：
 
 ```text
-请帮我下载、安装并初始化 Raw Memory：先读取 https://rawmemory.app/agent-install.md（如无法联网读取，则按 macOS Apple Silicon 运行 `curl -fsSL https://rawmemory.app/install | bash`，或克隆 https://github.com/rawmemory/context-instrumentality-project 用 `uv sync` 安装），完成本地引擎检查、首次安全同步并自动接入当前 Agent 的 7 工具 Compact MCP，然后用两三个简单问题引导我生成首批记忆、配置后续每日维护方式，并告诉我工作台地址。
+请帮我下载、安装并初始化 Raw Memory：先读取 https://rawmemory.app/agent-install.md（如无法联网读取，则按 macOS Apple Silicon 运行 `curl -fsSL https://rawmemory.app/install | bash`，或克隆 https://github.com/rawmemory/raw-memory 用 `uv sync` 安装），完成本地引擎检查、首次安全同步并自动接入当前 Agent 的 7 工具 Compact MCP，然后用两三个简单问题引导我生成首批记忆、配置后续每日维护方式，并告诉我工作台地址。
 ```
 
 > 审查完整的非破坏性执行步骤：**[`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)** · **[`rawmemory.app/agent-install.md`](https://rawmemory.app/agent-install.md)**
@@ -131,8 +145,19 @@ make check-all
 
 ---
 
+---
+
+## Raw Memory 生态全景
+
+| 仓库 | 定位 | 说明 |
+| :--- | :---: | :--- |
+| **[rawmemory/raw-memory](https://github.com/rawmemory/raw-memory)** | 核心引擎 + App | 本地优先个人记忆引擎、`Raw Memory.app`、`Read for Agent`、CLI/MCP 与 Touch ID Vault *（当前仓库）* |
+| **[rawmemory/awesome-personal-context](https://github.com/rawmemory/awesome-personal-context)** | 中立研究图谱 | 严格人工审核的 73+ 纯个人上下文系统目录与四阶段闭环看板 |
+| **[rawmemory/record-for-agent-skill](https://github.com/rawmemory/record-for-agent-skill)** | 官方语音 Skill | 零 API SenseVoice 离线转写与 3D-Speaker 声纹分轨（配套 [Record for Agent App](https://apps.apple.com/us/app/record-for-agent/id6831018336)） |
+| **[BENZEMA216/rawmemory-connectors](https://github.com/BENZEMA216/rawmemory-connectors)** · **[社区目录](https://github.com/BENZEMA216/rawmemory-connectors-registry)** | 独立社区生态 | 与核心物理隔离的 `.rmplugin` 社区连接器与 SHA-256 校验目录 |
+
 ## 导航与开源治理
 
 - **架构与协议**：[RFC-0002](docs/rfc/0002-hub-v2-agent-curator.md) · [RFC-0003](docs/rfc/0003-meta-memory-benchmark.md) · [事件 Schema](schema/context-event.schema.json) · [插件 SDK](docs/PLUGIN_SDK.md) · [Roadmap](ROADMAP.md)
-- **开源社区**：[贡献指南 (CONTRIBUTING)](CONTRIBUTING.md) · [安全策略 (SECURITY)](SECURITY.md) · [行为准则 (CODE_OF_CONDUCT)](CODE_OF_CONDUCT.md) · [GitHub Discussions](https://github.com/rawmemory/context-instrumentality-project/discussions)
+- **开源社区**：[贡献指南 (CONTRIBUTING)](CONTRIBUTING.md) · [安全策略 (SECURITY)](SECURITY.md) · [行为准则 (CODE_OF_CONDUCT)](CODE_OF_CONDUCT.md) · [GitHub Discussions](https://github.com/rawmemory/raw-memory/discussions)
 - **开源协议**：本项目基于 **[MIT License](LICENSE)** 开源。
