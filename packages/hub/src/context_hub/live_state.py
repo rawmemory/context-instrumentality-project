@@ -1,0 +1,220 @@
+"""The live context shown to agents and the freshness gauge share one indexed scope."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from typing import Any
+
+from .evidence_visibility import raw_scope_sql
+
+_DAY = 86_400_000
+_FINISHED = ("closed", "merged", "done", "completed", "cancelled", "canceled")
+_WORK_KINDS = (
+    "issue",
+    "pull_request",
+    "pr",
+    "discussion",
+    "github_issue",
+    "github_pr",
+    "github_pull_request",
+    "github_discussion",
+)
+
+
+def _state(ctx: dict[str, Any]) -> str:
+    return (str(ctx.get("state") or "").strip() or str(ctx.get("status") or "").strip()).lower()
+
+
+@dataclass(frozen=True)
+class Transition:
+    stale: bool = False
+    changed: bool = False
+    membership_change: bool = False
+    observed: bool = False
+
+
+def transition(
+    row: sqlite3.Row,
+    old_ctx: dict[str, Any],
+    event: dict[str, Any],
+    until: int | None,
+) -> Transition:
+    """The SDK hashes content independently of the renewable observation deadline."""
+    src = row["source"]
+    ctx = event.get("context") or {}
+    if (
+        src not in ("calendar.local", "dev.github")
+        and until is None
+        and row["valid_until"] is None
+        and ctx.get("consumption_mode") != "live_state"
+        and old_ctx.get("consumption_mode") != "live_state"
+    ):
+        return Transition()
+    before, after = _state(old_ctx), _state(ctx)
+    # GitHub uses updatedAt. Calendar start times can legitimately move backwards.
+    if event["t_observed"] < row["t_observed"] or (
+        src == "dev.github"
+        and (
+            event["t_start"] < row["t_start"]
+            or (
+                event["t_start"] == row["t_start"]
+                and before in _FINISHED
+                and after not in _FINISHED
+            )
+        )
+    ):
+        return Transition(stale=True)
+    changed = before != after or any(row[k] != event[k] for k in ("kind", "t_start", "t_end"))
+    prior = row["valid_until"]
+    # Adding a TTL or shortening one is a durable restriction. A lease extension
+    # can never undo a terminal state, even if a provider reuses a text digest.
+    return Transition(
+        changed=changed,
+        membership_change=until is not None and (prior is None or until < prior),
+        observed=event["t_observed"] > row["t_observed"] or (until is not None and until != prior),
+    )
+
+
+def advance_observation(
+    conn: sqlite3.Connection,
+    existing: sqlite3.Row,
+    payload: dict[str, Any],
+    observed: int,
+    until: int | None,
+) -> sqlite3.Row:
+    """An unchanged poll is not a new edition of the source or its episode.
+
+    This is transient state, like a sync checkpoint. Replaying the append-only
+    evidence log must not extend a lease until its producer confirms it again.
+    """
+    deadline = existing["valid_until"]
+    payload["t_observed"] = observed
+    if (
+        deadline is not None
+        and until is not None
+        and until > deadline
+        and _state(payload.get("context") or {}) not in _FINISHED
+    ):
+        deadline = until
+        payload["valid_until"] = until
+        payload.setdefault("context", {})["valid_until"] = until
+    conn.execute(
+        "UPDATE raw_events SET t_observed=?,valid_until=?,event_json=? WHERE id=?",
+        (
+            observed,
+            deadline,
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            existing["id"],
+        ),
+    )
+    return conn.execute("SELECT * FROM raw_events WHERE id=?", (existing["id"],)).fetchone()
+
+
+def _scope(
+    conn: sqlite3.Connection,
+    now: int,
+    *,
+    days: int = 14,
+    project: str | None = None,
+    agent: bool = True,
+) -> tuple[str, dict[str, Any]]:
+    """Disjoint, bounded index ranges. A legacy read-only database may lack the TTL column."""
+    args = {
+        "now": now,
+        "horizon": now + max(1, int(days)) * _DAY,
+        "soon": now + 2 * _DAY,
+        "calendar_start": now - _DAY,
+        "gh_start": now - 30 * _DAY,
+        "project": project,
+    }
+    has_ttl = any(col[1] == "valid_until" for col in conn.execute("PRAGMA table_info(raw_events)"))
+    allowed = (
+        raw_scope_sql() if agent else "source!='vault' COLLATE NOCASE AND source NOT LIKE 'vault.%'"
+    )
+    if project:
+        allowed += " AND project=:project"
+    legacy = "valid_until IS NULL AND " if has_ttl else ""
+
+    # Pull only the ranking fields. The snippet, title and locator are read for
+    # the final page only. Neither health nor ranking needs unbounded bodies.
+    def rows(condition: str, expiry: str) -> str:
+        return f"""
+            SELECT id,source,t_start,updated_at,{expiry} AS deadline,
+                LOWER(COALESCE(NULLIF(TRIM(json_extract(event_json,'$.context.state')),''),
+                               TRIM(json_extract(event_json,'$.context.status')),'')) AS state
+            FROM raw_events
+            WHERE deleted=0 AND {condition} AND {allowed}
+              AND (source!='calendar.local' OR t_start<=:horizon)
+              AND (source!='dev.github' OR kind IN {_WORK_KINDS})
+              AND (event_json IS NULL OR json_valid(event_json))
+        """
+
+    fallback = """CAST(COALESCE(json_extract(event_json,'$.valid_until'),
+                       json_extract(event_json,'$.context.valid_until')) AS INTEGER)"""
+    ranges = [
+        rows(
+            legacy
+            + "source='calendar.local' AND t_start BETWEEN :calendar_start AND :horizon AND t_end>:now",
+            fallback,
+        ),
+        rows(legacy + "source='dev.github' AND t_start>=:gh_start", fallback),
+    ]
+    if has_ttl:
+        ranges.insert(0, rows("valid_until IS NOT NULL AND valid_until>:now", "valid_until"))
+    return (
+        f"""WITH candidates AS ({" UNION ALL ".join(ranges)}),
+        active AS (
+            SELECT * FROM candidates
+            WHERE (deadline IS NULL OR deadline>:now) AND state NOT IN {_FINISHED}
+        )""",
+        args,
+    )
+
+
+def active_counts(conn: sqlite3.Connection, now: int) -> dict[str, int]:
+    sql, args = _scope(conn, now)
+    return dict(conn.execute(sql + " SELECT source, COUNT(*) FROM active GROUP BY source", args))
+
+
+def active_page(
+    conn: sqlite3.Connection,
+    now: int,
+    *,
+    days: int,
+    project: str | None,
+    limit: int,
+    agent: bool,
+) -> list[dict[str, Any]]:
+    sql, args = _scope(conn, now, days=days, project=project, agent=agent)
+    args["limit"] = min(50, max(1, int(limit)))
+    sql += """, ranked AS (
+        SELECT *, CASE
+            WHEN source='calendar.local' AND t_start<=:soon THEN 0
+            WHEN deadline<=:soon THEN 1
+            WHEN source='calendar.local' THEN 2
+            WHEN deadline IS NOT NULL THEN 3
+            ELSE 4 END AS priority
+        FROM active
+    ), page AS (
+        SELECT *, CASE WHEN priority IN (0,2) THEN t_start
+                       WHEN priority IN (1,3) THEN deadline ELSE -MAX(updated_at,t_start) END AS ordering
+        FROM ranked ORDER BY priority,ordering,id LIMIT :limit
+    )
+    SELECT r.id,r.source,r.kind,r.project,r.title,substr(r.body_text,1,240) AS snippet,
+           r.t_start,r.t_end,p.deadline AS valid_until,r.locator,r.privacy_tier,
+           COALESCE(NULLIF(p.state,''), CASE WHEN p.source='calendar.local'
+                                            THEN 'upcoming' ELSE 'open' END) AS state
+    FROM page p CROSS JOIN raw_events r ON r.id=p.id
+    ORDER BY p.priority,p.ordering,p.id"""
+    return [dict(row) for row in conn.execute(sql, args)]
+
+
+def sync_time(last_run: dict[str, Any] | None, now: int, field: str = "at_ms") -> int | None:
+    """Ignore corrupt/future timestamps. A failed attempt is never evidence of freshness."""
+    try:
+        ts = int((last_run or {}).get(field) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return ts if 0 < ts <= now else None

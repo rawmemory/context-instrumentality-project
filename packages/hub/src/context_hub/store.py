@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import evidence_withdrawal as withdrawal
+from . import live_state
 from .agent_catalog import catalog_entries
 from .anchors import (
     canonicalize_url,
@@ -1289,8 +1290,13 @@ class HubStore:
                     (event["source"], prov["connector"], prov["source_id"]),
                 ).fetchone()
             valid_until = _extract_valid_until(event)
+            # An older producer may omit the TTL, even on an edited payload.
+            # Missing information cannot extend a previously bounded record.
+            if existing is not None and valid_until is None:
+                valid_until = existing["valid_until"]
             if valid_until is not None:
                 event["valid_until"] = valid_until
+                context["valid_until"] = valid_until
             event["anchors"] = anchors
             title, full_body = _extract_title_and_body(event)
             if (
@@ -1387,16 +1393,24 @@ class HubStore:
                             classify_ambient_media_signal({"context": old_ctx, "body_text": full_body})["is_low_signal"]
                             != classify_ambient_media_signal({"context": context, "body_text": full_body})["is_low_signal"]
                         )
-                if old_hash == content_hash and not switched_capture and not metadata_changed:
+                change = live_state.transition(existing, old_ctx, event, valid_until)
+                if change.stale or (
+                    old_hash == content_hash and not switched_capture and not metadata_changed
+                    and not change.membership_change and not change.changed
+                ):
+                    if change.observed:
+                        existing = live_state.advance_observation(
+                            conn, existing, old_payload, event["t_observed"], valid_until,
+                        )
                     # Content identity is independent of permission. A late restriction must
                     # immediately reach dependent memories, even when the text never changed.
-                    if event["privacy"].get("locked") and (
-                        not old_lock or tier != existing["privacy_tier"]
-                        or not set(pii_tags).issubset(old_privacy.get("pii_tags") or [])
-                    ):
-                        restricted = strictest_tier([existing["privacy_tier"], tier])
+                    restricted = strictest_tier([existing["privacy_tier"], tier])
+                    if restricted != existing["privacy_tier"] or (event["privacy"].get("locked") and (
+                        not old_lock or not set(pii_tags).issubset(old_privacy.get("pii_tags") or [])
+                    )):
                         refreshed = self._update_raw_privacy_tx(
-                            conn, existing["id"], restricted, now, lock=True, tags=pii_tags,
+                            conn, existing["id"], restricted, now,
+                            lock=bool(old_lock or event["privacy"].get("locked")), tags=pii_tags,
                         )
                         return {
                             "status": "updated", "event": refreshed, "episode_id": existing["episode_id"],
@@ -1424,10 +1438,7 @@ class HubStore:
                     or signal_changed
                     or old_project != str(eff_project or "")
                     or existing["actor"] != event.get("actor")
-                    or (is_pure_live and (
-                        existing["t_start"] != event["t_start"] or existing["t_end"] != event["t_end"]
-                        or existing["valid_until"] != valid_until
-                    ))
+                    or change.changed
                 )
                 text_or_scope_changed = changed_claim or old_tier != tier
                 if changed_claim:
@@ -9821,130 +9832,12 @@ class HubStore:
         project: str | None = None,
         agent: bool = True,
     ) -> list[dict[str, Any]]:
-        """Fast (<5ms) indexed read of active, non-expired shareable live_state/hybrid items."""
+        """Open work and upcoming events within their validity window."""
         cur_ms = int(now_ms) if now_ms is not None else _current_now_ms()
-        lim = max(1, min(int(limit), 50))
-        horizon_ms = cur_ms + max(1, int(horizon_days)) * 86_400_000
-        gh_lookback_ms = cur_ms - 30 * 86_400_000
-        priv_sql = "AND " + raw_scope_sql() if agent else "AND source!='vault' AND source NOT LIKE 'vault.%'"
-        proj_sql = " AND project = ?" if project else ""
-        proj_params: tuple[Any, ...] = (project,) if project else ()
-
-        candidates: dict[str, sqlite3.Row] = {}
         with self._tx(False) as conn:
-            raw_cols = {r[1] for r in conn.execute("PRAGMA table_info(raw_events)").fetchall()}
-            has_valid_until = "valid_until" in raw_cols
-            vu_sel = "valid_until" if has_valid_until else "NULL AS valid_until"
-            vu_not_expired = "AND (valid_until IS NULL OR valid_until >= ?)" if has_valid_until else ""
-            vu_param: tuple[Any, ...] = (cur_ms,) if has_valid_until else ()
-
-            # 1. Any event with explicit non-expired `valid_until >= cur_ms` (indexed)
-            if has_valid_until:
-                for row in conn.execute(
-                    f"""SELECT id, source, kind, project, title, body_text, t_start, t_end,
-                               updated_at, locator, privacy_tier, {vu_sel}, event_json
-                        FROM raw_events
-                        WHERE deleted = 0
-                          AND valid_until IS NOT NULL
-                          AND valid_until >= ?
-                          {priv_sql}{proj_sql}
-                        ORDER BY valid_until ASC, t_start ASC
-                        LIMIT ?""",
-                    (cur_ms, *proj_params, lim * 3),
-                ).fetchall():
-                    candidates[str(row["id"])] = row
-
-            # 2. Upcoming / in-progress `calendar.local` events within horizon (indexed by source, t_start)
-            cal_lookback_ms = cur_ms - 86_400_000
-            for row in conn.execute(
-                f"""SELECT id, source, kind, project, title, body_text, t_start, t_end,
-                           updated_at, locator, privacy_tier, {vu_sel}, event_json
-                    FROM raw_events
-                    WHERE deleted = 0
-                      AND source = 'calendar.local'
-                      AND t_start >= ?
-                      AND t_start <= ?
-                      AND t_end >= ?
-                      {vu_not_expired}
-                      {priv_sql}{proj_sql}
-                    ORDER BY t_start ASC
-                    LIMIT ?""",
-                (cal_lookback_ms, horizon_ms, cur_ms, *vu_param, *proj_params, lim * 2),
-            ).fetchall():
-                candidates[str(row["id"])] = row
-
-            # 3. Open `dev.github` PRs / Issues within last 30 days (indexed by source, t_start)
-            for row in conn.execute(
-                f"""SELECT id, source, kind, project, title, body_text, t_start, t_end,
-                           updated_at, locator, privacy_tier, {vu_sel}, event_json
-                    FROM raw_events
-                    WHERE deleted = 0
-                      AND source = 'dev.github'
-                      AND t_start >= ?
-                      {vu_not_expired}
-                      {priv_sql}{proj_sql}
-                    ORDER BY t_start DESC
-                    LIMIT ?""",
-                (gh_lookback_ms, *vu_param, *proj_params, lim * 2),
-            ).fetchall():
-                candidates[str(row["id"])] = row
-
-        items_scored: list[tuple[tuple[int, int], dict[str, Any]]] = []
-        soon_cutoff = cur_ms + 48 * 3_600_000
-        closed_states = {"closed", "merged", "done", "completed", "cancelled", "canceled"}
-        for row in candidates.values():
-            payload: dict[str, Any] = {}
-            if row["event_json"]:
-                with suppress(ValueError):
-                    obj = json.loads(row["event_json"])
-                    if isinstance(obj, dict):
-                        payload = obj
-            ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
-            state_str = str(ctx.get("state") or ctx.get("status") or "").strip().lower()
-            src = str(row["source"] or "")
-            vu_val = int(row["valid_until"]) if row["valid_until"] is not None else _extract_valid_until(payload)
-            if vu_val is not None and vu_val < cur_ms:
-                continue
-            if src == "dev.github" and state_str in closed_states:
-                continue
-            if src == "calendar.local" and state_str in closed_states:
-                continue
-
-            t_start = int(row["t_start"] or 0)
-            t_end = int(row["t_end"] or t_start)
-            updated_at = int(row["updated_at"] or t_end)
-            if src == "calendar.local" and t_start <= soon_cutoff:
-                sort_key = (0, t_start)
-            elif vu_val is not None and vu_val <= soon_cutoff:
-                sort_key = (1, vu_val)
-            elif src == "calendar.local":
-                sort_key = (2, t_start)
-            elif vu_val is not None:
-                sort_key = (3, vu_val)
-            else:
-                sort_key = (4, -max(updated_at, t_start))
-
-            items_scored.append(
-                (
-                    sort_key,
-                    {
-                        "id": str(row["id"]),
-                        "source": src,
-                        "kind": str(row["kind"] or ""),
-                        "project": row["project"],
-                        "title": str(row["title"] or ""),
-                        "snippet": str(row["body_text"] or "")[:240],
-                        "t_start": t_start,
-                        "t_end": t_end,
-                        "valid_until": vu_val,
-                        "locator": row["locator"],
-                        "state": state_str or ("upcoming" if src == "calendar.local" else "open"),
-                        "privacy_tier": str(row["privacy_tier"] or "shareable"),
-                    },
-                )
+            return live_state.active_page(
+                conn, cur_ms, days=horizon_days, project=project, agent=agent, limit=limit,
             )
-        items_scored.sort(key=lambda pair: pair[0])
-        return [item for _, item in items_scored[:lim]]
 
     def what_was_i_doing(
         self,
@@ -11718,14 +11611,6 @@ class HubStore:
             if ns:
                 plugin_by_src[ns] = pl
 
-        live_items = self.get_live_working_context(
-            now_ms=cur_ms,
-            horizon_days=14,
-            limit=50,
-            agent=True,
-        )
-        live_counts_by_src: Counter[str] = Counter(str(it.get("source") or "") for it in live_items)
-
         raw_stats: dict[str, dict[str, int]] = {}
         ep_stats: dict[str, dict[str, int]] = {}
         mem_stats: dict[str, dict[str, int]] = {}
@@ -11737,6 +11622,8 @@ class HubStore:
         secret_tier_leaks = 0
 
         with self._tx(False) as conn:
+            live_counts_by_src = live_state.active_counts(conn, cur_ms)
+            live_total = sum(live_counts_by_src.values())
             m_cols = self._memory_columns(conn)
             raw_indexes = {
                 str(r[1]) for r in conn.execute("PRAGMA index_list(raw_events)").fetchall()
@@ -11939,6 +11826,11 @@ class HubStore:
             label = str((pl or {}).get("name") or default_labels.get(src) or src)
             last_run = (pl or {}).get("last_run") if isinstance((pl or {}).get("last_run"), dict) else None
             last_sync_ok = True if last_run is None else bool(last_run.get("ok", True))
+            last_sync_at = live_state.sync_time(last_run, cur_ms)
+            last_success = last_sync_at if last_sync_ok else live_state.sync_time(
+                last_run, cur_ms, "last_success_at_ms",
+            )
+            fresh_at = max(last_ev_ms, last_success or 0)
 
             other_curated = any(c > 0 for s2, c in curated_by_src.items() if s2 != src)
             is_narrative_lane = cmode in {"narrative", "hybrid"} and src != "window"
@@ -11970,6 +11862,8 @@ class HubStore:
                 "recalled_count": rec_cnt,
                 "last_event_at_ms": last_ev_ms,
                 "last_sync_ok": last_sync_ok,
+                "last_sync_at_ms": last_sync_at,
+                "last_successful_sync_at_ms": last_success,
                 "starving": starving,
             }
             sources_out.append(entry)
@@ -11982,7 +11876,7 @@ class HubStore:
                 pl
                 and pl.get("enabled", True)
                 and last_ev_ms > 0
-                and (cur_ms - last_ev_ms) > 14 * 86_400_000
+                and (cur_ms - fresh_at) > 14 * 86_400_000
             ):
                 stale_sources.append(entry)
 
@@ -12048,8 +11942,8 @@ class HubStore:
             fresh_summary = f"{len(stale_sources)} 个数据源超过 14 天未更新"
         else:
             fresh_summary = (
-                f"实时态势 {len(live_items)} 条活跃，内容保持新鲜"
-                if live_items
+                f"实时态势 {live_total} 条活跃，内容保持新鲜"
+                if live_total
                 else "近期同步与有效期状态良好"
             )
 
@@ -12120,7 +12014,7 @@ class HubStore:
                 "status": _dim_status(fresh_score),
                 "summary": fresh_summary,
                 "metrics": {
-                    "live_active_count": len(live_items),
+                    "live_active_count": live_total,
                     "overdue_ttl_memories": overdue_ttl_cnt,
                     "expired_evidence_records": blocked[Withheld.EXPIRED],
                     "stale_sources": [s["source"] for s in stale_sources],
@@ -12228,6 +12122,6 @@ class HubStore:
             "dimensions": dimensions,
             "sources": sources_out,
             "by_source": by_source,
-            "live_active_count": len(live_items),
+            "live_active_count": live_total,
             "alerts": alerts,
         }

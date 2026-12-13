@@ -485,6 +485,7 @@ class PluginManager:
             "meta": {},
             "registries": [],
             "last_runs": {},
+            "last_syncs": {},
             "privacy_overrides": {},
             "_corrupt": False,
         }
@@ -494,11 +495,19 @@ class PluginManager:
             obj, is_corrupt = read_json_dict_safe(self.state_path)
             if is_corrupt or not isinstance(obj, dict):
                 return {**default, "_corrupt": True}
+            runs = dict(obj.get("last_runs") or {})
+            syncs = dict(obj.get("last_syncs") or {})
+            # Retain the most recent real sync from pre-v2. A settings check
+            # must not move the delivery clock or clear a failure.
+            for plugin_id, record in runs.items():
+                if isinstance(record, dict) and record.get("action") in SYNC_ACTION_IDS:
+                    syncs.setdefault(plugin_id, record)
             return {
                 "enabled": dict(obj.get("enabled") or {}),
                 "meta": dict(obj.get("meta") or {}),
                 "registries": list(obj.get("registries") or []),
-                "last_runs": dict(obj.get("last_runs") or {}),
+                "last_runs": runs,
+                "last_syncs": syncs,
                 "privacy_overrides": dict(obj.get("privacy_overrides") or {}),
                 "_corrupt": False,
             }
@@ -566,6 +575,13 @@ class PluginManager:
             if state.get("_corrupt"):
                 return
             state.setdefault("last_runs", {})[plugin_id] = record
+            if record.get("action") in SYNC_ACTION_IDS:
+                previous = state["last_syncs"].get(plugin_id)
+                previous = previous if isinstance(previous, dict) else {}
+                last_success = previous.get("at_ms") if previous.get("ok") else previous.get("last_success_at_ms")
+                state["last_syncs"][plugin_id] = {
+                    **record, "last_success_at_ms": record.get("at_ms") if record.get("ok") else last_success,
+                }
             self._save_state(state)
 
     def _append_plugin_log(self, plugin_id: str, message: str) -> None:
@@ -1234,8 +1250,10 @@ class PluginManager:
             elif manifest.sync_interval_seconds is not None:
                 cooldown_s = float(manifest.sync_interval_seconds)
 
-            last_run = (state.get("last_runs") or {}).get(manifest.id)
-            last_at_ms = int(last_run.get("at_ms") or 0) if isinstance(last_run, dict) else 0
+            last_run = (state.get("last_syncs") or {}).get(manifest.id)
+            last_at_ms = last_run.get("at_ms") if isinstance(last_run, dict) else 0
+            if type(last_at_ms) is not int or last_at_ms > cur_ms:
+                last_at_ms = 0
             if not force and last_at_ms > 0 and (cur_ms - last_at_ms) < int(cooldown_s * 1000):
                 skipped_plugins.append({"plugin_id": manifest.id, "reason": "cooldown"})
                 continue
@@ -1475,7 +1493,7 @@ class PluginManager:
         if not self.plugins_dir.is_dir():
             return []
         state = self._load_state()
-        last_runs = state.get("last_runs") or {}
+        last_runs = state.get("last_syncs") or {}
         plugins: list[dict[str, Any]] = []
         for entry in sorted(self.plugins_dir.iterdir()):
             if not entry.is_dir() or entry.name.startswith("."):
@@ -1564,6 +1582,7 @@ class PluginManager:
             state["enabled"].pop(plugin_id, None)
             state["meta"].pop(plugin_id, None)
             state.setdefault("last_runs", {}).pop(plugin_id, None)
+            state.setdefault("last_syncs", {}).pop(plugin_id, None)
             state.setdefault("privacy_overrides", {}).pop(plugin_id, None)
             self._save_state(state)
         return {"ok": True, "uninstalled": plugin_id}

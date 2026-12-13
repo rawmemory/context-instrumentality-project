@@ -1,0 +1,95 @@
+"""A successful settings action is neither a sync nor a cure for a failed sync."""
+
+import json
+import sys
+
+import pytest
+
+from context_eval.plugin_manager import PluginManager
+from context_hub.models import now_ms
+from context_hub.store import HubStore
+
+PLUGIN = "rawmemory-connector-check"
+SRC = "tasks.example"
+DAY = 86_400_000
+
+
+@pytest.fixture
+def manager(tmp_path):
+    manager = PluginManager(tmp_path / "hub")
+    source = tmp_path / "plugin"
+    source.mkdir()
+    (source / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "id": PLUGIN,
+                "name": "Example calendar",
+                "version": "0.2.0",
+                "source_namespace": SRC,
+                "default_privacy": "local_only",
+                "consumption_mode": "live_state",
+                "actions": [
+                    {
+                        "id": k,
+                        "label": k,
+                        "command": [sys.executable, "-c", 'print(\'{"status":"ok"}\')'],
+                    }
+                    for k in ("sync", "diagnose")
+                ],
+            }
+        )
+    )
+    manager.install_from_local_dir(source)
+    manager.set_enabled(PLUGIN, True)
+    return manager
+
+
+def test_diagnostics_cannot_delay_delivery_or_mask_a_failed_sync(manager):
+    assert manager.run_action(PLUGIN, "diagnose")["ok"]
+    result = manager.run_scheduled_sync_cycle(default_cooldown_s=300)
+    assert len(result["ran"]) == 1
+    now = now_ms()
+    failure = {"action": "sync", "at_ms": now, "ok": False, "status": "degraded"}
+    manager._record_last_run(PLUGIN, failure)
+    assert manager.run_action(PLUGIN, "diagnose")["ok"]
+    assert manager.get_plugin(PLUGIN)["last_run"]["action"] == "diagnose"
+    record = manager.list_plugins_health_summary()[0]["last_run"]
+    assert record["status"] == "degraded"
+    assert record["ok"] is False
+    assert manager.run_scheduled_sync_cycle(default_cooldown_s=300)["ran"] == []
+    manager.uninstall_plugin(PLUGIN)
+    assert PLUGIN not in manager._load_state().get("last_syncs", {})
+
+
+def test_freshness_remembers_previous_success_but_exposes_degraded_attempt(manager, tmp_path):
+    hub = HubStore(tmp_path / "hub")
+    now = now_ms()
+    hub.ingest_event(
+        dict(
+            source=SRC,
+            actor="owner",
+            kind="task",
+            t_start=now - 21 * DAY,
+            provenance={"connector": PLUGIN, "source_id": "task"},
+            content={"text": "An open item"},
+        ),
+        write_l0=False,
+        sync_md=False,
+    )
+    with hub._tx(True) as db:
+        db.execute("UPDATE raw_events SET created_at=?", (now - 21 * DAY,))
+    # Simulate an upgrade from one last_run record per plugin.
+    state = manager._load_state()
+    state["last_runs"][PLUGIN] = {"action": "sync_now", "ok": True, "at_ms": now - DAY}
+    manager._save_state(state)
+    manager._record_last_run(PLUGIN, {"action": "diagnose", "at_ms": now - 500, "ok": True})
+    manager._record_last_run(PLUGIN, {"action": "sync_once", "at_ms": now - 10, "ok": False})
+    health = hub.get_context_health(now_ms=now, plugins=manager.list_plugins_health_summary())
+    hub.close()
+    source = health["by_source"][SRC]
+    assert source["last_sync_ok"] is False
+    assert source["last_sync_at_ms"] == now - 10
+    assert source["last_successful_sync_at_ms"] == now - DAY
+    assert health["dimensions"]["ingestion"]["score"] < 100
+    assert health["dimensions"]["freshness"]["metrics"]["stale_sources"] == []

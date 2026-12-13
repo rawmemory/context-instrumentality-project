@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -432,6 +433,9 @@ def verify_plugin_conformance(
                     # Pass 3: Verify content_hash update contract when an existing event's content changes
                     if sandbox.ingested_events:
                         sample_ev = json.loads(json.dumps(sandbox.ingested_events[0]))
+                        # This edit is a third observation. Reusing the first poll's
+                        # timestamp would correctly be rejected as an out-of-order replay.
+                        sample_ev["t_observed"] = time.time_ns() // 1_000_000
                         c_mut = sample_ev.setdefault("content", {})
                         orig_text = str(c_mut.get("text") or c_mut.get("summary") or c_mut.get("title") or "")
                         c_mut["text"] = f"{orig_text}\n[conformance-v2-content-hash-update]".strip()

@@ -1,4 +1,4 @@
-# Raw Memory 社区连接器插件协议 v1（使用指南 & 开发上传手册）
+# Raw Memory 社区连接器插件协议 v2 使用指南（兼容 v1）
 
 Raw Memory 采用与 **Magpie / Raycast / Obsidian** 相同的**「中立内核 + 社区连接器生态」**分层架构：
 
@@ -163,7 +163,7 @@ rawmemory-connector-example/
 
 ### 3. 写入数据协议：`POST /api/v2/events/batch`
 
-插件进程只需向本地总线发起标准 HTTP POST 即可将事件写入 Raw Memory（内置基于 `(source, provenance.source_id)` 的幂等去重）：
+插件进程只需向本地总线发起标准 HTTP POST 即可将事件写入 Raw Memory，同一条记录按 `(source, provenance.connector, provenance.source_id)` 去重：
 
 ```json
 {
@@ -197,6 +197,16 @@ rawmemory-connector-example/
 ```
 
 > 推荐 `kind` 约定：`message`（聊天消息）、`social_post`（动态流）、`article`（长文/公众号）、`favorite`（收藏）、`note`（笔记）。
+
+#### 实时事件如何续期和失效
+
+清单里的 `consumption_mode` 可以是 `narrative`、`live_state` 或 `hybrid`。实时事件由连接器给出毫秒时间戳 `t_observed` 和 `valid_until`。日程建议用结束时间加短暂宽限期。未结束的任务按每次成功观察续期。取消或完成的工作要送回原来的 `source_id`、结束状态和已过期的时间戳。如果这次无法读到来源，请报告 `degraded`，不要仅因查询为空就把整批事项当作已完成。
+
+- `provenance.content_hash` 表示业务内容，包括标题、正文、日程时间、状态和需要判断变更的字段。轮询时间和只因续期而变化的截止时间无需加入摘要。
+- 同内容续期计为 `existing`，保留原文 ID、版本、索引和证据关系。续期保存在当前数据库中。仅从原文日志恢复后需再次同步以确认最新时效。首次设置或缩短有效期会写为更新，缺失截止字段不会取消已有期限。
+- `context.state` 或 `context.status` 的值为 `closed`、`merged`、`completed`、`done`、`canceled` 或 `cancelled` 时，事项离开实时列表。授权范围内仍能检索历史。旧观察不能撤销较新的状态，权限收紧仍会生效。
+- `GET /api/v2/context/health` 的 `live_active_count` 统计所有符合条件的活跃事项。默认 14 天日程窗口与 Agent 一致。单次返回的前 12 项、最多 50 项仅限制展示数量。
+- `last_event_at_ms` 表示最后新增事件，`last_sync_at_ms` 和 `last_successful_sync_at_ms` 分别表示最后一次同步尝试与成功。只有 `sync`、`sync_now` 和 `sync_once` 参与同步冷却计时。检测权限和检查环境不延迟新一轮采集。
 
 ### 4. 一键生成脚手架、校验与打包（`.rmplugin`）
 
