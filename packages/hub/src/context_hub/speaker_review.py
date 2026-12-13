@@ -83,8 +83,38 @@ _OWNER_INTENT = re.compile(
 )
 
 
-def _personal_evidence(text: str) -> bool:
-    return bool(_PERSONAL.search(text) and _OWNER_INTENT.search(text))
+_END_SENTENCE = re.compile(r"[。！？!?;；.\n]")
+_NON_ASSERTION = re.compile(
+    r"(?:假设|假設|假如|如果|倘若|要是|万一|萬一|是否|是不是|难道|難道|"
+    r"有没有|有沒有|据说|據說|转述|轉述|听说|聽說|记不清|記不清)|"
+    r"\b(?:if|suppose|assuming|hypothetically|whether|did i|do i|have i|should i|would i)\b",
+    re.IGNORECASE,
+)
+_NEXT_QUESTION = re.compile(r"[,，]\s*(?:你|您|咱们|can you\b|will you\b)", re.IGNORECASE)
+
+
+def _personal_evidence(text: str, original: str = "") -> bool:
+    """Bind intent to an assertion in its original sentence, including omitted punctuation."""
+    intent = _OWNER_INTENT.search(text)
+    if not intent or not _PERSONAL.search(text):
+        return False
+    source = original or text
+    at = source.find(text)
+    if at < 0:
+        return False
+    point = at + intent.start()
+    # Fixed bounds keep even a damaged, unpunctuated day-long transcript cheap.
+    around = source[max(0, point - 420) : point]
+    prefix = _END_SENTENCE.split(around)[-1]
+    after = source[point : point + 421]
+    end = _END_SENTENCE.search(after)
+    clause = after[: end.start()] if end else after
+    if _NON_ASSERTION.search(prefix) or re.search(r"的话[，,]|的話[，,]", clause):
+        return False
+    if (end and end[0] in "?？") or clause.rstrip().endswith(("吗", "嗎", "么", "麼")):
+        # An independent promise can precede a question to the other person.
+        return bool(_NEXT_QUESTION.search(clause))
+    return True
 
 
 # Audience addresses, directions to the control room and public sales
@@ -232,7 +262,7 @@ def supported_assessment(payload: dict[str, Any], original: str, *, purpose: str
             return _valid_pair(payload, original, selected)
         return (
             _single_voice(payload)
-            and _personal_evidence(selected[0])
+            and _personal_evidence(selected[0], original)
             and _supports_note(payload, original, selected[0])
         )
     if ctx["speaker_assessment"] == "dialogue":
@@ -245,7 +275,7 @@ def supported_assessment(payload: dict[str, Any], original: str, *, purpose: str
         return _personal_evidence(original)
     content = payload.get("content") or {}
     spans = content.get("spans") if isinstance(content, dict) else None
-    return any(_personal_evidence(t["text"]) for t in marked_turns(ctx, spans, original))
+    return any(_personal_evidence(t["text"], original) for t in marked_turns(ctx, spans, original))
 
 
 def _valid_pair(payload: dict[str, Any], original: str, selected: tuple[str, ...]) -> bool:
@@ -480,8 +510,9 @@ def _judge(
             and _single_voice(payload)
             and j.get("reply_quote") in (None, "")
             and j.get("reply_turn") is None
-            and _personal_evidence(excerpt[first[0] : first[1]])
         ):
+            if not _personal_evidence(excerpt[first[0] : first[1]], original):
+                return "uncertain"
             bind(first)
             return verdict
         return None

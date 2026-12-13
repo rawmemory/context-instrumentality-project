@@ -584,3 +584,72 @@ def test_legacy_dialogue_requires_an_actual_exchange_on_the_current_source(spans
         content=dict(spans=spans),
     )
     assert not supported_assessment(payload, Q + " " + A, purpose="moment")
+
+
+@pytest.mark.parametrize(
+    "text, quote",
+    [
+        ("我答应给他代班了吗？我不太确定。", "我答应给他代班"),
+        ("我来接手吗？我没听清。", None),
+        ("我明天负责带文件这事是真的吗？", None),
+        ("我决定搬家了吗？还没想好。", None),
+        ("如果我明早去开会的话，你能来接我吗？", None),
+        ("假如我承诺了要替他签收，你觉得会怎样？", "我承诺了要替他签收"),
+        ("Did I promise to drive Jo to the airport on Tuesday?", None),
+        ("I will be away next week?", "I will be away next week"),
+        ("I promised to cover the desk on Friday, didn't I?", None),
+    ],
+)
+def test_asking_about_a_plan_does_not_confirm_a_commitment(hub, tmp_path, text, quote):
+    key = add(hub, question=text, answer="", slots=(1,), markers=[{"offset": 1}])["id"]
+    j = review(key, verdict="personal_note", quote=quote or text, reply_quote="")
+    payload = dict(
+        audio_attributions=[j],
+        memories=[dict(kind="commitment", title="待确认", body=quote or text, evidence_ids=[key])],
+        audio_moments=[
+            dict(headline="待确认", summary=text, verbatim_quote=quote or text, evidence_id=key)
+        ],
+    )
+    apply(hub, brief(hub), payload)
+    assert not hub.list_memories(agent=True)
+    assert text not in exported(hub, tmp_path)
+    assert text in hub.get_raw(key)["body_text"]
+    assert key not in brief(hub)["valid_evidence_ids"]
+    with hub._tx(True) as conn:
+        # Even a legacy label and an excerpt stripped of the question mark must be rechecked.
+        conn.execute(
+            """UPDATE raw_events SET event_json=json_set(event_json,
+               '$.context.speaker_assessment','personal_note',
+               '$.context.speaker_evidence',json(?)) WHERE id=?""",
+            (
+                json.dumps(
+                    [[text.index(quote or text), text.index(quote or text) + len(quote or text)]]
+                ),
+                key,
+            ),
+        )
+    assert text not in exported(hub, tmp_path)
+    with hub._tx(False) as conn:
+        assert not curation_rows(conn, hub.get_raw(key)["episode_id"])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "我周五把原稿还给小范。你看下午几点合适？",
+        "我答应给奶奶修车了，星期天我去取件。需要带别的东西吗？",
+        "I promised to bring the keys on Wednesday. Will you be there?",
+        "我需要在周四之前确认客户是否来访。",
+    ],
+)
+def test_a_followup_question_does_not_negate_an_earlier_standalone_promise(hub, text):
+    key = add(hub, question=text, answer="", slots=(1,), markers=[{"offset": 1}])["id"]
+    apply(
+        hub,
+        brief(hub),
+        dict(
+            audio_attributions=[review(key, verdict="personal_note", quote=text, reply_quote="")],
+            memories=[dict(kind="commitment", title="约定", body=text, evidence_ids=[key])],
+        ),
+    )
+    assert [m["body"] for m in hub.list_memories(agent=True)] == [text]
