@@ -172,6 +172,7 @@ CREATE TABLE IF NOT EXISTS voice_capture_aliases (
     raw_id TEXT NOT NULL REFERENCES raw_events(id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_voice_source_id ON raw_events(source_id COLLATE NOCASE) WHERE source='voice';
 CREATE INDEX IF NOT EXISTS idx_raw_time ON raw_events(t_start DESC, id);
 CREATE INDEX IF NOT EXISTS idx_raw_source_time ON raw_events(source, t_start DESC);
 CREATE INDEX IF NOT EXISTS idx_raw_project_time ON raw_events(project, t_start DESC);
@@ -1105,8 +1106,8 @@ class HubStore:
         self._protect_voice_interval(conn, event, now)
         row = conn.execute(
             """SELECT * FROM raw_events WHERE source='voice' AND connector IN (?,?,?)
-               AND source_id IN (?,?,?) ORDER BY deleted DESC, created_at, id LIMIT 1""",
-            (*transports, source_id, source_id.lower(), source_id.upper()),
+               AND source_id=? COLLATE NOCASE ORDER BY deleted DESC, created_at, id LIMIT 1""",
+            (*transports, source_id),
         ).fetchone()
         is_alias = row is None
         if is_alias:
@@ -2776,20 +2777,31 @@ class HubStore:
 
     def delete_raw_by_source(self, source: str, connector: str, source_id: str) -> dict[str, Any]:
         """Soft-delete a raw event by its external provenance key (used for revoked clipboard/chat sync)."""
-        with self._tx(False) as conn:
-            row = conn.execute(
-                "SELECT id FROM raw_events WHERE source=? AND connector=? AND source_id=? AND deleted=0",
-                (source, connector, source_id),
-            ).fetchone()
-            if row is None and source == "voice" and connector in RECORDING_TRANSPORTS:
-                row = conn.execute(
-                    """SELECT r.id FROM voice_capture_aliases a JOIN raw_events r ON r.id=a.raw_id
+        with self._tx(True) as conn:
+            if source == "voice" and connector in RECORDING_TRANSPORTS:
+                # Native UUIDs are case insensitive across transports. Older stores
+                # may contain multiple deliveries, all covered by this withdrawal.
+                rows = conn.execute(
+                    """SELECT id FROM raw_events WHERE source='voice' AND connector IN (?,?,?)
+                       AND source_id=? COLLATE NOCASE AND deleted=0
+                       UNION
+                       SELECT r.id FROM voice_capture_aliases a JOIN raw_events r ON r.id=a.raw_id
                        WHERE a.source_id=? AND r.source='voice' AND r.deleted=0""",
-                    (source_id,),
-                ).fetchone()
-        if row is None:
-            return {"deleted": False, "source_id": source_id}
-        return self.delete_raw(row["id"])
+                    (*RECORDING_TRANSPORTS, source_id, source_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id FROM raw_events WHERE source=? AND connector=? AND source_id=? AND deleted=0",
+                    (source, connector, source_id),
+                ).fetchall()
+            if not rows:
+                return {"deleted": False, "source_id": source_id}
+            ids = [r["id"] for r in rows]
+            res = self._soft_delete_raw_ids_in_tx(conn, ids, now=now_ms())
+            return {
+                "id": ids[0], "deleted": True, "memories_flagged": res["memories_flagged"],
+                "decisions_retracted": res["decisions_retracted"],
+            }
 
     def _has_raw_chunks_fts(self, conn: sqlite3.Connection) -> bool:
         if self._has_raw_chunks_fts_cache is None:

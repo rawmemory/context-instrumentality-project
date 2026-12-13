@@ -220,3 +220,69 @@ def test_invalid_marker_does_not_bypass_silence_filter(tmp_path, bad_mark):
     _sidecar(day, transcript=None, speechRatio=0.01, markers=[bad_mark])
     result = collector.sync(sink, cp)
     assert result.created == 0 and "silence_skipped=1" in str(result)
+
+
+@pytest.mark.parametrize("replayed", [SEGMENT.lower(), SEGMENT.upper()])
+def test_mixed_case_recording_has_one_identity_across_transports(tmp_path, replayed):
+    day, collector, sink, cp = _rig(tmp_path)
+    mixed = "A" + SEGMENT[1:]
+    _sidecar(tmp_path / "inbox", id=mixed, privacyTier="local_only")
+    assert collector.sync(sink, cp).created == 1
+    (first,) = _voices(sink)
+    _sidecar(day, id=replayed, transcript="different transcription")
+    assert collector.sync(sink, cp).created == 0
+    assert _voices(sink) == [first]
+    assert sink.store.delete_raw_by_source("voice", "record-for-agent/icloud-drive", replayed)[
+        "deleted"
+    ]
+    assert not _voices(sink)
+    _sidecar(day, id=SEGMENT.swapcase(), transcript="retry once more")
+    collector.sync(sink, cp)
+    assert not _voices(sink)
+
+
+def test_mixed_case_tombstone_blocks_replay_even_if_dates_change(tmp_path):
+    day, collector, sink, cp = _rig(tmp_path)
+    _sidecar(day, id="A" + SEGMENT[1:])
+    assert collector.sync(sink, cp).created == 1
+    sink.store.delete_raw(_voices(sink)[0]["id"])
+    _sidecar(day, startedAt=T0 + 120000, endedAt=T0 + 180000)
+    collector.sync(sink, cp)
+    assert not _voices(sink)
+
+
+def test_withdrawal_by_other_transport_applies_to_same_recording_only(tmp_path):
+    day, collector, sink, cp = _rig(tmp_path)
+    _sidecar(day)
+    _sidecar(day, "b", id="unrelated")
+    assert collector.sync(sink, cp).created == 2
+    assert not sink.store.delete_raw_by_source("voice", "unrelated", SEGMENT)["deleted"]
+    assert sink.store.delete_raw_by_source("voice", "record-for-agent/library", SEGMENT)["deleted"]
+    assert [r["source_id"] for r in _voices(sink)] == ["unrelated"]
+
+
+def test_legacy_case_duplicates_are_withdrawn_together(tmp_path):
+    day, collector, sink, cp = _rig(tmp_path)
+    _sidecar(day, id=SEGMENT)
+    _sidecar(day, "b", id="legacy-copy")
+    assert collector.sync(sink, cp).created == 2
+    ids = [v["id"] for v in _voices(sink)]
+    with sink.store._tx(True) as db:
+        db.execute(
+            """UPDATE raw_events SET source_id=?, event_json=json_set(event_json, '$.provenance.source_id', ?)
+               WHERE source='voice' AND source_id='legacy-copy'""",
+            (SEGMENT.upper(), SEGMENT.upper()),
+        )
+    for key in ids:
+        sink.store.remember_from_agent(
+            title="Synthetic review",
+            body="review the amber garden",
+            kind="fact",
+            evidence_ids=[key],
+        )
+    assert sink.store.list_memories(agent=True)
+    assert sink.store.delete_raw_by_source("voice", "record-for-agent/library", SEGMENT)["deleted"]
+    assert not _voices(sink) and not sink.store.list_memories(agent=True)
+    assert not sink.store.delete_raw_by_source("voice", "record-for-agent/library", SEGMENT)[
+        "deleted"
+    ]
