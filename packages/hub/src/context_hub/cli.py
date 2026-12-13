@@ -12,27 +12,12 @@ import os
 import re
 import select
 import sys
-import webbrowser
 from pathlib import Path
 from typing import Any
 
-import uvicorn
-
-from .api import create_app, seed_demo_data
 from .atomic_io import atomic_write_json, atomic_write_text
 from .curation_rules import build_curator_prompt, build_dream_prompt
 from .diagnostics_log import package_version
-from .dream_backfill import triage_chat_conversations
-from .dream_runner import (
-    clone_hub_for_shadow_dream,
-    compute_next_scheduled_run_ms,
-    detect_dream_runners,
-    load_dream_config,
-    prepare_daily_dream_brief,
-    run_daily_dream,
-    run_historical_dream_backfill,
-    save_dream_config,
-)
 from .markdown_sync import MEMORY_INDEX_MAX_LINES, estimate_text_tokens
 from .mcp_server import default_data_dir, execute_expand, execute_recall, run_stdio_mcp
 from .models import classify_transcript_verification
@@ -1162,6 +1147,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "serve":
+        # SessionStart hooks also enter main. Only the server needs the HTTP stack.
+        import uvicorn
+
+        from .api import create_app
+
         app = create_app(args.data_dir)
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
         return 0
@@ -1506,6 +1496,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "open":
+        import webbrowser
+
         webbrowser.open(f"http://127.0.0.1:{args.port}/")
         return 0
 
@@ -1610,6 +1602,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if result.get("ok") else 1
 
     if args.command == "dream":
+        from .dream_backfill import triage_chat_conversations
+        from .dream_runner import (
+            clone_hub_for_shadow_dream,
+            compute_next_scheduled_run_ms,
+            detect_dream_runners,
+            load_dream_config,
+            prepare_daily_dream_brief,
+            run_daily_dream,
+            run_historical_dream_backfill,
+            save_dream_config,
+        )
+
         action = args.dream_action
         if action == "detect":
             data_dir = Path(args.data_dir).expanduser()
@@ -1812,6 +1816,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "status":
         print(json.dumps(store.stats(), ensure_ascii=False, indent=2))
     elif args.command == "seed-demo":
+        from .api import seed_demo_data
+
         print(json.dumps(seed_demo_data(store), ensure_ascii=False, indent=2))
     elif args.command == "rebuild":
         print(json.dumps(store.rebuild_from_l0(), ensure_ascii=False, indent=2))

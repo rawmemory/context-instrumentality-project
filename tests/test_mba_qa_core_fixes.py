@@ -124,6 +124,25 @@ def test_hook_context_does_not_hang_on_open_non_tty_stdin(tmp_path: Path) -> Non
     assert elapsed < 2.5
 
 
+def test_hook_context_does_not_load_server_or_dream_stack(tmp_path: Path) -> None:
+    # A fresh interpreter catches eager imports even when another test has
+    # already started a workbench or imported the curation engine.
+    HubStore(tmp_path).close()
+    script = """
+import sys
+from context_hub.cli import main
+assert main(["--data-dir", sys.argv[1], "hook-context"]) == 0
+heavy = {"uvicorn", "fastapi", "context_hub.api", "context_hub.dream_runner", "context_hub.knowledge_vault"}
+assert not heavy.intersection(sys.modules), heavy.intersection(sys.modules)
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        timeout=15,
+    )
+
+
 def test_raw_memory_version_and_raw_vault_status(tmp_path: Path, capsys: Any) -> None:
     try:
         hub_cli_main(["--version"])

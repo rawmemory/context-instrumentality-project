@@ -582,6 +582,59 @@ def _seed_2k_scale_db(hub_dir: Path) -> dict[str, Any]:
     }
 
 
+def test_atlas_source_facets_and_shared_counts_recheck_off_page_evidence(tmp_path: Path) -> None:
+    """Exercise multiple former 500-ID batches, duplicate sources and a mid-walk revocation."""
+    _seed_2k_scale_db(tmp_path)
+    store = HubStore(tmp_path)
+    ts = now_ms()
+    with store._tx(True) as conn:
+        conn.execute("UPDATE decisions SET updated_at=? WHERE id='dec_scale_00479'", (ts,))
+        conn.execute(
+            "UPDATE memories SET updated_at=? WHERE id IN ('mem_scale_01948','mem_scale_01949')",
+            (ts,),
+        )
+        conn.executemany(
+            "INSERT INTO memory_evidence(memory_id,raw_id) VALUES ('mem_scale_01949',?)",
+            [("ev_scale_01944",), ("ev_scale_01948",)],
+        )
+    with TestClient(create_workbench_app(tmp_path, enable_plugin_scheduler=False)) as client:
+        def page(offset: int) -> dict[str, Any]:
+            response = client.get(
+                "/api/memory/atlas",
+                params={"privacy": "agent", "redact_preview": "true", "limit": 1, "offset": offset},
+            )
+            assert response.status_code == 200
+            return response.json()
+
+        # At equal timestamps IDs sort across families. Each of the five sources
+        # starts with 390 memories and 96 decisions. Only the browser link adds a source.
+        first, second, third = page(0), page(1), page(2)
+        assert first["decisions"][0]["id"] == "dec_scale_00479"
+        assert second["memories"][0]["id"] == "mem_scale_01948"
+        assert third["memories"][0]["id"] == "mem_scale_01949"
+        assert third["memories"][0]["shared_evidence_count"] == 2
+        assert first["facets"] == second["facets"] == third["facets"]
+        assert first["facets"]["by_source"] == {
+            "ai_chat": 486,
+            "voice": 486,
+            "clipboard": 486,
+            "browser": 487,
+            "notes.obsidian": 486,
+        }
+        with store._tx(True) as conn:
+            conn.execute("UPDATE raw_events SET privacy_tier='local_only' WHERE id='ev_scale_01944'")
+        refreshed = page(1)
+        assert refreshed["pagination"]["total"] == 2428
+        assert refreshed["memories"][0]["shared_evidence_count"] == 0
+        assert refreshed["facets"]["by_source"] == {
+            **first["facets"]["by_source"],
+            "browser": 486,
+            "notes.obsidian": 484,
+        }
+        assert page(2)["decisions"][0]["id"] == "dec_scale_00478"
+    store.close()
+
+
 def test_2k_scale_atlas_pagination_graph_cap_and_channel_overhead(tmp_path: Path) -> None:
     meta = _seed_2k_scale_db(tmp_path)
     client = TestClient(create_workbench_app(tmp_path, enable_plugin_scheduler=False))

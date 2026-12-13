@@ -666,17 +666,20 @@ def _atlas_projection(cols: set[str], *, decision: bool, metadata_only: bool) ->
     Match _compute_dormancy_fields, including its fallback for pre-usage schemas.
     Manual dismissals are overlaid after this query in the same request.
     """
-    projection = "id, project, privacy_tier, updated_at, created_at"
+    # Both metadata cursors feed the same positional scan. Keep the original
+    # truthy timestamp fallback (including updated_at=0) for paged ranking.
+    fallback = "valid_at, 0" if decision else "0"
+    recency = f"COALESCE(NULLIF(updated_at, 0), NULLIF(created_at, 0), {fallback})"
+    detail = "superseded_by" if decision else "kind"
+    projection = f"id, project, privacy_tier, {recency}, {detail}"
     dormant = ["created_at > 0", "created_at <= :cutoff"]
     if "last_used_at" in cols:
         dormant.append("(last_used_at IS NULL OR last_used_at <= :cutoff)")
     else:
         dormant.append("(updated_at IS NULL OR updated_at <= created_at + 1000 OR updated_at <= :cutoff)")
     if decision:
-        projection += ", valid_at, superseded_by"
         inactive = "COALESCE(NULLIF(status, ''), 'active') != 'active'"
     else:
-        projection += ", kind"
         inactive = "COALESCE(deleted, 0) != 0"
         if "expires_at" in cols:
             inactive += " OR (expires_at IS NOT NULL AND expires_at <= :now)"
@@ -689,10 +692,44 @@ def _atlas_projection(cols: set[str], *, decision: bool, metadata_only: bool) ->
     return f"{payload}, ({inactive}) AS _inactive, ({' AND '.join(dormant)}) AS _dormant"
 
 
+def _atlas_source_facets(
+    conn: sqlite3.Connection, memory_ids: list[str], decision_ids: list[str], *, agent: bool
+) -> dict[str, int]:
+    """Count each matching artifact once per source, independent of the requested page."""
+    visibility = "AND " + raw_scope_sql("r") if agent else ""
+    counts: dict[str, int] = {}
+    for family, ids in (("memory", memory_ids), ("decision", decision_ids)):
+        if not ids:
+            continue
+        # Drive the two indexed lookups from the exact post-filter IDs. A single
+        # JSON parameter avoids materializing and sorting a large IN list per batch.
+        for source, count in conn.execute(
+            f"""SELECT r.source, COUNT(DISTINCT matched.key)
+                  FROM json_each(?) AS matched
+                  CROSS JOIN {family}_evidence e ON e.{family}_id = matched.value
+                  CROSS JOIN raw_events r ON r.id = e.raw_id
+                 WHERE r.deleted = 0 {visibility}
+                 GROUP BY r.source""",
+            (json.dumps(ids),),
+        ):
+            key = source or "unknown"
+            counts[key] = counts.get(key, 0) + count
+    return counts
+
+
 def _atlas_page_rows(
-    conn: sqlite3.Connection, table: Literal["memories", "decisions"], ids: list[str]
+    conn: sqlite3.Connection,
+    table: Literal["memories", "decisions"],
+    ids: list[str],
+    *,
+    order_by: str = "",
 ) -> list[sqlite3.Row]:
     """Hydrate only the visible page, retaining explicit sort order in one read transaction."""
+    if ids and order_by:
+        return conn.execute(
+            f"SELECT * FROM {table} WHERE id IN (SELECT value FROM json_each(?)) {order_by}",
+            (json.dumps(ids),),
+        ).fetchall()
     rows = _batched_fetch(conn, f"SELECT * FROM {table} WHERE id IN ({{ph}})", ids)
     by_id = {str(r["id"]): r for r in rows}
     return [by_id[item_id] for item_id in ids]
@@ -1085,11 +1122,12 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
 
             fast_page_path = not source_filter and not query_tokens
             timing = {"now": now, "cutoff": now - _DORMANT_THRESHOLD_DAYS * _MS_PER_DAY}
+            memory_order = ""
 
             # Impossible intersection: asking specifically for `local_only` while forcing Agent redaction.
             if norm_privacy == "local_only" and redact_preview:
-                mem_rows_all: Iterable[sqlite3.Row] = ()
-                dec_rows_all: Iterable[sqlite3.Row] = ()
+                mem_rows_all: Iterable[sqlite3.Row | tuple] = ()
+                dec_rows_all: Iterable[sqlite3.Row | tuple] = ()
             else:
                 mem_where: list[str] = [f"NOT {PROPOSAL_SQL}"]
                 if enforce_agent_privacy:
@@ -1106,11 +1144,17 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                     order_parts.append("COALESCE(usage_count, 0) DESC")
                 order_parts.append("COALESCE(updated_at, created_at, 0) DESC")
                 order_parts.append("id ASC")
+                memory_order = "ORDER BY " + ", ".join(order_parts)
 
                 mem_projection = _atlas_projection(m_cols, decision=False, metadata_only=fast_page_path)
-                mem_rows_all = conn.execute(
+                mem_cursor, dec_cursor = conn.cursor(), conn.cursor()
+                if fast_page_path:
+                    mem_cursor.row_factory = dec_cursor.row_factory = None
+                # Only unpaged results use procedural/usage ordering. Apply it
+                # at hydration, once we know the page covers all the matches.
+                mem_rows_all = mem_cursor.execute(
                     f"SELECT {mem_projection} FROM memories WHERE {' AND '.join(mem_where)} "
-                    f"ORDER BY {', '.join(order_parts)}",
+                    f"{'' if fast_page_path else memory_order}",
                     timing,
                 )
 
@@ -1122,7 +1166,8 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                     dec_where.append("privacy_tier = 'local_only'")
 
                 dec_projection = _atlas_projection(d_cols, decision=True, metadata_only=fast_page_path)
-                dec_rows_all = conn.execute(
+                # This order also controls the supersedes list, including its off-page entries.
+                dec_rows_all = dec_cursor.execute(
                     f"SELECT {dec_projection} FROM decisions WHERE {' AND '.join(dec_where)} "
                     "ORDER BY COALESCE(updated_at, created_at, valid_at, 0) DESC, id ASC",
                     timing,
@@ -1157,7 +1202,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
             cand_decs: list[sqlite3.Row] = []
 
             def _scan(
-                rows: Iterable[sqlite3.Row],
+                rows: Iterable[sqlite3.Row | tuple],
                 *,
                 decision: bool,
                 kept: set[str],
@@ -1167,47 +1212,51 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 active = inactive = dormant = 0
                 art = "decision" if decision else "memory"
                 for row in rows:
-                    key = str(row["id"])
+                    if isinstance(row, tuple):
+                        key, project, tier, ts, detail, hidden, is_dormant = row
+                    else:
+                        key, project, tier = row["id"], row["project"], row["privacy_tier"]
+                        detail = row["superseded_by" if decision else "kind"]
+                        hidden, is_dormant = row["_inactive"], row["_dormant"]
                     if decision:
-                        successor = str(row["superseded_by"] or "").strip()
+                        successor = str(detail or "").strip()
                         if successor:
                             supersedes_map[successor].append(key)
                     fb = adjs.get(f"{art}:{key}") if adjs else None
-                    hidden = bool(row["_inactive"] or (fb and fb["verdict"] in _DISMISS_VERDICTS))
+                    hidden = bool(hidden or (fb and fb["verdict"] in _DISMISS_VERDICTS))
                     if hidden:
                         inactive += 1
                         if not include_inactive:
                             continue
                     else:
                         active += 1
-                        dormant += row["_dormant"]
+                        dormant += is_dormant
                     # A sibling can share evidence across projects or kinds.
                     # Count it only if allowed by the same privacy and status gates.
                     if fast_page_path:
                         kept.add(key)
-                    proj = _norm_project(row["project"])
+                    proj = _norm_project(project)
                     if proj_filter in {"global", "__global__"}:
                         if proj is not None:
                             continue
                     elif proj_filter and proj_filter != proj:
                         continue
-                    rk = "decision" if decision else str(row["kind"] or "fact")
+                    rk = "decision" if decision else detail or "fact"
                     if kind_filter in {"decision", "memory"}:
                         if kind_filter != art:
                             continue
                     elif kind_filter and kind_filter != "all" and kind_filter != rk:
                         continue
-                    if not fast_page_path:
+                    if isinstance(row, sqlite3.Row):
                         payloads.append(row)
                         continue
                     matching.append(key)
                     pk = proj or "global"
                     by_project[pk] = by_project.get(pk, 0) + 1
                     by_kind[rk] = by_kind.get(rk, 0) + 1
-                    pt = str(row["privacy_tier"] or "local_only")
+                    pt = tier or "local_only"
                     by_privacy[pt] = by_privacy.get(pt, 0) + 1
-                    ts = row["updated_at"] or row["created_at"] or (row["valid_at"] if decision else 0)
-                    combined_meta.append((hidden, -int(ts or 0), key, decision))
+                    combined_meta.append((hidden, -ts, key, decision))
                 return active, inactive, dormant
 
             active_mem_count, inactive_mem_count, dormant_mem_count = _scan(
@@ -1317,7 +1366,9 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 else:
                     page_mem_ids, page_dec_ids = all_cm_ids, all_cd_ids
                 combined_meta.clear()
-                page_mem_rows = _atlas_page_rows(conn, "memories", page_mem_ids)
+                page_mem_rows = _atlas_page_rows(
+                    conn, "memories", page_mem_ids, order_by="" if is_paginated_subset else memory_order
+                )
                 page_dec_rows = _atlas_page_rows(conn, "decisions", page_dec_ids)
                 mem_ev_map, dec_ev_map, page_raw_rows, raw_to_episodes, ep_meta_map = (
                     _fetch_page_evidence_and_episodes(page_mem_ids, page_dec_ids)
@@ -1379,31 +1430,10 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                             did = str(sr["decision_id"])
                             if did in kept_dec_id_set:
                                 raw_to_owners[str(sr["raw_id"])].add(("decision", did))
-                    # Fast lightweight source facet across all matched candidates (no body/episode reads)
-                    for sr in _batched_fetch(
-                        conn,
-                        f"""SELECT r.source, COUNT(DISTINCT me.memory_id) AS cnt
-                            FROM memory_evidence me
-                            JOIN raw_events r ON r.id = me.raw_id
-                            WHERE me.memory_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}
-                            GROUP BY r.source""",
-                        all_cm_ids,
-                    ):
-                        s_key = str(sr["source"] or "unknown")
-                        by_source[s_key] = by_source.get(s_key, 0) + int(sr["cnt"] or 0)
-                        seen_sources.add(s_key)
-                    for sr in _batched_fetch(
-                        conn,
-                        f"""SELECT r.source, COUNT(DISTINCT de.decision_id) AS cnt
-                            FROM decision_evidence de
-                            JOIN raw_events r ON r.id = de.raw_id
-                            WHERE de.decision_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}
-                            GROUP BY r.source""",
-                        all_cd_ids,
-                    ):
-                        s_key = str(sr["source"] or "unknown")
-                        by_source[s_key] = by_source.get(s_key, 0) + int(sr["cnt"] or 0)
-                        seen_sources.add(s_key)
+                    by_source = _atlas_source_facets(
+                        conn, all_cm_ids, all_cd_ids, agent=enforce_agent_privacy
+                    )
+                    seen_sources.update(by_source)
 
                 def _page_shared_counts(
                     owner: tuple[str, str], ev_rows: list[sqlite3.Row], ep_ids: list[str]

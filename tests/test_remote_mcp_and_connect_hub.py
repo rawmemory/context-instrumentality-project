@@ -1001,7 +1001,7 @@ def test_connect_router_live_server_lifecycle_and_portable_brief(
         assert live_token not in grants_file_path(hub_dir).read_text(encoding="utf-8")
 
         # Hit the REAL live isolated uvicorn server over loopback HTTP
-        with httpx.Client(timeout=5.0) as hc:
+        with httpx.Client(timeout=5.0, trust_env=False) as hc:
             wk = hc.get(f"{base_url}/.well-known/oauth-protected-resource")
             assert wk.status_code == 200
             assert wk.json()["resource"] == f"{base_url}/mcp"
@@ -1212,7 +1212,7 @@ def test_tunnel_modes_corrupt_fail_closed_scope_and_workbench_security(
         assert st_custom["running"] is True
         assert st_custom["public_url"] == "https://mcp.custom-domain.test"
         assert st_custom["mcp_endpoint_url"] == "https://mcp.custom-domain.test/mcp"
-        with httpx.Client(timeout=5.0) as hc:
+        with httpx.Client(timeout=5.0, trust_env=False) as hc:
             r_wk = hc.get(f"http://127.0.0.1:{st_custom['port']}/.well-known/oauth-protected-resource")
             assert r_wk.status_code == 200
             assert r_wk.json()["resource"] == "https://mcp.custom-domain.test/mcp"

@@ -10,7 +10,6 @@ from typing import Any, Literal
 
 from .agent_catalog import is_vault_lookup
 from .curation_rules import build_curator_prompt, build_dream_prompt, load_curation_rules
-from .knowledge_vault import KnowledgeVaultManager
 from .markdown_sync import estimate_text_tokens
 from .models import (
     CurationBatchIn,
@@ -87,6 +86,8 @@ def execute_recall(
     p_str = (project or "").strip()
 
     def _attach_knowledge_vault(target: dict[str, Any]) -> None:
+        from .knowledge_vault import KnowledgeVaultManager
+
         with contextlib.suppress(Exception):
             kv = KnowledgeVaultManager(Path(store.data_dir), hub_store=store).recall_for_mcp(
                 query=q_str or None,
@@ -821,6 +822,8 @@ def build_mcp_server(
         )
         if pack.get("vault_catalog_only"):
             return redact_agent_payload(pack)
+        from .knowledge_vault import KnowledgeVaultManager
+
         with contextlib.suppress(Exception):
             kv = KnowledgeVaultManager(Path(store.data_dir), hub_store=store).recall_for_mcp(
                 query=(query or "").strip() or None,
