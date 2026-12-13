@@ -23,6 +23,7 @@ Covers:
 
 from __future__ import annotations
 
+import gc
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -919,6 +920,9 @@ def test_graph_security_middleware_and_performance_live_scale_latency(
 
     # Warm call + timed calls
     _ = client.get("/api/memory/graph", params={"mode": "flow"})
+    # Collect cycles left by prior Workbench fixtures before starting the
+    # timer, as in the atlas benchmark. GC stays enabled during both queries.
+    gc.collect()
     t0 = time.perf_counter()
     r_flow = client.get(
         "/api/memory/graph",
