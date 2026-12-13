@@ -314,19 +314,20 @@ def test_performance_or_unknown_scene_cannot_become_dialogue(hub, tmp_path, scen
     assert not list((tmp_path / "mobile/timeline").glob("*.json"))
 
 
-@pytest.mark.parametrize("dialogue", [True, False])
-def test_matching_scene_authorizes_only_the_cited_turns(hub, dialogue):
+@pytest.mark.parametrize("scene", ["exchange", "dialogue", "private_task"])
+def test_matching_scene_authorizes_only_the_cited_turns(hub, scene):
+    dialogue = scene != "private_task"
     key, pack = add(hub, dialogue=dialogue)
     j = (
         dict(
-            scene="exchange",
+            scene=scene,
             audience="participants",
             quote_turn=2,
             reply_turn=3,
             verdict="dialogue",
         )
         if dialogue
-        else dict(scene="private_task", audience="self", quote_turn=1, verdict="personal_note")
+        else dict(scene=scene, audience="self", quote_turn=1, verdict="personal_note")
     )
     _apply_structured_dream_payload(
         hub,

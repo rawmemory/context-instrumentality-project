@@ -329,6 +329,7 @@ def test_multi_speaker_review_lists_only_supported_verdicts(hub):
         s for ep in brief(hub)["episodes_packed"] for s in ep["samples"] if s["id"] == key
     )
     assert "dialogue" in sample["review_hint"]
+    assert "quote_turn < reply_turn" in sample["review_hint"]
     assert "personal_note" not in sample["review_hint"]
 
 

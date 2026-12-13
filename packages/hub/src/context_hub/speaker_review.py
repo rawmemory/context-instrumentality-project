@@ -365,17 +365,21 @@ def review_hint(row: Any, excerpt: str) -> str:
         f"S{speaker}[{start}:{end}]#{i}" for i, (start, end, speaker) in enumerate(spans, start=1)
     )
     valid = ["uncertain", "ambient_media"]
+    exchange = ""
     original = row["body_text"] if "body_text" in set(row.keys()) else excerpt
     marked = _supports_note(payload, original)
     if _PUBLIC_ADDRESS.search(original):
         valid.reverse()
     elif len({slot for _, _, slot in spans}) > 1:
-        valid = ["ambient_media", "dialogue", "uncertain"]
+        valid = ["dialogue", "uncertain", "ambient_media"]
+        exchange = "; exchange: audience=participants, verdict=dialogue, quote_turn < reply_turn"
+        if len(spans) == 2:
+            exchange += "; reply_turn must be 2 if present"
     elif marked and _single_voice(payload) and _personal_evidence(excerpt):
         valid.insert(0, "personal_note")
     return (
         f"auto audio, marked={int(marked)}, turns={turns or 'unavailable'}, "
-        f"verdict ∈ {' / '.join(valid)}"
+        f"verdict ∈ {' / '.join(valid)}{exchange}"
     )
 
 
@@ -461,7 +465,7 @@ def _judge(
     if "scene" in j:
         if verdict == "personal_note" and j["scene"] != "private_task":
             return "uncertain"
-        if verdict == "dialogue" and j["scene"] != "exchange":
+        if verdict == "dialogue" and j["scene"] not in ("exchange", "dialogue"):
             return "uncertain"
     if "audience" in j:
         if verdict == "personal_note" and j["audience"] != "self":
