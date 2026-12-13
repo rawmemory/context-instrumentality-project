@@ -55,12 +55,45 @@ def marked_turns(context: dict[str, Any], spans: Any, original: str) -> list[dic
     return found
 
 
+def reviewed_words(context: dict[str, Any], original: str) -> tuple[str, ...] | None:
+    """Rehydrate only the reviewed words. Invalid positions cannot unlock an entire segment.
+
+    Missing positions distinguish legacy reviews. Never look for a nearest
+    substitute sentence after the transcript has changed.
+    """
+    if "speaker_evidence" not in context:
+        return None
+    spans = context["speaker_evidence"]
+    expected = {"personal_note": 1, "dialogue": 2}.get(str(context.get("speaker_assessment")))
+    if not isinstance(spans, list) or len(spans) != expected:
+        return ()
+    words = []
+    cursor = 0
+    for pair in spans:
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or not all(type(i) is int for i in pair)
+            or not cursor <= pair[0] < pair[1] <= len(original)
+        ):
+            return ()
+        quote = original[pair[0] : pair[1]]
+        if not quote.strip() or len(quote) > 420 or original.count(quote) != 1:
+            return ()
+        cursor = pair[1]
+        words.append(quote)
+    return tuple(words)
+
+
 def highlighted_excerpt(payload: dict[str, Any], body: str, limit: int) -> str | None:
     """Keep adjacent speakers for dialogue, but never truncate away the highlighted turn."""
     context = payload.get("context")
     content = payload.get("content")
     if not isinstance(context, dict) or not isinstance(content, dict):
         return None
+    reviewed = reviewed_words(context, body)
+    if reviewed:
+        return " ".join(reviewed)[:limit]
     spans = content.get("spans")
     matches = marked_turns(context, spans, body)
     if not matches:
@@ -95,6 +128,9 @@ def highlighted_excerpt(payload: dict[str, Any], body: str, limit: int) -> str |
 def matches_reviewed_turn(event: dict[str, Any], quote: str) -> bool:
     """A true sentence from a different minute cannot replace a marked personal note."""
     context = event["context"]
+    reviewed = reviewed_words(context, event["body_text"])
+    if reviewed is not None:
+        return bool(quote) and any(quote in words for words in reviewed)
     if context.get("speaker_assessment") != "personal_note":
         return True
     if context.get("transcript_status") == "human_verified" and context.get("verified_at_ms"):

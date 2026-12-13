@@ -87,6 +87,8 @@ from .speaker_review import (
     finish_voice_reviews,
     render_sample,
     review_episodes,
+    spoken_notes,
+    unconfirmed_words,
 )
 from .store import HubStore
 
@@ -2191,6 +2193,7 @@ def _commit_daily_dream(
     with store._tx(True) as conn:
         valid_ev, moment_ev, revisions = apply_reviews(conn, brief, parsed)
         review_bound = review_bound_sources(conn, valid_ev)
+        notes = spoken_notes(conn, valid_ev)
     limited = set(brief["valid_evidence_ids"]) - valid_ev
     valid_ep = set(brief.get("episode_ids") or [])
     ep_ev_map: dict[str, list[str]] = brief.get("episode_evidence_map") or {}
@@ -2203,6 +2206,10 @@ def _commit_daily_dream(
 
     rejected = failed_ids(brief.get("episodes_packed") or [])
     held = tentative_evidence(parsed, valid_ev, review_bound=review_bound)
+    if notes:
+        for mem in parsed.get("memories") or []:
+            if isinstance(mem, dict):
+                held.update(unconfirmed_words(notes, citations(mem), str(mem.get("body") or "")))
     brief["pending_review"] = 0
     visible_decisions = set(brief.get("inventory_decision_ids") or [])
     visible_memories = set(brief.get("inventory_memory_ids") or [])
@@ -2219,7 +2226,7 @@ def _commit_daily_dream(
             continue
         attached = [e for e in ep_ev_map.get(ep_id_s, []) if e in valid_ev]
         ep_evs = citations(ep, set(attached)) if "evidence_ids" in ep else attached
-        if not ep_evs or (held | review_bound).intersection(ep_evs):
+        if not ep_evs or (held | review_bound).intersection(ep_evs) or notes.keys() & set(ep_evs):
             continue
         episodes_in.append(
             EpisodeCurationIn(
@@ -2240,6 +2247,8 @@ def _commit_daily_dream(
         if not ev_ids or (rejected | held).intersection(ev_ids) or not str(dec.get("topic") or "").strip() or not str(dec.get("statement") or "").strip():
             continue
         sup_id = str(dec.get("supersedes_decision_id") or "").strip() or None
+        if unconfirmed_words(notes, ev_ids, str(dec["statement"])):
+            continue
         if sup_id and sup_id not in visible_decisions:
             continue
         decisions_in.append(
@@ -2280,9 +2289,9 @@ def _commit_daily_dream(
             )
         )
 
-    if limited:
-        # A background broadcast must not authorize deletion or enter a
-        # general summary or claim to have handled an owner annotation.
+    if limited or notes:
+        # Automatic audio can support precisely cited words. A recording
+        # cannot authorize unscoped deletions or rewrite an existing decision.
         summary_text = "已逐条核验语音依据，单独保留可溯源的片段。"
         visible_memories.clear()
         visible_decisions.clear()
@@ -2315,7 +2324,7 @@ def _commit_daily_dream(
             continue
         slug = normalize_project_slug(str(pp.get("project") or ""))
         pp_evs = citations(pp)
-        if not slug or not pp_evs or (rejected | held).intersection(pp_evs):
+        if not slug or not pp_evs or (rejected | held).intersection(pp_evs) or notes.keys() & set(pp_evs):
             continue
         old_profile = store.get_project_profile(slug) or {}
         if old_profile and (
@@ -2359,6 +2368,7 @@ def _commit_daily_dream(
         ]
         prior_user = store.get_user_profile() or {}
         if (up_evs and (traits or dyn) and not (rejected | held).intersection(up_evs)
+                and not notes.keys() & set(up_evs)
                 and str(prior_user.get("updated_by") or "").casefold() not in {"owner", "manual"}
                 and (not prior_user or store.get_user_profile(agent=True) is not None)):
             store.upsert_user_profile(

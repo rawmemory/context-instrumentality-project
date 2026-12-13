@@ -13,7 +13,7 @@ from collections import defaultdict
 from itertools import pairwise
 from typing import Any
 
-from .audio_highlights import marked_turns, offsets
+from .audio_highlights import marked_turns, offsets, reviewed_words
 from .audio_narrative import classify_ambient_media_signal
 from .models import now_ms
 
@@ -224,6 +224,17 @@ def supported_assessment(payload: dict[str, Any], original: str, *, purpose: str
         return True
     if _PUBLIC_ADDRESS.search(original):
         return False
+    selected = reviewed_words(ctx, original)
+    if selected is not None:
+        if not selected:
+            return False
+        if ctx["speaker_assessment"] == "dialogue":
+            return _valid_pair(payload, original, selected)
+        return (
+            _single_voice(payload)
+            and _personal_evidence(selected[0])
+            and _supports_note(payload, original, selected[0])
+        )
     if ctx["speaker_assessment"] == "dialogue":
         return _has_exchange(payload, original)
     if ctx["speaker_assessment"] != "personal_note":
@@ -235,6 +246,45 @@ def supported_assessment(payload: dict[str, Any], original: str, *, purpose: str
     content = payload.get("content") or {}
     spans = content.get("spans") if isinstance(content, dict) else None
     return any(_personal_evidence(t["text"]) for t in marked_turns(ctx, spans, original))
+
+
+def _valid_pair(payload: dict[str, Any], original: str, selected: tuple[str, ...]) -> bool:
+    """Confirm that the two saved utterances still belong to adjacent, different speakers."""
+    first, reply = selected
+    a, b = original.index(first), original.index(reply)
+    content = payload.get("content")
+    spans = content.get("spans") if isinstance(content, dict) else None
+    if not isinstance(spans, list):
+        return False
+    for left, right in pairwise(spans):
+        if not isinstance(left, dict) or not isinstance(right, dict):
+            continue
+        one, two = left.get("speaker_slot"), right.get("speaker_slot")
+        if not (
+            type(one) is int
+            and type(two) is int
+            and 1 <= one <= 16
+            and 1 <= two <= 16
+            and one != two
+        ):
+            continue
+        before, after = left.get("text"), right.get("text")
+        if (
+            not isinstance(before, str)
+            or not isinstance(after, str)
+            or first not in before
+            or reply not in after
+        ):
+            continue
+        start, end = original.find(before), original.find(after)
+        if (
+            0 <= start <= a
+            and a + len(first) <= start + len(before) <= end <= b
+            and b + len(reply) <= end + len(after)
+            and not any(ch.isalnum() for ch in original[start + len(before) : end])
+        ):
+            return True
+    return False
 
 
 def _has_exchange(payload: dict[str, Any], original: str) -> bool:
@@ -382,7 +432,20 @@ def _resolve_quote(
     return None
 
 
-def _judge(j: dict[str, Any], payload: dict[str, Any], excerpt: str, original: str) -> str | None:
+def _judge(
+    j: dict[str, Any],
+    payload: dict[str, Any],
+    excerpt: str,
+    original: str,
+    *,
+    ranges: list[list[int]] | None = None,
+) -> str | None:
+    def bind(bounds: tuple[int, int]) -> None:
+        if ranges is not None:
+            quote = excerpt[bounds[0] : bounds[1]]
+            offset = original.index(quote)
+            ranges.append([offset, offset + len(quote)])
+
     verdict = j.get("verdict")
     if verdict == "uncertain":
         return verdict
@@ -410,6 +473,7 @@ def _judge(j: dict[str, Any], payload: dict[str, Any], excerpt: str, original: s
             and j.get("reply_turn") is None
             and _personal_evidence(excerpt[first[0] : first[1]])
         ):
+            bind(first)
             return verdict
         return None
     if verdict != "dialogue":
@@ -424,6 +488,12 @@ def _judge(j: dict[str, Any], payload: dict[str, Any], excerpt: str, original: s
             and c <= reply[0] < reply[1] <= d
             and not any(ch.isalnum() for ch in excerpt[b:c])
         ):
+            if not _valid_pair(
+                payload, original, (excerpt[first[0] : first[1]], excerpt[reply[0] : reply[1]])
+            ):
+                return None
+            bind(first)
+            bind(reply)
             return "dialogue"
     return None
 
@@ -472,17 +542,56 @@ def apply_reviews(
         if not automatic(ctx):
             continue
         if not ctx.get("speaker_assessment") and len(claims[key]) == 1:
-            verdict = _judge(claims[key][0], payload, samples[key], row["body_text"] or "")
+            ranges: list[list[int]] = []
+            verdict = _judge(
+                claims[key][0], payload, samples[key], row["body_text"] or "", ranges=ranges
+            )
             if verdict:
                 ctx["speaker_assessment"] = verdict
+                if ranges:
+                    ctx["speaker_evidence"] = ranges
                 conn.execute(
-                    """UPDATE raw_events SET event_json=json_set(event_json,'$.context.speaker_assessment',?),
+                    """UPDATE raw_events SET event_json=json_set(event_json,'$.context',json(?)),
                            revision=revision+1,updated_at=? WHERE id=?""",
-                    (verdict, now_ms(), key),
+                    (json.dumps(ctx, ensure_ascii=False), now_ms(), key),
                 )
                 revisions[key] = row["revision"] + 1
-        if not permitted(ctx, purpose="moment"):
+        if not supported_assessment(payload, row["body_text"] or "", purpose="moment"):
             moments.discard(key)
-        if not permitted(ctx):
+        if not supported_assessment(payload, row["body_text"] or "", purpose="memory"):
             durable.discard(key)
     return durable, moments, revisions
+
+
+def spoken_notes(conn: sqlite3.Connection, refs: set[str]) -> dict[str, str]:
+    """Return each automatic personal note's single reviewed utterance.
+
+    A recording identifier may cover ten minutes and many bookmarks. Legacy
+    records with ambiguous positions require owner review for new paraphrases.
+    """
+    if not refs:
+        return {}
+    rows = conn.execute(
+        """SELECT r.id, r.event_json, r.body_text FROM json_each(?) x
+           CROSS JOIN raw_events r ON r.id=x.value
+           WHERE r.source='voice' AND r.deleted=0""",
+        (json.dumps(sorted(refs)),),
+    )
+    notes = {}
+    for row in rows:
+        payload = json.loads(row["event_json"])
+        ctx = payload.get("context") or {}
+        if not automatic(ctx) or ctx.get("speaker_assessment") != "personal_note":
+            continue
+        original = row["body_text"] or ""
+        reviewed = reviewed_words(ctx, original)
+        if reviewed is None:
+            turns = marked_turns(ctx, (payload.get("content") or {}).get("spans"), original)
+            reviewed = tuple(t["text"] for t in turns)
+        notes[row["id"]] = reviewed[0].strip() if len(reviewed) == 1 else ""
+    return notes
+
+
+def unconfirmed_words(notes: dict[str, str], refs: list[str], body: str) -> set[str]:
+    """A matching ID alone cannot establish a date, polarity or completion."""
+    return {key for key in refs if key in notes and (not notes[key] or notes[key] != body.strip())}

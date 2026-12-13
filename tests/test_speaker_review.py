@@ -438,12 +438,12 @@ def test_interview_or_public_sales_is_not_a_conversation_with_the_owner(hub, tmp
 )
 def test_deliberate_note_or_specific_first_person_commitment_is_still_supported(hub, text):
     key = add(hub, question=text, answer="", slots=(1,), markers=[{"offset": 1}])["id"]
-    apply(
-        hub,
-        brief(hub),
-        propose(key, review(key, verdict="personal_note", quote=text, reply_quote="")),
-    )
-    assert hub.list_memories(agent=True)
+    # Use the supplied note as the claim too. The generic proposal helper
+    # otherwise attaches an unrelated conversation about samples to every note.
+    payload = propose(key, review(key, verdict="personal_note", quote=text, reply_quote=""))
+    payload["memories"] = [dict(kind="commitment", title="个人安排", body=text, evidence_ids=[key])]
+    apply(hub, brief(hub), payload)
+    assert [m["body"] for m in hub.list_memories(agent=True)] == [text]
 
 
 def test_quoted_turn_indices_bind_to_exact_adjacent_speakers(hub, tmp_path):

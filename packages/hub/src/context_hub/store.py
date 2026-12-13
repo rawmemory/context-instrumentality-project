@@ -86,7 +86,7 @@ from .privacy import (
 from .project_resolver import ProjectResolver, is_noise_project_slug, project_from_path
 from .project_search import current_anchors, refresh_headers
 from .raw_log import RawLog
-from .speaker_review import automatic
+from .speaker_review import automatic, spoken_notes, unconfirmed_words
 from .tokenizer import (
     extract_salient_query_units,
     fts_match_query,
@@ -1223,6 +1223,7 @@ class HubStore:
         if event["source"] == "voice":
             # A transport cannot decide that a review happened on this Hub.
             context.pop("speaker_assessment", None)
+            context.pop("speaker_evidence", None)
             if automatic(context):
                 for key in ("self_speaker_present", "verified_by", "verified_at_ms"):
                     context.pop(key, None)
@@ -1399,6 +1400,8 @@ class HubStore:
                     if (not policy_changed and old_ctx.get("speaker_assessment") and not switched_capture
                             and old_hash == content_hash):
                         context["speaker_assessment"] = old_ctx["speaker_assessment"]
+                        if "speaker_evidence" in old_ctx:
+                            context["speaker_evidence"] = old_ctx["speaker_evidence"]
                     metadata_changed = policy_changed or any(
                         old_ctx.get(key) != context.get(key)
                         for key in ("transcript_status", "ambient_media", "speaker_classification",
@@ -3526,6 +3529,7 @@ class HubStore:
             )
             if recheck_speaker:
                 context.pop("speaker_assessment", None)
+                context.pop("speaker_evidence", None)
             context["transcript_status"] = "human_verified" if verified else "machine_asr"
             context["verified_at_ms"] = now if verified else None
             context["verified_by"] = actor_clean
@@ -3536,6 +3540,7 @@ class HubStore:
             if text_changed:
                 context["transcript_edited_at_ms"] = now
                 context.pop("speaker_assessment", None)
+                context.pop("speaker_evidence", None)
                 fingerprint = _compute_content_hash_parts(
                     new_title, new_full_body, row["t_start"], row["t_end"], row["valid_until"]
                 )
@@ -4669,18 +4674,24 @@ class HubStore:
         with self._tx(True) as conn:
             # Apply the same review boundary to the API, MCP and local curators.
             # Snapshot the entire batch before any write so order cannot change it.
-            prior_review = review_bound_sources(
-                conn,
-                {
-                    ref for items in (model.episodes, model.decisions, model.memories)
-                    for item in items for ref in item.evidence_ids
-                },
-            )
+            cited = {
+                ref for items in (model.episodes, model.decisions, model.memories)
+                for item in items for ref in item.evidence_ids
+            }
+            prior_review = review_bound_sources(conn, cited)
+            notes = spoken_notes(conn, cited)
+            for decision in model.decisions:
+                if (unconfirmed_words(notes, decision.evidence_ids, decision.statement)
+                        or (decision.supersedes_decision_id and notes.keys() & set(decision.evidence_ids))):
+                    raise HubStoreError("Decision requires the reviewed utterance or owner confirmation", 409)
             held = prior_review | {
                 ref for item in model.memories
                 if any(t.strip().casefold() == "tentative" for t in item.tags)
                 for ref in item.evidence_ids
             }
+            if notes:
+                for memory in model.memories:
+                    held.update(unconfirmed_words(notes, memory.evidence_ids, memory.body))
             if held and any(
                 held.intersection(item.evidence_ids)
                 for items in (model.episodes, model.decisions) for item in items
@@ -5269,6 +5280,10 @@ class HubStore:
                 tags=[str(t).strip() for t in (tags or []) if str(t).strip()],
                 evidence_ids=ev_ids,
             )
+            if replace_memory_id and not allow_local_only:
+                with self._tx(False) as conn:
+                    if spoken_notes(conn, set(ev_ids)):
+                        raise HubStoreError("Replacing a memory from automatic voice requires owner confirmation", 409)
             saved = self.save_manual_memory(mem, author=author, allow_local_only=allow_local_only)
 
             if replace_memory_id and replace_memory_id != saved["id"]:
@@ -5302,8 +5317,12 @@ class HubStore:
         model = mem_in if isinstance(mem_in, MemoryCurationIn) else MemoryCurationIn.model_validate(mem_in)
         now = now_ms()
         with self._tx(True) as conn:
-            if not allow_local_only and review_bound_sources(conn, set(model.evidence_ids)):
-                raise HubStoreError("Use fresh evidence to revise a reviewed source", 409)
+            if not allow_local_only:
+                refs = set(model.evidence_ids)
+                if review_bound_sources(conn, refs):
+                    raise HubStoreError("Use fresh evidence to revise a reviewed source", 409)
+                if unconfirmed_words(spoken_notes(conn, refs), model.evidence_ids, model.body):
+                    raise HubStoreError("Voice memory must match the reviewed utterance", 409)
             mem_id = self._save_memory_tx(
                 conn,
                 model,
@@ -5441,8 +5460,9 @@ class HubStore:
         # citations does not authorize replacing a profile hidden from this agent.
         if (old is not None and not visible_profiles(conn, [old])) or (
             has_private_evidence(conn, evidence_ids) or review_bound_sources(conn, set(evidence_ids))
+            or spoken_notes(conn, set(evidence_ids))
         ):
-            raise HubStoreError("Profile update requires visible, current source evidence", 403)
+            raise HubStoreError("Profile update requires visible, current source evidence outside automatic voice", 403)
 
     def upsert_project_profile(
         self,

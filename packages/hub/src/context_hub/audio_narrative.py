@@ -19,7 +19,7 @@ import unicodedata
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .audio_highlights import marked_turns, offsets
+from .audio_highlights import marked_turns, offsets, reviewed_words
 from .privacy import redact_sensitive_text
 
 _PUNCT_SPACE_RE = re.compile(r"[\s\W_]+", re.UNICODE)
@@ -333,8 +333,14 @@ def _render_scene(day_str: str, index: int, events: list[dict[str, Any]]) -> dic
         ev_end = max(ev_t, int(ev.get("t_end") or ev_t))
         time_label = datetime.datetime.fromtimestamp(ev_t / 1000.0, tz=tz).strftime("%H:%M")
         raw_text = str(ev.get("body_text") or ev.get("text") or "").strip()
-        highlights = marked_turns(ctx, ev.get("spans"), raw_text)
-        focus = highlights[0]["text"] if highlights else raw_text
+        reviewed = reviewed_words(ctx, raw_text)
+        if reviewed is not None:
+            if not reviewed:
+                continue
+            focus = reviewed[0]
+        else:
+            highlights = marked_turns(ctx, ev.get("spans"), raw_text)
+            focus = highlights[0]["text"] if highlights else raw_text
         redacted_text, _ = redact_sensitive_text(focus)
         quote = _extract_natural_quote(focus)
         if quote and (redact_sensitive_text(quote)[0] != quote or quote not in raw_text):
