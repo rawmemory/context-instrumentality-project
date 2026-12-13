@@ -44,7 +44,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from context_hub.curation_safety import PROPOSAL_SQL
-from context_hub.evidence_visibility import visible_profiles, withheld_project_refs
+from context_hub.evidence_visibility import evidence_sql, visible_profiles, withheld_project_refs
 from context_hub.models import classify_transcript_verification, now_ms
 from context_hub.privacy import redact_sensitive_text
 from context_hub.store import HubStore
@@ -967,7 +967,7 @@ def _build_supersession_chain(
     enforce_agent_privacy: bool,
     redact_preview: bool,
 ) -> list[dict[str, Any]]:
-    priv_sql = "AND privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    priv_sql = f"AND privacy_tier != 'local_only' AND {evidence_sql('decision')}" if enforce_agent_privacy else ""
     target_id = str(target_row["id"])
     visited: set[str] = {target_id}
 
@@ -1086,6 +1086,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 if enforce_agent_privacy:
                     mem_where.append("privacy_tier != 'local_only'")
                     mem_where.append("needs_review = 0")
+                    mem_where.append(evidence_sql("memory", at_ms=now))
                 elif norm_privacy == "local_only":
                     mem_where.append("privacy_tier = 'local_only'")
 
@@ -1107,6 +1108,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 dec_where: list[str] = ["1=1"]
                 if enforce_agent_privacy:
                     dec_where.append("privacy_tier != 'local_only'")
+                    dec_where.append(evidence_sql("decision", at_ms=now))
                 elif norm_privacy == "local_only":
                     dec_where.append("privacy_tier = 'local_only'")
 
@@ -2075,7 +2077,8 @@ def _provenance_for_artifact(
     now: int,
 ) -> dict[str, Any]:
     if target_kind == "memory":
-        row = conn.execute("SELECT * FROM memories WHERE id = ?", (target_id,)).fetchone()
+        clause = " AND " + evidence_sql("memory") if enforce_agent_privacy else ""
+        row = conn.execute(f"SELECT * FROM memories WHERE id = ?{clause}", (target_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Memory not found")
         if enforce_agent_privacy and (row["privacy_tier"] == "local_only" or bool(row["needs_review"])):
@@ -2085,7 +2088,8 @@ def _provenance_for_artifact(
         ev_table, owner_col = "memory_evidence", "memory_id"
         row_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
     else:
-        row = conn.execute("SELECT * FROM decisions WHERE id = ?", (target_id,)).fetchone()
+        clause = " AND " + evidence_sql("decision") if enforce_agent_privacy else ""
+        row = conn.execute(f"SELECT * FROM decisions WHERE id = ?{clause}", (target_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Decision not found")
         if enforce_agent_privacy and row["privacy_tier"] == "local_only":
@@ -2252,7 +2256,10 @@ def _provenance_for_artifact(
     shared_artifacts: list[dict[str, Any]] = []
 
     if cand_mem_ids:
-        mem_priv_sql = "AND privacy_tier != 'local_only' AND needs_review = 0" if enforce_agent_privacy else ""
+        mem_priv_sql = (
+            f"AND privacy_tier != 'local_only' AND needs_review = 0 AND {evidence_sql('memory')}"
+            if enforce_agent_privacy else ""
+        )
         sib_mem_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
         for mr in _batched_fetch(
             conn,
@@ -2300,7 +2307,7 @@ def _provenance_for_artifact(
             )
 
     if cand_dec_ids:
-        dec_priv_sql = "AND privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+        dec_priv_sql = f"AND privacy_tier != 'local_only' AND {evidence_sql('decision')}" if enforce_agent_privacy else ""
         for dr in _batched_fetch(
             conn,
             f"SELECT * FROM decisions WHERE id IN ({{ph}}) AND status != 'retracted' {dec_priv_sql}",
@@ -2594,7 +2601,10 @@ def _provenance_for_raw(
     )
 
     # Reverse provenance via idx_mem_ev_raw and idx_dec_ev_raw
-    mem_priv_sql = "AND m.privacy_tier != 'local_only' AND m.needs_review = 0" if enforce_agent_privacy else ""
+    mem_priv_sql = (
+        f"AND m.privacy_tier != 'local_only' AND m.needs_review = 0 AND {evidence_sql('memory', 'm')}"
+        if enforce_agent_privacy else ""
+    )
     m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
     derived_mem_rows = conn.execute(
         f"""SELECT m.*
@@ -2637,7 +2647,7 @@ def _provenance_for_raw(
             }
         )
 
-    dec_priv_sql = "AND d.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    dec_priv_sql = f"AND d.privacy_tier != 'local_only' AND {evidence_sql('decision', 'd')}" if enforce_agent_privacy else ""
     derived_dec_rows = conn.execute(
         f"""SELECT d.*
             FROM decision_evidence de
@@ -3322,6 +3332,7 @@ def _build_flow_graph(
         project=project,
         kind=kind,
         agent=enforce_agent_privacy,
+        check_citations=True,
         private_only=privacy == "local_only",
         include_superseded=include_superseded,
         include_dismissed=include_dismissed,
@@ -3734,7 +3745,8 @@ def _resolve_ego_focus(
 
     for kind in order:
         if kind == "memory":
-            row = conn.execute("SELECT * FROM memories WHERE id = ?", (focus_id,)).fetchone()
+            clause = " AND " + evidence_sql("memory") if enforce_agent_privacy else ""
+            row = conn.execute(f"SELECT * FROM memories WHERE id = ?{clause}", (focus_id,)).fetchone()
             if row is None:
                 continue
             if enforce_agent_privacy and (row["privacy_tier"] == "local_only" or bool(row["needs_review"])):
@@ -3743,7 +3755,8 @@ def _resolve_ego_focus(
                 raise HTTPException(status_code=404, detail="Focus target not found")
             return "memory", row
         if kind == "decision":
-            row = conn.execute("SELECT * FROM decisions WHERE id = ?", (focus_id,)).fetchone()
+            clause = " AND " + evidence_sql("decision") if enforce_agent_privacy else ""
+            row = conn.execute(f"SELECT * FROM decisions WHERE id = ?{clause}", (focus_id,)).fetchone()
             if row is None:
                 continue
             if enforce_agent_privacy and row["privacy_tier"] == "local_only":
@@ -3821,12 +3834,12 @@ def _build_ego_graph(
 
     raw_priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
     mem_priv_sql = (
-        "AND privacy_tier != 'local_only' AND needs_review = 0"
+        f"AND privacy_tier != 'local_only' AND needs_review = 0 AND {evidence_sql('memory')}"
         if enforce_agent_privacy
         else ("AND privacy_tier = 'local_only'" if privacy == "local_only" else "")
     )
     dec_priv_sql = (
-        "AND privacy_tier != 'local_only'"
+        f"AND privacy_tier != 'local_only' AND {evidence_sql('decision')}"
         if enforce_agent_privacy
         else ("AND privacy_tier = 'local_only'" if privacy == "local_only" else "")
     )
@@ -4316,10 +4329,10 @@ def _build_ego_graph(
 
         # Column 3: derived memories & decisions via idx_mem_ev_raw / idx_dec_ev_raw
         d_mems = conn.execute(
-            f"""SELECT m.* FROM memory_evidence me
-                JOIN memories m ON m.id = me.memory_id
+            f"""SELECT memories.* FROM memory_evidence me
+                JOIN memories ON memories.id = me.memory_id
                 WHERE me.raw_id = ? {mem_priv_sql}
-                ORDER BY COALESCE(m.updated_at, m.created_at, 0) DESC, m.id ASC""",
+                ORDER BY COALESCE(memories.updated_at, memories.created_at, 0) DESC, memories.id ASC""",
             (focus_id,),
         ).fetchall()
         for mr in d_mems:
@@ -4358,10 +4371,10 @@ def _build_ego_graph(
                 )
 
         d_decs = conn.execute(
-            f"""SELECT d.* FROM decision_evidence de
-                JOIN decisions d ON d.id = de.decision_id
+            f"""SELECT decisions.* FROM decision_evidence de
+                JOIN decisions ON decisions.id = de.decision_id
                 WHERE de.raw_id = ? {dec_priv_sql}
-                ORDER BY COALESCE(d.updated_at, d.created_at, d.valid_at, 0) DESC, d.id ASC""",
+                ORDER BY COALESCE(decisions.updated_at, decisions.created_at, decisions.valid_at, 0) DESC, decisions.id ASC""",
             (focus_id,),
         ).fetchall()
         kept_dec_objs: list[sqlite3.Row] = []

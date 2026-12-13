@@ -7,6 +7,8 @@ import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
 
+from context_hub.evidence_visibility import evidence_sql
+
 
 @dataclass
 class FlowPage:
@@ -31,6 +33,7 @@ def select_flow_page(
     dismissed: list[str],
     now: int,
     limit: int | None,
+    check_citations: bool = False,
 ) -> FlowPage:
     """Rank all visible candidates by overlap, then hydrate only the winning IDs.
 
@@ -43,6 +46,9 @@ def select_flow_page(
     elif private_only:
         privacy = "privacy_tier = 'local_only'"
     allowed_mem = privacy + (" AND needs_review=0" if agent else "")
+    if agent and check_citations:
+        allowed_mem += " AND " + evidence_sql("memory", at_ms=now)
+        privacy += " AND " + evidence_sql("decision", at_ms=now)
     evidence = "AND r.privacy_tier!='local_only'" if agent else ""
     inactive = ["COALESCE(deleted,0) != 0"]
     if "expires_at" in memory_columns:

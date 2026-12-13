@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from enum import IntEnum
 from typing import Any
 
 from .audio_narrative import classify_ambient_media_signal
@@ -12,7 +13,7 @@ from .privacy import redact_sensitive_text
 from .speaker_review import permitted
 
 
-def eligible_voice(row: sqlite3.Row, *, purpose: str = "memory") -> dict[str, Any] | None:
+def eligible_voice(row: sqlite3.Row | dict[str, Any], *, purpose: str = "memory") -> dict[str, Any] | None:
     try:
         payload = json.loads(row["event_json"])
         ctx = payload.get("context", {})
@@ -24,6 +25,65 @@ def eligible_voice(row: sqlite3.Row, *, purpose: str = "memory") -> dict[str, An
     if not permitted(ctx, purpose=purpose) or classify_ambient_media_signal(voice)["is_low_signal"]:
         return None
     return ctx
+
+
+def _voice_allowed(event_json: str | None, text: str | None, tier: str) -> int:
+    return int(eligible_voice({
+        "event_json": event_json, "body_text": text, "privacy_tier": tier,
+    }) is not None)
+
+
+def register_evidence_policy(conn: sqlite3.Connection) -> None:
+    conn.create_function("rm_voice_allowed", 3, _voice_allowed, deterministic=True)
+
+
+class Withheld(IntEnum):
+    """MAX over citations assigns one reason per derivative, most serious first."""
+
+    VISIBLE = 0
+    CATALOG = 1
+    EXPIRED = 2
+    VOICE = 3
+    RESTRICTED = 4
+
+
+def citation_reason_sql(at_ms: int) -> str:
+    """Requires a LEFT JOIN on raw_events AS premise. Missing is restricted."""
+    return f"""CASE
+        WHEN premise.id IS NULL OR COALESCE(premise.deleted,1)!=0
+             OR COALESCE(premise.privacy_tier,'') NOT IN ('shareable','redacted')
+             THEN {int(Withheld.RESTRICTED)}
+        WHEN premise.source='vault' COLLATE NOCASE AND premise.kind='vault_receipt'
+             AND premise.connector='vault-for-agent' AND premise.privacy_tier='redacted'
+             THEN {int(Withheld.CATALOG)}
+        WHEN premise.source='vault' COLLATE NOCASE OR premise.source LIKE 'vault.%'
+             THEN {int(Withheld.RESTRICTED)}
+        WHEN premise.valid_until<={int(at_ms)} THEN {int(Withheld.EXPIRED)}
+        WHEN premise.source='voice' THEN CASE
+             WHEN rm_voice_allowed(premise.event_json,premise.body_text,premise.privacy_tier)
+             THEN 0 ELSE {int(Withheld.VOICE)} END
+        ELSE 0 END"""
+
+
+def evidence_sql(kind: str, alias: str = "", *, at_ms: int | None = None) -> str:
+    """An artifact is visible only if every source can currently be used.
+
+    Correlate on the indexed artifact ID. Never collect the entire raw corpus
+    or drop a candidate after it has already consumed a slot in a ranked page.
+    The voice predicate only reads the larger JSON payload on voice rows.
+    """
+    table = {"decision": "decisions", "memory": "memories"}[kind]
+    if alias and not alias.isidentifier():
+        raise ValueError("Invalid SQL alias")
+    target = f"{alias or table}.id"
+    now = now_ms() if at_ms is None else int(at_ms)
+    link = f"citation.{kind}_id={target}"
+    return f"""(EXISTS (SELECT 1 FROM {kind}_evidence citation WHERE {link})
+        AND NOT EXISTS (
+            SELECT 1 FROM {kind}_evidence citation
+            LEFT JOIN raw_events premise ON premise.id=citation.raw_id
+            WHERE {link} AND ({citation_reason_sql(now)})!=0
+        ))"""
 
 
 def has_private_evidence(conn: sqlite3.Connection, ev_ids: list[str]) -> bool:
@@ -52,7 +112,7 @@ def _visible_evidence_ids(conn: sqlite3.Connection, ids: set[str]) -> set[str]:
                FROM json_each(?) AS refs CROSS JOIN raw_events AS r
                WHERE r.id=refs.value AND r.deleted=0
                  AND r.privacy_tier IN ('shareable','redacted')
-                 AND r.source!='vault' AND r.source NOT LIKE 'vault.%'
+                 AND r.source!='vault' COLLATE NOCASE AND r.source NOT LIKE 'vault.%'
                  AND (r.valid_until IS NULL OR r.valid_until>?)""",
             (json.dumps(chunk), now_ms()),
         ).fetchall()

@@ -33,10 +33,14 @@ from .blob_store import (
     extract_query_centered_snippet,
 )
 from .conversation_signals import agent_episode_title, is_pseudo_self_turn, project_reply
+from .curation_health import check_generated_index, curation_funnel
 from .curation_safety import review_bound_sources
 from .evidence_visibility import (
+    Withheld,
     eligible_voice,
+    evidence_sql,
     has_private_evidence,
+    register_evidence_policy,
     visible_profiles,
     withheld_project_refs,
 )
@@ -691,6 +695,7 @@ class HubStore:
         if in_memory:
             mem = sqlite3.connect(":memory:", timeout=20, isolation_level=None)
             mem.row_factory = sqlite3.Row
+            register_evidence_policy(mem)
             mem.execute("PRAGMA foreign_keys=ON")
             mem.executescript(_SCHEMA_SQL)
             self._migration_dropped_indexes = self._migrate_schema(mem)
@@ -901,6 +906,7 @@ class HubStore:
                 isolation_level=None,
             )
             conn.row_factory = sqlite3.Row
+            register_evidence_policy(conn)
             try:
                 conn.execute("PRAGMA query_only=ON")
                 conn.execute("PRAGMA foreign_keys=ON")
@@ -915,6 +921,7 @@ class HubStore:
             return
         conn = sqlite3.connect(str(self.db_path), timeout=30 if batch else 20, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        register_evidence_policy(conn)
         try:
             if batch:
                 conn.execute("PRAGMA journal_mode=WAL")
@@ -4230,6 +4237,7 @@ class HubStore:
         params: list[Any] = []
         if agent:
             where.append("privacy_tier != 'local_only'")
+            where.append(evidence_sql("decision"))
         if project:
             where.append("project = ?")
             params.append(project)
@@ -4304,6 +4312,7 @@ class HubStore:
         if agent:
             where.append("m.privacy_tier != 'local_only'")
             where.append("m.needs_review = 0")
+            where.append(evidence_sql("memory", "m"))
         if agent and not include_expired:
             where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
             params.append(now_ms())
@@ -4482,6 +4491,10 @@ class HubStore:
                 "Evidence gate rejected local_only raw evidence in agent-scoped curation",
                 403,
             )
+        if not allow_local_only and any(
+            str(row["source"]).partition(".")[0].casefold() == "vault" for row in rows
+        ):
+            raise HubStoreError("Vault catalog references cannot support general curation", 403)
         if any(row["source"] == "voice" and row["privacy_tier"] != "local_only"
                and eligible_voice(row) is None for row in rows):
             raise HubStoreError("Voice evidence is low-signal or lacks grounded attribution", 403)
@@ -4983,6 +4996,7 @@ class HubStore:
         if agent:
             where.append("m.privacy_tier != 'local_only'")
             where.append("m.needs_review = 0")
+            where.append(evidence_sql("memory", "m"))
             where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
             params.append(now_ms())
         if exclude_id:
@@ -6231,6 +6245,7 @@ class HubStore:
                 where_parts.append("privacy_tier != 'local_only'")
                 if item_kind == "memory":
                     where_parts.append("needs_review = 0")
+                    where_parts.append(evidence_sql("memory"))
             if project:
                 # The ID batch has tens of rows. Prevent SQLite from scanning an
                 # entire large project for every batch instead of using the ID index.
@@ -6384,7 +6399,8 @@ class HubStore:
                     d_rows = conn.execute(
                         f"""SELECT DISTINCT d.* FROM decisions d
                             JOIN decision_evidence de ON de.decision_id = d.id
-                            WHERE de.raw_id IN ({ph}) AND d.privacy_tier != 'local_only'""",
+                            WHERE de.raw_id IN ({ph}) AND d.privacy_tier != 'local_only'
+                              AND {evidence_sql('decision', 'd')}""",
                         ev_ids,
                     ).fetchall()
                     decisions = [self._decision_dict(conn, dr) for dr in d_rows]
@@ -6416,7 +6432,7 @@ class HubStore:
             decisions = [
                 self._decision_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM decisions WHERE project=? AND privacy_tier != 'local_only' ORDER BY valid_at DESC",
+                    f"SELECT * FROM decisions WHERE project=? AND privacy_tier != 'local_only' AND {evidence_sql('decision')} ORDER BY valid_at DESC",
                     (project,),
                 ).fetchall()
             ]
@@ -6430,7 +6446,7 @@ class HubStore:
             memories = [
                 self._memory_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM memories WHERE project=? AND deleted=0 AND needs_review=0 AND privacy_tier != 'local_only' ORDER BY updated_at DESC LIMIT 50",
+                    f"SELECT * FROM memories WHERE project=? AND deleted=0 AND needs_review=0 AND privacy_tier != 'local_only' AND {evidence_sql('memory')} ORDER BY updated_at DESC LIMIT 50",
                     (project,),
                 ).fetchall()
             ]
@@ -6458,7 +6474,7 @@ class HubStore:
             decisions = [
                 self._decision_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM decisions WHERE valid_at BETWEEN ? AND ? AND privacy_tier != 'local_only' ORDER BY valid_at ASC",
+                    f"SELECT * FROM decisions WHERE valid_at BETWEEN ? AND ? AND privacy_tier != 'local_only' AND {evidence_sql('decision')} ORDER BY valid_at ASC",
                     (start_ms, end_ms),
                 ).fetchall()
             ]
@@ -6481,11 +6497,11 @@ class HubStore:
             active_decisions = [
                 self._decision_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM decisions WHERE status='active' AND privacy_tier != 'local_only' ORDER BY valid_at DESC LIMIT 60"
+                    f"SELECT * FROM decisions WHERE status='active' AND privacy_tier != 'local_only' AND {evidence_sql('decision')} ORDER BY valid_at DESC LIMIT 60"
                 ).fetchall()
             ]
             m_cols = self._memory_columns(conn)
-            mem_where = ["deleted=0", "needs_review=0", "privacy_tier != 'local_only'"]
+            mem_where = ["deleted=0", "needs_review=0", "privacy_tier != 'local_only'", evidence_sql("memory")]
             mem_params: list[Any] = []
             if "decayed" in m_cols:
                 mem_where.append("COALESCE(decayed, 0) = 0")
@@ -6619,7 +6635,7 @@ class HubStore:
 
         with self._tx(False) as conn:
             m_cols = self._memory_columns(conn)
-            mem_where = ["deleted=0", "needs_review=0", "privacy_tier != 'local_only'"]
+            mem_where = ["deleted=0", "needs_review=0", "privacy_tier != 'local_only'", evidence_sql("memory")]
             mem_params: list[Any] = []
             if "decayed" in m_cols:
                 mem_where.append("COALESCE(decayed, 0) = 0")
@@ -6652,7 +6668,7 @@ class HubStore:
             all_decisions = [
                 self._decision_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM decisions WHERE privacy_tier != 'local_only' ORDER BY valid_at DESC LIMIT 300"
+                    f"SELECT * FROM decisions WHERE privacy_tier != 'local_only' AND {evidence_sql('decision')} ORDER BY valid_at DESC LIMIT 300"
                 ).fetchall()
             ]
             active_decisions = [d for d in all_decisions if d.get("status") == "active"]
@@ -10030,6 +10046,7 @@ class HubStore:
                 d_params: list[Any] = []
                 if agent:
                     d_where.append("d.privacy_tier != 'local_only'")
+                    d_where.append(evidence_sql("decision", "d"))
                 if project:
                     d_where.append("d.project = ?")
                     d_params.append(project)
@@ -10082,6 +10099,7 @@ class HubStore:
                 if agent:
                     m_where.append("m.privacy_tier != 'local_only'")
                     m_where.append("m.needs_review = 0")
+                    m_where.append(evidence_sql("memory", "m"))
                     if "expires_at" in m_cols_search:
                         m_where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
                         m_params.append(now_ts)
@@ -10109,6 +10127,7 @@ class HubStore:
                     if agent:
                         bm_where.append("privacy_tier != 'local_only'")
                         bm_where.append("needs_review = 0")
+                        bm_where.append(evidence_sql("memory"))
                         if "expires_at" in m_cols_search:
                             bm_where.append("(expires_at IS NULL OR expires_at > ?)")
                             bm_params.append(now_ts)
@@ -10141,6 +10160,7 @@ class HubStore:
                     bd_params: list[Any] = []
                     if agent:
                         bd_where.append("privacy_tier != 'local_only'")
+                        bd_where.append(evidence_sql("decision"))
                     if project:
                         bd_where.append("project = ?")
                         bd_params.append(project)
@@ -10241,7 +10261,8 @@ class HubStore:
                         if missing_mems:
                             ph = ",".join("?" for _ in missing_mems)
                             for r in conn.execute(
-                                f"SELECT * FROM memories WHERE id IN ({ph}) AND deleted=0",
+                                f"SELECT * FROM memories WHERE id IN ({ph}) AND deleted=0"
+                                + (" AND " + evidence_sql("memory") if agent else ""),
                                 missing_mems,
                             ).fetchall():
                                 if agent and (r["privacy_tier"] == "local_only" or r["needs_review"]):
@@ -11013,6 +11034,8 @@ class HubStore:
                 if row is None or (agent and row["privacy_tier"] == "local_only"):
                     raise HubStoreError("Decision not found", 404)
                 dec = self._decision_dict(conn, row)
+                if agent and has_private_evidence(conn, dec["evidence_ids"]):
+                    raise HubStoreError("Decision not found", 404)
             if level == "raw":
                 dec["evidence"] = [
                     {
@@ -11031,6 +11054,8 @@ class HubStore:
                 if row is None or (agent and (row["privacy_tier"] == "local_only" or row["needs_review"])):
                     raise HubStoreError("Memory not found", 404)
                 mem = self._memory_dict(conn, row)
+                if agent and has_private_evidence(conn, mem["evidence_ids"]):
+                    raise HubStoreError("Memory not found", 404)
             if level == "raw":
                 mem["evidence"] = [
                     {
@@ -11539,14 +11564,8 @@ class HubStore:
         rules_by_src: dict[str, str] = {}
         total_raw = 0
         total_empty_raw = 0
-        total_active_mems = 0
-        recalled_mems_cnt = 0
-        total_recalls = 0
         overdue_ttl_cnt = 0
-        dangling_mem_leaks = 0
-        dangling_dec_leaks = 0
         secret_tier_leaks = 0
-        local_only_artifact_ids: list[str] = []
 
         with self._tx(False) as conn:
             m_cols = self._memory_columns(conn)
@@ -11670,37 +11689,17 @@ class HubStore:
                     "oldest_pending_ms": int(row["oldest_pending"] or 0),
                 }
 
-            usage_expr = "COALESCE(m.usage_count, 0)" if "usage_count" in m_cols else "0"
-            decayed_filter = "AND COALESCE(m.decayed, 0) = 0" if "decayed" in m_cols else ""
-            for row in conn.execute(
-                f"""SELECT src_map.source,
-                           COUNT(*) AS mem_cnt,
-                           COALESCE(SUM(src_map.usage_cnt), 0) AS recalled_sum
-                    FROM (
-                        SELECT DISTINCT m.id AS memory_id, r.source, {usage_expr} AS usage_cnt
-                        FROM memories m
-                        CROSS JOIN memory_evidence me ON me.memory_id = m.id
-                        CROSS JOIN raw_events r ON r.id = me.raw_id
-                        WHERE m.deleted = 0 AND COALESCE(m.needs_review, 0) = 0 {decayed_filter}
-                          AND r.deleted = 0
-                    ) src_map
-                    GROUP BY +src_map.source"""
-            ).fetchall():
-                src = str(row["source"] or "")
-                mem_stats[src] = {
-                    "memories_count": int(row["mem_cnt"] or 0),
-                    "recalled_count": int(row["recalled_sum"] or 0),
-                }
-
-            for row in conn.execute(
-                """SELECT r.source, COUNT(DISTINCT d.id) AS dec_cnt
-                   FROM decisions d
-                   CROSS JOIN decision_evidence de ON de.decision_id = d.id
-                   CROSS JOIN raw_events r ON r.id = de.raw_id
-                   WHERE d.status = 'active' AND r.deleted = 0
-                   GROUP BY +r.source"""
-            ).fetchall():
-                dec_stats[str(row["source"] or "")] = int(row["dec_cnt"] or 0)
+            memory = curation_funnel(conn, "memory", now=cur_ms, memory_columns=m_cols)
+            decision = curation_funnel(conn, "decision", now=cur_ms, memory_columns=m_cols)
+            total_active_mems = memory.visible
+            recalled_mems_cnt = memory.recalled
+            total_recalls = memory.total_recalls
+            for src, count in memory.by_source.items():
+                mem_stats[src] = {"memories_count": count, "recalled_count": memory.recalls[src]}
+            dec_stats.update(decision.by_source)
+            dangling_mem_leaks = memory.withheld[Withheld.RESTRICTED]
+            dangling_dec_leaks = decision.withheld[Withheld.RESTRICTED]
+            blocked = memory.withheld + decision.withheld
 
             for rule in conn.execute(
                 "SELECT scope, match_value, default_tier FROM privacy_rules WHERE scope = 'source' ORDER BY priority ASC, id ASC"
@@ -11709,19 +11708,7 @@ class HubStore:
                 if mv and mv not in rules_by_src:
                     rules_by_src[mv] = str(rule["default_tier"] or "local_only")
 
-            m_agg = conn.execute(
-                f"""SELECT COUNT(*) AS active_cnt,
-                           SUM(CASE WHEN {usage_expr} > 0 THEN 1 ELSE 0 END) AS used_cnt,
-                           COALESCE(SUM({usage_expr}), 0) AS recalls_sum
-                    FROM memories m
-                    WHERE m.deleted = 0 AND COALESCE(m.needs_review, 0) = 0
-                      AND m.privacy_tier != 'local_only' {decayed_filter}"""
-            ).fetchone()
-            if m_agg:
-                total_active_mems = int(m_agg["active_cnt"] or 0)
-                recalled_mems_cnt = int(m_agg["used_cnt"] or 0)
-                total_recalls = int(m_agg["recalls_sum"] or 0)
-
+            decayed_filter = "AND COALESCE(m.decayed, 0) = 0" if "decayed" in m_cols else ""
             if "expires_at" in m_cols:
                 overdue_ttl_cnt = int(
                     conn.execute(
@@ -11733,64 +11720,9 @@ class HubStore:
                     or 0
                 )
 
-            # Privacy integrity checks
-            dangling_mem_leaks = int(
-                conn.execute(
-                    """SELECT COUNT(*) FROM memories m
-                       WHERE m.deleted = 0 AND m.privacy_tier != 'local_only'
-                         AND EXISTS (SELECT 1 FROM memory_evidence me WHERE me.memory_id = m.id)
-                         AND NOT EXISTS (
-                             SELECT 1 FROM memory_evidence me
-                             JOIN raw_events r ON r.id = me.raw_id
-                             WHERE me.memory_id = m.id AND r.deleted = 0 AND r.privacy_tier != 'local_only'
-                         )"""
-                ).fetchone()[0]
-                or 0
-            )
-            dangling_dec_leaks = int(
-                conn.execute(
-                    """SELECT COUNT(*) FROM decisions d
-                       WHERE d.status = 'active' AND d.privacy_tier != 'local_only'
-                         AND EXISTS (SELECT 1 FROM decision_evidence de WHERE de.decision_id = d.id)
-                         AND NOT EXISTS (
-                             SELECT 1 FROM decision_evidence de
-                             JOIN raw_events r ON r.id = de.raw_id
-                             WHERE de.decision_id = d.id AND r.deleted = 0 AND r.privacy_tier != 'local_only'
-                         )"""
-                ).fetchone()[0]
-                or 0
-            )
-            for row in conn.execute(
-                "SELECT id FROM memories WHERE deleted = 0 AND privacy_tier = 'local_only' ORDER BY updated_at DESC LIMIT 120"
-            ).fetchall():
-                local_only_artifact_ids.append(str(row[0]))
-            for row in conn.execute(
-                "SELECT id FROM decisions WHERE status = 'active' AND privacy_tier = 'local_only' ORDER BY updated_at DESC LIMIT 80"
-            ).fetchall():
-                local_only_artifact_ids.append(str(row[0]))
-
-        # Check markdown files on disk for any local_only memory/decision ID leak
-        markdown_private_leaks = 0
-        if local_only_artifact_ids and self.markdown.root.is_dir():
-            md_paths = [self.markdown.root / "MEMORY.md"]
-            mem_dir = self.markdown.root / "memories"
-            if mem_dir.is_dir():
-                md_paths.extend(sorted(mem_dir.glob("*.md")))
-            combined_md = ""
-            for mp in md_paths:
-                if mp.is_file():
-                    with suppress(OSError):
-                        combined_md += "\n" + mp.read_text(encoding="utf-8", errors="ignore")
-            if combined_md:
-                for aid in local_only_artifact_ids:
-                    if aid and aid in combined_md:
-                        markdown_private_leaks += 1
-
-        mem_md_lines = 0
-        mem_md_path = self.markdown.root / "MEMORY.md"
-        if mem_md_path.is_file():
-            with suppress(OSError):
-                mem_md_lines = len(mem_md_path.read_text(encoding="utf-8", errors="ignore").splitlines())
+        mem_md_lines, markdown_private_leaks = check_generated_index(
+            self.markdown, memory.protected | decision.protected
+        )
 
         all_sources = sorted(set(raw_stats.keys()) | set(ep_stats.keys()) | set(plugin_by_src.keys()))
         curated_by_src = {s: ep_stats.get(s, {}).get("episodes_curated", 0) for s in all_sources}
@@ -11936,11 +11868,13 @@ class HubStore:
 
         # 4. Freshness
         fresh_score = 100
-        fresh_score -= min(30, overdue_ttl_cnt * 10)
+        fresh_score -= min(30, (overdue_ttl_cnt + blocked[Withheld.EXPIRED]) * 10)
         fresh_score -= min(30, len(stale_sources) * 15)
         fresh_score = max(0, min(100, fresh_score))
         if overdue_ttl_cnt > 0:
             fresh_summary = f"有 {overdue_ttl_cnt} 条到期记忆待归档"
+        elif blocked[Withheld.EXPIRED]:
+            fresh_summary = f"{blocked[Withheld.EXPIRED]} 条记忆或决策的证据已过期，已从召回中排除"
         elif stale_sources:
             fresh_summary = f"{len(stale_sources)} 个数据源超过 14 天未更新"
         else:
@@ -11956,7 +11890,7 @@ class HubStore:
         )
         priv_score = 100 if total_privacy_leaks == 0 else max(0, 40 - (total_privacy_leaks - 1) * 15)
         priv_summary = (
-            "隐私边界一致，未发现越权泄漏"
+            "受检记录未发现权限不一致"
             if total_privacy_leaks == 0
             else f"发现 {total_privacy_leaks} 处可见范围不一致或私密内容泄漏风险"
         )
@@ -12019,6 +11953,7 @@ class HubStore:
                 "metrics": {
                     "live_active_count": len(live_items),
                     "overdue_ttl_memories": overdue_ttl_cnt,
+                    "expired_evidence_records": blocked[Withheld.EXPIRED],
                     "stale_sources": [s["source"] for s in stale_sources],
                 },
             },
@@ -12034,6 +11969,8 @@ class HubStore:
                     "dangling_decision_leaks": dangling_dec_leaks,
                     "secret_tier_leaks": secret_tier_leaks,
                     "markdown_private_leaks": markdown_private_leaks,
+                    "catalog_only_records": blocked[Withheld.CATALOG],
+                    "restricted_voice_records": blocked[Withheld.VOICE],
                 },
             },
             "retrieval_efficiency": {

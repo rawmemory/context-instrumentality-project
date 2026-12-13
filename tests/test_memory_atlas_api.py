@@ -1034,7 +1034,17 @@ def test_performance_guardrails_no_n_plus_1_no_entity_edges_no_blobs_no_plugin_p
         bodies = [sql for sql in reads if sql.startswith("select * ")]
         assert len(bodies) == 1 and " where id in (" in bodies[0]
         assert "," not in bodies[0].split(" in (", 1)[1]
-        assert any("*" not in sql and "body" not in sql and "statement" not in sql for sql in reads)
+        # Voice consent considers the cited transcript inside a predicate. The
+        # paged query must never project text or touch a parent payload there.
+        metadata = [sql for sql in reads if sql not in bodies]
+        assert metadata
+        for sql in metadata:
+            projection, _, predicate = sql.partition(f" from {table} ")
+            assert not any(field in projection for field in ("*", "body", "statement", "event_json"))
+            non_voice = predicate.replace(
+                "rm_voice_allowed(premise.event_json,premise.body_text,premise.privacy_tier)", ""
+            )
+            assert not any(field in non_voice for field in ("body", "statement", "event_json"))
         _, empty_page = _run_and_count("/api/memory/atlas", {**page, "offset": 1_000})
         assert not any(f"select * from {table} " in sql.lower() for sql in empty_page)
 
