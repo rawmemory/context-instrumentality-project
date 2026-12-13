@@ -90,7 +90,7 @@ from .models import (
 )
 from .privacy import detect_outbound_sensitive, redact_agent_payload, redact_sensitive_text
 from .project_resolver import _GENERIC_DIRS, normalize_project_slug
-from .speaker_review import render_sample, review_hint
+from .speaker_review import render_sample, review_hint, spoken_notes, unconfirmed_words
 from .store import HubStore
 from .tokenizer import index_tokens
 from .wiki_v6 import (
@@ -3048,13 +3048,25 @@ def run_historical_dream_backfill(
         allowed_kinds = {"preference", "fact", "commitment", "workflow", "person"}
         with store._tx(False) as conn:
             review_bound = review_bound_sources(conn, all_valid_ev_ids)
+            notes = spoken_notes(conn, all_valid_ev_ids)
         held = tentative_evidence(final_raw, all_valid_ev_ids, review_bound=review_bound)
+        for mem in final_raw.get("memories") or []:
+            if notes and isinstance(mem, dict):
+                held.update(unconfirmed_words(notes, citations(mem, all_valid_ev_ids), str(mem.get("body") or "")))
         for cluster in shard_by_cluster.values():
             for shard in cluster.values():
                 held.update(tentative_evidence(shard, all_valid_ev_ids))
         for playbook in cluster_playbooks.values():
             held.update(tentative_evidence(playbook, all_valid_ev_ids))
-        promotable = all_valid_ev_ids - rejected - held - review_bound
+        # A reviewed utterance can support its exact wording. Neither a historical
+        # paraphrase nor a generic profile, wiki or replacement has that scope.
+        promotable = all_valid_ev_ids - rejected - held - review_bound - notes.keys()
+        partial_synthesis = bool(held) or bool(notes and any(
+            notes.keys() & set(citations(item, all_valid_ev_ids))
+            for group in ("decisions", "superseded_decisions", "project_profiles", "user_profile", "wiki_cards")
+            for item in ([final_raw.get(group)] if group == "user_profile" else final_raw.get(group) or [])
+            if isinstance(item, dict)
+        ))
         final_memories_in: list[MemoryCurationIn] = []
         for m in final_raw.get("memories") or []:
             if not isinstance(m, dict):
@@ -3215,7 +3227,7 @@ def run_historical_dream_backfill(
             replaced_profiles_n = 0
             # A rebuild with unconfirmed suggestions cannot infer that omitted
             # inventory has become obsolete. Only insert independent findings.
-            if full_replacement and not held:
+            if full_replacement and not partial_synthesis:
                 with store._tx(False) as conn:
                     if preserve_manual:
                         # Never prune a row the model could not see (e.g. beyond
@@ -3250,7 +3262,7 @@ def run_historical_dream_backfill(
                                 conn.execute("DELETE FROM project_profiles WHERE project = ?", (slug,))
                                 replaced_profiles_n += 1
 
-            episode_hold = held | review_bound
+            episode_hold = held | review_bound | notes.keys()
             all_episode_curations: list[EpisodeCurationIn] = []
             seen_ep_commit: set[str] = set()
             for c_map in shard_by_cluster.values():
@@ -3294,8 +3306,8 @@ def run_historical_dream_backfill(
 
             summary_text = str(final_raw.get("summary") or f"3-in-1 Historical AutoDream ({mode}, {len(cluster_shards)} clusters)")[:400]
 
-            if held:
-                summary_text = "已保留待核验的记忆，未用推测替换既有规则。"
+            if partial_synthesis or notes:
+                summary_text = "已按已核对的证据范围整理，未经确认的改写未用于替换既有规则。"
 
             # Clean decision upsert (in-place update on matching (project, topic) -> ZERO phantom retracted ghosts!)
             if mode == "rebuild":
@@ -3304,7 +3316,7 @@ def run_historical_dream_backfill(
                     new_decisions=final_decisions_in,
                     superseded_notes=[sd for sd in final_raw.get("superseded_decisions") or []
                                       if isinstance(sd, dict) and citations(sd, promotable)],
-                    full_replacement=full_replacement and not held,
+                    full_replacement=full_replacement and not partial_synthesis,
                     curator_agent=curator_agent,
                     allow_local_only=allow_local_only,
                 )
@@ -3355,7 +3367,7 @@ def run_historical_dream_backfill(
 
             consumed_ann = acknowledge_annotations(
                 store, annotation_revisions(pending_annotations), final_raw
-            ) if not limited and not held else 0
+            ) if not limited and not partial_synthesis else 0
         applied = True
         atomic_write_json(run_dir / "committed.json", {"run_id": run_id}, mode=0o600)
         prune_res = store.prune_and_reindex(
@@ -3371,7 +3383,7 @@ def run_historical_dream_backfill(
             wiki_dir=store.data_dir / "markdown" / "wiki",
             as_of_date=today_str,
             cards=final_raw.get("wiki_cards") or [],
-            skills=[] if held else all_skills,
+            skills=[] if partial_synthesis or notes else all_skills,
             valid_ev_ids=promotable,
             db_path=None if store.in_memory else store.db_path,
             expected_revisions=revisions,

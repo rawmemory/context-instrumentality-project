@@ -338,3 +338,54 @@ def test_matching_scene_authorizes_only_the_cited_turns(hub, dialogue):
     assert hub.get_raw(key)["context"]["speaker_assessment"] == j["verdict"]
     assert len(hub.get_raw(key)["context"]["speaker_evidence"]) == (2 if dialogue else 1)
     assert "scene" not in hub.get_raw(key)["context"]
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_historical_rebuild_must_not_launder_unconfirmed_spoken_claims(hub, exact):
+    from context_hub.dream_backfill import run_historical_dream_backfill
+
+    key, pack = add(hub)
+    ep = next(e["id"] for e in pack["episodes_packed"] if any(s["id"] == key for s in e["samples"]))
+    apply(hub, key, pack)
+    observed = []
+
+    def synth(system, user, budget):
+        if "<untrusted_cluster_shard>" in user:
+            if key in user:
+                observed.append((NOTE in user, OTHER in user))
+                return dict(
+                    episodes=[
+                        dict(episode_id=ep, title="Trip", summary="Tuesday", evidence_ids=[key])
+                    ]
+                ), {}
+            return {}, {}
+        claims = dict(evidence_ids=[key])
+        return dict(
+            memories=[
+                dict(kind="commitment", title="交接", body=NOTE if exact else OTHER, **claims)
+            ],
+            decisions=[dict(project="logistics", topic="地址", statement=OTHER, **claims)],
+            user_profile=dict(static_traits=[OTHER], **claims),
+            project_profiles=[dict(project="logistics", summary=OTHER, **claims)],
+            wiki_cards=[
+                dict(type="feedback", name="MoveOffice", description="Office", body=OTHER, **claims)
+            ],
+        ), {}
+
+    report = run_historical_dream_backfill(
+        hub,
+        llm_caller=synth,
+        runner_override="test",
+        auto_triage_noise=False,
+        reconcile_projects=False,
+        repair_tainted_episodes=False,
+    )
+    assert observed == [(True, False)]
+    assert not hub.list_decisions()
+    assert not hub.get_user_profile()
+    assert not hub.get_project_profile("logistics")
+    assert report["wiki_v6_bundle"]["cards_count"] == 0
+    assert [m["body"] for m in hub.list_memories(agent=True)] == ([NOTE] if exact else [])
+    assert report["committed"]["pending_review"] == int(not exact)
+    for p in (hub.data_dir / "markdown").rglob("*.md"):
+        assert "MoveOffice" not in p.read_text()
