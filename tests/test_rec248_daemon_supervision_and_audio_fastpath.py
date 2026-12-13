@@ -389,14 +389,24 @@ def test_audio_inbox_single_pass_scandir_skips_unchanged_and_detects_late_audio_
     assert rep4.events_emitted == 1
 
     # Mixed-case sidecar/audio names must agree with _StagedInput.ready() without permanent rejection
+    # across both case-insensitive (macOS/Windows) and case-sensitive (Linux) filesystems.
     (inbox_dir / "MyRec.json").write_text(
         json.dumps({"id": "myrec-1", "startedAt": "2026-12-13T11:10:00Z"}),
         encoding="utf-8",
     )
     (inbox_dir / "myrec.m4a").write_bytes(b"MIXED-CASE-AUDIO")
+    (inbox_dir / "UpperExt.json").write_text(
+        json.dumps({"id": "upper-1", "startedAt": "2026-12-13T11:12:00Z", "transcript": "Transcript with uppercase sibling."}),
+        encoding="utf-8",
+    )
+    (inbox_dir / "UpperExt.M4A").write_bytes(b"UPPER-EXT-AUDIO")
     rep5 = col.sync(sink, ckpts)
     assert rep5.skipped_errors == 0
-    assert rep5.events_emitted == 1
+    if sys.platform in {"darwin", "win32"}:
+        assert rep5.events_emitted == 2
+    else:
+        # On case-sensitive Linux, MyRec.json has no matching MyRec.m4a while UpperExt.json ingests cleanly
+        assert rep5.events_emitted == 1
 
 
 def test_plugin_daemon_ignores_hidden_bak_dirs_backs_off_missing_binary_and_resets_on_upgrade(
