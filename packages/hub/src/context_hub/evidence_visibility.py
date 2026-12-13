@@ -121,18 +121,31 @@ def evidence_sql(kind: str, alias: str = "", *, at_ms: int | None = None) -> str
     or drop a candidate after it has already consumed a slot in a ranked page.
     The voice predicate only reads the larger JSON payload on voice rows.
     """
-    table = {"decision": "decisions", "memory": "memories"}[kind]
+    table, links = {
+        "decision": ("decisions", "decision_evidence"),
+        "memory": ("memories", "memory_evidence"),
+        "episode": ("episodes", "episode_events"),
+    }[kind]
     if alias and not alias.isidentifier():
         raise ValueError("Invalid SQL alias")
     owner = alias or table
     # A source can stay accessible after the owner has rejected a claim.
     # Historical successors remain navigable, explicit removals do not.
-    retained = f"{owner}.deleted=0" if kind == "memory" else f"{owner}.status!='retracted'"
+    if kind == "episode":
+        # Check the original membership, before any deleted events are
+        # suppressed in the display record. A summary can still quote them.
+        retained = (
+            f"{owner}.privacy_tier IN ('shareable','redacted') "
+            f"AND {owner}.primary_source!='vault' COLLATE NOCASE "
+            f"AND {owner}.primary_source NOT LIKE 'vault.%'"
+        )
+    else:
+        retained = f"{owner}.deleted=0" if kind == "memory" else f"{owner}.status!='retracted'"
     now = now_ms() if at_ms is None else int(at_ms)
     link = f"citation.{kind}_id={owner}.id"
-    return f"""({retained} AND EXISTS (SELECT 1 FROM {kind}_evidence citation WHERE {link})
+    return f"""({retained} AND EXISTS (SELECT 1 FROM {links} citation WHERE {link})
         AND NOT EXISTS (
-            SELECT 1 FROM {kind}_evidence citation
+            SELECT 1 FROM {links} citation
             LEFT JOIN raw_events premise ON premise.id=citation.raw_id
             WHERE {link} AND ({citation_reason_sql(now)})!=0
         ))"""

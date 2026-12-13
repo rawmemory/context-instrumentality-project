@@ -29,6 +29,7 @@ import re
 import sqlite3
 import tempfile
 from contextlib import closing, nullcontext
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +38,8 @@ from .audio_curation import transcript_hash
 from .audio_highlights import marked_turns, matches_reviewed_turn
 from .audio_narrative import build_fallback_timeline_days, validate_and_filter_timeline_day
 from .cloud_files import local_file_stat, safe_directory
+from .evidence_visibility import evidence_sql, safe_text, voice_event
 from .evidence_visibility import has_private_evidence as _has_private_evidence
-from .evidence_visibility import safe_text, voice_event
 from .markdown_sync import cap_markdown_index
 from .mobile_feedback import process_mobile_feedback_queues as process_mobile_feedback_queues
 from .mobile_grounding import snapshot_index
@@ -408,46 +409,33 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
             mem_where.append("(expires_at IS NULL OR expires_at > ?)")
             mem_params.append(now)
 
-        raw_mems = [
+        # Evaluate original links in this read transaction, before trimming
+        # history. Revoked or unreviewed items must not consume a visible slot.
+        mem_where.append(evidence_sql("memory", at_ms=now))
+        safe_memories = [
             store._memory_dict(conn, r)
             for r in conn.execute(
-                f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} ORDER BY updated_at DESC LIMIT 600",
+                f"""SELECT * FROM memories WHERE {' AND '.join(mem_where)}
+                    ORDER BY updated_at DESC, id LIMIT 600""",
                 mem_params,
-            ).fetchall()
-        ]
-        safe_memories = [
-            m
-            for m in raw_mems
-            if not _has_private_evidence(conn, list(m.get("evidence_ids") or []))
-        ]
-
-        raw_decisions = [
-            store._decision_dict(conn, r)
-            for r in conn.execute(
-                """SELECT * FROM decisions
-                   WHERE status='active' AND privacy_tier IN ('shareable', 'redacted')
-                   ORDER BY updated_at DESC LIMIT 200"""
-            ).fetchall()
+            )
         ]
         safe_decisions = [
-            d
-            for d in raw_decisions
-            if not _has_private_evidence(conn, list(d.get("evidence_ids") or []))
-        ]
-
-        raw_episodes = [
-            store._episode_dict(conn, r)
+            store._decision_dict(conn, r)
             for r in conn.execute(
-                """SELECT * FROM episodes
-                   WHERE privacy_tier IN ('shareable', 'redacted') AND primary_source != 'vault'
-                   ORDER BY t_end DESC LIMIT 250"""
-            ).fetchall()
+                f"""SELECT * FROM decisions
+                    WHERE status='active' AND privacy_tier IN ('shareable', 'redacted')
+                      AND {evidence_sql("decision", at_ms=now)}
+                    ORDER BY updated_at DESC, id LIMIT 200"""
+            )
         ]
         safe_episodes = [
-            ep
-            for ep in raw_episodes
-            if not _has_private_evidence(
-                conn, list(ep.get("event_ids") or ep.get("evidence_ids") or [])
+            store._episode_dict(conn, r, agent=True)
+            for r in conn.execute(
+                f"""SELECT * FROM episodes
+                    WHERE {evidence_sql("episode", at_ms=now)}
+                      AND (trim(title)!='' OR trim(summary)!='' OR trim(overview)!='')
+                    ORDER BY t_end DESC, id LIMIT 150"""
             )
         ]
 
@@ -499,24 +487,22 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
 
         # Fetch newest shareable voice L0 records first (DESC -> reversed to ASC) so today is never truncated
         cutoff_ms = now - max(1, max_days) * 86_400_000
-        voice_rows = list(
-            reversed(
-                conn.execute(
-                    """SELECT id, source, source_id, t_start, t_end, title, body_text, event_json, privacy_tier
-                       FROM raw_events
-                       WHERE deleted=0 AND source='voice'
-                         AND privacy_tier IN ('shareable', 'redacted')
-                         AND (valid_until IS NULL OR valid_until > ?)
-                         AND t_start >= ?
-                       ORDER BY t_start DESC LIMIT 10000""",
-                    (now, cutoff_ms),
-                ).fetchall()
-            )
-        )
+        with closing(conn.execute(
+            """SELECT id, source, source_id, t_start, t_end, title, body_text, event_json, privacy_tier
+               FROM raw_events
+               WHERE deleted=0 AND source='voice'
+                 AND privacy_tier IN ('shareable', 'redacted')
+                 AND (valid_until IS NULL OR valid_until > ?)
+                 AND t_start >= ?
+               ORDER BY t_start DESC, id""",
+            (now, cutoff_ms),
+        )) as cursor:
+            reviewed = (event for row in cursor if (event := voice_event(row)))
+            voice_events = list(islice(reviewed, 10_000))
+        voice_events.reverse()
 
         knowledge_cards = _load_shareable_knowledge_cards(store.data_dir, conn)
 
-    voice_events = [event for row in voice_rows if (event := voice_event(row))]
     l0_voice_texts = {e["id"]: e["body_text"] for e in voice_events}
 
     # 1. Build & validate timeline/YYYY-MM-DD.json (strict YYYY-MM-DD filename allowlist + prune stale days)
@@ -688,7 +674,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
             }
         )
 
-    for ep in safe_episodes[:150]:
+    for ep in safe_episodes:
         ep_title, _ = redact_sensitive_text(str(ep.get("title") or "").strip())
         ep_sum, _ = redact_sensitive_text(
             str(ep.get("summary") or ep.get("overview") or "").strip()[:500]
