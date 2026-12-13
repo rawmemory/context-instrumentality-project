@@ -294,3 +294,87 @@ def test_human_review_can_reopen_uncertain_attribution_then_withdraw(hub, tmp_pa
     hub.verify_voice_transcript(k, verified=False)
     assert not hub.list_memories(agent=True)
     assert Q not in exported(hub, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["此时选手已经率先到达终点，大屏幕上有成绩。", "Third quarter, the lead changes hands again."],
+)
+def test_bookmarked_commentary_requires_personal_ownership_not_just_a_model_label(hub, text):
+    key = add(hub, question=text, answer="", slots=(1,), markers=[{"offset": 3}])["id"]
+    apply(
+        hub,
+        brief(hub),
+        propose(key, review(key, verdict="personal_note", quote=text, reply_quote="")),
+    )
+    assert not hub.list_memories()
+    assert hub.get_raw(key)["context"].get("speaker_assessment") != "personal_note"
+
+
+def test_second_speaker_outside_excerpt_or_an_asserted_reply_cannot_establish_ownership(hub):
+    from context_hub.speaker_review import _judge
+
+    payload = dict(
+        context={"markers": [{"offset": 2}]},
+        content={"spans": [{"text": Q, "speaker_slot": 1}, {"text": A, "speaker_slot": 2}]},
+    )
+    note = review("ignored", verdict="personal_note", reply_quote="")
+    assert _judge(note, payload, Q, Q + " " * 500 + A) is None
+    assert _judge({**note, "reply_quote": A}, {"context": payload["context"]}, Q, Q) is None
+
+
+def test_multi_speaker_review_lists_only_supported_verdicts(hub):
+    key = add(hub, markers=[{"offset": 1}])["id"]
+    sample = next(
+        s for ep in brief(hub)["episodes_packed"] for s in ep["samples"] if s["id"] == key
+    )
+    assert "dialogue" in sample["review_hint"]
+    assert "personal_note" not in sample["review_hint"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "各位观众好，我在这儿给大家演示一件新到的产品。",
+        "我把刚到的货摆在这里了，家人们你们直接下单就行。",
+        "Listeners, I'll see you again after the break.",
+    ],
+)
+def test_marked_public_address_cannot_become_an_owner_note_even_with_first_person(hub, body):
+    key = add(hub, question=body, answer="", slots=(1,), markers=[{"offset": 1}])["id"]
+    pack = brief(hub)
+    if key in pack["valid_evidence_ids"]:
+        apply(
+            hub,
+            pack,
+            propose(key, review(key, verdict="personal_note", quote=body, reply_quote="")),
+        )
+    assert not hub.list_memories()
+    assert hub.get_raw(key)["context"].get("speaker_assessment") != "personal_note"
+
+
+def test_personal_note_can_still_address_named_people(hub):
+    body = "我答应你们明晚会把项目材料送来。"
+    key = add(hub, question=body, answer="", slots=(1,), markers=[{"offset": 1}])["id"]
+    apply(
+        hub,
+        brief(hub),
+        {
+            "audio_attributions": [
+                review(key, verdict="personal_note", quote=body, reply_quote="")
+            ],
+            "memories": [dict(kind="commitment", title="送材料", body=body, evidence_ids=[key])],
+        },
+    )
+    assert hub.list_memories(agent=True)[0]["body"] == body
+
+
+def test_media_label_without_a_source_quote_is_uncertain_not_an_identification(hub):
+    key = add(hub, answer="", slots=(1,))["id"]
+    apply(
+        hub,
+        brief(hub),
+        propose(key, review(key, verdict="ambient_media", quote="", reply_quote="")),
+    )
+    assert hub.get_raw(key)["context"]["speaker_assessment"] == "uncertain"
+    assert not hub.list_memories(agent=True)

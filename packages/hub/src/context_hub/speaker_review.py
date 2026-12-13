@@ -7,6 +7,7 @@ recorder. No enrollment, vector or free-form model justification is stored.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections import defaultdict
 from itertools import pairwise
@@ -36,6 +37,48 @@ def _intentional(ctx: dict[str, Any]) -> bool:
     return (isinstance(markers, list) and any(isinstance(m, dict) and m for m in markers)) or (
         ctx.get("transcript_status") == "human_verified" and bool(ctx.get("verified_at_ms"))
     )
+
+
+# A bookmark can mean "interesting play" or "save this lecture". Require a
+# first-person or deliberate note cue in the cited words as well as the
+# curator's interpretation. Missing language support abstains safely.
+_PERSONAL = re.compile(
+    r"我(?![们們国國方队隊军軍校司])|自己|本人|备忘|備忘|提醒我|私[はがの]|自分|내가|저는|"
+    r"\b(?:i|me|my|myself|mine|yo|mi|mí|je|moi|mon|ma|mes|ich|mein|mir|mich|io|mio|mia|eu|meu|minha|я|мой|моя)\b",
+    re.IGNORECASE,
+)
+
+
+# Audience addresses, directions to the control room and public sales
+# pitches can be spoken in the first person. These patterns only restrict
+# automatic promotion. They never remove the underlying observation.
+_PUBLIC_ADDRESS = re.compile(
+    r"(?:各位|各位亲爱的|亲爱的|屏幕前的|直播间的|感谢这位|感谢各位|收音机前的)"
+    r"(?:听众|听友|观众|网友|粉丝|朋友)|"
+    r"(?:听众|观众|听友)(?:们|朋友|参与|来电)|"
+    r"(?:朋友们|家人们|宝贝们|宝宝们|粉丝们|老铁们|小伙伴们)[，,、\s]*(?:你们|大家|我给|我把|请看|下单|点开)|"
+    r"(?:导播|镜头|连线).{0,15}(?:记者|回放|演播室|给到|切到|解说|慢动作)|"
+    r"\b(?:dear (?:listeners|viewers)|(?:listeners|viewers|subscribers)(?=[,!])|to our audience|"
+    r"back after (?:the|this) break|in this episode|leave (?:a |your )?comment)\b",
+    re.IGNORECASE,
+)
+
+
+def _single_voice(payload: dict[str, Any]) -> bool:
+    # A brief may contain just the first few seconds of a longer recording.
+    content = payload.get("content")
+    spans = content.get("spans") if isinstance(content, dict) else None
+    slots = set()
+    for span in spans if isinstance(spans, list) else []:
+        if not isinstance(span, dict) or span.get("speaker_slot") is None:
+            continue
+        slot = span["speaker_slot"]
+        if type(slot) is not int or not 1 <= slot <= 16:
+            return False
+        slots.add(slot)
+        if len(slots) > 1:
+            return False
+    return True
 
 
 def _turns(payload: dict[str, Any], excerpt: str) -> list[tuple[int, int, int]]:
@@ -75,10 +118,19 @@ def review_hint(row: Any, excerpt: str) -> str:
         return ""
     if not isinstance(ctx, dict) or not automatic(ctx):
         return ""
-    turns = " ".join(
-        f"S{speaker}[{start}:{end}]" for start, end, speaker in _turns(payload, excerpt)
+    spans = _turns(payload, excerpt)
+    turns = " ".join(f"S{speaker}[{start}:{end}]" for start, end, speaker in spans)
+    valid = ["uncertain", "ambient_media"]
+    if _PUBLIC_ADDRESS.search(excerpt):
+        valid.reverse()
+    elif len({slot for _, _, slot in spans}) > 1:
+        valid.insert(0, "dialogue")
+    elif _intentional(ctx) and _single_voice(payload) and _PERSONAL.search(excerpt):
+        valid.insert(0, "personal_note")
+    return (
+        f"auto audio, marked={int(_intentional(ctx))}, turns={turns or 'unavailable'}, "
+        f"verdict ∈ {' / '.join(valid)}"
     )
-    return f"auto audio, marked={int(_intentional(ctx))}, turns={turns or 'unavailable'}"
 
 
 def render_sample(sample: dict[str, Any], snippet: str | None = None) -> str:
@@ -103,15 +155,25 @@ def _locate(quote: Any, excerpt: str, original: str) -> tuple[int, int] | None:
 
 def _judge(j: dict[str, Any], payload: dict[str, Any], excerpt: str, original: str) -> str | None:
     verdict = j.get("verdict")
-    if verdict in ("ambient_media", "uncertain"):
+    if verdict == "uncertain":
         return verdict
     first = _locate(j.get("quote"), excerpt, original)
+    public = bool(_PUBLIC_ADDRESS.search(excerpt))
+    if verdict == "ambient_media":
+        return "ambient_media" if first else "uncertain"
+    if public:
+        return "uncertain"
     if first is None:
         return None
     turns = _turns(payload, excerpt)
     if verdict == "personal_note":
         ctx = payload.get("context") or {}
-        if _intentional(ctx) and len({t[2] for t in turns}) <= 1:
+        if (
+            _intentional(ctx)
+            and _single_voice(payload)
+            and j.get("reply_quote") in (None, "")
+            and _PERSONAL.search(excerpt[first[0] : first[1]])
+        ):
             return verdict
         return None
     if verdict != "dialogue":
