@@ -397,6 +397,9 @@ _MULTI_HOP_RE = re.compile(
 )
 _OPEN_INFERENCE_RE = re.compile(
     r"^\s*would\b|"
+    r"\b(?:what|which)\s+(?:is|are|was|were)\s+[\w-]+['’]s\s+"
+    r"(?:identity|background|job|goals?|interests?|preferences?)\b|"
+    r"\b(?:can|could) you (?:please )?(?:recommend|suggest)\b|"
     r"\b(?:likely|probably|prefer|pursue|considered|more interested in|"
     r"personality traits?|political leaning|might\b.*\b(?:say|think|find interesting|prefer|like)|"
     r"recommend\b.*\b(?:interesting|prefer|should i))\b"

@@ -38,6 +38,7 @@ from pydantic import BaseModel, Field
 
 from context_hub.models import now_ms
 from context_hub.store import HubStore
+from context_hub.temporal import TemporalWindow, turn_time_proximity
 
 LOCOMO_CATEGORIES: dict[int, str] = {
     1: "multi_hop",
@@ -574,38 +575,45 @@ def _retrieve_locomo_ranked(
     if use_reranker and rrf_order:
         from context_hub.semantic import (
             calibrate_rerank_blend,
+            dialogue_evidence_bonus,
             rerank_candidates,
             reranker_available,
             select_rerank_model,
         )
 
         if reranker_available():
-            # Expand top-12 RRF hits with ±1 (other speaker) AND ±2 (same speaker continuation)
-            # neighbors so elliptical & multi-turn continuations enter the Cross-Encoder pool.
+            # Score the complete fusion shortlist, then spend the remaining budget
+            # on replies and continuations within each session.
             prev_map = dia_to_prev or {}
             next_map = dia_to_next or {}
-            pool: list[str] = []
-            seen_p: set[str] = set()
-            for d in rrf_order[:22]:
-                if d not in seen_p:
-                    seen_p.add(d)
-                    pool.append(d)
+            shortlist = rrf_order[:28]
+            pool = shortlist.copy()
+            seen_p = set(pool)
             for d in rrf_order[:12]:
                 p1 = prev_map.get(d)
                 n1 = next_map.get(d)
                 p2 = prev_map.get(p1) if p1 else None
                 n2 = next_map.get(n1) if n1 else None
                 for nb in (n1, p1, n2, p2):
-                    if nb and nb not in seen_p and len(pool) < 42:
+                    if nb and nb not in seen_p and len(pool) < 44:
                         seen_p.add(nb)
                         pool.append(nb)
 
             cand_pairs: list[tuple[str, str]] = []
+            evidence_bonuses: dict[str, float] = {}
             for d in pool:
                 cur_t = dia_to_text.get(d, "")
                 p1 = prev_map.get(d)
                 p2 = prev_map.get(p1) if p1 else None
                 n1 = next_map.get(d)
+                # Context resolves elliptical answers, but evidence bonuses must come
+                # from the cited turn itself, never from neighboring speakers.
+                direct = re.sub(r"^\[[^\]]*\]\s*", "", cur_t)
+                content = direct.split(": ", 1)[-1]
+                statement, image, _ = content.partition(" (image:")
+                evidence_bonuses[d] = dialogue_evidence_bonus(
+                    question, statement, has_attachment=bool(image)
+                )
                 doc_parts = [cur_t]
                 obs_txt = obs_by_dia.get(d)
                 if obs_txt:
@@ -614,8 +622,7 @@ def _retrieve_locomo_ranked(
                     doc_parts.append(f"[Prev turn] {dia_to_text[p1][:220]}")
                 if p2 and dia_to_text.get(p2):
                     doc_parts.append(f"[Earlier turn] {dia_to_text[p2][:180]}")
-                # Bidirectional follow-up cue ONLY for image-bearing turns ("take a look at this")
-                if n1 and dia_to_text.get(n1) and "(image:" in cur_t:
+                if n1 and dia_to_text.get(n1) and image:
                     doc_parts.append(f"[Next reply] {dia_to_text[n1][:140]}")
                 cand_pairs.append((d, "\n".join(doc_parts)))
 
@@ -623,29 +630,29 @@ def _retrieve_locomo_ranked(
             ce_scored = rerank_candidates(question, cand_pairs, model_name=rmodel)
             if ce_scored:
                 blended = calibrate_rerank_blend(
-                    rrf_order[:28],
+                    shortlist,
                     ce_scored,
+                    extra_bonuses=evidence_bonuses,
                     high_ce_weight=0.80,
                     low_ce_weight=0.45,
                 )
                 if q_plan.is_multi_hop or q_plan.is_open_inference:
-                    group_of = {d: d.split(":", 1)[0] for d, _ in blended}
+                    group_of = {d: ep for ep, turns in ep_to_dias.items() for d in turns}
                     blended = diversify_by_group(
                         blended,
                         group_of,
-                        decay_second=0.84,
-                        decay_rest=0.66,
+                        # Allow a supporting reply, still discourage a third echo.
+                        decay_second=0.92,
                         top_k=max(top_k, 24),
                     )
                 rrf_order = [d for d, _ in blended]
     elif (q_plan.is_multi_hop or q_plan.is_open_inference) and len(rrf_order) > 2:
         scored_fallback = [(d, 1.0 / (15.0 + idx + 1)) for idx, d in enumerate(rrf_order[:36])]
-        group_of = {d: d.split(":", 1)[0] for d, _ in scored_fallback}
+        group_of = {d: ep for ep, turns in ep_to_dias.items() for d in turns}
         div = diversify_by_group(
             scored_fallback,
             group_of,
-            decay_second=0.84,
-            decay_rest=0.66,
+            decay_second=0.92,
             top_k=max(top_k, 24),
         )
         rrf_order = [d for d, _ in div]
@@ -667,6 +674,7 @@ def evaluate_locomo(
     use_semantic: bool = False,
     embed_model: str | None = None,
     embed_cache_path: Path | None = None,
+    self_curate_cache_dir: Path | None = None,
     use_reranker: bool = False,
     rerank_model: str | None = None,
     e2e_pack_dir: Path | None = None,
@@ -708,7 +716,8 @@ def evaluate_locomo(
         dia_to_prev: dict[str, str] = {}
         dia_to_next: dict[str, str] = {}
         ep_to_dias: dict[str, list[str]] = {}
-        summaries = sample.get("session_summary") or {}
+        is_oracle_curated = mode in ("curated", "oracle_curated")
+        summaries = (sample.get("session_summary") or {}) if is_oracle_curated else {}
 
         for snum in session_nums:
             ep_id = f"ep_c{conv_idx}_s{snum}"
@@ -746,7 +755,7 @@ def evaluate_locomo(
                     }
                 )
             ep_to_dias[ep_id] = ep_dias
-            ep_summary = str(summaries.get(f"session_{snum}_summary") or "") if mode == "curated" else ""
+            ep_summary = str(summaries.get(f"session_{snum}_summary") or "")
             sessions_payload.append(
                 {
                     "episode_id": ep_id,
@@ -760,7 +769,6 @@ def evaluate_locomo(
             )
 
         memories_payload: list[dict[str, Any]] = []
-        is_oracle_curated = mode in ("curated", "oracle_curated")
         is_self_curated = mode == "self_curated"
         has_l3 = is_oracle_curated or is_self_curated
         if is_self_curated:
@@ -772,7 +780,7 @@ def evaluate_locomo(
                 dia_to_raw=dia_to_raw,
                 parse_datetime_fn=_parse_locomo_datetime_ms,
                 use_llm=False,
-                cache_dir=DEFAULT_BENCH_CACHE / "self_curated",
+                cache_dir=self_curate_cache_dir,
             )
             for spay, snum in zip(sessions_payload, session_nums, strict=False):
                 if snum in self_sums:
@@ -1135,6 +1143,48 @@ def pack_longmemeval_e2e_context(
     return reader_row, gold_entry
 
 
+def _rerank_chat_turns(
+    question: str,
+    pool: list[str],
+    metadata: dict[str, tuple[str, str, str, str]],
+    recorded_ms: dict[str, int],
+    window: TemporalWindow | None,
+    rerank_model: str | None,
+) -> list[tuple[str, float]]:
+    """Shared by retrieval scoring and blind context packing. No labels enter this stage."""
+    from context_hub.semantic import (
+        calibrate_rerank_blend,
+        conversation_turn_bonus,
+        query_targets_assistant,
+        recall_passage,
+        rerank_candidates,
+        select_rerank_model,
+    )
+
+    pairs = []
+    bonuses = {}
+    for rid in pool:
+        role, date, text, previous = metadata[rid]
+        passage = text[:950]
+        if role == "assistant":
+            if query_targets_assistant(question):
+                passage = recall_passage(question, text, previous)
+            elif "?" in previous:
+                passage += f"\n[In reply to question]: {previous[:150]}"
+        pairs.append((rid, f"{role.title()} ({date}): {passage}"))
+        bonuses[rid] = conversation_turn_bonus(
+            question, role, text, recorded_ms=recorded_ms[rid], window=window
+        )
+
+    model = select_rerank_model(question, rerank_model)
+    scored = rerank_candidates(question, pairs, model_name=model)
+    if not scored:
+        return []
+    return calibrate_rerank_blend(
+        pool, scored, extra_bonuses=bonuses, high_ce_weight=0.80, low_ce_weight=0.42
+    )
+
+
 def evaluate_longmemeval(
     dataset_path: Path,
     *,
@@ -1385,21 +1435,13 @@ def evaluate_longmemeval(
                     # Stage 2: Turn-level dense semantic reranking inside top candidate sessions
                     from context_hub.semantic import (
                         DEFAULT_EMBED_MODEL,
-                        calibrate_rerank_blend,
                         cosine_top_k,
-                        query_targets_assistant,
-                        rerank_candidates,
                         reranker_available,
                         rrf_fuse_lists,
-                        select_rerank_model,
                     )
 
                     active_model = embed_model or DEFAULT_EMBED_MODEL
-                    from context_hub.temporal import (
-                        TemporalWindow,
-                        extract_event_timestamps_ms,
-                        temporal_proximity_score,
-                    )
+                    from context_hub.temporal import temporal_proximity_score
 
                     tw_obj = (
                         TemporalWindow(
@@ -1455,15 +1497,9 @@ def evaluate_longmemeval(
                             for rid, sc in sem_turn_pairs:
                                 sid_t = raw_to_sess.get(rid, "")
                                 t_ms_t = sess_date_ms_map.get(sid_t, 0)
-                                prox_t = temporal_proximity_score(t_ms_t, t_ms_t, tw_obj)
-                                # Bi-temporal: check resolved event timestamps mentioned inside the turn
-                                ev_times = extract_event_timestamps_ms(
-                                    raw_to_meta.get(rid, ("user", "", "", ""))[2], t_ms_t
+                                prox_t = turn_time_proximity(
+                                    raw_to_meta[rid][2], t_ms_t, tw_obj
                                 )
-                                for ev_ms in ev_times:
-                                    prox_t = max(
-                                        prox_t, temporal_proximity_score(ev_ms, ev_ms, tw_obj)
-                                    )
                                 if prox_t > 0.15:
                                     tw_turn_scored.append((rid, 0.55 * sc + 0.45 * prox_t))
                             tw_turn_scored.sort(key=lambda kv: kv[1], reverse=True)
@@ -1477,51 +1513,12 @@ def evaluate_longmemeval(
                         # Stage 3: Local ONNX Cross-Encoder with confidence-adaptive calibrated blend
                         if use_reranker and reranker_available() and fused_turns:
                             ce_pool = fused_turns[:28]
-                            ce_pairs: list[tuple[str, str]] = []
-                            for rid in ce_pool:
-                                role, sdate, content, prev_c = raw_to_meta.get(
-                                    rid, ("user", "", raw_to_text.get(rid, ""), "")
-                                )
-                                if role == "user":
-                                    # Keep user turns crisp & unpolluted by verbose prior assistant monologues
-                                    doc = f"User ({sdate}): {content[:950]}"
-                                else:
-                                    doc = f"Assistant ({sdate}): {content[:950]}"
-                                    # Only attach prior user turn when it was a question (avoids copying
-                                    # user fact statements into assistant replies and stealing Turn R@1!)
-                                    if prev_c and "?" in prev_c:
-                                        doc += f"\n[In reply to question]: {prev_c[:150]}"
-                                ce_pairs.append((rid, doc))
-                            rmodel = select_rerank_model(question, rerank_model)
-                            ce_scored = rerank_candidates(question, ce_pairs, model_name=rmodel)
-                            if ce_scored:
-                                # First-person authority prior (RFC-0003): human-authored turns are
-                                # primary ground truth unless the query explicitly recalls a prior
-                                # assistant response/recommendation.
-                                asks_assistant = query_targets_assistant(question)
-                                role_bonuses: dict[str, float] = {}
-                                for rid in ce_pool:
-                                    role_r = raw_to_meta.get(rid, ("user", "", "", ""))[0]
-                                    b_val = 0.0
-                                    if asks_assistant and role_r == "assistant":
-                                        b_val += 0.14
-                                    elif not asks_assistant and role_r == "user":
-                                        b_val += 0.16
-                                    if tw_obj is not None and tw_obj.specificity == "point":
-                                        sid_r = raw_to_sess.get(rid, "")
-                                        t_ms_r = sess_date_ms_map.get(sid_r, 0)
-                                        prox_r = temporal_proximity_score(t_ms_r, t_ms_r, tw_obj)
-                                        if prox_r > 0.2:
-                                            b_val += 0.34 * prox_r
-                                    if b_val > 0.0:
-                                        role_bonuses[rid] = b_val
-                                blended_turns = calibrate_rerank_blend(
-                                    fused_turns[:28],
-                                    ce_scored,
-                                    extra_bonuses=role_bonuses,
-                                    high_ce_weight=0.80,
-                                    low_ce_weight=0.42,
-                                )
+                            blended_turns = _rerank_chat_turns(
+                                question, ce_pool, raw_to_meta,
+                                {rid: sess_date_ms_map[raw_to_sess[rid]] for rid in ce_pool},
+                                tw_obj, rerank_model,
+                            )
+                            if blended_turns:
                                 ranked_turns = [rid for rid, _ in blended_turns][:top_k]
                                 # Feed calibrated top Cross-Encoder turn evidence back into session ranking
                                 seen_ce_sess: dict[str, int] = {}

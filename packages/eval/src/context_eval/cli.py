@@ -210,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
         "--mode",
         choices=("raw", "self_curated", "curated", "oracle_curated"),
         default="raw",
-        help="For LoCoMo: 'raw' (L1 turns only), 'self_curated' (zero-leakage L1+L2+L3+Entity Profiles), or 'curated'/'oracle_curated' (dataset-supplied summaries/observations)",
+        help="For LoCoMo: 'raw' (turns only), 'self_curated' (local L1+L2+L3), or 'curated'/'oracle_curated' (dataset-supplied summaries/observations)",
     )
     bench_run.add_argument("--dataset", type=Path, default=None, help="Optional explicit dataset JSON path")
     bench_run.add_argument("--cache-dir", type=Path, default=DEFAULT_BENCH_CACHE)
@@ -480,6 +480,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
             return 0
         if args.bench_action == "run":
+            cache_dir = args.cache_dir.expanduser()
             manifest = load_manifest()
             info = manifest["suites"][args.suite]
             if args.dataset is not None:
@@ -496,6 +497,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.suite == "locomo":
                 report = evaluate_locomo(
                     ds_path,
+                    embed_cache_path=cache_dir / "embed_cache.sqlite3",
+                    self_curate_cache_dir=cache_dir / "self_curated",
                     mode=args.mode,
                     engine_label=args.engine_label,
                     limit_convs=args.limit,
@@ -508,6 +511,7 @@ def main(argv: list[str] | None = None) -> int:
             elif args.suite == "convomem-smoke":
                 report = evaluate_convomem(
                     ds_path,
+                    embed_cache_path=cache_dir / "embed_cache.sqlite3",
                     engine_label=args.engine_label,
                     use_semantic=args.semantic,
                     embed_model=args.embed_model,
@@ -515,6 +519,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 report = evaluate_longmemeval(
                     ds_path,
+                    embed_cache_path=cache_dir / "embed_cache.sqlite3",
                     split_name=args.suite,
                     engine_label=args.engine_label,
                     limit_questions=args.limit,
@@ -626,6 +631,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(rendered)
             return int(bool(result["labeled_item_ids"] or result["labeled_session_ids"]))
         if args.acad_action == "prepare":
+            cache_dir = args.cache_dir.expanduser()
             manifest = load_manifest()
             info = manifest["suites"][args.suite]
             ds_path = args.dataset or (Path(args.cache_dir).expanduser() / info["filename"])
@@ -633,6 +639,8 @@ def main(argv: list[str] | None = None) -> int:
                 meta = prepare_locomo_e2e_pack(
                     ds_path,
                     args.out_dir,
+                    embed_cache_path=cache_dir / "embed_cache.sqlite3",
+                    self_curate_cache_dir=cache_dir / "self_curated",
                     mode=args.mode,
                     limit_convs=args.limit,
                     stratified_per_cat=args.stratified_per_cat,
@@ -644,6 +652,7 @@ def main(argv: list[str] | None = None) -> int:
                 meta = prepare_longmemeval_e2e_pack(
                     ds_path,
                     args.out_dir,
+                    embed_cache_path=cache_dir / "embed_cache.sqlite3",
                     split_name=args.suite,
                     limit_questions=args.limit,
                     stratified_per_cat=args.stratified_per_cat,
