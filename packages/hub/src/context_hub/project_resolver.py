@@ -432,6 +432,13 @@ class ProjectResolver:
     def _apply_alias(self, slug: str | None) -> str | None:
         return self.apply_alias(slug)
 
+    def resolve_scope(self, project: str | None) -> str | None:
+        """Keep an explicit filter even when it is too generic for automatic attribution."""
+        requested = (project or "").strip()
+        if not requested:
+            return None
+        return self.resolve({"project": requested}) or requested
+
     def resolve(
         self,
         event: dict[str, Any],

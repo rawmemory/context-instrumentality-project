@@ -1311,19 +1311,9 @@ def main(argv: list[str] | None = None) -> int:
         store = HubStore(root)
         try:
             if args.dry_run:
-                norm_project = store.project_resolver.resolve({"project": args.project}) if args.project else None
+                norm_project, scope, expires_at = store.memory_target(args.project, args.replace_memory_id)
                 for eid in ev_ids:
                     store.get_raw(eid, agent=True)
-                if args.replace_memory_id:
-                    with store._tx(False) as conn:
-                        row = conn.execute(
-                            "SELECT id, privacy_tier FROM memories WHERE id=? AND deleted=0",
-                            (args.replace_memory_id,),
-                        ).fetchone()
-                    if row is None:
-                        raise HubStoreError(f"Memory to replace not found: {args.replace_memory_id}", 404)
-                    if str(row["privacy_tier"] or "") == "local_only":
-                        raise HubStoreError("Cannot replace a local_only memory from agent mode", 403)
                 similar = store.find_similar_memories(
                     title,
                     body,
@@ -1345,6 +1335,8 @@ def main(argv: list[str] | None = None) -> int:
                         "body": body,
                         "kind": args.kind,
                         "project": norm_project,
+                        "scope": scope or ("project" if norm_project else "global"),
+                        "expires_at": expires_at,
                         "tags": list(args.tags or []),
                         "evidence_ids": ev_ids,
                         "source_quote": quote,

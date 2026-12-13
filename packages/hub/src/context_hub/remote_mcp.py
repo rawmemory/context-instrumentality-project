@@ -1048,16 +1048,13 @@ def _execute_cloud_tool(
                     max_tokens=max_tokens,
                     agent=True,
                 )
-                if not q_str and not p_str:
-                    raw_payload["user_profile"] = store.get_user_profile(agent=True)
-                elif p_str:
-                    raw_payload["project_profile"] = store.get_project_profile(
-                        store.project_resolver.resolve({"project": p_str}), agent=True
-                    )
+                if p_str:
+                    profiles = raw_payload.get("project_profiles") or []
+                    raw_payload["project_profile"] = profiles[0] if profiles else None
                 if sc in ("auto", "recent"):
                     raw_payload["live_context"] = store.get_live_working_context(
                         limit=12,
-                        project=p_str or None,
+                        project=raw_payload.get("project") or p_str or None,
                         agent=True,
                     )
 
@@ -2567,11 +2564,7 @@ def build_portable_context_brief(
         return _approx_tokens("\n".join(lines))
 
     try:
-        norm_project = (
-            hub.project_resolver.resolve({"project": project})
-            if (project and project.strip())
-            else None
-        )
+        norm_project = hub.project_resolver.resolve_scope(project)
         user_profile = hub.get_user_profile(agent=True) or {}
         raw_traits = [
             _clean(t) for t in (user_profile.get("static_traits") or []) if str(t or "").strip()
@@ -2580,7 +2573,10 @@ def build_portable_context_brief(
         for item in user_profile.get("dynamic_focus") or []:
             if not isinstance(item, dict):
                 continue
-            f_proj = _clean(item.get("project") or "")
+            focus_project = hub.project_resolver.resolve_scope(item.get("project"))
+            if norm_project and focus_project and focus_project != norm_project:
+                continue
+            f_proj = _clean(focus_project or "")
             f_summary = _clean(item.get("summary") or item.get("topic") or item.get("text") or "")
             if f_summary:
                 raw_focus.append(f"(`{f_proj}`) {f_summary}" if f_proj else f_summary)

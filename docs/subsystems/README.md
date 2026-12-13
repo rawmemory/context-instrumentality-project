@@ -120,3 +120,17 @@ Verify with `uv run pytest tests/test_collector_delivery_integrity.py tests/test
   close as `interrupted`. Counters cover only writes attributable to that run.
 
 Verify with `uv run pytest tests/test_context_flow_integrity.py tests/test_daily_autodream.py tests/test_cloud_lightweight_model_tier.py tests/test_voice_dream_pipeline.py`.
+
+### Project recall and memory corrections
+
+- `project_resolver.py` preserves explicit filters. A project miss cannot substitute global
+  recent activity. Session indexes, portable briefs and local and remote context packs
+  filter dynamic focus by project. Global preferences remain available.
+- `context_pack.py` budgets the rendered Markdown, including headings and verification labels.
+  Profile excerpts share at most half of that budget. Structured results expose the same
+  excerpts. The estimate excludes transport metadata and optional supplemental lookups.
+- `store.py` and the CLI use the same target for a replacement and its preview. An omitted
+  project inherits the previous scope. The original expiry is preserved. An unresolvable
+  project on a new write fails before recording a global quote.
+
+Verify with `uv run pytest tests/test_memory_scope_integrity.py tests/test_scoped_evidence_retrieval.py tests/test_retrieval_budget_and_tokenizer.py tests/test_remote_mcp_and_connect_hub.py`.
