@@ -456,8 +456,13 @@ def _judge(
         return "ambient_media" if first else "uncertain"
     if public:
         return "uncertain"
-    # Older custom skills only provide a verdict. An explicit audience must
-    # agree with a positive verdict and can never override the source checks.
+    # Older custom skills only provide a verdict. When a scene or audience
+    # is supplied it must agree. Neither field can override the source checks.
+    if "scene" in j:
+        if verdict == "personal_note" and j["scene"] != "private_task":
+            return "uncertain"
+        if verdict == "dialogue" and j["scene"] != "exchange":
+            return "uncertain"
     if "audience" in j:
         if verdict == "personal_note" and j["audience"] != "self":
             return "uncertain"

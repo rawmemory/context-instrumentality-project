@@ -247,3 +247,94 @@ def test_proposal_does_not_replace_existing_rule_or_authorize_deleting_it(hub):
     )
     assert pack["pending_review"] == 1
     assert [r["id"] for r in hub.list_memories(agent=True)] == [previous]
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "performance",
+        "promotion",
+        "lesson",
+        "program",
+        "exchange",
+        "unclear",
+        None,
+        "",
+        "private_task ",
+        {},
+    ],
+)
+def test_scene_and_owner_verdict_must_agree(hub, scene):
+    key, pack = add(hub)
+    _apply_structured_dream_payload(
+        hub,
+        brief=pack,
+        parsed=dict(
+            audio_attributions=[
+                dict(
+                    scene=scene,
+                    evidence_id=key,
+                    verdict="personal_note",
+                    audience="self",
+                    quote=NOTE,
+                )
+            ],
+            memories=[dict(kind="commitment", title="送样", body=NOTE, evidence_ids=[key])],
+        ),
+        curator_agent="autodream:fixture",
+        allow_local_only=False,
+    )
+    assert not hub.list_memories(agent=True)
+    assert hub.get_raw(key)["context"].get("speaker_assessment") != "personal_note"
+
+
+@pytest.mark.parametrize("scene", ["performance", "private_task", "program", "unclear", None, []])
+def test_performance_or_unknown_scene_cannot_become_dialogue(hub, tmp_path, scene):
+    key, pack = add(hub, dialogue=True)
+    _apply_structured_dream_payload(
+        hub,
+        brief=pack,
+        parsed=dict(
+            audio_attributions=[
+                dict(
+                    scene=scene,
+                    evidence_id=key,
+                    verdict="dialogue",
+                    audience="participants",
+                    quote_turn=2,
+                    reply_turn=3,
+                )
+            ]
+        ),
+        curator_agent="autodream:fixture",
+        allow_local_only=False,
+    )
+    assert hub.get_raw(key)["context"].get("speaker_assessment") != "dialogue"
+    export_mobile_snapshot(hub, tmp_path / "mobile")
+    assert not list((tmp_path / "mobile/timeline").glob("*.json"))
+
+
+@pytest.mark.parametrize("dialogue", [True, False])
+def test_matching_scene_authorizes_only_the_cited_turns(hub, dialogue):
+    key, pack = add(hub, dialogue=dialogue)
+    j = (
+        dict(
+            scene="exchange",
+            audience="participants",
+            quote_turn=2,
+            reply_turn=3,
+            verdict="dialogue",
+        )
+        if dialogue
+        else dict(scene="private_task", audience="self", quote_turn=1, verdict="personal_note")
+    )
+    _apply_structured_dream_payload(
+        hub,
+        brief=pack,
+        parsed=dict(audio_attributions=[dict(evidence_id=key, **j)]),
+        curator_agent="autodream:fixture",
+        allow_local_only=False,
+    )
+    assert hub.get_raw(key)["context"]["speaker_assessment"] == j["verdict"]
+    assert len(hub.get_raw(key)["context"]["speaker_evidence"]) == (2 if dialogue else 1)
+    assert "scene" not in hub.get_raw(key)["context"]
