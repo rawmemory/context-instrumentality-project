@@ -13,6 +13,7 @@ from collections import defaultdict
 from itertools import pairwise
 from typing import Any
 
+from .audio_narrative import classify_ambient_media_signal
 from .models import now_ms
 
 
@@ -62,6 +63,88 @@ _PUBLIC_ADDRESS = re.compile(
     r"back after (?:the|this) break|in this episode|leave (?:a |your )?comment)\b",
     re.IGNORECASE,
 )
+
+
+# At 10 minutes per file a ten-hour day has 60 segments. This cap is shared
+# across episodes, independently of the text sampler or paid model tier.
+DAILY_REVIEW_LIMIT = 64
+
+
+def daily_audio_batch(
+    rows: list[sqlite3.Row], available: int
+) -> tuple[list[sqlite3.Row], list[sqlite3.Row], int]:
+    """Separate unreviewed automatic voice from the regular text sampler.
+
+    Pick intentional notes before filling the remainder in chronological order.
+    Keep the old order when rendering. Unseen rows stay pending. Already reviewed
+    notes remain available to historical curation, not to a second daily review.
+    """
+    pending: list[tuple[bool, int]] = []
+    other = []
+    for index, row in enumerate(rows):
+        if row["source"] == "voice":
+            ctx = json.loads(row["event_json"]).get("context") or {}
+            if automatic(ctx):
+                if not ctx.get("speaker_assessment"):
+                    pending.append((not _intentional(ctx), index))
+                continue
+        other.append(index)
+    chosen = sorted(index for _, index in sorted(pending)[: max(0, available)])
+    return [rows[i] for i in other], [rows[i] for i in chosen], len(pending) - len(chosen)
+
+
+def review_episodes(brief: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """The digest and text planner cannot judge individual unreviewed speakers."""
+    pending = {}
+    for ep in brief.get("episodes_packed") or []:
+        samples = [s for s in ep.get("samples") or [] if s.get("review_hint")]
+        if samples:
+            pending[ep["id"]] = samples
+    return pending
+
+
+def finish_voice_reviews(conn: sqlite3.Connection, brief: dict[str, Any], curator: str) -> None:
+    """Finish purely automatic episodes when every eligible clip has a verdict.
+
+    A mixed media episode cannot safely carry a free-form episode summary.
+    Record the completed per-clip review without inventing such a summary or
+    changing the episode's search index. Corrections and new clips reopen it.
+    """
+    now = now_ms()
+    for ep in review_episodes(brief):
+        if ep in (brief.get("audio_review_deferred") or {}):
+            continue
+        verdicts: set[str] = set()
+        rows = conn.execute(
+            """SELECT r.source, r.privacy_tier, r.event_json, r.body_text
+               FROM episode_events ee CROSS JOIN raw_events r ON r.id=ee.raw_id
+               WHERE ee.episode_id=? AND r.deleted=0
+                 AND (r.valid_until IS NULL OR r.valid_until>?)""",
+            (ep, now),
+        )
+        for row in rows:
+            if row["source"] != "voice" or row["privacy_tier"] not in {"shareable", "redacted"}:
+                break
+            ctx = json.loads(row["event_json"]).get("context") or {}
+            if not isinstance(ctx, dict) or not automatic(ctx):
+                break
+            value = ctx.get("speaker_assessment")
+            if value in ("personal_note", "dialogue", "ambient_media", "uncertain"):
+                verdicts.add(value)
+            elif not classify_ambient_media_signal({"body_text": row["body_text"], "context": ctx})[
+                "is_low_signal"
+            ]:
+                break
+        else:
+            if not verdicts:
+                continue
+            status = "curated" if verdicts & {"personal_note", "dialogue"} else "skipped_low_signal"
+            conn.execute(
+                """UPDATE episodes SET status=?,curated_by=?,revision=revision+1,updated_at=?
+                   WHERE id=? AND primary_source='voice' AND status='pending_curation'
+                     AND privacy_tier IN ('shareable','redacted')""",
+                (status, curator, now, ep),
+            )
 
 
 def _single_voice(payload: dict[str, Any]) -> bool:
@@ -116,7 +199,7 @@ def review_hint(row: Any, excerpt: str) -> str:
         ctx = payload.get("context") or {}
     except (TypeError, ValueError, AttributeError):
         return ""
-    if not isinstance(ctx, dict) or not automatic(ctx):
+    if not isinstance(ctx, dict) or not automatic(ctx) or ctx.get("speaker_assessment"):
         return ""
     spans = _turns(payload, excerpt)
     turns = " ".join(f"S{speaker}[{start}:{end}]" for start, end, speaker in spans)

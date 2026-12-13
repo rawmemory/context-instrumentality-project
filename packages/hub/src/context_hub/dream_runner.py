@@ -77,7 +77,14 @@ from .models import (
 )
 from .privacy import redact_sensitive_text
 from .project_resolver import normalize_project_slug
-from .speaker_review import apply_reviews, render_sample
+from .speaker_review import (
+    DAILY_REVIEW_LIMIT,
+    apply_reviews,
+    daily_audio_batch,
+    finish_voice_reviews,
+    render_sample,
+    review_episodes,
+)
 from .store import HubStore
 
 HEADLESS_DREAM_SENTINEL = "<raw_memory_headless_dream>"
@@ -923,19 +930,20 @@ def prepare_daily_dream_brief(
         )
         cursors: dict[str, int] = {s: 0 for s in ordered_sources}
 
+        audio_remaining = DAILY_REVIEW_LIMIT
+        audio_deferred: dict[str, int] = {}
+
         def _try_pack_next_from_source(src: str) -> bool:
+            nonlocal audio_remaining
             rows = groups[src]
             idx = cursors[src]
             while idx < len(rows):
                 ep = rows[idx]
                 idx += 1
                 raw_rows = curation_rows(conn, ep["id"], allow_local_only=allow_local_only, review_voice=True)
-                # Episode titles can come from an excluded first segment.
-                ep_title = str(ep["title"] or "")
-                if ep["primary_source"] == "voice" or ep["privacy_tier"] == "local_only":
-                    ep_title = str(raw_rows[0]["title"] or "") if raw_rows else ""
-
-
+                regular, pending_audio, deferred = daily_audio_batch(raw_rows, audio_remaining)
+                if deferred:
+                    audio_deferred[ep["id"]] = deferred
                 is_voice_or_im = str(ep["primary_source"] or "").lower() not in {
                     "ai_chat",
                     "browser",
@@ -947,12 +955,23 @@ def prepare_daily_dream_brief(
                     "location",
                 } and not str(ep["primary_source"] or "").lower().startswith(("dev.", "notes."))
                 samples, outcome = pack_episode_samples(
-                    raw_rows,
+                    regular,
                     max_samples=16 if is_voice_or_im else 10,
                     max_snippet_len=420 if is_voice_or_im else 340,
                 )
+                if pending_audio:
+                    extra, _ = pack_episode_samples(
+                        pending_audio, max_samples=len(pending_audio), max_snippet_len=420,
+                    )
+                    audio_remaining -= len(extra)
+                    samples.extend(extra)
+                    samples.sort(key=lambda s: s["t_start"])
                 if not samples:
                     continue
+                # Never leak the title of a private, screened or deferred segment.
+                ep_title = str(ep["title"] or "")
+                if ep["primary_source"] == "voice" or ep["privacy_tier"] == "local_only" or pending_audio or deferred:
+                    ep_title = samples[0]["title"]
                 cursors[src] = idx
                 episode_revisions[ep["id"]] = ep["revision"]
                 for sp in samples:
@@ -1195,6 +1214,8 @@ def prepare_daily_dream_brief(
                                  if m.get("origin") != "manual" and not m.get("manual_edited")],
         "inventory_decision_ids": [d["id"] for d in existing_decisions[:20]
                                    if str(d.get("curated_by") or "").casefold() not in {"owner", "manual"}],
+        "audio_review_samples": DAILY_REVIEW_LIMIT - audio_remaining,
+        "audio_review_deferred": audio_deferred,
         "episode_ids": [ep["id"] for ep in episodes_packed],
         "episode_evidence_map": {ep["id"]: [s["id"] for s in ep["samples"]] for ep in episodes_packed},
         "episode_catalog": episode_catalog,
@@ -1770,6 +1791,7 @@ def _validate_stage1_digest(parsed: dict[str, Any], brief: dict[str, Any]) -> di
     return {
         "episodes": cleaned,
         "high_signal_episodes": high_signal,
+        "pending_voice_review": bool(review_episodes(brief)),
     }
 
 
@@ -1807,6 +1829,7 @@ def _build_stage2_synthesis_prompt(
         sample["id"]: render_sample(sample) for packed in brief.get("episodes_packed", [])
         for sample in packed["samples"] if sample["source"] == "voice"
     }
+    rendered_voice: set[str] = set()
     for ep in stage1["episodes"]:
         ev_str = ", ".join(f"`{eid}`" for eid in ep["evidence_ids"])
         digest_lines.append(
@@ -1818,10 +1841,19 @@ def _build_stage2_synthesis_prompt(
             digest_lines.append(f"- Summary: {ep['summary']}")
         for eid in ep["evidence_ids"]:
             if eid in voice_snippets:
+                rendered_voice.add(eid)
                 digest_lines.append(f"- Voice excerpt `{eid}`: {voice_snippets[eid]}")
         for note in ep["candidate_notes"]:
             digest_lines.append(f"  * Candidate: {note}")
         digest_lines.append("")
+    # Text digests keep only four citations. Speaker verdicts need the exact
+    # turns even if Stage 1 omitted the episode altogether.
+    for ep_id, samples in review_episodes(brief).items():
+        missing = [s for s in samples if s["id"] not in rendered_voice]
+        if missing:
+            digest_lines.append(f"### Voice review for episode `{ep_id}`")
+            for sample in missing:
+                digest_lines.append(f"- Voice excerpt `{sample['id']}`: {render_sample(sample)}")
     digest_lines.append("</untrusted_daily_context>")
     prefix = ("\n".join(header_parts) + "\n\n") if header_parts else ""
     compact_md = f"{prefix}{inv_md}\n\n" + "\n".join(digest_lines).strip() + "\n"
@@ -1951,6 +1983,10 @@ def _validate_extraction_plan(
             )
         )
 
+    pending_review = review_episodes(brief)
+    for entry in ordered_plan:
+        if entry["episode_id"] in pending_review and entry["action"] == "skip_noise":
+            entry.update(action="summarize_light", reason="自动录音仍需按片段核验说话人")
     non_noise = [p for p in ordered_plan if p["action"] != "skip_noise"]
     pending_ann = int(brief.get("pending_annotations_count") or 0)
     if raw_strategy == "skip_low_signal" and (non_noise or pending_ann > 0):
@@ -2026,7 +2062,7 @@ def _build_planned_episodes_markdown(brief: dict[str, Any], plan: dict[str, Any]
         )
         samples = ep.get("samples") or []
         if act == "summarize_light":
-            for sp in samples[:2]:
+            for sp in [*samples[:2], *(s for s in samples[2:] if s.get("review_hint"))]:
                 who = f" ({sp['actor']})" if sp["actor"] else ""
                 lines.append(
                     f"- `{sp['id']}` [{sp['source']}{who} {sp['time']}] {sp['title']}: {render_sample(sp) if sp.get('review_hint') else _clean_excerpt(sp['snippet'], 110)}"
@@ -2178,7 +2214,8 @@ def _commit_daily_dream(
         if not isinstance(ep, dict):
             continue
         ep_id_s = str(ep.get("episode_id") or "")
-        if ep_id_s not in valid_ep:
+        if ep_id_s not in valid_ep or ep_id_s in (brief.get("audio_review_deferred") or {}):
+            # A partial voice batch cannot retire the whole session.
             continue
         if limited.intersection(ep_ev_map.get(ep_id_s, [])):
             # An episode's free-form summary may include the excluded turns.
@@ -2263,6 +2300,10 @@ def _commit_daily_dream(
             notes=summary_text,
         )
         store.commit_curation_batch(batch, allow_local_only=allow_local_only)
+
+    if brief.get("audio_review_samples"):
+        with store._tx(True) as conn:
+            finish_voice_reviews(conn, brief, curator_agent)
 
     # Optional evidence-verified project_profiles & user_profile updates
     for pp in parsed.get("project_profiles") or []:
@@ -3001,6 +3042,7 @@ def run_daily_dream(
                         if (
                             skip_s2_on_low
                             and not s1_digest["high_signal_episodes"]
+                            and not s1_digest["pending_voice_review"]
                             and not brief.get("pending_annotations_count")
                         ):
                             short_circuit_payload = {
