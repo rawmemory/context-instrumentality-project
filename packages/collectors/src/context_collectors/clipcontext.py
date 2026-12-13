@@ -21,10 +21,11 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from context_hub.models import RawEventIn
+from context_hub.models import Provenance, RawEventIn
 
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
 
@@ -100,7 +101,10 @@ def default_clipcontext_paths(home: Path | None = None) -> tuple[Path, Path]:
 
 def _iso_to_ms(value: Any) -> int:
     if isinstance(value, (int, float)):
-        return round(value if abs(value) >= 100_000_000_000 else value * 1000)
+        ms = round(value if abs(value) >= 100_000_000_000 else value * 1000)
+        # Reject impossible dates before a later chunk reaches SQLite or the L0 writer.
+        datetime.datetime.fromtimestamp(ms / 1000, datetime.UTC)
+        return ms
     if isinstance(value, str) and value.strip():
         dt = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
         if dt.tzinfo is None:
@@ -160,6 +164,14 @@ def _check_count(obj: dict[str, Any], actual: int) -> None:
         raise ValueError("Clipboard item count mismatch")
 
 
+def _check_source_ids(device: str, ids: list[str]) -> None:
+    try:
+        for key in ids:
+            Provenance(connector="clipcontext", source_id=f"{device}:{key}")
+    except ValueError:
+        raise ValueError("Invalid clipboard source identifier") from None
+
+
 def _verified_chunk(path: Path, expected_sha: str | None) -> tuple[list[dict[str, Any]], str]:
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
         raise ValueError("Clipboard chunk unavailable, retry after sync")
@@ -172,6 +184,15 @@ def _verified_chunk(path: Path, expected_sha: str | None) -> tuple[list[dict[str
     else:
         items = _checked_items(json.loads(data))
     return items, digest
+
+
+def _matches_checkpoint(cp: dict[str, Any] | None, st: os.stat_result) -> bool:
+    return bool(
+        cp
+        and int(cp.get("inode") or 0) == st.st_ino
+        and int(cp.get("file_size") or 0) == st.st_size
+        and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
+    )
 
 
 def _check_unchanged(path: Path, before: os.stat_result) -> None:
@@ -355,7 +376,6 @@ class ClipContextCollector:
 
     name = "clipcontext"
     source = "clipboard"
-    reconcile_before_replay = True
 
     def __init__(
         self,
@@ -404,6 +424,60 @@ class ClipContextCollector:
                 info["raw_manifest"]["error"] = str(exc)
         return info
 
+    def replay_validator(
+        self, checkpoints: CheckpointBackend,
+    ) -> Callable[[dict[str, Any]], bool]:
+        """Only a current inventory for the originating stream can authorize replay."""
+        inventories: dict[str, tuple[str, str, set[str]]] = {}
+        for kind, path in (("snapshot", self.snapshot_path), ("manifest", self.raw_manifest_path)):
+            if not path or not path.is_file():
+                continue
+            cp = checkpoints.get(self.name, f"{kind}:{path}")
+            if not cp or not _matches_checkpoint(cp, path.stat()):
+                continue
+            cursor = cp.get("cursor") or {}
+            key = "fingerprints" if kind == "snapshot" else "chunk_item_ids"
+            entries = cursor.get(key)
+            device = cursor.get("device_id")
+            if not isinstance(entries, dict) or not isinstance(device, str) or not device:
+                continue
+            if kind == "manifest":
+                if not all(
+                    isinstance(v, list) and all(isinstance(key, str) for key in v)
+                    for v in entries.values()
+                ):
+                    continue
+                ids = {item for group in entries.values() for item in group}
+            else:
+                ids = set(entries)
+            archive = cursor.get("archive_id")
+            inventories[kind] = device, _fingerprint(archive) if archive else "", ids
+
+        def current(event: dict[str, Any]) -> bool:
+            prov = event["provenance"]
+            locator = prov.get("locator") or ""
+            if locator.startswith("clipcontext://Agent/clipboard.json#item="):
+                inventory = inventories.get("snapshot")
+            elif locator.startswith("clipcontext://Raw/chunks/"):
+                inventory = inventories.get("manifest")
+            else:
+                inventory = None
+            if not inventory or event["source"] != self.source or prov["connector"] != self.name:
+                raise ValueError("Offline clipboard source unavailable, replay paused")
+            device, archive, ids = inventory
+            source_id = prov["source_id"]
+            if event.get("device_id") != device or not source_id.startswith(f"{device}:"):
+                raise ValueError("Offline clipboard device changed, replay paused")
+            present = source_id[len(device) + 1:] in ids
+            prior = (prov.get("extra") or {}).get("archive_hash")
+            # Older queues lacked an archive identifier. A matching live item
+            # is replayable, but a different archive cannot imply deletion.
+            if (prior and prior != archive) or (archive and not prior and not present):
+                raise ValueError("Offline clipboard archive changed, replay paused")
+            return present
+
+        return current
+
     def _sync_snapshot_json(
         self,
         path: Path,
@@ -415,12 +489,7 @@ class ClipContextCollector:
         source_key = f"snapshot:{path}"
         cp = checkpoints.get(self.name, source_key)
         st = path.stat()
-        if (
-            cp
-            and int(cp.get("inode") or 0) == st.st_ino
-            and int(cp.get("file_size") or 0) == st.st_size
-            and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
-        ):
+        if _matches_checkpoint(cp, st):
             report.sources_unchanged += 1
             return
 
@@ -445,6 +514,7 @@ class ClipContextCollector:
         prior_fps: dict[str, str] = (prev_cursor.get("fingerprints") or {}) if same_device else {}
         current_items: dict[str, dict[str, Any]] = {}
         current_fps: dict[str, str] = {}
+        _check_source_ids(device_id, [item["id"].strip() for item in items])
         for item in items:
             iid = item["id"].strip()
             if iid in current_items:
@@ -499,12 +569,7 @@ class ClipContextCollector:
         source_key = f"manifest:{manifest_path}"
         cp = checkpoints.get(self.name, source_key)
         st = manifest_path.stat()
-        if (
-            cp
-            and int(cp.get("inode") or 0) == st.st_ino
-            and int(cp.get("file_size") or 0) == st.st_size
-            and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
-        ):
+        if _matches_checkpoint(cp, st):
             report.sources_unchanged += 1
             return
 
@@ -578,6 +643,7 @@ class ClipContextCollector:
             else:
                 items, digest = _verified_chunk(chunk_path, declared_sha or None)
                 ids = [item["id"].strip() for item in items]
+                _check_source_ids(device_id, ids)
                 retained = [item["id"].strip() for item in items if not _is_blocked_item(item)]
                 changed.append((chunk_path, digest))
                 del items
@@ -606,6 +672,8 @@ class ClipContextCollector:
                     locator_prefix=f"clipcontext://Raw/chunks/{chunk_path.name}",
                 )
                 if ev is not None:
+                    if archive_id:
+                        ev.provenance.extra["archive_hash"] = _fingerprint(archive_id)
                     chunk_events.append(ev)
 
             # Stream chunk-by-chunk so large archives never accumulate every chunk in memory.

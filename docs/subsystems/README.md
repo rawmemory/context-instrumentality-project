@@ -96,8 +96,12 @@ Verify with `uv run pytest tests/test_voice_dream_pipeline.py tests/test_audio_n
   An item marked concealed withdraws its earlier copy.
 - `context_collectors/runtime.py` advances delivery only on complete Hub receipts or a synced
   local queue. The HTTP sink serializes writers and removes only the acknowledged prefix
-  on replay. Clipboard reconciliation removes withdrawn entries before replay. A malformed
-  queue remains in place for recovery. A remaining backlog reports degraded health.
+  on replay. Clipboard reconciliation checks queued items against the current source
+  even if a crash prevented the checkpoint write. Missing IDs require a withdrawal
+  receipt before replay. An unavailable device, mismatched archive or malformed queue
+  blocks delivery. A remaining backlog reports degraded health.
+- External SQLite readers acquire their read-only snapshot before yielding. A busy
+  database can retry at open. Errors after the first read propagate to the collector.
 - If all configured recording metadata is waiting for download, `audio/collector.py` and
   `workbench_assets/channels.js` report the wait even when older recordings appear in the UI.
   Collection resumes when metadata is resident. The scanner never initiates a download.

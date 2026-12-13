@@ -20,7 +20,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from http.client import HTTPException
@@ -407,10 +407,36 @@ class HttpHubSink:
         return counts
 
     def drain_spool(self, collector: str) -> int:
+        return self.replay_spool(collector)[0]
+
+    def replay_spool(
+        self, collector: str, prepare: Callable[[], Callable[[dict[str, Any]], bool]] | None = None,
+    ) -> tuple[int, int]:
+        """Return accepted and withdrawn counts. Reconcile every queued ID under the lock."""
         with self._queue(collector) as path:
             if path is None or not path.is_file():
-                return 0
+                return 0, 0
             lines = self._queued(path)
+            revoked = 0
+            if prepare:
+                is_current = prepare()
+                # A crash may leave a durable queue but no checkpoint. There
+                # may even have been a successful POST with a lost reply.
+                # Keep the original until the Hub confirms each withdrawal.
+                keep = []
+                stale = set()
+                for line in lines:
+                    event = json.loads(line)
+                    if is_current(event):
+                        keep.append(line)
+                    else:
+                        prov = event["provenance"]
+                        stale.add((event["source"], prov["connector"], prov["source_id"]))
+                for key in sorted(stale):
+                    revoked += int(self._post_withdrawal(*key))
+                if stale:
+                    self._replace_queue(path, keep)
+                    lines = keep
             drained = 0
             for idx in range(0, len(lines), self.batch_size):
                 chunk = [json.loads(line) for line in lines[idx : idx + self.batch_size]]
@@ -421,7 +447,7 @@ class HttpHubSink:
                 drained += len(chunk)
             if drained or not lines:
                 self._replace_queue(path, lines[drained:])
-            return drained
+            return drained, revoked
 
     def emit_batch(self, collector: str, events: list[RawEventIn]) -> dict[str, int]:
         totals = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "spooled": 0}
@@ -450,6 +476,16 @@ class HttpHubSink:
     def revoke(self, source: str, connector: str, source_id: str) -> bool:
         return bool(self.revoke_many(source, connector, [source_id]))
 
+    def _post_withdrawal(self, source: str, connector: str, source_id: str) -> bool:
+        res = self._request_json(
+            "POST",
+            "/api/v2/events/revoke",
+            {"source": source, "connector": connector, "source_id": source_id},
+        )
+        if not isinstance(res, dict) or res.get("ok") is False or type(res.get("deleted")) is not bool:
+            raise OSError("Invalid Hub withdrawal receipt")
+        return res["deleted"]
+
     def revoke_many(self, source: str, connector: str, source_ids: list[str]) -> int:
         # Remove all local copies before the first network attempt. A failed
         # withdrawal leaves the source checkpoint in place for retry.
@@ -469,17 +505,7 @@ class HttpHubSink:
                         keep.append(line)
                 if len(keep) != len(lines):
                     self._replace_queue(path, keep)
-            revoked = 0
-            for source_id in source_ids:
-                res = self._request_json(
-                    "POST",
-                    "/api/v2/events/revoke",
-                    {"source": source, "connector": connector, "source_id": source_id},
-                )
-                if not isinstance(res, dict) or res.get("ok") is False or type(res.get("deleted")) is not bool:
-                    raise OSError("Invalid Hub withdrawal receipt")
-                revoked += int(res["deleted"])
-            return revoked
+            return sum(self._post_withdrawal(source, connector, key) for key in source_ids)
 
     def report_status(self, status_in: CollectorStatusIn) -> None:
         with suppress(OSError, ValueError, HTTPException):
@@ -496,28 +522,30 @@ def open_readonly_sqlite(path: Path, *, retries: int = 3) -> Iterator[sqlite3.Co
     """Open an external app's SQLite DB strictly read-only with transient busy backoff."""
     resolved = path.resolve(strict=True)
     uri = resolved.as_uri() + "?mode=ro"
-    last_exc: Exception | None = None
-    for attempt in range(max(1, retries)):
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        conn = None
         try:
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("BEGIN")
-            try:
-                yield conn
-            finally:
+            # BEGIN is deferred. Establish a snapshot while a retry is safe.
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        except sqlite3.Error as exc:
+            if conn is not None:
                 conn.close()
-            return
-        except sqlite3.OperationalError as exc:
+            if attempt + 1 == attempts or not any(s in str(exc).lower() for s in ("locked", "busy")):
+                raise
+            time.sleep(0.15 * (attempt + 1))
+            continue
+        # A caller may already have emitted rows. Never re-enter its body.
+        try:
+            yield conn
+        finally:
             conn.close()
-            last_exc = exc
-            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
-                time.sleep(0.15 * (attempt + 1))
-                continue
-            raise
-    if last_exc:
-        raise last_exc
+        return
 
 
 @contextmanager
@@ -696,14 +724,17 @@ def run_collector(
     try:
         # A source with withdrawals must reconcile against its current snapshot
         # first. Otherwise reconnecting can publish already withdrawn events.
-        reconcile = isinstance(sink, HttpHubSink) and getattr(collector, "reconcile_before_replay", False)
+        reconcile = getattr(collector, "replay_validator", None) if isinstance(sink, HttpHubSink) else None
         if reconcile:
             pending = sink.has_pending(collector.name, validate=True)
         else:
             drained = sink.drain_spool(collector.name)
         report = collector.sync(sink, checkpoints)
         if reconcile and pending and report.status == "ok":
-            drained = sink.drain_spool(collector.name)
+            drained, withdrawn = sink.replay_spool(collector.name, lambda: reconcile(checkpoints))
+            report.revoked += withdrawn
+            if withdrawn:
+                report.message = f"{report.message}; offline withdrawals={withdrawn}".strip("; ")
         report.spool_drained = drained
         report.duration_ms = round((time.perf_counter() - started) * 1000)
         backlog = sink.has_pending(collector.name) if isinstance(sink, HttpHubSink) else report.spooled > 0

@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import urllib.error
 
 import pytest
 
 from context_collectors.clipcontext import ClipContextCollector
-from context_collectors.runtime import DirectHubSink, HttpHubSink, HubCheckpointStore, run_collector
+from context_collectors.runtime import (
+    DirectHubSink,
+    HttpHubSink,
+    HubCheckpointStore,
+    open_readonly_sqlite,
+    run_collector,
+)
 from context_hub.models import RawEventIn
 from context_hub.store import HubStore
 
@@ -110,7 +117,7 @@ def test_invalid_or_pending_archive_retries_same_manifest(clip, fault):
 
 
 @pytest.mark.parametrize(
-    "fault", ["unavailable", "wrong_total", "duplicate_item", "malformed_item"]
+    "fault", ["unavailable", "wrong_total", "duplicate_item", "malformed_item", "long_id", "overflow"]
 )
 def test_validate_whole_manifest_before_emitting_first_chunk(clip, fault):
     collector, sink, cp = clip
@@ -123,6 +130,10 @@ def test_validate_whole_manifest_before_emitting_first_chunk(clip, fault):
         part.write_text(json.dumps(item("first" if fault == "duplicate_item" else "second")))
     if fault == "malformed_item":
         part.write_text(json.dumps({**item("second"), "sequence": {"private": "entry"}}))
+    if fault == "long_id":
+        part.write_text(json.dumps(item("z" * 512)))
+    if fault == "overflow":
+        part.write_text(json.dumps({**item("second"), "lastCopiedAt": 10 ** 38}))
     meta = {
         "deviceID": "fixture",
         "revision": 1,
@@ -257,6 +268,111 @@ def test_lost_ack_replay_and_tombstone_against_hub_api(clip, tmp_path, monkeypat
             assert not app.state.store.list_raw() and not http.has_pending(collector.name)
     finally:
         app.state.store.close()
+
+
+@pytest.mark.parametrize("archive", ["snapshot", "manifest"])
+def test_crash_before_checkpoint_does_not_replay_withdrawn_copy(
+    clip, tmp_path, monkeypatch, archive
+):
+    collector, _, cp = clip
+    http = HttpHubSink("http://127.0.0.1", spool_dir=tmp_path / "queue")
+
+    def publish(rev, items):
+        if archive == "snapshot":
+            snapshot(collector, rev, items)
+            return
+        chunks = tmp_path / "chunks"
+        chunks.mkdir(exist_ok=True)
+        (chunks / "part.json").write_text(json.dumps(items))
+        collector.raw_manifest_path.write_text(json.dumps({
+            "revision": rev, "deviceID": "fixture", "archiveID": "fixture-stream",
+            "chunks": ["part.json"], "itemCount": len(items),
+        }))
+
+    publish(1, [item("removed")])
+    with monkeypatch.context() as patch:
+        patch.setattr(http, "_request_json", offline)
+        patch.setattr(cp, "put", lambda *args, **kwargs: offline())
+        assert run_collector(collector, http, cp).status == "error"
+    assert http.has_pending(collector.name) and not cp.get_all(collector.name)
+    publish(2, [item("kept")])
+    sent, revoked = [], []
+
+    def reconnect(method, path, payload):
+        if path.endswith("/revoke"):
+            revoked.append(payload["source_id"])
+            if len(revoked) == 1:
+                raise OSError("withdrawal response lost")
+            return {"deleted": False}
+        sent.extend(e["provenance"]["source_id"] for e in payload.get("events", []))
+        return {"created": len(payload.get("events", []))}
+
+    monkeypatch.setattr(http, "_request_json", reconnect)
+    assert run_collector(collector, http, cp).status == "error"
+    assert not sent and http.has_pending(collector.name)
+    assert run_collector(collector, http, cp).status == "ok"
+    assert revoked == ["fixture:removed", "fixture:removed"]
+    assert sent == ["fixture:kept"] and not http.has_pending(collector.name)
+
+
+@pytest.mark.parametrize("change", ["device", "archive", "missing"])
+def test_unrelated_inventory_cannot_authorize_replay_or_removal(
+    clip, tmp_path, monkeypatch, change
+):
+    collector, _, cp = clip
+    http = HttpHubSink("http://127.0.0.1", spool_dir=tmp_path / "queue")
+    if change == "archive":
+        chunks = tmp_path / "chunks"
+        chunks.mkdir()
+        (chunks / "part.json").write_text(json.dumps([item("first")]))
+        collector.raw_manifest_path.write_text(json.dumps({
+            "deviceID": "fixture", "archiveID": "old", "chunks": ["part.json"],
+        }))
+    else:
+        snapshot(collector, 1, [item("first")])
+    monkeypatch.setattr(http, "_request_json", offline)
+    assert run_collector(collector, http, cp).spooled == 1
+    if change == "device":
+        collector.snapshot_path.write_text(json.dumps({"deviceID": "different", "items": []}))
+    else:
+        collector.snapshot_path.unlink(missing_ok=True)
+        collector.raw_manifest_path.write_text(json.dumps({
+            "deviceID": "fixture", "archiveID": "new", "chunks": [],
+        }))
+    calls = []
+
+    def online(method, path, payload):
+        if "/events/" in path:
+            calls.append(path)
+        return {"created": len(payload.get("events", []))}
+
+    monkeypatch.setattr(http, "_request_json", online)
+    assert run_collector(collector, http, cp).status != "ok"
+    assert not calls and http.has_pending(collector.name)
+
+
+def test_external_reader_retries_open_but_never_reenters_caller(tmp_path, monkeypatch):
+    db = tmp_path / "fixture.db"
+    sqlite3.connect(db).close()
+    connect = sqlite3.connect
+    attempts = []
+
+    def flaky_connect(*args, **kwargs):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise sqlite3.OperationalError("database is locked during open")
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", flaky_connect)
+    with (
+        pytest.raises(sqlite3.OperationalError, match="locked during read"),
+        open_readonly_sqlite(db) as conn,
+    ):
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        raise sqlite3.OperationalError("database is locked during read")
+    assert len(attempts) == 2
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
 
 
 @pytest.mark.parametrize("bad", ['{"provenance":{}}', '{"provenance":{"source_id":[]}}'])
