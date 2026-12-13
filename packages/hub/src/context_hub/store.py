@@ -843,6 +843,12 @@ class HubStore:
             "CREATE INDEX IF NOT EXISTS idx_raw_valid_until "
             "ON raw_events(valid_until) WHERE deleted = 0 AND valid_until IS NOT NULL"
         )
+        # Check large episodes from current metadata without paging in every
+        # transcript. The voice eligibility check still loads its actual source.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_citation_state "
+            "ON raw_events(id, deleted, privacy_tier, source, valid_until) WHERE deleted=0"
+        )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_raw_active_source_health "
             "ON raw_events(source, privacy_tier, created_at, t_start) WHERE deleted = 0"

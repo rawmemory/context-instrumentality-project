@@ -134,3 +134,9 @@ Verify with `uv run pytest tests/test_context_flow_integrity.py tests/test_daily
   project on a new write fails before recording a global quote.
 
 Verify with `uv run pytest tests/test_memory_scope_integrity.py tests/test_scoped_evidence_retrieval.py tests/test_retrieval_budget_and_tokenizer.py tests/test_remote_mcp_and_connect_hub.py`.
+
+For graph and recall visibility, `evidence_visibility.py` checks the original citation list on
+each read. The partial `idx_raw_citation_state` index stores only current source metadata.
+Missing and deleted premises still block the whole artifact. Voice verification still reads
+the underlying transcript. An older read-only database can use its existing primary key.
+Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory_graph_api.py`.
