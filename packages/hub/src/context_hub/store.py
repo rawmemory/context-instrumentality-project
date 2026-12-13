@@ -69,6 +69,7 @@ from .privacy import (
     resolve_privacy_tier,
 )
 from .project_resolver import ProjectResolver, is_noise_project_slug, project_from_path
+from .project_search import current_anchors, refresh_headers
 from .raw_log import RawLog
 from .speaker_review import automatic
 from .tokenizer import (
@@ -1926,7 +1927,7 @@ class HubStore:
             return
         if not ep["project"]:
             conn.execute(
-                "UPDATE episodes SET project=?, updated_at=? WHERE id=?",
+                "UPDATE episodes SET project=?, revision=revision+1, updated_at=? WHERE id=?",
                 (project, now, episode_id),
             )
             conn.execute("DELETE FROM episodes_fts WHERE episode_id=?", (episode_id,))
@@ -1971,13 +1972,15 @@ class HubStore:
                 except ValueError:
                     pass
             conn.execute(
-                "UPDATE raw_events SET project=?, event_json=?, updated_at=? WHERE id=?",
+                "UPDATE raw_events SET project=?, revision=revision+1, event_json=?, updated_at=? WHERE id=?",
                 (project, updated_json, now, r["id"]),
             )
             conn.execute(
                 "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
                 (r["id"], f"project:{project}"),
             )
+        if null_rows:
+            refresh_headers(conn, (r["id"] for r in null_rows), chunks=self._has_raw_chunks_fts(conn))
 
     def _assign_episode(
         self,
@@ -2604,6 +2607,11 @@ class HubStore:
         payload["id"] = row["id"]
         payload["episode_id"] = row["episode_id"]
         payload["project"] = row["project"]
+        # Present the canonical scope, retaining the collector's original hints
+        # in storage so an updated alias file can remap them again later.
+        if isinstance(payload.get("context"), dict) and "project" in payload["context"]:
+            payload["context"]["project"] = row["project"]
+        payload["anchors"] = current_anchors(payload.get("anchors"), row["project"])
         payload["privacy"] = {
             **(payload.get("privacy") or {}),
             "tier": row["privacy_tier"],
@@ -11170,7 +11178,7 @@ class HubStore:
         self.project_resolver.reload_aliases()
         now = now_ms()
 
-        raw_updated = 0
+        raw_changed: list[str] = []
         episodes_updated = 0
         decisions_updated = 0
         memories_updated = 0
@@ -11215,7 +11223,7 @@ class HubStore:
                 new_proj_by_raw[ev_id] = new_proj
                 if new_proj != old_proj:
                     conn.execute(
-                        "UPDATE raw_events SET project = ?, updated_at = ? WHERE id = ?",
+                        "UPDATE raw_events SET project = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
                         (new_proj, now, ev_id),
                     )
                     conn.execute(
@@ -11227,7 +11235,9 @@ class HubStore:
                             "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
                             (ev_id, f"project:{new_proj}"),
                         )
-                    raw_updated += 1
+                    raw_changed.append(ev_id)
+
+            refresh_headers(conn,raw_changed,chunks=self._has_raw_chunks_fts(conn))
 
             # 2. Reconcile episodes.project from canonical alias or majority of member events
             ep_members: dict[str, list[str]] = defaultdict(list)
@@ -11257,7 +11267,7 @@ class HubStore:
 
                 if new_ep_proj != old_ep_proj:
                     conn.execute(
-                        "UPDATE episodes SET project = ?, updated_at = ? WHERE id = ?",
+                        "UPDATE episodes SET project = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
                         (new_ep_proj, now, ep["id"]),
                     )
                     try:
@@ -11285,7 +11295,7 @@ class HubStore:
                 new_d = self.project_resolver.apply_alias(old_d) or old_d
                 if new_d != old_d:
                     conn.execute(
-                        "UPDATE decisions SET project = ?, updated_at = ? WHERE id = ?",
+                        "UPDATE decisions SET project = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
                         (new_d, now, dec["id"]),
                     )
                     conn.execute("DELETE FROM decisions_fts WHERE decision_id = ?", (dec["id"],))
@@ -11307,7 +11317,7 @@ class HubStore:
                 new_m = self.project_resolver.apply_alias(old_m) or old_m
                 if new_m != old_m:
                     conn.execute(
-                        "UPDATE memories SET project = ?, updated_at = ? WHERE id = ?",
+                        "UPDATE memories SET project = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
                         (new_m, now, mem["id"]),
                     )
                     try:
@@ -11336,7 +11346,7 @@ class HubStore:
         return {
             "distinct_projects_before": before_projects,
             "distinct_projects_after": after_projects,
-            "raw_events_updated": raw_updated,
+            "raw_events_updated": len(raw_changed),
             "episodes_updated": episodes_updated,
             "decisions_updated": decisions_updated,
             "memories_updated": memories_updated,
