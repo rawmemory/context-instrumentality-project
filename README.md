@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Local-first personal raw data &amp; evidence-gated memory engine for any AI Agent.</strong><br />
-  Keep your raw digital life on your own drive — connect Claude, Cursor, Codex, Antigravity &amp; ChatGPT via local MCP in 1.93 ms with zero cloud upload.
+  Edit Markdown in your own folder and recall the changes from another agent over the CLI or MCP.
 </p>
 
 <p align="center">
@@ -14,9 +14,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-brightgreen.svg" alt="MIT License" /></a>
   <a href="https://github.com/rawmemory/raw-memory/releases"><img src="https://img.shields.io/github/v/release/rawmemory/raw-memory?include_prereleases&label=release" alt="Release" /></a>
   <a href="https://rawmemory.app"><img src="https://img.shields.io/badge/website-rawmemory.app-111111.svg" alt="Website" /></a>
-  <a href="https://rawmemory.app/benchmarks"><img src="https://img.shields.io/badge/LongMemEval--S_E2E-89.6%25_($0_cloud)-16a34a.svg" alt="LongMemEval-S 89.6% E2E" /></a>
-  <a href="https://rawmemory.app/benchmarks"><img src="https://img.shields.io/badge/LoCoMo_E2E-76.9%25_(All--5_80.6%25)-2563eb.svg" alt="LoCoMo 76.9% E2E" /></a>
-  <a href="https://rawmemory.app/mcp"><img src="https://img.shields.io/badge/SQLite_FTS5-1.93ms_p50-0f172a.svg" alt="1.93ms SQLite FTS5" /></a>
+  <a href="benchmarks/results/longmemeval_s_e2e.json"><img src="https://img.shields.io/badge/v0.9_LongMemEval--S_E2E-89.6%25-16a34a.svg" alt="v0.9 LongMemEval-S E2E 89.6%" /></a>
+  <a href="benchmarks/README.md"><img src="https://img.shields.io/badge/v0.9_LoCoMo_E2E-76.9%25_4--cat-2563eb.svg" alt="v0.9 LoCoMo E2E 76.9% (4 categories, population-weighted)" /></a>
+  <a href="benchmarks/results/baseline_v03_bm25_summary.json"><img src="https://img.shields.io/badge/v0.3_BM25%2BRRF-1.93_ms_p50-0f172a.svg" alt="v0.3 LongMemEval-S lexical BM25+RRF retrieval, 1.93 ms p50" /></a>
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@
 
 ## What's Inside This Repository
 
-This is the **official flagship repository** of the [Raw Memory](https://github.com/rawmemory) organization, housing both the local memory engine and native desktop client in one version-synchronized workspace:
+The [Raw Memory](https://github.com/rawmemory) project develops the local memory engine and native desktop client here. Features on `main` may differ from packaged [releases](https://github.com/rawmemory/raw-memory/releases).
 
 | Component | Path | What it ships |
 | :--- | :--- | :--- |
@@ -41,34 +41,41 @@ This is the **official flagship repository** of the [Raw Memory](https://github.
 
 ## Why Raw Memory?
 
-Most AI memory tools upload your life into an opaque cloud vector database and flatten it into lossy, hallucination-prone summaries. **Raw Memory flips the architecture**:
+[Try the interoperability walkthrough](docs/INTEROPERABILITY.md) to bind an existing Obsidian or Markdown folder, edit a note, recall it in another agent and check its SHA-256 on disk.
 
-1. **Raw Files First (`L0` → `L4`), 100% Local-First**: Original audio transcripts, lossless clipboard entries, browser reads, window focus, and 11-client AI coding sessions stay on your own disk as immutable `L0` raw records, `L1` pure SQLite FTS5 Hybrid BM25+RRF index (`1.93 ms` p50, zero GPU, zero embedding API bills), `L2` human-readable Markdown (`MEMORY.md`, projects, daily wiki), and `L3` bi-temporal decisions.
-2. **Evidence-Gated, Zero Hallucination**: Every memory and decision binds to real `evidence_ids` with automatic `±1` Q&A exchange windows, claim-to-evidence fidelity audits, anti-noise gates, and `0.0%` stale decision leakage via explicit supersession chains.
-3. **Zero Built-in Cloud LLM Keys**: Raw Memory never bundles paid LLM APIs. Through **7-tool Compact MCP + 4-layer reliability** (MCP + Prompt-Cache-safe Always-On rules + Skills + `<=200`-line `SessionStart` Hook), your existing Agent (Claude Code, Cursor, Codex, Antigravity, Windsurf, Claude Desktop) curates and recalls memory directly.
-4. **Tiered Local Vault + Touch ID + Browser Blind Fill**: Sensitive personal data lives in an isolated per-record **AES-256-GCM** local Vault (`vault.sqlite3`): **T1** non-sensitive profile fields are directly readable, **T2** fields require native macOS Touch ID / Workbench approval, and **T3** credentials (cards, passwords, API keys) **never enter AI chat plaintext** — delivered strictly via single-use, origin-bound Blind Fill or redacted subprocess execution.
-5. **Platform-Neutral Core + Open Connector Ecosystem**: Inspired by Magpie/Obsidian, third-party sources run out-of-process as isolated `.rmplugin` community connectors pushing to the local open bus (`POST /api/v2/events/batch`).
+1. **Keep your files on disk.** Raw event logs, the SQLite search index and curated state, the Markdown Knowledge Vault and the separate encrypted Vault are local by default. Storage and retrieval require no vendor cloud.
+2. **Trace a memory to its sources.** Memories and decisions link to `evidence_ids`. Inspect the surrounding conversation and see which decisions superseded earlier ones.
+3. **Reuse context across agents.** [AI chat history](channels/ai-chat/README.md) supports 9 incremental sources and 2 archive imports (ChatGPT and Claude Web). Connect an agent via CLI Skill or MCP to recall that context.
+4. **Control access to private fields.** The local Vault encrypts each record with AES-256-GCM. Agents can read T1 fields. T2 fields require approval. T3 credentials support operations such as origin-bound Blind Fill without returning the plaintext to the agent.
+5. **Add a source.** Community [`.rmplugin` connectors](docs/PLUGIN_SDK.md) run in separate processes and submit events to the local Hub.
 
-### Verified End-to-End Benchmarks (100% Local CPU · Official `openai/gpt-4o` Judge · `$0` Ingestion)
+### When context can leave the device
 
-| Benchmark Suite | **Raw Memory (Local CPU · `$0` Cloud Ingestion)** | Published Baselines | Prompt Tokens |
-| :--- | :--- | :--- | :---: |
-| **[LongMemEval-S E2E](https://rawmemory.app/benchmarks)** (ICLR 2025 · 500 QA) | **`89.6%` (`448/500`)** (`abstention` `100%`, `knowledge-update` `95.8%`) | Supermemory v4 `81.6%` · Zep/Graphiti `71.2%` · Full-Context GPT-4o `~60.6–64.0%` | **`-92.3%`** (`9,630` vs `124,792`) |
-| **[LoCoMo Curated E2E](https://rawmemory.app/benchmarks)** (ACL 2024 · 4-Cat) | **`76.9%`** (`gemini-2.5-flash`) / **`76.0%`** (`gpt-4o-mini`) · All-5 **`80.6%`** | Zep `75.1%` · Full-Context GPT-4o `72.9%` · Mem0g `68.4%` · Mem0 `66.9%` | **`-94.7%`** (`1,395` vs `26,537`) |
-| **Pure SQLite FTS5 Hybrid BM25+RRF** | **LongMemEval-S Sess R@5 `96.6%`** · **Stale Leakage `0.0%`** (RFC-0003) | Zero GPU · Zero cloud vector DB · Zero cloud embedding APIs | **`1.93 ms` p50** |
+- **Agent inference.** An assistant you connect receives the context it requests. If it uses a hosted model, that provider can receive the snippets even when the CLI or MCP server runs locally.
+- **Optional curation.** AutoDream can send a brief to a lightweight cloud model through a user-configured runner. Scheduling defaults to enabled, and `auto` can select an existing cloud-backed CLI. Check the runner or choose manual maintenance in the [install guide](docs/AGENT_INSTALL.md).
+- **Remote access.** [Remote MCP](packages/hub/src/context_hub/remote_mcp.py) is opt-in. Its Hard Cloud Privacy Wall excludes `local_only` records and encrypted Vault secrets. Clients with `knowledge:read` can request Markdown summaries. Folder sync follows your own storage settings.
 
-> Full per-pillar results, honest limitation disclosure (LoCoMo multi-hop is currently `48.0%`), and 2-command reproduction: **[rawmemory.app/benchmarks](https://rawmemory.app/benchmarks)** · **[`benchmarks/README.md`](benchmarks/README.md)** · **[Compare vs Mem0 / Zep / Supermemory / Limitless / Screenpipe](https://rawmemory.app/compare/)**.
+### Historical answer accuracy
+
+These are project-reported **v0.9 end-to-end (E2E)** results. The reader answered questions using retrieved context. A separate model judged the answers.
+
+| Suite | Accuracy | Reader | Judge |
+| --- | --- | --- | --- |
+| [LongMemEval-S](benchmarks/results/longmemeval_s_e2e.json) | **89.6%** (448/500, including 30 abstention questions) | Gemini Flash | GPT-4o |
+| [LoCoMo Curated](benchmarks/README.md) | **76.9%** (76.94% population-weighted across 4 categories, [392 sampled questions](benchmarks/results/locomo10_curated_e2e_gemini25_gpt4o_judge.json), excluding adversarial questions) | Gemini 2.5 Flash | GPT-4o |
+
+See the [methodology and category weights](benchmarks/README.md). The published reports include summaries and sample errors. Retrieval timing is measured separately below.
 
 ---
 
-## Quick Install (2 Minutes · $0 Local)
+## Quick Install
 
 ### Option 1 · Paste 1 Prompt to Your AI Agent (Recommended)
 
-Copy and paste this single paragraph into **Claude Code, Cursor, Codex, Antigravity, or Windsurf** — your agent downloads Raw Memory, verifies the local engine, runs a safe initial sync, and auto-connects the 7-tool Compact MCP:
+Paste this prompt into **Claude Code, Cursor, Codex, Antigravity, or Windsurf** to install Raw Memory and use the client's default integration.
 
 ```text
-Please download, install, and initialize Raw Memory for me: follow https://rawmemory.app/agent-install.md (or if web fetch is unavailable, run `curl -fsSL https://rawmemory.app/install | bash` on Apple Silicon macOS, or clone https://github.com/rawmemory/raw-memory and run `uv sync`), verify the local engine, run a safe initial sync, auto-connect Raw Memory's 7-tool Compact MCP to your current agent, and then guide me with 2–3 quick questions to generate my first memories, set up ongoing maintenance, and open the local Workbench.
+Please download, install, and initialize Raw Memory for me using https://rawmemory.app/agent-install.md (or docs/AGENT_INSTALL.md in https://github.com/rawmemory/raw-memory). Verify the local engine, run the initial sync, connect this agent with its default profile, and tell me which mode you verified. Explain which model would receive context before helping me generate my first memories or set up ongoing maintenance. Show me how to open the local Workbench.
 ```
 
 > Inspect the exact non-destructive step-by-step runbook: **[`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)** · **[`rawmemory.app/agent-install.md`](https://rawmemory.app/agent-install.md)**
@@ -81,7 +88,7 @@ Install the isolated Python 3.12 runtime, `Raw Memory.app`, `Read for Agent` MV3
 curl -fsSL https://rawmemory.app/install | bash
 ```
 
-> - **Zero side effects on existing data**: installs cleanly into `~/.local/share/context-hub-v2/runtime` and `/Applications`.
+> - The installer places the runtime in `~/.local/share/context-hub-v2/runtime` and the app in `/Applications`. It can also register nightly AutoDream.
 > - **Interactive 6-step trial checklist & manual downloads**: **[rawmemory.app/beta](https://rawmemory.app/beta)**
 > - **Diagnostics exporter** (strictly privacy-scrubbed, zero chat/clipboard/Vault plaintext): `rawmemory-diagnostics`
 
@@ -94,7 +101,7 @@ uv sync --extra dev
 # 2. Check available local collectors (read-only)
 uv run raw-collectors doctor --collector all --since-days 7
 
-# 3. Run incremental sync (AI sessions / clipboard / browser / window)
+# 3. Run incremental sync for the sources you choose (AI sessions or browser history)
 uv run raw-collectors sync --collector ai_chat --since-days 30
 uv run raw-collectors sync --collector browser --since-days 7
 
@@ -113,7 +120,7 @@ See **[RFC-0002: Raw Memory & Agent-as-Curator](docs/rfc/0002-hub-v2-agent-curat
 
 ```text
 Multi-Channel Capture Matrix + Open Community Connector Bus (.rmplugin)
-  ├─ AI Sessions (11 clients, No-Echo)       ├─ Record for Agent (iOS/Watch + local SenseVoice skill)
+  ├─ AI Sessions (9 incremental, 2 imports)   ├─ Record for Agent (iOS/Watch + local SenseVoice skill)
   ├─ Clip for Agent (macOS lossless PNG)     ├─ Read for Agent (Chrome/Arc/Safari + MV3 Defuddle + Blind Fill)
   ├─ Focus for Agent (0ms macOS focus dwell) ├─ Vault for Agent (AES-256-GCM T1/T2/T3 + Touch ID Broker)
   └─ Community Connectors (.rmplugin isolated daemons -> local bus POST /api/v2/events/batch)
@@ -121,7 +128,7 @@ Multi-Channel Capture Matrix + Open Community Connector Bus (.rmplugin)
                        ▼
 Raw Memory Engine:
   L0 raw/ (immutable archive) + L0.5 blobs/
-  ──► L1 hub.sqlite3 (SQLite WAL + CJK/EN Hybrid BM25 + Episode↔Turn RRF + Cross-Channel Links)
+  ──► hub.sqlite3 (L1 FTS5 + optional vectors, curated state and evidence links)
   ──► Project Profiles (static project identity & live status pointers)
   ──► L2 Episodes + Wiki v6 + Feed Diffs + markdown/ (MEMORY.md <= 200 lines / projects / daily)
   ──► L3 Bi-Temporal Decisions & Typed Personal Memories (supersede / retract / ±1 Q&A windows)
@@ -136,28 +143,32 @@ Raw Memory Engine:
 | :--- | :--- | :---: | :--- |
 | **Raw Memory Hub** | [`packages/hub/`](packages/hub/README.md) · `raw-memory` | ✅ Active | L0–L4 storage, Hybrid BM25+RRF, Project Profiles, Wiki v6, bi-temporal decisions, 7-tool Compact MCP |
 | **Raw Memory.app** | [`native/RawMemoryApp/`](native/RawMemoryApp/README.md) | ✅ Active | Lightweight native macOS menu bar guardian, app-owned engine lifecycle (TCC attribution), EventKit Calendar/Reminders, Touch ID Vault approvals, CPU/RSS/Low Power Mode monitor |
-| **Eval & Workbench** | [`packages/eval/`](benchmarks/README.md) · `raw-memory-eval` | ✅ Active | Local HITL Workbench (`:8765`), Connect Agents Studio, Today Timeline, Feed Diffs, LoCoMo / LongMemEval / RFC-0003 Meta Benchmarks |
+| **Eval & Workbench** | [`packages/eval/`](packages/eval/) · `raw-memory-eval` | ✅ Active | Local HITL Workbench (`:8765`), Connect Agents Studio, Today Timeline, Feed Diffs, LoCoMo / LongMemEval / RFC-0003 Meta Benchmarks |
 | **Vault for Agent** | [`packages/vault/`](packages/vault/README.md) · `raw-vault` | ✅ Active | Isolated per-record AES-256-GCM SQLite vault, T1/T2/T3 broker, native Touch ID approval, origin-bound Blind Fill & redacted `raw-vault run` |
 | **Read for Agent** | [`extensions/browser/`](extensions/browser/README.md) + `browser.py` | ✅ Active | WAL lock-free browser history + MV3 v0.5.0 Defuddle reader, 3-layer dwell tracker, banking/incognito firewall & origin-bound Blind Fill |
-| **AI Sessions & Focus** | [`packages/collectors/`](packages/collectors/src/context_collectors/) | ✅ Active | 11-client incremental AI chat collector (No-Echo) + native macOS 0ms foreground focus sensor + Clip & Audio collectors |
+| **AI Sessions & Focus** | [AI chat sources](channels/ai-chat/README.md) · [collectors](packages/collectors/src/context_collectors/) | ✅ Active | 9 incremental AI chat providers (No-Echo), 2 web archive file imports (ChatGPT and Claude Web), macOS focus, clipboard and audio |
 | **Connector Plugins** | [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md) | ✅ Active | Open `.rmplugin` protocol, Zip-Slip hardened installer, optional community `registry.json` catalogs, `scaffold`/`validate`/`pack` CLI |
 | **Companion Apps** | [`Record for Agent`](https://apps.apple.com/us/app/record-for-agent/id6831018336) · [`record-for-agent-skill`](https://github.com/rawmemory/record-for-agent-skill) | ✅ Live (`v1.1.3`) | Free Apple Watch/iPhone voice capture (native iCloud Drive sync + Watch-side AAC) + MIT zero-API SenseVoice-Small & 3D-Speaker diarization skill |
 
 ---
 
-## Public Memory Benchmarks (Pure Local SQLite FTS5 — Zero GPU, Zero Embedding API)
+## Historical retrieval benchmarks
 
-Full E2E + retrieval methodology, per-category breakdowns, and architecture deep dive in **[rawmemory.app/benchmarks](https://rawmemory.app/benchmarks)**, **[SQLite Architecture Guide](https://rawmemory.app/guides/local-sqlite-ai-memory-architecture)**, and **[`benchmarks/README.md`](benchmarks/README.md)**:
+LongMemEval-S retrieval latency depends on the engine configuration. These measurements exclude agent inference and MCP connection time.
 
-| Benchmark Suite | Scale | `v0.2.0` Baseline | **`v0.3.0+` Hybrid BM25 + RRF** | p50 Latency |
-| :--- | :--- | ---: | ---: | ---: |
-| **[LongMemEval-S](benchmarks/results/longmemeval_s.md)** (ICLR 2025) | 500 QAs × ~48 sessions (246,750 turns) | Sess R@5 `3.2%` / Turn R@5 `0.0%` | **Sess R@5 `96.6%` · R@10 `98.5%` · Turn R@5 `77.0%`** | `1.93 ms` |
-| **[LongMemEval-Oracle](benchmarks/results/longmemeval_oracle.md)** (ICLR 2025) | 500 QAs (oracle evidence session) | Sess R@5 `3.2%` / Turn R@5 `0.0%` | **Sess R@1 `100.0%` · Turn R@5 `84.3%` · R@10 `93.0%`** | `0.64 ms` |
-| **[LoCoMo Curated](benchmarks/results/locomo10_curated.md)** (ACL 2024) | 10 long dialogues (1,986 QAs) | R@5 `0.1%` / R@10 `0.1%` | **R@5 `61.3%` · R@10 `72.5%` · All-R@10 `61.5%`** | `2.04 ms` |
-| **[Reflexive Meta](benchmarks/results/reflexive_meta.md)** (RFC-0003) | 18 causal isolation + 5-gen anti-echo | — | **Recall `100.0%` · Stale `0.0%` · 5-Gen Anti-Echo PASS** | `3.45 ms` |
+- The **v0.3 lexical BM25+RRF** baseline recorded [1.929 ms p50 (≈1.93 ms)](benchmarks/results/baseline_v03_bm25_summary.json).
+- The **v0.8 semantic retrieval and reranking** run recorded [2,796.24 ms p50](benchmarks/results/longmemeval_s.md).
+
+| Retrieval suite | Scored questions | [v0.2 baseline](benchmarks/results/baseline_v02_summary.json) | [v0.3 lexical BM25+RRF](benchmarks/results/baseline_v03_bm25_summary.json) | v0.3 p50 |
+| :--- | ---: | ---: | ---: | ---: |
+| LongMemEval-S | 470 | Session R@5 3.2% | Session R@5 96.6% · Turn R@5 77.0% | [1.93 ms](benchmarks/results/baseline_v03_bm25_summary.json) |
+| LongMemEval-Oracle | 470 | Session R@5 3.2% | Session R@1 100% · Turn R@5 84.3% | 0.64 ms |
+| LoCoMo Curated | 1,982 | R@5 0.1% | R@5 61.25% · R@10 72.5% | 2.04 ms |
+
+The [Reflexive Meta scorecard](benchmarks/results/reflexive_meta.md) separately measures stale decisions and recall on 18 synthetic cases. To run the current LongMemEval-S retrieval harness without the E2E reader or judge, use the following commands.
 
 ```bash
-uv run raw-memory-eval bench download --suite all
+uv run raw-memory-eval bench download --suite longmemeval-s
 uv run raw-memory-eval bench run --suite longmemeval-s
 ```
 
@@ -165,13 +176,15 @@ uv run raw-memory-eval bench run --suite longmemeval-s
 
 ## Connect Your AI Agent (1-Click Studio or Standard MCP)
 
-Open **Workbench → Connect Agents (`http://127.0.0.1:8765/`)** to atomically configure **Antigravity, Claude Code, Cursor, Codex, Windsurf, or Claude Desktop** with backup protection and live stdio handshake verification, or paste the standard stdio config directly:
+Open **Workbench → Connect Agents** at `http://127.0.0.1:8765/`. On `main`, the [11 agent integration presets](docs/AGENT_INSTALL.md) default to **9 CLI Skill** and **2 Lite MCP** installations. Nine support automatic MCP configuration. DeepSeek Harness and WorkBuddy require manual MCP setup.
+
+For an optional Compact MCP connection in a client that uses `mcpServers`, replace `<HOME>` with your absolute home directory in this macOS installer example.
 
 ```json
 {
   "mcpServers": {
     "raw-memory": {
-      "command": "~/.local/share/context-hub-v2/runtime/bin/raw-memory",
+      "command": "<HOME>/.local/share/context-hub-v2/runtime/bin/raw-memory",
       "args": ["mcp", "--profile", "compact"]
     }
   }
