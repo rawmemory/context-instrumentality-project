@@ -120,6 +120,9 @@ Verify with `uv run pytest tests/test_collector_delivery_integrity.py tests/test
   Only additions supported entirely by unchanged evidence can proceed. Profile rewrites,
   supersession, deletion and annotation acknowledgements wait. Historical rebuilds remain strict.
 - A revoked, expired or changed premise stops retries and closes the run with `stale_inventory`.
+  Scheduled runs also recheck the privacy pause and the effective policy before retries
+  and commit. A missing configuration uses first-install defaults. An unreadable file,
+  malformed switch or unrecognized runner disables scheduling and automatic selection.
   The exclusive lock protects live owners. On the next real daily run, abandoned daily rows
   close as `interrupted`. Counters cover only writes attributable to that run.
 

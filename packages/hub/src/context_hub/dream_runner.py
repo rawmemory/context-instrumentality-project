@@ -38,6 +38,7 @@ from .agent_catalog import catalog_entries
 from .atomic_io import (
     atomic_write_json,
     atomic_write_text,
+    backup_corrupt_file,
     exclusive_file_lock,
     read_json_dict_safe,
 )
@@ -74,6 +75,7 @@ from .dream_backfill import (
 from .dream_backfill import (
     run_historical_dream_backfill as run_historical_dream_backfill,
 )
+from .dream_checkpoints import digest
 from .evidence_visibility import curation_rows
 from .models import (
     CurationBatchIn,
@@ -249,12 +251,16 @@ def dream_config_path(data_dir: Path) -> Path:
     return Path(data_dir).expanduser() / DREAM_CONFIG_FILENAME
 
 
+_DREAM_SWITCHES = ("enabled", "auto_triage_noise", "auto_promote_procedural", "allow_local_only")
+
+
 def _sanitize_dream_config(raw: dict[str, Any]) -> dict[str, Any]:
     cfg = json.loads(json.dumps(DEFAULT_DREAM_CONFIG))
     if not isinstance(raw, dict):
         return cfg
-    if "enabled" in raw:
-        cfg["enabled"] = bool(raw["enabled"])
+    for key in _DREAM_SWITCHES:
+        if key in raw:
+            cfg[key] = raw[key] is True
     mode = str(raw.get("runner_mode") or "auto").strip().lower()
     if mode in VALID_RUNNER_MODES:
         cfg["runner_mode"] = mode
@@ -285,13 +291,6 @@ def _sanitize_dream_config(raw: dict[str, Any]) -> dict[str, Any]:
         cfg["failure_cooldown_hours"] = max(
             0, min(72, int(raw.get("failure_cooldown_hours", cfg["failure_cooldown_hours"])))
         )
-    if "auto_triage_noise" in raw:
-        cfg["auto_triage_noise"] = bool(raw["auto_triage_noise"])
-    if "auto_promote_procedural" in raw:
-        cfg["auto_promote_procedural"] = bool(raw["auto_promote_procedural"])
-    if "allow_local_only" in raw:
-        cfg["allow_local_only"] = raw["allow_local_only"] is True
-
     oai_raw = raw.get("openai_compat")
     if isinstance(oai_raw, dict):
         base_url = str(oai_raw.get("base_url") or "").strip()
@@ -320,7 +319,20 @@ def _sanitize_dream_config(raw: dict[str, Any]) -> dict[str, Any]:
 
 def load_dream_config(data_dir: Path) -> dict[str, Any]:
     path = dream_config_path(data_dir)
-    raw, _corrupt = read_json_dict_safe(path)
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raw, corrupt = None, True
+    else:
+        raw, corrupt = read_json_dict_safe(path)
+    if raw is not None and (
+        any(k in raw and not isinstance(raw[k], bool) for k in _DREAM_SWITCHES)
+        or str(raw.get("runner_mode", "auto")).strip().lower() not in VALID_RUNNER_MODES
+    ):
+        backup_corrupt_file(path)
+        corrupt = True
+    if corrupt:
+        # Absence on a fresh install is different from losing an owner's
+        # consent settings. Never infer a runner or silently enable a job.
+        raw = {"enabled": False, "runner_mode": "manual", "auto_triage_noise": False}
     return _sanitize_dream_config(raw or DEFAULT_DREAM_CONFIG)
 
 
@@ -2221,6 +2233,12 @@ def _validate_daily_inputs(
     store: HubStore, brief: dict[str, Any], allow_local_only: bool,
 ) -> set[str]:
     """Recheck the source before every dispatch and again under the commit lock."""
+    if brief.get("_scheduled"):
+        policy = brief.get("_schedule_digest")
+        if is_capture_privacy_paused(store.data_dir) or (
+            policy and digest(load_dream_config(store.data_dir)) != policy
+        ):
+            raise StaleCurationError("Automatic curation settings changed during inference.")
     with store._tx(False) as conn:
         revisions = brief["evidence_revisions"]
         if set(revisions) != set(brief["valid_evidence_ids"]):
@@ -2843,6 +2861,11 @@ def run_daily_dream(
                 "lifecycle": lifecycle,
             }
 
+        if if_due and not force:
+            brief["_scheduled"] = True
+            if config_override is None:
+                brief["_schedule_digest"] = digest(cfg)
+
         run_row = store.start_dream_run(
             run_key=run_key,
             trigger=trigger,
@@ -3373,7 +3396,7 @@ def run_daily_dream(
         # Never replay stale input or report an unrelated processing failure as stale.
         stale = isinstance(exc, StaleCurationError)
         message = (
-            "整理期间证据或记忆发生变化，已放弃本次结果。请重新整理。"
+            "整理期间证据、记忆或自动整理设置发生变化，已放弃本次结果。"
             if stale else "整理运行失败，已终止本次任务。"
         )
         if run_id is None:

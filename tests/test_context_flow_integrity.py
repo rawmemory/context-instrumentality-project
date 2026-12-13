@@ -180,6 +180,65 @@ def test_withdrawal_stops_flag_retry_and_provider_fallback(hub, monkeypatch, fai
     assert result["run"]["error_code"] == "stale_inventory" and result["run"]["finished_at"]
 
 
+@pytest.mark.parametrize("fault", ["syntax", "shape", "enabled", "promote", "runner"])
+def test_unreadable_daily_policy_cannot_enable_an_automatic_run(hub, monkeypatch, fault):
+    path = hub.data_dir / "dream_config.json"
+    assert dream.load_dream_config(hub.data_dir)["enabled"] is True
+    content = {
+        "syntax": "{",
+        "shape": "[]",
+        "enabled": '{"enabled":"false"}',
+        "promote": '{"auto_promote_procedural":"false"}',
+        "runner": '{"runner_mode":"unknown"}',
+    }[fault]
+    path.write_text(content)
+    monkeypatch.setattr(
+        dream, "detect_dream_runners", lambda *a, **kw: pytest.fail("unexpected runner lookup")
+    )
+    res = dream.run_daily_dream(hub, trigger="scheduled", if_due=True)
+    assert res["status"] == "skipped_disabled" and hub.get_latest_dream_run() is None
+    policy = dream.load_dream_config(hub.data_dir)
+    assert not policy["auto_promote_procedural"] and not policy["allow_local_only"]
+    assert policy["runner_mode"] == "manual"
+    assert path.read_text() == content
+    assert any(p.read_text() == content for p in hub.data_dir.glob("dream_config.json.corrupt-*"))
+    assert not dream.save_dream_config(hub.data_dir, {"schedule_hour": 22})["enabled"]
+    assert dream.save_dream_config(hub.data_dir, {"enabled": True})["enabled"]
+
+
+@pytest.mark.parametrize("change", ["pause", "disable", "malformed", "runner"])
+@pytest.mark.parametrize("first_ok", [False, True])
+def test_scheduled_dispatch_and_commit_recheck_live_policy(hub, monkeypatch, change, first_ok):
+    row = event(hub, "late-privacy-change")
+    dream.save_dream_config(hub.data_dir, {"runner_mode": "auto", "model_tier": "standard"})
+    monkeypatch.setattr(
+        dream, "_which_cli", lambda name: f"/fake/{name}" if name in {"claude", "agy"} else None
+    )
+    monkeypatch.setattr(dream, "resolve_cli_model_for_stage", lambda *a, **kw: ("fixture", None))
+    attempts = []
+
+    def invoke(argv, **kwargs):
+        attempts.append(argv[0])
+        if change == "pause":
+            (hub.data_dir / "privacy_pause.json").write_text('{"paused":true}')
+        elif change == "disable":
+            dream.save_dream_config(hub.data_dir, {"enabled": False})
+        elif change == "malformed":
+            (hub.data_dir / "dream_config.json").write_text("{")
+        else:
+            dream.save_dream_config(hub.data_dir, {"runner_mode": "manual"})
+        if first_ok:
+            return 0, json.dumps(reply(row)), "", False
+        return 1, "", "unknown model", False
+
+    monkeypatch.setattr(dream, "_run_subprocess_with_pgkill", invoke)
+    result = dream.run_daily_dream(hub, trigger="scheduled", if_due=True)
+    assert len(attempts) == 1 and not result["ok"]
+    assert result["run"]["error_code"] == "stale_inventory" and result["run"]["finished_at"]
+    assert not hub.list_memories()
+    assert hub.get_episode(row["episode_id"])["status"] == "pending_curation"
+
+
 def test_unsampled_withdrawal_cannot_be_masked_by_later_append(hub, monkeypatch):
     rows = [event(hub, f"earlier-{n}") for n in range(14)]
     stable = event(hub, "independent", "cobalt-lab")
