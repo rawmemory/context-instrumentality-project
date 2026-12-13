@@ -364,3 +364,193 @@ def test_unknown_or_conflicting_privacy_fields_default_private(rig):
     store, sync = rig
     sync(manifest("a", "apple_watch", HIGH, 14, privacyTier="shareable", privacy_tier="local_only"))
     assert voices(store)[0]["privacy_tier"] == "local_only"
+
+
+def mobile_private(store, tmp_path, segment):
+    from context_hub.mobile_feedback import process_mobile_feedback_queues
+
+    root = tmp_path / "bridge"
+    path = root / "privacy_overrides" / "request.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(dict(override_id="request", segment_id=segment, privacy_tier="local_only"))
+    )
+    return process_mobile_feedback_queues(store, root)
+
+
+@pytest.mark.parametrize("arrival", ["prior", "upgraded", "same_batch", "later", "exact"])
+def test_mobile_withdrawal_covers_both_microphones_and_retries(rig, tmp_path, arrival):
+    store, sync = rig
+    watch = manifest("OldWatch", "apple_watch", LOW, 3)
+    phone = manifest("NewPhone", "iphone", HIGH, 30)
+    outside = dict(
+        manifest("outside", "apple_watch", "公开的下一段", 15),
+        startedAt=T0 + WINDOW,
+        endedAt=T0 + 2 * WINDOW,
+    )
+    if arrival == "prior":
+        assert mobile_private(store, tmp_path, "OLDWATCH")["privacy_pending_segment"] == 1
+        sync(watch)
+        assert voices(store)[0]["privacy_tier"] == "local_only"
+        sync(phone)
+    elif arrival == "upgraded":
+        sync(watch)
+        sync(phone)
+    elif arrival == "later":
+        sync(phone)
+        sync(watch)
+    else:
+        sync(watch, phone)
+    key = voices(store)[0]["id"]
+    assert len(voices(store)) == 1
+    if arrival != "prior":
+        store.remember_from_agent(title="交付日期", body=HIGH, kind="fact", evidence_ids=[key])
+        assert store.list_memories(agent=True)
+    sync(outside)
+    before = next(r for r in voices(store) if r["source_id"] == "outside")
+    segment = "newphone" if arrival == "exact" else "OLDWATCH"
+    report = mobile_private(store, tmp_path, segment)
+    assert report["privacy_downgraded"] == 1
+    assert store.get_raw(key)["privacy"]["tier"] == "local_only"
+    assert store.get_raw(key)["privacy"]["locked"]
+    assert not store.list_memories(agent=True)
+    with pytest.raises(HubStoreError):
+        store.get_raw(key, agent=True)
+    after = voices(store)
+    assert before in after
+    assert mobile_private(store, tmp_path, segment)["privacy_downgraded"] == 1
+    assert voices(store) == after
+    sync(dict(watch, transcript=LOW + "。"), dict(phone, transcript=HIGH + "。"))
+    assert {r["id"] for r in voices(store) if r["privacy_tier"] != "local_only"} == {before["id"]}
+    export_mobile_snapshot(store, tmp_path / "snapshot")
+    assert all(HIGH not in f.read_text() for f in (tmp_path / "snapshot").rglob("*.json"))
+
+
+@pytest.mark.parametrize("arrival", ["same", "shorts", "long", "silent"])
+def test_mobile_withdrawal_handles_asymmetric_boundaries(rig, tmp_path, arrival):
+    store, sync = rig
+    parts = fragments()
+    long = long_recording()
+    if arrival == "same":
+        sync(long, *parts)
+    elif arrival == "shorts":
+        sync(*parts)
+        sync(long)
+    elif arrival == "long":
+        sync(long)
+        sync(*parts)
+    else:
+        sync(*parts, dict(long, transcript=None, speechRatio=0.01))
+    expected = 1 if arrival == "long" else 10
+    assert len(voices(store)) == expected
+    report = mobile_private(store, tmp_path, "W4" if arrival == "long" else "P")
+    assert report["privacy_downgraded"] == 1
+    assert len(voices(store)) == expected
+    assert all(row["privacy_tier"] == "local_only" for row in voices(store))
+
+
+def test_prior_withdrawal_protects_the_very_first_mixed_import(rig, tmp_path):
+    store, sync = rig
+    assert mobile_private(store, tmp_path, "P")["privacy_pending_segment"] == 1
+    assert not (tmp_path / "bridge/privacy_receipts/request.json").exists()
+    sync(long_recording(), *fragments())
+    assert len(voices(store)) == 10
+    assert not store.list_raw(sources=["voice"], agent=True)
+    assert all(json.loads(r["event_json"])["privacy"]["locked"] for r in voices(store))
+    assert mobile_private(store, tmp_path, "P")["privacy_downgraded"] == 1
+    assert not store.list_raw(sources=["voice"], agent=True)
+
+
+@pytest.mark.parametrize("silent", [True, False])
+def test_old_suppressed_sidecar_checkpoint_is_repaired_once(rig, tmp_path, silent):
+    store, sync = rig
+    other = long_recording()
+    if silent:
+        other.update(transcript=None, speechRatio=0.01)
+    sync(*fragments(), other)
+    checkpoint = next(
+        cp
+        for cp in store.list_collector_checkpoints("audio")
+        if cp["cursor"].get("recording_id") == "p"
+    )
+    key = checkpoint["source_key"]
+    with store._tx(True) as conn:
+        conn.execute("DELETE FROM voice_capture_windows")
+        conn.execute(
+            "UPDATE collector_checkpoints SET cursor_json=json_remove(cursor_json,'$.coverage_checked') WHERE source_key=?",
+            (key,),
+        )
+    original = voices(store)
+    assert mobile_private(store, tmp_path, "p")["privacy_pending_segment"] == 1
+    sync()
+    assert {row["id"] for row in voices(store)} == {row["id"] for row in original}
+    assert all(r["privacy_tier"] == "local_only" for r in voices(store))
+    assert mobile_private(store, tmp_path, "p")["privacy_downgraded"] == 1
+    after = store.get_collector_checkpoint("audio", key)
+    assert after["cursor"]["coverage_checked"]
+    sync()
+    assert store.get_collector_checkpoint("audio", key) == after
+
+
+@pytest.mark.parametrize("fault", ["start", "private", "connector", "payload", "length"])
+def test_coverage_controls_refuse_non_native_or_invalid_payloads(rig, fault):
+    store, _ = rig
+    data = dict(
+        source="voice",
+        kind="recording_coverage",
+        t_start=T0,
+        t_end=T0 + WINDOW,
+        provenance={"connector": TRANSPORT, "source_id": "older"},
+        privacy={"tier": "local_only", "locked": True},
+    )
+    if fault == "private":
+        data["privacy"]["tier"] = "shareable"
+    elif fault == "start":
+        data["t_start"] = 0
+    elif fault == "connector":
+        data["provenance"]["connector"] = "unrelated"
+    elif fault == "payload":
+        data["content"] = dict(text="Should never be archived.")
+    elif fault == "length":
+        data["t_end"] = T0 + 86_400_001
+    with pytest.raises(HubStoreError):
+        store.ingest_event(data)
+    assert not voices(store)
+    with store._tx(False) as conn:
+        assert not conn.execute("SELECT * FROM voice_capture_windows").fetchall()
+
+
+def test_mobile_privacy_receipt_is_bound_to_request_and_target_without_voice(rig, tmp_path):
+    import hashlib
+
+    store, sync = rig
+    sync(manifest("OldWatch", "apple_watch", LOW, 3))
+    assert mobile_private(store, tmp_path, "OLDWATCH")["privacy_downgraded"] == 1
+    receipt = tmp_path / "bridge/privacy_receipts/request.json"
+    doc = json.loads(receipt.read_text())
+    assert doc["request_id"] == "request" and doc["status"] == "restricted"
+    assert doc["target_sha256"] == hashlib.sha256(b"request\0oldwatch").hexdigest()
+    assert set(doc) == {"request_id", "status", "target_sha256", "completed_at_ms"}
+    assert LOW not in receipt.read_text()
+    assert "oldwatch" not in receipt.read_text().lower()
+    receipt.unlink()
+    before = voices(store)
+    assert mobile_private(store, tmp_path, "oldwatch")["privacy_downgraded"] == 1
+    assert (
+        voices(store) == before
+        and json.loads(receipt.read_text())["target_sha256"] == doc["target_sha256"]
+    )
+
+
+def test_mobile_privacy_cannot_write_feedback_to_a_linked_receipt_folder(rig, tmp_path):
+    store, sync = rig
+    sync(manifest("watch", "apple_watch", LOW, 3))
+    path = tmp_path / "bridge/privacy_receipts"
+    path.parent.mkdir()
+    elsewhere = tmp_path / "external"
+    elsewhere.mkdir()
+    path.symlink_to(elsewhere, target_is_directory=True)
+    report = mobile_private(store, tmp_path, "watch")
+    assert not report["ok"] and not list(elsewhere.iterdir())
+    assert not store.list_raw(sources=["voice"], agent=True)
+    assert (tmp_path / "bridge/privacy_overrides/request.json").is_file()

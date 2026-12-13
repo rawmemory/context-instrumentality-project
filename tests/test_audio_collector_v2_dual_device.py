@@ -19,10 +19,13 @@ from context_hub.models import RawEventIn
 class _MemorySink(HubSink):
     def __init__(self) -> None:
         self.events: list[RawEventIn] = []
+        self.coverage: list[RawEventIn] = []
 
     def emit_batch(self, collector: str, events: list[RawEventIn]) -> dict[str, int]:
-        self.events.extend(events)
-        return {"created": len(events), "existing": 0, "spooled": 0}
+        receipts = [event for event in events if event.kind == "recording_coverage"]
+        self.coverage.extend(receipts)
+        self.events.extend(event for event in events if event.kind != "recording_coverage")
+        return {"created": len(events) - len(receipts), "existing": len(receipts), "spooled": 0}
 
 
 class _MemoryCheckpoints(CheckpointBackend):
@@ -157,6 +160,9 @@ def test_dual_device_overlap_dedup_keeps_stronger_and_skips_duplicate(tmp_path: 
     # Exactly 2 events emitted: winner iPhone segment + non-overlapping private segment (0 duplicates!)
     assert report.created == 2
     assert len(sink.events) == 2
+    assert "bbbbbbbb-0000-0000-0000-000000000002" in {r.provenance.source_id for r in sink.coverage}
+    assert all(not r.content and not r.context and r.location is None for r in sink.coverage)
+    assert all(r.privacy.locked and r.privacy.tier == "local_only" for r in sink.coverage)
     ids = {ev.provenance.source_id for ev in sink.events}
     assert "aaaaaaaa-0000-0000-0000-000000000001" in ids
     assert "bbbbbbbb-0000-0000-0000-000000000002" not in ids

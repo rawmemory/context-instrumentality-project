@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from .mobile_publish import assert_no_symlink
 from .mobile_queue import archive_request, queue_files, read_request, request_id
 from .models import now_ms
 from .store import HubStore, HubStoreError
+from .voice_privacy import restrict_recording
 
 
 def _remember(store: HubStore, path: Path, data: dict[str, Any]) -> str:
@@ -107,21 +109,31 @@ def _ack(store: HubStore, path: Path, data: dict[str, Any]) -> str:
 
 
 def _privatize(store: HubStore, path: Path, data: dict[str, Any]) -> str:
-    request_id(path, data, "override_id")
+    key = request_id(path, data, "override_id")
     seg = data.get("segment_id")
     if not isinstance(seg, str) or not seg.strip() or data.get("privacy_tier") != "local_only":
         raise ValueError("Only local-only downgrades are allowed")
-    with store._tx(False) as conn:
-        rows = conn.execute(
-            """SELECT id FROM raw_events WHERE deleted=0 AND source='voice'
-               AND source_id=? COLLATE NOCASE""",
-            (seg.strip(),),
-        ).fetchall()
-    if not rows:
+    if len(seg.strip()) > 512 or "\0" in seg:
+        raise ValueError("Invalid recording identity")
+    if not restrict_recording(store, seg.strip(), key):
         return "privacy_pending_segment"
-    for row in rows:
-        store.update_raw_privacy(row["id"], "local_only")
     return "privacy_downgraded"
+
+
+def _privacy_receipt(path: Path, data: dict[str, Any]) -> None:
+    """Acknowledge only a committed restriction, with no transcript or recording ID."""
+    dest = path.parent.parent / "privacy_receipts" / path.name
+    assert_no_symlink(dest)
+    subject = path.stem + "\0" + data["segment_id"].strip().lower()
+    atomic_write_json(
+        dest,
+        {
+            "request_id": path.stem,
+            "status": "restricted",
+            "target_sha256": hashlib.sha256(subject.encode("utf-8")).hexdigest(),
+            "completed_at_ms": now_ms(),
+        },
+    )
 
 
 def process_mobile_feedback_queues(store: HubStore, bridge_dir: Path | str) -> dict[str, Any]:
@@ -152,8 +164,11 @@ def process_mobile_feedback_queues(store: HubStore, bridge_dir: Path | str) -> d
             assert_no_symlink(directory / subdir)
         for path in queue_files(directory):
             try:
-                outcome = handler(store, path, read_request(path))
+                data = read_request(path)
+                outcome = handler(store, path, data)
                 report[outcome] += 1
+                if outcome == "privacy_downgraded":
+                    _privacy_receipt(path, data)
                 if outcome != "privacy_pending_segment":
                     archive_request(path)
             except (HubStoreError, OSError) as exc:

@@ -791,12 +791,54 @@ def test_mobile_fts_indexes_internal_chinese_pairs_without_expanding_visible_tex
                 "SELECT id FROM docs_fts WHERE docs_fts MATCH ?", ('"银行" OR "私密" OR "密码"',)
             ).fetchall()
             order = [
-                row[0] for row in db.execute(
+                row[0]
+                for row in db.execute(
                     "SELECT d.updated_at FROM docs_fts f JOIN docs d ON d.id=f.id ORDER BY f.rowid"
                 )
             ]
             assert len(order) > 1 and order == sorted(order, reverse=True)
         finally:
             db.close()
+    finally:
+        store.close()
+
+
+def test_receipt_io_failure_still_withdraws_stale_snapshot_and_outbox(tmp_path, monkeypatch):
+    from context_hub import mobile_sync
+
+    store = HubStore(tmp_path / "hub")
+    out = tmp_path / "cloud/RawMemory"
+    root = out.parent / "AgentBridge"
+    inbox = root / "inbox"
+    inbox.mkdir(parents=True)
+    try:
+        ev = _seed_store(store)["ev_pub"]
+        monkeypatch.setattr(
+            store, "get_context_pack", lambda **kwargs: {"raw_evidence": [{"id": ev}]}
+        )
+        mobile_sync.configure_mobile_sync(store, out, bridge=root, agent="local")
+        req = inbox / "first.json"
+        req.write_text(json.dumps({"task_id": "first", "prompt": "发版时间"}))
+        assert mobile_sync.sync_if_enabled(store)["ok"]
+        reply = root / "outbox/first.json"
+        assert json.loads(reply.read_text())["status"] == "completed"
+        assert ev in (out / "memory_v2.json").read_text()
+        blocked = root / "privacy_receipts"
+        blocked.write_text("owner file")
+        other = inbox / "next.json"
+        other.write_text(json.dumps({"task_id": "next", "prompt": "发版时间"}))
+        change = root / "privacy_overrides/request.json"
+        change.parent.mkdir(exist_ok=True)
+        change.write_text(json.dumps({"segment_id": "seg-pub-1", "privacy_tier": "local_only"}))
+        result = mobile_sync.sync_if_enabled(store)
+        assert not result["ok"]
+        assert blocked.read_text() == "owner file" and other.exists() and change.exists()
+        assert not store.list_memories(agent=True)
+        assert ev not in (out / "memory_v2.json").read_text()
+        assert json.loads(reply.read_text())["status"] == "withdrawn"
+        blocked.unlink()
+        assert mobile_sync.sync_if_enabled(store)["ok"]
+        assert not change.exists()
+        assert json.loads((blocked / "request.json").read_text())["status"] == "restricted"
     finally:
         store.close()

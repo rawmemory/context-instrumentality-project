@@ -138,7 +138,7 @@ def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str,
         if bridge:
             feedback = process_mobile_feedback_queues(store, bridge)
             report["feedback"] = feedback
-            if not feedback["ok"]:
+            if not feedback["ok"] and not feedback["privacy_downgraded"]:
                 return {**report, "ok": False}
             force_export |= any(
                 feedback[key] for key in ("privacy_downgraded", "commitments_acked", "remembered")
@@ -155,25 +155,35 @@ def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str,
             # Keep withdrawing replies from previous runs while the user still
             # syncs this folder but has turned off new agent tasks.
             is_cloud = settings["agent"] == "claude"
-            response = process_mobile_agent_inbox(
-                store,
-                bridge,
-                runner=_isolated_claude if is_cloud else None,
-                max_tasks={"off": 0, "local": 10, "claude": 1}[settings["agent"]],
-                still_enabled=still_enabled,
-            )
+            # A restriction can be committed even when writing the receipt
+            # failed. Retire prior answers and republish the filtered snapshot
+            # independently. Leave new requests untouched while feedback failed.
+            quota = {"off": 0, "local": 10, "claude": 1}[settings["agent"]]
+            try:
+                response = process_mobile_agent_inbox(
+                    store,
+                    bridge,
+                    runner=_isolated_claude if is_cloud else None,
+                    max_tasks=quota if feedback["ok"] else 0,
+                    still_enabled=still_enabled,
+                )
+            except (OSError, HubStoreError, sqlite3.Error, ValueError) as exc:
+                if not feedback["privacy_downgraded"]:
+                    raise
+                response = {"ok": False, "error": type(exc).__name__}
             report["tasks"] = response
-            report["ok"] = response["ok"]
+            report["ok"] = feedback["ok"] and response["ok"]
             if response.get("skipped"):
                 return {**report, "skipped": response["skipped"]}
-            force_export |= bool(response["withdrawn"] or response["completed"])
+            force_export |= bool(response.get("withdrawn") or response.get("completed"))
         manifest = local_file_stat(out / "snapshot_manifest.json")
         if force_export or not manifest or now_ms() - int(manifest.st_mtime * 1000) >= 300_000:
             if settings != _settings(store.data_dir) or is_capture_privacy_paused(store.data_dir):
                 return {"ok": True, "skipped": "settings_changed"}
-            report.update(export_mobile_snapshot(store, out, max_days=settings["max_days"]))
-            if "tasks" in report:
-                report["ok"] = report["tasks"]["ok"]
+            snapshot = export_mobile_snapshot(store, out, max_days=settings["max_days"])
+            previously_ok = report["ok"]
+            report.update(snapshot)
+            report["ok"] = previously_ok and snapshot["ok"]
         return report
     except (
         OSError,

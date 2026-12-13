@@ -297,6 +297,27 @@ def _send_private_window(
     report.spooled += result.get("spooled", 0)
 
 
+def _coverage_receipt(
+    rid: str, start: int, end: int, *, private: bool = False,
+) -> RawEventIn | None:
+    """Control message only. No audio, text, filename, device ID, location or speaker."""
+    if not 0 < start < end <= start + 86_400_000:
+        return None
+    return RawEventIn(
+        source="voice", kind="private_recording_interval" if private else "recording_coverage",
+        t_start=start, t_end=end,
+        provenance={"connector": "record-for-agent/icloud-drive", "source_id": rid},
+        privacy=Privacy(tier="local_only", locked=True),
+    )
+
+
+def _send_coverage(sink: HubSink, report: SyncReport, receipts: list[RawEventIn | None]) -> None:
+    batch = [r for r in receipts if r is not None]
+    if batch:
+        # As with private windows, these do not count as emitted voice events.
+        report.spooled += sink.emit_batch("audio", batch).get("spooled", 0)
+
+
 def _check_sidecar(
     path: Path, previous: os.stat_result, sink: HubSink, report: SyncReport, transport: str,
 ) -> bool:
@@ -1000,6 +1021,34 @@ class AudioCollector:
                 and int(cp.get("file_size") or 0) == st.st_size
                 and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
             ):
+                # Upgrade a formerly suppressed checkpoint once, without replaying
+                # ASR, touching the audio, or creating an extra observation.
+                cursor = cp.get("cursor") or {}
+                if not cursor.get("coverage_checked") and (
+                    cursor.get("dedup_superseded_by") or cursor.get("skipped") == "silence_vad"
+                    or cursor.get("has_transcript") is False
+                ):
+                    try:
+                        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                        with os.fdopen(os.open(meta_path, flags), "rb") as stream:
+                            doc = json.load(stream)
+                        if not isinstance(doc, dict) or not _check_sidecar(meta_path, st, sink, report, "icloud-drive"):
+                            continue
+                        rid = str(doc.get("id") or "").strip()
+                        if not rid or rid != cursor.get("recording_id"):
+                            continue
+                        _send_coverage(sink, report, [_coverage_receipt(
+                            rid, _parse_iso_or_ms(doc.get("startedAt")), _parse_iso_or_ms(doc.get("endedAt")),
+                            private=_manifest_private(doc),
+                        )])
+                        checkpoints.put(
+                            self.name, source_key, inode=st.st_ino, file_size=st.st_size,
+                            mtime_ns=st.st_mtime_ns, cursor={**cursor, "coverage_checked": True},
+                        )
+                        handled += 1
+                    except (ValueError, OSError, TypeError):
+                        report.skipped_errors += 1
+                    continue
                 report.sources_unchanged += 1
                 continue
 
@@ -1040,13 +1089,17 @@ class AudioCollector:
                 ):
                     handled += 1
                     stats["silence_skipped"] = stats.get("silence_skipped", 0) + 1
+                    if not _check_sidecar(meta_path, st, sink, report, "icloud-drive"):
+                        continue
+                    if not _manifest_private(manifest):
+                        _send_coverage(sink, report, [_coverage_receipt(rid, t_start, t_end)])
                     checkpoints.put(
                         self.name,
                         source_key,
                         inode=st.st_ino,
                         file_size=st.st_size,
                         mtime_ns=st.st_mtime_ns,
-                        cursor={"assets": assets, "recording_id": rid, "skipped": "silence_vad", "privacy_checked": True},
+                        cursor={"assets": assets, "recording_id": rid, "skipped": "silence_vad", "privacy_checked": True, "coverage_checked": True},
                     )
                     continue
 
@@ -1128,6 +1181,9 @@ class AudioCollector:
                 if not text.strip():
                     if not staged.ready(sink, report, stats):
                         continue
+                    _send_coverage(sink, report, [_coverage_receipt(
+                        rid, t_start, _parse_iso_or_ms(manifest.get("endedAt")), private=_manifest_private(manifest),
+                    )])
                     checkpoints.put(
                         self.name,
                         source_key,
@@ -1140,6 +1196,7 @@ class AudioCollector:
                             "engine": f"asr:{engine}",
                             "has_transcript": False,
                             "privacy_checked": True,
+                            "coverage_checked": True,
                         },
                     )
                     continue
@@ -1188,6 +1245,12 @@ class AudioCollector:
             candidates, prior_windows=prior_windows
         )
 
+        # Send before winners so earlier phone withdrawals also protect the
+        # first publication of a better microphone or a different partition.
+        _send_coverage(sink, report, [
+            _coverage_receipt(d["recording_id"], d["t_start"], d["t_end"], private=d["is_local_only"])
+            for d in superseded
+        ])
         winner_events = [w["event"] for w in winners]
         if winner_events:
             report.events_emitted += len(winner_events)
@@ -1207,6 +1270,7 @@ class AudioCollector:
                 cursor={
                     "assets": dup["assets"],
                     "recording_id": dup["recording_id"],
+                    "coverage_checked": True,
                     "dedup_superseded_by": dup["superseded_by"],
                     "dedup_superseded_by_device": dup["superseded_by_device"],
                 },

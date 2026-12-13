@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import evidence_withdrawal as withdrawal
-from . import live_state
+from . import live_state, voice_privacy
 from .agent_catalog import catalog_entries
 from .anchors import (
     canonicalize_url,
@@ -166,6 +166,13 @@ CREATE TABLE IF NOT EXISTS voice_private_windows (
     PRIMARY KEY (source_id, t_start, t_end)
 );
 CREATE INDEX IF NOT EXISTS idx_voice_private_windows_end ON voice_private_windows(t_end);
+
+CREATE TABLE IF NOT EXISTS voice_capture_windows (
+    source_id TEXT COLLATE NOCASE NOT NULL,
+    t_start INTEGER NOT NULL,
+    t_end INTEGER NOT NULL,
+    PRIMARY KEY (source_id, t_start, t_end)
+);
 
 CREATE TABLE IF NOT EXISTS voice_capture_aliases (
     source_id TEXT PRIMARY KEY COLLATE NOCASE,
@@ -1120,7 +1127,13 @@ class HubStore:
         prov = event["provenance"]
         source_id = prov["source_id"]
         transports = RECORDING_TRANSPORTS
-        self._protect_voice_interval(conn, event, now)
+        pending = voice_privacy.withdrawn(conn, source_id)
+        if pending:
+            event["privacy"].update(tier="local_only", locked=True)
+        self._protect_voice_interval(
+            conn, event, now,
+            metadata_only=pending and voice_privacy.valid_interval(event["t_start"], event["t_end"]),
+        )
         row = conn.execute(
             """SELECT * FROM raw_events WHERE source='voice' AND connector IN (?,?,?)
                AND source_id=? COLLATE NOCASE ORDER BY deleted DESC, created_at, id LIMIT 1""",
@@ -1172,6 +1185,7 @@ class HubStore:
             return None, False
         # Existing partitions own their evidence IDs. Only equivalent one-to-one
         # inputs can change playback identity without losing other citations.
+        voice_privacy.remember_coverage(conn, event)
         winner = active[0]
         same_window = len(active) == 1 and covered(winner["t_start"], winner["t_end"], start, end) >= 0.95
         if same_window:
@@ -1216,12 +1230,18 @@ class HubStore:
             raise HubStoreError("t_end must be >= t_start", 400)
         event.setdefault("t_observed", now)
 
-        if event["source"] == "voice" and event["kind"] == "private_recording_interval":
+        if event["source"] == "voice" and event["kind"] in {"private_recording_interval", "recording_coverage"}:
             if (event["provenance"]["connector"] not in RECORDING_TRANSPORTS
                     or event["privacy"].get("tier") != "local_only"
                     or not event["privacy"].get("locked") or event.get("content")):
                 raise HubStoreError("Invalid private recording interval", 400)
             with self._tx(True) as conn:
+                if event["kind"] == "recording_coverage":
+                    if not voice_privacy.valid_interval(event["t_start"], event["t_end"]):
+                        raise HubStoreError("Invalid recording coverage", 400)
+                    voice_privacy.remember_coverage(conn, event)
+                    if not voice_privacy.withdrawn(conn, event["provenance"]["source_id"]):
+                        return {"status": "existing", "restricted": 0}
                 changed = self._protect_voice_interval(conn, event, now, metadata_only=True)
             return {"status": "existing", "restricted": changed}
 
