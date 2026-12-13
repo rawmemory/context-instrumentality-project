@@ -938,7 +938,11 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("status", help="Print JSON summary of local Hub data and curation queue")
     sub.add_parser("seed-demo", help="Load a multi-channel synthetic demo dataset")
-    sub.add_parser("rebuild", help="Rebuild L1 SQLite index & links from immutable L0 raw/ logs")
+    rebuild_help = (
+        "Replay raw/ logs for missing events and rebuild search indexes while preserving "
+        "curated evidence, links and recording aliases. Keep hub.sqlite3 backed up."
+    )
+    sub.add_parser("rebuild", help=rebuild_help, description=rebuild_help)
     backfill_chunks = sub.add_parser(
         "backfill-chunks",
         help="Incrementally populate `raw_chunks_fts` for existing long/blob raw records",

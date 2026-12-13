@@ -68,7 +68,7 @@ def _path(store, ep, kind):
 
 
 @pytest.mark.parametrize("kind", ["episode", "project", "daily", "index", "category"])
-@pytest.mark.parametrize("mode", ["independent", "edited", "wrong_header"])
+@pytest.mark.parametrize("mode", ["independent", "edited", "legacy", "wrong_header"])
 def test_refresh_preserves_owner_files_and_reports_only_real_writes(hub, kind, mode):
     store, ep, _ = hub
     relative = _path(store, ep, kind)
@@ -81,16 +81,22 @@ def test_refresh_preserves_owner_files_and_reports_only_real_writes(hub, kind, m
     assert "MEMORY.md" in store.sync_markdown_memory_layer(refresh_projects=True)
     if mode == "edited":
         old = path.read_text() + NOTE
+    elif mode == "legacy":
+        old = "".join(
+            line for line in path.read_text().splitlines(keepends=True)
+            if not line.startswith(("raw_memory_sha256:", "raw_memory_format:"))
+        ) + NOTE
     elif mode == "wrong_header":
         old = "---\ntype: project\nproject: unrelated\n---\n" + NOTE
     else:
         old = NOTE
     path.write_text(old)
-    written = store.sync_markdown_memory_layer(refresh_projects=True)
-    refreshed = [store.sync_markdown_for_episode(ep), store.sync_markdown_for_day(DAY)]
-    assert path.read_text() == old
-    assert relative.as_posix() not in written + refreshed
-    assert all(written)
+    for _ in range(3):
+        written = store.sync_markdown_memory_layer(refresh_projects=True)
+        refreshed = [store.sync_markdown_for_episode(ep), store.sync_markdown_for_day(DAY)]
+        assert path.read_text() == old
+        assert relative.as_posix() not in written + refreshed
+        assert all(written)
     if kind in {"category", "project"}:
         assert relative.as_posix() not in (store.markdown.root / "MEMORY.md").read_text()
     if kind == "episode":
@@ -137,7 +143,7 @@ def test_project_slug_collision_never_relabels_or_links_the_first_project(tmp_pa
     assert entry not in md.read_file("MEMORY.md")
 
 
-def test_legacy_generated_pages_can_refresh_but_a_generic_project_note_cannot(tmp_path):
+def test_legacy_project_headers_alone_cannot_authorize_refresh(tmp_path):
     md = MarkdownSync(tmp_path)
     p = tmp_path / "projects/lotus.md"
     p.parent.mkdir()
@@ -150,9 +156,32 @@ def test_legacy_generated_pages_can_refresh_but_a_generic_project_note_cannot(tm
             "# 项目档案 · lotus\n\n## 当前生效决策\n\n## 近期情景（Episodes）",
         )
     )
-    assert md.write_project(PROJECT, [], [], []) == "projects/lotus.md"
-    assert md.matches_generated(Path("projects/lotus.md"), "project", project=PROJECT)
-    assert md.write_project(PROJECT, [], [], []) == "projects/lotus.md"
+    original = p.read_bytes()
+    assert not md.write_project(PROJECT, [], [], [])
+    assert not md.matches_generated(Path("projects/lotus.md"), "project", project=PROJECT)
+    assert p.read_bytes() == original
+
+
+def test_untracked_wiki_card_and_concurrent_editor_are_preserved(tmp_path, monkeypatch):
+    from context_hub import markdown_sync
+    from context_hub.wiki_v6 import safe_write_wiki_card
+
+    card = tmp_path / "card.md"
+    card.write_text(NOTE)
+    for _ in range(3):
+        assert safe_write_wiki_card(card, "refresh")["conflict_preserved"]
+        assert card.read_text() == NOTE
+    card.unlink()
+    sha = safe_write_wiki_card(card, "generated")["new_sha256"]
+    original = markdown_sync.os.fsync
+
+    def midway(fd):
+        original(fd)
+        card.write_text(NOTE)
+
+    monkeypatch.setattr(markdown_sync.os, "fsync", midway)
+    assert safe_write_wiki_card(card, "refresh", expected_base_sha256=sha)["conflict_preserved"]
+    assert card.read_text() == NOTE
 
 
 def test_index_integrity_covers_capped_output_and_rejects_manual_body_change(tmp_path):

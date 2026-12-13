@@ -1,18 +1,32 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "context-event.schema.json",
-  "title": "ContextEvent (draft)",
+  "title": "Raw Memory JSONL record (ContextEvent or tombstone)",
   "type": "object",
-  "required": ["id", "source", "kind", "t_start", "t_end", "t_observed", "provenance", "privacy"],
+  "oneOf": [
+    {
+      "title": "ContextEvent",
+      "required": ["id", "source", "kind", "t_start", "t_end", "t_observed", "provenance", "privacy"],
+      "not": {"required": ["deleted_at"]}
+    },
+    {
+      "title": "Tombstone",
+      "required": ["id", "deleted_at"],
+      "maxProperties": 2
+    }
+  ],
   "additionalProperties": false,
   "properties": {
-    "id": {"type": "string", "description": "ULID"},
+    "id": {"type": "string", "minLength": 1, "description": "Stable evidence ID, normally an ev_ prefixed ULID"},
+    "deleted_at": {"type": "integer", "description": "Unix ms of withdrawal in _tombstones.jsonl"},
     "source": {
       "type": "string",
-      "description": "Built-in channel (voice | clipboard | browser | ai_chat | window | wechat | location | vault) or namespaced channel (e.g. im.lark, im.telegram, notes.obsidian)"
+      "minLength": 1, "maxLength": 100,
+      "description": "Built-in channel or namespaced connector source such as notes.fixture"
     },
     "kind": {
       "type": "string",
+      "minLength": 1, "maxLength": 100,
       "description": "transcript_segment | copy | page_read | page_visit | page_pin | excerpt | search_query | bookmark | chat_turn | window_focus | message | visible_message | notification_message | vault_receipt ..."
     },
     "t_start": {"type": "integer", "description": "Unix ms"},
@@ -20,12 +34,17 @@
     "tz": {"type": "string"},
     "tz_source": {"enum": ["recorded", "utc_fallback"]},
     "t_observed": {"type": "integer", "description": "Unix ms when written"},
+    "valid_until": {"type": "integer", "description": "Unix ms when this observation expires"},
+    "project": {"type": "string", "description": "Resolved project slug"},
     "device_id": {"type": "string"},
     "actor": {"type": "string", "description": "self | speaker_k | app | unknown"},
     "content": {
       "type": "object",
       "properties": {
         "text": {"type": "string"},
+        "transcript": {"type": "string"},
+        "body_blob_sha256": {"type": "string"},
+        "body_char_len": {"type": "integer", "minimum": 0},
         "title": {"type": "string"},
         "url_norm": {"type": "string"},
         "lang": {"type": "string"},
@@ -49,12 +68,15 @@
     "context": {
       "type": "object",
       "properties": {
-        "app_bundle": {"type": "string"},
+        "app_bundle": {"type": ["string", "null"]},
+        "project": {"type": "string"},
+        "project_inferred": {"type": "boolean"},
+        "valid_until": {"type": "integer"},
         "window_title": {"type": "string"},
         "dwell_ms": {"type": "integer", "minimum": 0},
         "scroll_depth": {"type": "number", "minimum": 0, "maximum": 1},
         "afk": {"type": "boolean"},
-        "curation_tier": {"enum": ["transient", "auto_curated", "pinned"]},
+        "curation_tier": {"enum": ["transient", "raw", "raw_history", "low_signal", "auto_curated", "pinned", "curated", "manual"]},
         "interactions": {
           "type": "object",
           "properties": {
@@ -74,8 +96,9 @@
         "type": "object",
         "required": ["target_id", "relation"],
         "properties": {
-          "target_id": {"type": "string"},
-          "relation": {"type": "string", "description": "triggered_by | copied_to | discussed_in | same_anchor ..."},
+          "target_id": {"type": "string", "minLength": 1, "maxLength": 256},
+          "relation": {"type": "string", "minLength": 1, "maxLength": 64, "description": "triggered_by | copied_to | discussed_in | same_anchor ..."},
+          "evidence": {"type": "string"},
           "confidence": {"type": "number", "minimum": 0, "maximum": 1}
         }
       }
@@ -93,9 +116,11 @@
       "type": "object",
       "required": ["connector", "source_id"],
       "properties": {
-        "connector": {"type": "string"},
+        "connector": {"type": "string", "minLength": 1, "maxLength": 256},
         "version": {"type": "string"},
-        "source_id": {"type": "string"},
+        "source_id": {"type": "string", "minLength": 1, "maxLength": 512},
+        "content_hash": {"type": "string"},
+        "extra": {"type": "object"},
         "source_hash": {"type": "string"},
         "locator": {"type": "string"}
       }
@@ -105,6 +130,7 @@
       "required": ["tier"],
       "properties": {
         "tier": {"enum": ["local_only", "redacted", "shareable"]},
+        "locked": {"type": "boolean"},
         "pii_tags": {"type": "array", "items": {"type": "string"}}
       }
     }

@@ -26,12 +26,12 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from .atomic_io import atomic_write_text
 from .audio_narrative import classify_ambient_media_signal
 from .conversation_signals import OCRWindow, project_reply
 from .conversation_signals import is_garbled_or_duplicate_ocr as is_garbled_or_duplicate_ocr
 from .conversation_signals import is_pseudo_self_turn as is_pseudo_self_turn
-from .markdown_sync import MEMORY_INDEX_MAX_BYTES, MEMORY_INDEX_MAX_LINES
+from .markdown_ownership import file_version
+from .markdown_sync import MEMORY_INDEX_MAX_BYTES, MEMORY_INDEX_MAX_LINES, _atomic_write
 from .models import now_ms
 from .privacy import detect_outbound_sensitive
 from .project_resolver import _GENERIC_DIRS, normalize_project_slug
@@ -120,14 +120,14 @@ def safe_write_wiki_card(
     content: str,
     *,
     expected_base_sha256: str | None = None,
+    force_overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Atomically write a Wiki card while preserving concurrent human edits in Obsidian.
-
-    If `expected_base_sha256` is provided and the on-disk file hash differs, the human edit
-    is preserved untouched and a conflict result is returned so AutoDream can log it cleanly.
-    """
-    current_sha = compute_file_sha256(path)
-    if expected_base_sha256 is not None and current_sha is not None and current_sha != expected_base_sha256:
+    """Create a card or replace a known generated version, unless explicitly overridden."""
+    prior = file_version(path)
+    current_sha = None if path.is_symlink() else compute_file_sha256(path)
+    owned = current_sha is not None and current_sha == expected_base_sha256
+    allowed = prior is None or (current_sha is not None and (force_overwrite or owned))
+    if not allowed or not _atomic_write(path, content, still_current=lambda: file_version(path) == prior):
         return {
             "written": False,
             "conflict_preserved": True,
@@ -135,12 +135,12 @@ def safe_write_wiki_card(
             "expected_base_sha256": expected_base_sha256,
             "actual_sha256": current_sha,
         }
-    atomic_write_text(path, content)
     return {
         "written": True,
         "conflict_preserved": False,
         "path": str(path),
-        "new_sha256": compute_file_sha256(path),
+        # An editor can save again immediately after publication. Only trust our bytes.
+        "new_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
     }
 
 

@@ -72,11 +72,7 @@ from .tokenizer import (
     fts_match_query_or,
     index_tokens,
 )
-from .wiki_v6 import (
-    compute_file_sha256,
-    is_pseudo_self_turn,
-    safe_write_wiki_card,
-)
+from .wiki_v6 import is_pseudo_self_turn, safe_write_wiki_card
 
 KNOWLEDGE_DB_FILENAME = "knowledge_cards.sqlite3"
 KNOWLEDGE_CONFIG_FILENAME = "knowledge_config.json"
@@ -3267,16 +3263,20 @@ class KnowledgeCardStore:
         fm_yaml = yaml.safe_dump(fm, allow_unicode=True, sort_keys=False).strip()
         content = f"---\n{fm_yaml}\n---\n\n" + "\n".join(lines).strip() + "\n"
 
-        expected_sha = None if force_overwrite else (card.get("markdown_sha256") or None)
-        write_res = safe_write_wiki_card(target_path, content, expected_base_sha256=expected_sha)
+        # Older versions stored the owner's digest on conflict. Never trust it on retry.
+        expected_sha = None if card["markdown_conflict"] else card["markdown_sha256"]
+        write_res = safe_write_wiki_card(
+            target_path, content, expected_base_sha256=expected_sha, force_overwrite=force_overwrite
+        )
 
         conflict = bool(write_res.get("conflict_preserved"))
-        new_sha = write_res.get("new_sha256") or compute_file_sha256(target_path)
+        new_sha = write_res.get("new_sha256")
 
         with self._tx(True) as conn:
             conn.execute(
                 """UPDATE knowledge_cards
-                   SET markdown_path = ?, markdown_sha256 = ?, markdown_conflict = ?, updated_at = ?
+                   SET markdown_path = ?, markdown_sha256 = COALESCE(?, markdown_sha256),
+                       markdown_conflict = ?, updated_at = ?
                    WHERE id = ?""",
                 (rel_path.as_posix(), new_sha, 1 if conflict else 0, now_ms(), card_id),
             )
@@ -3294,7 +3294,7 @@ class KnowledgeCardStore:
             "conflict_preserved": conflict,
             "relative_path": rel_path.as_posix(),
             "absolute_path": str(target_path),
-            "sha256": new_sha,
+            "sha256": new_sha or card["markdown_sha256"],
             "git_committed": git_committed,
         }
 

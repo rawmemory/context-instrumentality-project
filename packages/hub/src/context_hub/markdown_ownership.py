@@ -22,7 +22,7 @@ _KEYS = {
     "memory_view": "category",
 }
 # A plain note with a common YAML field like "type: project" is insufficient.
-_LEGACY = {
+_REQUIRED_FIELDS = {
     "project": {"project", "active_decisions", "episodes", "memories"},
     "episode": {"id", "privacy_tier", "primary_source", "revision", "evidence_count"},
     "daily": {"date", "episodes", "decisions"},
@@ -49,7 +49,7 @@ def seal(text: str) -> str | None:
 
 def matches(path: Path, kind: str, fields: dict[str, str]) -> bool:
     try:
-        if not path.is_file() or path.is_symlink() or kind not in _LEGACY:
+        if not path.is_file() or path.is_symlink() or kind not in _REQUIRED_FIELDS:
             return False
         with path.open("rb") as source:
             head = source.read(65536)
@@ -61,10 +61,9 @@ def matches(path: Path, kind: str, fields: dict[str, str]) -> bool:
                 return False
             if not all(str(meta.get(k)) == v for k, v in fields.items()):
                 return False
-            if not _LEGACY[kind].issubset(meta):
+            # Legacy exports have no proof that the owner left the body unchanged.
+            if not _REQUIRED_FIELDS[kind].issubset(meta) or FIELD not in meta:
                 return False
-            if FIELD not in meta:
-                return "raw_memory_format" not in meta
             stamp = str(meta[FIELD])
             if not re.fullmatch(r"v1_[0-9a-f]{64}", stamp):
                 return False

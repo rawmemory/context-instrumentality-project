@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 from pathlib import Path
 
@@ -330,14 +331,33 @@ def test_knowledge_archive_noise_isolation_markdown_git_and_strong_weak_links(tm
     assert s_noise.json()["total"] == 0
 
     # Verify Obsidian external-edit conflict protection (`base_sha256`)
-    md_path.write_text(md_text + "\n## 我在 Obsidian 手动补充的一段感悟\n", encoding="utf-8")
-    rearch = client.post(
-        f"/api/v1/knowledge/cards/{c1['id']}/archive",
-        json={"accepted_item_ids": [acc_item["id"]], "dismissed_item_ids": [dis_item["id"]]},
-    )
-    assert rearch.status_code == 200
-    assert rearch.json()["markdown"]["conflict_preserved"] is True
-    assert "我在 Obsidian 手动补充的一段感悟" in md_path.read_text(encoding="utf-8")
+    generated_sha = hashlib.sha256(md_path.read_bytes()).hexdigest()
+    edited = md_text + "\n## 我在 Obsidian 手动补充的一段感悟\n"
+    md_path.write_text(edited, encoding="utf-8")
+    archive_url = f"/api/v1/knowledge/cards/{c1['id']}/archive"
+    choices = {"accepted_item_ids": [acc_item["id"]], "dismissed_item_ids": [dis_item["id"]]}
+    for _ in range(3):
+        rearch = client.post(archive_url, json=choices)
+        assert rearch.status_code == 200
+        result = rearch.json()
+        assert result["markdown"]["conflict_preserved"] and not result["markdown"]["written"]
+        assert not result["markdown"]["git_committed"]
+        assert result["card"]["markdown_conflict"]
+        assert result["card"]["markdown_sha256"] == generated_sha
+        assert md_path.read_text(encoding="utf-8") == edited
+
+    # A previous release could already have adopted the edited digest on conflict.
+    with KnowledgeCardStore(hub_dir)._tx(True) as conn:
+        conn.execute(
+            "UPDATE knowledge_cards SET markdown_sha256=? WHERE id=?",
+            (hashlib.sha256(md_path.read_bytes()).hexdigest(), c1["id"]),
+        )
+    assert client.post(archive_url, json=choices).json()["markdown"]["conflict_preserved"]
+    assert md_path.read_text(encoding="utf-8") == edited
+    resolved = client.post(archive_url, json={**choices, "force_overwrite_md": True}).json()
+    assert resolved["markdown"]["written"] and not resolved["card"]["markdown_conflict"]
+    assert resolved["card"]["markdown_sha256"] == hashlib.sha256(md_path.read_bytes()).hexdigest()
+    assert client.post(archive_url, json=choices).json()["markdown"]["written"]
 
     # Archive c2 WITH sync_to_ai=True -> creates strong link (revises c1) AND promotes decision to hub.sqlite3
     arch2 = client.post(

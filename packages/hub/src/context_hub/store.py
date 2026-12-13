@@ -1730,37 +1730,9 @@ class HubStore:
                     now,
                 ),
             )
-            # Multi-chunk FTS5 indexing so search hits deep inside large webpages/transcripts
-            header_meta = f"{title}\n{project or ''}\n{' '.join(anchors)}"
-            body_chunks = chunk_text(full_body) if full_body else [""]
-            fts_rows = [
-                (
-                    event["id"],
-                    index_tokens(f"{header_meta}\n{chunk}" if idx == 0 else chunk),
-                )
-                for idx, chunk in enumerate(body_chunks)
-            ]
-            chunk_fts_rows = self._build_raw_chunk_fts_rows(
-                event["id"],
-                full_body,
-                title=title,
-                project=project,
-                privacy_tier=tier,
-                has_blob=(body_blob_sha256 is not None),
-            )
-            self._insert_raw_fts_rows(conn, event["id"], fts_rows, chunk_fts_rows)
-            self._sync_entity_edges_for_raw(
-                conn,
-                event["id"],
-                source=event["source"],
-                episode_id=episode_id,
-                actor=event.get("actor"),
-                text=full_body or stored_body,
-                privacy_tier=tier,
-            )
-            conn.executemany(
-                "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
-                [(event["id"], a) for a in anchors],
+            self._index_raw_event(
+                conn, event, title=title, full_body=full_body, tier=tier,
+                has_blob=body_blob_sha256 is not None,
             )
             conn.execute(
                 "INSERT OR IGNORE INTO episode_events(episode_id, raw_id) VALUES (?, ?)",
@@ -1786,6 +1758,32 @@ class HubStore:
             "episode_id": episode_id,
             "links_created": new_links,
         }
+
+    def _index_raw_event(
+        self, conn: sqlite3.Connection, event: dict[str, Any], *,
+        title: str, full_body: str, tier: str, has_blob: bool,
+    ) -> None:
+        """Build the same raw search, chunk, entity and anchor indexes on ingest and replay."""
+        raw_id = event["id"]
+        project = event.get("project")
+        anchors = event["anchors"]
+        header = f"{title}\n{project or ''}\n{' '.join(anchors)}"
+        fts_rows = [
+            (raw_id, index_tokens(f"{header}\n{chunk}" if idx == 0 else chunk))
+            for idx, chunk in enumerate(chunk_text(full_body) if full_body else [""])
+        ]
+        chunk_rows = self._build_raw_chunk_fts_rows(
+            raw_id, full_body, title=title, project=project, privacy_tier=tier, has_blob=has_blob,
+        )
+        self._insert_raw_fts_rows(conn, raw_id, fts_rows, chunk_rows)
+        self._sync_entity_edges_for_raw(
+            conn, raw_id, source=event["source"], episode_id=event.get("episode_id"),
+            actor=event.get("actor"), text=full_body, privacy_tier=tier,
+        )
+        conn.executemany(
+            "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
+            [(raw_id, a) for a in anchors],
+        )
 
     def ingest_batch(
         self,
@@ -11755,28 +11753,78 @@ class HubStore:
         }
 
     def rebuild_from_l0(self) -> dict[str, Any]:
-        """Destroy derived L1 raw index/links and deterministically replay from L0 raw/ JSONL."""
-        with self._tx(True) as conn:
-            conn.executescript(
-                """
-                DELETE FROM raw_fts;
-                DELETE FROM raw_chunks_fts;
-                DELETE FROM raw_fts_rowids;
-                DELETE FROM entity_edges WHERE item_kind='raw';
-                DELETE FROM semantic_vectors WHERE item_kind='raw';
-                DELETE FROM event_anchors;
-                DELETE FROM links;
-                DELETE FROM episode_events;
-                DELETE FROM raw_events;
-                """
+        """Replay missing evidence and rebuild derived indexes in one validated transaction."""
+        replayed = restored = 0
+        # Share the transaction with ingest_event, including a savepoint in a caller's batch.
+        # executescript would implicitly commit before the first DELETE.
+        with self._memory_change(), self._tx(True) as conn:
+            tombstones = self.raw_log.deleted_ids()
+            self._soft_delete_raw_ids_in_tx(conn, list(tombstones), record_tombstones=False)
+
+            # SQLite also owns current revisions, corrected transcripts, privacy overrides and
+            # soft deletions. Re-ingesting older revisions would revoke newer curated claims.
+            # Freeze only the pre-existing IDs so a missing ID can still replay all its versions.
+            conn.execute("CREATE TEMP TABLE rebuild_existing(id TEXT PRIMARY KEY) WITHOUT ROWID")
+            conn.execute("INSERT INTO rebuild_existing SELECT id FROM raw_events")
+            for ev in self.raw_log.iter_events(tombstones=tombstones):
+                model = RawEventIn.model_validate(ev)
+                if model.t_end is not None and model.t_end < model.t_start:
+                    raise HubStoreError("Invalid event interval in raw log")
+                replayed += 1
+                if conn.execute("SELECT 1 FROM rebuild_existing WHERE id=?", (model.id,)).fetchone():
+                    digest = model.content.get("body_blob_sha256")
+                    if digest and not self.blobs.has_blob(digest):
+                        body = _extract_title_and_body(ev)[1]
+                        if hashlib.sha256(body.encode("utf-8")).hexdigest() == digest:
+                            self.blobs.put_text(body)
+                    continue
+                result = self.ingest_event(model, write_l0=False, sync_md=False)
+                if result["status"] == "updated" and result["event"]["id"] != model.id:
+                    raise HubStoreError("Conflicting evidence IDs for the same source in raw log")
+                restored += result["status"] == "created"
+            conn.execute("DROP TABLE temp.rebuild_existing")
+            indexed = self._rebuild_raw_indexes(conn)
+            if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise sqlite3.IntegrityError("Foreign key violation during raw rebuild")
+            if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise sqlite3.IntegrityError("Database integrity check failed during raw rebuild")
+        return {
+            "replayed_raw_events": replayed,
+            "restored_raw_events": restored,
+            "indexed_raw_events": indexed,
+        }
+
+    def _rebuild_raw_indexes(self, conn: sqlite3.Connection) -> int:
+        # Keep raw_events and its inbound foreign keys intact, including recording aliases,
+        # review queues, cross-episode memberships and links with non-generated methods.
+        conn.execute("DELETE FROM raw_fts")
+        conn.execute("DELETE FROM raw_chunks_fts")
+        conn.execute("DELETE FROM raw_fts_rowids")
+        conn.execute("DELETE FROM entity_edges WHERE item_kind='raw'")
+        conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw'")
+        conn.execute("DELETE FROM event_anchors")
+        conn.execute("DELETE FROM links WHERE method GLOB 'deterministic_*' OR method='producer_explicit@v1'")
+        self._invalidate_entity_df_cache()
+        self._invalidate_semantic_cache()
+
+        indexed = 0
+        now = now_ms()
+        for row in conn.execute("SELECT * FROM raw_events WHERE deleted=0 ORDER BY rowid"):
+            event = json.loads(row["event_json"])
+            event.update(id=row["id"], project=row["project"], episode_id=row["episode_id"])
+            event["anchors"] = current_anchors(event.get("anchors"), row["project"])
+            digest = row["body_blob_sha256"]
+            body = str(self.blobs.get_text(digest)["text"]) if digest else row["body_text"]
+            self._index_raw_event(
+                conn, event, title=row["title"], full_body=body, tier=row["privacy_tier"],
+                has_blob=bool(digest),
             )
-            self._invalidate_entity_df_cache()
-            self._invalidate_semantic_cache()
-        replayed = 0
-        for ev in self.raw_log.iter_events():
-            self.ingest_event(ev, write_l0=False, sync_md=False)
-            replayed += 1
-        return {"replayed_raw_events": replayed}
+            self._insert_explicit_links(conn, event, now)
+            self._run_deterministic_linker(
+                conn, event, row["title"], row["body_text"], event["anchors"], now,
+            )
+            indexed += 1
+        return indexed
 
     def get_context_health(
         self,

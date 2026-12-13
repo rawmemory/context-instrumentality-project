@@ -43,36 +43,38 @@ class RawLog:
             fh.flush()
             os.fsync(fh.fileno())
 
-    def deleted_ids(self) -> set[str]:
-        if not self.tombstones_path.is_file():
-            return set()
-        ids: set[str] = set()
-        with self.tombstones_path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
+    @staticmethod
+    def _records(path: Path) -> Iterator[dict[str, Any]]:
+        # Never commit a partial replay or silently forget a withdrawal.
+        with path.open("r", encoding="utf-8") as fh:
+            for number, line in enumerate(fh, 1):
+                if not line.strip():
                     continue
                 try:
-                    ids.add(json.loads(line)["id"])
-                except (ValueError, KeyError):
-                    continue
+                    record = json.loads(line)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid JSON at {path.name}:{number}") from exc
+                if not isinstance(record, dict) or not isinstance(record.get("id"), str) or not record["id"]:
+                    raise ValueError(f"Missing record ID at {path.name}:{number}")
+                yield record
+
+    def deleted_ids(self) -> set[str]:
+        if not self.tombstones_path.exists():
+            return set()
+        ids: set[str] = set()
+        for record in self._records(self.tombstones_path):
+            if type(record.get("deleted_at")) is not int:
+                raise ValueError("Invalid deletion time in _tombstones.jsonl")
+            ids.add(record["id"])
         return ids
 
-    def iter_events(self) -> Iterator[dict[str, Any]]:
+    def iter_events(self, *, tombstones: set[str] | None = None) -> Iterator[dict[str, Any]]:
         """Stream all non-tombstoned raw events in chronological file order for L1 rebuild."""
-        tombstones = self.deleted_ids()
+        if tombstones is None:
+            tombstones = self.deleted_ids()
         for path in sorted(self.root.rglob("*.jsonl")):
             if path.name.startswith("_"):
                 continue
-            with path.open("r", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if event.get("id") in tombstones:
-                        continue
+            for event in self._records(path):
+                if event["id"] not in tombstones:
                     yield event
