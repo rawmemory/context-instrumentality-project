@@ -236,3 +236,33 @@ def test_id_lookups_do_not_degenerate_into_privacy_time_scans(world):
             ))
             assert any("id=?" in row[3] for row in plan)
             assert not any("idx_raw_privacy_time" in row[3] for row in plan)
+
+
+def test_document_reference_requires_producer_kind_subject_and_canonical_id(world):
+    store, _ = world
+
+    def add(rid="driver_license", *, subject="self", kind="identity_doc", key=None, locator=None):
+        return store.ingest_event(dict(
+            source="vault", kind="vault_receipt", actor="self", t_start=now_ms(),
+            content={"title": FLAG, "text": "Legacy text vault://self/driver_license " + FLAG},
+            context={"vault_kind": kind, "subject_id": subject, "vault_record_id": rid},
+            provenance={"connector": "vault-for-agent", "source_id": key or f"receipt:{rid}:v1:a0",
+                        "locator": locator or f"vault://self/{rid}"},
+            privacy={"tier": "redacted"},
+        ), sync_md=False, write_l0=False)
+
+    add(subject="team", key="receipt:driver_license:v1:a1")
+    add(kind="credential", key="receipt:driver_license:v1:a2")
+    add(key="receipt:driver_license:v1:a3", locator="vault://self/driver_license?untrusted")
+    add(key="receipt:other:v1:a4")
+    add(rid="personal_token")
+    for query in ("vault://self/driver_license", "vault://self/personal_token"):
+        assert not execute_recall(store, query=query)["raw_evidence"]
+    valid = add()["event"]["id"]
+    direct = execute_recall(store, query="vault://self/driver_license")
+    assert [item["id"] for item in direct["raw_evidence"]] == [valid]
+    assert FLAG not in str(direct) and GRANT not in str(direct)
+    assert "vault://self/driver_license" in str(execute_recall(store, query="查加密资料库的驾驶证"))
+    assert "vault://self/driver_license" not in str(execute_recall(store, query="Road trip"))
+    assert store.revoke_vault_receipts(["driver_license"]) >= 1
+    assert not execute_recall(store, query="vault://self/driver_license")["raw_evidence"]

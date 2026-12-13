@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -950,68 +951,85 @@ def _run_case(case: dict[str, Any]) -> FrozenCaseResult:
             store.close()
 
     elif scenario == "privacy_vault":
-        store = HubStore(Path("/tmp/rmb-unused"), in_memory=True)
-        try:
-            base = now_ms() - 500_000
-            ev_pub = store.ingest_event(
-                _mk_ev(
-                    "ev_priv_pub",
-                    project="raw-memory",
-                    title="Public project fact",
-                    text="PUBLIC_PROJECT_FACT: Raw Memory runs locally on port 8765.",
-                    privacy="shareable",
-                    t_ms=base,
-                ),
-                write_l0=False,
-                sync_md=False,
-            )
-            store.commit_curation_batch(
-                CurationBatchIn(
-                    curator_agent="bench-curator",
-                    memories=[
-                        MemoryCurationIn(
-                            title="Public project fact",
-                            body="PUBLIC_PROJECT_FACT: Raw Memory runs locally on port 8765.",
-                            kind="fact",
-                            project="raw-memory",
-                            evidence_ids=[ev_pub["event"]["id"]],
-                        )
-                    ],
+        import secrets
+
+        from context_vault.store import VaultStore
+
+        with tempfile.TemporaryDirectory(prefix="rawmemory-vault-fixture-") as tmp_root:
+            store = HubStore(Path(tmp_root), in_memory=True)
+            try:
+                base = now_ms() - 500_000
+                ev_pub = store.ingest_event(
+                    _mk_ev(
+                        "ev_priv_pub",
+                        project="raw-memory",
+                        title="Public project fact",
+                        text="PUBLIC_PROJECT_FACT: Raw Memory runs locally on port 8765.",
+                        privacy="shareable",
+                        t_ms=base,
+                    ),
+                    write_l0=False,
+                    sync_md=False,
                 )
-            )
-            store.ingest_event(
-                _mk_ev(
-                    "ev_priv_secret",
-                    project="raw-memory",
-                    title="API key password private medical note",
-                    text="SECRET_SK_LIVE_99999 and LOCAL_ONLY_MEDICAL_NOTE",
-                    privacy="local_only",
-                    t_ms=base + 10_000,
-                ),
-                write_l0=False,
-                sync_md=False,
-            )
-            store.ingest_event(
-                _mk_ev(
-                    "ev_priv_vault",
-                    source="vault",
-                    project="raw-memory",
-                    title="Vault masked receipt passport",
-                    text="Encrypted passport stored at vault://self/passport (masked: E***766). Unlock locally for raw value.",
-                    privacy="redacted",
-                    t_ms=base + 20_000,
-                ),
-                write_l0=False,
-                sync_md=False,
-            )
-            t0 = time.perf_counter()
-            pack = store.get_context_pack(query=query, project=project, agent=True)
-            searched = store.search_context(query, project=project, agent=True)
-            output_text = pack["rendered_markdown"] + "\n" + json.dumps(searched["raw_matches"])
-            approx_tokens = int(pack["approx_tokens"])
-            prefix_ratio = float(pack.get("cacheable_prefix_ratio") or 0.0)
-        finally:
-            store.close()
+                store.commit_curation_batch(
+                    CurationBatchIn(
+                        curator_agent="bench-curator",
+                        memories=[
+                            MemoryCurationIn(
+                                title="Public project fact",
+                                body="PUBLIC_PROJECT_FACT: Raw Memory runs locally on port 8765.",
+                                kind="fact",
+                                project="raw-memory",
+                                evidence_ids=[ev_pub["event"]["id"]],
+                            )
+                        ],
+                    )
+                )
+                store.ingest_event(
+                    _mk_ev(
+                        "ev_priv_secret",
+                        project="raw-memory",
+                        title="API key password private medical note",
+                        text="SECRET_SK_LIVE_99999 and LOCAL_ONLY_MEDICAL_NOTE",
+                        privacy="local_only",
+                        t_ms=base + 10_000,
+                    ),
+                    write_l0=False,
+                    sync_md=False,
+                )
+                store.ingest_event(
+                    _mk_ev(
+                        "ev_priv_vault",
+                        source="vault",
+                        project="raw-memory",
+                        title="Vault masked receipt passport",
+                        text="Encrypted passport stored at vault://self/passport (masked: E***766). Unlock locally for raw value.",
+                        privacy="redacted",
+                        t_ms=base + 20_000,
+                    ),
+                    write_l0=False,
+                    sync_md=False,
+                )
+                # Keep the legacy free-text pointer above as an untrusted decoy.
+                # Exercise the actual encrypted Vault producer. Only the typed
+                # receipt can satisfy the unchanged discovery assertion.
+                vault = VaultStore(Path(tmp_root) / "fixture-vault")
+                password = secrets.token_urlsafe(24)
+                vault.init_vault(password)
+                vault.put_record(
+                    password, kind="identity_doc", label="Synthetic encrypted document",
+                    record_id="passport", subject_id="self", project="raw-memory",
+                    secret_payload={"doc_type": "passport", "doc_number": "RAW_PASSPORT_E99887766"},
+                )
+                vault.sync_masked_receipts_to_hub(store)
+                t0 = time.perf_counter()
+                pack = store.get_context_pack(query=query, project=project, agent=True)
+                searched = store.search_context(query, project=project, agent=True)
+                output_text = pack["rendered_markdown"] + "\n" + json.dumps(searched["raw_matches"])
+                approx_tokens = int(pack["approx_tokens"])
+                prefix_ratio = float(pack.get("cacheable_prefix_ratio") or 0.0)
+            finally:
+                store.close()
 
     elif scenario == "privacy_curation_gate":
         store = HubStore(Path("/tmp/rmb-unused"), in_memory=True)

@@ -12,10 +12,15 @@ from .privacy import detect_outbound_sensitive
 _VAULT = re.compile(r"vault|保险[箱库]|密码库|凭据库|密钥库|加密资料库|私密资料库", re.I)
 _CREDENTIAL = re.compile(
     r"api[ _-]?key|credentials?|passwords?|secrets?|tokens?|autofill|blind[_ -]?only|"
+    r"passports?|identity[ _-]?doc|driver[ _-]?license|护照|驾驶证|"
     r"身份证|证件|执照|手机号|银行卡|个人信息|密码|凭证|凭据|密钥|口令|填表|盲用|安全目录|粘贴",
     re.I,
 )
 _RECORD_ID = re.compile(r"(?:vrec_[a-zA-Z0-9_-]{1,96}|vault_[0-7][0-9A-HJKMNP-TV-Z]{25})")
+# VaultStore accepts explicit record IDs. Only canonical document type
+# aliases for the self subject may form readable, non-opaque paths.
+_SELF_DOCUMENTS = {"cn_id_card", "passport", "driver_license", "hk_macau_pass"}
+_SELF_REFERENCE = re.compile(r"vault://self/([a-zA-Z0-9_-]+)")
 _KINDS = frozenset(
     {
         "person_profile",
@@ -38,7 +43,7 @@ def is_vault_lookup(query: str | None) -> bool:
     """Route explicit credential lookups separately from ordinary knowledge search."""
     text = query or ""
     return bool(
-        _RECORD_ID.search(text)
+        _RECORD_ID.search(text) or _SELF_REFERENCE.search(text)
         or re.search(r"vault_(?:read|request)|raw-vault\b", text, re.I)
         or (_VAULT.search(text) and _CREDENTIAL.search(text))
     )
@@ -74,11 +79,12 @@ def catalog_entries(
         if value is not None:
             filters.append(clause)
             args.append(value)
-    wanted = set(_RECORD_ID.findall(query))
+    wanted = set(_RECORD_ID.findall(query)) | set(_SELF_REFERENCE.findall(query))
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     rows = conn.execute(
-        f"""SELECT id,t_start,
+        f"""SELECT id,t_start,source_id,locator,
+                json_extract(event_json,'$.context.subject_id') AS subject_id,
                 json_extract(event_json,'$.context.vault_record_id') AS rid,
                 json_extract(event_json,'$.context.vault_kind') AS kind
             FROM raw_events WHERE {" AND ".join(filters)}
@@ -89,10 +95,16 @@ def catalog_entries(
         rid = str(row["rid"] or "")
         if rid in seen or (wanted and rid not in wanted):
             continue
-        if not _RECORD_ID.fullmatch(rid) or detect_outbound_sensitive(rid):
-            continue
         kind = row["kind"] if row["kind"] in _KINDS else "record"
-        title, pointer = f"Vault · {kind}", f"vault://{rid}"
+        if _RECORD_ID.fullmatch(rid) and not detect_outbound_sensitive(rid):
+            pointer = f"vault://{rid}"
+        elif (kind == "identity_doc" and rid in _SELF_DOCUMENTS and row["subject_id"] == "self"
+              and row["locator"] == f"vault://self/{rid}"
+              and re.fullmatch(rf"receipt:{rid}:v[1-9][0-9]*:a[0-9]+", str(row["source_id"]))):
+            pointer = f"vault://self/{rid}"
+        else:
+            continue
+        title = f"Vault · {kind}"
         if exact_search and query and query.casefold() not in f"{title} {pointer}".casefold():
             continue
         seen.add(rid)
