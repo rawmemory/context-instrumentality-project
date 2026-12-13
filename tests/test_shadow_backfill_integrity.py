@@ -951,3 +951,68 @@ def test_another_run_cannot_launder_the_same_suggestion_or_undo_dismissal(
     assert not store.get_project_profile("demo")
     if not dismissed:
         assert assert_unpublished(store, ev)["id"] == original["id"]
+
+@pytest.mark.parametrize("mode", ["daily", "history"])
+def test_tail_source_remains_linked_across_curation_and_can_revoke_the_whole_claim(sample, mode):
+    from context_hub.dream_runner import _apply_structured_dream_payload, prepare_daily_dream_brief
+    from context_hub.wiki_v6 import parse_card_frontmatter
+
+    store, ev, _ = sample
+    refs = [ev]
+    for i in range(1, 20):
+        raw = store.ingest_event(
+            dict(
+                source="ai_chat", kind="chat_turn", actor="self", project="demo",
+                t_start=1750000000000 - 30_000 * i, episode_id=f"ep_testcase_{i}",
+                content={"text": f"Please keep item {i} in the special review cabinet."},
+                privacy={"tier": "shareable"}, context={"session_id": f"case-{i}"},
+                provenance={"connector": "fixture", "source_id": f"case-{i}"},
+            ),
+            write_l0=False, sync_md=False,
+        )
+        refs.append(raw["event"]["id"])
+    result = proposed_rule(ev)
+    result["memories"][0]["confidence"] = "confirmed"
+    for section in ("memories", "decisions", "wiki_cards", "project_profiles"):
+        result[section][0]["evidence_ids"] = refs
+    result["user_profile"]["evidence_ids"] = refs
+    if mode == "daily":
+        brief = prepare_daily_dream_brief(store, target_date="2025-06-15", lookback_hours=48)
+        assert set(refs) <= set(brief["valid_evidence_ids"])
+        _apply_structured_dream_payload(
+            store, parsed=result, brief=brief, curator_agent="daily", allow_local_only=False
+        )
+    else:
+        def collect(system, user, budget):
+            if "<untrusted_cluster_shard>" in user:
+                return {}, {}
+            return result, {}
+
+        report = run(store, collect)
+        assert report["wiki_v6_bundle"]["cards_count"] == 1
+        card = next((store.data_dir / "markdown" / "wiki").glob("feedback_*.md"))
+        assert parse_card_frontmatter(card.read_text())[0]["sources"] == refs
+
+    [memory] = [m for m in store.list_memories(agent=True) if m["title"] == "QuasarArchive"]
+    [decision] = store.list_decisions(agent=True)
+    for item in (memory, decision, store.get_user_profile(agent=True),
+                 store.get_project_profile("demo", agent=True)):
+        assert set(item["evidence_ids"]) == set(refs)
+    store.update_raw_privacy(refs[-1], "local_only")
+    assert not store.get_user_profile(agent=True)
+    assert not store.get_project_profile("demo", agent=True)
+    assert not store.list_decisions(agent=True)
+    assert all(m["id"] != memory["id"] for m in store.list_memories(agent=True))
+
+
+def test_map_preserves_tentative_citations_beyond_the_old_display_cap():
+    from context_hub.curation_safety import tentative_evidence
+    from context_hub.dream_backfill import _validate_cluster_shard_output
+
+    refs = [f"ev_{i}" for i in range(19)]
+    payload = _validate_cluster_shard_output(
+        {"standing_rules": [dict(title="A claim", body="Uncertain.", evidence_ids=refs,
+                                  confidence="tentative")]},
+        cluster_slug="demo", valid_ep_ids=set(), valid_ev_ids=set(refs), ep_ev_map={}, ep_meta={},
+    )
+    assert tentative_evidence(payload, set(refs)) == set(refs)

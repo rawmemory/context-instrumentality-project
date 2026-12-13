@@ -1204,6 +1204,8 @@ def _validate_cluster_shard_output(
     ep_meta: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     """Validate & sanitize one Cluster Map shard JSON strictly against real non-local_only IDs."""
+    # The source list is used to propagate withdrawals and uncertainty. A display
+    # cap here can turn the last citation into an untracked premise.
     episodes_clean: list[dict[str, Any]] = []
     seen_eps: set[str] = set()
     for ep in raw.get("episodes") or []:
@@ -1231,7 +1233,7 @@ def _validate_cluster_shard_output(
                 "summary": _clean_excerpt(str(ep.get("summary") or "已完成历史整理"), 320),
                 "overview": "",
                 "project": proj,
-                "evidence_ids": evs[:12],
+                "evidence_ids": evs,
             }
         )
     for eid in sorted(valid_ep_ids):
@@ -1296,7 +1298,7 @@ def _validate_cluster_shard_output(
                     "body": _clean_excerpt(body, 700),
                     "why": _clean_excerpt(str(m.get("why") or ""), 240),
                     "how_to_apply": _clean_excerpt(str(m.get("how_to_apply") or ""), 260),
-                    "evidence_ids": list(dict.fromkeys(evs))[:10],
+                    "evidence_ids": evs,
                 }
             )
         return out
@@ -1322,7 +1324,7 @@ def _validate_cluster_shard_output(
             workflows_clean.append(
                 {"date": str(wf.get("date") or "")[:10], "title": title, "steps": steps,
                  "confidence": str(wf.get("confidence") or "confirmed"),
-                 "evidence_ids": list(dict.fromkeys(evs))[:8]}
+                 "evidence_ids": evs}
             )
 
     pitfalls_clean: list[dict[str, Any]] = []
@@ -1340,7 +1342,7 @@ def _validate_cluster_shard_output(
                     "title": title,
                     "pitfall": pit,
                     "fix": fix,
-                    "evidence_ids": list(dict.fromkeys(evs))[:8],
+                    "evidence_ids": evs,
                 }
             )
 
@@ -1359,7 +1361,7 @@ def _validate_cluster_shard_output(
                 "project": cluster_slug,
                 "topic": topic,
                 "statement": stmt,
-                "evidence_ids": list(dict.fromkeys(evs))[:10],
+                "evidence_ids": evs,
             }
         )
 
@@ -1371,7 +1373,7 @@ def _validate_cluster_shard_output(
                     "date": str(sd.get("date") or "")[:10],
                     "topic": _clean_excerpt(str(sd.get("topic") or ""), 120),
                     "summary": _clean_excerpt(str(sd.get("summary") or ""), 320),
-                    "evidence_ids": evs[:10],
+                    "evidence_ids": evs,
                 }
             )
 
@@ -1392,7 +1394,7 @@ def _validate_cluster_shard_output(
                 if isinstance(sp, dict) and str(sp.get("label") or "").strip() and str(sp.get("how_to_check") or "").strip()
             ][:6],
             "tech_notes": [_clean_excerpt(str(x), 260) for x in (ps_raw.get("tech_notes") or []) if str(x).strip()][:8],
-            "evidence_ids": list(dict.fromkeys(ps_evs))[:8],
+            "evidence_ids": ps_evs,
         }
         if ps_evs and cluster_slug not in {"global", PERSONAL_MULTICHANNEL_CLUSTER}
         else {}
@@ -1409,7 +1411,7 @@ def _validate_cluster_shard_output(
                         "date": str(fh.get("date") or "")[:10],
                         "project": default_proj,
                         "text": txt,
-                        "evidence_ids": list(dict.fromkeys(evs))[:4],
+                        "evidence_ids": evs,
                     }
                 )
 
@@ -1740,7 +1742,7 @@ def _write_wiki_candidate(
             exp_dt = datetime.date.fromisoformat(as_of_date) + datetime.timedelta(days=exp_days)
             fm_lines.append(f'expires_at: "{exp_dt.isoformat()}"')
         fm_lines.append("sources:")
-        for eid in list(dict.fromkeys(evs))[:14]:
+        for eid in evs:
             fm_lines.append(f"  - {eid}")
         fm_lines.append("---")
 
@@ -2642,7 +2644,7 @@ def run_historical_dream_backfill(
         usage_lock = threading.Lock()
         reused_checkpoints = 0
         route = digest({
-            "version": "checkpoint-v1", "runner": selected_runner, "today": today_str,
+            "version": "checkpoint-v2-full-sources", "runner": selected_runner, "today": today_str,
             "config": cfg, "model": vertex_model, "location": vertex_location,
             "project": vertex_project, "allow_local_only": allow_local_only,
             "mode": mode, "preserve_manual": preserve_manual,
@@ -3051,7 +3053,6 @@ def run_historical_dream_backfill(
             if kind in {"preference", "workflow", "commitment"} and rejected.intersection(evs):
                 continue
             tags = ["autodream_v3", "tentative" if held.intersection(evs) else "confirmed"]
-            grounded_evs = evs[:16]
             final_memories_in.append(
                 MemoryCurationIn(
                     kind=kind,  # type: ignore[arg-type]
@@ -3060,7 +3061,7 @@ def run_historical_dream_backfill(
                     project=proj,
                     scope=scope,  # type: ignore[arg-type]
                     tags=tags,
-                    evidence_ids=grounded_evs,
+                    evidence_ids=evs,
                 )
             )
 
@@ -3082,14 +3083,13 @@ def run_historical_dream_backfill(
             )
             ev_latest = max((ev_ts_map.get(e, 0) for e in evs), default=0)
             valid_at = _parse_date_to_ms(str(d.get("date") or ""), ev_latest or now_t)
-            grounded_dec_evs = evs[:16]
             final_decisions_in.append(
                 DecisionCurationIn(
                     project=proj,
                     topic=topic[:140],
                     statement=stmt[:800],
                     valid_at=valid_at,
-                    evidence_ids=grounded_dec_evs,
+                    evidence_ids=evs,
                 )
             )
 
@@ -3130,7 +3130,7 @@ def run_historical_dream_backfill(
                     domains=[str(x).strip()[:200] for x in (pp.get("domains") or []) if str(x).strip()][:10],
                     status_pointers=ptrs[:8],
                     tech_notes=[str(x).strip()[:400] for x in (pp.get("tech_notes") or []) if str(x).strip()][:14],
-                    evidence_ids=list(dict.fromkeys(evs))[:12],
+                    evidence_ids=evs,
                     updated_by=curator_agent,
                 )
             )
@@ -3163,7 +3163,7 @@ def run_historical_dream_backfill(
                     profile_key="self",
                     static_traits=static_traits,
                     dynamic_focus=dyn_items[:8],
-                    evidence_ids=list(dict.fromkeys(up_evs))[:16],
+                    evidence_ids=up_evs,
                     updated_by=curator_agent,
                 )
 

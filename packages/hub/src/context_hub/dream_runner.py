@@ -2349,7 +2349,7 @@ def _commit_daily_dream(
                 domains=[str(x).strip()[:200] for x in (pp.get("domains") or []) if str(x).strip()][:10],
                 status_pointers=ptrs[:8],
                 tech_notes=[str(x).strip()[:400] for x in (pp.get("tech_notes") or []) if str(x).strip()][:12],
-                evidence_ids=pp_evs[:12],
+                evidence_ids=pp_evs,
                 updated_by=curator_agent,
             )
         )
@@ -2378,7 +2378,7 @@ def _commit_daily_dream(
                     profile_key="self",
                     static_traits=traits,
                     dynamic_focus=dyn[:10],
-                    evidence_ids=up_evs[:16],
+                    evidence_ids=up_evs,
                     updated_by=curator_agent,
                 )
             )
