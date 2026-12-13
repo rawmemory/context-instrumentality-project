@@ -274,17 +274,17 @@ def build_fallback_timeline_days(
             zone = recording_zone(ctx)
             if current_scene_events and (
                 (prev_end > 0 and (t_start - prev_end) > gap_ms)
-                or (loc_label and prev_loc and loc_label != prev_loc)
+                # An empty label is also a boundary. A nearby recording cannot
+                # supply a place after opt-out, in the background or before consent.
+                or loc_label != prev_loc
                 or zone != prev_zone
             ):
                 scenes.append(_render_scene(day_str, len(scenes) + 1, current_scene_events))
                 current_scene_events = []
-                prev_loc = None
             current_scene_events.append(ev)
             prev_end = t_end
             prev_zone = zone
-            if loc_label:
-                prev_loc = loc_label
+            prev_loc = loc_label
 
         if current_scene_events:
             scenes.append(_render_scene(day_str, len(scenes) + 1, current_scene_events))
@@ -311,11 +311,7 @@ def _render_scene(day_str: str, index: int, events: list[dict[str, Any]]) -> dic
     t_end = max(int(e.get("t_end") or e.get("t_start") or 0) for e in events)
     hour = datetime.datetime.fromtimestamp(t_start / 1000.0, tz=tz).hour
     period = "凌晨" if hour < 6 else ("上午" if hour < 12 else ("下午" if hour < 18 else "晚间"))
-    loc_label = next(
-        (label for event in events
-         if (label := scene_label((event.get("context") or {}).get("coarse_location_label")))),
-        None,
-    )
+    loc_label = scene_label(first_ctx.get("coarse_location_label"))
     scene_title = f"{period} · {loc_label}" if loc_label else f"{period}语音片段"
 
     moments: list[dict[str, Any]] = []

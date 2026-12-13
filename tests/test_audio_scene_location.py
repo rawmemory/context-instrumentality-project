@@ -111,10 +111,13 @@ def test_reexport_old_bad_labels_and_keep_real_scene_boundaries():
             "privacy_tier": "shareable",
             "context": {"coarse_location_label": label, "time_zone": "UTC"},
         }
-        for i, label in enumerate(["区域 1", "区域 1", "示范路3918号", "区域 2"])
+        for i, label in enumerate([None, "区域 1", "区域 1", "示范路3918号", "区域 2", None])
     ]
     (doc,) = build_fallback_timeline_days(rows).values()
-    assert [s["location_hint"] for s in doc["scenes"]] == ["区域 1", "区域 2"]
+    assert [s["location_hint"] for s in doc["scenes"]] == [None, "区域 1", None, "区域 2", None]
+    assert [len(s["moments"]) for s in doc["scenes"]] == [1, 2, 1, 1, 1]
+    assert all("区域" not in s["title"] for s in doc["scenes"] if s["location_hint"] is None)
+    assert_private(doc)
     doc["scenes"][0]["location_hint"] = "BAD_LOCATION 12.345678,76.543219"
     clean, _ = validate_and_filter_timeline_day(doc, {row["id"]: TEXT for row in rows})
     assert clean["scenes"][0]["location_hint"] is None
