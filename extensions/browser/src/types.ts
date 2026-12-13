@@ -28,7 +28,7 @@ export interface BrowserRawEvent {
     dwell_ms: number;
     scroll_depth: number;
     curation_tier: 'raw' | 'auto_curated' | 'pinned';
-    extractor: 'defuddle' | 'readability' | 'dom_fallback';
+    extractor: 'defuddle' | 'readability' | 'spa_container' | 'json_ld' | 'dom_fallback';
     word_count: number;
     capture_trigger?: 'implicit_dwell' | 'implicit_selection' | 'implicit_copy' | 'manual_pin' | 'active_selection';
     parent_source_id?: string;
@@ -120,4 +120,7 @@ export interface PageLiveStatus {
   relatedCount: number;
   hasSelection?: boolean;
   selectionPreview?: string;
+  lastExtractor?: string;
+  lastWordCount?: number;
+  lastSkipReason?: string;
 }

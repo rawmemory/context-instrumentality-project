@@ -111,7 +111,12 @@ async function refresh(): Promise<void> {
         : pageStatus.captured
           ? '已采集'
           : '监测中';
-      pageMetaEl.textContent = `${stateTag} · 停留 ${sec}s · 滚动 ${scrollPct}% · 划词 ${pageStatus.excerptCount} · 关联 ${pageStatus.relatedCount}`;
+      const extraDiag = pageStatus.captured && pageStatus.lastWordCount
+        ? ` · ${pageStatus.lastWordCount} 字(${pageStatus.lastExtractor || 'md'})`
+        : pageStatus.lastSkipReason === 'content_too_short'
+          ? ' · 等待正文加载'
+          : '';
+      pageMetaEl.textContent = `${stateTag}${extraDiag} · 停留 ${sec}s · 滚动 ${scrollPct}% · 划词 ${pageStatus.excerptCount} · 关联 ${pageStatus.relatedCount}`;
       if (selectionBox && selectionPreviewEl) {
         if (pageStatus.hasSelection && !pageStatus.blocked && settings.enabled) {
           selectionPreviewEl.textContent = `已选：「${pageStatus.selectionPreview || ''}」`;
@@ -231,7 +236,11 @@ document.addEventListener('DOMContentLoaded', () => {
             : `已收藏入库 · ${res.extractor || 'markdown'} (${res.wordCount || 0} 字)`,
         );
       } else {
-        setFeedback('采集未触发（页面受屏蔽或需刷新后重试）');
+        setFeedback(
+          res?.reason === 'content_too_short'
+            ? '当前页面未检测到可读正文（可等待 SPA 加载完成或划词剪藏）'
+            : '采集未触发（页面受屏蔽或需刷新后重试）',
+        );
       }
     }
     await refresh();
