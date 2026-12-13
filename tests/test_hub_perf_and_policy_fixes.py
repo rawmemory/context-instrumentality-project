@@ -620,3 +620,27 @@ def test_yaml_string_boolean_coercion_and_dry_run_active_goal(tmp_path: Path) ->
     assert dry["status"] == "dry_run"
     assert dry["active_goal"] == "Focus on architecture tradeoffs and release risks"
     store.close()
+
+
+def test_list_projects_agent_uses_covering_index(tmp_path: Path) -> None:
+    store = HubStore(tmp_path)
+    try:
+        now = 1_900_000_000_000
+        with store._tx(False) as conn:
+            plan = [
+                str(r[3])
+                for r in conn.execute(
+                    f"""EXPLAIN QUERY PLAN
+                        SELECT project, COUNT(*), COALESCE(MAX(t_start), 0)
+                        FROM raw_events
+                        WHERE deleted = 0 AND project IS NOT NULL
+                          AND privacy_tier != 'local_only'
+                          AND source!='vault' AND source NOT LIKE 'vault.%'
+                          AND (valid_until IS NULL OR valid_until>{now})
+                        GROUP BY project"""
+                ).fetchall()
+            ]
+        joined = " | ".join(plan)
+        assert "COVERING INDEX idx_raw_project_active_agent_stats" in joined, joined
+    finally:
+        store.close()
