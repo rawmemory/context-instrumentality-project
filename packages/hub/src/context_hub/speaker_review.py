@@ -61,6 +61,32 @@ _PERSONAL = re.compile(
 )
 
 
+# Evidence of an intentional note or first-person undertaking must appear
+# in the quote. Past-tense commentary and "I" alone do not establish it.
+# This is a minimum evidence check. The editable skill decides meaning.
+_OWNER_INTENT = re.compile(
+    r"(?:自[己我]|本人).{0,9}(?:记|記|留|存|录|錄|提醒|提个醒|待办)|"
+    r"(?:提醒|留给|留給|记给|記給)(?:我|自己)|"
+    r"备忘|備忘|记下来|記下來|记一下|記一下|记个事|记一条|记住|記住|标记一下|"
+    r"(?:我|本人|自己).{0,10}(?:提醒|记录|紀錄|記錄|口述|笔记|筆記|待办|待辦|个人安排|收获|教训|想法|习惯|習慣|新决定)|"
+    r"我(?:已经|刚|剛|今天|这次|個人|个人)?(?:答应|答應|承诺|承諾|决定|決定|负责|負責|打算|准备|準備|想到|计划|計劃|需要|必须|得|要把|想给|想买|愿意|約好|约好)|"
+    r"(?<!让)(?<!讓)我来(?!介绍|讲|给大家|跟大家|展示|演示|分享|带大家|教|读)|"
+    r"我(?:在|到|从|打算)?(?:明[天早晚]|后天|後天|今晚|今夜|以后|以後|下次|今后|今後|下个?月|下周|下个?礼拜|"
+    r"本周|周[一二三四五六日天末]|星期[一二三四五六日天]|[一二三四五六七八九十\d]{1,3}号)|"
+    r"(?:由我|交给我)(?:来|负责|負責|处理|跟进)|"
+    r"\b(?:note to (?:my)?self|my (?:own )?(?:reminder|to.do|plan|decision)|remind me|"
+    r"i(?:'ve| have)? (?:promised?|decided|agreed|plan|intend|need|must|prefer|commit|want to remember)|"
+    r"i(?:'ll| will| am going to)\b.{0,65}\b(?:tomorrow|tonight|next|today|this|before|by|on))\b|"
+    r"(?:私[はが]|自分).{0,16}(?:予定|忘れ|メモ|約束|決め)|(?:내가|저는).{0,12}(?:기억|약속|계획)|"
+    r"\b(?:yo (?:prometí|decidí)|je (?:dois|promets)|ich (?:muss|werde)|eu (?:vou|prometi))\b",
+    re.IGNORECASE,
+)
+
+
+def _personal_evidence(text: str) -> bool:
+    return bool(_PERSONAL.search(text) and _OWNER_INTENT.search(text))
+
+
 # Audience addresses, directions to the control room and public sales
 # pitches can be spoken in the first person. These patterns only restrict
 # automatic promotion. They never remove the underlying observation.
@@ -69,6 +95,14 @@ _PUBLIC_ADDRESS = re.compile(
     r"(?:听众|听友|观众|网友|粉丝|朋友)|"
     r"(?:听众|观众|听友)(?:们|朋友|参与|来电)|"
     r"(?:朋友们|家人们|宝贝们|宝宝们|粉丝们|老铁们|小伙伴们)[，,、\s]*(?:你们|大家|我给|我把|请看|下单|点开)|"
+    r"(?:直播间|公屏|店播|弹幕|下期节目|本期节目|本集节目|场外观众|现场观众)|"
+    r"(?:嘉宾|主持人)(?:席|朋友|刚才|刚开始|做客|发言|最喜欢|请|您)|"
+    r"(?:欢迎|有请|采访|提问|这位|各位|做客|现场的|问问).{0,8}(?:嘉宾|选手|主持人)|"
+    r"(?:本场|本轮|今天|本期|直播|节目).{0,12}(?:采访|最佳球员|嘉宾|热线|听众来信)|"
+    r"(?:给|跟|带|教|为)大家.{0,10}(?:演示|展示|介绍|讲|试穿|示范|看一看)|"
+    r"(?:视频|屏幕|画面)(?:下方|右侧|左侧|上方|中的箭头)|"
+    r"\b(?:from (?:a |our |the )?(?:listeners?|viewers?|audience)|on (?:the |our )?show|"
+    r"(?:my|our|today's) (?:special )?guests?|studio audience|before we take a break)\b|"
     r"(?:导播|镜头|连线).{0,15}(?:记者|回放|演播室|给到|切到|解说|慢动作)|"
     r"\b(?:dear (?:listeners|viewers)|(?:listeners|viewers|subscribers)(?=[,!])|to our audience|"
     r"back after (?:the|this) break|in this episode|leave (?:a |your )?comment)\b",
@@ -175,6 +209,26 @@ def _single_voice(payload: dict[str, Any]) -> bool:
     return True
 
 
+def supported_assessment(payload: dict[str, Any], original: str, *, purpose: str) -> bool:
+    """Recheck older reviews without trusting a verdict persisted by an older engine."""
+    ctx = payload.get("context") or {}
+    if not permitted(ctx, purpose=purpose):
+        return False
+    if not automatic(ctx) or not ctx.get("speaker_assessment"):
+        return True
+    if _PUBLIC_ADDRESS.search(original):
+        return False
+    if ctx["speaker_assessment"] != "personal_note":
+        return True
+    if not _single_voice(payload):
+        return False
+    if _verified(ctx):
+        return _personal_evidence(original)
+    content = payload.get("content") or {}
+    spans = content.get("spans") if isinstance(content, dict) else None
+    return any(_personal_evidence(t["text"]) for t in marked_turns(ctx, spans, original))
+
+
 def _turns(payload: dict[str, Any], excerpt: str) -> list[tuple[int, int, int]]:
     """Use only unique, ordered spans in the very text shown to the curator."""
     content = payload.get("content")
@@ -215,7 +269,9 @@ def review_hint(row: Any, excerpt: str) -> str:
     if not isinstance(ctx, dict) or not automatic(ctx) or ctx.get("speaker_assessment"):
         return ""
     spans = _turns(payload, excerpt)
-    turns = " ".join(f"S{speaker}[{start}:{end}]" for start, end, speaker in spans)
+    turns = " ".join(
+        f"S{speaker}[{start}:{end}]#{i}" for i, (start, end, speaker) in enumerate(spans, start=1)
+    )
     valid = ["uncertain", "ambient_media"]
     original = row["body_text"] if "body_text" in set(row.keys()) else excerpt
     marked = _supports_note(payload, original)
@@ -223,7 +279,7 @@ def review_hint(row: Any, excerpt: str) -> str:
         valid.reverse()
     elif len({slot for _, _, slot in spans}) > 1:
         valid.insert(0, "dialogue")
-    elif marked and _single_voice(payload) and _PERSONAL.search(excerpt):
+    elif marked and _single_voice(payload) and _personal_evidence(excerpt):
         valid.insert(0, "personal_note")
     return (
         f"auto audio, marked={int(marked)}, turns={turns or 'unavailable'}, "
@@ -255,11 +311,41 @@ def _locate(quote: Any, excerpt: str, original: str) -> tuple[int, int] | None:
     return start, start + len(quote)
 
 
+def _resolve_quote(
+    j: dict[str, Any],
+    turns: list[tuple[int, int, int]],
+    excerpt: str,
+    original: str,
+    *,
+    reply: bool = False,
+) -> tuple[int, int] | None:
+    """Accept an exact quote or an unambiguous turn number in this excerpt only.
+
+    A numbered selection never repairs contradictory text. The same uniqueness
+    and ordering checks apply to both representations.
+    """
+    field = "reply_turn" if reply else "quote_turn"
+    text = j.get("reply_quote" if reply else "quote")
+    if field not in j:
+        return _locate(text, excerpt, original)
+    index = j[field]
+    if type(index) is not int or not 1 <= index <= len(turns):
+        return None
+    start, end, _ = turns[index - 1]
+    if text in (None, ""):
+        text = excerpt[start:end]
+    located = _locate(text, excerpt, original)
+    if located and start <= located[0] < located[1] <= end:
+        return located
+    return None
+
+
 def _judge(j: dict[str, Any], payload: dict[str, Any], excerpt: str, original: str) -> str | None:
     verdict = j.get("verdict")
     if verdict == "uncertain":
         return verdict
-    first = _locate(j.get("quote"), excerpt, original)
+    turns = _turns(payload, excerpt)
+    first = _resolve_quote(j, turns, excerpt, original)
     public = bool(_PUBLIC_ADDRESS.search(original))
     if verdict == "ambient_media":
         return "ambient_media" if first else "uncertain"
@@ -267,23 +353,28 @@ def _judge(j: dict[str, Any], payload: dict[str, Any], excerpt: str, original: s
         return "uncertain"
     if first is None:
         return None
-    turns = _turns(payload, excerpt)
     if verdict == "personal_note":
         if (
             _supports_note(payload, original, excerpt[first[0] : first[1]])
             and _single_voice(payload)
             and j.get("reply_quote") in (None, "")
-            and _PERSONAL.search(excerpt[first[0] : first[1]])
+            and "reply_turn" not in j
+            and _personal_evidence(excerpt[first[0] : first[1]])
         ):
             return verdict
         return None
     if verdict != "dialogue":
         return None
-    reply = _locate(j.get("reply_quote"), excerpt, original)
+    reply = _resolve_quote(j, turns, excerpt, original, reply=True)
     if not reply or reply[0] < first[1]:
         return None
     for (a, b, one), (c, d, two) in pairwise(turns):
-        if one != two and a <= first[0] < first[1] <= b and c <= reply[0] < reply[1] <= d:
+        if (
+            one != two
+            and a <= first[0] < first[1] <= b
+            and c <= reply[0] < reply[1] <= d
+            and not any(ch.isalnum() for ch in excerpt[b:c])
+        ):
             return "dialogue"
     return None
 

@@ -10,7 +10,7 @@ from typing import Any
 from .audio_narrative import classify_ambient_media_signal
 from .models import now_ms
 from .privacy import redact_sensitive_text
-from .speaker_review import permitted
+from .speaker_review import supported_assessment
 
 
 def ordinary_source(value: Any) -> bool:
@@ -69,7 +69,9 @@ def eligible_voice(row: sqlite3.Row | dict[str, Any], *, purpose: str = "memory"
     if not isinstance(ctx, dict) or row["privacy_tier"] not in {"shareable", "redacted"}:
         return None
     voice = {"body_text": row["body_text"], "context": ctx}
-    if not permitted(ctx, purpose=purpose) or classify_ambient_media_signal(voice)["is_low_signal"]:
+    if not supported_assessment(payload, row["body_text"] or "", purpose=purpose):
+        return None
+    if classify_ambient_media_signal(voice)["is_low_signal"]:
         return None
     return ctx
 

@@ -378,3 +378,124 @@ def test_media_label_without_a_source_quote_is_uncertain_not_an_identification(h
     )
     assert hub.get_raw(key)["context"]["speaker_assessment"] == "uncertain"
     assert not hub.list_memories(agent=True)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "我在那家工厂待了三年，当时条件很艰苦。",
+        "我今天上午就去过这家店，他们的价格没变。",
+        "我想问问在场的嘉宾，如果换作你要怎么办？",
+        "I will take a listener question from our studio in a moment.",
+        "I saw the manager do that once, he was working late.",
+        "我明天会在直播间给大家讲清楚如何选购表带。",
+        "我会在下期节目详细解释今天留下的问题。",
+        "我来介绍一下今天做客的两位嘉宾。",
+    ],
+)
+def test_bookmark_does_not_imply_personal_authorship(hub, text):
+    key = add(hub, question=text, answer="", slots=(1,), markers=[{"offset": 2}])["id"]
+    pack = brief(hub)
+    if key in pack["valid_evidence_ids"]:
+        sample = next(s for ep in pack["episodes_packed"] for s in ep["samples"] if s["id"] == key)
+        assert "personal_note" not in sample["review_hint"]
+        apply(
+            hub,
+            pack,
+            propose(key, review(key, verdict="personal_note", quote=text, reply_quote="")),
+        )
+    assert not hub.list_memories()
+    assert hub.get_raw(key)["context"].get("speaker_assessment") != "personal_note"
+
+
+@pytest.mark.parametrize(
+    "q,a",
+    [
+        ("现在轮到场外观众提问了，您是第几次参加？", "我已经来过两次了。"),
+        ("这位嘉宾最喜欢哪里的景色？", "我喜欢有点雾的山。"),
+        ("直播间还有几份优惠？", "后台显示最后十份。"),
+        ("A question from a listener, where should I start?", "I would try the local museum."),
+    ],
+)
+def test_interview_or_public_sales_is_not_a_conversation_with_the_owner(hub, tmp_path, q, a):
+    key = add(hub, question=q, answer=a)["id"]
+    pack = brief(hub)
+    if key in pack["valid_evidence_ids"]:
+        apply(hub, pack, propose(key, review(key, quote=q, reply_quote=a)))
+    assert hub.get_raw(key)["context"].get("speaker_assessment") != "dialogue"
+    assert q not in exported(hub, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "我下周把照片发给爸妈，周六下午先挑一遍。",
+        "给自己留个提醒，出发之前别忘了取样品。",
+        "我决定以后周二上午不排会，先写项目复盘。",
+        "My reminder for tomorrow is to pack a lunch.",
+        "I promised to lend Sam my tent on Friday.",
+    ],
+)
+def test_deliberate_note_or_specific_first_person_commitment_is_still_supported(hub, text):
+    key = add(hub, question=text, answer="", slots=(1,), markers=[{"offset": 1}])["id"]
+    apply(
+        hub,
+        brief(hub),
+        propose(key, review(key, verdict="personal_note", quote=text, reply_quote="")),
+    )
+    assert hub.list_memories(agent=True)
+
+
+def test_quoted_turn_indices_bind_to_exact_adjacent_speakers(hub, tmp_path):
+    key = add(hub)["id"]
+    pack = brief(hub)
+    sample = next(s for ep in pack["episodes_packed"] for s in ep["samples"] if s["id"] == key)
+    assert "#1" in sample["review_hint"] and "#2" in sample["review_hint"]
+    j = dict(evidence_id=key, verdict="dialogue", quote_turn=1, reply_turn=2)
+    apply(hub, pack, propose(key, j))
+    assert hub.get_raw(key)["context"]["speaker_assessment"] == "dialogue"
+    assert not hub.list_memories() and Q in exported(hub, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"quote_turn": True},
+        {"quote_turn": 0},
+        {"quote_turn": 1.0},
+        {"quote_turn": "1"},
+        {"quote_turn": -1},
+        {"reply_turn": 1},
+        {"reply_turn": 3},
+        {"quote": "另一句话"},
+        {"reply_quote": Q},
+        {"quote_turn": 2, "reply_turn": 1},
+    ],
+)
+def test_indices_cannot_replace_an_invented_or_conflicting_quote(hub, error):
+    key = add(hub)["id"]
+    apply(
+        hub,
+        brief(hub),
+        propose(key, dict(evidence_id=key, verdict="dialogue", quote_turn=1, reply_turn=2) | error),
+    )
+    assert "speaker_assessment" not in hub.get_raw(key)["context"]
+
+
+def test_does_not_promote_a_conditional_commentary_or_an_old_unverified_label(hub, tmp_path):
+    text = "要是让我来选本场的最佳镜头，我会选开头那段。"
+    key = add(hub, question=text, answer="", slots=(1,), markers=[{"offset": 2}])["id"]
+    pack = brief(hub)
+    apply(hub, pack, propose(key, review(key, verdict="personal_note", quote=text, reply_quote="")))
+    assert not hub.list_memories()
+    with hub._tx(True) as db:
+        db.execute(
+            """UPDATE raw_events SET event_json=json_set(event_json,
+                      '$.context.speaker_assessment','personal_note') WHERE id=?""",
+            (key,),
+        )
+    assert text not in exported(hub, tmp_path)
+    # The recorder's source still exists for the owner to inspect.
+    assert text in hub.get_raw(key)["body_text"]
+    with hub._tx(False) as db:
+        assert not curation_rows(db, hub.get_raw(key)["episode_id"])
