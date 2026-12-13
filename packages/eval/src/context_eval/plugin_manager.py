@@ -2335,10 +2335,45 @@ class PluginManager:
         sync_py = f'''#!/usr/bin/env python3
 """Minimal idempotent starter connector pushing events to Raw Memory's open local bus."""
 import argparse
+import ipaddress
 import json
 import os
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in {{"http", "https"}}:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if host in {{"localhost", "localhost."}}:
+        return True
+    if ":" in host and "%" in host:
+        host = urllib.parse.unquote(host)
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return bool(
+        ip.is_loopback
+        or (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped and ip.ipv4_mapped.is_loopback)
+    )
+
+
+class _LoopbackOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_loopback_url(resolved):
+            raise urllib.error.HTTPError(
+                resolved, code, "Refusing non-loopback redirect", headers, fp
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _load_sample_items() -> list[dict]:
@@ -2396,7 +2431,14 @@ def main() -> None:
         headers={{"Content-Type": "application/json"}},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    if _is_loopback_url(args.endpoint):
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({{}}), _LoopbackOnlyRedirect()
+        )
+        resp_cm = opener.open(req, timeout=10)
+    else:
+        resp_cm = urllib.request.urlopen(req, timeout=10)
+    with resp_cm as resp:
         ingest = json.loads(resp.read().decode("utf-8"))
     summary = {{
         "plugin_id": "{manifest.id}",

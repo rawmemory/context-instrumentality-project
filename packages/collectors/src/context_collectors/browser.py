@@ -22,9 +22,11 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import tempfile
 import time
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -429,36 +431,58 @@ def _page_visit_signal_meta(
     return base_attention, tier, False
 
 
-def _db_freshness_signature(db_path: Path) -> dict[str, int]:
-    """Combine main DB + WAL sidecar stats so active browser writes are never missed."""
+def _db_freshness_signature(db_path: Path) -> dict[str, int] | None:
+    """Combine main DB + WAL sidecar stats; fail closed (None) if `-wal` stat errors."""
     st = db_path.stat()
     wal = Path(f"{db_path}-wal")
+    wal_ino = 0
     wal_size = 0
     wal_mtime = 0
-    if wal.is_file():
-        with suppress(OSError):
-            wst = wal.stat()
+    try:
+        wst = os.stat(wal)
+        if stat.S_ISREG(wst.st_mode) and wst.st_size > 0:
+            wal_ino = wst.st_ino
             wal_size = wst.st_size
             wal_mtime = wst.st_mtime_ns
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
     return {
         "inode": st.st_ino,
         "file_size": st.st_size,
         "mtime_ns": st.st_mtime_ns,
+        "wal_ino": wal_ino,
         "wal_size": wal_size,
         "wal_mtime_ns": wal_mtime,
     }
 
 
-def _snapshot_sqlite_run(db_path: Path, fn: Any) -> Any:
+def _snapshot_sqlite_run(
+    db_path: Path, fn: Any, *, meta: dict[str, Any] | None = None
+) -> Any:
     """Copy SQLite DB (+ WAL/SHM if present) into temp dir and run callback `fn(conn)` read-only."""
     with tempfile.TemporaryDirectory(prefix="raw-mem-browser-") as td:
         tmp_db = Path(td) / db_path.name
         shutil.copy2(db_path, tmp_db)
-        for suffix in ("-wal", "-shm"):
-            side = Path(f"{db_path}{suffix}")
-            if side.is_file():
-                with suppress(OSError):
-                    shutil.copy2(side, Path(f"{tmp_db}{suffix}"))
+        wal_failed = False
+        wal_side = Path(f"{db_path}-wal")
+        try:
+            wst = os.stat(wal_side)
+            if stat.S_ISREG(wst.st_mode):
+                shutil.copy2(wal_side, Path(f"{tmp_db}-wal"))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            wal_failed = True
+            if meta is not None:
+                meta["wal_copy_failed"] = True
+        if not wal_failed:
+            shm_side = Path(f"{db_path}-shm")
+            with suppress(OSError):
+                sst = os.stat(shm_side)
+                if stat.S_ISREG(sst.st_mode):
+                    shutil.copy2(shm_side, Path(f"{tmp_db}-shm"))
         conn = sqlite3.connect(f"file:{tmp_db}?mode=ro", uri=True, timeout=5)
         conn.row_factory = sqlite3.Row
         try:
@@ -471,8 +495,10 @@ def _snapshot_sqlite_query(
     db_path: Path,
     sql: str,
     params: tuple[Any, ...],
+    *,
+    meta: dict[str, Any] | None = None,
 ) -> list[sqlite3.Row]:
-    return _snapshot_sqlite_run(db_path, lambda conn: conn.execute(sql, params).fetchall())
+    return _snapshot_sqlite_run(db_path, lambda conn: conn.execute(sql, params).fetchall(), meta=meta)
 
 
 def _parse_chromium_bookmarks(
@@ -588,6 +614,12 @@ def enrich_public_page_visit(
     )
 
 
+_SYNC_READ_CTX: ContextVar[tuple[int | float | None, dict[str, Any] | None]] = ContextVar(
+    "raw_memory_browser_sync_read_ctx",
+    default=(None, None),
+)
+
+
 class BrowserHistoryCollector:
     """Read for Agent local Chromium/Safari/Firefox collector implementing `Collector`."""
 
@@ -699,9 +731,10 @@ class BrowserHistoryCollector:
                 st = src.db_path.stat()
                 mtime_ms = st.st_mtime_ns // 1_000_000
                 wal = Path(f"{src.db_path}-wal")
-                if wal.is_file():
-                    with suppress(OSError):
-                        mtime_ms = max(mtime_ms, wal.stat().st_mtime_ns // 1_000_000)
+                with suppress(OSError):
+                    wst = os.stat(wal)
+                    if stat.S_ISREG(wst.st_mode) and wst.st_size > 0:
+                        mtime_ms = max(mtime_ms, wst.st_mtime_ns // 1_000_000)
                 with src.db_path.open("rb") as fh:
                     fh.read(16)
                 ok = True
@@ -737,8 +770,19 @@ class BrowserHistoryCollector:
         since_ms: int,
         *,
         policy: dict[str, Any],
+        since_raw: int | float | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> tuple[list[RawEventIn], int, bool]:
-        since_us = max(0, (since_ms + _CHROMIUM_EPOCH_OFFSET_MS) * 1000)
+        ctx_raw, ctx_meta = _SYNC_READ_CTX.get()
+        if since_raw is None:
+            since_raw = ctx_raw
+        if meta is None:
+            meta = ctx_meta
+        since_us = (
+            max(0, int(since_raw))
+            if isinstance(since_raw, int) and not isinstance(since_raw, bool)
+            else max(0, (since_ms + _CHROMIUM_EPOCH_OFFSET_MS) * 1000)
+        )
         blocked_domains = list(policy.get("blocked_domains") or [])
         local_only_domains = list(policy.get("local_only_domains") or [])
 
@@ -808,9 +852,10 @@ class BrowserHistoryCollector:
                             kw_map[int(kr["url_id"])] = term
             return rows, kw_map, has_more_rows
 
-        rows, kw_map, has_more_rows = _snapshot_sqlite_run(src.db_path, _query)
+        rows, kw_map, has_more_rows = _snapshot_sqlite_run(src.db_path, _query, meta=meta)
         events: list[RawEventIn] = []
         max_ms = since_ms
+        max_raw = since_us
         device_id = default_device_id()
         truncated = False
 
@@ -819,10 +864,12 @@ class BrowserHistoryCollector:
         seen_search_keys: set[str] = set()
 
         for r in rows:
-            t_start = _chromium_us_to_unix_ms(int(r["visit_time"]))
+            raw_us = int(r["visit_time"])
+            t_start = _chromium_us_to_unix_ms(raw_us)
             if t_start <= 0:
                 continue
             max_ms = max(max_ms, t_start)
+            max_raw = max(max_raw, raw_us)
 
             trans_core = int(r["transition"] or 0) & _CHROMIUM_TRANSITION_CORE_MASK
             if trans_core in _CHROMIUM_SUBFRAME_TRANSITIONS:
@@ -945,6 +992,8 @@ class BrowserHistoryCollector:
                 truncated = True
                 break
 
+        if meta is not None:
+            meta["last_visit_raw"] = max_raw
         return events, max_ms, (truncated or has_more_rows)
 
     def _read_safari(
@@ -953,8 +1002,19 @@ class BrowserHistoryCollector:
         since_ms: int,
         *,
         policy: dict[str, Any],
+        since_raw: int | float | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> tuple[list[RawEventIn], int, bool]:
-        since_mac_sec = max(0.0, (since_ms / 1000.0) - _SAFARI_EPOCH_OFFSET_SEC)
+        ctx_raw, ctx_meta = _SYNC_READ_CTX.get()
+        if since_raw is None:
+            since_raw = ctx_raw
+        if meta is None:
+            meta = ctx_meta
+        since_mac_sec = (
+            max(0.0, float(since_raw))
+            if isinstance(since_raw, (int, float)) and not isinstance(since_raw, bool)
+            else max(0.0, (since_ms / 1000.0) - _SAFARI_EPOCH_OFFSET_SEC)
+        )
         blocked_domains = list(policy.get("blocked_domains") or [])
         local_only_domains = list(policy.get("local_only_domains") or [])
         sql = """
@@ -970,21 +1030,24 @@ class BrowserHistoryCollector:
             LIMIT ?
         """
         fetch_limit = self.max_events_per_source * 3 + 1
-        rows = _snapshot_sqlite_query(src.db_path, sql, (since_mac_sec, fetch_limit))
+        rows = _snapshot_sqlite_query(src.db_path, sql, (since_mac_sec, fetch_limit), meta=meta)
         has_more_rows = len(rows) > fetch_limit - 1
         if has_more_rows:
             rows = rows[:-1]
 
         events: list[RawEventIn] = []
         max_ms = since_ms
+        max_raw = since_mac_sec
         device_id = default_device_id()
         truncated = False
 
         for r in rows:
-            t_start = _safari_sec_to_unix_ms(float(r["visit_time"] or 0.0))
+            raw_sec = float(r["visit_time"] or 0.0)
+            t_start = _safari_sec_to_unix_ms(raw_sec)
             if t_start <= 0:
                 continue
             max_ms = max(max_ms, t_start)
+            max_raw = max(max_raw, raw_sec)
             url = str(r["url"] or "").strip()
             title = str(r["title"] or "").strip()
             visit_count = int(r["visit_count"] or 1)
@@ -1038,6 +1101,8 @@ class BrowserHistoryCollector:
                 truncated = True
                 break
 
+        if meta is not None:
+            meta["last_visit_raw"] = max_raw
         return events, max_ms, (truncated or has_more_rows)
 
     def _read_firefox(
@@ -1046,8 +1111,19 @@ class BrowserHistoryCollector:
         since_ms: int,
         *,
         policy: dict[str, Any],
+        since_raw: int | float | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> tuple[list[RawEventIn], int, bool]:
-        since_us = max(0, since_ms * 1000)
+        ctx_raw, ctx_meta = _SYNC_READ_CTX.get()
+        if since_raw is None:
+            since_raw = ctx_raw
+        if meta is None:
+            meta = ctx_meta
+        since_us = (
+            max(0, int(since_raw))
+            if isinstance(since_raw, int) and not isinstance(since_raw, bool)
+            else max(0, since_ms * 1000)
+        )
         blocked_domains = list(policy.get("blocked_domains") or [])
         local_only_domains = list(policy.get("local_only_domains") or [])
         sql = """
@@ -1063,21 +1139,24 @@ class BrowserHistoryCollector:
             LIMIT ?
         """
         fetch_limit = self.max_events_per_source * 3 + 1
-        rows = _snapshot_sqlite_query(src.db_path, sql, (since_us, fetch_limit))
+        rows = _snapshot_sqlite_query(src.db_path, sql, (since_us, fetch_limit), meta=meta)
         has_more_rows = len(rows) > fetch_limit - 1
         if has_more_rows:
             rows = rows[:-1]
 
         events: list[RawEventIn] = []
         max_ms = since_ms
+        max_raw = since_us
         device_id = default_device_id()
         truncated = False
 
         for r in rows:
-            t_start = _firefox_us_to_unix_ms(int(r["visit_date"] or 0))
+            raw_us = int(r["visit_date"] or 0)
+            t_start = _firefox_us_to_unix_ms(raw_us)
             if t_start <= 0:
                 continue
             max_ms = max(max_ms, t_start)
+            max_raw = max(max_raw, raw_us)
             url = str(r["url"] or "").strip()
             title = str(r["title"] or "").strip()
             visit_count = int(r["visit_count"] or 1)
@@ -1131,6 +1210,8 @@ class BrowserHistoryCollector:
                 truncated = True
                 break
 
+        if meta is not None:
+            meta["last_visit_raw"] = max_raw
         return events, max_ms, (truncated or has_more_rows)
 
     def _sync_bookmarks(
@@ -1213,11 +1294,13 @@ class BrowserHistoryCollector:
             cursor = (cp or {}).get("cursor") or {}
             has_backlog = bool(cursor.get("has_more"))
             unchanged = (
-                cp is not None
+                sig is not None
+                and cp is not None
                 and not has_backlog
                 and cp.get("inode") == sig["inode"]
                 and cp.get("file_size") == sig["file_size"]
                 and cp.get("mtime_ns") == sig["mtime_ns"]
+                and int(cursor.get("wal_ino") or 0) == sig["wal_ino"]
                 and int(cursor.get("wal_size") or 0) == sig["wal_size"]
                 and int(cursor.get("wal_mtime_ns") or 0) == sig["wal_mtime_ns"]
                 and str(cursor.get("config_sig") or config_sig) == config_sig
@@ -1229,21 +1312,36 @@ class BrowserHistoryCollector:
                 continue
 
             since_ms = int(cursor.get("last_visit_ms") or default_since_ms)
+            raw_cursor = cursor.get("last_visit_raw")
+            orig_raw: int | float | None = (
+                raw_cursor
+                if isinstance(raw_cursor, (int, float)) and not isinstance(raw_cursor, bool)
+                else None
+            )
             # Drain up to 4 pages in one sync pass so large histories catch up cleanly
             pages_run = 0
             has_more = True
             cur_since = since_ms
+            cur_raw = orig_raw
             profile_failed = False
 
             while has_more and pages_run < 4:
                 pages_run += 1
+                page_meta: dict[str, Any] = {}
+                ctx_tok = _SYNC_READ_CTX.set((cur_raw, page_meta))
                 try:
                     if src.engine == "chromium":
-                        events, max_ms, has_more = self._read_chromium(src, cur_since, policy=policy)
+                        events, max_ms, has_more = self._read_chromium(
+                            src, cur_since, policy=policy
+                        )
                     elif src.engine == "firefox":
-                        events, max_ms, has_more = self._read_firefox(src, cur_since, policy=policy)
+                        events, max_ms, has_more = self._read_firefox(
+                            src, cur_since, policy=policy
+                        )
                     else:
-                        events, max_ms, has_more = self._read_safari(src, cur_since, policy=policy)
+                        events, max_ms, has_more = self._read_safari(
+                            src, cur_since, policy=policy
+                        )
                 except (OSError, sqlite3.Error) as exc:
                     # e.g. macOS Full Disk Access not granted for Safari/History.db
                     if _is_permission_error(exc):
@@ -1253,6 +1351,11 @@ class BrowserHistoryCollector:
                         report.errors.append(f"{src.browser}:{src.profile}: {exc}")
                     profile_failed = True
                     break
+                finally:
+                    _SYNC_READ_CTX.reset(ctx_tok)
+
+                if page_meta.get("wal_copy_failed"):
+                    sig = None
 
                 if events:
                     if enrich_budget > 0:
@@ -1267,30 +1370,67 @@ class BrowserHistoryCollector:
                     report.events_emitted += len(events)
                     report.add_receipt(res)
 
-                if max_ms <= cur_since:
+                new_raw = page_meta.get("last_visit_raw")
+                raw_advanced = (
+                    isinstance(new_raw, (int, float))
+                    and not isinstance(new_raw, bool)
+                    and (cur_raw is None or new_raw > cur_raw)
+                )
+                if max_ms <= cur_since and not raw_advanced:
                     has_more = False
                     break
-                cur_since = max_ms
+                cur_since = max(cur_since, max_ms)
+                if raw_advanced:
+                    cur_raw = new_raw
 
             if profile_failed:
                 continue
 
             readable_sources += 1
             latest_watermark_ms = max(latest_watermark_ms, cur_since)
-            checkpoints.put(
-                self.name,
-                src.source_key,
-                inode=sig["inode"],
-                file_size=sig["file_size"],
-                mtime_ns=sig["mtime_ns"],
-                cursor={
+            if sig is not None:
+                cursor_payload: dict[str, Any] = {
                     "last_visit_ms": cur_since,
+                    "wal_ino": sig["wal_ino"],
                     "wal_size": sig["wal_size"],
                     "wal_mtime_ns": sig["wal_mtime_ns"],
                     "has_more": has_more,
                     "config_sig": config_sig,
-                },
-            )
+                }
+                if cur_raw is not None:
+                    cursor_payload["last_visit_raw"] = cur_raw
+                checkpoints.put(
+                    self.name,
+                    src.source_key,
+                    inode=sig["inode"],
+                    file_size=sig["file_size"],
+                    mtime_ns=sig["mtime_ns"],
+                    cursor=cursor_payload,
+                )
+            elif (
+                cur_since > since_ms
+                or cur_raw != orig_raw
+                or has_more != has_backlog
+                or str(cursor.get("config_sig") or config_sig) != config_sig
+            ):
+                cursor_payload = {
+                    "last_visit_ms": cur_since,
+                    "wal_ino": -1,
+                    "wal_size": -1,
+                    "wal_mtime_ns": -1,
+                    "has_more": has_more,
+                    "config_sig": config_sig,
+                }
+                if cur_raw is not None:
+                    cursor_payload["last_visit_raw"] = cur_raw
+                checkpoints.put(
+                    self.name,
+                    src.source_key,
+                    inode=0,
+                    file_size=0,
+                    mtime_ns=0,
+                    cursor=cursor_payload,
+                )
             self._sync_bookmarks(src, sink, checkpoints, report, policy=policy)
 
         if permission_skipped and readable_sources == 0:
