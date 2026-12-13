@@ -9,6 +9,7 @@ from pathlib import Path
 
 from context_hub.mcp_server import default_data_dir
 
+from .academic_diagnostics import add_reader_report, run_reader_report
 from .academic_e2e import (
     prepare_locomo_e2e_pack,
     prepare_longmemeval_e2e_pack,
@@ -292,6 +293,8 @@ def main(argv: list[str] | None = None) -> int:
     acad_prep.add_argument("--limit", type=int, default=None)
     acad_prep.add_argument("--stratified-per-cat", type=int, default=None)
     acad_prep.add_argument("--no-rerank", action="store_true")
+
+    add_reader_report(acad_sub)
 
     audit_cmd = acad_sub.add_parser("preflight", help="Check public question packs locally without model calls")
     audit_cmd.add_argument("--pack-dir", type=Path, required=True)
@@ -605,6 +608,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "bench-e2e-academic":
+        if args.acad_action == "reader-report":
+            return run_reader_report(args)
         if args.acad_action == "preflight":
             pack = args.pack_dir
             if args.blind_copy is not None:

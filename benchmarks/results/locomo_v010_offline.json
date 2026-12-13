@@ -1,0 +1,161 @@
+{
+  "schema": "rawmemory.reader-diagnostics.v1",
+  "suite": "locomo-self-curated",
+  "judge_status": "pending",
+  "verification": {
+    "verified_against_source": 492,
+    "source_sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
+    "reader_inputs_sha256": "8710ca2957510ef25e31059d1cbbe5e957f575c490bddc087d259b107df8a25a",
+    "gold_key_sha256": "6600ce33bd6135807835d4c769477d1bde2bc67774c5e1352e7964fc9ab3cab0",
+    "labeled_item_ids": 0,
+    "labeled_session_ids": 0
+  },
+  "reader": {
+    "protocol": "reader-v2",
+    "backend": "offline",
+    "signature": "6a6d65777f47b4abd8d06431e176b25cf9318d9bf2edc8837231e88a8dd0cdf3",
+    "model_label_sha256": "5756db5ac465130c67ac4ad90b87d6743e7fe3e5c49351b15c4fa08f70839b01",
+    "answers_sha256": "606e5a33aaca1dc49aa546f7d30ecad5827697f61b7668179310696f8ac73e9d",
+    "agentic_dataset_sha256": "d4b672a335de4461a52c61f51ed7d94c9ccada8fc7883f76895bffaaebc78b35",
+    "prompt_tokens": 1875300,
+    "completion_tokens": 25999
+  },
+  "retrieval": {
+    "positive_hits_at_5": 305,
+    "positive_hits_at_10": 327,
+    "estimated_context_tokens": 932847,
+    "estimated_full_history_tokens": 11840477,
+    "context_reduction_pct": 92.12
+  },
+  "all": {
+    "total": 492,
+    "answered": 492,
+    "positives": 392,
+    "unanswerable": 100,
+    "second_read": 62,
+    "median_answer_words": 16.5,
+    "normalized_exact_count": 20,
+    "normalized_exact_fraction": 0.05102,
+    "mean_token_f1": 0.28684,
+    "zero_overlap": 65,
+    "hit_at_10": 327
+  },
+  "categories": {
+    "adversarial": {
+      "total": 100,
+      "answered": 100,
+      "positives": 0,
+      "unanswerable": 100,
+      "second_read": 28,
+      "median_answer_words": 19.5
+    },
+    "multi_hop": {
+      "total": 100,
+      "answered": 100,
+      "positives": 100,
+      "unanswerable": 0,
+      "second_read": 6,
+      "median_answer_words": 22.5,
+      "normalized_exact_count": 4,
+      "normalized_exact_fraction": 0.04,
+      "mean_token_f1": 0.24875,
+      "zero_overlap": 16,
+      "hit_at_10": 83
+    },
+    "open_domain": {
+      "total": 92,
+      "answered": 92,
+      "positives": 92,
+      "unanswerable": 0,
+      "second_read": 17,
+      "median_answer_words": 24.0,
+      "normalized_exact_count": 2,
+      "normalized_exact_fraction": 0.02174,
+      "mean_token_f1": 0.12409,
+      "zero_overlap": 34,
+      "hit_at_10": 56
+    },
+    "single_hop": {
+      "total": 100,
+      "answered": 100,
+      "positives": 100,
+      "unanswerable": 0,
+      "second_read": 2,
+      "median_answer_words": 18.5,
+      "normalized_exact_count": 9,
+      "normalized_exact_fraction": 0.09,
+      "mean_token_f1": 0.38872,
+      "zero_overlap": 4,
+      "hit_at_10": 92
+    },
+    "temporal": {
+      "total": 100,
+      "answered": 100,
+      "positives": 100,
+      "unanswerable": 0,
+      "second_read": 9,
+      "median_answer_words": 6.5,
+      "normalized_exact_count": 5,
+      "normalized_exact_fraction": 0.05,
+      "mean_token_f1": 0.37277,
+      "zero_overlap": 11,
+      "hit_at_10": 96
+    }
+  },
+  "by_retrieval": {
+    "positive_hit_at_10": {
+      "total": 327,
+      "answered": 327,
+      "positives": 327,
+      "unanswerable": 0,
+      "second_read": 28,
+      "median_answer_words": 13,
+      "normalized_exact_count": 18,
+      "normalized_exact_fraction": 0.05505,
+      "mean_token_f1": 0.31693,
+      "zero_overlap": 43,
+      "hit_at_10": 327
+    },
+    "positive_miss_at_10": {
+      "total": 65,
+      "answered": 65,
+      "positives": 65,
+      "unanswerable": 0,
+      "second_read": 6,
+      "median_answer_words": 25,
+      "normalized_exact_count": 2,
+      "normalized_exact_fraction": 0.03077,
+      "mean_token_f1": 0.13547,
+      "zero_overlap": 22,
+      "hit_at_10": 0
+    }
+  },
+  "followup_group": {
+    "one": {
+      "total": 430,
+      "answered": 430,
+      "positives": 358,
+      "unanswerable": 72,
+      "second_read": 0,
+      "median_answer_words": 14.0,
+      "normalized_exact_count": 20,
+      "normalized_exact_fraction": 0.05587,
+      "mean_token_f1": 0.30928,
+      "zero_overlap": 48,
+      "hit_at_10": 299
+    },
+    "two": {
+      "total": 62,
+      "answered": 62,
+      "positives": 34,
+      "unanswerable": 28,
+      "second_read": 62,
+      "median_answer_words": 36.0,
+      "normalized_exact_count": 0,
+      "normalized_exact_fraction": 0,
+      "mean_token_f1": 0.05057,
+      "zero_overlap": 17,
+      "hit_at_10": 28
+    }
+  }
+}

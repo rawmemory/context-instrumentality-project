@@ -1,0 +1,166 @@
+{
+  "schema": "rawmemory.reader-diagnostics.v1",
+  "suite": "longmemeval-m",
+  "judge_status": "pending",
+  "verification": {
+    "verified_against_source": 500,
+    "source_sha256": "9d79e5524794a2e6900a3aa9cb7d9152c5a3e8319c9a87c25494ba1eacee495f",
+    "reader_inputs_sha256": "5693e51edda5076012fc98b5797da18a6332e4f4c9e8a077a617ccd71c2b6086",
+    "gold_key_sha256": "83b6987253b7a4b2a55213e501079e3d11f1d236b113e75ecf5f8c99567a00b0",
+    "labeled_item_ids": 0,
+    "labeled_session_ids": 0
+  },
+  "reader": {
+    "protocol": "reader-v2",
+    "backend": "offline",
+    "signature": "0954385c39ce4e8c589c7ecabc98b472b2289d1c8f098f10bb38ae109d959c03",
+    "model_label_sha256": "5756db5ac465130c67ac4ad90b87d6743e7fe3e5c49351b15c4fa08f70839b01",
+    "answers_sha256": "3b4fb975ebffb9b243df7fb0622b933e283c0e09bdf7f85075fcc3c303124117",
+    "agentic_dataset_sha256": null,
+    "prompt_tokens": 4851688,
+    "completion_tokens": 32141
+  },
+  "retrieval": {
+    "positive_hits_at_5": 438,
+    "positive_hits_at_10": 450,
+    "estimated_context_tokens": 5215890,
+    "estimated_full_history_tokens": 637499191,
+    "context_reduction_pct": 99.18
+  },
+  "all": {
+    "total": 500,
+    "answered": 500,
+    "positives": 470,
+    "unanswerable": 30,
+    "second_read": 0,
+    "median_answer_words": 36.0,
+    "normalized_exact_count": 1,
+    "normalized_exact_fraction": 0.00213,
+    "mean_token_f1": 0.14979,
+    "zero_overlap": 116,
+    "hit_at_10": 450
+  },
+  "categories": {
+    "knowledge-update": {
+      "total": 78,
+      "answered": 78,
+      "positives": 72,
+      "unanswerable": 6,
+      "second_read": 0,
+      "median_answer_words": 35.5,
+      "normalized_exact_count": 0,
+      "normalized_exact_fraction": 0,
+      "mean_token_f1": 0.15259,
+      "zero_overlap": 14,
+      "hit_at_10": 72
+    },
+    "multi-session": {
+      "total": 133,
+      "answered": 133,
+      "positives": 121,
+      "unanswerable": 12,
+      "second_read": 0,
+      "median_answer_words": 38,
+      "normalized_exact_count": 0,
+      "normalized_exact_fraction": 0,
+      "mean_token_f1": 0.05249,
+      "zero_overlap": 64,
+      "hit_at_10": 118
+    },
+    "single-session-assistant": {
+      "total": 56,
+      "answered": 56,
+      "positives": 56,
+      "unanswerable": 0,
+      "second_read": 0,
+      "median_answer_words": 15.5,
+      "normalized_exact_count": 1,
+      "normalized_exact_fraction": 0.01786,
+      "mean_token_f1": 0.39062,
+      "zero_overlap": 2,
+      "hit_at_10": 56
+    },
+    "single-session-preference": {
+      "total": 30,
+      "answered": 30,
+      "positives": 30,
+      "unanswerable": 0,
+      "second_read": 0,
+      "median_answer_words": 70.5,
+      "normalized_exact_count": 0,
+      "normalized_exact_fraction": 0,
+      "mean_token_f1": 0.18522,
+      "zero_overlap": 0,
+      "hit_at_10": 24
+    },
+    "single-session-user": {
+      "total": 70,
+      "answered": 70,
+      "positives": 64,
+      "unanswerable": 6,
+      "second_read": 0,
+      "median_answer_words": 16.0,
+      "normalized_exact_count": 0,
+      "normalized_exact_fraction": 0,
+      "mean_token_f1": 0.17783,
+      "zero_overlap": 16,
+      "hit_at_10": 62
+    },
+    "temporal-reasoning": {
+      "total": 133,
+      "answered": 133,
+      "positives": 127,
+      "unanswerable": 6,
+      "second_read": 0,
+      "median_answer_words": 45,
+      "normalized_exact_count": 0,
+      "normalized_exact_fraction": 0,
+      "mean_token_f1": 0.11223,
+      "zero_overlap": 20,
+      "hit_at_10": 118
+    }
+  },
+  "by_retrieval": {
+    "positive_hit_at_10": {
+      "total": 450,
+      "answered": 450,
+      "positives": 450,
+      "unanswerable": 0,
+      "second_read": 0,
+      "median_answer_words": 37.0,
+      "normalized_exact_count": 1,
+      "normalized_exact_fraction": 0.00222,
+      "mean_token_f1": 0.15348,
+      "zero_overlap": 106,
+      "hit_at_10": 450
+    },
+    "positive_miss_at_10": {
+      "total": 20,
+      "answered": 20,
+      "positives": 20,
+      "unanswerable": 0,
+      "second_read": 0,
+      "median_answer_words": 26.0,
+      "normalized_exact_count": 0,
+      "normalized_exact_fraction": 0,
+      "mean_token_f1": 0.06688,
+      "zero_overlap": 10,
+      "hit_at_10": 0
+    }
+  },
+  "followup_group": {
+    "one": {
+      "total": 500,
+      "answered": 500,
+      "positives": 470,
+      "unanswerable": 30,
+      "second_read": 0,
+      "median_answer_words": 36.0,
+      "normalized_exact_count": 1,
+      "normalized_exact_fraction": 0.00213,
+      "mean_token_f1": 0.14979,
+      "zero_overlap": 116,
+      "hit_at_10": 450
+    }
+  }
+}

@@ -59,19 +59,21 @@ All retrieval indexing and search run deterministically against genuine `HubStor
 
 > The table reports historical values with population weighting. The sample average and the population-weighted estimates answer different questions.
 
-### C. v0.10 independent preflight and pending E2E evaluation
+### C. v0.10 candidate · blind local reading, independent grading pending
 
-These are local retrieval results. We verified each question, expected answer, category, date where applicable and packed session reference against the corresponding public dataset. **There are no v0.10 Reader or GPT-4o Judge results yet.** A score needs a complete, separately generated set of answers and grades. The earlier v0.9 curated runs use a different context generator and cannot fill that gap.
+All 992 questions received local answers. **The GPT-4o grading stage is pending.** These are retrieval and lexical diagnostics. The two older tables report independent grades from different models and context generators.
 
-| Blind pack | All / positive | Positive R@5 | Positive R@10 | Est. tokens per question, packed / full | Reduction | E2E |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| [LongMemEval-M](results/longmemeval_m_preflight.json) | 500 / 470 | 438/470 (93.2%) | 449/470 (95.5%) | 10,391 / 1,274,998 | 99.19% | Pending |
-| [LoCoMo self-curated](results/locomo10_self_curated_preflight.json) | 492 / 392 | 304/392 (77.6%) | 325/392 (82.9%) | 1,886 / 24,066 | 92.16% | Pending |
+| Blind pack and report | All / answerable | Positive R@5 | Positive R@10 | Estimated tokens per question, packed / full | Reduction | Exact matches | Mean token F1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [LongMemEval-M](results/longmemeval_m_offline.md) · [JSON](results/longmemeval_m_offline.json) | 500 / 470 | 438/470 (93.2%) | 450/470 (95.7%) | 10,432 / 1,274,998 | 99.18% | 1/470 | 0.14979 |
+| [LoCoMo self-curated](results/locomo_v010_offline.md) · [JSON](results/locomo_v010_offline.json) | 492 / 392 | 305/392 (77.8%) | 327/392 (83.4%) | 1,896 / 24,066 | 92.12% | 20/392 | 0.28684 |
 
-- Both audits report zero label-bearing identifiers. Earlier LongMemEval packs carried `_abs` and `answer_*` metadata. Convert a legacy pack once with `--blind-copy` before scoring. Only the local judge receives the answer key as input to its prompt builder. Reader prompts keep a question, date and delimited evidence.
-- Positive recall excludes 30 abstentions and 100 adversarial questions. Those remain part of E2E accuracy and context-size estimates. Context sizes use floor(characters / 4), measured over 5,195,545 and 927,703 estimated packed tokens respectively. Actual billing also covers instructions, second searches, generated tokens and judging.
-- The full retrieval-only reports in section 2 come from the v0.10 run archived in `13542d1`. LoCoMo full retrieval has 1,982 scored examples. Its separate stratified E2E pack contains 492 questions (100 per category, 92 open-domain). The historical and current runs are separate measurements.
-- Our LongMemEval grader uses a yes/no decision at temperature 0 with a 10-token cap. Compare the [upstream LongMemEval evaluator](https://github.com/xiaowu0162/LongMemEval/blob/main/src/evaluation/evaluate_qa.py) for model snapshot and prompt differences. The project LoCoMo J-Score and normalized token F1 are separate from the category-specific [upstream LoCoMo evaluator](https://github.com/snap-research/locomo/blob/main/task_eval/evaluation.py).
+- **Evidence and answers.** Even where the initial top ten contained supporting evidence, 106/450 LongMemEval-M answers and 43/327 LoCoMo answers shared no normalized tokens with their references. With a retrieval miss, the corresponding counts were 10/20 and 22/65. Alternative wording, partial evidence, extra explanation and genuine mistakes can all affect lexical scores. Independent grading is needed to evaluate correctness.
+- **Denominators.** The positive columns exclude 30 abstentions and 100 adversarial prompts. Usage and context size include all questions. LoCoMo uses a stratified sample of 100 per category and all 92 open-domain questions. These are sample means. Both audits matched the source questions, categories and references and found zero label-bearing identifiers. The LongMemEval audit also checked dates and packed session references.
+- **Revisions.** Retrieval used the local `raw-memory-v0.10-local-verified` working tree during development of `4a3c7fe` and follow-ups. The JSON digests identify the resulting packs. The blind `reader-v2` protocol used `f25d2aa`. The reader used `mlx-community/Qwen3-4B-Instruct-2507-4bit` revision `50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b` locally with greedy decoding. The reader process had no access to answer keys. LongMemEval-M used one pass. LoCoMo used an answer-free conversation file for follow-up retrieval on 62 questions, including 28 adversarial prompts.
+- **Usage.** The first-pass packs contained an estimated 5,215,890 and 932,847 tokens (characters divided by four). Measured reader usage was 4,851,688 input and 32,141 output tokens for LongMemEval-M, and 1,875,300 input and 25,999 output tokens for LoCoMo, including retries and follow-ups. One LongMemEval-M response reached 450 tokens. A separate rerun finished at 507 tokens with the original prefix. All reported metrics retain the first response.
+- **Previous measurements.** The [LongMemEval-M preflight](results/longmemeval_m_preflight.json), [LoCoMo preflight](results/locomo10_self_curated_preflight.json) and full retrieval-only reports in section 2 are separate runs. Section 2 preserves the retrieval archive from `13542d1`. Earlier LongMemEval inputs carrying `_abs` or `answer_*` labels require a fresh `--blind-copy`.
+- **Grading.** Our LongMemEval grader uses a yes/no decision at temperature 0 with a 10-token cap. Compare the [upstream LongMemEval evaluator](https://github.com/xiaowu0162/LongMemEval/blob/main/src/evaluation/evaluate_qa.py) for model snapshot and prompt differences. The project LoCoMo J-Score and normalized token F1 are separate from the category-specific [upstream LoCoMo evaluator](https://github.com/snap-research/locomo/blob/main/task_eval/evaluation.py).
 
 ---
 
@@ -181,6 +183,24 @@ uv run raw-memory-eval bench-e2e-academic preflight --suite locomo-self-curated 
 # uv run raw-memory-eval bench-e2e-academic preflight --suite longmemeval-m \
 #   --expected-count 500 --dataset "$b/longmemeval_m_cleaned.json" \
 #   --pack-dir "$legacy_lme" --blind-copy "$p/lme"
+```
+
+### Recheck an offline reader archive
+
+A completed offline reader directory contains the byte-identical `reader_inputs.jsonl`, `reader_outputs.jsonl` and its `.checkpoint.json` file. Keep `gold_key.json` in the original pack directory. To review an existing run, set `p` to the corresponding original packs, `b` to the public datasets and `r` to the local reader archive. The example uses the exact label of the run above. For a new run, use the label recorded when calling `run_api_reader(local_completion=..., locomo_mode="self_curated")`. The command verifies local artifacts and does no model inference. Per-question files stay outside Git.
+
+```bash
+model="mlx-community/Qwen3-4B-Instruct-2507-4bit@50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b greedy/d3804df46590/b0177b28deed"
+uv run raw-memory-eval bench-e2e-academic reader-report \
+  --suite longmemeval-m --expected-count 500 --reader-model "$model" \
+  --dataset "$b/longmemeval_m_cleaned.json" --pack-dir "$p/lme" \
+  --reader-dir "$r/longmemeval-m" --json-out "$r/longmemeval_m_offline.json" \
+  --markdown-out "$r/longmemeval_m_offline.md"
+uv run raw-memory-eval bench-e2e-academic reader-report \
+  --suite locomo-self-curated --expected-count 492 --reader-model "$model" \
+  --dataset "$b/locomo10.json" --pack-dir "$p/locomo" \
+  --agentic-dataset "$r/conversation-only.json" --reader-dir "$r/locomo492" \
+  --json-out "$r/locomo_v010_offline.json" --markdown-out "$r/locomo_v010_offline.md"
 ```
 
 ### Optional paid Reader and independent judge

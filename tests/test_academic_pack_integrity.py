@@ -398,3 +398,141 @@ def test_local_reader_uses_the_blind_protocol_and_never_discovers_cloud_keys(mon
         engine.run_api_reader(**{**kwargs, "reader_model": None})
     with pytest.raises(ValueError):
         engine.run_api_reader(**kwargs, base_url="https://unused.example")
+
+
+def _reader_report_args(pack):
+    folder = pack / "offline"
+    folder.mkdir()
+    fixture_pack(pack)
+    (folder / "reader_inputs.jsonl").write_bytes((pack / "reader_inputs.jsonl").read_bytes())
+    outputs = iter(["GOLD_ONLY_0", "unrelated", "GOLD_ONLY_2 extra"])
+    engine.run_api_reader(
+        folder,
+        suite=SUITE,
+        locomo_mode="self_curated",
+        reader_model="fixture-r1",
+        local_completion=lambda *args: (next(outputs), USAGE),
+    )
+    return [
+        "bench-e2e-academic",
+        "reader-report",
+        "--pack-dir",
+        str(pack),
+        "--reader-dir",
+        str(folder),
+        "--suite",
+        SUITE,
+        "--dataset",
+        str(pack / "dataset.json"),
+        "--expected-count",
+        "3",
+        "--reader-model",
+        "fixture-r1",
+    ]
+
+
+def test_reader_report_is_aggregate_only_and_verifies_blinding(tmp_path, capsys, monkeypatch):
+    args = _reader_report_args(tmp_path)
+    monkeypatch.setattr(engine, "_detect_api_backend", lambda **_: pytest.fail("no provider"))
+    js, md = tmp_path / "report.json", tmp_path / "report.md"
+    assert main(args + ["--json-out", str(js), "--markdown-out", str(md)]) == 0
+    output = capsys.readouterr().out
+    report = json.loads(output)
+    assert report == json.loads(js.read_text())
+    for marker in ("GOLD_ONLY", "entry 0", "Question-", "sample#q", "unrelated", str(tmp_path)):
+        assert marker not in output + md.read_text()
+    assert report["judge_status"] == "pending" and "accuracy" not in report
+    assert report["verification"]["verified_against_source"] == 3
+    assert report["reader"]["prompt_tokens"] == 12
+    assert report["reader"]["completion_tokens"] == 6
+    assert report["all"]["positives"] == 3
+    assert report["all"]["zero_overlap"] == 1
+    assert report["all"]["normalized_exact_count"] == 1
+    assert report["by_retrieval"]["positive_hit_at_10"] == report["all"]
+    assert "pending" in md.read_text().lower()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["mixed", "partial", "unsigned", "drift", "usage", "config", "alias", "key", "answer"],
+)
+def test_reader_report_rejects_unverifiable_or_overwriting_inputs(tmp_path, failure):
+    args = _reader_report_args(tmp_path)
+    folder = tmp_path / "offline"
+    reader = folder / "reader_inputs.jsonl"
+    result = folder / "reader_outputs.jsonl"
+    state = folder / "reader_outputs.jsonl.checkpoint.json"
+    if failure == "mixed":
+        (folder / "gold_key.json").write_text("{}")
+    elif failure == "partial":
+        result.write_text(result.read_text().splitlines()[0] + "\n")
+    elif failure == "unsigned":
+        state.unlink()
+    elif failure == "drift":
+        reader.write_text(reader.read_text().replace("entry", "Entry"))
+    elif failure == "config":
+        args[-1] = "other-reader"
+    elif failure == "alias":
+        args += ["--markdown-out", str(tmp_path / "dataset.json")]
+    elif failure == "key":
+        args += ["--json-out", str(tmp_path / "gold_key.json")]
+    else:
+        obj = json.loads(state.read_text())
+        entry = next(iter(obj["entries"].values()))
+        if failure == "usage":
+            entry["prompt_tokens"] = -2
+        else:
+            entry["answer"] = "wrong"
+        state.write_text(json.dumps(obj))
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError):
+        main(args)
+    assert all(p.read_bytes() == v for p, v in before.items())
+
+
+def test_reader_report_excludes_unanswerable_groups_and_separates_misses(tmp_path, capsys):
+    args = _reader_report_args(tmp_path)
+    gold_path = tmp_path / "gold_key.json"
+    gold = json.loads(gold_path.read_text())
+    data_path = tmp_path / "dataset.json"
+    data = json.loads(data_path.read_text())
+    data[0]["qa"][0].update(category=5, adversarial_answer="trap")
+    gold["sample#q0"].update(
+        category="adversarial",
+        gold_answer="UNANSWERABLE / FALSE PREMISE (adversarial trap: trap)",
+        is_abstention=True,
+        retrieval_hit_at_5=True,
+    )
+    gold["sample#q1"]["retrieval_hit_at_10"] = False
+    data_path.write_text(json.dumps(data))
+    gold_path.write_text(json.dumps(gold))
+    md = tmp_path / "aggregate.md"
+    assert main(args + ["--markdown-out", str(md)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["all"]["positives"] == 2
+    assert report["all"]["normalized_exact_count"] == 0
+    assert report["all"]["hit_at_10"] == 1
+    assert report["retrieval"]["positive_hits_at_5"] == 0
+    assert report["by_retrieval"]["positive_miss_at_10"]["zero_overlap"] == 1
+    assert report["by_retrieval"]["positive_hit_at_10"]["zero_overlap"] == 0
+    assert "mean_token_f1" not in report["categories"]["adversarial"]
+    assert "| adversarial | 1 | 0 | 0 | — | — | — | — |" in md.read_text()
+
+
+@pytest.mark.parametrize("alias", ["two", "symlink", "hardlink", "checkpoint", "key"])
+def test_report_output_cannot_alias_sources_or_each_other(tmp_path, alias):
+    args = _reader_report_args(tmp_path)
+    out = tmp_path / "aggregate"
+    state = tmp_path / "offline" / "reader_outputs.jsonl.checkpoint.json"
+    if alias == "two":
+        args += ["--markdown-out", str(out)]
+    elif alias == "symlink":
+        out.symlink_to(state)
+    elif alias == "hardlink":
+        out.hardlink_to(state)
+    elif alias == "key":
+        out.hardlink_to(tmp_path / "gold_key.json")
+    else:
+        out = state
+    with pytest.raises(ValueError):
+        main(args + ["--json-out", str(out)])

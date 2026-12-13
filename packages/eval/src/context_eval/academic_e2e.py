@@ -1444,6 +1444,32 @@ def _history_text(value: str) -> str:
     return re.sub(r"(?i)<(/?memory_history)\s*>", r"&lt;\1&gt;", value)
 
 
+def reader_journal(
+    output: Path,
+    *,
+    suite: str,
+    mode: str,
+    model: str,
+    base_url: str | None,
+    input_sha256: str,
+    dataset: Path | None,
+) -> StageJournal:
+    """Bind an interrupted run or local report to exactly the same reading protocol."""
+    return StageJournal(
+        output,
+        config={
+            "stage": "reader-v2",
+            "suite": suite,
+            "mode": mode,
+            "model": model,
+            "base_url": base_url,
+            "input": input_sha256,
+            "dataset": digest(dataset) if dataset else None,
+            "prompts": [READER_SYSTEM_PROMPT, AGENTIC_TURN1_SYSTEM_PROMPT],
+        },
+    )
+
+
 def run_api_reader(
     pack_dir: Path,
     *,
@@ -1488,18 +1514,14 @@ def run_api_reader(
         raise ValueError("Reader selection is empty or includes unknown IDs")
     out_path = pack_dir / out_filename
     use_agentic = agentic_dataset_path is not None
-    journal = StageJournal(
+    journal = reader_journal(
         out_path,
-        config={
-            "stage": "reader-v2",
-            "suite": suite,
-            "mode": locomo_mode,
-            "model": reader_cfg["model"],
-            "base_url": reader_cfg.get("base_url"),
-            "input": digest(input_path),
-            "dataset": digest(agentic_dataset_path) if agentic_dataset_path else None,
-            "prompts": [READER_SYSTEM_PROMPT, AGENTIC_TURN1_SYSTEM_PROMPT],
-        },
+        suite=suite,
+        mode=locomo_mode,
+        model=reader_cfg["model"],
+        base_url=reader_cfg.get("base_url"),
+        input_sha256=digest(input_path),
+        dataset=agentic_dataset_path,
     )
     todo = [
         r
