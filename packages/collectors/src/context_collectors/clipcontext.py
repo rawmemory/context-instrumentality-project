@@ -388,9 +388,7 @@ class ClipContextCollector:
         if events:
             report.events_emitted += len(events)
             res = sink.emit_batch(self.name, events)
-            report.created += res.get("created", 0)
-            report.existing += res.get("existing", 0)
-            report.spooled += res.get("spooled", 0)
+            report.add_receipt(res)
 
         # 2. Propagate revoked / deleted clipboard items
         revoked_ids = sorted(set(prior_fps.keys()) - set(current_fps.keys()))
@@ -517,9 +515,7 @@ class ClipContextCollector:
             if chunk_events:
                 report.events_emitted += len(chunk_events)
                 res = sink.emit_batch(self.name, chunk_events)
-                report.created += res.get("created", 0)
-                report.existing += res.get("existing", 0)
-                report.spooled += res.get("spooled", 0)
+                report.add_receipt(res)
 
             new_seen_chunks[chunk_path.name] = chunk_sig
             new_chunk_item_ids[chunk_path.name] = chunk_ids

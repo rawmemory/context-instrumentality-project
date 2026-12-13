@@ -687,9 +687,7 @@ class AudioCollector:
         if events:
             report.events_emitted += len(events)
             res = sink.emit_batch(self.name, events)
-            report.created += res.get("created", 0)
-            report.existing += res.get("existing", 0)
-            report.spooled += res.get("spooled", 0)
+            report.add_receipt(res)
         elif handled_this_pass == 0:
             report.sources_unchanged += 1
 
@@ -853,9 +851,7 @@ class AudioCollector:
         if events:
             report.events_emitted += len(events)
             res = sink.emit_batch(self.name, events)
-            report.created += res.get("created", 0)
-            report.existing += res.get("existing", 0)
-            report.spooled += res.get("spooled", 0)
+            report.add_receipt(res)
         # Failed sends must never consume the retry cursor.
         for checkpoint in pending_checkpoints:
             checkpoints.put(self.name, **checkpoint)
@@ -1115,9 +1111,7 @@ class AudioCollector:
         if winner_events:
             report.events_emitted += len(winner_events)
             res = sink.emit_batch(self.name, winner_events)
-            report.created += res.get("created", 0)
-            report.existing += res.get("existing", 0)
-            report.spooled += res.get("spooled", 0)
+            report.add_receipt(res)
 
         # Record superseded overlap segments in checkpoints so they never re-trigger duplicates
         for dup in superseded:

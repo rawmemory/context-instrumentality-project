@@ -1509,9 +1509,7 @@ class ChatInboxCollector:
                     chunk = events[idx : idx + 500]
                     res = sink.emit_batch(self.name, chunk)
                     report.events_emitted += len(chunk)
-                    report.created += res.get("created", 0)
-                    report.existing += res.get("existing", 0)
-                    report.spooled += res.get("spooled", 0)
+                    report.add_receipt(res)
             checkpoints.put(
                 self.name,
                 source_key,

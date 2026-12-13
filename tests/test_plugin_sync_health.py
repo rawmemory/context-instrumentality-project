@@ -93,3 +93,59 @@ def test_freshness_remembers_previous_success_but_exposes_degraded_attempt(manag
     assert source["last_successful_sync_at_ms"] == now - DAY
     assert health["dimensions"]["ingestion"]["score"] < 100
     assert health["dimensions"]["freshness"]["metrics"]["stale_sources"] == []
+
+
+def test_manual_inbox_reports_health_without_enabling_auto_sync(manager):
+    from context_eval.plugin_manager import ConnectorManifest
+
+    manager._record_last_run(
+        PLUGIN, {"action": "sync_inbox", "ok": False, "status": "degraded", "at_ms": now_ms()}
+    )
+    assert manager.list_plugins_health_summary()[0]["last_run"]["ok"] is False
+    plugin = ConnectorManifest.model_validate(
+        {
+            "schema_version": 2,
+            "id": PLUGIN,
+            "name": "Manual import",
+            "version": "0.2.0",
+            "source_namespace": SRC,
+            "default_privacy": "local_only",
+            "actions": [{"id": "sync_inbox", "label": "Import", "command": ["python3"]}],
+        }
+    )
+    assert PluginManager.find_sync_action(plugin) is None
+
+
+def test_update_and_deleted_receipts_survive_local_and_http_delivery(tmp_path, monkeypatch):
+    from context_collectors.runtime import DirectHubSink, HttpHubSink, SyncReport
+    from context_hub.models import RawEventIn
+
+    event = RawEventIn.model_validate(
+        dict(
+            source=SRC,
+            kind="note",
+            actor="self",
+            t_start=now_ms(),
+            provenance={"connector": PLUGIN, "source_id": "v1"},
+            privacy={"tier": "local_only"},
+            content={"text": "original content"},
+        )
+    )
+    hub = HubStore(tmp_path)
+    local = DirectHubSink(hub)
+    first = local.emit_batch("fixture", [event])
+    event.content["text"] = "corrected words"
+    second = local.emit_batch("fixture", [event])
+    same = local.emit_batch("fixture", [event])
+    assert local.revoke(SRC, PLUGIN, "v1")
+    gone = local.emit_batch("fixture", [event])
+    hub.close()
+    report = SyncReport("fixture", SRC)
+    http = HttpHubSink("http://127.0.0.1:1", batch_size=1)
+    receipts = iter([first, second, same, gone])
+    monkeypatch.setattr(http, "_request_json", lambda *args: next(receipts))
+    report.add_receipt(http.emit_batch("fixture", [event] * 4))
+    totals = report.to_dict()
+    assert [
+        totals[k] for k in ("created", "updated", "existing", "deleted_skipped", "spooled")
+    ] == [1, 1, 1, 1, 0]

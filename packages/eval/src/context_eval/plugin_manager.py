@@ -54,6 +54,9 @@ ACTIVE_CORE_NAMESPACES = frozenset(
     {"browser", "clipboard", "window", "ai_chat", "voice", "vault", "notes.manual"}
 )
 SYNC_ACTION_IDS: tuple[str, ...] = ("sync", "sync_now", "sync_once")
+# Inbox imports are manual only. Include their receipts in health without
+# turning the action into a background capture source.
+DELIVERY_ACTION_IDS = (*SYNC_ACTION_IDS, "sync_inbox")
 NON_OK_ACTION_STATUSES = frozenset(
     {
         "error",
@@ -500,7 +503,7 @@ class PluginManager:
             # Retain the most recent real sync from pre-v2. A settings check
             # must not move the delivery clock or clear a failure.
             for plugin_id, record in runs.items():
-                if isinstance(record, dict) and record.get("action") in SYNC_ACTION_IDS:
+                if isinstance(record, dict) and record.get("action") in DELIVERY_ACTION_IDS:
                     syncs.setdefault(plugin_id, record)
             return {
                 "enabled": dict(obj.get("enabled") or {}),
@@ -575,7 +578,7 @@ class PluginManager:
             if state.get("_corrupt"):
                 return
             state.setdefault("last_runs", {})[plugin_id] = record
-            if record.get("action") in SYNC_ACTION_IDS:
+            if record.get("action") in DELIVERY_ACTION_IDS:
                 previous = state["last_syncs"].get(plugin_id)
                 previous = previous if isinstance(previous, dict) else {}
                 last_success = previous.get("at_ms") if previous.get("ok") else previous.get("last_success_at_ms")

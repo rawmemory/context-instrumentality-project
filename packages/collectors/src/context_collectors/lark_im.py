@@ -254,9 +254,7 @@ class LarkIMCollector:
             if events:
                 res = sink.emit_batch(self.name, events)
                 report.events_emitted += len(events)
-                report.created += res.get("created", 0)
-                report.existing += res.get("existing", 0)
-                report.spooled += res.get("spooled", 0)
+                report.add_receipt(res)
                 max_ts = max(ev.t_start for ev in events)
                 checkpoints.put(self.name, f"lark:{cid}", cursor={"last_ts_ms": max_ts})
                 report.watermark = str(max_ts)

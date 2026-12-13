@@ -52,6 +52,15 @@ class SyncReport:
     watermark: str | None = None
     message: str = ""
     errors: list[str] = field(default_factory=list)
+    updated: int = 0
+    deleted_skipped: int = 0
+
+    def add_receipt(self, receipt: dict[str, int]) -> None:
+        self.created += receipt.get("created", 0)
+        self.updated += receipt.get("updated", 0)
+        self.existing += receipt.get("existing", 0)
+        self.deleted_skipped += receipt.get("deleted_skipped", 0)
+        self.spooled += receipt.get("spooled", 0)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +71,8 @@ class SyncReport:
             "sources_unchanged": self.sources_unchanged,
             "events_emitted": self.events_emitted,
             "created": self.created,
+            "updated": self.updated,
+            "deleted_skipped": self.deleted_skipped,
             "existing": self.existing,
             "revoked": self.revoked,
             "skipped_errors": self.skipped_errors,
@@ -266,10 +277,12 @@ class DirectHubSink:
 
     def emit_batch(self, collector: str, events: list[RawEventIn]) -> dict[str, int]:
         if not events:
-            return {"created": 0, "existing": 0, "spooled": 0}
+            return {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "spooled": 0}
         res = self.store.ingest_batch(events)
         return {
             "created": int(res.get("created", 0)),
+            "updated": int(res.get("updated", 0)),
+            "deleted_skipped": int(res.get("deleted_skipped", 0)),
             "existing": int(res.get("existing", 0)),
             "spooled": 0,
         }
@@ -360,7 +373,7 @@ class HttpHubSink:
         return drained
 
     def emit_batch(self, collector: str, events: list[RawEventIn]) -> dict[str, int]:
-        totals = {"created": 0, "existing": 0, "spooled": 0}
+        totals = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "spooled": 0}
         if not events:
             return totals
         for idx in range(0, len(events), self.batch_size):
@@ -368,8 +381,8 @@ class HttpHubSink:
             payload = {"events": [ev.model_dump(exclude_none=True) for ev in chunk]}
             try:
                 res = self._request_json("POST", "/api/v2/events/batch", payload)
-                totals["created"] += int(res.get("created", 0))
-                totals["existing"] += int(res.get("existing", 0))
+                for field in ("created", "updated", "existing", "deleted_skipped"):
+                    totals[field] += int(res.get(field, 0))
             except (urllib.error.URLError, TimeoutError, OSError):
                 totals["spooled"] += self._append_spool(collector, events[idx:])
                 break
@@ -623,9 +636,9 @@ def run_collector(
             collector=collector.name,
             source=collector.source,  # type: ignore[arg-type]
             status=report.status,  # type: ignore[arg-type]
-            items_synced=report.created,
+            items_synced=report.created + report.updated,
             watermark=report.watermark,
-            message=report.message or f"created={report.created}, existing={report.existing}, errors={report.skipped_errors}",
+            message=report.message or f"created={report.created}, updated={report.updated}, existing={report.existing}, errors={report.skipped_errors}",
         )
     )
     return report

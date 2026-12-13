@@ -472,9 +472,7 @@ class AIChatCollector:
             return True
         report.events_emitted += len(events)
         res = sink.emit_batch(self.name, events)
-        report.created += res.get("created", 0)
-        report.existing += res.get("existing", 0)
-        report.spooled += res.get("spooled", 0)
+        report.add_receipt(res)
         # Only advance checkpoint if events were accepted or safely spooled
         return True
 

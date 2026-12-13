@@ -44,8 +44,10 @@ def transition(
     """The SDK hashes content independently of the renewable observation deadline."""
     src = row["source"]
     ctx = event.get("context") or {}
+    is_work = src == "dev.github" and row["kind"] in _WORK_KINDS
     if (
-        src not in ("calendar.local", "dev.github")
+        src != "calendar.local"
+        and not is_work
         and until is None
         and row["valid_until"] is None
         and ctx.get("consumption_mode") != "live_state"
@@ -55,7 +57,7 @@ def transition(
     before, after = _state(old_ctx), _state(ctx)
     # GitHub uses updatedAt. Calendar start times can legitimately move backwards.
     if event["t_observed"] < row["t_observed"] or (
-        src == "dev.github"
+        is_work
         and (
             event["t_start"] < row["t_start"]
             or (

@@ -1089,9 +1089,7 @@ class BrowserHistoryCollector:
         if bm_events:
             res = sink.emit_batch(self.name, bm_events)
             report.events_emitted += len(bm_events)
-            report.created += res.get("created", 0)
-            report.existing += res.get("existing", 0)
-            report.spooled += res.get("spooled", 0)
+            report.add_receipt(res)
         checkpoints.put(
             self.name,
             bm_key,
@@ -1173,9 +1171,7 @@ class BrowserHistoryCollector:
                 if events:
                     res = sink.emit_batch(self.name, events)
                     report.events_emitted += len(events)
-                    report.created += res.get("created", 0)
-                    report.existing += res.get("existing", 0)
-                    report.spooled += res.get("spooled", 0)
+                    report.add_receipt(res)
 
                 if max_ms <= cur_since:
                     has_more = False

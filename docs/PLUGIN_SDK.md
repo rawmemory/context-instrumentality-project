@@ -206,7 +206,7 @@ rawmemory-connector-example/
 - 同内容续期计为 `existing`，保留原文 ID、版本、索引和证据关系。续期保存在当前数据库中。仅从原文日志恢复后需再次同步以确认最新时效。首次设置或缩短有效期会写为更新，缺失截止字段不会取消已有期限。
 - `context.state` 或 `context.status` 的值为 `closed`、`merged`、`completed`、`done`、`canceled` 或 `cancelled` 时，事项离开实时列表。授权范围内仍能检索历史。旧观察不能撤销较新的状态，权限收紧仍会生效。
 - `GET /api/v2/context/health` 的 `live_active_count` 统计所有符合条件的活跃事项。默认 14 天日程窗口与 Agent 一致。单次返回的前 12 项、最多 50 项仅限制展示数量。
-- `last_event_at_ms` 表示最后新增事件，`last_sync_at_ms` 和 `last_successful_sync_at_ms` 分别表示最后一次同步尝试与成功。只有 `sync`、`sync_now` 和 `sync_once` 参与同步冷却计时。检测权限和检查环境不延迟新一轮采集。
+- `last_event_at_ms` 表示最后新增事件，`last_sync_at_ms` 和 `last_successful_sync_at_ms` 分别表示最后一次同步尝试与成功。只有 `sync`、`sync_now` 和 `sync_once` 参与同步冷却计时。手动导入动作 `sync_inbox` 只计入健康统计，保持手动触发。检测权限和检查环境不延迟新一轮采集。
 
 ### 4. 一键生成脚手架、校验与打包（`.rmplugin`）
 
