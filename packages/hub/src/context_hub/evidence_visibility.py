@@ -38,17 +38,7 @@ def raw_scope_sql(alias: str = "", *, at_ms: int | None = None) -> str:
 
 def episode_scope_sql(alias: str = "episodes", *, at_ms: int | None = None) -> str:
     """A legacy summary cannot identify which sentences came from a blocked source."""
-    if not alias.isidentifier():
-        raise ValueError("Invalid SQL alias")
-    return f"""({alias}.privacy_tier IN ('shareable','redacted')
-        AND COALESCE({alias}.primary_source,'')!='vault' COLLATE NOCASE
-        AND COALESCE({alias}.primary_source,'') NOT LIKE 'vault.%'
-        AND NOT EXISTS (
-            SELECT 1 FROM episode_events member
-            CROSS JOIN raw_events origin ON origin.id=member.raw_id
-            WHERE member.episode_id={alias}.id AND origin.deleted=0
-              AND NOT ({raw_scope_sql('origin', at_ms=at_ms)})
-        ))"""
+    return evidence_sql("episode", alias, at_ms=at_ms)
 
 
 def link_scope_sql() -> str:

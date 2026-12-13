@@ -156,15 +156,15 @@ def plan_updates(store: HubStore, conn: sqlite3.Connection, ids: list[str], now:
     _enqueue(store, conn, updates, now)
 
 
-def plan_memory_removal(
-    store: HubStore, conn: sqlite3.Connection, project: str | None, now: int,
+def plan_memory_updates(
+    store: HubStore, conn: sqlite3.Connection, projects: set[str | None], now: int,
 ) -> None:
+    """Refresh only existing generated pages for the affected projects and index."""
     root = store.markdown.root
     if not root.is_dir() or root.is_symlink() or not any(root.iterdir()):
         return
     updates = {("index", "memory")}
-    if project:
-        updates.add(("project", project))
+    updates.update(("project", project) for project in projects if project)
     _enqueue(store, conn, updates, now)
 
 

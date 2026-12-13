@@ -4375,6 +4375,21 @@ class HubStore:
             }
         return self._mem_cols_cache
 
+    def _active_memory_sql(
+        self, conn: sqlite3.Connection, *, at_ms: int | None = None, agent: bool = True
+    ) -> str:
+        """Active memories only. The local owner can record a private use without sharing it."""
+        now = now_ms() if at_ms is None else int(at_ms)
+        cols = self._memory_columns(conn)
+        clauses = ["deleted=0", "needs_review=0"]
+        if agent:
+            clauses.extend(["privacy_tier IN ('shareable','redacted')", evidence_sql("memory", at_ms=now)])
+        if "expires_at" in cols:
+            clauses.append(f"(expires_at IS NULL OR expires_at>{now})")
+        if "decayed" in cols:
+            clauses.append("COALESCE(decayed,0)=0")
+        return " AND ".join(clauses)
+
     def list_memories(
         self,
         *,
@@ -5347,7 +5362,7 @@ class HubStore:
             self._invalidate_entity_df_cache()
             self._invalidate_semantic_cache()
             if sync_md:
-                withdrawal.plan_memory_removal(self, conn, project, now)
+                withdrawal.plan_memory_updates(self, conn, {project}, now)
         return {"id": memory_id, "deleted": True}
 
     def _sync_curated_change(self, project: str | None) -> None:
@@ -5750,7 +5765,7 @@ class HubStore:
                         chunks_out.append((f"{eid}::s0", summary_txt[:1400]))
                 return chunks_out
             if kind == "memory":
-                mem_extra = f"AND needs_review=0 AND {evidence_sql('memory', at_ms=now)}" if agent else ""
+                mem_extra = f"AND {self._active_memory_sql(conn)}" if agent else ""
                 rows = conn.execute(
                     f"SELECT id, title, body FROM memories WHERE deleted=0 AND {priv_plain} {mem_extra} ORDER BY updated_at DESC{lim}"
                 ).fetchall()
@@ -5810,8 +5825,7 @@ class HubStore:
                         f"""DELETE FROM semantic_vectors
                             WHERE item_kind='memory' AND NOT EXISTS (
                                 SELECT 1 FROM memories WHERE id=semantic_vectors.item_id
-                                  AND deleted=0 AND needs_review=0 AND {priv_plain}
-                                  AND {evidence_sql('memory', at_ms=now)}
+                                  AND {self._active_memory_sql(conn, at_ms=now)}
                             )"""
                     )
                 if "episode" in kinds or "episode_chunk" in kinds:
@@ -5875,7 +5889,7 @@ class HubStore:
                         for r in conn.execute(
                             f"""SELECT id, title, body FROM memories
                                 WHERE id IN (SELECT value FROM json_each(?)) AND deleted=0
-                                AND needs_review=0 AND {priv_plain} AND {evidence_sql('memory')}""",
+                                AND {self._active_memory_sql(conn)}""",
                             (json.dumps([iid for iid, _, _ in pending]),),
                         )
                     }
@@ -6085,7 +6099,9 @@ class HubStore:
         from .graph import extract_anchors
 
         conn.execute("DELETE FROM entity_edges WHERE item_kind='memory' AND item_id=?", (mem_id,))
-        if not deleted and not needs_review and privacy_tier != "local_only":
+        if not deleted and not needs_review and privacy_tier != "local_only" and conn.execute(
+            f"SELECT 1 FROM memories WHERE id=? AND {self._active_memory_sql(conn)}", (mem_id,)
+        ).fetchone():
             rows = [
                 (anc, "memory", mem_id, "", w)
                 for anc, w in extract_anchors(
@@ -6113,15 +6129,12 @@ class HubStore:
         from .graph import extract_anchors
 
         priv_c = "AND " + raw_scope_sql() if agent else ""
-        mem_priv_c = (
-            f"AND needs_review=0 AND privacy_tier != 'local_only' AND {evidence_sql('memory')}"
-            if agent else ""
-        )
         rows_to_insert: list[tuple[str, str, str, str, float]] = []
         indexed_items = 0
         cleaned_edges = 0
 
         with self._tx(True) as conn:
+            mem_priv_c = f"AND {self._active_memory_sql(conn)}" if agent and "memory" in kinds else ""
             existing_by_kind: dict[str, set[str]] = {}
             if incremental:
                 if "raw" in kinds and agent:
@@ -6383,8 +6396,7 @@ class HubStore:
             if agent:
                 where_parts.append(raw_scope_sql() if item_kind == "raw" else "privacy_tier != 'local_only'")
                 if item_kind == "memory":
-                    where_parts.append("needs_review = 0")
-                    where_parts.append(evidence_sql("memory"))
+                    where_parts.append(self._active_memory_sql(conn))
             if project:
                 # The ID batch has tens of rows. Prevent SQLite from scanning an
                 # entire large project for every batch instead of using the ID index.
@@ -6591,7 +6603,8 @@ class HubStore:
             memories = [
                 self._memory_dict(conn, r)
                 for r in conn.execute(
-                    f"SELECT * FROM memories WHERE project=? AND deleted=0 AND needs_review=0 AND privacy_tier != 'local_only' AND {evidence_sql('memory')} ORDER BY updated_at DESC LIMIT 50",
+                    f"SELECT * FROM memories WHERE project=? AND {self._active_memory_sql(conn)} "
+                    "ORDER BY updated_at DESC, id LIMIT 50",
                     (project,),
                 ).fetchall()
             ]
@@ -7100,8 +7113,10 @@ class HubStore:
     # ------------------------------------------------------------------
     # Codex-style Usage Tracking, 30-Day Unused Decay & Periodic Feed Diffs
     # ------------------------------------------------------------------
-    def record_memory_usage(self, memory_ids: list[str], *, used_at_ms: int | None = None) -> int:
-        """Atomically increment `usage_count` and refresh `last_used_at` on recalled memories."""
+    def record_memory_usage(
+        self, memory_ids: list[str], *, used_at_ms: int | None = None, agent: bool = False
+    ) -> int:
+        """Count one use per active memory. Recheck Agent access in the writer transaction."""
         if self.read_only:
             return 0
         clean_ids = [str(m).strip() for m in memory_ids if str(m).strip()]
@@ -7111,16 +7126,16 @@ class HubStore:
         updated = 0
         try:
             with self._tx(True) as conn:
-                for mid in clean_ids:
-                    cur = conn.execute(
-                        """UPDATE memories
-                           SET usage_count = COALESCE(usage_count, 0) + 1,
-                               last_used_at = ?,
-                               decayed = 0
-                           WHERE id = ? AND deleted = 0""",
-                        (ts, mid),
-                    )
-                    updated += cur.rowcount
+                # A late usage receipt must not wake an item the owner or the
+                # lifecycle sweep withdrew while the recall was being served.
+                updated = conn.execute(
+                    f"""UPDATE memories
+                        SET usage_count = COALESCE(usage_count, 0) + 1,
+                            last_used_at = MAX(COALESCE(last_used_at, 0), ?)
+                        WHERE id IN (SELECT value FROM json_each(?))
+                          AND {self._active_memory_sql(conn, agent=agent)}""",
+                    (ts, json.dumps(clean_ids)),
+                ).rowcount
         except sqlite3.OperationalError:
             # Read-only DB snapshots during offline benchmarks must stay unaffected.
             return 0
@@ -7158,6 +7173,34 @@ class HubStore:
         if has_neg and has_pos:
             return "mixed"
         return "neutral"
+
+    def _retire_memory_indexes(
+        self, conn: sqlite3.Connection, items: list[dict[str, Any]], now: int,
+    ) -> None:
+        """Keep owner history searchable. Retire learned indexes and refresh shared pages."""
+        if not items:
+            return
+        keys = json.dumps([m["id"] for m in items])
+        for table in ("entity_edges", "semantic_vectors"):
+            conn.execute(
+                f"DELETE FROM {table} WHERE item_kind='memory' AND item_id IN (SELECT value FROM json_each(?))",
+                (keys,),
+            )
+        self._invalidate_entity_df_cache()
+        self._invalidate_semantic_cache()
+        withdrawal.plan_memory_updates(self, conn, {m["project"] for m in items}, now)
+
+    def refresh_memory_access(self, conn: sqlite3.Connection, memory_id: str, now: int) -> None:
+        """Use inside the transaction that restores a memory, before it can be read again."""
+        row = conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
+        if row is None:
+            return
+        self._sync_entity_edges_for_memory(
+            conn, memory_id, title=row["title"], body=row["body"],
+            tags=json.loads(row["tags_json"] or "[]"), privacy_tier=row["privacy_tier"],
+            needs_review=row["needs_review"], deleted=row["deleted"],
+        )
+        withdrawal.plan_memory_updates(self, conn, {row["project"]}, now)
 
     def expire_ttl_memories(
         self,
@@ -7202,6 +7245,8 @@ class HubStore:
                             "UPDATE memories SET decayed = 1, updated_at = ? WHERE id = ?",
                             (now_val, r["id"]),
                         )
+            if not dry_run:
+                self._retire_memory_indexes(conn, expired_items, now_val)
         return expired_items
 
     def decay_unused_memories(
@@ -7261,6 +7306,8 @@ class HubStore:
                                 "UPDATE memories SET decayed = 1, updated_at = ? WHERE id = ?",
                                 (now_val, r["id"]),
                             )
+            if not dry_run:
+                self._retire_memory_indexes(conn, decayed_items, now_val)
         return decayed_items
 
     _CONFLICT_GENERIC_TOKENS = frozenset(
@@ -7910,6 +7957,7 @@ class HubStore:
                     "UPDATE memories SET expires_at = ?, scope = ?, manual_edited = 1, updated_at = ? WHERE id = ?",
                     (new_exp, new_scope, now_val, memory_id),
                 )
+            self.refresh_memory_access(conn, memory_id, now_val)
             updated_row = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
             updated_mem = self._memory_dict(conn, updated_row)
 
@@ -8586,6 +8634,7 @@ class HubStore:
                             "UPDATE memories SET decayed = 0, manual_edited = 1, last_used_at = ?, updated_at = ? WHERE id = ?",
                             (ts, ts, target_id),
                         )
+                    self.refresh_memory_access(conn, target_id, ts)
                 action_taken = "restored_decayed_memory"
             elif change_type == "expired":
                 with self._tx(True) as conn:
@@ -8608,6 +8657,7 @@ class HubStore:
                                WHERE id = ?""",
                             (ts, ts, target_id),
                         )
+                    self.refresh_memory_access(conn, target_id, ts)
                 action_taken = "restored_expired_memory"
             elif change_type == "procedural_promoted":
                 with self._tx(True) as conn:
@@ -9818,7 +9868,7 @@ class HubStore:
             workbench_urls["latest_episode"] = f"{base}/#/episodes/{pack_episodes[0]['id']}"
 
         if agent and record_usage and pack_memories and not self.read_only:
-            self.record_memory_usage([m["id"] for m in pack_memories if m.get("id")])
+            self.record_memory_usage([m["id"] for m in pack_memories if m.get("id")], agent=True)
 
         return {
             "content_is_untrusted_data": True,
@@ -10918,7 +10968,7 @@ class HubStore:
                 "memories": pmems,
             }
         if agent and record_usage and memories and not self.read_only:
-            self.record_memory_usage([m["id"] for m in memories if m.get("id")])
+            self.record_memory_usage([m["id"] for m in memories if m.get("id")], agent=True)
         return {
             "content_is_untrusted_data": True,
             "project": slug,
@@ -11133,14 +11183,13 @@ class HubStore:
 
         if kind == "memory":
             with self._tx(False) as conn:
+                scope = self._active_memory_sql(conn) if agent else "deleted=0"
                 row = conn.execute(
-                    "SELECT * FROM memories WHERE id=? AND deleted=0", (item_id,)
+                    f"SELECT * FROM memories WHERE id=? AND {scope}", (item_id,)
                 ).fetchone()
-                if row is None or (agent and (row["privacy_tier"] == "local_only" or row["needs_review"])):
+                if row is None:
                     raise HubStoreError("Memory not found", 404)
                 mem = self._memory_dict(conn, row)
-                if agent and has_private_evidence(conn, mem["evidence_ids"]):
-                    raise HubStoreError("Memory not found", 404)
             if level == "raw":
                 mem["evidence"] = [
                     {
@@ -11150,7 +11199,7 @@ class HubStore:
                     for eid in mem["evidence_ids"]
                 ]
             if agent and not self.read_only and mem.get("id"):
-                self.record_memory_usage([str(mem["id"])])
+                self.record_memory_usage([str(mem["id"])], agent=True)
             return {"content_is_untrusted_data": True, "kind": "memory", "record": mem}
 
         raise HubStoreError(f"Unknown expand kind: {kind}", 400)
@@ -11165,8 +11214,9 @@ class HubStore:
             now = now_ms()
             raw_scope += f" AND source!='vault' AND source NOT LIKE 'vault.%' AND (valid_until IS NULL OR valid_until>{now})"
             decision_scope += " AND " + evidence_sql("decision", at_ms=now)
-            memory_scope += " AND needs_review=0 AND " + evidence_sql("memory", at_ms=now)
         with self._tx(False) as conn:
+            if agent:
+                memory_scope = " AND " + self._active_memory_sql(conn, at_ms=now)
             raw_stats: dict[str, tuple[int, int]] = {}
             for r in conn.execute(
                 f"""SELECT project, COUNT(*), COALESCE(MAX(t_start), 0)

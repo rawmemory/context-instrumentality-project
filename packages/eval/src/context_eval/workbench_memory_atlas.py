@@ -1930,6 +1930,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                                 ),
                             ),
                         )
+                    store.refresh_memory_access(conn, item_id, ts)
                 else:
                     if "last_used_at" in m_cols:
                         conn.execute(

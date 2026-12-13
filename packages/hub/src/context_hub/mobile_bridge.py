@@ -28,7 +28,7 @@ from typing import Any
 
 from .atomic_io import atomic_write_json
 from .cloud_files import local_file_stat, safe_directory
-from .evidence_visibility import has_private_evidence, safe_text
+from .evidence_visibility import has_private_evidence, ordinary_source, safe_text
 from .mobile_grounding import EVIDENCE_ID, item_stamps, verified_citations
 from .mobile_publish import assert_no_symlink
 from .mobile_queue import archive_request, queue_files, read_request, request_id
@@ -82,19 +82,19 @@ def _load_grounded_pack(conn: sqlite3.Connection, refs: list[list[str]]) -> dict
         if (
             not row
             or row["privacy_tier"] not in {"shareable", "redacted"}
-            or row["project"] == "vault"
+            or not ordinary_source(row["project"])
         ):
             continue
         if table == "memories" and (
             row["deleted"]
             or row["needs_review"]
             or row["decayed"]
-            or (row["expires_at"] and row["expires_at"] <= now_ms())
+            or (row["expires_at"] is not None and row["expires_at"] <= now_ms())
         ):
             continue
         if table == "decisions" and row["status"] != "active":
             continue
-        if table == "episodes" and row["primary_source"] == "vault":
+        if table == "episodes" and not ordinary_source(row["primary_source"]):
             continue
         evidence = (
             [
