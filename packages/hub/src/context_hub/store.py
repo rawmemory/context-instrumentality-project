@@ -4192,6 +4192,11 @@ class HubStore:
                 (row["id"],),
             ).fetchall()
         ]
+        markdown_path = row["markdown_path"]
+        if agent and markdown_path and not self.markdown.matches_generated(
+            Path(markdown_path), "episode", id=row["id"],
+        ):
+            markdown_path = None
         return {
             "id": row["id"],
             "title": agent_episode_title(row["title"], row["primary_source"]) if agent else row["title"],
@@ -4205,7 +4210,7 @@ class HubStore:
             "boundary_reason": row["boundary_reason"],
             "entities": json.loads(row["entities_json"] or "[]"),
             "privacy_tier": row["privacy_tier"],
-            "markdown_path": row["markdown_path"],
+            "markdown_path": markdown_path,
             "curated_by": row["curated_by"],
             "revision": row["revision"],
             "created_at": row["created_at"],
@@ -4872,9 +4877,11 @@ class HubStore:
                 if p:
                     written_md.append(p)
             for proj in touched_projects:
-                written_md.append(self.sync_markdown_for_project(proj))
+                if path := self.sync_markdown_for_project(proj):
+                    written_md.append(path)
             for d_str in touched_dates:
-                written_md.append(self.sync_markdown_for_day(d_str))
+                if path := self.sync_markdown_for_day(d_str):
+                    written_md.append(path)
             written_md.extend(self.sync_markdown_memory_layer())
 
         if sync_md:
@@ -6576,7 +6583,7 @@ class HubStore:
             )
         return rel_path
 
-    def sync_markdown_for_project(self, project: str) -> str:
+    def sync_markdown_for_project(self, project: str) -> str | None:
         all_profiles = self.list_project_profiles(agent=True)
         slug = self.project_resolver.resolve({"project": project}) or project.strip()
         profile = next((p for p in all_profiles if p["project"] == slug), None)
@@ -6617,7 +6624,7 @@ class HubStore:
             children_profiles=children_profiles,
         )
 
-    def sync_markdown_for_day(self, date_str: str) -> str:
+    def sync_markdown_for_day(self, date_str: str) -> str | None:
         dt = datetime.datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=datetime.UTC)
         start_ms = int(dt.timestamp() * 1000)
         end_ms = start_ms + 86_400_000 - 1
@@ -6706,8 +6713,8 @@ class HubStore:
                 continue
             seen_proj_slugs.add(slug)
             proj_file = self.markdown.root / "projects" / f"{slug}.md"
-            if refresh_projects or not proj_file.is_file():
-                written.append(self.sync_markdown_for_project(pname))
+            if (refresh_projects or not proj_file.is_file()) and (path := self.sync_markdown_for_project(pname)):
+                written.append(path)
         if existing_only and not self.markdown.matches_generated(Path("MEMORY.md"), "memory_index"):
             return written
         index_path = self.markdown.write_memory_index(
@@ -6719,7 +6726,8 @@ class HubStore:
             user_profile=user_profile,
             project_profiles=all_profiles,
         )
-        written.insert(0, index_path)
+        if index_path:
+            written.insert(0, index_path)
         return written
 
     def export_static_memory_bundle(

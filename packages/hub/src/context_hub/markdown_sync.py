@@ -8,11 +8,13 @@ import posixpath
 import re
 import shutil
 import tempfile
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
 
+from . import markdown_ownership as ownership
 from .privacy import redact_sensitive_text
 
 
@@ -31,7 +33,9 @@ def _date_str(ms: int) -> str:
     return dt.strftime("%Y-%m-%d")
 
 
-def _atomic_write(path: Path, text: str) -> None:
+def _atomic_write(
+    path: Path, text: str, *, still_current: Callable[[], bool] | None = None,
+) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(
         dir=path.parent, mode="w", encoding="utf-8", delete=False, prefix=".md-"
@@ -44,7 +48,13 @@ def _atomic_write(path: Path, text: str) -> None:
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
-    os.replace(tmp_path, path)
+    try:
+        if still_current is not None and not still_current():
+            return False
+        os.replace(tmp_path, path)
+        return True
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _render_doc(frontmatter: dict[str, Any], body: str) -> str:
@@ -337,37 +347,54 @@ class MarkdownSync:
 
     def matches_generated(self, relative: Path, kind: str, **fields: str) -> bool:
         path = self.managed_path(relative)
-        if path is None or not path.is_file():
-            return False
-        try:
-            with path.open("r", encoding="utf-8") as file:
-                head = file.read(65536)
-            if not head.startswith("---\n") or "\n---\n" not in head[4:]:
-                return False
-            meta = yaml.safe_load(head[4:].split("\n---\n", 1)[0])
-        except (OSError, ValueError, RecursionError, yaml.YAMLError):
-            return False
-        return (isinstance(meta, dict) and meta.get("type") == kind
-                and all(str(meta.get(k)) == v for k, v in fields.items()))
+        return path is not None and ownership.matches(path, kind, fields)
 
     def remove_generated_episode(self, rel_path: str, episode_id: str) -> None:
-        path = Path(rel_path)
-        if (path.parts[:1] == ("episodes",) and path.suffix == ".md"
-                and self.matches_generated(path, "episode", id=episode_id)):
-            (self.root / path).unlink(missing_ok=True)
+        relative = Path(rel_path)
+        path = self.managed_path(relative)
+        if path is None or relative.parts[:1] != ("episodes",) or relative.suffix != ".md":
+            return
+        prior = ownership.file_version(path)
+        if (prior and self.matches_generated(relative, "episode", id=episode_id)
+                and self.managed_path(relative) == path and ownership.file_version(path) == prior):
+            path.unlink(missing_ok=True)
 
-    def _write_managed(self, relative: Path, text: str) -> None:
+    def _write_managed(
+        self,
+        relative: Path,
+        metadata: dict[str, Any],
+        lines: list[str],
+        *,
+        limits: tuple[int, int] | None = None,
+    ) -> str | None:
         path = self.managed_path(relative)
         if path is None:
             raise ValueError("Unsafe generated Markdown location")
-        _atomic_write(path, text)
+        prior = ownership.file_version(path)
+        if prior and not self.matches_generated(relative, metadata["type"], **ownership.identity(metadata)):
+            return None
+        text = _render_doc({**metadata, "raw_memory_format": 1, ownership.FIELD: ownership.BLANK}, "\n".join(lines))
+        if limits:
+            text, _ = cap_markdown_index(text, max_lines=limits[0], max_bytes=limits[1])
+        sealed = ownership.seal(text)
+        if not sealed:
+            return None
+
+        def current() -> bool:
+            return self.managed_path(relative) == path and ownership.file_version(path) == prior
+
+        return relative.as_posix() if _atomic_write(path, sealed, still_current=current) else None
+
+    def _project_link(self, project: str) -> str:
+        rel = Path("projects") / f"{_slug(project, 64)}.md"
+        return f"`{rel.as_posix()}`" if self.matches_generated(rel, "project", project=project) else ""
 
     def write_episode(
         self,
         episode: dict[str, Any],
         events: list[dict[str, Any]],
         decisions: list[dict[str, Any]],
-    ) -> str:
+    ) -> str | None:
         t_start = int(episode["t_start"])
         dt = datetime.datetime.fromtimestamp(max(0, t_start) / 1000.0, tz=datetime.UTC)
         short_id = re.sub(r"[^\w-]", "_", episode["id"][-8:])
@@ -422,8 +449,7 @@ class MarkdownSync:
                 f"  `raw_id: {ev['id']}` · `locator: {locator}`"
             )
 
-        self._write_managed(rel_path, _render_doc(fm, "\n".join(lines)))
-        return rel_path.as_posix()
+        return self._write_managed(rel_path, fm, lines)
 
     def write_project(
         self,
@@ -434,7 +460,7 @@ class MarkdownSync:
         *,
         profile: dict[str, Any] | None = None,
         children_profiles: list[dict[str, Any]] | None = None,
-    ) -> str:
+    ) -> str | None:
         rel_path = Path("projects") / f"{_slug(project, 64)}.md"
         decisions = [d for d in decisions if str(d.get("privacy_tier") or "shareable") != "local_only"]
         episodes = [ep for ep in episodes if str(ep.get("privacy_tier") or "shareable") != "local_only"]
@@ -475,7 +501,8 @@ class MarkdownSync:
                 lines += [str(profile["summary"]).strip(), ""]
             meta_bits: list[str] = []
             if parent_proj:
-                meta_bits.append(f"所属父项目：`{parent_proj}`（`projects/{_slug(parent_proj, 64)}.md`）")
+                link = self._project_link(parent_proj)
+                meta_bits.append(f"所属父项目：`{parent_proj}`" + (f"（{link}）" if link else ""))
             if profile.get("repos"):
                 meta_bits.append("仓库：" + ", ".join(f"`{r}`" for r in profile["repos"][:6]))
             if profile.get("domains"):
@@ -491,8 +518,9 @@ class MarkdownSync:
                     cdisp = str(cp.get("display_name") or cslug).strip()
                     csum = _compact_one_line(str(cp.get("summary") or ""), 140)
                     label = f"**{cdisp}** (`{cslug}`)" if cdisp != cslug else f"**`{cslug}`**"
+                    link = self._project_link(cslug)
                     lines.append(
-                        f"- {label}（`projects/{_slug(cslug, 64)}.md`）"
+                        f"- {label}" + (f"（{link}）" if link else "")
                         + (f"：{csum}" if csum else "")
                     )
                 lines.append("")
@@ -538,15 +566,14 @@ class MarkdownSync:
                 f"- `{_date_str(int(ep['t_start']))}` **{ep['title']}** (`{ep['status']}`) — {summary}"
             )
 
-        self._write_managed(rel_path, _render_doc(fm, "\n".join(lines)))
-        return rel_path.as_posix()
+        return self._write_managed(rel_path, fm, lines)
 
     def write_daily(
         self,
         date_str: str,
         episodes: list[dict[str, Any]],
         decisions: list[dict[str, Any]],
-    ) -> str:
+    ) -> str | None:
         rel_path = Path("daily") / f"{date_str}.md"
         episodes = [ep for ep in episodes if str(ep.get("privacy_tier") or "shareable") != "local_only"]
         decisions = [d for d in decisions if str(d.get("privacy_tier") or "shareable") != "local_only"]
@@ -578,8 +605,7 @@ class MarkdownSync:
         else:
             lines.append("_当日暂无记录。_")
 
-        self._write_managed(rel_path, _render_doc(fm, "\n".join(lines)))
-        return rel_path.as_posix()
+        return self._write_managed(rel_path, fm, lines)
 
     def write_memory_views(self, memories: list[dict[str, Any]], *, existing_only: bool = False) -> list[str]:
         """Materialize categorized durable Memory views under `markdown/memories/`."""
@@ -629,8 +655,8 @@ class MarkdownSync:
                         + f"\n- 证据：{ev_ids or '_无_'}\n\n"
                         f"{m['body']}\n"
                     )
-            self._write_managed(rel_path, _render_doc(fm, "\n".join(lines)))
-            written.append(rel_path.as_posix())
+            if path := self._write_managed(rel_path, fm, lines):
+                written.append(path)
         return written
 
     def write_memory_index(
@@ -645,7 +671,7 @@ class MarkdownSync:
         project_profiles: list[dict[str, Any]] | None = None,
         max_lines: int = MEMORY_INDEX_MAX_LINES,
         max_bytes: int = MEMORY_INDEX_MAX_BYTES,
-    ) -> str:
+    ) -> str | None:
         """Materialize top-level `markdown/MEMORY.md` entry point (hard-capped at <=200 lines / 24KB)."""
         active_decisions = [
             d for d in active_decisions if str(d.get("privacy_tier") or "shareable") != "local_only"
@@ -704,17 +730,13 @@ class MarkdownSync:
             lines.append("| :--- | ---: | ---: | ---: | ---: | :--- |")
             for p in root_projs:
                 pname = str(p["project"])
-                slug = _slug(pname, 64)
-                proj_rel = f"projects/{slug}.md"
-                proj_cell = f"`{proj_rel}`" if (self.root / proj_rel).is_file() else "—"
+                proj_cell = self._project_link(pname) or "—"
                 lines.append(
                     f"| `{pname}` | {p['event_count']} | {p['episode_count']} | {p['pending_curation']} | {p['active_decisions']} | {proj_cell} |"
                 )
                 for cp in children_map.get(pname, []):
                     cname = str(cp["project"])
-                    cslug = _slug(cname, 64)
-                    c_rel = f"projects/{cslug}.md"
-                    c_cell = f"`{c_rel}`" if (self.root / c_rel).is_file() else "—"
+                    c_cell = self._project_link(cname) or "—"
                     lines.append(
                         f"| └ `{cname}` | {cp['event_count']} | {cp['episode_count']} | {cp['pending_curation']} | {cp['active_decisions']} | {c_cell} |"
                     )
@@ -740,7 +762,7 @@ class MarkdownSync:
         existing_cats = [
             f"- {label}：`{rel}`"
             for label, rel in cat_entries
-            if (self.root / rel).is_file()
+            if self.matches_generated(Path(rel), "memory_view", category=Path(rel).stem)
         ]
         if existing_cats:
             lines += ["", "## 长期记忆分类索引", "", *existing_cats, ""]
@@ -763,18 +785,16 @@ class MarkdownSync:
                 body = _compact_one_line(str(m.get("body") or ""), 160)
                 lines.append(f"- **[{m['kind']}] {m['title']}** ({proj} · `{m['id']}`): {body}")
 
-        full_doc = _render_doc(fm, "\n".join(lines))
-        capped_doc, _ = cap_markdown_index(full_doc, max_lines=max_lines, max_bytes=max_bytes)
-        self._write_managed(rel_path, capped_doc)
-        return rel_path.as_posix()
+        return self._write_managed(rel_path, fm, lines, limits=(max_lines, max_bytes))
 
     def list_files(self) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for path in sorted(self.root.rglob("*.md")):
-            if path.name.startswith("."):
+            relative = path.relative_to(self.root)
+            if path.name.startswith(".") or not self.managed_path(relative) or not path.is_file():
                 continue
             stat = path.stat()
-            rel = path.relative_to(self.root).as_posix()
+            rel = relative.as_posix()
             category = rel.split("/", 1)[0] if "/" in rel else "root"
             results.append(
                 {
@@ -788,8 +808,8 @@ class MarkdownSync:
         return results
 
     def read_file(self, relative_path: str) -> str:
-        target = (self.root / relative_path).resolve()
-        if not target.is_relative_to(self.root.resolve()) or not target.is_file():
+        target = self.managed_path(Path(relative_path))
+        if target is None or target.suffix.lower() != ".md" or not target.is_file():
             raise FileNotFoundError("Markdown artifact not found")
         return target.read_text(encoding="utf-8")
 
