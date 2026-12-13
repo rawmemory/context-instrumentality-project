@@ -37,6 +37,7 @@ from .blob_store import (
 from .conversation_signals import agent_episode_title, is_pseudo_self_turn, project_reply
 from .curation_health import check_generated_index, curation_funnel
 from .curation_safety import derivative_allowed, eligible_annotations, review_bound_sources
+from .episode_ranking import visible_page
 from .evidence_visibility import (
     Withheld,
     eligible_voice,
@@ -4227,8 +4228,6 @@ class HubStore:
         limit = max(1, min(limit, 200))
         where = ["1=1"]
         params: list[Any] = []
-        if agent:
-            where.append(episode_scope_sql())
         if project:
             where.append("project = ?")
             params.append(project)
@@ -4245,10 +4244,13 @@ class HubStore:
             where.append("t_start <= ?")
             params.append(until_ms)
         with self._tx(False) as conn:
-            rows = conn.execute(
-                f"SELECT * FROM episodes WHERE {' AND '.join(where)} ORDER BY t_end DESC, id LIMIT ? OFFSET ?",
-                [*params, limit, max(0, offset)],
-            ).fetchall()
+            ordered = f"FROM episodes WHERE {' AND '.join(where)} ORDER BY t_end DESC, id"
+            if agent:
+                rows = visible_page(conn, f"SELECT id {ordered}", params, limit, offset=max(0, offset))
+            else:
+                rows = conn.execute(
+                    f"SELECT * {ordered} LIMIT ? OFFSET ?", [*params, limit, max(0, offset)],
+                ).fetchall()
             return [self._episode_dict(conn, r, agent=agent) for r in rows]
 
     def get_episode(self, episode_id: str, *, agent: bool = False) -> dict[str, Any]:
@@ -10105,8 +10107,6 @@ class HubStore:
             if fts_q:
                 e_where = ["episodes_fts MATCH ?"]
                 e_params: list[Any] = []
-                if agent:
-                    e_where.append(episode_scope_sql("e"))
                 if project:
                     e_where.append("e.project = ?")
                     e_params.append(project)
@@ -10121,11 +10121,21 @@ class HubStore:
                     e_where.append("e.t_start <= ?")
                     e_params.append(until_ms)
                 e_sql = (
-                    f"SELECT e.* FROM episodes_fts f JOIN episodes e ON e.id = f.episode_id "
+                    f"FROM episodes_fts f JOIN episodes e ON e.id = f.episode_id "
                     f"WHERE {' AND '.join(e_where)} "
-                    f"ORDER BY bm25(episodes_fts), e.t_end DESC LIMIT ?"
+                    f"ORDER BY bm25(episodes_fts), e.t_end DESC"
                 )
-                e_rows = _fetch_two_stage(conn, e_sql, e_params, limit)
+                if agent:
+                    e_rows = []
+                    checked: set[str] = set()
+                    for expr in dict.fromkeys((fts_q, fts_or)):
+                        if expr and len(e_rows) < limit:
+                            e_rows.extend(visible_page(
+                                conn, f"SELECT e.id {e_sql}", [expr, *e_params],
+                                limit - len(e_rows), seen=checked,
+                            ))
+                else:
+                    e_rows = _fetch_two_stage(conn, f"SELECT e.* {e_sql} LIMIT ?", e_params, limit)
                 episodes_out = [self._episode_dict(conn, r, agent=agent) for r in e_rows]
 
             # 3. Memories (two-stage AND -> BM25 OR backfill; TTL + decay-filtered when agent=True)
