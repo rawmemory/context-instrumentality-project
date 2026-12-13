@@ -21,6 +21,7 @@ from typing import Any
 from .audio_highlights import marked_turns, offsets, reviewed_words
 from .privacy import redact_sensitive_text
 from .recording_calendar import recording_zone
+from .scene_location import scene_label
 
 _PUNCT_SPACE_RE = re.compile(r"[\s\W_]+", re.UNICODE)
 _SENTENCE_SPLIT_RE = re.compile(r"[。！？!?；;\n]+")
@@ -179,8 +180,10 @@ def validate_and_filter_timeline_day(
 
         if clean_moments:
             scene_title, _ = redact_sensitive_text(str(scene.get("title") or "语音记录").strip())
-            loc_raw = str(scene.get("location_hint") or "").strip()
-            loc_redacted, _ = redact_sensitive_text(loc_raw) if loc_raw else ("", [])
+            loc_redacted = scene_label(scene.get("location_hint"))
+            if scene.get("location_hint") and loc_redacted is None:
+                # Old generated scene titles may include the original hint.
+                scene_title = "语音记录"
             try:
                 started_ms = int(scene.get("started_at_ms") or 0)
             except (TypeError, ValueError):
@@ -193,7 +196,7 @@ def validate_and_filter_timeline_day(
                 {
                     "scene_id": str(scene.get("scene_id") or f"scn_{len(clean_scenes) + 1}"),
                     "title": scene_title[:80],
-                    "location_hint": loc_redacted[:40] or None,
+                    "location_hint": loc_redacted,
                     "started_at_ms": started_ms,
                     "ended_at_ms": ended_ms,
                     "moments": clean_moments,
@@ -267,7 +270,7 @@ def build_fallback_timeline_days(
             t_start = int(ev.get("t_start") or 0)
             t_end = max(t_start, int(ev.get("t_end") or t_start))
             ctx = ev.get("context") if isinstance(ev.get("context"), dict) else {}
-            loc_label = str(ctx.get("coarse_location_label") or "").strip() or None
+            loc_label = scene_label(ctx.get("coarse_location_label"))
             zone = recording_zone(ctx)
             if current_scene_events and (
                 (prev_end > 0 and (t_start - prev_end) > gap_ms)
@@ -309,15 +312,10 @@ def _render_scene(day_str: str, index: int, events: list[dict[str, Any]]) -> dic
     hour = datetime.datetime.fromtimestamp(t_start / 1000.0, tz=tz).hour
     period = "凌晨" if hour < 6 else ("上午" if hour < 12 else ("下午" if hour < 18 else "晚间"))
     loc_label = next(
-        (
-            str((e.get("context") or {}).get("coarse_location_label") or "").strip()
-            for e in events
-            if str((e.get("context") or {}).get("coarse_location_label") or "").strip()
-        ),
+        (label for event in events
+         if (label := scene_label((event.get("context") or {}).get("coarse_location_label")))),
         None,
     )
-    if loc_label:
-        loc_label = redact_sensitive_text(loc_label)[0][:40]
     scene_title = f"{period} · {loc_label}" if loc_label else f"{period}语音片段"
 
     moments: list[dict[str, Any]] = []

@@ -8,6 +8,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .anchors import canonicalize_url
 from .models import PrivacyTier, RawEventIn, strictest_tier
+from .scene_location import agent_voice_record
 
 # High-confidence secret detectors: never allow raw secrets to become shareable
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -279,7 +280,7 @@ def redact_agent_payload(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(obj, dict):
             return obj
         result: dict[str, Any] = {}
-        for key, val in obj.items():
+        for key, val in agent_voice_record(obj).items():
             name = str(key)
             if name in {"raw_asr_transcript", "original_apple_transcript"}:
                 # The pre-correction machine transcript remains available to

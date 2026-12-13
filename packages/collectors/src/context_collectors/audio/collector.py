@@ -24,6 +24,7 @@ from context_hub.audio_highlights import offsets as highlight_offsets
 from context_hub.cloud_files import local_file_stat
 from context_hub.models import Privacy, RawEventIn
 from context_hub.recording_calendar import recording_zone
+from context_hub.scene_location import scene_label
 from context_hub.voice_quality import (
     capture_score,
     coverage_by_windows,
@@ -432,11 +433,8 @@ def _build_voice_event(
         if isinstance(raw_speech_ratio, (int, float)) and not isinstance(raw_speech_ratio, bool)
         else None
     )
-    coarse_loc = (
-        str(
-            manifest.get("coarseLocationLabel") or manifest.get("coarse_location_label") or ""
-        ).strip()
-        or None
+    coarse_loc = scene_label(
+        manifest.get("coarseLocationLabel") or manifest.get("coarse_location_label")
     )
     explicit_privacy = Privacy(tier="local_only", locked=True) if _manifest_private(manifest) else Privacy()
 
@@ -468,7 +466,10 @@ def _build_voice_event(
     if snr is not None:
         context.update(snr_db=snr, snr_source="local_vad" if measured is not None else "manifest")
     if (
-        isinstance(loc, dict)
+        # Older Watch recordings can carry an opt-in owner-only GPS fix.
+        # A phone scene label never grants permission to capture coordinates.
+        source_device != "iphone"
+        and isinstance(loc, dict)
         and loc.get("latitude") is not None
         and loc.get("longitude") is not None
     ):

@@ -87,6 +87,7 @@ from .privacy import (
 from .project_resolver import ProjectResolver, is_noise_project_slug, project_from_path
 from .project_search import current_anchors, refresh_headers
 from .raw_log import RawLog
+from .scene_location import agent_voice_record
 from .speaker_review import automatic, spoken_notes, unconfirmed_words
 from .tokenizer import (
     extract_salient_query_units,
@@ -2744,7 +2745,9 @@ class HubStore:
     # ------------------------------------------------------------------
     # Raw Reads, Privacy Updates, and Deletions
     # ------------------------------------------------------------------
-    def _hydrate_raw(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    def _hydrate_raw(
+        self, conn: sqlite3.Connection, row: sqlite3.Row, *, agent: bool = False,
+    ) -> dict[str, Any]:
         payload = json.loads(row["event_json"]) if row["event_json"] else {}
         payload["id"] = row["id"]
         payload["episode_id"] = row["episode_id"]
@@ -2781,7 +2784,7 @@ class HubStore:
         )
         if tv is not None:
             payload["transcript_verification"] = tv
-        return payload
+        return agent_voice_record(payload) if agent else payload
 
     def get_raw(self, raw_id: str, *, agent: bool = False) -> dict[str, Any]:
         with self._tx(False) as conn:
@@ -2792,7 +2795,7 @@ class HubStore:
                 row["privacy_tier"] == "local_only" or not ordinary_source(row["source"])
             )):
                 raise HubStoreError("Raw event not found", 404)
-            return self._hydrate_raw(conn, row)
+            return self._hydrate_raw(conn, row, agent=agent)
 
     def get_raw_content(
         self,
@@ -3055,7 +3058,7 @@ class HubStore:
                 "ORDER BY r.t_start DESC, r.id LIMIT ? OFFSET ?"
             )
             rows = conn.execute(sql, [*params, limit, offset]).fetchall()
-            return [self._hydrate_raw(conn, r) for r in rows], set(), {}
+            return [self._hydrate_raw(conn, r, agent=agent) for r in rows], set(), {}
 
         inner_where = " AND ".join(where)
         fetch_cap = max(64, (limit + offset) * 6)
@@ -3253,7 +3256,7 @@ class HubStore:
                 ordered_ids.extend(item[4] for item in scored_or)
 
         page_ids = ordered_ids[offset : offset + limit]
-        return [self._hydrate_raw(conn, row_by_id[rid]) for rid in page_ids], and_ids, best_chunk_by_raw
+        return [self._hydrate_raw(conn, row_by_id[rid], agent=agent) for rid in page_ids], and_ids, best_chunk_by_raw
 
     def backfill_raw_chunks_fts(self, *, force: bool = False) -> dict[str, int]:
         """Incrementally index all unchunked long `raw_events` (blobs / > INLINE_BODY_LIMIT) into `raw_chunks_fts`.
@@ -4354,7 +4357,7 @@ class HubStore:
                 (episode_id,),
             ).fetchall()
             events = [
-                self._hydrate_raw(conn, r)
+                self._hydrate_raw(conn, r, agent=agent)
                 for r in ev_rows
                 if not (agent and (r["privacy_tier"] == "local_only" or not ordinary_source(r["source"])))
             ]
@@ -10594,7 +10597,7 @@ class HubStore:
                             continue
                         if until_ms is not None and r["t_start"] > until_ms:
                             continue
-                        raw_map[r["id"]] = self._hydrate_raw(conn, r)
+                        raw_map[r["id"]] = self._hydrate_raw(conn, r, agent=agent)
             fused_raw_ids = rrf_fuse_lists(
                 [([r["id"] for r in raw_hits], 1.0), ([rid for rid in sem_raw_ids if rid in raw_map], 1.2)],
                 k=20.0,
@@ -10641,7 +10644,7 @@ class HubStore:
                                 continue
                             if until_ms is not None and r["t_start"] > until_ms:
                                 continue
-                            raw_map_g[r["id"]] = self._hydrate_raw(conn, r)
+                            raw_map_g[r["id"]] = self._hydrate_raw(conn, r, agent=agent)
                 g_weight = 0.28 if (q_plan.is_multi_hop or q_plan.is_open_inference) else 0.025
                 fused_g_ids = rrf_fuse_lists(
                     [
@@ -10864,7 +10867,7 @@ class HubStore:
                 if matches:
                     ph = ",".join("?" for _ in matches)
                     by_id = {
-                        r["id"]: self._hydrate_raw(conn, r)
+                        r["id"]: self._hydrate_raw(conn, r, agent=agent)
                         for r in conn.execute(
                             f"SELECT * FROM raw_events WHERE id IN ({ph}) AND deleted=0 "
                             "AND source='voice' AND privacy_tier='shareable'", matches
