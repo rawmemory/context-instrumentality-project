@@ -9,6 +9,17 @@
 - 本机 ASR 用 VAD 找出语音帧，估算同一录音中语音与背景的功率比。使用 20 毫秒帧、60 毫秒保护区和中位功率。没有可靠背景、没有语音或存在非有限值时不生成测量值。有效的清单 `snrDb` 可以作为后备。转写长度和语音时长只有有限的加分。
 - 跨批次遇到等长的更清晰版本，原证据 ID 保留，播放地址和来源改为新片段，旧 ID 仍可触发限制或撤回。若已经引用了十个不同的短片段，迟到的整段不会合并或重写这十个 ID。反过来，已经完整覆盖时段的长片段也不会被后到的十份短片段打散。
 
+## 核对来源
+
+原生录音在收件箱、云盘和旧资料库间使用同一个片段编号。英文字母大小写不影响识别。从任一路径按编号撤回时，旧版留下的同编号副本也一并撤回。
+
+| Raw 内的字段 | 对应的文件 | 如何核实 |
+|---|---|---|
+| `audio_sha256`、`audio_bytes` | 收到的文件，例如转码后的 M4A | `audio_verification=sha256_verified` 表示导入时 Mac 已读取本地文件并匹配摘要。仅收到文字和清单时为 `manifest_only`。 |
+| `source_audio_sha256`、`source_audio_bytes` | 转码前的源文件，例如 Watch 上的 CAF | `source_audio_verification=manifest_only` 表示取自清单。独立核验还需要原文件和接收回执。 |
+
+旧清单可能没有完整摘要。没有可核实的值时不生成对应的校验结论。原生 v2 文件的字节数或摘要不符时保留重试机会。转写期间文件或旁边的清单发生变化，收件箱和云盘在提交前丢弃过时的结果，先处理已读到的私密标记。文件校验只说明导入当时的情况，不能证明文字完全正确或云端已经收妥。
+
 ## 隐私和修订
 
 `local_only` 使任何重叠的可识别录音整段留在本机，宁可多隐藏一个片段。没有转写的私密清单也要生效。此时 Hub 只保存片段 ID 和起止时间，用于约束已入库的记录和未来补传，不创建空白 Raw。静音检查点首次升级时会重验。iCloud 占位文件保持未下载，未到本机的私密标记无法提前生效。
@@ -17,7 +28,20 @@
 
 ## 可重复验证
 
-`uv run pytest tests/test_audio_quality_handoff.py tests/test_audio_icloud_integrity.py tests/test_voice_correction_chain.py` 使用合成输入和临时数据库。SNR 数值测试需要 NumPy。另用两份注入不同强度噪声的同源合成语音，在实际的 SenseVoice 与 Silero-VAD 环境里检查三种到达顺序、Raw ID、回听路径和修订次数。真机补传、耳机音频路由和耗电需要独立验收。
+`uv run pytest tests/test_audio_quality_handoff.py tests/test_audio_icloud_integrity.py tests/test_audio_receipts.py tests/test_voice_correction_chain.py` 使用合成输入和临时数据库。SNR 数值测试需要 NumPy。另用两份注入不同强度噪声的同源合成语音，在实际的 SenseVoice 与 Silero-VAD 环境里检查三种到达顺序、Raw ID、回听路径和修订次数。真机补传、耳机音频路由和耗电需要独立验收。
+
+### 用同一段合成录音核对两端
+
+1. 在装有 Tingting 语音和 Swift SDK 的 Mac 上，进入 `record-for-agent` 仓库，执行 `python3 Tests/PhoneReloadBackgroundHandoffProbe/verify.py --speech`。保留该次成功报告中 `report.json` 所在的临时目录。
+2. 本仓库的 Python 环境须已安装 `audio` 依赖，并备好 SenseVoice-Small 和 Silero-VAD。将 `PROBE_RUN` 设为上述临时目录，`ASR_MODELS` 设为已有模型目录，然后执行
+
+```sh
+uv run --offline --extra audio python scripts/verify_recording_handoff.py \
+  --run "$PROBE_RUN" --models "$ASR_MODELS"
+```
+
+3. 脚本只处理探针生成的 377 秒录音。使用新建的临时 Hub，先对比 Watch 原件、手机副本、两端回执和转码文件。关闭转写时应有 0 条 Raw，开启后应有 7 条，用原进度和空进度重复导入均新增 0 条。默认私密、允许合成材料、再次撤回三个阶段分别检查 MCP 和移动导出。允许时，脚本用已保存的第一句生成测试记忆，再从记忆查回逐字引文、时间、清单和原音定位。
+4. 该测试没有真实麦克风、设备无线传输、TestFlight 或 iCloud 交付确认。只记录数量、时间和检查结果。转写准确性需另行评测。
 
 ## 从自动录音到当天回顾
 
