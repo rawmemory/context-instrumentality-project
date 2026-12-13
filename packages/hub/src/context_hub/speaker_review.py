@@ -122,25 +122,25 @@ DAILY_REVIEW_LIMIT = 64
 
 
 def daily_audio_batch(
-    rows: list[sqlite3.Row], available: int
+    rows: list[sqlite3.Row], available: int, retry_order: dict[str, int]
 ) -> tuple[list[sqlite3.Row], list[sqlite3.Row], int]:
     """Separate unreviewed automatic voice from the regular text sampler.
 
-    Pick intentional notes before filling the remainder in chronological order.
-    Keep the old order when rendering. Unseen rows stay pending. Already reviewed
-    notes remain available to historical curation, not to a second daily review.
+    Show unseen clips first, preferring intentional notes. Fill remaining
+    slots with the oldest unanswered clips. Render in original time order.
+    Completed reviews remain available to historical curation.
     """
-    pending: list[tuple[bool, int]] = []
+    pending: list[tuple[int, bool, int]] = []
     other = []
     for index, row in enumerate(rows):
         if row["source"] == "voice":
             ctx = json.loads(row["event_json"]).get("context") or {}
             if automatic(ctx):
                 if not ctx.get("speaker_assessment"):
-                    pending.append((not _intentional(ctx), index))
+                    pending.append((retry_order.get(row["id"], 0), not _intentional(ctx), index))
                 continue
         other.append(index)
-    chosen = sorted(index for _, index in sorted(pending)[: max(0, available)])
+    chosen = sorted(index for _, _, index in sorted(pending)[: max(0, available)])
     return [rows[i] for i in other], [rows[i] for i in chosen], len(pending) - len(chosen)
 
 
@@ -526,6 +526,9 @@ def apply_reviews(
         for s in ep.get("samples") or []
         if s.get("source") == "voice"
     }
+    presented = {
+        sample["id"]: ep for ep, items in review_episodes(brief).items() for sample in items
+    }
     claims: dict[str, list[dict[str, Any]]] = defaultdict(list)
     judgments = parsed.get("audio_attributions")
     for j in judgments if isinstance(judgments, list) else []:
@@ -565,6 +568,13 @@ def apply_reviews(
                     (json.dumps(ctx, ensure_ascii=False), now_ms(), key),
                 )
                 revisions[key] = row["revision"] + 1
+        if key in presented and not ctx.get("speaker_assessment"):
+            # Only an applied brief advances the queue. Never manufacture a
+            # verdict for malformed, conflicting or missing model responses.
+            conn.execute(
+                "INSERT OR REPLACE INTO voice_review_retries(raw_id, episode_id) VALUES(?,?)",
+                (key, presented[key]),
+            )
         if not supported_assessment(payload, row["body_text"] or "", purpose="moment"):
             moments.discard(key)
         if not supported_assessment(payload, row["body_text"] or "", purpose="memory"):

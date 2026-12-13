@@ -341,3 +341,142 @@ def test_an_exact_quote_from_elsewhere_in_the_recording_cannot_override_the_mark
     hit = day["scenes"][0]["moments"][0]
     assert hit["verbatim_quote"] in note
     assert hit["audio_anchor"]["offset_seconds"] == 480.3
+
+
+@pytest.mark.parametrize("failure", ["missing", "bad_pair", "duplicate"])
+def test_a_bad_first_batch_never_starves_unseen_recordings(hub, failure):
+    records = record(hub, 150, marked=range(64))
+    initial = prepare(hub)
+    blocked = set(initial["valid_evidence_ids"])
+    assert blocked == set(list(records)[:64])
+    assert set(prepare(hub)["valid_evidence_ids"]) == blocked  # A preview is read-only.
+    bad = [dict(evidence_id=k, verdict="dialogue", quote_turn=2, reply_turn=1) for k in blocked]
+    failures = {"missing": [], "bad_pair": bad, "duplicate": bad * 2}[failure]
+    apply(hub, initial, dict(audio_attributions=failures))
+    assert not hub.list_memories()
+
+    second = prepare(hub)
+    new = set(second["valid_evidence_ids"])
+    assert len(new) == 64 and new.isdisjoint(blocked)
+    apply(
+        hub,
+        second,
+        dict(audio_attributions=[dict(evidence_id=k, verdict="uncertain") for k in new]),
+    )
+
+    third = prepare(hub)
+    remaining = set(third["valid_evidence_ids"])
+    assert remaining | new | blocked == set(records)
+    assert len(remaining) == 64 and new.isdisjoint(remaining)
+    assert all("speaker_assessment" not in hub.get_raw(k)["context"] for k in blocked)
+    apply(
+        hub,
+        third,
+        dict(audio_attributions=[dict(evidence_id=k, verdict="uncertain") for k in remaining]),
+    )
+    last = prepare(hub)
+    assert set(last["valid_evidence_ids"]) == blocked - remaining
+    apply(
+        hub,
+        last,
+        dict(
+            audio_attributions=[
+                dict(evidence_id=k, verdict="personal_note", quote=records[k])
+                for k in blocked - remaining
+            ]
+        ),
+    )
+    assert not prepare(hub)["valid_evidence_ids"]
+
+
+def test_retry_queue_cannot_monopolize_all_recording_sessions(hub):
+    earlier = record(hub, 3, session="earlier")
+    later = record(hub, 64, session="later", marked=range(64))
+    initial = prepare(hub)
+    first = set(initial["valid_evidence_ids"])
+    assert len(first) == 64
+    apply(hub, initial, dict(audio_attributions=[]))
+    second = prepare(hub)
+    assert set(second["valid_evidence_ids"]) | first == set(earlier) | set(later)
+
+
+def unanswered(hub):
+    with hub._tx(False) as conn:
+        return dict(conn.execute("SELECT raw_id, seq FROM voice_review_retries"))
+
+
+def test_only_live_shown_unchanged_recordings_can_remain_queued(hub):
+    records = record(hub, 5, marked=range(5))
+    private = set(record(hub, 2, session="never-share", tier="local_only"))
+    pack = prepare(hub)
+    assert set(pack["valid_evidence_ids"]) == set(records)
+    source = [hub.get_raw(k) for k in records]
+    apply(
+        hub,
+        pack,
+        dict(audio_attributions=[dict(evidence_id=k, verdict="uncertain") for k in private]),
+    )
+    assert set(unanswered(hub)) == set(records)
+    assert [hub.get_raw(k) for k in records] == source
+    changed, hidden, removed, reviewed, omitted = records
+    order = unanswered(hub)
+    stale = prepare(hub)
+    assert unanswered(hub) == order
+    hub.verify_voice_transcript(changed, verified_text="我明天要重新核对数量。")
+    with pytest.raises(RuntimeError, match="changed"):
+        apply(hub, stale, dict(audio_attributions=[]))
+    assert unanswered(hub) == {k: v for k, v in order.items() if k != changed}
+    hub.update_raw_privacy(hidden, "local_only")
+    hub.delete_raw(removed)
+    assert unanswered(hub) == {k: order[k] for k in (reviewed, omitted)}
+    pack = prepare(hub)
+    assert set(pack["valid_evidence_ids"]) == {changed, reviewed, omitted}
+    apply(
+        hub,
+        pack,
+        dict(
+            audio_attributions=[
+                dict(evidence_id=reviewed, verdict="uncertain"),
+                dict(evidence_id=changed, verdict="uncertain"),
+            ]
+        ),
+    )
+    assert set(unanswered(hub)) == {omitted}
+    assert unanswered(hub)[omitted] > order[omitted]
+    assert all("speaker_assessment" not in hub.get_raw(k)["context"] for k in private | {hidden})
+
+
+def test_retry_turn_survives_reopen_and_rolls_back_with_the_curation(hub):
+    clips = record(hub, 70, marked=range(70))
+    opening = prepare(hub)
+    shown = set(opening["valid_evidence_ids"])
+    with pytest.raises(RuntimeError, match="simulated crash"), hub.batch_write():
+        apply(hub, opening, dict(audio_attributions=[]))
+        assert set(unanswered(hub)) == shown
+        raise RuntimeError("simulated crash")
+    assert not unanswered(hub)
+    apply(hub, prepare(hub), dict(audio_attributions=[]))
+    db = HubStore(hub.data_dir)
+    try:
+        after = set(prepare(db)["valid_evidence_ids"])
+        assert len(after) == len(shown) == 64
+        assert after | shown == set(clips)
+        assert set(unanswered(db)) == shown
+    finally:
+        db.close()
+
+
+def test_retry_order_applies_before_per_source_session_limit(hub):
+    clips = set()
+    with hub.batch_write():
+        for i in range(86):
+            clips.update(record(hub, 1, session=f"separate-{i}"))
+    seen = set()
+    for _ in range(4):
+        pack = prepare(hub)
+        batch = set(pack["valid_evidence_ids"])
+        assert 0 < len(batch) <= 25
+        seen.update(batch)
+        apply(hub, pack, dict(audio_attributions=[]))
+    assert seen == clips
+    assert len(unanswered(hub)) == 86

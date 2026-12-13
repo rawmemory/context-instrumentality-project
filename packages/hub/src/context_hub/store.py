@@ -172,6 +172,23 @@ CREATE TABLE IF NOT EXISTS voice_capture_aliases (
     raw_id TEXT NOT NULL REFERENCES raw_events(id)
 );
 
+-- A queue entry carries no recording content, verdict, or model output.
+-- Replacing it moves an unanswered clip to the tail without revising Raw.
+CREATE TABLE IF NOT EXISTS voice_review_retries (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    raw_id TEXT NOT NULL UNIQUE REFERENCES raw_events(id) ON DELETE CASCADE,
+    episode_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_voice_retries_episode ON voice_review_retries(episode_id, seq);
+CREATE TRIGGER IF NOT EXISTS clear_voice_retry
+AFTER UPDATE OF revision, deleted, privacy_tier, episode_id ON raw_events
+WHEN OLD.source='voice' AND (
+    OLD.revision IS NOT NEW.revision OR OLD.deleted IS NOT NEW.deleted
+    OR OLD.privacy_tier IS NOT NEW.privacy_tier OR OLD.episode_id IS NOT NEW.episode_id
+) BEGIN
+    DELETE FROM voice_review_retries WHERE raw_id=OLD.id;
+END;
+
 CREATE INDEX IF NOT EXISTS idx_voice_source_id ON raw_events(source_id COLLATE NOCASE) WHERE source='voice';
 CREATE INDEX IF NOT EXISTS idx_raw_time ON raw_events(t_start DESC, id);
 CREATE INDEX IF NOT EXISTS idx_raw_source_time ON raw_events(source, t_start DESC);

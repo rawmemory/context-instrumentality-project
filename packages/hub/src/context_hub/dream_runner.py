@@ -828,11 +828,20 @@ def prepare_daily_dream_brief(
 
     future_cal_end_ms = window_end_ms + 14 * 86_400_000
     sync_floor_ms = now - 180 * 86_400_000
+    # Rank voice sessions before the 80-session limit. A full batch of
+    # unanswered clips in one recent session must not hide every older one.
+    with store._tx(False) as conn:
+        has_queue = not store.read_only or bool(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='voice_review_retries'"
+        ).fetchone())
+    retry_rank = """CASE WHEN primary_source='voice' THEN COALESCE((
+        SELECT MAX(seq) FROM voice_review_retries WHERE episode_id=episodes.id
+    ), 0) ELSE 0 END,""" if has_queue else ""
     ep_query_sql = f"""WITH ranked AS (
                 SELECT episodes.*,
                        ROW_NUMBER() OVER (
                            PARTITION BY primary_source
-                           ORDER BY CASE
+                           ORDER BY {retry_rank} CASE
                                WHEN primary_source NOT IN ('ai_chat', 'window', 'browser', 'clipboard', 'voice')
                                     AND COALESCE(created_at, 0) > COALESCE(t_end, 0)
                                THEN created_at
@@ -923,6 +932,16 @@ def prepare_daily_dream_brief(
                 ),
                 reverse=True,
             )
+        retries: dict[str, int] = {}
+        if has_queue and ep_rows:
+            # Loading only IDs for this window also bounds work on large archives.
+            retries = dict(conn.execute(
+                """SELECT raw_id,seq FROM voice_review_retries
+                   WHERE episode_id IN (SELECT value FROM json_each(?))""",
+                (json.dumps([ep["id"] for ep in ep_rows]),),
+            ))
+            if retries and "voice" in groups:
+                groups["voice"].sort(key=lambda ep: ep["src_rn"])
         ordered_sources = sorted(
             groups.keys(),
             key=lambda s: (
@@ -946,7 +965,7 @@ def prepare_daily_dream_brief(
                 ep = rows[idx]
                 idx += 1
                 raw_rows = curation_rows(conn, ep["id"], allow_local_only=allow_local_only, review_voice=True)
-                regular, pending_audio, deferred = daily_audio_batch(raw_rows, audio_remaining)
+                regular, pending_audio, deferred = daily_audio_batch(raw_rows, audio_remaining, retries)
                 if deferred:
                     audio_deferred[ep["id"]] = deferred
                 is_voice_or_im = str(ep["primary_source"] or "").lower() not in {
