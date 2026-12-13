@@ -605,3 +605,165 @@ def test_isolated_cli_has_no_tools_and_requires_cited_answer(tmp_path, monkeypat
     answer[0] = "invented answer"
     with pytest.raises(RuntimeError):
         mobile_sync._isolated_claude("TestFlight", pack)
+
+    for text in (
+        "Only a prefix [ev_demo-extra]",
+        "Two answers [ev_demo] [ev_invented]",
+        "Missing brackets ev_demo",
+        "Two citations [ev_demo] and ev_other",
+        "Wrong syntax [ev_demo] [ev_wrong format]",
+        "x" * 6100 + " [ev_demo]",
+    ):
+        answer[0] = text
+        with pytest.raises(RuntimeError):
+            mobile_sync._isolated_claude("TestFlight", pack)
+
+
+def test_mac_reply_only_cites_used_ids_and_rejects_unverified_prose(tmp_path, monkeypatch):
+    store = HubStore(tmp_path / "hub")
+    root = tmp_path / "bridge"
+    inbox = root / "inbox"
+    inbox.mkdir(parents=True)
+    try:
+        ev = _seed_store(store)["ev_pub"]
+        another = store.ingest_event(
+            RawEventIn(
+                source="voice",
+                kind="transcript_segment",
+                actor="self",
+                t_start=now_ms(),
+                content={"text": "后天到公司补签样品清单。"},
+                privacy=Privacy(tier="shareable"),
+                provenance=Provenance(connector="synthetic", source_id="other"),
+            )
+        )["event"]["id"]
+        hits = {"raw_evidence": [{"id": ev}, {"id": another}]}
+        monkeypatch.setattr(store, "get_context_pack", lambda **kwargs: hits)
+
+        def ask(key, reply):
+            (inbox / f"{key}.json").write_text(json.dumps({"task_id": key, "prompt": "样品"}))
+            res = process_mobile_agent_inbox(store, root, runner=lambda *_: reply)
+            assert res["completed"] == 1
+            return json.loads((root / f"outbox/{key}.json").read_text())
+
+        result = ask("one", f"后天 [{another}] [{another}]")
+        assert result["citations"] == [another]
+        assert set(result["source_stamps"]) == {another}
+        for i, raw in enumerate((f"伪造 [{ev}] [ev_bad]", f"伪造 [{ev}0]", "伪造")):
+            result = ask("wrong" + str(i), raw)
+            assert "伪造" not in result["reply"]
+            assert result["reason"] == "local_fallback"
+            assert ev in result["citations"] and another in result["citations"]
+            assert all(f"[{cid}]" in result["reply"] for cid in result["citations"])
+    finally:
+        store.close()
+
+
+def test_mobile_source_stamps_track_full_revision_and_same_id_correction(tmp_path, monkeypatch):
+    store = HubStore(tmp_path / "hub")
+    root = tmp_path / "bridge"
+    mirror = tmp_path / "mirror"
+    inbox = root / "inbox"
+    inbox.mkdir(parents=True)
+    try:
+        ids = _seed_store(store)
+        ev = ids["ev_pub"]
+        hits = {"raw_evidence": [{"id": ev}], "memories": [{"id": ids["m_commit"]}]}
+        monkeypatch.setattr(store, "get_context_pack", lambda **kwargs: hits)
+        (inbox / "version.json").write_text(json.dumps({"task_id": "version", "prompt": "发版"}))
+        assert process_mobile_agent_inbox(store, root)["completed"] == 1
+        path = root / "outbox/version.json"
+        reply = json.loads(path.read_text())
+        stamps = reply["source_stamps"][ev]
+        assert len(stamps) == 2 and all(len(s) == 64 for s in stamps)
+
+        def visible():
+            export_mobile_snapshot(store, mirror)
+            conn = sqlite3.connect((mirror / "mobile_fts.sqlite").as_uri() + "?mode=ro", uri=True)
+            try:
+                return set(conn.execute("SELECT evidence_id,stamp FROM evidence_index"))
+            finally:
+                conn.close()
+
+        v1 = visible()
+        assert all((ev, s) in v1 for s in stamps)
+        assert not {ids["ev_priv"], ids["ev_vault"]}.intersection(eid for eid, _ in v1)
+        assert visible() == v1
+        store.verify_voice_transcript(ev, verified=True, verified_text="新的安排还要等通知。")
+        v2 = visible()
+        assert not any((ev, s) in v2 for s in stamps)
+        assert process_mobile_agent_inbox(store, root)["withdrawn"] == 1
+        assert json.loads(path.read_text())["status"] == "withdrawn"
+    finally:
+        store.close()
+
+
+def test_bridge_withdraws_same_prefix_when_tail_edited(tmp_path, monkeypatch):
+    store = HubStore(tmp_path / "hub")
+    root = tmp_path / "bridge"
+    inbox = root / "inbox"
+    inbox.mkdir(parents=True)
+    try:
+        prefix = "修改方案留在下一版讨论。" * 50
+        ev = store.ingest_event(
+            RawEventIn(
+                source="voice",
+                kind="transcript_segment",
+                actor="self",
+                t_start=now_ms(),
+                content={"title": "进度", "text": prefix + "周四交付。"},
+                privacy=Privacy(tier="shareable"),
+                provenance=Provenance(connector="synthetic", source_id="tail"),
+            )
+        )["event"]["id"]
+        monkeypatch.setattr(
+            store, "get_context_pack", lambda **kwargs: {"raw_evidence": [{"id": ev}]}
+        )
+        (inbox / "tail.json").write_text(json.dumps({"task_id": "tail", "prompt": "进度"}))
+        assert process_mobile_agent_inbox(store, root)["completed"] == 1
+        store.verify_voice_transcript(ev, verified=True, verified_text=prefix + "取消交付。")
+        assert process_mobile_agent_inbox(store, root)["withdrawn"] == 1
+    finally:
+        store.close()
+
+
+def test_pause_during_delegation_withholds_answer_and_queue_can_resume(tmp_path, monkeypatch):
+    from context_hub import mobile_sync
+
+    store = HubStore(tmp_path / "hub")
+    out = tmp_path / "cloud/RawMemory"
+    root = out.parent / "AgentBridge"
+    inbox = root / "inbox"
+    inbox.mkdir(parents=True)
+    flag = store.data_dir / "privacy_pause.json"
+    try:
+        ids = _seed_store(store)
+        ev = ids["ev_pub"]
+        monkeypatch.setattr(
+            store, "get_context_pack", lambda **kwargs: {"raw_evidence": [{"id": ev}]}
+        )
+        mobile_sync.configure_mobile_sync(store, out, bridge=root, agent="claude")
+
+        def paused(*args):
+            flag.write_text('{"paused":true}')
+            return f"不可交付的旧回答 [{ev}]"
+
+        monkeypatch.setattr(mobile_sync, "_isolated_claude", paused)
+        path = inbox / "pause.json"
+        dest = root / "outbox" / path.name
+        path.write_text(json.dumps({"task_id": "pause", "prompt": "发版时间"}))
+        mobile_sync.sync_if_enabled(store)
+        assert path.exists() and not dest.exists()
+        flag.write_text('{"paused":false}')
+        mobile_sync.configure_mobile_sync(store, out, bridge=root, agent="local")
+        assert mobile_sync.sync_if_enabled(store)["tasks"]["completed"] == 1
+        assert "不可交付" not in dest.read_text()
+        store.update_raw_privacy(ev, "local_only")
+        mobile_sync.configure_mobile_sync(store, out, bridge=root, agent="off")
+        other = inbox / "other.json"
+        other.write_text(json.dumps({"task_id": "other", "prompt": "发版时间"}))
+        assert mobile_sync.sync_if_enabled(store)["ok"]
+        assert json.loads(dest.read_text())["status"] == "withdrawn"
+        assert other.exists()
+    finally:
+        store.close()

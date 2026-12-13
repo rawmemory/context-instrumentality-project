@@ -40,6 +40,7 @@ from .evidence_visibility import has_private_evidence as _has_private_evidence
 from .evidence_visibility import safe_text, voice_event
 from .markdown_sync import cap_markdown_index
 from .mobile_feedback import process_mobile_feedback_queues as process_mobile_feedback_queues
+from .mobile_grounding import snapshot_index
 from .mobile_publish import assert_no_symlink as _assert_not_symlink
 from .mobile_publish import publish_snapshot
 from .models import now_ms
@@ -200,7 +201,9 @@ def _load_shareable_knowledge_cards(
                 # subsequent review before those statements can leave the Mac.
                 try:
                     last_update = int(rd.get("updated_at") or rd.get("created_at") or 0)
-                    reviewed_at = int(rd.get("archived_at") or 0) if "archived_at" in rd else last_update
+                    reviewed_at = (
+                        int(rd.get("archived_at") or 0) if "archived_at" in rd else last_update
+                    )
                 except (TypeError, ValueError, OverflowError):
                     continue
                 if hub_conn.execute(
@@ -241,7 +244,9 @@ def _load_shareable_knowledge_cards(
     return cards
 
 
-def _build_mobile_fts_sqlite(dest_path: Path, docs: list[dict[str, Any]]) -> None:
+def _build_mobile_fts_sqlite(
+    dest_path: Path, docs: list[dict[str, Any]], index: list[tuple[str, str, str]]
+) -> None:
     """Atomically construct a compact read-only FTS5 SQLite index for mobile offline recall."""
     _assert_not_symlink(dest_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -280,6 +285,10 @@ def _build_mobile_fts_sqlite(dest_path: Path, docs: list[dict[str, Any]]) -> Non
                     tokenize='unicode61 remove_diacritics 2'
                 )"""
             )
+            conn.execute("""CREATE TABLE evidence_index (
+                evidence_id TEXT NOT NULL, doc_id TEXT NOT NULL, stamp TEXT NOT NULL,
+                PRIMARY KEY(evidence_id, stamp, doc_id)) WITHOUT ROWID""")
+            conn.executemany("INSERT INTO evidence_index VALUES (?,?,?)", index)
             for d in deduped.values():
                 conn.execute(
                     """INSERT INTO docs
@@ -771,7 +780,9 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
 
     # 5. Write read-only mobile_fts.sqlite
     fts_path = out / "mobile_fts.sqlite"
-    _build_mobile_fts_sqlite(fts_path, fts_docs)
+    with store._tx(False) as conn:
+        index = snapshot_index(conn, {d["id"]: d for d in fts_docs if d.get("id")}.values())
+    _build_mobile_fts_sqlite(fts_path, fts_docs, index)
     exported_files.append(fts_path)
 
     # 6. Write snapshot_manifest.json LAST with deterministic SHA-256 digests

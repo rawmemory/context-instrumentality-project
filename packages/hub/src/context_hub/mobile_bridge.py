@@ -29,6 +29,7 @@ from typing import Any
 from .atomic_io import atomic_write_json
 from .cloud_files import local_file_stat, safe_directory
 from .evidence_visibility import has_private_evidence, safe_text
+from .mobile_grounding import EVIDENCE_ID, item_stamps, verified_citations
 from .mobile_publish import assert_no_symlink
 from .mobile_queue import archive_request, queue_files, read_request, request_id
 from .models import now_ms
@@ -105,12 +106,26 @@ def _load_grounded_pack(conn: sqlite3.Connection, refs: list[list[str]]) -> dict
             if links
             else [key]
         )
-        if has_private_evidence(conn, evidence):
+        if has_private_evidence(conn, evidence) or any(
+            not EVIDENCE_ID.fullmatch(i) for i in evidence
+        ):
             continue
         entry = {c: safe_text(row[c])[:360] for c in columns}
         if any(_has_prompt_injection(text) for text in entry.values()):
             continue
-        pack[bucket].append({"id": key, **entry, "evidence_ids": evidence[:4]})
+        if table == "episodes":
+            evidence = [
+                r[0]
+                for r in conn.execute(
+                    """SELECT ee.raw_id FROM episode_events ee CROSS JOIN raw_events r ON r.id=ee.raw_id
+                   WHERE ee.episode_id=? ORDER BY r.t_start ASC,r.id LIMIT 4""",
+                    (key,),
+                )
+            ]
+        ids = evidence[:4]
+        pack[bucket].append(
+            {"id": key, **entry, "evidence_ids": ids, "_stamps": item_stamps(conn, row, ids)}
+        )
     return pack
 
 
@@ -174,6 +189,7 @@ def process_mobile_agent_inbox(
     *,
     runner: Callable[[str, dict[str, Any]], str] | None = None,
     max_tasks: int = 10,
+    still_enabled: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     root = Path(bridge_dir).expanduser()
     inbox, outbox = root / "inbox", root / "outbox"
@@ -195,7 +211,11 @@ def process_mobile_agent_inbox(
     if safe_directory(outbox):
         with store._tx(True) as conn:
             report["withdrawn"] = _withdraw_stale(conn, outbox, bridge)
-    for path in queue_files(inbox)[: max(0, min(max_tasks, 100))]:
+    if max_tasks <= 0:
+        return report
+    for path in queue_files(inbox)[: min(max_tasks, 100)]:
+        if still_enabled and not still_enabled():
+            return {**report, "skipped": "settings_changed"}
         try:
             data = read_request(path)
             key = request_id(path, data, "task_id")
@@ -236,24 +256,27 @@ def process_mobile_agent_inbox(
                     pack = _load_grounded_pack(conn, _refs(hits))
                 refs = _refs(pack)
                 expected = _fingerprint(pack)
-                citations = list(
-                    dict.fromkeys(
-                        eid
-                        for group in pack.values()
-                        for item in group
-                        for eid in item["evidence_ids"]
-                    )
-                )
-                reply = (
-                    runner(prompt, pack)
-                    if runner and citations
-                    else _render_grounded_pack_reply(pack)
-                )
+                if still_enabled and not still_enabled():
+                    return {**report, "skipped": "settings_changed"}
+                answer, used, fallback = _draft(prompt, pack, runner)
                 doc.update(
                     status="completed",
-                    reply=redact_sensitive_text(reply)[0][:6000],
-                    citations=citations[:24],
+                    reply=answer,
+                    citations=used,
+                    source_stamps={
+                        eid: sorted(
+                            {
+                                item["_stamps"][eid]
+                                for group in pack.values()
+                                for item in group
+                                if eid in item["_stamps"]
+                            }
+                        )
+                        for eid in used
+                    },
                 )
+                if fallback:
+                    doc["reason"] = "local_fallback"
             doc["completed_at_ms"] = now_ms()
             with store._tx(True) as conn:
                 if allowed and _fingerprint(_load_grounded_pack(conn, refs)) != expected:
@@ -262,6 +285,8 @@ def process_mobile_agent_inbox(
                     report["ok"] = False
                     report["errors"].append("evidence_changed")
                     continue
+                if still_enabled and not still_enabled():
+                    return {**report, "skipped": "settings_changed"}
                 assert_no_symlink(dest)
                 if dest.exists():
                     continue
@@ -289,11 +314,39 @@ def process_mobile_agent_inbox(
     return report
 
 
-def _render_grounded_pack_reply(pack: dict[str, Any]) -> str:
+def _draft(
+    prompt: str, pack: dict[str, Any], runner: Callable[[str, dict[str, Any]], str] | None
+) -> tuple[str, list[str], bool]:
+    allowed = {e for group in pack.values() for item in group for e in item["evidence_ids"]}
+    if not allowed:
+        return "在可共享的记录里没有找到直接依据。", [], False
+    if runner:
+        payload = {
+            key: [{k: v for k, v in item.items() if k != "_stamps"} for item in group]
+            for key, group in pack.items()
+        }
+        try:
+            raw = runner(prompt, payload)
+            text = redact_sensitive_text(raw)[0] if isinstance(raw, str) else ""
+            cited = verified_citations(text, allowed)
+            if cited:
+                return text, cited, False
+        except RuntimeError:
+            # An unavailable or ungrounded provider must not trigger paid retries every tick.
+            pass
     lines = []
     for bucket, (_, _, _, columns) in _FILES.items():
         for entry in pack[bucket]:
             body = " · ".join(str(entry[k])[:160] for k in columns if entry.get(k))
-            if body:
-                lines.append(f"- {body} [{entry['evidence_ids'][0]}]")
-    return "\n".join(lines) or "在可共享的记录里没有找到直接依据。"
+            if not body.strip():
+                continue
+            # IDs quoted within stored prose are data, never additional source links.
+            snippet = body.replace("ev_", "…")
+            line = f"- {snippet} [{entry['evidence_ids'][0]}]"
+            if sum(len(x) + 1 for x in lines) + len(line) <= 6000:
+                lines.append(line)
+    text = redact_sensitive_text("\n".join(lines))[0]
+    used = verified_citations(text, allowed)
+    if not used:
+        return "在可共享的记录里没有找到直接依据。", [], bool(runner)
+    return text, used, bool(runner)

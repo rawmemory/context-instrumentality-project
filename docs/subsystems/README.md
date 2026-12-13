@@ -60,5 +60,11 @@ channel or run `raw-collectors sync --collector audio`. The collector never requ
   alongside the affected records. `mobile_bridge.py` checks the entire evidence set again at publication and
   withdraws unchanged, locally issued replies when evidence changes or the seven-day retention period expires.
   The mobile snapshot contains neither the local receipts nor any Vault catalog entries.
+- The bridge publishes only IDs actually cited as `[ev_…]`. An uncited, mixed or malformed model answer
+  falls back to local excerpts. A privacy pause or a change to sync settings during drafting leaves
+  the request pending. Disabling new tasks still allows an enabled mirror to withdraw old answers.
+  `mobile_grounding.py` binds the listed IDs to raw and derived revisions through `source_stamps`
+  and the snapshot's `evidence_index`. A stable ID on its own cannot validate a corrected transcript.
+  Older snapshots support offline search, but unversioned Mac replies need a fresh export and request.
 
 Verify with `uv run pytest tests/test_voice_dream_pipeline.py tests/test_audio_narrative_fidelity.py tests/test_mobile_export_and_bridge.py`.
