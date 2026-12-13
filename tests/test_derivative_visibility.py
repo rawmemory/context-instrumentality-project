@@ -166,3 +166,126 @@ def test_health_does_not_follow_redirected_markdown(stale, tmp_path):
     index.write_text(f"Unexpected: {mem}")
     dimensions = store.get_context_health()["dimensions"]
     assert dimensions["privacy_integrity"]["metrics"]["markdown_private_leaks"] == 1
+
+
+@pytest.mark.parametrize("mode", ["private", "expired", "receipt", "unattributed"])
+def test_agent_consolidation_cannot_resurrect_or_prune_blocked_derivatives(stale, mode):
+    store, ref, mem, dec = stale
+    with store._tx(True) as db:
+        db.execute("UPDATE memories SET body=?, expires_at=? WHERE id=?",
+                   (f"Yesterday I chose {HIDDEN}", now_ms() + 800000, mem))
+    diff = store.record_dream_diff_batch(
+        dream_run_key="demo", changes=[dict(target_kind="memory", target_id=mem, title=HIDDEN)],
+    )[0]
+    store.annotate_dream_diff(diff["id"], "Private feedback " + HIDDEN)
+    assert HIDDEN in str(store.get_dream_status())
+    disrupt(store, ref, mode)
+    assert HIDDEN in str(store.get_dream_status(agent=False))
+    assert HIDDEN not in str(store.get_dream_status())
+    assert HIDDEN not in str(store.get_memory_lifecycle_summary(agent=True))
+    assert store.list_projects(agent=True)[0]["active_decisions"] == 1
+    result = store.prune_and_reindex(delete_memory_ids=[mem], retract_decision_ids=[dec])
+    assert HIDDEN not in str(result)
+    assert result["deleted_memories"] == result["retracted_decisions"] == []
+    assert len(result["skipped"]) == 2
+    assert HIDDEN in str(store.list_memories()) and HIDDEN in str(store.list_decisions())
+
+
+@pytest.mark.parametrize("action", ["remember", "curate", "rewrite", "supersede", "promote"])
+def test_otherwise_valid_source_is_not_a_write_grant_to_a_hidden_parent(stale, action):
+    store, ref, mem, dec = stale
+    fresh = store.list_memories(agent=True)[1]["evidence_ids"]
+    with store._tx(True) as db:
+        db.execute("UPDATE memories SET kind='preference' WHERE id=?", (mem,))
+    disrupt(store, ref, "expired")
+    initial = store.stats()["raw_total"]
+    with pytest.raises(HubStoreError):
+        if action == "remember":
+            store.remember_from_agent(
+                title="Updated decision", body="Temporary", source_quote="Temporary", replace_memory_id=mem
+            )
+        elif action == "curate":
+            store.commit_curation_batch(dict(
+                curator_agent="test",
+                memories=[dict(id=mem, title="New", body="New fact", project="demo", evidence_ids=fresh)],
+            ))
+        elif action == "rewrite":
+            store.correct_decision(dec, statement="Only this", evidence_ids=fresh, allow_local_only=False)
+        elif action == "supersede":
+            store.commit_curation_batch(dict(
+                curator_agent="test",
+                decisions=[dict(topic="New", statement="New", project="demo",
+                                supersedes_decision_id=dec, evidence_ids=fresh)],
+            ))
+        else:
+            store.promote_procedural_memory(mem, min_evidence_count=1, min_distinct_days=1)
+    assert store.stats()["raw_total"] == initial
+    assert HIDDEN in str(store.list_memories()) and HIDDEN in str(store.list_decisions())
+    assert len(store.list_memories()) == len(store.list_decisions()) == 2
+
+
+def test_failures_in_same_replacement_do_not_publish_a_partial_change(stale, monkeypatch):
+    store, _, mem, _ = stale
+    refs = store.list_memories(agent=True)[1]["evidence_ids"]
+    store.sync_markdown_memory_layer()
+    index = store.markdown.root / "MEMORY.md"
+    before = index.read_bytes()
+
+    def fail_delete(*args, **kwargs):
+        raise HubStoreError("synthetic rollback", 409)
+
+    monkeypatch.setattr(store, "delete_memory", fail_delete)
+    with pytest.raises(HubStoreError, match="synthetic rollback"):
+        store.remember_from_agent(
+            title="New proposal", body="Rollback this", evidence_ids=refs, replace_memory_id=mem
+        )
+    assert len(store.list_memories()) == 2
+    assert index.read_bytes() == before
+
+
+@pytest.mark.parametrize("fail_log", [True, False])
+def test_quote_log_and_dependent_views_stay_unchanged_during_failed_replacement(stale, monkeypatch, fail_log):
+    store, _, mem, _ = stale
+    store.sync_markdown_memory_layer()
+    before = {p: p.read_bytes() for p in store.markdown.root.rglob("*.md")}
+    raw_total = store.stats()["raw_total"]
+
+    def fail(*args, **kwargs):
+        raise OSError("simulate full disk")
+
+    if fail_log:
+        monkeypatch.setattr(store.raw_log, "append", fail)
+    else:
+        monkeypatch.setattr(store, "delete_memory", fail)
+    with pytest.raises(OSError, match="full disk"):
+        store.remember_from_agent(
+            title="TemporaryReplacement", body="Retry later",
+            source_quote="Remember the new process.", replace_memory_id=mem,
+        )
+    assert store.stats()["raw_total"] == raw_total
+    assert not list(store.raw_log.iter_events())
+    assert before == {p: p.read_bytes() for p in store.markdown.root.rglob("*.md")}
+    assert HIDDEN in str(store.search_context("Choice", agent=True, use_semantic=False))
+    hits = store.search_context("TemporaryReplacement", agent=True, use_semantic=False)
+    assert not hits["memories"] and not hits["raw_matches"]
+
+
+def test_caller_can_catch_one_replacement_error_without_committing_partial_work(stale, monkeypatch):
+    store, _, mem, _ = stale
+    before = store.stats()["raw_total"]
+
+    def fail(*args, **kwargs):
+        raise HubStoreError("abort within batch", 409)
+
+    monkeypatch.setattr(store, "delete_memory", fail)
+    with store.batch_write():
+        with pytest.raises(HubStoreError, match="abort within batch"):
+            store.remember_from_agent(
+                title="Ignore this", body="Atomicity test", source_quote="Failed", replace_memory_id=mem
+            )
+        store.remember_from_agent(title="Published", body="Independent", source_quote="Committed")
+        assert not list(store.raw_log.iter_events())
+    assert len(store.list_memories()) == 3
+    assert store.stats()["raw_total"] == before + 1
+    assert [item["content"]["text"] for item in store.raw_log.iter_events()] == ["Committed"]
+    assert "Ignore this" not in (store.markdown.root / "MEMORY.md").read_text()

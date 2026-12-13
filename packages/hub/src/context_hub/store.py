@@ -34,7 +34,7 @@ from .blob_store import (
 )
 from .conversation_signals import agent_episode_title, is_pseudo_self_turn, project_reply
 from .curation_health import check_generated_index, curation_funnel
-from .curation_safety import review_bound_sources
+from .curation_safety import derivative_allowed, eligible_annotations, review_bound_sources
 from .evidence_visibility import (
     Withheld,
     eligible_voice,
@@ -666,6 +666,7 @@ class _WriteBatch(threading.local):
         self.conn: sqlite3.Connection | None = None
         self.privacy_rules: list[dict[str, Any]] | None = None
         self.publish: list[Callable[[], None]] = []
+        self.manual_quotes: list[dict[str, Any]] = []
 
 
 class HubStore:
@@ -737,15 +738,48 @@ class HubStore:
         with self._tx(True, batch=True) as conn:
             self._batch.conn = conn
             self._batch.publish = publish
+            self._batch.manual_quotes = []
             self._batch.privacy_rules = None
             try:
                 yield self
+                # Wait until the replacement and the old row's withdrawal
+                # both succeeded. A log failure still aborts the SQLite commit.
+                for quote in self._batch.manual_quotes:
+                    self.raw_log.append(quote)
             finally:
+                self._batch.manual_quotes = []
                 self._batch.conn = None
                 self._batch.privacy_rules = None
                 self._batch.publish = []
         for materialize in publish:
             materialize()
+
+    @contextmanager
+    def _memory_change(self):
+        """Keep a failed change isolated even inside a caller's larger transaction."""
+        if self._batch.conn is None:
+            with self.batch_write():
+                yield
+            return
+        conn = self._batch.conn
+        before = len(self._batch.publish), len(self._batch.manual_quotes)
+        conn.execute("SAVEPOINT memory_change")
+        try:
+            yield
+        except BaseException:
+            conn.execute("ROLLBACK TO memory_change")
+            del self._batch.publish[before[0]:]
+            del self._batch.manual_quotes[before[1]:]
+            raise
+        finally:
+            conn.execute("RELEASE memory_change")
+
+    def _append_raw_event(self, event: dict[str, Any]) -> None:
+        if (self._batch.conn is not None and event["source"] == "notes.manual"
+                and event["kind"] == "agent_memory_quote"):
+            self._batch.manual_quotes.append(dict(event))
+        else:
+            self.raw_log.append(event)
 
     def _after_commit(self, materialize: Callable[[], None]) -> None:
         """Never publish a Markdown view of an uncommitted or rolled-back curation."""
@@ -1413,7 +1447,7 @@ class HubStore:
                     event["project"] = eff_project
                     context["project"] = eff_project
                 if write_l0:
-                    self.raw_log.append(event)
+                    self._append_raw_event(event)
 
                 db_event = event
                 if body_blob_sha256 is not None:
@@ -1544,7 +1578,7 @@ class HubStore:
                 content["body_char_len"] = body_char_len
 
             if write_l0:
-                self.raw_log.append(event)
+                self._append_raw_event(event)
 
             # Build compact SQLite event_json without duplicating huge text already saved in blob store
             db_event = event
@@ -4655,6 +4689,8 @@ class HubStore:
                         raise HubStoreError(
                             f"Superseded decision not found: {dec_in.supersedes_decision_id}", 404
                         )
+                    if not allow_local_only and not derivative_allowed(conn, "decision", old["id"]):
+                        raise HubStoreError("Superseded decision is unavailable", 403)
                     conn.execute(
                         """UPDATE decisions
                            SET status='superseded', invalid_at=?, superseded_by=?,
@@ -4851,6 +4887,9 @@ class HubStore:
                 raise HubStoreError("Curator cannot overwrite manually authored memory", 409)
             if origin == "curated" and (existing["needs_review"] or quarantine):
                 raise HubStoreError("Unreviewed changes cannot replace an existing memory", 409)
+            if (not allow_local_only and not reviewed_proposal
+                    and not derivative_allowed(conn, "memory", mem_in.id)):
+                raise HubStoreError("Cannot edit a memory without access to its current evidence", 403)
             if mem_in.expected_revision is not None and existing["revision"] != mem_in.expected_revision:
                 raise HubStoreError("Memory revision conflict", 409)
             mem_id = mem_in.id
@@ -5056,76 +5095,79 @@ class HubStore:
         if not clean_title or not clean_body:
             raise HubStoreError("Both `title` and `body` are required", 400)
 
-        norm_project = self.project_resolver.resolve({"project": project}) if project else None
-        ev_ids = [str(e).strip() for e in (evidence_ids or []) if str(e).strip()]
-        auto_ev_id: str | None = None
+        with self._memory_change():
+            replaced_id: str | None = None
+            if replace_memory_id:
+                with self._tx(False) as conn:
+                    old_row = conn.execute(
+                        "SELECT id, privacy_tier, needs_review FROM memories WHERE id=? AND deleted=0",
+                        (replace_memory_id,),
+                    ).fetchone()
+                    if old_row is None:
+                        raise HubStoreError(f"Memory to replace not found: {replace_memory_id}", 404)
+                    if old_row["needs_review"]:
+                        raise HubStoreError("Cannot replace a memory awaiting review", 409)
+                    if not allow_local_only:
+                        if old_row["privacy_tier"] == "local_only":
+                            raise HubStoreError("Cannot replace a local_only memory from agent mode", 403)
+                        if not derivative_allowed(conn, "memory", replace_memory_id):
+                            raise HubStoreError("Memory replacement requires a currently visible target", 403)
 
-        if not ev_ids:
-            quote = (source_quote or "").strip()
-            if not quote:
-                raise HubStoreError(
-                    "Provide either existing `evidence_ids` or the user's verbatim `source_quote` "
-                    "so Raw Memory can record an immutable L0 evidence entry.",
-                    400,
+            norm_project = self.project_resolver.resolve({"project": project}) if project else None
+            ev_ids = [str(e).strip() for e in (evidence_ids or []) if str(e).strip()]
+            auto_ev_id: str | None = None
+
+            if not ev_ids:
+                quote = (source_quote or "").strip()
+                if not quote:
+                    raise HubStoreError(
+                        "Provide either existing `evidence_ids` or the user's verbatim `source_quote` "
+                        "so Raw Memory can record an immutable L0 evidence entry.",
+                        400,
+                    )
+                quote_hash = hashlib.sha256(
+                    f"{norm_project or 'global'}|{clean_title}|{quote}".encode("utf-8", errors="ignore")
+                ).hexdigest()[:20]
+                ingested = self.ingest_event(
+                    RawEventIn(
+                        source="notes.manual",
+                        kind="agent_memory_quote",
+                        t_start=now_ms(),
+                        actor="self",
+                        project=norm_project,
+                        content={"title": clean_title[:160], "text": quote},
+                        provenance={"connector": "mcp-remember", "source_id": f"quote-{quote_hash}"},
+                        privacy={"tier": "shareable"},
+                    )
                 )
-            quote_hash = hashlib.sha256(
-                f"{norm_project or 'global'}|{clean_title}|{quote}".encode("utf-8", errors="ignore")
-            ).hexdigest()[:20]
-            ingested = self.ingest_event(
-                RawEventIn(
-                    source="notes.manual",
-                    kind="agent_memory_quote",
-                    t_start=now_ms(),
-                    actor="self",
-                    project=norm_project,
-                    content={"title": clean_title[:160], "text": quote},
-                    provenance={"connector": "mcp-remember", "source_id": f"quote-{quote_hash}"},
-                    privacy={"tier": "shareable"},
-                )
+                auto_ev_id = str(ingested["event"]["id"])
+                ev_ids = [auto_ev_id]
+
+            # Pre-write similarity check (Mem0-style ADD/UPDATE/SUPERSEDE visibility)
+            similar_before = self.find_similar_memories(
+                clean_title,
+                clean_body,
+                project=norm_project,
+                limit=4,
+                agent=not allow_local_only,
+                exclude_id=replace_memory_id,
             )
-            auto_ev_id = str(ingested["event"]["id"])
-            ev_ids = [auto_ev_id]
 
-        # Pre-write similarity check (Mem0-style ADD/UPDATE/SUPERSEDE visibility)
-        similar_before = self.find_similar_memories(
-            clean_title,
-            clean_body,
-            project=norm_project,
-            limit=4,
-            agent=not allow_local_only,
-            exclude_id=replace_memory_id,
-        )
+            valid_kinds = {"preference", "fact", "workflow", "manual", "entity", "person", "procedure", "commitment"}
+            mem_kind = kind if kind in valid_kinds else "manual"
+            mem = MemoryCurationIn(
+                title=clean_title,
+                body=clean_body,
+                kind=mem_kind,  # type: ignore[arg-type]
+                project=norm_project,
+                tags=[str(t).strip() for t in (tags or []) if str(t).strip()],
+                evidence_ids=ev_ids,
+            )
+            saved = self.save_manual_memory(mem, author=author, allow_local_only=allow_local_only)
 
-        # Validate replace target before writing so agent cannot delete local_only memories
-        replaced_id: str | None = None
-        if replace_memory_id:
-            with self._tx(False) as conn:
-                old_row = conn.execute(
-                    "SELECT id, privacy_tier, needs_review FROM memories WHERE id=? AND deleted=0",
-                    (replace_memory_id,),
-                ).fetchone()
-            if old_row is None:
-                raise HubStoreError(f"Memory to replace not found: {replace_memory_id}", 404)
-            if old_row["needs_review"]:
-                raise HubStoreError("Cannot replace a memory awaiting review", 409)
-            if not allow_local_only and old_row["privacy_tier"] == "local_only":
-                raise HubStoreError("Cannot replace a local_only memory from agent mode", 403)
-
-        valid_kinds = {"preference", "fact", "workflow", "manual", "entity", "person", "procedure", "commitment"}
-        mem_kind = kind if kind in valid_kinds else "manual"
-        mem = MemoryCurationIn(
-            title=clean_title,
-            body=clean_body,
-            kind=mem_kind,  # type: ignore[arg-type]
-            project=norm_project,
-            tags=[str(t).strip() for t in (tags or []) if str(t).strip()],
-            evidence_ids=ev_ids,
-        )
-        saved = self.save_manual_memory(mem, author=author, allow_local_only=allow_local_only)
-
-        if replace_memory_id and replace_memory_id != saved["id"]:
-            self.delete_memory(replace_memory_id)
-            replaced_id = replace_memory_id
+            if replace_memory_id and replace_memory_id != saved["id"]:
+                self.delete_memory(replace_memory_id)
+                replaced_id = replace_memory_id
 
         similar_other = [m for m in similar_before if m["id"] != saved["id"]]
         conflict_hint = (
@@ -5167,9 +5209,7 @@ class HubStore:
             row = conn.execute("SELECT * FROM memories WHERE id=?", (mem_id,)).fetchone()
             result = self._memory_dict(conn, row)
         if sync_md:
-            if result.get("project"):
-                self.sync_markdown_for_project(result["project"])
-            self.sync_markdown_memory_layer()
+            self._after_commit(lambda: self._sync_curated_change(result.get("project")))
         return result
 
     def correct_decision(
@@ -6826,7 +6866,7 @@ class HubStore:
             mem_where = ["deleted=0", "needs_review=0"]
             mem_params: list[Any] = []
             if agent:
-                mem_where.append("privacy_tier != 'local_only'")
+                mem_where.extend(["privacy_tier != 'local_only'", evidence_sql("memory", at_ms=now)])
             if "decayed" in m_cols:
                 mem_where.append("COALESCE(decayed, 0) = 0")
             if "expires_at" in m_cols:
@@ -6891,8 +6931,8 @@ class HubStore:
                         break
 
         # 3. Inspect MEMORY.md line/byte footprint
-        mem_md_path = self.markdown.root / "MEMORY.md"
-        if mem_md_path.is_file():
+        mem_md_path = self.markdown.managed_path(Path("MEMORY.md"))
+        if mem_md_path and mem_md_path.is_file():
             md_text = mem_md_path.read_text(encoding="utf-8", errors="ignore")
             md_lines = len(md_text.splitlines())
             md_bytes = len(md_text.encode("utf-8"))
@@ -6923,7 +6963,7 @@ class HubStore:
             reasons.append(f"检测到 {len(stale_relative)} 条含相对时间词（昨天/上周等）的记忆待绝对日期化")
         if over_cap:
             reasons.append(f"MEMORY.md 当前 {md_lines} 行，超过 {MEMORY_INDEX_MAX_LINES} 行硬上限")
-        pending_annotations = self.list_pending_diff_annotations(limit=20)
+        pending_annotations = eligible_annotations(self, 20) if agent else self.list_pending_diff_annotations(limit=20)
         if pending_annotations:
             reasons.append(f"主 Feed 有 {len(pending_annotations)} 条本人批注待下次 Dream 吸收")
 
@@ -6939,7 +6979,7 @@ class HubStore:
             "hours_since_last_consolidation": hours_since,
             "run_count": int(state.get("run_count") or 0),
             "last_curator_agent": str(state.get("curator_agent") or ""),
-            "last_summary": str(state.get("summary") or ""),
+            "last_summary": "" if agent else str(state.get("summary") or ""),
             "duplicate_memory_candidates": dup_candidates,
             "stale_relative_time_memories": stale_relative[:15],
             "pending_feed_annotations": pending_annotations,
@@ -7032,7 +7072,7 @@ class HubStore:
                 "expires_at <= ?",
             ]
             if not include_local_only:
-                where.append("privacy_tier != 'local_only'")
+                where.extend(["needs_review = 0", "privacy_tier != 'local_only'", evidence_sql("memory", at_ms=now_val)])
             rows = conn.execute(
                 f"SELECT * FROM memories WHERE {' AND '.join(where)} ORDER BY expires_at ASC",
                 (now_val,),
@@ -7078,6 +7118,8 @@ class HubStore:
                 "deleted = 0",
                 "COALESCE(decayed, 0) = 0",
                 "COALESCE(manual_edited, 0) = 0",
+                "needs_review = 0",
+                evidence_sql("memory", at_ms=now_val),
                 "privacy_tier != 'local_only'",
             ]
             params: list[Any] = []
@@ -7273,7 +7315,7 @@ class HubStore:
             mem_where = ["deleted = 0", "needs_review = 0"]
             mem_params: list[Any] = []
             if agent:
-                mem_where.append("privacy_tier != 'local_only'")
+                mem_where.extend(["privacy_tier != 'local_only'", evidence_sql("memory", at_ms=now_val)])
             if "decayed" in m_cols:
                 mem_where.append("COALESCE(decayed, 0) = 0")
             if "expires_at" in m_cols:
@@ -7287,7 +7329,7 @@ class HubStore:
 
             dec_where = ["status = 'active'"]
             if agent:
-                dec_where.append("privacy_tier != 'local_only'")
+                dec_where.extend(["privacy_tier != 'local_only'", evidence_sql("decision", at_ms=now_val)])
             dec_rows = conn.execute(
                 f"SELECT * FROM decisions WHERE {' AND '.join(dec_where)} ORDER BY valid_at DESC LIMIT 80"
             ).fetchall()
@@ -7503,6 +7545,7 @@ class HubStore:
                 "deleted = 0",
                 "needs_review = 0",
                 "privacy_tier != 'local_only'",
+                evidence_sql("memory", at_ms=now_val),
             ]
             if "decayed" in m_cols:
                 where.append("COALESCE(decayed, 0) = 0")
@@ -7587,6 +7630,8 @@ class HubStore:
                 raise HubStoreError("Review a proposed memory before promoting it", 409)
             mem_before = self._memory_dict(conn, row)
             has_local_only, ev_ids, ev_days = self._inspect_procedural_evidence(conn, memory_id)
+            if promote and has_private_evidence(conn, mem_before["evidence_ids"]):
+                raise HubStoreError("Missing, local_only or unavailable evidence cannot support a rule", 403)
 
         if not promote:
             if dry_run:
@@ -7598,7 +7643,7 @@ class HubStore:
                 )
                 updated_row = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
                 updated_mem = self._memory_dict(conn, updated_row)
-            self.sync_markdown_memory_layer()
+            self._after_commit(self.sync_markdown_memory_layer)
             return {"ok": True, "action": "demoted", "dry_run": False, "memory": updated_mem}
 
         # Fail-closed privacy gate
@@ -7640,6 +7685,12 @@ class HubStore:
 
         was_promoted = bool(mem_before.get("procedural"))
         with self._tx(True) as conn:
+            current = conn.execute(
+                "SELECT revision FROM memories WHERE id=?", (memory_id,)
+            ).fetchone()
+            if (not current or current["revision"] != row["revision"]
+                    or not derivative_allowed(conn, "memory", memory_id)):
+                raise HubStoreError("Memory changed before promotion", 409)
             if "procedural" in m_cols:
                 conn.execute(
                     """UPDATE memories
@@ -7667,14 +7718,14 @@ class HubStore:
                         "title": updated_mem["title"],
                         "summary": f"已由 {len(ev_days)} 天 {len(ev_ids)} 条证据晋升为程序性规则（将优先注入会话热索引）。",
                         "after_snapshot": updated_mem["body"],
-                        "evidence_ids": ev_ids[:8],
+                        "evidence_ids": ev_ids,
                     }
                 ],
                 max_items=1,
                 created_at_ms=now_val,
             )
 
-        self.sync_markdown_memory_layer()
+        self._after_commit(self.sync_markdown_memory_layer)
         return {
             "ok": True,
             "action": "already_promoted" if was_promoted else "promoted",
@@ -7783,7 +7834,10 @@ class HubStore:
 
         with self._tx(False) as conn:
             m_cols = self._memory_columns(conn)
-            priv_clause = "AND privacy_tier != 'local_only'" if agent else ""
+            priv_clause = (
+                f"AND privacy_tier != 'local_only' AND needs_review=0 AND {evidence_sql('memory', at_ms=now_val)}"
+                if agent else ""
+            )
 
             if "expires_at" in m_cols:
                 dec_clause = "AND COALESCE(decayed, 0) = 0" if "decayed" in m_cols else ""
@@ -7855,6 +7909,7 @@ class HubStore:
                     "deleted = 0",
                     "needs_review = 0",
                     "privacy_tier != 'local_only'",
+                    evidence_sql("memory", at_ms=now_val),
                     "COALESCE(procedural, 0) = 1",
                 ]
                 proc_params: list[Any] = []
@@ -8069,7 +8124,7 @@ class HubStore:
                 summary = str(ch.get("summary") or "").strip()
                 if not target_id or not title:
                     continue
-                ev_ids = [str(e).strip() for e in (ch.get("evidence_ids") or []) if str(e).strip()][:8]
+                ev_ids = [str(e).strip() for e in (ch.get("evidence_ids") or []) if str(e).strip()]
                 diff_id = f"diff_{new_ulid()}"
                 cur = conn.execute(
                     """INSERT OR IGNORE INTO dream_diffs (
@@ -8527,50 +8582,56 @@ class HubStore:
         skipped: list[dict[str, str]] = []
         diff_candidates: list[dict[str, Any]] = []
 
-        for mid in delete_memory_ids or []:
-            mid_s = str(mid).strip()
-            if not mid_s:
-                continue
-            with self._tx(False) as conn:
-                row = conn.execute(
-                    "SELECT id, title, body, privacy_tier FROM memories WHERE id=? AND deleted=0", (mid_s,)
-                ).fetchone()
-            if row is None:
-                skipped.append({"id": mid_s, "reason": "not_found"})
-                continue
-            if not allow_local_only and row["privacy_tier"] == "local_only":
-                skipped.append({"id": mid_s, "reason": "local_only_protected"})
-                continue
-            self.delete_memory(mid_s)
-            deleted_memories.append(mid_s)
+        if delete_memory_ids or retract_decision_ids:
+            with self._memory_change(), self._tx(True) as conn:
+                for mid in delete_memory_ids or []:
+                    mid_s = str(mid).strip()
+                    if not mid_s:
+                        continue
+                    row = conn.execute(
+                        "SELECT id, title, body, privacy_tier FROM memories WHERE id=? AND deleted=0", (mid_s,)
+                    ).fetchone()
+                    if row is None:
+                        skipped.append({"id": mid_s, "reason": "not_found"})
+                        continue
+                    if not allow_local_only and row["privacy_tier"] == "local_only":
+                        skipped.append({"id": mid_s, "reason": "local_only_protected"})
+                        continue
+                    if not allow_local_only and not derivative_allowed(conn, "memory", mid_s):
+                        skipped.append({"id": mid_s, "reason": "evidence_unavailable"})
+                        continue
+                    self.delete_memory(mid_s)
+                    deleted_memories.append(mid_s)
 
-        for did in retract_decision_ids or []:
-            did_s = str(did).strip()
-            if not did_s:
-                continue
-            with self._tx(False) as conn:
-                row = conn.execute(
-                    "SELECT id, topic, statement, privacy_tier, status FROM decisions WHERE id=?", (did_s,)
-                ).fetchone()
-            if row is None or row["status"] == "retracted":
-                skipped.append({"id": did_s, "reason": "not_found_or_retracted"})
-                continue
-            if not allow_local_only and row["privacy_tier"] == "local_only":
-                skipped.append({"id": did_s, "reason": "local_only_protected"})
-                continue
-            self.retract_decision(did_s, reason=summary or "AutoDream consolidation prune", author=curator_agent)
-            retracted_decisions.append(did_s)
-            diff_candidates.append(
-                {
-                    "target_kind": "decision",
-                    "target_id": did_s,
-                    "change_type": "retracted",
-                    "title": f"已撤回旧决策：{row['topic']}",
-                    "summary": str(row["statement"] or "")[:240],
-                    "before_snapshot": str(row["statement"] or ""),
-                    "evidence_ids": [],
-                }
-            )
+                for did in retract_decision_ids or []:
+                    did_s = str(did).strip()
+                    if not did_s:
+                        continue
+                    row = conn.execute(
+                        "SELECT id, topic, statement, privacy_tier, status FROM decisions WHERE id=?", (did_s,)
+                    ).fetchone()
+                    if row is None or row["status"] == "retracted":
+                        skipped.append({"id": did_s, "reason": "not_found_or_retracted"})
+                        continue
+                    if not allow_local_only and row["privacy_tier"] == "local_only":
+                        skipped.append({"id": did_s, "reason": "local_only_protected"})
+                        continue
+                    if not allow_local_only and not derivative_allowed(conn, "decision", did_s):
+                        skipped.append({"id": did_s, "reason": "evidence_unavailable"})
+                        continue
+                    self.retract_decision(did_s, reason=summary or "AutoDream consolidation prune", author=curator_agent)
+                    retracted_decisions.append(did_s)
+                    diff_candidates.append(
+                        {
+                            "target_kind": "decision",
+                            "target_id": did_s,
+                            "change_type": "retracted",
+                            "title": f"已撤回旧决策：{row['topic']}",
+                            "summary": str(row["statement"] or "")[:240],
+                            "before_snapshot": str(row["statement"] or ""),
+                            "evidence_ids": [],
+                        }
+                    )
 
         now = now_ms()
         prev = self._load_consolidation_state()
@@ -8613,8 +8674,9 @@ class HubStore:
         if emit_feed_diff:
             with self._tx(False) as conn:
                 new_mems = conn.execute(
-                    """SELECT * FROM memories
-                       WHERE deleted = 0 AND COALESCE(decayed, 0) = 0
+                    f"""SELECT * FROM memories
+                       WHERE deleted = 0 AND needs_review=0 AND COALESCE(decayed, 0) = 0
+                         AND (expires_at IS NULL OR expires_at>{now}) AND {evidence_sql("memory", at_ms=now)}
                          AND privacy_tier != 'local_only' AND updated_at > ?
                        ORDER BY updated_at DESC LIMIT 5""",
                     (prev_ms,),
@@ -8635,8 +8697,9 @@ class HubStore:
                         }
                     )
                 new_decs = conn.execute(
-                    """SELECT * FROM decisions
+                    f"""SELECT * FROM decisions
                        WHERE status = 'active' AND privacy_tier != 'local_only' AND updated_at > ?
+                         AND {evidence_sql("decision", at_ms=now)}
                        ORDER BY updated_at DESC LIMIT 3""",
                     (prev_ms,),
                 ).fetchall()
@@ -11075,12 +11138,18 @@ class HubStore:
     # ------------------------------------------------------------------
     def list_projects(self, *, agent: bool = False) -> list[dict[str, Any]]:
         priv_clause = "AND privacy_tier != 'local_only'" if agent else ""
+        raw_scope = decision_scope = memory_scope = priv_clause
+        if agent:
+            now = now_ms()
+            raw_scope += f" AND source!='vault' AND source NOT LIKE 'vault.%' AND (valid_until IS NULL OR valid_until>{now})"
+            decision_scope += " AND " + evidence_sql("decision", at_ms=now)
+            memory_scope += " AND needs_review=0 AND " + evidence_sql("memory", at_ms=now)
         with self._tx(False) as conn:
             raw_stats: dict[str, tuple[int, int]] = {}
             for r in conn.execute(
                 f"""SELECT project, COUNT(*), COALESCE(MAX(t_start), 0)
                     FROM raw_events
-                    WHERE deleted = 0 AND project IS NOT NULL {priv_clause}
+                    WHERE deleted = 0 AND project IS NOT NULL {raw_scope}
                     GROUP BY project"""
             ).fetchall():
                 raw_stats[str(r[0])] = (int(r[1] or 0), int(r[2] or 0))
@@ -11101,7 +11170,7 @@ class HubStore:
                 f"""SELECT project,
                            SUM(CASE WHEN status='active' THEN 1 ELSE 0 END)
                     FROM decisions
-                    WHERE project IS NOT NULL {priv_clause}
+                    WHERE project IS NOT NULL {decision_scope}
                     GROUP BY project"""
             ).fetchall():
                 pname = str(r[0])
@@ -11112,7 +11181,7 @@ class HubStore:
             for r in conn.execute(
                 f"""SELECT DISTINCT project
                     FROM memories
-                    WHERE deleted = 0 AND project IS NOT NULL {priv_clause}"""
+                    WHERE deleted = 0 AND project IS NOT NULL {memory_scope}"""
             ).fetchall():
                 mem_projects.add(str(r[0]))
 
