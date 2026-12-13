@@ -44,7 +44,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from context_hub.curation_safety import PROPOSAL_SQL
-from context_hub.evidence_visibility import evidence_sql, visible_profiles, withheld_project_refs
+from context_hub.evidence_visibility import (
+    episode_scope_sql,
+    evidence_sql,
+    raw_scope_sql,
+    visible_profiles,
+    withheld_project_refs,
+)
 from context_hub.models import classify_transcript_verification, now_ms
 from context_hub.privacy import redact_sensitive_text
 from context_hub.store import HubStore
@@ -598,7 +604,7 @@ def _fetch_episode_siblings_batched(
 ) -> dict[str, list[sqlite3.Row]]:
     if not episode_ids:
         return {}
-    priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    priv_sql = "AND " + raw_scope_sql("r") if enforce_agent_privacy else ""
     rows = _batched_fetch(
         conn,
         f"""SELECT ee.episode_id AS ep_id,
@@ -1195,8 +1201,8 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
             else:
                 cand_mems, cand_decs = kept_mem_rows, kept_dec_rows
 
-            ev_priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
-            ep_priv_sql = "AND privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+            ev_priv_sql = "AND " + raw_scope_sql("r") if enforce_agent_privacy else ""
+            ep_priv_sql = "AND " + episode_scope_sql() if enforce_agent_privacy else ""
 
             def _fetch_page_evidence_and_episodes(
                 page_m_ids: list[str], page_d_ids: list[str]
@@ -2099,7 +2105,7 @@ def _provenance_for_artifact(
         ev_table, owner_col = "decision_evidence", "decision_id"
         row_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
 
-    priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    priv_sql = "AND " + raw_scope_sql("r") if enforce_agent_privacy else ""
     all_ev_rows = conn.execute(
         f"""SELECT r.id AS raw_id, r.id, r.source, r.connector, r.kind,
                    r.t_start, r.t_end, r.actor, r.project, r.episode_id,
@@ -2153,7 +2159,7 @@ def _provenance_for_artifact(
             all_ep_ids_ordered.append(ep_id)
 
     # Fetch episode metadata (guarding against local_only episodes under Agent privacy)
-    ep_priv_sql = "AND privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    ep_priv_sql = "AND " + episode_scope_sql() if enforce_agent_privacy else ""
     ep_rows = _batched_fetch(
         conn,
         f"""SELECT id, title, summary, overview, project, primary_source,
@@ -2540,7 +2546,8 @@ def _provenance_for_raw(
                    json_extract(r.event_json, '$.content.url') AS url,
                    {_VOICE_VERIFY_COLS_SQL}
             FROM raw_events r
-            WHERE r.id = ? AND r.deleted = 0""",
+            WHERE r.id = ? AND r.deleted = 0"""
+        + (" AND " + raw_scope_sql("r") if enforce_agent_privacy else ""),
         (target_id,),
     ).fetchone()
     if raw_row is None:
@@ -2560,7 +2567,7 @@ def _provenance_for_raw(
 
     episode_out: dict[str, Any] | None = None
     if ep_id:
-        ep_priv_sql = "AND privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+        ep_priv_sql = "AND " + episode_scope_sql() if enforce_agent_privacy else ""
         ep_row = conn.execute(
             f"""SELECT id, title, summary, overview, project, primary_source,
                        t_start, t_end, status, privacy_tier, curated_by
@@ -2705,7 +2712,7 @@ def _provenance_for_raw(
             for lr in link_rows
         )
     )
-    peer_priv_sql = "AND privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    peer_priv_sql = "AND " + raw_scope_sql() if enforce_agent_privacy else ""
     peer_rows = _batched_fetch(
         conn,
         f"""SELECT id, source, title, substr(body_text, 1, 200) AS snippet, t_start, privacy_tier
@@ -3071,7 +3078,7 @@ def _fetch_episode_meta_for_raws(
             seen_eps.add(ep)
             cand_eps.append(ep)
 
-    ep_priv_sql = "AND privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    ep_priv_sql = "AND " + episode_scope_sql() if enforce_agent_privacy else ""
     ep_rows = _batched_fetch(
         conn,
         f"""SELECT id, title, summary, project, primary_source, t_start, t_end, status, privacy_tier
@@ -3185,7 +3192,7 @@ def _fetch_graph_l1_links(
         {str(lr["src_id"]) for lr in sorted_links[: _GRAPH_MAX_L1_LINKS * 4]}
         | {str(lr["dst_id"]) for lr in sorted_links[: _GRAPH_MAX_L1_LINKS * 4]}
     )
-    priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    priv_sql = "AND " + raw_scope_sql("r") if enforce_agent_privacy else ""
     ep_raw_rows = _batched_fetch(
         conn,
         f"SELECT {_RAW_GRAPH_COLS_SQL} FROM raw_events r WHERE r.id IN ({{ph}}) AND r.deleted = 0 {priv_sql}",
@@ -3323,7 +3330,7 @@ def _build_flow_graph(
     d_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
 
     query_tokens = [tok for tok in q.strip().casefold().split() if tok]
-    ev_priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    ev_priv_sql = "AND " + raw_scope_sql("r") if enforce_agent_privacy else ""
     max_flow_arts = min(_GRAPH_FLOW_MAX_ARTIFACTS, node_budget)
     page = select_flow_page(
         conn,
@@ -3767,7 +3774,7 @@ def _resolve_ego_focus(
         if kind == "episode":
             row = conn.execute(
                 "SELECT id, title, summary, project, primary_source, t_start, t_end, status, privacy_tier "
-                "FROM episodes WHERE id = ?",
+                "FROM episodes WHERE id = ?" + (" AND " + episode_scope_sql() if enforce_agent_privacy else ""),
                 (focus_id,),
             ).fetchone()
             if row is None:
@@ -3778,7 +3785,8 @@ def _resolve_ego_focus(
                 raise HTTPException(status_code=404, detail="Focus target not found")
             return "episode", row
         row = conn.execute(
-            f"SELECT {_RAW_GRAPH_COLS_SQL} FROM raw_events r WHERE r.id = ? AND r.deleted = 0",
+            f"SELECT {_RAW_GRAPH_COLS_SQL} FROM raw_events r WHERE r.id = ? AND r.deleted = 0"
+            + (" AND " + raw_scope_sql("r") if enforce_agent_privacy else ""),
             (focus_id,),
         ).fetchone()
         if row is None:
@@ -3832,7 +3840,7 @@ def _build_ego_graph(
         nodes_by_id[nid] = node
         return True
 
-    raw_priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
+    raw_priv_sql = "AND " + raw_scope_sql("r") if enforce_agent_privacy else ""
     mem_priv_sql = (
         f"AND privacy_tier != 'local_only' AND needs_review = 0 AND {evidence_sql('memory')}"
         if enforce_agent_privacy

@@ -166,6 +166,7 @@ def run_stage1_prescreen(
             fields = {r[1] for r in db.execute("PRAGMA table_info(raw_events)")}
             expiry = "AND (valid_until IS NULL OR valid_until>?)" if "valid_until" in fields else ""
             episode = "episode_id" if "episode_id" in fields else "NULL"
+            receipt_origin = "AND connector='vault-for-agent'" if "connector" in fields else ""
             yield from db.execute(
                 f"""SELECT id, source, actor, project, kind, privacy_tier, t_start, title, body_text,
                            {episode}, CASE WHEN source IN ('voice','dev.github')
@@ -174,7 +175,7 @@ def run_stage1_prescreen(
                     FROM raw_events
                     WHERE deleted=0 {expiry} AND (
                         (privacy_tier='shareable' AND source!='vault' AND source NOT LIKE 'vault.%')
-                        OR (source='vault' AND privacy_tier='redacted' AND kind='vault_receipt')
+                        OR (source='vault' AND privacy_tier='redacted' AND kind='vault_receipt' {receipt_origin})
                     ) ORDER BY t_start ASC""",
                 (now_ms(),) if expiry else (),
             )
@@ -241,7 +242,7 @@ def run_stage1_prescreen(
                 continue
 
         if src == "vault" and tier == "redacted" and kind == "vault_receipt":
-            vault_catalog.append({"id": eid, "kind": kind, "title": title})
+            vault_catalog.append({"id": eid, "kind": kind, "title": "Vault catalog reference"})
             continue
 
         proj_norm = (proj or "unassigned").strip().lower()

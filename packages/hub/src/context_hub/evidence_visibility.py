@@ -13,6 +13,53 @@ from .privacy import redact_sensitive_text
 from .speaker_review import permitted
 
 
+def ordinary_source(value: Any) -> bool:
+    """The reserved Vault namespace is only accessible through its typed catalog."""
+    return str(value or "").strip().partition(".")[0].casefold() != "vault"
+
+
+def raw_scope_sql(alias: str = "", *, at_ms: int | None = None) -> str:
+    """Scope on top of deleted=0. Explicit history can omit the active-time bound."""
+    if alias and not alias.isidentifier():
+        raise ValueError("Invalid SQL alias")
+    prefix = f"{alias}." if alias else ""
+    # Keep the ID/source/time range as the driving index. On a legacy
+    # database without ANALYZE, an IN over multiple tiers otherwise makes
+    # SQLite read the whole corpus for each small batch of graph hits.
+    filters = [
+        f"+{prefix}privacy_tier IN ('shareable','redacted')",
+        f"{prefix}source!='vault' COLLATE NOCASE",
+        f"{prefix}source NOT LIKE 'vault.%'",
+    ]
+    if at_ms is not None:
+        filters.append(f"({prefix}valid_until IS NULL OR {prefix}valid_until>{int(at_ms)})")
+    return " AND ".join(filters)
+
+
+def episode_scope_sql(alias: str = "episodes", *, at_ms: int | None = None) -> str:
+    """A legacy summary cannot identify which sentences came from a blocked source."""
+    if not alias.isidentifier():
+        raise ValueError("Invalid SQL alias")
+    return f"""({alias}.privacy_tier IN ('shareable','redacted')
+        AND COALESCE({alias}.primary_source,'')!='vault' COLLATE NOCASE
+        AND COALESCE({alias}.primary_source,'') NOT LIKE 'vault.%'
+        AND NOT EXISTS (
+            SELECT 1 FROM episode_events member
+            CROSS JOIN raw_events origin ON origin.id=member.raw_id
+            WHERE member.episode_id={alias}.id AND origin.deleted=0
+              AND NOT ({raw_scope_sql('origin', at_ms=at_ms)})
+        ))"""
+
+
+def link_scope_sql() -> str:
+    """Avoid exposing an inaccessible endpoint through a neighbor's link metadata."""
+    return " AND ".join(
+        f"EXISTS (SELECT 1 FROM raw_events target WHERE target.id=links.{key} "
+        f"AND target.deleted=0 AND {raw_scope_sql('target')})"
+        for key in ("src_id", "dst_id")
+    )
+
+
 def eligible_voice(row: sqlite3.Row | dict[str, Any], *, purpose: str = "memory") -> dict[str, Any] | None:
     try:
         payload = json.loads(row["event_json"])
@@ -254,3 +301,26 @@ def curation_rows(
         (episode_id, now_ms()),
     )
     return screened_rows(rows.fetchall(), review_voice=review_voice)
+
+
+def unchanged_index_inputs(
+    conn: sqlite3.Connection, kind: str, versions: dict[str, tuple[int, int]]
+) -> set[str]:
+    """Recheck content revisions and visibility under the final writer lock."""
+    if kind == "raw":
+        table, scope = "raw_events", "deleted=0 AND " + raw_scope_sql()
+    else:
+        table, scope = "episodes", episode_scope_sql()
+    ids = list(versions)
+    current: set[str] = set()
+    for start in range(0, len(ids), 500):
+        rows = conn.execute(
+            f"""SELECT id, revision, updated_at FROM {table}
+                WHERE id IN (SELECT value FROM json_each(?)) AND {scope}""",
+            (json.dumps(ids[start:start + 500]),),
+        )
+        current.update(
+            r["id"] for r in rows
+            if versions.get(r["id"]) == (r["revision"], r["updated_at"])
+        )
+    return current

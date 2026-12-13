@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any
 
 from . import wiki_projection
+from .agent_catalog import catalog_entries
 from .atomic_io import atomic_write_json, atomic_write_text
 from .audio_highlights import highlighted_excerpt
 from .conversation_signals import OCRWindow, project_reply
@@ -2403,26 +2404,12 @@ def run_historical_dream_backfill(
                     }
                 )
 
-            v_rows = conn.execute(
-                """SELECT id, title, body_text, t_start
-                   FROM raw_events
-                   WHERE deleted = 0 AND source = 'vault' AND privacy_tier = 'redacted' AND kind = 'vault_receipt'
-                     AND (valid_until IS NULL OR valid_until>?)
-                   ORDER BY t_start DESC LIMIT 16""",
-                (now_ms(),),
-            ).fetchall()
-            for vr in v_rows:
-                vid = str(vr["id"])
-                all_valid_ev_ids.add(vid)
-                ev_ts_map[vid] = int(vr["t_start"] or 0)
-                vault_receipts.append(
-                    {
-                        "id": vid,
-                        "date": _format_date_local(int(vr["t_start"] or 0)),
-                        "title": _clean_excerpt(str(vr["title"] or ""), 120),
-                        "snippet": _clean_excerpt(str(vr["body_text"] or ""), 220),
-                    }
-                )
+            for pointer in catalog_entries(conn, limit=16):
+                vault_receipts.append({
+                    "date": _format_date_local(pointer["t_start"]),
+                    "title": pointer["title"],
+                    "snippet": pointer["snippet"],
+                })
 
             preserved_manual_rows = (
                 conn.execute(

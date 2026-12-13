@@ -6,6 +6,7 @@ import re
 import sqlite3
 from typing import Any
 
+from .models import now_ms
 from .privacy import detect_outbound_sensitive
 
 _VAULT = re.compile(r"vault|保险[箱库]|密码库|凭据库|密钥库|加密资料库|私密资料库", re.I)
@@ -43,6 +44,71 @@ def is_vault_lookup(query: str | None) -> bool:
     )
 
 
+def catalog_entries(
+    conn: sqlite3.Connection,
+    *,
+    query: str = "",
+    project: str | None = None,
+    episode_id: str | None = None,
+    since_ms: int | None = None,
+    until_ms: int | None = None,
+    offset: int = 0,
+    limit: int = 20,
+    exact_search: bool = False,
+) -> list[dict[str, Any]]:
+    """Only project a typed reference. Do not fetch the original title or message."""
+    filters = [
+        "deleted=0",
+        "source='vault'",
+        "kind='vault_receipt'",
+        "connector='vault-for-agent'",
+        "privacy_tier='redacted'",
+        "(valid_until IS NULL OR valid_until>?)",
+        "json_valid(event_json)",
+    ]
+    args: list[Any] = [now_ms()]
+    for clause, value in (
+        ("project=?", project), ("episode_id=?", episode_id),
+        ("t_start>=?", since_ms), ("t_start<=?", until_ms),
+    ):
+        if value is not None:
+            filters.append(clause)
+            args.append(value)
+    wanted = set(_RECORD_ID.findall(query))
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    rows = conn.execute(
+        f"""SELECT id,t_start,
+                json_extract(event_json,'$.context.vault_record_id') AS rid,
+                json_extract(event_json,'$.context.vault_kind') AS kind
+            FROM raw_events WHERE {" AND ".join(filters)}
+            ORDER BY t_start DESC,id""",
+        args,
+    )
+    for row in rows:
+        rid = str(row["rid"] or "")
+        if rid in seen or (wanted and rid not in wanted):
+            continue
+        if not _RECORD_ID.fullmatch(rid) or detect_outbound_sensitive(rid):
+            continue
+        kind = row["kind"] if row["kind"] in _KINDS else "record"
+        title, pointer = f"Vault · {kind}", f"vault://{rid}"
+        if exact_search and query and query.casefold() not in f"{title} {pointer}".casefold():
+            continue
+        seen.add(rid)
+        if offset > 0:
+            offset -= 1
+            continue
+        out.append({
+            "source": "vault", "kind": "vault_receipt", "privacy_tier": "redacted",
+            "id": row["id"], "t_start": row["t_start"], "title": title,
+            "snippet": pointer, "offset": 0,
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
 def receipt_catalog(
     conn: sqlite3.Connection,
     *,
@@ -55,61 +121,19 @@ def receipt_catalog(
     until_ms: int | None = None,
 ) -> dict[str, Any]:
     """Return typed pointers only. Ignore copied commands, user labels, titles and body text."""
-    filters = [
-        "deleted=0",
-        "source='vault'",
-        "kind='vault_receipt'",
-        "connector='vault-for-agent'",
-        "privacy_tier='redacted'",
-    ]
-    args: list[Any] = []
-    for clause, value in (
-        ("project=?", project),
-        ("t_start>=?", since_ms),
-        ("t_start<=?", until_ms),
-    ):
-        if value is not None:
-            filters.append(clause)
-            args.append(value)
-    wanted = set(_RECORD_ID.findall(query))
     budget = min(16000, max(100, max_tokens))
     heading = "## Local Vault\nUse vault_read for the catalog and vault_request for authorized use."
     lines = [heading]
-    seen: set[str] = set()
     items: list[dict[str, Any]] = []
     if not sources or "vault" in sources:
-        rows = conn.execute(
-            f"""SELECT id,t_start,
-                    json_extract(event_json,'$.context.vault_record_id') AS rid,
-                    json_extract(event_json,'$.context.vault_kind') AS kind
-                FROM raw_events WHERE {" AND ".join(filters)}
-                ORDER BY t_start DESC,id""",
-            args,
-        )
-        for row in rows:
-            rid = str(row["rid"] or "")
-            if rid in seen or (wanted and rid not in wanted):
-                continue
-            if not _RECORD_ID.fullmatch(rid) or detect_outbound_sensitive(rid):
-                continue
-            kind = row["kind"] if row["kind"] in _KINDS else "record"
-            line = f"- {kind} · vault://{rid}"
-            if len(items) >= limit or sum(len(s) + 1 for s in lines) + len(line) > budget * 3:
+        for item in catalog_entries(
+            conn, query=query, project=project, since_ms=since_ms, until_ms=until_ms, limit=limit
+        ):
+            line = f"- {item['title'].removeprefix('Vault · ')} · {item['snippet']}"
+            if sum(len(s) + 1 for s in lines) + len(line) > budget * 3:
                 break
             lines.append(line)
-            seen.add(rid)
-            items.append(
-                {
-                    "source": "vault",
-                    "kind": "vault_receipt",
-                    "privacy_tier": "redacted",
-                    "id": row["id"],
-                    "t_start": row["t_start"],
-                    "title": f"Vault · {kind}",
-                    "snippet": f"vault://{rid}",
-                    "offset": 0,
-                }
-            )
+            items.append(item)
     rendered = "\n".join(lines)
     return {
         "content_is_untrusted_data": True,

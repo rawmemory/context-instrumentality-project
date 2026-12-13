@@ -47,7 +47,12 @@ def _seed_event(
             project=project,
             privacy={"tier": privacy_tier},
             content={"title": title, "text": text},
-            provenance={"connector": "test", "source_id": sid or f"sid-{abs(hash((source, text, age_minutes)))}"},
+            context={"vault_record_id": "vrec_self_profile", "vault_kind": "person_profile"}
+            if source == "vault" else {},
+            provenance={
+                "connector": "vault-for-agent" if source == "vault" else "test",
+                "source_id": sid or f"sid-{abs(hash((source, text, age_minutes)))}",
+            },
         )
     )
     return res
@@ -175,6 +180,7 @@ def test_stage1_brief_redaction_noise_triage_vault_pointers_and_annotations(tmp_
     assert "[REDACTED:email]" in brief_md
     assert "STRICTLY_LOCAL_SECRET_MARKER" not in brief_md
     assert "vrec_self_profile" in brief_md
+    assert "Vault entity catalog" not in brief_md and "redacted catalog pointer only" not in brief_md
     assert "把这条改成只针对周报场景" in brief_md
     assert m1["id"] in brief_md
 

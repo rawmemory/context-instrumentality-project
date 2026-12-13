@@ -33,6 +33,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .agent_catalog import catalog_entries
 from .atomic_io import atomic_write_json, atomic_write_text, read_json_dict_safe
 from .curation_rules import _safe_model_token, get_skill_entry, load_curator_skill
 from .curation_safety import (
@@ -1028,29 +1029,16 @@ def prepare_daily_dream_brief(
                             progressed_overflow = True
 
         # Safe redacted Vault catalog receipts (never plaintext PII)
-        v_rows = conn.execute(
-            """SELECT id, title, body_text, t_start, project
-               FROM raw_events
-               WHERE deleted = 0
-                 AND source = 'vault'
-                 AND privacy_tier = 'redacted'
-                 AND kind = 'vault_receipt'
-                 AND t_start >= ? AND t_start <= ?
-                 AND (valid_until IS NULL OR valid_until>?)
-               ORDER BY t_start DESC LIMIT 12""",
-            (vault_since_ms, window_end_ms, now),
-        ).fetchall()
-        for vr in v_rows:
-            ev_id = str(vr["id"])
-            all_evidence_ids.add(ev_id)
-            vault_receipts.append(
-                {
-                    "id": ev_id,
-                    "time": _format_ts_local(int(vr["t_start"] or 0)),
-                    "title": _clean_excerpt(str(vr["title"] or ""), max_len=120),
-                    "snippet": _clean_excerpt(str(vr["body_text"] or ""), max_len=240),
-                }
-            )
+        # Redacted catalog references help the owner find a record. They
+        # cannot justify a claim in memory, so they never join the evidence set.
+        for pointer in catalog_entries(
+            conn, since_ms=vault_since_ms, until_ms=window_end_ms, limit=12
+        ):
+            vault_receipts.append({
+                "time": _format_ts_local(pointer["t_start"]),
+                "title": pointer["title"],
+                "snippet": pointer["snippet"],
+            })
 
         revisions = evidence_revisions(conn, all_evidence_ids)
 
@@ -1137,7 +1125,7 @@ def prepare_daily_dream_brief(
     if vault_receipts:
         lines.append("## 4. Safe Redacted Vault Pointers (Catalog Only, Zero Plaintext)")
         for vr in vault_receipts:
-            lines.append(f"- `{vr['id']}` ({vr['time']}) {vr['title']} — {vr['snippet']}")
+            lines.append(f"- ({vr['time']}) {vr['title']} — {vr['snippet']}")
         lines.append("")
 
     if any(s["source"] == "voice" for ep in episodes_packed for s in ep["samples"]):

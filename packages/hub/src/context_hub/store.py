@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import evidence_withdrawal as withdrawal
+from .agent_catalog import catalog_entries
 from .anchors import (
     canonicalize_url,
     extract_anchors,
@@ -38,9 +39,14 @@ from .curation_safety import derivative_allowed, eligible_annotations, review_bo
 from .evidence_visibility import (
     Withheld,
     eligible_voice,
+    episode_scope_sql,
     evidence_sql,
     has_private_evidence,
+    link_scope_sql,
+    ordinary_source,
+    raw_scope_sql,
     register_evidence_policy,
+    unchanged_index_inputs,
     visible_profiles,
     withheld_project_refs,
 )
@@ -1528,6 +1534,7 @@ class HubStore:
                     self._sync_entity_edges_for_raw(
                         conn,
                         raw_id,
+                        source=event["source"],
                         episode_id=episode_id,
                         actor=event.get("actor"),
                         text=full_body or stored_body,
@@ -1659,6 +1666,7 @@ class HubStore:
             self._sync_entity_edges_for_raw(
                 conn,
                 event["id"],
+                source=event["source"],
                 episode_id=episode_id,
                 actor=event.get("actor"),
                 text=full_body or stored_body,
@@ -2040,6 +2048,11 @@ class HubStore:
         now: int,
     ) -> str:
         explicit_ep = event.get("episode_id")
+        # Vault pointers are catalog records. They cannot join the user's
+        # adjacent working session even when both have a project in common.
+        is_catalog = not ordinary_source(event["source"])
+        if is_catalog:
+            explicit_ep = new_ulid("ep_")
         if explicit_ep:
             row = conn.execute(
                 "SELECT id, project FROM episodes WHERE id=?", (explicit_ep,)
@@ -2050,7 +2063,7 @@ class HubStore:
                 return row["id"]
             ep_title = title[:120] or f"{event['source']} 会话"
             is_manual_note = event["source"] == "notes.manual"
-            ep_status = "curated" if is_manual_note else "pending_curation"
+            ep_status = "curated" if is_manual_note or is_catalog else "pending_curation"
             ep_curator = "owner" if is_manual_note else None
             conn.execute(
                 """INSERT INTO episodes
@@ -2124,6 +2137,8 @@ class HubStore:
             if tier == "local_only"
             else "privacy_tier != 'local_only'"
         )
+        priv_match_sql += " AND e.primary_source!='vault' AND e.primary_source NOT LIKE 'vault.%'"
+        priv_match_plain_sql += " AND primary_source!='vault' AND primary_source NOT LIKE 'vault.%'"
         ev_source = str(event.get("source") or "")
         src_match_sql = ""
         src_match_params: list[Any] = []
@@ -2693,7 +2708,9 @@ class HubStore:
             row = conn.execute(
                 "SELECT * FROM raw_events WHERE id=? AND deleted=0", (raw_id,)
             ).fetchone()
-            if row is None or (agent and row["privacy_tier"] == "local_only"):
+            if row is None or (agent and (
+                row["privacy_tier"] == "local_only" or not ordinary_source(row["source"])
+            )):
                 raise HubStoreError("Raw event not found", 404)
             return self._hydrate_raw(conn, row)
 
@@ -2711,7 +2728,7 @@ class HubStore:
                 "SELECT id, source, title, body_text, body_blob_sha256, body_char_len, privacy_tier, locator FROM raw_events WHERE id=? AND deleted=0",
                 (raw_id,),
             ).fetchone()
-            if row is None or (agent and (row["privacy_tier"] == "local_only" or row["source"] == "vault")):
+            if row is None or (agent and (row["privacy_tier"] == "local_only" or not ordinary_source(row["source"]))):
                 raise HubStoreError("Raw event not found", 404)
             blob_sha = row["body_blob_sha256"]
             inline_text = row["body_text"] or ""
@@ -2921,7 +2938,7 @@ class HubStore:
         where = ["r.deleted = 0"]
         params: list[Any] = []
         if agent:
-            where.append("r.privacy_tier != 'local_only'")
+            where.append(raw_scope_sql("r"))
         if sources:
             placeholders = ",".join("?" for _ in sources)
             where.append(f"r.source IN ({placeholders})")
@@ -2959,7 +2976,7 @@ class HubStore:
             and until_ms is None
         )
         sub_cap = max(160, fetch_cap * 3)
-        sub_priv = "r.deleted = 0 AND r.privacy_tier != 'local_only'" if agent else "r.deleted = 0"
+        sub_priv = "r.deleted = 0 AND " + raw_scope_sql("r") if agent else "r.deleted = 0"
         fts_sub_sql = (
             "SELECT r.*, f._fts_bm25 FROM ("
             "SELECT raw_id, bm25(raw_fts) AS _fts_bm25 "
@@ -3260,6 +3277,14 @@ class HubStore:
         offset: int = 0,
         agent: bool = False,
     ) -> list[dict[str, Any]]:
+        if agent and sources and set(sources) == {"vault"}:
+            with self._tx(False) as conn:
+                entries = catalog_entries(
+                    conn, query=q, project=project, episode_id=episode_id, since_ms=since_ms,
+                    until_ms=until_ms, limit=max(1, min(500, limit)), offset=max(0, offset),
+                    exact_search=True,
+                )
+                return [{**item, "body_text": item["snippet"]} for item in entries]
         items, _ = self._list_raw_with_meta(
             q=q,
             sources=sources,
@@ -3356,6 +3381,7 @@ class HubStore:
             self._sync_entity_edges_for_raw(
                 conn,
                 raw_id,
+                source=row["source"],
                 episode_id=str(row["episode_id"] or ""),
                 actor=str(row["actor"] or ""),
                 text=full_body,
@@ -3547,6 +3573,7 @@ class HubStore:
                 self._sync_entity_edges_for_raw(
                     conn,
                     raw_id,
+                    source=row["source"],
                     episode_id=str(row["episode_id"] or ""),
                     actor=str(row["actor"] or ""),
                     text=new_full_body,
@@ -4190,7 +4217,7 @@ class HubStore:
         where = ["1=1"]
         params: list[Any] = []
         if agent:
-            where.append("privacy_tier != 'local_only'")
+            where.append(episode_scope_sql())
         if project:
             where.append("project = ?")
             params.append(project)
@@ -4215,7 +4242,8 @@ class HubStore:
 
     def get_episode(self, episode_id: str, *, agent: bool = False) -> dict[str, Any]:
         with self._tx(False) as conn:
-            row = conn.execute("SELECT * FROM episodes WHERE id=?", (episode_id,)).fetchone()
+            scope = " AND " + episode_scope_sql() if agent else ""
+            row = conn.execute(f"SELECT * FROM episodes WHERE id=?{scope}", (episode_id,)).fetchone()
             if row is None or (agent and row["privacy_tier"] == "local_only"):
                 raise HubStoreError("Episode not found", 404)
             ep = self._episode_dict(conn, row, agent=agent)
@@ -4229,15 +4257,16 @@ class HubStore:
             events = [
                 self._hydrate_raw(conn, r)
                 for r in ev_rows
-                if not (agent and (r["privacy_tier"] == "local_only" or r["source"] == "vault"))
+                if not (agent and (r["privacy_tier"] == "local_only" or not ordinary_source(r["source"])))
             ]
             ev_id_set = [e["id"] for e in events]
             links: list[dict[str, Any]] = []
             if ev_id_set:
                 ph = ",".join("?" for _ in ev_id_set)
+                link_scope = " AND " + link_scope_sql() if agent else ""
                 link_rows = conn.execute(
                     f"""SELECT * FROM links
-                        WHERE src_id IN ({ph}) OR dst_id IN ({ph})
+                        WHERE (src_id IN ({ph}) OR dst_id IN ({ph})) {link_scope}
                         ORDER BY confidence DESC LIMIT 50""",
                     [*ev_id_set, *ev_id_set],
                 ).fetchall()
@@ -4392,7 +4421,7 @@ class HubStore:
         where = ["status = 'pending_curation'"]
         params: list[Any] = []
         if not include_local_only:
-            where.append("privacy_tier != 'local_only'")
+            where.append(episode_scope_sql(at_ms=now_ms()))
         if project:
             where.append("project = ?")
             params.append(project)
@@ -4411,7 +4440,7 @@ class HubStore:
 
             bundle: list[dict[str, Any]] = []
             for row in ep_rows:
-                ep = self._episode_dict(conn, row)
+                ep = self._episode_dict(conn, row, agent=not include_local_only)
                 ev_rows = conn.execute(
                     """SELECT r.* FROM raw_events r
                        JOIN episode_events ee ON ee.raw_id = r.id
@@ -4422,7 +4451,7 @@ class HubStore:
                 compact_events = []
                 ev_ids = []
                 for er in ev_rows:
-                    if not include_local_only and er["privacy_tier"] == "local_only":
+                    if not ordinary_source(er["source"]) or (not include_local_only and er["privacy_tier"] == "local_only"):
                         continue
                     ev_ids.append(er["id"])
                     ev_ctx = (json.loads(er["event_json"] or "{}")).get("context") or {}
@@ -4451,19 +4480,23 @@ class HubStore:
                 links: list[dict[str, Any]] = []
                 if ev_ids:
                     ph = ",".join("?" for _ in ev_ids)
+                    link_scope = " AND " + link_scope_sql() if not include_local_only else ""
                     links = [
                         dict(lr)
                         for lr in conn.execute(
-                            f"SELECT src_id, dst_id, relation, confidence, evidence FROM links WHERE src_id IN ({ph}) OR dst_id IN ({ph}) LIMIT 30",
+                            f"SELECT src_id, dst_id, relation, confidence, evidence FROM links WHERE (src_id IN ({ph}) OR dst_id IN ({ph})) {link_scope} LIMIT 30",
                             [*ev_ids, *ev_ids],
                         ).fetchall()
                     ]
 
                 existing_decisions = []
                 if row["project"]:
+                    scope = "" if include_local_only else (
+                        " AND privacy_tier!='local_only' AND " + evidence_sql("decision")
+                    )
                     d_rows = conn.execute(
-                        """SELECT * FROM decisions
-                           WHERE project=? AND status='active'
+                        f"""SELECT * FROM decisions
+                           WHERE project=? AND status='active' {scope}
                            ORDER BY valid_at DESC LIMIT 20""",
                         (row["project"],),
                     ).fetchall()
@@ -5609,14 +5642,20 @@ class HubStore:
         now = now_ms()
         indexed_counts: dict[str, int] = {}
         priv_plain = "privacy_tier != 'local_only'" if agent else "1=1"
-        priv_r = "AND r.privacy_tier != 'local_only'" if agent else ""
+        priv_r = "AND " + raw_scope_sql("r") if agent else ""
+        ep_scope = episode_scope_sql() if agent else "1=1"
+        raw_scope = raw_scope_sql() if agent else "1=1"
+        input_versions: dict[str, dict[str, tuple[int, int]]] = {}
+        previous_turn: dict[str, str] = {}
 
         def _collect_items(conn: sqlite3.Connection, kind: str) -> list[tuple[str, str]]:
             lim = f" LIMIT {int(limit_per_kind)}" if limit_per_kind else ""
             if kind == "episode":
                 ep_rows = conn.execute(
-                    f"SELECT id, title, summary, overview FROM episodes WHERE {priv_plain} ORDER BY t_end DESC{lim}"
+                    f"SELECT id, title, summary, overview, revision, updated_at FROM episodes WHERE {ep_scope} ORDER BY t_end DESC{lim}"
                 ).fetchall()
+                if agent:
+                    input_versions[kind] = {r["id"]: (r["revision"], r["updated_at"]) for r in ep_rows}
                 out: list[tuple[str, str]] = []
                 for er in ep_rows:
                     txt = f"{er['title']}\n{er['summary']}\n{er['overview']}".strip()
@@ -5645,8 +5684,10 @@ class HubStore:
                 return out
             if kind == "episode_chunk":
                 ep_rows = conn.execute(
-                    f"SELECT id, title, summary, overview FROM episodes WHERE {priv_plain} ORDER BY t_end DESC{lim}"
+                    f"SELECT id, title, summary, overview, revision, updated_at FROM episodes WHERE {ep_scope} ORDER BY t_end DESC{lim}"
                 ).fetchall()
+                if agent:
+                    input_versions[kind] = {r["id"]: (r["revision"], r["updated_at"]) for r in ep_rows}
                 chunks_out: list[tuple[str, str]] = []
                 for er in ep_rows:
                     eid = str(er["id"])
@@ -5697,29 +5738,34 @@ class HubStore:
                         return []
                     ph = ",".join("?" for _ in raw_ids)
                     rows = conn.execute(
-                        f"SELECT id, episode_id, t_start, actor, title, body_text FROM raw_events WHERE deleted=0 AND {priv_plain} AND id IN ({ph}) ORDER BY episode_id, t_start ASC, id ASC",
+                        f"SELECT id, episode_id, t_start, actor, title, body_text, revision, updated_at FROM raw_events WHERE deleted=0 AND {raw_scope} AND id IN ({ph}) ORDER BY episode_id, t_start ASC, id ASC",
                         raw_ids,
                     ).fetchall()
                 else:
                     order_sql = "episode_id, t_start ASC, id ASC" if contextualize_turns else "t_start DESC"
                     rows = conn.execute(
-                        f"SELECT id, episode_id, t_start, actor, title, body_text FROM raw_events WHERE deleted=0 AND {priv_plain} ORDER BY {order_sql}{lim}"
+                        f"SELECT id, episode_id, t_start, actor, title, body_text, revision, updated_at FROM raw_events WHERE deleted=0 AND {raw_scope} ORDER BY {order_sql}{lim}"
                     ).fetchall()
+                if agent:
+                    input_versions[kind] = {r["id"]: (r["revision"], r["updated_at"]) for r in rows}
                 if not contextualize_turns:
                     return [(str(r["id"]), f"{r['title']}\n{r['body_text']}"[:2000]) for r in rows]
                 out_raw: list[tuple[str, str]] = []
                 prev_ep: str | None = None
                 prev_actor = ""
                 prev_body = ""
+                prev_id = ""
                 for r in rows:
                     ep_id = r["episode_id"]
                     body = str(r["body_text"] or "")
                     base_txt = f"{r['title']}\n{body[:1350]}"
                     if ep_id and ep_id == prev_ep and prev_body:
+                        previous_turn[r["id"]] = prev_id
                         ctx_txt = f"{base_txt}\n[prev {prev_actor}]: {prev_body[:240]}"
                     else:
                         ctx_txt = base_txt
                     out_raw.append((str(r["id"]), ctx_txt[:1800]))
+                    prev_id = r["id"]
                     prev_ep = ep_id
                     prev_actor = str(r["actor"] or "")
                     prev_body = body
@@ -5730,9 +5776,11 @@ class HubStore:
             with self._tx(True) as conn:
                 if "raw" in kinds:
                     conn.execute(
-                        """DELETE FROM semantic_vectors
-                           WHERE item_kind='raw'
-                             AND item_id IN (SELECT id FROM raw_events WHERE deleted=1 OR privacy_tier='local_only')"""
+                        f"""DELETE FROM semantic_vectors
+                            WHERE item_kind='raw' AND NOT EXISTS (
+                                SELECT 1 FROM raw_events WHERE id=semantic_vectors.item_id
+                                  AND deleted=0 AND {raw_scope}
+                            )"""
                     )
                 if "memory" in kinds:
                     conn.execute(
@@ -5743,11 +5791,15 @@ class HubStore:
                                   AND {evidence_sql('memory', at_ms=now)}
                             )"""
                     )
-                if "episode" in kinds:
+                if "episode" in kinds or "episode_chunk" in kinds:
                     conn.execute(
-                        """DELETE FROM semantic_vectors
-                           WHERE item_kind='episode'
-                             AND item_id IN (SELECT id FROM episodes WHERE privacy_tier='local_only')"""
+                        f"""DELETE FROM semantic_vectors
+                            WHERE item_kind IN ('episode','episode_chunk') AND NOT EXISTS (
+                                SELECT 1 FROM episodes WHERE id=CASE item_kind
+                                   WHEN 'episode' THEN item_id
+                                   ELSE substr(item_id,1,instr(item_id,'::')-1) END
+                                 AND {ep_scope}
+                            )"""
                     )
                 self._invalidate_semantic_cache()
 
@@ -5784,6 +5836,14 @@ class HubStore:
                 for idx, (iid, _, th) in enumerate(pending)
             ]
             with self._tx(True) as conn:
+                if agent and kind in input_versions:
+                    versions = input_versions.pop(kind)
+                    current_ids = unchanged_index_inputs(conn, kind, versions)
+                    rows_to_write = [
+                        r for r in rows_to_write
+                        if (r[1].rsplit("::", 1)[0] if kind == "episode_chunk" else r[1]) in current_ids
+                        and (kind != "raw" or previous_turn.get(r[1], r[1]) in current_ids)
+                    ]
                 if agent and kind == "memory":
                     # Model inference runs outside the writer lock. A concurrent
                     # withdrawal or correction must win over a late vector.
@@ -5921,7 +5981,7 @@ class HubStore:
         summary_txt = f"{ep.get('title') or ''}\n{ep.get('summary') or ''}\n{ep.get('overview') or ''}".strip()
         if len(summary_txt) >= 120:
             return summary_txt[:1100]
-        priv_c = "AND r.privacy_tier != 'local_only'" if agent else ""
+        priv_c = "AND " + raw_scope_sql("r") if agent else ""
         turn_rows = conn.execute(
             f"""SELECT r.actor, r.body_text FROM raw_events r
                 JOIN episode_events ee ON ee.raw_id = r.id
@@ -5962,6 +6022,7 @@ class HubStore:
         conn: sqlite3.Connection,
         raw_id: str,
         *,
+        source: str,
         episode_id: str | None,
         actor: str | None,
         text: str,
@@ -5970,7 +6031,7 @@ class HubStore:
         from .graph import extract_anchors
 
         conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
-        if privacy_tier != "local_only" and text:
+        if privacy_tier != "local_only" and ordinary_source(source) and text:
             ep_str = str(episode_id or "")
             actor_str = str(actor or "")
             rows = [
@@ -6028,7 +6089,7 @@ class HubStore:
         """Build or incrementally backfill the local SQLite entity-concept bipartite graph (`entity_edges`)."""
         from .graph import extract_anchors
 
-        priv_c = "AND privacy_tier != 'local_only'" if agent else ""
+        priv_c = "AND " + raw_scope_sql() if agent else ""
         mem_priv_c = (
             f"AND needs_review=0 AND privacy_tier != 'local_only' AND {evidence_sql('memory')}"
             if agent else ""
@@ -6042,11 +6103,9 @@ class HubStore:
             if incremental:
                 if "raw" in kinds and agent:
                     cleaned_edges += conn.execute(
-                        """DELETE FROM entity_edges
-                           WHERE item_kind='raw'
-                             AND item_id NOT IN (
-                                 SELECT id FROM raw_events WHERE deleted=0 AND privacy_tier != 'local_only'
-                             )"""
+                        f"""DELETE FROM entity_edges
+                            WHERE item_kind='raw'
+                              AND item_id NOT IN (SELECT id FROM raw_events WHERE deleted=0 {priv_c})"""
                     ).rowcount
                 if "memory" in kinds and agent:
                     cleaned_edges += conn.execute(
@@ -6299,7 +6358,7 @@ class HubStore:
             where_parts = ["deleted=0"]
             extra_p: list[Any] = []
             if agent:
-                where_parts.append("privacy_tier != 'local_only'")
+                where_parts.append(raw_scope_sql() if item_kind == "raw" else "privacy_tier != 'local_only'")
                 if item_kind == "memory":
                     where_parts.append("needs_review = 0")
                     where_parts.append(evidence_sql("memory"))
@@ -6348,7 +6407,7 @@ class HubStore:
             row = conn.execute(
                 "SELECT * FROM raw_events WHERE id=? AND deleted=0", (raw_id,)
             ).fetchone()
-            if row is None or (agent and (row["privacy_tier"] == "local_only" or row["source"] == "vault")):
+            if row is None or (agent and (row["privacy_tier"] == "local_only" or not ordinary_source(row["source"]))):
                 raise HubStoreError("Raw event not found", 404)
 
             def _compact(r: sqlite3.Row, role: str) -> dict[str, Any]:
@@ -6383,7 +6442,7 @@ class HubStore:
                     "turns": [_compact(row, "cited")],
                 }
 
-            priv_clause = "AND r.privacy_tier != 'local_only' AND r.source != 'vault'" if agent else ""
+            priv_clause = "AND " + raw_scope_sql("r") if agent else ""
             siblings = conn.execute(
                 f"""SELECT r.* FROM raw_events r
                     JOIN episode_events ee ON ee.raw_id = r.id
@@ -6430,16 +6489,19 @@ class HubStore:
     # L2 Markdown Sync Helpers
     # ------------------------------------------------------------------
     def sync_markdown_for_episode(self, episode_id: str) -> str | None:
-        stale_local_only = False
+        stale_restricted = False
         stale_rel = ""
         with self._tx(False) as conn:
-            ep_row = conn.execute("SELECT * FROM episodes WHERE id=?", (episode_id,)).fetchone()
+            ep_row = conn.execute(
+                f"SELECT *, {episode_scope_sql(at_ms=now_ms())} AS available FROM episodes WHERE id=?",
+                (episode_id,),
+            ).fetchone()
             if ep_row is None:
                 return None
             ep = self._episode_dict(conn, ep_row)
             stale_rel = str(ep.get("markdown_path") or "").strip()
-            if str(ep.get("privacy_tier") or "") == "local_only":
-                stale_local_only = True
+            if not ep_row["available"]:
+                stale_restricted = True
             else:
                 ev_rows = conn.execute(
                     """SELECT r.* FROM raw_events r
@@ -6462,7 +6524,7 @@ class HubStore:
                     ).fetchall()
                     decisions = [self._decision_dict(conn, dr) for dr in d_rows]
 
-        if stale_local_only:
+        if stale_restricted:
             if stale_rel:
                 self.markdown.remove_generated_episode(stale_rel, episode_id)
                 with self._tx(True) as wconn:
@@ -6496,7 +6558,8 @@ class HubStore:
             episodes = [
                 self._episode_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM episodes WHERE project=? AND privacy_tier != 'local_only' AND status != 'skipped_low_signal' ORDER BY t_end DESC LIMIT 50",
+                    f"SELECT * FROM episodes WHERE project=? AND {episode_scope_sql(at_ms=now_ms())} "
+                    "AND status != 'skipped_low_signal' ORDER BY t_end DESC LIMIT 50",
                     (project,),
                 ).fetchall()
             ]
@@ -6524,7 +6587,8 @@ class HubStore:
             episodes = [
                 self._episode_dict(conn, r)
                 for r in conn.execute(
-                    "SELECT * FROM episodes WHERE t_end >= ? AND t_start <= ? AND privacy_tier != 'local_only' ORDER BY t_start ASC",
+                    f"SELECT * FROM episodes WHERE t_end >= ? AND t_start <= ? "
+                    f"AND {episode_scope_sql(at_ms=now_ms())} ORDER BY t_start ASC",
                     (start_ms, end_ms),
                 ).fetchall()
             ]
@@ -6658,12 +6722,12 @@ class HubStore:
             if ep.get("summary") or ep.get("overview"):
                 return ep
             rows = conn.execute(
-                """SELECT r.source, r.actor, r.title, r.body_text,
+                f"""SELECT r.source, r.actor, r.title, r.body_text,
                           CASE WHEN r.source='ai_chat' AND r.body_text GLOB '[QA]: *' THEN r.event_json END AS event_json
                    FROM episode_events ee
                    JOIN raw_events r ON r.id = ee.raw_id
                    WHERE ee.episode_id = ? AND r.deleted = 0
-                     AND r.privacy_tier != 'local_only' AND r.source != 'vault'
+                     AND {raw_scope_sql('r', at_ms=now)}
                    ORDER BY r.t_start ASC
                    LIMIT 5""",
                 (ep["id"],),
@@ -6781,8 +6845,8 @@ class HubStore:
             recent_episodes = [
                 _attach_episode_highlights(conn, self._episode_dict(conn, r, agent=True))
                 for r in conn.execute(
-                    """SELECT * FROM episodes
-                       WHERE privacy_tier != 'local_only' AND COALESCE(primary_source, '') != 'vault'
+                    f"""SELECT * FROM episodes
+                       WHERE {episode_scope_sql(at_ms=now)}
                        ORDER BY t_end DESC
                        LIMIT 80"""
                 ).fetchall()
@@ -6791,8 +6855,8 @@ class HubStore:
             for p in projects[:50]:
                 pname = str(p["project"])
                 rows = conn.execute(
-                    """SELECT * FROM episodes
-                       WHERE project = ? AND privacy_tier != 'local_only' AND COALESCE(primary_source, '') != 'vault'
+                    f"""SELECT * FROM episodes
+                       WHERE project = ? AND {episode_scope_sql(at_ms=now)}
                        ORDER BY t_end DESC
                        LIMIT 30""",
                     (pname,),
@@ -9762,7 +9826,7 @@ class HubStore:
         lim = max(1, min(int(limit), 50))
         horizon_ms = cur_ms + max(1, int(horizon_days)) * 86_400_000
         gh_lookback_ms = cur_ms - 30 * 86_400_000
-        priv_sql = "AND privacy_tier != 'local_only' AND source != 'vault'" if agent else "AND source != 'vault'"
+        priv_sql = "AND " + raw_scope_sql() if agent else "AND source!='vault' AND source NOT LIKE 'vault.%'"
         proj_sql = " AND project = ?" if project else ""
         proj_params: tuple[Any, ...] = (project,) if project else ()
 
@@ -10149,7 +10213,7 @@ class HubStore:
                 e_where = ["episodes_fts MATCH ?"]
                 e_params: list[Any] = []
                 if agent:
-                    e_where.append("e.privacy_tier != 'local_only'")
+                    e_where.append(episode_scope_sql("e"))
                 if project:
                     e_where.append("e.project = ?")
                     e_params.append(project)
@@ -10312,7 +10376,8 @@ class HubStore:
                         if missing_eps:
                             ph = ",".join("?" for _ in missing_eps)
                             for r in conn.execute(
-                                f"SELECT * FROM episodes WHERE id IN ({ph})", missing_eps
+                                f"SELECT * FROM episodes WHERE id IN ({ph})"
+                                + (" AND " + episode_scope_sql() if agent else ""), missing_eps
                             ).fetchall():
                                 if agent and r["privacy_tier"] == "local_only":
                                     continue
@@ -10373,7 +10438,7 @@ class HubStore:
                 tw_where = ["t_end >= ?", "t_start <= ?"]
                 tw_params: list[Any] = [temp_window.start_ms, temp_window.end_ms]
                 if agent:
-                    tw_where.append("privacy_tier != 'local_only'")
+                    tw_where.append(episode_scope_sql())
                 if project:
                     tw_where.append("project = ?")
                     tw_params.append(project)
@@ -10430,7 +10495,8 @@ class HubStore:
                 with self._tx(False) as conn:
                     ph = ",".join("?" for _ in missing_raw)
                     for r in conn.execute(
-                        f"SELECT * FROM raw_events WHERE id IN ({ph}) AND deleted=0",
+                        f"SELECT * FROM raw_events WHERE id IN ({ph}) AND deleted=0"
+                        + (" AND " + raw_scope_sql() if agent else ""),
                         missing_raw,
                     ).fetchall():
                         if agent and r["privacy_tier"] == "local_only":
@@ -10476,7 +10542,8 @@ class HubStore:
                     with self._tx(False) as conn:
                         ph = ",".join("?" for _ in missing_g)
                         for r in conn.execute(
-                            f"SELECT * FROM raw_events WHERE id IN ({ph}) AND deleted=0",
+                            f"SELECT * FROM raw_events WHERE id IN ({ph}) AND deleted=0"
+                            + (" AND " + raw_scope_sql() if agent else ""),
                             missing_g,
                         ).fetchall():
                             if agent and r["privacy_tier"] == "local_only":
@@ -10630,7 +10697,7 @@ class HubStore:
                     if ep_ids_for_prev:
                         with self._tx(False) as conn:
                             ph_e = ",".join("?" for _ in ep_ids_for_prev)
-                            priv_c = "AND privacy_tier != 'local_only'" if agent else ""
+                            priv_c = "AND " + raw_scope_sql() if agent else ""
                             ep_turns = conn.execute(
                                 f"""SELECT id, episode_id, actor, body_text FROM raw_events
                                     WHERE episode_id IN ({ph_e}) AND deleted=0 {priv_c}
@@ -10972,7 +11039,8 @@ class HubStore:
             if item_id:
                 if item_id.startswith("ep_"):
                     for (rid,) in conn.execute(
-                        "SELECT raw_id FROM episode_events WHERE episode_id=?", (item_id,)
+                        "SELECT raw_id FROM episode_events JOIN episodes ON episodes.id=episode_events.episode_id "
+                        "WHERE episode_id=?" + (f" AND {episode_scope_sql()}" if agent else ""), (item_id,)
                     ).fetchall():
                         seed_ids.add(rid)
                 else:
@@ -10986,10 +11054,21 @@ class HubStore:
                     seed_ids.add(rid)
                     related_raw_ids[rid] = {"reason": "url_match", "anchor": f"url:{norm}"}
 
+            if seed_ids and agent:
+                seed_ids = {
+                    r[0] for r in conn.execute(
+                        f"SELECT id FROM raw_events WHERE id IN (SELECT value FROM json_each(?)) "
+                        f"AND deleted=0 AND {raw_scope_sql()}",
+                        (json.dumps(sorted(seed_ids)),),
+                    )
+                }
+                related_raw_ids = {k: v for k, v in related_raw_ids.items() if k in seed_ids}
+
             if seed_ids:
+                link_scope = " AND " + link_scope_sql() if agent else ""
                 ph = ",".join("?" for _ in seed_ids)
                 for lr in conn.execute(
-                    f"SELECT * FROM links WHERE src_id IN ({ph}) OR dst_id IN ({ph}) ORDER BY confidence DESC LIMIT ?",
+                    f"SELECT * FROM links WHERE (src_id IN ({ph}) OR dst_id IN ({ph})) {link_scope} ORDER BY confidence DESC LIMIT ?",
                     [*seed_ids, *seed_ids, limit * 2],
                 ).fetchall():
                     other = lr["dst_id"] if lr["src_id"] in seed_ids else lr["src_id"]
@@ -11016,11 +11095,15 @@ class HubStore:
                             related_raw_ids[rid] = {"reason": "shared_anchor", "anchor": anc}
 
             items: list[dict[str, Any]] = []
-            for rid, meta in list(related_raw_ids.items())[:limit]:
+            for rid, meta in related_raw_ids.items():
+                if len(items) >= limit:
+                    break
                 row = conn.execute(
                     "SELECT * FROM raw_events WHERE id=? AND deleted=0", (rid,)
                 ).fetchone()
-                if row is None or (agent and row["privacy_tier"] == "local_only"):
+                if row is None or (agent and (
+                    row["privacy_tier"] == "local_only" or not ordinary_source(row["source"])
+                )):
                     continue
                 items.append(
                     {
