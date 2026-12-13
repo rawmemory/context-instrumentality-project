@@ -11,10 +11,16 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
 from context_hub.conversation_signals import is_pseudo_self_turn, project_reply
 from context_hub.dream_checkpoints import digest
-from context_hub.evidence_visibility import has_private_evidence, safe_text
+from context_hub.evidence_visibility import (
+    has_private_evidence,
+    ordinary_source,
+    safe_text,
+    withheld_project_refs,
+)
 from context_hub.models import MemoryCurationIn, now_ms
 from context_hub.privacy import detect_outbound_sensitive
 from context_hub.store import HubStore, HubStoreError
+from context_hub.temporal import relative_date_phrases
 
 _CHANGED = "记忆或原文有更新，请关闭后重新核对。"
 _BLOCKED = "依据缺失、受限或已失效。这条记忆不能提供给 Agent。"
@@ -27,6 +33,33 @@ class _Review(BaseModel):
     confirmed: StrictBool
     dismiss: StrictBool = False
     values: list[str] = Field(default_factory=list, max_length=2)
+    project: str | None = Field(default=None, min_length=1, max_length=160)
+
+
+def _excerpt(text: str, claim: str, width: int = 700) -> str:
+    """Prefer an exact passage over an unrelated prefix, never joining spans."""
+    if len(text) <= width:
+        return text
+    needle = claim.strip()[:width]
+    at = text.find(needle) if needle else -1
+    start = max(0, min(at - (width - len(needle)) // 2, len(text) - width))
+    stop = start + width
+    return ("…" if start else "") + text[start:stop] + ("…" if stop < len(text) else "")
+
+
+def _source_projects(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> set[str]:
+    """Only offer an existing, legible scope from the exact sources under review."""
+    candidates = {str(row["project"] or "").strip() for row in rows}
+    candidates = {
+        name
+        for name in candidates
+        if name
+        and len(name) <= 160
+        and name != "unassigned"
+        and ordinary_source(name)
+        and safe_text(name) == name
+    }
+    return candidates - withheld_project_refs(conn, candidates)
 
 
 def _snapshot(
@@ -42,7 +75,7 @@ def _snapshot(
     # Bind the review to all citations, including those outside a preview.
     rows = conn.execute(
         """SELECT r.id,r.revision,r.privacy_tier,r.deleted,r.source,r.t_start,r.actor,r.valid_until,
-                  r.content_hash,r.title,r.body_text,
+                  r.content_hash,r.title,r.body_text,r.project,
                   CASE WHEN r.source='ai_chat' AND r.body_text GLOB '[QA]: *' THEN r.event_json END AS event_json
              FROM memory_evidence me CROSS JOIN raw_events r ON r.id=me.raw_id
             WHERE me.memory_id=? ORDER BY r.id""",
@@ -50,7 +83,11 @@ def _snapshot(
     ).fetchall()
     version = digest([key, row["source_review"], proposal, [dict(r) for r in rows]])
     blocked = dict(
-        can_confirm=False, fingerprint=version, message=_BLOCKED, evidence=[], fields=[],
+        can_confirm=False,
+        fingerprint=version,
+        message=_BLOCKED,
+        evidence=[],
+        fields=[],
         reason=row["source_review"] or "tentative",
     )
     if row["source_review"] == "missing":
@@ -65,6 +102,19 @@ def _snapshot(
     ):
         return proposal, blocked
     evidence = []
+    projects = _source_projects(conn, rows)
+    project = str(proposal["project"] or "")
+    alternatives = sorted(projects - {project})
+    choices = []
+    if (
+        alternatives
+        and project
+        and proposal["scope"] == "project"
+        and len(project) <= 160
+        and safe_text(project) == project
+        and ordinary_source(project)
+    ):
+        choices = [project, *alternatives]
     for src in rows:
         text = src["body_text"] or src["title"] or ""
         actor = src["actor"] or ""
@@ -81,14 +131,23 @@ def _snapshot(
                 time=src["t_start"],
                 source=safe_text(src["source"]),
                 actor=safe_text(actor),
-                text=safe_text(text)[:700],
+                project=src["project"] if src["project"] in projects else "",
+                text=_excerpt(safe_text(text), safe_text(proposal["body"])),
             )
         )
     return proposal, {
         "can_confirm": True,
         "reason": row["source_review"] or "tentative",
-        "fingerprint": version,
-        "project": safe_text(proposal["project"] or ""),
+        "fingerprint": digest([version, sorted(projects)]),
+        "project": safe_text(project),
+        "project_choices": choices,
+        # A mismatch still matters if the other project's label is restricted.
+        "project_mismatch": bool(
+            project and any(src["project"] and src["project"] != project for src in rows)
+        ),
+        "relative_dates": relative_date_phrases(
+            safe_text(proposal["title"] + "\n" + proposal["body"])
+        )[:6],
         "scope": proposal["scope"],
         "evidence": evidence,
         "fields": [
@@ -107,7 +166,9 @@ def register_proposal_review(router: APIRouter, store: HubStore) -> None:
 
     @router.post("/api/memory/proposal-review")
     def review_proposal(body: _Review) -> dict[str, bool]:
-        if body.confirmed == body.dismiss or (body.dismiss and body.values):
+        if body.confirmed == body.dismiss or (
+            body.dismiss and (body.values or body.project is not None)
+        ):
             raise HTTPException(400, "请选择确认或放弃这条建议。")
         with store.batch_write(), store._tx(True) as conn:
             item, view = _snapshot(store, conn, body.key)
@@ -118,6 +179,11 @@ def register_proposal_review(router: APIRouter, store: HubStore) -> None:
                 return {"ok": True, "dismissed": True}
             if not view["can_confirm"]:
                 raise HTTPException(403, _BLOCKED)
+            project = item["project"]
+            if body.project is not None:
+                if body.project not in view["project_choices"]:
+                    raise HTTPException(400, "只能选择当前建议或可见原文所属的项目。")
+                project = body.project
             values = [v.strip() for v in body.values]
             if (
                 len(values) != 2
@@ -137,7 +203,7 @@ def register_proposal_review(router: APIRouter, store: HubStore) -> None:
                     body=values[1],
                     kind=item["kind"],
                     scope=item["scope"],
-                    project=item["project"],
+                    project=project,
                     expires_at=item["expires_at"],
                     evidence_ids=item["evidence_ids"],
                     expected_revision=item["revision"],
@@ -155,7 +221,7 @@ def register_proposal_review(router: APIRouter, store: HubStore) -> None:
                     reviewed_proposal=True,
                 )
                 conn.execute("UPDATE memories SET manual_edited=1 WHERE id=?", (body.key,))
-                store._after_commit(lambda: store._sync_curated_change(item["project"]))
+                store._after_commit(lambda: store._sync_curated_change(project))
             except (HubStoreError, ValidationError) as exc:
                 raise HTTPException(400, "请检查内容长度和原文状态。") from exc
         return {"ok": True, "dismissed": False}

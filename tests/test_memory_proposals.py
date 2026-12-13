@@ -334,3 +334,113 @@ def test_mixed_evidence_requires_new_review_but_independent_sources_are_usable(o
     [mixed] = [m for m in store.list_memories() if m["title"] == "Old + new"]
     assert mixed["needs_review"] and mixed["tags"] == ["tentative"]
     assert mixed["id"] != key
+
+
+def test_review_highlights_relative_dates_and_uses_project_from_the_cited_event(owner):
+    client, store, ev, key = owner
+    with store._tx(True) as db:
+        db.execute("UPDATE raw_events SET project='letters' WHERE id=?", (ev,))
+        db.execute(
+            "UPDATE memories SET body='上周谈过，下周要寄资料，明天再提醒我。' WHERE id=?", (key,)
+        )
+    view = inspect(client, key)
+    assert view["relative_dates"] == ["上周", "下周", "明天"]
+    assert view["project"] == "demo" and view["project_choices"] == ["demo", "letters"]
+    assert view["evidence"][0]["project"] == "letters"
+    assert view["project_mismatch"] and view["can_confirm"]
+    post = dict(
+        key=key, confirmed=True, fingerprint=view["fingerprint"], values=["Archive", VERIFIED]
+    )
+    for value in ("arbitrary", "vault", "", "global", "unassigned"):
+        assert client.post(ENDPOINT, json={**post, "project": value}).status_code in (400, 422)
+    assert not store.list_memories(agent=True)
+    saved = client.post(ENDPOINT, json={**post, "project": "letters"})
+    assert saved.status_code == 200
+    [approved] = store.list_memories(agent=True, project="letters")
+    assert approved["scope"] == "project" and approved["evidence_ids"] == [ev]
+    assert not store.list_memories(agent=True, project="demo")
+    assert VERIFIED in str(execute_recall(store, query="QuasarArchive", project="letters"))
+
+
+def test_project_reassignment_during_review_invalidates_open_confirmation(owner):
+    client, store, ev, key = owner
+    post = payload(client, key)
+    with store._tx(True) as db:
+        db.execute("UPDATE raw_events SET project='another' WHERE id=?", (ev,))
+    assert client.post(ENDPOINT, json=post).status_code == 409
+    assert not store.list_memories(agent=True)
+    changed = inspect(client, key)
+    assert changed["project_mismatch"]
+    assert changed["relative_dates"] == []
+
+
+def test_restricted_sources_cannot_supply_a_project_or_a_date_preview(owner):
+    client, store, ev, key = owner
+    with store._tx(True) as db:
+        db.execute(
+            "UPDATE raw_events SET project='do-not-copy',privacy_tier='local_only' WHERE id=?",
+            (ev,),
+        )
+    changed = inspect(client, key)
+    assert not changed["can_confirm"]
+    assert "do-not-copy" not in str(changed)
+    assert "project_choices" not in changed and "relative_dates" not in changed
+
+
+def test_review_never_offers_a_broader_or_redacted_scope(owner):
+    client, store, ev, key = owner
+    with store._tx(True) as db:
+        db.execute("UPDATE raw_events SET project='reader@example.org' WHERE id=?", (ev,))
+        db.execute("UPDATE memories SET title='Tomorrow: action' WHERE id=?", (key,))
+    changed = inspect(client, key)
+    assert changed["project_choices"] == []
+    assert "reader@example.org" not in str(changed)
+    assert changed["relative_dates"] == ["Tomorrow"]
+    with store._tx(True) as db:
+        db.execute("UPDATE raw_events SET project='others' WHERE id=?", (ev,))
+        db.execute("UPDATE memories SET project=NULL,scope='global' WHERE id=?", (key,))
+    changed = inspect(client, key)
+    assert not changed["project_choices"] and not changed["project_mismatch"]
+    post = dict(
+        key=key,
+        confirmed=True,
+        fingerprint=changed["fingerprint"],
+        values=["Title", VERIFIED],
+        project="others",
+    )
+    assert client.post(ENDPOINT, json=post).status_code == 400
+
+
+def test_long_source_preview_includes_the_exact_cited_passage(owner):
+    client, store, ev, key = owner
+    with store._tx(True) as db:
+        db.execute(
+            "UPDATE raw_events SET body_text=? WHERE id=?",
+            ("Some background. " * 120 + HYPOTHESIS + " Long tail." * 80, ev),
+        )
+    view = inspect(client, key)
+    assert HYPOTHESIS in view["evidence"][0]["text"]
+    assert view["evidence"][0]["text"].startswith("…")
+    assert view["evidence"][0]["text"].endswith("…")
+    assert len(view["evidence"][0]["text"]) <= 702
+
+def test_project_risk_is_visible_even_if_the_scope_label_must_stay_private(owner):
+    client, store, ev, key = owner
+    with store._tx(True) as db:
+        db.execute("UPDATE raw_events SET project='drafts' WHERE id=?", (ev,))
+    held = inspect(client, key)
+    assert held["project_choices"] == ["demo", "drafts"]
+    store.upsert_project_profile(
+        dict(project="drafts", summary="Hidden profile", evidence_ids=[ev], updated_by="owner")
+    )
+    with store._tx(True) as db:
+        db.execute("UPDATE project_profiles SET needs_review=1 WHERE project='drafts'")
+    view = inspect(client, key)
+    assert view["project_mismatch"] and view["can_confirm"]
+    assert "drafts" not in str(view) and "Hidden profile" not in str(view)
+    assert not view["project_choices"]
+    assert client.post(ENDPOINT, json=dict(
+        key=key, confirmed=True, fingerprint=held["fingerprint"],
+        values=["Archive", VERIFIED], project="drafts",
+    )).status_code == 409
+    assert not store.list_memories(agent=True)

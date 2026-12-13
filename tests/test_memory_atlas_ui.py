@@ -747,7 +747,8 @@ w.fetch = async (url, opts) => {
   }
   return {ok:true,json:async () => ({
     can_confirm:true, fingerprint:"e".repeat(64),
-    evidence:[{source:"voice",time:1,text:injection}],
+    evidence:[{source:"voice",time:1,text:injection,project:injection}],
+    project:"demo",project_mismatch:true,project_choices:["demo",injection],relative_dates:["昨天",injection],
     fields:[{label:"长期画像",value:injection}],
   })};
 };
@@ -787,10 +788,22 @@ w.showToast = () => {};
   assert.equal(doc.querySelector("img"), null);
   assert.equal(doc.querySelector("textarea").value, injection);
   assert(doc.querySelector("button[type=submit]").disabled);
+  assert(doc.querySelector(".ma-review-advice").textContent.includes("昨天"));
+  const choose = doc.querySelector("[data-review-project]");
+  assert.equal(choose.value, "demo");
+  assert.equal(choose.options[1].textContent, injection);
   doc.querySelector("[data-next]").click();
   await new Promise(resolve => setImmediate(resolve));
   assert(doc.querySelector("h2").textContent.includes("2/2"));
   assert.equal(submitted.length, 1);
+  const scope = doc.querySelector("[data-review-project]");
+  const approve = doc.querySelector("button[type=submit]");
+  const agreed = doc.querySelector("input[type=checkbox]");
+  agreed.click();
+  assert(!approve.disabled);
+  scope.selectedIndex = 1;
+  scope.dispatchEvent(new w.Event("input",{bubbles:true}));
+  assert(!agreed.checked && approve.disabled && doc.querySelector("[data-next]").disabled);
   const discard = doc.querySelector("[data-discard]");
   discard.click();
   assert.equal(submitted.length, 1);

@@ -3560,16 +3560,27 @@ async function _maOpenProfileReview(btn, nextKey) {
           ? "原文有更正，这条记忆已暂停使用。请按最新原文修改，或移除原来的记忆。"
           : "这是一条待确认的推测。请对照原文修改，或放弃这条建议。")
         : "对照原文修改档案。确认后，自动整理会保留你保存的版本。"}</p>
+      ${proposal && (data.relative_dates?.length || data.project_mismatch) ? `
+        <aside class="ma-review-advice" aria-label="核对提示">
+          ${data.relative_dates?.length ? `<p>建议里有“${esc(data.relative_dates.join("”“"))}”。请对照原文时间，必要时改成具体日期。</p>` : ""}
+          ${data.project_mismatch ? "<p>建议与原文的项目不同，请核对这条记忆在哪个项目生效。</p>" : ""}
+        </aside>` : ""}
       <div class="ma-review-compare">
       <section class="ma-review-evidence"><h3>当前原文摘录</h3>
       ${data.evidence.map((ev) => `<blockquote>
         <div>${esc([_maSourceLabel(ev.source), _maActorLabel(ev.actor),
-          new Date(ev.time).toLocaleString("zh-CN")].filter(Boolean).join(" · "))}</div>
+          new Date(ev.time).toLocaleString("zh-CN"), proposal && ev.project].filter(Boolean).join(" · "))}</div>
         <p>${esc(ev.text)}</p>
       </blockquote>`).join("")}
       </section>
       <section><h3>${subject}${kind === "project" ? ` · ${esc(key)}` : ""}</h3>
-      ${proposal ? `<p>生效范围 · ${data.scope === "ephemeral" ? "临时" : (data.project ? esc(data.project) : "全局")}</p>` : ""}
+      ${proposal && data.project_choices?.length ? `
+        <label class="ma-review-field">
+          <span>生效项目</span>
+          <select data-review-project>${data.project_choices.map((project) =>
+            `<option value="${esc(project)}"${project === data.project ? " selected" : ""}>${esc(project)}</option>`
+          ).join("")}</select>
+        </label>` : (proposal ? `<p>生效范围 · ${data.scope === "ephemeral" ? "临时" : (data.project ? esc(data.project) : "全局")}</p>` : "")}
       ${data.parent ? `<p>所属项目 · ${esc(data.parent)}</p>` : ""}
       ${data.fields.map((v) => `<label class="ma-review-field">
         <span>${esc(v.label)}</span><textarea rows="${Math.min(6, Math.max(2, Math.ceil(v.value.length / 32)))}"
@@ -3602,12 +3613,14 @@ async function _maOpenProfileReview(btn, nextKey) {
       saving = true;
       send.disabled = true;
       const values = [...area.querySelectorAll("textarea")].map((el) => el.value);
+      const selection = area.querySelector("[data-review-project]");
+      const target = selection ? { project: selection.value } : {};
       Array.from(form.elements).forEach((el) => { el.disabled = true; });
       error.textContent = "";
       try {
         const res = await fetch(url, {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...(proposal ? {} : { kind }), key, confirmed: true, fingerprint: data.fingerprint, values }),
+          body: JSON.stringify({ ...(proposal ? target : { kind }), key, confirmed: true, fingerprint: data.fingerprint, values }),
         });
         if (!res.ok) {
           const result = await res.json();

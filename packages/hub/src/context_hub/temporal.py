@@ -466,6 +466,21 @@ _REL_EXPR_RE = re.compile(
 )
 
 
+# Review can also flag imprecise periods. Only the date resolver performs
+# calendar arithmetic, and only with a trustworthy time anchor.
+_REVIEW_RELATIVE = re.compile(
+    _REL_EXPR_RE.pattern
+    + r"|上周|下周|本周|下个月|这个月|今天|今晚|明早|最近|目前|前两天"
+    + r"|\b(?:today|tonight|recently|this (?:week|month|year))\b",
+    re.IGNORECASE,
+)
+
+
+def relative_date_phrases(text: str) -> list[str]:
+    """Preserve the owner's own wording and order, without guessing a date."""
+    return list(dict.fromkeys(match[0] for match in _REVIEW_RELATIVE.finditer(text)))
+
+
 def _resolve_relative_match(phrase: str, ref_dt: datetime.datetime) -> tuple[str, int] | None:
     """Resolve a single relative temporal phrase against `ref_dt` into `(label, event_ms)`."""
     p = phrase.strip()

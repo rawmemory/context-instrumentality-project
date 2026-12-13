@@ -3101,8 +3101,18 @@
   .ma-review-content p { margin: 0; white-space: pre-wrap; }
   .ma-review-content blockquote { margin: 8px 0; padding: 10px 14px; border-radius: 10px; background: var(--md-sys-color-surface-container); }
   .ma-review-help, .ma-review-content blockquote div, .ma-review-field span { color: var(--fg-2); font-size: 13px; }
-  .ma-review-field { display: grid; gap: 4px; margin-bottom: 12px; }
-  .ma-review-field textarea {
+  .ma-review-advice {
+    margin: 12px 0 0;
+    padding: 8px 12px;
+    border-inline-start: 3px solid var(--accent);
+    background: var(--md-sys-color-surface-container);
+    border-radius: 4px 10px 10px 4px;
+    font-size: 13px;
+  }
+  .ma-review-advice p + p { margin-top: 4px; }
+  .ma-review-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; margin-bottom: 12px; }
+  .ma-review-field select { min-width: 0; text-overflow: ellipsis; }
+  .ma-review-field textarea, .ma-review-field select {
     width: 100%;
     box-sizing: border-box;
     padding: 8px 10px;
@@ -3113,7 +3123,7 @@
     background: transparent;
     resize: vertical;
   }
-  .ma-review-field textarea:focus { border-color: var(--accent); outline: 2px solid var(--accent); }
+  .ma-review-field :is(textarea, select):focus { border-color: var(--accent); outline: 2px solid var(--accent); }
   .ma-review-agree { display: flex; gap: 8px; padding-top: 8px; cursor: pointer; align-items: flex-start; }
   .ma-review-agree input { margin: 4px 0 0; accent-color: var(--accent); width: 16px; height: 16px; }
   .ma-review-error:not(:empty) { color: var(--md-sys-color-error); padding: 8px 24px; }
