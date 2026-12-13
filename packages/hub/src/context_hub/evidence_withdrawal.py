@@ -153,6 +153,50 @@ def plan_updates(store: HubStore, conn: sqlite3.Connection, ids: list[str], now:
             updates.add(("day", start))
             if start != end and not (root / "daily").is_symlink():
                 updates.update(("day", f.stem) for f in (root / "daily").glob("*.md") if start <= f.stem <= end)
+    _enqueue(store, conn, updates, now)
+
+
+def plan_memory_removal(
+    store: HubStore, conn: sqlite3.Connection, project: str | None, now: int,
+) -> None:
+    root = store.markdown.root
+    if not root.is_dir() or root.is_symlink() or not any(root.iterdir()):
+        return
+    updates = {("index", "memory")}
+    if project:
+        updates.add(("project", project))
+    _enqueue(store, conn, updates, now)
+
+
+def plan_decision_updates(
+    store: HubStore, conn: sqlite3.Connection, decision_id: str, now: int,
+) -> None:
+    """Refresh generated pages listing a decision without withdrawing its raw events."""
+    root = store.markdown.root
+    if not root.is_dir() or root.is_symlink() or not any(root.iterdir()):
+        return
+    decision = conn.execute(
+        "SELECT project,valid_at FROM decisions WHERE id=?", (decision_id,)
+    ).fetchone()
+    if decision is None:
+        return
+    updates = {("index", "memory"), ("day", _date(decision["valid_at"]))}
+    if decision["project"]:
+        updates.add(("project", decision["project"]))
+    for row in conn.execute(
+        """SELECT DISTINCT ep.id FROM decision_evidence de
+           JOIN episode_events ee ON ee.raw_id=de.raw_id
+           JOIN episodes ep ON ep.id=ee.episode_id
+           WHERE de.decision_id=? AND ep.markdown_path IS NOT NULL""",
+        (decision_id,),
+    ):
+        updates.add(("episode", row["id"]))
+    _enqueue(store, conn, updates, now)
+
+
+def _enqueue(
+    store: HubStore, conn: sqlite3.Connection, updates: set[tuple[str, str]], now: int,
+) -> None:
     if updates:
         ticket = new_ulid("wd_")
         conn.executemany(
@@ -184,7 +228,10 @@ def flush_updates(store: HubStore) -> None:
     if not md.root.is_symlink():
         for kind, key in sorted(pending):
             if kind == "episode":
-                store.sync_markdown_for_episode(key)
+                with store._tx(False) as conn:
+                    row = conn.execute("SELECT markdown_path FROM episodes WHERE id=?", (key,)).fetchone()
+                if row and row[0] and md.matches_generated(Path(row[0]), "episode", id=key):
+                    store.sync_markdown_for_episode(key)
             elif kind == "day" and md.matches_generated(Path("daily") / f"{key}.md", "daily", date=key):
                 store.sync_markdown_for_day(key)
             elif kind == "project" and md.matches_generated(

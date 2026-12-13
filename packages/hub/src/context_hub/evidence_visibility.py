@@ -122,15 +122,38 @@ def evidence_sql(kind: str, alias: str = "", *, at_ms: int | None = None) -> str
     table = {"decision": "decisions", "memory": "memories"}[kind]
     if alias and not alias.isidentifier():
         raise ValueError("Invalid SQL alias")
-    target = f"{alias or table}.id"
+    owner = alias or table
+    # A source can stay accessible after the owner has rejected a claim.
+    # Historical successors remain navigable, explicit removals do not.
+    retained = f"{owner}.deleted=0" if kind == "memory" else f"{owner}.status!='retracted'"
     now = now_ms() if at_ms is None else int(at_ms)
-    link = f"citation.{kind}_id={target}"
-    return f"""(EXISTS (SELECT 1 FROM {kind}_evidence citation WHERE {link})
+    link = f"citation.{kind}_id={owner}.id"
+    return f"""({retained} AND EXISTS (SELECT 1 FROM {kind}_evidence citation WHERE {link})
         AND NOT EXISTS (
             SELECT 1 FROM {kind}_evidence citation
             LEFT JOIN raw_events premise ON premise.id=citation.raw_id
             WHERE {link} AND ({citation_reason_sql(now)})!=0
         ))"""
+
+
+def hide_withheld_successors(conn: sqlite3.Connection, items: list[dict[str, Any]]) -> None:
+    """Filter successor IDs as a batch without changing the owner's history."""
+    pointers = {item["superseded_by"] for item in items if item.get("superseded_by")}
+    if not pointers:
+        return
+    visible = {
+        row[0]
+        for row in conn.execute(
+            f"""SELECT d.id FROM json_each(?) p CROSS JOIN decisions d
+                  WHERE d.id=p.value AND d.privacy_tier IN ('shareable','redacted')
+                  AND {evidence_sql('decision', 'd')}""",
+            (json.dumps(sorted(pointers)),),
+        )
+    }
+    hidden = pointers - visible
+    for item in items:
+        if item.get("superseded_by") in hidden:
+            item["superseded_by"] = None
 
 
 def has_private_evidence(conn: sqlite3.Connection, ev_ids: list[str]) -> bool:

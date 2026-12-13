@@ -75,6 +75,7 @@ from .dream_checkpoints import (
 )
 from .dream_checkpoints import digest, read_checkpoint, run_directory, write_checkpoint
 from .evidence_visibility import curation_rows, evidence_sql, visible_profiles
+from .evidence_withdrawal import plan_decision_updates
 from .models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -1887,6 +1888,7 @@ def _reconcile_rebuild_decisions(
                     continue
                 keep_id = str(keep["id"])
                 matched_ids.add(keep_id)
+                plan_decision_updates(store, conn, keep_id, now_t)
                 conn.execute(
                     """UPDATE decisions
                        SET statement=?, authority=?, confidence=?, valid_at=?,
@@ -1915,6 +1917,7 @@ def _reconcile_rebuild_decisions(
                     "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
                     (keep_id, index_tokens(f"{dec_in.project}\n{dec_in.topic}\n{dec_in.statement}")),
                 )
+                plan_decision_updates(store, conn, keep_id, now_t)
                 updated_n += 1
             else:
                 dec_id = new_ulid("dec_")
@@ -1947,6 +1950,7 @@ def _reconcile_rebuild_decisions(
                     "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
                     (dec_id, index_tokens(f"{dec_in.project}\n{dec_in.topic}\n{dec_in.statement}")),
                 )
+                plan_decision_updates(store, conn, dec_id, now_t)
                 inserted_n += 1
 
         # Handle old active decisions that are no longer active
@@ -1964,6 +1968,7 @@ def _reconcile_rebuild_decisions(
                        WHERE id=?""",
                     (superseded_keys[rk], curator_agent, now_t, rid),
                 )
+                plan_decision_updates(store, conn, rid, now_t)
                 superseded_n += 1
             else:
                 preserved_n += 1

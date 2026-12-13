@@ -48,10 +48,12 @@ from context_hub.curation_safety import PROPOSAL_SQL
 from context_hub.evidence_visibility import (
     episode_scope_sql,
     evidence_sql,
+    hide_withheld_successors,
     raw_scope_sql,
     visible_profiles,
     withheld_project_refs,
 )
+from context_hub.evidence_withdrawal import plan_decision_updates
 from context_hub.models import classify_transcript_verification, now_ms
 from context_hub.privacy import redact_sensitive_text
 from context_hub.store import HubStore
@@ -1621,6 +1623,9 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                     memories_out = matched_memories
                     decisions_out = matched_decisions
 
+            if enforce_agent_privacy:
+                hide_withheld_successors(conn, decisions_out)
+
         # Build bounded evidence_index & episodes_index strictly for returned page items
         uniq_ev: set[str] = set()
         uniq_ep: set[str] = set()
@@ -1975,6 +1980,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                             "DELETE FROM decisions_fts WHERE decision_id = ?",
                             (active_succ_id,),
                         )
+                        plan_decision_updates(store, conn, active_succ_id, ts)
                         rolled_back_from = active_succ_id
                 was_inactive = cur_status != "active"
                 if was_inactive:
@@ -1997,6 +2003,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                             ),
                         ),
                     )
+                    plan_decision_updates(store, conn, item_id, ts)
                 else:
                     conn.execute(
                         "UPDATE decisions SET updated_at = ? WHERE id = ?",
@@ -2491,6 +2498,8 @@ def _provenance_for_artifact(
             redact_preview=redact_preview,
         )
 
+    if enforce_agent_privacy:
+        hide_withheld_successors(conn, [target_item, *supersession_chain])
     return {
         "target_kind": target_kind,
         "target_id": target_id,
@@ -2677,6 +2686,9 @@ def _provenance_for_raw(
                 "redacted": ch_t or ch_s,
             }
         )
+
+    if enforce_agent_privacy:
+        hide_withheld_successors(conn, derived_decisions)
 
     # Bounded top L1 links via idx_links_src / idx_links_dst
     link_rows = conn.execute(
@@ -3703,6 +3715,10 @@ def _build_flow_graph(
                 )
         edges.extend(l1_edges)
 
+    if enforce_agent_privacy:
+        hide_withheld_successors(
+            conn, [n["meta"] for n in nodes_by_id.values() if n["node_kind"] == "decision"]
+        )
     return _finalize_graph_response(
         mode="flow",
         focus_id=focus_id,
@@ -4672,6 +4688,10 @@ def _build_ego_graph(
                     )
             edges.extend(l1_edges)
 
+    if enforce_agent_privacy:
+        hide_withheld_successors(
+            conn, [n["meta"] for n in nodes_by_id.values() if n["node_kind"] == "decision"]
+        )
     return _finalize_graph_response(
         mode="ego",
         focus_id=focus_id,

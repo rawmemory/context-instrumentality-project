@@ -44,6 +44,7 @@ from .evidence_visibility import (
     episode_scope_sql,
     evidence_sql,
     has_private_evidence,
+    hide_withheld_successors,
     link_scope_sql,
     ordinary_source,
     raw_scope_sql,
@@ -4325,7 +4326,10 @@ class HubStore:
                 f"SELECT * FROM decisions WHERE {' AND '.join(where)} ORDER BY valid_at DESC, id LIMIT ?",
                 [*params, max(1, min(limit, 200))],
             ).fetchall()
-            return [self._decision_dict(conn, r) for r in rows]
+            items = [self._decision_dict(conn, r) for r in rows]
+            if agent:
+                hide_withheld_successors(conn, items)
+            return items
 
     def _memory_dict(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         ev_ids = [
@@ -4744,6 +4748,7 @@ class HubStore:
                            WHERE id=?""",
                         (valid_at, dec_id, now, old["id"]),
                     )
+                    withdrawal.plan_decision_updates(self, conn, old["id"], now)
 
                 conn.execute(
                     """INSERT INTO decisions
@@ -4778,6 +4783,8 @@ class HubStore:
                     ),
                 )
                 results["decisions"].append(dec_id)
+                if sync_md:
+                    withdrawal.plan_decision_updates(self, conn, dec_id, now)
                 touched_projects.add(dec_in.project.strip())
                 touched_dates.add(_date_utc(valid_at))
 
@@ -5305,7 +5312,6 @@ class HubStore:
             row = conn.execute("SELECT * FROM decisions WHERE id=?", (decision_id,)).fetchone()
             if row is None:
                 raise HubStoreError("Decision not found", 404)
-            project = row["project"]
             conn.execute(
                 """UPDATE decisions
                    SET status='retracted', invalid_at=COALESCE(invalid_at, ?),
@@ -5314,7 +5320,11 @@ class HubStore:
                 (now, author, now, decision_id),
             )
             conn.execute("DELETE FROM decisions_fts WHERE decision_id=?", (decision_id,))
-        self._after_commit(lambda: self._sync_curated_change(project))
+            for table in ("entity_edges", "semantic_vectors"):
+                conn.execute(f"DELETE FROM {table} WHERE item_kind='decision' AND item_id=?", (decision_id,))
+            self._invalidate_entity_df_cache()
+            self._invalidate_semantic_cache()
+            withdrawal.plan_decision_updates(self, conn, decision_id, now)
         return {"id": decision_id, "status": "retracted", "reason": reason}
 
     def delete_memory(self, memory_id: str, *, sync_md: bool = True) -> dict[str, Any]:
@@ -5336,8 +5346,8 @@ class HubStore:
             conn.execute("DELETE FROM semantic_vectors WHERE item_kind='memory' AND item_id=?", (memory_id,))
             self._invalidate_entity_df_cache()
             self._invalidate_semantic_cache()
-        if sync_md:
-            self._after_commit(lambda: self._sync_curated_change(project))
+            if sync_md:
+                withdrawal.plan_memory_removal(self, conn, project, now)
         return {"id": memory_id, "deleted": True}
 
     def _sync_curated_change(self, project: str | None) -> None:
@@ -6536,6 +6546,7 @@ class HubStore:
                         ev_ids,
                     ).fetchall()
                     decisions = [self._decision_dict(conn, dr) for dr in d_rows]
+                    hide_withheld_successors(conn, decisions)
 
         if stale_restricted:
             if stale_rel:
@@ -6568,6 +6579,7 @@ class HubStore:
                     (project,),
                 ).fetchall()
             ]
+            hide_withheld_successors(conn, decisions)
             episodes = [
                 self._episode_dict(conn, r)
                 for r in conn.execute(
@@ -6612,6 +6624,7 @@ class HubStore:
                     (start_ms, end_ms),
                 ).fetchall()
             ]
+            hide_withheld_successors(conn, decisions)
         return self.markdown.write_daily(date_str, episodes, decisions)
 
     def sync_markdown_memory_layer(self, *, refresh_projects: bool = False, existing_only: bool = False) -> list[str]:
@@ -6805,6 +6818,7 @@ class HubStore:
                     f"SELECT * FROM decisions WHERE privacy_tier != 'local_only' AND {evidence_sql('decision')} ORDER BY valid_at DESC LIMIT 300"
                 ).fetchall()
             ]
+            hide_withheld_successors(conn, all_decisions)
             active_decisions = [d for d in all_decisions if d.get("status") == "active"]
             decisions_by_project: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for d in all_decisions:
@@ -10235,6 +10249,9 @@ class HubStore:
                     for _, _, _, dr in scored_d[: max(0, limit - len(decisions_out))]:
                         decisions_out.append(self._decision_dict(conn, dr))
 
+            if agent:
+                hide_withheld_successors(conn, decisions_out)
+
             # 3b. Optional Local Semantic Vector RRF + Automatic Soft Temporal Window RRF
             from .temporal import parse_temporal_window, temporal_proximity_score
 
@@ -11097,11 +11114,13 @@ class HubStore:
         if kind == "decision":
             with self._tx(False) as conn:
                 row = conn.execute("SELECT * FROM decisions WHERE id=?", (item_id,)).fetchone()
-                if row is None or (agent and row["privacy_tier"] == "local_only"):
+                if row is None or (agent and (row["privacy_tier"] == "local_only" or row["status"] == "retracted")):
                     raise HubStoreError("Decision not found", 404)
                 dec = self._decision_dict(conn, row)
-                if agent and has_private_evidence(conn, dec["evidence_ids"]):
-                    raise HubStoreError("Decision not found", 404)
+                if agent:
+                    if has_private_evidence(conn, dec["evidence_ids"]):
+                        raise HubStoreError("Decision not found", 404)
+                    hide_withheld_successors(conn, [dec])
             if level == "raw":
                 dec["evidence"] = [
                     {
