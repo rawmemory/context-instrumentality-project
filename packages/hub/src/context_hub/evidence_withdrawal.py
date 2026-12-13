@@ -8,6 +8,7 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import wiki_projection
 from .markdown_sync import _slug
 from .models import new_ulid, strictest_tier
 from .tokenizer import index_tokens
@@ -108,6 +109,8 @@ def plan_updates(store: HubStore, conn: sqlite3.Connection, ids: list[str], now:
     if root.is_dir() and not root.is_symlink() and any(root.iterdir()):
         raw_ids = json.dumps(ids)
         updates.add(("index", "memory"))
+        if wiki_projection.has_projections(root):
+            updates.update(("wiki", rid) for rid in ids)
         decisions = list(conn.execute(
             """SELECT DISTINCT d.id, d.project, d.valid_at
                FROM decision_evidence de JOIN decisions d ON d.id=de.decision_id
@@ -195,6 +198,8 @@ def flush_updates(store: HubStore) -> None:
         ):
             store.sync_markdown_memory_layer(existing_only=True)
     with store._tx(True) as conn:
+        # Serialize changes to system-generated cards and their backups with publication.
+        wiki_projection.withdraw_projections(md.root, {key for kind, key in pending if kind == "wiki"})
         # Do not acknowledge a newer withdrawal enqueued during materialization.
         conn.executemany(
             "DELETE FROM withdrawal_jobs WHERE kind=? AND item=? AND ticket=?",

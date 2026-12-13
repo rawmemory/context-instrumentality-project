@@ -51,6 +51,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from . import wiki_projection
 from .atomic_io import atomic_write_json, atomic_write_text
 from .audio_highlights import highlighted_excerpt
 from .conversation_signals import OCRWindow, project_reply
@@ -894,6 +895,7 @@ Return ONLY ONE valid JSON object matching this exact schema:
     "enabled": false,
     "name": "short-kebab-name",
     "title": "...",
+    "evidence_ids": ["ev_...", "ev_..."],
     "markdown": ""
   },
   "global_spillover": [
@@ -985,7 +987,7 @@ Return ONLY ONE valid JSON object matching this exact schema:
     {"date": "YYYY-MM-DD", "topic": "...", "summary": "...", "evidence_ids": ["ev_..."]}
   ],
   "project_profile": {},
-  "reusable_skill": {"enabled": false, "name": "", "title": "", "markdown": ""},
+  "reusable_skill": {"enabled": false, "name": "", "title": "", "markdown": "", "evidence_ids": []},
   "global_spillover": [
     {"date": "YYYY-MM-DD", "kind": "preference|fact|commitment|workflow|person", "scope": "global|project", "project": "canonical-slug-or-null", "confidence": "confirmed|tentative", "title": "...", "body": "...", "why": "...", "how_to_apply": "...", "evidence_ids": ["ev_..."]}
   ],
@@ -1644,9 +1646,10 @@ def _materialize_wiki_v6_bundle(
     wiki_dir: Path,
     as_of_date: str,
     cards: list[dict[str, Any]],
-    skills: list[dict[str, str]],
+    skills: list[dict[str, Any]],
     valid_ev_ids: set[str],
     db_path: Path | None,
+    expected_revisions: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Stage and validate the entire projection before touching the previous index."""
     if wiki_dir.is_symlink() or wiki_dir.parent.is_symlink() or (wiki_dir.exists() and not wiki_dir.is_dir()):
@@ -1654,31 +1657,46 @@ def _materialize_wiki_v6_bundle(
     wiki_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(prefix=".wiki-check-", dir=wiki_dir.parent) as raw:
         stage = Path(raw) / "wiki"
+        refs = {
+            ref for item in [*cards, *skills] if isinstance(item, dict)
+            for ref in citations(item, valid_ev_ids)
+        }
+        versions, sessions, sensitive = wiki_projection.source_details(db_path, refs)
+        sources: dict[str, list[str]] = {}
         result = _write_wiki_candidate(
             wiki_dir=stage, as_of_date=as_of_date, cards=cards, skills=skills,
-            valid_ev_ids=valid_ev_ids, db_path=db_path,
+            valid_ev_ids=valid_ev_ids - sensitive, db_path=db_path,
+            sessions=sessions, sources=sources,
         )
         result.update(wiki_dir=str(wiki_dir), published=False)
         if not result["lint_ok"] or not result["cards_count"]:
             result["skipped"] = "invalid_or_empty"
             return result
-        backup = wiki_dir.with_name(f".wiki-before-{new_ulid('')}")
-        if wiki_dir.exists():
-            os.rename(wiki_dir, backup)
-            result["previous_dir"] = str(backup)
-        try:
-            os.rename(stage, wiki_dir)
-        except BaseException:
-            if backup.exists() and not wiki_dir.exists():
-                os.rename(backup, wiki_dir)
-            raise
+        wiki_projection.record_projection(stage, sources)
+        used = {ref for ids in sources.values() for ref in ids}
+        expected = versions if expected_revisions is None else expected_revisions
+        with wiki_projection.publication_check(db_path, used, expected) as current:
+            if not current:
+                result["skipped"] = "source_changed"
+                return result
+            backup = wiki_dir.with_name(f".wiki-before-{new_ulid('')}")
+            if wiki_dir.exists():
+                os.rename(wiki_dir, backup)
+                result["previous_dir"] = str(backup)
+            try:
+                os.rename(stage, wiki_dir)
+            except BaseException:
+                if backup.exists() and not wiki_dir.exists():
+                    os.rename(backup, wiki_dir)
+                raise
         result["published"] = True
         return result
 
 
 def _write_wiki_candidate(
     *, wiki_dir: Path, as_of_date: str, cards: list[dict[str, Any]],
-    skills: list[dict[str, str]], valid_ev_ids: set[str], db_path: Path | None,
+    skills: list[dict[str, Any]], valid_ev_ids: set[str], db_path: Path | None,
+    sessions: dict[str, str], sources: dict[str, list[str]],
 ) -> dict[str, Any]:
     wiki_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
@@ -1687,33 +1705,13 @@ def _write_wiki_candidate(
     written_cards: list[str] = []
     seen_names: set[str] = set()
 
-    # Pre-screen L0 sources against outbound sensitive patterns so Wiki-v6 cards pass lint_wiki_v6 cleanly
-    sensitive_ev_ids: set[str] = set()
-    if db_path is not None and db_path.is_file():
-        all_card_evs = sorted({str(e) for c in cards if isinstance(c, dict) for e in (c.get("evidence_ids") or []) if str(e) in valid_ev_ids})
-        if all_card_evs:
-            with contextlib.suppress(sqlite3.Error):
-                sconn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-                try:
-                    for i in range(0, len(all_card_evs), 200):
-                        chunk = all_card_evs[i : i + 200]
-                        ph = ",".join("?" for _ in chunk)
-                        for eid, title, body in sconn.execute(
-                            f"SELECT id, title, body_text FROM raw_events WHERE id IN ({ph}) AND deleted = 0",
-                            chunk,
-                        ).fetchall():
-                            if detect_outbound_sensitive(str(body or "")) or detect_outbound_sensitive(str(title or "")):
-                                sensitive_ev_ids.add(str(eid))
-                finally:
-                    sconn.close()
-
     for idx, card in enumerate(cards, 1):
         if not isinstance(card, dict):
             continue
         ctype = str(card.get("type") or "").strip().lower()
         if ctype not in allowed_types:
             continue
-        evs = citations(card, valid_ev_ids - sensitive_ev_ids)
+        evs = citations(card, valid_ev_ids)
         name = _clean_excerpt(str(card.get("name") or ""), 100)
         desc = _clean_excerpt(str(card.get("description") or ""), 140)
         body = _redact_only(str(card.get("body") or "").strip())
@@ -1734,6 +1732,7 @@ def _write_wiki_candidate(
             f"name: {json.dumps(name, ensure_ascii=False)}",
             f"description: {json.dumps(desc, ensure_ascii=False)}",
             f"type: {ctype}",
+            f"generated_by: {wiki_projection.GENERATOR}",
             f"status: {status}",
             f'as_of: "{as_of_date}"',
         ]
@@ -1755,6 +1754,7 @@ def _write_wiki_candidate(
             md_parts.append(f"**How to apply:** {how}")
         atomic_write_text(wiki_dir / fname, "\n".join(md_parts).rstrip() + "\n")
         written_cards.append(fname)
+        sources[fname] = evs
 
     # Write reusable skills (if distilled by any cluster)
     written_skills: list[str] = []
@@ -1762,11 +1762,17 @@ def _write_wiki_candidate(
         skills_dir = wiki_dir / "skills"
         skills_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         for sk in skills[:15]:
+            if not isinstance(sk, dict):
+                continue
+            refs = citations(sk, valid_ev_ids)
+            if len({sessions[e] for e in refs if e in sessions}) < 2:
+                continue
             s_slug = _safe_filename_slug(str(sk.get("name") or "skill"), 44)
             s_md = _redact_only(str(sk.get("markdown") or "").strip())
-            if not s_md:
+            if not s_md or detect_outbound_sensitive(s_md) or f"skills/{s_slug}.md" in sources:
                 continue
-            atomic_write_text(skills_dir / f"{s_slug}.md", s_md + "\n")
+            sources[f"skills/{s_slug}.md"] = refs
+            atomic_write_text(skills_dir / f"{s_slug}.md", f"{s_md}\n\n{wiki_projection.SKILL_MARKER}\n")
             written_skills.append(f"skills/{s_slug}.md")
 
     mem_md = render_memory_md_v6(wiki_dir)
@@ -2932,18 +2938,28 @@ def run_historical_dream_backfill(
             raise RuntimeError("Cluster reduce incomplete. Resume before updating memory.")
         cluster_playbooks = dict(sorted(cluster_playbooks.items()))
         all_spillover: list[dict[str, Any]] = []
-        all_skills: list[dict[str, str]] = []
+        all_skills: list[dict[str, Any]] = []
         for c_slug, pb in cluster_playbooks.items():
             for g in pb.get("global_spillover") or []:
                 if isinstance(g, dict):
                     all_spillover.append(g)
             sk = pb.get("reusable_skill")
-            if isinstance(sk, dict) and sk.get("enabled") and str(sk.get("markdown") or "").strip():
+            if isinstance(sk, dict) and sk.get("enabled") is True and str(sk.get("markdown") or "").strip():
+                verified = {
+                    ref for shard in shard_by_cluster[c_slug].values()
+                    for wf in shard.get("verified_workflows") or []
+                    if wf.get("confidence") == "confirmed"
+                    for ref in citations(wf, all_valid_ev_ids)
+                }
+                skill_refs = citations(sk, verified - rejected)
+                if not skill_refs:
+                    continue
                 all_skills.append(
                     {
                         "name": str(sk.get("name") or c_slug),
                         "title": str(sk.get("title") or c_slug),
                         "markdown": str(sk["markdown"]).strip()[:3500],
+                        "evidence_ids": skill_refs,
                     }
                 )
 
@@ -3348,6 +3364,7 @@ def run_historical_dream_backfill(
             skills=[] if held else all_skills,
             valid_ev_ids=promotable,
             db_path=None if store.in_memory else store.db_path,
+            expected_revisions=revisions,
         )
 
         pending_review = len(res_l3["committed"].get("pending_review", ()))
@@ -3401,7 +3418,7 @@ def run_historical_dream_backfill(
                 "decisions": decisions_committed_n,
                 "project_profiles": len(final_project_profiles),
                 "user_profile_updated": final_user_profile is not None,
-                "reusable_skills": 0 if held else len(all_skills),
+                "reusable_skills": wiki_bundle_stats.get("skills_count", 0) if wiki_bundle_stats.get("published") else 0,
             },
             "wiki_v6_bundle": wiki_bundle_stats,
             "superseded_decisions_notes": final_raw.get("superseded_decisions") or [],

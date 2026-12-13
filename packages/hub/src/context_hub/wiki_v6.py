@@ -415,7 +415,7 @@ def run_stage1_prescreen(
     }
 
 
-def render_memory_md_v6(wiki_dir: Path) -> str:
+def render_memory_md_v6(wiki_dir: Path, *, include_only: set[str] | None = None) -> str:
     """Deterministically project a Claude-style minimalist `MEMORY.md` TOC from v6 cards."""
     buckets: dict[str, list[tuple[int, str, str]]] = {t: [] for t, _ in TYPE_ORDER_V6}
     as_of = "2026-12-03"
@@ -437,6 +437,8 @@ def render_memory_md_v6(wiki_dir: Path) -> str:
     }
 
     for md in sorted(wiki_dir.glob("*.md")):
+        if md.is_symlink() or (include_only is not None and md.name not in include_only):
+            continue
         if md.name in ("MEMORY.md", "_dream_audit.md"):
             continue
         fm, _ = parse_card_frontmatter(md.read_text(encoding="utf-8"))
