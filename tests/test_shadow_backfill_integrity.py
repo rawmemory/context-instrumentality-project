@@ -776,3 +776,133 @@ def test_late_turn_does_not_get_marked_curated_before_it_can_be_read(sample):
             brief=brief, curator_agent="test", allow_local_only=False,
         )
     assert store.get_episode(ep)["status"] == "pending_curation"
+
+
+def proposed_rule(ev):
+    evidence = [ev]
+    return {
+        "summary": "Treat QuasarArchive as established.",
+        "memories": [
+            dict(
+                title="QuasarArchive",
+                body="Keep all logs for a year",
+                kind="preference",
+                project="demo",
+                confidence="tentative",
+                evidence_ids=evidence,
+            )
+        ],
+        "decisions": [
+            dict(
+                project="demo", topic="Logs", statement="Retain for one year", evidence_ids=evidence
+            )
+        ],
+        "user_profile": dict(static_traits=["QuasarArchive"], evidence_ids=evidence),
+        "project_profiles": [dict(project="demo", summary="QuasarArchive", evidence_ids=evidence)],
+        "wiki_cards": [
+            dict(
+                type="feedback",
+                name="QuasarArchive",
+                description="Retention",
+                body="Retain for a year",
+                evidence_ids=evidence,
+            )
+        ],
+    }
+
+
+def assert_unpublished(store, evidence):
+    from context_hub.mcp_server import execute_expand, execute_recall
+    from context_hub.store import HubStoreError
+
+    assert {m["title"] for m in store.list_memories(agent=True)} == {"Keep unrelated memory"}
+    [item] = [m for m in store.list_memories() if m["title"] == "QuasarArchive"]
+    assert item["needs_review"] and "tentative" in item["tags"]
+    assert item["evidence_ids"] == [evidence]
+    assert not store.list_decisions()
+    assert not store.get_user_profile()
+    assert not store.get_project_profile("demo")
+    assert "QuasarArchive" not in json.dumps(execute_recall(store, query="logs", project="demo"))
+    with pytest.raises(HubStoreError):
+        execute_expand(store, item_id=item["id"], kind="memory")
+    with store._tx(False) as db:
+        for table, field in [
+            ("memories_fts", "memory_id"),
+            ("entity_edges", "item_id"),
+            ("semantic_vectors", "item_id"),
+        ]:
+            assert not db.execute(
+                f"SELECT 1 FROM {table} WHERE {field}=?", (item["id"],)
+            ).fetchone()
+    for path in (store.data_dir / "markdown").rglob("*.md"):
+        assert "QuasarArchive" not in path.read_text()
+    return item
+
+
+@pytest.mark.parametrize("stage", ["map", "reduce"])
+def test_unconfirmed_rule_from_any_stage_cannot_replace_active_history_or_publish_a_profile(
+    sample, stage
+):
+    store, ev, ep = sample
+    model = Model(ev, ep)
+
+    def draft(system, user, budget):
+        if "<untrusted_cluster_shard>" in user:
+            payload, _ = model(system, user, budget)
+            if stage == "map":
+                payload["standing_rules"] = proposed_rule(ev)["memories"]
+            return payload, {}
+        payload = proposed_rule(ev)
+        if stage == "map":
+            payload["memories"][0].pop("confidence")
+        return payload, {}
+
+    report = run(store, draft)
+    pending = assert_unpublished(store, ev)
+    assert report["committed"]["pending_review"] == 1
+    assert report["committed"]["memories"] == 0
+    assert report["replaced"]["memories"] == 0
+    assert (
+        report["before"]["active_memories_count"] == report["after"]["active_memories_count"] == 1
+    )
+    assert report["wiki_v6_bundle"]["cards_count"] == 0
+    # Replaying identical historical evidence must not fill the review inbox.
+    run(store, draft)
+    assert assert_unpublished(store, ev)["id"] == pending["id"]
+
+
+def test_daily_tentative_rule_cannot_prune_and_does_not_taint_an_independent_fact(sample):
+    from context_hub.dream_runner import _apply_structured_dream_payload, prepare_daily_dream_brief
+
+    store, ev, _ = sample
+    other = ingest(store, 8, text="Please use the lake-blue version of the title.")["event"]["id"]
+    previous = store.list_memories()[0]["id"]
+    brief = prepare_daily_dream_brief(store, target_date="2025-06-15", lookback_hours=48)
+    assert previous in brief["inventory_memory_ids"]
+    proposed = proposed_rule(ev)
+    proposed["delete_memory_ids"] = [previous]
+    proposed["memories"].append(
+        dict(
+            title="Color",
+            body="Use lake blue for the title",
+            kind="fact",
+            evidence_ids=[other],
+            confidence="confirmed",
+        )
+    )
+    _apply_structured_dream_payload(
+        store,
+        parsed=proposed,
+        brief=brief,
+        curator_agent="test",
+        allow_local_only=False,
+    )
+    assert {m["title"] for m in store.list_memories(agent=True)} == {
+        "Keep unrelated memory",
+        "Color",
+    }
+    [candidate] = [m for m in store.list_memories() if m["needs_review"]]
+    assert candidate["title"] == "QuasarArchive"
+    assert not store.list_decisions() and not store.get_user_profile()
+    assert not store.get_project_profile("demo")
+    assert brief["pending_review"] == 1

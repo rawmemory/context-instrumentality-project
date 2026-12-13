@@ -64,6 +64,7 @@ from .curation_safety import (
     eligible_annotations,
     evidence_revisions,
     failed_ids,
+    tentative_evidence,
     untrusted_excerpt,
 )
 from .dream_checkpoints import (
@@ -1097,7 +1098,7 @@ def _snapshot_l3_state(store: HubStore) -> dict[str, Any]:
             for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM episodes GROUP BY status").fetchall()
         }
         mem_rows = conn.execute(
-            "SELECT id, kind, scope, project, origin, manual_edited, title FROM memories WHERE deleted=0 AND privacy_tier != 'local_only' ORDER BY created_at"
+            "SELECT id, kind, scope, project, origin, manual_edited, title FROM memories WHERE deleted=0 AND needs_review=0 AND privacy_tier != 'local_only' ORDER BY created_at"
         ).fetchall()
         dec_rows = conn.execute(
             "SELECT id, status, project, topic, statement FROM decisions WHERE privacy_tier != 'local_only' ORDER BY created_at"
@@ -1282,7 +1283,7 @@ def _validate_cluster_shard_output(
                 proj = None
             conf = str(m.get("confidence") or "confirmed").strip().lower()
             if conf not in {"confirmed", "tentative"}:
-                conf = "confirmed"
+                conf = "tentative"
             out.append(
                 {
                     "date": str(m.get("date") or "")[:10],
@@ -1318,7 +1319,9 @@ def _validate_cluster_shard_output(
         steps = _clean_excerpt(str(wf.get("steps") or ""), 500)
         if evs and title and steps:
             workflows_clean.append(
-                {"date": str(wf.get("date") or "")[:10], "title": title, "steps": steps, "evidence_ids": list(dict.fromkeys(evs))[:8]}
+                {"date": str(wf.get("date") or "")[:10], "title": title, "steps": steps,
+                 "confidence": str(wf.get("confidence") or "confirmed"),
+                 "evidence_ids": list(dict.fromkeys(evs))[:8]}
             )
 
     pitfalls_clean: list[dict[str, Any]] = []
@@ -2439,7 +2442,7 @@ def run_historical_dream_backfill(
             for mr in conn.execute(
                 """SELECT id, kind, scope, project, title, body, created_at, revision
                    FROM memories
-                   WHERE deleted = 0 AND privacy_tier != 'local_only'
+                   WHERE deleted = 0 AND needs_review = 0 AND privacy_tier != 'local_only'
                      AND COALESCE(manual_edited, 0) = 0 AND COALESCE(origin, 'curated') != 'manual'
                    ORDER BY updated_at DESC LIMIT 60"""
             ).fetchall():
@@ -3014,6 +3017,13 @@ def run_historical_dream_backfill(
 
         # Verify & evidence-ground all Stage-3 outputs strictly against non-local_only IDs
         allowed_kinds = {"preference", "fact", "commitment", "workflow", "person"}
+        held = tentative_evidence(final_raw, all_valid_ev_ids)
+        for cluster in shard_by_cluster.values():
+            for shard in cluster.values():
+                held.update(tentative_evidence(shard, all_valid_ev_ids))
+        for playbook in cluster_playbooks.values():
+            held.update(tentative_evidence(playbook, all_valid_ev_ids))
+        promotable = all_valid_ev_ids - rejected - held
         final_memories_in: list[MemoryCurationIn] = []
         for m in final_raw.get("memories") or []:
             if not isinstance(m, dict):
@@ -3035,10 +3045,9 @@ def run_historical_dream_backfill(
                 scope = "project" if proj else "global"
             if scope == "global":
                 proj = None
-            conf = str(m.get("confidence") or "confirmed").strip().lower()
             if kind in {"preference", "workflow", "commitment"} and rejected.intersection(evs):
                 continue
-            tags = ["autodream_v3", conf] if conf in {"confirmed", "tentative"} else ["autodream_v3"]
+            tags = ["autodream_v3", "tentative" if held.intersection(evs) else "confirmed"]
             grounded_evs = evs[:16]
             final_memories_in.append(
                 MemoryCurationIn(
@@ -3057,7 +3066,7 @@ def run_historical_dream_backfill(
         for d in final_raw.get("decisions") or []:
             if not isinstance(d, dict):
                 continue
-            evs = citations(d, all_valid_ev_ids)
+            evs = citations(d, promotable)
             topic = str(d.get("topic") or "").strip()
             stmt = str(d.get("statement") or "").strip()
             if not evs or rejected.intersection(evs) or not topic or not stmt:
@@ -3086,7 +3095,7 @@ def run_historical_dream_backfill(
             if not isinstance(pp, dict):
                 continue
             slug = normalize_project_slug(str(pp.get("project") or ""))
-            evs = citations(pp, all_valid_ev_ids)
+            evs = citations(pp, promotable)
             if not slug or slug in _CLUSTER_FOLD_TO_GLOBAL or slug == PERSONAL_MULTICHANNEL_CLUSTER or not evs:
                 continue
             raw_par = pp.get("parent_project")
@@ -3126,7 +3135,7 @@ def run_historical_dream_backfill(
         final_user_profile: UserProfileIn | None = None
         up_obj = final_raw.get("user_profile")
         if isinstance(up_obj, dict):
-            up_evs = citations(up_obj, all_valid_ev_ids)
+            up_evs = citations(up_obj, promotable)
             static_traits = [str(t).strip()[:300] for t in (up_obj.get("static_traits") or []) if str(t).strip()][:12]
             dyn_items: list[DynamicFocusItem] = []
             for fc in up_obj.get("dynamic_focus") or []:
@@ -3173,7 +3182,9 @@ def run_historical_dream_backfill(
             # Stage 4: Clean Atomic Commit (zero phantom retracted decisions!)
             replaced_memories_n = 0
             replaced_profiles_n = 0
-            if full_replacement:
+            # A rebuild with unconfirmed suggestions cannot infer that omitted
+            # inventory has become obsolete. Only insert independent findings.
+            if full_replacement and not held:
                 with store._tx(False) as conn:
                     if preserve_manual:
                         # Never prune a row the model could not see (e.g. beyond
@@ -3214,7 +3225,7 @@ def run_historical_dream_backfill(
                 for idx_k in sorted(c_map):
                     for ep in c_map[idx_k].get("episodes") or []:
                         eid = str(ep["episode_id"])
-                        if ep.get("preview_only") or eid in seen_ep_commit:
+                        if ep.get("preview_only") or eid in seen_ep_commit or held.intersection(ep["evidence_ids"]):
                             continue
                         seen_ep_commit.add(eid)
                         all_episode_curations.append(
@@ -3251,14 +3262,17 @@ def run_historical_dream_backfill(
 
             summary_text = str(final_raw.get("summary") or f"3-in-1 Historical AutoDream ({mode}, {len(cluster_shards)} clusters)")[:400]
 
+            if held:
+                summary_text = "已保留待核验的记忆，未用推测替换既有规则。"
+
             # Clean decision upsert (in-place update on matching (project, topic) -> ZERO phantom retracted ghosts!)
             if mode == "rebuild":
                 dec_commit_stats = _reconcile_rebuild_decisions(
                     store,
                     new_decisions=final_decisions_in,
                     superseded_notes=[sd for sd in final_raw.get("superseded_decisions") or []
-                                      if isinstance(sd, dict) and citations(sd, all_valid_ev_ids - rejected)],
-                    full_replacement=full_replacement,
+                                      if isinstance(sd, dict) and citations(sd, promotable)],
+                    full_replacement=full_replacement and not held,
                     curator_agent=curator_agent,
                     allow_local_only=allow_local_only,
                 )
@@ -3309,7 +3323,7 @@ def run_historical_dream_backfill(
 
             consumed_ann = acknowledge_annotations(
                 store, annotation_revisions(pending_annotations), final_raw
-            ) if not limited else 0
+            ) if not limited and not held else 0
         applied = True
         atomic_write_json(run_dir / "committed.json", {"run_id": run_id}, mode=0o600)
         prune_res = store.prune_and_reindex(
@@ -3325,11 +3339,13 @@ def run_historical_dream_backfill(
             wiki_dir=store.data_dir / "markdown" / "wiki",
             as_of_date=today_str,
             cards=final_raw.get("wiki_cards") or [],
-            skills=all_skills,
-            valid_ev_ids=all_valid_ev_ids - rejected,
+            skills=[] if held else all_skills,
+            valid_ev_ids=promotable,
             db_path=None if store.in_memory else store.db_path,
         )
 
+        pending_review = len(res_l3["committed"].get("pending_review", ()))
+        active_insertions = len(res_l3["committed"]["memories"]) - pending_review
         after_snapshot = _snapshot_l3_state(store)
         elapsed_s = round(time.monotonic() - started_wall, 2)
 
@@ -3340,7 +3356,7 @@ def run_historical_dream_backfill(
             episodes_scanned=len(all_planned_eps),
             episodes_triaged_noise=triaged_noise_total + len(to_skip_ids),
             episodes_curated=episodes_committed,
-            memories_added=len(res_l3["committed"]["memories"]),
+            memories_added=active_insertions,
             decisions_added=decisions_committed_n,
             diffs_created=len(prune_res.get("dream_diffs") or []),
             annotations_consumed=consumed_ann,
@@ -3374,11 +3390,12 @@ def run_historical_dream_backfill(
             "committed": {
                 "episodes": episodes_committed,
                 "episodes_unchanged": len(all_planned_eps) - episodes_committed,
-                "memories": len(res_l3["committed"]["memories"]),
+                "memories": active_insertions,
+                "pending_review": pending_review,
                 "decisions": decisions_committed_n,
                 "project_profiles": len(final_project_profiles),
                 "user_profile_updated": final_user_profile is not None,
-                "reusable_skills": len(all_skills),
+                "reusable_skills": 0 if held else len(all_skills),
             },
             "wiki_v6_bundle": wiki_bundle_stats,
             "superseded_decisions_notes": final_raw.get("superseded_decisions") or [],
@@ -3436,6 +3453,7 @@ def _render_backfill_report_md(
         f"- Wiki-v6 Bundle: `{wb.get('cards_count', 0)}` cards, `{wb.get('skills_count', 0)}` skills, `MEMORY.md` `{wb.get('memory_md_lines', 0)}` lines, `lint_ok={wb.get('lint_ok')}`",
         f"- Token Usage: `{json.dumps(report['usage'])}`",
         "",
+        f"- New memories held for owner review · {report['committed']['pending_review']}",
         f"- With no verified replacement, kept {report['committed']['episodes_unchanged']} episode summaries and statuses unchanged.",
         "",
         "## Before vs After Summary",

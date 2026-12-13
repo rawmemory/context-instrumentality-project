@@ -40,6 +40,37 @@ def citations(payload: dict[str, Any], allowed: set[str]) -> list[str]:
     return list(dict.fromkeys(entries))
 
 
+def tentative_evidence(payload: dict[str, Any], allowed: set[str]) -> set[str]:
+    """Carry uncertainty forward by evidence ID across map, reduce, and daily synthesis.
+
+    Legacy prompts can omit confidence. An explicit tentative observation must
+    not become a confirmed rule by dropping that field during a later pass.
+    """
+    held: set[str] = set()
+    for key in (
+        "standing_rules",
+        "verified_workflows",
+        "global_spillover",
+        "memories",
+        "decisions",
+        "project_profiles",
+        "wiki_cards",
+        "user_profile",
+    ):
+        items = payload.get(key)
+        if key == "user_profile":
+            items = [items]
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            confidence = item.get("confidence")
+            if isinstance(confidence, str) and confidence.strip().casefold() != "confirmed":
+                held.update(citations(item, allowed))
+    return held
+
+
 def failed_ids(episodes: list[dict[str, Any]]) -> set[str]:
     return {
         sample["id"]

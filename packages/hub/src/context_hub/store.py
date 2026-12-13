@@ -4664,6 +4664,10 @@ class HubStore:
 
             # 3. Curated Memories
             for mem_in in model.memories:
+                # A replay may repeat a proposal already seen, reviewed, or
+                # dismissed by the owner. Never resurrect its old text.
+                if "tentative" in mem_in.tags and not mem_in.id and self._already_proposed(conn, mem_in):
+                    continue
                 mem_id = self._save_memory_tx(
                     conn,
                     mem_in,
@@ -4673,6 +4677,8 @@ class HubStore:
                     now=now,
                 )
                 results["memories"].append(mem_id)
+                if conn.execute("SELECT needs_review FROM memories WHERE id=?", (mem_id,)).fetchone()[0]:
+                    results.setdefault("pending_review", []).append(mem_id)
                 if mem_in.project:
                     touched_projects.add(mem_in.project.strip())
 
@@ -4735,6 +4741,21 @@ class HubStore:
             "markdown_updated": written_md,
         }
 
+    @staticmethod
+    def _already_proposed(conn: sqlite3.Connection, item: MemoryCurationIn) -> bool:
+        refs = set(item.evidence_ids)
+        for (key,) in conn.execute(
+            """SELECT m.id FROM memory_evidence e JOIN memories m ON m.id=e.memory_id
+               WHERE e.raw_id=? AND m.project IS ? AND m.kind=? AND m.title=? AND m.body=?""",
+            (item.evidence_ids[0], item.project, item.kind, item.title.strip(), item.body.strip()),
+        ):
+            previous = {r[0] for r in conn.execute(
+                "SELECT raw_id FROM memory_evidence WHERE memory_id=?", (key,)
+            )}
+            if previous == refs:
+                return True
+        return False
+
     def _save_memory_tx(
         self,
         conn: sqlite3.Connection,
@@ -4752,7 +4773,8 @@ class HubStore:
             conn, ev_ids, f"{mem_in.title}\n{mem_in.body}"
         )
         trust_level = mem_in.trust_level or inferred_trust
-        quarantine = 1 if (origin != "manual" and injected) else 0
+        tentative = any(tag.strip().casefold() == "tentative" for tag in mem_in.tags)
+        quarantine = int(origin != "manual" and (injected or tentative))
         tags_json = json.dumps(
             list(dict.fromkeys(t.strip() for t in mem_in.tags if t.strip())),
             ensure_ascii=False,
@@ -4769,6 +4791,8 @@ class HubStore:
                 raise HubStoreError("Memory not found", 404)
             if origin == "curated" and (existing["origin"] == "manual" or existing["manual_edited"]):
                 raise HubStoreError("Curator cannot overwrite manually authored memory", 409)
+            if origin == "curated" and (existing["needs_review"] or quarantine):
+                raise HubStoreError("Unreviewed changes cannot replace an existing memory", 409)
             if mem_in.expected_revision is not None and existing["revision"] != mem_in.expected_revision:
                 raise HubStoreError("Memory revision conflict", 409)
             mem_id = mem_in.id
