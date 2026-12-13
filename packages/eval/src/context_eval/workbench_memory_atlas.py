@@ -49,6 +49,7 @@ from context_hub.privacy import redact_sensitive_text
 from context_hub.store import HubStore
 from context_hub.tokenizer import index_tokens
 
+from .workbench_flow import select_flow_page
 from .workbench_profile_review import register_profile_review
 
 _VOICE_VERIFY_COLS_SQL = (
@@ -3289,171 +3290,28 @@ def _build_flow_graph(
     m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
     d_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
 
-    mem_where: list[str] = ["1=1"]
-    if enforce_agent_privacy:
-        mem_where.append("privacy_tier != 'local_only'")
-        mem_where.append("needs_review = 0")
-    elif privacy == "local_only":
-        mem_where.append("privacy_tier = 'local_only'")
-    mem_rows_all = conn.execute(
-        f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} "
-        "ORDER BY COALESCE(updated_at, created_at, 0) DESC, id ASC"
-    ).fetchall()
-
-    dec_where: list[str] = ["1=1"]
-    if enforce_agent_privacy:
-        dec_where.append("privacy_tier != 'local_only'")
-    elif privacy == "local_only":
-        dec_where.append("privacy_tier = 'local_only'")
-    dec_rows_all = conn.execute(
-        f"SELECT * FROM decisions WHERE {' AND '.join(dec_where)} "
-        "ORDER BY COALESCE(updated_at, created_at, valid_at, 0) DESC, id ASC"
-    ).fetchall()
-
-    kept_mem_rows: list[sqlite3.Row] = []
-    for m in mem_rows_all:
-        fb = adjs.get(f"memory:{m['id']}")
-        exp_val = _row_val(m, m_cols, "expires_at")
-        is_dismissed = (
-            bool(m["deleted"])
-            or bool(exp_val is not None and int(exp_val) <= now)
-            or bool(_row_val(m, m_cols, "decayed", 0))
-            or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
-        )
-        if is_dismissed and not include_dismissed:
-            continue
-        kept_mem_rows.append(m)
-
-    supersedes_map: dict[str, list[str]] = defaultdict(list)
-    kept_dec_rows: list[sqlite3.Row] = []
-    for d in dec_rows_all:
-        sup_by = str(d["superseded_by"] or "").strip()
-        if sup_by:
-            supersedes_map[sup_by].append(str(d["id"]))
-        st = str(d["status"] or "active")
-        fb = adjs.get(f"decision:{d['id']}")
-        is_retracted_or_dismissed = st == "retracted" or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
-        if is_retracted_or_dismissed and not include_dismissed:
-            continue
-        if st == "superseded" and not include_superseded:
-            continue
-        kept_dec_rows.append(d)
-
-    # Pre-filter by project & kind before touching raw_events
-    def _row_matches_proj_kind(art_type: str, row: sqlite3.Row) -> bool:
-        proj = _norm_project(row["project"])
-        if project:
-            if project in {"global", "__global__"}:
-                if proj is not None:
-                    return False
-            elif proj != project:
-                return False
-        if kind:
-            if kind == "decision" and art_type != "decision":
-                return False
-            if kind == "memory" and art_type != "memory":
-                return False
-            if kind not in {"decision", "memory", "all"}:
-                rk = "decision" if art_type == "decision" else str(row["kind"] or "fact")
-                if rk != kind:
-                    return False
-        return True
-
-    kept_mem_rows = [m for m in kept_mem_rows if _row_matches_proj_kind("memory", m)]
-    kept_dec_rows = [d for d in kept_dec_rows if _row_matches_proj_kind("decision", d)]
-
     query_tokens = [tok for tok in q.strip().casefold().split() if tok]
     ev_priv_sql = "AND r.privacy_tier != 'local_only'" if enforce_agent_privacy else ""
-    truncated = False
     max_flow_arts = min(_GRAPH_FLOW_MAX_ARTIFACTS, node_budget)
-
-    # Scale fast-path: when > max_flow_arts candidates and no text query, compute lightweight
-    # raw-overlap degrees first and fetch full `_RAW_GRAPH_COLS_SQL` ONLY for the top <= 60 winners!
-    pre_shared_counts: dict[tuple[str, str], int] | None = None
-    if not query_tokens and (len(kept_mem_rows) + len(kept_dec_rows) > max_flow_arts):
-        truncated = True
-        m_link_rows = _batched_fetch(
-            conn,
-            f"""SELECT me.memory_id AS owner_id, me.raw_id
-                FROM memory_evidence me
-                JOIN raw_events r ON r.id = me.raw_id
-                WHERE me.memory_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}""",
-            [str(m["id"]) for m in kept_mem_rows],
-        )
-        d_link_rows = _batched_fetch(
-            conn,
-            f"""SELECT de.decision_id AS owner_id, de.raw_id
-                FROM decision_evidence de
-                JOIN raw_events r ON r.id = de.raw_id
-                WHERE de.decision_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}""",
-            [str(d["id"]) for d in kept_dec_rows],
-        )
-        owner_raws: dict[tuple[str, str], list[str]] = defaultdict(list)
-        raw_deg: dict[str, int] = defaultdict(int)
-        for lr in m_link_rows:
-            k = ("memory", str(lr["owner_id"]))
-            rid = str(lr["raw_id"])
-            owner_raws[k].append(rid)
-            raw_deg[rid] += 1
-        for lr in d_link_rows:
-            k = ("decision", str(lr["owner_id"]))
-            rid = str(lr["raw_id"])
-            owner_raws[k].append(rid)
-            raw_deg[rid] += 1
-
-        ranked_cands: list[tuple[tuple[Any, ...], str, sqlite3.Row]] = []
-        pre_shared_counts = {}
-        for m in kept_mem_rows:
-            mid = str(m["id"])
-            k = ("memory", mid)
-            rids = owner_raws.get(k, [])
-            sh_cnt = sum(1 for rid in rids if raw_deg[rid] > 1)
-            pre_shared_counts[k] = sh_cnt
-            exp_val = _row_val(m, m_cols, "expires_at")
-            fb = adjs.get(f"memory:{mid}")
-            is_act = not (
-                bool(m["deleted"])
-                or bool(exp_val is not None and int(exp_val) <= now)
-                or bool(_row_val(m, m_cols, "decayed", 0))
-                or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
-            )
-            usage = int(_row_val(m, m_cols, "usage_count", 0) or 0)
-            upd = int(m["updated_at"] or m["created_at"] or 0)
-            rk = (
-                0 if (focus_id and mid == focus_id) else 1,
-                0 if is_act else 1,
-                -sh_cnt,
-                -len(rids),
-                -usage,
-                -upd,
-                mid,
-            )
-            ranked_cands.append((rk, "memory", m))
-        for d in kept_dec_rows:
-            did = str(d["id"])
-            k = ("decision", did)
-            rids = owner_raws.get(k, [])
-            sh_cnt = sum(1 for rid in rids if raw_deg[rid] > 1)
-            pre_shared_counts[k] = sh_cnt
-            st = str(d["status"] or "active")
-            fb = adjs.get(f"decision:{did}")
-            is_act = st == "active" and not bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
-            upd = int(d["updated_at"] or d["created_at"] or d["valid_at"] or 0)
-            rk = (
-                0 if (focus_id and did == focus_id) else 1,
-                0 if is_act else 1,
-                -sh_cnt,
-                -len(rids),
-                0,
-                -upd,
-                did,
-            )
-            ranked_cands.append((rk, "decision", d))
-
-        ranked_cands.sort(key=lambda x: x[0])
-        top_cands = ranked_cands[:max_flow_arts]
-        kept_mem_rows = [row for _, at, row in top_cands if at == "memory"]
-        kept_dec_rows = [row for _, at, row in top_cands if at == "decision"]
+    page = select_flow_page(
+        conn,
+        memory_columns=m_cols,
+        focus_id=focus_id,
+        project=project,
+        kind=kind,
+        agent=enforce_agent_privacy,
+        private_only=privacy == "local_only",
+        include_superseded=include_superseded,
+        include_dismissed=include_dismissed,
+        dismissed=[key for key, feedback in adjs.items() if feedback["verdict"] in _DISMISS_VERDICTS],
+        now=now,
+        limit=None if query_tokens else max_flow_arts,
+    )
+    truncated = page.truncated
+    pre_shared_counts = page.shared
+    supersedes_map = page.supersedes
+    kept_mem_rows = _atlas_page_rows(conn, "memories", page.memory_ids)
+    kept_dec_rows = _atlas_page_rows(conn, "decisions", page.decision_ids)
 
     # Batched evidence fetch with full raw graph columns (ZERO N+1, ZERO blobs)
     mem_ev_rows = _batched_fetch(

@@ -941,3 +941,30 @@ def test_graph_security_middleware_and_performance_live_scale_latency(
     )
     assert r_ego.status_code == 200
     assert r_ego.json()["stats"]["query_ms"] < 20.0
+
+
+def test_flow_rechecks_consent_on_every_request(tmp_path: Path) -> None:
+    store = HubStore(tmp_path)
+    try:
+        event = _ingest_raw(
+            store, source_id="dynamic-visibility", t_start=now_ms() - 5000,
+            title="Visible source", text="Current rule for the graph withdrawal example.",
+        )
+        memory = store.save_manual_memory(MemoryCurationIn(
+            title="Current graph rule", body="Use the proposed review rule.",
+            kind="preference", evidence_ids=[event["id"]],
+        ))
+        client = TestClient(create_workbench_app(tmp_path))
+        uri = "/api/memory/graph?mode=flow&privacy=agent"
+        for _ in range(2):
+            visible = client.get(uri)
+            assert visible.status_code == 200
+            assert {event["id"], memory["id"]} <= {node["id"] for node in visible.json()["nodes"]}
+        store.update_raw_privacy(event["id"], "local_only")
+        after = client.get(uri)
+        assert after.status_code == 200
+        for marker in (event["id"], memory["id"], "Current graph rule", "Visible source"):
+            assert marker not in after.text
+        assert store.get_raw(event["id"])["privacy"]["tier"] == "local_only"
+    finally:
+        store.close()
