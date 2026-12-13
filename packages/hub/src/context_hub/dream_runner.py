@@ -1724,7 +1724,7 @@ def _build_stage1_digest_prompt(
         "2. Do NOT call tools or edit files. Return ONLY ONE compact valid JSON object.\n"
         "3. For EVERY episode in `<untrusted_daily_context>`, output a concise digest entry:\n"
         "   - `signal_score`: 1 (routine chatter / low value), 2 (useful context), 3 (notable project progress), 4 (clear preference/workflow/fact), 5 (major decision/rule change).\n"
-        "   - `key_evidence_ids`: copy 1-4 exact `ev_...` IDs verbatim from that episode.\n"
+        "   - `key_evidence_ids`: copy every supporting `ev_...` ID verbatim from that episode.\n"
         "   - `candidate_notes`: 0-3 short factual bullets (max 140 chars each) capturing only durable preferences, decisions, commitments, or verified facts aligned with the active goal (convert relative dates to `YYYY-MM-DD`; omit failed/abandoned attempts unless they document a concrete root-cause pitfall).\n\n"
         "REQUIRED JSON SCHEMA:\n"
         "{\n"
@@ -1761,7 +1761,7 @@ def _validate_stage1_digest(parsed: dict[str, Any], brief: dict[str, Any]) -> di
         offered = item.get("key_evidence_ids") or item.get("evidence_ids") or []
         if not isinstance(offered, list) or any(x not in attached for x in offered):
             continue
-        raw_evs = offered or attached[:3]
+        raw_evs = list(dict.fromkeys(offered or attached))
         notes = [
             _clean_excerpt(str(n), 180)
             for n in (item.get("candidate_notes") or [])
@@ -1775,7 +1775,7 @@ def _validate_stage1_digest(parsed: dict[str, Any], brief: dict[str, Any]) -> di
                 "overview": _clean_excerpt(str(item.get("overview") or item.get("summary") or ""), 320),
                 "project": normalize_project_slug(str(item.get("project") or "")) or None,
                 "signal_score": score,
-                "evidence_ids": raw_evs[:4],
+                "evidence_ids": raw_evs,
                 "candidate_notes": notes,
             }
         )
@@ -1840,8 +1840,8 @@ def _build_stage2_synthesis_prompt(
         for note in ep["candidate_notes"]:
             digest_lines.append(f"  * Candidate: {note}")
         digest_lines.append("")
-    # Text digests keep only four citations. Speaker verdicts need the exact
-    # turns even if Stage 1 omitted the episode altogether.
+    # Speaker verdicts need the exact turns even if Stage 1 omitted a
+    # particular voice excerpt or the episode altogether.
     for ep_id, samples in review_episodes(brief).items():
         missing = [s for s in samples if s["id"] not in rendered_voice]
         if missing:

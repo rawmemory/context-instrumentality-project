@@ -74,7 +74,7 @@ from .dream_checkpoints import (
     clone_hub_for_shadow_dream as clone_hub_for_shadow_dream,
 )
 from .dream_checkpoints import digest, read_checkpoint, run_directory, write_checkpoint
-from .evidence_visibility import curation_rows, visible_profiles
+from .evidence_visibility import curation_rows, evidence_sql, visible_profiles
 from .models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -1093,22 +1093,39 @@ def _parse_date_to_ms(date_str: str | None, fallback_ms: int) -> int:
     return fallback_ms
 
 
-# A term match in an unrelated episode does not establish support for a
-# reduced claim. Keep only the explicit citations in the selected input.
+def _current_memory_sql(at_ms: int) -> str:
+    """Reports and model inventories must apply the same gate before any limit."""
+    return f"""deleted=0 AND needs_review=0 AND privacy_tier IN ('shareable','redacted')
+               AND COALESCE(decayed,0)=0 AND (expires_at IS NULL OR expires_at>{int(at_ms)})
+               AND {evidence_sql("memory", at_ms=at_ms)}"""
+
+
+def _current_decision_sql(at_ms: int) -> str:
+    return f"""privacy_tier IN ('shareable','redacted') AND {evidence_sql("decision", at_ms=at_ms)}"""
+
+
 def _snapshot_l3_state(store: HubStore) -> dict[str, Any]:
     with store._tx(False) as conn:
         ep_counts = {
             str(r["status"]): int(r["cnt"])
             for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM episodes GROUP BY status").fetchall()
         }
+        at_ms = now_ms()
         mem_rows = conn.execute(
-            "SELECT id, kind, scope, project, origin, manual_edited, title FROM memories WHERE deleted=0 AND needs_review=0 AND privacy_tier != 'local_only' ORDER BY created_at"
+            f"""SELECT id, kind, scope, project, origin, manual_edited, title FROM memories
+                WHERE {_current_memory_sql(at_ms)} ORDER BY created_at"""
         ).fetchall()
         dec_rows = conn.execute(
-            "SELECT id, status, project, topic, statement FROM decisions WHERE privacy_tier != 'local_only' ORDER BY created_at"
+            f"""SELECT id, status, project, topic, statement FROM decisions
+                WHERE {_current_decision_sql(at_ms)} ORDER BY created_at"""
         ).fetchall()
-        prof_rows = conn.execute("SELECT project, display_name, summary FROM project_profiles ORDER BY project").fetchall()
-        uprof = store.get_user_profile("self")
+        permitted = visible_profiles(
+            conn, conn.execute("SELECT * FROM project_profiles ORDER BY project").fetchall()
+        )
+        prof_rows = [
+            {field: p[field] for field in ("project", "display_name", "summary")} for p in permitted
+        ]
+        uprof = store.get_user_profile("self", agent=True)
     mem_md = store.data_dir / "markdown" / "MEMORY.md"
     if not mem_md.is_file():
         mem_md = store.data_dir / "before_markdown" / "MEMORY.md"
@@ -2411,6 +2428,7 @@ def run_historical_dream_backfill(
                     "snippet": pointer["snippet"],
                 })
 
+            inventory_at = now_ms()
             preserved_manual_rows = (
                 conn.execute(
                     """SELECT id, kind, scope, project, title, body
@@ -2436,9 +2454,9 @@ def run_historical_dream_backfill(
 
             prior_mems: list[dict[str, Any]] = []
             for mr in conn.execute(
-                """SELECT id, kind, scope, project, title, body, created_at, revision
+                f"""SELECT id, kind, scope, project, title, body, created_at, revision
                    FROM memories
-                   WHERE deleted = 0 AND needs_review = 0 AND privacy_tier != 'local_only'
+                   WHERE {_current_memory_sql(inventory_at)}
                      AND COALESCE(manual_edited, 0) = 0 AND COALESCE(origin, 'curated') != 'manual'
                    ORDER BY updated_at DESC LIMIT 60"""
             ).fetchall():
@@ -2451,7 +2469,7 @@ def run_historical_dream_backfill(
                         (mr["id"],),
                     ).fetchall()
                 ]
-                if mevs and derivative_allowed(conn, "memory", mr["id"]):
+                if mevs:
                     all_valid_ev_ids.update(mevs)
                     prior_mems.append(
                         {
@@ -2463,14 +2481,14 @@ def run_historical_dream_backfill(
                             "project": mr["project"],
                             "title": _clean_excerpt(str(mr["title"] or ""), 140),
                             "body": _clean_excerpt(str(mr["body"] or ""), 400),
-                            "evidence_ids": mevs[:8],
+                            "evidence_ids": mevs,
                         }
                     )
             prior_decs: list[dict[str, Any]] = []
             for dr in conn.execute(
-                """SELECT id, project, topic, statement, valid_at
+                f"""SELECT id, project, topic, statement, valid_at
                    FROM decisions
-                   WHERE status = 'active' AND privacy_tier != 'local_only'
+                   WHERE status = 'active' AND {_current_decision_sql(inventory_at)}
                    ORDER BY valid_at DESC LIMIT 40"""
             ).fetchall():
                 devs = [
@@ -2482,7 +2500,7 @@ def run_historical_dream_backfill(
                         (dr["id"],),
                     ).fetchall()
                 ]
-                if devs and derivative_allowed(conn, "decision", dr["id"]):
+                if devs:
                     all_valid_ev_ids.update(devs)
                     prior_decs.append(
                         {
@@ -2490,7 +2508,7 @@ def run_historical_dream_backfill(
                             "project": str(dr["project"]),
                             "topic": str(dr["topic"]),
                             "statement": _clean_excerpt(str(dr["statement"] or ""), 400),
-                            "evidence_ids": devs[:8],
+                            "evidence_ids": devs,
                         }
                     )
             profile_rows = visible_profiles(
@@ -3249,7 +3267,7 @@ def run_historical_dream_backfill(
                         )
 
             sys.stderr.write(
-                f"[backfill-v3] Stage 4 Clean Atomic Commit: {len(all_episode_curations)} episodes, "
+                f"[backfill-v3] Stage 4 candidates before review: {len(all_episode_curations)} episodes, "
                 f"{len(final_memories_in)} memories, {len(final_decisions_in)} decisions, "
                 f"{len(final_project_profiles)} project profiles, {len(final_raw.get('wiki_cards') or [])} wiki cards\n"
             )
@@ -3356,6 +3374,13 @@ def run_historical_dream_backfill(
 
         pending_review = len(res_l3["committed"].get("pending_review", ()))
         active_insertions = len(res_l3["committed"]["memories"]) - pending_review
+        sys.stderr.write(
+            f"[backfill-v3] Applied {episodes_committed} episode summaries, "
+            f"{active_insertions} active memories, {pending_review} awaiting review, "
+            f"{decisions_committed_n} decisions, {len(final_project_profiles)} project profiles, "
+            f"{wiki_bundle_stats.get('cards_count', 0) if wiki_bundle_stats.get('published') else 0} published wiki cards\n"
+        )
+        sys.stderr.flush()
         after_snapshot = _snapshot_l3_state(store)
         elapsed_s = round(time.monotonic() - started_wall, 2)
 
@@ -3478,15 +3503,15 @@ def _render_backfill_report_md(
         f"| Pending Episodes | {b['episodes_by_status'].get('pending_curation', 0)} | {a['episodes_by_status'].get('pending_curation', 0)} |",
         f"| Skipped Low-Signal | {b['episodes_by_status'].get('skipped_low_signal', 0)} | {a['episodes_by_status'].get('skipped_low_signal', 0)} |",
         "",
-        "## New Project Profiles",
+        "## Current Project Profiles",
         "",
     ]
     for pp in after.get("project_profiles") or []:
         lines.append(f"- **{pp['display_name']}** (`{pp['project']}`): {pp['summary']}")
-    lines += ["", "## New Active Decisions", ""]
+    lines += ["", "## Current Active Decisions", ""]
     for d in after.get("active_decisions") or []:
         lines.append(f"- [{d['project']}] **{d['topic']}**: {d['statement']}")
-    lines += ["", "## New Active Memories", ""]
+    lines += ["", "## Current Active Memories", ""]
     for m in after.get("active_memories") or []:
         tag = " *(manual)*" if m.get("manual_edited") or m.get("origin") == "manual" else ""
         lines.append(f"- [{m['kind']}/{m['scope']}/{m.get('project') or 'global'}] **{m['title']}**{tag}")

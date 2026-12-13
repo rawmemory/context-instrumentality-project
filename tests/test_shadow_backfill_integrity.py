@@ -1016,3 +1016,124 @@ def test_map_preserves_tentative_citations_beyond_the_old_display_cap():
         cluster_slug="demo", valid_ep_ids=set(), valid_ev_ids=set(refs), ep_ev_map={}, ep_meta={},
     )
     assert tentative_evidence(payload, set(refs)) == set(refs)
+
+
+def _previous_inventory(store, refs):
+    from context_hub.models import DecisionCurationIn, ProjectProfileIn, UserProfileIn
+
+    store.commit_curation_batch(
+        CurationBatchIn(
+            curator_agent="prior",
+            memories=[
+                MemoryCurationIn(
+                    title="RetiredAtlas content",
+                    body="Prior wording",
+                    kind="fact",
+                    evidence_ids=refs,
+                )
+            ],
+            decisions=[
+                DecisionCurationIn(
+                    project="demo",
+                    topic="format",
+                    statement="RetiredAtlas decision",
+                    valid_at=1750000003000,
+                    evidence_ids=refs,
+                )
+            ],
+        ),
+        sync_md=False,
+    )
+    store.upsert_project_profile(
+        ProjectProfileIn(
+            project="demo", summary="RetiredAtlas profile", evidence_ids=refs, updated_by="prior"
+        )
+    )
+    store.upsert_user_profile(
+        UserProfileIn(static_traits=["RetiredAtlas trait"], evidence_ids=refs, updated_by="prior")
+    )
+
+
+@pytest.mark.parametrize("reason", ["expired", "catalog", "withdrawn"])
+def test_snapshot_and_report_obey_agent_scope_for_entire_inventory(sample, reason):
+    from context_hub.dream_backfill import _snapshot_l3_state
+
+    store, ev, ep = sample
+    retired = ingest(store, 2)["event"]["id"]
+    _previous_inventory(store, [ev, retired])
+    assert _snapshot_l3_state(store)["active_memories_count"] == 2
+    change = {
+        "expired": "valid_until=1",
+        "catalog": "source='vault'",
+        "withdrawn": "privacy_tier='local_only'",
+    }[reason]
+    with store._tx(True) as db:
+        db.execute(f"UPDATE raw_events SET {change} WHERE id=?", (retired,))
+    snapshot = _snapshot_l3_state(store)
+    assert snapshot["active_memories_count"] == len(store.list_memories(agent=True)) == 1
+    assert snapshot["active_decisions_count"] == len(store.list_decisions(agent=True)) == 0
+    assert snapshot["project_profiles_count"] == len(store.list_project_profiles(agent=True)) == 0
+    assert snapshot["user_profile"] is None
+    assert "RetiredAtlas" not in json.dumps(snapshot)
+    assert "RetiredAtlas" not in json.dumps(run(store, dry_run=True))
+    # The source audit does not delete the owner's original records.
+    assert len(store.list_memories()) == 2
+    assert store.get_user_profile()["static_traits"] == ["RetiredAtlas trait"]
+
+
+@pytest.mark.parametrize("status", ["expired", "decayed"])
+def test_prior_memory_limit_is_applied_after_eligibility(sample, status):
+    store, ev, ep = sample
+    with store._tx(True) as db:
+        for i in range(61):
+            db.execute(
+                """INSERT INTO memories (id, title, body, kind, scope, origin, privacy_tier,
+                        created_at, updated_at, curated_by, tags_json, decayed, expires_at)
+                   SELECT ?, 'Obsolete', body, kind, scope, origin, privacy_tier, created_at,
+                          updated_at+?, curated_by, tags_json, ?, ? FROM memories
+                   WHERE title='Keep unrelated memory'""",
+                (f"stale_{i}", i + 1, int(status == "decayed"), 1 if status == "expired" else None),
+            )
+            db.execute(
+                "INSERT INTO memory_evidence(memory_id,raw_id) VALUES (?,?)", (f"stale_{i}", ev)
+            )
+    captured = {}
+
+    def observe(system, user, budget):
+        if "prior_curated_baseline" in user:
+            captured.update(json.loads(user)["prior_curated_baseline"])
+        return Model(ev, ep)(system, user, budget)
+
+    report = run(store, observe)
+    assert [m["title"] for m in captured["memories"]] == ["Keep unrelated memory"]
+    assert report["before"]["active_memories_count"] == 1
+
+
+def test_full_baseline_support_reaches_reduce(sample):
+    store, ev, ep = sample
+    refs = [ev, *(ingest(store, i)["event"]["id"] for i in range(1, 20))]
+    _previous_inventory(store, refs)
+    captured = {}
+
+    def observe(system, user, budget):
+        if "prior_curated_baseline" in user:
+            captured.update(json.loads(user)["prior_curated_baseline"])
+        return Model(ev, ep)(system, user, budget)
+
+    run(store, observe)
+    for kind in ("memories", "decisions"):
+        item = next(x for x in captured[kind] if "RetiredAtlas" in str(x))
+        assert set(item["evidence_ids"]) == set(refs)
+
+
+@pytest.mark.parametrize("offered", [True, False])
+def test_daily_digest_does_not_truncate_decision_support(offered):
+    from context_hub.dream_runner import _validate_stage1_digest
+
+    refs = [f"ev_{i}" for i in range(20)]
+    brief = {"valid_evidence_ids": refs, "episode_ids": ["a"], "episode_evidence_map": {"a": refs}}
+    item = {"episode_id": "a", "title": "Whole record"}
+    if offered:
+        item["key_evidence_ids"] = [*refs, refs[5]]
+    digest = _validate_stage1_digest({"episodes": [item]}, brief)
+    assert digest["episodes"][0]["evidence_ids"] == refs
