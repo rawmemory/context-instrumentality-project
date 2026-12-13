@@ -83,9 +83,11 @@ def test_icloud_dataless_normal_filenames_skipped_before_read(tmp_path, monkeypa
         assert summary["metadata_pending_download"] == 2
         assert summary["audio_pending_download"] == 1
         result = collector.sync(sink, cp)
+        assert result.status == "degraded" and "waiting for iCloud metadata" in result.message
         assert result.created == 0 and "icloud_pending_download=2" in result.message
         assert not cp.get_all("audio")
-    assert collector.sync(sink, cp).created == 1
+    recovered = collector.sync(sink, cp)
+    assert recovered.created == 1 and recovered.status == "ok"
 
 
 def test_icloud_same_segment_via_companion_not_reimported_or_declassified(tmp_path):

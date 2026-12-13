@@ -87,3 +87,19 @@ channel or run `raw-collectors sync --collector audio`. The collector never requ
   Older snapshots support offline search, but unversioned Mac replies need a fresh export and request.
 
 Verify with `uv run pytest tests/test_voice_dream_pipeline.py tests/test_audio_narrative_fidelity.py tests/test_mobile_export_and_bridge.py`.
+
+### Collector delivery and source withdrawals
+
+- `context_collectors/clipcontext.py` validates snapshot shape and checks the entire manifest,
+  declared counts, unique IDs and chunk digests before delivery. A missing or inconsistent
+  chunk leaves the previous checkpoint intact. A later scan can retry the same manifest.
+  An item marked concealed withdraws its earlier copy.
+- `context_collectors/runtime.py` advances delivery only on complete Hub receipts or a synced
+  local queue. The HTTP sink serializes writers and removes only the acknowledged prefix
+  on replay. Clipboard reconciliation removes withdrawn entries before replay. A malformed
+  queue remains in place for recovery. A remaining backlog reports degraded health.
+- If all configured recording metadata is waiting for download, `audio/collector.py` and
+  `workbench_assets/channels.js` report the wait even when older recordings appear in the UI.
+  Collection resumes when metadata is resident. The scanner never initiates a download.
+
+Verify with `uv run pytest tests/test_collector_delivery_integrity.py tests/test_phase2_collectors.py tests/test_audio_icloud_integrity.py tests/test_m3_atlas_channels_agents_ui.py`.

@@ -396,7 +396,10 @@ const dom = new JSDOM(data.html, {
             { source: 'voice', label: '语音记录', collector_name: 'voice', counts: { total: 1 }, is_plugin: false, category: 'core' },
           ],
           im_sessions: [],
-          doctors: { browser: { readable_profiles: 1 } },
+          doctors: {
+            browser: { readable_profiles: 1 },
+            audio: { icloud_recordings: [{ metadata_local: 0, metadata_pending_download: 3 }] },
+          },
         });
       }
       if (u.startsWith('/api/channels/ai_chat/sessions')) {
@@ -479,6 +482,7 @@ async function run() {
   const chTab = doc.getElementById('tab-channels');
   const chVoiceFilled = Array.from(chTab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
   const chVoiceDanger = Array.from(chTab.querySelectorAll('.md-btn--danger')).map((b) => b.textContent.trim());
+  const waitingForCloud = chTab.textContent.includes('3 份录音清单待下载');
   const chHasDerivedBadge = Boolean(chTab.querySelector('[data-ch-action="open-memory-focus"][data-event-id="raw_voice_1"]'));
 
   // Clicking reverse provenance badge jumps straight to Memory Atlas focus
@@ -496,6 +500,7 @@ async function run() {
     plDetailDanger,
     chVoiceFilled,
     chVoiceDanger,
+    waitingForCloud,
     chHasDerivedBadge,
     tabAfterDerivedClick,
   }));
@@ -504,6 +509,7 @@ async function run() {
 run().catch((e) => { console.error(e); process.exit(1); });
 """
     out = _run_jsdom_script(tmp_path, "channels_agents_m3", script)
+    assert out["waitingForCloud"]
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
     assert out["agFilled"] == ["测试连接"]
     assert out["agDanger"] == ["断开"]

@@ -128,13 +128,20 @@ function _channelReadinessInfo(ch) {
     const lib = aDoc.library || {};
     const inbox = aDoc.inbox || {};
     const clouds = aDoc.icloud_recordings || [];
-    const pending = clouds.reduce((n, c) => n + Number(c.audio_pending_download || 0), 0);
     const pendingMeta = clouds.reduce((n, c) => n + Number(c.metadata_pending_download || 0), 0);
-    const resident = clouds.reduce((n, c) => n + Number(c.audio_local || 0), 0);
+    const localMeta = clouds.reduce((n, c) => n + Number(c.metadata_local || 0), 0);
+    if (pendingMeta && !localMeta) {
+      return {
+        ready: false,
+        waiting: true,
+        statusLabel: "等待 iCloud 下载",
+        hint: `iCloud 中有 ${fmtNum(pendingMeta)} 份录音清单待下载。请在访达中下载需要的日期文件夹，完成后会自动重试。`,
+      };
+    }
     const asr = aDoc.asr || {};
     const asrReady = Boolean(asr.sherpa_onnx_installed && asr.sensevoice_ready);
-    const hasInbox = Number(inbox.file_count || 0) > 0;
-    const ready = Boolean(aDoc.available || lib.available || asrReady || hasInbox);
+    const hasInbox = Number(inbox.pending_sidecars || inbox.file_count || 0) > 0;
+    const ready = Boolean(aDoc.available || lib.available || asrReady || hasInbox || localMeta);
     return {
       ready,
       statusLabel: ready ? "已就绪" : "待配置",
@@ -3597,7 +3604,7 @@ function renderRawStreamPluginWorkspace(ch) {
         <section class="md-surface-card ch-empty-card">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <strong style="font-size:15.5px;">${esc(channelDisplayName(ch))} ${esc(readiness.statusLabel)}</strong>
-            ${!readiness.ready ? `<span class="chip amber">待配置</span>` : ""}
+            ${!readiness.ready && !readiness.waiting ? `<span class="chip amber">待配置</span>` : ""}
             <span class="chip ${ch.default_privacy === "local_only" ? "amber" : "ok"}">${ch.default_privacy === "local_only" ? "默认仅本机私密" : "默认可放行"}</span>
           </div>
           <div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">${esc(zhDesc)}</div>
@@ -3662,6 +3669,7 @@ function renderRawStreamPluginWorkspace(ch) {
 
   const showKindPills = kindKeys.length > 1;
   const showSubPills = !showKindPills && subKeys.length > 1;
+  const voiceReadiness = ch.source === "voice" ? _channelReadinessInfo(ch) : null;
   const voiceDurTotal = ch.source === "voice" && data.stats && data.stats.total_duration_seconds
     ? fmtDurationHuman(Number(data.stats.total_duration_seconds) * 1000)
     : "";
@@ -3692,6 +3700,7 @@ function renderRawStreamPluginWorkspace(ch) {
             </div>
           </div>
           ${voiceSummaryLine ? `<div style="font-size:11px;color:var(--muted);">${esc(voiceSummaryLine)}</div>` : ""}
+          ${voiceReadiness?.waiting && items.length ? `<div role="status" style="font-size:12px;color:var(--fg-2);">${esc(voiceReadiness.hint)}</div>` : ""}
           <input id="rawStreamSearchInput" data-source="${esc(ch.source)}" type="text" style="width:100%;height:30px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索标题、正文、项目或来源…" />
           <div class="md-seg" role="tablist" aria-label="隐私边界" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
             <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "all" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="all">全部 ${fmtCompact(data.total || 0)}</button>

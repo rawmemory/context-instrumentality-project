@@ -23,9 +23,11 @@ import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Protocol
 
+from context_hub.atomic_io import atomic_write_text, exclusive_file_lock
 from context_hub.models import CollectorStatusIn, RawEventIn, now_ms
 from context_hub.store import HubStore, HubStoreError
 
@@ -336,71 +338,151 @@ class HttpHubSink:
         safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in collector)
         return self.spool_dir / f"{safe}.jsonl"
 
-    def _append_spool(self, collector: str, events: list[RawEventIn]) -> int:
-        sp = self._spool_path(collector)
-        if sp is None or not events:
-            return 0
-        with sp.open("a", encoding="utf-8") as fh:
+    def has_pending(self, collector: str, *, validate: bool = False) -> bool:
+        with self._queue(collector) as path:
+            if path is None or not path.is_file():
+                return False
+            if validate:
+                self._queued(path)
+            return True
+
+    @contextmanager
+    def _queue(self, collector: str) -> Iterator[Path | None]:
+        """Serialize drain/append across watcher and manual sync, including atomic replacement."""
+        path = self._spool_path(collector)
+        if path is None:
+            yield None
+            return
+        with exclusive_file_lock(path.with_suffix(".lock")):
+            if path.is_symlink():
+                raise OSError("Unsafe offline queue path")
+            yield path
+
+    @staticmethod
+    def _queued(path: Path) -> list[str]:
+        # U+2028 is valid inside a JSON string. Only LF separates records.
+        lines = [s for s in path.read_text(encoding="utf-8").split("\n") if s.strip()]
+        for line in lines:
+            try:
+                RawEventIn.model_validate_json(line)
+            except ValueError:
+                raise ValueError("Invalid offline queue, original preserved") from None
+        return lines
+
+    def _append_queue(self, path: Path, events: list[RawEventIn]) -> None:
+        # A valid last record without LF must not merge with the next JSON
+        # object. A torn record is never silently overwritten or skipped.
+        separator = False
+        if path.is_file() and path.stat().st_size:
+            with path.open("rb") as old:
+                old.seek(-1, os.SEEK_END)
+                separator = old.read(1) != b"\n"
+            if separator:
+                self._queued(path)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags, 0o600), "a", encoding="utf-8") as fh:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), 0o600)
+            if separator:
+                fh.write("\n")
             for ev in events:
                 fh.write(json.dumps(ev.model_dump(exclude_none=True), ensure_ascii=False) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
-        return len(events)
+
+    @staticmethod
+    def _replace_queue(path: Path, lines: list[str]) -> None:
+        if lines:
+            atomic_write_text(path, "\n".join(lines) + "\n", mode=0o600)
+        else:
+            path.unlink(missing_ok=True)
+
+    def _post_events(self, events: list[dict[str, Any]]) -> dict[str, int]:
+        res = self._request_json("POST", "/api/v2/events/batch", {"events": events})
+        if not isinstance(res, dict) or res.get("ok") is False:
+            raise OSError("Invalid Hub receipt")
+        counts = {k: res.get(k, 0) for k in ("created", "updated", "existing", "deleted_skipped")}
+        if any(type(n) is not int or n < 0 for n in counts.values()) or sum(counts.values()) != len(events):
+            raise OSError("Incomplete Hub batch receipt")
+        return counts
 
     def drain_spool(self, collector: str) -> int:
-        sp = self._spool_path(collector)
-        if sp is None or not sp.is_file():
-            return 0
-        lines = [line for line in sp.read_text(encoding="utf-8").splitlines() if line.strip()]
-        if not lines:
-            sp.unlink(missing_ok=True)
-            return 0
-        drained = 0
-        remaining: list[str] = []
-        for idx in range(0, len(lines), self.batch_size):
-            chunk_lines = lines[idx : idx + self.batch_size]
-            parsed = [json.loads(line) for line in chunk_lines]
-            try:
-                self._request_json("POST", "/api/v2/events/batch", {"events": parsed})
-                drained += len(parsed)
-            except (urllib.error.URLError, TimeoutError, OSError):
-                remaining.extend(lines[idx:])
-                break
-        if remaining:
-            sp.write_text("\n".join(remaining) + "\n", encoding="utf-8")
-        else:
-            sp.unlink(missing_ok=True)
-        return drained
+        with self._queue(collector) as path:
+            if path is None or not path.is_file():
+                return 0
+            lines = self._queued(path)
+            drained = 0
+            for idx in range(0, len(lines), self.batch_size):
+                chunk = [json.loads(line) for line in lines[idx : idx + self.batch_size]]
+                try:
+                    self._post_events(chunk)
+                except (OSError, ValueError, HTTPException):
+                    break
+                drained += len(chunk)
+            if drained or not lines:
+                self._replace_queue(path, lines[drained:])
+            return drained
 
     def emit_batch(self, collector: str, events: list[RawEventIn]) -> dict[str, int]:
         totals = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "spooled": 0}
         if not events:
             return totals
-        for idx in range(0, len(events), self.batch_size):
-            chunk = events[idx : idx + self.batch_size]
-            payload = {"events": [ev.model_dump(exclude_none=True) for ev in chunk]}
-            try:
-                res = self._request_json("POST", "/api/v2/events/batch", payload)
-                for field in ("created", "updated", "existing", "deleted_skipped"):
-                    totals[field] += int(res.get(field, 0))
-            except (urllib.error.URLError, TimeoutError, OSError):
-                totals["spooled"] += self._append_spool(collector, events[idx:])
+        with self._queue(collector) as path:
+            for idx in range(0, len(events), self.batch_size):
+                # Never deliver a correction ahead of its older offline edition.
+                if path is None or not path.is_file():
+                    chunk = events[idx : idx + self.batch_size]
+                    try:
+                        counts = self._post_events([ev.model_dump(exclude_none=True) for ev in chunk])
+                    except (OSError, ValueError, HTTPException):
+                        if path is None:
+                            raise
+                    else:
+                        for key, count in counts.items():
+                            totals[key] += count
+                        continue
+                # A checkpoint may advance only after durable local custody.
+                self._append_queue(path, events[idx:])
+                totals["spooled"] = len(events) - idx
                 break
         return totals
 
     def revoke(self, source: str, connector: str, source_id: str) -> bool:
-        try:
-            res = self._request_json(
-                "POST",
-                "/api/v2/events/revoke",
-                {"source": source, "connector": connector, "source_id": source_id},
-            )
-            return bool(res.get("deleted"))
-        except (urllib.error.URLError, TimeoutError, OSError):
-            return False
+        return bool(self.revoke_many(source, connector, [source_id]))
+
+    def revoke_many(self, source: str, connector: str, source_ids: list[str]) -> int:
+        # Remove all local copies before the first network attempt. A failed
+        # withdrawal leaves the source checkpoint in place for retry.
+        ids = set(source_ids)
+        with self._queue(connector) as path:
+            if path is not None and path.is_file():
+                lines = self._queued(path)
+                keep = []
+                for line in lines:
+                    event = json.loads(line)
+                    prov = event["provenance"]
+                    if (
+                        event.get("source") != source
+                        or prov.get("connector") != connector
+                        or prov.get("source_id") not in ids
+                    ):
+                        keep.append(line)
+                if len(keep) != len(lines):
+                    self._replace_queue(path, keep)
+            revoked = 0
+            for source_id in source_ids:
+                res = self._request_json(
+                    "POST",
+                    "/api/v2/events/revoke",
+                    {"source": source, "connector": connector, "source_id": source_id},
+                )
+                if not isinstance(res, dict) or res.get("ok") is False or type(res.get("deleted")) is not bool:
+                    raise OSError("Invalid Hub withdrawal receipt")
+                revoked += int(res["deleted"])
+            return revoked
 
     def report_status(self, status_in: CollectorStatusIn) -> None:
-        with suppress(urllib.error.URLError, TimeoutError, OSError):
+        with suppress(OSError, ValueError, HTTPException):
             self._request_json(
                 "POST", "/api/v2/collectors/status", status_in.model_dump(exclude_none=True)
             )
@@ -610,17 +692,26 @@ def run_collector(
 ) -> SyncReport:
     """Execute one collector pass with error isolation, spool drain, and health telemetry."""
     started = time.perf_counter()
-    drained = sink.drain_spool(collector.name)
+    drained = 0
     try:
+        # A source with withdrawals must reconcile against its current snapshot
+        # first. Otherwise reconnecting can publish already withdrawn events.
+        reconcile = isinstance(sink, HttpHubSink) and getattr(collector, "reconcile_before_replay", False)
+        if reconcile:
+            pending = sink.has_pending(collector.name, validate=True)
+        else:
+            drained = sink.drain_spool(collector.name)
         report = collector.sync(sink, checkpoints)
+        if reconcile and pending and report.status == "ok":
+            drained = sink.drain_spool(collector.name)
         report.spool_drained = drained
         report.duration_ms = round((time.perf_counter() - started) * 1000)
-        if report.spooled > 0 and report.status == "ok":
+        backlog = sink.has_pending(collector.name) if isinstance(sink, HttpHubSink) else report.spooled > 0
+        if backlog and report.status in {"idle", "ok"}:
             report.status = "degraded"
-            report.message = (
-                f"{report.message}; spooled {report.spooled} events offline".strip("; ")
-            )
-    except (OSError, ValueError, HubStoreError, sqlite3.Error) as exc:
+            detail = f"spooled {report.spooled} events offline" if report.spooled else "offline delivery pending"
+            report.message = f"{report.message}; {detail}".strip("; ")
+    except (OSError, ValueError, HTTPException, HubStoreError, sqlite3.Error) as exc:
         report = SyncReport(
             collector=collector.name,
             source=collector.source,

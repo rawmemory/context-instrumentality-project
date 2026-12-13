@@ -973,6 +973,7 @@ class AudioCollector:
         pending = inventory["metadata_pending_download"]
         report.sources_scanned += pending
         stats["icloud_pending_download"] = stats.get("icloud_pending_download", 0) + pending
+        stats["icloud_local_metadata"] = stats.get("icloud_local_metadata", 0) + len(sidecars)
         stats["icloud_audio_pending"] = (
             stats.get("icloud_audio_pending", 0) + inventory["audio_pending_download"]
         )
@@ -1348,8 +1349,12 @@ class AudioCollector:
                 if stats.get(label):
                     extras.append(f"{label}={stats[label]}")
             extra_str = (", " + ", ".join(extras)) if extras else ""
+            waiting = stats.get("icloud_pending_download") and not stats.get("icloud_local_metadata")
+            if waiting:
+                report.status = "degraded"
+            state = "Audio waiting for iCloud metadata" if waiting else "Audio synced"
             report.message = (
-                f"Audio synced ({asr_label}): created={report.created}, "
+                f"{state} ({asr_label}): created={report.created}, "
                 f"existing={report.existing}, skipped_errors={report.skipped_errors}{extra_str}"
             )
             if extras:
