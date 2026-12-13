@@ -53,6 +53,7 @@ from context_collectors.window import WindowFocusCollector
 from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.cli import is_agent_injection_paused
 from context_hub.curation_safety import PROPOSAL_SQL
+from context_hub.evidence_visibility import has_private_evidence
 from context_hub.models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -6752,6 +6753,14 @@ def build_channels_and_vault_router(
             "items": items,
         }
 
+    def _check_decision_source(row: sqlite3.Row) -> None:
+        if row["source_review"]:
+            raise HTTPException(409, "原文已变更或删除，请依据新证据重新记录决策。")
+
+    def _check_visibility(conn: sqlite3.Connection, tier: str, ids: list[str]) -> None:
+        if tier != "local_only" and has_private_evidence(conn, ids):
+            raise HTTPException(403, "原文仅本机可见、已过期或缺失，不能开启 Agent 读取。")
+
     @router.post("/api/timeline/memory/feedback")
     def timeline_memory_feedback(payload: TimelineFeedbackIn) -> dict[str, Any]:
         """Record owner feedback on a timeline artifact and immediately apply closed-loop Hub updates."""
@@ -6765,6 +6774,8 @@ def build_channels_and_vault_router(
                 row = conn.execute("SELECT * FROM decisions WHERE id=?", (payload.target_id,)).fetchone()
                 if row is None:
                     raise HTTPException(status_code=404, detail="Decision not found")
+                if payload.apply_action and payload.verdict == "accurate":
+                    _check_decision_source(row)
                 proj = row["project"]
                 snapshot = f"{row['topic']}: {row['statement']}"
                 if payload.apply_action:
@@ -6793,7 +6804,7 @@ def build_channels_and_vault_router(
                 if row is None:
                     raise HTTPException(status_code=404, detail="Memory not found")
                 if store.is_memory_proposal(row):
-                    raise HTTPException(status_code=409, detail="请先在记忆库中核对建议和最新原文。")
+                    raise HTTPException(status_code=409, detail="请先在记忆库中核对记忆和最新原文。")
                 proj = row["project"]
                 snapshot = f"{row['title']}: {row['body']}"
                 tags = _parse_tags_json(row["tags_json"])
@@ -6873,7 +6884,7 @@ def build_channels_and_vault_router(
                 if row is None:
                     raise HTTPException(status_code=404, detail="Memory not found")
                 if store.is_memory_proposal(row):
-                    raise HTTPException(status_code=409, detail="请先在记忆库中核对建议和最新原文。")
+                    raise HTTPException(status_code=409, detail="请先在记忆库中核对记忆和最新原文。")
                 new_title = (payload.title if payload.title is not None else str(row["title"])).strip() or str(row["title"])
                 new_body = (payload.body if payload.body is not None else str(row["body"])).strip() or str(row["body"])
                 new_kind = payload.kind or str(row["kind"] or "fact")
@@ -6883,6 +6894,11 @@ def build_channels_and_vault_router(
                     else (str(row["project"]).strip() if row["project"] else None)
                 )
                 new_tier = payload.privacy_tier or str(row["privacy_tier"] or "shareable")
+                if new_tier != "local_only":
+                    ids = [r[0] for r in conn.execute(
+                        "SELECT raw_id FROM memory_evidence WHERE memory_id=?", (payload.target_id,)
+                    )]
+                    _check_visibility(conn, new_tier, ids)
                 new_trust = payload.trust_level or "user_direct"
                 new_needs_review = int(payload.needs_review) if payload.needs_review is not None else 0
                 if payload.expires_in_days is not None:
@@ -6955,56 +6971,60 @@ def build_channels_and_vault_router(
                 snapshot = f"{new_title}: {new_body}"
             _safe_sync_markdown(proj_to_sync)
         else:
-            with store._tx(False) as conn:
-                old = conn.execute("SELECT * FROM decisions WHERE id=?", (payload.target_id,)).fetchone()
-                if old is None:
-                    raise HTTPException(status_code=404, detail="Decision not found")
-                ev_ids = [
-                    str(r["raw_id"])
-                    for r in conn.execute(
-                        "SELECT raw_id FROM decision_evidence WHERE decision_id=?",
-                        (payload.target_id,),
-                    ).fetchall()
-                ]
-            old_statement = str(old["statement"] or "")
-            new_statement = (payload.body if payload.body is not None else old_statement).strip() or old_statement
-            new_topic = (payload.title if payload.title is not None else str(old["topic"])).strip() or str(old["topic"])
-            new_proj = (
-                (payload.project.strip() or "unassigned")
-                if payload.project is not None
-                else str(old["project"] or "unassigned")
-            )
-            if payload.scope == "global" and payload.project is None:
-                new_proj = "unassigned"
-            new_tier = payload.privacy_tier or str(old["privacy_tier"] or "shareable")
-            new_trust = payload.trust_level or "user_direct"
+            # Recheck sources and apply any supersession under one writer lock.
+            with store.batch_write():
+                with store._tx(False) as conn:
+                    old = conn.execute("SELECT * FROM decisions WHERE id=?", (payload.target_id,)).fetchone()
+                    if old is None:
+                        raise HTTPException(status_code=404, detail="Decision not found")
+                    _check_decision_source(old)
+                    ev_ids = [
+                        str(r["raw_id"])
+                        for r in conn.execute(
+                            "SELECT raw_id FROM decision_evidence WHERE decision_id=?",
+                            (payload.target_id,),
+                        ).fetchall()
+                    ]
+                    new_tier = payload.privacy_tier or str(old["privacy_tier"] or "shareable")
+                    _check_visibility(conn, new_tier, ev_ids)
+                old_statement = str(old["statement"] or "")
+                new_statement = (payload.body if payload.body is not None else old_statement).strip() or old_statement
+                new_topic = (payload.title if payload.title is not None else str(old["topic"])).strip() or str(old["topic"])
+                new_proj = (
+                    (payload.project.strip() or "unassigned")
+                    if payload.project is not None
+                    else str(old["project"] or "unassigned")
+                )
+                if payload.scope == "global" and payload.project is None:
+                    new_proj = "unassigned"
+                new_trust = payload.trust_level or "user_direct"
 
-            if new_statement != old_statement and ev_ids:
-                corrected = store.correct_decision(
-                    payload.target_id,
-                    statement=new_statement,
-                    evidence_ids=ev_ids,
-                    authority="user_confirmed",
-                    author="owner",
-                    allow_local_only=True,
-                )
-                result_id = str(corrected["id"])
-                superseded_from = payload.target_id
+                if new_statement != old_statement and ev_ids:
+                    corrected = store.correct_decision(
+                        payload.target_id,
+                        statement=new_statement,
+                        evidence_ids=ev_ids,
+                        authority="user_confirmed",
+                        author="owner",
+                        allow_local_only=True,
+                    )
+                    result_id = str(corrected["id"])
+                    superseded_from = payload.target_id
 
-            with store._tx(True) as conn:
-                conn.execute(
-                    """UPDATE decisions
-                       SET topic=?, statement=?, project=?, privacy_tier=?, trust_level=?,
-                           authority='user_confirmed', curated_by='owner',
-                           revision=revision+1, updated_at=?
-                       WHERE id=?""",
-                    (new_topic, new_statement, new_proj, new_tier, new_trust, now, result_id),
-                )
-                conn.execute("DELETE FROM decisions_fts WHERE decision_id=?", (result_id,))
-                conn.execute(
-                    "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
-                    (result_id, index_tokens(f"{new_proj}\n{new_topic}\n{new_statement}")),
-                )
+                with store._tx(True) as conn:
+                    conn.execute(
+                        """UPDATE decisions
+                           SET topic=?, statement=?, project=?, privacy_tier=?, trust_level=?,
+                               authority='user_confirmed', curated_by='owner',
+                               revision=revision+1, updated_at=?
+                           WHERE id=?""",
+                        (new_topic, new_statement, new_proj, new_tier, new_trust, now, result_id),
+                    )
+                    conn.execute("DELETE FROM decisions_fts WHERE decision_id=?", (result_id,))
+                    conn.execute(
+                        "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
+                        (result_id, index_tokens(f"{new_proj}\n{new_topic}\n{new_statement}")),
+                    )
             proj_to_sync = new_proj if new_proj != "unassigned" else None
             snapshot = f"{new_topic}: {new_statement}"
             _safe_sync_markdown(proj_to_sync)
@@ -7039,6 +7059,7 @@ def build_channels_and_vault_router(
                 row = conn.execute("SELECT * FROM decisions WHERE id=?", (payload.target_id,)).fetchone()
                 if row is None:
                     raise HTTPException(status_code=404, detail="Decision not found")
+                _check_decision_source(row)
                 if str(row["status"] or "") == "superseded" and row["superseded_by"]:
                     cur_id = str(row["superseded_by"] or "").strip()
                     seen_ids: set[str] = set()
@@ -7087,7 +7108,7 @@ def build_channels_and_vault_router(
                 if row is None:
                     raise HTTPException(status_code=404, detail="Memory not found")
                 if store.is_memory_proposal(row):
-                    raise HTTPException(status_code=409, detail="请先在记忆库中核对建议和最新原文。")
+                    raise HTTPException(status_code=409, detail="请先在记忆库中核对记忆和最新原文。")
                 proj = row["project"]
                 snapshot = f"{row['title']}: {row['body']}"
                 tags = _parse_tags_json(row["tags_json"])

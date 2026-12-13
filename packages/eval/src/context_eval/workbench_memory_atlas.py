@@ -1881,7 +1881,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
             ).fetchone()
             if mem_row is not None:
                 if store.is_memory_proposal(mem_row):
-                    raise HTTPException(409, "请先核对建议和最新原文。")
+                    raise HTTPException(409, "请先核对记忆和最新原文。")
                 artifact_type = "memory"
                 project = _norm_project(mem_row["project"])
                 m_cols = {
@@ -1948,6 +1948,8 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 ).fetchone()
                 if dec_row is None:
                     raise HTTPException(status_code=404, detail="Memory or decision not found")
+                if dec_row["source_review"]:
+                    raise HTTPException(409, "原文已变更或删除，请依据新证据重新记录决策。")
                 artifact_type = "decision"
                 project = _norm_project(dec_row["project"])
                 cur_status = str(dec_row["status"] or "active")

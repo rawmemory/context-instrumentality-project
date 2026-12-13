@@ -16,8 +16,8 @@ from context_hub.models import MemoryCurationIn, now_ms
 from context_hub.privacy import detect_outbound_sensitive
 from context_hub.store import HubStore, HubStoreError
 
-_CHANGED = "记忆建议或原文有更新，请关闭后重新核对。"
-_BLOCKED = "依据缺失、受限或已失效。这条建议不能提供给 Agent。"
+_CHANGED = "记忆或原文有更新，请关闭后重新核对。"
+_BLOCKED = "依据缺失、受限或已失效。这条记忆不能提供给 Agent。"
 
 
 class _Review(BaseModel):
@@ -48,8 +48,15 @@ def _snapshot(
             WHERE me.memory_id=? ORDER BY r.id""",
         (key,),
     ).fetchall()
-    version = digest([key, proposal, [dict(r) for r in rows]])
-    blocked = dict(can_confirm=False, fingerprint=version, message=_BLOCKED, evidence=[], fields=[])
+    version = digest([key, row["source_review"], proposal, [dict(r) for r in rows]])
+    blocked = dict(
+        can_confirm=False, fingerprint=version, message=_BLOCKED, evidence=[], fields=[],
+        reason=row["source_review"] or "tentative",
+    )
+    if row["source_review"] == "missing":
+        return proposal, dict(
+            blocked, message="有原文已删除，不能恢复这条旧记忆。可移除它或稍后处理。"
+        )
     if (
         has_private_evidence(conn, ids)
         or store._evaluate_evidence_trust(conn, ids)[1]
@@ -79,6 +86,7 @@ def _snapshot(
         )
     return proposal, {
         "can_confirm": True,
+        "reason": row["source_review"] or "tentative",
         "fingerprint": version,
         "project": safe_text(proposal["project"] or ""),
         "scope": proposal["scope"],

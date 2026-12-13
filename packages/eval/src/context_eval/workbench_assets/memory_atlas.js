@@ -3434,14 +3434,14 @@ async function _maLoadRawFullText(rawId) {
 function _maReviewProposalBtn(key) {
   if (STATE.maRedactPreview || STATE.maPrivacy === "agent") return "";
   return `<button type="button" class="md-btn md-btn--tonal md-btn--compact"
-    data-ma-action="review-proposal" data-kind="memory" data-key="${esc(key)}">核对建议</button>`;
+    data-ma-action="review-proposal" data-kind="memory" data-key="${esc(key)}">核对记忆</button>`;
 }
 
 function _maProposalNotice(atlas) {
   const proposal = atlas.proposal_review;
   if (!proposal || !proposal.ids?.length || STATE.maRedactPreview || STATE.maPrivacy === "agent") return "";
-  return `<aside class="ma-review-notice" aria-label="待核对的记忆建议">
-    <span>${Number(proposal.count)} 条记忆建议待核对，确认前 Agent 不会使用</span>
+  return `<aside class="ma-review-notice" aria-label="待核对的记忆">
+    <span>${Number(proposal.count)} 条记忆待核对，确认前 Agent 不会使用</span>
     <div>${_maReviewProposalBtn(proposal.ids[0])}</div>
   </aside>`;
 }
@@ -3473,7 +3473,7 @@ async function _maOpenProfileReview(btn, nextKey) {
   const queue = proposal ? STATE.memAtlas?.proposal_review?.ids || [] : [];
   const pos = queue.indexOf(key);
   const browse = queue.length > 1 && pos >= 0;
-  const subject = proposal ? "记忆建议" : (kind === "self" ? "个人画像" : "项目档案");
+  const subject = proposal ? "记忆" : (kind === "self" ? "个人画像" : "项目档案");
   const url = proposal ? "/api/memory/proposal-review" : "/api/memory/profile-review";
   const modal = document.createElement("dialog");
   modal.className = "ma-review-dialog";
@@ -3518,13 +3518,17 @@ async function _maOpenProfileReview(btn, nextKey) {
     const response = await fetch(url + "?" + new URLSearchParams(proposal ? { key } : { kind, key }), { cache: "no-store" });
     const data = await response.json();
     if (!modal.open) return;
+    const missing = proposal && data.reason === "missing";
+    const changed = missing || (proposal && data.reason === "changed");
+    const dropLabel = changed ? "移除旧记忆" : "放弃建议";
     if (proposal && response.ok && data.fingerprint) {
+      discard.textContent = dropLabel;
       discard.hidden = false;
       discard.addEventListener("click", async () => {
         if (saving) return;
         if (discard.dataset.ready !== "yes") {
           discard.dataset.ready = "yes";
-          discard.textContent = "确认放弃，保留原文";
+          discard.textContent = changed ? "确认移除旧记忆" : "确认放弃，保留原文";
           return;
         }
         saving = true;
@@ -3535,7 +3539,9 @@ async function _maOpenProfileReview(btn, nextKey) {
             body: JSON.stringify({ key, confirmed: false, dismiss: true, fingerprint: data.fingerprint }),
           });
           modal.close();
-          showToast(res.ok ? "已放弃建议，原文仍保留。" : "建议已更新，请重新核对。");
+          showToast(res.ok
+            ? (changed ? "已移除旧记忆。" : "已放弃建议，原文仍保留。")
+            : "记忆已更新，请重新核对。");
           await loadMemoryLibrary({ silent: true });
         } catch (_) {
           modal.close();
@@ -3550,7 +3556,9 @@ async function _maOpenProfileReview(btn, nextKey) {
     }
     area.innerHTML = `
       <p class="ma-review-help">${proposal
-        ? "这是一条待确认的推测。请对照原文修改，或放弃这条建议。"
+        ? (changed
+          ? "原文有更正，这条记忆已暂停使用。请按最新原文修改，或移除原来的记忆。"
+          : "这是一条待确认的推测。请对照原文修改，或放弃这条建议。")
         : "对照原文修改档案。确认后，自动整理会保留你保存的版本。"}</p>
       <div class="ma-review-compare">
       <section class="ma-review-evidence"><h3>当前原文摘录</h3>
@@ -3578,7 +3586,7 @@ async function _maOpenProfileReview(btn, nextKey) {
     area.addEventListener("input", (evt) => {
       if (discard) {
         delete discard.dataset.ready;
-        discard.textContent = "放弃建议";
+        discard.textContent = dropLabel;
       }
       if (evt.target === consent) return;
       if (next) {

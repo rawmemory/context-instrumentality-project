@@ -12,7 +12,7 @@ from .models import now_ms
 from .privacy import redact_sensitive_text
 
 # Use in a query over memories. Restrict the JSON scan to rows already on hold.
-PROPOSAL_SQL = """(CASE WHEN needs_review=1 THEN EXISTS(
+PROPOSAL_SQL = """(CASE WHEN needs_review=1 THEN source_review!='' OR EXISTS(
     SELECT 1 FROM json_each(tags_json) WHERE lower(trim(value))='tentative'
 ) ELSE 0 END)"""
 

@@ -786,6 +786,8 @@ class HubStore:
             )"""
         )
         m_cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}
+        if "source_review" not in m_cols:
+            conn.execute("ALTER TABLE memories ADD COLUMN source_review TEXT NOT NULL DEFAULT ''")
         if "scope" not in m_cols:
             conn.execute("ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'")
         if "expires_at" not in m_cols:
@@ -809,6 +811,8 @@ class HubStore:
         if "procedural_promoted_at" not in m_cols:
             conn.execute("ALTER TABLE memories ADD COLUMN procedural_promoted_at INTEGER")
         d_cols = {row[1] for row in conn.execute("PRAGMA table_info(decisions)").fetchall()}
+        if "source_review" not in d_cols:
+            conn.execute("ALTER TABLE decisions ADD COLUMN source_review TEXT NOT NULL DEFAULT ''")
         if "trust_level" not in d_cols:
             conn.execute("ALTER TABLE decisions ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'user_direct'")
         pp_cols = {row[1] for row in conn.execute("PRAGMA table_info(project_profiles)").fetchall()}
@@ -3612,7 +3616,7 @@ class HubStore:
                 [ts, *chunk],
             )
 
-        withdrawal.withdraw_memories(conn, affected_mems_set, ts)
+        withdrawal.withdraw_memories(conn, affected_mems_set, ts, deleted_source=True)
         self._invalidate_entity_df_cache()
         self._invalidate_semantic_cache()
 
@@ -4209,10 +4213,10 @@ class HubStore:
                 (row["id"],),
             ).fetchall()
         ]
-        return {
-            **dict(row),
-            "evidence_ids": ev_ids,
-        }
+        item = dict(row)
+        item.pop("source_review", None)  # Internal guard, not part of the public MCP schema.
+        item["evidence_ids"] = ev_ids
+        return item
 
     def list_decisions(
         self,
@@ -4787,6 +4791,8 @@ class HubStore:
     def is_memory_proposal(row: sqlite3.Row) -> bool:
         if not row["needs_review"]:
             return False
+        if "source_review" in set(row.keys()) and row["source_review"]:
+            return True
         tags = json.loads(row["tags_json"] or "[]")
         return any(str(t).strip().casefold() == "tentative" for t in tags)
 
@@ -4824,7 +4830,9 @@ class HubStore:
             ).fetchone()
             if existing is None:
                 raise HubStoreError("Memory not found", 404)
-            if self.is_memory_proposal(existing) and not reviewed_proposal:
+            if self.is_memory_proposal(existing) and (
+                not reviewed_proposal or existing["source_review"] == "missing"
+            ):
                 raise HubStoreError("Review the proposed memory and its current sources before editing", 409)
             if origin == "curated" and (existing["origin"] == "manual" or existing["manual_edited"]):
                 raise HubStoreError("Curator cannot overwrite manually authored memory", 409)
@@ -4845,7 +4853,7 @@ class HubStore:
             conn.execute(
                 f"""UPDATE memories
                    SET title=?, body=?, kind=?, project=?, scope=?, expires_at=?, trust_level=?,
-                       origin=?, tags_json=?, privacy_tier=?, needs_review=?, curated_by=?,
+                       origin=?, tags_json=?, privacy_tier=?, needs_review=?, curated_by=?, source_review='',
                        revision=revision+1, updated_at=?{proc_set}
                    WHERE id=?""",
                 (

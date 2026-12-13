@@ -77,7 +77,7 @@ def withdraw_decisions(conn: sqlite3.Connection, decisions: set[str], now: int) 
         args,
     ).fetchone()[0]
     conn.execute(
-        """UPDATE decisions SET privacy_tier='local_only',
+        """UPDATE decisions SET privacy_tier='local_only', source_review='withdrawn',
                status=CASE WHEN status='active' THEN 'retracted' ELSE status END,
                invalid_at=COALESCE(invalid_at,?), revision=revision+1, updated_at=?
            WHERE id IN (SELECT value FROM json_each(?))""", (now, now, *args),
@@ -202,15 +202,19 @@ def flush_updates(store: HubStore) -> None:
         )
 
 
-def withdraw_memories(conn: sqlite3.Connection, ids: set[str], now: int) -> None:
+def withdraw_memories(
+    conn: sqlite3.Connection, ids: set[str], now: int, *, deleted_source: bool = False
+) -> None:
+    """A later correction never restores a premise that was previously erased."""
     if not ids:
         return
     args = (json.dumps(sorted(ids)),)
     conn.execute(
         """UPDATE memories SET needs_review=1, privacy_tier='local_only', procedural=0,
+               source_review=CASE WHEN ? OR source_review='missing' THEN 'missing' ELSE 'changed' END,
                procedural_promoted_at=NULL, revision=revision+1, updated_at=?
            WHERE id IN (SELECT value FROM json_each(?))""",
-        (now, *args),
+        (int(deleted_source), now, *args),
     )
     conn.execute("DELETE FROM memories_fts WHERE memory_id IN (SELECT value FROM json_each(?))", args)
     for table in ("entity_edges", "semantic_vectors"):
