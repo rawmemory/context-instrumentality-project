@@ -46,7 +46,15 @@ from .asr import (
     default_models_dir,
     sensevoice_model_status,
 )
-from .icloud import audio_matches_manifest, recording_inventory, sibling_assets
+from .icloud import (
+    INBOX_AUDIO_SUFFIXES,
+    AudioCheck,
+    check_audio_file,
+    receipt_fields,
+    recording_inventory,
+    same_revision,
+    sibling_assets,
+)
 
 
 @dataclass
@@ -135,20 +143,20 @@ def _parse_iso_or_ms(value: Any) -> int:
 def _locate_audio_file(
     library_dir: Path, recording_id: str, manifest: dict[str, Any]
 ) -> Path | None:
-    obj_dir = library_dir / "objects" / recording_id
-    candidates = [
-        obj_dir / f"{recording_id}.caf",
-        obj_dir / f"{recording_id}.m4a",
-        obj_dir / str(manifest.get("fileName") or ""),
-    ]
-    for cand in candidates:
-        if cand.is_file() and not cand.is_symlink():
-            return cand
-    if obj_dir.is_dir():
-        for ext in ("*.m4a", "*.caf", "*.wav", "*.opus"):
-            matches = list(obj_dir.glob(ext))
-            if matches and matches[0].is_file():
-                return matches[0]
+    if (not recording_id or recording_id in {".", ".."} or Path(recording_id).name != recording_id):
+        return None
+    objects = library_dir / "objects"
+    obj_dir = objects / recording_id
+    if library_dir.is_symlink() or objects.is_symlink() or obj_dir.is_symlink() or not obj_dir.is_dir():
+        return None
+    for name in (f"{recording_id}.caf", f"{recording_id}.m4a", str(manifest.get("fileName") or "")):
+        if (Path(name).name == name and Path(name).suffix.lower() in INBOX_AUDIO_SUFFIXES
+                and local_file_stat(obj_dir / name)):
+            return obj_dir / name
+    for candidate in sorted(obj_dir.iterdir()):
+        if (not candidate.name.startswith(".") and candidate.suffix.lower() in INBOX_AUDIO_SUFFIXES
+                and local_file_stat(candidate)):
+            return candidate
     return None
 
 
@@ -289,6 +297,59 @@ def _send_private_window(
     report.spooled += result.get("spooled", 0)
 
 
+def _check_sidecar(
+    path: Path, previous: os.stat_result, sink: HubSink, report: SyncReport, transport: str,
+) -> bool:
+    """Discard work on a changed sidecar. Apply a new restriction without waiting for retry."""
+    if same_revision(path, previous):
+        return True
+    if local_file_stat(path):
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as stream:
+                latest = json.load(stream)
+        except (OSError, ValueError, TypeError):
+            return False  # Partial replacement. Keep the retry.
+        if isinstance(latest, dict):
+            rid = str(latest.get("id") or path.stem)
+            _send_private_window(latest, sink, report, rid, f"record-for-agent/{transport}")
+    return False
+
+
+def _unverified_audio(
+    manifest: dict[str, Any], sink: HubSink, report: SyncReport, stats: dict[str, int],
+    recording_id: str, transport: str, *, protect: bool,
+) -> None:
+    # A failed download cannot consume a retry or cancel a restriction.
+    if protect:
+        _send_private_window(manifest, sink, report, recording_id, f"record-for-agent/{transport}")
+    label = "icloud_unverified" if transport == "icloud-drive" else "audio_unverified"
+    stats[label] = stats.get(label, 0) + 1
+    report.skipped_errors += 1
+
+
+@dataclass(frozen=True)
+class _StagedInput:
+    """One sidecar, local audio and optional text file as seen before ASR."""
+
+    path: Path
+    previous: os.stat_result
+    audio: AudioCheck
+    assets: dict[str, list[int]]
+    manifest: dict[str, Any]
+    recording_id: str
+    transport: str
+
+    def ready(self, sink: HubSink, report: SyncReport, stats: dict[str, int]) -> bool:
+        # The next file in this batch may take minutes to transcribe. Recheck
+        # this one immediately before emission, including last-minute lockdowns.
+        if (_check_sidecar(self.path, self.previous, sink, report, self.transport)
+                and self.audio.current()
+                and self.assets == sibling_assets(self.path, inbox=self.transport == "cloudkit-inbox")):
+            return True
+        _unverified_audio(self.manifest, sink, report, stats, self.recording_id, self.transport, protect=True)
+        return False
+
+
 def _build_voice_event(
     *,
     recording_id: str,
@@ -306,6 +367,7 @@ def _build_voice_event(
     estimated_snr: float | None = None,
     existing_tr: dict[str, Any] | None = None,
     audio_relative_path: str | None = None,
+    audio_verified: bool = False,
 ) -> RawEventIn:
     t_start = _parse_iso_or_ms(manifest.get("startedAt"))
     t_end = _parse_iso_or_ms(manifest.get("endedAt")) or t_start
@@ -368,8 +430,7 @@ def _build_voice_event(
         "asr_engine": asr_engine,
         "transcript_status": "human_verified" if is_human_verified else "machine_asr",
         "locale": locale,
-        "audio_sha256": manifest.get("sha256"),
-        "audio_bytes": manifest.get("byteCount"),
+        **receipt_fields(manifest, verified=audio_verified),
         "audio_format": audio_path.suffix.lstrip(".") if audio_path else None,
         "audio_relative_path": audio_relative_path,
         "source_device": source_device,
@@ -596,6 +657,11 @@ class AudioCollector:
             if not apple_text or want_sensevoice:
                 _send_private_window(manifest, sink, report, rid, "record-for-agent/library")
             audio_file = _locate_audio_file(library_dir, rid, manifest)
+            check = check_audio_file(audio_file, manifest)
+            if check is None:
+                _unverified_audio(manifest, sink, report, stats, rid, "library",
+                                  protect=bool(apple_text and not want_sensevoice))
+                continue
 
             text = ""
             spans_out: list[dict[str, Any]] = []
@@ -658,6 +724,10 @@ class AudioCollector:
                     stats["skipped_no_asr"] += 1
                 continue
 
+            if not check.current():
+                _unverified_audio(manifest, sink, report, stats, rid, "library",
+                                  protect=bool(apple_text and not want_sensevoice))
+                continue
             handled_this_pass += 1
             processed[rid] = f"asr:{engine}" if asr_succeeded else f"existing:{engine}"
             revisions[rid] = revision
@@ -678,6 +748,7 @@ class AudioCollector:
                     locator=f"record-for-agent://library/{rid}",
                     original_apple_transcript=apple_text if apple_text else None,
                     audio_path=audio_file,
+                    audio_verified=check.verified,
                     speech_seconds=speech_s,
                     estimated_snr=estimated_snr,
                     existing_tr=None if asr_succeeded else existing_tr,
@@ -711,15 +782,14 @@ class AudioCollector:
         stats: dict[str, int],
     ) -> None:
         """Ingest compressed `.m4a`/`.caf` + `.json` sidecars dropped by CloudKit Mac companion."""
-        if not inbox_dir.is_dir():
+        if inbox_dir.is_symlink() or not inbox_dir.is_dir():
             return
         sidecars = sorted(p for p in inbox_dir.glob("*.json") if p.is_file() and not p.is_symlink())
         if not sidecars:
             return
         report.sources_scanned += len(sidecars)
-        events: list[RawEventIn] = []
+        pending: list[tuple[_StagedInput, RawEventIn | None, dict[str, Any]]] = []
         handled = 0
-        pending_checkpoints = []
         known = checkpoints.get_all(self.name) if hasattr(checkpoints, "get_all") else None
 
         for meta_path in sidecars:
@@ -759,12 +829,17 @@ class AudioCollector:
                 ):
                     if cand_name:
                         c = inbox_dir / Path(str(cand_name)).name
-                        if local_file_stat(c):
+                        if (not c.name.startswith(".") and c.suffix.lower() in INBOX_AUDIO_SUFFIXES
+                                and local_file_stat(c)):
                             audio_file = c
                             break
 
                 text = str(manifest.get("transcript") or "").strip()
                 spans_out: list[dict[str, Any]] = []
+                check = check_audio_file(audio_file, manifest)
+                if check is None:
+                    _unverified_audio(manifest, sink, report, stats, rid, "cloudkit-inbox", protect=bool(text))
+                    continue
                 engine = str(manifest.get("asr_engine") or "inbox-metadata")
                 locale = str(manifest.get("locale") or "zh-CN")
                 speech_s: float | None = None
@@ -813,47 +888,49 @@ class AudioCollector:
                     continue
 
                 handled += 1
+                ev = None
                 if text.strip():
-                    events.append(
-                        _build_voice_event(
-                            recording_id=rid,
-                            manifest=manifest,
-                            text=text,
-                            spans=spans_out,
-                            asr_engine=engine,
-                            locale=locale,
-                            connector="record-for-agent/cloudkit-inbox",
-                            locator=f"record-for-agent://inbox/{rid}",
-                            audio_path=audio_file,
-                            speech_seconds=speech_s,
-                            estimated_snr=estimated_snr,
-                        )
+                    ev = _build_voice_event(
+                        recording_id=rid,
+                        manifest=manifest,
+                        text=text,
+                        spans=spans_out,
+                        asr_engine=engine,
+                        locale=locale,
+                        connector="record-for-agent/cloudkit-inbox",
+                        locator=f"record-for-agent://inbox/{rid}",
+                        audio_path=audio_file,
+                        audio_verified=check.verified,
+                        speech_seconds=speech_s,
+                        estimated_snr=estimated_snr,
                     )
-                pending_checkpoints.append(
-                    dict(
-                        source_key=source_key,
-                        inode=st.st_ino,
-                        file_size=st.st_size,
-                        mtime_ns=st.st_mtime_ns,
-                        cursor={
-                            "recording_id": rid,
-                            "engine": f"asr:{engine}" if ran_asr else engine,
-                            "assets": assets,
-                            "asr_done": ran_asr,
-                            "has_transcript": bool(text.strip()),
-                        },
-                    )
+                checkpoint = dict(
+                    source_key=source_key,
+                    inode=st.st_ino,
+                    file_size=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                    cursor={
+                        "recording_id": rid,
+                        "engine": f"asr:{engine}" if ran_asr else engine,
+                        "assets": assets,
+                        "asr_done": ran_asr,
+                        "has_transcript": bool(text.strip()),
+                    },
                 )
+                staged = _StagedInput(meta_path, st, check, assets, manifest, rid, "cloudkit-inbox")
+                pending.append((staged, ev, checkpoint))
             except Exception as exc:  # noqa: BLE001
                 report.skipped_errors += 1
                 report.errors.append(f"inbox:{meta_path.name}: {exc}")
 
+        ready = [(ev, cp) for staged, ev, cp in pending if staged.ready(sink, report, stats)]
+        events = [ev for ev, _ in ready if ev is not None]
         if events:
             report.events_emitted += len(events)
             res = sink.emit_batch(self.name, events)
             report.add_receipt(res)
         # Failed sends must never consume the retry cursor.
-        for checkpoint in pending_checkpoints:
+        for _, checkpoint in ready:
             checkpoints.put(self.name, **checkpoint)
 
     def _sync_icloud_recordings_dir(
@@ -988,11 +1065,9 @@ class AudioCollector:
                     if c.suffix.lower() in (".m4a", ".caf") and local_file_stat(c):
                         audio_file = c
                         break
-                if audio_file and not audio_matches_manifest(audio_file, manifest):
-                    if text:
-                        _send_private_window(manifest, sink, report, rid, "record-for-agent/icloud-drive")
-                    stats["icloud_unverified"] = stats.get("icloud_unverified", 0) + 1
-                    report.skipped_errors += 1
+                check = check_audio_file(audio_file, manifest)
+                if check is None:
+                    _unverified_audio(manifest, sink, report, stats, rid, "icloud-drive", protect=bool(text))
                     continue
 
                 spans_out: list[dict[str, Any]] = []
@@ -1039,6 +1114,7 @@ class AudioCollector:
                         if not text:
                             continue
 
+                staged = _StagedInput(meta_path, st, check, assets, manifest, rid, "icloud-drive")
                 if not text.strip() and not ran_asr:
                     continue
 
@@ -1050,6 +1126,8 @@ class AudioCollector:
                     else f"Recordings/{meta_path.parent.name}/{meta_path.stem}.{manifest_ext}"
                 )
                 if not text.strip():
+                    if not staged.ready(sink, report, stats):
+                        continue
                     checkpoints.put(
                         self.name,
                         source_key,
@@ -1077,6 +1155,7 @@ class AudioCollector:
                     locator=f"record-for-agent://icloud/{rid}",
                     original_apple_transcript=original_apple if ran_asr else None,
                     audio_path=audio_file,
+                    audio_verified=check.verified,
                     speech_seconds=speech_s,
                     estimated_snr=estimated_snr,
                     audio_relative_path=audio_rel,
@@ -1090,6 +1169,7 @@ class AudioCollector:
                         "is_local_only": ev.privacy.tier == "local_only",
                         "score": capture_score(ev.context, len(text.strip())),
                         "event": ev,
+                        "input": staged,
                         "source_key": source_key,
                         "stat": st,
                         "assets": assets,
@@ -1100,6 +1180,7 @@ class AudioCollector:
                 report.skipped_errors += 1
                 report.errors.append(f"icloud: {type(exc).__name__}")
 
+        candidates = [c for c in candidates if c.pop("input").ready(sink, report, stats)]
         if not candidates:
             return
 
@@ -1201,7 +1282,7 @@ class AudioCollector:
                 extras.append(f"dedup_skipped={stats['dedup_skipped']}")
             if stats["silence_skipped"] > 0:
                 extras.append(f"silence_skipped={stats['silence_skipped']}")
-            for label in ("icloud_pending_download", "icloud_audio_pending", "icloud_unverified"):
+            for label in ("icloud_pending_download", "icloud_audio_pending", "icloud_unverified", "audio_unverified"):
                 if stats.get(label):
                     extras.append(f"{label}={stats[label]}")
             extra_str = (", " + ", ".join(extras)) if extras else ""

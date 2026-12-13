@@ -1371,13 +1371,28 @@ class HubStore:
                                                     or automatic(old_ctx) or automatic(context)):
                     if automatic(old_ctx) and not switched_capture:
                         context["capture_mode"] = old_ctx["capture_mode"]
-                    if not switched_capture and old_hash == content_hash:
+                    # The same words on a different recording cannot carry
+                    # speaker attribution or claims from the previous one.
+                    old_audio = str(old_ctx.get("audio_sha256") or "").lower()
+                    new_audio = str(context.get("audio_sha256") or "").lower()
+                    old_source = str(old_ctx.get("source_audio_sha256") or "").lower()
+                    new_source = str(context.get("source_audio_sha256") or "").lower()
+                    same_audio = bool(old_audio and old_audio == new_audio)
+                    media_changed = bool(
+                        (old_audio and not same_audio)
+                        or (old_source and old_source != new_source and (new_source or not same_audio))
+                    )
+                    if not media_changed and not switched_capture and same_audio:
+                        for key in ("source_audio_sha256", "source_audio_bytes", "source_audio_verification"):
+                            if key in old_ctx and key not in context:
+                                context[key] = old_ctx[key]
+                    if not switched_capture and not media_changed and old_hash == content_hash:
                         for key in ("ambient_media", "speaker_classification", "markers", "snr_db",
                                     "snr_source", "speech_seconds", "audio_relative_path", "speech_ratio"):
                             if key in old_ctx and key not in context:
                                 context[key] = old_ctx[key]
                     policy_changed = (
-                        context.get("capture_mode") != old_ctx.get("capture_mode")
+                        media_changed or context.get("capture_mode") != old_ctx.get("capture_mode")
                         or (automatic(old_ctx) and old_payload.get("content", {}).get("spans") != content.get("spans"))
                         or (automatic(old_ctx) and old_ctx.get("markers") != context.get("markers"))
                     )
@@ -1388,7 +1403,9 @@ class HubStore:
                         old_ctx.get(key) != context.get(key)
                         for key in ("transcript_status", "ambient_media", "speaker_classification",
                                     "markers", "speech_ratio", "speech_seconds", "snr_db", "snr_source",
-                                    "audio_relative_path", "audio_sha256", "audio_bytes", "audio_format")
+                                    "audio_relative_path", "audio_sha256", "audio_bytes", "audio_format",
+                                    "audio_verification", "source_audio_sha256", "source_audio_bytes",
+                                    "source_audio_verification")
                     )
                     signal_changed = policy_changed or (switched_capture and automatic(old_ctx))
                     if metadata_changed:
