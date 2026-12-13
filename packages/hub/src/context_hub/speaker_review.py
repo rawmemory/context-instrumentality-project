@@ -25,7 +25,7 @@ def permitted(ctx: dict[str, Any], *, purpose: str = "memory") -> bool:
         return True
     verdict = ctx.get("speaker_assessment")
     if verdict == "personal_note":
-        return True
+        return _intentional(ctx)
     if purpose == "review":
         return verdict is None
     return purpose == "moment" and verdict == "dialogue"

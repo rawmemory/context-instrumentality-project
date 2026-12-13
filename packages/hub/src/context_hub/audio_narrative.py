@@ -82,6 +82,7 @@ def classify_ambient_media_signal(event: dict[str, Any]) -> dict[str, Any]:
     if (
         ctx.get("ambient_media") is True
         or str(ctx.get("speaker_classification") or "") == "ambient_media"
+        or ctx.get("speaker_assessment") == "ambient_media"
     ):
         return {
             "is_low_signal": True,
@@ -89,8 +90,7 @@ def classify_ambient_media_signal(event: dict[str, Any]) -> dict[str, Any]:
             "category": "ambient_media",
         }
     if (
-        not has_markers
-        and _AMBIENT_MEDIA_CUES_RE.search(text)
+        _AMBIENT_MEDIA_CUES_RE.search(text)
         and ctx.get("self_speaker_present") is not True
     ):
         return {"is_low_signal": True, "reason": "broadcast_media_cue", "category": "ambient_media"}

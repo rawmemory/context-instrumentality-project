@@ -273,3 +273,24 @@ def test_correction_between_review_and_commit_rejects_stale_assessment(hub):
     with pytest.raises(RuntimeError, match="changed"):
         apply(hub, pack, propose(k, review(k)))
     assert "speaker_assessment" not in hub.get_raw(k)["context"]
+
+
+def test_explicit_broadcast_language_cannot_be_overruled_by_bookmark(hub):
+    k = add(
+        hub, question="欢迎收听本期节目，点赞关注。", answer="", slots=(1,), markers=[{"offset": 1}]
+    )["id"]
+    assert k not in brief(hub)["valid_evidence_ids"]
+
+
+def test_human_review_can_reopen_uncertain_attribution_then_withdraw(hub, tmp_path):
+    k = add(hub, answer="", slots=(1,))["id"]
+    apply(hub, brief(hub), propose(k, review(k, verdict="uncertain")))
+    assert k not in brief(hub)["valid_evidence_ids"]
+    hub.verify_voice_transcript(k, verified=True)
+    pack = brief(hub)
+    assert k in pack["valid_evidence_ids"]
+    apply(hub, pack, propose(k, review(k, verdict="personal_note", reply_quote="")))
+    assert hub.list_memories(agent=True) and Q in exported(hub, tmp_path)
+    hub.verify_voice_transcript(k, verified=False)
+    assert not hub.list_memories(agent=True)
+    assert Q not in exported(hub, tmp_path)

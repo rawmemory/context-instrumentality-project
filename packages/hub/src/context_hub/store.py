@@ -3396,6 +3396,13 @@ class HubStore:
                         content["text"] = cleaned
                         content["transcript"] = cleaned
 
+            previous_assessment = context.get("speaker_assessment")
+            recheck_speaker = automatic(context) and (
+                (verified and previous_assessment in ("ambient_media", "uncertain", "dialogue"))
+                or (not verified and previous_assessment == "personal_note")
+            )
+            if recheck_speaker:
+                context.pop("speaker_assessment", None)
             context["transcript_status"] = "human_verified" if verified else "machine_asr"
             context["verified_at_ms"] = now if verified else None
             context["verified_by"] = actor_clean
@@ -3496,6 +3503,7 @@ class HubStore:
 
                 if tier != row["privacy_tier"]:
                     self._propagate_evidence_privacy(conn, raw_id, now)
+            if text_changed or recheck_speaker:
                 withdrawal.correct_evidence(self, conn, raw_id, now)
 
             updated = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
