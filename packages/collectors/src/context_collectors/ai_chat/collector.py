@@ -6,7 +6,6 @@ import os
 import re
 import stat
 import time
-from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,6 +35,8 @@ _CODEX_SESSION_UUID_RE = re.compile(r"([0-9a-fA-F-]{36})\.jsonl(?:\.zstd?)?$")
 @dataclass
 class AIChatPaths:
     antigravity_brain: Path | None = None
+    antigravity_extra_brains: tuple[Path, ...] = ()
+    antigravity_session_roots: tuple[Path, ...] = ()
     codex_sessions: Path | None = None
     codex_archived: Path | None = None
     claude_projects: Path | None = None
@@ -75,6 +76,26 @@ def discover_default_paths(home: Path | None = None) -> AIChatPaths:
         if antigravity_env
         else (h / ".gemini" / "antigravity" / "brain")
     )
+    extra_brains_env = os.environ.get("CONTEXT_ANTIGRAVITY_EXTRA_BRAIN_DIRS", "").strip()
+    antigravity_extra_brains = tuple(
+        Path(part.strip()).expanduser()
+        for part in extra_brains_env.split(os.pathsep)
+        if part.strip()
+    )
+    session_roots_raw = os.environ.get("CONTEXT_ANTIGRAVITY_SESSION_ROOTS")
+    if session_roots_raw is not None:
+        antigravity_session_roots = tuple(
+            Path(part.strip()).expanduser()
+            for part in session_roots_raw.split(os.pathsep)
+            if part.strip()
+        )
+    elif antigravity_env:
+        antigravity_session_roots = ()
+    else:
+        antigravity_session_roots = (
+            h / "Library" / "Application Support" / "orca" / "agy-sessions",
+            h / ".config" / "orca" / "agy-sessions",
+        )
     codex_sessions_env = os.environ.get("CONTEXT_CODEX_SESSIONS_DIR")
     codex_sessions = (
         Path(codex_sessions_env).expanduser()
@@ -93,6 +114,8 @@ def discover_default_paths(home: Path | None = None) -> AIChatPaths:
 
     return AIChatPaths(
         antigravity_brain=antigravity_brain,
+        antigravity_extra_brains=antigravity_extra_brains,
+        antigravity_session_roots=antigravity_session_roots,
         codex_sessions=codex_sessions,
         codex_archived=_env_or("CONTEXT_CODEX_ARCHIVED_SESSIONS_DIR", codex_archived_default),
         claude_projects=_env_or("CONTEXT_CLAUDE_PROJECTS_DIR", h / ".claude" / "projects"),
@@ -139,17 +162,23 @@ class AIChatCollector:
         return time.time_ns() - int(self.since_days * 86_400 * 1_000_000_000)
 
     @staticmethod
-    def _db_freshness(db_path: Path) -> tuple[int, int, int, int, int]:
+    def _db_freshness(db_path: Path) -> tuple[int, int, int, int, int, int] | None:
         st = db_path.stat()
+        wal_ino = 0
         wal_size = 0
         wal_mtime_ns = 0
         wal_path = Path(f"{db_path}-wal")
-        if wal_path.is_file():
-            with suppress(OSError):
-                wst = wal_path.stat()
+        try:
+            wst = os.stat(wal_path)
+            if wst.st_size > 0:
+                wal_ino = wst.st_ino
                 wal_size = wst.st_size
                 wal_mtime_ns = wst.st_mtime_ns
-        return st.st_ino, st.st_size, st.st_mtime_ns, wal_size, wal_mtime_ns
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+        return st.st_ino, st.st_size, st.st_mtime_ns, wal_ino, wal_size, wal_mtime_ns
 
     @staticmethod
     def _stat_matches_checkpoint(
@@ -159,6 +188,7 @@ class AIChatCollector:
         file_size: int,
         mtime_ns: int,
         require_full_offset: bool = False,
+        wal_ino: int | None = None,
         wal_size: int | None = None,
         wal_mtime_ns: int | None = None,
     ) -> bool:
@@ -179,6 +209,8 @@ class AIChatCollector:
                 or int(cursor.get("wal_mtime_ns") or 0) != wal_mtime_ns
             ):
                 return False
+            if wal_ino is not None and int(cursor.get("wal_ino") or 0) != wal_ino:
+                return False
         return True
 
     def _db_within_since_days(self, db_path: Path) -> bool:
@@ -186,30 +218,92 @@ class AIChatCollector:
         if cutoff_ns is None:
             return True
         try:
-            _ino, _sz, mtime_ns, _wsz, wal_mtime_ns = self._db_freshness(db_path)
+            fresh = self._db_freshness(db_path)
         except OSError:
             return False
+        if fresh is None:
+            return True
+        _ino, _sz, mtime_ns, _wino, _wsz, wal_mtime_ns = fresh
         return max(mtime_ns, wal_mtime_ns) >= cutoff_ns
 
-    def _scan_antigravity_entries(self) -> tuple[list[tuple[int, int, int, str, Path]], int]:
-        root = self.paths.antigravity_brain
-        if not root or not root.is_dir():
-            return [], 0
-        entries: list[tuple[int, int, int, str, Path]] = []
-        try:
-            with os.scandir(root) as it:
-                conv_dirs = [e for e in it if e.is_dir(follow_symlinks=False)]
-        except OSError:
-            return [], 0
-        for conv_entry in conv_dirs:
-            target = os.path.join(conv_entry.path, ".system_generated", "logs", "transcript.jsonl")
+    def _iter_antigravity_brain_roots(self) -> list[Path]:
+        # User-configured top-level roots may be symlinks (follow_symlinks=True), while all
+        # discovered child entries under session roots must be real directories (follow_symlinks=False).
+        candidates: list[tuple[Path, bool]] = []
+        if self.paths.antigravity_brain:
+            candidates.append((self.paths.antigravity_brain, True))
+        for extra in self.paths.antigravity_extra_brains:
+            candidates.append((extra, True))
+        for sroot in self.paths.antigravity_session_roots:
+            if not sroot or not sroot.is_dir():
+                continue
             try:
-                st = os.stat(target, follow_symlinks=False)
+                with os.scandir(sroot) as it:
+                    children = sorted(
+                        (e for e in it if e.is_dir(follow_symlinks=False)),
+                        key=lambda e: e.name,
+                    )
             except OSError:
                 continue
-            if not stat.S_ISREG(st.st_mode):
+            for entry in children:
+                try:
+                    brain_dir = Path(entry.path) / "brain"
+                    st_b = os.stat(brain_dir, follow_symlinks=False)
+                    if stat.S_ISDIR(st_b.st_mode):
+                        candidates.append((brain_dir, False))
+                except OSError:
+                    continue
+
+        roots: list[Path] = []
+        seen_dirs: set[tuple[int, int]] = set()
+        for root, follow_root_link in candidates:
+            try:
+                st_r = os.stat(root, follow_symlinks=follow_root_link)
+            except OSError:
                 continue
-            entries.append((st.st_mtime_ns, st.st_ino, st.st_size, conv_entry.name, Path(target)))
+            if not stat.S_ISDIR(st_r.st_mode):
+                continue
+            key = (st_r.st_dev, st_r.st_ino)
+            if key in seen_dirs:
+                continue
+            seen_dirs.add(key)
+            roots.append(root)
+        return roots
+
+    def _scan_antigravity_entries(self) -> tuple[list[tuple[int, int, int, str, Path]], int]:
+        roots = self._iter_antigravity_brain_roots()
+        if not roots:
+            return [], 0
+        entries: list[tuple[int, int, int, str, Path]] = []
+        seen_files: set[tuple[int, int]] = set()
+        for root in roots:
+            try:
+                with os.scandir(root) as it:
+                    conv_dirs = sorted(
+                        (e for e in it if e.is_dir(follow_symlinks=False)),
+                        key=lambda e: e.name,
+                    )
+            except OSError:
+                continue
+            for conv_entry in conv_dirs:
+                sys_gen_dir = os.path.join(conv_entry.path, ".system_generated")
+                logs_dir = os.path.join(sys_gen_dir, "logs")
+                if os.path.islink(sys_gen_dir) or os.path.islink(logs_dir):
+                    continue
+                target = os.path.join(logs_dir, "transcript.jsonl")
+                try:
+                    st = os.stat(target, follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                fkey = (st.st_dev, st.st_ino)
+                if fkey in seen_files:
+                    continue
+                seen_files.add(fkey)
+                entries.append(
+                    (st.st_mtime_ns, st.st_ino, st.st_size, conv_entry.name, Path(target))
+                )
         total = len(entries)
         entries.sort(key=lambda item: item[0], reverse=True)
         cutoff_ns = self._cutoff_ns()
@@ -394,12 +488,19 @@ class AIChatCollector:
         checks: dict[str, Any] = {}
         p = self.paths
         ag, ag_total = self._discover_antigravity_files()
-        checks["antigravity"] = {
+        ag_roots = self._iter_antigravity_brain_roots()
+        extra_ag_roots = [
+            str(r) for r in ag_roots if not p.antigravity_brain or r != p.antigravity_brain
+        ]
+        ag_check: dict[str, Any] = {
             "path": str(p.antigravity_brain) if p.antigravity_brain else None,
             "available": ag_total > 0,
             "files": len(ag),
             "total_files": ag_total,
         }
+        if extra_ag_roots:
+            ag_check["extra_paths"] = extra_ag_roots
+        checks["antigravity"] = ag_check
         codex_entries, codex_total, codex_archived_total = self._scan_codex_entries()
         checks["codex"] = {
             "path": str(p.codex_sessions) if p.codex_sessions else None,
@@ -606,7 +707,14 @@ class AIChatCollector:
                     )
                     self._emit(sink, events, report)
                     provider_counts["codex"] = provider_counts.get("codex", 0) + len(events)
-                    saved_offset = int(next_state.get("next_offset") or st_size)
+                    raw_next_offset = next_state.get("next_offset")
+                    saved_offset = (
+                        raw_next_offset
+                        if isinstance(raw_next_offset, int)
+                        and not isinstance(raw_next_offset, bool)
+                        and raw_next_offset >= 0
+                        else st_size
+                    )
                     persisted_state = {
                         k: v for k, v in next_state.items() if k != "next_offset"
                     }
@@ -702,14 +810,15 @@ class AIChatCollector:
             source_key = f"cursor:{db_path}"
             cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
             try:
-                st_ino, st_size, st_mtime_ns, wal_size, wal_mtime_ns = self._db_freshness(db_path)
-                if self._stat_matches_checkpoint(
+                fresh = self._db_freshness(db_path)
+                if fresh is not None and self._stat_matches_checkpoint(
                     cp,
-                    inode=st_ino,
-                    file_size=st_size,
-                    mtime_ns=st_mtime_ns,
-                    wal_size=wal_size,
-                    wal_mtime_ns=wal_mtime_ns,
+                    inode=fresh[0],
+                    file_size=fresh[1],
+                    mtime_ns=fresh[2],
+                    wal_ino=fresh[3],
+                    wal_size=fresh[4],
+                    wal_mtime_ns=fresh[5],
                 ):
                     report.sources_unchanged += 1
                 else:
@@ -721,20 +830,39 @@ class AIChatCollector:
                     )
                     self._emit(sink, events, report)
                     provider_counts["cursor"] = provider_counts.get("cursor", 0) + len(events)
-                    saved_cp = checkpoints.put(
-                        self.name,
-                        source_key,
-                        inode=st_ino,
-                        file_size=st_size,
-                        mtime_ns=st_mtime_ns,
-                        cursor={
-                            "composer_counts": next_counts,
-                            "wal_size": wal_size,
-                            "wal_mtime_ns": wal_mtime_ns,
-                        },
-                    )
-                    if cp_cache is not None:
-                        cp_cache[source_key] = saved_cp
+                    if fresh is not None:
+                        st_ino, st_size, st_mtime_ns, wal_ino, wal_size, wal_mtime_ns = fresh
+                        saved_cp = checkpoints.put(
+                            self.name,
+                            source_key,
+                            inode=st_ino,
+                            file_size=st_size,
+                            mtime_ns=st_mtime_ns,
+                            cursor={
+                                "composer_counts": next_counts,
+                                "wal_ino": wal_ino,
+                                "wal_size": wal_size,
+                                "wal_mtime_ns": wal_mtime_ns,
+                            },
+                        )
+                        if cp_cache is not None:
+                            cp_cache[source_key] = saved_cp
+                    elif next_counts != seen_counts:
+                        saved_cp = checkpoints.put(
+                            self.name,
+                            source_key,
+                            inode=0,
+                            file_size=0,
+                            mtime_ns=0,
+                            cursor={
+                                "composer_counts": next_counts,
+                                "wal_ino": -1,
+                                "wal_size": -1,
+                                "wal_mtime_ns": -1,
+                            },
+                        )
+                        if cp_cache is not None:
+                            cp_cache[source_key] = saved_cp
             except Exception as exc:  # noqa: BLE001
                 report.skipped_errors += 1
                 report.errors.append(f"cursor: {exc}")
@@ -751,14 +879,15 @@ class AIChatCollector:
             source_key = f"opencode:{db_path}"
             cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
             try:
-                st_ino, st_size, st_mtime_ns, wal_size, wal_mtime_ns = self._db_freshness(db_path)
-                if self._stat_matches_checkpoint(
+                fresh = self._db_freshness(db_path)
+                if fresh is not None and self._stat_matches_checkpoint(
                     cp,
-                    inode=st_ino,
-                    file_size=st_size,
-                    mtime_ns=st_mtime_ns,
-                    wal_size=wal_size,
-                    wal_mtime_ns=wal_mtime_ns,
+                    inode=fresh[0],
+                    file_size=fresh[1],
+                    mtime_ns=fresh[2],
+                    wal_ino=fresh[3],
+                    wal_size=fresh[4],
+                    wal_mtime_ns=fresh[5],
                 ):
                     report.sources_unchanged += 1
                 else:
@@ -766,20 +895,39 @@ class AIChatCollector:
                     events, next_ts = parse_opencode_db(db_path, after_time_created=after_ts)
                     self._emit(sink, events, report)
                     provider_counts["opencode"] = provider_counts.get("opencode", 0) + len(events)
-                    saved_cp = checkpoints.put(
-                        self.name,
-                        source_key,
-                        inode=st_ino,
-                        file_size=st_size,
-                        mtime_ns=st_mtime_ns,
-                        cursor={
-                            "max_time_created": next_ts,
-                            "wal_size": wal_size,
-                            "wal_mtime_ns": wal_mtime_ns,
-                        },
-                    )
-                    if cp_cache is not None:
-                        cp_cache[source_key] = saved_cp
+                    if fresh is not None:
+                        st_ino, st_size, st_mtime_ns, wal_ino, wal_size, wal_mtime_ns = fresh
+                        saved_cp = checkpoints.put(
+                            self.name,
+                            source_key,
+                            inode=st_ino,
+                            file_size=st_size,
+                            mtime_ns=st_mtime_ns,
+                            cursor={
+                                "max_time_created": next_ts,
+                                "wal_ino": wal_ino,
+                                "wal_size": wal_size,
+                                "wal_mtime_ns": wal_mtime_ns,
+                            },
+                        )
+                        if cp_cache is not None:
+                            cp_cache[source_key] = saved_cp
+                    elif next_ts != after_ts:
+                        saved_cp = checkpoints.put(
+                            self.name,
+                            source_key,
+                            inode=0,
+                            file_size=0,
+                            mtime_ns=0,
+                            cursor={
+                                "max_time_created": next_ts,
+                                "wal_ino": -1,
+                                "wal_size": -1,
+                                "wal_mtime_ns": -1,
+                            },
+                        )
+                        if cp_cache is not None:
+                            cp_cache[source_key] = saved_cp
             except Exception as exc:  # noqa: BLE001
                 report.skipped_errors += 1
                 report.errors.append(f"opencode: {exc}")
