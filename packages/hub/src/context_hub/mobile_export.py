@@ -42,7 +42,7 @@ from .evidence_visibility import evidence_sql, lookup_only_ids, safe_text, voice
 from .evidence_visibility import has_private_evidence as _has_private_evidence
 from .markdown_sync import cap_markdown_index
 from .mobile_feedback import process_mobile_feedback_queues as process_mobile_feedback_queues
-from .mobile_grounding import snapshot_index
+from .mobile_grounding import commitment_versions, snapshot_index
 from .mobile_publish import assert_no_symlink as _assert_not_symlink
 from .mobile_publish import publish_snapshot
 from .models import now_ms
@@ -420,6 +420,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                 mem_params,
             )
         ]
+        task_versions = commitment_versions(conn, safe_memories)
         safe_decisions = [
             store._decision_dict(conn, r)
             for r in conn.execute(
@@ -630,7 +631,9 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
             people.append({**item, "markdown_path": person_md_rel})
         elif kind == "commitment":
             completed = "completed" in {t.lower() for t in item["tags"]}
-            commitments.append({**item, "completed": completed})
+            commitments.append(
+                {**item, "completed": completed, **task_versions[item["id"]].export()}
+            )
         elif kind in {"preference", "procedure", "workflow"} and not item["project"]:
             about_me.append(item)
         else:

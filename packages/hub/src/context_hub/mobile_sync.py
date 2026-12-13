@@ -141,7 +141,13 @@ def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str,
             if not feedback["ok"] and not feedback["privacy_downgraded"]:
                 return {**report, "ok": False}
             force_export |= any(
-                feedback[key] for key in ("privacy_downgraded", "commitments_acked", "remembered")
+                feedback[key]
+                for key in (
+                    "privacy_downgraded",
+                    "commitments_acked",
+                    "commitments_ignored",
+                    "remembered",
+                )
             )
 
             def still_enabled() -> bool:

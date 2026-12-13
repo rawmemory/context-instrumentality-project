@@ -462,6 +462,13 @@ CREATE TABLE IF NOT EXISTS mobile_receipts (
     PRIMARY KEY (operation, subject)
 );
 
+CREATE TABLE IF NOT EXISTS mobile_commitment_heads (
+    memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+    base_revision INTEGER NOT NULL,
+    last_revision INTEGER NOT NULL,
+    target_version TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS collector_checkpoints (
     collector TEXT NOT NULL,
     source_key TEXT NOT NULL,

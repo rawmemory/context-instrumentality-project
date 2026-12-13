@@ -8,6 +8,7 @@ import re
 import sqlite3
 import unicodedata
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 EVIDENCE_ID = re.compile(r"ev_[A-Za-z0-9_-]{1,125}")
@@ -93,3 +94,67 @@ def snapshot_index(
             if key in versions:
                 rows.add((eid, key, _stamp(key, versions[key], source)))
     return sorted(rows)
+
+
+@dataclass(frozen=True)
+class CommitmentVersion:
+    target_version: str
+    base_revision: int
+    applied_at_ms: int = 0
+    applied_ack_id: str = ""
+
+    def export(self) -> dict[str, Any]:
+        return {
+            "target_version": self.target_version,
+            "applied_at_ms": self.applied_at_ms,
+            "applied_ack_id": self.applied_ack_id,
+        }
+
+
+def commitment_versions(
+    conn: sqlite3.Connection, items: Iterable[dict[str, Any]]
+) -> dict[str, CommitmentVersion]:
+    """Bind offline actions to the reviewed task and every premise.
+
+    A chain of mobile check/uncheck operations keeps the same base revision.
+    Any other edit (even edit-then-revert) starts a new chain. A separate
+    evidence revision also invalidates outstanding requests and receipts.
+    """
+    tasks = {item["id"]: item for item in items if item["kind"] == "commitment"}
+    if not tasks:
+        return {}
+    heads = {}
+    if conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mobile_commitment_heads'"
+    ).fetchone():
+        heads = {
+            row["memory_id"]: row
+            for row in conn.execute(
+                """SELECT h.*, r.sent_at_ms, r.request_id FROM json_each(?) x
+                   CROSS JOIN mobile_commitment_heads h ON h.memory_id=x.value
+                   JOIN mobile_receipts r ON r.operation='ack' AND r.subject=h.memory_id""",
+                (json.dumps(list(tasks)),),
+            )
+        }
+    raw = _versions(conn, (eid for item in tasks.values() for eid in item["evidence_ids"]))
+    result = {}
+    for key, item in tasks.items():
+        head = heads.get(key)
+        revision = item["revision"]
+        same = head is not None and head["last_revision"] == revision
+        base = head["base_revision"] if same else revision
+        state = (
+            key,
+            base,
+            item["title"],
+            item["body"],
+            item["project"],
+            [tag for tag in item["tags"] if tag.lower() != "completed"],
+            [_stamp(key, base, raw[eid]) for eid in sorted(item["evidence_ids"])],
+        )
+        token = hashlib.sha256(json.dumps(state, separators=(",", ":")).encode()).hexdigest()
+        if same and head["target_version"] == token:
+            result[key] = CommitmentVersion(token, base, head["sent_at_ms"], head["request_id"])
+        else:
+            result[key] = CommitmentVersion(token, base)
+    return result

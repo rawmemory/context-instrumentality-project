@@ -62,8 +62,16 @@ channel or run `raw-collectors sync --collector audio`. The collector never requ
   question and verified excerpts via stdin, with no tools, hooks, user settings or MCP. No shell or vault
   request is executed by this bridge. Requests for actions are held for desktop review. Model calls may
   incur provider charges. The default local mode never launches a provider.
-- `mobile_feedback.py` handles privacy requests first. It persists exact request IDs and commitment ordering
-  alongside the affected records. `mobile_bridge.py` checks the entire evidence set again at publication and
+- `mobile_feedback.py` handles privacy requests first. A phone may toggle a commitment only on the
+  `target_version` it saw. The token binds task identity, base revision and every premise. Check/uncheck
+  operations keep that version until content, references or visibility change. The phone reconciles
+  `(applied_at_ms, applied_ack_id)` in the next verified snapshot. Update the Mac and refresh before
+  editing from an older snapshot. Legacy unversioned requests are ignored.
+- Quick notes are bounded by the 64 KiB serialized envelope, 240 title characters and 32,000 body
+  characters. Oversized input is rejected in full. A receipt includes the SHA-256 of the exact request
+  bytes. Replaying those bytes after a failed receipt write does not duplicate the note. Reusing an ID
+  with different bytes moves the conflicting request to `failed/` without confirming it.
+- `mobile_bridge.py` checks the entire evidence set again at publication and
   withdraws unchanged, locally issued replies when evidence changes or the seven-day retention period expires.
   The mobile snapshot contains neither the local receipts nor any Vault catalog entries.
 - The bridge publishes only IDs actually cited as `[ev_…]`. An uncited, mixed or malformed model answer

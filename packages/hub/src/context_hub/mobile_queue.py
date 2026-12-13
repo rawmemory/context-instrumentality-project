@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -28,6 +29,11 @@ def queue_files(directory: Path) -> list[Path]:
 
 
 def read_request(path: Path) -> dict[str, Any]:
+    return read_envelope(path)[0]
+
+
+def read_envelope(path: Path) -> tuple[dict[str, Any], str]:
+    """Hash the exact bounded bytes parsed here, never a second cloud read."""
     assert_no_symlink(path)
     info = local_file_stat(path)
     if info is None:
@@ -45,7 +51,7 @@ def read_request(path: Path) -> dict[str, Any]:
     data = json.loads(raw)
     if not isinstance(data, dict) or data.get("schema_version", 1) != 1:
         raise ValueError("Invalid request")
-    return data
+    return data, hashlib.sha256(raw).hexdigest()
 
 
 def request_id(path: Path, doc: dict[str, Any], key: str) -> str:
