@@ -1081,21 +1081,27 @@ def _invalidate_ai_chat_cache(db_path: Path | None = None) -> None:
 
 
 def _probe_raw_events_state(conn: sqlite3.Connection) -> tuple[int, int, int, dict[str, int]]:
-    """Covering-index probe (idx_raw_privacy_time) returning (active_cnt, del_cnt, max_rid, priv_active)."""
+    """Fast single-snapshot covering-index probe returning (active_cnt, del_cnt, max_rid, priv_active).
+
+    Computes `MAX(rowid)` via an uncorrelated scalar subquery (single O(log N) PK seek) inside the
+    same SQLite statement as the covering-index `GROUP BY privacy_tier, deleted` scan, preserving
+    single-snapshot atomicity under autocommit WAL reads while dropping 330k-row probe time from
+    ~295ms -> ~15ms.
+    """
     probe_rows = conn.execute(
-        """SELECT privacy_tier, deleted, COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS max_rid
+        """SELECT privacy_tier,
+                  deleted,
+                  COUNT(*) AS cnt,
+                  (SELECT COALESCE(MAX(rowid), 0) FROM raw_events) AS max_rid
            FROM raw_events
            GROUP BY privacy_tier, deleted"""
     ).fetchall()
+    cur_max_rid = int(probe_rows[0]["max_rid"] or 0) if probe_rows else 0
     cur_active_cnt = 0
     cur_del_cnt = 0
-    cur_max_rid = 0
     cur_priv_active: dict[str, int] = {}
     for pr in probe_rows:
         c = int(pr["cnt"] or 0)
-        mr = int(pr["max_rid"] or 0)
-        if mr > cur_max_rid:
-            cur_max_rid = mr
         if int(pr["deleted"] or 0) == 0:
             cur_active_cnt += c
             pt = str(pr["privacy_tier"] or "")
@@ -1612,10 +1618,9 @@ def _get_im_sessions_by_key(
                           SUM(CASE WHEN privacy_tier = 'redacted' THEN 1 ELSE 0 END) AS redacted_cnt,
                           COUNT(*) AS message_count,
                           MAX(t_start) AS last_t_start
-                   FROM raw_events
-                   WHERE deleted = 0
+                   FROM raw_events {index_hint}
+                   WHERE {rowid_prefix}deleted = 0
                      {where_src_clause}
-                     {rowid_clause}
                      AND kind NOT IN ('moment_post', 'article_read', 'favorite_item', 'channel_video', 'miniprogram_view')
                      AND json_extract(event_json, '$.context.session_id') IS NOT NULL
                      AND json_extract(event_json, '$.context.session_id') != ''
@@ -1624,16 +1629,26 @@ def _get_im_sessions_by_key(
                    GROUP BY sid, source"""
 
             if delta_base is not None:
+                # Force INTEGER PRIMARY KEY seek (`rowid > ?`) via `NOT INDEXED`; otherwise SQLite's
+                # planner chooses `SCAN raw_events USING INDEX idx_raw_source_session` across 300k+ rows!
                 rows = active_conn.execute(
-                    agg_sql_tmpl.format(where_src_clause=where_src_delta, rowid_clause="AND rowid > ?"),
-                    [*params, prev_max_rid],
+                    agg_sql_tmpl.format(
+                        index_hint="NOT INDEXED",
+                        rowid_prefix="rowid > ? AND ",
+                        where_src_clause=where_src_delta,
+                    ),
+                    [prev_max_rid, *params],
                 ).fetchall()
                 by_key = delta_base
                 for r in rows:
                     _merge_im_session_row(by_key, r)
             else:
                 rows = active_conn.execute(
-                    agg_sql_tmpl.format(where_src_clause=where_src, rowid_clause=""),
+                    agg_sql_tmpl.format(
+                        index_hint="",
+                        rowid_prefix="",
+                        where_src_clause=where_src,
+                    ),
                     params,
                 ).fetchall()
                 by_key = {}
