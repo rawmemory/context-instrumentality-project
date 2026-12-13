@@ -87,6 +87,7 @@ from .agent_connect import (
 from .app_update import check_app_update, dismiss_app_update
 from .plugin_conformance import verify_plugin_conformance
 from .plugin_manager import PluginManager
+from .workbench_decision_versions import restore_version
 from .workbench_memory_atlas import fetch_derived_artifact_counts
 
 _UPLOAD_ALLOWED_SUFFIXES = (".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm", ".zip")
@@ -6762,7 +6763,7 @@ def build_channels_and_vault_router(
             raise HTTPException(403, "原文仅本机可见、已过期或缺失，不能开启 Agent 读取。")
 
     @router.post("/api/timeline/memory/feedback")
-    def timeline_memory_feedback(payload: TimelineFeedbackIn) -> dict[str, Any]:
+    def timeline_memory_feedback(payload: TimelineFeedbackIn) -> Any:
         """Record owner feedback on a timeline artifact and immediately apply closed-loop Hub updates."""
         now = now_ms()
         proj: str | None = None
@@ -6774,28 +6775,13 @@ def build_channels_and_vault_router(
                 row = conn.execute("SELECT * FROM decisions WHERE id=?", (payload.target_id,)).fetchone()
                 if row is None:
                     raise HTTPException(status_code=404, detail="Decision not found")
-                if payload.apply_action and payload.verdict == "accurate":
-                    _check_decision_source(row)
                 proj = row["project"]
                 snapshot = f"{row['topic']}: {row['statement']}"
                 if payload.apply_action:
                     if payload.verdict == "accurate":
-                        conn.execute(
-                            """UPDATE decisions
-                               SET trust_level='user_direct', authority='user_confirmed',
-                                   status=CASE WHEN status='retracted' THEN 'active' ELSE status END,
-                                   revision=revision+1, updated_at=?
-                               WHERE id=?""",
-                            (now, payload.target_id),
-                        )
-                        conn.execute("DELETE FROM decisions_fts WHERE decision_id=?", (payload.target_id,))
-                        conn.execute(
-                            "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
-                            (
-                                payload.target_id,
-                                index_tokens(f"{row['project']}\n{row['topic']}\n{row['statement']}"),
-                            ),
-                        )
+                        restored = restore_version(store, conn, row, now, action="verify")
+                        if isinstance(restored, JSONResponse):
+                            return restored
                         action_applied = "verified"
                     elif payload.verdict in {"stale", "noise"}:
                         action_applied = "retract_pending"
@@ -6978,6 +6964,8 @@ def build_channels_and_vault_router(
                     if old is None:
                         raise HTTPException(status_code=404, detail="Decision not found")
                     _check_decision_source(old)
+                    if old["status"] != "active" or old["superseded_by"]:
+                        raise HTTPException(409, "决策已撤回或被取代，请刷新后编辑当前版本。")
                     ev_ids = [
                         str(r["raw_id"])
                         for r in conn.execute(
@@ -7059,50 +7047,11 @@ def build_channels_and_vault_router(
                 row = conn.execute("SELECT * FROM decisions WHERE id=?", (payload.target_id,)).fetchone()
                 if row is None:
                     raise HTTPException(status_code=404, detail="Decision not found")
-                _check_decision_source(row)
-                if str(row["status"] or "") == "superseded" and row["superseded_by"]:
-                    cur_id = str(row["superseded_by"] or "").strip()
-                    seen_ids: set[str] = set()
-                    latest_active_id: str | None = None
-                    while cur_id and cur_id not in seen_ids and len(seen_ids) < 20:
-                        seen_ids.add(cur_id)
-                        nxt = conn.execute(
-                            "SELECT id, status, superseded_by FROM decisions WHERE id=?",
-                            (cur_id,),
-                        ).fetchone()
-                        if nxt is None:
-                            break
-                        if str(nxt["status"] or "") == "active":
-                            latest_active_id = str(nxt["id"])
-                        cur_id = str(nxt["superseded_by"] or "").strip()
-                    if latest_active_id is not None:
-                        msg = "该决策已被新版本取代，请查看最新版本"
-                        return JSONResponse(
-                            status_code=409,
-                            content={
-                                "ok": False,
-                                "error": msg,
-                                "detail": msg,
-                                "superseded_by": latest_active_id,
-                            },
-                        )
+                restored = restore_version(store, conn, row, now, action="restore")
+                if isinstance(restored, JSONResponse):
+                    return restored
                 proj = row["project"]
                 snapshot = f"{row['topic']}: {row['statement']}"
-                conn.execute(
-                    """UPDATE decisions
-                       SET status='active', invalid_at=NULL, superseded_by=NULL, trust_level='user_direct',
-                           revision=revision+1, updated_at=?
-                       WHERE id=?""",
-                    (now, payload.target_id),
-                )
-                conn.execute("DELETE FROM decisions_fts WHERE decision_id=?", (payload.target_id,))
-                conn.execute(
-                    "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
-                    (
-                        payload.target_id,
-                        index_tokens(f"{row['project']}\n{row['topic']}\n{row['statement']}"),
-                    ),
-                )
             elif payload.artifact_type == "memory":
                 row = conn.execute("SELECT * FROM memories WHERE id=?", (payload.target_id,)).fetchone()
                 if row is None:

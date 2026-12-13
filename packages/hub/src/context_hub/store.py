@@ -4752,7 +4752,7 @@ class HubStore:
 
                 if dec_in.supersedes_decision_id:
                     old = conn.execute(
-                        "SELECT id, status FROM decisions WHERE id=?",
+                        "SELECT id, status, superseded_by FROM decisions WHERE id=?",
                         (dec_in.supersedes_decision_id,),
                     ).fetchone()
                     if old is None:
@@ -4761,6 +4761,8 @@ class HubStore:
                         )
                     if not allow_local_only and not derivative_allowed(conn, "decision", old["id"]):
                         raise HubStoreError("Superseded decision is unavailable", 403)
+                    if old["status"] != "active" or old["superseded_by"]:
+                        raise HubStoreError("Decision has changed. Refresh the active version before editing.", 409)
                     conn.execute(
                         """UPDATE decisions
                            SET status='superseded', invalid_at=?, superseded_by=?,

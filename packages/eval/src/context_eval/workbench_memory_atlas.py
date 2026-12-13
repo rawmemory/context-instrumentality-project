@@ -53,12 +53,12 @@ from context_hub.evidence_visibility import (
     visible_profiles,
     withheld_project_refs,
 )
-from context_hub.evidence_withdrawal import plan_decision_updates
 from context_hub.models import classify_transcript_verification, now_ms
 from context_hub.privacy import redact_sensitive_text
 from context_hub.store import HubStore
 from context_hub.tokenizer import index_tokens
 
+from .workbench_decision_versions import restore_version
 from .workbench_flow import select_flow_page
 from .workbench_profile_review import register_profile_review
 from .workbench_proposal_review import register_proposal_review
@@ -1949,67 +1949,13 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 ).fetchone()
                 if dec_row is None:
                     raise HTTPException(status_code=404, detail="Memory or decision not found")
-                if dec_row["source_review"]:
-                    raise HTTPException(409, "原文已变更或删除，请依据新证据重新记录决策。")
                 artifact_type = "decision"
                 project = _norm_project(dec_row["project"])
-                cur_status = str(dec_row["status"] or "active")
-                direct_sup_by = str(dec_row["superseded_by"] or "").strip()
-                if cur_status == "superseded" and direct_sup_by:
-                    active_succ = _find_active_superseding_decision(conn, direct_sup_by)
-                    if active_succ is not None:
-                        active_succ_id = str(active_succ["id"])
-                        if not do_rollback:
-                            msg = "该决策已被新版本取代，请查看最新版本"
-                            return JSONResponse(
-                                status_code=409,
-                                content={
-                                    "ok": False,
-                                    "error": msg,
-                                    "detail": msg,
-                                    "superseded_by": active_succ_id,
-                                    "direct_superseded_by": direct_sup_by,
-                                },
-                            )
-                        conn.execute(
-                            """UPDATE decisions
-                               SET status = 'superseded', invalid_at = ?, superseded_by = ?, updated_at = ?
-                               WHERE id = ?""",
-                            (ts, item_id, ts, active_succ_id),
-                        )
-                        conn.execute(
-                            "DELETE FROM decisions_fts WHERE decision_id = ?",
-                            (active_succ_id,),
-                        )
-                        plan_decision_updates(store, conn, active_succ_id, ts)
-                        rolled_back_from = active_succ_id
-                was_inactive = cur_status != "active"
-                if was_inactive:
-                    conn.execute(
-                        """UPDATE decisions
-                           SET status = 'active', invalid_at = NULL, superseded_by = NULL, updated_at = ?
-                           WHERE id = ?""",
-                        (ts, item_id),
-                    )
-                    conn.execute(
-                        "DELETE FROM decisions_fts WHERE decision_id = ?",
-                        (item_id,),
-                    )
-                    conn.execute(
-                        "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
-                        (
-                            item_id,
-                            index_tokens(
-                                f"{dec_row['project']}\n{dec_row['topic']}\n{dec_row['statement']}"
-                            ),
-                        ),
-                    )
-                    plan_decision_updates(store, conn, item_id, ts)
-                else:
-                    conn.execute(
-                        "UPDATE decisions SET updated_at = ? WHERE id = ?",
-                        (ts, item_id),
-                    )
+                restored = restore_version(store, conn, dec_row, ts, action="wake", rollback=do_rollback)
+                if isinstance(restored, JSONResponse):
+                    return restored
+                rolled_back_from = restored
+                was_inactive = dec_row["status"] != "active"
 
         cleared_dismiss = _clear_dismiss_adjudication_if_needed(
             root_path,
@@ -2040,27 +1986,6 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
 
 class _WakeMemoryIn(BaseModel):
     rollback: bool = False
-
-
-def _find_active_superseding_decision(
-    conn: sqlite3.Connection,
-    start_superseded_by: str | None,
-) -> sqlite3.Row | None:
-    """Walk `superseded_by` forward (cycle-guarded) to find a still-active newer decision."""
-    cur_id = str(start_superseded_by or "").strip()
-    seen: set[str] = set()
-    hops = 0
-    latest_active: sqlite3.Row | None = None
-    while cur_id and cur_id not in seen and hops < _MAX_CHAIN_HOPS:
-        seen.add(cur_id)
-        hops += 1
-        nxt = conn.execute("SELECT * FROM decisions WHERE id = ?", (cur_id,)).fetchone()
-        if nxt is None:
-            break
-        if str(nxt["status"] or "") == "active":
-            latest_active = nxt
-        cur_id = str(nxt["superseded_by"] or "").strip()
-    return latest_active
 
 
 def _provenance_for_artifact(
