@@ -244,6 +244,16 @@ def _load_shareable_knowledge_cards(
     return cards
 
 
+def _search_pairs(doc: dict[str, Any]) -> str:
+    """FTS5 unicode61 treats adjacent Han text as a word. Add internal pairs for questions."""
+    pairs: dict[str, None] = {}
+    for col in ("title", "body", "project"):
+        for run in re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]{2,}", doc.get(col) or ""):
+            for i in range(len(run) - 1):
+                pairs.setdefault(run[i : i + 2], None)
+    return " ".join(pairs)
+
+
 def _build_mobile_fts_sqlite(
     dest_path: Path, docs: list[dict[str, Any]], index: list[tuple[str, str, str]]
 ) -> None:
@@ -282,6 +292,7 @@ def _build_mobile_fts_sqlite(
                     title,
                     body,
                     project,
+                    han_pairs,
                     tokenize='unicode61 remove_diacritics 2'
                 )"""
             )
@@ -289,7 +300,9 @@ def _build_mobile_fts_sqlite(
                 evidence_id TEXT NOT NULL, doc_id TEXT NOT NULL, stamp TEXT NOT NULL,
                 PRIMARY KEY(evidence_id, stamp, doc_id)) WITHOUT ROWID""")
             conn.executemany("INSERT INTO evidence_index VALUES (?,?,?)", index)
-            for d in deduped.values():
+            # FTS rowid is the stable tie-break for common phrases. Assign the
+            # lowest IDs to the newest items before building either table.
+            for d in sorted(deduped.values(), key=lambda row: -int(row.get("updated_at") or 0)):
                 conn.execute(
                     """INSERT INTO docs
                        (id, doc_type, title, body, project, source, evidence_ids_json, updated_at)
@@ -306,8 +319,8 @@ def _build_mobile_fts_sqlite(
                     ),
                 )
                 conn.execute(
-                    "INSERT INTO docs_fts (id, title, body, project) VALUES (?, ?, ?, ?)",
-                    (d["id"], d["title"], d["body"], d.get("project") or ""),
+                    "INSERT INTO docs_fts (id, title, body, project, han_pairs) VALUES (?,?,?,?,?)",
+                    (d["id"], d["title"], d["body"], d.get("project") or "", _search_pairs(d)),
                 )
             conn.commit()
             conn.execute("VACUUM")

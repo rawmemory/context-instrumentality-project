@@ -767,3 +767,36 @@ def test_pause_during_delegation_withholds_answer_and_queue_can_resume(tmp_path,
         assert other.exists()
     finally:
         store.close()
+
+
+def test_mobile_fts_indexes_internal_chinese_pairs_without_expanding_visible_text(tmp_path):
+    store = HubStore(tmp_path / "hub")
+    try:
+        ids = _seed_store(store)
+        out = tmp_path / "mobile"
+        export_mobile_snapshot(store, out)
+        db = sqlite3.connect((out / "mobile_fts.sqlite").as_uri() + "?mode=ro", uri=True)
+        try:
+            rows = db.execute(
+                """SELECT d.id,d.title,d.body FROM docs_fts f
+                JOIN docs d ON d.id=f.id WHERE docs_fts MATCH ?""",
+                ('"双端" AND "脱敏"',),
+            ).fetchall()
+            assert (
+                ids["m_commit"],
+                "下周五发布 Record for Agent 2.0 TestFlight",
+                "完成双端录音和脱敏快照导出后发布内测。",
+            ) in rows
+            assert not db.execute(
+                "SELECT id FROM docs_fts WHERE docs_fts MATCH ?", ('"银行" OR "私密" OR "密码"',)
+            ).fetchall()
+            order = [
+                row[0] for row in db.execute(
+                    "SELECT d.updated_at FROM docs_fts f JOIN docs d ON d.id=f.id ORDER BY f.rowid"
+                )
+            ]
+            assert len(order) > 1 and order == sorted(order, reverse=True)
+        finally:
+            db.close()
+    finally:
+        store.close()
