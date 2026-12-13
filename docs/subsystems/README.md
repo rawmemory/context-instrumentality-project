@@ -42,6 +42,11 @@ channel or run `raw-collectors sync --collector audio`. The collector never requ
   `nightly_closings` alongside normal evidenced commitments and people. `audio_curation.py` verifies literal
   quotes and keeps local descriptions keyed by evidence and transcript digest. The exporter rebuilds scene
   times, recording IDs and offsets from current L0. No speaker identity is inferred from the recording device.
+- Use the recorded time zone for labels, daily grouping and date conversion. UTC fallback is labeled on
+  the phone and in curator excerpts. A missing zone or a clip spanning midnight cannot establish a new
+  absolute date. `voice_calendar.py` checks explicit Chinese and English dates and clock times in titles,
+  bodies, decisions and mobile descriptions. Unsupported dates require owner review. Keep relative wording
+  in the original quote. The calendar check cannot establish semantic correctness.
 - A highlighted or transcript-checked recording can still be a broadcast. `spoken_intent.py` checks the
   original sentence including punctuation outside the selected quote. A validated conversation can remain a
   moment. Cross-session use requires an additional personal cue such as a directed reminder, handoff or

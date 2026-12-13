@@ -96,6 +96,7 @@ from .tokenizer import (
     normalize_text,
     score_query_salience,
 )
+from .voice_calendar import date_conflicts
 from .voice_quality import RECORDING_TRANSPORTS, capture_score, coverage_by_windows, covered
 
 _current_now_ms = now_ms
@@ -4731,11 +4732,14 @@ class HubStore:
                 if (unconfirmed_words(notes, decision.evidence_ids, decision.statement)
                         or (decision.supersedes_decision_id and notes.keys() & set(decision.evidence_ids))):
                     raise HubStoreError("Decision requires the reviewed utterance or owner confirmation", 409)
+            if date_conflicts(conn, ((d.evidence_ids, d.topic, d.statement) for d in model.decisions)):
+                raise HubStoreError("Decision date is not supported by the recording", 409)
             held = prior_review | {
                 ref for item in model.memories
                 if any(t.strip().casefold() == "tentative" for t in item.tags)
                 for ref in item.evidence_ids
             }
+            held.update(date_conflicts(conn, ((m.evidence_ids, m.title, m.body) for m in model.memories)))
             if notes:
                 for memory in model.memories:
                     held.update(unconfirmed_words(notes, memory.evidence_ids, memory.body))
@@ -5370,6 +5374,8 @@ class HubStore:
                     raise HubStoreError("Use fresh evidence to revise a reviewed source", 409)
                 if unconfirmed_words(spoken_notes(conn, refs), model.evidence_ids, model.body):
                     raise HubStoreError("Voice memory must match the reviewed utterance", 409)
+                if date_conflicts(conn, [(model.evidence_ids, model.title, model.body)]):
+                    raise HubStoreError("Memory date is not supported by the recording", 409)
             mem_id = self._save_memory_tx(
                 conn,
                 model,

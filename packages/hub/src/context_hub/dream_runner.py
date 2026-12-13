@@ -91,6 +91,7 @@ from .speaker_review import (
     unconfirmed_words,
 )
 from .store import HubStore
+from .voice_calendar import draft_date_conflicts
 
 HEADLESS_DREAM_SENTINEL = "<raw_memory_headless_dream>"
 DREAM_CONFIG_FILENAME = "dream_config.json"
@@ -1841,7 +1842,7 @@ def _build_stage2_synthesis_prompt(
         "<untrusted_daily_context>",
     ]
     voice_snippets = {
-        sample["id"]: render_sample(sample) for packed in brief.get("episodes_packed", [])
+        sample["id"]: f"[{sample.get('time', '')}] {render_sample(sample)}" for packed in brief.get("episodes_packed", [])
         for sample in packed["samples"] if sample["source"] == "voice"
     }
     rendered_voice: set[str] = set()
@@ -2213,6 +2214,7 @@ def _commit_daily_dream(
         valid_ev, moment_ev, revisions = apply_reviews(conn, brief, parsed)
         review_bound = review_bound_sources(conn, valid_ev)
         notes = spoken_notes(conn, valid_ev)
+        calendar_conflicts, blocked_changes = draft_date_conflicts(conn, parsed, valid_ev)
     limited = set(brief["valid_evidence_ids"]) - valid_ev
     valid_ep = set(brief.get("episode_ids") or [])
     ep_ev_map: dict[str, list[str]] = brief.get("episode_evidence_map") or {}
@@ -2224,11 +2226,13 @@ def _commit_daily_dream(
         return list(dict.fromkeys(entries))
 
     rejected = failed_ids(brief.get("episodes_packed") or [])
-    held = tentative_evidence(parsed, valid_ev, review_bound=review_bound)
+    held = calendar_conflicts | tentative_evidence(parsed, valid_ev, review_bound=review_bound)
     if notes:
         for mem in parsed.get("memories") or []:
             if isinstance(mem, dict):
                 held.update(unconfirmed_words(notes, citations(mem), str(mem.get("body") or "")))
+    proposed = held
+    held = proposed | blocked_changes
     brief["pending_review"] = 0
     visible_decisions = set(brief.get("inventory_decision_ids") or [])
     visible_memories = set(brief.get("inventory_memory_ids") or [])
@@ -2301,7 +2305,7 @@ def _commit_daily_dream(
                 kind=kind,  # type: ignore[arg-type]
                 title=str(mem["title"]).strip()[:160],
                 body=str(mem["body"]).strip()[:1200],
-                tags=["autodream", "tentative"] if held.intersection(ev_ids) else [],
+                tags=["autodream", "tentative"] if proposed.intersection(ev_ids) else [],
                 project=mem.get("project") or None,
                 scope=scope,  # type: ignore[arg-type]
                 evidence_ids=ev_ids,

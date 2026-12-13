@@ -90,9 +90,11 @@ from .models import (
 )
 from .privacy import detect_outbound_sensitive, redact_agent_payload, redact_sensitive_text
 from .project_resolver import _GENERIC_DIRS, normalize_project_slug
+from .recording_calendar import recording_time_label
 from .speaker_review import render_sample, review_hint, spoken_notes, unconfirmed_words
 from .store import HubStore
 from .tokenizer import index_tokens
+from .voice_calendar import draft_date_conflicts
 from .wiki_v6 import (
     is_pseudo_self_turn,
     lint_wiki_v6,
@@ -386,9 +388,13 @@ def pack_episode_samples(
         if frames.screen_row(rr, body_raw)[0]:
             continue
         focus = None
+        voice_context = {}
         if src == "voice" and "event_json" in set(rr.keys()) and rr["event_json"]:
             with contextlib.suppress(AttributeError, TypeError, ValueError):
-                focus = highlighted_excerpt(json.loads(rr["event_json"]), body_raw, max_snippet_len)
+                payload = json.loads(rr["event_json"])
+                if isinstance(payload.get("context"), dict):
+                    voice_context = payload["context"]
+                focus = highlighted_excerpt(payload, body_raw, max_snippet_len)
         snippet = _clean_excerpt(focus or body_raw, max_len=max_snippet_len)
         title = "" if focus or reply is not None else _clean_excerpt(str(rr["title"] or ""), max_len=120)
         if not snippet and not title:
@@ -398,7 +404,8 @@ def pack_episode_samples(
                 "id": str(rr["id"]),
                 "source": src,
                 "actor": actor,
-                "time": _format_ts_local(int(rr["t_start"] or 0)),
+                "time": recording_time_label(voice_context, int(rr["t_start"] or 0)) if src == "voice"
+                else _format_ts_local(int(rr["t_start"] or 0)),
                 "t_start": int(rr["t_start"] or 0),
                 "title": title,
                 "snippet": snippet,
@@ -3049,7 +3056,8 @@ def run_historical_dream_backfill(
         with store._tx(False) as conn:
             review_bound = review_bound_sources(conn, all_valid_ev_ids)
             notes = spoken_notes(conn, all_valid_ev_ids)
-        held = tentative_evidence(final_raw, all_valid_ev_ids, review_bound=review_bound)
+            calendar_conflicts, blocked_changes = draft_date_conflicts(conn, final_raw, all_valid_ev_ids)
+        held = calendar_conflicts | tentative_evidence(final_raw, all_valid_ev_ids, review_bound=review_bound)
         for mem in final_raw.get("memories") or []:
             if notes and isinstance(mem, dict):
                 held.update(unconfirmed_words(notes, citations(mem, all_valid_ev_ids), str(mem.get("body") or "")))
@@ -3060,6 +3068,8 @@ def run_historical_dream_backfill(
             held.update(tentative_evidence(playbook, all_valid_ev_ids))
         # A reviewed utterance can support its exact wording. Neither a historical
         # paraphrase nor a generic profile, wiki or replacement has that scope.
+        proposed = held
+        held = proposed | blocked_changes
         promotable = all_valid_ev_ids - rejected - held - review_bound - notes.keys()
         partial_synthesis = bool(held) or bool(notes and any(
             notes.keys() & set(citations(item, all_valid_ev_ids))
@@ -3090,7 +3100,7 @@ def run_historical_dream_backfill(
                 proj = None
             if kind in {"preference", "workflow", "commitment"} and rejected.intersection(evs):
                 continue
-            tags = ["autodream_v3", "tentative" if held.intersection(evs) else "confirmed"]
+            tags = ["autodream_v3", "tentative" if proposed.intersection(evs) else "confirmed"]
             final_memories_in.append(
                 MemoryCurationIn(
                     kind=kind,  # type: ignore[arg-type]

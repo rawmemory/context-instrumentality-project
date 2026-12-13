@@ -13,6 +13,7 @@ from .audio_narrative import build_fallback_timeline_days, verify_moment_quote_i
 from .cloud_files import local_file_stat, safe_directory
 from .evidence_visibility import safe_text, voice_event
 from .models import now_ms
+from .voice_calendar import closing_dates_match, moment_dates_match
 
 if TYPE_CHECKING:
     from .store import HubStore
@@ -95,6 +96,7 @@ def save_audio_moments(
                     or reason == "empty_optional"
                     or safe_text(quote) != quote
                     or not matches_reviewed_turn(by_id[eid], quote)
+                    or not moment_dates_match(by_id[eid], candidate)
                 ):
                     continue
                 moments[eid] = {
@@ -117,8 +119,10 @@ def save_audio_moments(
                 and ids
                 and all(isinstance(i, str) and i in accepted for i in ids)
             ):
-                closing = safe_text(c.get("text"))[:480]
-                break
+                text = safe_text(c.get("text"))[:480]
+                if closing_dates_match(text, (by_id[i] for i in ids)):
+                    closing = text
+                    break
         # Only a description overlay. All audio anchors, dates, IDs and grouping are
         # rebuilt from the current eligible L0 events at export time.
         atomic_write_json(

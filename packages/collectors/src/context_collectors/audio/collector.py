@@ -19,11 +19,11 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from context_hub.audio_highlights import offsets as highlight_offsets
 from context_hub.cloud_files import local_file_stat
 from context_hub.models import Privacy, RawEventIn
+from context_hub.recording_calendar import recording_zone
 from context_hub.voice_quality import (
     capture_score,
     coverage_by_windows,
@@ -403,18 +403,15 @@ def _build_voice_event(
         else str(manifest.get("recordingGroupID") or manifest.get("sessionID") or recording_id)
     )
     seq = manifest.get("sequence")
-    tz_id = manifest.get("timeZoneIdentifier")
+    zone = recording_zone({
+        "time_zone": manifest.get("timeZoneIdentifier", manifest.get("timeZone")),
+        "time_zone_source": manifest.get("timeZoneSource"),
+    })
+    tz_id = zone.key if zone else None
     loc = manifest.get("location")
 
     snippet = text.strip().splitlines()[0][:80] if text.strip() else "录音片段"
-    rec_tz: datetime.tzinfo | None = None
-    if isinstance(tz_id, str) and tz_id.strip():
-        try:
-            rec_tz = ZoneInfo(tz_id.strip())
-        except (ZoneInfoNotFoundError, ValueError, KeyError):
-            rec_tz = None
-    if rec_tz is None:
-        rec_tz = datetime.datetime.now().astimezone().tzinfo or datetime.UTC
+    rec_tz = zone or datetime.UTC
     dt_label = (
         datetime.datetime.fromtimestamp(t_start / 1000.0, tz=rec_tz).strftime("%m-%d %H:%M")
         if t_start > 0

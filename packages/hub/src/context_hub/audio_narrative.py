@@ -17,10 +17,10 @@ import datetime
 import re
 import unicodedata
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .audio_highlights import marked_turns, offsets, reviewed_words
 from .privacy import redact_sensitive_text
+from .recording_calendar import recording_zone
 
 _PUNCT_SPACE_RE = re.compile(r"[\s\W_]+", re.UNICODE)
 _SENTENCE_SPLIT_RE = re.compile(r"[。！？!?；;\n]+")
@@ -217,15 +217,6 @@ def validate_and_filter_timeline_day(
     return result, stats
 
 
-def _resolve_tz(tz_id: str | None) -> datetime.tzinfo:
-    if tz_id:
-        try:
-            return ZoneInfo(tz_id)
-        except (ZoneInfoNotFoundError, ValueError, KeyError):
-            pass
-    return datetime.datetime.now().astimezone().tzinfo or datetime.UTC
-
-
 def _extract_natural_quote(text: str, max_len: int = 44) -> str | None:
     for seg in _SENTENCE_SPLIT_RE.split(text.strip()):
         cleaned = seg.strip()
@@ -256,7 +247,7 @@ def build_fallback_timeline_days(
         if t_start <= 0:
             continue
         ctx = ev.get("context") if isinstance(ev.get("context"), dict) else {}
-        tz = _resolve_tz(ctx.get("time_zone"))
+        tz = recording_zone(ctx) or datetime.UTC
         day_str = datetime.datetime.fromtimestamp(t_start / 1000.0, tz=tz).strftime("%Y-%m-%d")
         by_day.setdefault(day_str, []).append(ev)
 
@@ -270,21 +261,25 @@ def build_fallback_timeline_days(
         current_scene_events: list[dict[str, Any]] = []
         prev_end = -1
         prev_loc: str | None = None
+        prev_zone = None
 
         for ev in day_events:
             t_start = int(ev.get("t_start") or 0)
             t_end = max(t_start, int(ev.get("t_end") or t_start))
             ctx = ev.get("context") if isinstance(ev.get("context"), dict) else {}
             loc_label = str(ctx.get("coarse_location_label") or "").strip() or None
+            zone = recording_zone(ctx)
             if current_scene_events and (
                 (prev_end > 0 and (t_start - prev_end) > gap_ms)
                 or (loc_label and prev_loc and loc_label != prev_loc)
+                or zone != prev_zone
             ):
                 scenes.append(_render_scene(day_str, len(scenes) + 1, current_scene_events))
                 current_scene_events = []
                 prev_loc = None
             current_scene_events.append(ev)
             prev_end = t_end
+            prev_zone = zone
             if loc_label:
                 prev_loc = loc_label
 
@@ -308,7 +303,7 @@ def build_fallback_timeline_days(
 def _render_scene(day_str: str, index: int, events: list[dict[str, Any]]) -> dict[str, Any]:
     first = events[0]
     first_ctx = first.get("context") if isinstance(first.get("context"), dict) else {}
-    tz = _resolve_tz(first_ctx.get("time_zone"))
+    tz = recording_zone(first_ctx) or datetime.UTC
     t_start = int(first.get("t_start") or 0)
     t_end = max(int(e.get("t_end") or e.get("t_start") or 0) for e in events)
     hour = datetime.datetime.fromtimestamp(t_start / 1000.0, tz=tz).hour
@@ -332,6 +327,8 @@ def _render_scene(day_str: str, index: int, events: list[dict[str, Any]]) -> dic
         ev_t = int(ev.get("t_start") or 0)
         ev_end = max(ev_t, int(ev.get("t_end") or ev_t))
         time_label = datetime.datetime.fromtimestamp(ev_t / 1000.0, tz=tz).strftime("%H:%M")
+        if recording_zone(ctx) is None:
+            time_label += " UTC"
         raw_text = str(ev.get("body_text") or ev.get("text") or "").strip()
         reviewed = reviewed_words(ctx, raw_text)
         if reviewed is not None:

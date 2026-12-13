@@ -48,6 +48,7 @@ from .mobile_publish import publish_snapshot
 from .models import now_ms
 from .privacy import redact_sensitive_text
 from .store import HubStore, HubStoreError
+from .voice_calendar import closing_dates_match, moment_dates_match
 
 MOBILE_SNAPSHOT_SCHEMA_VERSION = 1
 _SLUG_RE = re.compile(r"[^\w\u4e00-\u9fff-]+", re.UNICODE)
@@ -543,6 +544,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                     or any(
                         m.get("transcript_hash") != transcript_hash(l0_voice_texts[eid])
                         or not matches_reviewed_turn(by_id[eid], str(m.get("verbatim_quote") or ""))
+                        or not moment_dates_match(by_id[eid], m)
                         for eid, m in prior.items()
                     )
                 ):
@@ -560,7 +562,9 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                                 {k: desc[k] for k in ("headline", "summary", "verbatim_quote")}
                             )
                             moment["scene_title"] = safe_text(prior[eid].get("scene_title"))[:36]
-                day["nightly_closing"] = validated["nightly_closing"]
+                closing_text = validated["nightly_closing"]
+                if closing_text and closing_dates_match(closing_text, (by_id[i] for i in prior)):
+                    day["nightly_closing"] = closing_text
             except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
                 continue
     for day in merged_days.values():
