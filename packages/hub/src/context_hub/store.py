@@ -9195,6 +9195,7 @@ class HubStore:
         since_ms: int | None = None,
         until_ms: int | None = None,
         limit: int = 500,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         """Deterministically triage pure low-signal ambient episodes into `skipped_low_signal`.
 
@@ -9222,7 +9223,7 @@ class HubStore:
         triaged_ids: list[str] = []
         with self._tx(False) as conn:
             ep_rows = conn.execute(
-                f"""SELECT id, primary_source, t_start, t_end
+                f"""SELECT id, primary_source, t_start, t_end, revision, updated_at
                     FROM episodes
                     WHERE {' AND '.join(where)}
                     ORDER BY t_end DESC LIMIT ?""",
@@ -9262,16 +9263,21 @@ class HubStore:
                 if not has_substantive:
                     triaged_ids.append(str(ep["id"]))
 
-        if triaged_ids:
+        if triaged_ids and not dry_run:
+            # A collector may have added a substantive turn since the read.
+            expected = {ep["id"]: (ep["revision"], ep["updated_at"]) for ep in ep_rows}
+            applied = []
             with self._tx(True) as conn:
-                for i in range(0, len(triaged_ids), 200):
-                    chunk = triaged_ids[i : i + 200]
-                    ph = ",".join("?" for _ in chunk)
-                    conn.execute(
-                        f"UPDATE episodes SET status = 'skipped_low_signal', updated_at = ? WHERE status='pending_curation' AND id IN ({ph})",
-                        [now, *chunk],
+                for key in triaged_ids:
+                    update = conn.execute(
+                        """UPDATE episodes SET status='skipped_low_signal',updated_at=?,revision=revision+1
+                           WHERE id=? AND status='pending_curation' AND revision=? AND updated_at=?""",
+                        (now, key, *expected[key]),
                     )
-        return {"triaged_count": len(triaged_ids), "triaged_ids": triaged_ids[:50]}
+                    if update.rowcount:
+                        applied.append(key)
+            triaged_ids = applied
+        return {"triaged_count": len(triaged_ids), "triaged_ids": triaged_ids if dry_run else triaged_ids[:50]}
 
     def render_hot_memory_index(
         self,

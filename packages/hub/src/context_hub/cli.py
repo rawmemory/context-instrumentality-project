@@ -1736,7 +1736,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 print(
                     json.dumps(
-                        {k: v for k, v in brief.items() if k != "prompt_text"},
+                        {k: v for k, v in brief.items() if k != "prompt_text" and not k.startswith("_")},
                         ensure_ascii=False,
                         indent=2,
                     )

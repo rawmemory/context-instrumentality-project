@@ -103,3 +103,20 @@ Verify with `uv run pytest tests/test_voice_dream_pipeline.py tests/test_audio_n
   Collection resumes when metadata is resident. The scanner never initiates a download.
 
 Verify with `uv run pytest tests/test_collector_delivery_integrity.py tests/test_phase2_collectors.py tests/test_audio_icloud_integrity.py tests/test_m3_atlas_channels_agents_ui.py`.
+
+### Daily synthesis while collection continues
+
+- `context_hub/dream_runner.py` rechecks the input before sending a prompt, including model
+  retries, then checks again under the writer lock. Dry runs simulate low-signal triage and
+  leave the run ledger, brief and manifest untouched. Real triage compares the original
+  revision and timestamp so newly arrived turns remain eligible.
+- `curation_safety.py` binds each pending episode to its stable fields and the ordered revisions
+  and visibility of all members, including unsampled ones. Only a proven append of eligible
+  events to a subset of episodes permits a partial daily commit. Changed episodes stay pending.
+  Only additions supported entirely by unchanged evidence can proceed. Profile rewrites,
+  supersession, deletion and annotation acknowledgements wait. Historical rebuilds remain strict.
+- A revoked, expired or changed premise stops retries and closes the run with `stale_inventory`.
+  The exclusive lock protects live owners. On the next real daily run, abandoned daily rows
+  close as `interrupted`. Counters cover only writes attributable to that run.
+
+Verify with `uv run pytest tests/test_context_flow_integrity.py tests/test_daily_autodream.py tests/test_cloud_lightweight_model_tier.py tests/test_voice_dream_pipeline.py`.
