@@ -204,7 +204,6 @@ CREATE INDEX IF NOT EXISTS idx_raw_time ON raw_events(t_start DESC, id);
 CREATE INDEX IF NOT EXISTS idx_raw_source_time ON raw_events(source, t_start DESC);
 CREATE INDEX IF NOT EXISTS idx_raw_project_time ON raw_events(project, t_start DESC);
 CREATE INDEX IF NOT EXISTS idx_raw_project_active_priv_time ON raw_events(project, privacy_tier, t_start DESC) WHERE deleted = 0;
-CREATE INDEX IF NOT EXISTS idx_raw_project_active_agent_stats ON raw_events(project, privacy_tier, source, valid_until, t_start DESC) WHERE deleted = 0 AND project IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_raw_episode_time ON raw_events(episode_id, t_start ASC);
 CREATE INDEX IF NOT EXISTS idx_raw_privacy_time ON raw_events(privacy_tier, deleted, t_start DESC);
 CREATE INDEX IF NOT EXISTS idx_raw_device_interval ON raw_events(device_id, source, t_start, t_end);
