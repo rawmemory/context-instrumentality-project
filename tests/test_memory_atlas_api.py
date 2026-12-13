@@ -1267,3 +1267,30 @@ def test_review_hardening_redaction_local_only_and_episode_masking(tmp_path: Pat
     assert fx["ep1"] not in r_raw_agent.text
     assert r_raw_agent.json()["episode"] is None
     assert r_raw_agent.json()["target"]["episode_id"] is None
+
+
+def test_atlas_pages_keep_stable_order_and_facets_for_agent_and_owner(tmp_path: Path) -> None:
+    fx = _seed_rich_atlas_fixture(tmp_path)
+    with TestClient(create_workbench_app(tmp_path)) as client:
+        for privacy in ("agent", "all"):
+            params = {"privacy": privacy, "include_inactive": "true"}
+            whole = client.get("/api/memory/atlas", params=params).json()
+            expected = sorted(
+                whole["memories"] + whole["decisions"],
+                key=lambda item: (not item["active"], -item["updated_at"], item["id"]),
+            )
+            assert len(expected) >= 3
+            walked = []
+            for i in range(len(expected) + 1):
+                response = client.get(
+                    "/api/memory/atlas", params={**params, "limit": 1, "offset": i}
+                )
+                assert response.status_code == 200
+                if privacy == "agent":
+                    assert all(fx[k] not in response.text for k in ("ev_local", "mem_needs_review"))
+                data = response.json()
+                assert data["facets"] == whole["facets"]
+                assert data["pagination"]["total"] == len(expected)
+                assert data["pagination"]["has_more"] == (i + 1 < len(expected))
+                walked.extend(item["id"] for item in data["memories"] + data["decisions"])
+            assert walked == [item["id"] for item in expected]

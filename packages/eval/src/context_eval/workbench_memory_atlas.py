@@ -36,6 +36,7 @@ import json
 import sqlite3
 import time
 from collections import defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1085,8 +1086,8 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
 
             # Impossible intersection: asking specifically for `local_only` while forcing Agent redaction.
             if norm_privacy == "local_only" and redact_preview:
-                mem_rows_all: list[sqlite3.Row] = []
-                dec_rows_all: list[sqlite3.Row] = []
+                mem_rows_all: Iterable[sqlite3.Row] = ()
+                dec_rows_all: Iterable[sqlite3.Row] = ()
             else:
                 mem_where: list[str] = [f"NOT {PROPOSAL_SQL}"]
                 if enforce_agent_privacy:
@@ -1109,7 +1110,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                     f"SELECT {mem_projection} FROM memories WHERE {' AND '.join(mem_where)} "
                     f"ORDER BY {', '.join(order_parts)}",
                     timing,
-                ).fetchall()
+                )
 
                 dec_where: list[str] = ["1=1"]
                 if enforce_agent_privacy:
@@ -1123,7 +1124,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                     f"SELECT {dec_projection} FROM decisions WHERE {' AND '.join(dec_where)} "
                     "ORDER BY COALESCE(updated_at, created_at, valid_at, 0) DESC, id ASC",
                     timing,
-                ).fetchall()
+                )
 
             proposals: list[str] = []
             if not enforce_agent_privacy:
@@ -1139,67 +1140,80 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                     if not proj_filter or project_key == proj_filter:
                         proposals.append(candidate["id"])
 
-            # Partition active vs inactive within the privacy-allowed scope
-            active_mem_count = 0
-            inactive_mem_count = 0
-            dormant_mem_count = 0
-            kept_mem_rows: list[tuple[sqlite3.Row, bool]] = []
-            for m in mem_rows_all:
-                fb = adjs.get(f"memory:{m['id']}") if adjs else None
-                is_inactive = m["_inactive"] or (fb and fb["verdict"] in _DISMISS_VERDICTS)
-                if is_inactive:
-                    inactive_mem_count += 1
-                    if not include_inactive:
-                        continue
-                else:
-                    active_mem_count += 1
-                    dormant_mem_count += m["_dormant"]
-                kept_mem_rows.append((m, not is_inactive))
-
+            # Stream visible metadata once. Keeping every Row and its Python sort
+            # key alive until the response is serialized made large pages GC-heavy.
+            by_project: dict[str, int] = {}
+            by_kind: dict[str, int] = {}
+            by_privacy: dict[str, int] = {}
+            combined_meta: list[tuple[bool, int, str, bool]] = []
             supersedes_map: dict[str, list[str]] = defaultdict(list)
-            active_dec_count = 0
-            inactive_dec_count = 0
-            dormant_dec_count = 0
-            kept_dec_rows: list[tuple[sqlite3.Row, bool]] = []
-            for d in dec_rows_all:
-                sup_by = str(d["superseded_by"] or "").strip()
-                if sup_by:
-                    supersedes_map[sup_by].append(str(d["id"]))
-                fb = adjs.get(f"decision:{d['id']}") if adjs else None
-                is_inactive = d["_inactive"] or (fb and fb["verdict"] in _DISMISS_VERDICTS)
-                if is_inactive:
-                    inactive_dec_count += 1
-                    if not include_inactive:
-                        continue
-                else:
-                    active_dec_count += 1
-                    dormant_dec_count += d["_dormant"]
-                kept_dec_rows.append((d, not is_inactive))
+            all_cm_ids: list[str] = []
+            all_cd_ids: list[str] = []
+            kept_mem_id_set: set[str] = set()
+            kept_dec_id_set: set[str] = set()
+            cand_mems: list[sqlite3.Row] = []
+            cand_decs: list[sqlite3.Row] = []
 
-            def _pre_matches_row(art_type: str, row: sqlite3.Row) -> bool:
-                proj = _norm_project(row["project"])
-                if proj_filter:
+            def _scan(
+                rows: Iterable[sqlite3.Row],
+                *,
+                decision: bool,
+                kept: set[str],
+                matching: list[str],
+                payloads: list[sqlite3.Row],
+            ) -> tuple[int, int, int]:
+                active = inactive = dormant = 0
+                art = "decision" if decision else "memory"
+                for row in rows:
+                    key = str(row["id"])
+                    if decision:
+                        successor = str(row["superseded_by"] or "").strip()
+                        if successor:
+                            supersedes_map[successor].append(key)
+                    fb = adjs.get(f"{art}:{key}") if adjs else None
+                    hidden = bool(row["_inactive"] or (fb and fb["verdict"] in _DISMISS_VERDICTS))
+                    if hidden:
+                        inactive += 1
+                        if not include_inactive:
+                            continue
+                    else:
+                        active += 1
+                        dormant += row["_dormant"]
+                    # A sibling can share evidence across projects or kinds.
+                    # Count it only if allowed by the same privacy and status gates.
+                    if fast_page_path:
+                        kept.add(key)
+                    proj = _norm_project(row["project"])
                     if proj_filter in {"global", "__global__"}:
                         if proj is not None:
-                            return False
-                    elif proj != proj_filter:
-                        return False
-                if kind_filter:
-                    if kind_filter == "decision" and art_type != "decision":
-                        return False
-                    if kind_filter == "memory" and art_type != "memory":
-                        return False
-                    if kind_filter not in {"decision", "memory", "all"}:
-                        rk = "decision" if art_type == "decision" else str(row["kind"] or "fact")
-                        if rk != kind_filter:
-                            return False
-                return True
+                            continue
+                    elif proj_filter and proj_filter != proj:
+                        continue
+                    rk = "decision" if decision else str(row["kind"] or "fact")
+                    if kind_filter in {"decision", "memory"}:
+                        if kind_filter != art:
+                            continue
+                    elif kind_filter and kind_filter != "all" and kind_filter != rk:
+                        continue
+                    if not fast_page_path:
+                        payloads.append(row)
+                        continue
+                    matching.append(key)
+                    pk = proj or "global"
+                    by_project[pk] = by_project.get(pk, 0) + 1
+                    by_kind[rk] = by_kind.get(rk, 0) + 1
+                    pt = str(row["privacy_tier"] or "local_only")
+                    by_privacy[pt] = by_privacy.get(pt, 0) + 1
+                    ts = row["updated_at"] or row["created_at"] or (row["valid_at"] if decision else 0)
+                    combined_meta.append((hidden, -int(ts or 0), key, decision))
+                return active, inactive, dormant
 
-            if proj_filter or kind_filter:
-                cand_mems = [(m, act) for m, act in kept_mem_rows if _pre_matches_row("memory", m)]
-                cand_decs = [(d, act) for d, act in kept_dec_rows if _pre_matches_row("decision", d)]
-            else:
-                cand_mems, cand_decs = kept_mem_rows, kept_dec_rows
+            active_mem_count, inactive_mem_count, dormant_mem_count = _scan(
+                mem_rows_all, decision=False, kept=kept_mem_id_set, matching=all_cm_ids, payloads=cand_mems
+            )
+            active_dec_count, inactive_dec_count, dormant_dec_count = _scan(
+                dec_rows_all, decision=True, kept=kept_dec_id_set, matching=all_cd_ids, payloads=cand_decs
+            )
 
             ev_priv_sql = "AND " + raw_scope_sql("r") if enforce_agent_privacy else ""
             ep_priv_sql = "AND " + episode_scope_sql() if enforce_agent_privacy else ""
@@ -1285,43 +1299,22 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                         r2ep[rid] = [ep_id for ep_id in r2ep[rid] if ep_id in allowed_ep_set]
                 return m_map, d_map, raw_rows, r2ep, ep_meta
 
-            by_project: dict[str, int] = {}
-            by_kind: dict[str, int] = {}
             by_source: dict[str, int] = {}
-            by_privacy: dict[str, int] = {}
             seen_sources: set[str] = set()
 
             if fast_page_path:
-                # Compute project/kind/privacy facets & deterministic page slice BEFORE touching raw_events!
-                combined_meta: list[tuple[int, int, str, str]] = []
-                for m, act in cand_mems:
-                    pk = _norm_project(m["project"]) or "global"
-                    by_project[pk] = by_project.get(pk, 0) + 1
-                    kk = str(m["kind"] or "fact")
-                    by_kind[kk] = by_kind.get(kk, 0) + 1
-                    pt = str(m["privacy_tier"] or "local_only")
-                    by_privacy[pt] = by_privacy.get(pt, 0) + 1
-                    ts = int(m["updated_at"] or m["created_at"] or 0)
-                    combined_meta.append((0 if act else 1, -ts, str(m["id"]), "memory"))
-
-                for d, act in cand_decs:
-                    pk = _norm_project(d["project"]) or "global"
-                    by_project[pk] = by_project.get(pk, 0) + 1
-                    by_kind["decision"] = by_kind.get("decision", 0) + 1
-                    pt = str(d["privacy_tier"] or "local_only")
-                    by_privacy[pt] = by_privacy.get(pt, 0) + 1
-                    ts = int(d["updated_at"] or d["created_at"] or d["valid_at"] or 0)
-                    combined_meta.append((0 if act else 1, -ts, str(d["id"]), "decision"))
-
                 total_matched = len(combined_meta)
                 is_paginated_subset = offset > 0 or total_matched > limit
                 if is_paginated_subset:
-                    combined_meta.sort(key=lambda entry: entry[:3])
+                    # An exact tie belongs to the memory first, as in the
+                    # unpaginated SQL order. Tuple sorting needs no extra keys.
+                    combined_meta.sort()
                     page_entries = combined_meta[offset : offset + limit]
+                    page_mem_ids = [pk for _, _, pk, decision in page_entries if not decision]
+                    page_dec_ids = [pk for _, _, pk, decision in page_entries if decision]
                 else:
-                    page_entries = combined_meta
-                page_mem_ids = [pk for _, _, pk, at in page_entries if at == "memory"]
-                page_dec_ids = [pk for _, _, pk, at in page_entries if at == "decision"]
+                    page_mem_ids, page_dec_ids = all_cm_ids, all_cd_ids
+                combined_meta.clear()
                 page_mem_rows = _atlas_page_rows(conn, "memories", page_mem_ids)
                 page_dec_rows = _atlas_page_rows(conn, "decisions", page_dec_ids)
                 mem_ev_map, dec_ev_map, page_raw_rows, raw_to_episodes, ep_meta_map = (
@@ -1366,12 +1359,6 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
 
                 if is_paginated_subset:
                     # Enrich shared-evidence counts across ALL kept visible items via idx_mem_ev_raw / idx_dec_ev_raw
-                    all_cm_ids = [str(m["id"]) for m, _ in cand_mems]
-                    all_cd_ids = [str(d["id"]) for d, _ in cand_decs]
-                    kept_mem_id_set = (set(all_cm_ids) if cand_mems is kept_mem_rows
-                                       else {str(m["id"]) for m, _ in kept_mem_rows})
-                    kept_dec_id_set = (set(all_cd_ids) if cand_decs is kept_dec_rows
-                                       else {str(d["id"]) for d, _ in kept_dec_rows})
                     p_raw_list = sorted(page_raw_rows.keys())
                     if p_raw_list:
                         for sr in _batched_fetch(
@@ -1488,7 +1475,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                             FROM memory_evidence me
                             JOIN raw_events r ON r.id = me.raw_id
                             WHERE r.source = ? AND me.memory_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}""",
-                        [str(m["id"]) for m, _ in cand_mems],
+                        [str(m["id"]) for m in cand_mems],
                         prefix_params=[source_filter],
                     )
                     d_src_rows = _batched_fetch(
@@ -1497,18 +1484,18 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                             FROM decision_evidence de
                             JOIN raw_events r ON r.id = de.raw_id
                             WHERE r.source = ? AND de.decision_id IN ({{ph}}) AND r.deleted = 0 {ev_priv_sql}""",
-                        [str(d["id"]) for d, _ in cand_decs],
+                        [str(d["id"]) for d in cand_decs],
                         prefix_params=[source_filter],
                     )
                     m_src_ok = {str(r["oid"]) for r in m_src_rows}
                     d_src_ok = {str(r["oid"]) for r in d_src_rows}
-                    cand_mems = [(m, act) for m, act in cand_mems if str(m["id"]) in m_src_ok]
-                    cand_decs = [(d, act) for d, act in cand_decs if str(d["id"]) in d_src_ok]
+                    cand_mems = [m for m in cand_mems if str(m["id"]) in m_src_ok]
+                    cand_decs = [d for d in cand_decs if str(d["id"]) in d_src_ok]
 
                 mem_ev_map, dec_ev_map, page_raw_rows, raw_to_episodes, ep_meta_map = (
                     _fetch_page_evidence_and_episodes(
-                        [str(m["id"]) for m, _ in cand_mems],
-                        [str(d["id"]) for d, _ in cand_decs],
+                        [str(m["id"]) for m in cand_mems],
+                        [str(d["id"]) for d in cand_decs],
                     )
                 )
 
@@ -1517,7 +1504,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 mem_ep_ids: dict[str, list[str]] = {}
                 dec_ep_ids: dict[str, list[str]] = {}
 
-                for m, _ in cand_mems:
+                for m in cand_mems:
                     mid = str(m["id"])
                     owner = ("memory", mid)
                     ep_list = []
@@ -1532,7 +1519,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                                 ep_list.append(ep_id)
                     mem_ep_ids[mid] = ep_list
 
-                for d, _ in cand_decs:
+                for d in cand_decs:
                     did = str(d["id"])
                     owner = ("decision", did)
                     ep_list = []
@@ -1565,7 +1552,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                     return shared_raw, len(siblings)
 
                 matched_memories: list[dict[str, Any]] = []
-                for m, _ in cand_mems:
+                for m in cand_mems:
                     mid = str(m["id"])
                     ev_rows = mem_ev_map.get(mid, [])
                     ep_ids = mem_ep_ids.get(mid, [])
@@ -1586,7 +1573,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                         matched_memories.append(item)
 
                 matched_decisions: list[dict[str, Any]] = []
-                for d, _ in cand_decs:
+                for d in cand_decs:
                     did = str(d["id"])
                     ev_rows = dec_ev_map.get(did, [])
                     ep_ids = dec_ep_ids.get(did, [])
