@@ -367,3 +367,34 @@ def test_provider_credentials_are_not_sent_to_insecure_urls_or_forwarded_on_redi
         _RejectRedirects().redirect_request(
             None, None, 302, "redirect", {}, "https://example.invalid/"
         )
+
+
+def test_local_reader_uses_the_blind_protocol_and_never_discovers_cloud_keys(monkeypatch, tmp_path):
+    readers = fixture_pack(tmp_path)
+    (tmp_path / "gold_key.json").unlink()
+    monkeypatch.setattr(
+        engine, "_detect_api_backend", lambda **_: pytest.fail("no credential lookup")
+    )
+
+    def ask(system, user, max_tokens):
+        assert "GOLD_ONLY" not in user and "GOLD_ONLY" not in system
+        assert user.count("</memory_history>") == 1
+        assert user.count("&lt;/memory_history&gt;") == 1
+        assert max_tokens == 450
+        return "Answer grounded in the excerpt", USAGE
+
+    kwargs = dict(pack_dir=tmp_path, suite=SUITE, reader_model="fixture-v1", local_completion=ask)
+    _, name, stats = engine.run_api_reader(**kwargs)
+    assert stats == {
+        "answered": len(readers),
+        "turn2_triggered": 0,
+        "prompt_tokens": 12,
+        "completion_tokens": 6,
+    }
+    assert name == "fixture-v1"
+    with pytest.raises(ValueError, match="model"):
+        engine.run_api_reader(**{**kwargs, "reader_model": "fixture-v2"})
+    with pytest.raises(ValueError):
+        engine.run_api_reader(**{**kwargs, "reader_model": None})
+    with pytest.raises(ValueError):
+        engine.run_api_reader(**kwargs, base_url="https://unused.example")

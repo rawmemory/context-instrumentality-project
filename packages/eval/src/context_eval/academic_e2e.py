@@ -27,6 +27,7 @@ import string
 import time
 import urllib.request
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -1454,13 +1455,30 @@ def run_api_reader(
     concurrency: int = 12,
     agentic_dataset_path: Path | None = None,
     locomo_mode: str = "curated",
+    local_completion: Callable[[str, str, int], tuple[str, dict[str, int]]] | None = None,
 ) -> tuple[Path, str, dict[str, Any]]:
-    """Run concurrent blind Reader via OpenAI / OpenRouter / Gemini API with optional Agentic Turn-2."""
-    reader_cfg = _detect_api_backend(model_override=reader_model, base_url_override=base_url)
+    """Use identical blind prompts and checkpoints for HTTP and serial offline readers.
+
+    An offline adapter receives only the system instructions, delimited history
+    with the question, and output budget. Its model label must identify the exact
+    weights and generation settings. Scoring remains a separate stage.
+    """
+    if local_completion is not None:
+        if not reader_model or not reader_model.strip() or base_url is not None:
+            raise ValueError("A local reader requires a model label and no endpoint")
+        reader_cfg = {"model": reader_model, "base_url": "local://offline"}
+        concurrency = 1
+    else:
+        reader_cfg = _detect_api_backend(model_override=reader_model, base_url_override=base_url)
     if reader_cfg is None:
         raise RuntimeError(
             "No LLM API key found. Set OPENAI_API_KEY, OPENROUTER_API_KEY, or GEMINI_API_KEY."
         )
+
+    def ask(system: str, user: str, budget: int) -> tuple[str, dict[str, int]]:
+        if local_completion is not None:
+            return local_completion(system, user, budget)
+        return _call_chat_completion(reader_cfg, system, user, max_tokens=budget)
 
     pack_dir = Path(pack_dir)
     input_path = pack_dir / "reader_inputs.jsonl"
@@ -1509,7 +1527,7 @@ def run_api_reader(
             )
         )
         sys_p = AGENTIC_TURN1_SYSTEM_PROMPT if use_agentic else READER_SYSTEM_PROMPT
-        raw, usage = _call_chat_completion(reader_cfg, sys_p, user_prompt, max_tokens=450)
+        raw, usage = ask(sys_p, user_prompt, 450)
         if use_agentic:
             m = re.search(r"\{.*\}", raw, re.DOTALL)
             if m:
@@ -1585,9 +1603,7 @@ def run_api_reader(
                 "Now give your final concise, memory-grounded answer to ONLY the question below:\n"
                 f"{q_date_line}Question: {row['question']}"
             )
-            ans, usage = _call_chat_completion(
-                reader_cfg, READER_SYSTEM_PROMPT, user_prompt, max_tokens=400
-            )
+            ans, usage = ask(READER_SYSTEM_PROMPT, user_prompt, 400)
             return iid, ans, usage
 
         if turn2_items:
