@@ -270,6 +270,11 @@ def test_marketplace_manifests_meet_live_platform_schema_requirements(built):
     assert cursor_manifest["keywords"] == plugins.KEYWORDS
     assert cursor_manifest["author"]["url"] == plugins.SITE
 
+    with zipfile.ZipFile(out / "workbuddy-skill.zip") as zf:
+        wb_skill = zf.read("raw-memory/SKILL.md").decode("utf-8")
+    assert "display_name: Raw Memory 本地记忆" in wb_skill
+    assert "display_name_en: Raw Memory" in wb_skill
+
 
 def test_export_repo_produces_deterministic_multi_tool_public_layout(tmp_path):
     first = tmp_path / "repo-a"
