@@ -824,6 +824,7 @@ def prepare_daily_dream_brief(
     episodes_packed: list[dict[str, Any]] = []
     all_evidence_ids: set[str] = set()
     episode_revisions: dict[str, int] = {}
+    episode_snapshots: dict[str, dict[str, Any]] = {}
     vault_receipts: list[dict[str, Any]] = []
     lookback_expanded = False
 
@@ -1000,8 +1001,24 @@ def prepare_daily_dream_brief(
                     or pending_audio or deferred or any(s.get("agent_questions") for s in samples)
                 ):
                     ep_title = samples[0]["title"]
+                ep_cnt_row = conn.execute(
+                    """SELECT COUNT(*) AS active_cnt,
+                              SUM(CASE WHEN r.privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable_cnt
+                       FROM episode_events ee JOIN raw_events r ON r.id = ee.raw_id
+                       WHERE ee.episode_id = ? AND r.deleted = 0""",
+                    (ep["id"],),
+                ).fetchone()
                 cursors[src] = idx
                 episode_revisions[ep["id"]] = ep["revision"]
+                episode_snapshots[ep["id"]] = {
+                    "revision": ep["revision"],
+                    "privacy_tier": str(ep["privacy_tier"] or "local_only"),
+                    "project": str(ep["project"] or ""),
+                    "status": str(ep["status"] or ""),
+                    "boundary_reason": str(ep["boundary_reason"] or ""),
+                    "active_event_count": int((ep_cnt_row["active_cnt"] or 0) if ep_cnt_row else 0),
+                    "shareable_event_count": int((ep_cnt_row["shareable_cnt"] or 0) if ep_cnt_row else 0),
+                }
                 for sp in samples:
                     all_evidence_ids.add(sp["id"])
                 episodes_packed.append(
@@ -1223,6 +1240,7 @@ def prepare_daily_dream_brief(
         "valid_evidence_ids": sorted(all_evidence_ids),
         "evidence_revisions": revisions,
         "episode_revisions": episode_revisions,
+        "episode_snapshots": episode_snapshots,
         "memory_revisions": {m["id"]: m["revision"] for m in existing_memories[:30]},
         "decision_revisions": {d["id"]: d["revision"] for d in existing_decisions[:20]},
         "inventory_memory_ids": [m["id"] for m in existing_memories[:30]
@@ -2173,6 +2191,132 @@ def _unwrap_cli_response_text(runner_kind: str, stdout: str) -> str:
     return s
 
 
+class StaleCurationError(RuntimeError):
+    """Raised when curation inputs changed incompatibly during LLM inference."""
+
+
+def _is_stale_inventory_error(exc: BaseException) -> bool:
+    if isinstance(exc, StaleCurationError):
+        return True
+    low = str(exc).lower()
+    return "curation " in low and "changed" in low
+
+
+def _reconcile_live_appended_episodes(
+    conn: Any,
+    *,
+    parsed: dict[str, Any],
+    brief: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], int]:
+    """Allow safe deferral of episodes whose revision changed solely from live collector appends.
+
+    Fail-closed invariants (REC-247):
+      - Caller MUST have already verified `evidence_revisions`, `memory_revisions`, and
+        `decision_revisions` via `check_curation_inputs` (100% strict).
+      - If ANY mutated episode was deleted, left `pending_curation`, changed `privacy_tier`,
+        changed `project`, changed `boundary_reason` (or hit `evidence_withdrawn`), failed to
+        strictly increase `active_event_count`, decreased `shareable_event_count` (un-sampled
+        privacy tightening), or lacks an explicit `episode_evidence_map` entry, raise
+        `StaleCurationError` immediately.
+      - If ALL episodes in the brief mutated (0 untouched), raise `StaleCurationError`.
+      - When deferring episodes, also drop unscoped mutations (`delete_memory_ids`,
+        `retract_decision_ids`, `applied_annotation_ids`, `annotation_revisions`) because they
+        carry no independent `evidence_ids` and could otherwise delete memories whose replacement
+        from the deferred episode was dropped.
+    """
+    expected_eps: dict[str, int] = brief.get("episode_revisions") or {}
+    if not expected_eps:
+        return parsed, brief, 0
+
+    rows = conn.execute(
+        """SELECT item.id, item.revision, item.privacy_tier, item.project,
+                  item.status, item.boundary_reason
+           FROM json_each(?) refs CROSS JOIN episodes item
+           WHERE item.id = refs.value""",
+        (json.dumps(sorted(expected_eps)),),
+    ).fetchall()
+    live_by_id = {str(r["id"]): r for r in rows}
+    changed_eps = {
+        ep_id
+        for ep_id, exp_rev in expected_eps.items()
+        if ep_id not in live_by_id or int(live_by_id[ep_id]["revision"]) != int(exp_rev)
+    }
+    if not changed_eps:
+        return parsed, brief, 0
+
+    snapshots: dict[str, dict[str, Any]] = brief.get("episode_snapshots") or {}
+    ep_ev_map: dict[str, list[str]] = brief.get("episode_evidence_map") or {}
+    live_counts: dict[str, tuple[int, int]] = {}
+    cnt_rows = conn.execute(
+        """SELECT ee.episode_id,
+                  COUNT(*) AS active_cnt,
+                  SUM(CASE WHEN r.privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable_cnt
+           FROM json_each(?) refs
+           JOIN episode_events ee ON ee.episode_id = refs.value
+           JOIN raw_events r ON r.id = ee.raw_id
+           WHERE r.deleted = 0
+           GROUP BY ee.episode_id""",
+        (json.dumps(sorted(changed_eps)),),
+    ).fetchall()
+    for cr in cnt_rows:
+        live_counts[str(cr["episode_id"])] = (
+            int(cr["active_cnt"] or 0),
+            int(cr["shareable_cnt"] or 0),
+        )
+
+    for ep_id in changed_eps:
+        row = live_by_id.get(ep_id)
+        snap = snapshots.get(ep_id)
+        if row is None or not isinstance(snap, dict):
+            raise StaleCurationError("Curation inventory changed during inference. Prepare a fresh run.")
+        if not isinstance(ep_ev_map.get(ep_id), list):
+            raise StaleCurationError("Curation inventory changed during inference. Prepare a fresh run.")
+        live_boundary = str(row["boundary_reason"] or "")
+        snap_boundary = str(snap.get("boundary_reason") or "")
+        live_active_cnt, live_shareable_cnt = live_counts.get(ep_id, (0, 0))
+        if (
+            str(snap.get("status") or "") != "pending_curation"
+            or str(row["status"] or "") != "pending_curation"
+            or str(row["privacy_tier"] or "") != str(snap.get("privacy_tier") or "")
+            or str(row["project"] or "") != str(snap.get("project") or "")
+            or live_boundary == "evidence_withdrawn"
+            or live_boundary != snap_boundary
+            or live_active_cnt <= int(snap.get("active_event_count") or 0)
+            or live_shareable_cnt < int(snap.get("shareable_event_count") or 0)
+        ):
+            raise StaleCurationError("Curation inventory changed during inference. Prepare a fresh run.")
+
+    if len(changed_eps) >= len(expected_eps):
+        raise StaleCurationError("Curation inventory changed during inference. Prepare a fresh run.")
+
+    deferred_ev_ids = {ev for ep_id in changed_eps for ev in ep_ev_map[ep_id]}
+    scoped_brief = {
+        **brief,
+        "episode_ids": [e for e in (brief.get("episode_ids") or []) if e not in changed_eps],
+        "valid_evidence_ids": [e for e in (brief.get("valid_evidence_ids") or []) if e not in deferred_ev_ids],
+        "evidence_revisions": {
+            k: v for k, v in (brief.get("evidence_revisions") or {}).items() if k not in deferred_ev_ids
+        },
+        "episode_revisions": {k: v for k, v in expected_eps.items() if k not in changed_eps},
+        "episodes_packed": [
+            ep for ep in (brief.get("episodes_packed") or []) if str(ep.get("id") or "") not in changed_eps
+        ],
+        "annotation_revisions": {},
+    }
+    scoped_parsed = {
+        **parsed,
+        "episodes": [
+            ep
+            for ep in (parsed.get("episodes") or [])
+            if not (isinstance(ep, dict) and str(ep.get("episode_id") or "") in changed_eps)
+        ],
+        "delete_memory_ids": [],
+        "retract_decision_ids": [],
+        "applied_annotation_ids": [],
+    }
+    return scoped_parsed, scoped_brief, len(changed_eps)
+
+
 def _apply_structured_dream_payload(
     store: HubStore,
     *,
@@ -2186,14 +2330,32 @@ def _apply_structured_dream_payload(
         with store._tx(False) as conn:
             revisions = brief["evidence_revisions"]
             if set(revisions) != set(brief["valid_evidence_ids"]):
-                raise RuntimeError("Curation evidence changed. Prepare a fresh run.")
+                raise StaleCurationError("Curation evidence changed. Prepare a fresh run.")
             check_curation_inputs(
-                conn, evidence=revisions, episodes=brief["episode_revisions"],
-                memories=brief["memory_revisions"], decisions=brief["decision_revisions"],
+                conn,
+                evidence=revisions,
+                episodes={},
+                memories=brief["memory_revisions"],
+                decisions=brief["decision_revisions"],
             )
-        return _commit_daily_dream(
-            store, parsed=parsed, brief=brief, curator_agent=curator_agent, allow_local_only=allow_local_only
+            scoped_parsed, scoped_brief, deferred_cnt = _reconcile_live_appended_episodes(
+                conn, parsed=parsed, brief=brief
+            )
+        summary = _commit_daily_dream(
+            store,
+            parsed=scoped_parsed,
+            brief=scoped_brief,
+            curator_agent=curator_agent,
+            allow_local_only=allow_local_only,
         )
+        if scoped_brief is not brief:
+            for k in ("pending_review", "annotations_consumed"):
+                if k in scoped_brief:
+                    brief[k] = scoped_brief[k]
+        if deferred_cnt > 0:
+            note = f"（已安全顺延 {deferred_cnt} 段推理期新增事件的活跃片段）"
+            return f"{summary}{note}" if summary else note
+        return summary
 
 
 def _commit_daily_dream(
@@ -2535,6 +2697,10 @@ def _execute_openai_compat_runner(
         )
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         return False, "invalid_output", f"模型返回非合法 JSON：{exc}", str(log_path)
+    except RuntimeError as exc:
+        if _is_stale_inventory_error(exc):
+            return False, "stale_inventory", f"整理期间上下文发生变化，已安全中止提交：{exc}", str(log_path)
+        return False, "failed", f"提交整理结果失败：{exc}", str(log_path)
 
     return True, "", summary_text or f"OpenAI-compatible AutoDream completed ({model})", str(log_path)
 
@@ -2595,9 +2761,13 @@ def _execute_vertex_ai_runner(
         atomic_write_text(log_path, _redact_only(msg))
         low = msg.lower()
         code = (
-            "auth_required"
-            if any(tok in low for tok in ("401", "403", "adc", "token", "credential"))
-            else ("rate_limited" if "429" in low else "failed")
+            "stale_inventory"
+            if _is_stale_inventory_error(exc)
+            else (
+                "auth_required"
+                if any(tok in low for tok in ("401", "403", "adc", "token", "credential"))
+                else ("rate_limited" if "429" in low else "failed")
+            )
         )
         return False, code, _clean_excerpt(msg, 240), str(log_path)
 
@@ -2846,6 +3016,9 @@ def run_daily_dream(
                     meta_out=v_meta,
                 )
                 if ok:
+                    for k in ("pending_review", "annotations_consumed"):
+                        if k in v_brief:
+                            brief[k] = v_brief[k]
                     winning_runner = cand_kind
                     summary_msg = msg
                     runner_log_path = log_path
@@ -2859,6 +3032,8 @@ def run_daily_dream(
                     break
                 failed_attempts.append({"runner": cand_kind, "code": err_code, "message": msg})
                 attempt_logs.append(f"=== {cand_kind} FAILED ({err_code}): {msg} ===")
+                if err_code == "stale_inventory":
+                    break
                 continue
 
             if cand_kind == "openai_compat":
@@ -2876,6 +3051,9 @@ def run_daily_dream(
                     meta_out=o_meta,
                 )
                 if ok:
+                    for k in ("pending_review", "annotations_consumed"):
+                        if k in o_brief:
+                            brief[k] = o_brief[k]
                     winning_runner = cand_kind
                     summary_msg = msg
                     runner_log_path = log_path
@@ -2889,6 +3067,8 @@ def run_daily_dream(
                     break
                 failed_attempts.append({"runner": cand_kind, "code": err_code, "message": msg})
                 attempt_logs.append(f"=== {cand_kind} FAILED ({err_code}): {msg} ===")
+                if err_code == "stale_inventory":
+                    break
                 continue
 
             cand_exe = str(cand_info.get("executable") or "")
@@ -3112,6 +3292,18 @@ def run_daily_dream(
                 except (ValueError, KeyError, TypeError) as exc:
                     short_circuit_payload = None
                     stage_log_chunks.append(f"\n--- SHORT-CIRCUIT FALLBACK: {exc} ---\n")
+                except RuntimeError as exc:
+                    if _is_stale_inventory_error(exc):
+                        err_code = "stale_inventory"
+                        err_msg = f"{cand_kind} 推理期间记忆或证据发生变化，已安全中止提交：{exc}"
+                        failed_attempts.append({"runner": cand_kind, "code": err_code, "message": err_msg})
+                        attempt_logs.append(f"=== {cand_kind} STALE_INVENTORY ===\n{exc}")
+                        break
+                    err_code = "failed"
+                    err_msg = f"{cand_kind} 提交整理结果失败：{exc}"
+                    failed_attempts.append({"runner": cand_kind, "code": err_code, "message": err_msg})
+                    attempt_logs.append(f"=== {cand_kind} COMMIT_FAILED ===\n{exc}")
+                    continue
                 else:
                     winning_runner = cand_kind
                     used_sc = stage1_model_label or planner_model_label or "light"
@@ -3190,6 +3382,18 @@ def run_daily_dream(
                 failed_attempts.append({"runner": cand_kind, "code": err_code, "message": err_msg})
                 attempt_logs.append(f"=== {cand_kind} INVALID_OUTPUT ===\n{log_text[:1200]}")
                 continue
+            except RuntimeError as exc:
+                if _is_stale_inventory_error(exc):
+                    err_code = "stale_inventory"
+                    err_msg = f"{cand_kind} 推理期间记忆或证据发生变化，已安全中止提交：{exc}"
+                    failed_attempts.append({"runner": cand_kind, "code": err_code, "message": err_msg})
+                    attempt_logs.append(f"=== {cand_kind} STALE_INVENTORY ===\n{exc}")
+                    break
+                err_code = "failed"
+                err_msg = f"{cand_kind} 提交整理结果失败：{exc}"
+                failed_attempts.append({"runner": cand_kind, "code": err_code, "message": err_msg})
+                attempt_logs.append(f"=== {cand_kind} COMMIT_FAILED ===\n{exc}")
+                continue
 
             winning_runner = cand_kind
             model_chain: list[str] = []
@@ -3231,7 +3435,7 @@ def run_daily_dream(
             done = store.finish_dream_run(
                 run_id,
                 status=final_status,
-                runner_kind=candidate_kinds[-1],
+                runner_kind=str(last_fail.get("runner") or candidate_kinds[-1]),
                 episodes_scanned=brief["episodes_count"],
                 episodes_triaged_noise=brief["triaged_noise_count"],
                 brief_path=brief["brief_path"],
