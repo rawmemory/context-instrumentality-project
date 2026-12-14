@@ -96,3 +96,63 @@ channel or run `raw-collectors sync --collector audio`. The collector never requ
   Older snapshots support offline search, but unversioned Mac replies need a fresh export and request.
 
 Verify with `uv run pytest tests/test_voice_dream_pipeline.py tests/test_audio_narrative_fidelity.py tests/test_mobile_export_and_bridge.py`.
+
+### Collector delivery and source withdrawals
+
+- `context_collectors/clipcontext.py` validates snapshot shape and checks the entire manifest,
+  declared counts, unique IDs and chunk digests before delivery. A missing or inconsistent
+  chunk leaves the previous checkpoint intact. A later scan can retry the same manifest.
+  An item marked concealed withdraws its earlier copy.
+- `context_collectors/runtime.py` advances delivery only on complete Hub receipts or a synced
+  local queue. The HTTP sink serializes writers and removes only the acknowledged prefix
+  on replay. Clipboard reconciliation checks queued items against the current source
+  even if a crash prevented the checkpoint write. Missing IDs require a withdrawal
+  receipt before replay. An unavailable device, mismatched archive or malformed queue
+  blocks delivery. A remaining backlog reports degraded health.
+- External SQLite readers acquire their read-only snapshot before yielding. A busy
+  database can retry at open. Errors after the first read propagate to the collector.
+- If all configured recording metadata is waiting for download, `audio/collector.py` and
+  `workbench_assets/channels.js` report the wait even when older recordings appear in the UI.
+  Collection resumes when metadata is resident. The scanner never initiates a download.
+
+Verify with `uv run pytest tests/test_collector_delivery_integrity.py tests/test_phase2_collectors.py tests/test_audio_icloud_integrity.py tests/test_m3_atlas_channels_agents_ui.py`.
+
+### Daily synthesis while collection continues
+
+- `context_hub/dream_runner.py` rechecks the input before sending a prompt, including model
+  retries, then checks again under the writer lock. Dry runs simulate low-signal triage and
+  leave the run ledger, brief and manifest untouched. Real triage compares the original
+  revision and timestamp so newly arrived turns remain eligible.
+- `curation_safety.py` binds each pending episode to its stable fields and the ordered revisions
+  and visibility of all members, including unsampled ones. Only a proven append of eligible
+  events to a subset of episodes permits a partial daily commit. Changed episodes stay pending.
+  Only additions supported entirely by unchanged evidence can proceed. Profile rewrites,
+  supersession, deletion and annotation acknowledgements wait. Historical rebuilds remain strict.
+- A revoked, expired or changed premise stops retries and closes the run with `stale_inventory`.
+  Scheduled runs also recheck the privacy pause and the effective policy before retries
+  and commit. A missing configuration uses first-install defaults. An unreadable file,
+  malformed switch or unrecognized runner disables scheduling and automatic selection.
+  The exclusive lock protects live owners. On the next real daily run, abandoned daily rows
+  close as `interrupted`. Counters cover only writes attributable to that run.
+
+Verify with `uv run pytest tests/test_context_flow_integrity.py tests/test_daily_autodream.py tests/test_cloud_lightweight_model_tier.py tests/test_voice_dream_pipeline.py`.
+
+### Project recall and memory corrections
+
+- `project_resolver.py` preserves explicit filters. A project miss cannot substitute global
+  recent activity. Session indexes, portable briefs and local and remote context packs
+  filter dynamic focus by project. Global preferences remain available.
+- `context_pack.py` budgets the rendered Markdown, including headings and verification labels.
+  Profile excerpts share at most half of that budget. Structured results expose the same
+  excerpts. The estimate excludes transport metadata and optional supplemental lookups.
+- `store.py` and the CLI use the same target for a replacement and its preview. An omitted
+  project inherits the previous scope. The original expiry is preserved. An unresolvable
+  project on a new write fails before recording a global quote.
+
+Verify with `uv run pytest tests/test_memory_scope_integrity.py tests/test_scoped_evidence_retrieval.py tests/test_retrieval_budget_and_tokenizer.py tests/test_remote_mcp_and_connect_hub.py`.
+
+For graph and recall visibility, `evidence_visibility.py` checks the original citation list on
+each read. The partial `idx_raw_citation_state` index stores only current source metadata.
+Missing and deleted premises still block the whole artifact. Voice verification still reads
+the underlying transcript. An older read-only database can use its existing primary key.
+Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory_graph_api.py`.

@@ -7,6 +7,7 @@ import re
 import sqlite3
 from typing import Any
 
+from .dream_checkpoints import digest
 from .evidence_visibility import has_private_evidence
 from .models import now_ms
 from .privacy import redact_sensitive_text
@@ -175,8 +176,6 @@ def eligible_annotations(store: Any, limit: int) -> list[dict[str, Any]]:
 
 
 def annotation_revisions(notes: list[dict[str, Any]]) -> dict[str, str]:
-    from .dream_checkpoints import digest
-
     return {
         n["id"]: digest([n["target_kind"], n["target_id"], n["annotated_at"], n["user_annotation"]])
         for n in notes
@@ -204,6 +203,10 @@ def acknowledge_annotations(store: Any, revisions: dict[str, str], parsed: dict[
     return applied
 
 
+class StaleCurationError(RuntimeError):
+    """A model response cannot be applied to the current inventory."""
+
+
 def evidence_revisions(conn: sqlite3.Connection, ids: set[str]) -> dict[str, int]:
     """Snapshot the same SQLite view that supplied the prompt. No text leaves the DB here."""
     if not ids:
@@ -215,8 +218,52 @@ def evidence_revisions(conn: sqlite3.Connection, ids: set[str]) -> dict[str, int
     )
     versions = {r[0]: r[1] for r in rows}
     if len(versions) != len(ids):
-        raise RuntimeError("Curation evidence changed or expired. Prepare a fresh run.")
+        raise StaleCurationError("Curation evidence changed or expired. Prepare a fresh run.")
     return versions
+
+
+def episode_snapshot(
+    conn: sqlite3.Connection, episode: sqlite3.Row, *, through: int | None = None,
+) -> tuple[int, str]:
+    """Bind even unsampled members and the stable fields of a pending episode.
+
+    Row IDs establish insertion order even when a collector imports older events.
+    Keep only a high-water mark and digest, never a second copy of the source.
+    """
+    members = conn.execute(
+        """SELECT r.rowid,r.id,r.episode_id,r.revision,r.privacy_tier,r.deleted,
+                  (r.valid_until IS NULL OR r.valid_until>?)
+           FROM episode_events ee CROSS JOIN raw_events r ON r.id=ee.raw_id
+           WHERE ee.episode_id=? AND (? IS NULL OR r.rowid<=?) ORDER BY r.rowid""",
+        (now_ms(), episode["id"], through, through),
+    )
+    rows = [tuple(row) for row in members]
+    stable = [episode[k] for k in (
+        "id", "project", "primary_source", "status", "privacy_tier", "title", "summary",
+        "overview", "boundary_reason", "entities_json", "curated_by", "created_at",
+    )]
+    return (rows[-1][0] if rows else 0, digest([stable, rows]))
+
+
+def _only_appended(
+    conn: sqlite3.Connection, key: str, snapshot: tuple[int, str],
+) -> bool:
+    episode = conn.execute("SELECT * FROM episodes WHERE id=?", (key,)).fetchone()
+    if not episode or episode["status"] != "pending_curation" or episode["boundary_reason"] == "evidence_withdrawn":
+        return False
+    through, _ = snapshot
+    if not through or episode_snapshot(conn, episode, through=through) != snapshot:
+        return False
+    # A new cross-reference, tombstone or private input is not a normal append.
+    count, safe = conn.execute(
+        """SELECT COUNT(*), MIN(r.episode_id IS ee.episode_id AND r.deleted=0
+                  AND r.privacy_tier IN ('shareable','redacted')
+                  AND (r.valid_until IS NULL OR r.valid_until>?))
+           FROM episode_events ee CROSS JOIN raw_events r ON r.id=ee.raw_id
+           WHERE ee.episode_id=? AND r.rowid>?""",
+        (now_ms(), key, through),
+    ).fetchone()
+    return count > 0 and safe == 1
 
 
 def check_curation_inputs(
@@ -226,10 +273,12 @@ def check_curation_inputs(
     episodes: dict[str, int],
     memories: dict[str, int] | None = None,
     decisions: dict[str, int] | None = None,
-) -> None:
+    append_guards: dict[str, tuple[int, str]] | None = None,
+) -> set[str]:
     """Call under the writer lock after inference, before any upsert, prune or acknowledgement."""
     if evidence_revisions(conn, set(evidence)) != evidence:
-        raise RuntimeError("Curation evidence changed during inference. Prepare a fresh run.")
+        raise StaleCurationError("Curation evidence changed during inference. Prepare a fresh run.")
+    deferred: set[str] = set()
     for table, expected in (("episodes", episodes), ("memories", memories), ("decisions", decisions)):
         if not expected:
             continue
@@ -238,5 +287,15 @@ def check_curation_inputs(
                 WHERE item.id=refs.value""",
             (json.dumps(sorted(expected)),),
         )
-        if {r[0]: r[1] for r in rows} != expected:
-            raise RuntimeError("Curation inventory changed during inference. Prepare a fresh run.")
+        actual = dict(rows)
+        if actual == expected:
+            continue
+        changed = {key for key, rev in expected.items() if actual.get(key) != rev}
+        if table == "episodes" and append_guards and len(changed) < len(expected) and all(
+            key in append_guards and actual.get(key, -1) > expected[key]
+            and _only_appended(conn, key, append_guards[key]) for key in changed
+        ):
+            deferred = changed
+            continue
+        raise StaleCurationError("Curation inventory changed during inference. Prepare a fresh run.")
+    return deferred

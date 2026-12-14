@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from context_eval.workbench import create_workbench_app
+from context_hub.evidence_visibility import episode_scope_sql, evidence_sql
 from context_hub.mcp_server import execute_expand, execute_recall
 from context_hub.models import now_ms
 from context_hub.store import HubStore, HubStoreError
@@ -58,6 +59,43 @@ def disrupt(store, ref, mode):
     }[mode]
     with store._tx(True) as conn:
         conn.execute(f"UPDATE raw_events SET {clause} WHERE id=?", (ref,))
+
+
+def test_citation_lookup_uses_active_metadata_and_supports_legacy_readers(stale):
+    store, ref, mem, dec = stale
+    with store._tx(False) as conn:
+        ep = conn.execute("SELECT episode_id FROM raw_events WHERE id=?", (ref,)).fetchone()[0]
+    queries = [
+        (f"SELECT id FROM episodes WHERE id=? AND {episode_scope_sql()}", ep),
+        (f"SELECT id FROM memories WHERE id=? AND {evidence_sql('memory')}", mem),
+        (f"SELECT id FROM decisions WHERE id=? AND {evidence_sql('decision')}", dec),
+    ]
+    with store._tx(False) as conn:
+        for sql, key in queries:
+            plan = [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql, (key,))]
+            assert any("SEARCH premise" in line and "idx_raw_citation_state" in line for line in plan)
+            assert conn.execute(sql, (key,)).fetchone()[0] == key
+
+    # A tombstone falls out of the partial index, but its link still blocks
+    # the entire derivative. Opening an old read-only copy must behave identically.
+    disrupt(store, ref, "deleted")
+    with store._tx(True) as conn:
+        for sql, key in queries:
+            assert conn.execute(sql, (key,)).fetchone() is None
+        conn.execute("DROP INDEX idx_raw_citation_state")
+    legacy = HubStore(store.data_dir, read_only=True)
+    try:
+        with legacy._tx(False) as conn:
+            assert all(conn.execute(sql, (key,)).fetchone() is None for sql, key in queries)
+    finally:
+        legacy.close()
+    upgraded = HubStore(store.data_dir)
+    try:
+        with upgraded._tx(False) as conn:
+            assert "idx_raw_citation_state" in {r[1] for r in conn.execute("PRAGMA index_list(raw_events)")}
+            assert all(conn.execute(sql, (key,)).fetchone() is None for sql, key in queries)
+    finally:
+        upgraded.close()
 
 
 @pytest.mark.parametrize("mode", [

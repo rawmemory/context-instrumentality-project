@@ -22,11 +22,12 @@ import html
 import json
 import os
 import re
+from collections.abc import Callable
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from context_hub.models import RawEventIn
+from context_hub.models import Provenance, RawEventIn
 
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
 
@@ -102,7 +103,10 @@ def default_clipcontext_paths(home: Path | None = None) -> tuple[Path, Path]:
 
 def _iso_to_ms(value: Any) -> int:
     if isinstance(value, (int, float)):
-        return round(value if abs(value) >= 100_000_000_000 else value * 1000)
+        ms = round(value if abs(value) >= 100_000_000_000 else value * 1000)
+        # Reject impossible dates before a later chunk reaches SQLite or the L0 writer.
+        datetime.datetime.fromtimestamp(ms / 1000, datetime.UTC)
+        return ms
     if isinstance(value, str) and value.strip():
         dt = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
         if dt.tzinfo is None:
@@ -116,6 +120,101 @@ def _fingerprint(obj: Any) -> str:
         "ascii"
     )
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _checked_items(obj: Any) -> list[dict[str, Any]]:
+    items = obj.get("items") if isinstance(obj, dict) else obj
+    if not isinstance(items, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip()
+        or (item.get("contents") is not None and not isinstance(item["contents"], list))
+        for item in items
+    ):
+        raise ValueError("Incomplete clipboard item list")
+    if isinstance(obj, dict):
+        _check_count(obj, len(items))
+    # Malformed metadata must be rejected during preflight, before any earlier
+    # chunk is sent. Do not put the offending clipboard value in telemetry.
+    try:
+        for item in items:
+            if _is_blocked_item(item):
+                continue
+            for field in ("sequence", "numberOfCopies"):
+                if item.get(field) is not None:
+                    int(item[field])
+            for field in ("firstCopiedAt", "lastCopiedAt"):
+                if item.get(field) is not None:
+                    _iso_to_ms(item[field])
+    except (TypeError, ValueError, OverflowError, OSError):
+        raise ValueError("Invalid clipboard item metadata") from None
+    return items
+
+
+def _read_inventory(path: Path) -> dict[str, Any]:
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError("Invalid clipboard archive")
+    revision = obj.get("revision", 0)
+    if isinstance(revision, str) and revision.isdecimal():
+        revision = int(revision)
+    if type(revision) is not int or revision < 0:
+        raise ValueError("Invalid clipboard revision")
+    return obj
+
+
+def _check_count(obj: dict[str, Any], actual: int) -> None:
+    if "itemCount" in obj and (type(obj["itemCount"]) is not int or obj["itemCount"] != actual):
+        raise ValueError("Clipboard item count mismatch")
+
+
+def _check_source_ids(device: str, ids: list[str]) -> None:
+    try:
+        for key in ids:
+            Provenance(connector="clipcontext", source_id=f"{device}:{key}")
+    except ValueError:
+        raise ValueError("Invalid clipboard source identifier") from None
+
+
+def _verified_chunk(path: Path, expected_sha: str | None) -> tuple[list[dict[str, Any]], str]:
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        raise ValueError("Clipboard chunk unavailable, retry after sync")
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if expected_sha is not None and digest != expected_sha:
+        raise ValueError("Clipboard chunk digest mismatch, retry after sync")
+    if path.suffix == ".jsonl":
+        items = _checked_items([json.loads(line) for line in data.split(b"\n") if line.strip()])
+    else:
+        items = _checked_items(json.loads(data))
+    return items, digest
+
+
+def _matches_checkpoint(cp: dict[str, Any] | None, st: os.stat_result) -> bool:
+    return bool(
+        cp
+        and int(cp.get("inode") or 0) == st.st_ino
+        and int(cp.get("file_size") or 0) == st.st_size
+        and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
+    )
+
+
+def _check_unchanged(path: Path, before: os.stat_result) -> None:
+    after = path.stat()
+    if (before.st_ino, before.st_size, before.st_mtime_ns) != (
+        after.st_ino, after.st_size, after.st_mtime_ns,
+    ):
+        raise ValueError("Clipboard archive changed during sync")
+
+
+def _withdraw(sink: HubSink, device: str, missing: set[str], report: SyncReport) -> None:
+    if not missing:
+        return
+    ids = [f"{device}:{key}" for key in sorted(missing)]
+    batch = getattr(sink, "revoke_many", None)
+    if batch is not None:
+        report.revoked += batch("clipboard", "clipcontext", ids)
+    else:
+        for key in ids:
+            report.revoked += int(sink.revoke("clipboard", "clipcontext", key))
 
 
 def _is_blocked_item(item: dict[str, Any]) -> bool:
@@ -392,15 +491,17 @@ class ClipContextCollector:
         }
         if snap_ok and self.snapshot_path:
             try:
-                data = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
+                data = _read_inventory(self.snapshot_path)
                 info["snapshot"]["device_id"] = data.get("deviceID")
                 info["snapshot"]["revision"] = data.get("revision")
-                info["snapshot"]["item_count"] = len(data.get("items") or [])
+                info["snapshot"]["item_count"] = len(_checked_items(data))
             except (OSError, ValueError) as exc:
                 info["snapshot"]["error"] = str(exc)
         if manifest_ok and self.raw_manifest_path:
             try:
-                mdata = json.loads(self.raw_manifest_path.read_text(encoding="utf-8"))
+                mdata = _read_inventory(self.raw_manifest_path)
+                if not isinstance(mdata.get("chunks"), list):
+                    raise ValueError("Incomplete clipboard manifest")
                 info["raw_manifest"]["device_id"] = mdata.get("deviceID") or mdata.get("device_id")
                 info["raw_manifest"]["revision"] = mdata.get("revision")
                 info["raw_manifest"]["item_count"] = mdata.get("itemCount")
@@ -408,6 +509,60 @@ class ClipContextCollector:
             except (OSError, ValueError) as exc:
                 info["raw_manifest"]["error"] = str(exc)
         return info
+
+    def replay_validator(
+        self, checkpoints: CheckpointBackend,
+    ) -> Callable[[dict[str, Any]], bool]:
+        """Only a current inventory for the originating stream can authorize replay."""
+        inventories: dict[str, tuple[str, str, set[str]]] = {}
+        for kind, path in (("snapshot", self.snapshot_path), ("manifest", self.raw_manifest_path)):
+            if not path or not path.is_file():
+                continue
+            cp = checkpoints.get(self.name, f"{kind}:{path}")
+            if not cp or not _matches_checkpoint(cp, path.stat()):
+                continue
+            cursor = cp.get("cursor") or {}
+            key = "fingerprints" if kind == "snapshot" else "chunk_item_ids"
+            entries = cursor.get(key)
+            device = cursor.get("device_id")
+            if not isinstance(entries, dict) or not isinstance(device, str) or not device:
+                continue
+            if kind == "manifest":
+                if not all(
+                    isinstance(v, list) and all(isinstance(key, str) for key in v)
+                    for v in entries.values()
+                ):
+                    continue
+                ids = {item for group in entries.values() for item in group}
+            else:
+                ids = set(entries)
+            archive = cursor.get("archive_id")
+            inventories[kind] = device, _fingerprint(archive) if archive else "", ids
+
+        def current(event: dict[str, Any]) -> bool:
+            prov = event["provenance"]
+            locator = prov.get("locator") or ""
+            if locator.startswith("clipcontext://Agent/clipboard.json#item="):
+                inventory = inventories.get("snapshot")
+            elif locator.startswith("clipcontext://Raw/chunks/"):
+                inventory = inventories.get("manifest")
+            else:
+                inventory = None
+            if not inventory or event["source"] != self.source or prov["connector"] != self.name:
+                raise ValueError("Offline clipboard source unavailable, replay paused")
+            device, archive, ids = inventory
+            source_id = prov["source_id"]
+            if event.get("device_id") != device or not source_id.startswith(f"{device}:"):
+                raise ValueError("Offline clipboard device changed, replay paused")
+            present = source_id[len(device) + 1:] in ids
+            prior = (prov.get("extra") or {}).get("archive_hash")
+            # Older queues lacked an archive identifier. A matching live item
+            # is replayable, but a different archive cannot imply deletion.
+            if (prior and prior != archive) or (archive and not prior and not present):
+                raise ValueError("Offline clipboard archive changed, replay paused")
+            return present
+
+        return current
 
     def _sync_snapshot_json(
         self,
@@ -420,21 +575,14 @@ class ClipContextCollector:
         source_key = f"snapshot:{path}"
         cp = checkpoints.get(self.name, source_key)
         st = path.stat()
-        if (
-            cp
-            and int(cp.get("inode") or 0) == st.st_ino
-            and int(cp.get("file_size") or 0) == st.st_size
-            and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
-        ):
+        if _matches_checkpoint(cp, st):
             report.sources_unchanged += 1
             return
 
-        archive = json.loads(path.read_text(encoding="utf-8"))
+        archive = _read_inventory(path)
         device_id = str(archive.get("deviceID") or default_device_id())
         revision = int(archive.get("revision") or 0)
-        items = archive.get("items") or []
-        if not isinstance(items, list):
-            raise ValueError("ClipContext snapshot `items` must be a list.")
+        items = _checked_items(archive)
 
         prev_cursor = (cp or {}).get("cursor") or {}
         same_device = prev_cursor.get("device_id") == device_id
@@ -449,38 +597,37 @@ class ClipContextCollector:
             report.message = msg
             return
 
-        prior_fps: dict[str, str] = prev_cursor.get("fingerprints") if same_device else {}
+        prior_fps: dict[str, str] = (prev_cursor.get("fingerprints") or {}) if same_device else {}
         current_items: dict[str, dict[str, Any]] = {}
         current_fps: dict[str, str] = {}
+        _check_source_ids(device_id, [item["id"].strip() for item in items])
         for item in items:
-            if isinstance(item, dict) and item.get("id"):
-                iid = str(item["id"])
-                current_items[iid] = item
+            iid = item["id"].strip()
+            if iid in current_items:
+                raise ValueError("Duplicate clipboard item")
+            current_items[iid] = item
+            if not _is_blocked_item(item):
                 current_fps[iid] = _fingerprint(item)
 
-        # 1. Emit new or updated items
         events: list[RawEventIn] = []
-        for iid, item in current_items.items():
+        for iid in current_fps:
             if prior_fps.get(iid) == current_fps[iid]:
                 continue
             ev = _item_to_event(
-                item,
+                current_items[iid],
                 device_id=device_id,
                 locator_prefix="clipcontext://Agent/clipboard.json",
             )
             if ev is not None:
                 events.append(ev)
 
+        # Reconcile withdrawals before any outstanding offline data can be replayed.
+        _check_unchanged(path, st)
+        _withdraw(sink, device_id, set(prior_fps) - set(current_fps), report)
         if events:
             report.events_emitted += len(events)
             res = sink.emit_batch(self.name, events)
             report.add_receipt(res)
-
-        # 2. Propagate revoked / deleted clipboard items
-        revoked_ids = sorted(set(prior_fps.keys()) - set(current_fps.keys()))
-        for rid in revoked_ids:
-            if sink.revoke("clipboard", "clipcontext", f"{device_id}:{rid}"):
-                report.revoked += 1
 
         checkpoints.put(
             self.name,
@@ -508,21 +655,18 @@ class ClipContextCollector:
         source_key = f"manifest:{manifest_path}"
         cp = checkpoints.get(self.name, source_key)
         st = manifest_path.stat()
-        if (
-            cp
-            and int(cp.get("inode") or 0) == st.st_ino
-            and int(cp.get("file_size") or 0) == st.st_size
-            and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
-        ):
+        if _matches_checkpoint(cp, st):
             report.sources_unchanged += 1
             return
 
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = _read_inventory(manifest_path)
+        if not isinstance(manifest.get("chunks"), list):
+            raise ValueError("Incomplete clipboard manifest")
         device_id = str(manifest.get("deviceID") or manifest.get("device_id") or default_device_id())
         archive_id = str(manifest.get("archiveID") or manifest.get("archive_id") or "")
         revision = int(manifest.get("revision") or 0)
         chunks_dir = manifest_path.parent / "chunks"
-        chunk_entries = manifest.get("chunks") or []
+        chunk_entries = manifest["chunks"]
         prev_cursor = (cp or {}).get("cursor") or {}
         prev_archive_id = str(prev_cursor.get("archive_id") or "")
         same_device = prev_cursor.get("device_id") == device_id
@@ -551,42 +695,62 @@ class ClipContextCollector:
         )
         new_seen_chunks: dict[str, str] = {}
         new_chunk_item_ids: dict[str, list[str]] = {}
+        prev_counts = prev_cursor.get("chunk_counts") or {}
+        counts: dict[str, int] = {}
+        changed: list[tuple[Path, str]] = []
+        all_ids: set[str] = set()
+        stats: dict[Path, os.stat_result] = {}
 
+        # Validate the complete inventory before sending its first event. Retain
+        # only identifiers and digests so a large archive fits in bounded memory.
         for entry in chunk_entries:
-            chunk_name = entry.get("file") if isinstance(entry, dict) else str(entry)
-            declared_sha = str(entry.get("sha256") or "") if isinstance(entry, dict) else ""
-            if not chunk_name:
-                continue
+            chunk_name = entry.get("file") if isinstance(entry, dict) else entry
+            spec = entry if isinstance(entry, dict) else {}
+            declared_sha = str(spec.get("sha256", "")).lower()
+            if "sha256" in spec and not re.fullmatch(r"[a-f0-9]{64}", declared_sha):
+                raise ValueError("Invalid clipboard chunk digest")
+            if not isinstance(chunk_name, str) or not chunk_name.strip():
+                raise ValueError("Invalid clipboard chunk name")
             chunk_path = chunks_dir / Path(chunk_name).name
-            if not chunk_path.is_file() or chunk_path.is_symlink():
-                continue
+            if chunk_path.name in new_seen_chunks:
+                raise ValueError("Duplicate clipboard chunk")
+            if chunks_dir.is_symlink() or chunk_path.is_symlink() or not chunk_path.is_file():
+                raise ValueError("Clipboard chunk unavailable, retry after sync")
             cst = chunk_path.stat()
-            chunk_sig = declared_sha or f"size:{cst.st_size}:mtime:{cst.st_mtime_ns}"
+            stats[chunk_path] = cst
+            chunk_sig = f"{declared_sha}:{cst.st_ino}:{cst.st_size}:{cst.st_mtime_ns}"
             if (
                 seen_chunks.get(chunk_path.name) == chunk_sig
                 and chunk_path.name in prev_chunk_item_ids
+                and chunk_path.name in prev_counts
+                and len(prev_chunk_item_ids[chunk_path.name]) == prev_counts[chunk_path.name]
             ):
-                new_seen_chunks[chunk_path.name] = chunk_sig
-                new_chunk_item_ids[chunk_path.name] = prev_chunk_item_ids[chunk_path.name]
-                continue
-
-            raw_text = chunk_path.read_text(encoding="utf-8")
-            parsed_items: list[dict[str, Any]] = []
-            if chunk_path.suffix == ".jsonl":
-                for line in raw_text.splitlines():
-                    if line.strip():
-                        obj = json.loads(line)
-                        if isinstance(obj, dict):
-                            parsed_items.append(obj)
+                ids = retained = prev_chunk_item_ids[chunk_path.name]
             else:
-                obj = json.loads(raw_text)
-                if isinstance(obj, list):
-                    parsed_items = [x for x in obj if isinstance(x, dict)]
-                elif isinstance(obj, dict) and isinstance(obj.get("items"), list):
-                    parsed_items = [x for x in obj["items"] if isinstance(x, dict)]
+                items, digest = _verified_chunk(chunk_path, declared_sha or None)
+                ids = [item["id"].strip() for item in items]
+                _check_source_ids(device_id, ids)
+                retained = [item["id"].strip() for item in items if not _is_blocked_item(item)]
+                changed.append((chunk_path, digest))
+                del items
+            if len(ids) != len(set(ids)) or all_ids.intersection(ids):
+                raise ValueError("Duplicate clipboard item")
+            all_ids.update(ids)
+            counts[chunk_path.name] = len(ids)
+            _check_count(spec, len(ids))
+            new_seen_chunks[chunk_path.name] = chunk_sig
+            new_chunk_item_ids[chunk_path.name] = retained
 
+        def check_archive() -> None:
+            _check_unchanged(manifest_path, st)
+            for path, before in stats.items():
+                _check_unchanged(path, before)
+
+        _check_count(manifest, sum(counts.values()))
+        check_archive()
+        for chunk_path, digest in changed:
+            parsed_items, _ = _verified_chunk(chunk_path, digest)
             chunk_events: list[RawEventIn] = []
-            chunk_ids: list[str] = []
             for item in parsed_items:
                 ev = _item_to_event(
                     item,
@@ -594,8 +758,9 @@ class ClipContextCollector:
                     locator_prefix=f"clipcontext://Raw/chunks/{chunk_path.name}",
                 )
                 if ev is not None:
+                    if archive_id:
+                        ev.provenance.extra["archive_hash"] = _fingerprint(archive_id)
                     chunk_events.append(ev)
-                    chunk_ids.append(str(item["id"]).strip())
 
             # Stream chunk-by-chunk so large archives never accumulate every chunk in memory.
             if chunk_events:
@@ -603,16 +768,12 @@ class ClipContextCollector:
                 res = sink.emit_batch(self.name, chunk_events)
                 report.add_receipt(res)
 
-            new_seen_chunks[chunk_path.name] = chunk_sig
-            new_chunk_item_ids[chunk_path.name] = chunk_ids
-
-        # Propagate deletions/revocations when items disappear across chunks or manifest drops a chunk.
+        # A partially synchronized archive cannot authorize a withdrawal.
+        check_archive()
         if same_stream and prev_chunk_item_ids:
             prior_all_ids = {iid for ids in prev_chunk_item_ids.values() for iid in ids}
             current_all_ids = {iid for ids in new_chunk_item_ids.values() for iid in ids}
-            for rid in sorted(prior_all_ids - current_all_ids):
-                if sink.revoke("clipboard", "clipcontext", f"{device_id}:{rid}"):
-                    report.revoked += 1
+            _withdraw(sink, device_id, prior_all_ids - current_all_ids, report)
 
         checkpoints.put(
             self.name,
@@ -627,6 +788,7 @@ class ClipContextCollector:
                 "revision": revision,
                 "chunk_hashes": new_seen_chunks,
                 "chunk_item_ids": new_chunk_item_ids,
+                "chunk_counts": counts,
             },
         )
         report.watermark = f"raw_device={device_id},rev={revision},chunks={len(new_seen_chunks)}"

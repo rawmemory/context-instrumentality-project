@@ -22,12 +22,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Protocol
 
+from context_hub.atomic_io import atomic_write_text, exclusive_file_lock
 from context_hub.models import CollectorStatusIn, RawEventIn, now_ms
 from context_hub.store import HubStore, HubStoreError
 
@@ -429,71 +431,177 @@ class HttpHubSink:
         safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in collector)
         return self.spool_dir / f"{safe}.jsonl"
 
-    def _append_spool(self, collector: str, events: list[RawEventIn]) -> int:
-        sp = self._spool_path(collector)
-        if sp is None or not events:
-            return 0
-        with sp.open("a", encoding="utf-8") as fh:
+    def has_pending(self, collector: str, *, validate: bool = False) -> bool:
+        with self._queue(collector) as path:
+            if path is None or not path.is_file():
+                return False
+            if validate:
+                self._queued(path)
+            return True
+
+    @contextmanager
+    def _queue(self, collector: str) -> Iterator[Path | None]:
+        """Serialize drain/append across watcher and manual sync, including atomic replacement."""
+        path = self._spool_path(collector)
+        if path is None:
+            yield None
+            return
+        with exclusive_file_lock(path.with_suffix(".lock")):
+            if path.is_symlink():
+                raise OSError("Unsafe offline queue path")
+            yield path
+
+    @staticmethod
+    def _queued(path: Path) -> list[str]:
+        # U+2028 is valid inside a JSON string. Only LF separates records.
+        lines = [s for s in path.read_text(encoding="utf-8").split("\n") if s.strip()]
+        for line in lines:
+            try:
+                RawEventIn.model_validate_json(line)
+            except ValueError:
+                raise ValueError("Invalid offline queue, original preserved") from None
+        return lines
+
+    def _append_queue(self, path: Path, events: list[RawEventIn]) -> None:
+        # A valid last record without LF must not merge with the next JSON
+        # object. A torn record is never silently overwritten or skipped.
+        separator = False
+        if path.is_file() and path.stat().st_size:
+            with path.open("rb") as old:
+                old.seek(-1, os.SEEK_END)
+                separator = old.read(1) != b"\n"
+            if separator:
+                self._queued(path)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags, 0o600), "a", encoding="utf-8") as fh:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), 0o600)
+            if separator:
+                fh.write("\n")
             for ev in events:
                 fh.write(json.dumps(ev.model_dump(exclude_none=True), ensure_ascii=False) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
-        return len(events)
+
+    @staticmethod
+    def _replace_queue(path: Path, lines: list[str]) -> None:
+        if lines:
+            atomic_write_text(path, "\n".join(lines) + "\n", mode=0o600)
+        else:
+            path.unlink(missing_ok=True)
+
+    def _post_events(self, events: list[dict[str, Any]]) -> dict[str, int]:
+        res = self._request_json("POST", "/api/v2/events/batch", {"events": events})
+        if not isinstance(res, dict) or res.get("ok") is False:
+            raise OSError("Invalid Hub receipt")
+        counts = {k: res.get(k, 0) for k in ("created", "updated", "existing", "deleted_skipped")}
+        if any(type(n) is not int or n < 0 for n in counts.values()) or sum(counts.values()) != len(events):
+            raise OSError("Incomplete Hub batch receipt")
+        return counts
 
     def drain_spool(self, collector: str) -> int:
-        sp = self._spool_path(collector)
-        if sp is None or not sp.is_file():
-            return 0
-        lines = [line for line in sp.read_text(encoding="utf-8").splitlines() if line.strip()]
-        if not lines:
-            sp.unlink(missing_ok=True)
-            return 0
-        drained = 0
-        remaining: list[str] = []
-        for idx in range(0, len(lines), self.batch_size):
-            chunk_lines = lines[idx : idx + self.batch_size]
-            parsed = [json.loads(line) for line in chunk_lines]
-            try:
-                self._request_json("POST", "/api/v2/events/batch", {"events": parsed})
-                drained += len(parsed)
-            except (urllib.error.URLError, TimeoutError, OSError):
-                remaining.extend(lines[idx:])
-                break
-        if remaining:
-            sp.write_text("\n".join(remaining) + "\n", encoding="utf-8")
-        else:
-            sp.unlink(missing_ok=True)
-        return drained
+        return self.replay_spool(collector)[0]
+
+    def replay_spool(
+        self, collector: str, prepare: Callable[[], Callable[[dict[str, Any]], bool]] | None = None,
+    ) -> tuple[int, int]:
+        """Return accepted and withdrawn counts. Reconcile every queued ID under the lock."""
+        with self._queue(collector) as path:
+            if path is None or not path.is_file():
+                return 0, 0
+            lines = self._queued(path)
+            revoked = 0
+            if prepare:
+                is_current = prepare()
+                # A crash may leave a durable queue but no checkpoint. There
+                # may even have been a successful POST with a lost reply.
+                # Keep the original until the Hub confirms each withdrawal.
+                keep = []
+                stale = set()
+                for line in lines:
+                    event = json.loads(line)
+                    if is_current(event):
+                        keep.append(line)
+                    else:
+                        prov = event["provenance"]
+                        stale.add((event["source"], prov["connector"], prov["source_id"]))
+                for key in sorted(stale):
+                    revoked += int(self._post_withdrawal(*key))
+                if stale:
+                    self._replace_queue(path, keep)
+                    lines = keep
+            drained = 0
+            for idx in range(0, len(lines), self.batch_size):
+                chunk = [json.loads(line) for line in lines[idx : idx + self.batch_size]]
+                try:
+                    self._post_events(chunk)
+                except (OSError, ValueError, HTTPException):
+                    break
+                drained += len(chunk)
+            if drained or not lines:
+                self._replace_queue(path, lines[drained:])
+            return drained, revoked
 
     def emit_batch(self, collector: str, events: list[RawEventIn]) -> dict[str, int]:
         totals = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "spooled": 0}
         if not events:
             return totals
-        for idx in range(0, len(events), self.batch_size):
-            chunk = events[idx : idx + self.batch_size]
-            payload = {"events": [ev.model_dump(exclude_none=True) for ev in chunk]}
-            try:
-                res = self._request_json("POST", "/api/v2/events/batch", payload)
-                for field in ("created", "updated", "existing", "deleted_skipped"):
-                    totals[field] += int(res.get(field, 0))
-            except (urllib.error.URLError, TimeoutError, OSError):
-                totals["spooled"] += self._append_spool(collector, events[idx:])
+        with self._queue(collector) as path:
+            for idx in range(0, len(events), self.batch_size):
+                # Never deliver a correction ahead of its older offline edition.
+                if path is None or not path.is_file():
+                    chunk = events[idx : idx + self.batch_size]
+                    try:
+                        counts = self._post_events([ev.model_dump(exclude_none=True) for ev in chunk])
+                    except (OSError, ValueError, HTTPException):
+                        if path is None:
+                            raise
+                    else:
+                        for key, count in counts.items():
+                            totals[key] += count
+                        continue
+                # A checkpoint may advance only after durable local custody.
+                self._append_queue(path, events[idx:])
+                totals["spooled"] = len(events) - idx
                 break
         return totals
 
     def revoke(self, source: str, connector: str, source_id: str) -> bool:
-        try:
-            res = self._request_json(
-                "POST",
-                "/api/v2/events/revoke",
-                {"source": source, "connector": connector, "source_id": source_id},
-            )
-            return bool(res.get("deleted"))
-        except (urllib.error.URLError, TimeoutError, OSError):
-            return False
+        return bool(self.revoke_many(source, connector, [source_id]))
+
+    def _post_withdrawal(self, source: str, connector: str, source_id: str) -> bool:
+        res = self._request_json(
+            "POST",
+            "/api/v2/events/revoke",
+            {"source": source, "connector": connector, "source_id": source_id},
+        )
+        if not isinstance(res, dict) or res.get("ok") is False or type(res.get("deleted")) is not bool:
+            raise OSError("Invalid Hub withdrawal receipt")
+        return res["deleted"]
+
+    def revoke_many(self, source: str, connector: str, source_ids: list[str]) -> int:
+        # Remove all local copies before the first network attempt. A failed
+        # withdrawal leaves the source checkpoint in place for retry.
+        ids = set(source_ids)
+        with self._queue(connector) as path:
+            if path is not None and path.is_file():
+                lines = self._queued(path)
+                keep = []
+                for line in lines:
+                    event = json.loads(line)
+                    prov = event["provenance"]
+                    if (
+                        event.get("source") != source
+                        or prov.get("connector") != connector
+                        or prov.get("source_id") not in ids
+                    ):
+                        keep.append(line)
+                if len(keep) != len(lines):
+                    self._replace_queue(path, keep)
+            return sum(self._post_withdrawal(source, connector, key) for key in source_ids)
 
     def report_status(self, status_in: CollectorStatusIn) -> None:
-        with suppress(urllib.error.URLError, TimeoutError, OSError):
+        with suppress(OSError, ValueError, HTTPException):
             self._request_json(
                 "POST", "/api/v2/collectors/status", status_in.model_dump(exclude_none=True)
             )
@@ -507,28 +615,30 @@ def open_readonly_sqlite(path: Path, *, retries: int = 3) -> Iterator[sqlite3.Co
     """Open an external app's SQLite DB strictly read-only with transient busy backoff."""
     resolved = path.resolve(strict=True)
     uri = resolved.as_uri() + "?mode=ro"
-    last_exc: Exception | None = None
-    for attempt in range(max(1, retries)):
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        conn = None
         try:
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("BEGIN")
-            try:
-                yield conn
-            finally:
+            # BEGIN is deferred. Establish a snapshot while a retry is safe.
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        except sqlite3.Error as exc:
+            if conn is not None:
                 conn.close()
-            return
-        except sqlite3.OperationalError as exc:
+            if attempt + 1 == attempts or not any(s in str(exc).lower() for s in ("locked", "busy")):
+                raise
+            time.sleep(0.15 * (attempt + 1))
+            continue
+        # A caller may already have emitted rows. Never re-enter its body.
+        try:
+            yield conn
+        finally:
             conn.close()
-            last_exc = exc
-            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
-                time.sleep(0.15 * (attempt + 1))
-                continue
-            raise
-    if last_exc:
-        raise last_exc
+        return
 
 
 @contextmanager
@@ -703,17 +813,29 @@ def run_collector(
 ) -> SyncReport:
     """Execute one collector pass with error isolation, spool drain, and health telemetry."""
     started = time.perf_counter()
-    drained = sink.drain_spool(collector.name)
+    drained = 0
     try:
+        # A source with withdrawals must reconcile against its current snapshot
+        # first. Otherwise reconnecting can publish already withdrawn events.
+        reconcile = getattr(collector, "replay_validator", None) if isinstance(sink, HttpHubSink) else None
+        if reconcile:
+            pending = sink.has_pending(collector.name, validate=True)
+        else:
+            drained = sink.drain_spool(collector.name)
         report = collector.sync(sink, checkpoints)
+        if reconcile and pending and report.status == "ok":
+            drained, withdrawn = sink.replay_spool(collector.name, lambda: reconcile(checkpoints))
+            report.revoked += withdrawn
+            if withdrawn:
+                report.message = f"{report.message}; offline withdrawals={withdrawn}".strip("; ")
         report.spool_drained = drained
         report.duration_ms = round((time.perf_counter() - started) * 1000)
-        if report.spooled > 0 and report.status == "ok":
+        backlog = sink.has_pending(collector.name) if isinstance(sink, HttpHubSink) else report.spooled > 0
+        if backlog and report.status in {"idle", "ok"}:
             report.status = "degraded"
-            report.message = (
-                f"{report.message}; spooled {report.spooled} events offline".strip("; ")
-            )
-    except (OSError, ValueError, HubStoreError, sqlite3.Error) as exc:
+            detail = f"spooled {report.spooled} events offline" if report.spooled else "offline delivery pending"
+            report.message = f"{report.message}; {detail}".strip("; ")
+    except (OSError, ValueError, HTTPException, HubStoreError, sqlite3.Error) as exc:
         report = SyncReport(
             collector=collector.name,
             source=collector.source,

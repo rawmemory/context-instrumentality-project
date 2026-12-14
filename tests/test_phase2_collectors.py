@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -305,6 +306,14 @@ def test_ai_chat_collector_antigravity_codex_claude_workbuddy_qclaw_cursor_openc
     assert store.list_collector_statuses()[0]["collector"] == "ai_chat"
 
 
+def _chunk_entry(directory: Path, filename: str, count: int) -> dict:
+    return {
+        "file": f"chunks/{filename}",
+        "sha256": hashlib.sha256((directory / filename).read_bytes()).hexdigest(),
+        "itemCount": count,
+    }
+
+
 def test_clipcontext_snapshot_rollback_guard_revocation_and_raw_manifest(tmp_path: Path) -> None:
     store = HubStore(tmp_path / "hub")
     sink = DirectHubSink(store)
@@ -379,7 +388,7 @@ def test_clipcontext_snapshot_rollback_guard_revocation_and_raw_manifest(tmp_pat
                 "deviceID": "mac-dev-1",
                 "revision": 12,
                 "itemCount": 1,
-                "chunks": [{"file": "chunks/00000000.json", "sha256": "abc123", "itemCount": 1}],
+                "chunks": [_chunk_entry(chunks_dir, "00000000.json", 1)],
             }
         ),
         encoding="utf-8",
@@ -484,8 +493,8 @@ def test_clipcontext_base64_chromium_source_url_anchors_and_raw_revocation(tmp_p
                 "revision": 3,
                 "itemCount": 3,
                 "chunks": [
-                    {"file": "chunks/00000000.json", "sha256": "sha-0", "itemCount": 2},
-                    {"file": "chunks/00000001.json", "sha256": "sha-1", "itemCount": 1},
+                    _chunk_entry(chunks_dir, "00000000.json", 2),
+                    _chunk_entry(chunks_dir, "00000001.json", 1),
                 ],
             }
         ),
@@ -544,8 +553,8 @@ def test_clipcontext_base64_chromium_source_url_anchors_and_raw_revocation(tmp_p
                 "revision": 4,
                 "itemCount": 2,
                 "chunks": [
-                    {"file": "chunks/00000000.json", "sha256": "sha-0-v2", "itemCount": 1},
-                    {"file": "chunks/00000002.json", "sha256": "sha-2", "itemCount": 1},
+                    _chunk_entry(chunks_dir, "00000000.json", 1),
+                    _chunk_entry(chunks_dir, "00000002.json", 1),
                 ],
             }
         ),

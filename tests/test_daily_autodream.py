@@ -62,7 +62,8 @@ def test_dream_config_atomic_fail_closed_and_no_raw_secret_storage(tmp_path: Pat
     cfg_path = tmp_path / "dream_config.json"
     cfg_path.write_text("{malformed-json", encoding="utf-8")
     loaded = load_dream_config(tmp_path)
-    assert loaded["enabled"] is True
+    assert loaded["enabled"] is False
+    assert loaded["runner_mode"] == "manual"
     assert loaded["schedule_hour"] == 23
     assert loaded["schedule_minute"] == 30
     assert list(tmp_path.glob("dream_config.json.corrupt-*"))

@@ -161,10 +161,13 @@ def evidence_sql(
         retained = f"{owner}.deleted=0" if kind == "memory" else f"{owner}.status!='retracted'"
     now = now_ms() if at_ms is None else int(at_ms)
     link = f"citation.{kind}_id={owner}.id"
+    # Keep the active predicate on the LEFT JOIN. This lets SQLite seek the
+    # small metadata index while a tombstone still counts as a missing source
+    # and blocks the entire artifact. Older read-only stores use the ID index.
     return f"""({retained} AND EXISTS (SELECT 1 FROM {links} citation WHERE {link})
         AND NOT EXISTS (
             SELECT 1 FROM {links} citation
-            LEFT JOIN raw_events premise ON premise.id=citation.raw_id
+            LEFT JOIN raw_events premise ON premise.id=citation.raw_id AND premise.deleted=0
             WHERE {link} AND ({citation_reason_sql(now, for_index=for_index)})!=0
         ))"""
 

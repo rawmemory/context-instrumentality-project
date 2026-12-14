@@ -83,7 +83,7 @@ def execute_recall(
     sc = (scope or "auto").strip().lower()
     wb_url = (workbench_url or default_workbench_url()).rstrip("/")
     q_str = (query or "").strip()
-    p_str = (project or "").strip()
+    p_str = store.project_resolver.resolve_scope(project) or ""
 
     def _attach_knowledge_vault(target: dict[str, Any]) -> None:
         from .knowledge_vault import KnowledgeVaultManager
@@ -128,12 +128,9 @@ def execute_recall(
         agent=True,
         workbench_base_url=wb_url,
     )
-    if not q_str and not p_str:
-        pack["user_profile"] = store.get_user_profile(agent=True)
-    elif p_str:
-        pack["project_profile"] = store.get_project_profile(
-            store.project_resolver.resolve({"project": p_str}), agent=True
-        )
+    if p_str:
+        profiles = pack.get("project_profiles") or []
+        pack["project_profile"] = profiles[0] if profiles else None
     if sc in ("auto", "recent"):
         pack["live_context"] = store.get_live_working_context(
             limit=12,
