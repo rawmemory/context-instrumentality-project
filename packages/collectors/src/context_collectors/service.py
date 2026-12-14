@@ -14,12 +14,13 @@ import subprocess
 import sys
 import time
 import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 from context_hub.dream_runner import load_dream_config
 from context_hub.mcp_server import default_data_dir
+
+from .runtime import open_loopback_aware
 
 WORKBENCH_LABEL = "app.rawmemory.workbench"
 COLLECTORS_LABEL = "app.rawmemory.collectors"
@@ -385,7 +386,7 @@ def _run_launchctl(args: list[str]) -> tuple[int, str, str]:
 def _probe_workbench_health(port: int) -> dict[str, Any]:
     url = f"http://127.0.0.1:{port}/api/v2/health"
     try:
-        with urllib.request.urlopen(url, timeout=1.5) as resp:
+        with open_loopback_aware(url, timeout=1.5) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
             return {"reachable": True, "url": url, "status": resp.status, "payload": payload}
     except (OSError, urllib.error.URLError, ValueError) as exc:
