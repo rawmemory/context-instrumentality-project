@@ -6,6 +6,7 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 .venv/
+.wrangler/
 venv/
 *.egg-info/
 node_modules/

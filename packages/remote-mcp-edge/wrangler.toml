@@ -1,0 +1,23 @@
+name = "rawmemory-remote-mcp"
+main = "src/index.js"
+compatibility_date = "2026-12-04"
+
+routes = [
+  { pattern = "mcp.rawmemory.app", custom_domain = true }
+]
+
+[vars]
+PUBLIC_ORIGIN = "https://mcp.rawmemory.app"
+REVIEWER_DEMO_EMAIL = "reviewer@rawmemory.app"
+
+[[durable_objects.bindings]]
+name = "MCP_AUTH"
+class_name = "McpAuthStore"
+
+[[durable_objects.bindings]]
+name = "MCP_WORKSPACE"
+class_name = "McpWorkspaceStore"
+
+[[migrations]]
+tag = "v1-remote-mcp-stores"
+new_sqlite_classes = ["McpAuthStore", "McpWorkspaceStore"]
