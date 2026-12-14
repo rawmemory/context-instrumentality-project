@@ -18,9 +18,11 @@ from __future__ import annotations
 import base64
 import datetime
 import hashlib
+import html
 import json
 import os
 import re
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -129,11 +131,94 @@ def _is_blocked_item(item: dict[str, Any]) -> bool:
     return False
 
 
+_HTML_SKIP_TAGS = frozenset({"script", "style", "head", "title", "noscript"})
+_HTML_INLINE_SEP_TAGS = frozenset({"td", "th"})
+_HTML_BLOCK_TAGS = frozenset(
+    {
+        "p",
+        "div",
+        "br",
+        "li",
+        "tr",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "section",
+        "article",
+        "blockquote",
+        "pre",
+    }
+)
+
+
+class _ClipboardHTMLTextExtractor(HTMLParser):
+    # Do not let an unclosed <title> swallow </head> or <body> as raw RCDATA.
+    RCDATA_CONTENT_ELEMENTS = ("textarea",)
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_stack: list[str] = []
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        low = tag.lower()
+        if low == "body":
+            self._skip_stack = [t for t in self._skip_stack if t not in ("head", "title")]
+            return
+        if low in _HTML_SKIP_TAGS:
+            self._skip_stack.append(low)
+        elif not self._skip_stack:
+            if low in _HTML_BLOCK_TAGS:
+                self._parts.append("\n")
+            elif low in _HTML_INLINE_SEP_TAGS:
+                self._parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        low = tag.lower()
+        if low in _HTML_SKIP_TAGS:
+            for idx in range(len(self._skip_stack) - 1, -1, -1):
+                if self._skip_stack[idx] == low:
+                    del self._skip_stack[idx:]
+                    break
+        elif not self._skip_stack:
+            if low in _HTML_BLOCK_TAGS:
+                self._parts.append("\n")
+            elif low in _HTML_INLINE_SEP_TAGS:
+                self._parts.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_stack and data:
+            self._parts.append(data)
+
+    def text(self) -> str:
+        joined = "".join(self._parts)
+        lines = [" ".join(line.split()) for line in joined.splitlines()]
+        return "\n".join(line for line in lines if line).strip()
+
+
+def _strip_html_to_text(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    if "<" not in raw_html:
+        return (html.unescape(raw_html) if "&" in raw_html else raw_html).strip()
+    parser = _ClipboardHTMLTextExtractor()
+    try:
+        parser.feed(raw_html)
+        parser.close()
+    except Exception:  # noqa: BLE001
+        return raw_html.strip()
+    return parser.text()
+
+
 def _decode_part_text(part: dict[str, Any], uti: str) -> str:
     """Return decoded text from `part['text']`, falling back to `part['base64']` for text/URL UTIs."""
     txt = part.get("text")
     if isinstance(txt, str) and txt.strip():
-        return txt.strip()
+        cleaned = txt.strip()
+        return _strip_html_to_text(cleaned) if uti == "public.html" else cleaned
     if uti not in _DECODABLE_TEXT_UTIS:
         return ""
     b64 = part.get("base64")
@@ -150,7 +235,8 @@ def _decode_part_text(part: dict[str, Any], uti: str) -> str:
         decoded = raw.decode(encoding, errors="ignore")
     else:
         decoded = raw.decode("utf-8", errors="ignore")
-    return decoded.replace("\x00", "").strip()
+    cleaned = decoded.replace("\x00", "").strip()
+    return _strip_html_to_text(cleaned) if uti == "public.html" else cleaned
 
 
 def _extract_preferred_text_and_url(
