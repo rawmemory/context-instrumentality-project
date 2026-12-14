@@ -20,6 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from .doc_discovery import discover_document_candidates
 from .store import VaultStore, default_vault_dir
 
 VAULT_MCP_INSTRUCTIONS = (
@@ -39,7 +40,10 @@ VAULT_MCP_INSTRUCTIONS = (
     "4) For T2 `approval_required` plaintext fields (e.g. phone number, ID number, bank account), call "
     "`vault_request(action='request_fields', subject=..., fields=[...], purpose=..., target_origin=..., wait_seconds=45)`. "
     "5) For encrypted document/ID images (ID card front/back, business license, passport photo), inspect non-sensitive metadata "
-    "(`attachment_id`, `slot`, `label`, `width`, `height`, `access_tier`) via `vault_read` FIRST, then call "
+    "(`attachment_id`, `slot`, `label`, `width`, `height`, `access_tier`) via `vault_read` FIRST. If required document/ID photos are "
+    "missing from Vault, first call `vault_read(discover_docs=True, query=..., slot=...)` (or CLI `raw-vault discover-docs --shareable-only --json`) "
+    "to locate verified candidate photos from shareable history before asking the user to hunt for them manually, then guide the owner to import "
+    "them into Vault (`raw-vault discover-docs --import-to <record_id>` / `--create-record` or Workbench Vault). Once stored in Vault, call "
     "`vault_request(action='request_attachment', attachment_ids=[...] or slots=[...], delivery_mode='scoped_file'|'blind_copy'|'blind_http', "
     "ttl_seconds=90, watermark=False, watermark_text=..., purpose=..., wait_seconds=45)` — owner approval is ALWAYS required before any file is materialized."
 )
@@ -119,6 +123,11 @@ def execute_vault_read(
     subject: str | None = None,
     record_id: str | None = None,
     kind: str | None = None,
+    discover_docs: bool = False,
+    query: str | None = None,
+    slot: str | None = None,
+    limit: int = 10,
+    data_dir: Path | None = None,
     actor: str = "mcp_agent",
     workbench_url: str | None = None,
 ) -> dict[str, Any]:
@@ -143,12 +152,45 @@ def execute_vault_read(
             "Ask the owner to unlock Vault once in Raw Memory Workbench (or run `raw-vault sync-tiers`) "
             "so T1 fields (name/address/company) become instantly readable."
         )
+    if discover_docs:
+        eff_limit = max(1, min(int(limit), 25))
+        vdir_exp = Path(vault_dir).expanduser()
+        eff_data_dir = data_dir or (vdir_exp.parent if vdir_exp.name == "vault" else None)
+        try:
+            disc = discover_document_candidates(
+                vault_dir=vdir_exp,
+                data_dir=eff_data_dir,
+                query=(query or "").strip() or None,
+                slot=(slot or "").strip() or None,
+                from_history=True,
+                scan_dirs=None,
+                include_common_dirs=False,
+                shareable_only=True,
+                limit=eff_limit,
+            )
+            res["discovered_doc_candidates"] = disc
+        except ValueError as exc:
+            res["discovered_doc_candidates"] = {
+                "ok": False,
+                "shareable_only": True,
+                "error": str(exc),
+                "candidates": [],
+                "total_candidates": 0,
+            }
+        res["discover_docs_next_step"] = (
+            "To encrypt and import discovered document photos into Vault (owner confirmation required), "
+            "ask the owner to run `raw-vault discover-docs --import-to <record_id> --dry-run` "
+            "(or `raw-vault discover-docs --create-record --dry-run`), or open Raw Memory Workbench Vault "
+            f"({wb}/#/vault) and click 「从历史发现证件照」."
+        )
     res["tier_guide"] = {
         "agent_readable": "Already returned in `readable_fields` above — use directly.",
         "approval_required": "Call `vault_request(action='request_fields', ...)` for one-time owner Touch ID / Workbench approval.",
         "attachments": (
             "Encrypted document/ID photos in `catalog[*].attachments` expose metadata ONLY (`attachment_id`, `slot`, `label`, `mime_type`, `width`, `height`, `access_tier`). "
-            "Call `vault_request(action='request_attachment', attachment_ids=[...] or slots=[...], delivery_mode='scoped_file'|'blind_copy'|'blind_http', ttl_seconds=90, watermark=True, purpose=...)` for owner-approved controlled delivery."
+            "If required document/ID photos are missing from Vault, first call `vault_read(discover_docs=True, query=..., slot=...)` (or CLI `raw-vault discover-docs --shareable-only --json`) "
+            "to locate verified candidate photos from shareable history before asking the user to hunt for them manually. "
+            "For photos stored in Vault, call `vault_request(action='request_attachment', attachment_ids=[...] or slots=[...], delivery_mode='scoped_file'|'blind_copy'|'blind_http', ttl_seconds=90, watermark=True, purpose=...)` for owner-approved controlled delivery."
         ),
         "blind_only": (
             "Plaintext NEVER exposed to AI. Use `vault_request(action='request_blind_grant', target_origin=..., user_intent_quote=...)`, "
@@ -344,13 +386,21 @@ def build_vault_mcp_server(
         subject: str | None = "self",
         record_id: str | None = None,
         kind: str | None = None,
+        discover_docs: bool = False,
+        query: str | None = None,
+        slot: str | None = None,
+        limit: int = 10,
     ) -> dict[str, Any]:
-        """Read T1 `agent_readable` personal/company fields (names, addresses, postal codes, emails, company names) IMMEDIATELY without a password, plus the non-secret catalog of T2 (`approval_required`) and T3 (`blind_only`) fields available for `vault_request`."""
+        """Read T1 `agent_readable` personal/company fields (names, addresses, postal codes, emails, company names) IMMEDIATELY without a password, plus the non-secret catalog of T2 (`approval_required`), T3 (`blind_only`), and document attachment metadata. Pass `discover_docs=True` (with optional `query`, `slot`, `limit`) to locate verified candidate ID/license document photos from shareable local history before asking the user to hunt for them manually."""
         return execute_vault_read(
             vdir,
             subject=subject,
             record_id=record_id,
             kind=kind,
+            discover_docs=discover_docs,
+            query=query,
+            slot=slot,
+            limit=limit,
             workbench_url=wb,
         )
 

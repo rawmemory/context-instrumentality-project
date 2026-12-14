@@ -6,6 +6,8 @@ let _VAULT_AUDIT_SHOW_PREVIEW = false;
 let _VAULT_EDITING_REC = null;
 let _VAULT_EDITING_ATT_ID = null;
 let _VAULT_FORM_ACTIVE_SLOT = "custom";
+let _VAULT_DISCOVERY_STATE = null;
+let _vaultDiscoverySeq = 0;
 let _vaultPendingUploads = [];
 let _vaultPendingSeq = 0;
 let _vaultModalBlobUrl = "";
@@ -106,6 +108,8 @@ function _revokeAllVaultObjectUrls() {
   _vaultModalBlobUrl = "";
   _vaultPendingUploads = [];
   _VAULT_EDITING_ATT_ID = null;
+  _VAULT_DISCOVERY_STATE = null;
+  _vaultDiscoverySeq += 1;
   if (typeof document !== "undefined") {
     for (const img of document.querySelectorAll(".vault-att-thumb-img, .vault-pending-thumb")) {
       img.removeAttribute("src");
@@ -115,6 +119,8 @@ function _revokeAllVaultObjectUrls() {
     }
     const pendingBox = document.getElementById("vaultFormPendingList");
     if (pendingBox) pendingBox.innerHTML = "";
+    const discCard = document.getElementById("vaultDiscoveryCard");
+    if (discCard) discCard.remove();
   }
   closePreviewModal();
 }
@@ -182,6 +188,10 @@ async function loadVault() {
     _refreshVaultNativeCaps(),
   ]);
   STATE.vault = statusData;
+  if (!STATE.vault || !STATE.vault.unlocked) {
+    _VAULT_DISCOVERY_STATE = null;
+    _vaultDiscoverySeq += 1;
+  }
   if (typeof renderNav === "function") renderNav();
   renderVault();
   if (STATE.vault.unlocked) await loadAutofillPreview();
@@ -213,6 +223,16 @@ function _bindVaultEvents(host) {
       vaultAuth(btn.dataset.mode || "unlock");
     } else if (act === "toggle-form") {
       toggleVaultForm();
+    } else if (act === "discover-docs") {
+      openOrRefreshVaultDocDiscovery();
+    } else if (act === "run-discover-docs") {
+      runVaultDocDiscovery();
+    } else if (act === "close-discover-docs") {
+      _VAULT_DISCOVERY_STATE = null;
+      renderVault();
+      if (STATE.vault?.unlocked) loadAutofillPreview();
+    } else if (act === "import-discovered-doc") {
+      importDiscoveredVaultDoc(btn.dataset.candidateToken || "");
     } else if (act === "load-audit") {
       loadVaultAudit();
     } else if (act === "close-audit") {
@@ -331,6 +351,15 @@ function _bindVaultEvents(host) {
       const pid = t.dataset.vPendingTier || "";
       const item = _vaultPendingUploads.find(x => x.id === pid);
       if (item) item.access_tier = t.value || "approval_required";
+    } else if (t.id === "vaultDiscCommonDirs") {
+      if (_VAULT_DISCOVERY_STATE) {
+        _VAULT_DISCOVERY_STATE.includeCommonDirs = Boolean(t.checked);
+      }
+    } else if (t.matches("[data-v-disc-slot]")) {
+      const tok = t.dataset.vDiscSlot || "";
+      if (_VAULT_DISCOVERY_STATE && tok) {
+        _VAULT_DISCOVERY_STATE.slotOverrides[tok] = t.value || "custom";
+      }
     } else if (t.matches('input[type="file"][data-v-upload-rec]')) {
       uploadVaultAtt(t.dataset.vUploadRec || "", t);
     } else if (t.matches('input[type="file"][data-v-replace-att]')) {
@@ -352,6 +381,8 @@ function _bindVaultEvents(host) {
       const pid = t.dataset.vPendingLabel || "";
       const item = _vaultPendingUploads.find(x => x.id === pid);
       if (item) item.label = t.value;
+    } else if (t.id === "vaultDiscQuery") {
+      if (_VAULT_DISCOVERY_STATE) _VAULT_DISCOVERY_STATE.query = t.value;
     }
   });
   host.addEventListener("dragover", (ev) => {
@@ -379,6 +410,9 @@ function _bindVaultEvents(host) {
     if (t.id === "vaultPw" && ev.key === "Enter") {
       ev.preventDefault();
       vaultAuth(t.dataset.authMode || "unlock");
+    } else if (t.id === "vaultDiscQuery" && ev.key === "Enter") {
+      ev.preventDefault();
+      runVaultDocDiscovery();
     }
   });
   if (typeof document !== "undefined" && !document.documentElement.dataset.vaultPasteBound) {
@@ -1070,6 +1104,88 @@ function _renderLockedDirectPreview(v) {
   `;
 }
 
+function _renderVaultDiscoveryCard() {
+  if (!_VAULT_DISCOVERY_STATE || !STATE.vault?.unlocked) return "";
+  const ds = _VAULT_DISCOVERY_STATE;
+  const allSlots = Object.values(_vaultSlotsMap());
+  const sourceLabels = {
+    ai_chat: "AI 对话",
+    clipboard: "剪贴板",
+    dir_scan: "本地目录",
+    browser: "浏览器",
+    voice: "语音",
+    "notes.obsidian": "笔记",
+    "notes.manual": "笔记",
+  };
+  const confLabels = { high: ["高置信", "ok"], medium: ["中置信", "amber"], low: ["低置信", ""] };
+
+  let bodyHtml = "";
+  if (ds.loading) {
+    bodyHtml = `<div class="empty">正在从本地历史中检索并校验候选证件照…</div>`;
+  } else if (ds.error) {
+    bodyHtml = `<div class="empty" style="color:var(--md-sys-color-error);">${esc(ds.error)}</div>`;
+  } else if (!ds.candidates || !ds.candidates.length) {
+    bodyHtml = `<div class="empty">未在本地历史中发现匹配的证件照或营业执照，可勾选「同时扫描下载/桌面/文稿目录」或换个关键词重试。</div>`;
+  } else {
+    bodyHtml = ds.candidates.map(c => {
+      const tok = String(c.candidate_token || "");
+      const chosenSlot = (tok && ds.slotOverrides[tok]) || c.suggested_slot || "custom";
+      const slotLbl = _vaultSlotLabel(chosenSlot);
+      const kb = Math.max(1, Math.round(Number(c.byte_size || 0) / 1024));
+      const dims = (c.width && c.height) ? `${c.width}×${c.height}` : (c.mime_type === "application/pdf" ? "PDF" : "");
+      const [confTxt, confCls] = confLabels[c.confidence] || ["候选", ""];
+      const srcHtml = (c.sources || []).map(s => `<span class="chip">${esc(sourceLabels[s] || s)}</span>`).join("");
+      const isImported = Boolean(c.already_in_vault || (tok && ds.importedTokens[tok]));
+      const isBusy = Boolean(tok && ds.importingTokens[tok]);
+
+      const rightControls = isImported
+        ? `<span class="chip ok">已在 Vault</span>`
+        : `<div class="vault-disc-controls">
+            <select class="vault-disc-slot-sel" data-v-disc-slot="${esc(tok)}" aria-label="图片类型" ${isBusy ? "disabled" : ""}>
+              ${allSlots.map(s => `<option value="${esc(s.slot)}" ${s.slot === chosenSlot ? "selected" : ""}>${esc(s.label_zh)}</option>`).join("")}
+            </select>
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-v-action="import-discovered-doc" data-candidate-token="${esc(tok)}" ${isBusy ? "disabled" : ""}>${isBusy ? "导入中…" : "一键加密导入"}</button>
+          </div>`;
+
+      return `<div class="row vault-disc-row" data-disc-cand-id="${esc(c.candidate_id || "")}">
+        <div class="row-who" style="min-width:0;">
+          <div class="vault-disc-title-line">
+            <span class="chip accent">${esc(slotLbl)}</span>
+            <span class="chip ${confCls}">${esc(confTxt)}</span>
+            <strong class="vault-disc-fname" title="${esc(c.path || c.filename || "")}">${esc(c.filename || "")}</strong>
+          </div>
+          <div class="vault-disc-meta">
+            <span>${esc(dims ? `${dims} · ${kb}KB` : `${kb}KB`)}</span>
+            ${srcHtml}
+          </div>
+        </div>
+        <div class="row-right" style="flex:none;">${rightControls}</div>
+      </div>`;
+    }).join("");
+  }
+
+  return `
+    <section class="vault-card vault-disc-card" id="vaultDiscoveryCard">
+      <div class="vault-disc-head">
+        <div>
+          <strong style="font-size:13.5px;">从本地历史发现证件照</strong>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">仅返回经格式与尺寸校验的候选文件，需由你确认后才加密导入资料库</div>
+        </div>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-v-action="close-discover-docs">关闭</button>
+      </div>
+      <div class="vault-disc-toolbar">
+        <input id="vaultDiscQuery" type="text" value="${esc(ds.query || "")}" placeholder="可选过滤词（如：身份证 / 营业执照 / 护照）" />
+        <label class="vault-disc-cb">
+          <input id="vaultDiscCommonDirs" type="checkbox" ${ds.includeCommonDirs ? "checked" : ""} />
+          <span>同时扫描下载/桌面/文稿</span>
+        </label>
+        <button type="button" class="md-btn md-btn--filled md-btn--compact" data-v-action="run-discover-docs" ${ds.loading ? "disabled" : ""}>${ds.loading ? "扫描中…" : "重新扫描"}</button>
+      </div>
+      <div class="vault-disc-list">${bodyHtml}</div>
+    </section>
+  `;
+}
+
 function renderVault() {
   const el = document.getElementById("tab-vault");
   if (!el) return;
@@ -1333,11 +1449,13 @@ function renderVault() {
       </div>
       <div class="tl-head-actions">
         <button type="button" class="md-btn ${showForm ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact" data-v-action="toggle-form">${showForm ? "收起" : "+ 添加"}</button>
+        <button type="button" class="md-btn ${_VAULT_DISCOVERY_STATE ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-v-action="discover-docs">从历史发现证件照</button>
         <button type="button" class="md-btn ${_VAULT_AUDIT_ROWS ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-v-action="load-audit">使用记录</button>
         <button type="button" class="md-btn md-btn--danger md-btn--compact vault-act-sep" data-v-action="vault-lock">锁定</button>
       </div>
     </div>
 
+    ${_renderVaultDiscoveryCard()}
     ${formHtml}
     ${pairingBannerHtml}
     ${pendingHtml}
@@ -2386,6 +2504,8 @@ async function vaultTouchIDUnlock() {
     return;
   }
   _VAULT_OWNER_TOKEN = res.ownerToken || "";
+  _VAULT_DISCOVERY_STATE = null;
+  _vaultDiscoverySeq += 1;
   await loadVault();
   showToast("已通过 Touch ID 解锁本地加密资料库");
 }
@@ -2401,6 +2521,8 @@ async function vaultAuth(mode) {
   const j = await r.json().catch(() => ({}));
   if (!r.ok) { if (err) err.textContent = _localizeVaultError(j.detail, "主口令不正确，请重试"); return; }
   _VAULT_OWNER_TOKEN = j.owner_token || "";
+  _VAULT_DISCOVERY_STATE = null;
+  _vaultDiscoverySeq += 1;
   if (saveKeychain && pw && typeof hasNativeActionBridge === "function" && hasNativeActionBridge()) {
     await callNativeAction("vaultSaveKeychain", { passphrase: pw }, 5000).catch(() => null);
   }
@@ -2408,13 +2530,136 @@ async function vaultAuth(mode) {
   showToast(mode === "init" ? "加密资料库已初始化并解锁" : "资料库已解锁");
 }
 
+async function openOrRefreshVaultDocDiscovery() {
+  if (!STATE.vault?.unlocked) return;
+  if (!_VAULT_DISCOVERY_STATE) {
+    _VAULT_DISCOVERY_STATE = {
+      loading: false,
+      error: "",
+      query: "",
+      includeCommonDirs: false,
+      candidates: [],
+      totalCandidates: 0,
+      slotOverrides: {},
+      importingTokens: {},
+      importedTokens: {},
+    };
+  }
+  await runVaultDocDiscovery();
+}
+
+async function runVaultDocDiscovery() {
+  if (!STATE.vault?.unlocked) return;
+  if (!_VAULT_DISCOVERY_STATE) {
+    _VAULT_DISCOVERY_STATE = {
+      loading: false,
+      error: "",
+      query: "",
+      includeCommonDirs: false,
+      candidates: [],
+      totalCandidates: 0,
+      slotOverrides: {},
+      importingTokens: {},
+      importedTokens: {},
+    };
+  }
+  const qEl = document.getElementById("vaultDiscQuery");
+  const cbEl = document.getElementById("vaultDiscCommonDirs");
+  if (qEl) _VAULT_DISCOVERY_STATE.query = qEl.value || "";
+  if (cbEl) _VAULT_DISCOVERY_STATE.includeCommonDirs = Boolean(cbEl.checked);
+  const reqSeq = ++_vaultDiscoverySeq;
+  _VAULT_DISCOVERY_STATE.loading = true;
+  _VAULT_DISCOVERY_STATE.error = "";
+  renderVault();
+  if (STATE.vault?.unlocked) loadAutofillPreview();
+  try {
+    const r = await fetch("/api/vault/discover-docs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ..._vaultOwnerAuthHeaders() },
+      body: JSON.stringify({
+        query: (_VAULT_DISCOVERY_STATE.query || "").trim() || null,
+        include_common_dirs: Boolean(_VAULT_DISCOVERY_STATE.includeCommonDirs),
+        limit: 20,
+      }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (reqSeq !== _vaultDiscoverySeq || !_VAULT_DISCOVERY_STATE || !STATE.vault?.unlocked) return;
+    if (!r.ok) {
+      _VAULT_DISCOVERY_STATE.error = _localizeVaultError(j.detail, `HTTP ${r.status}`);
+      _VAULT_DISCOVERY_STATE.candidates = [];
+    } else {
+      _VAULT_DISCOVERY_STATE.candidates = Array.isArray(j.candidates) ? j.candidates : [];
+      _VAULT_DISCOVERY_STATE.totalCandidates = Number(j.total_candidates || _VAULT_DISCOVERY_STATE.candidates.length);
+      _VAULT_DISCOVERY_STATE.slotOverrides = {};
+      _VAULT_DISCOVERY_STATE.importedTokens = {};
+    }
+  } catch (err) {
+    if (reqSeq === _vaultDiscoverySeq && _VAULT_DISCOVERY_STATE) {
+      _VAULT_DISCOVERY_STATE.error = _localizeVaultError(err && err.message, "扫描失败，请重试");
+      _VAULT_DISCOVERY_STATE.candidates = [];
+    }
+  } finally {
+    if (reqSeq === _vaultDiscoverySeq && _VAULT_DISCOVERY_STATE) {
+      _VAULT_DISCOVERY_STATE.loading = false;
+      renderVault();
+      if (STATE.vault?.unlocked) loadAutofillPreview();
+    }
+  }
+}
+
+async function importDiscoveredVaultDoc(candidateToken) {
+  if (!candidateToken || !_VAULT_DISCOVERY_STATE || !STATE.vault?.unlocked) return;
+  if (_VAULT_DISCOVERY_STATE.importingTokens[candidateToken]) return;
+  const reqSeq = _vaultDiscoverySeq;
+  const chosenSlot = _VAULT_DISCOVERY_STATE.slotOverrides[candidateToken] || null;
+  _VAULT_DISCOVERY_STATE.importingTokens[candidateToken] = true;
+  renderVault();
+  if (STATE.vault?.unlocked) loadAutofillPreview();
+  try {
+    const r = await fetch("/api/vault/discover-docs/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ..._vaultOwnerAuthHeaders() },
+      body: JSON.stringify({
+        candidate_token: candidateToken,
+        create_record: true,
+        subject_id: STATE.vaultSubject || "self",
+        ...(chosenSlot ? { slot: chosenSlot } : {}),
+        access_tier: "approval_required",
+      }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (reqSeq !== _vaultDiscoverySeq || !_VAULT_DISCOVERY_STATE || !STATE.vault?.unlocked) return;
+    delete _VAULT_DISCOVERY_STATE.importingTokens[candidateToken];
+    if (!r.ok) {
+      showToast("导入失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+      renderVault();
+      if (STATE.vault?.unlocked) loadAutofillPreview();
+      return;
+    }
+    _VAULT_DISCOVERY_STATE.importedTokens[candidateToken] = true;
+    const cand = (_VAULT_DISCOVERY_STATE.candidates || []).find(x => x.candidate_token === candidateToken);
+    if (cand) cand.already_in_vault = true;
+    await loadVault();
+    showToast(j.status === "skipped_duplicate" ? "该证件照已在资料库中" : "已加密导入至资料库");
+  } catch (err) {
+    if (reqSeq === _vaultDiscoverySeq && _VAULT_DISCOVERY_STATE) {
+      delete _VAULT_DISCOVERY_STATE.importingTokens[candidateToken];
+      renderVault();
+      if (STATE.vault?.unlocked) loadAutofillPreview();
+    }
+    showToast("导入失败：" + _localizeVaultError(err && err.message));
+  }
+}
+
 async function vaultLock(fullLock = false) {
   _vaultAutofillSeq += 1;
+  _vaultDiscoverySeq += 1;
   _COPY_BUF = [];
   _VAULT_OWNER_TOKEN = "";
   _VAULT_AUDIT_ROWS = null;
   _VAULT_AUDIT_SHOW_PREVIEW = false;
   _VAULT_EDITING_REC = null;
+  _VAULT_DISCOVERY_STATE = null;
   STATE.showVaultForm = false;
   STATE.vaultMasked = true;
   if (STATE.vault) STATE.vault.unlocked = false;

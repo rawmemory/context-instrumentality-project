@@ -312,6 +312,10 @@ def build_mcp_server(
         subject: str | None = "self",
         record_id: str | None = None,
         kind: str | None = None,
+        discover_docs: bool = False,
+        query: str | None = None,
+        slot: str | None = None,
+        limit: int = 10,
     ) -> dict[str, Any]:
         from context_vault.mcp_server import execute_vault_read
 
@@ -320,6 +324,11 @@ def build_mcp_server(
             subject=subject,
             record_id=record_id,
             kind=kind,
+            discover_docs=discover_docs,
+            query=query,
+            slot=slot,
+            limit=limit,
+            data_dir=Path(store.data_dir),
             workbench_url=default_workbench_url(),
         )
 
@@ -692,9 +701,21 @@ def build_mcp_server(
             subject: str | None = "self",
             record_id: str | None = None,
             kind: str | None = None,
+            discover_docs: bool = False,
+            query: str | None = None,
+            slot: str | None = None,
+            limit: int = 10,
         ) -> dict[str, Any]:
-            """Read T1 `agent_readable` personal/company fields (names, addresses, postal codes, emails, company identity) IMMEDIATELY without a password, plus the non-secret catalog of T2 (`approval_required`) and T3 (`blind_only`) fields available via `vault_request`."""
-            return _handle_vault_read(subject=subject, record_id=record_id, kind=kind)
+            """Read T1 `agent_readable` personal/company fields (names, addresses, postal codes, emails, company identity) IMMEDIATELY without a password, plus the non-secret catalog of T2 (`approval_required`), T3 (`blind_only`), and document attachments. Pass `discover_docs=True` (with optional `query`, `slot`, `limit`) to locate verified candidate ID/license document photos from shareable local history before asking the user to search manually."""
+            return _handle_vault_read(
+                subject=subject,
+                record_id=record_id,
+                kind=kind,
+                discover_docs=discover_docs,
+                query=query,
+                slot=slot,
+                limit=limit,
+            )
 
         @mcp.tool(annotations=write_safe)
         def vault_request(
@@ -1093,9 +1114,21 @@ def build_mcp_server(
         subject: str | None = "self",
         record_id: str | None = None,
         kind: str | None = None,
+        discover_docs: bool = False,
+        query: str | None = None,
+        slot: str | None = None,
+        limit: int = 10,
     ) -> dict[str, Any]:
-        """Read T1 `agent_readable` personal/company fields IMMEDIATELY without a password, plus the non-secret T2/T3 Vault catalog."""
-        return _handle_vault_read(subject=subject, record_id=record_id, kind=kind)
+        """Read T1 `agent_readable` personal/company fields IMMEDIATELY without a password, plus the non-secret T2/T3 Vault catalog and attachment metadata. Pass `discover_docs=True` (with optional `query`, `slot`, `limit`) to locate verified candidate ID/license photos from shareable local history."""
+        return _handle_vault_read(
+            subject=subject,
+            record_id=record_id,
+            kind=kind,
+            discover_docs=discover_docs,
+            query=query,
+            slot=slot,
+            limit=limit,
+        )
 
     @mcp.tool(annotations=write_safe)
     def vault_request(
