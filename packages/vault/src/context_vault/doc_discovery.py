@@ -91,19 +91,20 @@ _SAFE_SOURCE_RE = re.compile(r"[^a-z0-9_.-]+")
 # Regexes for extracting local file paths ending in supported document/image extensions
 _EXT_ALT = r"(?:jpe?g|png|webp|heic|heif|pdf)"
 _FILE_URL_RE = re.compile(
-    rf"file://[^\s\"'`<>|;,\)\]\}}]+?\.{_EXT_ALT}(?=$|[\s\"'`<>|;,\)\]\}}\u3002\uff0c\uff1b\uff1a\uff01\uff1f])",
+    rf"file://[^\s:\"'`<>|;,\)\]\}}]{{1,1024}}?\.{_EXT_ALT}(?=$|[\s\"'`<>|;,\)\]\}}\u3002\uff0c\uff1b\uff1a\uff01\uff1f])",
     re.IGNORECASE,
 )
 _QUOTED_PATH_RE = re.compile(
-    rf"""(?:"((?:/|~/|file://)[^"\r\n]+?\.{_EXT_ALT})"|'((?:/|~/|file://)[^'\r\n]+?\.{_EXT_ALT})'|`((?:/|~/|file://)[^`\r\n]+?\.{_EXT_ALT})`)""",
+    rf"""(?:"((?:/|~/|file://)[^"\r\n]{{1,1024}}?\.{_EXT_ALT})"|'((?:/|~/|file://)[^'\r\n]{{1,1024}}?\.{_EXT_ALT})'|`((?:/|~/|file://)[^`\r\n]{{1,1024}}?\.{_EXT_ALT})`)""",
     re.IGNORECASE,
 )
 _MARKDOWN_LINK_RE = re.compile(
-    rf"!?\[[^\]]*\]\(\s*((?:/|~/|file://)[^)\r\n]+?\.{_EXT_ALT})\s*\)",
+    rf"!?\[[^\[\]\r\n]{{0,256}}\]\(\s{{0,16}}((?:/|~/|file://)[^)\r\n]{{1,1024}}?\.{_EXT_ALT})\s{{0,16}}\)",
     re.IGNORECASE,
 )
+_UNQUOTED_SAFE_CH = r"[^\s\\\"'`<>|;,\)\]\}\u3002\uff0c\uff1b\uff1a\uff01\uff1f]"
 _UNQUOTED_PATH_RE = re.compile(
-    rf"(?<![A-Za-z0-9_:/])((?:/|~/)(?:[^\s\\\"'`<>|;,\)\]\}}\u3002\uff0c\uff1b\uff1a\uff01\uff1f]|\\ ){{1,512}}\.{_EXT_ALT})(?=$|[\s\"'`<>|;,\)\]\}}\u3002\uff0c\uff1b\uff1a\uff01\uff1f])",
+    rf"(?<![A-Za-z0-9_:/])((?:/|~/){_UNQUOTED_SAFE_CH}{{1,256}}(?:\\ {_UNQUOTED_SAFE_CH}{{0,128}}){{0,16}}\.{_EXT_ALT})(?=$|[\s\"'`<>|;,\)\]\}}\u3002\uff0c\uff1b\uff1a\uff01\uff1f])",
     re.IGNORECASE,
 )
 
@@ -232,24 +233,24 @@ def _has_symlink_component(path: Path) -> bool:
     return False
 
 
-def _check_path_forbidden(
+def _validate_and_resolve_path(
     path: Path,
     *,
     vault_dir: Path,
     home_dir: Path | None = None,
     is_dir: bool = False,
-) -> str | None:
-    """Return a non-empty reason string if `path` is unsafe/forbidden to scan or inspect."""
+) -> tuple[Path | None, str | None]:
+    """Validate `path` against symlink/vault/system/temp/code-dir exclusions and return `(resolved, reason)`."""
     raw = path.expanduser()
     if not raw.is_absolute():
-        return "non_absolute_path"
+        return None, "non_absolute_path"
     if _has_symlink_component(raw):
-        return "symlink"
+        return None, "symlink"
 
     try:
         resolved = raw.resolve()
     except OSError:
-        return "unresolvable_path"
+        return None, "unresolvable_path"
 
     v_raw = vault_dir.expanduser()
     try:
@@ -259,16 +260,16 @@ def _check_path_forbidden(
 
     for vroot in (v_raw, v_resolved):
         if _is_relative_to(raw, vroot) or _is_relative_to(resolved, vroot):
-            return "inside_vault_dir"
+            return None, "inside_vault_dir"
 
     for forbidden in _ALWAYS_FORBIDDEN_ROOTS:
         if _is_relative_to(raw, forbidden) or _is_relative_to(resolved, forbidden):
-            return "forbidden_system_dir"
+            return None, "forbidden_system_dir"
 
     # Check excluded code/cache directory names on directory parts
     parts_to_check = resolved.parts if is_dir else resolved.parts[:-1]
     if any(part in _EXCLUDED_DIR_NAMES for part in parts_to_check):
-        return "excluded_code_or_cache_dir"
+        return None, "excluded_code_or_cache_dir"
 
     # Resolve configured home_dir to distinguish normal OS /tmp & /var (always blocked)
     # from paths strictly inside an isolated home directory (e.g., sandboxed/test home).
@@ -288,9 +289,26 @@ def _check_path_forbidden(
                 and _is_relative_to(resolved, eff_home_resolved)
             )
             if not home_strictly_nested:
-                return "forbidden_temp_or_var_dir"
+                return None, "forbidden_temp_or_var_dir"
 
-    return None
+    return resolved, None
+
+
+def _check_path_forbidden(
+    path: Path,
+    *,
+    vault_dir: Path,
+    home_dir: Path | None = None,
+    is_dir: bool = False,
+) -> str | None:
+    """Return a non-empty reason string if `path` is unsafe/forbidden to scan or inspect."""
+    _resolved, reason = _validate_and_resolve_path(
+        path,
+        vault_dir=vault_dir,
+        home_dir=home_dir,
+        is_dir=is_dir,
+    )
+    return reason
 
 
 def _open_regular_file_strict(resolved_path: Path) -> int:
@@ -336,16 +354,17 @@ def read_verified_regular_file(
     Returns `(raw_bytes, file_sha256, detected_mime, (width, height))`.
     """
     raw_path = Path(path).expanduser()
-    reason = _check_path_forbidden(raw_path, vault_dir=vault_dir, home_dir=home, is_dir=False)
-    if reason is not None:
-        raise PermissionError(f"Refused unsafe document path ({reason})")
+    resolved_path, reason = _validate_and_resolve_path(
+        raw_path, vault_dir=vault_dir, home_dir=home, is_dir=False
+    )
+    if reason is not None or resolved_path is None:
+        raise PermissionError(f"Refused unsafe document path ({reason or 'invalid_path'})")
 
-    validate_attachment_filename(raw_path.name)
-    if raw_path.suffix.lower() not in SUPPORTED_DOC_EXTENSIONS:
-        raise ValueError(f"Unsupported document extension: {raw_path.suffix!r}")
+    validate_attachment_filename(resolved_path.name)
+    if resolved_path.suffix.lower() not in SUPPORTED_DOC_EXTENSIONS:
+        raise ValueError(f"Unsupported document extension: {resolved_path.suffix!r}")
 
     try:
-        resolved_path = raw_path.resolve()
         fd = _open_regular_file_strict(resolved_path)
     except OSError as exc:
         raise PermissionError(f"Cannot safely open regular file: {exc}") from None
@@ -440,6 +459,9 @@ def _extract_paths_from_text(text: str, *, home_dir: Path) -> list[Path]:
     if not text:
         return []
     text = text[:_MAX_EXTRACT_TEXT_CHARS]
+    low = text.lower()
+    if not any(ext in low for ext in SUPPORTED_DOC_EXTENSIONS):
+        return []
     found: list[Path] = []
     seen_raw: set[str] = set()
 
@@ -617,9 +639,10 @@ def _build_event_context_for_path(
         return out
 
     clean_title = _strip_others(title)
-    clean_body = _strip_others(body[:2000])
-    if len(all_row_paths) > 1 and clean_body:
-        # Focus on the local clause around target_path when multiple files appear in one event
+    clean_body = _strip_others(body[:_MAX_EXTRACT_TEXT_CHARS])
+    if clean_body and (len(all_row_paths) > 1 or len(clean_body) > 2000):
+        # Search inside the full 32 KiB body slice BEFORE windowing so generic filenames past char 2000
+        # still capture surrounding context keywords without sibling file paths bleeding signals.
         hit_idx = -1
         hit_len = 0
         for probe in (target_s, target_s.replace(" ", "\\ "), "file://" + quote(target_s, safe="/"), target_path.name):
@@ -630,9 +653,11 @@ def _build_event_context_for_path(
                     hit_len = len(probe)
                     break
         if hit_idx != -1:
-            start = max(0, hit_idx - 100)
-            end = min(len(clean_body), hit_idx + hit_len + 60)
+            start = max(0, hit_idx - 120)
+            end = min(len(clean_body), hit_idx + hit_len + 80)
             clean_body = clean_body[start:end]
+        else:
+            clean_body = clean_body[:2000]
 
     clean_jctx = [_strip_others(x) for x in json_ctx[:10] if x]
     return " ".join(x for x in (clean_title, clean_body, *clean_jctx) if x)
@@ -642,7 +667,8 @@ def _build_history_sql(shareable_only: bool) -> str:
     ext_clauses: list[str] = []
     for col in ("locator", "title", "body_text", "event_json"):
         for ext in sorted(SUPPORTED_DOC_EXTENSIONS):
-            ext_clauses.append(f"LOWER(COALESCE({col}, '')) LIKE '%{ext}%'")
+            # SQLite LIKE is ASCII case-insensitive by default; avoids full-column LOWER() copies.
+            ext_clauses.append(f"{col} LIKE '%{ext}%'")
     ext_sql = " OR ".join(ext_clauses)
     priv_sql = "AND privacy_tier = 'shareable'" if shareable_only else ""
     return (
@@ -706,21 +732,18 @@ def discover_document_candidates(
         context_text: str,
     ) -> None:
         nonlocal skipped_count
-        reason = _check_path_forbidden(cand_path, vault_dir=vdir, home_dir=home_dir, is_dir=False)
-        if reason is not None:
+        resolved, reason = _validate_and_resolve_path(
+            cand_path, vault_dir=vdir, home_dir=home_dir, is_dir=False
+        )
+        if reason is not None or resolved is None:
             skipped_count += 1
             return
         try:
-            st = cand_path.lstat()
+            st = resolved.lstat()
         except OSError:
             skipped_count += 1
             return
         if not stat.S_ISREG(st.st_mode):
-            skipped_count += 1
-            return
-        try:
-            resolved = cand_path.resolve()
-        except OSError:
             skipped_count += 1
             return
 
@@ -926,13 +949,12 @@ def discover_document_candidates(
     seen_roots: set[str] = set()
     scanned_files_total = 0
     for root in dirs_to_scan:
-        reason = _check_path_forbidden(root, vault_dir=vdir, home_dir=home_dir, is_dir=True)
-        if reason is not None or not root.is_dir():
-            skipped_count += 1
-            continue
-        try:
-            root_resolved = root.resolve()
-        except OSError:
+        if scanned_files_total >= eff_max_files:
+            break
+        root_resolved, reason = _validate_and_resolve_path(
+            root, vault_dir=vdir, home_dir=home_dir, is_dir=True
+        )
+        if reason is not None or root_resolved is None or not root_resolved.is_dir():
             skipped_count += 1
             continue
         rkey = str(root_resolved)
@@ -942,6 +964,8 @@ def discover_document_candidates(
         scanned_dirs_out.append(rkey)
 
         for dirpath, dirnames, filenames in os.walk(root_resolved, topdown=True, followlinks=False):
+            if scanned_files_total >= eff_max_files:
+                break
             cur = Path(dirpath)
             try:
                 rel_parts = cur.relative_to(root_resolved).parts

@@ -2049,7 +2049,7 @@ def build_channels_and_vault_router(
     }
     _DISCOVERY_TOKEN_TTL_SEC = 600.0
     _DISCOVERY_TOKEN_MAX_ENTRIES = 256
-    discovery_tokens_lock = threading.Lock()
+    discovery_tokens_lock = threading.RLock()
     discovery_tokens: dict[str, dict[str, Any]] = {}
 
     def _clear_discovery_tokens() -> dict[str, int]:
@@ -6258,6 +6258,12 @@ def build_channels_and_vault_router(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
+        # Check lock / idle-timeout state before taking discovery_tokens_lock, then re-verify inside RLock.
+        if not _is_vault_unlocked():
+            raise HTTPException(
+                status_code=423,
+                detail="Vault was locked during document discovery; please unlock and retry.",
+            )
         now_mono = time.monotonic()
         expires_at = now_mono + _DISCOVERY_TOKEN_TTL_SEC
         out_cands: list[dict[str, Any]] = []
@@ -6266,7 +6272,7 @@ def build_channels_and_vault_router(
             cur_owner_tok = str(session_state.get("owner_token") or "")
             if not _is_vault_unlocked() or not cur_owner_tok or not secrets.compare_digest(cur_owner_tok, owner_tok):
                 raise HTTPException(
-                    status_code=403,
+                    status_code=423,
                     detail="Vault was locked during document discovery; please unlock and retry.",
                 )
             stale = [k for k, v in discovery_tokens.items() if float(v.get("expires_at") or 0.0) <= now_mono]

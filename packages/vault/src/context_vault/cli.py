@@ -14,7 +14,11 @@ from context_hub.mcp_server import default_data_dir
 from context_hub.store import HubStore
 
 from .crypto import VaultAuthError
-from .doc_discovery import discover_document_candidates, import_discovered_candidates
+from .doc_discovery import (
+    _record_kind_for_slot,
+    discover_document_candidates,
+    import_discovered_candidates,
+)
 from .entities import VALID_ACCESS_TIERS, attachment_slot_label, normalize_attachment_slot
 from .mcp_server import _local_http_json, default_workbench_url, run_vault_stdio_mcp
 from .store import VaultStore, default_vault_dir
@@ -271,7 +275,9 @@ def main(argv: list[str] | None = None) -> int:
                 shareable_only=bool(args.shareable_only),
                 limit=int(args.limit),
             )
-            wants_import = bool(args.import_to or args.create_record)
+            import_to_id = (args.import_to or "").strip() or None
+            import_slot = (args.import_slot or "").strip() or None
+            wants_import = bool(import_to_id or args.create_record)
             if not wants_import:
                 if args.as_json:
                     print(json.dumps(disc, ensure_ascii=False, indent=2))
@@ -286,10 +292,10 @@ def main(argv: list[str] | None = None) -> int:
                         VaultStore(vdir),
                         None,
                         cands,
-                        record_id=args.import_to,
+                        record_id=import_to_id,
                         create_record=bool(args.create_record),
                         subject_id=args.subject,
-                        slot_override=args.import_slot,
+                        slot_override=import_slot,
                         access_tier=args.access_tier,
                         dry_run=True,
                     )
@@ -309,16 +315,22 @@ def main(argv: list[str] | None = None) -> int:
                                 }
                             )
                             continue
-                        eff_slot = normalize_attachment_slot(args.import_slot or c.get("suggested_slot") or "custom")
+                        orig_slot = normalize_attachment_slot(c.get("suggested_slot") or "custom")
+                        eff_slot = normalize_attachment_slot(import_slot) if import_slot else orig_slot
+                        target_kind = (
+                            _record_kind_for_slot(eff_slot)
+                            if (import_slot and eff_slot != orig_slot)
+                            else (c.get("suggested_record_kind") or _record_kind_for_slot(eff_slot))
+                        )
                         planned.append(
                             {
                                 "candidate_id": c.get("candidate_id"),
                                 "path": c.get("path"),
                                 "filename": c.get("filename"),
                                 "status": "planned",
-                                "record_id": args.import_to,
-                                "would_create_record": args.import_to is None,
-                                "target_record_kind": c.get("suggested_record_kind"),
+                                "record_id": import_to_id,
+                                "would_create_record": import_to_id is None,
+                                "target_record_kind": target_kind,
                                 "subject_id": args.subject,
                                 "slot": eff_slot,
                                 "label": attachment_slot_label(eff_slot),
@@ -404,10 +416,10 @@ def main(argv: list[str] | None = None) -> int:
                 vault_for_import,
                 pw,
                 cands,
-                record_id=args.import_to,
+                record_id=import_to_id,
                 create_record=bool(args.create_record),
                 subject_id=args.subject,
-                slot_override=args.import_slot,
+                slot_override=import_slot,
                 access_tier=args.access_tier,
                 dry_run=False,
             )

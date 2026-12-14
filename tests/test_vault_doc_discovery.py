@@ -1336,11 +1336,20 @@ def test_hardening_fifo_vault_source_expiry_system_roots_redos_orphan_and_midsca
     ):
         assert _check_path_forbidden(forbidden_p, vault_dir=vault_dir, home_dir=fake_home) is not None
 
-    # 4. Adversarial escaped-space string MUST run in linear time (< 50ms)
-    evil_redos = "/a\\ " * 5000 + "noext"
-    t_re = time.monotonic()
-    assert _extract_paths_from_text(evil_redos, home_dir=fake_home) == []
-    assert time.monotonic() - t_re < 0.2
+    # 4. Adversarial ReDoS inputs (escaped spaces, markdown brackets, repeated file:// — BOTH with & without .jpg) MUST run in < 50ms!
+    for evil_payload, expect_empty in (
+        ("/a\\ " * 5000 + "noext", True),
+        ("/a\\ " * 5000 + "end.jpg", False),
+        ("[" * 10000 + "](" + "/a" * 10000, True),
+        ("[" * 10000 + "](" + "/a" * 10000 + " x.jpg", True),
+        ("file://" * 4500, True),
+        ("file://" * 4500 + " x.jpg", True),
+    ):
+        t_re = time.monotonic()
+        extracted = _extract_paths_from_text(evil_payload, home_dir=fake_home)
+        assert time.monotonic() - t_re < 0.05
+        if expect_empty:
+            assert extracted == []
 
     # 5. Tampered/failed candidate in import_discovered_candidates(create_record=True) MUST NOT create empty Vault records!
     pw = "no-orphan-pass-2026"
@@ -1361,7 +1370,7 @@ def test_hardening_fifo_vault_source_expiry_system_roots_redos_orphan_and_midsca
     assert len(imp_fail["errors"]) == 1
     assert vault.list_records() == []  # ZERO orphaned empty records!
 
-    # 6. Mid-scan vault.lock() during POST /api/vault/discover-docs returns 403 and retains zero tokens
+    # 6. Mid-scan vault.lock() during POST /api/vault/discover-docs returns 423 and retains zero tokens
     import context_eval.workbench_channels_vault as wcv
 
     app = create_workbench_app(data_dir, enable_plugin_scheduler=False)
@@ -1383,5 +1392,139 @@ def test_hardening_fifo_vault_source_expiry_system_roots_redos_orphan_and_midsca
         json={},
         headers={"X-Vault-Owner-Token": tok},
     )
-    assert r_mid.status_code == 403
+    assert r_mid.status_code == 423
+
+    # 7. P0 Regression: Mid-scan idle-timeout expiry (advancing time.monotonic past _VAULT_IDLE_TIMEOUT_SEC
+    #    inside discover_document_candidates AND right inside RLock re-entry) MUST return 423 immediately, never deadlock!
+    monkeypatch.setattr(wcv, "discover_document_candidates", orig_discover)
+    base_clock = [10_000.0]
+    monkeypatch.setattr(wcv.time, "monotonic", lambda: base_clock[0])
+
+    r_un2 = owner.post("/api/vault/unlock", json={"passphrase": pw})
+    assert r_un2.status_code == 200
+    tok2 = r_un2.json()["owner_token"]
+
+    def _idle_expiring_discover(*args, **kwargs):
+        out = orig_discover(*args, **kwargs)
+        base_clock[0] += 2500.0  # Exceeds _VAULT_IDLE_TIMEOUT_SEC (1800s) mid-scan!
+        return out
+
+    monkeypatch.setattr(wcv, "discover_document_candidates", _idle_expiring_discover)
+    real_start = time.perf_counter()
+    r_idle = owner.post(
+        "/api/vault/discover-docs",
+        json={},
+        headers={"X-Vault-Owner-Token": tok2},
+    )
+    assert time.perf_counter() - real_start < 2.0
+    assert r_idle.status_code == 423
+    assert owner.get("/api/vault/status").json()["unlocked"] is False
+
+    # Also test RLock re-entry directly when idle expiry fires on the INNER _is_vault_unlocked() inside `with discovery_tokens_lock:`!
+    monkeypatch.setattr(wcv, "discover_document_candidates", orig_discover)
+    base_clock[0] = 20_000.0
+    r_un3 = owner.post("/api/vault/unlock", json={"passphrase": pw})
+    assert r_un3.status_code == 200
+    tok3 = r_un3.json()["owner_token"]
+
+    post_scan_ticks = {"active": False, "calls": 0}
+
+    def _tick_clock() -> float:
+        if post_scan_ticks["active"]:
+            post_scan_ticks["calls"] += 1
+            # 1st call: outer _is_vault_unlocked() -> still alive
+            # 2nd call: now_mono = time.monotonic() -> still alive
+            # 3rd call: INNER _is_vault_unlocked() inside `with discovery_tokens_lock:` -> expired! Triggers vault.lock() -> _clear_discovery_tokens() re-entry!
+            if post_scan_ticks["calls"] >= 3:
+                return base_clock[0] + 2500.0
+        return base_clock[0]
+
+    def _arm_inner_expiry(*args, **kwargs):
+        out = orig_discover(*args, **kwargs)
+        post_scan_ticks["active"] = True
+        return out
+
+    monkeypatch.setattr(wcv.time, "monotonic", _tick_clock)
+    monkeypatch.setattr(wcv, "discover_document_candidates", _arm_inner_expiry)
+    real_start2 = time.perf_counter()
+    r_inner_idle = owner.post(
+        "/api/vault/discover-docs",
+        json={},
+        headers={"X-Vault-Owner-Token": tok3},
+    )
+    assert time.perf_counter() - real_start2 < 2.0
+    assert r_inner_idle.status_code == 423
+    assert post_scan_ticks["calls"] >= 3
+    assert owner.get("/api/vault/status").json()["unlocked"] is False
+
+
+def test_p2_long_body_context_past_2000_cli_whitespace_import_to_and_import_slot_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_home, data_dir, vault_dir = _setup_sandbox_env(tmp_path, monkeypatch)
+    docs = fake_home / "Documents"
+    docs.mkdir(parents=True)
+
+    # Generic camera filename placed PAST char 2000 in a long body_text alongside "身份证反面"
+    late_img = docs / "IMG_9001.jpg"
+    late_img.write_bytes(_make_jpeg_bytes(800, 600, salt=b"late"))
+
+    store = HubStore(data_dir)
+    try:
+        filler = "无关记录内容。" * 400  # 2800 chars (> 2000)
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=now_ms(),
+                actor="user",
+                content={"title": "长对话记录", "text": f"{filler}\n这是我的身份证反面扫描件: \"{late_img}\""},
+                provenance=Provenance(connector="ai_chat", source_id="p2-long-1"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+    finally:
+        store.close()
+
+    res = discover_document_candidates(
+        vault_dir=vault_dir,
+        data_dir=data_dir,
+        from_history=True,
+        shareable_only=True,
+        home=fake_home,
+    )
+    assert len(res["candidates"]) == 1
+    assert res["candidates"][0]["filename"] == late_img.name
+    assert res["candidates"][0]["suggested_slot"] == "id_back"
+    assert "context:id_back" in res["candidates"][0]["matched_signals"]
+
+    # CLI whitespace-only --import-to "   " is treated as read-only (no crash, does not create Vault)
+    rc_ws = vault_cli.main(["--data-dir", str(data_dir), "discover-docs", "--import-to", "   ", "--json"])
+    assert rc_ws == 0
+    assert not vault_dir.exists()
+    ws_out = json.loads(capsys.readouterr().out)
+    assert ws_out["ok"] is True
+    assert len(ws_out["candidates"]) == 1
+
+    # CLI --dry-run --create-record --import-slot license_copy on uninitialized Vault maps target_record_kind -> business_license!
+    rc_slot_dry = vault_cli.main(
+        [
+            "--data-dir",
+            str(data_dir),
+            "discover-docs",
+            "--create-record",
+            "--import-slot",
+            "license_copy",
+            "--dry-run",
+            "--json",
+        ]
+    )
+    assert rc_slot_dry == 0
+    assert not vault_dir.exists()
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["dry_run"] is True
+    assert len(dry_out["imported"]) == 1
+    assert dry_out["imported"][0]["slot"] == "license_copy"
+    assert dry_out["imported"][0]["target_record_kind"] == "business_license"
+
 

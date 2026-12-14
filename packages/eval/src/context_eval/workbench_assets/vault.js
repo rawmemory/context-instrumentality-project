@@ -1133,8 +1133,13 @@ function _renderVaultDiscoveryCard() {
       const slotLbl = _vaultSlotLabel(chosenSlot);
       const kb = Math.max(1, Math.round(Number(c.byte_size || 0) / 1024));
       const dims = (c.width && c.height) ? `${c.width}×${c.height}` : (c.mime_type === "application/pdf" ? "PDF" : "");
-      const [confTxt, confCls] = confLabels[c.confidence] || ["候选", ""];
-      const srcHtml = (c.sources || []).map(s => `<span class="chip">${esc(sourceLabels[s] || s)}</span>`).join("");
+      const [confTxt, confCls] = Object.prototype.hasOwnProperty.call(confLabels, c.confidence)
+        ? confLabels[c.confidence]
+        : ["候选", ""];
+      const srcHtml = (c.sources || []).map(s => {
+        const sLbl = Object.prototype.hasOwnProperty.call(sourceLabels, s) ? sourceLabels[s] : s;
+        return `<span class="chip">${esc(sLbl)}</span>`;
+      }).join("");
       const isImported = Boolean(c.already_in_vault || (tok && ds.importedTokens[tok]));
       const isBusy = Boolean(tok && ds.importingTokens[tok]);
 
@@ -2591,6 +2596,7 @@ async function runVaultDocDiscovery() {
       _VAULT_DISCOVERY_STATE.candidates = Array.isArray(j.candidates) ? j.candidates : [];
       _VAULT_DISCOVERY_STATE.totalCandidates = Number(j.total_candidates || _VAULT_DISCOVERY_STATE.candidates.length);
       _VAULT_DISCOVERY_STATE.slotOverrides = {};
+      _VAULT_DISCOVERY_STATE.importingTokens = {};
       _VAULT_DISCOVERY_STATE.importedTokens = {};
     }
   } catch (err) {
