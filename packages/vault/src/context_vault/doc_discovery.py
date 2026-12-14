@@ -24,6 +24,7 @@ import re
 import sqlite3
 import stat
 import time
+import unicodedata
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -108,56 +109,68 @@ _UNQUOTED_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Bilingual CN/EN document classification patterns (checked in priority order: specific -> generic)
-_ID_WORD_RE = re.compile(r"(?:身份证|居民身份证|id[\s_-]?card|idcard|national[\s_-]?id|shenfenzheng|\bsfz\b)", re.IGNORECASE)
-_LICENSE_WORD_RE = re.compile(r"(?:营业执照|统一社会信用代码|三证合一|business[\s_-]?license|biz[\s_-]?license|yingyezhizhao|\byyzz\b)", re.IGNORECASE)
+# Bilingual CN/EN document classification patterns (checked in priority order: specific -> generic).
+# ASCII terms use letter-only boundaries `(?<![a-z])...(?![a-z])` so filenames like `scan_id_back_01.jpg`
+# or `passport2026.webp` match cleanly while substrings inside ordinary words (e.g. `solid_background`,
+# `android_backup`, `valid_frontend`) do not trigger false positives.
+_ID_WORD_RE = re.compile(
+    r"(?:身份证|居民身份证|(?<![a-z])(?:id[\s_-]?cards?|idcards?|national[\s_-]?ids?|shenfenzheng|sfz)(?![a-z]))",
+    re.IGNORECASE,
+)
+_LICENSE_WORD_RE = re.compile(
+    r"(?:营业执照|统一社会信用代码|三证合一|(?<![a-z])(?:business[\s_-]?licenses?|biz[\s_-]?licenses?|yingyezhizhao|yyzz)(?![a-z]))",
+    re.IGNORECASE,
+)
 
 _SPECIFIC_SLOT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "id_handheld",
         re.compile(
-            r"(?:手持.{0,6}(?:身份证|证件)|手举.{0,4}身份证|(?:身份证|证件).{0,4}手持|handheld[\s_-]?id(?:[\s_-]?card)?|id[\s_-]?handheld|shouchi[\s_-]?(?:sfz|shenfenzheng))",
+            r"(?:手持.{0,6}(?:身份证|证件)|手举.{0,4}身份证|(?:身份证|证件).{0,4}手持|(?<![a-z])(?:handheld[\s_-]?id(?:[\s_-]?cards?)?|id[\s_-]?handheld|shouchi[\s_-]?(?:sfz|shenfenzheng))(?![a-z]))",
             re.IGNORECASE,
         ),
     ),
     (
         "id_front",
         re.compile(
-            r"(?:(?:身份证|居民身份证|shenfenzheng|sfz|id[\s_-]?card|idcard).{0,10}(?:正面|人像面?|前|front|portrait|face|zm|zhengmian)|(?:正面|人像面?|front|portrait).{0,10}(?:身份证|sfz|id[\s_-]?card|idcard)|人像面|id[\s_-]?front)",
+            r"(?:(?:身份证|居民身份证|(?<![a-z])(?:shenfenzheng|sfz|id[\s_-]?cards?|idcards?)(?![a-z])).{0,10}(?:正面|人像面?|前|(?<![a-z])(?:front|portrait|face|zm|zhengmian)(?![a-z]))|(?:正面|人像面?|(?<![a-z])(?:front|portrait)(?![a-z])).{0,10}(?:身份证|(?<![a-z])(?:sfz|id[\s_-]?cards?|idcards?)(?![a-z]))|人像面|(?<![a-z])id[\s_-]?front(?![a-z]))",
             re.IGNORECASE,
         ),
     ),
     (
         "id_back",
         re.compile(
-            r"(?:(?:身份证|居民身份证|shenfenzheng|sfz|id[\s_-]?card|idcard).{0,10}(?:反面|背面|国徽面?|后|back|emblem|fm|bm|fanmian|beimian)|(?:反面|背面|国徽面?|back|emblem).{0,10}(?:身份证|sfz|id[\s_-]?card|idcard)|国徽面|id[\s_-]?back)",
+            r"(?:(?:身份证|居民身份证|(?<![a-z])(?:shenfenzheng|sfz|id[\s_-]?cards?|idcards?)(?![a-z])).{0,10}(?:反面|背面|国徽面?|后|(?<![a-z])(?:back|emblem|fm|bm|fanmian|beimian)(?![a-z]))|(?:反面|背面|国徽面?|(?<![a-z])(?:back|emblem)(?![a-z])).{0,10}(?:身份证|(?<![a-z])(?:sfz|id[\s_-]?cards?|idcards?)(?![a-z]))|国徽面|(?<![a-z])id[\s_-]?back(?![a-z]))",
             re.IGNORECASE,
         ),
     ),
     (
         "license_stamped",
         re.compile(
-            r"(?:(?:营业执照|执照|business[\s_-]?license|license|yyzz).{0,10}(?:盖章|公章|红章|加盖|复印件|stamped)|(?:盖章|公章|stamped).{0,10}(?:营业执照|执照|business[\s_-]?license|license|yyzz))",
+            r"(?:(?:营业执照|执照|(?<![a-z])(?:business[\s_-]?licenses?|licenses?|yyzz)(?![a-z])).{0,10}(?:盖章|公章|红章|加盖|复印件|(?<![a-z])stamped(?![a-z]))|(?:盖章|公章|(?<![a-z])stamped(?![a-z])).{0,10}(?:营业执照|执照|(?<![a-z])(?:business[\s_-]?licenses?|licenses?|yyzz)(?![a-z])))",
             re.IGNORECASE,
         ),
     ),
     (
         "license_copy",
         re.compile(
-            r"(?:(?:营业执照|执照|business[\s_-]?license|license|yyzz).{0,10}(?:副本|copy|fb|fuben)|(?:副本|copy).{0,10}(?:营业执照|business[\s_-]?license|yyzz))",
+            r"(?:(?:营业执照|执照|(?<![a-z])(?:business[\s_-]?licenses?|licenses?|yyzz)(?![a-z])).{0,10}(?:副本|(?<![a-z])(?:copy|fb|fuben)(?![a-z]))|(?:副本|(?<![a-z])copy(?![a-z])).{0,10}(?:营业执照|(?<![a-z])(?:business[\s_-]?licenses?|yyzz)(?![a-z])))",
             re.IGNORECASE,
         ),
     ),
     (
         "license_original",
         re.compile(
-            r"(?:(?:营业执照|执照|business[\s_-]?license|license|yyzz).{0,10}(?:正本|original|zb|zhengben)|(?:正本|original).{0,10}(?:营业执照|business[\s_-]?license|yyzz))",
+            r"(?:(?:营业执照|执照|(?<![a-z])(?:business[\s_-]?licenses?|licenses?|yyzz)(?![a-z])).{0,10}(?:正本|(?<![a-z])(?:original|zb|zhengben)(?![a-z]))|(?:正本|(?<![a-z])original(?![a-z])).{0,10}(?:营业执照|(?<![a-z])(?:business[\s_-]?licenses?|yyzz)(?![a-z])))",
             re.IGNORECASE,
         ),
     ),
     (
         "passport_bio",
-        re.compile(r"(?:护照|passport(?:[\s_-]?(?:bio|page|info))?|huzhao)", re.IGNORECASE),
+        re.compile(
+            r"(?:护照|(?<![a-z])(?:passports?(?:[\s_-]?(?:bio|page|info))?|huzhao)(?![a-z]))",
+            re.IGNORECASE,
+        ),
     ),
 )
 
@@ -171,7 +184,7 @@ _GENERIC_DOC_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "identity_doc",
         "id_front",
         re.compile(
-            r"(?:身份证|居民身份证|实名认证|id[\s_-]?card|idcard|identity[\s_-]?card|national[\s_-]?id|shenfenzheng|\bsfz\b)",
+            r"(?:身份证|居民身份证|实名认证|(?<![a-z])(?:id[\s_-]?cards?|idcards?|identity[\s_-]?cards?|national[\s_-]?ids?|shenfenzheng|sfz)(?![a-z]))",
             re.IGNORECASE,
         ),
     ),
@@ -205,11 +218,16 @@ def _sanitize_source_tag(source: str | None) -> str:
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:
-    try:
-        path.relative_to(parent)
-        return True
-    except ValueError:
+    """Fast tuple-parts prefix check (zero intermediate Path allocations)."""
+    if os.name == "nt":
+        return path.is_relative_to(parent)
+    if path.anchor != parent.anchor:
         return False
+    p_parts = path.parts
+    r_parts = parent.parts
+    if len(p_parts) < len(r_parts):
+        return False
+    return p_parts[: len(r_parts)] == r_parts
 
 
 def _has_symlink_component(path: Path) -> bool:
@@ -538,6 +556,9 @@ def _match_text_signals(text: str, prefix: str) -> tuple[list[str], list[str], l
     """Return `(specific_slots, generic_slots, sanitized_signal_tags)` for `text`.
 
     NEVER returns any substring of `text` — only fixed enum tags (`{prefix}:{tag}`).
+    Generic patterns are emitted for any document family not already matched by a specific slot
+    so multi-document conversations preserve same-family generic signals without duplicating
+    specific matches.
     """
     if not text:
         return [], [], []
@@ -548,12 +569,127 @@ def _match_text_signals(text: str, prefix: str) -> tuple[list[str], list[str], l
         if rx.search(text):
             specific_slots.append(slot)
             tags.append(f"{prefix}:{slot}")
-    if not specific_slots:
-        for gen_tag, default_slot, rx in _GENERIC_DOC_PATTERNS:
-            if rx.search(text):
-                generic_slots.append(default_slot)
-                tags.append(f"{prefix}:{gen_tag}")
+    specific_families = {_record_kind_for_slot(s) for s in specific_slots}
+    for gen_tag, default_slot, rx in _GENERIC_DOC_PATTERNS:
+        if _record_kind_for_slot(default_slot) in specific_families:
+            continue
+        if rx.search(text):
+            generic_slots.append(default_slot)
+            tags.append(f"{prefix}:{gen_tag}")
     return specific_slots, generic_slots, tags
+
+
+def _tag_family(tag: str) -> str:
+    val = tag.split(":", 1)[-1]
+    if val in {"identity_doc", "business_license", "passport"}:
+        return val
+    return _record_kind_for_slot(val)
+
+
+def _resolve_slot_and_signals(
+    fn_spec: list[str],
+    fn_gen: list[str],
+    fn_tags: list[str],
+    par_spec: list[str],
+    par_gen: list[str],
+    par_tags: list[str],
+    ctx_spec: list[str],
+    ctx_gen: list[str],
+    ctx_tags: list[str],
+) -> tuple[str, int, list[str], list[str], list[str], list[str], list[str]]:
+    """Resolve slot, monotonic rank (0..9), effective parent/context signals, and sanitized tags.
+
+    Enforces document-family ownership: when filename (or parent dir when filename is generic)
+    identifies a document family (e.g. `business_license`), competing cross-family context
+    signals (e.g. `context:id_front` from a multi-document conversation) never override the
+    file's document family or pollute `matched_signals`. Same-family context/parent signals
+    still refine sub-slots (e.g. `filename:business_license` + `context:license_stamped`).
+    """
+    if fn_spec:
+        owned_fams = {_record_kind_for_slot(s) for s in fn_spec}
+        fn_spec_set = set(fn_spec)
+        allowed_vals = fn_spec_set | owned_fams
+        eff_par_spec = [s for s in par_spec if s in fn_spec_set]
+        eff_par_gen = [s for s in par_gen if _record_kind_for_slot(s) in owned_fams]
+        eff_par_tags = [t for t in par_tags if t.split(":", 1)[-1] in allowed_vals]
+        eff_ctx_spec = [s for s in ctx_spec if s in fn_spec_set]
+        eff_ctx_gen = [s for s in ctx_gen if _record_kind_for_slot(s) in owned_fams]
+        eff_ctx_tags = [t for t in ctx_tags if t.split(":", 1)[-1] in allowed_vals]
+        return (
+            fn_spec[0],
+            9,
+            eff_par_spec,
+            eff_par_gen,
+            eff_ctx_spec,
+            eff_ctx_gen,
+            [*fn_tags, *eff_par_tags, *eff_ctx_tags],
+        )
+
+    if fn_gen:
+        owned_fams = {_record_kind_for_slot(s) for s in fn_gen}
+        eff_par_spec = [s for s in par_spec if _record_kind_for_slot(s) in owned_fams]
+        eff_par_gen = [s for s in par_gen if _record_kind_for_slot(s) in owned_fams]
+        eff_par_tags = [t for t in par_tags if _tag_family(t) in owned_fams]
+        eff_ctx_spec = [s for s in ctx_spec if _record_kind_for_slot(s) in owned_fams]
+        eff_ctx_gen = [s for s in ctx_gen if _record_kind_for_slot(s) in owned_fams]
+        eff_ctx_tags = [t for t in ctx_tags if _tag_family(t) in owned_fams]
+        if eff_par_spec:
+            slot_choice, rank = eff_par_spec[0], 8
+        elif eff_ctx_spec:
+            slot_choice, rank = eff_ctx_spec[0], 7
+        else:
+            slot_choice, rank = fn_gen[0], 6
+        return (
+            slot_choice,
+            rank,
+            eff_par_spec,
+            eff_par_gen,
+            eff_ctx_spec,
+            eff_ctx_gen,
+            [*fn_tags, *eff_par_tags, *eff_ctx_tags],
+        )
+
+    if par_spec:
+        owned_fams = {_record_kind_for_slot(s) for s in par_spec}
+        par_spec_set = set(par_spec)
+        allowed_vals = par_spec_set | owned_fams
+        eff_ctx_spec = [s for s in ctx_spec if s in par_spec_set]
+        eff_ctx_gen = [s for s in ctx_gen if _record_kind_for_slot(s) in owned_fams]
+        eff_ctx_tags = [t for t in ctx_tags if t.split(":", 1)[-1] in allowed_vals]
+        return (
+            par_spec[0],
+            5,
+            par_spec,
+            par_gen,
+            eff_ctx_spec,
+            eff_ctx_gen,
+            [*par_tags, *eff_ctx_tags],
+        )
+
+    if par_gen:
+        owned_fams = {_record_kind_for_slot(s) for s in par_gen}
+        eff_ctx_spec = [s for s in ctx_spec if _record_kind_for_slot(s) in owned_fams]
+        eff_ctx_gen = [s for s in ctx_gen if _record_kind_for_slot(s) in owned_fams]
+        eff_ctx_tags = [t for t in ctx_tags if _tag_family(t) in owned_fams]
+        if eff_ctx_spec:
+            slot_choice, rank = eff_ctx_spec[0], 4
+        else:
+            slot_choice, rank = par_gen[0], 3
+        return (
+            slot_choice,
+            rank,
+            par_spec,
+            par_gen,
+            eff_ctx_spec,
+            eff_ctx_gen,
+            [*par_tags, *eff_ctx_tags],
+        )
+
+    if ctx_spec:
+        return ctx_spec[0], 2, [], [], ctx_spec, ctx_gen, list(ctx_tags)
+    if ctx_gen:
+        return ctx_gen[0], 1, [], [], [], ctx_gen, list(ctx_tags)
+    return "custom", 0, [], [], [], [], []
 
 
 def _query_matches_text(query_tokens: list[str], full_query: str, text: str) -> bool:
@@ -663,14 +799,118 @@ def _build_event_context_for_path(
     return " ".join(x for x in (clean_title, clean_body, *clean_jctx) if x)
 
 
-def _build_history_sql(shareable_only: bool) -> str:
+_FTS_CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+_FTS_ASCII_WORD_RE = re.compile(r"[a-z0-9]+")
+_RECENT_WINDOW_ROW_LIMIT: int = 500
+_FTS_EXT_MATCH: str = " OR ".join(f'"{ext.lstrip(".")}"' for ext in sorted(SUPPORTED_DOC_EXTENSIONS))
+# Aligned with `context_hub.tokenizer.index_tokens` (CJK bigrams + lowercase ASCII pieces).
+# Distinctive ASCII stems use FTS5 prefix `*` so digit/plural/compound filenames (e.g.
+# `passport2026`, `idcard2026`, `passports`, `businesslicense`) are never missed, while
+# compound clauses (`("身份" AND "份证")`, `("identity" AND "card"*)`, `("license"* AND ...)`)
+# avoid flooding FTS hits with generic software licenses or unrelated identity/auth logs.
+_FTS_DOC_MATCH: str = (
+    '("身份" AND "份证") OR "执照" OR "护照" OR "实名" OR "人像" OR "国徽" '
+    'OR "手持" OR "手举" OR ("统一" AND "信用") OR "三证" OR "证照" '
+    'OR "idcard"* OR "passport"* OR "shenfenzheng"* OR "sfz"* '
+    'OR "yingyezhizhao"* OR "yyzz"* OR "huzhao"* '
+    'OR "idfront"* OR "idback"* OR "idhandheld"* '
+    'OR "businesslicense"* OR "bizlicense"* OR "handheldid"* '
+    'OR "identitycard"* OR "nationalid"* '
+    'OR ("identity" AND "card"*) '
+    'OR ("id" AND ("card"* OR "front"* OR "back"* OR "handheld"* OR "national"*)) '
+    'OR ("license"* AND ("business"* OR "biz"* OR "copy"* OR "original"* OR "stamped"* '
+    'OR "fb"* OR "fuben"* OR "zb"* OR "zhengben"* '
+    'OR "副本" OR "正本" OR "盖章" OR "公章" OR "红章" OR "加盖" OR "复印"))'
+)
+
+
+def _build_fts_query_terms(query_tokens: Sequence[str], *, max_terms: int = 16) -> str | None:
+    """Build an injection-safe FTS5 MATCH expression from arbitrary user query tokens.
+
+    Every emitted token is strictly alphanumeric (capped to 64 chars) or CJK (aligned with
+    `index_tokens`) and double-quoted so FTS5 operators (`OR`, `AND`, `NOT`, `NEAR`, `*`,
+    `"`, `:`, `^`, `()`) can never cause syntax errors or operator injection. ASCII tokens
+    of length >= 3 use FTS5 prefix `*` (matching `context_hub.tokenizer._extract_query_clauses`)
+    so queries like `passport` match `passport2026` / `passports`. Tokens are joined with `AND`
+    to align with `_query_matches_text`'s all-token semantics and prevent noisy stopword scans.
+    """
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add(term: str, *, prefix: bool = False) -> None:
+        if not term or term in seen or len(terms) >= max_terms:
+            return
+        seen.add(term)
+        terms.append(f'"{term}"*' if prefix else f'"{term}"')
+
+    for raw_tok in query_tokens:
+        if len(terms) >= max_terms:
+            break
+        norm = unicodedata.normalize("NFKC", str(raw_tok or "")).casefold()
+        for m in _FTS_ASCII_WORD_RE.finditer(norm):
+            tok = m.group(0)[:64]
+            _add(tok, prefix=len(tok) >= 3)
+            if len(terms) >= max_terms:
+                break
+        for m in _FTS_CJK_RUN_RE.finditer(norm):
+            run = m.group(0)
+            if len(run) == 1:
+                _add(run)
+            else:
+                for i in range(len(run) - 1):
+                    _add(run[i : i + 2])
+                    if len(terms) >= max_terms:
+                        break
+            if len(terms) >= max_terms:
+                break
+
+    return " AND ".join(terms) if terms else None
+
+
+def _raw_fts_available(conn: sqlite3.Connection) -> bool:
+    """Return True if `raw_fts` exists and contains at least one indexed row."""
+    try:
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'raw_fts' LIMIT 1"
+        ).fetchone()
+        if not has_tbl:
+            return False
+        return conn.execute("SELECT 1 FROM raw_fts LIMIT 1").fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
+def _build_ext_like_sql(prefix: str = "") -> str:
     ext_clauses: list[str] = []
     for col in ("locator", "title", "body_text", "event_json"):
         for ext in sorted(SUPPORTED_DOC_EXTENSIONS):
             # SQLite LIKE is ASCII case-insensitive by default; avoids full-column LOWER() copies.
-            ext_clauses.append(f"{col} LIKE '%{ext}%'")
-    ext_sql = " OR ".join(ext_clauses)
-    priv_sql = "AND privacy_tier = 'shareable'" if shareable_only else ""
+            ext_clauses.append(f"{prefix}{col} LIKE '%{ext}%'")
+    return " OR ".join(ext_clauses)
+
+
+def _build_history_sql(shareable_only: bool, *, fts_prefilter: bool = False) -> str:
+    prefix = "r." if fts_prefilter else ""
+    ext_sql = _build_ext_like_sql(prefix=prefix)
+    priv_sql = f"AND {prefix}privacy_tier = 'shareable'" if shareable_only else ""
+    if fts_prefilter:
+        # MATERIALIZED CTE + CROSS JOIN forces SQLite to drive from `raw_fts` hits and look up
+        # `raw_events` by primary key even when `privacy_tier = 'shareable'` is present (avoiding
+        # a full `idx_raw_privacy_time` table scan caused by `ORDER BY t_start DESC`).
+        return (
+            f"WITH fts_hits AS MATERIALIZED ("
+            f"SELECT DISTINCT raw_id FROM raw_fts WHERE tokens MATCH ?"
+            f") "
+            f"SELECT r.id, r.source, r.connector, r.kind, r.t_start, r.title, r.body_text, r.locator, r.event_json "
+            f"FROM fts_hits f "
+            f"CROSS JOIN raw_events r ON r.id = f.raw_id "
+            f"WHERE r.deleted = 0 "
+            f"AND r.source != 'vault' COLLATE NOCASE AND r.source NOT LIKE 'vault.%' "
+            f"AND (r.valid_until IS NULL OR r.valid_until > ?) "
+            f"{priv_sql} AND ({ext_sql}) "
+            f"ORDER BY r.t_start DESC "
+            f"LIMIT ?"
+        )
     return (
         f"SELECT id, source, connector, kind, t_start, title, body_text, locator, event_json "
         f"FROM raw_events "
@@ -681,6 +921,71 @@ def _build_history_sql(shareable_only: bool) -> str:
         f"ORDER BY t_start DESC "
         f"LIMIT ?"
     )
+
+
+def _build_recent_window_sql(shareable_only: bool) -> str:
+    """Bounded O(1) recent-window scan via time index to catch `locator`/`event_json`-only & unindexed rows."""
+    ext_sql = _build_ext_like_sql(prefix="")
+    priv_sql = "AND privacy_tier = 'shareable'" if shareable_only else ""
+    return (
+        f"SELECT id, source, connector, kind, t_start, title, body_text, locator, event_json "
+        f"FROM ("
+        f"  SELECT id, source, connector, kind, t_start, title, body_text, locator, event_json "
+        f"  FROM raw_events "
+        f"  WHERE deleted = 0 "
+        f"  AND source != 'vault' COLLATE NOCASE AND source NOT LIKE 'vault.%' "
+        f"  AND (valid_until IS NULL OR valid_until > ?) "
+        f"  {priv_sql} "
+        f"  ORDER BY t_start DESC "
+        f"  LIMIT ?"
+        f") "
+        f"WHERE ({ext_sql})"
+    )
+
+
+def _fetch_history_rows(
+    conn: sqlite3.Connection,
+    *,
+    shareable_only: bool,
+    query_tokens: Sequence[str],
+    now_query_ms: int,
+) -> list[sqlite3.Row]:
+    """Fetch candidate history events using `raw_fts` prefiltering + bounded recent window, else full LIKE scan."""
+    if _raw_fts_available(conn):
+        fts_sql = _build_history_sql(shareable_only=shareable_only, fts_prefilter=True)
+        recent_sql = _build_recent_window_sql(shareable_only=shareable_only)
+        match_exprs: list[str] = [_FTS_DOC_MATCH, _FTS_EXT_MATCH]
+        if query_tokens:
+            q_expr = _build_fts_query_terms(query_tokens)
+            if q_expr:
+                match_exprs.insert(0, q_expr)
+        try:
+            by_id: dict[str, sqlite3.Row] = {}
+            for expr in match_exprs:
+                for row in conn.execute(
+                    fts_sql,
+                    (expr, now_query_ms, _HISTORY_SQL_ROW_LIMIT),
+                ).fetchall():
+                    rid = str(row["id"] or "")
+                    if rid and rid not in by_id:
+                        by_id[rid] = row
+            # Supplement with bounded recent time-index window (~5-18ms) so events whose paths
+            # exist only in `locator`/`event_json` (not indexed in `raw_fts`) or newly unindexed
+            # rows are never silently dropped.
+            for row in conn.execute(
+                recent_sql,
+                (now_query_ms, _RECENT_WINDOW_ROW_LIMIT),
+            ).fetchall():
+                rid = str(row["id"] or "")
+                if rid and rid not in by_id:
+                    by_id[rid] = row
+            return sorted(by_id.values(), key=lambda r: -int(r["t_start"] or 0))
+        except sqlite3.Error:
+            # Graceful fallback if `raw_fts` schema differs or FTS index is unreadable.
+            pass
+
+    fallback_sql = _build_history_sql(shareable_only=shareable_only, fts_prefilter=False)
+    return list(conn.execute(fallback_sql, (now_query_ms, _HISTORY_SQL_ROW_LIMIT)).fetchall())
 
 
 def discover_document_candidates(
@@ -719,6 +1024,7 @@ def discover_document_candidates(
     # Accumulator keyed by resolved path string
     # Each entry stores sanitized signals only (NEVER personal prose!)
     acc_by_path: dict[str, dict[str, Any]] = {}
+    path_check_cache: dict[str, Path | None] = {}
     skipped_count = 0
     scanned_history = False
     scanned_dirs_out: list[str] = []
@@ -732,20 +1038,31 @@ def discover_document_candidates(
         context_text: str,
     ) -> None:
         nonlocal skipped_count
-        resolved, reason = _validate_and_resolve_path(
-            cand_path, vault_dir=vdir, home_dir=home_dir, is_dir=False
-        )
-        if reason is not None or resolved is None:
-            skipped_count += 1
-            return
-        try:
-            st = resolved.lstat()
-        except OSError:
-            skipped_count += 1
-            return
-        if not stat.S_ISREG(st.st_mode):
-            skipped_count += 1
-            return
+        raw_key = str(cand_path)
+        if raw_key in path_check_cache:
+            resolved = path_check_cache[raw_key]
+            if resolved is None:
+                skipped_count += 1
+                return
+        else:
+            resolved, reason = _validate_and_resolve_path(
+                cand_path, vault_dir=vdir, home_dir=home_dir, is_dir=False
+            )
+            if reason is not None or resolved is None:
+                path_check_cache[raw_key] = None
+                skipped_count += 1
+                return
+            try:
+                st = resolved.lstat()
+            except OSError:
+                path_check_cache[raw_key] = None
+                skipped_count += 1
+                return
+            if not stat.S_ISREG(st.st_mode):
+                path_check_cache[raw_key] = None
+                skipped_count += 1
+                return
+            path_check_cache[raw_key] = resolved
 
         fname = resolved.name
         parent_name = resolved.parent.name if resolved.parent else ""
@@ -753,26 +1070,28 @@ def discover_document_candidates(
         par_spec, par_gen, par_tags = _match_text_signals(parent_name, "parent")
         ctx_spec, ctx_gen, ctx_tags = _match_text_signals(context_text, "context")
 
-        # Determine provisional slot (for query matching against slot labels too)
-        prov_slot = (
-            fn_spec[0]
-            if fn_spec
-            else (
-                par_spec[0]
-                if par_spec
-                else (
-                    ctx_spec[0]
-                    if ctx_spec
-                    else (
-                        fn_gen[0]
-                        if fn_gen
-                        else (par_gen[0] if par_gen else (ctx_gen[0] if ctx_gen else "custom"))
-                    )
-                )
-            )
+        (
+            slot_choice,
+            slot_tier_rank,
+            eff_par_spec,
+            eff_par_gen,
+            eff_ctx_spec,
+            eff_ctx_gen,
+            filtered_doc_tags,
+        ) = _resolve_slot_and_signals(
+            fn_spec,
+            fn_gen,
+            fn_tags,
+            par_spec,
+            par_gen,
+            par_tags,
+            ctx_spec,
+            ctx_gen,
+            ctx_tags,
         )
-        slot_meta = ATTACHMENT_SLOTS.get(prov_slot) or ATTACHMENT_SLOTS["custom"]
-        slot_searchable = f"{prov_slot} {slot_meta['label_zh']} {slot_meta['label_en']}".lower()
+
+        slot_meta = ATTACHMENT_SLOTS.get(slot_choice) or ATTACHMENT_SLOTS["custom"]
+        slot_searchable = f"{slot_choice} {slot_meta['label_zh']} {slot_meta['label_en']}".lower()
 
         q_tags: list[str] = []
         if query_tokens:
@@ -785,7 +1104,7 @@ def discover_document_candidates(
             if _query_matches_text(query_tokens, full_query_low, slot_searchable):
                 q_tags.append("query_match:slot")
 
-        has_doc_signal = bool(fn_tags or par_tags or ctx_tags)
+        has_doc_signal = bool(filtered_doc_tags)
         if query_tokens:
             if not q_tags:
                 return
@@ -794,26 +1113,6 @@ def discover_document_candidates(
 
         pkey = str(resolved)
         src_tag = _sanitize_source_tag(source)
-        slot_tier_rank = 0
-        slot_choice = prov_slot
-        if fn_spec:
-            slot_tier_rank = 6
-            slot_choice = fn_spec[0]
-        elif par_spec:
-            slot_tier_rank = 5
-            slot_choice = par_spec[0]
-        elif ctx_spec:
-            slot_tier_rank = 4
-            slot_choice = ctx_spec[0]
-        elif fn_gen:
-            slot_tier_rank = 3
-            slot_choice = fn_gen[0]
-        elif par_gen:
-            slot_tier_rank = 2
-            slot_choice = par_gen[0]
-        elif ctx_gen:
-            slot_tier_rank = 1
-            slot_choice = ctx_gen[0]
 
         entry = acc_by_path.get(pkey)
         if entry is None:
@@ -828,10 +1127,10 @@ def discover_document_candidates(
                 "matched_signals": set(),
                 "has_fn_spec": bool(fn_spec),
                 "has_fn_gen": bool(fn_gen),
-                "has_par_spec": bool(par_spec),
-                "has_par_gen": bool(par_gen),
-                "has_ctx_spec": bool(ctx_spec),
-                "has_ctx_gen": bool(ctx_gen),
+                "has_par_spec": bool(eff_par_spec),
+                "has_par_gen": bool(eff_par_gen),
+                "has_ctx_spec": bool(eff_ctx_spec),
+                "has_ctx_gen": bool(eff_ctx_gen),
                 "has_q_fn": "query_match:filename" in q_tags,
                 "has_q_par": "query_match:parent" in q_tags,
                 "has_q_ctx": "query_match:context" in q_tags,
@@ -847,10 +1146,10 @@ def discover_document_candidates(
                 entry["slot_rank"] = slot_tier_rank
             entry["has_fn_spec"] = entry["has_fn_spec"] or bool(fn_spec)
             entry["has_fn_gen"] = entry["has_fn_gen"] or bool(fn_gen)
-            entry["has_par_spec"] = entry["has_par_spec"] or bool(par_spec)
-            entry["has_par_gen"] = entry["has_par_gen"] or bool(par_gen)
-            entry["has_ctx_spec"] = entry["has_ctx_spec"] or bool(ctx_spec)
-            entry["has_ctx_gen"] = entry["has_ctx_gen"] or bool(ctx_gen)
+            entry["has_par_spec"] = entry["has_par_spec"] or bool(eff_par_spec)
+            entry["has_par_gen"] = entry["has_par_gen"] or bool(eff_par_gen)
+            entry["has_ctx_spec"] = entry["has_ctx_spec"] or bool(eff_ctx_spec)
+            entry["has_ctx_gen"] = entry["has_ctx_gen"] or bool(eff_ctx_gen)
             entry["has_q_fn"] = entry["has_q_fn"] or ("query_match:filename" in q_tags)
             entry["has_q_par"] = entry["has_q_par"] or ("query_match:parent" in q_tags)
             entry["has_q_ctx"] = entry["has_q_ctx"] or ("query_match:context" in q_tags)
@@ -859,12 +1158,7 @@ def discover_document_candidates(
         if event_id:
             entry["evidence_event_ids"].add(event_id)
         entry["matched_signals"].add(f"source:{src_tag}")
-        filtered_ctx_tags = (
-            [t for t in ctx_tags if t.split(":", 1)[-1] in set(fn_spec)]
-            if fn_spec
-            else ctx_tags
-        )
-        for t in (*fn_tags, *par_tags, *filtered_ctx_tags, *q_tags):
+        for t in (*filtered_doc_tags, *q_tags):
             entry["matched_signals"].add(t)
 
     # 1. History Scanner (`hub.sqlite3`, read-only SQLite URI)
@@ -880,9 +1174,13 @@ def discover_document_candidates(
                 )
                 conn.row_factory = sqlite3.Row
                 scanned_history = True
-                sql = _build_history_sql(shareable_only=bool(shareable_only))
                 now_query_ms = int(time.time() * 1000)
-                rows = conn.execute(sql, (now_query_ms, _HISTORY_SQL_ROW_LIMIT)).fetchall()
+                rows = _fetch_history_rows(
+                    conn,
+                    shareable_only=bool(shareable_only),
+                    query_tokens=query_tokens,
+                    now_query_ms=now_query_ms,
+                )
                 for row in rows:
                     ev_id = str(row["id"] or "")
                     source = str(row["source"] or "history")

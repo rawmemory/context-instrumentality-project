@@ -1528,3 +1528,534 @@ def test_p2_long_body_context_past_2000_cli_whitespace_import_to_and_import_slot
     assert dry_out["imported"][0]["target_record_kind"] == "business_license"
 
 
+# ---------------------------------------------------------------------------
+# 9. Polish regressions: filename-over-context family ownership, ASCII word
+#    boundaries, FTS5 MATERIALIZED CROSS JOIN plan, adversarial FTS5 queries,
+#    and graceful LIKE fallback when `raw_fts` is missing/empty
+# ---------------------------------------------------------------------------
+
+
+def test_filename_family_ownership_and_ascii_word_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home, data_dir, vault_dir = _setup_sandbox_env(tmp_path, monkeypatch)
+    docs = fake_home / "Documents"
+    docs.mkdir(parents=True)
+
+    # 1. Business license file in a multi-document chat mentioning ID front & ID back
+    #    MUST keep its `business_license` family (license_original), never be hijacked to id_front!
+    biz_plain = docs / "company_business_license.jpg"
+    biz_plain.write_bytes(_make_jpeg_bytes(1200, 800, salt=b"bizplain"))
+
+    # 2. Business license file in a chat mentioning BOTH "身份证正面" and "营业执照盖章复印件"
+    #    MUST refine within-family to `license_stamped` and drop cross-family `context:id_front`.
+    biz_stamped = docs / "营业执照_2026.jpg"
+    biz_stamped.write_bytes(_make_jpeg_bytes(1200, 800, salt=b"bizstamp"))
+
+    # 3. Generic camera file inside parent folder "营业执照" alongside cross-family "身份证反面"
+    #    MUST keep parent's `business_license` family (`license_original`).
+    lic_dir = docs / "营业执照"
+    lic_dir.mkdir(parents=True)
+    parent_owned = lic_dir / "IMG_7777.jpg"
+    parent_owned.write_bytes(_make_jpeg_bytes(1000, 700, salt=b"parown"))
+
+    # 4. Generic camera file inside parent folder "营业执照" alongside same-family "营业执照副本"
+    #    MUST refine to `license_copy`.
+    parent_refined = lic_dir / "IMG_7778.jpg"
+    parent_refined.write_bytes(_make_jpeg_bytes(1000, 700, salt=b"parref"))
+
+    # 5. Ordinary UI/dev screenshots whose surrounding text has substring collisions
+    #    (`solid_background`, `android_backup`, `valid_frontend`, `paid back`) MUST NOT match!
+    fp_shot = docs / "ui_capture_01.png"
+    fp_shot.write_bytes(_make_png_bytes(900, 600, salt=b"fpshot"))
+
+    # 6. Real ASCII filenames with underscores and trailing digits MUST still match!
+    real_back = docs / "scan_id_back_01.jpg"
+    real_back.write_bytes(_make_jpeg_bytes(900, 600, salt=b"realback"))
+    real_pass = docs / "my_passport2026.webp"
+    real_pass.write_bytes(_make_webp_bytes(900, 600, salt=b"realpass"))
+
+    store = HubStore(data_dir)
+    ts = now_ms()
+    try:
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=ts - 6000,
+                actor="user",
+                content={
+                    "title": "备案材料清单",
+                    "text": f'请核对身份证正面、身份证反面和营业执照: "{biz_plain}"',
+                },
+                provenance=Provenance(connector="ai_chat", source_id="fam-1"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=ts - 5000,
+                actor="user",
+                content={
+                    "title": "盖章执照",
+                    "text": f'附上身份证正面以及营业执照盖章复印件: "{biz_stamped}"',
+                },
+                provenance=Provenance(connector="ai_chat", source_id="fam-2"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=ts - 4000,
+                actor="user",
+                content={
+                    "title": "目录归属",
+                    "text": f'这里先传身份证反面，原件在 "{parent_owned}"',
+                },
+                provenance=Provenance(connector="ai_chat", source_id="fam-3"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=ts - 3000,
+                actor="user",
+                content={
+                    "title": "目录细化",
+                    "text": f'请用这份营业执照副本: "{parent_refined}"',
+                },
+                provenance=Provenance(connector="ai_chat", source_id="fam-4"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=ts - 2000,
+                actor="user",
+                content={
+                    "title": "UI styling debug",
+                    "text": f'Use solid_background with android_backup and valid_frontend; paid back log: "{fp_shot}"',
+                },
+                provenance=Provenance(connector="ai_chat", source_id="fam-5"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=ts - 1000,
+                actor="user",
+                content={
+                    "title": "scans",
+                    "text": f'"{real_back}"\n"{real_pass}"',
+                },
+                provenance=Provenance(connector="ai_chat", source_id="fam-6"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+    finally:
+        store.close()
+
+    res = discover_document_candidates(
+        vault_dir=vault_dir,
+        data_dir=data_dir,
+        from_history=True,
+        include_common_dirs=False,
+        shareable_only=True,
+        limit=20,
+        home=fake_home,
+    )
+    by_name = {c["filename"]: c for c in res["candidates"]}
+
+    # False-positive English-substring screenshot MUST be absent
+    assert fp_shot.name not in by_name
+
+    # Filename business_license beats competing context:id_front / context:id_back
+    c_plain = by_name[biz_plain.name]
+    assert c_plain["suggested_slot"] == "license_original"
+    assert c_plain["suggested_record_kind"] == "business_license"
+    assert "filename:business_license" in c_plain["matched_signals"]
+    assert "context:business_license" in c_plain["matched_signals"]
+    assert "context:id_front" not in c_plain["matched_signals"]
+    assert "context:id_back" not in c_plain["matched_signals"]
+
+    # Same-family context:license_stamped refines filename:business_license while dropping id_front
+    c_stamped = by_name[biz_stamped.name]
+    assert c_stamped["suggested_slot"] == "license_stamped"
+    assert c_stamped["suggested_record_kind"] == "business_license"
+    assert "context:license_stamped" in c_stamped["matched_signals"]
+    assert "context:id_front" not in c_stamped["matched_signals"]
+
+    # Parent directory family ownership + within-family refinement
+    c_par_own = by_name[parent_owned.name]
+    assert c_par_own["suggested_slot"] == "license_original"
+    assert c_par_own["suggested_record_kind"] == "business_license"
+    assert "context:id_back" not in c_par_own["matched_signals"]
+
+    c_par_ref = by_name[parent_refined.name]
+    assert c_par_ref["suggested_slot"] == "license_copy"
+    assert c_par_ref["suggested_record_kind"] == "business_license"
+
+    # Real ASCII filenames with underscores & digits still match cleanly
+    assert by_name[real_back.name]["suggested_slot"] == "id_back"
+    assert by_name[real_pass.name]["suggested_slot"] == "passport_bio"
+
+
+def test_fts5_plan_adversarial_queries_and_graceful_fallback_without_raw_fts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    from context_vault.doc_discovery import (
+        _FTS_DOC_MATCH,
+        _build_fts_query_terms,
+        _build_history_sql,
+    )
+
+    fake_home, data_dir, vault_dir = _setup_sandbox_env(tmp_path, monkeypatch)
+    docs = fake_home / "Documents"
+    docs.mkdir(parents=True)
+
+    lic_pdf = docs / "营业执照正本_archive.pdf"
+    lic_pdf.write_bytes(_make_pdf_bytes(salt=b"ftslic"))
+    local_only_id = docs / "id_front_private.jpg"
+    local_only_id.write_bytes(_make_jpeg_bytes(900, 600, salt=b"ftspriv"))
+
+    store = HubStore(data_dir)
+    ts = now_ms()
+    try:
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=ts - 2000,
+                actor="user",
+                content={"title": "公司证照归档", "text": f'归档路径: "{lic_pdf}"'},
+                provenance=Provenance(connector="ai_chat", source_id="fts-1"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        store.ingest_event(
+            RawEventIn(
+                source="im.chat",
+                kind="message",
+                t_start=ts - 1000,
+                actor="other",
+                content={"title": "私聊证件", "text": f'"{local_only_id}"'},
+                provenance=Provenance(connector="im", source_id="fts-2"),
+                privacy=Privacy(tier="local_only"),
+            )
+        )
+    finally:
+        store.close()
+
+    # 1. Verify SQLite query planner drives BOTH `shareable_only=True` and `shareable_only=False`
+    #    from MATERIALIZED `raw_fts` (never falls back to scanning `idx_raw_privacy_time`!)
+    hub_db = data_dir / "hub.sqlite3"
+    conn = sqlite3.connect(str(hub_db))
+    try:
+        for sh_flag in (True, False):
+            sql_fts = _build_history_sql(shareable_only=sh_flag, fts_prefilter=True)
+            plan_lines = [
+                str(r[-1])
+                for r in conn.execute("EXPLAIN QUERY PLAN " + sql_fts, (_FTS_DOC_MATCH, ts, 2500)).fetchall()
+            ]
+            plan_joined = "\n".join(plan_lines)
+            assert "MATERIALIZE fts_hits" in plan_joined
+            assert "raw_fts" in plan_joined
+            assert "idx_raw_privacy_time" not in plan_joined
+    finally:
+        conn.close()
+
+    # 2. Verify FTS5 query sanitizer handles adversarial operators, quotes, prefix `*` (len>=3), cap & CJK bigrams
+    assert (
+        _build_fts_query_terms(['foo"', "OR", "(bar*", "NOT", "^baz:1)"])
+        == '"foo"* AND "or" AND "bar"* AND "not"* AND "baz"* AND "1"'
+    )
+    assert _build_fts_query_terms(['""***((())):::']) is None
+    assert _build_fts_query_terms(["营业执照"]) == '"营业" AND "业执" AND "执照"'
+    long_tok = _build_fts_query_terms(["a" * 200])
+    assert long_tok == f'"{"a" * 64}"*'
+
+    # 3. Adversarial FTS5 queries NEVER crash discovery and respect shareable_only isolation
+    adv = discover_document_candidates(
+        vault_dir=vault_dir,
+        data_dir=data_dir,
+        query='foo" OR (bar* NOT ^baz:1)',
+        from_history=True,
+        shareable_only=True,
+        home=fake_home,
+    )
+    assert adv["ok"] is True
+    assert adv["scanned_history"] is True
+    assert adv["candidates"] == []
+
+    punct = discover_document_candidates(
+        vault_dir=vault_dir,
+        data_dir=data_dir,
+        query='""***((()))',
+        from_history=True,
+        shareable_only=True,
+        home=fake_home,
+    )
+    assert punct["ok"] is True
+    assert punct["candidates"] == []
+
+    sh = discover_document_candidates(
+        vault_dir=vault_dir,
+        data_dir=data_dir,
+        from_history=True,
+        shareable_only=True,
+        home=fake_home,
+    )
+    assert [c["filename"] for c in sh["candidates"]] == [lic_pdf.name]
+
+    # 4. Graceful fallback when `raw_fts` is empty OR completely absent (minimal/legacy DB)
+    minimal_db = tmp_path / "minimal_hub.sqlite3"
+    mconn = sqlite3.connect(str(minimal_db))
+    try:
+        mconn.execute(
+            """CREATE TABLE raw_events (
+                id TEXT PRIMARY KEY, source TEXT, connector TEXT, kind TEXT,
+                t_start INTEGER, privacy_tier TEXT, title TEXT, body_text TEXT,
+                locator TEXT, event_json TEXT, valid_until INTEGER, deleted INTEGER DEFAULT 0
+            )"""
+        )
+        mconn.execute(
+            """INSERT INTO raw_events
+               (id, source, connector, kind, t_start, privacy_tier, title, body_text, locator, event_json, valid_until, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0)""",
+            ("min-1", "ai_chat", "ai_chat", "turn", ts, "shareable", "归档", f'"{lic_pdf}"', "", "{}"),
+        )
+        mconn.commit()
+    finally:
+        mconn.close()
+
+    res_no_fts = discover_document_candidates(
+        vault_dir=vault_dir,
+        hub_db_path=minimal_db,
+        from_history=True,
+        shareable_only=True,
+        home=fake_home,
+    )
+    assert res_no_fts["ok"] is True
+    assert res_no_fts["scanned_history"] is True
+    assert [c["filename"] for c in res_no_fts["candidates"]] == [lic_pdf.name]
+
+    # Also test empty `raw_fts` table -> falls back cleanly to LIKE scan
+    mconn2 = sqlite3.connect(str(minimal_db))
+    try:
+        mconn2.execute("CREATE VIRTUAL TABLE raw_fts USING fts5(raw_id UNINDEXED, tokens)")
+        mconn2.commit()
+    finally:
+        mconn2.close()
+
+    res_empty_fts = discover_document_candidates(
+        vault_dir=vault_dir,
+        hub_db_path=minimal_db,
+        from_history=True,
+        shareable_only=True,
+        home=fake_home,
+    )
+    assert res_empty_fts["ok"] is True
+    assert [c["filename"] for c in res_empty_fts["candidates"]] == [lic_pdf.name]
+
+
+def test_review_regressions_locator_only_relative_vault_plurals_and_signal_symmetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from context_vault.doc_discovery import _is_relative_to
+
+    fake_home, data_dir, vault_dir = _setup_sandbox_env(tmp_path, monkeypatch)
+    docs = fake_home / "Documents"
+    docs.mkdir(parents=True)
+
+    # P1 #2: `_is_relative_to` MUST NOT treat every absolute path as inside `Path(".")` or `Path("")`!
+    assert _is_relative_to(Path("/Users/alice/Documents/id_front.jpg"), Path(".")) is False
+    assert _is_relative_to(Path("/Users/alice/Documents/id_front.jpg"), Path("")) is False
+    assert _is_relative_to(Path("/Users/alice/Documents/id_front.jpg"), Path("/Users/alice")) is True
+
+    # P1 #1: Events whose document path exists ONLY in `locator` or `context.attachments` (`event_json`)
+    #        with neutral title/body MUST STILL be discovered when `raw_fts` is populated!
+    loc_only_pdf = docs / "passport2026_locator.pdf"
+    loc_only_pdf.write_bytes(_make_pdf_bytes(salt=b"loconly"))
+    att_only_pdf = docs / "营业执照正本_attachment.pdf"
+    att_only_pdf.write_bytes(_make_pdf_bytes(salt=b"attonly"))
+
+    # P2 #4: Plural English folder/filename matches (`Passports`, `Business_Licenses`, `id_cards`)
+    passports_dir = docs / "Passports"
+    passports_dir.mkdir(parents=True)
+    plural_pass = passports_dir / "passports_2026.pdf"
+    plural_pass.write_bytes(_make_pdf_bytes(salt=b"plpass"))
+    plural_lic_dir = docs / "Business_Licenses"
+    plural_lic_dir.mkdir(parents=True)
+    plural_lic = plural_lic_dir / "scan_01.jpg"
+    plural_lic.write_bytes(_make_jpeg_bytes(900, 600, salt=b"pllic"))
+    plural_id = docs / "id_cards_scan.pdf"
+    plural_id.write_bytes(_make_pdf_bytes(salt=b"plid"))
+
+    # P2 #5: Conflicting parent slot (`身份证反面/id_front.jpg`) MUST NOT attach `parent:id_back`
+    #        and multi-event within-family refinement MUST work in BOTH event orders!
+    wrong_par = docs / "身份证反面"
+    wrong_par.mkdir(parents=True)
+    id_front_in_back_dir = wrong_par / "id_front.jpg"
+    id_front_in_back_dir.write_bytes(_make_jpeg_bytes(900, 600, salt=b"confpar"))
+
+    multi_a = docs / "营业执照_order_a.jpg"
+    multi_a.write_bytes(_make_jpeg_bytes(900, 600, salt=b"multia"))
+    multi_b = docs / "营业执照_order_b.jpg"
+    multi_b.write_bytes(_make_jpeg_bytes(900, 600, salt=b"multib"))
+
+    store = HubStore(data_dir)
+    ts = now_ms()
+    try:
+        # Neutral title/body, path ONLY in `provenance.locator`
+        store.ingest_event(
+            RawEventIn(
+                source="notes.files",
+                kind="save",
+                t_start=ts - 8000,
+                actor="self",
+                content={"title": "Saved item", "text": "archived"},
+                provenance=Provenance(
+                    connector="files",
+                    source_id="rev-loc-1",
+                    locator="file://" + quote(str(loc_only_pdf), safe="/"),
+                ),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        # Neutral title/body, path ONLY in `context.attachments` (`event_json`)
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=ts - 7000,
+                actor="user",
+                content={"title": "Sent attachment", "text": "[file]"},
+                context={"attachments": [str(att_only_pdf)]},
+                provenance=Provenance(connector="ai_chat", source_id="rev-att-1"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        # Plurals + conflicting parent dir
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=ts - 6000,
+                actor="user",
+                content={
+                    "title": "Plural and conflict",
+                    "text": f'"{plural_pass}"\n"{plural_lic}"\n"{plural_id}"\n"{id_front_in_back_dir}"',
+                },
+                provenance=Provenance(connector="ai_chat", source_id="rev-pl-1"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        # Multi-event order A: older=generic, newer=specific (`license_stamped`)
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=ts - 5000,
+                actor="user",
+                content={"title": "A1", "text": f'普通执照: "{multi_a}"'},
+                provenance=Provenance(connector="ai_chat", source_id="rev-ma-1"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=ts - 4000,
+                actor="user",
+                content={"title": "A2", "text": f'营业执照盖章复印件: "{multi_a}"'},
+                provenance=Provenance(connector="ai_chat", source_id="rev-ma-2"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        # Multi-event order B: older=specific (`license_copy`), newer=generic
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=ts - 3000,
+                actor="user",
+                content={"title": "B1", "text": f'营业执照副本: "{multi_b}"'},
+                provenance=Provenance(connector="ai_chat", source_id="rev-mb-1"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        store.ingest_event(
+            RawEventIn(
+                source="ai_chat",
+                kind="turn",
+                t_start=ts - 2000,
+                actor="user",
+                content={"title": "B2", "text": f'普通执照: "{multi_b}"'},
+                provenance=Provenance(connector="ai_chat", source_id="rev-mb-2"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+    finally:
+        store.close()
+
+    res = discover_document_candidates(
+        vault_dir=vault_dir,
+        data_dir=data_dir,
+        from_history=True,
+        include_common_dirs=False,
+        shareable_only=True,
+        limit=25,
+        home=fake_home,
+    )
+    by_name = {c["filename"]: c for c in res["candidates"]}
+
+    # P1 #1: Both locator-only and event_json-only attachment events MUST be found!
+    assert loc_only_pdf.name in by_name
+    assert by_name[loc_only_pdf.name]["suggested_slot"] == "passport_bio"
+    assert att_only_pdf.name in by_name
+    assert by_name[att_only_pdf.name]["suggested_slot"] == "license_original"
+
+    # P2 #4: Plurals matched cleanly
+    assert by_name[plural_pass.name]["suggested_slot"] == "passport_bio"
+    assert by_name[plural_lic.name]["suggested_slot"] == "license_original"
+    assert by_name[plural_id.name]["suggested_slot"] == "id_front"
+
+    # P2 #5: Conflicting parent slot dropped + both multi-event orders refine cleanly
+    c_conf = by_name[id_front_in_back_dir.name]
+    assert c_conf["suggested_slot"] == "id_front"
+    assert "parent:id_back" not in c_conf["matched_signals"]
+    assert by_name[multi_a.name]["suggested_slot"] == "license_stamped"
+    assert by_name[multi_b.name]["suggested_slot"] == "license_copy"
+
+    # P1 #2: Relative `vault_dir=Path(".")` when cwd is outside `docs` MUST NOT reject candidates!
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir(parents=True)
+    monkeypatch.chdir(other_cwd)
+    res_rel_vault = discover_document_candidates(
+        vault_dir=Path("."),
+        data_dir=data_dir,
+        from_history=True,
+        include_common_dirs=False,
+        shareable_only=True,
+        limit=25,
+        home=fake_home,
+    )
+    assert res_rel_vault["ok"] is True
+    assert loc_only_pdf.name in {c["filename"] for c in res_rel_vault["candidates"]}
+
+
+
+
