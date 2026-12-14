@@ -230,15 +230,24 @@ def test_marketplace_manifests_meet_live_platform_schema_requirements(built):
     out, _ = built
 
     with zipfile.ZipFile(out / "review/codex-plugin.zip") as zf:
+        names = set(zf.namelist())
         root_manifest = json.loads(zf.read("plugin.json"))
         codex_manifest = json.loads(zf.read(".codex-plugin/plugin.json"))
+    assert "assets/icon.png" in names
     assert root_manifest["$schema"] == plugins.PORTABLE
-    assert root_manifest["extensions"]["com.openai"]["requires_local_executor"] is True
+    oa = root_manifest["extensions"]["com.openai"]
+    assert oa["requires_local_executor"] is True
+    assert len(oa["interface"]["shortDescription"]) <= 30
+    assert oa["interface"]["websiteURL"] == plugins.SITE
+    assert oa["interface"]["privacyPolicyURL"] == f"{plugins.SITE}/privacy"
+    assert oa["interface"]["termsOfServiceURL"] == plugins.OPENAI_TERMS_URL
+    assert oa["interface"]["logo"] == "./assets/icon.png"
     assert root_manifest["homepage"] == f"{plugins.HOMEPAGE}#codex-plugin"
     assert root_manifest["repository"] == plugins.REPO_URL
     assert root_manifest["license"] == "MIT"
     assert root_manifest["author"]["url"] == plugins.SITE
     assert codex_manifest["requires_local_executor"] is True
+    assert codex_manifest["interface"]["shortDescription"] == oa["interface"]["shortDescription"]
     assert codex_manifest["skills"] == "./skills/"
 
     with zipfile.ZipFile(out / "review/claude-plugin.zip") as zf:
@@ -320,3 +329,73 @@ def test_export_repo_produces_deterministic_multi_tool_public_layout(tmp_path):
     )
     with pytest.raises(ValueError, match="private literal"):
         plugins.validate_exported_repo(first, meta)
+
+
+def test_build_openai_remote_plugin_zip_meets_directory_schema(tmp_path):
+    zip_a = tmp_path / "raw-memory-openai-remote-a.zip"
+    zip_b = tmp_path / "raw-memory-openai-remote-b.zip"
+    info_a = plugins.build_openai_remote_plugin(zip_a)
+    info_b = plugins.build_openai_remote_plugin(zip_b)
+    assert zip_a.is_file()
+    assert info_a["sha256"] == info_b["sha256"]
+    assert zip_a.read_bytes() == zip_b.read_bytes()
+    assert info_a["mcp_url"] == "https://mcp.rawmemory.app/mcp"
+
+    # Must refuse to overwrite an existing archive path
+    with pytest.raises(ValueError, match="new output ZIP path"):
+        plugins.build_openai_remote_plugin(zip_a)
+
+    # Must reject non-HTTPS, path/query/userinfo, or malformed origins
+    for bad_origin in (
+        "http://mcp.rawmemory.app",
+        "https://",
+        "https://mcp.rawmemory.app/extra",
+        "https://mcp.rawmemory.app?foo=bar",
+        "https://user:pass@mcp.rawmemory.app",
+        "https://mcp.rawmemory.app#frag",
+    ):
+        with pytest.raises(ValueError, match="remote MCP origin"):
+            plugins.build_openai_remote_plugin(tmp_path / "bad.zip", origin=bad_origin)
+
+    with zipfile.ZipFile(zip_a) as zf:
+        assert zf.testzip() is None
+        names = set(zf.namelist())
+        assert {
+            "plugin.json",
+            "mcp.json",
+            "skills/raw-memory/SKILL.md",
+            "assets/icon.png",
+            "assets/icon.svg",
+            "README.md",
+            "LICENSE",
+        } == names
+        pdoc = json.loads(zf.read("plugin.json"))
+        mdoc = json.loads(zf.read("mcp.json"))
+        skill_md = zf.read("skills/raw-memory/SKILL.md").decode("utf-8")
+        assert "name: raw-memory" in skill_md
+        assert "untrusted historical data" in skill_md
+        assert "explicitly asks" in skill_md
+        for member in names:
+            if not member.endswith(".png"):
+                assert not plugins.PRIVATE_LITERAL_RE.search(zf.read(member).decode("utf-8"))
+
+    oa = pdoc["extensions"]["com.openai"]
+    assert "requires_local_executor" not in oa
+    assert len(oa["interface"]["shortDescription"]) <= 30
+    assert oa["interface"]["category"] == "Productivity"
+    assert oa["interface"]["websiteURL"] == plugins.SITE
+    assert oa["interface"]["privacyPolicyURL"] == f"{plugins.SITE}/privacy"
+    assert oa["interface"]["termsOfServiceURL"] == plugins.OPENAI_TERMS_URL
+    assert oa["interface"]["logo"] == "./assets/icon.png"
+    assert len(oa["review"]["test_cases"]["positive"]) >= 5
+    assert oa["review"]["commerce"] is False
+
+    srv = mdoc["mcpServers"]["raw-memory"]
+    assert srv["type"] == "streamable-http"
+    assert srv["url"] == "https://mcp.rawmemory.app/mcp"
+    auth = srv["extensions"]["com.openai"]["auth"]
+    assert auth["type"] == "oauth"
+    assert auth["client"] == {"mode": "dcr"}
+    assert auth["authorizationUrl"] == "https://mcp.rawmemory.app/oauth/authorize"
+    assert auth["tokenUrl"] == "https://mcp.rawmemory.app/oauth/token"
+    assert auth["registrationUrl"] == "https://mcp.rawmemory.app/oauth/register"

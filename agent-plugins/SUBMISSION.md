@@ -9,7 +9,7 @@
 | 入口 | 候选材料与核对项 | 当前状态 |
 |---|---|---|
 | [Claude Code](https://code.claude.com/docs/en/plugin-marketplaces) | `review/claude-plugin.zip`、`claude-install.png`、512 像素图标；公开仓 `rawmemory/raw-memory-plugins` 含 `.claude-plugin/marketplace.json` | 已通过 `claude plugin validate --profile directory --strict`；目录提交按要求暂缓（门户需付费套餐） |
-| [OpenAI 插件](https://developers.openai.com/plugins/deploy/submission) | `review/codex-plugin.zip`（含 `requires_local_executor: true`） | CLI 与 Schema 校验通过；`platform.openai.com/plugins` 待组织完成 Developer Identity Verification 后上传 |
+| [OpenAI 插件](https://developers.openai.com/plugins/deploy/submission) | 方案 A：公开仓 `rawmemory/raw-memory-plugins`（含完整 `extensions.com.openai.interface` + `requires_local_executor: true`）；方案 B：OAuth 2.1 Streamable HTTP Remote MCP（`https://mcp.rawmemory.app/mcp`，源码见 `packages/remote-mcp-edge/`）+ 通用 Skill ZIP（`--openai-remote-zip`） | 2026-12-14 已完成组织企业认证提审、`mcp.rawmemory.app` 域名校验与 OAuth 2.1 连接，元数据/Skill/4 工具全项 0 告警通过，**Version 0.2.0 已提交审核（In review）** |
 | [Antigravity](https://antigravity.google/docs/marketplace/) | `review/antigravity-plugin.zip` + 公开仓 `rawmemory/raw-memory-plugins` | 2026-12-14 已提交 Antigravity Plugin Interest Form；`agy plugin validate --strict` 远端零 findings |
 | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | `rawmemory/raw-memory-plugins`（已标记 `dsh-plugin` topic）+ `deepseek-harness.zip` | 2026-12-14 已打通 `github.com/topics/dsh-plugin` 发现并发布 [Show Your Plugins! #15592](https://github.com/deepseek-ai/deepseek-harness/discussions/15592) |
 | [WorkBuddy 开放平台](https://open.workbuddy.cn/docs/onboarding) | `workbuddy-skill.zip`（`display_name: Raw Memory 本地记忆`） | 2026-12-14 已提交技能审核（资产 ID `os_01bc8f2637ce9e0c`，v0.1.0，审核中） |
