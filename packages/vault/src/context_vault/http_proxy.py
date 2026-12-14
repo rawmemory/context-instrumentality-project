@@ -20,6 +20,7 @@ import base64
 import ipaddress
 import json
 import re
+import secrets
 import socket
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -165,13 +166,23 @@ def validate_http_templates(
     headers: Mapping[str, str] | None,
     body: str | None,
     secret_bindings: Mapping[str, str],
+    file_fields: Mapping[str, str] | None = None,
+    form_fields: Mapping[str, str] | None = None,
 ) -> set[str]:
-    """Verify every template placeholder matches `secret_bindings` and headers are safe."""
-    if not secret_bindings:
-        raise ValueError("`secret_bindings` must bind at least one Vault record")
+    """Verify every template placeholder matches `secret_bindings` and headers/form fields are safe."""
+    has_files = bool(file_fields)
+    if not secret_bindings and not has_files:
+        raise ValueError("`secret_bindings` or `file_fields` must bind at least one Vault record/attachment")
     for var_name in secret_bindings:
         if not _VAR_NAME_RE.match(str(var_name).strip()):
             raise ValueError(f"Invalid secret binding variable name: {var_name!r}")
+    for field_name, att_id in (file_fields or {}).items():
+        fn = str(field_name or "").strip()
+        aid = str(att_id or "").strip()
+        if not fn or _has_ctl_chars(fn) or "\r" in fn or "\n" in fn or '"' in fn:
+            raise ValueError(f"Invalid multipart file field name: {field_name!r}")
+        if not aid:
+            raise ValueError(f"Attachment ID for file field {fn!r} must not be empty")
 
     referenced: set[str] = set()
 
@@ -193,13 +204,121 @@ def validate_http_templates(
         _scan(hv)
     if body is not None:
         _scan(str(body))
+    for fk, fv in (form_fields or {}).items():
+        fn = str(fk or "").strip()
+        if not fn or _has_ctl_chars(fn) or "\r" in fn or "\n" in fn or '"' in fn:
+            raise ValueError(f"Invalid multipart form field name: {fk!r}")
+        _scan(str(fv))
 
     unused = sorted(set(secret_bindings.keys()) - referenced)
     if unused:
         raise ValueError(
-            f"Bound secret variable(s) {unused} are not referenced via {{{{VAR}}}} in url/headers/body"
+            f"Bound secret variable(s) {unused} are not referenced via {{{{VAR}}}} in url/headers/body/form_fields"
         )
     return referenced
+
+
+def check_attachments_allow_origin(
+    vault: VaultStore,
+    file_fields: Mapping[str, str],
+    target_origin: str,
+    *,
+    actor: str = "agent",
+) -> list[dict[str, Any]]:
+    """Fail-closed check verifying EVERY attachment's parent record explicitly allowlists `target_origin`."""
+    norm_target = canonicalize_origin(target_origin)
+    if not norm_target:
+        raise ValueError("Invalid target_origin")
+
+    bound_files: list[dict[str, Any]] = []
+    with vault._tx(False) as conn:
+        for field_name, att_id in file_fields.items():
+            aid = str(att_id or "").strip()
+            att_row = conn.execute(
+                "SELECT * FROM vault_attachments WHERE id=? AND deleted=0",
+                (aid,),
+            ).fetchone()
+            if att_row is None:
+                raise KeyError(f"Vault attachment not found: {aid}")
+            rid = str(att_row["record_id"])
+            rec_row = conn.execute(
+                "SELECT * FROM vault_records WHERE id=? AND deleted=0",
+                (rid,),
+            ).fetchone()
+            if rec_row is None:
+                raise KeyError(f"Vault record not found for attachment {aid}: {rid}")
+            raw_hosts = json.loads(rec_row["allowed_hosts_json"] or "[]")
+            allowed_hosts = sorted(
+                {o for o in (canonicalize_origin(str(h)) for h in raw_hosts) if o}
+            )
+            if not allowed_hosts or norm_target not in allowed_hosts:
+                vault.record_audit(
+                    rid,
+                    "http_proxy_denied",
+                    actor,
+                    f"Blocked HTTP attachment upload of {aid} to {norm_target} (allowed_hosts={allowed_hosts})",
+                )
+                raise PermissionError(
+                    f"Origin '{norm_target}' is not in allowed_hosts for vault record {rid} "
+                    f"(attachment {aid}, allowed={allowed_hosts}; fail-closed)"
+                )
+            bound_files.append(
+                {
+                    "field_name": str(field_name).strip(),
+                    "attachment_id": aid,
+                    "record_id": rid,
+                    "att_row": att_row,
+                    "rec_row": rec_row,
+                }
+            )
+    return bound_files
+
+
+def _build_multipart_body(
+    form_fields: Mapping[str, str],
+    files: Sequence[tuple[str, str, str, bytes]],
+) -> tuple[bytes, str]:
+    """Encode an RFC 7578 `multipart/form-data` payload in memory."""
+    boundary = f"----RawMemoryVault{secrets.token_hex(16)}"
+    b_bytes = boundary.encode("ascii")
+    parts: list[bytes] = []
+    for name, val in form_fields.items():
+        safe_name = name.replace('"', "_").replace("\r", "").replace("\n", "")
+        parts.append(
+            b"--"
+            + b_bytes
+            + b'\r\nContent-Disposition: form-data; name="'
+            + safe_name.encode("utf-8")
+            + b'"\r\n\r\n'
+            + val.encode("utf-8")
+            + b"\r\n"
+        )
+    for field_name, filename, mime_type, raw_bytes in files:
+        safe_field = field_name.replace('"', "_").replace("\r", "").replace("\n", "")
+        safe_fname = filename.replace('"', "_").replace("\r", "").replace("\n", "") or "attachment.bin"
+        safe_mime = (
+            (mime_type or "application/octet-stream")
+            .split(";", 1)[0]
+            .replace("\r", "")
+            .replace("\n", "")
+            .strip()
+            or "application/octet-stream"
+        )
+        parts.append(
+            b"--"
+            + b_bytes
+            + b'\r\nContent-Disposition: form-data; name="'
+            + safe_field.encode("utf-8")
+            + b'"; filename="'
+            + safe_fname.encode("utf-8")
+            + b'"\r\nContent-Type: '
+            + safe_mime.encode("ascii", errors="ignore")
+            + b"\r\n\r\n"
+            + raw_bytes
+            + b"\r\n"
+        )
+    parts.append(b"--" + b_bytes + b"--\r\n")
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
 def check_bindings_allow_origin(
@@ -253,6 +372,40 @@ def check_bindings_allow_origin(
     return bound_records
 
 
+def _expand_attachment_redaction_needles(
+    attachment_payloads: Sequence[bytes],
+    max_scan_bytes: int,
+) -> list[str]:
+    """Derive bounded redaction needles so server-echoed base64/text fragments of uploaded docs are scrubbed."""
+    needles: list[str] = []
+    for raw in attachment_payloads:
+        if not raw:
+            continue
+        sample = raw[:max_scan_bytes]
+        for b64 in (
+            base64.b64encode(sample).decode("ascii"),
+            base64.urlsafe_b64encode(sample).decode("ascii"),
+        ):
+            if len(b64) >= 16:
+                needles.append(b64)
+                stripped = b64.rstrip("=")
+                if len(stripped) >= 16:
+                    needles.append(stripped)
+                # Catch truncated echoes by adding sliding slices (prefix, middle, suffix)
+                if len(b64) > 64:
+                    needles.append(b64[:48])
+                    mid = len(b64) // 2
+                    needles.append(b64[max(0, mid - 24) : mid + 24])
+                    needles.append(b64[-48:])
+        # Also scrub printable ASCII runs (>= 12 chars) inside small/synthetic payloads if echoed literally
+        if len(sample) <= 65536:
+            for m in re.finditer(rb"[ -~]{12,128}", sample):
+                tok = m.group(0).decode("ascii", errors="ignore")
+                if len(tok) >= 12:
+                    needles.append(tok)
+    return needles
+
+
 def _expand_redaction_needles(
     secrets_by_var: Mapping[str, str],
     rendered_secret_headers: Sequence[str],
@@ -294,7 +447,9 @@ def execute_allowlisted_http_request(
     url: str,
     headers: Mapping[str, str] | None = None,
     body: str | None = None,
-    secret_bindings: Mapping[str, str],
+    secret_bindings: Mapping[str, str] | None = None,
+    file_fields: Mapping[str, str] | None = None,
+    form_fields: Mapping[str, str] | None = None,
     timeout_seconds: float = 20.0,
     max_response_bytes: int = 256 * 1024,
     allow_insecure_http: bool = False,
@@ -302,8 +457,20 @@ def execute_allowlisted_http_request(
     transport: HttpTransport | None = None,
     actor: str = "agent",
 ) -> dict[str, Any]:
-    """Execute an HTTPS request with in-memory secret injection, host allowlist, and output redaction."""
+    """Execute an HTTPS request with in-memory secret/attachment injection, host allowlist, and output redaction."""
     from .store import redact_secrets
+
+    bindings = dict(secret_bindings or {})
+    clean_file_fields = {
+        str(k).strip(): str(v).strip()
+        for k, v in (file_fields or {}).items()
+        if str(k).strip()
+    }
+    clean_form_fields = {
+        str(k).strip(): str(v)
+        for k, v in (form_fields or {}).items()
+        if str(k).strip()
+    }
 
     key = vault.unlock_key(passphrase)
     target = validate_proxy_target(
@@ -316,13 +483,29 @@ def execute_allowlisted_http_request(
         url=url,
         headers=headers,
         body=body,
-        secret_bindings=secret_bindings,
+        secret_bindings=bindings,
+        file_fields=clean_file_fields,
+        form_fields=clean_form_fields,
     )
-    bound_items = check_bindings_allow_origin(
-        vault,
-        secret_bindings,
-        target["target_origin"],
-        actor=actor,
+    bound_items = (
+        check_bindings_allow_origin(
+            vault,
+            bindings,
+            target["target_origin"],
+            actor=actor,
+        )
+        if bindings
+        else []
+    )
+    bound_files = (
+        check_attachments_allow_origin(
+            vault,
+            clean_file_fields,
+            target["target_origin"],
+            actor=actor,
+        )
+        if clean_file_fields
+        else []
     )
 
     secrets_by_var: dict[str, str] = {}
@@ -369,12 +552,56 @@ def execute_allowlisted_http_request(
             secret_header_values.append(rendered_val)
 
     body_bytes: bytes | None = None
-    if body is not None:
+    uploaded_attachments: list[dict[str, Any]] = []
+    uploaded_raw_blobs: list[bytes] = []
+    if bound_files:
+        rendered_form: dict[str, str] = {
+            fk: _sub(fv, url_encode=False) for fk, fv in clean_form_fields.items()
+        }
+        if body is not None and not rendered_form:
+            rendered_body_str = _sub(str(body), url_encode=False)
+            if rendered_body_str.strip():
+                rendered_form["payload"] = rendered_body_str
+        file_parts: list[tuple[str, str, str, bytes]] = []
+        for bf in bound_files:
+            att_meta, att_raw = vault.get_attachment_bytes(
+                passphrase,
+                bf["attachment_id"],
+                actor=f"{actor}->http_proxy",
+            )
+            uploaded_raw_blobs.append(att_raw)
+            file_parts.append(
+                (
+                    bf["field_name"],
+                    str(att_meta["filename"]),
+                    str(att_meta["mime_type"]),
+                    att_raw,
+                )
+            )
+            uploaded_attachments.append(
+                {
+                    "field_name": bf["field_name"],
+                    "attachment_id": bf["attachment_id"],
+                    "record_id": bf["record_id"],
+                    "slot": att_meta.get("slot", "custom"),
+                    "label": att_meta.get("label", ""),
+                    "filename": att_meta["filename"],
+                    "mime_type": att_meta["mime_type"],
+                    "byte_size": len(att_raw),
+                }
+            )
+        body_bytes, multipart_ct = _build_multipart_body(rendered_form, file_parts)
+        for existing_k in [k for k in rendered_headers if k.lower() == "content-type"]:
+            rendered_headers.pop(existing_k, None)
+        rendered_headers["Content-Type"] = multipart_ct
+    elif body is not None:
         body_bytes = _sub(str(body), url_encode=False).encode("utf-8")
 
-    needles = _expand_redaction_needles(secrets_by_var, secret_header_values)
     timeout = max(1.0, min(float(timeout_seconds), 60.0))
     cap = max(1024, min(int(max_response_bytes), 1024 * 1024))
+    needles = _expand_redaction_needles(secrets_by_var, secret_header_values)
+    if uploaded_raw_blobs:
+        needles.extend(_expand_attachment_redaction_needles(uploaded_raw_blobs, cap))
 
     if transport is None and not allow_private_network:
         _verify_public_hostname(target["hostname"], int(target["port"]))
@@ -448,8 +675,17 @@ def execute_allowlisted_http_request(
                 f"{target['method']} {target['target_origin']} -> HTTP {status_code} (redirect_blocked={redirect_blocked})",
                 now,
             )
+        for bf in bound_files:
+            vault._audit(
+                conn,
+                bf["record_id"],
+                "http_proxy_attachment_upload",
+                actor,
+                f"Uploaded encrypted attachment {bf['attachment_id']} ({bf['field_name']}) to {target['target_origin']} -> HTTP {status_code}",
+                now,
+            )
 
-    return {
+    out: dict[str, Any] = {
         "ok": 200 <= int(status_code) < 300,
         "status_code": int(status_code),
         "method": target["method"],
@@ -462,3 +698,6 @@ def execute_allowlisted_http_request(
         "secrets_redacted": True,
         "content_is_untrusted_data": True,
     }
+    if uploaded_attachments:
+        out["uploaded_attachments"] = uploaded_attachments
+    return out

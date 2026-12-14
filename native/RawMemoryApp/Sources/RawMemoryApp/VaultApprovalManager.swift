@@ -5,6 +5,43 @@ import os
 import Security
 import SwiftUI
 
+struct VaultAttachmentSummary: Identifiable, Equatable, Sendable {
+    var id: String { attachmentId }
+    let attachmentId: String
+    let recordId: String
+    let recordTitle: String
+    let slot: String
+    let slotLabel: String
+    let label: String
+    let filename: String
+    let mimeType: String
+    let byteSize: Int
+
+    var displaySlotTitle: String {
+        if !slotLabel.isEmpty { return slotLabel }
+        if !label.isEmpty { return label }
+        switch slot {
+        case "id_front": return "身份证人像面"
+        case "id_back": return "身份证国徽面"
+        case "id_handheld": return "手持身份证"
+        case "license_original": return "营业执照正本"
+        case "license_copy": return "营业执照副本"
+        case "license_stamped": return "盖章复印件"
+        case "passport_bio": return "护照资料页"
+        default: return "证件/图片原件"
+        }
+    }
+
+    var formattedByteSize: String {
+        if byteSize <= 0 { return "" }
+        if byteSize < 1024 { return "\(byteSize) B" }
+        if byteSize < 1024 * 1024 {
+            return "\(max(1, Int((Double(byteSize) / 1024.0).rounded()))) KB"
+        }
+        return String(format: "%.1f MB", Double(byteSize) / (1024.0 * 1024.0))
+    }
+}
+
 struct VaultPendingRequest: Identifiable, Equatable, Sendable {
     let id: String
     let mode: String
@@ -19,6 +56,11 @@ struct VaultPendingRequest: Identifiable, Equatable, Sendable {
     let copyTtlSeconds: Int
     let httpMethod: String
     let httpUrl: String
+    let attachmentSummaries: [VaultAttachmentSummary]
+    let deliveryMode: String
+    let watermark: Bool
+    let watermarkText: String
+    let ttlSeconds: Int
     let createdAt: Int64
     let expiresAt: Int64
 
@@ -26,12 +68,23 @@ struct VaultPendingRequest: Identifiable, Equatable, Sendable {
         mode == "blind_grant" || mode == "blind_exec" || mode == "blind_copy" || mode == "blind_http"
     }
 
+    var isScopedFileMode: Bool {
+        mode == "scoped_file"
+    }
+
     var modeBadgeTitle: String {
         switch mode {
+        case "scoped_file": return "证件图片临时授权（到期自动擦除）"
         case "blind_grant": return "高敏凭据自动填表（明文不给 AI）"
         case "blind_exec": return "本地命令安全注入（输出自动脱敏）"
-        case "blind_copy": return "安全剪贴板交付（防采集 · 自动清空）"
-        case "blind_http": return "受控 API 代理请求（零密钥暴露）"
+        case "blind_copy":
+            return attachmentSummaries.isEmpty
+                ? "安全剪贴板交付（防采集 · 自动清空）"
+                : "证件图片安全剪贴板（防采集 · 自动清空）"
+        case "blind_http":
+            return attachmentSummaries.isEmpty
+                ? "受控 API 代理请求（零密钥暴露）"
+                : "受控证件上传代理（零原图暴露）"
         default: return "隐私字段单次确认"
         }
     }
@@ -653,6 +706,7 @@ final class VaultApprovalCoordinator: ObservableObject {
     func approveRequest(
         _ req: VaultPendingRequest,
         selectedFields: [String],
+        selectedAttachmentIds: [String]? = nil,
         manualPassphrase: String,
         saveToKeychain: Bool,
         useTouchID: Bool,
@@ -684,6 +738,7 @@ final class VaultApprovalCoordinator: ObservableObject {
             approve: true,
             passphrase: pw,
             approvedFields: selectedFields,
+            approvedAttachmentIds: selectedAttachmentIds,
             trustOrigin: trustOrigin
         )
         if !res.ok {
@@ -789,6 +844,26 @@ final class VaultApprovalCoordinator: ObservableObject {
             let arr = obj["pending"] as? [[String: Any]] ?? []
             let parsed: [VaultPendingRequest] = arr.compactMap { row in
                 guard let rid = row["id"] as? String else { return nil }
+                let rawAtts = row["attachment_summaries"] as? [[String: Any]] ?? []
+                let parsedAtts: [VaultAttachmentSummary] = rawAtts.compactMap { item in
+                    guard let aid = (item["attachment_id"] as? String) ?? (item["id"] as? String),
+                          !aid.isEmpty
+                    else { return nil }
+                    return VaultAttachmentSummary(
+                        attachmentId: aid,
+                        recordId: item["record_id"] as? String ?? "",
+                        recordTitle: item["record_title"] as? String ?? "",
+                        slot: item["slot"] as? String ?? "custom",
+                        slotLabel: item["slot_label"] as? String ?? "",
+                        label: item["label"] as? String ?? "",
+                        filename: item["filename"] as? String ?? "",
+                        mimeType: item["mime_type"] as? String ?? "",
+                        byteSize: (item["byte_size"] as? NSNumber)?.intValue ?? 0
+                    )
+                }
+                let ttlVal = (row["file_ttl_seconds"] as? NSNumber)?.intValue
+                    ?? (row["ttl_seconds"] as? NSNumber)?.intValue
+                    ?? 90
                 return VaultPendingRequest(
                     id: rid,
                     mode: row["mode"] as? String ?? "scoped_fields",
@@ -803,6 +878,11 @@ final class VaultApprovalCoordinator: ObservableObject {
                     copyTtlSeconds: (row["copy_ttl_seconds"] as? NSNumber)?.intValue ?? 30,
                     httpMethod: row["http_method"] as? String ?? "",
                     httpUrl: row["http_url"] as? String ?? "",
+                    attachmentSummaries: parsedAtts,
+                    deliveryMode: row["delivery_mode"] as? String ?? "",
+                    watermark: row["watermark"] as? Bool ?? false,
+                    watermarkText: row["watermark_text"] as? String ?? "",
+                    ttlSeconds: ttlVal,
                     createdAt: (row["created_at"] as? NSNumber)?.int64Value ?? 0,
                     expiresAt: (row["expires_at"] as? NSNumber)?.int64Value ?? 0
                 )
@@ -818,6 +898,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         approve: Bool,
         passphrase: String?,
         approvedFields: [String]?,
+        approvedAttachmentIds: [String]? = nil,
         trustOrigin: Bool
     ) async -> (ok: Bool, error: String, grantId: String?) {
         let url = engine.baseURL.appendingPathComponent("api/vault/requests/\(requestId)/decide")
@@ -832,6 +913,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         ]
         if let pw = passphrase { body["passphrase"] = pw }
         if let fields = approvedFields { body["approved_fields"] = fields }
+        if let attIds = approvedAttachmentIds { body["approved_attachment_ids"] = attIds }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
             let (data, resp) = try await longPollSession.data(for: req)
@@ -887,6 +969,7 @@ final class VaultApprovalCoordinator: ObservableObject {
 private struct VaultApprovalPanelView: View {
     @ObservedObject var coordinator: VaultApprovalCoordinator
     @State private var checkedFields: Set<String> = []
+    @State private var checkedAttachments: Set<String> = []
     @State private var currentReqId: String = ""
     @State private var passphrase: String = ""
     @State private var saveToKeychain: Bool = true
@@ -922,6 +1005,7 @@ private struct VaultApprovalPanelView: View {
         if currentReqId != req.id {
             currentReqId = req.id
             checkedFields = Set(req.requestedFields)
+            checkedAttachments = Set(req.attachmentSummaries.map(\.attachmentId))
             passphrase = ""
             trustOrigin = false
         }
@@ -930,7 +1014,7 @@ private struct VaultApprovalPanelView: View {
     @ViewBuilder
     private func pendingRequestView(_ req: VaultPendingRequest) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: req.isBlindMode ? "lock.shield.fill" : "key.viewfinder")
+            Image(systemName: req.isScopedFileMode ? "doc.viewfinder.fill" : (req.isBlindMode ? "lock.shield.fill" : "key.viewfinder"))
                 .font(.system(size: 22, weight: .semibold))
                 .foregroundStyle(req.isBlindMode ? Color.red : Color.orange)
             VStack(alignment: .leading, spacing: 2) {
@@ -994,6 +1078,53 @@ private struct VaultApprovalPanelView: View {
             }
         }
 
+        if req.isScopedFileMode || !req.attachmentSummaries.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(req.isScopedFileMode ? "勾选允许本次临时交付的证件图片" : "涉及的加密证件原件")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                ForEach(req.attachmentSummaries) { att in
+                    if req.isScopedFileMode {
+                        Toggle(isOn: Binding(
+                            get: { checkedAttachments.contains(att.attachmentId) },
+                            set: { on in
+                                if on { checkedAttachments.insert(att.attachmentId) } else { checkedAttachments.remove(att.attachmentId) }
+                            }
+                        )) {
+                            attachmentSummaryRow(att)
+                        }
+                        .toggleStyle(.checkbox)
+                    } else {
+                        attachmentSummaryRow(att)
+                    }
+                }
+                HStack(spacing: 6) {
+                    if req.isScopedFileMode {
+                        Text("\(req.ttlSeconds)s 后自动擦除")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                    }
+                    if req.watermark {
+                        Text("含动态水印")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.16), in: Capsule())
+                    }
+                }
+                if req.isScopedFileMode {
+                    Text("仅在本地受限临时目录生成只读副本，到期或锁定资料库立即擦除")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        }
+
         if req.mode == "blind_exec" && !req.command.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
                 Text("执行命令（环境变量盲注入，输出自动脱敏）")
@@ -1035,6 +1166,7 @@ private struct VaultApprovalPanelView: View {
                         await coordinator.approveRequest(
                             req,
                             selectedFields: Array(checkedFields),
+                            selectedAttachmentIds: req.isScopedFileMode ? Array(checkedAttachments) : nil,
                             manualPassphrase: "",
                             saveToKeychain: false,
                             useTouchID: true,
@@ -1051,7 +1183,11 @@ private struct VaultApprovalPanelView: View {
                     .padding(.vertical, 6)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(coordinator.isDeciding || (!req.requestedFields.isEmpty && checkedFields.isEmpty))
+                .disabled(
+                    coordinator.isDeciding
+                        || (!req.requestedFields.isEmpty && checkedFields.isEmpty)
+                        || (req.isScopedFileMode && !req.attachmentSummaries.isEmpty && checkedAttachments.isEmpty)
+                )
             }
 
             HStack(spacing: 8) {
@@ -1066,6 +1202,7 @@ private struct VaultApprovalPanelView: View {
                         await coordinator.approveRequest(
                             req,
                             selectedFields: Array(checkedFields),
+                            selectedAttachmentIds: req.isScopedFileMode ? Array(checkedAttachments) : nil,
                             manualPassphrase: passphrase,
                             saveToKeychain: saveToKeychain,
                             useTouchID: false,
@@ -1074,7 +1211,12 @@ private struct VaultApprovalPanelView: View {
                     }
                 }
                 .buttonStyle(.bordered)
-                .disabled(coordinator.isDeciding || passphrase.isEmpty || (!req.requestedFields.isEmpty && checkedFields.isEmpty))
+                .disabled(
+                    coordinator.isDeciding
+                        || passphrase.isEmpty
+                        || (!req.requestedFields.isEmpty && checkedFields.isEmpty)
+                        || (req.isScopedFileMode && !req.attachmentSummaries.isEmpty && checkedAttachments.isEmpty)
+                )
             }
 
             if !coordinator.hasKeychainPassphrase {
@@ -1101,6 +1243,23 @@ private struct VaultApprovalPanelView: View {
                 .foregroundStyle(.secondary)
         }
         .padding(.top, 2)
+    }
+
+    @ViewBuilder
+    private func attachmentSummaryRow(_ att: VaultAttachmentSummary) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: att.mimeType == "application/pdf" ? "doc.richtext" : "photo")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(att.displaySlotTitle)
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text(att.formattedByteSize.isEmpty ? att.filename : "\(att.filename) · \(att.formattedByteSize)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
     }
 
     private var approvedGrantSuccessView: some View {

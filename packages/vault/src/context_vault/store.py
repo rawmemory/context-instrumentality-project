@@ -10,7 +10,7 @@ import re
 import sqlite3
 import subprocess
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
@@ -22,6 +22,17 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from context_hub.models import RawEventIn, new_ulid, now_ms
 from context_hub.store import HubStore
 
+from .attachments import (
+    MAX_ATTACHMENT_BYTES,
+    apply_text_watermark,
+    detect_and_validate_attachment_mime,
+    parse_image_dimensions,
+    secure_wipe_file,
+    secure_wipe_tree,
+    transcode_image_for_clipboard,
+    validate_attachment_filename,
+    validate_request_id,
+)
 from .clipboard import (
     CONCEALED_UTIS,
     ClipboardBackend,
@@ -42,6 +53,7 @@ from .entities import (
     DEFAULT_FIELD_TIERS,
     VALID_ACCESS_TIERS,
     AccessTier,
+    attachment_slot_label,
     canonicalize_origin,
     extract_record_fields_with_tiers,
     field_display_label,
@@ -49,6 +61,8 @@ from .entities import (
     mask_field_preview,
     merge_autofill_bundle,
     normalize_allowed_hosts,
+    normalize_attachment_access_tier,
+    normalize_attachment_slot,
     resolve_field_tier,
     resolve_record_field_value,
 )
@@ -100,14 +114,23 @@ CREATE INDEX IF NOT EXISTS idx_vault_subject ON vault_records(subject_id, delete
 CREATE TABLE IF NOT EXISTS vault_attachments (
     id TEXT PRIMARY KEY,
     record_id TEXT NOT NULL REFERENCES vault_records(id) ON DELETE CASCADE,
+    slot TEXT NOT NULL DEFAULT 'custom',
+    label TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
     filename TEXT NOT NULL,
     mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    width INTEGER,
+    height INTEGER,
     byte_size INTEGER NOT NULL,
     sha256 TEXT NOT NULL,
     nonce_b64 TEXT NOT NULL,
     blob_relpath TEXT NOT NULL,
+    aad_legacy_filename TEXT,
+    access_tier TEXT NOT NULL DEFAULT 'approval_required',
     deleted INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
+    deleted_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_vault_att_rec ON vault_attachments(record_id, deleted);
 
@@ -218,6 +241,8 @@ class VaultStore:
         self.vault_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.blobs_dir = self.vault_dir / "blobs"
         self.blobs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.ephemeral_deliveries_dir = self.vault_dir / "ephemeral_deliveries"
+        self._lock_callbacks: list[Callable[[], Any]] = []
         self.db_path = self.vault_dir / "vault.sqlite3"
         conn = sqlite3.connect(str(self.db_path), timeout=15, isolation_level=None)
         try:
@@ -231,6 +256,67 @@ class VaultStore:
         with suppress(OSError):
             self.db_path.chmod(0o600)
 
+    def register_lock_callback(self, callback: Callable[[], Any]) -> None:
+        if callback not in self._lock_callbacks:
+            self._lock_callbacks.append(callback)
+
+    def sweep_ephemeral_deliveries(self, *, request_id: str | None = None) -> int:
+        """Securely overwrite and remove decrypted temporary delivery directories (never follows symlinks)."""
+        root = self.ephemeral_deliveries_dir
+        if root.is_symlink():
+            with suppress(OSError):
+                root.unlink(missing_ok=True)
+            return 0
+        if request_id is not None:
+            safe_rid = validate_request_id(request_id)
+            target = root / safe_rid
+            if target.parent != root:
+                raise ValueError(f"Invalid Vault request_id path: {request_id!r}")
+            if target.is_symlink():
+                with suppress(OSError):
+                    target.unlink(missing_ok=True)
+                return 1
+            if not target.exists():
+                return 0
+            secure_wipe_tree(target)
+            return 1
+        if not root.exists():
+            return 0
+        wiped_dirs = 0
+        for child in list(root.iterdir()):
+            if child.is_symlink():
+                with suppress(OSError):
+                    child.unlink(missing_ok=True)
+                wiped_dirs += 1
+            elif child.is_dir():
+                secure_wipe_tree(child)
+                wiped_dirs += 1
+            else:
+                secure_wipe_file(child)
+                wiped_dirs += 1
+        with suppress(OSError):
+            root.rmdir()
+        return wiped_dirs
+
+    def lock(self) -> dict[str, Any]:
+        """Immediately wipe all active ephemeral deliveries (RAM callbacks + decrypted temp files)."""
+        callback_results: list[Any] = []
+        for cb in list(self._lock_callbacks):
+            with suppress(Exception):
+                callback_results.append(cb())
+        wiped_dirs = self.sweep_ephemeral_deliveries()
+        merged: dict[str, Any] = {
+            "cleared_deliveries": 0,
+            "cleared_grants": 0,
+            "wiped_ephemeral_dirs": wiped_dirs,
+        }
+        for res in callback_results:
+            if isinstance(res, dict):
+                merged["cleared_deliveries"] += int(res.get("cleared_deliveries", 0))
+                merged["cleared_grants"] += int(res.get("cleared_grants", 0))
+                merged["wiped_ephemeral_dirs"] += int(res.get("wiped_ephemeral_dirs", 0))
+        return merged
+
     @staticmethod
     def _migrate(conn: sqlite3.Connection) -> None:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(vault_records)").fetchall()}
@@ -243,6 +329,30 @@ class VaultStore:
         req_cols = {row[1] for row in conn.execute("PRAGMA table_info(vault_access_requests)").fetchall()}
         if "request_params_json" not in req_cols:
             conn.execute("ALTER TABLE vault_access_requests ADD COLUMN request_params_json TEXT NOT NULL DEFAULT '{}'")
+        att_cols = {row[1] for row in conn.execute("PRAGMA table_info(vault_attachments)").fetchall()}
+        if "slot" not in att_cols:
+            conn.execute("ALTER TABLE vault_attachments ADD COLUMN slot TEXT NOT NULL DEFAULT 'custom'")
+        if "label" not in att_cols:
+            conn.execute("ALTER TABLE vault_attachments ADD COLUMN label TEXT NOT NULL DEFAULT ''")
+        if "note" not in att_cols:
+            conn.execute("ALTER TABLE vault_attachments ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+        if "width" not in att_cols:
+            conn.execute("ALTER TABLE vault_attachments ADD COLUMN width INTEGER")
+        if "height" not in att_cols:
+            conn.execute("ALTER TABLE vault_attachments ADD COLUMN height INTEGER")
+        if "access_tier" not in att_cols:
+            conn.execute(
+                "ALTER TABLE vault_attachments ADD COLUMN access_tier TEXT NOT NULL DEFAULT 'approval_required'"
+            )
+        if "deleted" not in att_cols:
+            conn.execute("ALTER TABLE vault_attachments ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+        if "deleted_at" not in att_cols:
+            conn.execute("ALTER TABLE vault_attachments ADD COLUMN deleted_at INTEGER")
+        if "updated_at" not in att_cols:
+            conn.execute("ALTER TABLE vault_attachments ADD COLUMN updated_at INTEGER")
+        if "aad_legacy_filename" not in att_cols:
+            conn.execute("ALTER TABLE vault_attachments ADD COLUMN aad_legacy_filename TEXT")
+        conn.execute("UPDATE vault_attachments SET updated_at = created_at WHERE updated_at IS NULL")
 
     @contextmanager
     def _tx(self, write: bool = False):
@@ -768,15 +878,40 @@ class VaultStore:
 
     @staticmethod
     def _att_dict(row: sqlite3.Row) -> dict[str, Any]:
-        return {
-            "id": row["id"],
-            "record_id": row["record_id"],
-            "filename": row["filename"],
-            "mime_type": row["mime_type"],
-            "byte_size": row["byte_size"],
-            "sha256": row["sha256"],
-            "created_at": row["created_at"],
+        row_map = dict(row)
+        att_id = str(row_map["id"])
+        slot = str(row_map.get("slot") or "custom").strip().lower() or "custom"
+        slot_lbl = attachment_slot_label(slot)
+        label = str(row_map.get("label") or "").strip() or slot_lbl
+        raw_tier = str(row_map.get("access_tier") or "approval_required").strip().lower()
+        tier = "blind_only" if raw_tier == "blind_only" else "approval_required"
+        created_at = int(row_map["created_at"])
+        updated_at = int(row_map["updated_at"]) if row_map.get("updated_at") is not None else created_at
+        out: dict[str, Any] = {
+            "id": att_id,
+            "attachment_id": att_id,
+            "record_id": str(row_map["record_id"]),
+            "slot": slot,
+            "slot_label": slot_lbl,
+            "label": label,
+            "note": str(row_map.get("note") or ""),
+            "filename": str(row_map["filename"]),
+            "mime_type": str(row_map["mime_type"]),
+            "width": int(row_map["width"]) if row_map.get("width") is not None else None,
+            "height": int(row_map["height"]) if row_map.get("height") is not None else None,
+            "byte_size": int(row_map["byte_size"]),
+            "sha256": str(row_map["sha256"]),
+            "access_tier": tier,
+            "created_at": created_at,
+            "updated_at": updated_at,
         }
+        if "record_label" in row_map:
+            out["record_title"] = str(row_map["record_label"] or "")
+        if "record_kind" in row_map:
+            out["record_kind"] = str(row_map["record_kind"] or "")
+        if "subject_id" in row_map:
+            out["subject_id"] = str(row_map["subject_id"] or "self")
+        return out
 
     def _load_global_tier_overrides(self, conn: sqlite3.Connection) -> dict[str, str]:
         rows = conn.execute("SELECT field_key, tier FROM vault_tier_policy").fetchall()
@@ -1659,10 +1794,10 @@ class VaultStore:
             ).fetchall()
             for a in atts:
                 blob = self.vault_dir / a["blob_relpath"]
-                with suppress(OSError):
-                    blob.unlink(missing_ok=True)
+                secure_wipe_file(blob)
             conn.execute(
-                "UPDATE vault_attachments SET deleted=1 WHERE record_id=?", (record_id,)
+                "UPDATE vault_attachments SET deleted=1, deleted_at=?, updated_at=? WHERE record_id=? AND deleted=0",
+                (now, now, record_id),
             )
             # Immediately wipe any T1 projection and field catalog entries
             conn.execute("DELETE FROM vault_agent_readable WHERE record_id=?", (record_id,))
@@ -1679,6 +1814,36 @@ class VaultStore:
     # ------------------------------------------------------------------
     # Encrypted Binary Document Attachments (营业执照 / 身份证 / 护照扫描件)
     # ------------------------------------------------------------------
+    def _atomic_write_blob(self, blob_path: Path, ciphertext: bytes) -> None:
+        if blob_path.parent.is_symlink():
+            raise PermissionError("Vault blobs directory must not be a symlink")
+        blob_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if blob_path.parent.is_symlink():
+            raise PermissionError("Vault blobs directory must not be a symlink")
+        tmp_path = blob_path.parent / f".{blob_path.name}.{os.getpid()}.{new_ulid('t')}.tmp"
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+            fd_owned = True
+            try:
+                os.fchmod(fd, 0o600)
+                fh = os.fdopen(fd, "wb")
+                fd_owned = False
+                with fh:
+                    fh.write(ciphertext)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except BaseException:
+                if fd_owned:
+                    with suppress(OSError):
+                        os.close(fd)
+                raise
+            os.replace(tmp_path, blob_path)
+        except BaseException:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
+
     def add_attachment(
         self,
         passphrase: str,
@@ -1687,56 +1852,240 @@ class VaultStore:
         filename: str,
         data: bytes,
         mime_type: str = "application/octet-stream",
+        slot: str = "custom",
+        label: str = "",
+        note: str = "",
+        access_tier: str = "approval_required",
+        max_bytes: int = MAX_ATTACHMENT_BYTES,
     ) -> dict[str, Any]:
-        """Encrypt and attach a binary scan/PDF/photo to a vault record."""
+        """Validate, encrypt (AES-256-GCM), atomically store, and attach a document image/PDF to a record."""
         key = self.unlock_key(passphrase)
+        clean_slot = normalize_attachment_slot(slot)
+        clean_tier = normalize_attachment_access_tier(access_tier)
+        safe_name = validate_attachment_filename(filename)
+        detected_mime = detect_and_validate_attachment_mime(
+            data,
+            declared_mime=mime_type,
+            filename=safe_name,
+            max_bytes=max_bytes,
+        )
+        width, height = parse_image_dimensions(data, detected_mime)
+        clean_label = (label or "").strip()[:120] or attachment_slot_label(clean_slot)
+        clean_note = (note or "").strip()[:400]
+
         now = now_ms()
         att_id = new_ulid("vatt_")
-        safe_name = Path(filename).name[:180] or "attachment.bin"
         nonce = os.urandom(NONCE_LEN)
-        aad = f"{att_id}:{record_id}:{safe_name}".encode()
+        aad = f"{att_id}:{record_id}".encode()
         ciphertext = AESGCM(key).encrypt(nonce, data, aad)
         sha256 = hashlib.sha256(data).hexdigest()
         relpath = f"blobs/{att_id}.enc"
         blob_path = self.vault_dir / relpath
-        blob_path.write_bytes(ciphertext)
-        with suppress(OSError):
-            blob_path.chmod(0o600)
 
-        with self._tx(True) as conn:
-            rec = conn.execute(
+        with self._tx(False) as check_conn:
+            rec = check_conn.execute(
                 "SELECT id FROM vault_records WHERE id=? AND deleted=0", (record_id,)
             ).fetchone()
             if rec is None:
-                blob_path.unlink(missing_ok=True)
                 raise KeyError(f"Vault record not found: {record_id}")
-            conn.execute(
-                """INSERT INTO vault_attachments
-                   (id, record_id, filename, mime_type, byte_size, sha256, nonce_b64,
-                    blob_relpath, deleted, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
-                (
-                    att_id,
+
+        self._atomic_write_blob(blob_path, ciphertext)
+
+        try:
+            with self._tx(True) as conn:
+                rec = conn.execute(
+                    "SELECT id FROM vault_records WHERE id=? AND deleted=0", (record_id,)
+                ).fetchone()
+                if rec is None:
+                    raise KeyError(f"Vault record not found: {record_id}")
+                conn.execute(
+                    """INSERT INTO vault_attachments
+                       (id, record_id, slot, label, note, filename, mime_type, width, height,
+                        byte_size, sha256, nonce_b64, blob_relpath, access_tier, deleted,
+                        deleted_at, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)""",
+                    (
+                        att_id,
+                        record_id,
+                        clean_slot,
+                        clean_label,
+                        clean_note,
+                        safe_name,
+                        detected_mime,
+                        width,
+                        height,
+                        len(data),
+                        sha256,
+                        base64.b64encode(nonce).decode("ascii"),
+                        relpath,
+                        clean_tier,
+                        now,
+                        now,
+                    ),
+                )
+                self._audit(
+                    conn,
                     record_id,
-                    safe_name,
-                    mime_type,
-                    len(data),
-                    sha256,
-                    base64.b64encode(nonce).decode("ascii"),
-                    relpath,
+                    "attach",
+                    "owner",
+                    f"Attached encrypted file {safe_name} [{clean_slot}] ({len(data)} bytes, tier={clean_tier})",
                     now,
-                ),
+                )
+                row = conn.execute("SELECT * FROM vault_attachments WHERE id=?", (att_id,)).fetchone()
+                return self._att_dict(row)
+        except BaseException:
+            secure_wipe_file(blob_path)
+            raise
+
+    def list_attachments(
+        self,
+        record_id: str | None = None,
+        *,
+        subject_id: str | None = None,
+        slot: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List non-sensitive attachment metadata (works while locked; excludes deleted rows)."""
+        where = ["a.deleted = 0", "r.deleted = 0"]
+        params: list[Any] = []
+        if record_id:
+            where.append("a.record_id = ?")
+            params.append(record_id.strip())
+        if subject_id:
+            where.append("r.subject_id = ?")
+            params.append(subject_id.strip())
+        if slot:
+            where.append("a.slot = ?")
+            params.append(normalize_attachment_slot(slot))
+        with self._tx(False) as conn:
+            rows = conn.execute(
+                f"""SELECT a.*, r.label AS record_label, r.kind AS record_kind, r.subject_id AS subject_id
+                    FROM vault_attachments a
+                    JOIN vault_records r ON r.id = a.record_id
+                    WHERE {' AND '.join(where)}
+                    ORDER BY a.created_at ASC""",
+                params,
+            ).fetchall()
+            return [self._att_dict(r) for r in rows]
+
+    def get_attachment_meta(self, attachment_id: str) -> dict[str, Any]:
+        """Return non-sensitive metadata for one active attachment (works while locked)."""
+        aid = (attachment_id or "").strip()
+        if not aid:
+            raise KeyError("attachment_id is required")
+        with self._tx(False) as conn:
+            row = conn.execute(
+                """SELECT a.*, r.label AS record_label, r.kind AS record_kind, r.subject_id AS subject_id
+                   FROM vault_attachments a
+                   JOIN vault_records r ON r.id = a.record_id
+                   WHERE a.id=? AND a.deleted=0 AND r.deleted=0""",
+                (aid,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Vault attachment not found: {aid}")
+            return self._att_dict(row)
+
+    def update_attachment_meta(
+        self,
+        attachment_id: str,
+        *,
+        slot: str | None = None,
+        label: str | None = None,
+        note: str | None = None,
+        filename: str | None = None,
+        access_tier: str | None = None,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        """Update non-binary metadata (`slot`, `label`, `note`, `filename`, `access_tier`) of an attachment."""
+        aid = (attachment_id or "").strip()
+        if not aid:
+            raise KeyError("attachment_id is required")
+        updates: dict[str, Any] = {}
+        if slot is not None:
+            updates["slot"] = normalize_attachment_slot(slot)
+        if access_tier is not None:
+            updates["access_tier"] = normalize_attachment_access_tier(access_tier)
+        if label is not None:
+            updates["label"] = str(label).strip()[:120]
+        if note is not None:
+            updates["note"] = str(note).strip()[:400]
+        if filename is not None:
+            updates["filename"] = validate_attachment_filename(filename)
+
+        now = now_ms()
+        with self._tx(True) as conn:
+            row = conn.execute(
+                """SELECT a.* FROM vault_attachments a
+                   JOIN vault_records r ON r.id = a.record_id
+                   WHERE a.id=? AND a.deleted=0 AND r.deleted=0""",
+                (aid,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Vault attachment not found: {aid}")
+            # If slot changed and label wasn't explicitly passed, keep explicit label or refresh default slot label
+            new_slot = updates.get("slot", str(row["slot"] or "custom"))
+            if "label" in updates and not updates["label"]:
+                updates["label"] = attachment_slot_label(new_slot)
+            if (
+                "filename" in updates
+                and updates["filename"] != str(row["filename"])
+                and row["aad_legacy_filename"] is None
+            ):
+                updates["aad_legacy_filename"] = str(row["filename"])
+            if updates:
+                set_clause = ", ".join(f"{k}=?" for k in updates)
+                conn.execute(
+                    f"UPDATE vault_attachments SET {set_clause}, updated_at=? WHERE id=?",
+                    [*updates.values(), now, aid],
+                )
+                self._audit(
+                    conn,
+                    str(row["record_id"]),
+                    "update_att",
+                    actor,
+                    f"Updated attachment {aid} fields={sorted(updates.keys())}",
+                    now,
+                )
+            updated = conn.execute("SELECT * FROM vault_attachments WHERE id=?", (aid,)).fetchone()
+            return self._att_dict(updated)
+
+    def delete_attachment(
+        self,
+        attachment_id: str,
+        *,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        """Soft-delete one attachment row, physically wipe its `.enc` blob, and record audit."""
+        aid = (attachment_id or "").strip()
+        if not aid:
+            raise KeyError("attachment_id is required")
+        now = now_ms()
+        with self._tx(True) as conn:
+            row = conn.execute(
+                "SELECT id, record_id, filename, blob_relpath FROM vault_attachments WHERE id=? AND deleted=0",
+                (aid,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Vault attachment not found: {aid}")
+            blob_path = self.vault_dir / str(row["blob_relpath"])
+            secure_wipe_file(blob_path)
+            conn.execute(
+                "UPDATE vault_attachments SET deleted=1, deleted_at=?, updated_at=? WHERE id=?",
+                (now, now, aid),
             )
             self._audit(
                 conn,
-                record_id,
-                "attach",
-                "owner",
-                f"Attached encrypted file {safe_name} ({len(data)} bytes)",
+                str(row["record_id"]),
+                "delete_att",
+                actor,
+                f"Deleted encrypted attachment {aid} ({row['filename']})",
                 now,
             )
-            row = conn.execute("SELECT * FROM vault_attachments WHERE id=?", (att_id,)).fetchone()
-            return self._att_dict(row)
+            return {
+                "id": aid,
+                "attachment_id": aid,
+                "record_id": str(row["record_id"]),
+                "deleted": True,
+            }
 
     def get_attachment_bytes(
         self,
@@ -1750,18 +2099,34 @@ class VaultStore:
         now = now_ms()
         with self._tx(True) as conn:
             row = conn.execute(
-                "SELECT * FROM vault_attachments WHERE id=? AND deleted=0", (attachment_id,)
+                """SELECT a.* FROM vault_attachments a
+                   JOIN vault_records r ON r.id = a.record_id
+                   WHERE a.id=? AND a.deleted=0 AND r.deleted=0""",
+                (attachment_id,),
             ).fetchone()
             if row is None:
                 raise KeyError(f"Vault attachment not found: {attachment_id}")
             blob_path = self.vault_dir / row["blob_relpath"]
+            if not blob_path.is_file():
+                raise KeyError(f"Vault attachment blob missing: {attachment_id}")
             ciphertext = blob_path.read_bytes()
             nonce = base64.b64decode(row["nonce_b64"].encode("ascii"))
-            aad = f"{row['id']}:{row['record_id']}:{row['filename']}".encode()
-            try:
-                raw = AESGCM(key).decrypt(nonce, ciphertext, aad)
-            except InvalidTag as exc:
-                raise VaultAuthError("Attachment authentication failed") from exc
+            aad_candidates = [
+                f"{row['id']}:{row['record_id']}".encode(),
+                f"{row['id']}:{row['record_id']}:{row['filename']}".encode(),
+            ]
+            legacy_fname = dict(row).get("aad_legacy_filename")
+            if legacy_fname and str(legacy_fname) != str(row["filename"]):
+                aad_candidates.append(f"{row['id']}:{row['record_id']}:{legacy_fname}".encode())
+            raw: bytes | None = None
+            for aad in aad_candidates:
+                try:
+                    raw = AESGCM(key).decrypt(nonce, ciphertext, aad)
+                    break
+                except InvalidTag:
+                    continue
+            if raw is None:
+                raise VaultAuthError("Attachment authentication failed")
             self._audit(
                 conn,
                 row["record_id"],
@@ -1771,6 +2136,82 @@ class VaultStore:
                 now,
             )
             return self._att_dict(row), raw
+
+    def copy_attachment_to_clipboard(
+        self,
+        passphrase: str,
+        *,
+        attachment_id: str,
+        ttl_seconds: float = 30.0,
+        wait: bool = False,
+        clipboard: ClipboardBackend | None = None,
+        watermark: bool = False,
+        watermark_text: str | None = None,
+        actor: str = "owner",
+        on_tick: Any = None,
+    ) -> dict[str, Any]:
+        """Decrypt one image attachment locally, write Concealed/Transient pasteboard, and return zero-bytes receipt."""
+        ttl = float(ttl_seconds)
+        if ttl <= 0 or ttl > 3600:
+            raise ValueError("Clipboard TTL must be between 0.01 and 3600 seconds")
+
+        meta, raw = self.get_attachment_bytes(passphrase, attachment_id, actor=f"{actor}->clipboard")
+        mime = str(meta["mime_type"]).lower()
+        if mime == "application/pdf":
+            raise ValueError("PDF attachments cannot be copied as clipboard images; use scoped_file instead")
+        img_bytes, out_mime = transcode_image_for_clipboard(raw, mime)
+        did_watermark = False
+        if watermark:
+            img_bytes, out_mime, did_watermark = apply_text_watermark(img_bytes, out_mime, watermark_text)
+            img_bytes, out_mime = transcode_image_for_clipboard(img_bytes, out_mime)
+
+        cb = clipboard or default_clipboard_backend()
+        stamp = cb.write_concealed_image(img_bytes, out_mime)
+        timer_info = schedule_clipboard_clear(
+            ttl,
+            stamp,
+            wait=wait,
+            backend=cb,
+            on_tick=on_tick,
+        )
+        now = now_ms()
+        with self._tx(True) as conn:
+            self._audit(
+                conn,
+                meta["record_id"],
+                "vault_copy_att",
+                actor,
+                f"Copied image attachment {meta['attachment_id']} [{meta['slot']}] to concealed clipboard (ttl={ttl}s, watermark={did_watermark})",
+                now,
+            )
+        out: dict[str, Any] = {
+            "ok": True,
+            "copied": True,
+            "content_is_untrusted_data": True,
+            "plaintext_exposed": False,
+            "plaintext_exposed_to_agent": False,
+            "attachment_id": meta["attachment_id"],
+            "record_id": meta["record_id"],
+            "slot": meta["slot"],
+            "slot_label": meta["slot_label"],
+            "label": meta["label"],
+            "filename": meta["filename"],
+            "mime_type": out_mime,
+            "byte_size": len(img_bytes),
+            "watermarked": did_watermark,
+            "ttl_seconds": round(ttl, 2) if ttl < 1 else int(round(ttl)),
+            "countdown_seconds": round(ttl, 2) if ttl < 1 else int(round(ttl)),
+            "expires_at": now + int(round(ttl * 1000)),
+            "clipboard_change_count": stamp,
+            "concealed_types": list(CONCEALED_UTIS),
+            "auto_clear_mode": timer_info.get("auto_clear_mode"),
+            "auto_clear_scheduled": True,
+        }
+        if "cleared" in timer_info:
+            out["cleared"] = bool(timer_info["cleared"])
+        if "timer_pid" in timer_info:
+            out["timer_pid"] = int(timer_info["timer_pid"])
+        return out
 
     # ------------------------------------------------------------------
     # Unified Form-Fill Bundle (Base Profile + Extracted Document Fields)
@@ -1994,7 +2435,9 @@ class VaultStore:
         url: str,
         headers: dict[str, str] | None = None,
         body: str | None = None,
-        secret_bindings: dict[str, str],
+        secret_bindings: dict[str, str] | None = None,
+        file_fields: dict[str, str] | None = None,
+        form_fields: dict[str, str] | None = None,
         timeout_seconds: float = 20.0,
         allow_insecure_http: bool = False,
         allow_private_network: bool = False,
@@ -2010,6 +2453,8 @@ class VaultStore:
             headers=headers,
             body=body,
             secret_bindings=secret_bindings,
+            file_fields=file_fields,
+            form_fields=form_fields,
             timeout_seconds=timeout_seconds,
             allow_insecure_http=allow_insecure_http,
             allow_private_network=allow_private_network,

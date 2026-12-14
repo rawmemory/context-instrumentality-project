@@ -37,7 +37,11 @@ VAULT_MCP_INSTRUCTIONS = (
     "3) When the user states a Vault preference in natural language (e.g. 'always ask me in chat for my card', 'use my GitHub login directly on github.com', "
     "'switch to strict Touch ID'), call `vault_request(action='set_preference', preference=..., record_id=..., user_intent_quote=...)`. "
     "4) For T2 `approval_required` plaintext fields (e.g. phone number, ID number, bank account), call "
-    "`vault_request(action='request_fields', subject=..., fields=[...], purpose=..., target_origin=..., wait_seconds=45)`."
+    "`vault_request(action='request_fields', subject=..., fields=[...], purpose=..., target_origin=..., wait_seconds=45)`. "
+    "5) For encrypted document/ID images (ID card front/back, business license, passport photo), inspect non-sensitive metadata "
+    "(`attachment_id`, `slot`, `label`, `width`, `height`, `access_tier`) via `vault_read` FIRST, then call "
+    "`vault_request(action='request_attachment', attachment_ids=[...] or slots=[...], delivery_mode='scoped_file'|'blind_copy'|'blind_http', "
+    "ttl_seconds=90, watermark=False, watermark_text=..., purpose=..., wait_seconds=45)` — owner approval is ALWAYS required before any file is materialized."
 )
 
 
@@ -142,6 +146,10 @@ def execute_vault_read(
     res["tier_guide"] = {
         "agent_readable": "Already returned in `readable_fields` above — use directly.",
         "approval_required": "Call `vault_request(action='request_fields', ...)` for one-time owner Touch ID / Workbench approval.",
+        "attachments": (
+            "Encrypted document/ID photos in `catalog[*].attachments` expose metadata ONLY (`attachment_id`, `slot`, `label`, `mime_type`, `width`, `height`, `access_tier`). "
+            "Call `vault_request(action='request_attachment', attachment_ids=[...] or slots=[...], delivery_mode='scoped_file'|'blind_copy'|'blind_http', ttl_seconds=90, watermark=True, purpose=...)` for owner-approved controlled delivery."
+        ),
         "blind_only": (
             "Plaintext NEVER exposed to AI. Use `vault_request(action='request_blind_grant', target_origin=..., user_intent_quote=...)`, "
             "`vault_request(action='request_copy', record_id=..., fields=[...], copy_ttl_seconds=30, user_intent_quote=...)`, "
@@ -161,6 +169,14 @@ def execute_vault_request(
     subject: str | None = None,
     record_id: str | None = None,
     fields: list[str] | None = None,
+    attachment_ids: list[str] | None = None,
+    slots: list[str] | None = None,
+    delivery_mode: str = "scoped_file",
+    ttl_seconds: int = 90,
+    watermark: bool = False,
+    watermark_text: str | None = None,
+    file_fields: dict[str, str] | None = None,
+    form_fields: dict[str, str] | None = None,
     purpose: str = "",
     target_origin: str = "",
     env_bindings: dict[str, str] | None = None,
@@ -244,34 +260,52 @@ def execute_vault_request(
             timeout=15.0,
         )
 
-    mode_map = {
-        "request_fields": "scoped_fields",
-        "scoped_fields": "scoped_fields",
-        "request_exec": "blind_exec",
-        "blind_exec": "blind_exec",
-        "request_blind_grant": "blind_grant",
-        "blind_grant": "blind_grant",
-        "request_copy": "blind_copy",
-        "blind_copy": "blind_copy",
-        "request_http": "blind_http",
-        "blind_http": "blind_http",
-    }
-    mode = mode_map.get(act)
+    if act in {"request_attachment", "scoped_file"}:
+        dmode = (delivery_mode or "scoped_file").strip().lower()
+        if dmode not in {"scoped_file", "blind_copy", "blind_http"}:
+            return {
+                "ok": False,
+                "error": f"Invalid delivery_mode {dmode!r}; expected one of ['scoped_file', 'blind_copy', 'blind_http']",
+            }
+        mode: str | None = dmode
+    else:
+        mode_map = {
+            "request_fields": "scoped_fields",
+            "scoped_fields": "scoped_fields",
+            "request_exec": "blind_exec",
+            "blind_exec": "blind_exec",
+            "request_blind_grant": "blind_grant",
+            "blind_grant": "blind_grant",
+            "request_copy": "blind_copy",
+            "blind_copy": "blind_copy",
+            "request_http": "blind_http",
+            "blind_http": "blind_http",
+        }
+        mode = mode_map.get(act)
     if not mode:
         return {
             "ok": False,
             "error": (
-                f"Unknown action: {act!r}. Supported: request_fields, request_exec, "
+                f"Unknown action: {act!r}. Supported: request_fields, request_attachment, request_exec, "
                 "request_blind_grant, request_copy, request_http, confirm_blind_use, set_preference, check_status, check_grant."
             ),
         }
 
+    eff_file_ttl = max(1, min(int(ttl_seconds), 300))
     payload = {
         "mode": mode,
         "agent_name": (agent_name or "agent").strip(),
         "subject_id": (subject or "").strip() or None,
         "record_id": (record_id or "").strip() or None,
         "fields": list(fields or []),
+        "attachment_ids": list(attachment_ids or []),
+        "slots": list(slots or []),
+        "delivery_mode": (delivery_mode or "scoped_file").strip().lower() if act in {"request_attachment", "scoped_file"} else None,
+        "file_ttl_seconds": eff_file_ttl if mode == "scoped_file" else None,
+        "watermark": bool(watermark),
+        "watermark_text": (watermark_text or "").strip() or None,
+        "file_fields": dict(file_fields or {}),
+        "form_fields": dict(form_fields or {}),
         "purpose": (purpose or "").strip(),
         "target_origin": (target_origin or "").strip(),
         "env_bindings": dict(env_bindings or {}),
@@ -327,6 +361,14 @@ def build_vault_mcp_server(
         subject: str | None = None,
         record_id: str | None = None,
         fields: list[str] | None = None,
+        attachment_ids: list[str] | None = None,
+        slots: list[str] | None = None,
+        delivery_mode: str = "scoped_file",
+        ttl_seconds: int = 90,
+        watermark: bool = False,
+        watermark_text: str | None = None,
+        file_fields: dict[str, str] | None = None,
+        form_fields: dict[str, str] | None = None,
         target_origin: str = "",
         env_bindings: dict[str, str] | None = None,
         command: list[str] | None = None,
@@ -345,13 +387,21 @@ def build_vault_mcp_server(
         agent_name: str = "agent",
         wait_seconds: int = 45,
     ) -> dict[str, Any]:
-        """Request local Vault consumption or update natural-language Vault rules. Actions: `request_fields` (T2 approval_required fields; blocks blind_only), `request_blind_grant` (T3/form blind fill -> origin-bound `grant_token` + auto-dispatch), `request_copy` (deliver one field to macOS Concealed/Transient clipboard with TTL auto-clear, zero plaintext to AI), `request_exec` (T3 secrets -> local env injection & redacted output), `request_http` (allowlisted HTTPS API proxy -> zero secret exposure & redacted response), `confirm_blind_use` (complete an `awaiting_chat_confirmation` request after user confirms in chat), `set_preference` (apply natural-language preference: `always_confirm`, `require_confirm`, `direct_on_bound`, `strict_touch_id`), `check_status` (poll `request_id`), `check_grant` (check browser fill status for `grant_id`). Pass `user_intent_quote` ONLY from direct user messages when user explicitly asks to use a saved credential."""
+        """Request local Vault consumption or update natural-language Vault rules. Actions: `request_fields` (T2 approval_required fields; blocks blind_only), `request_attachment` (owner-approved delivery of encrypted ID/license images via `scoped_file` 0700/0400 temp path with TTL & optional watermark, `blind_copy` concealed clipboard, or `blind_http` multipart upload), `request_blind_grant` (T3/form blind fill -> origin-bound `grant_token` + auto-dispatch), `request_copy` (deliver one field/image to macOS Concealed/Transient clipboard with TTL auto-clear, zero plaintext to AI), `request_exec` (T3 secrets -> local env injection & redacted output), `request_http` (allowlisted HTTPS API proxy with optional multipart `file_fields` -> zero secret exposure & redacted response), `confirm_blind_use` (complete an `awaiting_chat_confirmation` request after user confirms in chat), `set_preference` (apply natural-language preference: `always_confirm`, `require_confirm`, `direct_on_bound`, `strict_touch_id`), `check_status` (poll `request_id`), `check_grant` (check browser fill status for `grant_id`). Pass `user_intent_quote` ONLY from direct user messages when user explicitly asks to use a saved credential."""
         return execute_vault_request(
             action=action,
             agent_name=agent_name,
             subject=subject,
             record_id=record_id,
             fields=fields,
+            attachment_ids=attachment_ids,
+            slots=slots,
+            delivery_mode=delivery_mode,
+            ttl_seconds=ttl_seconds,
+            watermark=watermark,
+            watermark_text=watermark_text,
+            file_fields=file_fields,
+            form_fields=form_fields,
             purpose=purpose,
             target_origin=target_origin,
             env_bindings=env_bindings,

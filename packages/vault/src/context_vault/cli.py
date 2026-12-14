@@ -94,6 +94,10 @@ def main(argv: list[str] | None = None) -> int:
     att_p.add_argument("record_id")
     att_p.add_argument("file", type=Path)
     att_p.add_argument("--mime", default="application/octet-stream")
+    att_p.add_argument("--slot", default="custom", help="Semantic slot (id_front, id_back, license_original, passport_bio, custom, ...)")
+    att_p.add_argument("--label", default="", help="Display label for this document photo")
+    att_p.add_argument("--note", default="", help="Optional non-sensitive note")
+    att_p.add_argument("--access-tier", choices=("approval_required", "blind_only"), default="approval_required")
 
     sub.add_parser("subjects", help="List subjects (self / partner:* / company:*) with document counts (no plaintext)")
 
@@ -389,6 +393,10 @@ def main(argv: list[str] | None = None) -> int:
                 filename=args.file.name,
                 data=raw_bytes,
                 mime_type=args.mime,
+                slot=args.slot,
+                label=args.label,
+                note=args.note,
+                access_tier=args.access_tier,
             )
             print(json.dumps(att, ensure_ascii=False, indent=2))
             return 0

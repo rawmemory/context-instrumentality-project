@@ -13,15 +13,25 @@ Security invariants:
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import threading
 import time
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, Literal
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
 
 from context_hub.models import new_ulid, now_ms
 
+from .attachments import (
+    apply_text_watermark,
+    extension_for_mime,
+    validate_attachment_filename,
+    validate_request_id,
+)
 from .clipboard import ClipboardBackend
 from .entities import (
     canonicalize_origin,
@@ -30,22 +40,32 @@ from .entities import (
 )
 from .http_proxy import (
     HttpTransport,
+    check_attachments_allow_origin,
     check_bindings_allow_origin,
     validate_http_templates,
     validate_proxy_target,
 )
 from .store import VaultStore
 
-RequestMode = Literal["scoped_fields", "blind_exec", "blind_grant", "blind_copy", "blind_http"]
-VALID_REQUEST_MODES: frozenset[str] = frozenset(
-    {"scoped_fields", "blind_exec", "blind_grant", "blind_copy", "blind_http"}
-)
+
+class RequestMode(StrEnum):
+    SCOPED_FIELDS = "scoped_fields"
+    SCOPED_FILE = "scoped_file"
+    BLIND_EXEC = "blind_exec"
+    BLIND_GRANT = "blind_grant"
+    BLIND_COPY = "blind_copy"
+    BLIND_HTTP = "blind_http"
+
+
+VALID_REQUEST_MODES: frozenset[str] = frozenset(m.value for m in RequestMode)
 BLIND_NON_PLAINTEXT_MODES: frozenset[str] = frozenset(
     {"blind_exec", "blind_grant", "blind_copy", "blind_http"}
 )
 
 DEFAULT_REQUEST_TTL_SEC = 300
 DEFAULT_DELIVERY_TTL_SEC = 90
+DEFAULT_FILE_DELIVERY_TTL_SEC = 90
+MAX_FILE_DELIVERY_TTL_SEC = 300
 DEFAULT_GRANT_TTL_SEC = 120
 DEFAULT_COPY_TTL_SEC = 30
 DEFAULT_RECEIPT_TTL_SEC = 300
@@ -56,6 +76,14 @@ class _EphemeralDelivery:
     request_id: str
     payload: dict[str, Any]
     expires_mono: float
+
+
+@dataclass
+class _EphemeralFileDelivery:
+    request_id: str
+    directory: Path
+    expires_mono: float
+    timer: threading.Timer | None = None
 
 
 @dataclass
@@ -105,16 +133,37 @@ class VaultApprovalBroker:
         self._lock = threading.Lock()
         self._pending_cond = threading.Condition(self._lock)
         self._pending_seq: int = 0
+        self._lock_epoch: int = 0
+        self._deciding_requests: set[str] = set()
         self._waiters: dict[str, threading.Event] = {}
         self._ephemeral_deliveries: dict[str, _EphemeralDelivery] = {}
+        self._ephemeral_file_deliveries: dict[str, _EphemeralFileDelivery] = {}
         self._active_grants_by_token: dict[str, _ActiveBlindGrant] = {}
         self._active_grants_by_id: dict[str, _ActiveBlindGrant] = {}
         self._grant_receipts: dict[str, _GrantReceipt] = {}
+        # Startup stale-directory sweep for orphaned ephemeral decrypted files
+        self.vault.sweep_ephemeral_deliveries()
+        self.vault.register_lock_callback(self.revoke_all_ephemeral)
+
+    def _wipe_ephemeral_file_delivery(self, request_id: str) -> bool:
+        with self._lock:
+            entry = self._ephemeral_file_deliveries.pop(request_id, None)
+        if entry is not None and entry.timer is not None:
+            with suppress(Exception):
+                entry.timer.cancel()
+        wiped = self.vault.sweep_ephemeral_deliveries(request_id=request_id)
+        return bool(entry is not None or wiped > 0)
 
     def _purge_expired_locked(self) -> None:
         now_m = time.monotonic()
         for rid in [k for k, v in self._ephemeral_deliveries.items() if v.expires_mono <= now_m]:
             self._ephemeral_deliveries.pop(rid, None)
+        for rid in [k for k, v in self._ephemeral_file_deliveries.items() if v.expires_mono <= now_m]:
+            entry = self._ephemeral_file_deliveries.pop(rid, None)
+            if entry is not None and entry.timer is not None:
+                with suppress(Exception):
+                    entry.timer.cancel()
+            self.vault.sweep_ephemeral_deliveries(request_id=rid)
         for tok in [k for k, v in self._active_grants_by_token.items() if v.expires_mono <= now_m]:
             g = self._active_grants_by_token.pop(tok, None)
             if g:
@@ -171,6 +220,19 @@ class VaultApprovalBroker:
             "env_bindings": json.loads(row["env_bindings_json"] or "{}"),
             "command": json.loads(row["command_json"] or "[]"),
             "copy_ttl_seconds": params.get("copy_ttl_seconds"),
+            "file_ttl_seconds": params.get("file_ttl_seconds"),
+            "ttl_seconds": (
+                params.get("file_ttl_seconds")
+                if params.get("file_ttl_seconds") is not None
+                else (params.get("copy_ttl_seconds") or DEFAULT_FILE_DELIVERY_TTL_SEC)
+            ),
+            "delivery_mode": str(params.get("delivery_mode") or ""),
+            "attachment_ids": list(params.get("attachment_ids") or []),
+            "attachment_summaries": list(params.get("attachment_summaries") or []),
+            "watermark": bool(params.get("watermark", False)),
+            "watermark_text": str(params.get("watermark_text") or ""),
+            "file_fields": dict(params.get("file_fields") or {}),
+            "form_fields": dict(params.get("form_fields") or {}),
             "http_method": params.get("http_method"),
             "http_url": params.get("http_url"),
             "http_headers": params.get("http_headers") or {},
@@ -233,15 +295,83 @@ class VaultApprovalBroker:
             raise KeyError(f"Vault access request not found: {request_id}")
         return self._row_to_dict(row)
 
+    def _resolve_attachments_for_request(
+        self,
+        *,
+        subject_id: str | None = None,
+        record_id: str | None = None,
+        attachment_ids: Sequence[str] | None = None,
+        slots: Sequence[str] | None = None,
+        file_fields: dict[str, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Resolve and summarize active attachments without ever reading raw image bytes."""
+        ordered_metas: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def _add_meta(meta: dict[str, Any]) -> None:
+            aid = str(meta["attachment_id"])
+            if aid not in seen:
+                seen.add(aid)
+                ordered_metas.append(meta)
+
+        for raw_aid in attachment_ids or []:
+            aid = str(raw_aid or "").strip()
+            if not aid:
+                continue
+            _add_meta(self.vault.get_attachment_meta(aid))
+
+        for raw_aid in (file_fields or {}).values():
+            aid = str(raw_aid or "").strip()
+            if not aid:
+                continue
+            _add_meta(self.vault.get_attachment_meta(aid))
+
+        for raw_slot in slots or []:
+            s = str(raw_slot or "").strip()
+            if not s:
+                continue
+            matches = self.vault.list_attachments(
+                record_id=record_id,
+                subject_id=subject_id if not record_id else None,
+                slot=s,
+            )
+            for m in matches:
+                _add_meta(m)
+
+        summaries = [
+            {
+                "attachment_id": str(m["attachment_id"]),
+                "record_id": str(m["record_id"]),
+                "record_title": str(m.get("record_title") or ""),
+                "slot": str(m["slot"]),
+                "slot_label": str(m["slot_label"]),
+                "label": str(m["label"]),
+                "filename": str(m["filename"]),
+                "mime_type": str(m["mime_type"]),
+                "byte_size": int(m["byte_size"]),
+                "access_tier": str(m["access_tier"]),
+            }
+            for m in ordered_metas
+        ]
+        return ordered_metas, summaries
+
     def create_request(
         self,
         *,
-        mode: RequestMode,
+        mode: RequestMode | str,
         purpose: str,
         agent_name: str = "agent",
         subject_id: str | None = None,
         record_id: str | None = None,
         fields: list[str] | None = None,
+        attachment_ids: list[str] | None = None,
+        slots: list[str] | None = None,
+        delivery_mode: str | None = None,
+        file_ttl_seconds: float | None = None,
+        watermark: bool = False,
+        watermark_text: str | None = None,
+        file_fields: dict[str, str] | None = None,
+        form_fields: dict[str, str] | None = None,
         target_origin: str = "",
         env_bindings: dict[str, str] | None = None,
         command: list[str] | None = None,
@@ -258,8 +388,10 @@ class VaultApprovalBroker:
         """Validate tier invariants and enqueue (or policy-dispatch) an owner-approval request."""
         if not self.vault.is_initialized():
             raise ValueError("Vault is not initialized yet. Initialize Vault in Raw Memory Workbench first.")
-        if mode not in VALID_REQUEST_MODES:
+        mode_val = mode.value if isinstance(mode, RequestMode) else str(mode or "").strip()
+        if mode_val not in VALID_REQUEST_MODES:
             raise ValueError(f"Unsupported request mode: {mode!r}")
+        mode = mode_val
         clean_purpose = (purpose or "").strip()
         if not clean_purpose:
             raise ValueError("A clear `purpose` is required for owner approval")
@@ -268,6 +400,20 @@ class VaultApprovalBroker:
         clean_fields = [str(f).strip() for f in (fields or []) if str(f).strip()]
         clean_env = {str(k).strip(): str(v).strip() for k, v in (env_bindings or {}).items() if str(k).strip()}
         clean_cmd = [str(c) for c in (command or []) if str(c).strip()]
+        clean_att_ids = [str(a).strip() for a in (attachment_ids or []) if str(a).strip()]
+        clean_slots = [str(s).strip() for s in (slots or []) if str(s).strip()]
+        clean_file_fields = {
+            str(k).strip(): str(v).strip()
+            for k, v in (file_fields or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
+        clean_form_fields = {
+            str(k).strip(): str(v)
+            for k, v in (form_fields or {}).items()
+            if str(k).strip()
+        }
+        clean_wm_text = (watermark_text or "").strip()[:120]
+        has_attachments = bool(clean_att_ids or clean_slots or clean_file_fields or mode == "scoped_file")
         request_params: dict[str, Any] = {}
 
         matched_summary: list[str] = []
@@ -289,6 +435,43 @@ class VaultApprovalBroker:
                     f"Fields {inspected['blind_fields']} are classified as `blind_only` and can NEVER be returned "
                     "in plaintext via `scoped_fields`. Use `blind_grant` (origin-bound web fill), `blind_copy` (concealed clipboard), `blind_http` (allowlisted HTTP), or `blind_exec` (CLI injection)."
                 )
+        elif mode == "scoped_file":
+            if not clean_att_ids and not clean_slots:
+                raise ValueError("scoped_file requires `attachment_ids` or `slots`")
+            resolved_metas, att_summaries = self._resolve_attachments_for_request(
+                subject_id=subject_id,
+                record_id=record_id,
+                attachment_ids=clean_att_ids,
+                slots=clean_slots,
+            )
+            if not resolved_metas:
+                raise KeyError("No matching Vault attachments found for this request")
+            blind_atts = [m["attachment_id"] for m in resolved_metas if m.get("access_tier") == "blind_only"]
+            if blind_atts:
+                raise PermissionError(
+                    f"Attachments {blind_atts} are classified as `blind_only` and cannot be delivered via `scoped_file`. "
+                    "Use `blind_copy` or `blind_http` instead."
+                )
+            eff_file_ttl = max(
+                0.05,
+                min(
+                    float(file_ttl_seconds if file_ttl_seconds is not None else DEFAULT_FILE_DELIVERY_TTL_SEC),
+                    float(MAX_FILE_DELIVERY_TTL_SEC),
+                ),
+            )
+            if not record_id:
+                record_id = str(resolved_metas[0]["record_id"])
+            for m in resolved_metas:
+                matched_record_ids.append(str(m["record_id"]))
+                matched_summary.append(f"{m['label']} ({m['filename']})")
+            request_params = {
+                "delivery_mode": "scoped_file",
+                "attachment_ids": [str(m["attachment_id"]) for m in resolved_metas],
+                "attachment_summaries": att_summaries,
+                "file_ttl_seconds": eff_file_ttl,
+                "watermark": bool(watermark),
+                "watermark_text": clean_wm_text,
+            }
         elif mode == "blind_grant":
             if not subject_id and not record_id:
                 raise ValueError("blind_grant requires `subject_id` or `record_id`")
@@ -331,44 +514,90 @@ class VaultApprovalBroker:
                 first_spec = next(iter(clean_env.values()))
                 record_id = first_spec.split(":", 1)[0]
         elif mode == "blind_copy":
-            if not subject_id and not record_id:
-                raise ValueError("blind_copy requires `subject_id` or `record_id`")
-            if len(clean_fields) > 1:
-                raise ValueError("blind_copy delivers one field at a time; specify a single target field")
-            inspected = self.vault.inspect_requested_fields(
-                subject_id=subject_id,
-                record_id=record_id,
-                fields=clean_fields or None,
-            )
-            if not inspected["matched_records"]:
-                raise KeyError("No matching Vault records found for this subject/record_id")
-            if not record_id:
-                if clean_fields:
-                    target_fk = clean_fields[0].split(".", 1)[0]
-                    picked = next(
-                        (
-                            m
-                            for m in inspected["matched_records"]
-                            if any(c.get("field_key") == target_fk for c in (m.get("catalog") or []))
-                        ),
-                        inspected["matched_records"][0],
-                    )
-                    record_id = str(picked["id"])
-                elif len(inspected["matched_records"]) == 1:
-                    record_id = str(inspected["matched_records"][0]["id"])
-                else:
-                    raise ValueError("Multiple records match subject_id; specify `record_id` or `fields` for blind_copy")
-            copy_ttl = max(1, min(int(copy_ttl_seconds), 300))
-            request_params["copy_ttl_seconds"] = copy_ttl
-            for m in inspected["matched_records"]:
-                if m["id"] == record_id:
-                    matched_record_ids.append(str(m["id"]))
-                    matched_summary.append(str(m["label"]))
-            if not matched_record_ids:
-                matched_record_ids.append(str(record_id))
+            if clean_att_ids or clean_slots:
+                resolved_metas, att_summaries = self._resolve_attachments_for_request(
+                    subject_id=subject_id,
+                    record_id=record_id,
+                    attachment_ids=clean_att_ids,
+                    slots=clean_slots,
+                )
+                if not resolved_metas:
+                    raise KeyError("No matching Vault attachment found for blind_copy")
+                if len(resolved_metas) > 1:
+                    raise ValueError("blind_copy delivers one image attachment at a time")
+                att0 = resolved_metas[0]
+                if str(att0["mime_type"]).lower() == "application/pdf":
+                    raise ValueError("PDF attachments cannot be copied to clipboard; use scoped_file instead")
+                if not record_id:
+                    record_id = str(att0["record_id"])
+                copy_ttl = max(1, min(int(file_ttl_seconds or copy_ttl_seconds), 300))
+                request_params = {
+                    "delivery_mode": "blind_copy",
+                    "copy_ttl_seconds": copy_ttl,
+                    "attachment_ids": [str(att0["attachment_id"])],
+                    "attachment_summaries": att_summaries,
+                    "watermark": bool(watermark),
+                    "watermark_text": clean_wm_text,
+                }
+                matched_record_ids.append(str(att0["record_id"]))
+                matched_summary.append(f"{att0['label']} ({att0['filename']})")
+            else:
+                if not subject_id and not record_id:
+                    raise ValueError("blind_copy requires `subject_id` or `record_id`")
+                if len(clean_fields) > 1:
+                    raise ValueError("blind_copy delivers one field at a time; specify a single target field")
+                inspected = self.vault.inspect_requested_fields(
+                    subject_id=subject_id,
+                    record_id=record_id,
+                    fields=clean_fields or None,
+                )
+                if not inspected["matched_records"]:
+                    raise KeyError("No matching Vault records found for this subject/record_id")
+                if not record_id:
+                    if clean_fields:
+                        target_fk = clean_fields[0].split(".", 1)[0]
+                        picked = next(
+                            (
+                                m
+                                for m in inspected["matched_records"]
+                                if any(c.get("field_key") == target_fk for c in (m.get("catalog") or []))
+                            ),
+                            inspected["matched_records"][0],
+                        )
+                        record_id = str(picked["id"])
+                    elif len(inspected["matched_records"]) == 1:
+                        record_id = str(inspected["matched_records"][0]["id"])
+                    else:
+                        raise ValueError("Multiple records match subject_id; specify `record_id` or `fields` for blind_copy")
+                copy_ttl = max(1, min(int(copy_ttl_seconds), 300))
+                request_params["copy_ttl_seconds"] = copy_ttl
+                for m in inspected["matched_records"]:
+                    if m["id"] == record_id:
+                        matched_record_ids.append(str(m["id"]))
+                        matched_summary.append(str(m["label"]))
+                if not matched_record_ids:
+                    matched_record_ids.append(str(record_id))
         elif mode == "blind_http":
-            if not clean_env or not (http_url or "").strip():
-                raise ValueError("blind_http requires non-empty `env_bindings` (`secret_bindings`) and `http_url`")
+            resolved_att_metas: list[dict[str, Any]] = []
+            att_summaries_http: list[dict[str, Any]] = []
+            if clean_file_fields or clean_att_ids or clean_slots:
+                resolved_att_metas, att_summaries_http = self._resolve_attachments_for_request(
+                    subject_id=subject_id,
+                    record_id=record_id,
+                    attachment_ids=clean_att_ids,
+                    slots=clean_slots,
+                    file_fields=clean_file_fields,
+                )
+                if not resolved_att_metas:
+                    raise KeyError("No matching Vault attachments found for blind_http upload")
+                if not clean_file_fields:
+                    for idx, m in enumerate(resolved_att_metas):
+                        key_name = "file" if idx == 0 else f"file_{idx + 1}"
+                        clean_file_fields[key_name] = str(m["attachment_id"])
+            if (not clean_env and not clean_file_fields) or not (http_url or "").strip():
+                raise ValueError(
+                    "blind_http requires `http_url` and non-empty `env_bindings` (`secret_bindings`) or `file_fields`"
+                )
             target_info = validate_proxy_target(
                 http_url,
                 method=http_method,
@@ -381,28 +610,56 @@ class VaultApprovalBroker:
                 headers=clean_headers,
                 body=http_body,
                 secret_bindings=clean_env,
+                file_fields=clean_file_fields,
+                form_fields=clean_form_fields,
             )
             clean_origin = target_info["target_origin"]
-            bound_items = check_bindings_allow_origin(
-                self.vault,
-                clean_env,
-                clean_origin,
-                actor=clean_agent,
+            bound_items = (
+                check_bindings_allow_origin(
+                    self.vault,
+                    clean_env,
+                    clean_origin,
+                    actor=clean_agent,
+                )
+                if clean_env
+                else []
+            )
+            bound_files = (
+                check_attachments_allow_origin(
+                    self.vault,
+                    clean_file_fields,
+                    clean_origin,
+                    actor=clean_agent,
+                )
+                if clean_file_fields
+                else []
             )
             for b in bound_items:
                 matched_record_ids.append(str(b["record_id"]))
                 matched_summary.append(str(b["row"]["label"]))
-            if not record_id and bound_items:
-                record_id = str(bound_items[0]["record_id"])
+            for bf in bound_files:
+                matched_record_ids.append(str(bf["record_id"]))
+                matched_summary.append(str(bf["rec_row"]["label"]))
+            if not record_id:
+                if bound_items:
+                    record_id = str(bound_items[0]["record_id"])
+                elif bound_files:
+                    record_id = str(bound_files[0]["record_id"])
             request_params = {
                 "http_method": target_info["method"],
                 "http_url": target_info["url"],
                 "http_headers": clean_headers,
                 "http_body": http_body,
+                "file_fields": clean_file_fields,
+                "form_fields": clean_form_fields,
             }
+            if resolved_att_metas:
+                request_params["delivery_mode"] = "blind_http"
+                request_params["attachment_ids"] = [str(m["attachment_id"]) for m in resolved_att_metas]
+                request_params["attachment_summaries"] = att_summaries_http
 
         # Determine initial status based on per-record toggles & blind approval policy.
-        # Strict invariant: `scoped_fields` plaintext ALWAYS stays `pending` (never chat_confirm / auto).
+        # Strict invariant: `scoped_fields` plaintext AND any document/image attachment delivery ALWAYS stays `pending`!
         blind_settings = self.vault.get_blind_settings()
         blind_mode = str(blind_settings.get("blind_approval_mode") or "natural_language")
         clean_intent = (user_intent_quote or "").strip()[:400]
@@ -414,7 +671,7 @@ class VaultApprovalBroker:
         auto_decider = "auto_blind_trusted_host"
         auto_note = f"auto_blind_trusted_host ({auto_target})"
 
-        if mode in BLIND_NON_PLAINTEXT_MODES and delegate_passphrase:
+        if mode in BLIND_NON_PLAINTEXT_MODES and not has_attachments and delegate_passphrase:
             is_always_confirm = bool(
                 matched_record_ids and self.vault.any_record_always_confirm(matched_record_ids)
             )
@@ -551,6 +808,11 @@ class VaultApprovalBroker:
                 "In-chat confirmation is ONLY permitted for non-plaintext T3 blind use (`blind_grant` / `blind_exec` / `blind_copy` / `blind_http`), "
                 "never for plaintext `scoped_fields`."
             )
+        if req.get("attachment_ids") or req.get("file_fields"):
+            raise PermissionError(
+                "In-chat confirmation is NOT permitted for document/image attachment requests; "
+                "owner approval in Raw Memory.app / Workbench is strictly required."
+            )
         settings = self.vault.get_blind_settings()
         cur_mode = settings.get("blind_approval_mode")
         if cur_mode not in {"natural_language", "chat_confirm", "auto_trusted_hosts"}:
@@ -591,11 +853,46 @@ class VaultApprovalBroker:
         approve: bool,
         passphrase: str | None = None,
         approved_fields: list[str] | None = None,
+        approved_attachment_ids: list[str] | None = None,
         note: str = "",
         decider: str = "owner",
         trust_origin: bool = False,
     ) -> dict[str, Any]:
         """Approve or deny a pending request. Approval requires a valid passphrase (owner authentication)."""
+        with self._lock:
+            if request_id in self._deciding_requests:
+                raise ValueError(f"Request {request_id} is already being decided")
+            self._deciding_requests.add(request_id)
+            start_lock_epoch = self._lock_epoch
+        try:
+            return self._decide_request_locked(
+                request_id,
+                start_lock_epoch=start_lock_epoch,
+                approve=approve,
+                passphrase=passphrase,
+                approved_fields=approved_fields,
+                approved_attachment_ids=approved_attachment_ids,
+                note=note,
+                decider=decider,
+                trust_origin=trust_origin,
+            )
+        finally:
+            with self._lock:
+                self._deciding_requests.discard(request_id)
+
+    def _decide_request_locked(
+        self,
+        request_id: str,
+        *,
+        start_lock_epoch: int,
+        approve: bool,
+        passphrase: str | None = None,
+        approved_fields: list[str] | None = None,
+        approved_attachment_ids: list[str] | None = None,
+        note: str = "",
+        decider: str = "owner",
+        trust_origin: bool = False,
+    ) -> dict[str, Any]:
         self._expire_stale_db_requests()
         req = self.get_request(request_id)
         if req["status"] not in {"pending", "awaiting_chat_confirmation"}:
@@ -604,12 +901,14 @@ class VaultApprovalBroker:
         now = now_ms()
         if not approve:
             with self.vault._tx(True) as conn:
-                conn.execute(
+                cur = conn.execute(
                     """UPDATE vault_access_requests
                        SET status='denied', decision_note=?, decider=?, decided_at=?
                        WHERE id=? AND status IN ('pending', 'awaiting_chat_confirmation')""",
                     ((note or "").strip()[:300], decider, now, request_id),
                 )
+                if cur.rowcount != 1:
+                    raise ValueError(f"Request {request_id} was already decided or expired")
                 self.vault._audit(
                     conn,
                     req["record_id"],
@@ -635,6 +934,8 @@ class VaultApprovalBroker:
         delivery_payload: dict[str, Any] = {}
         final_fields: list[str] = []
         created_grant: _ActiveBlindGrant | None = None
+        created_file_delivery: _EphemeralFileDelivery | None = None
+        delivery_ram_ttl_sec: float = float(DEFAULT_DELIVERY_TTL_SEC)
 
         if mode == "scoped_fields":
             req_set = set(req["requested_fields"])
@@ -662,6 +963,155 @@ class VaultApprovalBroker:
                 "approved_fields": final_fields,
                 "fields": extracted["fields"],
                 "by_record": extracted["by_record"],
+            }
+
+        elif mode == "scoped_file":
+            req_att_ids = [str(a).strip() for a in (req.get("attachment_ids") or []) if str(a).strip()]
+            req_att_set = set(req_att_ids)
+            if approved_attachment_ids is not None:
+                chosen_att_ids = [str(a).strip() for a in approved_attachment_ids if str(a).strip() in req_att_set]
+            else:
+                chosen_att_ids = list(req_att_ids)
+            if not chosen_att_ids:
+                raise ValueError("At least one requested attachment must remain selected to approve")
+
+            safe_rid = validate_request_id(request_id)
+            file_ttl = max(
+                0.05,
+                min(
+                    float(req.get("file_ttl_seconds") or DEFAULT_FILE_DELIVERY_TTL_SEC),
+                    float(MAX_FILE_DELIVERY_TTL_SEC),
+                ),
+            )
+            delivery_ram_ttl_sec = max(float(DEFAULT_DELIVERY_TTL_SEC), file_ttl)
+            exp_ms = now + int(round(file_ttl * 1000))
+            base_dir = self.vault.ephemeral_deliveries_dir
+            if base_dir.is_symlink():
+                raise PermissionError("Ephemeral deliveries directory must not be a symlink")
+            base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if base_dir.is_symlink():
+                raise PermissionError("Ephemeral deliveries directory must not be a symlink")
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            odir = getattr(os, "O_DIRECTORY", 0)
+            base_fd = os.open(str(base_dir), os.O_RDONLY | odir | nofollow)
+            try:
+                os.fchmod(base_fd, 0o700)
+            finally:
+                with suppress(OSError):
+                    os.close(base_fd)
+
+            deliver_dir = base_dir / safe_rid
+            if deliver_dir.parent != base_dir:
+                raise ValueError(f"Invalid Vault request_id path: {request_id!r}")
+            if deliver_dir.is_symlink():
+                raise PermissionError("Refusing to materialize ephemeral delivery into a symlink")
+            if deliver_dir.exists():
+                self.vault.sweep_ephemeral_deliveries(request_id=safe_rid)
+            if deliver_dir.is_symlink():
+                raise PermissionError("Refusing to materialize ephemeral delivery into a symlink")
+            deliver_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
+            if deliver_dir.is_symlink():
+                raise PermissionError("Refusing to materialize ephemeral delivery into a symlink")
+
+            delivered_files: list[dict[str, Any]] = []
+            used_names: set[str] = set()
+            wm_requested = bool(req.get("watermark"))
+            wm_text = str(req.get("watermark_text") or "").strip() or None
+            deliver_dir_fd = os.open(str(deliver_dir), os.O_RDONLY | odir | nofollow)
+            try:
+                os.fchmod(deliver_dir_fd, 0o700)
+                for idx, aid in enumerate(chosen_att_ids):
+                    att_meta, raw_bytes = self.vault.get_attachment_bytes(
+                        passphrase,
+                        aid,
+                        actor=f"{decider}->scoped_file:{req['agent_name']}",
+                    )
+                    if att_meta.get("access_tier") == "blind_only":
+                        raise PermissionError(
+                            f"Attachment {aid} is classified as blind_only and cannot be materialized as a local file"
+                        )
+                    out_bytes = raw_bytes
+                    out_mime = str(att_meta["mime_type"])
+                    did_wm = False
+                    if wm_requested:
+                        out_bytes, out_mime, did_wm = apply_text_watermark(raw_bytes, out_mime, wm_text)
+
+                    safe_fname = validate_attachment_filename(str(att_meta["filename"]))
+                    stem = Path(safe_fname).stem or f"doc_{idx + 1}"
+                    suffix = Path(safe_fname).suffix
+                    expected_ext = extension_for_mime(out_mime)
+                    if not suffix or (did_wm and out_mime != str(att_meta["mime_type"])):
+                        suffix = expected_ext
+                    cand_name = f"{stem}{suffix}"
+                    dedup_i = 2
+                    while cand_name in used_names:
+                        cand_name = f"{stem}_{dedup_i}{suffix}"
+                        dedup_i += 1
+                    used_names.add(cand_name)
+
+                    out_path = deliver_dir / cand_name
+                    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+                    if os.open in getattr(os, "supports_dir_fd", set()):
+                        fd = os.open(cand_name, open_flags, 0o600, dir_fd=deliver_dir_fd)
+                    else:
+                        fd = os.open(str(out_path), open_flags, 0o600)
+                    fd_owned = True
+                    try:
+                        fh = os.fdopen(fd, "wb")
+                        fd_owned = False
+                        with fh:
+                            fh.write(out_bytes)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                            os.fchmod(fh.fileno(), 0o400)
+                    except BaseException:
+                        if fd_owned:
+                            with suppress(OSError):
+                                os.close(fd)
+                        raise
+                    delivered_files.append(
+                        {
+                            "attachment_id": aid,
+                            "record_id": str(att_meta["record_id"]),
+                            "slot": str(att_meta["slot"]),
+                            "slot_label": str(att_meta["slot_label"]),
+                            "label": str(att_meta["label"]),
+                            "filename": cand_name,
+                            "path": str(out_path),
+                            "mime_type": out_mime,
+                            "byte_size": len(out_bytes),
+                            "watermarked": did_wm,
+                            "expires_at": exp_ms,
+                        }
+                    )
+            except BaseException:
+                with suppress(OSError):
+                    os.close(deliver_dir_fd)
+                self.vault.sweep_ephemeral_deliveries(request_id=safe_rid)
+                raise
+            else:
+                with suppress(OSError):
+                    os.close(deliver_dir_fd)
+
+            timer = threading.Timer(file_ttl, self._wipe_ephemeral_file_delivery, args=(request_id,))
+            timer.daemon = True
+            created_file_delivery = _EphemeralFileDelivery(
+                request_id=request_id,
+                directory=deliver_dir,
+                expires_mono=time.monotonic() + file_ttl,
+                timer=timer,
+            )
+            final_fields = list(chosen_att_ids)
+            delivery_payload = {
+                "content_is_untrusted_data": True,
+                "mode": "scoped_file",
+                "delivery_mode": "scoped_file",
+                "request_id": request_id,
+                "status": "approved",
+                "ttl_seconds": round(file_ttl, 2) if file_ttl < 1 else int(round(file_ttl)),
+                "expires_at": exp_ms,
+                "watermark_requested": wm_requested,
+                "files": delivered_files,
             }
 
         elif mode == "blind_exec":
@@ -737,44 +1187,65 @@ class VaultApprovalBroker:
             }
 
         elif mode == "blind_copy":
-            target_rid = req.get("record_id")
-            if not target_rid:
-                raise ValueError("blind_copy requires a resolved record_id")
-            req_fields = list(req.get("requested_fields") or [])
-            chosen_field: str | None = None
-            if approved_fields is not None:
-                chosen_list = [str(f).strip() for f in approved_fields if str(f).strip()]
-                if not chosen_list:
-                    raise ValueError("A target field must be selected to approve blind_copy")
-                chosen_field = chosen_list[0]
-            elif req_fields:
-                chosen_field = req_fields[0]
-            copy_ttl = int(req.get("copy_ttl_seconds") or DEFAULT_COPY_TTL_SEC)
-            copy_res = self.vault.copy_field_to_clipboard(
-                passphrase,
-                record_id=str(target_rid),
-                field=chosen_field,
-                ttl_seconds=float(copy_ttl),
-                wait=False,
-                clipboard=self._clipboard_backend,
-                actor=f"{decider}->blind_copy:{req['agent_name']}",
-            )
-            final_fields = [str(copy_res["field_key"])]
-            delivery_payload = {
-                "content_is_untrusted_data": True,
-                "mode": "blind_copy",
-                "copied": True,
-                "record_id": copy_res["record_id"],
-                "field_key": copy_res["field_key"],
-                "field_label": copy_res["field_label"],
-                "masked_preview": copy_res["masked_preview"],
-                "ttl_seconds": copy_res["ttl_seconds"],
-                "countdown_seconds": copy_res["countdown_seconds"],
-                "expires_at": copy_res["expires_at"],
-                "concealed_types": copy_res["concealed_types"],
-                "auto_clear_scheduled": True,
-                "plaintext_exposed_to_agent": False,
-            }
+            req_att_ids = [str(a).strip() for a in (req.get("attachment_ids") or []) if str(a).strip()]
+            if req_att_ids:
+                copy_ttl = int(req.get("copy_ttl_seconds") or DEFAULT_COPY_TTL_SEC)
+                copy_res = self.vault.copy_attachment_to_clipboard(
+                    passphrase,
+                    attachment_id=req_att_ids[0],
+                    ttl_seconds=float(copy_ttl),
+                    wait=False,
+                    clipboard=self._clipboard_backend,
+                    watermark=bool(req.get("watermark")),
+                    watermark_text=str(req.get("watermark_text") or "").strip() or None,
+                    actor=f"{decider}->blind_copy:{req['agent_name']}",
+                )
+                final_fields = [req_att_ids[0]]
+                delivery_payload = {
+                    "content_is_untrusted_data": True,
+                    "mode": "blind_copy",
+                    "delivery_mode": "blind_copy",
+                    **copy_res,
+                }
+            else:
+                target_rid = req.get("record_id")
+                if not target_rid:
+                    raise ValueError("blind_copy requires a resolved record_id")
+                req_fields = list(req.get("requested_fields") or [])
+                chosen_field: str | None = None
+                if approved_fields is not None:
+                    chosen_list = [str(f).strip() for f in approved_fields if str(f).strip()]
+                    if not chosen_list:
+                        raise ValueError("A target field must be selected to approve blind_copy")
+                    chosen_field = chosen_list[0]
+                elif req_fields:
+                    chosen_field = req_fields[0]
+                copy_ttl = int(req.get("copy_ttl_seconds") or DEFAULT_COPY_TTL_SEC)
+                copy_res = self.vault.copy_field_to_clipboard(
+                    passphrase,
+                    record_id=str(target_rid),
+                    field=chosen_field,
+                    ttl_seconds=float(copy_ttl),
+                    wait=False,
+                    clipboard=self._clipboard_backend,
+                    actor=f"{decider}->blind_copy:{req['agent_name']}",
+                )
+                final_fields = [str(copy_res["field_key"])]
+                delivery_payload = {
+                    "content_is_untrusted_data": True,
+                    "mode": "blind_copy",
+                    "copied": True,
+                    "record_id": copy_res["record_id"],
+                    "field_key": copy_res["field_key"],
+                    "field_label": copy_res["field_label"],
+                    "masked_preview": copy_res["masked_preview"],
+                    "ttl_seconds": copy_res["ttl_seconds"],
+                    "countdown_seconds": copy_res["countdown_seconds"],
+                    "expires_at": copy_res["expires_at"],
+                    "concealed_types": copy_res["concealed_types"],
+                    "auto_clear_scheduled": True,
+                    "plaintext_exposed_to_agent": False,
+                }
 
         elif mode == "blind_http":
             http_res = self.vault.proxy_http_request(
@@ -784,12 +1255,16 @@ class VaultApprovalBroker:
                 headers=dict(req.get("http_headers") or {}),
                 body=req.get("http_body"),
                 secret_bindings=dict(req.get("env_bindings") or {}),
+                file_fields=dict(req.get("file_fields") or {}) or None,
+                form_fields=dict(req.get("form_fields") or {}) or None,
                 allow_insecure_http=self._allow_insecure_http_for_test,
                 allow_private_network=self._allow_private_network_for_test,
                 transport=self._http_transport,
                 actor=f"{decider}->blind_http:{req['agent_name']}",
             )
-            final_fields = sorted((req.get("env_bindings") or {}).keys())
+            final_fields = sorted(
+                {*(req.get("env_bindings") or {}).keys(), *(req.get("file_fields") or {}).keys()}
+            )
             delivery_payload = {
                 "content_is_untrusted_data": True,
                 "mode": "blind_http",
@@ -797,62 +1272,86 @@ class VaultApprovalBroker:
                 **http_res,
             }
 
-        with self.vault._tx(True) as conn:
-            conn.execute(
-                """UPDATE vault_access_requests
-                   SET status='approved', approved_fields_json=?, decision_note=?,
-                       decider=?, grant_id=?, decided_at=?
-                   WHERE id=? AND status IN ('pending', 'awaiting_chat_confirmation')""",
-                (
-                    json.dumps(final_fields, ensure_ascii=False),
-                    (note or "").strip()[:300],
-                    decider,
-                    created_grant.grant_id if created_grant else None,
-                    now,
-                    request_id,
-                ),
-            )
-            self.vault._audit(
-                conn,
-                req["record_id"],
-                f"request_approved_{mode}",
-                decider,
-                f"Approved {request_id} ({mode}) fields={final_fields} origin={req['target_origin'] or '-'}",
-                now,
-            )
+        try:
+            with self._lock:
+                if self._lock_epoch != start_lock_epoch:
+                    raise PermissionError(
+                        "Vault was locked while approving delivery; ephemeral state was wiped"
+                    )
 
-        if trust_origin and req["target_origin"]:
-            self.vault.add_trusted_host(
-                req["target_origin"],
-                record_id=req["record_id"],
-                actor=decider,
-            )
-
-        with self._pending_cond:
-            self._purge_expired_locked()
-            self._ephemeral_deliveries[request_id] = _EphemeralDelivery(
-                request_id=request_id,
-                payload=delivery_payload,
-                expires_mono=time.monotonic() + DEFAULT_DELIVERY_TTL_SEC,
-            )
-            if created_grant is not None:
-                self._active_grants_by_token[created_grant.grant_token] = created_grant
-                self._active_grants_by_id[created_grant.grant_id] = created_grant
-                self._grant_receipts[created_grant.grant_id] = _GrantReceipt(
-                    grant_id=created_grant.grant_id,
-                    bound_origin=created_grant.bound_origin,
-                    field_keys=list(created_grant.field_keys),
-                    status="issued",
-                    filled_fields=[],
-                    skipped_fields=[],
-                    expires_mono=time.monotonic() + DEFAULT_RECEIPT_TTL_SEC,
-                    updated_at_ms=now,
+            with self.vault._tx(True) as conn:
+                cur = conn.execute(
+                    """UPDATE vault_access_requests
+                       SET status='approved', approved_fields_json=?, decision_note=?,
+                           decider=?, grant_id=?, decided_at=?
+                       WHERE id=? AND status IN ('pending', 'awaiting_chat_confirmation')""",
+                    (
+                        json.dumps(final_fields, ensure_ascii=False),
+                        (note or "").strip()[:300],
+                        decider,
+                        created_grant.grant_id if created_grant else None,
+                        now,
+                        request_id,
+                    ),
                 )
-            ev = self._waiters.get(request_id)
-            if ev is not None:
-                ev.set()
-            self._pending_seq += 1
-            self._pending_cond.notify_all()
+                if cur.rowcount != 1:
+                    raise ValueError(f"Request {request_id} was already decided or expired")
+                self.vault._audit(
+                    conn,
+                    req["record_id"],
+                    f"request_approved_{mode}",
+                    decider,
+                    f"Approved {request_id} ({mode}) fields={final_fields} origin={req['target_origin'] or '-'}",
+                    now,
+                )
+
+            if trust_origin and req["target_origin"]:
+                self.vault.add_trusted_host(
+                    req["target_origin"],
+                    record_id=req["record_id"],
+                    actor=decider,
+                )
+
+            with self._pending_cond:
+                if self._lock_epoch != start_lock_epoch:
+                    raise PermissionError(
+                        "Vault was locked while finalizing delivery; ephemeral state was wiped"
+                    )
+                self._purge_expired_locked()
+                self._ephemeral_deliveries[request_id] = _EphemeralDelivery(
+                    request_id=request_id,
+                    payload=delivery_payload,
+                    expires_mono=time.monotonic() + delivery_ram_ttl_sec,
+                )
+                if created_file_delivery is not None:
+                    self._ephemeral_file_deliveries[request_id] = created_file_delivery
+                    if created_file_delivery.timer is not None:
+                        created_file_delivery.timer.start()
+                if created_grant is not None:
+                    self._active_grants_by_token[created_grant.grant_token] = created_grant
+                    self._active_grants_by_id[created_grant.grant_id] = created_grant
+                    self._grant_receipts[created_grant.grant_id] = _GrantReceipt(
+                        grant_id=created_grant.grant_id,
+                        bound_origin=created_grant.bound_origin,
+                        field_keys=list(created_grant.field_keys),
+                        status="issued",
+                        filled_fields=[],
+                        skipped_fields=[],
+                        expires_mono=time.monotonic() + DEFAULT_RECEIPT_TTL_SEC,
+                        updated_at_ms=now,
+                    )
+                ev = self._waiters.get(request_id)
+                if ev is not None:
+                    ev.set()
+                self._pending_seq += 1
+                self._pending_cond.notify_all()
+        except BaseException:
+            if created_file_delivery is not None:
+                if created_file_delivery.timer is not None:
+                    with suppress(Exception):
+                        created_file_delivery.timer.cancel()
+                self._wipe_ephemeral_file_delivery(request_id)
+            raise
 
         out: dict[str, Any] = {"ok": True, "request": self.get_request(request_id)}
         if created_grant is not None:
@@ -1194,8 +1693,9 @@ class VaultApprovalBroker:
             }
 
     def revoke_all_ephemeral(self) -> dict[str, int]:
-        """Immediately wipe all RAM-only deliveries and active blind grants (called on Vault lock)."""
+        """Immediately wipe all RAM-only deliveries, active blind grants, and decrypted temp files (called on Vault lock)."""
         with self._lock:
+            self._lock_epoch += 1
             n_del = len(self._ephemeral_deliveries)
             n_gr = len(self._active_grants_by_token)
             for gid in self._active_grants_by_id:
@@ -1205,4 +1705,15 @@ class VaultApprovalBroker:
             self._ephemeral_deliveries.clear()
             self._active_grants_by_token.clear()
             self._active_grants_by_id.clear()
-        return {"cleared_deliveries": n_del, "cleared_grants": n_gr}
+            file_entries = list(self._ephemeral_file_deliveries.values())
+            self._ephemeral_file_deliveries.clear()
+        for fe in file_entries:
+            if fe.timer is not None:
+                with suppress(Exception):
+                    fe.timer.cancel()
+        wiped = self.vault.sweep_ephemeral_deliveries()
+        return {
+            "cleared_deliveries": n_del,
+            "cleared_grants": n_gr,
+            "wiped_ephemeral_dirs": wiped,
+        }
