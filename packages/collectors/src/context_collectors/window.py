@@ -25,7 +25,13 @@ from typing import Any
 
 from context_hub.models import RawEventIn, now_ms
 
-from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
+from .runtime import (
+    CheckpointBackend,
+    HubSink,
+    SyncReport,
+    default_device_id,
+    open_loopback_aware,
+)
 
 _BLOCKED_APP_TOKENS = (
     "1password",
@@ -240,7 +246,7 @@ def fetch_activitywatch_window_samples(
     """Pull window focus events from a local ActivityWatch server if running."""
     base = base_url.rstrip("/")
     req = urllib.request.Request(f"{base}/api/0/buckets/", method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with open_loopback_aware(req, timeout=timeout) as resp:
         buckets = json.loads(resp.read().decode("utf-8"))
     if not isinstance(buckets, dict):
         return []
@@ -259,7 +265,7 @@ def fetch_activitywatch_window_samples(
                 since_ms / 1000.0, tz=datetime.UTC
             ).isoformat()
             url += f"&start={urllib.parse.quote(iso)}"  # type: ignore[attr-defined]
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with open_loopback_aware(url, timeout=timeout) as resp:
             events = json.loads(resp.read().decode("utf-8"))
         if not isinstance(events, list):
             continue
@@ -394,7 +400,7 @@ class WindowFocusCollector:
 
     def _activitywatch_available(self) -> bool:
         try:
-            with urllib.request.urlopen(f"{self.activitywatch_url}/api/0/info", timeout=1.0) as r:
+            with open_loopback_aware(f"{self.activitywatch_url}/api/0/info", timeout=1.0) as r:
                 return r.status == 200
         except (OSError, urllib.error.URLError):
             return False

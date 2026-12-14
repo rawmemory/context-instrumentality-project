@@ -11,6 +11,7 @@ Design goals:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import signal
@@ -19,6 +20,7 @@ import sqlite3
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -30,6 +32,97 @@ from typing import Any, Protocol
 from context_hub.atomic_io import atomic_write_text, exclusive_file_lock
 from context_hub.models import CollectorStatusIn, RawEventIn, now_ms
 from context_hub.store import HubStore, HubStoreError
+
+
+def _url_origin_tuple(url: str) -> tuple[str, str, int] | None:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return None
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, effective_port
+
+
+def is_loopback_url(url: str) -> bool:
+    """Return True when `url` is an `http`/`https` URL targeting a local loopback host."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False
+    if host in {"localhost", "localhost."}:
+        return True
+    if ":" in host and "%" in host:
+        # Handle RFC 6874 percent-encoded IPv6 zone IDs ([::1%25lo0]) while letting
+        # ipaddress.ip_address reject empty or malformed zones ([::1%], [::1%a%b]).
+        host = urllib.parse.unquote(host)
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    return isinstance(ip, ipaddress.IPv6Address) and bool(
+        ip.ipv4_mapped is not None and ip.ipv4_mapped.is_loopback
+    )
+
+
+class _LoopbackOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects off loopback or across origins when Authorization headers are present."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not is_loopback_url(resolved):
+            raise urllib.error.HTTPError(
+                resolved, code, "Refusing non-loopback redirect", headers, fp
+            )
+        if req.has_header("Authorization") and _url_origin_tuple(req.full_url) != _url_origin_tuple(
+            resolved
+        ):
+            raise urllib.error.HTTPError(
+                resolved, code, "Refusing cross-origin Authorization redirect", headers, fp
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_DIRECT_LOOPBACK_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _LoopbackOnlyRedirectHandler(),
+)
+
+
+def open_loopback_aware(
+    req_or_url: str | urllib.request.Request, *, timeout: float
+) -> Any:
+    """Bypass env/system proxies for loopback HTTP(S) URLs while refusing off-loopback redirects."""
+    raw_url = (
+        req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else req_or_url
+    )
+    if is_loopback_url(raw_url):
+        return _DIRECT_LOOPBACK_OPENER.open(req_or_url, timeout=timeout)
+    return urllib.request.urlopen(req_or_url, timeout=timeout)
 
 
 def default_device_id() -> str:
@@ -328,7 +421,7 @@ class HttpHubSink:
         req = urllib.request.Request(
             f"{self.hub_url}{path}", data=body, headers=headers, method=method
         )
-        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+        with open_loopback_aware(req, timeout=self.timeout_seconds) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else {}
 
