@@ -224,3 +224,94 @@ def test_two_clients_share_provenance_and_supersede_a_preference(tmp_path, built
         assert {m["id"] for m in store.list_memories(agent=True)} == {new["memory"]["id"]}
     finally:
         store.close()
+
+
+def test_marketplace_manifests_meet_live_platform_schema_requirements(built):
+    out, _ = built
+
+    with zipfile.ZipFile(out / "review/codex-plugin.zip") as zf:
+        root_manifest = json.loads(zf.read("plugin.json"))
+        codex_manifest = json.loads(zf.read(".codex-plugin/plugin.json"))
+    assert root_manifest["$schema"] == plugins.PORTABLE
+    assert root_manifest["extensions"]["com.openai"]["requires_local_executor"] is True
+    assert root_manifest["homepage"] == f"{plugins.HOMEPAGE}#codex-plugin"
+    assert root_manifest["repository"] == plugins.REPO_URL
+    assert root_manifest["license"] == "MIT"
+    assert root_manifest["author"]["url"] == plugins.SITE
+    assert codex_manifest["requires_local_executor"] is True
+    assert codex_manifest["skills"] == "./skills/"
+
+    with zipfile.ZipFile(out / "review/claude-plugin.zip") as zf:
+        claude_manifest = json.loads(zf.read(".claude-plugin/plugin.json"))
+    assert claude_manifest["displayName"] == "Raw Memory"
+    assert claude_manifest["homepage"] == f"{plugins.HOMEPAGE}#claude-plugin"
+    assert claude_manifest["repository"] == plugins.REPO_URL
+    assert claude_manifest["license"] == "MIT"
+    assert claude_manifest["keywords"] == plugins.KEYWORDS
+    assert claude_manifest["author"]["url"] == plugins.SITE
+
+    with zipfile.ZipFile(out / "review/antigravity-plugin.zip") as zf:
+        agy_manifest = json.loads(zf.read("plugin.json"))
+    assert agy_manifest["$schema"] == plugins.AGY
+    assert agy_manifest["displayName"] == "Raw Memory"
+    assert agy_manifest["logo"] == "assets/icon.svg"
+    assert agy_manifest["homepage"] == f"{plugins.HOMEPAGE}#antigravity-plugin"
+    assert agy_manifest["repository"] == plugins.REPO_URL
+    assert agy_manifest["license"] == "MIT"
+    assert agy_manifest["keywords"] == plugins.KEYWORDS
+    assert agy_manifest["author"]["url"] == plugins.SITE
+
+    with zipfile.ZipFile(out / "review/cursor.zip") as zf:
+        cursor_manifest = json.loads(zf.read(".cursor-plugin/plugin.json"))
+    assert cursor_manifest["logo"] == "assets/icon.svg"
+    assert cursor_manifest["homepage"] == f"{plugins.HOMEPAGE}#cursor"
+    assert cursor_manifest["repository"] == plugins.REPO_URL
+    assert cursor_manifest["license"] == "MIT"
+    assert cursor_manifest["keywords"] == plugins.KEYWORDS
+    assert cursor_manifest["author"]["url"] == plugins.SITE
+
+
+def test_export_repo_produces_deterministic_multi_tool_public_layout(tmp_path):
+    first = tmp_path / "repo-a"
+    second = tmp_path / "repo-b"
+    meta = json.loads((plugins.HERE / "catalog.json").read_text(encoding="utf-8"))
+
+    res_a = plugins.export_repo(first)
+    res_b = plugins.export_repo(second)
+    assert res_a == res_b
+    assert res_a["max_metadata_tokens_estimate"] <= 100
+    assert {
+        ".agents/plugins/marketplace.json",
+        ".claude-plugin/icon.png",
+        ".claude-plugin/marketplace.json",
+        ".claude-plugin/plugin.json",
+        ".codex-plugin/plugin.json",
+        ".cursor-plugin/plugin.json",
+        "LICENSE",
+        "README.md",
+        "assets/icon.png",
+        "assets/icon.svg",
+        "gemini-extension.json",
+        "plugin.json",
+        "skills/raw-memory/SKILL.md",
+        "skills/raw-memory/scripts/bridge.py",
+    } == set(res_a["files"].keys())
+
+    assert "/plugin install raw-memory --marketplace rawmemory/raw-memory-plugins" in (
+        first / "README.md"
+    ).read_text(encoding="utf-8")
+    root_manifest = json.loads((first / "plugin.json").read_text(encoding="utf-8"))
+    assert root_manifest["extensions"]["com.openai"]["requires_local_executor"] is True
+    assert root_manifest["logo"] == "assets/icon.svg"
+    codex_manifest = json.loads((first / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
+    assert codex_manifest["requires_local_executor"] is True
+
+    with pytest.raises(ValueError, match="new output"):
+        plugins.export_repo(first)
+
+    (first / "README.md").write_text(
+        (first / "README.md").read_text(encoding="utf-8") + "\n/Users/synthetic-leak\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="private literal"):
+        plugins.validate_exported_repo(first, meta)
