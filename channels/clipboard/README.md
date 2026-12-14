@@ -1,18 +1,9 @@
-# 剪切板（ClipContext）
+# Clip for Agent · 剪贴板通道
 
-已并入 [clipcontext](clipcontext)（ClipContext 0.1.1，MIT 许可证，基于 Maccy）。
+macOS 菜单栏剪贴板客户端源码已独立维护于专有仓库，本仓库核心引擎负责快照校验、HTML 清洗与离线撤回对账：
 
-## 已有能力
-
-- macOS 菜单栏剪切板历史、搜索、收藏板与顺序粘贴。
-- 用户可控的共享策略（默认 `off`，支持 `manual` / `pinned` / `all`），导出快照 `Agent/clipboard.json`（支持本机目录、iCloud Drive、Google Drive）。
-- 只读 stdio MCP（`Agent/clipcontext-mcp.py`）：`recent`、`search`、`get`。
-- 增量简报（`Agent/clipcontext-digest.py`）：按 `revision` + 条目 SHA-256 指纹追踪新增/变更/撤销条目。
-
-## 验证与研究
-
-```sh
-cd clipcontext && python3 -B -m unittest discover -s Agent -v
-```
-
-数据模型与接入分析见 [docs/research/channel-clipboard.md](../../docs/research/channel-clipboard.md)。
+1. **独立客户端仓库**：[**`rawmemory/ClipContext`**](https://github.com/rawmemory/ClipContext)（基于 Maccy 的 MIT 开源菜单栏剪贴板与可控快照导出）。
+2. **核心采集器**（[`packages/collectors/src/context_collectors/clipcontext.py`](../../packages/collectors/src/context_collectors/clipcontext.py)）：
+   - 读取 ClipContext 导出的 `Agent/clipboard.json` / `Raw/manifest.json`，完成 SHA-256 校验、PNG 压缩、来源 URL 提取、HTML-only 剪贴板清洗及离线撤回对账。
+   - 命令：`uv run raw-collectors sync --collector clipcontext`
+3. **架构分析文档**：见 [`docs/research/channel-clipboard.md`](../../docs/research/channel-clipboard.md)。
