@@ -46,6 +46,10 @@ description: Recall personal cross-channel context (decisions, episodes, durable
      - 支持自然语言改规矩：当用户说“以后这张卡每次都要先问我 / 以后 XX 官网直接用 / 切到严格 Touch ID”时，调用 `vault_request(action="set_preference", preference="always_confirm|require_confirm|direct_on_bound|strict_touch_id", record_id=..., user_intent_quote="<用户原话>")`。
      - `touch_id`（可选严格锁）：每次高敏凭据使用均需本机 `Raw Memory.app` Touch ID / 口令单次确认。
      - `chat_confirm` / `auto_trusted_hosts`（兼容高级策略）：仍保持向后兼容。
+4. **加密证件/营业执照图片发现与受控交付**：
+   - 先通过 `vault_read(subject="self")` 查看 `catalog[*].attachments` 元数据（`attachment_id`、`slot`、`label`、`width`、`height`、`access_tier`，绝不暴露原始字节）。
+   - 若所需证件照/营业执照尚未入库，先调用 `vault_read(discover_docs=True, query=..., slot=...)`（或 CLI `raw-vault discover-docs --shareable-only --json`）从 `shareable` 本地历史中定位经魔数与尺寸校验的候选文件，再引导主人通过 Workbench Vault「从历史发现证件照」或 `raw-vault discover-docs --create-record --dry-run` / `--import-to <record_id>` 确认加密入库。
+   - 消费已入库证件图时，始终调用 `vault_request(action="request_attachment", attachment_ids=[...] 或 slots=[...], delivery_mode="scoped_file"|"blind_copy"|"blind_http", ttl_seconds=90, watermark=..., purpose=..., wait_seconds=45)`，经主人审批后受控交付。
 
 ## 3. 对话内 Workbench 深链接
 

@@ -14,9 +14,55 @@ from context_hub.mcp_server import default_data_dir
 from context_hub.store import HubStore
 
 from .crypto import VaultAuthError
-from .entities import VALID_ACCESS_TIERS
+from .doc_discovery import (
+    _record_kind_for_slot,
+    discover_document_candidates,
+    import_discovered_candidates,
+)
+from .entities import VALID_ACCESS_TIERS, attachment_slot_label, normalize_attachment_slot
 from .mcp_server import _local_http_json, default_workbench_url, run_vault_stdio_mcp
 from .store import VaultStore, default_vault_dir
+
+
+def _format_bytes_short(num_bytes: int) -> str:
+    n = int(num_bytes or 0)
+    if n < 1024:
+        return f"{n}B"
+    if n < 1024 * 1024:
+        return f"{max(1, round(n / 1024))}KB"
+    return f"{n / (1024 * 1024):.1f}MB"
+
+
+def _print_discovery_table(result: dict) -> None:
+    cands = result.get("candidates") or []
+    print(
+        f"Discovered {len(cands)} of {result.get('total_candidates', len(cands))} document candidate(s) "
+        f"(shareable_only={result.get('shareable_only')}, history={result.get('scanned_history')}, "
+        f"dirs={len(result.get('scanned_dirs') or [])}, skipped={result.get('skipped_count', 0)})"
+    )
+    if not cands:
+        print("No matching document/ID images found. Try `--include-common-dirs` or `--scan-dir <dir>`.")
+        return
+    print("-" * 100)
+    print(f"{'SLOT':<18} {'CONF':<7} {'STATUS':<11} {'SIZE/DIMS':<19} {'FILENAME':<28} PATH")
+    print("-" * 100)
+    for c in cands:
+        slot = str(c.get("suggested_slot") or "custom")
+        conf = f"{c.get('confidence', '')}({c.get('score', 0)})"
+        status = "IN_VAULT" if c.get("already_in_vault") else "NEW"
+        dims = f"{c['width']}x{c['height']} " if (c.get("width") and c.get("height")) else ""
+        sz = f"{dims}{_format_bytes_short(c.get('byte_size', 0))}"
+        fname = str(c.get("filename") or "")
+        if len(fname) > 26:
+            fname = fname[:25] + "…"
+        print(f"{slot:<18} {conf:<7} {status:<11} {sz:<19} {fname:<28} {c.get('path', '')}")
+    print("-" * 100)
+    new_cnt = sum(1 for c in cands if not c.get("already_in_vault"))
+    if new_cnt > 0:
+        print("Next step (preview without modifying Vault):")
+        print("  raw-vault discover-docs --create-record --dry-run")
+        print("  raw-vault discover-docs --import-to <record_id> --dry-run")
+        print("Then re-run with `--yes` (omitting `--dry-run`) to encrypt into Vault.")
 
 
 def _resolve_passphrase(args: argparse.Namespace) -> str:
@@ -98,6 +144,26 @@ def main(argv: list[str] | None = None) -> int:
     att_p.add_argument("--label", default="", help="Display label for this document photo")
     att_p.add_argument("--note", default="", help="Optional non-sensitive note")
     att_p.add_argument("--access-tier", choices=("approval_required", "blind_only"), default="approval_required")
+
+    disc_p = sub.add_parser(
+        "discover-docs",
+        help="Discover candidate ID/license document photos from local history & optional directories, with controlled encrypted import",
+    )
+    disc_p.add_argument("--query", default=None, help="Filter candidates by bilingual keyword or filename query")
+    disc_p.add_argument("--slot", default=None, help="Filter discovered candidates by semantic slot (id_front, id_back, license_original, ...)")
+    disc_p.add_argument("--import-slot", default=None, help="Override semantic slot when importing candidates into Vault")
+    disc_p.add_argument("--no-history", action="store_true", help="Skip scanning local hub.sqlite3 history")
+    disc_p.add_argument("--scan-dir", action="append", type=Path, default=[], help="Explicit local directory to scan (repeatable)")
+    disc_p.add_argument("--include-common-dirs", action="store_true", help="Also scan ~/Downloads, ~/Desktop, and ~/Documents")
+    disc_p.add_argument("--shareable-only", action="store_true", help="Only scan privacy_tier='shareable' history rows")
+    disc_p.add_argument("--limit", type=int, default=20, help="Maximum candidates to return (default 20)")
+    disc_p.add_argument("--json", dest="as_json", action="store_true", help="Print structured JSON output")
+    disc_p.add_argument("--import-to", dest="import_to", default=None, metavar="RECORD_ID", help="Encrypt and attach discovered candidates to an existing Vault record")
+    disc_p.add_argument("--create-record", action="store_true", help="Auto-find or create matching identity_doc / business_license / passport records on import")
+    disc_p.add_argument("--subject", default="self", help="Target subject ID for --create-record (default: self)")
+    disc_p.add_argument("--access-tier", choices=("approval_required", "blind_only"), default="approval_required")
+    disc_p.add_argument("--dry-run", action="store_true", help="Preview exact import plan without modifying Vault or requiring passphrase")
+    disc_p.add_argument("--yes", "-y", action="store_true", help="Skip interactive confirmation before encrypting into Vault")
 
     sub.add_parser("subjects", help="List subjects (self / partner:* / company:*) with document counts (no plaintext)")
 
@@ -189,11 +255,191 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("audit", help="Show recent vault access audit log")
 
     args = parser.parse_args(argv)
-    vdir = args.vault_dir or default_vault_dir(args.data_dir or default_data_dir())
+    eff_data_dir = (args.data_dir or default_data_dir()).expanduser()
+    vdir = (args.vault_dir or default_vault_dir(eff_data_dir)).expanduser()
 
     if args.command == "mcp":
         run_vault_stdio_mcp(vdir, workbench_url=args.workbench_url or default_workbench_url())
         return 0
+
+    if args.command == "discover-docs":
+        try:
+            disc = discover_document_candidates(
+                vault_dir=vdir,
+                data_dir=eff_data_dir,
+                query=args.query,
+                slot=args.slot,
+                from_history=not args.no_history,
+                scan_dirs=args.scan_dir or None,
+                include_common_dirs=bool(args.include_common_dirs),
+                shareable_only=bool(args.shareable_only),
+                limit=int(args.limit),
+            )
+            import_to_id = (args.import_to or "").strip() or None
+            import_slot = (args.import_slot or "").strip() or None
+            wants_import = bool(import_to_id or args.create_record)
+            if not wants_import:
+                if args.as_json:
+                    print(json.dumps(disc, ensure_ascii=False, indent=2))
+                else:
+                    _print_discovery_table(disc)
+                return 0
+
+            cands = list(disc.get("candidates") or [])
+            if args.dry_run:
+                if (vdir / "vault.sqlite3").is_file():
+                    plan = import_discovered_candidates(
+                        VaultStore(vdir),
+                        None,
+                        cands,
+                        record_id=import_to_id,
+                        create_record=bool(args.create_record),
+                        subject_id=args.subject,
+                        slot_override=import_slot,
+                        access_tier=args.access_tier,
+                        dry_run=True,
+                    )
+                else:
+                    # Pure read-only dry-run even before Vault is initialized (zero filesystem writes)
+                    planned: list[dict] = []
+                    skipped_dups: list[dict] = []
+                    for c in cands:
+                        if c.get("already_in_vault"):
+                            skipped_dups.append(
+                                {
+                                    "candidate_id": c.get("candidate_id"),
+                                    "path": c.get("path"),
+                                    "filename": c.get("filename"),
+                                    "status": "skipped_duplicate",
+                                    "existing_attachment_id": c.get("existing_attachment_id"),
+                                }
+                            )
+                            continue
+                        orig_slot = normalize_attachment_slot(c.get("suggested_slot") or "custom")
+                        eff_slot = normalize_attachment_slot(import_slot) if import_slot else orig_slot
+                        target_kind = (
+                            _record_kind_for_slot(eff_slot)
+                            if (import_slot and eff_slot != orig_slot)
+                            else (c.get("suggested_record_kind") or _record_kind_for_slot(eff_slot))
+                        )
+                        planned.append(
+                            {
+                                "candidate_id": c.get("candidate_id"),
+                                "path": c.get("path"),
+                                "filename": c.get("filename"),
+                                "status": "planned",
+                                "record_id": import_to_id,
+                                "would_create_record": import_to_id is None,
+                                "target_record_kind": target_kind,
+                                "subject_id": args.subject,
+                                "slot": eff_slot,
+                                "label": attachment_slot_label(eff_slot),
+                                "access_tier": args.access_tier,
+                            }
+                        )
+                    plan = {
+                        "ok": True,
+                        "dry_run": True,
+                        "imported": planned,
+                        "skipped": skipped_dups,
+                        "errors": [],
+                    }
+                out_plan = {
+                    **plan,
+                    "discovery": {
+                        "total_candidates": disc["total_candidates"],
+                        "skipped_count": disc["skipped_count"],
+                    },
+                }
+                if args.as_json:
+                    print(json.dumps(out_plan, ensure_ascii=False, indent=2))
+                else:
+                    print(
+                        f"[dry-run] Would import {len(plan['imported'])} file(s), "
+                        f"skip {len(plan['skipped'])} duplicate(s)."
+                    )
+                    for item in plan["imported"]:
+                        tgt = item.get("record_id") or f"new {item.get('target_record_kind') or 'record'}"
+                        print(f"  + {item.get('filename')} -> {tgt} [{item.get('slot')}] ({item.get('access_tier')})")
+                    for item in plan["skipped"]:
+                        print(f"  = {item.get('filename')} (already in Vault: {item.get('existing_attachment_id')})")
+                return 0
+
+            to_import = [c for c in cands if not c.get("already_in_vault")]
+            if not to_import:
+                skipped_dups = [
+                    {
+                        "candidate_id": c.get("candidate_id"),
+                        "path": c.get("path"),
+                        "filename": c.get("filename"),
+                        "status": "skipped_duplicate",
+                        "existing_attachment_id": c.get("existing_attachment_id"),
+                    }
+                    for c in cands
+                    if c.get("already_in_vault")
+                ]
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "dry_run": False,
+                            "imported": [],
+                            "skipped": skipped_dups,
+                            "errors": [],
+                            "discovery": {
+                                "total_candidates": disc["total_candidates"],
+                                "skipped_count": disc["skipped_count"],
+                            },
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+
+            if not args.yes:
+                if not sys.stdin.isatty():
+                    print(
+                        "error: Refusing non-interactive Vault import without `--yes`. "
+                        "Preview with `--dry-run` first, then re-run with `--yes`.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                ans = input(f"Encrypt and import {len(to_import)} document file(s) into Vault? [y/N]: ").strip().lower()
+                if ans not in {"y", "yes"}:
+                    print("Aborted.")
+                    return 1
+
+            pw = _resolve_passphrase(args)
+            vault_for_import = VaultStore(vdir)
+            imp = import_discovered_candidates(
+                vault_for_import,
+                pw,
+                cands,
+                record_id=import_to_id,
+                create_record=bool(args.create_record),
+                subject_id=args.subject,
+                slot_override=import_slot,
+                access_tier=args.access_tier,
+                dry_run=False,
+            )
+            print(
+                json.dumps(
+                    {
+                        **imp,
+                        "discovery": {
+                            "total_candidates": disc["total_candidates"],
+                            "skipped_count": disc["skipped_count"],
+                        },
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0 if imp.get("ok") else 1
+        except (VaultAuthError, KeyError, PermissionError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
 
     if args.command == "redeem-grant":
         res = _local_http_json(

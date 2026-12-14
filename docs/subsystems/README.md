@@ -182,3 +182,28 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   `Cache-Control: no-store`, and `vault.js` revokes all thumbnail/preview `ObjectURL`s on lock or
   `pagehide`.
 - Verify with `uv run pytest tests/test_vault_attachments_e2e.py tests/test_vault_tiered_consumption.py tests/test_vault_delivery_and_http_proxy.py tests/test_m3_sidebar_today_vault_ui.py tests/test_engineering_guards.py`.
+
+### Document-image discovery & controlled Vault import (REC-254)
+
+- `context_vault/doc_discovery.py` discovers verified local document/ID image candidates (`JPEG`/`PNG`/
+  `WebP`/`HEIC`/`HEIF`/`PDF`) from read-only `hub.sqlite3` (`?mode=ro`) history references and optional
+  bounded directory walks (`followlinks=False`, `max_depth=3`, `max_scanned_files=5000`).
+- Strict privacy & platform neutrality: `shareable_only=True` (mandatory for MCP `vault_read(discover_docs=True)`
+  and `raw-vault discover-docs --shareable-only`) queries strictly `privacy_tier = 'shareable' AND deleted = 0`.
+  `matched_signals` emits deterministic sanitized tags only (`filename:*`, `parent:*`, `context:*`,
+  `query_match:*`, `magic:*`, `source:*`) — never raw image bytes or personal chat/note prose.
+- Safe local file inspection refuses symlinks (intermediate components and `O_NOFOLLOW`), non-regular
+  files (`stat.S_ISREG`), `vault_dir` self-scans, `.git`/`node_modules`/`.venv`/`dist`/`build`/`.pytest_cache`,
+  system/temp roots (`/System`, `/Library`, `/Applications`, `/tmp`, `/private/tmp`, `/var`), tiny icons
+  (`< 12 KiB` or `< 200x200` raster; PDFs exempt from pixel dims), and spoofed/unsafe formats via
+  `attachments.detect_and_validate_attachment_mime`. SHA-256 deduplication checks active `vault_attachments`
+  to mark `already_in_vault` and keep imports idempotent.
+- CLI `raw-vault discover-docs` runs read-only with zero passphrase by default; `--dry-run` previews
+  import plans without touching Vault; `--import-to` / `--create-record` require explicit confirmation
+  (`--yes` in non-interactive shells) and re-verify `O_NOFOLLOW` + SHA-256 before encrypting via `add_attachment()`.
+- Workbench `POST /api/vault/discover-docs` and `POST /api/vault/discover-docs/import` require owner
+  authentication (`_resolve_owner_passphrase`, `403` to unauthenticated local agents). Discovery mints
+  short-lived (10m) opaque server-side `candidate_token`s bound in RAM to `(owner_token, path, file_sha256,
+  suggested_slot)` and auto-cleared on `vault.lock()`; import accepts ONLY valid server-minted tokens
+  (never arbitrary client paths) and re-verifies `O_NOFOLLOW` + `file_sha256` before encryption.
+- Verify with `uv run pytest tests/test_vault_doc_discovery.py tests/test_vault_attachments_e2e.py tests/test_vault_tiered_consumption.py tests/test_m3_sidebar_today_vault_ui.py tests/test_engineering_guards.py`.

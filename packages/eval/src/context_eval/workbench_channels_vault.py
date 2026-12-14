@@ -82,7 +82,9 @@ from context_vault import (
     VaultAuthError,
     VaultStore,
     default_vault_dir,
+    discover_document_candidates,
     get_attachment_presets,
+    import_discovered_candidates,
     render_preview_bytes,
 )
 
@@ -524,6 +526,23 @@ class VaultAttachmentPatchIn(BaseModel):
     note: str | None = None
     filename: str | None = None
     access_tier: str | None = None
+
+
+class VaultDiscoverDocsIn(BaseModel):
+    query: str | None = Field(default=None, max_length=200)
+    slot: str | None = Field(default=None, max_length=64)
+    include_common_dirs: bool = False
+    limit: int = Field(default=20, ge=1, le=50)
+
+
+class VaultDiscoverDocsImportIn(BaseModel):
+    candidate_token: str = Field(..., min_length=16, max_length=256)
+    record_id: str | None = Field(default=None, max_length=160)
+    create_record: bool = False
+    subject_id: str = Field(default="self", max_length=160)
+    slot: str | None = Field(default=None, max_length=64)
+    label: str | None = Field(default=None, max_length=120)
+    access_tier: Literal["approval_required", "blind_only"] = "approval_required"
 
 
 class VaultFieldTierIn(BaseModel):
@@ -2028,6 +2047,18 @@ def build_channels_and_vault_router(
         "blind_disarmed_by_owner": False,
         "last_active": 0.0,
     }
+    _DISCOVERY_TOKEN_TTL_SEC = 600.0
+    _DISCOVERY_TOKEN_MAX_ENTRIES = 256
+    discovery_tokens_lock = threading.RLock()
+    discovery_tokens: dict[str, dict[str, Any]] = {}
+
+    def _clear_discovery_tokens() -> dict[str, int]:
+        with discovery_tokens_lock:
+            cleared = len(discovery_tokens)
+            discovery_tokens.clear()
+        return {"cleared_discovery_tokens": cleared}
+
+    vault.register_lock_callback(_clear_discovery_tokens)
     doctors_cache: dict[str, Any] = {
         "data": None,
         "lock": threading.Lock(),
@@ -6205,6 +6236,144 @@ def build_channels_and_vault_router(
     @router.get("/api/vault/attachment-presets")
     def vault_attachment_presets() -> dict[str, Any]:
         return get_attachment_presets()
+
+    @router.post("/api/vault/discover-docs")
+    def vault_discover_docs(request: Request, body: VaultDiscoverDocsIn | None = None) -> dict[str, Any]:
+        _resolve_owner_passphrase(request, None)
+        owner_tok = str(session_state.get("owner_token") or "")
+        if not owner_tok:
+            raise HTTPException(status_code=403, detail="Active owner session required")
+        req_body = body or VaultDiscoverDocsIn()
+        try:
+            disc = discover_document_candidates(
+                vault_dir=vault.vault_dir,
+                data_dir=root,
+                query=(req_body.query or "").strip() or None,
+                slot=(req_body.slot or "").strip() or None,
+                from_history=True,
+                include_common_dirs=bool(req_body.include_common_dirs),
+                shareable_only=False,
+                limit=int(req_body.limit),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        # Check lock / idle-timeout state before taking discovery_tokens_lock, then re-verify inside RLock.
+        if not _is_vault_unlocked():
+            raise HTTPException(
+                status_code=423,
+                detail="Vault was locked during document discovery; please unlock and retry.",
+            )
+        now_mono = time.monotonic()
+        expires_at = now_mono + _DISCOVERY_TOKEN_TTL_SEC
+        out_cands: list[dict[str, Any]] = []
+        with discovery_tokens_lock:
+            # Re-verify owner session wasn't locked or rotated mid-scan before storing tokens or returning local_only results!
+            cur_owner_tok = str(session_state.get("owner_token") or "")
+            if not _is_vault_unlocked() or not cur_owner_tok or not secrets.compare_digest(cur_owner_tok, owner_tok):
+                raise HTTPException(
+                    status_code=423,
+                    detail="Vault was locked during document discovery; please unlock and retry.",
+                )
+            stale = [k for k, v in discovery_tokens.items() if float(v.get("expires_at") or 0.0) <= now_mono]
+            for k in stale:
+                discovery_tokens.pop(k, None)
+            for cand in disc.get("candidates") or []:
+                tok = f"vdisc_{secrets.token_urlsafe(24)}"
+                if len(discovery_tokens) >= _DISCOVERY_TOKEN_MAX_ENTRIES:
+                    oldest_key = min(
+                        discovery_tokens.keys(),
+                        key=lambda k: float(discovery_tokens[k].get("expires_at") or 0.0),
+                    )
+                    discovery_tokens.pop(oldest_key, None)
+                discovery_tokens[tok] = {
+                    "owner_token": owner_tok,
+                    "candidate_id": cand["candidate_id"],
+                    "path": cand["path"],
+                    "filename": cand["filename"],
+                    "file_sha256": cand["file_sha256"],
+                    "suggested_slot": cand["suggested_slot"],
+                    "suggested_record_kind": cand["suggested_record_kind"],
+                    "suggested_label": cand["suggested_label"],
+                    "expires_at": expires_at,
+                }
+                out_cands.append({**cand, "candidate_token": tok})
+        return {**disc, "candidates": out_cands}
+
+    @router.post("/api/vault/discover-docs/import")
+    def vault_discover_docs_import(body: VaultDiscoverDocsImportIn, request: Request) -> dict[str, Any]:
+        pw = _resolve_owner_passphrase(request, None)
+        owner_tok = str(session_state.get("owner_token") or "")
+        if not owner_tok:
+            raise HTTPException(status_code=403, detail="Active owner session required")
+
+        if not (body.record_id or "").strip() and not body.create_record:
+            raise HTTPException(status_code=400, detail="Either record_id or create_record=True is required")
+
+        now_mono = time.monotonic()
+        with discovery_tokens_lock:
+            stale = [k for k, v in discovery_tokens.items() if float(v.get("expires_at") or 0.0) <= now_mono]
+            for k in stale:
+                discovery_tokens.pop(k, None)
+            entry = discovery_tokens.get(body.candidate_token)
+            if entry is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Invalid or expired candidate_token; please re-run document discovery.",
+                )
+            if not secrets.compare_digest(owner_tok, str(entry.get("owner_token") or "")):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Candidate token does not belong to the active owner session.",
+                )
+            discovery_tokens.pop(body.candidate_token, None)
+
+        server_cand = {
+            "candidate_id": entry["candidate_id"],
+            "path": entry["path"],
+            "filename": entry["filename"],
+            "file_sha256": entry["file_sha256"],
+            "suggested_slot": entry["suggested_slot"],
+            "suggested_record_kind": entry["suggested_record_kind"],
+            "suggested_label": entry["suggested_label"],
+            "already_in_vault": False,
+        }
+        try:
+            imp = import_discovered_candidates(
+                vault,
+                pw,
+                [server_cand],
+                record_id=(body.record_id or "").strip() or None,
+                create_record=bool(body.create_record),
+                subject_id=(body.subject_id or "self").strip() or "self",
+                slot_override=(body.slot or "").strip() or None,
+                label_override=(body.label or "").strip() or None,
+                access_tier=body.access_tier,
+                dry_run=False,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except (ValueError, VaultAuthError, PermissionError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        if imp.get("errors"):
+            raise HTTPException(status_code=400, detail=str(imp["errors"][0].get("error") or "Import failed"))
+        if imp.get("skipped"):
+            sk = imp["skipped"][0]
+            return {
+                "ok": True,
+                "status": "skipped_duplicate",
+                "existing_attachment_id": sk.get("existing_attachment_id"),
+            }
+        if not imp.get("imported"):
+            raise HTTPException(status_code=400, detail="No attachment was imported")
+        item = imp["imported"][0]
+        return {
+            "ok": True,
+            "status": "imported",
+            "record_id": item["record_id"],
+            "attachment": item["attachment"],
+        }
 
     @router.post("/api/vault/record/{record_id}/attach")
     async def vault_attach(record_id: str, request: Request) -> dict[str, Any]:
