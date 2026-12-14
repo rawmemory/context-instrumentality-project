@@ -48,7 +48,10 @@ final class AppState: ObservableObject {
     private var lastPeriodicCalendarSyncAt: Date? = nil
     private var isPeriodicCalendarSyncInFlight: Bool = false
     private var periodicCalendarSyncTask: Task<Void, Never>? = nil
+    private var bootstrapTask: Task<Void, Never>? = nil
+    private var restartEngineTask: Task<Void, Never>? = nil
     private var didBootstrap: Bool = false
+    private var isShuttingDown: Bool = false
     private var consecutiveHealthFailures: Int = 0
 
     private var pauseFileURL: URL {
@@ -75,6 +78,28 @@ final class AppState: ObservableObject {
 
     var isAppOwnedEngine: Bool {
         engineHostMode == "app-owned" || engine.isAppOwned
+    }
+
+    var vaultApprovalWatcherStatus: String {
+        vaultApprovals.watcherStatus
+    }
+
+    var isVaultApprovalWatcherActive: Bool {
+        vaultApprovals.watcherStatus == "active"
+    }
+
+    func ensureVaultApprovalWatcherRunning(forceWake: Bool = false) {
+        guard !isShuttingDown else { return }
+        if forceWake && isAnySleepActive {
+            handleSleepChange(screenAsleep: false, systemAsleep: false)
+            return
+        }
+        guard !isAnySleepActive else { return }
+        if forceWake {
+            vaultApprovals.setSleeping(false)
+        } else {
+            vaultApprovals.start()
+        }
     }
 
     func requestOpenWorkbench() {
@@ -126,18 +151,27 @@ final class AppState: ObservableObject {
         self.focusSensor = focus
         focus.start()
 
-        Task {
-            let ok = await engine.ensureRunning(preferAppOwned: true)
+        bootstrapTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.bootstrapTask = nil }
+            let ok = await self.engine.ensureRunning(preferAppOwned: true)
+            guard !Task.isCancelled, !self.isShuttingDown else { return }
             self.engineOnline = ok
-            self.engineHostMode = engine.hostMode
-            self.collectorProcessRunning = engine.isCollectorsRunning
-            if ok {
-                self.statusNote = engine.isAppOwned
-                    ? "Raw Memory 应用托管引擎在线 · 127.0.0.1:\(engine.port)"
-                    : "本地引擎在线 · 127.0.0.1:\(engine.port)"
-                await self.applyPulseRefresh()
+            self.engineHostMode = self.engine.hostMode
+            self.collectorProcessRunning = self.engine.isCollectorsRunning
+            // Always start the approval watcher outside `if ok` so a cold-start health timeout
+            // never leaves native Vault approval popups permanently disconnected.
+            if !self.isAnySleepActive {
                 self.vaultApprovals.start()
+            }
+            if ok {
+                self.statusNote = self.engine.isAppOwned
+                    ? "Raw Memory 应用托管引擎在线 · 127.0.0.1:\(self.engine.port)"
+                    : "本地引擎在线 · 127.0.0.1:\(self.engine.port)"
+                await self.applyPulseRefresh()
                 self.maybeRunPeriodicCalendarSync()
+            } else if self.engine.runtimeBin("raw-memory-eval") != nil {
+                self.statusNote = "本地引擎启动中，正在后台持续重试连接…"
             } else {
                 self.statusNote = "未找到本地 runtime，请前往 rawmemory.app/beta 运行一键安装命令"
             }
@@ -226,7 +260,8 @@ final class AppState: ObservableObject {
             pendingWakeTask?.cancel()
             pendingWakeTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                guard !Task.isCancelled, let self, !self.isAnySleepActive else { return }
+                guard !Task.isCancelled, let self, !self.isShuttingDown, !self.isAnySleepActive else { return }
+                self.vaultApprovals.start()
                 self.periodicRefresh(
                     mode: self.isPopoverVisible ? "full" : "lite",
                     checkSystemState: false
@@ -283,8 +318,13 @@ final class AppState: ObservableObject {
     }
 
     func shutdown() {
+        isShuttingDown = true
         refreshTimer?.invalidate()
         refreshTimer = nil
+        bootstrapTask?.cancel()
+        bootstrapTask = nil
+        restartEngineTask?.cancel()
+        restartEngineTask = nil
         pendingWakeTask?.cancel()
         pendingWakeTask = nil
         periodicCalendarSyncTask?.cancel()
@@ -404,6 +444,7 @@ final class AppState: ObservableObject {
         let epoch = refreshEpoch
         let limit = mode == "lite" ? 0 : 2
         if let p = await engine.fetchMenuBarPulse(recentLimit: limit, mode: mode) {
+            guard !Task.isCancelled, !self.isShuttingDown else { return }
             self.consecutiveHealthFailures = 0
             if !p.engineHostMode.isEmpty {
                 self.engineHostMode = p.engineHostMode
@@ -417,17 +458,25 @@ final class AppState: ObservableObject {
             self.collectorProcessRunning = engine.isCollectorsRunning
             if self.isAppOwnedEngine && !engine.isCollectorsRunning {
                 await engine.ensureCollectorsRunning()
+                guard !Task.isCancelled, !self.isShuttingDown else { return }
                 self.collectorProcessRunning = engine.isCollectorsRunning
+            }
+            if !self.isAnySleepActive {
+                self.vaultApprovals.start()
             }
             self.applyPulsePayload(p, mode: mode, epoch: epoch)
             self.maybeRunPeriodicCalendarSync()
         } else {
             let health = await engine.fetchHealth()
+            guard !Task.isCancelled, !self.isShuttingDown else { return }
             if health.ok {
                 self.consecutiveHealthFailures = 0
                 self.engineHostMode = health.hostMode
                 self.engineOnline = true
                 self.collectorProcessRunning = engine.isCollectorsRunning
+                if !self.isAnySleepActive {
+                    self.vaultApprovals.start()
+                }
                 return
             }
             self.consecutiveHealthFailures += 1
@@ -435,11 +484,16 @@ final class AppState: ObservableObject {
             // Tolerate brief sleep/wake bursts; retry recovery on every 3rd consecutive failure
             if self.consecutiveHealthFailures >= 3 && self.consecutiveHealthFailures % 3 == 0 {
                 let recovered = await engine.ensureRunning(preferAppOwned: true)
+                guard !Task.isCancelled, !self.isShuttingDown else { return }
                 if recovered {
                     self.consecutiveHealthFailures = 0
                     self.engineOnline = true
                     self.engineHostMode = engine.hostMode
+                    self.collectorProcessRunning = engine.isCollectorsRunning
                     self.statusNote = "已自动恢复本地引擎 · 127.0.0.1:\(engine.port)"
+                    if !self.isAnySleepActive {
+                        self.vaultApprovals.start()
+                    }
                     await self.applyPulseRefresh(mode: mode)
                     return
                 }
@@ -523,15 +577,23 @@ final class AppState: ObservableObject {
     }
 
     func restartEngineNow() {
-        guard !isRestartingEngine else { return }
+        guard !isRestartingEngine, !isShuttingDown else { return }
         isRestartingEngine = true
         statusNote = "正在重启本地引擎与采集器…"
-        Task {
-            defer { self.isRestartingEngine = false }
-            let ok = await engine.restartOwnedWorkbench()
+        restartEngineTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isRestartingEngine = false
+                self.restartEngineTask = nil
+            }
+            let ok = await self.engine.restartOwnedWorkbench()
+            guard !Task.isCancelled, !self.isShuttingDown else { return }
             self.engineOnline = ok
-            self.engineHostMode = engine.hostMode
-            self.collectorProcessRunning = engine.isCollectorsRunning
+            self.engineHostMode = self.engine.hostMode
+            self.collectorProcessRunning = self.engine.isCollectorsRunning
+            if !self.isAnySleepActive {
+                self.vaultApprovals.start()
+            }
             if ok {
                 self.statusNote = "本地引擎已重启并恢复在线"
                 await self.applyPulseRefresh()
@@ -858,6 +920,11 @@ final class AppState: ObservableObject {
             "engineHostMode": engineHostMode,
             "isAppOwned": isAppOwnedEngine,
             "privacyPaused": isPrivacyPaused,
+            "vaultApprovalWatcher": [
+                "active": isVaultApprovalWatcherActive,
+                "watching": vaultApprovals.isWatching,
+                "status": vaultApprovals.watcherStatus,
+            ],
             "permissions": [
                 "accessibility": permissions.accessibility,
                 "fullDiskAccess": permissions.fullDiskAccess,

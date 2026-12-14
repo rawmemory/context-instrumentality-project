@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import LocalAuthentication
+import os
 import Security
 import SwiftUI
 
@@ -252,11 +253,20 @@ final class VaultApprovalCoordinator: ObservableObject {
     @Published var approvedGrantFields: [VaultConcealedField] = []
     @Published var copiedFieldKey: String = ""
     @Published var hasKeychainPassphrase: Bool = false
+    @Published private(set) var isWatching: Bool = false
+    @Published private(set) var watcherStatus: String = "stopped"
+
+    private static let logger = Logger(subsystem: "app.rawmemory.desktop", category: "VaultApprovalWatcher")
+    private static let initialReconnectBackoffNs: UInt64 = 2_000_000_000
+    private static let maxReconnectBackoffNs: UInt64 = 5_000_000_000
 
     private let engine: EngineManager
     private let longPollSession: URLSession
     private var watchTask: Task<Void, Never>?
+    private var watchTaskToken: UUID?
+    private var refreshPendingTask: Task<Void, Never>?
     private var lastSeq: Int = 0
+    private var consecutivePollFailures: Int = 0
     private var seenPopupIds: Set<String> = []
     private var isSleeping: Bool = false
     private var userFullLocked: Bool = false
@@ -281,27 +291,72 @@ final class VaultApprovalCoordinator: ObservableObject {
         self.blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: acct)
     }
 
+    private func updateWatcherState(status: String, watching: Bool, reason: String) {
+        let prevStatus = watcherStatus
+        let prevWatching = isWatching
+        watcherStatus = status
+        isWatching = watching
+        if prevStatus != status || prevWatching != watching {
+            Self.logger.info(
+                "Vault approval watcher transition: \(prevStatus, privacy: .public) -> \(status, privacy: .public) (watching=\(watching, privacy: .public), reason=\(reason, privacy: .public))"
+            )
+            engine.appendDiagnosticLog(
+                "vault_watcher.log",
+                tag: "VaultApprovalWatcher",
+                message: "state \(prevStatus) -> \(status) (watching=\(watching), reason=\(reason))"
+            )
+        }
+    }
+
     func start() {
-        guard watchTask == nil else { return }
+        guard !isSleeping else {
+            updateWatcherState(status: "sleeping", watching: false, reason: "start_skipped_sleeping")
+            return
+        }
+        if let existing = watchTask, !existing.isCancelled {
+            return
+        }
+        watchTask?.cancel()
+        let token = UUID()
+        watchTaskToken = token
+        consecutivePollFailures = 0
+        updateWatcherState(status: "reconnecting", watching: true, reason: "start")
         watchTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.watchTaskToken == token {
+                    self.watchTask = nil
+                    self.watchTaskToken = nil
+                    let nextStatus = self.isSleeping ? "sleeping" : "stopped"
+                    self.updateWatcherState(status: nextStatus, watching: false, reason: "loop_exit")
+                }
+            }
             await self.autoArmBlindDelegateIfConfigured(force: true)
-            await self.runWatchLoop()
+            guard !Task.isCancelled, !self.isSleeping, self.watchTaskToken == token else { return }
+            await self.runWatchLoop(taskToken: token)
         }
     }
 
     func stop() {
+        watchTaskToken = nil
         watchTask?.cancel()
         watchTask = nil
+        refreshPendingTask?.cancel()
+        refreshPendingTask = nil
+        updateWatcherState(status: "stopped", watching: false, reason: "stop")
         dismissPanel()
     }
 
     func setSleeping(_ sleeping: Bool) {
         isSleeping = sleeping
         if sleeping {
+            watchTaskToken = nil
             watchTask?.cancel()
             watchTask = nil
-        } else if watchTask == nil {
+            refreshPendingTask?.cancel()
+            refreshPendingTask = nil
+            updateWatcherState(status: "sleeping", watching: false, reason: "system_sleep")
+        } else {
             start()
         }
     }
@@ -487,14 +542,20 @@ final class VaultApprovalCoordinator: ObservableObject {
         }
     }
 
-    private func runWatchLoop() async {
-        while !Task.isCancelled && !isSleeping {
+    private func runWatchLoop(taskToken: UUID) async {
+        while !Task.isCancelled && !isSleeping && watchTaskToken == taskToken {
             if !blindDelegateArmed && !userFullLocked && !serverDisarmedByOwner && !autoArmAuthRejected && blindDelegateEnabledInKeychain {
                 await self.autoArmBlindDelegateIfConfigured()
+                guard !Task.isCancelled, !isSleeping, watchTaskToken == taskToken else { break }
             }
-            let result = await fetchPendingWait(sinceSeq: lastSeq, timeoutSeconds: 25)
-            guard !Task.isCancelled else { break }
+            // Use an immediate probe (timeout_seconds=0) while connecting/reconnecting so status flips to
+            // "active" and any queued approvals appear without waiting 25s, then switch to 25s zero-CPU long-poll.
+            let pollTimeout = (watcherStatus == "active") ? 25 : 0
+            let result = await fetchPendingWait(sinceSeq: lastSeq, timeoutSeconds: pollTimeout)
+            guard !Task.isCancelled, !isSleeping, watchTaskToken == taskToken else { break }
             if let res = result {
+                self.consecutivePollFailures = 0
+                self.updateWatcherState(status: "active", watching: true, reason: "connected")
                 self.lastSeq = res.seq
                 self.vaultUnlocked = res.vaultUnlocked
                 self.blindDelegateArmed = res.blindDelegateArmed
@@ -504,6 +565,7 @@ final class VaultApprovalCoordinator: ObservableObject {
                 self.blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
                 if !res.blindDelegateArmed && !userFullLocked && !res.blindDelegateDisarmedByOwner && !autoArmAuthRejected && blindDelegateEnabledInKeychain {
                     await self.autoArmBlindDelegateIfConfigured()
+                    guard !Task.isCancelled, !isSleeping, watchTaskToken == taskToken else { break }
                 }
                 let newIds = res.pending.map(\.id).filter { !seenPopupIds.contains($0) }
                 if !newIds.isEmpty {
@@ -513,10 +575,37 @@ final class VaultApprovalCoordinator: ObservableObject {
                     dismissPanel()
                 }
             } else {
-                // Engine offline or restarting: clear stale server-side disarm state and use faster startup retry
+                // Engine offline or restarting: reset sequence & stale server-side disarm state, then retry with bounded 2s-5s backoff.
+                self.consecutivePollFailures += 1
+                self.lastSeq = 0
                 self.serverDisarmedByOwner = false
-                let backoffNs: UInt64 = (lastSeq == 0 && !blindDelegateArmed) ? 1_500_000_000 : 5_000_000_000
+                self.updateWatcherState(status: "reconnecting", watching: true, reason: "poll_failed")
+                let backoffNs: UInt64 = self.consecutivePollFailures <= 3
+                    ? Self.initialReconnectBackoffNs
+                    : Self.maxReconnectBackoffNs
                 try? await Task.sleep(nanoseconds: backoffNs)
+            }
+        }
+    }
+
+    private func refreshPendingNow() {
+        refreshPendingTask?.cancel()
+        refreshPendingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let res = await self.fetchPendingWait(sinceSeq: 0, timeoutSeconds: 0) else { return }
+            guard !Task.isCancelled, !self.isSleeping, !self.isDeciding else { return }
+            if self.watcherStatus == "active" && res.seq < self.lastSeq {
+                return
+            }
+            self.lastSeq = res.seq
+            self.vaultUnlocked = res.vaultUnlocked
+            self.blindDelegateArmed = res.blindDelegateArmed
+            self.serverDisarmedByOwner = res.blindDelegateDisarmedByOwner
+            self.pendingRequests = res.pending
+            if self.panel != nil {
+                for rid in res.pending.map(\.id) {
+                    self.seenPopupIds.insert(rid)
+                }
             }
         }
     }
@@ -524,6 +613,9 @@ final class VaultApprovalCoordinator: ObservableObject {
     func showApprovalPanel() {
         hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
         errorMessage = ""
+        if pendingRequests.isEmpty && approvedGrantFields.isEmpty {
+            refreshPendingNow()
+        }
         if let existing = panel {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
