@@ -1,8 +1,19 @@
 <p align="center">
-  <a href="https://rawmemory.app/zh/"><img src="assets/raw-memory-banner.png" alt="Raw Memory · 本地优先个人记忆引擎与 macOS 桌面客户端" width="100%" /></a>
+  <a href="https://rawmemory.app/zh/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/raw-memory-banner-zh-dark.png" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/raw-memory-banner-zh-light.png" />
+      <img src="assets/raw-memory-banner-zh.png" alt="Raw Memory · 你的完整上下文，都在聊天框之外。" width="100%" />
+    </picture>
+  </a>
 </p>
 
 <h1 align="center">Raw Memory · 本地优先个人原始数据与记忆引擎</h1>
+
+<p align="center">
+  <strong>你的完整上下文，都在聊天框之外。</strong><br />
+  把 Watch 录音、Mac 剪贴板、网页精读、窗口焦点、社区插件与 11 端 AI 对话留在本地 SQLite 与 Markdown 中，让每个 Agent 都能记住。
+</p>
 
 <p align="center">
   <a href="https://github.com/rawmemory/raw-memory/actions/workflows/ci.yml"><img src="https://github.com/rawmemory/raw-memory/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>

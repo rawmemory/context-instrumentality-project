@@ -1,12 +1,18 @@
 <p align="center">
-  <a href="https://rawmemory.app"><img src="assets/raw-memory-banner.png" alt="Raw Memory — Local-First Personal Memory Engine &amp; macOS App" width="100%" /></a>
+  <a href="https://rawmemory.app">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/raw-memory-banner-dark.png" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/raw-memory-banner-light.png" />
+      <img src="assets/raw-memory-banner.png" alt="Raw Memory — Your full context lives outside chat." width="100%" />
+    </picture>
+  </a>
 </p>
 
 <h1 align="center">Raw Memory</h1>
 
 <p align="center">
-  <strong>Local-first personal raw data &amp; evidence-gated memory engine for any AI Agent.</strong><br />
-  Edit Markdown in your own folder and recall the changes from another agent over the CLI or MCP.
+  <strong>Your full context lives outside chat.</strong><br />
+  Capture Watch voice, Mac clipboard, browser reads, focus, plugins &amp; 11 AI tools into local SQLite and user-owned Markdown — remembered by every agent.
 </p>
 
 <p align="center">
