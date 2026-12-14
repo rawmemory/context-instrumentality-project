@@ -169,6 +169,9 @@ final class EngineManager {
     /// avoiding double-counting with the Python window collector. AudioCollector bounds per-tick ASR
     /// work so watch cycles stay fast even when an audio backlog exists.
     static let defaultWatchCollectors = "ai_chat,browser,clipcontext,audio"
+    static let defaultColdStartHealthTimeoutSec: TimeInterval = 25.0
+    static let defaultHealthWaitMaxAttempts: Int = 100
+    static let healthPollIntervalNs: UInt64 = 250_000_000
     private static let maxLogBytes: UInt64 = 5 * 1024 * 1024
     private static let supervisorWindowSec: TimeInterval = 120.0
     private static let supervisorMaxRestartsPerWindow: Int = 5
@@ -181,6 +184,7 @@ final class EngineManager {
     private let collectorsLock = NSLock()
     private var collectorsStartTask: Task<Void, Never>?
     private let processStateLock = NSLock()
+    private let logQueue = DispatchQueue(label: "app.rawmemory.desktop.diagnostic-log", qos: .utility)
     private var isShuttingDown: Bool = false
     private var intentionalStopPids: Set<Int32> = []
     private var workbenchRestartTimes: [Date] = []
@@ -306,8 +310,8 @@ final class EngineManager {
             }
         }
 
-        if workbenchProcess?.isRunning == true {
-            return await waitForHealth()
+        if let running = processStateLock.withLock({ workbenchProcess }), running.isRunning {
+            return await waitForHealth(ownedProcess: running)
         }
 
         guard let bin = runtimeBin("raw-memory-eval") else {
@@ -316,7 +320,8 @@ final class EngineManager {
 
         let started = spawnOwnedWorkbench(bin: bin)
         guard started else { return false }
-        let ok = await waitForHealth()
+        let spawned = processStateLock.withLock { workbenchProcess }
+        let ok = await waitForHealth(ownedProcess: spawned)
         if ok {
             hostMode = "app-owned"
             await ensureCollectorsRunning()
@@ -533,13 +538,20 @@ final class EngineManager {
         }
     }
 
-    private func appendSupervisorLog(_ filename: String, message: String) {
-        guard let fh = openAppendLogHandle(filename) else { return }
-        defer { try? fh.close() }
+    func appendDiagnosticLog(_ filename: String, tag: String, message: String) {
         let ts = ISO8601DateFormatter().string(from: Date())
-        if let data = "[\(ts)] [RawMemoryApp supervisor] \(message)\n".data(using: .utf8) {
-            try? fh.write(contentsOf: data)
+        let line = "[\(ts)] [\(tag)] \(message)\n"
+        logQueue.async { [weak self] in
+            guard let self, let fh = self.openAppendLogHandle(filename) else { return }
+            defer { try? fh.close() }
+            if let data = line.data(using: .utf8) {
+                try? fh.write(contentsOf: data)
+            }
         }
+    }
+
+    private func appendSupervisorLog(_ filename: String, message: String) {
+        appendDiagnosticLog(filename, tag: "RawMemoryApp supervisor", message: message)
     }
 
     private func handleOwnedWorkbenchExit(_ terminated: Process) {
@@ -795,10 +807,29 @@ final class EngineManager {
         return false
     }
 
-    private func waitForHealth() async -> Bool {
-        for _ in 0..<32 {
-            if await checkHealth() { return true }
-            try? await Task.sleep(nanoseconds: 250_000_000)
+    private func waitForHealth(
+        maxAttempts: Int = EngineManager.defaultHealthWaitMaxAttempts,
+        timeoutSeconds: TimeInterval = EngineManager.defaultColdStartHealthTimeoutSec,
+        ownedProcess: Process? = nil
+    ) async -> Bool {
+        let attempts = max(1, maxAttempts)
+        let deadline = ProcessInfo.processInfo.systemUptime + max(1.0, timeoutSeconds)
+        for attempt in 0..<attempts {
+            if Task.isCancelled || isAppShuttingDown() { return false }
+            if await checkHealth() {
+                return !Task.isCancelled && !isAppShuttingDown()
+            }
+            if let proc = ownedProcess, !proc.isRunning {
+                return false
+            }
+            if attempt + 1 >= attempts || ProcessInfo.processInfo.systemUptime >= deadline {
+                break
+            }
+            do {
+                try await Task.sleep(nanoseconds: Self.healthPollIntervalNs)
+            } catch {
+                return false
+            }
         }
         return false
     }

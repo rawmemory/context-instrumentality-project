@@ -404,6 +404,9 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                     "hasKeychainPassphrase": state.vaultApprovals.hasKeychainPassphrase,
                     "blindDelegateKeychain": state.vaultApprovals.blindDelegateEnabledInKeychain,
                     "blindDelegateArmed": state.vaultApprovals.blindDelegateArmed,
+                    "watcherActive": state.isVaultApprovalWatcherActive,
+                    "watcherWatching": state.vaultApprovals.isWatching,
+                    "watcherStatus": state.vaultApprovals.watcherStatus,
                 ])
 
             case "vaultTouchIDUnlock":

@@ -122,6 +122,19 @@ struct MenuBarView: View {
         }
     }
 
+    private var vaultWatcherBadgeMeta: (label: String, detail: String, color: Color) {
+        switch vaultApprovals.watcherStatus {
+        case "active":
+            return ("监听在线", "原生 Vault 审批监听在线，可实时弹出 Agent 授权确认窗", palette.emerald)
+        case "reconnecting":
+            return ("重连中", "原生 Vault 审批监听正在自动重连本地引擎…", palette.amber)
+        case "sleeping":
+            return ("休眠暂停", "系统休眠期间已暂停审批监听，唤醒后自动恢复", palette.inkMuted)
+        default:
+            return ("未运行", "原生 Vault 审批监听未运行，点击可立即恢复", palette.danger)
+        }
+    }
+
     private var overallStatusColor: Color {
         if !state.engineOnline { return palette.danger }
         if state.isPrivacyPaused { return palette.amber }
@@ -130,6 +143,7 @@ struct MenuBarView: View {
             || state.pulse.resources.level == "elevated"
             || stoppedDaemonsCount > 0
             || (state.isAppOwnedEngine && !state.collectorProcessRunning)
+            || (state.pulse.vault.initialized && !state.isVaultApprovalWatcherActive)
         {
             return palette.amber
         }
@@ -285,6 +299,7 @@ struct MenuBarView: View {
                     actionLabel: "审批",
                     palette: palette
                 ) {
+                    state.ensureVaultApprovalWatcherRunning(forceWake: true)
                     vaultApprovals.showApprovalPanel()
                 }
             }
@@ -339,13 +354,17 @@ struct MenuBarView: View {
                 let vaultIcon = isUnlocked ? "lock.open.fill" : (isBlindArmed ? "lock.shield.fill" : "lock.fill")
                 let vaultTone = (isUnlocked || isBlindArmed) ? palette.emerald : palette.inkMuted
                 let vaultBadgeText = isUnlocked ? "已解锁" : (isBlindArmed ? "代用就绪" : "完全锁定")
-                let vaultHelp = isUnlocked
+                let vaultWatcherMeta = vaultWatcherBadgeMeta
+                let vaultWatcherDegraded = vaultApprovals.watcherStatus != "active"
+                let vaultBaseHelp = isUnlocked
                     ? "明文界面已解锁，Agent 非明文代用同步就绪"
                     : (isBlindArmed
                         ? "明文界面已锁定；Agent 可按你的对话授权执行非明文填表与命令注入"
                         : "明文界面与 Agent 非明文代用均已锁定")
+                let vaultHelp = "\(vaultBaseHelp) · \(vaultWatcherMeta.detail)"
                 let vaultBusy = vaultApprovals.isUnlockingVault || isUpdatingVaultDelegate
-                HStack(spacing: 5) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 5) {
                     HStack(spacing: 4.5) {
                         Image(systemName: vaultIcon)
                             .font(.system(size: 11, weight: .medium))
@@ -514,13 +533,51 @@ struct MenuBarView: View {
                             .background(palette.surfaceSubtle, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+
+                    if vaultWatcherDegraded {
+                        Rectangle()
+                            .fill(palette.hairline)
+                            .frame(height: 0.5)
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(vaultWatcherMeta.color)
+                                .frame(width: 5.5, height: 5.5)
+                            Text("审批监听：\(vaultWatcherMeta.label)")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(vaultWatcherMeta.color)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if !vaultApprovals.isWatching {
+                                Button {
+                                    state.ensureVaultApprovalWatcherRunning(forceWake: true)
+                                } label: {
+                                    Text("恢复监听")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(palette.accent)
+                                        .padding(.horizontal, 6.5)
+                                        .padding(.vertical, 2)
+                                        .background(palette.accent.opacity(0.12), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(vaultWatcherMeta.color.opacity(0.06))
+                        .help(vaultWatcherMeta.detail)
+                    }
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
                 .background(palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(palette.hairline, lineWidth: 0.75)
+                        .stroke(
+                            vaultWatcherDegraded ? vaultWatcherMeta.color.opacity(0.4) : palette.hairline,
+                            lineWidth: 0.75
+                        )
                 )
             }
 
@@ -1015,6 +1072,14 @@ struct MenuBarView: View {
                     .disabled(state.isCheckingUpdate)
                     Button("反馈问题或建议…") { openWorkbench(route: "feedback") }
                     Divider()
+                    if vaultApprovals.isWatching {
+                        Button("Vault 审批监听：\(vaultWatcherBadgeMeta.label)") {}
+                            .disabled(true)
+                    } else {
+                        Button("恢复 Vault 审批监听（\(vaultWatcherBadgeMeta.label)）") {
+                            state.ensureVaultApprovalWatcherRunning(forceWake: true)
+                        }
+                    }
                     Button("重启本地引擎") { state.restartEngineNow() }
                 } label: {
                     HStack(spacing: 4) {
