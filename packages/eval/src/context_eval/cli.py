@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 
+from context_hub.atomic_io import atomic_write_text
 from context_hub.mcp_server import default_data_dir
 
 from .academic_diagnostics import add_reader_report, run_reader_report
@@ -18,6 +19,11 @@ from .academic_e2e import (
     score_academic_e2e,
 )
 from .academic_pack import SUITES, audit_pack, blind_copy
+from .daily_review import (
+    export_golden_extraction_dataset,
+    generate_optimization_proposal,
+    render_daily_review_summary_markdown,
+)
 from .e2e_judge import evaluate_e2e_convomem
 from .fidelity import inspect_compression_fidelity, render_fidelity_markdown
 from .frozen_bench import (
@@ -359,6 +365,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     adj_cmd.add_argument("--data-dir", type=Path, default=default_data_dir())
 
+    dr_cmd = sub.add_parser(
+        "daily-review",
+        help="Prepare daily Memory review snapshot, export golden eval set, or preview SKILL.md optimization proposal",
+    )
+    dr_cmd.add_argument("--data-dir", type=Path, default=default_data_dir())
+    dr_cmd.add_argument("--date", type=str, default=None, help="Target date YYYY-MM-DD (default: latest dream date or yesterday)")
+    dr_cmd.add_argument("--workbench-url", type=str, default="http://127.0.0.1:8765")
+    dr_cmd.add_argument("--no-refresh", action="store_true", help="Reuse cached daily snapshot instead of rebuilding")
+    dr_cmd.add_argument("--export-golden", action="store_true", help="Export Personal Golden Extraction Eval Set JSON")
+    dr_cmd.add_argument("--propose-skill", action="store_true", help="Preview context-curator/SKILL.md optimization recommendations & diff")
+    dr_cmd.add_argument("--days", type=int, default=30, help="Rolling window in days for golden set / optimization proposal (0=all)")
+    dr_cmd.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    dr_cmd.add_argument("--out", type=Path, default=None, help="Optional output file path")
+
     diag_cmd = sub.add_parser(
         "diagnostics-tail",
         help="Print AI-First scrubbed diagnostic incidents & events from logs/ai_diagnostics.jsonl",
@@ -625,8 +645,6 @@ def main(argv: list[str] | None = None) -> int:
             )
             rendered = json.dumps(result, indent=2) + "\n"
             if args.json_out is not None:
-                from context_hub.atomic_io import atomic_write_text
-
                 atomic_write_text(args.json_out.expanduser(), rendered, mode=0o600)
             sys.stdout.write(rendered)
             return int(bool(result["labeled_item_ids"] or result["labeled_session_ids"]))
@@ -728,6 +746,60 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "debug-summary":
         summary = summarize_adjudications(args.data_dir)
         sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    if args.command == "daily-review":
+        if args.days < 0:
+            sys.stderr.write("Error: --days must be >= 0\n")
+            return 2
+        try:
+            if args.export_golden:
+                dataset = export_golden_extraction_dataset(
+                    args.data_dir,
+                    days=args.days,
+                    write_file=True,
+                )
+                rendered = json.dumps(dataset, ensure_ascii=False, indent=2) + "\n"
+            elif args.propose_skill:
+                proposal = generate_optimization_proposal(args.data_dir, days=args.days)
+                if args.format == "json":
+                    rendered = json.dumps(proposal, ensure_ascii=False, indent=2) + "\n"
+                else:
+                    lines = [
+                        f"# Raw Memory 提取算法优化建议草案（近 {proposal['days']} 天 · 样本 {proposal['sample_size']} 条）",
+                        "",
+                        f"- **置信度**：`{proposal['confidence']}`",
+                        f"- **目标 Skill**：`{proposal['skill_path']}`",
+                        "",
+                    ]
+                    if not proposal["recommendations"]:
+                        lines.append("暂无足够负面/漏提样本，继续累计每日评阅即可自动生成定向规则建议。")
+                    else:
+                        for idx, rec in enumerate(proposal["recommendations"], start=1):
+                            lines.append(
+                                f"{idx}. **[{rec['priority'].upper()}] {rec['title']}** — {rec['evidence_summary']}"
+                            )
+                        if proposal["unified_diff"]:
+                            lines.extend(["", "## 建议 Diff 预览", "", "```diff", proposal["unified_diff"], "```"])
+                    rendered = "\n".join(lines) + "\n"
+            else:
+                md, summary_data = render_daily_review_summary_markdown(
+                    args.data_dir,
+                    date=args.date,
+                    workbench_url=args.workbench_url,
+                    refresh=not args.no_refresh,
+                )
+                rendered = (
+                    md
+                    if args.format == "markdown"
+                    else json.dumps(summary_data, ensure_ascii=False, indent=2) + "\n"
+                )
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 2
+        if args.out is not None:
+            atomic_write_text(args.out.expanduser(), rendered, mode=0o600)
+        sys.stdout.write(rendered)
         return 0
 
     if args.command == "diagnostics-tail":
