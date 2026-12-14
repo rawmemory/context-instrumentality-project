@@ -42,6 +42,30 @@ from context_hub.project_resolver import normalize_project_slug, project_from_pa
 from ..runtime import default_device_id, open_maybe_zstd, open_readonly_sqlite
 
 _ABS_PATH_RE = re.compile(r"(/(?:Users|home|workspace|Volumes)/[^\s\"'`<>|()]+)")
+_QUOTED_ABS_PATH_RE = re.compile(
+    r"""(?:^|[\s=(:])(?P<q>["'])(/(?:Users|home|workspace|Volumes)/[^"'\r\n<>|;&$`]+?)(?P=q)"""
+)
+_CLI_FLAG_IN_PATH_RE = re.compile(r"\s--?[A-Za-z]")
+_ANTIGRAVITY_DIRECT_PATH_KEYS: tuple[str, ...] = (
+    "Path",
+    "path",
+    "cwd",
+    "Directory",
+    "file_path",
+    "target_file",
+    "workdir",
+)
+_ANTIGRAVITY_IGNORED_PATH_FRAGMENTS: tuple[str, ...] = (
+    "/.gemini/",
+    "/.local/",
+    "/.agents/",
+    "/.claude/",
+    "/.codex/",
+    "/.cursor/",
+    "/.config/orca/",
+    "/library/application support/",
+    "/applications/",
+)
 _ANTIGRAVITY_SENDER_RE = re.compile(r"\bsender=([A-Za-z0-9_-]{8,128})\b")
 
 # ----------------------------------------------------------------------
@@ -1083,6 +1107,23 @@ def make_chat_event(
 # ----------------------------------------------------------------------
 # 1. Antigravity Transcript Parser (Incremental JSONL)
 # ----------------------------------------------------------------------
+def _project_from_antigravity_candidate(
+    cand: str, *, reject_cli_flags: bool = False
+) -> tuple[str | None, str | None]:
+    cleaned = cand.strip().rstrip(".,;:")
+    if not cleaned.startswith("/"):
+        return None, None
+    if reject_cli_flags and _CLI_FLAG_IN_PATH_RE.search(cleaned):
+        return None, None
+    low = f"{cleaned.replace('\\', '/').lower().rstrip('/')}/"
+    if any(frag in low for frag in _ANTIGRAVITY_IGNORED_PATH_FRAGMENTS):
+        return None, None
+    proj = project_from_path(cleaned)
+    if proj:
+        return proj, cleaned
+    return None, None
+
+
 def _infer_project_from_antigravity_step(obj: dict[str, Any]) -> tuple[str | None, str | None]:
     """Infer workspace cwd/project from tool_calls or user prompt paths without storing tool dumps."""
     for tc in obj.get("tool_calls") or []:
@@ -1096,26 +1137,35 @@ def _infer_project_from_antigravity_step(obj: dict[str, Any]) -> tuple[str | Non
                 args = {}
         if not isinstance(args, dict):
             continue
-        for key in ("Path", "path", "CommandLine", "cwd", "Directory"):
+        # Direct path-typed arguments preserve spaces in workspace folder names.
+        for key in _ANTIGRAVITY_DIRECT_PATH_KEYS:
             val = args.get(key)
-            if isinstance(val, str):
-                match = _ABS_PATH_RE.search(val)
-                if match:
-                    cand = match.group(1).rstrip(".,;:")
-                    if "/.gemini/" in cand or "/.local/" in cand:
-                        continue
-                    proj = project_from_path(cand)
+            if isinstance(val, str) and val.strip().startswith("/"):
+                proj, cand = _project_from_antigravity_candidate(val)
+                if proj:
+                    return proj, cand
+        for key in ("CommandLine", "command", "cmd"):
+            val = args.get(key)
+            if not isinstance(val, str):
+                continue
+            for regex in (_QUOTED_ABS_PATH_RE, _ABS_PATH_RE):
+                for match in regex.finditer(val):
+                    raw_match = match.group(2) if regex is _QUOTED_ABS_PATH_RE else match.group(1)
+                    proj, cand = _project_from_antigravity_candidate(
+                        raw_match, reject_cli_flags=(regex is _QUOTED_ABS_PATH_RE)
+                    )
                     if proj:
                         return proj, cand
     content = obj.get("content")
     if isinstance(content, str):
-        for match in _ABS_PATH_RE.finditer(content):
-            cand = match.group(1).rstrip(".,;:")
-            if "/.gemini/" in cand:
-                continue
-            proj = project_from_path(cand)
-            if proj:
-                return proj, cand
+        for regex in (_QUOTED_ABS_PATH_RE, _ABS_PATH_RE):
+            for match in regex.finditer(content):
+                raw_match = match.group(2) if regex is _QUOTED_ABS_PATH_RE else match.group(1)
+                proj, cand = _project_from_antigravity_candidate(
+                    raw_match, reject_cli_flags=(regex is _QUOTED_ABS_PATH_RE)
+                )
+                if proj:
+                    return proj, cand
     return None, None
 
 
@@ -1129,7 +1179,8 @@ def parse_antigravity_records(
 ) -> tuple[list[RawEventIn], dict[str, Any]]:
     """Parse incremental Antigravity `transcript.jsonl` lines into clean user/assistant turns."""
     meta = dict(state or {})
-    known_project = project or meta.get("project")
+    raw_known = project if project is not None else meta.get("project")
+    known_project = normalize_project_slug(raw_known) if isinstance(raw_known, str) else None
     known_cwd = meta.get("cwd")
     seen_user_input = bool(meta.get("seen_user_input"))
     is_subagent = bool(meta.get("is_subagent"))
@@ -1138,12 +1189,6 @@ def parse_antigravity_records(
     events: list[RawEventIn] = []
 
     for line_no, obj in records:
-        if not known_project:
-            inferred_proj, inferred_cwd = _infer_project_from_antigravity_step(obj)
-            if inferred_proj:
-                known_project = inferred_proj
-                known_cwd = inferred_cwd
-
         step_type = obj.get("type")
         if step_type == "USER_INPUT":
             seen_user_input = True
@@ -1158,6 +1203,11 @@ def parse_antigravity_records(
 
         if step_type not in ("USER_INPUT", "PLANNER_RESPONSE"):
             continue
+        if not known_project:
+            inferred_proj, inferred_cwd = _infer_project_from_antigravity_step(obj)
+            if inferred_proj:
+                known_project = inferred_proj
+                known_cwd = inferred_cwd
         content = obj.get("content")
         if not isinstance(content, str) or not content.strip():
             # Tool-only PLANNER_RESPONSE steps carry thinking/tool_calls without visible content
@@ -1207,6 +1257,14 @@ def parse_antigravity_records(
             )
         )
         turn_index += 1
+
+    if known_project:
+        for ev in events:
+            if not ev.project:
+                ev.project = known_project
+                ev.context["project"] = known_project
+            if known_cwd and not ev.context.get("cwd"):
+                ev.context["cwd"] = known_cwd
 
     meta["project"] = known_project
     meta["cwd"] = known_cwd

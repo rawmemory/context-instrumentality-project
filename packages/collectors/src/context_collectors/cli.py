@@ -32,6 +32,7 @@ from .audio import (
 from .browser import BrowserHistoryCollector
 from .chat import (
     ChatInboxCollector,
+    _decode_chat_bytes,
     default_chat_inbox_dir,
     load_chat_allowlist,
     parse_chat_export_file,
@@ -599,7 +600,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.text is not None:
             raw_text = args.text
         elif args.file is not None:
-            raw_text = args.file.read_text(encoding="utf-8-sig")
+            raw_text = _decode_chat_bytes(args.file.read_bytes())
         else:
             raw_text = sys.stdin.read()
         events = parse_pasted_chat_text(

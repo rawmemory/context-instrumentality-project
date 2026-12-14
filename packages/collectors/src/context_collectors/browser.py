@@ -35,6 +35,7 @@ from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.models import RawEventIn
 
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
+from .web_reader import fetch_public_article
 
 _CHROMIUM_EPOCH_OFFSET_MS = 11_644_473_600_000
 _SAFARI_EPOCH_OFFSET_SEC = 978_307_200.0
@@ -110,6 +111,8 @@ _DEFAULT_BROWSER_CONFIG: dict[str, Any] = {
     "sync_bookmarks": True,
     "sync_search_queries": True,
     "min_dwell_ms": 5_000,
+    "enrich_public_bodies": False,
+    "max_enrich_per_sync": 15,
 }
 
 
@@ -126,6 +129,8 @@ def load_browser_config(path: Path | None) -> dict[str, Any]:
         "sync_bookmarks": True,
         "sync_search_queries": True,
         "min_dwell_ms": 5_000,
+        "enrich_public_bodies": False,
+        "max_enrich_per_sync": 15,
     }
     if not path or not path.is_file():
         return cfg
@@ -146,6 +151,10 @@ def load_browser_config(path: Path | None) -> dict[str, Any]:
             cfg["sync_search_queries"] = bool(raw["sync_search_queries"])
         if "min_dwell_ms" in raw:
             cfg["min_dwell_ms"] = max(0, int(raw["min_dwell_ms"]))
+        if "enrich_public_bodies" in raw:
+            cfg["enrich_public_bodies"] = bool(raw["enrich_public_bodies"])
+        if "max_enrich_per_sync" in raw:
+            cfg["max_enrich_per_sync"] = max(1, min(50, int(raw["max_enrich_per_sync"])))
     return cfg
 
 
@@ -165,6 +174,8 @@ def save_browser_config(path: Path, config: dict[str, Any]) -> dict[str, Any]:
         "sync_bookmarks": bool(config.get("sync_bookmarks", True)),
         "sync_search_queries": bool(config.get("sync_search_queries", True)),
         "min_dwell_ms": max(0, int(config.get("min_dwell_ms", 5_000))),
+        "enrich_public_bodies": bool(config.get("enrich_public_bodies", False)),
+        "max_enrich_per_sync": max(1, min(50, int(config.get("max_enrich_per_sync", 15)))),
     }
     atomic_write_json(target, normalized, mode=0o600)
     return normalized
@@ -556,6 +567,27 @@ def _is_permission_error(exc: BaseException) -> bool:
     return isinstance(exc, PermissionError) or getattr(exc, "errno", None) in (errno.EPERM, errno.EACCES)
 
 
+def enrich_public_page_visit(
+    url: str,
+    *,
+    policy: dict[str, Any],
+    opener: Any | None = None,
+    dns_resolver: Any | None = None,
+) -> dict[str, Any] | None:
+    """Safely fetch and extract article body for a public HTTPS browser visit."""
+    return fetch_public_article(
+        url,
+        blocked_domains=policy.get("blocked_domains") or [],
+        local_only_domains=policy.get("local_only_domains") or [],
+        sensitive_substrings=_SENSITIVE_DOMAIN_SUBSTRINGS,
+        noise_hosts=_NOISE_HOSTS,
+        noise_host_prefixes=_NOISE_HOST_PREFIXES,
+        noise_path_markers=_NOISE_PATH_MARKERS,
+        opener=opener,
+        dns_resolver=dns_resolver,
+    )
+
+
 class BrowserHistoryCollector:
     """Read for Agent local Chromium/Safari/Firefox collector implementing `Collector`."""
 
@@ -588,6 +620,58 @@ class BrowserHistoryCollector:
         self.include_searches = (
             bool(include_searches) if include_searches is not None else bool(cfg["sync_search_queries"])
         )
+        self._article_fetcher = enrich_public_page_visit
+
+    def _enrich_page_visit_batch(
+        self,
+        events: list[RawEventIn],
+        *,
+        policy: dict[str, Any],
+        remaining_budget: int,
+        seen_urls: set[str],
+    ) -> int:
+        if remaining_budget <= 0 or not policy.get("enrich_public_bodies"):
+            return 0
+        used = 0
+        # Prioritize most recent visits on multi-day catch-up batches
+        for ev in reversed(events):
+            if used >= remaining_budget:
+                break
+            if ev.kind != "page_visit":
+                continue
+            tier = (ev.privacy or {}).get("tier") if isinstance(ev.privacy, dict) else getattr(ev.privacy, "tier", None)
+            if tier != "shareable":
+                continue
+            if ev.context.get("curation_tier") == "low_signal":
+                continue
+            # Validate original raw URL first so http://, credentials, or ?token= params are NEVER stripped away!
+            raw_url = str(ev.content.get("url") or "").strip()
+            url_norm = str(ev.content.get("url_norm") or "").strip()
+            fetch_url = raw_url or url_norm
+            dedup_key = url_norm or raw_url
+            if not fetch_url or dedup_key in seen_urls:
+                continue
+            seen_urls.add(dedup_key)
+            used += 1
+            try:
+                article = self._article_fetcher(fetch_url, policy=policy)
+            except Exception:
+                continue
+            if not article or not article.get("markdown"):
+                continue
+            ev.content["text"] = article["markdown"]
+            if article.get("summary"):
+                ev.content["summary"] = article["summary"]
+            if article.get("title") and len(str(article["title"])) >= 4:
+                ev.content["title"] = str(article["title"])[:240]
+            if article.get("author"):
+                ev.content["author"] = article["author"]
+            if article.get("site"):
+                ev.content["site"] = article["site"]
+            ev.context["body_enriched"] = True
+            ev.context["extractor"] = article.get("extractor") or "html_body"
+            ev.context["word_count"] = int(article.get("word_count") or 0)
+        return used
 
     def _load_policy(self) -> dict[str, Any]:
         return load_browser_config(self._config_path)
@@ -1110,6 +1194,8 @@ class BrowserHistoryCollector:
 
         permission_skipped: list[str] = []
         readable_sources = 0
+        enrich_budget = int(policy.get("max_enrich_per_sync", 15)) if policy.get("enrich_public_bodies") else 0
+        enriched_urls: set[str] = set()
 
         for src in self._sources():
             report.sources_scanned += 1
@@ -1169,6 +1255,14 @@ class BrowserHistoryCollector:
                     break
 
                 if events:
+                    if enrich_budget > 0:
+                        spent = self._enrich_page_visit_batch(
+                            events,
+                            policy=policy,
+                            remaining_budget=enrich_budget,
+                            seen_urls=enriched_urls,
+                        )
+                        enrich_budget = max(0, enrich_budget - spent)
                     res = sink.emit_batch(self.name, events)
                     report.events_emitted += len(events)
                     report.add_receipt(res)

@@ -16,12 +16,14 @@ import datetime
 import hashlib
 import json
 import os
+import stat
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from context_hub.audio_highlights import offsets as highlight_offsets
-from context_hub.cloud_files import local_file_stat
+from context_hub.cloud_files import is_placeholder, local_file_stat
 from context_hub.models import Privacy, RawEventIn
 from context_hub.recording_calendar import recording_zone
 from context_hub.scene_location import scene_label
@@ -600,6 +602,30 @@ class AudioCollector:
             "asr": sensevoice_model_status(self.paths.models_dir),
         }
 
+    @staticmethod
+    def _library_db_freshness(db_path: Path) -> tuple[int, int, int, int, int, int] | None:
+        """Return fail-closed (db_ino, db_size, db_mtime_ns, wal_ino, wal_size, wal_mtime_ns) or None on stat error."""
+        try:
+            st = db_path.stat()
+        except OSError:
+            return None
+        wal_ino = 0
+        wal_size = 0
+        wal_mtime_ns = 0
+        wal_path = Path(f"{db_path}-wal")
+        try:
+            wst = wal_path.stat()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+        else:
+            if wst.st_size > 0:
+                wal_ino = wst.st_ino
+                wal_size = wst.st_size
+                wal_mtime_ns = wst.st_mtime_ns
+        return st.st_ino, st.st_size, st.st_mtime_ns, wal_ino, wal_size, wal_mtime_ns
+
     def _sync_library_sqlite(
         self,
         library_dir: Path,
@@ -619,7 +645,26 @@ class AudioCollector:
         processed: dict[str, str] = dict(cursor.get("processed") or {})
         revisions: dict[str, str] = dict(cursor.get("revisions") or {})
 
-        st = db_path.stat()
+        fresh_before = self._library_db_freshness(db_path)
+        transcriber_sig = f"asr:{transcriber.engine_name}" if transcriber is not None else "none"
+        if (
+            cp
+            and fresh_before is not None
+            and cursor.get("all_handled") is True
+            and cursor.get("transcriber_sig") == transcriber_sig
+            and cursor.get("upgrade_apple_transcripts") is bool(self.upgrade_apple_transcripts)
+            and int(cp.get("inode") or 0) == fresh_before[0]
+            and int(cp.get("file_size") or 0) == fresh_before[1]
+            and int(cp.get("mtime_ns") or 0) == fresh_before[2]
+            and int(cursor.get("wal_ino") or 0) == fresh_before[3]
+            and int(cursor.get("wal_size") or 0) == fresh_before[4]
+            and int(cursor.get("wal_mtime_ns") or 0) == fresh_before[5]
+        ):
+            report.sources_unchanged += 1
+            total_known = int(cursor.get("total_known") or len(processed))
+            report.watermark = f"library_processed={len(processed)}/{total_known}"
+            return
+
         with open_readonly_sqlite(db_path) as conn:
             rows = conn.execute(
                 """SELECT r.id, r.session_id, r.sequence, r.started_at, r.ended_at,
@@ -631,8 +676,10 @@ class AudioCollector:
 
         events: list[RawEventIn] = []
         handled_this_pass = 0
+        all_handled = True
         for row in rows:
             if handled_this_pass >= self.max_segments_per_sync:
+                all_handled = False
                 break
             rid = str(row["id"])
             prior_sig = processed.get(rid)
@@ -672,6 +719,7 @@ class AudioCollector:
                 # temporarily absent. Still process restrictions immediately.
                 if revisions.get(rid) != revision:
                     _send_private_window(manifest, sink, report, rid, "record-for-agent/library")
+                    all_handled = False
                 continue
             if not apple_text or want_sensevoice:
                 _send_private_window(manifest, sink, report, rid, "record-for-agent/library")
@@ -680,6 +728,7 @@ class AudioCollector:
             if check is None:
                 _unverified_audio(manifest, sink, report, stats, rid, "library",
                                   protect=bool(apple_text and not want_sensevoice))
+                all_handled = False
                 continue
 
             text = ""
@@ -696,6 +745,7 @@ class AudioCollector:
                     and stats["asr_transcribed"] >= self.max_transcribe_per_sync
                 ):
                     stats["asr_deferred"] += 1
+                    all_handled = False
                     continue
                 try:
                     asr_res: ASRResult = transcriber.transcribe_file(audio_file)
@@ -717,8 +767,10 @@ class AudioCollector:
                             (existing_tr or {}).get("engine") or "apple-speech-transcriber"
                         )
                         locale = str((existing_tr or {}).get("locale") or "zh-CN")
+                        all_handled = False
                     else:
                         # Do not permanently checkpoint failed ASR without a fallback transcript
+                        all_handled = False
                         continue
             elif apple_text:
                 text = apple_text
@@ -741,15 +793,20 @@ class AudioCollector:
                 # No transcript and no transcriber (or missing audio file) yet; skip without marking permanently done
                 if transcriber is None:
                     stats["skipped_no_asr"] += 1
+                all_handled = False
                 continue
 
             if not check.current():
                 _unverified_audio(manifest, sink, report, stats, rid, "library",
                                   protect=bool(apple_text and not want_sensevoice))
+                all_handled = False
                 continue
             handled_this_pass += 1
-            processed[rid] = f"asr:{engine}" if asr_succeeded else f"existing:{engine}"
+            new_sig = f"asr:{engine}" if asr_succeeded else f"existing:{engine}"
+            processed[rid] = new_sig
             revisions[rid] = revision
+            if new_sig != desired_sig:
+                all_handled = False
 
             if not text.strip():
                 # Pure silence — checkpointed so we don't waste CPU re-running ASR
@@ -781,13 +838,32 @@ class AudioCollector:
         elif handled_this_pass == 0:
             report.sources_unchanged += 1
 
+        # Re-check freshness before persisting `all_handled` so a write during the pass is never missed.
+        fresh_after = self._library_db_freshness(db_path)
+        if all_handled and (fresh_before is None or fresh_after != fresh_before):
+            all_handled = False
+        st = db_path.stat()
+        wal_ino_out = fresh_before[3] if fresh_before is not None else 0
+        wal_size_out = fresh_before[4] if fresh_before is not None else 0
+        wal_mtime_out = fresh_before[5] if fresh_before is not None else 0
+
         checkpoints.put(
             self.name,
             source_key,
-            inode=st.st_ino,
-            file_size=st.st_size,
-            mtime_ns=st.st_mtime_ns,
-            cursor={"processed": processed, "revisions": revisions, "total_known": len(rows)},
+            inode=fresh_before[0] if fresh_before is not None else st.st_ino,
+            file_size=fresh_before[1] if fresh_before is not None else st.st_size,
+            mtime_ns=fresh_before[2] if fresh_before is not None else st.st_mtime_ns,
+            cursor={
+                "processed": processed,
+                "revisions": revisions,
+                "total_known": len(rows),
+                "wal_ino": wal_ino_out,
+                "wal_size": wal_size_out,
+                "wal_mtime_ns": wal_mtime_out,
+                "transcriber_sig": transcriber_sig,
+                "upgrade_apple_transcripts": bool(self.upgrade_apple_transcripts),
+                "all_handled": all_handled,
+            },
         )
         report.watermark = f"library_processed={len(processed)}/{len(rows)}"
 
@@ -803,26 +879,69 @@ class AudioCollector:
         """Ingest compressed `.m4a`/`.caf` + `.json` sidecars dropped by CloudKit Mac companion."""
         if inbox_dir.is_symlink() or not inbox_dir.is_dir():
             return
-        sidecars = sorted(p for p in inbox_dir.glob("*.json") if p.is_file() and not p.is_symlink())
-        if not sidecars:
+        # Single-pass os.scandir avoids O(N * 7) repeated lstat calls across thousands of unchanged sidecars.
+        case_insensitive_fs = sys.platform in {"darwin", "win32"}
+        json_entries: list[tuple[str, Path, os.stat_result]] = []
+        audio_by_stem: dict[str, dict[str, list[int]]] = {}
+        try:
+            with os.scandir(inbox_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith("."):
+                        continue
+                    p = Path(entry.path)
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(info.st_mode) or is_placeholder(p, info):
+                        continue
+                    suf = p.suffix
+                    if suf == ".json":
+                        json_entries.append((name, p, info))
+                    else:
+                        suf_key = suf.lower() if case_insensitive_fs else suf
+                        if suf_key in INBOX_AUDIO_SUFFIXES:
+                            stem_key = p.stem.lower() if case_insensitive_fs else p.stem
+                            audio_by_stem.setdefault(stem_key, {})[suf_key] = [
+                                info.st_ino,
+                                info.st_size,
+                                info.st_mtime_ns,
+                            ]
+        except OSError as exc:
+            report.skipped_errors += 1
+            report.errors.append(f"inbox-scan: {type(exc).__name__}")
             return
-        report.sources_scanned += len(sidecars)
+        if not json_entries:
+            return
+        json_entries.sort(key=lambda item: item[0])
+        report.sources_scanned += len(json_entries)
         pending: list[tuple[_StagedInput, RawEventIn | None, dict[str, Any]]] = []
         handled = 0
         known = checkpoints.get_all(self.name) if hasattr(checkpoints, "get_all") else None
 
-        for meta_path in sidecars:
+        for name, meta_path, st in json_entries:
             if handled >= self.max_segments_per_sync:
                 break
-            source_key = f"inbox:{meta_path.name}"
+            source_key = f"inbox:{name}"
             cp = (
                 known.get(source_key)
                 if known is not None
                 else checkpoints.get(self.name, source_key)
             )
-            st = local_file_stat(meta_path)
-            if not st:
+            stem_key = meta_path.stem.lower() if case_insensitive_fs else meta_path.stem
+            fast_assets = audio_by_stem.get(stem_key, {})
+            if (
+                cp
+                and (cp.get("cursor") or {}).get("assets", fast_assets) == fast_assets
+                and int(cp.get("inode") or 0) == st.st_ino
+                and int(cp.get("file_size") or 0) == st.st_size
+                and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
+            ):
+                report.sources_unchanged += 1
                 continue
+            # Re-verify canonical sibling_assets on the bounded non-skipped subset to guarantee
+            # 100% agreement with `_StagedInput.ready()` across case-sensitive & case-insensitive FS.
             assets = sibling_assets(meta_path, inbox=True)
             if (
                 cp

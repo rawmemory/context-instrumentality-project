@@ -849,6 +849,7 @@ def prepare_daily_dream_brief(
     episodes_packed: list[dict[str, Any]] = []
     all_evidence_ids: set[str] = set()
     episode_revisions: dict[str, int] = {}
+    episode_snapshots: dict[str, dict[str, Any]] = {}
     append_guards: dict[str, tuple[int, str]] = {}
     vault_receipts: list[dict[str, Any]] = []
     lookback_expanded = False
@@ -1039,8 +1040,24 @@ def prepare_daily_dream_brief(
                     or pending_audio or deferred or any(s.get("agent_questions") for s in samples)
                 ):
                     ep_title = samples[0]["title"]
+                ep_cnt_row = conn.execute(
+                    """SELECT COUNT(*) AS active_cnt,
+                              SUM(CASE WHEN r.privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable_cnt
+                       FROM episode_events ee JOIN raw_events r ON r.id = ee.raw_id
+                       WHERE ee.episode_id = ? AND r.deleted = 0""",
+                    (ep["id"],),
+                ).fetchone()
                 cursors[src] = idx
                 episode_revisions[ep["id"]] = ep["revision"]
+                episode_snapshots[ep["id"]] = {
+                    "revision": ep["revision"],
+                    "privacy_tier": str(ep["privacy_tier"] or "local_only"),
+                    "project": str(ep["project"] or ""),
+                    "status": str(ep["status"] or ""),
+                    "boundary_reason": str(ep["boundary_reason"] or ""),
+                    "active_event_count": int((ep_cnt_row["active_cnt"] or 0) if ep_cnt_row else 0),
+                    "shareable_event_count": int((ep_cnt_row["shareable_cnt"] or 0) if ep_cnt_row else 0),
+                }
                 if not dry_run:
                     append_guards[ep["id"]] = episode_snapshot(conn, ep)
                 for sp in samples:
@@ -1264,6 +1281,7 @@ def prepare_daily_dream_brief(
         "valid_evidence_ids": sorted(all_evidence_ids),
         "evidence_revisions": revisions,
         "episode_revisions": episode_revisions,
+        "episode_snapshots": episode_snapshots,
         "memory_revisions": {m["id"]: m["revision"] for m in existing_memories[:30]},
         "decision_revisions": {d["id"]: d["revision"] for d in existing_decisions[:20]},
         "inventory_memory_ids": [m["id"] for m in existing_memories[:30]
@@ -3345,7 +3363,7 @@ def run_daily_dream(
             done = store.finish_dream_run(
                 run_id,
                 status=final_status,
-                runner_kind=candidate_kinds[-1],
+                runner_kind=str(last_fail.get("runner") or candidate_kinds[-1]),
                 episodes_scanned=brief["episodes_count"],
                 episodes_triaged_noise=brief["triaged_noise_count"],
                 brief_path=brief["brief_path"],

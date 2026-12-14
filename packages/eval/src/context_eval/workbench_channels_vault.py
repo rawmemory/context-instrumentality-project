@@ -36,6 +36,7 @@ from context_collectors.audio.collector import AudioCollector, AudioPaths, disco
 from context_collectors.browser import (
     BrowserHistoryCollector,
     default_browser_config_path,
+    enrich_public_page_visit,
     load_browser_config,
     save_browser_config,
 )
@@ -105,6 +106,13 @@ class BrowserConfigIn(BaseModel):
     sync_bookmarks: bool = True
     sync_search_queries: bool = True
     min_dwell_ms: int = Field(default=5_000, ge=0, le=600_000)
+    enrich_public_bodies: bool | None = None
+    max_enrich_per_sync: int | None = Field(default=None, ge=1, le=50)
+
+
+class BrowserEnrichIn(BaseModel):
+    raw_id: str | None = None
+    limit: int = Field(default=10, ge=1, le=20)
 
 
 class ChatUploadIn(BaseModel):
@@ -738,7 +746,13 @@ def _inventory_by_source(db_path: Path, *, conn: sqlite3.Connection | None = Non
 
 
 def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
-    out: dict[str, Any] = {"by_kind": {}, "by_connector": {}, "mv3_connected": False}
+    out: dict[str, Any] = {
+        "by_kind": {},
+        "by_connector": {},
+        "mv3_connected": False,
+        "history_only_visits": 0,
+        "body_captured_visits": 0,
+    }
     if conn is None and not db_path.is_file():
         return out
     owned_conn = conn is None
@@ -749,7 +763,11 @@ def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None)
     try:
         conn_agg: dict[str, list[int]] = {}
         for r in active_conn.execute(
-            """SELECT kind, connector, COUNT(*) AS cnt, MAX(t_start) AS last_ts
+            """SELECT kind, connector, COUNT(*) AS cnt, MAX(t_start) AS last_ts,
+                      SUM(CASE WHEN kind IN ('page_visit', 'page_read', 'page_pin')
+                                AND MAX(COALESCE(body_char_len, 0), LENGTH(body_text)) >= 300 THEN 1 ELSE 0 END) AS rich_cnt,
+                      SUM(CASE WHEN kind = 'page_visit'
+                                AND MAX(COALESCE(body_char_len, 0), LENGTH(body_text)) < 300 THEN 1 ELSE 0 END) AS thin_visit_cnt
                FROM raw_events
                WHERE deleted = 0 AND source = 'browser'
                GROUP BY kind, connector"""
@@ -758,6 +776,8 @@ def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None)
             c = int(r["cnt"] or 0)
             ts = int(r["last_ts"] or 0)
             out["by_kind"][k] = out["by_kind"].get(k, 0) + c
+            out["body_captured_visits"] += int(r["rich_cnt"] or 0)
+            out["history_only_visits"] += int(r["thin_visit_cnt"] or 0)
             conn_name = str(r["connector"] or "")
             prev = conn_agg.get(conn_name)
             if prev is None:
@@ -1081,21 +1101,27 @@ def _invalidate_ai_chat_cache(db_path: Path | None = None) -> None:
 
 
 def _probe_raw_events_state(conn: sqlite3.Connection) -> tuple[int, int, int, dict[str, int]]:
-    """Covering-index probe (idx_raw_privacy_time) returning (active_cnt, del_cnt, max_rid, priv_active)."""
+    """Fast single-snapshot covering-index probe returning (active_cnt, del_cnt, max_rid, priv_active).
+
+    Computes `MAX(rowid)` via an uncorrelated scalar subquery (single O(log N) PK seek) inside the
+    same SQLite statement as the covering-index `GROUP BY privacy_tier, deleted` scan, preserving
+    single-snapshot atomicity under autocommit WAL reads while dropping 330k-row probe time from
+    ~295ms -> ~15ms.
+    """
     probe_rows = conn.execute(
-        """SELECT privacy_tier, deleted, COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS max_rid
+        """SELECT privacy_tier,
+                  deleted,
+                  COUNT(*) AS cnt,
+                  (SELECT COALESCE(MAX(rowid), 0) FROM raw_events) AS max_rid
            FROM raw_events
            GROUP BY privacy_tier, deleted"""
     ).fetchall()
+    cur_max_rid = int(probe_rows[0]["max_rid"] or 0) if probe_rows else 0
     cur_active_cnt = 0
     cur_del_cnt = 0
-    cur_max_rid = 0
     cur_priv_active: dict[str, int] = {}
     for pr in probe_rows:
         c = int(pr["cnt"] or 0)
-        mr = int(pr["max_rid"] or 0)
-        if mr > cur_max_rid:
-            cur_max_rid = mr
         if int(pr["deleted"] or 0) == 0:
             cur_active_cnt += c
             pt = str(pr["privacy_tier"] or "")
@@ -1612,10 +1638,9 @@ def _get_im_sessions_by_key(
                           SUM(CASE WHEN privacy_tier = 'redacted' THEN 1 ELSE 0 END) AS redacted_cnt,
                           COUNT(*) AS message_count,
                           MAX(t_start) AS last_t_start
-                   FROM raw_events
-                   WHERE deleted = 0
+                   FROM raw_events {index_hint}
+                   WHERE {rowid_prefix}deleted = 0
                      {where_src_clause}
-                     {rowid_clause}
                      AND kind NOT IN ('moment_post', 'article_read', 'favorite_item', 'channel_video', 'miniprogram_view')
                      AND json_extract(event_json, '$.context.session_id') IS NOT NULL
                      AND json_extract(event_json, '$.context.session_id') != ''
@@ -1624,16 +1649,26 @@ def _get_im_sessions_by_key(
                    GROUP BY sid, source"""
 
             if delta_base is not None:
+                # Force INTEGER PRIMARY KEY seek (`rowid > ?`) via `NOT INDEXED`; otherwise SQLite's
+                # planner chooses `SCAN raw_events USING INDEX idx_raw_source_session` across 300k+ rows!
                 rows = active_conn.execute(
-                    agg_sql_tmpl.format(where_src_clause=where_src_delta, rowid_clause="AND rowid > ?"),
-                    [*params, prev_max_rid],
+                    agg_sql_tmpl.format(
+                        index_hint="NOT INDEXED",
+                        rowid_prefix="rowid > ? AND ",
+                        where_src_clause=where_src_delta,
+                    ),
+                    [prev_max_rid, *params],
                 ).fetchall()
                 by_key = delta_base
                 for r in rows:
                     _merge_im_session_row(by_key, r)
             else:
                 rows = active_conn.execute(
-                    agg_sql_tmpl.format(where_src_clause=where_src, rowid_clause=""),
+                    agg_sql_tmpl.format(
+                        index_hint="",
+                        rowid_prefix="",
+                        where_src_clause=where_src,
+                    ),
                     params,
                 ).fetchall()
                 by_key = {}
@@ -4127,9 +4162,125 @@ def build_channels_and_vault_router(
 
     @router.post("/api/channels/browser/config")
     def browser_save_config(body: BrowserConfigIn) -> dict[str, Any]:
-        saved = save_browser_config(browser_cfg_path, body.model_dump())
+        existing_cfg = load_browser_config(browser_cfg_path)
+        payload = body.model_dump()
+        if payload.get("enrich_public_bodies") is None:
+            payload["enrich_public_bodies"] = existing_cfg["enrich_public_bodies"]
+        if payload.get("max_enrich_per_sync") is None:
+            payload["max_enrich_per_sync"] = existing_cfg["max_enrich_per_sync"]
+        saved = save_browser_config(browser_cfg_path, payload)
         _invalidate_doctors("browser")
         return {"config": saved}
+
+    @router.post("/api/channels/browser/enrich")
+    def browser_enrich_bodies(body: BrowserEnrichIn) -> dict[str, Any]:
+        """On-demand SSRF-safe public article body enrichment for History-only browser visits."""
+        policy = load_browser_config(browser_cfg_path)
+        targets: list[dict[str, Any]] = []
+        if body.raw_id:
+            try:
+                ev = store.get_raw(body.raw_id, agent=False)
+            except HubStoreError as exc:
+                raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+            if ev.get("source") != "browser":
+                raise HTTPException(status_code=404, detail="Browser event not found")
+            if ev.get("kind") != "page_visit":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Only History-only page_visit events may be enriched without overwriting notes or clips",
+                )
+            targets = [ev]
+        else:
+            candidates = store.list_raw(sources=["browser"], limit=100, agent=False)
+            for row in candidates:
+                if row.get("kind") != "page_visit":
+                    continue
+                if (row.get("privacy") or {}).get("tier") != "shareable":
+                    continue
+                ctx = row.get("context") or {}
+                if ctx.get("body_enriched") or ctx.get("curation_tier") == "low_signal":
+                    continue
+                if len(str(row.get("body_text") or "")) >= 300:
+                    continue
+                targets.append(row)
+                if len(targets) >= body.limit:
+                    break
+
+        enriched = 0
+        skipped = 0
+        updated_ids: list[str] = []
+        url_cache: dict[str, dict[str, Any] | None] = {}
+        batch_deadline = time.monotonic() + 25.0
+        for row in targets:
+            if time.monotonic() > batch_deadline:
+                skipped += 1
+                continue
+            if row.get("kind") != "page_visit" or (row.get("privacy") or {}).get("tier") != "shareable":
+                skipped += 1
+                continue
+            content = dict(row.get("content") or {})
+            ctx = dict(row.get("context") or {})
+            prov = dict(row.get("provenance") or {})
+            # Validate original URL before normalized URL so http://, credentials, and ?token= stay blocked
+            raw_url = str(content.get("url") or "").strip()
+            url_norm = str(content.get("url_norm") or "").strip()
+            fetch_url = raw_url or url_norm
+            if not fetch_url or not prov.get("connector") or not prov.get("source_id"):
+                skipped += 1
+                continue
+            if fetch_url not in url_cache:
+                try:
+                    url_cache[fetch_url] = enrich_public_page_visit(fetch_url, policy=policy)
+                except Exception:
+                    url_cache[fetch_url] = None
+            article = url_cache[fetch_url]
+            if not article or not article.get("markdown"):
+                skipped += 1
+                continue
+            content["text"] = article["markdown"]
+            content.pop("body_blob_sha256", None)
+            if article.get("summary"):
+                content["summary"] = article["summary"]
+            if article.get("title") and len(str(article["title"])) >= 4:
+                content["title"] = str(article["title"])[:240]
+            if article.get("author"):
+                content["author"] = article["author"]
+            if article.get("site"):
+                content["site"] = article["site"]
+            ctx["body_enriched"] = True
+            ctx["extractor"] = article.get("extractor") or "html_body"
+            ctx["word_count"] = int(article.get("word_count") or 0)
+            prov.pop("content_hash", None)
+            try:
+                store.ingest_event(
+                    {
+                        "source": "browser",
+                        "kind": row["kind"],
+                        "t_start": row["t_start"],
+                        "t_end": row.get("t_end") or row["t_start"],
+                        "actor": row.get("actor") or "self",
+                        "device_id": row.get("device_id") or "local-mac",
+                        "attention": row.get("attention"),
+                        "project": row.get("project"),
+                        "content": content,
+                        "context": ctx,
+                        "provenance": prov,
+                        "privacy": row.get("privacy") or {"tier": "shareable"},
+                    }
+                )
+            except HubStoreError:
+                skipped += 1
+                continue
+            enriched += 1
+            updated_ids.append(str(row["id"]))
+        if enriched > 0:
+            _invalidate_event_caches()
+        return {
+            "attempted": len(targets),
+            "enriched": enriched,
+            "skipped": skipped,
+            "updated_ids": updated_ids,
+        }
 
     @router.get("/api/channels/browser/recent")
     def browser_recent(limit: int = 30) -> dict[str, Any]:

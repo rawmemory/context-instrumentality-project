@@ -1162,8 +1162,9 @@ def test_plugin_scheduler_cooldown_privacy_pause_and_daemon_autostart(tmp_path: 
                             sys.executable,
                             "-c",
                             (
-                                f"import json, pathlib; p = pathlib.Path({str(counter_file)!r}); "
-                                "n = int(p.read_text().strip()) + 1; p.write_text(str(n)); "
+                                f"import json, os, pathlib; p = pathlib.Path({str(counter_file)!r}); "
+                                "n = int(p.read_text().strip()) + 1; "
+                                "tmp = p.with_suffix('.tmp'); tmp.write_text(str(n)); os.replace(tmp, p); "
                                 'print(json.dumps({"status": "ok", "ingest": {"created": 1}}))'
                             ),
                         ],
@@ -1243,7 +1244,10 @@ def test_plugin_scheduler_cooldown_privacy_pause_and_daemon_autostart(tmp_path: 
         )
         assert st_start["running"] is True
         deadline = time.monotonic() + 5.0
-        while int(counter_file.read_text(encoding="utf-8").strip()) < 2 and time.monotonic() < deadline:
+        while time.monotonic() < deadline:
+            raw_cnt = counter_file.read_text(encoding="utf-8").strip()
+            if raw_cnt and int(raw_cnt) >= 2:
+                break
             time.sleep(0.05)
         assert int(counter_file.read_text(encoding="utf-8").strip()) >= 2
         st_stop = mgr.stop_background_scheduler(timeout_s=3.0)

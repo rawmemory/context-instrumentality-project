@@ -439,6 +439,13 @@ def test_daily_replay_preserves_citations_across_append_recall_and_withdrawal(hu
         path = hub.data_dir / "dream_runs" / run["run_key"] / "manifest.json"
         inventory = json.loads(path.read_text())
         assert len(inventory["valid_evidence_ids"]) == 149
+        # Keep the persisted episode counts for readers of the daily manifest.
+        # The stronger in-flight guards belong only to the current process.
+        assert "_append_guards" not in inventory
+        snapshots = inventory["episode_snapshots"]
+        assert set(snapshots) == set(inventory["episode_ids"])
+        assert sum(s["active_event_count"] for s in snapshots.values()) == 149
+        assert sum(s["shareable_event_count"] for s in snapshots.values()) == 149
         refs = inventory["episode_evidence_map"]
         stable_refs.append(refs["ep_sample_5"][0])
         writer = HubStore(hub.data_dir)

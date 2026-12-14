@@ -126,9 +126,19 @@ _IGNORED_PATH_MARKERS = (
     "/usr/lib/",
     "/usr/local/",
     "/opt/homebrew/",
+    "/.agents/",
+    "/.config/orca/",
     "/.gemini/antigravity/brain/",
+    "/.gemini/config/",
+    "/.gemini/skills/",
+    "/.gemini/tmp/",
     "/.codex/sessions/",
+    "/.codex/skills/",
+    "/.codex/plugins/",
     "/.claude/projects/",
+    "/.claude/skills/",
+    "/.claude/plugins/",
+    "/.local/share/context-hub-v2/",
     "/node_modules/",
 )
 
@@ -186,9 +196,10 @@ def _is_user_home_dir(path: Path) -> bool:
 
 def _is_ignored_system_path(text: str) -> bool:
     low = text.replace("\\", "/").lower()
-    if any(marker in low for marker in _IGNORED_PATH_MARKERS):
+    low_dir = f"{low.rstrip('/')}/"
+    if any(marker in low_dir for marker in _IGNORED_PATH_MARKERS):
         return True
-    return low.startswith(("/system/", "/usr/", "/opt/", "/applications/", "/bin/", "/sbin/"))
+    return low_dir.startswith(("/system/", "/usr/", "/opt/", "/applications/", "/bin/", "/sbin/"))
 
 
 def _resolve_worktree_parent_repo(git_file: Path) -> str | None:

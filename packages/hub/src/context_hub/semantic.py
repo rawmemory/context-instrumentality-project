@@ -19,6 +19,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from .temporal import TemporalWindow, relative_date_phrases, turn_time_proximity
+
 DEFAULT_EMBED_MODEL = os.environ.get("RAW_MEMORY_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
 DEFAULT_RERANK_MODEL = os.environ.get("RAW_MEMORY_RERANK_MODEL", "Xenova/ms-marco-MiniLM-L-12-v2")
 MULTILINGUAL_EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
@@ -27,11 +29,72 @@ MULTILINGUAL_RERANK_MODEL = os.environ.get(
 )
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 _ASSISTANT_RECALL_RE = re.compile(
-    r"\b(?:did you|you (?:recommended|suggested|provided|mentioned|told|said|gave|listed|wrote|explained|proposed|shared)"
+    r"\b(?:did you|you (?:had |previously |earlier )?(?:recommended|suggested|provided|mentioned|"
+    r"told|said|gave|listed|wrote|explained|proposed|shared|made|created|outlined|described|sent)"
     r"|your (?:previous|earlier|last) (?:recommendation|suggestion|advice|list|response|answer)"
-    r"|remind me\b|we (?:discussed|talked about)|our previous (?:chat|conversation|discussion))\b"
-    r"|你(?:之前|上次)?(?:推荐|建议|说过|提到|告诉|列出|写的)|提醒我(?:一下|之前)",
+    r"|your (?:recommendation|suggestion|response|answer) (?:earlier|last time))\b"
+    r"|你(?:之前|上次)(?:推荐|建议|说过|提到|告诉|列出|写的)|你(?:推荐的|建议的|说过|提到过|写的)",
     re.I,
+)
+_SHARED_RECALL_RE = re.compile(
+    r"\b(?:remind me|we (?:discussed|talked about)|our previous (?:chat|conversation|discussion))\b"
+    r"|提醒我(?:一下|之前)",
+    re.I,
+)
+_ADVICE_RE = re.compile(
+    r"\b(?:(?:can|could|would|will) you (?:please )?(?:suggest|recommend|advise)|"
+    r"any (?:\w+ ){0,2}(?:ideas|advice|tips|suggestions|recommendations)|"
+    r"what (?:do you think|should I)|do you think (?:it|I)|"
+    r"(?:please |^)(?:recommend|suggest))\b"
+    r"|有什么(?:建议|推荐)|帮我推荐|你觉得我该",
+    re.I,
+)
+_PREFERENCE_RE = re.compile(
+    r"\b(?:I (?:also |really |usually |always |generally )?(?:like|love|prefer|enjoy|avoid|"
+    r"dislike|hate|use|need|can['’]t|cannot)|I (?:usually|always|often)|"
+    r"I(?:['’]m| am) (?:a |an )?(?:allergic|sensitive|intolerant|vegetarian|vegan)|"
+    r"my (?:favou?rite|usual|preferred|allergies|diet))\b"
+    r"|我(?:更?喜欢|偏好|习惯|通常|不能|不吃|常用)|过敏",
+    re.I,
+)
+_TIME_QUESTION_RE = re.compile(
+    r"(?:^|[.?!]\s+)\s*when\b|"
+    r"\b(?:(?:what|which) (?:date|day|year|month|time)|how (?:long|many (?:days|weeks|months|years))|"
+    r"how (?:many|much)\b[^?!.]{1,100}\b(?:before|after|since)|"
+    r"most recently|(?:first|earlier|later)(?=[?,:]|\s+(?:in|out of|between)\b|$))\b"
+    r"|何时|什么时候|多久|最早|最近一次",
+    re.I,
+)
+_QUANTITY_QUESTION_RE = re.compile(r"\b(?:how many|how much|what percentage)\b|多少|百分之几", re.I)
+_VALUE_PATTERNS = (
+    (
+        re.compile(r"\bwhat time\b|几点", re.I),
+        re.compile(r"\b\d{1,2}(?::[0-5]\d|\s*[ap]\.?m\.?)\b|\d{1,2}点", re.I),
+    ),
+    (re.compile(r"\bwhat year\b|哪一年", re.I), re.compile(r"\b(?:19|20)\d{2}\b|\d{4}年")),
+    (re.compile(r"\bpercentage\b|百分之几", re.I), re.compile(r"\d\s*(?:%|per ?cent)|百分之", re.I)),
+    (
+        re.compile(r"\b(?:cost|paid|price|money|spent|spend|fare|budget)\b|多少钱|花了多少", re.I),
+        re.compile(r"[$£€¥]\s*\d|\d\s*(?:dollars?|euros?|pounds?|元)", re.I),
+    ),
+)
+_VISUAL_QUESTION_RE = re.compile(
+    r"\b(?:photos?|pictures?|images?|screenshots?|depict(?:s|ed)?|look(?:s|ed)? like)\b|照片|图片|截图",
+    re.I,
+)
+_REACTION_RE = re.compile(
+    r"^(?:wow|sounds|(?:so )?glad|great|awesome|congrats|amazing|cool|nice|oh|yeah)\b"
+    r"|^(?:哇|听起来|太好了|恭喜)",
+    re.I,
+)
+_SPEECH_ACT_RE = re.compile(
+    r"\b(?:ask(?:ed|ing)?|questions?|repl(?:y|ied)|respond(?:ed)?|react(?:ed|ion)?|response|"
+    r"say|said|answer(?:ed)?)\b|问了|说了|回答|回应|反应",
+    re.I,
+)
+_FIRST_HAND_RE = re.compile(r"\b(?:I|we|my|our|me)\b|我", re.I)
+_SELF_RECALL_RE = re.compile(
+    r"\b(?:what|which|where|when|why|how)\s+(?:(?:did|do|have|was) )?I\b", re.I
 )
 
 _MODEL_CACHE: dict[str, Any] = {}
@@ -40,7 +103,88 @@ _RERANKER_CACHE: dict[str, Any] = {}
 
 def query_targets_assistant(query: str) -> bool:
     """Return True if the query explicitly recalls a prior assistant response/recommendation."""
-    return bool(_ASSISTANT_RECALL_RE.search(query or ""))
+    if _ASSISTANT_RECALL_RE.search(query or ""):
+        return True
+    return bool(
+        _SHARED_RECALL_RE.search(query or "")
+        and not _SELF_RECALL_RE.search(query)
+        and not _ADVICE_RE.search(query)
+    )
+
+
+def conversation_turn_bonus(
+    query: str,
+    actor: str,
+    text: str,
+    *,
+    recorded_ms: int = 0,
+    window: TemporalWindow | None = None,
+) -> float:
+    """Soft authority prior for recall, requests for advice and dated personal events."""
+    bonus = 0.0
+    if recorded_ms > 0 and window is not None and window.specificity == "point":
+        proximity = turn_time_proximity(text, recorded_ms, window)
+        if proximity > 0.2:
+            bonus += 0.34 * proximity
+    role = actor.casefold()
+    if query_targets_assistant(query):
+        # A shared discussion may have started with a user-supplied source.
+        # Reserve the strong authority prior for explicit attribution.
+        if role == "assistant":
+            bonus += 0.40 if _ASSISTANT_RECALL_RE.search(query) else 0.14
+        return bonus
+    if role not in ("self", "user"):
+        return bonus
+    if _ADVICE_RE.search(query):
+        return bonus + 0.28 + (0.20 if _PREFERENCE_RE.search(text) else 0.0)
+    if _QUANTITY_QUESTION_RE.search(query):
+        bonus += 0.08
+    # Require the requested unit. A timestamp in the session header or an
+    # unrelated number in a turn is not evidence for an amount.
+    if any(intent.search(query) and value.search(text) for intent, value in _VALUE_PATTERNS):
+        bonus += 0.10
+    if _TIME_QUESTION_RE.search(query):
+        return bonus + 0.24 + (0.10 if relative_date_phrases(text) else 0.0)
+    return bonus + 0.16
+
+
+def recall_passage(query: str, text: str, previous: str) -> str:
+    """Keep a bounded answer passage and its prompt, even for non-question instructions."""
+    from .blob_store import extract_query_centered_snippet
+
+    excerpt, _ = extract_query_centered_snippet(text, query, max_chars=850)
+    if previous:
+        excerpt += f"\n[In reply to] {previous[:180]}"
+    return excerpt
+
+
+def dialogue_evidence_bonus(
+    query: str, text: str, *, has_attachment: bool = False, open_inference: bool = False
+) -> float:
+    """Favor factual answers over conversational echoes without rewarding every pronoun."""
+    timed = bool(_TIME_QUESTION_RE.search(query))
+    text = text.strip()
+    statements = " ".join(
+        s for s in re.split(r"(?<=[.!?])\s+|(?<=[。！？])", text) if not s.endswith(("?", "？"))
+    )
+    firsthand = bool(_FIRST_HAND_RE.search(statements))
+    if not (timed or open_inference):
+        # A photograph need not answer a question about the surrounding discussion.
+        if has_attachment:
+            return 0.02 if _VISUAL_QUESTION_RE.search(query) else 0.0
+        if firsthand or _SPEECH_ACT_RE.search(query):
+            return 0.0
+        if text.endswith(("?", "？")) or (_REACTION_RE.search(text) and len(text) <= 160):
+            return -0.08
+        return 0.0
+
+    # Dated experiences and open-ended inferences benefit from personal context.
+    score = 0.06 if has_attachment else 0.0
+    if firsthand and (len(statements.split()) >= 4 or _CJK_RE.search(statements)):
+        score += 0.10
+    if timed and relative_date_phrases(statements):
+        score += 0.12
+    return score
 
 
 def select_rerank_model(query: str, override: str | None = None) -> str:
@@ -107,7 +251,13 @@ def rerank_candidates(
         return []
     reranker = get_reranker(model_name)
     docs = [txt[:max_chars] for _, txt in candidates]
-    scores = [float(s) for s in reranker.rerank(query.strip(), docs)]
+    # Limit padding from long answers. Restore input order before sorting to
+    # preserve the original stable tie-break, including for duplicate passages.
+    order = sorted(range(len(docs)), key=lambda i: len(docs[i]))
+    scores = [0.0] * len(docs)
+    logits = reranker.rerank(query.strip(), [docs[i] for i in order], batch_size=8)
+    for i, logit in zip(order, logits, strict=True):
+        scores[i] = float(logit)
     paired = [(candidates[i][0], scores[i]) for i in range(len(candidates))]
     paired.sort(key=lambda kv: kv[1], reverse=True)
     return paired

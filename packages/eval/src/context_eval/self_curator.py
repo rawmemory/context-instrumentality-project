@@ -20,12 +20,14 @@ Supports both:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from context_hub.atomic_io import atomic_write_json
 from context_hub.graph import extract_query_entities
 from context_hub.temporal import annotate_relative_dates, ensure_date_has_weekday
 
@@ -93,6 +95,15 @@ _FIRST_PERSON_FACT_RE = re.compile(
     re.I,
 )
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_PERSONAL_STATEMENT = re.compile(
+    r"\b(?:I|we|he|she|they|you|[A-Z][a-z]+)\s+"
+    r"(?:(?:live|work|play|own|use|need|prefer|love|like|enjoy)s?|teach(?:es)?|stud(?:y|ies)|"
+    r"moved|joined|started|finished|bought|built|visited|won|met|graduated|have|has|had)\b"
+    r"|\b(?:I['’]m|I am|[Hh]e is|[Ss]he is|[Tt]hey are|[Yy]ou are|[Ii]t was)\s+"
+    r"(?:an?\s+\w+|[A-Z][a-z]+|\d+)",
+)
+_ANSWER_DETAIL = re.compile(r"\b(?:\d+|[A-Z][a-z]+ [A-Z][a-z]+)\b")
+_REFERENTIAL_ANSWER = re.compile(r"\b(?:he|she|they|it|that|those)\b", re.I)
 
 
 def _classify_facets(text: str) -> list[str]:
@@ -100,11 +111,17 @@ def _classify_facets(text: str) -> list[str]:
     return matched or ["general"]
 
 
-def _is_salient_fact_sentence(sent: str) -> bool:
+def _is_salient_fact_sentence(sent: str, *, answering: bool = False) -> bool:
     s = sent.strip()
-    if len(s) < 18 or s.endswith("?"):
+    if not s or s.endswith(("?", "？")):
         return False
-    if _FIRST_PERSON_FACT_RE.search(s):
+    if _PERSONAL_STATEMENT.search(s):
+        return True
+    if answering and _ANSWER_DETAIL.search(s):
+        return True
+    if len(s) < 18:
+        return False
+    if _FIRST_PERSON_FACT_RE.search(s) or (answering and _REFERENTIAL_ANSWER.search(s)):
         return True
     return any(pat.search(s) for _, pat in _FACET_PATTERNS)
 
@@ -128,14 +145,17 @@ def build_self_curated_locomo_artifacts(
       - `memories_payload`: list of HubStore L3 memory dicts with `evidence_ids`
       - `entity_profile_cards`: `{speaker_lower -> formatted_profile_card}`
     """
-    sample_id = str(sample.get("sample_id", conv_idx))
+    conv = sample["conversation"]
     cache_file: Path | None = None
     if cache_dir is not None:
         try:
             cache_dir = Path(cache_dir).expanduser()
             cache_dir.mkdir(parents=True, exist_ok=True)
-            tag = "llm" if (use_llm and llm_cfg is not None) else "local"
-            cache_file = cache_dir / f"locomo_self_curated_{tag}_{sample_id}.json"
+            # Key only on raw input, never on questions, labels or supplied summaries.
+            tag = "llm" if (use_llm and llm_cfg is not None) else "local_v2"
+            raw = json.dumps(conv, ensure_ascii=False, sort_keys=True).encode()
+            digest = hashlib.sha256(raw).hexdigest()
+            cache_file = cache_dir / f"locomo_self_curated_{tag}_{conv_idx}_{digest}.json"
             if cache_file.is_file():
                 cached = json.loads(cache_file.read_text(encoding="utf-8"))
                 hydrated_mems: list[dict[str, Any]] = []
@@ -155,7 +175,6 @@ def build_self_curated_locomo_artifacts(
         except Exception:
             cache_file = None
 
-    conv = sample["conversation"]
     session_nums = sorted(
         int(k.split("_")[1])
         for k in conv
@@ -236,9 +255,14 @@ def build_self_curated_locomo_artifacts(
                 if not text:
                     continue
                 anchored = annotate_relative_dates(text, t_sess)
+                prev = turns_in[tidx - 1] if tidx else {}
+                answering = (
+                    prev.get("speaker") != speaker
+                    and str(prev.get("text") or "").rstrip().endswith(("?", "？"))
+                )
                 for sent in _SENT_SPLIT_RE.split(anchored):
                     sent_c = sent.strip()
-                    if not _is_salient_fact_sentence(sent_c):
+                    if not _is_salient_fact_sentence(sent_c, answering=answering):
                         continue
                     facets = _classify_facets(sent_c)
                     # Keep concise atomic snippet
@@ -294,17 +318,13 @@ def build_self_curated_locomo_artifacts(
 
     if cache_file is not None:
         with contextlib.suppress(Exception):
-            cache_file.write_text(
-                json.dumps(
-                    {
-                        "session_summaries": {str(k): v for k, v in session_summaries.items()},
-                        "memories_payload": memories_payload,
-                        "entity_profile_cards": entity_profile_cards,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
+            atomic_write_json(
+                cache_file,
+                {
+                    "session_summaries": {str(k): v for k, v in session_summaries.items()},
+                    "memories_payload": memories_payload,
+                    "entity_profile_cards": entity_profile_cards,
+                },
             )
 
     return session_summaries, memories_payload, entity_profile_cards

@@ -661,3 +661,9 @@ def extract_event_timestamps_ms(text: str, reference_time_ms: int) -> list[int]:
                 found.append(ev_ms)
     return found
 
+
+def turn_time_proximity(text: str, recorded_ms: int, window: TemporalWindow) -> float:
+    """Consider both the recording date and event dates relative to that recording."""
+    dates = [recorded_ms, *extract_event_timestamps_ms(text, recorded_ms)]
+    return max(temporal_proximity_score(ts, ts, window) for ts in dates)
+
