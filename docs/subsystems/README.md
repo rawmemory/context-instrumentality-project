@@ -15,6 +15,15 @@ Authoritative map of Raw Memory's subsystems, source-of-truth files, core invari
 | **Native macOS Desktop Shell (`Raw Memory.app`)** | `native/RawMemoryApp/Sources/RawMemoryApp/`<br>`native/RawMemoryApp/scripts/build_app.sh` | Neutral menu-bar shell (`LSUIElement`), 0ms event-driven focus sensor, dual-layer AppKit drag (`TitlebarDragNSView` + `windowDrag` JS bridge), explicit Edit menu & `⌘R` reload, clean ad-hoc signing (`SIGN_IDENTITY="-"`) for public releases. | `make app` |
 | **Meta Eval & Benchmarks** | `packages/eval/src/context_eval/fidelity.py`<br>`packages/eval/src/context_eval/frozen_bench.py`<br>`packages/eval/src/context_eval/standard_benchmarks.py` | Reproducible LoCoMo / LongMemEval / RFC-0003 benchmarks & Claim-to-Evidence fidelity checks with zero external LLM calls. | `uv run pytest tests/test_standard_benchmarks_and_workbench.py` |
 
+### Local retrieval benchmarks
+
+For `bench run` and `bench-e2e-academic prepare`, `--cache-dir` controls both the embedding database and
+the self-curation cache, even with an explicit dataset path. Direct calls to `evaluate_locomo`
+only persist self-curation artifacts with an explicit `self_curate_cache_dir`. Deterministic curation
+keys derive from the raw conversation and extractor version. Only oracle modes may access supplied
+summaries and observations. Profile cards are reader context and do not count as retrieved turns.
+Verify with `uv run pytest tests/test_conversation_retrieval.py tests/test_v10_leaderboard_optimizations.py`.
+
 ### Recording identity and delivery (REC-61, REC-87, REC-219)
 
 `context_collectors/audio/icloud.py` inventories native `Documents/Recordings/<day>` using metadata only.

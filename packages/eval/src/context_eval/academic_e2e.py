@@ -53,6 +53,7 @@ from .standard_benchmarks import (
     _parse_locomo_datetime_ms,
     _parse_locomo_evidence,
     _parse_longmemeval_datetime_ms,
+    _rerank_chat_turns,
     _retrieve_locomo_ranked,
     compute_ranking_metrics,
     iter_json_array,
@@ -261,18 +262,14 @@ def prepare_longmemeval_e2e_pack(
     from context_hub.semantic import (
         DEFAULT_EMBED_MODEL,
         PersistentEmbedCache,
-        calibrate_rerank_blend,
         cosine_top_k,
-        query_targets_assistant,
-        rerank_candidates,
         reranker_available,
         rrf_fuse_lists,
-        select_rerank_model,
     )
     from context_hub.temporal import (
         TemporalWindow,
-        extract_event_timestamps_ms,
         temporal_proximity_score,
+        turn_time_proximity,
     )
 
     if stratified_per_cat is not None:
@@ -467,13 +464,9 @@ def prepare_longmemeval_e2e_pack(
                             for rid, sc in sem_turn_pairs:
                                 sid_t = raw_to_sess.get(rid, "")
                                 t_ms_t = sess_date_ms_map.get(sid_t, 0)
-                                prox_t = temporal_proximity_score(t_ms_t, t_ms_t, tw_obj)
-                                # Bi-temporal: also check resolved event timestamps mentioned inside the turn
-                                ev_times = extract_event_timestamps_ms(
-                                    raw_to_meta.get(rid, ("user", "", "", ""))[2], t_ms_t
+                                prox_t = turn_time_proximity(
+                                    raw_to_meta.get(rid, ("", "", "", ""))[2], t_ms_t, tw_obj
                                 )
-                                for ev_ms in ev_times:
-                                    prox_t = max(prox_t, temporal_proximity_score(ev_ms, ev_ms, tw_obj))
                                 if prox_t > 0.15:
                                     tw_turn_scored.append((rid, 0.55 * sc + 0.45 * prox_t))
                             tw_turn_scored.sort(key=lambda kv: kv[1], reverse=True)
@@ -487,45 +480,15 @@ def prepare_longmemeval_e2e_pack(
                         fused_turns = rrf_fuse_lists(turn_lists, k=20.0)
                         if use_reranker and reranker_available() and fused_turns:
                             ce_pool = fused_turns[:28]
-                            ce_pairs: list[tuple[str, str]] = []
-                            for rid in ce_pool:
-                                role, sdate, content, prev_c = raw_to_meta.get(
-                                    rid, ("user", "", raw_to_text.get(rid, ""), "")
-                                )
-                                if role == "user":
-                                    doc = f"User ({sdate}): {content[:950]}"
-                                else:
-                                    doc = f"Assistant ({sdate}): {content[:950]}"
-                                    if prev_c and "?" in prev_c:
-                                        doc += f"\n[In reply to question]: {prev_c[:150]}"
-                                ce_pairs.append((rid, doc))
-                            rmodel = select_rerank_model(question, rerank_model)
-                            ce_scored = rerank_candidates(question, ce_pairs, model_name=rmodel)
-                            if ce_scored:
-                                asks_assistant = query_targets_assistant(question)
-                                role_bonuses: dict[str, float] = {}
-                                for rid in ce_pool:
-                                    role_r = raw_to_meta.get(rid, ("user", "", "", ""))[0]
-                                    b_val = 0.0
-                                    if asks_assistant and role_r == "assistant":
-                                        b_val += 0.14
-                                    elif not asks_assistant and role_r == "user":
-                                        b_val += 0.16
-                                    if tw_obj is not None and tw_obj.specificity == "point":
-                                        sid_r = raw_to_sess.get(rid, "")
-                                        t_ms_r = sess_date_ms_map.get(sid_r, 0)
-                                        prox_r = temporal_proximity_score(t_ms_r, t_ms_r, tw_obj)
-                                        if prox_r > 0.2:
-                                            b_val += 0.34 * prox_r
-                                    if b_val > 0.0:
-                                        role_bonuses[rid] = b_val
-                                blended_turns = calibrate_rerank_blend(
-                                    fused_turns[:28],
-                                    ce_scored,
-                                    extra_bonuses=role_bonuses,
-                                    high_ce_weight=0.80,
-                                    low_ce_weight=0.42,
-                                )
+                            blended_turns = _rerank_chat_turns(
+                                question, ce_pool, raw_to_meta,
+                                {
+                                    rid: sess_date_ms_map.get(raw_to_sess.get(rid, ""), 0)
+                                    for rid in ce_pool
+                                },
+                                tw_obj, rerank_model, raw_to_text=raw_to_text,
+                            )
+                            if blended_turns:
                                 ranked_turns = [rid for rid, _ in blended_turns][:top_turns]
                                 seen_ce_sess: dict[str, int] = {}
                                 for rank, (rid, bscore) in enumerate(blended_turns[:12]):
@@ -692,7 +655,7 @@ def prepare_locomo_e2e_pack(
             dia_to_prev: dict[str, str] = {}
             dia_to_next: dict[str, str] = {}
             ep_to_dias: dict[str, list[str]] = {}
-            summaries = sample.get("session_summary") or {}
+            summaries = (sample.get("session_summary") or {}) if is_oracle_curated else {}
             full_chars = 0
 
             for snum in session_nums:
@@ -1155,7 +1118,7 @@ def fetch_agentic_second_hop_locomo(
             dia_to_prev: dict[str, str] = {}
             dia_to_next: dict[str, str] = {}
             ep_to_dias: dict[str, list[str]] = {}
-            summaries = sample.get("session_summary") or {}
+            summaries = (sample.get("session_summary") or {}) if is_oracle_curated else {}
 
             for snum in session_nums:
                 ep_id = f"ep_c{conv_idx}_s{snum}"
@@ -1214,7 +1177,7 @@ def fetch_agentic_second_hop_locomo(
                     dia_to_raw=dia_to_raw,
                     parse_datetime_fn=_parse_locomo_datetime_ms,
                     use_llm=False,
-                    cache_dir=DEFAULT_BENCH_CACHE / "self_curated",
+                    cache_dir=cache_db.parent / "self_curated",
                 )
                 for spay, snum in zip(sessions_payload, session_nums, strict=False):
                     if snum in self_sums:

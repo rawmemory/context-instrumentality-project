@@ -10729,7 +10729,9 @@ class HubStore:
         if use_reranker and query.strip():
             from .semantic import (
                 calibrate_rerank_blend,
+                conversation_turn_bonus,
                 query_targets_assistant,
+                recall_passage,
                 rerank_candidates,
                 reranker_available,
                 select_rerank_model,
@@ -10807,25 +10809,25 @@ class HubStore:
                                     f"{tr['actor'] or ''}: {(tr['body_text'] or '')[:200]}"
                                 )
                     cand_raw: list[tuple[str, str]] = []
+                    role_bonuses: dict[str, float] = {}
+                    asks_asst = query_targets_assistant(query)
                     for r in top_n:
-                        actor_lbl = (
-                            "User"
-                            if str(r.get("actor") or "").lower() in ("self", "user")
-                            else str(r.get("actor") or "assistant")
+                        actor = str(r.get("actor") or "")
+                        actor_lbl = "User" if actor.lower() in ("self", "user") else actor
+                        text = str(r.get("body_text") or r.get("snippet") or "")
+                        role_bonuses[r["id"]] = conversation_turn_bonus(
+                            query, actor, text, recorded_ms=int(r["t_start"]), window=temp_window
                         )
-                        doc = f"{actor_lbl}: {(r.get('body_text') or r.get('snippet') or '')[:950]}"
+                        doc = f"{actor_lbl}: {text[:950]}"
                         prev_list = prev_by_raw.get(r["id"]) or []
-                        if prev_list:
+                        if asks_asst and actor.lower() == "assistant":
+                            prompt = prev_list[-1] if prev_list else ""
+                            doc = f"Assistant: {recall_passage(query, text, prompt)}"
+                        elif prev_list:
                             doc += "\n[Previous turns] " + " | ".join(prev_list)
                         cand_raw.append((r["id"], doc))
                     ce_raw_scored = rerank_candidates(query, cand_raw, model_name=rmodel)
                     if ce_raw_scored:
-                        asks_asst = query_targets_assistant(query)
-                        role_bonuses: dict[str, float] = {}
-                        for r in top_n:
-                            is_human = str(r.get("actor") or "").lower() in ("self", "user")
-                            if asks_asst != is_human:
-                                role_bonuses[r["id"]] = 0.14
                         blended_r = calibrate_rerank_blend(
                             [r["id"] for r in top_n],
                             ce_raw_scored,
