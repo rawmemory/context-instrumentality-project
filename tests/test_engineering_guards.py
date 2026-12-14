@@ -224,6 +224,7 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
     assert "maxLogBytes" in eng_swift
     assert "ensureCollectorsRunning" in eng_swift
     assert "terminateProcessGracefully" in eng_swift
+    assert eng_swift.count("connectionProxyDictionary = [:]") >= 2
     assert "EKEventStore" in cal_swift
     assert "requestFullAccessToEvents" in cal_swift
     assert 'defaultPrivacyTier: String = "local_only"' in cal_swift
@@ -248,6 +249,7 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
         encoding="utf-8"
     )
     assert "LAContext" in vault_swift
+    assert "connectionProxyDictionary = [:]" in vault_swift
     assert ".deviceOwnerAuthentication" in vault_swift
     assert "touchIDAuthenticationAllowableReuseDuration = 0" in vault_swift
     assert "kSecAttrAccessibleWhenUnlockedThisDeviceOnly" in vault_swift

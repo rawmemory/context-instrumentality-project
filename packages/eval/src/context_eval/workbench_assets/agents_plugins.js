@@ -2092,15 +2092,90 @@ async function prefetchSubscribedRegistries(forceRefresh) {
   if (STATE.tab === "plugins") renderPlugins();
 }
 
+const _PEP440_STAGE_EXPAND = { dev: "dev", a: "alpha", alpha: "alpha", b: "beta", beta: "beta", rc: "rc" };
+
+function _parseSemverParts(raw) {
+  const cleaned = String(raw ?? "0").trim().replace(/^v/i, "").split("+")[0];
+  let coreStr = cleaned;
+  let preStr = "";
+  let pepStage = "";
+  const m = cleaned.match(
+    /^(\d+(?:\.\d+)*)(?:-(.+)|\.?(dev|alpha|beta|rc|a|b)(?:\.?(\d.*))?|\.(?!\d)(.+)|([^\d.].*))?$/i
+  );
+  if (m) {
+    coreStr = m[1];
+    if (m[2]) {
+      preStr = m[2];
+    } else if (m[3]) {
+      pepStage = _PEP440_STAGE_EXPAND[m[3].toLowerCase()] || m[3].toLowerCase();
+      preStr = m[4] !== undefined ? `${pepStage}.${m[4]}` : pepStage;
+    } else if (m[5] || m[6]) {
+      preStr = (m[5] || m[6]).replace(/^[._-]+/, "");
+    }
+  }
+  const core = coreStr.split(".").map(x => (/^\d+$/.test(x) ? parseInt(x, 10) : 0));
+  const pre = [];
+  if (preStr) {
+    preStr.split(".").filter(Boolean).forEach((tok, idx) => {
+      const low = tok.toLowerCase();
+      if (/^\d+$/.test(low)) {
+        pre.push({ num: true, val: parseInt(low, 10) });
+        return;
+      }
+      if (idx === 0) {
+        const splitNum = low.match(/^(dev|alpha|beta|rc|a|b)(\d+)$/);
+        if (splitNum) {
+          pre.push({ num: false, val: _PEP440_STAGE_EXPAND[splitNum[1]] || splitNum[1] });
+          pre.push({ num: true, val: parseInt(splitNum[2], 10) });
+          return;
+        }
+      }
+      pre.push({ num: false, val: low });
+    });
+  }
+  return { core, pre };
+}
+
 function _cmpSemver(a, b) {
-  const pa = String(a || "0").replace(/^v/, "").split(".").map(x => parseInt(x, 10) || 0);
-  const pb = String(b || "0").replace(/^v/, "").split(".").map(x => parseInt(x, 10) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length, 3); i++) {
-    const da = pa[i] || 0;
-    const db = pb[i] || 0;
+  const pa = _parseSemverParts(a);
+  const pb = _parseSemverParts(b);
+  const coreLen = Math.max(pa.core.length, pb.core.length, 3);
+  for (let i = 0; i < coreLen; i++) {
+    const da = pa.core[i] || 0;
+    const db = pb.core[i] || 0;
     if (da !== db) return da > db ? 1 : -1;
   }
+  if (!pa.pre.length && !pb.pre.length) return 0;
+  if (!pa.pre.length) return 1;
+  if (!pb.pre.length) return -1;
+  const preLen = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < preLen; i++) {
+    const xa = pa.pre[i];
+    const xb = pb.pre[i];
+    if (!xa) return -1;
+    if (!xb) return 1;
+    if (xa.num && xb.num) {
+      if (xa.val !== xb.val) return xa.val > xb.val ? 1 : -1;
+    } else if (xa.num !== xb.num) {
+      return xa.num ? -1 : 1;
+    } else if (xa.val !== xb.val) {
+      if (i === 0 && (xa.val === "dev" || xb.val === "dev")) {
+        return xa.val === "dev" ? -1 : 1;
+      }
+      return xa.val > xb.val ? 1 : -1;
+    }
+  }
   return 0;
+}
+
+async function _safePluginJson(resp) {
+  const raw = await resp.json().catch(() => null);
+  return (raw && typeof raw === "object" && !Array.isArray(raw)) ? raw : {};
+}
+
+function _pluginErrorDetail(obj, fallback) {
+  if (obj && typeof obj.detail === "string" && obj.detail.trim()) return obj.detail.trim();
+  return fallback;
 }
 
 function _marketCategoryFor(cp) {
@@ -2301,16 +2376,18 @@ async function verifyPluginDirUi() {
   if (!dir_path) { showToast("请输入本地插件目录路径"); return; }
   showToast("正在运行静态安全扫描与临时本地 Hub 双轮幂等检验…");
   try {
-    const res = await fetch("/api/plugins/verify", {
+    const resp = await fetch("/api/plugins/verify", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ dir_path }),
-    }).then(r => r.json());
+    });
+    const res = await _safePluginJson(resp);
+    if (!resp.ok) throw new Error(_pluginErrorDetail(res, `检验请求失败 (${resp.status})`));
     STATE.pluginVerifyResult = res;
     renderPlugins();
     showToast(res.ok ? "✓ 规范自检全部通过" : "规范自检未通过，请查看下方门禁详情");
   } catch (err) {
-    showToast("检验失败：" + String(err.message || err));
+    showToast("检验失败：" + String((err && err.message) || err));
   }
 }
 
@@ -2473,13 +2550,16 @@ async function runPluginAction(pluginId, actionId, label) {
   showToast(`正在执行：${actLabel}…`);
   try {
     const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/action/${encodeURIComponent(actionId)}`, { method: "POST" });
-    const data = await res.json().catch(() => ({}));
+    const data = await _safePluginJson(res);
     if (!res.ok || data.ok === false) {
       const notes = Array.isArray(data.notes)
         ? data.notes.map(x => String(x || "").trim()).filter(Boolean)
         : [];
-      const statusLbl = data.status ? _pluginRunStatusLabel(data.status) : "";
-      const detailTxt = notes[0] || String(data.detail || data.stderr || "").trim();
+      const detailStr = typeof data.detail === "string" ? data.detail : "";
+      const detailTxt = notes[0] || String(detailStr || data.stderr || "").trim();
+      const statusLbl = data.status
+        ? _pluginRunStatusLabel(data.status, false)
+        : (detailTxt ? "" : "同步异常");
       const reason = statusLbl && detailTxt
         ? `${statusLbl}：${detailTxt.slice(0, 120)}`
         : (detailTxt ? detailTxt.slice(0, 140) : (statusLbl || "请检查连接器设置或权限"));
@@ -2536,24 +2616,36 @@ async function fetchPluginRegistryCatalog(url) {
 }
 
 async function removePluginRegistry(url) {
-  await fetch("/api/plugins/registries?url=" + encodeURIComponent(url), { method: "DELETE" });
-  delete STATE.pluginRegistryCatalogs[url];
-  if (STATE.pluginRegistryErrors) delete STATE.pluginRegistryErrors[url];
-  await loadPlugins();
-  showToast("已移除该社区目录源");
+  try {
+    const res = await fetch("/api/plugins/registries?url=" + encodeURIComponent(url), { method: "DELETE" });
+    const data = await _safePluginJson(res);
+    if (!res.ok) throw new Error(_pluginErrorDetail(data, `移除失败 (${res.status})`));
+    if (STATE.pluginRegistryCatalogs) delete STATE.pluginRegistryCatalogs[url];
+    if (STATE.pluginRegistryErrors) delete STATE.pluginRegistryErrors[url];
+    await loadPlugins();
+    showToast("已移除该社区目录源");
+  } catch (err) {
+    showToast("移除目录源失败：" + String((err && err.message) || err));
+  }
 }
 
 async function validatePluginDirUi() {
   const dir_path = (document.getElementById("plugAuthorDir")?.value || "").trim();
   if (!dir_path) { showToast("请输入本地插件目录路径"); return; }
-  const res = await fetch("/api/plugins/validate", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ dir_path }),
-  }).then(r => r.json());
-  STATE.pluginValResult = res;
-  renderPlugins();
-  showToast(res.ok ? "manifest.json 校验通过" : "校验发现问题，请查看下方详情");
+  try {
+    const resp = await fetch("/api/plugins/validate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dir_path }),
+    });
+    const res = await _safePluginJson(resp);
+    if (!resp.ok) throw new Error(_pluginErrorDetail(res, `校验请求失败 (${resp.status})`));
+    STATE.pluginValResult = res;
+    renderPlugins();
+    showToast(res.ok ? "manifest.json 校验通过" : "校验发现问题，请查看下方详情");
+  } catch (err) {
+    showToast("校验失败：" + String((err && err.message) || err));
+  }
 }
 
 async function packPluginDirUi() {

@@ -272,6 +272,7 @@ final class VaultApprovalCoordinator: ObservableObject {
     init(engine: EngineManager) {
         self.engine = engine
         let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
         cfg.timeoutIntervalForRequest = 36.0
         cfg.timeoutIntervalForResource = 40.0
         self.longPollSession = URLSession(configuration: cfg)
