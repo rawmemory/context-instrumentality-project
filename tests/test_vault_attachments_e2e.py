@@ -1258,3 +1258,268 @@ def test_hub_mcp_vault_request_forwards_attachment_params_and_heic_preview(
     assert r_heic_fallback.headers["content-type"] == "application/octet-stream"
     assert r_heic_fallback.headers["x-content-type-options"] == "nosniff"
 
+
+# ---------------------------------------------------------------------------
+# 9. Security Audit Regression Tests (CRITICAL / HIGH / MEDIUM / LOW)
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_png_bomb_header(width: int, height: int) -> bytes:
+    """Build a tiny synthetic PNG whose IHDR claims huge pixel dimensions (decompression bomb stub)."""
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\x00\x00\x00", level=1)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+def test_security_workbench_attachment_endpoints_require_owner_session_auth(tmp_path: Path) -> None:
+    """[CRITICAL] Unauthenticated local agent client MUST get 403 on all 4 attachment endpoints while Vault is unlocked."""
+    hub_dir = tmp_path / "hub_sec_owner_auth"
+    HubStore(hub_dir)
+    app = create_workbench_app(hub_dir)
+    owner = TestClient(app)
+    agent = TestClient(app)
+
+    pw = "sec-owner-session-2026"
+    r_init = owner.post("/api/vault/init", json={"passphrase": pw})
+    assert r_init.status_code == 200
+    owner_token = r_init.json()["owner_token"]
+    assert owner_token
+
+    rec_id = owner.post(
+        "/api/vault/record",
+        json={"kind": "identity_doc", "subject_id": "self", "label": "Owner ID", "payload": {}},
+    ).json()["record"]["id"]
+    png = _make_synthetic_png(64, 48)
+    att = owner.post(
+        f"/api/vault/record/{rec_id}/attach",
+        files={"file": ("front.png", png, "image/png")},
+        data={"slot": "id_front", "label": "身份证人像面"},
+    ).json()["attachment"]
+    att_id = att["id"]
+
+    # Separate unauthenticated client (no cookie, no token) AND forged token MUST all receive 403!
+    for hdrs in ({}, {"X-Vault-Owner-Token": "forged-invalid-token"}):
+        assert agent.get(f"/api/vault/attachment/{att_id}", headers=hdrs).status_code == 403
+        assert agent.get(f"/api/vault/attachment/{att_id}", params={"preview": "1"}, headers=hdrs).status_code == 403
+        assert agent.patch(f"/api/vault/attachment/{att_id}", json={"label": "hacked"}, headers=hdrs).status_code == 403
+        assert agent.delete(f"/api/vault/attachment/{att_id}", headers=hdrs).status_code == 403
+        assert (
+            agent.post(
+                f"/api/vault/record/{rec_id}/attach",
+                files={"file": ("evil.png", png, "image/png")},
+                headers=hdrs,
+            ).status_code
+            == 403
+        )
+        assert (
+            agent.post(
+                f"/api/vault/record/{rec_id}/attach",
+                json={
+                    "filename": "evil.png",
+                    "mime_type": "image/png",
+                    "content_b64": base64.b64encode(png).decode("ascii"),
+                },
+                headers=hdrs,
+            ).status_code
+            == 403
+        )
+
+    # Fresh client presenting the legitimate X-Vault-Owner-Token header (without cookie) succeeds
+    token_client = TestClient(app)
+    assert (
+        token_client.get(
+            f"/api/vault/attachment/{att_id}",
+            headers={"X-Vault-Owner-Token": owner_token},
+        ).status_code
+        == 200
+    )
+
+
+def test_security_request_id_traversal_and_symlink_defenses(tmp_path: Path) -> None:
+    """[HIGH] Block request_id traversal and symlink-following in sweep_ephemeral_deliveries, secure_wipe_tree, and scoped_file."""
+    from context_vault.attachments import secure_wipe_file, secure_wipe_tree
+
+    pw = "sec-symlink-pass-2026"
+    vdir = tmp_path / "vault"
+    vault = VaultStore(vdir)
+    vault.init_vault(pw)
+    rec = vault.put_record(
+        pw,
+        kind="identity_doc",
+        subject_id="self",
+        label="ID",
+        secret_payload={"doc_type": "cn_id_card"},
+    )
+    png = _make_synthetic_png(48, 32)
+    att = vault.add_attachment(
+        pw,
+        record_id=rec["id"],
+        filename="front.png",
+        data=png,
+        mime_type="image/png",
+        slot="id_front",
+    )
+    blob_path = vdir / "blobs" / f"{att['attachment_id']}.enc"
+    blob_before = blob_path.read_bytes()
+
+    # 1. Path traversal / bad request_ids raise ValueError and NEVER touch vault.sqlite3 or blobs/*.enc
+    for bad_rid in ("", ".", "..", "foo/..", "../blobs", "vreq_ok/../..", "a/b", "a\\b"):
+        with pytest.raises(ValueError):
+            vault.sweep_ephemeral_deliveries(request_id=bad_rid)
+    assert vault.db_path.is_file()
+    assert blob_path.read_bytes() == blob_before
+
+    # 2. secure_wipe_tree & secure_wipe_file NEVER follow symlinks into external targets
+    ext_dir = tmp_path / "external_victim_dir"
+    ext_dir.mkdir(parents=True)
+    victim_file = ext_dir / "precious.txt"
+    victim_file.write_text("DO_NOT_WIPE_ME", encoding="utf-8")
+
+    dir_symlink = tmp_path / "symlink_to_victim_dir"
+    dir_symlink.symlink_to(ext_dir)
+    assert secure_wipe_tree(dir_symlink) == 0
+    assert not dir_symlink.is_symlink() and not dir_symlink.exists()
+    assert victim_file.is_file() and victim_file.read_text(encoding="utf-8") == "DO_NOT_WIPE_ME"
+
+    file_symlink = tmp_path / "symlink_to_victim_file"
+    file_symlink.symlink_to(victim_file)
+    secure_wipe_file(file_symlink)
+    assert not file_symlink.is_symlink()
+    assert victim_file.is_file() and victim_file.read_text(encoding="utf-8") == "DO_NOT_WIPE_ME"
+
+    # 3. Pre-planted symlink at ephemeral_deliveries/<request_id> -> external_dir is refused with PermissionError
+    broker = VaultApprovalBroker(vault)
+    req = broker.create_request(
+        mode=RequestMode.SCOPED_FILE,
+        attachment_ids=[att["attachment_id"]],
+        purpose="Symlink escape attempt",
+    )
+    eph_root = vdir / "ephemeral_deliveries"
+    eph_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    planted = eph_root / req["id"]
+    planted.symlink_to(ext_dir)
+
+    with pytest.raises(PermissionError, match="symlink"):
+        broker.decide_request(req["id"], approve=True, passphrase=pw)
+    # Zero files written into external_dir, and victim_file remains completely intact!
+    assert [p.name for p in ext_dir.iterdir()] == ["precious.txt"]
+    assert victim_file.read_text(encoding="utf-8") == "DO_NOT_WIPE_ME"
+
+    # Also sweep_ephemeral_deliveries unlinks symlink without wiping external_dir
+    assert vault.sweep_ephemeral_deliveries(request_id=req["id"]) == 1
+    assert not planted.is_symlink()
+    assert victim_file.is_file() and victim_file.read_text(encoding="utf-8") == "DO_NOT_WIPE_ME"
+
+    # 4. Pre-planted symlink at ephemeral_deliveries root itself is refused
+    if eph_root.exists():
+        eph_root.rmdir()
+    eph_root.symlink_to(ext_dir)
+    with pytest.raises(PermissionError, match="symlink"):
+        broker.decide_request(req["id"], approve=True, passphrase=pw)
+    assert vault.sweep_ephemeral_deliveries() == 0
+    assert not eph_root.is_symlink()
+    assert victim_file.read_text(encoding="utf-8") == "DO_NOT_WIPE_ME"
+
+
+def test_security_decompression_bomb_and_json_size_and_defense_in_depth(tmp_path: Path) -> None:
+    """[MEDIUM + LOW] Reject decompression bombs, oversized JSON uploads, symlink blobs dir, CRLF MIME, and mid-flight lock."""
+    from context_vault.http_proxy import _build_multipart_body
+
+    # 1. [MEDIUM] Oversized PNG dimensions (20_000 x 20_000 and 6_000 x 5_000 > 25M px) rejected cleanly
+    bomb_dim = _make_synthetic_png_bomb_header(20_000, 20_000)
+    with pytest.raises(ValueError, match="exceed maximum allowed dimension"):
+        detect_and_validate_attachment_mime(bomb_dim, declared_mime="image/png", filename="bomb.png")
+
+    bomb_px = _make_synthetic_png_bomb_header(6_000, 5_000)
+    with pytest.raises(ValueError, match="exceeds maximum allowed"):
+        detect_and_validate_attachment_mime(bomb_px, declared_mime="image/png", filename="bomb_px.png")
+
+    hub_dir = tmp_path / "hub_sec_med"
+    HubStore(hub_dir)
+    app = create_workbench_app(hub_dir)
+    owner = TestClient(app)
+    pw = "sec-med-low-pass-2026"
+    assert owner.post("/api/vault/init", json={"passphrase": pw}).status_code == 200
+    rec_id = owner.post(
+        "/api/vault/record",
+        json={"kind": "identity_doc", "subject_id": "self", "label": "Bomb Test", "payload": {}},
+    ).json()["record"]["id"]
+
+    # Workbench upload rejects decompression bomb cleanly with 400
+    r_bomb = owner.post(
+        f"/api/vault/record/{rec_id}/attach",
+        files={"file": ("bomb.png", bomb_dim, "image/png")},
+    )
+    assert r_bomb.status_code == 400
+
+    # Workbench JSON attach enforces Content-Length 29 MiB cap with HTTP 413
+    r_huge = owner.post(
+        f"/api/vault/record/{rec_id}/attach",
+        content=b"{}",
+        headers={"Content-Type": "application/json", "Content-Length": str(30 * 1024 * 1024)},
+    )
+    assert r_huge.status_code == 413
+
+    # 2. [LOW #4] _build_multipart_body strips CR/LF from MIME type (prevents header injection)
+    mp_body, _ct = _build_multipart_body(
+        {},
+        [("photo", "id.png", "image/png\r\nX-Injected: pwn", b"PNGDATA")],
+    )
+    assert b"X-Injected:" not in mp_body.split(b"\r\n\r\n", 1)[0].replace(b"image/pngX-Injected: pwn", b"")
+    assert b"\r\nX-Injected:" not in mp_body
+
+    # 3. [LOW #3] _atomic_write_blob refuses symlink blobs directory
+    vdir_sym = tmp_path / "vault_sym_blobs"
+    v_sym = VaultStore(vdir_sym)
+    v_sym.init_vault(pw)
+    ext_target = tmp_path / "ext_blobs_target"
+    ext_target.mkdir()
+    v_sym.blobs_dir.rmdir()
+    v_sym.blobs_dir.symlink_to(ext_target)
+    rec_s = v_sym.put_record(pw, kind="identity_doc", subject_id="self", label="S", secret_payload={})
+    with pytest.raises(PermissionError, match="symlink"):
+        v_sym.add_attachment(
+            pw,
+            record_id=rec_s["id"],
+            filename="a.png",
+            data=_make_synthetic_png(32, 32),
+            mime_type="image/png",
+        )
+    assert list(ext_target.iterdir()) == []
+
+    # 4. [LOW #2] Mid-flight vault.lock() during scoped_fields / blind_grant approval prevents RAM delivery publication
+    vdir_lock = tmp_path / "vault_midflight_lock"
+    v_lock = VaultStore(vdir_lock)
+    v_lock.init_vault(pw)
+    v_lock.put_record(
+        pw,
+        kind="person_profile",
+        subject_id="self",
+        label="Profile",
+        secret_payload={"full_name": "Demo", "phones": [{"label": "mobile", "number": "13800138000"}]},
+    )
+    broker = VaultApprovalBroker(v_lock)
+    req_f = broker.create_request(
+        mode=RequestMode.SCOPED_FIELDS,
+        subject_id="self",
+        fields=["phones"],
+        purpose="Mid-flight lock test",
+    )
+    orig_extract = v_lock.extract_fields_for_approval
+
+    def _locking_extract(*args, **kwargs):
+        res = orig_extract(*args, **kwargs)
+        v_lock.lock()  # simulate owner locking Vault mid-flight during approval!
+        return res
+
+    v_lock.extract_fields_for_approval = _locking_extract  # type: ignore[method-assign]
+    with pytest.raises(PermissionError, match="Vault was locked"):
+        broker.decide_request(req_f["id"], approve=True, passphrase=pw)
+    # Delivery MUST NOT be published in RAM!
+    assert broker.consume_request_delivery(req_f["id"])["delivery"] is None
+
+

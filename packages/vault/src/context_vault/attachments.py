@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -14,6 +16,10 @@ from contextlib import suppress
 from pathlib import Path
 
 MAX_ATTACHMENT_BYTES: int = 20 * 1024 * 1024  # 20 MiB
+MAX_IMAGE_DIMENSION: int = 16_384
+MAX_IMAGE_PIXELS: int = 25_000_000
+MAX_PURE_PY_PNG_PIXELS: int = 12_000_000
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 ALLOWED_ATTACHMENT_MIMES: frozenset[str] = frozenset(
     {
@@ -101,6 +107,30 @@ _MIME_DEFAULT_EXT: dict[str, str] = {
     "image/heif": ".heif",
     "application/pdf": ".pdf",
 }
+
+
+def validate_request_id(request_id: str) -> str:
+    """Strictly validate an ephemeral delivery request_id against an allowlist (blocks path traversal)."""
+    raw = str(request_id or "")
+    if not _SAFE_REQUEST_ID_RE.fullmatch(raw):
+        raise ValueError(f"Invalid Vault request_id: {request_id!r}")
+    return raw
+
+
+def _validate_image_dimensions_bounds(width: int | None, height: int | None) -> None:
+    """Reject image headers exceeding strict dimension or pixel-count decompression-bomb limits."""
+    if width is None or height is None:
+        return
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid image dimensions: {width}x{height}")
+    if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
+        raise ValueError(
+            f"Image dimensions ({width}x{height}) exceed maximum allowed dimension of {MAX_IMAGE_DIMENSION}px"
+        )
+    if width * height > MAX_IMAGE_PIXELS:
+        raise ValueError(
+            f"Image pixel count ({width * height}) exceeds maximum allowed {MAX_IMAGE_PIXELS} pixels"
+        )
 
 
 def validate_attachment_filename(filename: str) -> str:
@@ -195,6 +225,10 @@ def detect_and_validate_attachment_mime(
                 f"Spoofed MIME mismatch: declared {decl_norm!r} does not match detected magic bytes {detected!r}"
             )
 
+    if detected != "application/pdf":
+        w, h = parse_image_dimensions(raw, detected)
+        _validate_image_dimensions_bounds(w, h)
+
     return detected
 
 
@@ -202,7 +236,7 @@ def _parse_png_dimensions(data: bytes) -> tuple[int | None, int | None]:
     if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
         return None, None
     w, h = struct.unpack(">II", data[16:24])
-    if 0 < w <= 100_000 and 0 < h <= 100_000:
+    if w > 0 and h > 0:
         return int(w), int(h)
     return None, None
 
@@ -238,7 +272,7 @@ def _parse_jpeg_dimensions(data: bytes) -> tuple[int | None, int | None]:
             break
         if marker in sof_markers and seg_len >= 7 and pos + 7 <= n:
             h, w = struct.unpack(">HH", data[pos + 3 : pos + 7])
-            if 0 < w <= 100_000 and 0 < h <= 100_000:
+            if w > 0 and h > 0:
                 return int(w), int(h)
             return None, None
         pos += seg_len
@@ -275,7 +309,7 @@ def _parse_heic_dimensions(data: bytes) -> tuple[int | None, int | None]:
     idx = data.find(b"ispe")
     while idx != -1 and idx + 16 <= len(data):
         w, h = struct.unpack(">II", data[idx + 8 : idx + 16])
-        if 0 < w <= 100_000 and 0 < h <= 100_000:
+        if w > 0 and h > 0:
             return int(w), int(h)
         idx = data.find(b"ispe", idx + 4)
     return None, None
@@ -301,7 +335,7 @@ def parse_image_dimensions(data: bytes, mime_type: str) -> tuple[int | None, int
         return w, h
 
     # Optional Pillow fallback if installed
-    with suppress(Exception):
+    try:
         if mime in {"image/heic", "image/heif"}:
             with suppress(ImportError):
                 import pillow_heif  # type: ignore[import-not-found]
@@ -309,34 +343,87 @@ def parse_image_dimensions(data: bytes, mime_type: str) -> tuple[int | None, int
                 pillow_heif.register_heif_opener()
         from PIL import Image  # type: ignore[import-not-found]
 
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
         with Image.open(io.BytesIO(data)) as img:
             return int(img.width), int(img.height)
+    except Exception as exc:
+        if exc.__class__.__name__ == "DecompressionBombError":
+            raise ValueError(f"Image exceeds maximum pixel limit: {exc}") from None
     return None, None
 
 
-def secure_wipe_file(path: Path) -> None:
-    """Overwrite a file with zero bytes and unlink it (tolerates 0o400 read-only files)."""
+def _fchmod_dir_nofollow(dir_path: Path, mode: int = 0o700) -> bool:
+    """Safely chmod a real directory via O_NOFOLLOW descriptor (never follows symlinks)."""
+    if dir_path.is_symlink():
+        return False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
     try:
-        if not path.exists() and not path.is_symlink():
-            return
+        dfd = os.open(str(dir_path), flags)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISDIR(os.fstat(dfd).st_mode):
+            return False
+        os.fchmod(dfd, mode)
+        return True
+    except OSError:
+        return False
+    finally:
+        with suppress(OSError):
+            os.close(dfd)
+
+
+def secure_wipe_file(path: Path) -> None:
+    """Overwrite a real file with zero bytes via O_NOFOLLOW descriptor and unlink it (never follows symlinks)."""
+    try:
         if path.is_symlink():
             path.unlink(missing_ok=True)
             return
-        with suppress(OSError):
-            os.chmod(path, 0o600)
-        size = 0
-        with suppress(OSError):
-            size = path.stat().st_size
-        if size > 0:
-            with suppress(OSError), path.open("r+b") as fh:
+        if not path.exists():
+            return
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        # First make 0o400 read-only files writable strictly via O_NOFOLLOW fd (never path-based chmod!)
+        try:
+            rfd = os.open(str(path), os.O_RDONLY | nofollow)
+        except OSError:
+            path.unlink(missing_ok=True)
+            return
+        try:
+            rst = os.fstat(rfd)
+            if not stat.S_ISREG(rst.st_mode):
+                return
+            with suppress(OSError):
+                os.fchmod(rfd, 0o600)
+        finally:
+            with suppress(OSError):
+                os.close(rfd)
+
+        try:
+            fd = os.open(str(path), os.O_RDWR | nofollow)
+        except OSError:
+            path.unlink(missing_ok=True)
+            return
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return
+            with suppress(OSError):
+                os.fchmod(fd, 0o600)
+            size = int(st.st_size)
+            if size > 0:
                 chunk = b"\x00" * min(size, 65536)
                 rem = size
                 while rem > 0:
                     n = min(rem, len(chunk))
-                    fh.write(chunk[:n])
-                    rem -= n
-                fh.flush()
-                os.fsync(fh.fileno())
+                    written = os.write(fd, chunk[:n])
+                    if written <= 0:
+                        break
+                    rem -= written
+                with suppress(OSError):
+                    os.fsync(fd)
+        finally:
+            with suppress(OSError):
+                os.close(fd)
         path.unlink(missing_ok=True)
     except OSError:
         with suppress(OSError):
@@ -344,26 +431,44 @@ def secure_wipe_file(path: Path) -> None:
 
 
 def secure_wipe_tree(root: Path) -> int:
-    """Securely wipe all files inside `root` and remove the directory tree."""
+    """Securely wipe all regular files inside `root` without ever following symlinks."""
+    # Check symlink FIRST before exists()/os.walk() so a symlink to an external dir is only unlinked!
+    if root.is_symlink():
+        root.unlink(missing_ok=True)
+        return 0
     if not root.exists():
         return 0
+    if not root.is_dir():
+        secure_wipe_file(root)
+        return 1
     wiped_files = 0
-    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
         dp = Path(dirpath)
-        with suppress(OSError):
-            os.chmod(dp, 0o700)
+        _fchmod_dir_nofollow(dp, 0o700)
         for fname in filenames:
-            secure_wipe_file(dp / fname)
-            wiped_files += 1
+            fp = dp / fname
+            if fp.is_symlink():
+                with suppress(OSError):
+                    fp.unlink(missing_ok=True)
+            else:
+                secure_wipe_file(fp)
+                wiped_files += 1
         for dname in dirnames:
-            with suppress(OSError):
-                os.chmod(dp / dname, 0o700)
-                (dp / dname).rmdir()
+            sub = dp / dname
+            if sub.is_symlink():
+                with suppress(OSError):
+                    sub.unlink(missing_ok=True)
+            else:
+                _fchmod_dir_nofollow(sub, 0o700)
+                with suppress(OSError):
+                    sub.rmdir()
+    if root.is_symlink():
+        with suppress(OSError):
+            root.unlink(missing_ok=True)
+        return wiped_files
+    _fchmod_dir_nofollow(root, 0o700)
     with suppress(OSError):
-        os.chmod(root, 0o700)
         root.rmdir()
-    if root.exists():
-        shutil.rmtree(root, ignore_errors=True)
     return wiped_files
 
 
@@ -371,7 +476,20 @@ def _sips_convert(raw_bytes: bytes, *, in_suffix: str, out_format: str) -> bytes
     """Convert an image in an isolated `0o700` temp directory via macOS `sips` with immediate wipe."""
     if sys.platform != "darwin":
         return None
-    sips_bin = shutil.which("sips") or ("/usr/bin/sips" if Path("/usr/bin/sips").is_file() else None)
+    suffix_to_mime = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".heic": "image/heic",
+        ".heif": "image/heif",
+    }
+    hint_mime = suffix_to_mime.get(in_suffix.lower())
+    if hint_mime:
+        w, h = parse_image_dimensions(raw_bytes, hint_mime)
+        _validate_image_dimensions_bounds(w, h)
+    # Prefer SIP-protected system binary before PATH lookup
+    sips_bin = "/usr/bin/sips" if os.access("/usr/bin/sips", os.X_OK) else shutil.which("sips")
     if not sips_bin:
         return None
     tmpdir = Path(tempfile.mkdtemp(prefix="rm_vault_img_"))
@@ -388,7 +506,10 @@ def _sips_convert(raw_bytes: bytes, *, in_suffix: str, out_format: str) -> bytes
             timeout=15.0,
             check=False,
         )
-        if proc.returncode != 0 or not out_path.is_file():
+        if proc.returncode != 0 or out_path.is_symlink() or not out_path.is_file():
+            return None
+        out_size = out_path.stat().st_size
+        if out_size <= 0 or out_size > MAX_ATTACHMENT_BYTES:
             return None
         return out_path.read_bytes()
     except Exception:
@@ -403,13 +524,18 @@ def render_preview_bytes(raw_bytes: bytes, mime_type: str) -> tuple[bytes, str]:
     if mime not in {"image/heic", "image/heif"}:
         return raw_bytes, mime
 
+    w, h = parse_image_dimensions(raw_bytes, mime)
+    _validate_image_dimensions_bounds(w, h)
+
     # 1. Try in-memory pillow_heif + Pillow if installed
     with suppress(Exception):
         import pillow_heif  # type: ignore[import-not-found]
         from PIL import Image  # type: ignore[import-not-found]
 
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
         pillow_heif.register_heif_opener()
         with Image.open(io.BytesIO(raw_bytes)) as img:
+            _validate_image_dimensions_bounds(int(img.width), int(img.height))
             rgb = img.convert("RGB")
             buf = io.BytesIO()
             rgb.save(buf, format="JPEG", quality=88)
@@ -427,14 +553,20 @@ def transcode_image_for_clipboard(raw_bytes: bytes, mime_type: str) -> tuple[byt
     """Ensure image bytes are `image/png` or `image/jpeg` for concealed macOS pasteboard delivery."""
     mime = (mime_type or "application/octet-stream").split(";", 1)[0].strip().lower()
     if mime in {"image/png", "image/jpeg"}:
+        w, h = parse_image_dimensions(raw_bytes, mime)
+        _validate_image_dimensions_bounds(w, h)
         return raw_bytes, mime
     if mime in {"image/heic", "image/heif"}:
         return render_preview_bytes(raw_bytes, mime)
     if mime == "image/webp":
+        w, h = parse_image_dimensions(raw_bytes, mime)
+        _validate_image_dimensions_bounds(w, h)
         with suppress(Exception):
             from PIL import Image  # type: ignore[import-not-found]
 
+            Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
             with Image.open(io.BytesIO(raw_bytes)) as img:
+                _validate_image_dimensions_bounds(int(img.width), int(img.height))
                 buf = io.BytesIO()
                 img.convert("RGBA").save(buf, format="PNG")
                 return buf.getvalue(), "image/png"
@@ -545,8 +677,8 @@ def _decode_png_rgba(png_bytes: bytes) -> tuple[int, int, bytearray] | None:
 
     if width <= 0 or height <= 0 or bit_depth != 8 or interlace != 0 or not idat_parts:
         return None
-    # Guard against huge memory decompression
-    if width * height > 25_000_000:
+    # Guard against huge memory decompression in pure-Python PNG decode
+    if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION or width * height > MAX_PURE_PY_PNG_PIXELS:
         return None
     bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
     bpp = bpp_map.get(color_type)
@@ -732,6 +864,9 @@ def apply_text_watermark(
     if mime == "application/pdf":
         return image_bytes, mime, False
 
+    w_hdr, h_hdr = parse_image_dimensions(image_bytes, mime)
+    _validate_image_dimensions_bounds(w_hdr, h_hdr)
+
     # Path A: Rich Pillow watermark when PIL is installed
     try:
         if mime in {"image/heic", "image/heif"}:
@@ -741,7 +876,9 @@ def apply_text_watermark(
                 pillow_heif.register_heif_opener()
         from PIL import Image, ImageDraw, ImageFont  # type: ignore[import-not-found]
 
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
         with Image.open(io.BytesIO(image_bytes)) as src_img:
+            _validate_image_dimensions_bounds(int(src_img.width), int(src_img.height))
             base = src_img.convert("RGBA")
             w, h = base.size
             overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))

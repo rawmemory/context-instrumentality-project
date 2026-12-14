@@ -296,6 +296,8 @@ function _bindVaultEvents(host) {
       if (STATE.vault?.unlocked) loadAutofillPreview();
     } else if (act === "save-att-meta") {
       saveVaultAttachmentMeta(btn.dataset.attId || "");
+    } else if (act === "download-att") {
+      downloadVaultAttachment(btn.dataset.dlUrl || "", btn.dataset.filename || "attachment");
     } else if (act === "delete-att") {
       deleteVaultAttachment(btn.dataset.attId || "", btn.dataset.attLabel || btn.dataset.filename || "");
     } else if (act === "delete-rec") {
@@ -1159,7 +1161,7 @@ function renderVault() {
 
           const thumbWrap = canPrev
             ? `<button type="button" class="vault-att-thumb" data-v-action="preview-att" data-att-id="${esc(attId)}" data-preview-url="${esc(previewUrl)}" data-filename="${esc(a.filename)}" data-mime="${esc(mime)}" data-dl-url="${esc(dlUrl)}" data-slot-label="${esc(slotLbl)}" data-att-label="${esc(attLbl)}" data-dims="${esc(dims)}" title="点击放大查看 ${esc(attLbl)}">${thumbInner}</button>`
-            : `<a href="${dlUrl}" download="${esc(a.filename)}" class="vault-att-thumb" style="text-decoration:none;">${thumbInner}</a>`;
+            : `<button type="button" class="vault-att-thumb" data-v-action="download-att" data-dl-url="${esc(dlUrl)}" data-filename="${esc(a.filename)}" title="点击下载 ${esc(attLbl)}">${thumbInner}</button>`;
 
           const isEditingThis = _VAULT_EDITING_ATT_ID === attId;
           const editFormHtml = isEditingThis
@@ -1189,7 +1191,7 @@ function renderVault() {
               <div class="vault-att-title" title="${esc(a.filename)}">${esc(attLbl)}</div>
               <div class="vault-att-sub">${esc(dims ? `${dims} · ${kb}KB` : `${kb}KB`)} · ${esc(a.filename)}</div>
               <div class="vault-att-actions">
-                <a href="${dlUrl}" download="${esc(a.filename)}" class="md-btn md-btn--text md-btn--compact" style="text-decoration:none;">下载</a>
+                <button type="button" class="md-btn md-btn--text md-btn--compact" data-v-action="download-att" data-dl-url="${esc(dlUrl)}" data-filename="${esc(a.filename)}">下载</button>
                 <button type="button" class="md-btn md-btn--text md-btn--compact" data-v-action="edit-att" data-att-id="${esc(attId)}">标注</button>
                 <label class="md-btn md-btn--text md-btn--compact vault-file-btn">替换<input type="file" accept="${esc(_VAULT_ACCEPT_FILES)}" style="display:none;" data-v-replace-att="${esc(attId)}" data-v-replace-rec="${esc(r.id)}" data-v-replace-slot="${esc(slotKey)}" data-v-replace-label="${esc(attLbl)}" data-v-replace-tier="${esc(a.access_tier || "approval_required")}" data-v-replace-note="${esc(a.note || "")}" /></label>
                 <button type="button" class="md-btn md-btn--text md-btn--compact vault-att-del-btn" data-v-action="delete-att" data-att-id="${esc(attId)}" data-att-label="${esc(attLbl)}" data-filename="${esc(a.filename)}">移除</button>
@@ -1895,8 +1897,19 @@ function openPreviewModal(url, filename, mimeType, downloadUrl, meta = {}) {
       if (dlLink) {
         dlLink.href = downloadUrl;
         dlLink.setAttribute("download", filename || "attachment");
+        dlLink.dataset.dlUrl = downloadUrl;
+        dlLink.dataset.filename = filename || "attachment";
         dlLink.textContent = "下载原件";
         dlLink.classList.remove("hidden");
+        if (!dlLink.dataset.vaultDlBound) {
+          dlLink.dataset.vaultDlBound = "1";
+          dlLink.addEventListener("click", (ev) => {
+            if (_VAULT_OWNER_TOKEN) {
+              ev.preventDefault();
+              downloadVaultAttachment(dlLink.dataset.dlUrl || "", dlLink.dataset.filename || "attachment");
+            }
+          });
+        }
       }
     } else if (dlLink) {
       dlLink.classList.add("hidden");
@@ -1934,7 +1947,22 @@ function openPreviewModal(url, filename, mimeType, downloadUrl, meta = {}) {
         .catch(() => { /* fallback keeps direct src */ });
     }
   } else {
-    body.innerHTML = `<iframe src="${esc(url)}" title="${esc(filename)}"></iframe>`;
+    body.innerHTML = `<iframe id="previewModalFrame" src="${esc(url)}" title="${esc(filename)}"></iframe>`;
+    if (url && typeof fetch === "function") {
+      const epoch = _vaultUrlEpoch;
+      fetch(url, { headers: _vaultOwnerAuthHeaders() })
+        .then(r => (r && r.ok && typeof r.blob === "function" ? r.blob() : null))
+        .then(blob => {
+          if (!blob || epoch !== _vaultUrlEpoch || !STATE.vault?.unlocked || modal.classList.contains("hidden")) return;
+          const objUrl = _createTrackedObjectUrl(blob);
+          if (!objUrl) return;
+          if (_vaultModalBlobUrl && _vaultModalBlobUrl !== objUrl) _revokeTrackedObjectUrl(_vaultModalBlobUrl);
+          _vaultModalBlobUrl = objUrl;
+          const frame = document.getElementById("previewModalFrame");
+          if (frame && frame.isConnected) frame.setAttribute("src", objUrl);
+        })
+        .catch(() => { /* fallback keeps direct src */ });
+    }
   }
   modal.classList.remove("hidden");
 }
@@ -2492,6 +2520,31 @@ async function saveVaultAttachmentMeta(attId) {
   _VAULT_EDITING_ATT_ID = null;
   await loadVault();
   showToast("已更新证件图标注");
+}
+
+async function downloadVaultAttachment(url, filename = "attachment") {
+  if (!url) return;
+  try {
+    const r = await fetch(url, { headers: _vaultOwnerAuthHeaders() });
+    if (!r.ok || typeof r.blob !== "function") {
+      const j = await r.json().catch(() => ({}));
+      showToast("下载原件失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+      return;
+    }
+    const blob = await r.blob();
+    const objUrl = _createTrackedObjectUrl(blob);
+    if (!objUrl) return;
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = filename || "attachment";
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => _revokeTrackedObjectUrl(objUrl), 5000);
+  } catch (err) {
+    showToast("下载原件失败：" + _localizeVaultError(err && err.message));
+  }
 }
 
 async function deleteVaultAttachment(attId, displayName = "") {

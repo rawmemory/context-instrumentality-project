@@ -30,6 +30,7 @@ from .attachments import (
     apply_text_watermark,
     extension_for_mime,
     validate_attachment_filename,
+    validate_request_id,
 )
 from .clipboard import ClipboardBackend
 from .entities import (
@@ -974,6 +975,7 @@ class VaultApprovalBroker:
             if not chosen_att_ids:
                 raise ValueError("At least one requested attachment must remain selected to approve")
 
+            safe_rid = validate_request_id(request_id)
             file_ttl = max(
                 0.05,
                 min(
@@ -984,20 +986,40 @@ class VaultApprovalBroker:
             delivery_ram_ttl_sec = max(float(DEFAULT_DELIVERY_TTL_SEC), file_ttl)
             exp_ms = now + int(round(file_ttl * 1000))
             base_dir = self.vault.ephemeral_deliveries_dir
+            if base_dir.is_symlink():
+                raise PermissionError("Ephemeral deliveries directory must not be a symlink")
             base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with suppress(OSError):
-                os.chmod(base_dir, 0o700)
-            deliver_dir = base_dir / Path(request_id).name
+            if base_dir.is_symlink():
+                raise PermissionError("Ephemeral deliveries directory must not be a symlink")
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            odir = getattr(os, "O_DIRECTORY", 0)
+            base_fd = os.open(str(base_dir), os.O_RDONLY | odir | nofollow)
+            try:
+                os.fchmod(base_fd, 0o700)
+            finally:
+                with suppress(OSError):
+                    os.close(base_fd)
+
+            deliver_dir = base_dir / safe_rid
+            if deliver_dir.parent != base_dir:
+                raise ValueError(f"Invalid Vault request_id path: {request_id!r}")
+            if deliver_dir.is_symlink():
+                raise PermissionError("Refusing to materialize ephemeral delivery into a symlink")
             if deliver_dir.exists():
-                self.vault.sweep_ephemeral_deliveries(request_id=request_id)
-            deliver_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.chmod(deliver_dir, 0o700)
+                self.vault.sweep_ephemeral_deliveries(request_id=safe_rid)
+            if deliver_dir.is_symlink():
+                raise PermissionError("Refusing to materialize ephemeral delivery into a symlink")
+            deliver_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
+            if deliver_dir.is_symlink():
+                raise PermissionError("Refusing to materialize ephemeral delivery into a symlink")
 
             delivered_files: list[dict[str, Any]] = []
             used_names: set[str] = set()
             wm_requested = bool(req.get("watermark"))
             wm_text = str(req.get("watermark_text") or "").strip() or None
+            deliver_dir_fd = os.open(str(deliver_dir), os.O_RDONLY | odir | nofollow)
             try:
+                os.fchmod(deliver_dir_fd, 0o700)
                 for idx, aid in enumerate(chosen_att_ids):
                     att_meta, raw_bytes = self.vault.get_attachment_bytes(
                         passphrase,
@@ -1028,7 +1050,11 @@ class VaultApprovalBroker:
                     used_names.add(cand_name)
 
                     out_path = deliver_dir / cand_name
-                    fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+                    if os.open in getattr(os, "supports_dir_fd", set()):
+                        fd = os.open(cand_name, open_flags, 0o600, dir_fd=deliver_dir_fd)
+                    else:
+                        fd = os.open(str(out_path), open_flags, 0o600)
                     fd_owned = True
                     try:
                         fh = os.fdopen(fd, "wb")
@@ -1037,12 +1063,12 @@ class VaultApprovalBroker:
                             fh.write(out_bytes)
                             fh.flush()
                             os.fsync(fh.fileno())
+                            os.fchmod(fh.fileno(), 0o400)
                     except BaseException:
                         if fd_owned:
                             with suppress(OSError):
                                 os.close(fd)
                         raise
-                    os.chmod(out_path, 0o400)
                     delivered_files.append(
                         {
                             "attachment_id": aid,
@@ -1059,8 +1085,13 @@ class VaultApprovalBroker:
                         }
                     )
             except BaseException:
-                self.vault.sweep_ephemeral_deliveries(request_id=request_id)
+                with suppress(OSError):
+                    os.close(deliver_dir_fd)
+                self.vault.sweep_ephemeral_deliveries(request_id=safe_rid)
                 raise
+            else:
+                with suppress(OSError):
+                    os.close(deliver_dir_fd)
 
             timer = threading.Timer(file_ttl, self._wipe_ephemeral_file_delivery, args=(request_id,))
             timer.daemon = True
@@ -1243,9 +1274,9 @@ class VaultApprovalBroker:
 
         try:
             with self._lock:
-                if created_file_delivery is not None and self._lock_epoch != start_lock_epoch:
+                if self._lock_epoch != start_lock_epoch:
                     raise PermissionError(
-                        "Vault was locked while approving attachment delivery; ephemeral files were wiped"
+                        "Vault was locked while approving delivery; ephemeral state was wiped"
                     )
 
             with self.vault._tx(True) as conn:
@@ -1282,9 +1313,9 @@ class VaultApprovalBroker:
                 )
 
             with self._pending_cond:
-                if created_file_delivery is not None and self._lock_epoch != start_lock_epoch:
+                if self._lock_epoch != start_lock_epoch:
                     raise PermissionError(
-                        "Vault was locked while finalizing attachment delivery; ephemeral files were wiped"
+                        "Vault was locked while finalizing delivery; ephemeral state was wiped"
                     )
                 self._purge_expired_locked()
                 self._ephemeral_deliveries[request_id] = _EphemeralDelivery(

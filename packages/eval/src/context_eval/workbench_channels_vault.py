@@ -511,7 +511,7 @@ class VaultHttpProxyIn(BaseModel):
 class VaultAttachmentIn(BaseModel):
     filename: str = Field(..., min_length=1, max_length=180)
     mime_type: str = "application/octet-stream"
-    content_b64: str = Field(..., min_length=1)
+    content_b64: str = Field(..., min_length=1, max_length=28 * 1024 * 1024)
     slot: str = "custom"
     label: str = ""
     note: str = ""
@@ -6208,7 +6208,7 @@ def build_channels_and_vault_router(
 
     @router.post("/api/vault/record/{record_id}/attach")
     async def vault_attach(record_id: str, request: Request) -> dict[str, Any]:
-        pw = _require_unlocked()
+        pw = _resolve_owner_passphrase(request, None)
         content_type = (request.headers.get("content-type") or "").lower()
         try:
             if "multipart/form-data" in content_type:
@@ -6240,7 +6240,28 @@ def build_channels_and_vault_router(
                     note = str(form.get("note") or "")
                     access_tier = str(form.get("access_tier") or "approval_required")
             else:
-                raw_json = await request.json()
+                max_json_bytes = 29 * 1024 * 1024
+                cl_hdr = (request.headers.get("content-length") or "").strip()
+                if cl_hdr.isdigit() and int(cl_hdr) > max_json_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Attachment JSON payload exceeds maximum allowed size ({max_json_bytes} bytes)",
+                    )
+                body_chunks: list[bytes] = []
+                body_total = 0
+                async for chunk in request.stream():
+                    body_total += len(chunk)
+                    if body_total > max_json_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Attachment JSON payload exceeds maximum allowed size ({max_json_bytes} bytes)",
+                        )
+                    body_chunks.append(chunk)
+                raw_body = b"".join(body_chunks)
+                try:
+                    raw_json = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ValueError(f"Invalid attachment JSON body: {exc}") from None
                 body = VaultAttachmentIn.model_validate(raw_json)
                 raw_bytes = base64.b64decode(body.content_b64.encode("ascii"), validate=True)
                 filename = body.filename
@@ -6270,8 +6291,8 @@ def build_channels_and_vault_router(
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
     @router.patch("/api/vault/attachment/{att_id}")
-    def vault_update_attachment(att_id: str, body: VaultAttachmentPatchIn) -> dict[str, Any]:
-        _require_unlocked()
+    def vault_update_attachment(att_id: str, body: VaultAttachmentPatchIn, request: Request) -> dict[str, Any]:
+        _resolve_owner_passphrase(request, None)
         try:
             att = vault.update_attachment_meta(
                 att_id,
@@ -6289,16 +6310,16 @@ def build_channels_and_vault_router(
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
     @router.delete("/api/vault/attachment/{att_id}")
-    def vault_delete_attachment(att_id: str) -> dict[str, Any]:
-        _require_unlocked()
+    def vault_delete_attachment(att_id: str, request: Request) -> dict[str, Any]:
+        _resolve_owner_passphrase(request, None)
         try:
             return vault.delete_attachment(att_id, actor="workbench_owner")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
 
     @router.get("/api/vault/attachment/{att_id}")
-    def vault_download_attachment(att_id: str, preview: bool = False) -> Response:
-        pw = _require_unlocked()
+    def vault_download_attachment(att_id: str, request: Request, preview: bool = False) -> Response:
+        pw = _resolve_owner_passphrase(request, None)
         try:
             meta, data = vault.get_attachment_bytes(pw, att_id, actor="workbench_owner")
         except KeyError as exc:

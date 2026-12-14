@@ -31,6 +31,7 @@ from .attachments import (
     secure_wipe_tree,
     transcode_image_for_clipboard,
     validate_attachment_filename,
+    validate_request_id,
 )
 from .clipboard import (
     CONCEALED_UTIS,
@@ -260,20 +261,34 @@ class VaultStore:
             self._lock_callbacks.append(callback)
 
     def sweep_ephemeral_deliveries(self, *, request_id: str | None = None) -> int:
-        """Securely overwrite and remove decrypted temporary delivery directories."""
+        """Securely overwrite and remove decrypted temporary delivery directories (never follows symlinks)."""
         root = self.ephemeral_deliveries_dir
-        if not root.exists():
+        if root.is_symlink():
+            with suppress(OSError):
+                root.unlink(missing_ok=True)
             return 0
-        if request_id:
-            safe_rid = Path(str(request_id)).name
+        if request_id is not None:
+            safe_rid = validate_request_id(request_id)
             target = root / safe_rid
+            if target.parent != root:
+                raise ValueError(f"Invalid Vault request_id path: {request_id!r}")
+            if target.is_symlink():
+                with suppress(OSError):
+                    target.unlink(missing_ok=True)
+                return 1
             if not target.exists():
                 return 0
             secure_wipe_tree(target)
             return 1
+        if not root.exists():
+            return 0
         wiped_dirs = 0
         for child in list(root.iterdir()):
-            if child.is_dir():
+            if child.is_symlink():
+                with suppress(OSError):
+                    child.unlink(missing_ok=True)
+                wiped_dirs += 1
+            elif child.is_dir():
                 secure_wipe_tree(child)
                 wiped_dirs += 1
             else:
@@ -1800,13 +1815,18 @@ class VaultStore:
     # Encrypted Binary Document Attachments (营业执照 / 身份证 / 护照扫描件)
     # ------------------------------------------------------------------
     def _atomic_write_blob(self, blob_path: Path, ciphertext: bytes) -> None:
+        if blob_path.parent.is_symlink():
+            raise PermissionError("Vault blobs directory must not be a symlink")
         blob_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if blob_path.parent.is_symlink():
+            raise PermissionError("Vault blobs directory must not be a symlink")
         tmp_path = blob_path.parent / f".{blob_path.name}.{os.getpid()}.{new_ulid('t')}.tmp"
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
             fd_owned = True
             try:
-                os.chmod(tmp_path, 0o600)
+                os.fchmod(fd, 0o600)
                 fh = os.fdopen(fd, "wb")
                 fd_owned = False
                 with fh:
@@ -1819,8 +1839,6 @@ class VaultStore:
                         os.close(fd)
                 raise
             os.replace(tmp_path, blob_path)
-            with suppress(OSError):
-                blob_path.chmod(0o600)
         except BaseException:
             with suppress(OSError):
                 tmp_path.unlink(missing_ok=True)

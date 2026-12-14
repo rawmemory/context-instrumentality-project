@@ -296,7 +296,14 @@ def _build_multipart_body(
     for field_name, filename, mime_type, raw_bytes in files:
         safe_field = field_name.replace('"', "_").replace("\r", "").replace("\n", "")
         safe_fname = filename.replace('"', "_").replace("\r", "").replace("\n", "") or "attachment.bin"
-        safe_mime = (mime_type or "application/octet-stream").split(";", 1)[0].strip() or "application/octet-stream"
+        safe_mime = (
+            (mime_type or "application/octet-stream")
+            .split(";", 1)[0]
+            .replace("\r", "")
+            .replace("\n", "")
+            .strip()
+            or "application/octet-stream"
+        )
         parts.append(
             b"--"
             + b_bytes
