@@ -200,6 +200,12 @@ For an optional Compact MCP connection in a client that uses `mcpServers`, repla
 Compact profile exposes **7 high-signal tools** designed to prevent context rot ([full MCP guide & client configs](https://rawmemory.app/mcp)):
 `recall_memory` · `remember` · `expand_evidence` · `find_related` · `consolidate_memory` · `vault_read` · `vault_request`
 
+### Glama MCP Server Listing
+
+Browse Raw Memory's MCP metadata and quality score on **[Glama](https://glama.ai/mcp/servers/rawmemory/raw-memory)**, or test the server tools with [MCP Inspector](https://glama.ai/mcp/inspector):
+
+[![Raw Memory MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/rawmemory/raw-memory/badges/card.svg)](https://glama.ai/mcp/servers/rawmemory/raw-memory)
+
 ---
 
 ## Documentation, Community & Security

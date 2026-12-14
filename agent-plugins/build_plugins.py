@@ -88,7 +88,7 @@ def skill_text(channel, *, storefront=False, metadata=None):
     if storefront:
         fields = {
             "name": "raw-memory",
-            "display_name": "本地记忆",
+            "display_name": "Raw Memory 本地记忆",
             "display_name_en": "Raw Memory",
             "description": "Recall and update local memory.",
             "description_zh": "按需回忆与更新偏好",

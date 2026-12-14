@@ -1,6 +1,6 @@
 # 插件分发核对表 / Release record
 
-2026-12-13 · 0.1.0 候选。以下是投稿目的地，没有已提交记录、审核编号或公开上架链接。
+2026-12-14 · 0.1.0 公开分发与提审记录（公开多端插件仓：`https://github.com/rawmemory/raw-memory-plugins`）。
 
 `dist/agent-plugins/` 顶层是用户安装包。`review/` 是独立插件稿件，清单位于压缩包根目录。
 两组内容各有 `SHA256SUMS`。WorkBuddy 技能商店另用 `workbuddy-skill.zip`。
@@ -8,16 +8,17 @@
 
 | 入口 | 候选材料与核对项 | 当前状态 |
 |---|---|---|
-| [Claude Code](https://code.claude.com/docs/en/plugin-marketplaces) | `review/claude-plugin.zip`、`claude-install.png`、512 像素图标。订阅源需保留 `.claude-plugin/marketplace.json` 及两个相对插件路径 | 主包与 lite 通过本地目录校验。待发布可访问的市场源并进行目录审核 |
-| [OpenAI 插件](https://developers.openai.com/plugins/deploy/submission) | `review/codex-plugin.zip`，按 [desktop-only 要求](https://developers.openai.com/plugins/deploy/desktop-only) 如实说明依赖本地 CLI。不要把另行申请的本地 MCP 能力默认打入 | CLI 验证通过，待桌面端验收和组织提交资格确认 |
-| [Antigravity](https://antigravity.google/docs/marketplace/) | `review/antigravity-plugin.zip`，含本地矢量图标，`agy plugin validate <zip> --strict --json` | 本地零 findings，待确认目录合作渠道 |
-| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | `deepseek-harness.zip`，默认 user-dsh Skill，可选 profile 补丁 | 可交付本地技能。未查到承诺可收录的公开商店，待社区维护方指引 |
-| [WorkBuddy 开放平台](https://open.workbuddy.cn/docs/onboarding) | [Skill](https://open.workbuddy.cn/docs/skill) 选 `workbuddy-skill.zip`，CLI 本地插件选 `review/workbuddy-plugin.zip` | 安装及连接器演练通过，商店需发布主体及审核 |
-| [Cursor](https://cursor.com/docs/plugins/building) | `review/cursor.zip`，先验 IDE 中实际发现 | 待 IDE 确认 |
-| [Gemini CLI](https://geminicli.com/docs/extensions/reference/) | `review/gemini-cli.zip` | 本地识别扩展及技能，待发布扩展源 |
-| [OpenCode](https://opencode.ai/docs/skills/) 与 [Windsurf](https://docs.windsurf.com/windsurf/cascade/skills) | `opencode.zip`、`windsurf.zip`，社区介绍中列清发现目录 | OpenCode 本地发现通过。Windsurf 需适用版本 |
-| [Awesome MCP Servers](https://github.com/punkpeye/awesome-mcp-servers/blob/main/CONTRIBUTING.md) | 只介绍本地 stdio，附三工具配置、授权范围、公开仓库与许可证 | 待公开版本和投稿 |
-| [Awesome Agent Skills](https://github.com/VoltAgent/awesome-agent-skills) | 独立 Skill 路径、触发条件、可运行示例，先检查分类、收录要求与重复条目 | 待公开版本和投稿 |
+| [Claude Code](https://code.claude.com/docs/en/plugin-marketplaces) | `review/claude-plugin.zip`、`claude-install.png`、512 像素图标；公开仓 `rawmemory/raw-memory-plugins` 含 `.claude-plugin/marketplace.json` | 已通过 `claude plugin validate --profile directory --strict`；目录提交按要求暂缓（门户需付费套餐） |
+| [OpenAI 插件](https://developers.openai.com/plugins/deploy/submission) | `review/codex-plugin.zip`（含 `requires_local_executor: true`） | CLI 与 Schema 校验通过；`platform.openai.com/plugins` 待组织完成 Developer Identity Verification 后上传 |
+| [Antigravity](https://antigravity.google/docs/marketplace/) | `review/antigravity-plugin.zip` + 公开仓 `rawmemory/raw-memory-plugins` | 2026-12-14 已提交 Antigravity Plugin Interest Form；`agy plugin validate --strict` 远端零 findings |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | `rawmemory/raw-memory-plugins`（已标记 `dsh-plugin` topic）+ `deepseek-harness.zip` | 2026-12-14 已打通 `github.com/topics/dsh-plugin` 发现并发布 [Show Your Plugins! #15592](https://github.com/deepseek-ai/deepseek-harness/discussions/15592) |
+| [WorkBuddy 开放平台](https://open.workbuddy.cn/docs/onboarding) | `workbuddy-skill.zip`（`display_name: Raw Memory 本地记忆`） | 2026-12-14 已提交技能审核（资产 ID `os_01bc8f2637ce9e0c`，v0.1.0，审核中） |
+| [Cursor](https://cursor.com/marketplace/publish) | `rawmemory/raw-memory-plugins`（`.cursor-plugin/plugin.json`） | 2026-12-14 已提交 Cursor Marketplace Publish 申请（审核中） |
+| [Gemini CLI](https://geminicli.com/extensions/) | `rawmemory/raw-memory-plugins`（根级 `gemini-extension.json` + `gemini-cli-extension` topic） | 2026-12-14 已满足每日自动收录条件（`gemini extensions validate` 通过） |
+| [OpenCode](https://opencode.ai/docs/skills/) 与 [Windsurf](https://docs.windsurf.com/windsurf/cascade/skills) | `opencode.zip`、`windsurf.zip` + `rawmemory.app/plugins` | 无封闭商店；已随官网与公开仓上线 |
+| [Glama MCP Directory](https://glama.ai/mcp/servers/rawmemory/raw-memory) | `rawmemory/raw-memory` + `glama.json` | 2026-12-14 已上线并认证维护者，已配置图标与分类（Knowledge & Memory / Developer Tools / Coding Agents） |
+| [Awesome MCP Servers](https://github.com/punkpeye/awesome-mcp-servers/blob/main/CONTRIBUTING.md) | 本地 stdio 介绍 + README Glama 反向链接 | 2026-12-14 已加 README Glama 徽章并提交目录 PR |
+| [Awesome Agent Skills](https://github.com/VoltAgent/claude-code-skills) | `rawmemory/raw-memory-plugins/tree/main/skills/raw-memory` | 2026-12-14 已提交 [PR #1729](https://github.com/VoltAgent/claude-code-skills/pull/1729)（Context Engineering） |
 
 ## 双语简介 / Directory copy
 
