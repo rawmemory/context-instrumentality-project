@@ -28,6 +28,8 @@ from typing import Any, Protocol
 CONCEALED_TYPE = "org.nspasteboard.ConcealedType"
 TRANSIENT_TYPE = "org.nspasteboard.TransientType"
 PLAIN_TEXT_TYPE = "public.utf8-plain-text"
+PNG_IMAGE_TYPE = "public.png"
+JPEG_IMAGE_TYPE = "public.jpeg"
 CONCEALED_UTIS: tuple[str, str] = (CONCEALED_TYPE, TRANSIENT_TYPE)
 
 _NS_UTF8_STRING_ENCODING = 4
@@ -37,6 +39,8 @@ class ClipboardBackend(Protocol):
     """Minimal pasteboard interface enabling deterministic isolated unit tests."""
 
     def write_concealed(self, value: str) -> int: ...
+
+    def write_concealed_image(self, data: bytes, mime_type: str) -> int: ...
 
     def change_count(self) -> int: ...
 
@@ -50,6 +54,8 @@ class MemoryClipboardBackend:
         self._lock = threading.Lock()
         self._change_count = 0
         self.text: str | None = None
+        self.image_bytes: bytes | None = None
+        self.image_mime: str | None = None
         self.types: list[str] = []
         self.clear_attempts: list[tuple[int, bool]] = []
 
@@ -57,13 +63,30 @@ class MemoryClipboardBackend:
         with self._lock:
             self._change_count += 1
             self.text = value
+            self.image_bytes = None
+            self.image_mime = None
             self.types = [PLAIN_TEXT_TYPE, CONCEALED_TYPE, TRANSIENT_TYPE]
+            return self._change_count
+
+    def write_concealed_image(self, data: bytes, mime_type: str) -> int:
+        mime = (mime_type or "").split(";", 1)[0].strip().lower()
+        if mime not in {"image/png", "image/jpeg"}:
+            raise ValueError(f"Concealed clipboard image requires image/png or image/jpeg, got {mime_type!r}")
+        uti = PNG_IMAGE_TYPE if mime == "image/png" else JPEG_IMAGE_TYPE
+        with self._lock:
+            self._change_count += 1
+            self.text = None
+            self.image_bytes = bytes(data)
+            self.image_mime = mime
+            self.types = [uti, CONCEALED_TYPE, TRANSIENT_TYPE]
             return self._change_count
 
     def write_plain(self, value: str) -> int:
         with self._lock:
             self._change_count += 1
             self.text = value
+            self.image_bytes = None
+            self.image_mime = None
             self.types = [PLAIN_TEXT_TYPE]
             return self._change_count
 
@@ -78,6 +101,8 @@ class MemoryClipboardBackend:
             if not matched:
                 return False
             self.text = None
+            self.image_bytes = None
+            self.image_mime = None
             self.types = []
             self._change_count += 1
             return True
@@ -109,6 +134,13 @@ class _MacOSObjCBridge:
             ctypes.c_void_p,
             ctypes.c_char_p,
             ctypes.c_ulong,
+            ctypes.c_ulong,
+        )(("objc_msgSend", self.objc))
+        self.msg_id_bytes_len = ctypes.CFUNCTYPE(
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_char_p,
             ctypes.c_ulong,
         )(("objc_msgSend", self.objc))
         self.msg_bool_id = ctypes.CFUNCTYPE(
@@ -215,6 +247,53 @@ class MacOSConcealedClipboard:
             ok_write = b.msg_bool_id(pb, b.sel(b"writeObjects:"), arr)
             if not (ok_str and ok_conc and ok_tran and ok_write):
                 raise RuntimeError("Failed to write concealed item to macOS NSPasteboard")
+            return int(b.msg_long(pb, b.sel(b"changeCount")))
+        finally:
+            b.msg_void(pool, b.sel(b"drain"))
+
+    def write_concealed_image(self, data: bytes, mime_type: str) -> int:
+        mime = (mime_type or "").split(";", 1)[0].strip().lower()
+        if mime not in {"image/png", "image/jpeg"}:
+            raise ValueError(f"Concealed clipboard image requires image/png or image/jpeg, got {mime_type!r}")
+        uti = PNG_IMAGE_TYPE if mime == "image/png" else JPEG_IMAGE_TYPE
+        raw = bytes(data)
+        b = _get_bridge()
+        pool = b.msg_id(b.msg_id(b.cls(b"NSAutoreleasePool"), b.sel(b"alloc")), b.sel(b"init"))
+        try:
+            pb = self._pasteboard(b)
+            b.msg_long(pb, b.sel(b"clearContents"))
+
+            item = b.msg_id(b.msg_id(b.cls(b"NSPasteboardItem"), b.sel(b"alloc")), b.sel(b"init"))
+            item = b.msg_id(item, b.sel(b"autorelease"))
+            img_data = b.msg_id_bytes_len(
+                b.cls(b"NSData"),
+                b.sel(b"dataWithBytes:length:"),
+                raw,
+                len(raw),
+            )
+            ok_img = b.msg_bool_id_id(
+                item,
+                b.sel(b"setData:forType:"),
+                img_data,
+                b.nsstr(uti),
+            )
+            empty_data = b.msg_id(b.cls(b"NSData"), b.sel(b"data"))
+            ok_conc = b.msg_bool_id_id(
+                item,
+                b.sel(b"setData:forType:"),
+                empty_data,
+                b.nsstr(CONCEALED_TYPE),
+            )
+            ok_tran = b.msg_bool_id_id(
+                item,
+                b.sel(b"setData:forType:"),
+                empty_data,
+                b.nsstr(TRANSIENT_TYPE),
+            )
+            arr = b.msg_id_id(b.cls(b"NSArray"), b.sel(b"arrayWithObject:"), item)
+            ok_write = b.msg_bool_id(pb, b.sel(b"writeObjects:"), arr)
+            if not (ok_img and ok_conc and ok_tran and ok_write):
+                raise RuntimeError("Failed to write concealed image to macOS NSPasteboard")
             return int(b.msg_long(pb, b.sel(b"changeCount")))
         finally:
             b.msg_void(pool, b.sel(b"drain"))

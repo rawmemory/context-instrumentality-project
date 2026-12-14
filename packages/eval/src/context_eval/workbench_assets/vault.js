@@ -4,13 +4,123 @@ let _VAULT_POLL_TIMER = null;
 let _VAULT_AUDIT_ROWS = null;
 let _VAULT_AUDIT_SHOW_PREVIEW = false;
 let _VAULT_EDITING_REC = null;
+let _VAULT_EDITING_ATT_ID = null;
+let _VAULT_FORM_ACTIVE_SLOT = "custom";
+let _vaultPendingUploads = [];
+let _vaultPendingSeq = 0;
+let _vaultModalBlobUrl = "";
+let _vaultUrlEpoch = 0;
+const _vaultObjectUrls = new Set();
+const _vaultThumbCache = new Map();
 const _VAULT_BUSY_REQ = {};
 let _VAULT_NATIVE_CAPS = { checked: false, hasKeychainPassphrase: false };
+
+const _VAULT_DEFAULT_SLOTS = {
+  id_front: { slot: "id_front", label_zh: "身份证人像面", label_en: "ID Front" },
+  id_back: { slot: "id_back", label_zh: "身份证国徽面", label_en: "ID Back" },
+  id_handheld: { slot: "id_handheld", label_zh: "手持身份证", label_en: "Handheld ID" },
+  license_original: { slot: "license_original", label_zh: "营业执照正本", label_en: "Business License Original" },
+  license_copy: { slot: "license_copy", label_zh: "营业执照副本", label_en: "Business License Copy" },
+  license_stamped: { slot: "license_stamped", label_zh: "盖章复印件", label_en: "Stamped Copy" },
+  passport_bio: { slot: "passport_bio", label_zh: "护照资料页", label_en: "Passport Bio Page" },
+  custom: { slot: "custom", label_zh: "证件/图片原件", label_en: "Custom Document" },
+};
+
+const _VAULT_DEFAULT_PRESETS_BY_TYPE = {
+  identity_doc: ["id_front", "id_back", "id_handheld", "passport_bio", "custom"],
+  cn_id_card: ["id_front", "id_back", "id_handheld"],
+  passport: ["passport_bio", "custom"],
+  business_license: ["license_original", "license_copy", "license_stamped", "custom"],
+  company_entity: ["license_original", "license_copy", "license_stamped", "custom"],
+  person_profile: ["id_front", "id_back", "passport_bio", "custom"],
+  default: ["custom"],
+};
+
+const _VAULT_ACCEPT_FILES = "image/jpeg,image/png,image/webp,image/heic,image/heif,application/pdf";
 
 function _vaultOwnerHeaders() {
   const h = { "Content-Type": "application/json" };
   if (_VAULT_OWNER_TOKEN) h["X-Vault-Owner-Token"] = _VAULT_OWNER_TOKEN;
   return h;
+}
+
+function _vaultOwnerAuthHeaders() {
+  const h = {};
+  if (_VAULT_OWNER_TOKEN) h["X-Vault-Owner-Token"] = _VAULT_OWNER_TOKEN;
+  return h;
+}
+
+function _vaultSlotsMap() {
+  const remote = STATE.vault && STATE.vault.attachment_presets && STATE.vault.attachment_presets.slots;
+  return (remote && typeof remote === "object") ? remote : _VAULT_DEFAULT_SLOTS;
+}
+
+function _vaultSlotLabel(slot) {
+  const key = String(slot || "custom").trim().toLowerCase() || "custom";
+  const slots = _vaultSlotsMap();
+  const item = slots[key] || _VAULT_DEFAULT_SLOTS[key] || _VAULT_DEFAULT_SLOTS.custom;
+  return item.label_zh || key;
+}
+
+function _vaultPresetsForForm(kind, docType) {
+  const remote = STATE.vault && STATE.vault.attachment_presets && STATE.vault.attachment_presets.presets_by_type;
+  const slots = _vaultSlotsMap();
+  const lookupKey = (kind === "identity_doc" && (docType === "cn_id_card" || docType === "passport"))
+    ? docType
+    : (kind || "default");
+  if (remote && Array.isArray(remote[lookupKey]) && remote[lookupKey].length) {
+    return remote[lookupKey];
+  }
+  const keys = _VAULT_DEFAULT_PRESETS_BY_TYPE[lookupKey] || _VAULT_DEFAULT_PRESETS_BY_TYPE.default;
+  return keys.map(k => slots[k] || _VAULT_DEFAULT_SLOTS[k]).filter(Boolean);
+}
+
+function _createTrackedObjectUrl(blob) {
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return "";
+  try {
+    const url = URL.createObjectURL(blob);
+    if (url) _vaultObjectUrls.add(url);
+    return url;
+  } catch (_) {
+    return "";
+  }
+}
+
+function _revokeTrackedObjectUrl(url) {
+  if (!url) return;
+  _vaultObjectUrls.delete(url);
+  if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }
+  }
+}
+
+function _revokeAllVaultObjectUrls() {
+  _vaultUrlEpoch += 1;
+  for (const url of Array.from(_vaultObjectUrls)) {
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }
+    }
+  }
+  _vaultObjectUrls.clear();
+  _vaultThumbCache.clear();
+  _vaultModalBlobUrl = "";
+  _vaultPendingUploads = [];
+  _VAULT_EDITING_ATT_ID = null;
+  if (typeof document !== "undefined") {
+    for (const img of document.querySelectorAll(".vault-att-thumb-img, .vault-pending-thumb")) {
+      img.removeAttribute("src");
+    }
+    for (const grid of document.querySelectorAll(".vault-att-grid")) {
+      grid.innerHTML = "";
+    }
+    const pendingBox = document.getElementById("vaultFormPendingList");
+    if (pendingBox) pendingBox.innerHTML = "";
+  }
+  closePreviewModal();
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("pagehide", _revokeAllVaultObjectUrls);
 }
 
 async function _refreshVaultNativeCaps() {
@@ -159,7 +269,35 @@ function _bindVaultEvents(host) {
         btn.dataset.filename || "",
         btn.dataset.mime || "",
         btn.dataset.dlUrl || "",
+        {
+          attId: btn.dataset.attId || "",
+          slotLabel: btn.dataset.slotLabel || "",
+          label: btn.dataset.attLabel || "",
+          dims: btn.dataset.dims || "",
+        },
       );
+    } else if (act === "pick-slot") {
+      _VAULT_FORM_ACTIVE_SLOT = btn.dataset.slot || "custom";
+      _highlightActiveSlotPill();
+      const inp = document.getElementById("vaultFormFileInput");
+      if (inp) inp.click();
+    } else if (act === "pick-form-files") {
+      const inp = document.getElementById("vaultFormFileInput");
+      if (inp) inp.click();
+    } else if (act === "remove-pending-att") {
+      _removeVaultPendingUpload(btn.dataset.pendingId || "");
+    } else if (act === "edit-att") {
+      _VAULT_EDITING_ATT_ID = btn.dataset.attId || null;
+      renderVault();
+      if (STATE.vault?.unlocked) loadAutofillPreview();
+    } else if (act === "cancel-edit-att") {
+      _VAULT_EDITING_ATT_ID = null;
+      renderVault();
+      if (STATE.vault?.unlocked) loadAutofillPreview();
+    } else if (act === "save-att-meta") {
+      saveVaultAttachmentMeta(btn.dataset.attId || "");
+    } else if (act === "delete-att") {
+      deleteVaultAttachment(btn.dataset.attId || "", btn.dataset.attLabel || btn.dataset.filename || "");
     } else if (act === "delete-rec") {
       deleteVaultRec(btn.dataset.recordId || "");
     }
@@ -168,10 +306,70 @@ function _bindVaultEvents(host) {
     const t = ev.target;
     if (!(t instanceof Element) || !host.contains(t)) return;
     if (t.id === "vFormKind") {
+      _VAULT_FORM_ACTIVE_SLOT = "custom";
       renderVaultFormFields();
+    } else if (t.id === "vf_doc_type") {
+      _renderVaultFormSlotPills();
+    } else if (t.id === "vaultFormFileInput") {
+      _enqueueVaultFormFiles(t.files, _VAULT_FORM_ACTIVE_SLOT);
+      t.value = "";
+    } else if (t.matches("[data-v-pending-slot]")) {
+      const pid = t.dataset.vPendingSlot || "";
+      const item = _vaultPendingUploads.find(x => x.id === pid);
+      if (item) {
+        const prevDefault = _vaultSlotLabel(item.slot);
+        item.slot = t.value || "custom";
+        if (!item.label || item.label === prevDefault) {
+          item.label = _vaultSlotLabel(item.slot);
+          const lblInp = host.querySelector(`[data-v-pending-label="${CSS.escape ? CSS.escape(pid) : pid}"]`);
+          if (lblInp) lblInp.value = item.label;
+        }
+      }
+    } else if (t.matches("[data-v-pending-tier]")) {
+      const pid = t.dataset.vPendingTier || "";
+      const item = _vaultPendingUploads.find(x => x.id === pid);
+      if (item) item.access_tier = t.value || "approval_required";
     } else if (t.matches('input[type="file"][data-v-upload-rec]')) {
       uploadVaultAtt(t.dataset.vUploadRec || "", t);
+    } else if (t.matches('input[type="file"][data-v-replace-att]')) {
+      replaceVaultAttachment(
+        t.dataset.vReplaceRec || "",
+        t.dataset.vReplaceAtt || "",
+        t.dataset.vReplaceSlot || "custom",
+        t.dataset.vReplaceLabel || "",
+        t,
+        t.dataset.vReplaceTier || "approval_required",
+        t.dataset.vReplaceNote || "",
+      );
     }
+  });
+  host.addEventListener("input", (ev) => {
+    const t = ev.target;
+    if (!(t instanceof Element) || !host.contains(t)) return;
+    if (t.matches("[data-v-pending-label]")) {
+      const pid = t.dataset.vPendingLabel || "";
+      const item = _vaultPendingUploads.find(x => x.id === pid);
+      if (item) item.label = t.value;
+    }
+  });
+  host.addEventListener("dragover", (ev) => {
+    const dz = ev.target instanceof Element ? ev.target.closest("#vaultFormDropzone") : null;
+    if (!dz) return;
+    ev.preventDefault();
+    dz.classList.add("is-dragover");
+  });
+  host.addEventListener("dragleave", (ev) => {
+    const dz = ev.target instanceof Element ? ev.target.closest("#vaultFormDropzone") : null;
+    if (!dz) return;
+    dz.classList.remove("is-dragover");
+  });
+  host.addEventListener("drop", (ev) => {
+    const dz = ev.target instanceof Element ? ev.target.closest("#vaultFormDropzone") : null;
+    if (!dz) return;
+    ev.preventDefault();
+    dz.classList.remove("is-dragover");
+    const files = ev.dataTransfer && ev.dataTransfer.files;
+    if (files && files.length) _enqueueVaultFormFiles(files, _VAULT_FORM_ACTIVE_SLOT);
   });
   host.addEventListener("keydown", (ev) => {
     const t = ev.target;
@@ -181,6 +379,30 @@ function _bindVaultEvents(host) {
       vaultAuth(t.dataset.authMode || "unlock");
     }
   });
+  if (typeof document !== "undefined" && !document.documentElement.dataset.vaultPasteBound) {
+    document.documentElement.dataset.vaultPasteBound = "1";
+    document.addEventListener("paste", (ev) => {
+      if (STATE.tab !== "vault" || !STATE.vault?.unlocked || !document.getElementById("vaultFormCard")) return;
+      const cd = ev.clipboardData;
+      if (!cd) return;
+      const pastedFiles = [];
+      if (cd.items && cd.items.length) {
+        for (const it of Array.from(cd.items)) {
+          if (it.kind === "file") {
+            const f = it.getAsFile();
+            if (f) pastedFiles.push(f);
+          }
+        }
+      } else if (cd.files && cd.files.length) {
+        for (const f of Array.from(cd.files)) pastedFiles.push(f);
+      }
+      if (pastedFiles.length) {
+        ev.preventDefault();
+        _enqueueVaultFormFiles(pastedFiles, _VAULT_FORM_ACTIVE_SLOT);
+        showToast(`已从剪贴板添加 ${pastedFiles.length} 个证件文件`);
+      }
+    });
+  }
 }
 
 function _maskVaultText(raw) {
@@ -248,6 +470,8 @@ const _VAULT_AUDIT_ACTION_LABELS = {
   vault_read: "读取资料",
   delete: "删除资料",
   attach: "上传加密原件",
+  update_att: "更新原件信息",
+  delete_att: "擦除加密原件",
   download_att: "查看加密原件",
   attachment_read: "查看加密原件",
   sync_tiers: "同步脱敏索引",
@@ -256,6 +480,7 @@ const _VAULT_AUDIT_ACTION_LABELS = {
   approved_extract_t2: "放行敏感字段",
   approved_extract_blind: "放行自动代填",
   request_scoped_fields: "申请敏感字段",
+  request_scoped_file: "申请证件原件",
   request_blind_grant: "申请自动代填",
   request_blind_exec: "申请命令注入",
   request_blind_copy: "申请安全复制",
@@ -263,6 +488,7 @@ const _VAULT_AUDIT_ACTION_LABELS = {
   request_created: "发起授权请求",
   request_approved: "已批准授权请求",
   request_approved_scoped_fields: "已放行敏感字段",
+  request_approved_scoped_file: "已放行证件原件",
   request_approved_blind_grant: "已放行自动代填",
   request_approved_blind_exec: "已放行命令注入",
   request_approved_blind_copy: "已放行安全复制",
@@ -280,9 +506,11 @@ const _VAULT_AUDIT_ACTION_LABELS = {
   nl_pref_direct_on_bound: "开启绑定站免问",
   blind_http: "API 代理调用",
   http_proxy: "API 代理调用",
+  http_proxy_attachment_upload: "证件代理上传",
   blind_http_blocked: "拦截代理请求",
   blind_copy: "安全剪贴板复制",
   vault_copy: "安全剪贴板复制",
+  vault_copy_att: "证件图安全复制",
   copy_concealed: "安全剪贴板复制",
   run_inject: "注入环境变量",
   run_denied: "拦截命令执行",
@@ -310,6 +538,7 @@ const _VAULT_AUDIT_KIND_LABELS = {
 
 const _VAULT_AUDIT_MODE_LABELS = {
   scoped_fields: "敏感字段读取",
+  scoped_file: "证件图片临时授权",
   blind_grant: "浏览器自动代填",
   blind_exec: "命令环境变量注入",
   blind_copy: "安全剪贴板复制",
@@ -581,11 +810,16 @@ function _renderPendingRequestsCard(v) {
   const hasOwnerSession = _hasVaultOwnerSession(v);
   const cards = reqs.map(req => {
     const isBlind = req.mode === "blind_grant" || req.mode === "blind_exec" || req.mode === "blind_copy" || req.mode === "blind_http";
-    const modeLabel = req.mode === "blind_http"
-      ? "API 代理请求"
-      : (req.mode === "blind_copy"
-        ? "安全剪贴板"
-        : (isBlind ? "自动填表确认" : "敏感明文确认"));
+    const attSummaries = Array.isArray(req.attachment_summaries) ? req.attachment_summaries : [];
+    const isScopedFile = req.mode === "scoped_file";
+    const hasAtts = attSummaries.length > 0;
+    const modeLabel = isScopedFile
+      ? "证件图片受控交付"
+      : (req.mode === "blind_http"
+        ? (hasAtts ? "受控证件上传代理" : "API 代理请求")
+        : (req.mode === "blind_copy"
+          ? (hasAtts ? "证件图片安全剪贴板" : "安全剪贴板")
+          : (isBlind ? "自动填表确认" : "敏感明文确认")));
     const modeCls = isBlind ? "bad" : "amber";
     const labelsMap = req.requested_field_labels || {};
     const fieldsHtml = (req.requested_fields || []).length
@@ -596,6 +830,27 @@ function _renderPendingRequestsCard(v) {
             <span>${esc(disp)}</span>
           </label>`;
         }).join("")}</div>`
+      : "";
+    const attTtlSec = Math.round(Number(req.file_ttl_seconds || req.ttl_seconds || 90));
+    const attsHtml = hasAtts
+      ? `<div class="vault-req-att-list">${attSummaries.map(att => {
+          const slotTxt = att.slot_label || _vaultSlotLabel(att.slot);
+          const szTxt = _formatAuditBytes(att.byte_size);
+          const recTxt = att.record_title ? ` · ${att.record_title}` : "";
+          const cbHtml = isScopedFile
+            ? `<input type="checkbox" class="vreq-att-cb" data-req-id="${esc(req.id)}" value="${esc(att.attachment_id)}" checked />`
+            : "";
+          return `<label class="vault-req-att-row">
+            ${cbHtml}
+            <span class="chip accent">${esc(slotTxt)}</span>
+            <span class="vault-req-att-name">${esc(att.label || att.filename)}</span>
+            <span class="vault-req-att-meta">${esc(att.filename)}${szTxt ? ` · ${esc(szTxt)}` : ""}${esc(recTxt)}</span>
+          </label>`;
+        }).join("")}
+        <div class="vault-req-att-policy">
+          ${isScopedFile ? `<span class="chip amber">${esc(String(attTtlSec))} 秒后自动擦除</span>` : ""}
+          ${req.watermark ? `<span class="chip ok">含动态水印${req.watermark_text ? `：${esc(req.watermark_text)}` : ""}</span>` : ""}
+        </div></div>`
       : "";
     const cmdHtml = req.mode === "blind_exec" && (req.command || []).length
       ? `<div style="margin-top:6px;font-size:12px;">命令：<code>${esc((req.command || []).join(" "))}</code></div>`
@@ -631,6 +886,7 @@ function _renderPendingRequestsCard(v) {
       </div>
       <div style="margin-top:6px;font-size:12.5px;color:var(--fg);">${esc(req.purpose)}</div>
       ${fieldsHtml}
+      ${attsHtml}
       ${cmdHtml}
       <div style="margin-top:10px;display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
         ${trustOriginHtml}
@@ -823,6 +1079,7 @@ function renderVault() {
   const pairingBannerHtml = _renderExtensionPairingBanner(v);
 
   if (!v.initialized || !v.unlocked) {
+    _revokeAllVaultObjectUrls();
     const mode = v.initialized ? "unlock" : "init";
     const isNative = typeof hasNativeActionBridge === "function" && hasNativeActionBridge();
     const canTouchID = v.initialized && isNative && _VAULT_NATIVE_CAPS.hasKeychainPassphrase;
@@ -872,24 +1129,79 @@ function renderVault() {
   const recs = v.records || [];
   const showForm = Boolean(STATE.showVaultForm || (recs.length === 0 && !_VAULT_AUDIT_ROWS));
 
-  const SAFE_PREVIEW_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"]);
+  const SAFE_PREVIEW_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "image/heic", "image/heif", "application/pdf"]);
+  const IMAGE_THUMB_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "image/heic", "image/heif"]);
   const SECRET_KINDS = new Set(["payment_card", "credential", "api_key"]);
   const ATTACHMENT_KINDS = new Set(["identity_doc", "business_license", "company_entity", "person_profile"]);
+  const allSlotEntries = Object.values(_vaultSlotsMap());
 
   const recRows = recs.map(r => {
-    const atts = (r.attachments || []).map(a => {
-      const dlUrl = `/api/vault/attachment/${encodeURIComponent(a.id)}`;
-      const mime = String(a.mime_type || "").split(";")[0].trim().toLowerCase();
-      const kb = Math.max(1, Math.round(a.byte_size / 1024));
-      if (SAFE_PREVIEW_MIMES.has(mime)) {
-        const previewUrl = `${dlUrl}?preview=1`;
-        return `<button type="button" class="chip accent" style="cursor:pointer;" data-v-action="preview-att" data-preview-url="${esc(previewUrl)}" data-filename="${esc(a.filename)}" data-mime="${esc(mime)}" data-dl-url="${esc(dlUrl)}">${esc(a.filename)} · ${kb}KB</button>`;
-      }
-      return `<a href="${dlUrl}" download="${esc(a.filename)}" class="chip accent" style="text-decoration:none;">⬇ ${esc(a.filename)} · ${kb}KB</a>`;
-    }).join("");
+    const attsList = Array.isArray(r.attachments) ? r.attachments : [];
+    const atts = attsList.length
+      ? `<div class="vault-att-grid">${attsList.map(a => {
+          const attId = a.attachment_id || a.id;
+          const dlUrl = `/api/vault/attachment/${encodeURIComponent(attId)}`;
+          const previewUrl = `${dlUrl}?preview=1`;
+          const mime = String(a.mime_type || "").split(";")[0].trim().toLowerCase();
+          const kb = Math.max(1, Math.round(Number(a.byte_size || 0) / 1024));
+          const dims = (a.width && a.height) ? `${a.width}×${a.height}` : "";
+          const slotKey = String(a.slot || "custom");
+          const slotLbl = a.slot_label || _vaultSlotLabel(slotKey);
+          const attLbl = a.label || slotLbl || a.filename;
+          const isImg = IMAGE_THUMB_MIMES.has(mime);
+          const canPrev = SAFE_PREVIEW_MIMES.has(mime);
+          const isBlindAtt = a.access_tier === "blind_only";
+          const cachedObjUrl = _vaultThumbCache.get(attId) || "";
+
+          const thumbInner = isImg
+            ? `<img class="vault-att-thumb-img" data-v-thumb-id="${esc(attId)}" data-v-thumb-url="${esc(previewUrl)}" ${cachedObjUrl ? `src="${esc(cachedObjUrl)}"` : ""} alt="${esc(attLbl)}" />`
+            : `<div class="vault-att-pdf-badge">${mime === "application/pdf" ? "PDF" : "原件"}</div>`;
+
+          const thumbWrap = canPrev
+            ? `<button type="button" class="vault-att-thumb" data-v-action="preview-att" data-att-id="${esc(attId)}" data-preview-url="${esc(previewUrl)}" data-filename="${esc(a.filename)}" data-mime="${esc(mime)}" data-dl-url="${esc(dlUrl)}" data-slot-label="${esc(slotLbl)}" data-att-label="${esc(attLbl)}" data-dims="${esc(dims)}" title="点击放大查看 ${esc(attLbl)}">${thumbInner}</button>`
+            : `<a href="${dlUrl}" download="${esc(a.filename)}" class="vault-att-thumb" style="text-decoration:none;">${thumbInner}</a>`;
+
+          const isEditingThis = _VAULT_EDITING_ATT_ID === attId;
+          const editFormHtml = isEditingThis
+            ? `<div class="vault-att-edit-form">
+                <select id="vAttSlot_${esc(attId)}" aria-label="图片类型">
+                  ${allSlotEntries.map(s => `<option value="${esc(s.slot)}" ${s.slot === slotKey ? "selected" : ""}>${esc(s.label_zh)}</option>`).join("")}
+                </select>
+                <input id="vAttLabel_${esc(attId)}" type="text" value="${esc(attLbl)}" placeholder="自定义名称" />
+                <select id="vAttTier_${esc(attId)}" aria-label="访问分级">
+                  <option value="approval_required" ${!isBlindAtt ? "selected" : ""}>T2 需确认放行</option>
+                  <option value="blind_only" ${isBlindAtt ? "selected" : ""}>T3 仅盲用代理</option>
+                </select>
+                <div class="vault-att-edit-btns">
+                  <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-v-action="cancel-edit-att">取消</button>
+                  <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-v-action="save-att-meta" data-att-id="${esc(attId)}">保存标注</button>
+                </div>
+              </div>`
+            : "";
+
+          return `<div class="vault-att-card" data-att-card-id="${esc(attId)}">
+            ${thumbWrap}
+            <div class="vault-att-meta">
+              <div class="vault-att-badges">
+                <span class="chip accent">${esc(slotLbl)}</span>
+                <span class="chip ${isBlindAtt ? "bad" : "amber"}">${isBlindAtt ? "仅盲用" : "需确认"}</span>
+              </div>
+              <div class="vault-att-title" title="${esc(a.filename)}">${esc(attLbl)}</div>
+              <div class="vault-att-sub">${esc(dims ? `${dims} · ${kb}KB` : `${kb}KB`)} · ${esc(a.filename)}</div>
+              <div class="vault-att-actions">
+                <a href="${dlUrl}" download="${esc(a.filename)}" class="md-btn md-btn--text md-btn--compact" style="text-decoration:none;">下载</a>
+                <button type="button" class="md-btn md-btn--text md-btn--compact" data-v-action="edit-att" data-att-id="${esc(attId)}">标注</button>
+                <label class="md-btn md-btn--text md-btn--compact vault-file-btn">替换<input type="file" accept="${esc(_VAULT_ACCEPT_FILES)}" style="display:none;" data-v-replace-att="${esc(attId)}" data-v-replace-rec="${esc(r.id)}" data-v-replace-slot="${esc(slotKey)}" data-v-replace-label="${esc(attLbl)}" data-v-replace-tier="${esc(a.access_tier || "approval_required")}" data-v-replace-note="${esc(a.note || "")}" /></label>
+                <button type="button" class="md-btn md-btn--text md-btn--compact vault-att-del-btn" data-v-action="delete-att" data-att-id="${esc(attId)}" data-att-label="${esc(attLbl)}" data-filename="${esc(a.filename)}">移除</button>
+              </div>
+              ${editFormHtml}
+            </div>
+          </div>`;
+        }).join("")}</div>`
+      : "";
 
     const isSecretRec = SECRET_KINDS.has(r.kind);
-    const showAttControls = Boolean((r.attachments || []).length > 0 || ATTACHMENT_KINDS.has(r.kind));
+    const showAttControls = Boolean(attsList.length > 0 || ATTACHMENT_KINDS.has(r.kind));
     const kindLabel = _VAULT_KIND_LABELS[r.kind] || r.kind;
     const subjChip = r.subject_id && r.subject_id !== "self"
       ? `<span class="chip">${esc(_formatVaultSubjectLabel(r.subject_id))}</span>`
@@ -933,7 +1245,7 @@ function renderVault() {
       <div class="row-right" style="gap:6px;">
         ${secretRecToggle}
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-v-action="edit-rec" data-record-id="${esc(r.id)}">编辑</button>
-        ${showAttControls ? `<label class="md-btn md-btn--outlined md-btn--compact vault-file-btn">+ 原件<input type="file" style="display:none;" data-v-upload-rec="${esc(r.id)}" /></label>` : ""}
+        ${showAttControls ? `<label class="md-btn md-btn--outlined md-btn--compact vault-file-btn">+ 原件<input type="file" multiple accept="${esc(_VAULT_ACCEPT_FILES)}" style="display:none;" data-v-upload-rec="${esc(r.id)}" /></label>` : ""}
         <button type="button" class="md-btn md-btn--danger md-btn--compact vault-act-sep" data-v-action="delete-rec" data-record-id="${esc(r.id)}">删除</button>
       </div>
     </div>`;
@@ -1056,12 +1368,52 @@ function renderVault() {
     ${auditHtml}
   `;
   if (showForm) renderVaultFormFields(editingRec);
+  _hydrateVaultThumbnails();
+}
+
+function _hydrateVaultThumbnails() {
+  if (!STATE.vault?.unlocked || typeof document === "undefined") return;
+  const imgs = Array.from(document.querySelectorAll(".vault-att-thumb-img[data-v-thumb-id]"));
+  for (const img of imgs) {
+    const attId = img.dataset.vThumbId || "";
+    const url = img.dataset.vThumbUrl || "";
+    if (!attId || !url) continue;
+    const cached = _vaultThumbCache.get(attId);
+    if (cached) {
+      if (img.getAttribute("src") !== cached) img.setAttribute("src", cached);
+      continue;
+    }
+    if (img.dataset.vThumbLoading === "1") continue;
+    img.dataset.vThumbLoading = "1";
+    const epoch = _vaultUrlEpoch;
+    fetch(url, { headers: _vaultOwnerAuthHeaders() })
+      .then(r => {
+        if (!r || !r.ok || typeof r.blob !== "function") return null;
+        return r.blob();
+      })
+      .then(blob => {
+        if (!blob || epoch !== _vaultUrlEpoch || !STATE.vault?.unlocked) return;
+        const objUrl = _createTrackedObjectUrl(blob);
+        if (!objUrl) return;
+        const prev = _vaultThumbCache.get(attId);
+        if (prev && prev !== objUrl) _revokeTrackedObjectUrl(prev);
+        _vaultThumbCache.set(attId, objUrl);
+        if (img.isConnected && epoch === _vaultUrlEpoch && STATE.vault?.unlocked) {
+          img.setAttribute("src", objUrl);
+        }
+      })
+      .catch(() => {
+        // Ignore preview fetch failures gracefully
+      });
+  }
 }
 
 function toggleVaultForm() {
   const next = !STATE.showVaultForm;
   STATE.showVaultForm = next;
   _VAULT_EDITING_REC = null;
+  _VAULT_FORM_ACTIVE_SLOT = "custom";
+  if (!next) _clearVaultPendingUploads();
   if (next) _VAULT_AUDIT_ROWS = null;
   renderVault();
   if (next) {
@@ -1071,6 +1423,99 @@ function toggleVaultForm() {
     }
   }
   if (STATE.vault?.unlocked) loadAutofillPreview();
+}
+
+function _clearVaultPendingUploads() {
+  for (const item of _vaultPendingUploads) {
+    if (item && item.previewUrl) _revokeTrackedObjectUrl(item.previewUrl);
+  }
+  _vaultPendingUploads = [];
+}
+
+function _renderVaultFormSlotPills() {
+  const host = document.getElementById("vaultFormSlotPills");
+  if (!host) return;
+  const kind = document.getElementById("vFormKind")?.value || (_VAULT_EDITING_REC && _VAULT_EDITING_REC.kind) || "person_profile";
+  const docType = document.getElementById("vf_doc_type")?.value || "";
+  const presets = _vaultPresetsForForm(kind, docType);
+  if (!presets.some(p => p.slot === _VAULT_FORM_ACTIVE_SLOT)) {
+    _VAULT_FORM_ACTIVE_SLOT = presets[0]?.slot || "custom";
+  }
+  host.innerHTML = presets.map(p => {
+    const active = p.slot === _VAULT_FORM_ACTIVE_SLOT;
+    return `<button type="button" class="chip vault-slot-pill ${active ? "accent is-active" : ""}" data-v-action="pick-slot" data-slot="${esc(p.slot)}" data-slot-label="${esc(p.label_zh)}">+ ${esc(p.label_zh)}</button>`;
+  }).join("");
+}
+
+function _highlightActiveSlotPill() {
+  const host = document.getElementById("vaultFormSlotPills");
+  if (!host) return;
+  for (const btn of host.querySelectorAll(".vault-slot-pill")) {
+    const isOn = btn.dataset.slot === _VAULT_FORM_ACTIVE_SLOT;
+    btn.classList.toggle("accent", isOn);
+    btn.classList.toggle("is-active", isOn);
+  }
+}
+
+function _enqueueVaultFormFiles(fileList, defaultSlot = "custom") {
+  if (!fileList || !fileList.length) return;
+  const slot = defaultSlot || _VAULT_FORM_ACTIVE_SLOT || "custom";
+  for (const file of Array.from(fileList)) {
+    if (!file) continue;
+    const pid = `vp_${++_vaultPendingSeq}`;
+    const mime = String(file.type || "").toLowerCase();
+    const previewUrl = mime.startsWith("image/") ? _createTrackedObjectUrl(file) : "";
+    _vaultPendingUploads.push({
+      id: pid,
+      file,
+      slot,
+      label: _vaultSlotLabel(slot),
+      access_tier: "approval_required",
+      previewUrl,
+    });
+  }
+  _renderVaultPendingUploads();
+}
+
+function _removeVaultPendingUpload(pendingId) {
+  const idx = _vaultPendingUploads.findIndex(x => x.id === pendingId);
+  if (idx === -1) return;
+  const [removed] = _vaultPendingUploads.splice(idx, 1);
+  if (removed && removed.previewUrl) _revokeTrackedObjectUrl(removed.previewUrl);
+  _renderVaultPendingUploads();
+}
+
+function _renderVaultPendingUploads() {
+  const box = document.getElementById("vaultFormPendingList");
+  if (!box) return;
+  if (!_vaultPendingUploads.length) {
+    box.innerHTML = "";
+    return;
+  }
+  const allSlots = Object.values(_vaultSlotsMap());
+  box.innerHTML = _vaultPendingUploads.map(item => {
+    const kb = Math.max(1, Math.round(Number(item.file?.size || 0) / 1024));
+    const thumbHtml = item.previewUrl
+      ? `<img class="vault-pending-thumb" src="${esc(item.previewUrl)}" alt="${esc(item.label || item.file.name)}" />`
+      : `<div class="vault-pending-thumb vault-att-pdf-badge">${String(item.file?.type || "").includes("pdf") ? "PDF" : "图"}</div>`;
+    return `<div class="vault-pending-item" data-pending-id="${esc(item.id)}">
+      ${thumbHtml}
+      <div class="vault-pending-fields">
+        <div class="vault-pending-fname">${esc(item.file?.name || "未命名文件")} <span style="color:var(--muted);">· ${kb}KB</span></div>
+        <div class="vault-pending-controls">
+          <select data-v-pending-slot="${esc(item.id)}" aria-label="图片类型">
+            ${allSlots.map(s => `<option value="${esc(s.slot)}" ${s.slot === item.slot ? "selected" : ""}>${esc(s.label_zh)}</option>`).join("")}
+          </select>
+          <input type="text" data-v-pending-label="${esc(item.id)}" value="${esc(item.label || "")}" placeholder="标注名称" />
+          <select data-v-pending-tier="${esc(item.id)}" aria-label="分级">
+            <option value="approval_required" ${item.access_tier !== "blind_only" ? "selected" : ""}>T2 需确认</option>
+            <option value="blind_only" ${item.access_tier === "blind_only" ? "selected" : ""}>T3 仅盲用</option>
+          </select>
+        </div>
+      </div>
+      <button type="button" class="md-btn md-btn--text md-btn--compact" data-v-action="remove-pending-att" data-pending-id="${esc(item.id)}">移除</button>
+    </div>`;
+  }).join("");
 }
 
 async function editVaultRec(recordId) {
@@ -1260,6 +1705,26 @@ function renderVaultFormFields(editingRec) {
       setVal("vf_allowed_hosts", hostsStr);
     }
   }
+  const attKinds = new Set(["identity_doc", "business_license", "company_entity", "person_profile"]);
+  if (attKinds.has(kind) || (rec && Array.isArray(rec.attachments) && rec.attachments.length > 0)) {
+    const uploadWrap = document.createElement("div");
+    uploadWrap.className = "vault-upload-section";
+    uploadWrap.innerHTML = `
+      <div class="vault-upload-head">
+        <span class="v-field-lbl" style="margin:0;">证件照片 / 加密原件（可只存照片，文字字段选填）</span>
+      </div>
+      <div class="vault-slot-pills" id="vaultFormSlotPills"></div>
+      <input id="vaultFormFileInput" type="file" multiple accept="${esc(_VAULT_ACCEPT_FILES)}" style="display:none;" />
+      <div class="vault-dropzone" id="vaultFormDropzone" data-v-action="pick-form-files" role="button" tabindex="0">
+        <div class="vault-dropzone-title">点击选择多张图片、拖拽到此处，或按 ⌘V 粘贴截图</div>
+        <div class="vault-dropzone-sub">支持 JPG / PNG / WebP / HEIC / PDF（单张上限 20MB · 本地 AES-256 加密保存）</div>
+      </div>
+      <div class="vault-pending-list" id="vaultFormPendingList"></div>
+    `;
+    box.appendChild(uploadWrap);
+    _renderVaultFormSlotPills();
+    _renderVaultPendingUploads();
+  }
 }
 
 function parseLines(raw, keys) {
@@ -1343,12 +1808,34 @@ async function saveVaultForm() {
     showToast("保存失败：" + _localizeVaultError(errDetail, `HTTP ${r.status}`));
     return;
   }
+  const savedJson = await r.json().catch(() => ({}));
+  const savedRecId = (savedJson && savedJson.record && savedJson.record.id) || (editing && editing.id) || "";
+  let uploadedCount = 0;
+  let uploadFailed = 0;
+  if (savedRecId && _vaultPendingUploads.length > 0) {
+    for (const item of _vaultPendingUploads) {
+      const ok = await _uploadSingleFileToRecord(savedRecId, item.file, {
+        slot: item.slot,
+        label: item.label,
+        access_tier: item.access_tier,
+      });
+      if (ok) uploadedCount += 1;
+      else uploadFailed += 1;
+    }
+  }
+  _clearVaultPendingUploads();
   const wasEditing = Boolean(editing && editing.id);
   STATE.vaultSubject = subject_id;
   STATE.showVaultForm = false;
   _VAULT_EDITING_REC = null;
   await loadVault();
-  showToast(wasEditing ? `已更新「${label}」` : `已加密保存「${label}」`);
+  if (uploadedCount > 0 && uploadFailed === 0) {
+    showToast(wasEditing ? `已更新「${label}」并加密保存 ${uploadedCount} 张原件` : `已加密保存「${label}」（含 ${uploadedCount} 张原件）`);
+  } else if (uploadFailed > 0) {
+    showToast(`资料已保存，${uploadedCount} 张原件成功，${uploadFailed} 张失败`);
+  } else {
+    showToast(wasEditing ? `已更新「${label}」` : `已加密保存「${label}」`);
+  }
 }
 
 let _COPY_BUF = [];
@@ -1379,13 +1866,18 @@ function copyFieldIdx(idx, btn) {
   }).catch(() => showToast("浏览器阻止了剪贴板写入"));
 }
 
-function openPreviewModal(url, filename, mimeType, downloadUrl) {
+function openPreviewModal(url, filename, mimeType, downloadUrl, meta = {}) {
   const modal = document.getElementById("previewModal");
   const title = document.getElementById("previewTitle");
   const link = document.getElementById("previewOpenLink");
   const body = document.getElementById("previewBody");
   if (!modal || !body) return;
-  title.textContent = filename || "加密附件预览";
+  if (_vaultModalBlobUrl && !_vaultThumbCache.has(meta.attId || "")) {
+    _revokeTrackedObjectUrl(_vaultModalBlobUrl);
+    _vaultModalBlobUrl = "";
+  }
+  const titleParts = [meta.slotLabel, meta.label && meta.label !== meta.slotLabel ? meta.label : "", filename].filter(Boolean);
+  title.textContent = titleParts.join(" · ") || "加密附件预览";
   if (link) {
     link.href = url || downloadUrl || "#";
     link.removeAttribute("download");
@@ -1410,8 +1902,37 @@ function openPreviewModal(url, filename, mimeType, downloadUrl) {
       dlLink.classList.add("hidden");
     }
   }
-  if (String(mimeType || "").startsWith("image/")) {
-    body.innerHTML = `<img src="${esc(url)}" alt="${esc(filename)}" />`;
+  const isImage = String(mimeType || "").startsWith("image/");
+  if (isImage) {
+    const cached = meta.attId ? _vaultThumbCache.get(meta.attId) : "";
+    const imgSrc = cached || url;
+    body.innerHTML = `<img id="previewModalImg" class="vault-preview-img" src="${esc(imgSrc)}" alt="${esc(filename)}" title="点击放大 / 还原" />${meta.dims ? `<div class="vault-preview-meta">${esc(meta.dims)} · ${esc(filename)}</div>` : ""}`;
+    const imgEl = document.getElementById("previewModalImg");
+    if (imgEl && !imgEl.dataset.zoomBound) {
+      imgEl.dataset.zoomBound = "1";
+      imgEl.addEventListener("click", () => imgEl.classList.toggle("is-zoomed"));
+    }
+    if (!cached && url && typeof fetch === "function") {
+      const epoch = _vaultUrlEpoch;
+      fetch(url, { headers: _vaultOwnerAuthHeaders() })
+        .then(r => (r && r.ok && typeof r.blob === "function" ? r.blob() : null))
+        .then(blob => {
+          if (!blob || epoch !== _vaultUrlEpoch || !STATE.vault?.unlocked || modal.classList.contains("hidden")) return;
+          const objUrl = _createTrackedObjectUrl(blob);
+          if (!objUrl) return;
+          if (meta.attId) {
+            const prev = _vaultThumbCache.get(meta.attId);
+            if (prev && prev !== objUrl) _revokeTrackedObjectUrl(prev);
+            _vaultThumbCache.set(meta.attId, objUrl);
+          } else {
+            if (_vaultModalBlobUrl && _vaultModalBlobUrl !== objUrl) _revokeTrackedObjectUrl(_vaultModalBlobUrl);
+            _vaultModalBlobUrl = objUrl;
+          }
+          const liveImg = document.getElementById("previewModalImg");
+          if (liveImg && liveImg.isConnected) liveImg.setAttribute("src", objUrl);
+        })
+        .catch(() => { /* fallback keeps direct src */ });
+    }
   } else {
     body.innerHTML = `<iframe src="${esc(url)}" title="${esc(filename)}"></iframe>`;
   }
@@ -1423,6 +1944,10 @@ function closePreviewModal() {
   const body = document.getElementById("previewBody");
   if (modal) modal.classList.add("hidden");
   if (body) body.innerHTML = "";
+  if (_vaultModalBlobUrl) {
+    _revokeTrackedObjectUrl(_vaultModalBlobUrl);
+    _vaultModalBlobUrl = "";
+  }
 }
 
 document.addEventListener("keydown", e => { if (e.key === "Escape") closePreviewModal(); });
@@ -1570,11 +2095,14 @@ async function decideVaultRequest(reqId, approve) {
   }
   const cbs = Array.from(document.querySelectorAll(".vreq-field-cb")).filter(c => c.dataset.reqId === reqId);
   const approved_fields = cbs.length ? cbs.filter(c => c.checked).map(c => c.value) : null;
+  const attCbs = Array.from(document.querySelectorAll(".vreq-att-cb")).filter(c => c.dataset.reqId === reqId);
+  const approved_attachment_ids = attCbs.length ? attCbs.filter(c => c.checked).map(c => c.value) : null;
   const trustCb = document.getElementById(`vreqTrust_${reqId}`);
   const trust_origin = Boolean(trustCb && trustCb.checked);
   const body = {
     approve,
     approved_fields,
+    approved_attachment_ids,
     keep_unlocked: Boolean(passphrase),
     trust_origin,
     decider: "workbench_owner",
@@ -1861,7 +2389,8 @@ async function vaultLock(fullLock = false) {
   _VAULT_EDITING_REC = null;
   STATE.showVaultForm = false;
   STATE.vaultMasked = true;
-  closePreviewModal();
+  if (STATE.vault) STATE.vault.unlocked = false;
+  _revokeAllVaultObjectUrls();
   const box = document.getElementById("autofillView");
   if (box) box.innerHTML = "";
   const r = await fetch("/api/vault/lock", {
@@ -1874,10 +2403,27 @@ async function vaultLock(fullLock = false) {
   showToast("资料库已锁定");
 }
 
-async function uploadVaultAtt(recordId, input) {
-  if (!input.files || !input.files.length) return;
-  const file = input.files[0];
+async function _uploadSingleFileToRecord(recordId, file, opts = {}) {
   try {
+    if (typeof FormData !== "undefined") {
+      const fd = new FormData();
+      fd.append("file", file, file.name || "attachment.bin");
+      if (opts.slot) fd.append("slot", opts.slot);
+      if (opts.label) fd.append("label", opts.label);
+      if (opts.note) fd.append("note", opts.note);
+      if (opts.access_tier) fd.append("access_tier", opts.access_tier);
+      const r = await fetch(`/api/vault/record/${encodeURIComponent(recordId)}/attach`, {
+        method: "POST",
+        headers: _vaultOwnerAuthHeaders(),
+        body: fd,
+      });
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        showToast("加密上传失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+        return false;
+      }
+      return true;
+    }
     const dataUrl = await new Promise((resolve, reject) => {
       const fr = new FileReader();
       fr.onload = () => resolve(String(fr.result || ""));
@@ -1886,16 +2432,116 @@ async function uploadVaultAtt(recordId, input) {
     });
     const content_b64 = dataUrl.includes(",") ? dataUrl.split(",", 2)[1] : "";
     const r = await fetch(`/api/vault/record/${encodeURIComponent(recordId)}/attach`, {
-      method: "POST", headers: _vaultOwnerHeaders(),
-      body: JSON.stringify({ filename: file.name, mime_type: file.type || "application/octet-stream", content_b64 }),
+      method: "POST",
+      headers: _vaultOwnerHeaders(),
+      body: JSON.stringify({
+        filename: file.name,
+        mime_type: file.type || "application/octet-stream",
+        content_b64,
+        slot: opts.slot || "custom",
+        label: opts.label || "",
+        note: opts.note || "",
+        access_tier: opts.access_tier || "approval_required",
+      }),
     });
     if (!r.ok) {
       const j = await r.json().catch(() => ({}));
       showToast("加密上传失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+      return false;
+    }
+    return true;
+  } catch (err) {
+    showToast("加密上传失败：" + _localizeVaultError(err && err.message));
+    return false;
+  }
+}
+
+async function uploadVaultAtt(recordId, input) {
+  if (!input.files || !input.files.length) return;
+  const files = Array.from(input.files);
+  let okCount = 0;
+  try {
+    for (const file of files) {
+      const ok = await _uploadSingleFileToRecord(recordId, file, { slot: "custom" });
+      if (ok) okCount += 1;
+    }
+    if (okCount > 0) {
+      await loadVault();
+      showToast(okCount === 1 ? `已加密保存原件 ${files[0].name}` : `已加密保存 ${okCount} 个原件`);
+    }
+  } finally {
+    input.value = "";
+  }
+}
+
+async function saveVaultAttachmentMeta(attId) {
+  if (!attId) return;
+  const slot = document.getElementById(`vAttSlot_${attId}`)?.value || "custom";
+  const label = (document.getElementById(`vAttLabel_${attId}`)?.value || "").trim();
+  const access_tier = document.getElementById(`vAttTier_${attId}`)?.value || "approval_required";
+  const r = await fetch(`/api/vault/attachment/${encodeURIComponent(attId)}`, {
+    method: "PATCH",
+    headers: _vaultOwnerHeaders(),
+    body: JSON.stringify({ slot, label, access_tier }),
+  });
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    showToast("更新标注失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+    return;
+  }
+  _VAULT_EDITING_ATT_ID = null;
+  await loadVault();
+  showToast("已更新证件图标注");
+}
+
+async function deleteVaultAttachment(attId, displayName = "") {
+  if (!attId) return;
+  if (!confirm(`确定删除加密原件「${displayName || attId}」并物理擦除密文？`)) return;
+  const cached = _vaultThumbCache.get(attId);
+  if (cached) {
+    _revokeTrackedObjectUrl(cached);
+    _vaultThumbCache.delete(attId);
+  }
+  const r = await fetch(`/api/vault/attachment/${encodeURIComponent(attId)}`, {
+    method: "DELETE",
+    headers: _vaultOwnerHeaders(),
+  });
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    showToast("删除原件失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+    return;
+  }
+  if (_VAULT_EDITING_ATT_ID === attId) _VAULT_EDITING_ATT_ID = null;
+  await loadVault();
+  showToast("已删除并擦除加密原件");
+}
+
+async function replaceVaultAttachment(recordId, oldAttId, slot, label, input, accessTier = "approval_required", note = "") {
+  if (!recordId || !oldAttId || !input.files || !input.files.length) return;
+  const file = input.files[0];
+  try {
+    const ok = await _uploadSingleFileToRecord(recordId, file, {
+      slot: slot || "custom",
+      label: label || "",
+      access_tier: accessTier || "approval_required",
+      note: note || "",
+    });
+    if (!ok) return;
+    const cached = _vaultThumbCache.get(oldAttId);
+    if (cached) {
+      _revokeTrackedObjectUrl(cached);
+      _vaultThumbCache.delete(oldAttId);
+    }
+    const delResp = await fetch(`/api/vault/attachment/${encodeURIComponent(oldAttId)}`, {
+      method: "DELETE",
+      headers: _vaultOwnerHeaders(),
+    });
+    await loadVault();
+    if (!delResp.ok) {
+      showToast(`已上传新原件 ${file.name}，但旧原件删除失败，请手动移除`);
       return;
     }
-    await loadVault();
-    showToast(`已加密保存原件 ${file.name}`);
+    showToast(`已替换为 ${file.name}`);
   } finally {
     input.value = "";
   }

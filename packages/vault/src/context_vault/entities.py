@@ -23,8 +23,142 @@ from pydantic import BaseModel, Field
 
 SubjectType = Literal["self", "partner", "company", "family", "other"]
 AccessTier = Literal["agent_readable", "approval_required", "blind_only"]
+AttachmentAccessTier = Literal["approval_required", "blind_only"]
 
 VALID_ACCESS_TIERS: frozenset[str] = frozenset({"agent_readable", "approval_required", "blind_only"})
+VALID_ATTACHMENT_ACCESS_TIERS: frozenset[str] = frozenset({"approval_required", "blind_only"})
+
+ATTACHMENT_SLOTS: dict[str, dict[str, str]] = {
+    "id_front": {
+        "slot": "id_front",
+        "label_zh": "身份证人像面",
+        "label_en": "ID Front",
+    },
+    "id_back": {
+        "slot": "id_back",
+        "label_zh": "身份证国徽面",
+        "label_en": "ID Back",
+    },
+    "id_handheld": {
+        "slot": "id_handheld",
+        "label_zh": "手持身份证",
+        "label_en": "Handheld ID",
+    },
+    "license_original": {
+        "slot": "license_original",
+        "label_zh": "营业执照正本",
+        "label_en": "Business License Original",
+    },
+    "license_copy": {
+        "slot": "license_copy",
+        "label_zh": "营业执照副本",
+        "label_en": "Business License Copy",
+    },
+    "license_stamped": {
+        "slot": "license_stamped",
+        "label_zh": "盖章复印件",
+        "label_en": "Stamped Copy",
+    },
+    "passport_bio": {
+        "slot": "passport_bio",
+        "label_zh": "护照资料页",
+        "label_en": "Passport Bio Page",
+    },
+    "custom": {
+        "slot": "custom",
+        "label_zh": "证件/图片原件",
+        "label_en": "Custom Document",
+    },
+}
+
+VALID_ATTACHMENT_SLOTS: frozenset[str] = frozenset(ATTACHMENT_SLOTS.keys())
+
+ATTACHMENT_PRESETS_BY_TYPE: dict[str, list[dict[str, str]]] = {
+    "identity_doc": [
+        ATTACHMENT_SLOTS["id_front"],
+        ATTACHMENT_SLOTS["id_back"],
+        ATTACHMENT_SLOTS["id_handheld"],
+        ATTACHMENT_SLOTS["passport_bio"],
+        ATTACHMENT_SLOTS["custom"],
+    ],
+    "cn_id_card": [
+        ATTACHMENT_SLOTS["id_front"],
+        ATTACHMENT_SLOTS["id_back"],
+        ATTACHMENT_SLOTS["id_handheld"],
+    ],
+    "passport": [
+        ATTACHMENT_SLOTS["passport_bio"],
+        ATTACHMENT_SLOTS["custom"],
+    ],
+    "business_license": [
+        ATTACHMENT_SLOTS["license_original"],
+        ATTACHMENT_SLOTS["license_copy"],
+        ATTACHMENT_SLOTS["license_stamped"],
+        ATTACHMENT_SLOTS["custom"],
+    ],
+    "company_entity": [
+        ATTACHMENT_SLOTS["license_original"],
+        ATTACHMENT_SLOTS["license_copy"],
+        ATTACHMENT_SLOTS["license_stamped"],
+        ATTACHMENT_SLOTS["custom"],
+    ],
+    "person_profile": [
+        ATTACHMENT_SLOTS["id_front"],
+        ATTACHMENT_SLOTS["id_back"],
+        ATTACHMENT_SLOTS["passport_bio"],
+        ATTACHMENT_SLOTS["custom"],
+    ],
+    "default": [
+        ATTACHMENT_SLOTS["custom"],
+    ],
+}
+
+
+def normalize_attachment_slot(slot: str | None) -> str:
+    """Validate and canonicalize a semantic attachment slot (defaults to `custom`)."""
+    s = (slot or "").strip().lower()
+    if not s:
+        return "custom"
+    if s not in VALID_ATTACHMENT_SLOTS:
+        raise ValueError(
+            f"Invalid attachment slot {slot!r}; allowed={sorted(VALID_ATTACHMENT_SLOTS)}"
+        )
+    return s
+
+
+def attachment_slot_label(slot: str | None) -> str:
+    """Return the human-readable Chinese display label for an attachment slot."""
+    key = (slot or "custom").strip().lower()
+    info = ATTACHMENT_SLOTS.get(key) or ATTACHMENT_SLOTS["custom"]
+    return info["label_zh"]
+
+
+def normalize_attachment_access_tier(tier: str | None) -> AttachmentAccessTier:
+    """Enforce fail-closed attachment tier (`approval_required` or `blind_only`; NEVER `agent_readable`)."""
+    t = (tier or "").strip().lower()
+    if not t:
+        return "approval_required"
+    if t == "agent_readable":
+        raise ValueError(
+            "Attachment access_tier cannot be 'agent_readable'; "
+            "documents/images must be 'approval_required' or 'blind_only'"
+        )
+    if t not in VALID_ATTACHMENT_ACCESS_TIERS:
+        raise ValueError(
+            f"Invalid attachment access_tier {tier!r}; allowed={sorted(VALID_ATTACHMENT_ACCESS_TIERS)}"
+        )
+    return t  # type: ignore[return-value]
+
+
+def get_attachment_presets() -> dict[str, Any]:
+    """Return canonical attachment slots and per-record-type presets for UI and API consumers."""
+    return {
+        "slots": {k: dict(v) for k, v in ATTACHMENT_SLOTS.items()},
+        "presets_by_type": {
+            k: [dict(item) for item in items] for k, items in ATTACHMENT_PRESETS_BY_TYPE.items()
+        },
+        "allowed_tiers": sorted(VALID_ATTACHMENT_ACCESS_TIERS),
+    }
 
 # Records whose secret payloads are strictly blind-only by default
 STRICT_BLIND_ONLY_KINDS: frozenset[str] = frozenset({"payment_card", "credential", "api_key"})

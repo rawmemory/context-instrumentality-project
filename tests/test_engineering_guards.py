@@ -505,7 +505,8 @@ def test_im_source_isolation_merge_safety_and_vault_attachment_policy(tmp_path: 
     assert r_del.status_code == 200
     assert store.get_raw(b1_id, agent=False)["id"] == b1_id
 
-    # REC-105: Vault attachment defaults to attachment, NEVER inlines SVG even with ?preview=1
+    # REC-105 + REC-253: SVG upload is rejected fail-closed at upload time (400), AND even if a
+    # legacy pre-REC-253 SVG row exists on disk, GET ?preview=true NEVER inlines it (attachment + nosniff).
     assert client.post("/api/vault/init", json={"passphrase": "test-strong-passphrase"}).status_code == 200
     rec_resp = client.post(
         "/api/vault/record",
@@ -513,12 +514,46 @@ def test_im_source_isolation_merge_safety_and_vault_attachment_policy(tmp_path: 
     )
     assert rec_resp.status_code == 200
     rec = rec_resp.json()["record"]
-    svg_b64 = base64.b64encode(b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>").decode("ascii")
-    att = client.post(
+    svg_raw = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
+    svg_b64 = base64.b64encode(svg_raw).decode("ascii")
+    r_svg_up = client.post(
         f"/api/vault/record/{rec['id']}/attach",
         json={"filename": "xss.svg", "mime_type": "image/svg+xml", "content_b64": svg_b64},
-    ).json()["attachment"]
-    r_svg = client.get(f"/api/vault/attachment/{att['id']}", params={"preview": "true"})
+    )
+    assert r_svg_up.status_code == 400
+
+    # Defense-in-depth for legacy pre-existing SVG attachment rows in SQLite
+    import hashlib
+    import os
+    import sqlite3
+
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    from context_vault import VaultStore
+
+    vstore = VaultStore(hub_dir / "vault")
+    vkey = vstore.unlock_key("test-strong-passphrase")
+    leg_id = "vatt_legacy_svg_guard"
+    leg_nonce = os.urandom(12)
+    leg_ct = AESGCM(vkey).encrypt(leg_nonce, svg_raw, f"{leg_id}:{rec['id']}:xss.svg".encode())
+    (vstore.blobs_dir / f"{leg_id}.enc").write_bytes(leg_ct)
+    with sqlite3.connect(str(vstore.db_path)) as vconn:
+        vconn.execute(
+            """INSERT INTO vault_attachments
+               (id, record_id, filename, mime_type, byte_size, sha256, nonce_b64, blob_relpath, deleted, created_at)
+               VALUES (?, ?, 'xss.svg', 'image/svg+xml', ?, ?, ?, ?, 0, ?)""",
+            (
+                leg_id,
+                rec["id"],
+                len(svg_raw),
+                hashlib.sha256(svg_raw).hexdigest(),
+                base64.b64encode(leg_nonce).decode("ascii"),
+                f"blobs/{leg_id}.enc",
+                ts,
+            ),
+        )
+        vconn.commit()
+    r_svg = client.get(f"/api/vault/attachment/{leg_id}", params={"preview": "true"})
     assert r_svg.status_code == 200
     assert "attachment" in r_svg.headers.get("content-disposition", "").lower()
     assert r_svg.headers.get("x-content-type-options") == "nosniff"

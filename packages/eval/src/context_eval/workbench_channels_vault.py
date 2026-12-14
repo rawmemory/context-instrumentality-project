@@ -76,7 +76,15 @@ from context_hub.privacy import (
 )
 from context_hub.store import HubStore, HubStoreError
 from context_hub.tokenizer import index_tokens
-from context_vault import VaultApprovalBroker, VaultAuthError, VaultStore, default_vault_dir
+from context_vault import (
+    MAX_ATTACHMENT_BYTES,
+    VaultApprovalBroker,
+    VaultAuthError,
+    VaultStore,
+    default_vault_dir,
+    get_attachment_presets,
+    render_preview_bytes,
+)
 
 from .agent_connect import (
     get_agents_connect_status,
@@ -464,7 +472,7 @@ class VaultPassphraseIn(BaseModel):
 class VaultRecordIn(BaseModel):
     kind: str
     subject_id: str = "self"
-    label: str = Field(..., min_length=1, max_length=200)
+    label: str = Field(default="", max_length=200)
     record_id: str | None = None
     project: str | None = None
     tags: list[str] = Field(default_factory=list)
@@ -494,6 +502,8 @@ class VaultHttpProxyIn(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     body: str | None = None
     secret_bindings: dict[str, str] = Field(default_factory=dict)
+    file_fields: dict[str, str] = Field(default_factory=dict)
+    form_fields: dict[str, str] = Field(default_factory=dict)
     timeout_seconds: float = Field(default=20.0, ge=1.0, le=60.0)
     passphrase: str | None = None
 
@@ -502,6 +512,18 @@ class VaultAttachmentIn(BaseModel):
     filename: str = Field(..., min_length=1, max_length=180)
     mime_type: str = "application/octet-stream"
     content_b64: str = Field(..., min_length=1)
+    slot: str = "custom"
+    label: str = ""
+    note: str = ""
+    access_tier: str = "approval_required"
+
+
+class VaultAttachmentPatchIn(BaseModel):
+    slot: str | None = None
+    label: str | None = None
+    note: str | None = None
+    filename: str | None = None
+    access_tier: str | None = None
 
 
 class VaultFieldTierIn(BaseModel):
@@ -542,11 +564,19 @@ class VaultExtensionPairClaimIn(BaseModel):
 
 
 class VaultRequestCreateIn(BaseModel):
-    mode: Literal["scoped_fields", "blind_exec", "blind_grant", "blind_copy", "blind_http"] = "scoped_fields"
+    mode: Literal["scoped_fields", "scoped_file", "blind_exec", "blind_grant", "blind_copy", "blind_http"] = "scoped_fields"
     agent_name: str = Field(default="agent", max_length=80)
     subject_id: str | None = Field(default=None, max_length=160)
     record_id: str | None = Field(default=None, max_length=160)
     fields: list[str] = Field(default_factory=list)
+    attachment_ids: list[str] = Field(default_factory=list)
+    slots: list[str] = Field(default_factory=list)
+    delivery_mode: Literal["scoped_file", "blind_copy", "blind_http"] | None = None
+    file_ttl_seconds: float | None = Field(default=None, gt=0.0, le=300.0)
+    watermark: bool = False
+    watermark_text: str | None = Field(default=None, max_length=120)
+    file_fields: dict[str, str] = Field(default_factory=dict)
+    form_fields: dict[str, str] = Field(default_factory=dict)
     purpose: str = Field(..., min_length=1, max_length=400)
     target_origin: str = Field(default="", max_length=260)
     env_bindings: dict[str, str] = Field(default_factory=dict)
@@ -568,6 +598,7 @@ class VaultRequestDecideIn(BaseModel):
     keep_unlocked: bool = False
     trust_origin: bool = False
     approved_fields: list[str] | None = None
+    approved_attachment_ids: list[str] | None = None
     note: str = Field(default="", max_length=300)
     decider: str = Field(default="owner", max_length=80)
 
@@ -2635,7 +2666,7 @@ def build_channels_and_vault_router(
             session_state["passphrase"] = None
             session_state["owner_token"] = None
             session_state["last_active"] = 0.0
-            broker.revoke_all_ephemeral()
+            vault.lock()
             return False
         return True
 
@@ -5378,6 +5409,7 @@ def build_channels_and_vault_router(
             "pending_requests_count": _count_pending_vault_requests_fast() if inited else 0,
             "pending_requests": broker.list_requests(status="pending", limit=20) if inited else [],
             "agent_readable": vault.read_agent_readable(actor="workbench_preview") if inited else {"readable_fields": {}, "by_record": [], "catalog": []},
+            "attachment_presets": get_attachment_presets(),
         }
 
     @router.post("/api/vault/init")
@@ -5431,7 +5463,7 @@ def build_channels_and_vault_router(
         if body and body.full_lock:
             session_state["blind_passphrase"] = None
             session_state["blind_disarmed_by_owner"] = True
-        revoked = broker.revoke_all_ephemeral()
+        revoked = vault.lock()
         response.delete_cookie(key=_VAULT_OWNER_COOKIE, path="/api/vault")
         return {
             "unlocked": False,
@@ -5761,6 +5793,14 @@ def build_channels_and_vault_router(
                 subject_id=body.subject_id,
                 record_id=body.record_id,
                 fields=body.fields,
+                attachment_ids=body.attachment_ids,
+                slots=body.slots,
+                delivery_mode=body.delivery_mode,
+                file_ttl_seconds=body.file_ttl_seconds,
+                watermark=body.watermark,
+                watermark_text=body.watermark_text,
+                file_fields=body.file_fields,
+                form_fields=body.form_fields,
                 purpose=body.purpose,
                 target_origin=body.target_origin,
                 env_bindings=body.env_bindings,
@@ -5855,6 +5895,7 @@ def build_channels_and_vault_router(
                 approve=body.approve,
                 passphrase=pw,
                 approved_fields=body.approved_fields,
+                approved_attachment_ids=body.approved_attachment_ids,
                 note=body.note,
                 decider=body.decider,
                 trust_origin=body.trust_origin,
@@ -5899,6 +5940,8 @@ def build_channels_and_vault_router(
                 headers=body.headers,
                 body=body.body,
                 secret_bindings=body.secret_bindings,
+                file_fields=body.file_fields or None,
+                form_fields=body.form_fields or None,
                 timeout_seconds=body.timeout_seconds,
                 allow_insecure_http=vault_allow_insecure_http_for_test,
                 allow_private_network=vault_allow_private_network_for_test,
@@ -5997,12 +6040,24 @@ def build_channels_and_vault_router(
     @router.post("/api/vault/record")
     def vault_save_record(body: VaultRecordIn) -> dict[str, Any]:
         pw = _require_unlocked()
+        kind_defaults = {
+            "person_profile": "个人资料",
+            "company_entity": "企业档案",
+            "identity_doc": "证件档案",
+            "business_license": "营业执照",
+            "payment_card": "银行卡",
+            "credential": "网站账号",
+            "api_key": "API Key",
+            "address": "地址",
+            "note": "加密备忘",
+        }
+        clean_label = (body.label or "").strip() or f"{body.subject_id or 'self'} · {kind_defaults.get(body.kind, body.kind)}"
         try:
             meta = vault.put_record(
                 pw,
                 kind=body.kind,  # type: ignore[arg-type]
                 subject_id=body.subject_id,
-                label=body.label,
+                label=clean_label,
                 secret_payload=body.payload,
                 record_id=body.record_id,
                 project=body.project,
@@ -6146,21 +6201,100 @@ def build_channels_and_vault_router(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
 
+    # Static attachment route strictly ABOVE parameterized `/api/vault/attachment/{att_id}` (Lesson L3)
+    @router.get("/api/vault/attachment-presets")
+    def vault_attachment_presets() -> dict[str, Any]:
+        return get_attachment_presets()
+
     @router.post("/api/vault/record/{record_id}/attach")
-    def vault_attach(record_id: str, body: VaultAttachmentIn) -> dict[str, Any]:
+    async def vault_attach(record_id: str, request: Request) -> dict[str, Any]:
         pw = _require_unlocked()
+        content_type = (request.headers.get("content-type") or "").lower()
         try:
-            raw_bytes = base64.b64decode(body.content_b64.encode("ascii"))
+            if "multipart/form-data" in content_type:
+                async with request.form() as form:
+                    upload = form.get("file")
+                    if upload is None or not hasattr(upload, "read"):
+                        raise HTTPException(status_code=400, detail="Missing 'file' part in multipart upload")
+                    chunks: list[bytes] = []
+                    total = 0
+                    while True:
+                        chunk = await upload.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_ATTACHMENT_BYTES:
+                            raise ValueError(
+                                f"Attachment exceeds maximum allowed size of {MAX_ATTACHMENT_BYTES} bytes"
+                            )
+                        chunks.append(chunk)
+                    raw_bytes = b"".join(chunks)
+                    filename = str(form.get("filename") or getattr(upload, "filename", None) or "attachment.bin")
+                    mime_type = str(
+                        form.get("mime_type")
+                        or getattr(upload, "content_type", None)
+                        or "application/octet-stream"
+                    )
+                    slot = str(form.get("slot") or "custom")
+                    label = str(form.get("label") or "")
+                    note = str(form.get("note") or "")
+                    access_tier = str(form.get("access_tier") or "approval_required")
+            else:
+                raw_json = await request.json()
+                body = VaultAttachmentIn.model_validate(raw_json)
+                raw_bytes = base64.b64decode(body.content_b64.encode("ascii"), validate=True)
+                filename = body.filename
+                mime_type = body.mime_type
+                slot = body.slot
+                label = body.label
+                note = body.note
+                access_tier = body.access_tier
+
             att = vault.add_attachment(
                 pw,
                 record_id=record_id,
-                filename=body.filename,
+                filename=filename,
                 data=raw_bytes,
-                mime_type=body.mime_type,
+                mime_type=mime_type,
+                slot=slot,
+                label=label,
+                note=note,
+                access_tier=access_tier,
             )
             return {"attachment": att}
-        except (KeyError, ValueError, VaultAuthError) as exc:
+        except HTTPException:
+            raise
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except (ValueError, VaultAuthError, binascii.Error) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.patch("/api/vault/attachment/{att_id}")
+    def vault_update_attachment(att_id: str, body: VaultAttachmentPatchIn) -> dict[str, Any]:
+        _require_unlocked()
+        try:
+            att = vault.update_attachment_meta(
+                att_id,
+                slot=body.slot,
+                label=body.label,
+                note=body.note,
+                filename=body.filename,
+                access_tier=body.access_tier,
+                actor="workbench_owner",
+            )
+            return {"attachment": att}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.delete("/api/vault/attachment/{att_id}")
+    def vault_delete_attachment(att_id: str) -> dict[str, Any]:
+        _require_unlocked()
+        try:
+            return vault.delete_attachment(att_id, actor="workbench_owner")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
 
     @router.get("/api/vault/attachment/{att_id}")
     def vault_download_attachment(att_id: str, preview: bool = False) -> Response:
@@ -6176,17 +6310,25 @@ def build_channels_and_vault_router(
         fallback = f"{ascii_stem}{ascii_suffix}"
         encoded = quote(raw_name, safe="")
         mime = str(meta.get("mime_type") or "application/octet-stream").split(";", 1)[0].strip().lower()
-        can_inline = bool(preview and mime in _SAFE_PREVIEW_MIMES)
+        out_bytes = data
+        out_mime = mime
+        can_inline = False
+        if preview and mime in {"image/heic", "image/heif"}:
+            with contextlib.suppress(Exception):
+                out_bytes, out_mime = render_preview_bytes(data, mime)
+                can_inline = out_mime in _SAFE_PREVIEW_MIMES
+        elif preview and mime in _SAFE_PREVIEW_MIMES:
+            can_inline = True
         disposition = "inline" if can_inline else "attachment"
-        media_type = mime if can_inline else "application/octet-stream"
+        media_type = out_mime if can_inline else "application/octet-stream"
         headers = {
             "Content-Disposition": f"{disposition}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}",
             "Cache-Control": "no-store, private",
             "X-Content-Type-Options": "nosniff",
         }
-        if can_inline and mime != "application/pdf":
+        if can_inline and out_mime != "application/pdf":
             headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; sandbox"
-        return Response(content=data, media_type=media_type, headers=headers)
+        return Response(content=out_bytes, media_type=media_type, headers=headers)
 
     @router.get("/api/vault/autofill/{subject_id:path}")
     def vault_autofill(subject_id: str, masked: bool = True) -> dict[str, Any]:
