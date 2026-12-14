@@ -188,6 +188,107 @@ describe('Article Markdown extractor', () => {
     expect(extracted.markdown).not.toContain('sk-1234567890');
     expect(extracted.wordCount).toBeGreaterThan(20);
   });
+
+  it('never leaks <script>, <style>, __NEXT_DATA__, hidden nodes, or extension overlays in dom_fallback', () => {
+    document.title = 'Short SPA Card';
+    document.body.innerHTML = `
+      <style>.hero { display: flex; background: #fff; }</style>
+      <script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"secret":"bundle_blob"}}}</script>
+      <script>window.__INITIAL_STATE__ = { big: function() { return 42; } };</script>
+      <div id="context-hub-contextual-sidebar-host">Raw Memory 关联侧边栏噪声</div>
+      <div style="display:none">Hidden trap paragraph that must not be extracted</div>
+      <div aria-hidden="true">Screen-reader hidden noise</div>
+      <div class="card">
+        <p>本地优先记忆系统确保原始事件不可变，并支持跨工具检索。</p>
+      </div>
+    `;
+    const extracted = extractPageArticle(document, 'https://spa.example.com/card');
+    expect(extracted.markdown).toContain('本地优先记忆系统确保原始事件不可变');
+    expect(extracted.markdown).not.toContain('__NEXT_DATA__');
+    expect(extracted.markdown).not.toContain('window.__INITIAL_STATE__');
+    expect(extracted.markdown).not.toContain('display: flex');
+    expect(extracted.markdown).not.toContain('Hidden trap paragraph');
+    expect(extracted.markdown).not.toContain('关联侧边栏噪声');
+  });
+
+  it('extracts article body inside open Shadow DOM components (Web Components / Reddit style)', () => {
+    document.title = 'Shadow DOM Discussion';
+    document.body.innerHTML = `<div id="app"></div>`;
+    const app = document.getElementById('app')!;
+    const post = document.createElement('shreddit-post');
+    const sr = post.attachShadow({ mode: 'open' });
+    sr.innerHTML = `
+      <style>.inner { color: red; }</style>
+      <article>
+        <h2>Why Local-First Memory Matters</h2>
+        <p>Shadow DOM hosts are dropped by cloneNode(true), so live DOM traversal is essential to extract real post text reliably across modern web components.</p>
+      </article>
+    `;
+    app.appendChild(post);
+    const extracted = extractPageArticle(document, 'https://forum.example.com/r/localfirst/1');
+    expect(extracted.extractor).toBe('spa_container');
+    expect(extracted.markdown).toContain('Shadow DOM hosts are dropped by cloneNode(true)');
+    expect(extracted.markdown).not.toContain('color: red');
+  });
+
+  it('extracts multi-post social threads and AI conversation turns cleanly', () => {
+    document.title = 'Design Thread';
+    document.body.innerHTML = `
+      <nav>Explore Notifications Messages</nav>
+      <section>
+        <div data-testid="tweetText">1/ We moved browser extraction to a tiered live-DOM pipeline so SPAs stop dropping body text.</div>
+        <div data-testid="tweetText">2/ Even when Readability fails on virtualized feeds, structured selectors still capture the full thread cleanly.</div>
+      </section>
+    `;
+    const extracted = extractPageArticle(document, 'https://social.example.com/status/123');
+    expect(extracted.markdown).toContain('1/ We moved browser extraction');
+    expect(extracted.markdown).toContain('2/ Even when Readability fails');
+    expect(extracted.markdown).not.toContain('Explore Notifications Messages');
+  });
+
+  it('falls back to JSON-LD articleBody on minimal SSR / paywalled pages', () => {
+    document.title = 'SSR Article';
+    document.head.innerHTML = `
+      <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"NewsArticle","headline":"Structured News Story","author":{"name":"Reporter A"},"articleBody":"Full article text published in JSON-LD schema metadata so local readers can still index the core report when DOM shells are sparse."}
+      </script>
+    `;
+    document.body.innerHTML = `<div id="root"><span>Subscribe</span></div>`;
+    const extracted = extractPageArticle(document, 'https://news.example.com/story-1');
+    expect(extracted.extractor).toBe('json_ld');
+    expect(extracted.title).toBe('Structured News Story');
+    expect(extracted.author).toBe('Reporter A');
+    expect(extracted.markdown).toContain('Full article text published in JSON-LD schema metadata');
+    document.head.innerHTML = '';
+  });
+
+  it('ignores hidden ancestors, hidden ShadowRoot hosts, and <slot> fallback placeholders', () => {
+    document.title = 'Visibility & Slot Test';
+    document.body.innerHTML = `
+      <div style="display:none">
+        <div data-testid="tweetText">Hidden ancestor secret tweet that must never be captured or override real content</div>
+      </div>
+      <div id="hidden-shadow-host" style="display:none"></div>
+      <div id="visible-slot-host"><span slot="text-body">Real slotted post paragraph explaining how local memory preserves provenance across sessions cleanly.</span></div>
+      <article>
+        <h1>Visible Article</h1>
+        <p>This is the genuine visible article that users actually read on screen and expect Raw Memory to index faithfully.</p>
+      </article>
+    `;
+    const hiddenHost = document.getElementById('hidden-shadow-host')!;
+    const hiddenSr = hiddenHost.attachShadow({ mode: 'open' });
+    hiddenSr.innerHTML = `<article><p>${'Hidden shadow text '.repeat(40)}</p></article>`;
+
+    const visibleHost = document.getElementById('visible-slot-host')!;
+    const visibleSr = visibleHost.attachShadow({ mode: 'open' });
+    visibleSr.innerHTML = `<div class="wrap"><slot name="text-body">Fallback loading skeleton text</slot></div>`;
+
+    const extracted = extractPageArticle(document, 'https://docs.example.com/visibility');
+    expect(extracted.markdown).toContain('genuine visible article');
+    expect(extracted.markdown).not.toContain('Hidden ancestor secret tweet');
+    expect(extracted.markdown).not.toContain('Hidden shadow text');
+    expect(extracted.markdown).not.toContain('Fallback loading skeleton text');
+  });
 });
 
 describe('Origin-bound Vault blind fill', () => {

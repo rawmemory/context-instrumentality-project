@@ -44,6 +44,14 @@ let tracker = new EffectiveDwellTracker({ pageVisible: document.visibilityState 
 let sessionKey = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 let currentUrl = window.location.href;
 let captured = false;
+let capturedCharCount = 0;
+let upgradeAttempts = 0;
+let emitInFlight = false;
+let lastExtractor: string | undefined;
+let lastWordCount: number | undefined;
+let lastSkipReason: string | undefined;
+let hydrationTimer: number | null = null;
+let domObserver: MutationObserver | null = null;
 let excerpts: Excerpt[] = [];
 let selectionCount = 0;
 let copyCount = 0;
@@ -460,19 +468,64 @@ async function emitPageEvent(opts: {
   force?: boolean;
   pinned?: boolean;
   note?: string;
-} = {}): Promise<{ ok: boolean; spooled?: boolean; wordCount?: number; extractor?: string }> {
-  const { force = false, pinned = false, note } = opts;
-  if (incognito || !settings || !settings.enabled) return { ok: false };
-  if (isDomainBlocked(currentUrl, settings.blockedDomains)) return { ok: false };
+  allowUpgrade?: boolean;
+} = {}): Promise<{
+  ok: boolean;
+  spooled?: boolean;
+  wordCount?: number;
+  extractor?: string;
+  reason?: string;
+}> {
+  const { force = false, pinned = false, note, allowUpgrade = false } = opts;
+  if (incognito || !settings || !settings.enabled) {
+    lastSkipReason = incognito ? 'incognito' : 'disabled';
+    return { ok: false, reason: lastSkipReason };
+  }
+  // Never extract current document under a stale URL after an already-completed SPA navigation
+  if (window.location.href && window.location.href !== currentUrl) {
+    lastSkipReason = 'url_mismatch';
+    return { ok: false, reason: lastSkipReason };
+  }
+  if (emitInFlight && !pinned) {
+    return { ok: false, reason: 'in_flight' };
+  }
+  if (isDomainBlocked(currentUrl, settings.blockedDomains)) {
+    lastSkipReason = 'blocked_domain';
+    return { ok: false, reason: lastSkipReason };
+  }
 
   const dwellMs = tracker.getDwellMs();
   if (!force && !pinned && dwellMs < settings.minDwellMs && excerpts.length === 0) {
-    return { ok: false };
+    lastSkipReason = 'dwell_below_threshold';
+    return { ok: false, reason: lastSkipReason };
+  }
+
+  if (captured && !pinned && allowUpgrade) {
+    if (capturedCharCount >= 350 || upgradeAttempts >= 3) {
+      if (domObserver) domObserver.disconnect();
+      return { ok: false, reason: 'already_captured' };
+    }
+    upgradeAttempts += 1;
+  } else if (captured && !pinned && !force) {
+    return { ok: false, reason: 'already_captured' };
   }
 
   const article = extractPageArticle(document, currentUrl);
+  lastExtractor = article.extractor;
+  lastWordCount = article.wordCount;
   if (article.markdown.length < 40 && excerpts.length === 0 && !note) {
-    return { ok: false };
+    lastSkipReason = 'content_too_short';
+    return { ok: false, reason: lastSkipReason, wordCount: article.wordCount, extractor: article.extractor };
+  }
+
+  if (captured && !pinned && allowUpgrade) {
+    const isMeaningfulGrowth =
+      capturedCharCount < 350 &&
+      article.markdown.length >= Math.max(400, capturedCharCount * 3);
+    if (!isMeaningfulGrowth) {
+      if (upgradeAttempts >= 3 && domObserver) domObserver.disconnect();
+      return { ok: false, reason: 'already_captured' };
+    }
   }
 
   const normUrl = canonicalizeUrl(currentUrl);
@@ -524,17 +577,28 @@ async function emitPageEvent(opts: {
     },
   };
 
-  captured = true;
+  emitInFlight = true;
   try {
     const resp = await chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event });
+    const ok = Boolean(resp?.ok || resp?.spooled);
+    if (ok) {
+      captured = true;
+      capturedCharCount = Math.max(capturedCharCount, article.markdown.length);
+      lastSkipReason = undefined;
+      if (capturedCharCount >= 350 && domObserver) {
+        domObserver.disconnect();
+      }
+    }
     return {
-      ok: Boolean(resp?.ok || resp?.spooled),
+      ok,
       spooled: Boolean(resp?.spooled),
       wordCount: article.wordCount,
       extractor: article.extractor,
     };
   } catch {
-    return { ok: false };
+    return { ok: false, reason: 'runtime_send_failed' };
+  } finally {
+    emitInFlight = false;
   }
 }
 
@@ -709,14 +773,27 @@ async function refreshSidebarForCurrentUrl(): Promise<void> {
   }
 }
 
-function handleRouteChange(nextUrl: string): void {
+function handleRouteChange(nextUrl: string, flushCurrent = true): void {
   if (nextUrl === currentUrl) return;
-  if (!captured) {
-    void emitPageEvent({ force: false });
+  if (hydrationTimer !== null) {
+    window.clearTimeout(hydrationTimer);
+    hydrationTimer = null;
+  }
+  if (selectionTimer !== null) {
+    window.clearTimeout(selectionTimer);
+    selectionTimer = null;
+  }
+  if (flushCurrent && window.location.href === currentUrl && (!captured || capturedCharCount < 350)) {
+    void emitPageEvent({ force: false, allowUpgrade: captured });
   }
   currentUrl = nextUrl;
   sessionKey = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   captured = false;
+  capturedCharCount = 0;
+  upgradeAttempts = 0;
+  lastExtractor = undefined;
+  lastWordCount = undefined;
+  lastSkipReason = undefined;
   excerpts = [];
   selectionCount = 0;
   copyCount = 0;
@@ -729,25 +806,88 @@ function handleRouteChange(nextUrl: string): void {
     userActive: lastUserActive,
   });
   removeSidebar();
+  installHydrationObserver();
   void refreshSidebarForCurrentUrl();
+}
+
+function resolveNextHistoryUrl(urlArg: string | URL | null | undefined): string {
+  if (!urlArg) return window.location.href;
+  try {
+    return new URL(String(urlArg), window.location.href).href;
+  } catch {
+    return window.location.href;
+  }
 }
 
 function installSpaHooks(): void {
   const origPush = history.pushState.bind(history);
   const origReplace = history.replaceState.bind(history);
   history.pushState = (...args: Parameters<History['pushState']>) => {
+    const nextHref = resolveNextHistoryUrl(args[2]);
+    // Capture outgoing SPA page BEFORE mutating URL / DOM state
+    if (nextHref !== currentUrl && (!captured || capturedCharCount < 350)) {
+      void emitPageEvent({ force: false, allowUpgrade: captured });
+    }
     origPush(...args);
-    handleRouteChange(window.location.href);
+    handleRouteChange(window.location.href, false);
   };
   history.replaceState = (...args: Parameters<History['replaceState']>) => {
+    const nextHref = resolveNextHistoryUrl(args[2]);
+    if (nextHref !== currentUrl && (!captured || capturedCharCount < 350)) {
+      void emitPageEvent({ force: false, allowUpgrade: captured });
+    }
     origReplace(...args);
-    handleRouteChange(window.location.href);
+    handleRouteChange(window.location.href, false);
   };
-  window.addEventListener('popstate', () => handleRouteChange(window.location.href));
+  // On popstate/hashchange, window.location & DOM have already transitioned to the new route
+  window.addEventListener('popstate', () => handleRouteChange(window.location.href, false));
+  window.addEventListener('hashchange', () => handleRouteChange(window.location.href, false));
+}
+
+function installHydrationObserver(): void {
+  if (typeof MutationObserver === 'undefined' || !document.body) return;
+  if (domObserver) domObserver.disconnect();
+  domObserver = new MutationObserver(() => {
+    if (!settings || !settings.enabled || incognito) return;
+    if ((captured && capturedCharCount >= 350) || upgradeAttempts >= 3) {
+      domObserver?.disconnect();
+      return;
+    }
+    if (tracker.getDwellMs() < settings.minDwellMs) return;
+    if (hydrationTimer !== null) window.clearTimeout(hydrationTimer);
+    hydrationTimer = window.setTimeout(() => {
+      hydrationTimer = null;
+      if (!captured) {
+        void emitPageEvent({ force: false });
+      } else if (capturedCharCount < 350 && upgradeAttempts < 3) {
+        void emitPageEvent({ force: false, allowUpgrade: true });
+      }
+    }, 1500);
+  });
+  domObserver.observe(document.body, { childList: true, subtree: true });
+}
+
+async function fetchConfigWithRetry(): Promise<{
+  settings?: ExtensionSettings;
+  incognito?: boolean;
+  windowFocused?: boolean;
+  userActive?: boolean;
+} | null> {
+  const delays = [0, 1000, 2500, 5000];
+  for (const ms of delays) {
+    if (ms > 0) {
+      await new Promise((resolve) => window.setTimeout(resolve, ms));
+    }
+    const cfg = await chrome.runtime.sendMessage({ type: 'GET_CONFIG' }).catch(() => null);
+    if (cfg?.settings) {
+      return cfg;
+    }
+  }
+  return null;
 }
 
 async function init(): Promise<void> {
-  const cfg = await chrome.runtime.sendMessage({ type: 'GET_CONFIG' }).catch(() => null);
+  const cfg = await fetchConfigWithRetry();
   if (!cfg?.settings) return;
   incognito = Boolean(cfg.incognito);
   if (incognito) return;
@@ -764,11 +904,12 @@ async function init(): Promise<void> {
   });
 
   installSpaHooks();
+  installHydrationObserver();
 
   document.addEventListener('visibilitychange', () => {
     tracker.update({ pageVisible: document.visibilityState === 'visible' });
-    if (document.visibilityState === 'hidden' && !captured) {
-      void emitPageEvent({ force: false });
+    if (document.visibilityState === 'hidden' && (!captured || capturedCharCount < 350)) {
+      void emitPageEvent({ force: false, allowUpgrade: captured });
     }
   });
 
@@ -794,19 +935,24 @@ async function init(): Promise<void> {
   });
 
   window.addEventListener('pagehide', () => {
-    if (!captured) {
-      void emitPageEvent({ force: false });
+    if (!captured || capturedCharCount < 350) {
+      void emitPageEvent({ force: false, allowUpgrade: captured });
     }
   });
 
-  // Periodic dwell threshold + SPA fallback check (every 5s)
+  // Periodic dwell threshold + bounded SPA hydration upgrade check (every 5s)
   window.setInterval(() => {
     if (window.location.href !== currentUrl) {
-      handleRouteChange(window.location.href);
+      // Main-world SPA already switched URL/DOM; never attribute new DOM to old URL
+      handleRouteChange(window.location.href, false);
       return;
     }
-    if (!captured && settings && tracker.getDwellMs() >= settings.minDwellMs) {
-      void emitPageEvent({ force: false });
+    if (settings && tracker.getDwellMs() >= settings.minDwellMs) {
+      if (!captured) {
+        void emitPageEvent({ force: false });
+      } else if (capturedCharCount < 350 && upgradeAttempts < 3) {
+        void emitPageEvent({ force: false, allowUpgrade: true });
+      }
     }
   }, 5000);
 
@@ -838,6 +984,9 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         relatedCount: relatedItems.length,
         hasSelection: selPreview.length > 0,
         selectionPreview: selPreview.slice(0, 120),
+        lastExtractor,
+        lastWordCount,
+        lastSkipReason,
       };
       sendResponse(status);
       return true;
