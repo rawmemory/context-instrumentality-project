@@ -3326,6 +3326,18 @@ function _maSelectItem(kind, id, opts) {
   loadMemoryProvenance(kind, id);
 }
 
+function _maSyncTodayAfterMutation() {
+  if (typeof TODAY_PULSE_STATE !== "undefined" && TODAY_PULSE_STATE) {
+    TODAY_PULSE_STATE.loaded = false;
+  }
+  if (typeof FEED_DIFF_STATE !== "undefined" && FEED_DIFF_STATE) {
+    FEED_DIFF_STATE.loaded = false;
+  }
+  if (typeof loadTodayPulse === "function") loadTodayPulse(true);
+  if (typeof loadFeedMemoryDiffs === "function") loadFeedMemoryDiffs(true);
+  if (typeof loadTimeline === "function") loadTimeline();
+}
+
 async function _maSaveStudioEdit(id, artifactType) {
   const title = (document.getElementById("ma_ed_title")?.value || "").trim();
   const body = (document.getElementById("ma_ed_body")?.value || "").trim();
@@ -3386,7 +3398,7 @@ async function _maSaveStudioEdit(id, artifactType) {
     }
     showToast(d.superseded_from ? "已保存新版决策" : "已保存修改");
     await loadMemoryLibrary({ silent: true });
-    if (typeof loadTimeline === "function") loadTimeline();
+    _maSyncTodayAfterMutation();
   } finally {
     STATE.maBusyAction = "";
     renderMemory();
@@ -3446,7 +3458,7 @@ async function _maCreateStudioItem() {
     }
     showToast("已记住并即时生效");
     await loadMemoryLibrary({ silent: true });
-    if (typeof loadTimeline === "function") loadTimeline();
+    _maSyncTodayAfterMutation();
   } finally {
     STATE.maBusyAction = "";
     renderMemory();
@@ -3468,7 +3480,7 @@ async function _maTogglePrivacy(id, artifactType, currentTier) {
   STATE.maProvenanceCache = {};
   showToast(nextTier === "shareable" ? "已开启：AI 对话时将自动参考" : "已设为仅本机可见");
   await loadMemoryLibrary({ silent: true });
-  if (typeof loadTimeline === "function") loadTimeline();
+  _maSyncTodayAfterMutation();
 }
 
 async function _maSubmitFeedback(id, artifactType, verdict, note) {
@@ -3506,7 +3518,7 @@ async function _maSubmitFeedback(id, artifactType, verdict, note) {
   };
   showToast(labels[verdict] || "已更新");
   await loadMemoryLibrary({ silent: true });
-  if (typeof loadTimeline === "function") loadTimeline();
+  _maSyncTodayAfterMutation();
 }
 
 async function _maWakeItem(id, artifactType) {
@@ -3536,11 +3548,8 @@ async function _maWakeItem(id, artifactType) {
       STATE.maHistoryExpandedKey = null;
     }
     showToast("已恢复到活跃记忆");
-    await Promise.all([
-      loadMemoryLibrary({ silent: true }),
-      typeof loadTodayPulse === "function" ? loadTodayPulse(true) : Promise.resolve(),
-    ]);
-    if (typeof loadTimeline === "function") loadTimeline();
+    await loadMemoryLibrary({ silent: true });
+    _maSyncTodayAfterMutation();
   } finally {
     STATE.maWakingId = "";
     renderMemory();
@@ -3742,6 +3751,7 @@ async function _maOpenProfileReview(btn, nextKey) {
             ? (changed ? "已移除旧记忆。" : "已放弃建议，原文仍保留。")
             : "记忆已更新，请重新核对。");
           await loadMemoryLibrary({ silent: true });
+          if (res.ok) _maSyncTodayAfterMutation();
         } catch (_) {
           modal.close();
           showToast("操作结果未确认，请重新打开记忆库查看。");
@@ -3840,6 +3850,7 @@ async function _maOpenProfileReview(btn, nextKey) {
         modal.close();
         showToast(proposal ? "记忆已确认，Agent 可以读取。" : "档案已保存，Agent 可以读取更新后的版本。");
         await loadMemoryLibrary({ silent: true });
+        _maSyncTodayAfterMutation();
       } catch (_) {
         error.textContent = "保存结果未确认，请重新打开核对。";
       } finally {

@@ -192,9 +192,13 @@ const FEED_DIFF_STATE = {
 };
 
 async function loadFeedMemoryDiffs(force) {
-  if (FEED_DIFF_STATE.loading) return;
+  if (FEED_DIFF_STATE.loading) {
+    if (force) FEED_DIFF_STATE.pendingForce = true;
+    return;
+  }
   if (FEED_DIFF_STATE.loaded && !force) return;
   FEED_DIFF_STATE.loading = true;
+  FEED_DIFF_STATE.pendingForce = false;
   try {
     const res = await fetch("/api/v1/feed/memory-diffs?limit_batches=5&include_reverted=false");
     if (!res.ok) return;
@@ -214,6 +218,10 @@ async function loadFeedMemoryDiffs(force) {
     // Non-blocking: main feed stays usable even if periodic diff list is unavailable.
   } finally {
     FEED_DIFF_STATE.loading = false;
+    if (FEED_DIFF_STATE.pendingForce) {
+      FEED_DIFF_STATE.pendingForce = false;
+      loadFeedMemoryDiffs(true);
+    }
   }
 }
 
@@ -2258,9 +2266,13 @@ function _defaultSevenDays() {
 }
 
 async function loadTodayPulse(force) {
-  if (TODAY_PULSE_STATE.loading) return;
+  if (TODAY_PULSE_STATE.loading) {
+    if (force) TODAY_PULSE_STATE.pendingForce = true;
+    return;
+  }
   if (TODAY_PULSE_STATE.loaded && !force) return;
   TODAY_PULSE_STATE.loading = true;
+  TODAY_PULSE_STATE.pendingForce = false;
   try {
     const res = await fetch("/api/v1/today/pulse");
     if (res.ok) {
@@ -2274,6 +2286,10 @@ async function loadTodayPulse(force) {
     // Non-blocking: homepage stays graceful if pulse is unavailable.
   } finally {
     TODAY_PULSE_STATE.loading = false;
+    if (TODAY_PULSE_STATE.pendingForce) {
+      TODAY_PULSE_STATE.pendingForce = false;
+      loadTodayPulse(true);
+    }
   }
 }
 
@@ -2413,11 +2429,16 @@ function _collectHomeFeedState() {
 
     const existingUnread = unreadByMemId.get(memId);
     if (existingUnread) {
-      // Hydrate missing fields on the unread diff card from the live memory/decision record
-      if (!existingUnread.body && cleanBody) existingUnread.body = cleanBody;
+      // Hydrate missing fields or newer edits on the unread diff card from the live memory/decision record
+      if (cleanBody && (!existingUnread.body || tsMs > Number(existingUnread.tsMs || 0))) {
+        existingUnread.body = cleanBody;
+        existingUnread.rawBody = rawBody;
+        if (title) existingUnread.title = title;
+      }
       if (!existingUnread.project && m.project) existingUnread.project = String(m.project);
       if (!existingUnread.primarySource && m.primary_source) existingUnread.primarySource = String(m.primary_source);
       if (m.privacy || m.privacy_tier) existingUnread.privacy = privacy;
+      if (m.revision != null) existingUnread.revision = Number(m.revision) || null;
       continue;
     }
 
@@ -2440,6 +2461,7 @@ function _collectHomeFeedState() {
       titleDerivedFromBody: typeof isSnakeCaseTitle === "function" && isSnakeCaseTitle(m.title),
       body: cleanBody,
       rawBody,
+      revision: m.revision != null ? (Number(m.revision) || null) : null,
       privacy,
       project: String(m.project || "").trim(),
       primarySource: String(m.primary_source || (isManualOnly ? "notes.manual" : "")).trim(),
@@ -2498,6 +2520,7 @@ function _collectHomeFeedState() {
         titleDerivedFromBody: typeof isSnakeCaseTitle === "function" && isSnakeCaseTitle(it.title),
         body: cleanBody,
         rawBody,
+        revision: it.revision != null ? (Number(it.revision) || null) : null,
         privacy: it.privacy_tier === "local_only" ? "local_only" : "shareable",
         project: String(it.project || "").trim(),
         primarySource: String(it.primary_source || "").trim(),
@@ -3301,20 +3324,37 @@ async function submitHomeRowAnnotation(rowKey) {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "保存失败");
     } else {
-      const mergedBody = row.rawBody ? `${row.rawBody}\n\n[批注] ${note}` : note;
+      const payload = {
+        artifact_type: row.artifactType || "memory",
+        target_id: row.memoryId,
+        append_note: true,
+        note,
+        trust_level: "user_direct",
+        needs_review: false,
+      };
+      if (row.revision != null && Number.isFinite(Number(row.revision)) && Number(row.revision) >= 1) {
+        payload.expected_revision = Number(row.revision);
+      }
       const res = await fetch("/api/timeline/memory/annotate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          artifact_type: row.artifactType || "memory",
-          target_id: row.memoryId,
-          body: mergedBody,
-          note,
-          trust_level: "user_direct",
-          needs_review: false,
-        }),
+        body: JSON.stringify(payload),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409) {
+        TODAY_PULSE_STATE.editingRowKey = rowKey;
+        TODAY_PULSE_STATE.editDraft = note;
+        await Promise.all([loadFeedMemoryDiffs(true), loadTodayPulse(true)]);
+        const refreshedRows = _collectHomeRecentRows();
+        const stillPresent = refreshedRows.some((r) => r.rowKey === rowKey);
+        if (!stillPresent) {
+          TODAY_PULSE_STATE.editingRowKey = "";
+          showToast("原条目已被新版取代或移除，请在新版本上重新补充批注");
+        } else {
+          showToast(String(data.detail || "这条记忆刚被更新，已为你刷新最新正文并保留批注草稿，请确认后再保存"));
+        }
+        return;
+      }
       if (!res.ok) throw new Error(data.detail || "保存失败");
     }
     TODAY_PULSE_STATE.editingRowKey = "";

@@ -716,6 +716,8 @@ class TimelineAnnotateIn(BaseModel):
     trust_level: Literal["user_direct", "curated_verified", "untrusted_external"] | None = None
     needs_review: bool | None = None
     note: str | None = Field(default=None, max_length=2000)
+    expected_revision: int | None = Field(default=None, ge=1)
+    append_note: bool = False
 
 
 class TimelineRestoreIn(BaseModel):
@@ -7346,6 +7348,10 @@ def build_channels_and_vault_router(
         superseded_from: str | None = None
         proj_to_sync: str | None = None
         snapshot = ""
+        new_revision: int | None = None
+
+        if payload.append_note and not (payload.note and payload.note.strip()):
+            raise HTTPException(status_code=400, detail="批注内容不能为空")
 
         if payload.artifact_type == "memory":
             with store._tx(True) as conn:
@@ -7354,8 +7360,19 @@ def build_channels_and_vault_router(
                     raise HTTPException(status_code=404, detail="Memory not found")
                 if store.is_memory_proposal(row):
                     raise HTTPException(status_code=409, detail="请先在记忆库中核对记忆和最新原文。")
+                current_rev = int(row["revision"] or 1)
+                if payload.expected_revision is not None and current_rev != payload.expected_revision:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="这条记忆刚在别处被更新，已保留你的草稿，请先刷新后再保存。",
+                    )
                 new_title = (payload.title if payload.title is not None else str(row["title"])).strip() or str(row["title"])
-                new_body = (payload.body if payload.body is not None else str(row["body"])).strip() or str(row["body"])
+                cur_body = str(row["body"] or "").strip()
+                if payload.append_note:
+                    clean_note = str(payload.note or "").strip()
+                    new_body = f"{cur_body}\n\n[批注] {clean_note}" if cur_body else clean_note
+                else:
+                    new_body = (payload.body if payload.body is not None else cur_body).strip() or cur_body
                 new_kind = payload.kind or str(row["kind"] or "fact")
                 new_proj = (
                     (payload.project.strip() or None)
@@ -7409,7 +7426,7 @@ def build_channels_and_vault_router(
                     f"""UPDATE memories
                        SET title=?, body=?, kind=?, project=?, scope=?, expires_at=?,
                            privacy_tier=?, trust_level=?, needs_review=?, tags_json=?,
-                           curated_by='owner', revision=revision+1, updated_at=?{extra_sets}
+                           curated_by='owner', revision=COALESCE(revision, 1)+1, updated_at=?{extra_sets}
                        WHERE id=?""",
                     (
                         new_title,
@@ -7427,6 +7444,8 @@ def build_channels_and_vault_router(
                         payload.target_id,
                     ),
                 )
+                rev_row = conn.execute("SELECT revision FROM memories WHERE id=?", (payload.target_id,)).fetchone()
+                new_revision = int(rev_row["revision"] or 1) if rev_row else (current_rev + 1)
                 conn.execute("DELETE FROM memories_fts WHERE memory_id=?", (payload.target_id,))
                 if not row["deleted"] and not new_needs_review:
                     conn.execute(
@@ -7449,6 +7468,12 @@ def build_channels_and_vault_router(
                     _check_decision_source(old)
                     if old["status"] != "active" or old["superseded_by"]:
                         raise HTTPException(409, "决策已撤回或被取代，请刷新后编辑当前版本。")
+                    old_rev = int(old["revision"] or 1)
+                    if payload.expected_revision is not None and old_rev != payload.expected_revision:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="这条决策刚在别处被更新，已保留你的草稿，请先刷新后再保存。",
+                        )
                     ev_ids = [
                         str(r["raw_id"])
                         for r in conn.execute(
@@ -7459,7 +7484,17 @@ def build_channels_and_vault_router(
                     new_tier = payload.privacy_tier or str(old["privacy_tier"] or "shareable")
                     _check_visibility(conn, new_tier, ev_ids)
                 old_statement = str(old["statement"] or "")
-                new_statement = (payload.body if payload.body is not None else old_statement).strip() or old_statement
+                if payload.append_note:
+                    clean_note = str(payload.note or "").strip()
+                    base_stmt = old_statement.strip()
+                    new_statement = f"{base_stmt}\n\n[批注] {clean_note}" if base_stmt else clean_note
+                else:
+                    new_statement = (payload.body if payload.body is not None else old_statement).strip() or old_statement
+                if len(new_statement) > 4000:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="决策正文与批注合计超过 4000 字上限，请先精简后再保存。",
+                    )
                 new_topic = (payload.title if payload.title is not None else str(old["topic"])).strip() or str(old["topic"])
                 new_proj = (
                     (payload.project.strip() or "unassigned")
@@ -7487,10 +7522,12 @@ def build_channels_and_vault_router(
                         """UPDATE decisions
                            SET topic=?, statement=?, project=?, privacy_tier=?, trust_level=?,
                                authority='user_confirmed', curated_by='owner',
-                               revision=revision+1, updated_at=?
+                               revision=COALESCE(revision, 1)+1, updated_at=?
                            WHERE id=?""",
                         (new_topic, new_statement, new_proj, new_tier, new_trust, now, result_id),
                     )
+                    rev_row = conn.execute("SELECT revision FROM decisions WHERE id=?", (result_id,)).fetchone()
+                    new_revision = int(rev_row["revision"] or 1) if rev_row else 1
                     conn.execute("DELETE FROM decisions_fts WHERE decision_id=?", (result_id,))
                     conn.execute(
                         "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
@@ -7515,6 +7552,7 @@ def build_channels_and_vault_router(
             "ok": True,
             "artifact_type": payload.artifact_type,
             "id": result_id,
+            "revision": new_revision,
             "superseded_from": superseded_from,
             "feedback": fb,
         }
@@ -7778,6 +7816,7 @@ def build_channels_and_vault_router(
                 out.append(
                     {
                         "id": str(r["id"]),
+                        "artifact_type": "decision",
                         "group": "记忆与决策",
                         "kind": "决策",
                         "title": str(r["topic"] or ""),
@@ -7800,6 +7839,7 @@ def build_channels_and_vault_router(
                 out.append(
                     {
                         "id": str(r["id"]),
+                        "artifact_type": "memory",
                         "group": "记忆与决策",
                         "kind": _MEM_KIND_LABELS.get(str(r["kind"] or ""), "记忆"),
                         "title": str(r["title"] or ""),

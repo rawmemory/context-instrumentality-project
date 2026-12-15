@@ -2039,6 +2039,13 @@ async function promoteAIChatTurn(turnId) {
 
 let _rawStreamReqSeq = 0;
 
+function _renderRawStreamErrorHtml(source, errMsg, opts) {
+  const pad = opts && opts.compact ? "padding:36px 16px;" : "";
+  const extraCls = opts && opts.card ? " md-surface-card" : "";
+  const extraStyle = opts && opts.card ? "max-width:520px;margin:36px auto;" : pad;
+  return `<div class="empty${extraCls}" role="alert" data-raw-stream-error="1" style="${extraStyle}"><strong>记录加载失败</strong>${esc(errMsg || "服务暂时不可用，请稍后重试。")}<div style="margin-top:10px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="retry-raw-stream" data-source="${esc(source || "")}">重试</button></div></div>`;
+}
+
 async function loadSourceRawStream(source) {
   if (!source) return;
   const isJump = STATE.pendingJumpSource === source && Boolean(STATE.pendingJumpEventId);
@@ -2057,6 +2064,7 @@ async function loadSourceRawStream(source) {
     STATE.rawStreamDays = (source === "window" || source === "browser") ? 7 : 0;
     STATE.rawStreamExpandedIds = {};
     STATE.rawStreamData = null;
+    STATE.rawStreamError = "";
   }
   if (isJump) {
     STATE.rawStreamSelectedId = jumpEvId;
@@ -2067,8 +2075,10 @@ async function loadSourceRawStream(source) {
     STATE.rawStreamQuery = "";
   }
   const reqSeq = ++_rawStreamReqSeq;
+  const hadError = Boolean(STATE.rawStreamError);
   STATE.rawStreamLoading = true;
-  if (switched) renderChannels();
+  STATE.rawStreamError = "";
+  if (switched || hadError) renderChannels();
   try {
     const params = new URLSearchParams({ limit: (source === "window" || source === "browser" || source === "calendar.local") ? "120" : "100" });
     if (STATE.rawStreamKind && STATE.rawStreamKind !== "all") params.set("kind", STATE.rawStreamKind);
@@ -2079,21 +2089,40 @@ async function loadSourceRawStream(source) {
     if (STATE.rawStreamDays && Number(STATE.rawStreamDays) > 0) params.set("days", String(STATE.rawStreamDays));
     if (STATE.project) params.set("project", STATE.project);
     if (jumpEvId) params.set("focus_event_id", jumpEvId);
-    const res = await fetch(`/api/channels/source/${encodeURIComponent(source)}/events?` + params.toString()).then(r => r.json());
+    const resp = await fetch(`/api/channels/source/${encodeURIComponent(source)}/events?` + params.toString());
+    const res = await resp.json().catch(() => null);
     if (reqSeq === _rawStreamReqSeq && STATE.rawStreamSource === source) {
-      STATE.rawStreamData = res;
-      const items = res.items || [];
-      if (isJump && jumpEvId && items.some(x => x.id === jumpEvId)) {
-        STATE.rawStreamSelectedId = jumpEvId;
-        STATE.rawJumpFocusEventId = jumpEvId;
-      } else if (!STATE.rawStreamSelectedId || !items.some(x => x.id === STATE.rawStreamSelectedId)) {
-        STATE.rawStreamSelectedId = items.length ? items[0].id : null;
+      const invalidPayload = !res || typeof res !== "object" || res.ok === false || Boolean(res.error);
+      if (!resp || !resp.ok || invalidPayload) {
+        const detail = (res && (res.detail || res.error || res.message)) ? String(res.detail || res.error || res.message) : "";
+        const statusTxt = resp && resp.status ? `HTTP ${resp.status}` : "请求异常";
+        STATE.rawStreamError = detail
+          ? `${statusTxt} · ${detail}`
+          : (resp && resp.ok ? "响应格式异常，请稍后重试。" : `服务返回 ${statusTxt}，请稍后重试。`);
+        STATE.rawStreamData = { items: [], total: 0, stats: {} };
+        STATE.rawStreamSelectedId = null;
+      } else {
+        STATE.rawStreamError = "";
+        const items = Array.isArray(res.items) ? res.items : [];
+        STATE.rawStreamData = Array.isArray(res.items) ? res : { ...res, items };
+        if (isJump && jumpEvId && items.some(x => x.id === jumpEvId)) {
+          STATE.rawStreamSelectedId = jumpEvId;
+          STATE.rawJumpFocusEventId = jumpEvId;
+        } else if (!STATE.rawStreamSelectedId || !items.some(x => x.id === STATE.rawStreamSelectedId)) {
+          STATE.rawStreamSelectedId = items.length ? items[0].id : null;
+        }
+        if (isJump) {
+          STATE.pendingJumpSource = null;
+          STATE.pendingJumpEventId = null;
+          STATE.pendingJumpSessionId = null;
+        }
       }
-      if (isJump) {
-        STATE.pendingJumpSource = null;
-        STATE.pendingJumpEventId = null;
-        STATE.pendingJumpSessionId = null;
-      }
+    }
+  } catch (err) {
+    if (reqSeq === _rawStreamReqSeq && STATE.rawStreamSource === source) {
+      STATE.rawStreamError = String((err && err.message) || err || "网络连接失败，请稍后重试。");
+      STATE.rawStreamData = { items: [], total: 0, stats: {} };
+      STATE.rawStreamSelectedId = null;
     }
   } finally {
     if (reqSeq === _rawStreamReqSeq && STATE.rawStreamSource === source) {
@@ -2740,6 +2769,7 @@ function _monogram(str, fallback = "·") {
 function renderWindowFocusWorkspace(ch) {
   if (STATE.showChatConfig) return _renderFullCanvasSettings(ch);
   const sameSource = STATE.rawStreamSource === "window";
+  const rawErr = sameSource ? STATE.rawStreamError : "";
   const data = sameSource && STATE.rawStreamData
     ? STATE.rawStreamData
     : { total: (ch.counts || {}).total || 0, shareable: (ch.counts || {}).shareable || 0, local_only: (ch.counts || {}).local_only || 0, stats: {}, items: [] };
@@ -2894,7 +2924,9 @@ function renderWindowFocusWorkspace(ch) {
                             </div>`;
                         }).join("")}`;
                     }).join("")
-                  : `<div class="empty"><strong>当前筛选暂无焦点记录</strong>切换到「全部」或在电脑上正常使用应用 10 秒以上，Raw Memory 将自动零延迟记录。<div style="margin-top:10px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="window">清空筛选条件</button></div></div>`)}
+                  : (rawErr
+                      ? _renderRawStreamErrorHtml("window", rawErr)
+                      : `<div class="empty"><strong>当前筛选暂无焦点记录</strong>切换到「全部」或在电脑上正常使用应用 10 秒以上，Raw Memory 将自动零延迟记录。<div style="margin-top:10px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="window">清空筛选条件</button></div></div>`))}
           </div>
         </div>
       </div>
@@ -2905,6 +2937,7 @@ function renderWindowFocusWorkspace(ch) {
 function renderBrowserWorkspace(ch) {
   if (STATE.showChatConfig) return _renderFullCanvasSettings(ch);
   const sameSource = STATE.rawStreamSource === "browser";
+  const rawErr = sameSource ? STATE.rawStreamError : "";
   const data = sameSource && STATE.rawStreamData
     ? STATE.rawStreamData
     : { total: (ch.counts || {}).total || 0, shareable: (ch.counts || {}).shareable || 0, local_only: (ch.counts || {}).local_only || 0, by_kind: {}, by_sub: {}, stats: {}, items: [] };
@@ -3026,7 +3059,9 @@ function renderBrowserWorkspace(ch) {
                             <div class="md-prose">${renderSafeMarkdown((STATE.rawFullTextCache || {})[it.id] !== undefined ? (STATE.rawFullTextCache || {})[it.id] : it.body_text)}</div>
                           </div>` : ""}`;
                       }).join("")}`).join("")
-                  : `<div class="empty"><strong>暂无匹配浏览器记录</strong>点击右上角「同步」拉取本地浏览历史与书签，或清空筛选条件。<div style="margin-top:10px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="browser">清空筛选条件</button></div></div>`)}
+                  : (rawErr
+                      ? _renderRawStreamErrorHtml("browser", rawErr)
+                      : `<div class="empty"><strong>暂无匹配浏览器记录</strong>点击右上角「同步」拉取本地浏览历史与书签，或清空筛选条件。<div style="margin-top:10px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="browser">清空筛选条件</button></div></div>`))}
           </div>
         </div>
       </div>
@@ -3174,6 +3209,7 @@ function renderAIChatWorkspace(ch) {
 function renderCalendarWorkspace(ch) {
   if (STATE.showChatConfig) return _renderFullCanvasSettings(ch);
   const sameSource = STATE.rawStreamSource === "calendar.local";
+  const rawErr = sameSource ? STATE.rawStreamError : "";
   const data = sameSource && STATE.rawStreamData
     ? STATE.rawStreamData
     : { total: (ch.counts || {}).total || 0, shareable: (ch.counts || {}).shareable || 0, local_only: (ch.counts || {}).local_only || 0, by_kind: {}, by_sub: {}, items: [] };
@@ -3315,7 +3351,9 @@ function renderCalendarWorkspace(ch) {
                       </div>
                       ${isExp ? `<div class="feed-expand"><div class="md-prose">${renderSafeMarkdown(it.body_text)}</div></div>` : ""}`;
                   }).join("")}`).join("")
-                : `<div class="empty"><strong>暂无匹配的日程或提醒</strong>可以尝试清空筛选条件或重新同步。<div style="margin-top:10px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="calendar.local">清空筛选条件</button></div></div>`}
+                : (rawErr
+                    ? _renderRawStreamErrorHtml("calendar.local", rawErr)
+                    : `<div class="empty"><strong>暂无匹配的日程或提醒</strong>可以尝试清空筛选条件或重新同步。<div style="margin-top:10px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="calendar.local">清空筛选条件</button></div></div>`)}
               </div>`;
           })()}
         </div>
@@ -3398,6 +3436,7 @@ function renderRawStreamPluginWorkspace(ch) {
   const isPlugin = Boolean(ch.is_plugin);
   const ds = ch.daemon_status || {};
   const sameSource = STATE.rawStreamSource === ch.source;
+  const rawErr = sameSource ? STATE.rawStreamError : "";
   const data = sameSource && STATE.rawStreamData
     ? STATE.rawStreamData
     : {
@@ -3597,9 +3636,11 @@ function renderRawStreamPluginWorkspace(ch) {
     );
     const readiness = _channelReadinessInfo(ch);
     const zhDesc = (!ch.is_plugin && CHANNEL_DESCRIPTIONS_ZH[ch.source]) || ch.description || "点击下方按钮立即拉取本地数据，或打开「设置」查看接入目录与授权说明。";
-    rightHtml = hasRawFilters
-      ? `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配记录</strong>尝试清空搜索词或切换分类/隐私边界。<div style="margin-top:12px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="${esc(ch.source)}">清空筛选条件</button></div></div></div>`
-      : `
+    rightHtml = rawErr
+      ? `<div class="detail-scroll">${_renderRawStreamErrorHtml(ch.source, rawErr, { card: true })}</div>`
+      : (hasRawFilters
+          ? `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配记录</strong>尝试清空搜索词或切换分类/隐私边界。<div style="margin-top:12px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="${esc(ch.source)}">清空筛选条件</button></div></div></div>`
+          : `
       <div class="detail-scroll">
         <section class="md-surface-card ch-empty-card">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -3615,7 +3656,7 @@ function renderRawStreamPluginWorkspace(ch) {
           </div>
         </section>
       </div>
-    `;
+    `);
   }
 
   const listHtml = STATE.rawStreamLoading && !items.length
@@ -3665,7 +3706,9 @@ function renderRawStreamPluginWorkspace(ch) {
                 </div>
               </div>`;
           }).join("")
-        : `<div class="empty" style="padding:36px 16px;"><strong>暂无匹配记录</strong>点击上方「同步」拉取或清空筛选条件。<div style="margin-top:8px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="${esc(ch.source)}">清空筛选</button></div></div>`);
+        : (rawErr
+            ? _renderRawStreamErrorHtml(ch.source, rawErr, { compact: true })
+            : `<div class="empty" style="padding:36px 16px;"><strong>暂无匹配记录</strong>点击上方「同步」拉取或清空筛选条件。<div style="margin-top:8px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="${esc(ch.source)}">清空筛选</button></div></div>`));
 
   const showKindPills = kindKeys.length > 1;
   const showSubPills = !showKindPills && subKeys.length > 1;

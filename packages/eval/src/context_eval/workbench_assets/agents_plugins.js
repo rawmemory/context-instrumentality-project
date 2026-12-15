@@ -3316,6 +3316,12 @@ function jumpCmdK(idx) {
   if (!it) return;
   closeCmdK();
   const topTabs = new Set(["today", "memory", "vault", "profiles", "agents", "plugins", "debug"]);
+  if (it.nav === "memory" && it.id && typeof navigateToMemoryItem === "function") {
+    const artKind = it.artifact_type
+      || (it.kind === "决策" || String(it.id).startsWith("dec_") ? "decision" : "memory");
+    navigateToMemoryItem(it.id, artKind);
+    return;
+  }
   if (it.nav && topTabs.has(it.nav)) {
     switchTab(it.nav);
   } else if (it.nav === "ai_chat") {
