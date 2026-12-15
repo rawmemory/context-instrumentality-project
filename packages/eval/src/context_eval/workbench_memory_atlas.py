@@ -993,6 +993,7 @@ def _serialize_decision_item(
         "last_used_at": dec_last_used_val,
         "days_unused": dec_days_unused,
         "is_dormant": dec_is_dormant,
+        "procedural": False,
         "evidence_count": len(ev_rows),
         "evidence_ids": [str(r["raw_id"]) for r in ev_rows],
         "evidence_sources": ev_sources,
@@ -1140,7 +1141,11 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
 
                 order_parts: list[str] = []
                 if "procedural" in m_cols:
-                    order_parts.append("COALESCE(procedural, 0) DESC")
+                    order_parts.append(
+                        "(CASE WHEN COALESCE(procedural, 0) != 0 OR COALESCE(kind, '') = 'procedure' THEN 1 ELSE 0 END) DESC"
+                    )
+                else:
+                    order_parts.append("(CASE WHEN COALESCE(kind, '') = 'procedure' THEN 1 ELSE 0 END) DESC")
                 if "usage_count" in m_cols:
                     order_parts.append("COALESCE(usage_count, 0) DESC")
                 order_parts.append("COALESCE(updated_at, created_at, 0) DESC")

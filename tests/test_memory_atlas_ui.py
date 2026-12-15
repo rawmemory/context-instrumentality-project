@@ -533,14 +533,21 @@ const fixture = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
   if (!tabEl.querySelector('[data-ma-action="set-lens"][data-value="about"].on')) {
     throw new Error('Expected 关于我 lens active by default');
   }
-  if (!html.includes('长期习惯与偏好') || !html.includes('近期焦点')) {
-    throw new Error('Missing merged personal rail groups in 关于我 lens');
+  const profToggle = tabEl.querySelector('[data-ma-action="toggle-about-profile"]');
+  if (!profToggle || profToggle.getAttribute('aria-expanded') !== 'false') {
+    throw new Error('Expected compact collapsible 长期画像 / 近期焦点 strip collapsed by default in 关于我 lens');
   }
-  if (!html.includes('Local-first architecture preference')) {
-    throw new Error('Missing static_traits merged into 关于我 rail');
+  if (!profToggle.textContent.includes('长期画像') || !profToggle.textContent.includes('近期焦点')) {
+    throw new Error('Missing 长期画像 / 近期焦点 summary label in compact profile strip');
   }
-  if (!html.includes('Ship Memory Atlas phase 1')) {
-    throw new Error('Missing dynamic_focus merged into 关于我 rail');
+  profToggle.click();
+  await tick(40);
+  const expandedAboutHtml = tabEl.innerHTML;
+  if (!expandedAboutHtml.includes('Local-first architecture preference')) {
+    throw new Error('Missing static_traits inside expanded 关于我 compact profile strip');
+  }
+  if (!expandedAboutHtml.includes('Ship Memory Atlas phase 1')) {
+    throw new Error('Missing dynamic_focus inside expanded 关于我 compact profile strip');
   }
   if (!html.includes('Run full guard suite before merge')) {
     throw new Error('Missing global memory in 关于我 rail');
