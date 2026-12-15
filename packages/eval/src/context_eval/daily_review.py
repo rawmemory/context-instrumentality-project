@@ -1999,7 +1999,9 @@ def generate_optimization_proposal(data_dir: Path, *, days: int = 30) -> dict[st
         f"3. 当前提取 Skill：{skill_path}\n"
         f"当前近 {days} 天统计：累计评阅 {total_reviewed} 条，"
         f"精确率={analytics['precision_rate']}，漏提率={analytics['recall_miss_rate']}。\n"
-        f"请先分析高频错误模式与漏提根因，提出对 `context-curator/SKILL.md` 及 `dream_runner.py` 预筛策略的最小化改动方案，并给出前后对比评测方案后再动手修改。"
+        f"工作流约束：日常 `/daily-review` 始终只保留当前单一正式生效版本；如存在多版本耦合或候选改动，"
+        f"请先在隔离 worktree / 候选 Skill 中实现，再用 `raw-memory-eval daily-review --compare --date <YYYY-MM-DD> --candidate <label>=worktree:<dir>` "
+        f"基于我当前版本的真实评阅离线跑影子对比，把结构化对比报告（正样本保真、陷阱拦截、漏提召回修复与晋升建议）发给我确认后再合并部署。"
     )
 
     return {

@@ -23,6 +23,7 @@ from .daily_review import (
     save_day_summary,
     save_item_review,
 )
+from .shadow_compare import list_recent_comparisons
 
 _ASSETS_DIR = Path(__file__).resolve().parent / "workbench_assets"
 
@@ -214,6 +215,10 @@ def build_daily_review_router(data_dir: Path, store: HubStore) -> APIRouter:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @router.get("/api/v1/daily-review/comparisons")
+    def api_daily_review_comparisons(limit: int = Query(default=10, ge=1, le=50)) -> dict[str, Any]:
+        return {"items": list_recent_comparisons(root, limit=limit)}
 
     @router.get("/api/v1/daily-review/day/{date}")
     def api_daily_review_day(date: str) -> dict[str, Any]:

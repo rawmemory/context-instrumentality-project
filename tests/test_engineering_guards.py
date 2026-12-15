@@ -172,6 +172,7 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
     files_to_check: list[Path] = [
         _REPO_ROOT / "packages/eval/src/context_eval/workbench.py",
         _REPO_ROOT / "packages/eval/src/context_eval/daily_review.py",
+        _REPO_ROOT / "packages/eval/src/context_eval/shadow_compare.py",
         _REPO_ROOT / "packages/eval/src/context_eval/workbench_daily_review.py",
         _REPO_ROOT / "packages/eval/src/context_eval/workbench_channels_vault.py",
         _REPO_ROOT / "packages/eval/src/context_eval/workbench_diagnostics.py",

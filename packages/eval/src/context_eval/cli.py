@@ -44,6 +44,10 @@ from .plugin_manager import PluginManager
 from .raw_audit import audit_raw_data, render_raw_audit_markdown
 from .runner import default_dataset_path, evaluate_dataset, load_dataset, render_markdown_report
 from .schema import ALL_BASELINES, BaselineName
+from .shadow_compare import (
+    parse_candidate_spec,
+    run_shadow_version_comparison,
+)
 from .standard_benchmarks import (
     DEFAULT_BENCH_CACHE,
     default_manifest_path,
@@ -375,6 +379,11 @@ def main(argv: list[str] | None = None) -> int:
     dr_cmd.add_argument("--no-refresh", action="store_true", help="Reuse cached daily snapshot instead of rebuilding")
     dr_cmd.add_argument("--export-golden", action="store_true", help="Export Personal Golden Extraction Eval Set JSON")
     dr_cmd.add_argument("--propose-skill", action="store_true", help="Preview context-curator/SKILL.md optimization recommendations & diff")
+    dr_cmd.add_argument("--compare", action="store_true", help="Run isolated offline shadow comparison of candidate extraction versions against owner's daily reviews")
+    dr_cmd.add_argument("--candidate", action="append", default=[], help="Candidate spec for --compare: LABEL=current | LABEL=worktree:<dir> | LABEL=skill:<file> (repeatable)")
+    dr_cmd.add_argument("--rerun-baseline", action="store_true", help="Also replay current active code in a fresh shadow Hub alongside recorded baseline")
+    dr_cmd.add_argument("--dry-run-stage1", action="store_true", help="Compare deterministic Stage-1 brief/triage only (zero LLM calls)")
+    dr_cmd.add_argument("--timeout", type=int, default=360, help="Per-candidate shadow replay timeout in seconds (default: 360)")
     dr_cmd.add_argument("--days", type=int, default=30, help="Rolling window in days for golden set / optimization proposal (0=all)")
     dr_cmd.add_argument("--format", choices=("markdown", "json"), default="markdown")
     dr_cmd.add_argument("--out", type=Path, default=None, help="Optional output file path")
@@ -753,7 +762,31 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write("Error: --days must be >= 0\n")
             return 2
         try:
-            if args.export_golden:
+            if args.compare:
+                if not args.date:
+                    raise ValueError("--compare requires --date YYYY-MM-DD (a date with recorded owner reviews)")
+                specs = [parse_candidate_spec(raw) for raw in (args.candidate or [])]
+                if not specs and not args.rerun_baseline:
+                    raise ValueError("--compare requires at least one --candidate LABEL=SPEC (or --rerun-baseline)")
+                report = run_shadow_version_comparison(
+                    args.data_dir,
+                    date=args.date,
+                    candidates=specs,
+                    rerun_baseline=bool(args.rerun_baseline),
+                    dry_run_stage1=bool(args.dry_run_stage1),
+                    timeout_seconds=max(30, int(args.timeout)),
+                )
+                rendered = (
+                    str(report.get("markdown") or "")
+                    if args.format == "markdown"
+                    else json.dumps(
+                        {k: v for k, v in report.items() if k != "markdown"},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                    + "\n"
+                )
+            elif args.export_golden:
                 dataset = export_golden_extraction_dataset(
                     args.data_dir,
                     days=args.days,
