@@ -665,11 +665,6 @@ function fmtClockOnly(tsMs) {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-const _MD_FILE_URL_TARGET =
-  "file:\\/\\/[^()\\r\\n<>\"'\\u0000]{1,512}(?:\\([^()\\r\\n<>\"'\\u0000]{0,120}\\)[^()\\r\\n<>\"'\\u0000]{0,512}){0,4}";
-const _MD_FILE_IMG_RE = new RegExp(`!\\[([^\\]\\n]{0,240})\\]\\(${_MD_FILE_URL_TARGET}\\)`, "gi");
-const _MD_FILE_LINK_RE = new RegExp(`\\[([^\\]\\n]{1,240})\\]\\(${_MD_FILE_URL_TARGET}\\)`, "gi");
-
 function _mdInline(rawEscaped) {
   let s = String(rawEscaped || "").replace(/\u0000/g, "");
   const tokens = [];
@@ -697,6 +692,11 @@ function _mdInline(rawEscaped) {
   s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
   return restoreOne(s);
 }
+
+const _MD_FILE_URL_TARGET =
+  "file:\\/\\/[^()\\r\\n<>\"'\\u0000]{1,512}(?:\\([^()\\r\\n<>\"'\\u0000]{0,120}\\)[^()\\r\\n<>\"'\\u0000]{0,512}){0,4}";
+const _MD_FILE_IMG_RE = new RegExp(`!\\[([^\\]\\n]{0,240})\\]\\(${_MD_FILE_URL_TARGET}\\)`, "gi");
+const _MD_FILE_LINK_RE = new RegExp(`\\[([^\\]\\n]{1,240})\\]\\(${_MD_FILE_URL_TARGET}\\)`, "gi");
 
 function _splitMdTableCells(line) {
   let s = String(line || "").trim();

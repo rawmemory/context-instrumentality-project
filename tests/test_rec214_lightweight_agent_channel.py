@@ -844,18 +844,19 @@ async function run() {
   await new Promise((r) => setTimeout(r, 260));
   const agTab = doc.getElementById('tab-agents');
 
-  // 1. Hygiene bar + legacy slim-down CTA + M3 CTA invariants
+  // 1. REC-258 compact slim-tip + inline slim CTA + M3 CTA invariants (hygiene bar removed from top hero)
+  const hasSlimTip = Boolean(agTab.querySelector('.chub-slim-tip'));
   const hasHygieneBar = Boolean(agTab.querySelector('.chub-hygiene-bar'));
   const hasSlimAllBtn = Boolean(agTab.querySelector('[data-ag-action="slim-down-all"]'));
   const hasInlineSlimBtn = Boolean(agTab.querySelector('[data-ag-action="slim-down-client"][data-client-id="claude_code"]'));
   const filledLabels = Array.from(agTab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
   const dangerLabels = Array.from(agTab.querySelectorAll('.md-btn--danger')).map((b) => b.textContent.trim());
 
-  // 2. Click 1-Click Slim-Down -> legacy button disappears, token bill drops
+  // 2. Click 1-Click Slim-Down -> slim-tip disappears, claude_code card token pill drops to ~47 tokens
   agTab.querySelector('[data-ag-action="slim-down-all"]')?.click();
   await new Promise((r) => setTimeout(r, 120));
   const hasSlimAllAfter = Boolean(agTab.querySelector('[data-ag-action="slim-down-all"]'));
-  const tokPillAfterSlim = agTab.querySelector('.chub-hygiene-bar .chub-tok-pill')?.textContent?.trim() || '';
+  const claudeCodeTokAfterSlim = agTab.querySelector('.agent-card[data-client-id="claude_code"] .chub-tok-pill')?.textContent?.trim() || '';
 
   // 3. Expand detail -> toggle per-layer switch & open Injection Preview modal
   agTab.querySelector('[data-ag-action="toggle-client-detail"][data-client-id="claude_code"]')?.click();
@@ -872,10 +873,11 @@ async function run() {
   await new Promise((r) => setTimeout(r, 40));
   const modalClosed = !agTab.querySelector('.chub-preview-modal');
 
-  // 4. Toggle Clean-Room Pause ON -> verify paused banner + `#today` topology strip chip + M3 CTA invariant
+  // 4. Toggle Clean-Room Pause ON -> verify paused banner + header switch + `#today` status tag + M3 CTA invariant
   agTab.querySelector('.md-switch[data-ag-action="toggle-clean-room"]')?.click();
   await new Promise((r) => setTimeout(r, 120));
-  const hygienePausedClass = Boolean(agTab.querySelector('.chub-hygiene-bar.is-paused'));
+  const pausedBannerVisible = Boolean(agTab.querySelector('.chub-paused-banner'));
+  const pauseSwitchOn = Boolean(agTab.querySelector('.md-switch.on[data-ag-action="toggle-clean-room"]'));
 
   w.switchTab('today');
   await new Promise((r) => setTimeout(r, 120));
@@ -885,18 +887,20 @@ async function run() {
 
   console.log(JSON.stringify({
     errs: w.__errs,
+    hasSlimTip,
     hasHygieneBar,
     hasSlimAllBtn,
     hasInlineSlimBtn,
     filledLabels,
     dangerLabels,
     hasSlimAllAfter,
-    tokPillAfterSlim,
+    claudeCodeTokAfterSlim,
     layerSwitchCount,
     modalVisible,
     modalHasSkillPath: modalText.includes('~/.claude/skills/raw-memory/SKILL.md'),
     modalClosed,
-    hygienePausedClass,
+    pausedBannerVisible,
+    pauseSwitchOn,
     todayPausedChip,
     todayFilledLabels,
     calledUrls: w.__calls.map((c) => `${c.method} ${c.url}`),
@@ -918,18 +922,20 @@ run().catch((e) => { console.error(e); process.exit(1); });
     out = json.loads([ln for ln in proc.stdout.strip().splitlines() if ln.strip()][-1])
 
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
-    assert out["hasHygieneBar"] is True
+    assert out["hasSlimTip"] is True
+    assert out["hasHygieneBar"] is False
     assert out["hasSlimAllBtn"] is True
     assert out["hasInlineSlimBtn"] is True
     assert out["filledLabels"] == ["测试连接"]
     assert set(out["dangerLabels"]) == {"断开"}
     assert out["hasSlimAllAfter"] is False
-    assert "478 tokens" in out["tokPillAfterSlim"]
+    assert "47 tokens" in out["claudeCodeTokAfterSlim"]
     assert out["layerSwitchCount"] == 4
     assert out["modalVisible"] is True
     assert out["modalHasSkillPath"] is True
     assert out["modalClosed"] is True
-    assert out["hygienePausedClass"] is True
+    assert out["pausedBannerVisible"] is True
+    assert out["pauseSwitchOn"] is True
     assert out["todayPausedChip"] == "已暂停注入"
     assert out["todayFilledLabels"] == []
     assert "POST /api/v1/connect/local/slim-down" in out["calledUrls"]
