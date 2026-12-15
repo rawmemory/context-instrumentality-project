@@ -311,7 +311,10 @@ def create_workbench_app(
 
     @app.get("/", response_class=HTMLResponse)
     def index(modular: bool = False) -> HTMLResponse:
-        return HTMLResponse(_render_workbench_html(modular=modular))
+        return HTMLResponse(
+            _render_workbench_html(modular=modular),
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
 
     @app.get("/assets/{filename}")
     def workbench_asset(filename: str) -> Response:
@@ -330,7 +333,7 @@ def create_workbench_app(
         return Response(
             content=target.read_text(encoding="utf-8"),
             media_type=media,
-            headers={"Cache-Control": "no-cache"},
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
         )
 
     @app.get("/api/debug/overview")

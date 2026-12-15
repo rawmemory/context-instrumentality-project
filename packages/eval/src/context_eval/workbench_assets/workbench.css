@@ -6943,6 +6943,7 @@
     min-height: 54px;
     flex: 0 0 auto;
     overflow: visible;
+    box-sizing: border-box;
     padding: 9px 11px;
     border-radius: 11px;
     border: 1px solid transparent;
@@ -6951,7 +6952,7 @@
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    justify-content: center;
+    justify-content: flex-start;
     gap: 4px;
     text-align: left;
     color: var(--fg-2);
@@ -6975,6 +6976,8 @@
   }
   .mv2-rail-title,
   .mv2-rail-item .ma-leaf-title {
+    flex: 0 0 auto;
+    width: 100%;
     min-width: 0;
     display: -webkit-box;
     -webkit-line-clamp: 2;
@@ -6987,6 +6990,8 @@
     color: inherit;
   }
   .mv2-rail-excerpt {
+    flex: 0 0 auto;
+    width: 100%;
     font-size: 11.5px;
     line-height: 1.4;
     color: var(--muted);
@@ -6996,6 +7001,8 @@
     font-weight: 420;
   }
   .mv2-rail-foot {
+    flex: 0 0 auto;
+    width: 100%;
     display: flex;
     align-items: center;
     justify-content: space-between;
