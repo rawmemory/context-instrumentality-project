@@ -2172,3 +2172,71 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["closedAfterLock"] is True
     assert out["blockedWhileLocked"] is True
 
+
+def test_rec264_about_rail_title_webkit_flex_and_no_store_cache_guards(tmp_path: Path) -> None:
+    """REC-264: prevent WebKit vertical collapse of .mv2-rail-title (.ma-leaf-title) and stale WKWebView HTML cache."""
+    import re
+
+    from fastapi.testclient import TestClient
+
+    from context_eval.workbench import create_workbench_app
+
+    css_path = (
+        Path(__file__).resolve().parents[1]
+        / "packages"
+        / "eval"
+        / "src"
+        / "context_eval"
+        / "workbench_assets"
+        / "workbench.css"
+    )
+    css = css_path.read_text(encoding="utf-8")
+
+    def _rule_body(selector_pattern: str) -> str:
+        m = re.search(selector_pattern + r"\s*\{([^}]*)\}", css, re.S)
+        assert m is not None, f"Missing CSS rule matching {selector_pattern}"
+        return m.group(1)
+
+    item_body = _rule_body(r"\.mv2-rail-item,\s*\.mv2-rail-item\.ma-leaf")
+    assert "flex: 0 0 auto;" in item_body
+    assert "overflow: visible;" in item_body
+    assert "justify-content: flex-start;" in item_body
+
+    title_body = _rule_body(r"\.mv2-rail-title,\s*\.mv2-rail-item\s+\.ma-leaf-title")
+    assert "flex: 0 0 auto;" in title_body, "Must override .ma-leaf-title { flex: 1 } on vertical flex axis"
+    assert "width: 100%;" in title_body
+
+    excerpt_body = _rule_body(r"\.mv2-rail-excerpt")
+    assert "flex: 0 0 auto;" in excerpt_body
+
+    foot_body = _rule_body(r"\.mv2-rail-foot")
+    assert "flex: 0 0 auto;" in foot_body
+
+    # HTTP Cache-Control guards so WKWebView/browsers never serve stale inlined CSS across restarts.
+    app = create_workbench_app(tmp_path / "hub")
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    resp_root = client.get("/")
+    assert resp_root.status_code == 200
+    cc_root = (resp_root.headers.get("cache-control") or "").lower()
+    assert "no-store" in cc_root and "no-cache" in cc_root
+
+    resp_css = client.get("/assets/workbench.css")
+    assert resp_css.status_code == 200
+    cc_css = (resp_css.headers.get("cache-control") or "").lower()
+    assert "no-store" in cc_css and "no-cache" in cc_css
+
+    # Native WKWebView must bypass stale URLCache on initial load and explicit reload.
+    swift_path = (
+        Path(__file__).resolve().parents[1]
+        / "native"
+        / "RawMemoryApp"
+        / "Sources"
+        / "RawMemoryApp"
+        / "WorkbenchWebView.swift"
+    )
+    swift_src = swift_path.read_text(encoding="utf-8")
+    assert ".reloadIgnoringLocalCacheData" in swift_src
+    assert "webView.reloadFromOrigin()" in swift_src
+    assert "webView.reload()" not in swift_src
+    assert "URLRequest(url: url)" not in swift_src
+

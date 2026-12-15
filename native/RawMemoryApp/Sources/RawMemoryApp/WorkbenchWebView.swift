@@ -89,8 +89,12 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         if let route = pendingRoute, !route.isEmpty {
             context.coordinator.queuedRoute = route
         }
-        webView.load(URLRequest(url: url))
+        webView.load(Self.freshRequest(for: url))
         return webView
+    }
+
+    private static func freshRequest(for url: URL) -> URLRequest {
+        URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
@@ -98,9 +102,9 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         if context.coordinator.lastReloadToken != reloadToken {
             context.coordinator.lastReloadToken = reloadToken
             if webView.url != nil {
-                webView.reload()
+                webView.reloadFromOrigin()
             } else {
-                webView.load(URLRequest(url: url))
+                webView.load(Self.freshRequest(for: url))
             }
         }
         if context.coordinator.lastRouteToken != routeToken, let route = pendingRoute, !route.isEmpty {
@@ -197,9 +201,9 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         @MainActor
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             if isTrustedWorkbenchURL(webView.url) {
-                webView.reload()
+                webView.reloadFromOrigin()
             } else if let nativeURL = URL(string: "http://127.0.0.1:\(state.engine.port)/?native=1") {
-                webView.load(URLRequest(url: nativeURL))
+                webView.load(WorkbenchWebViewRepresentable.freshRequest(for: nativeURL))
             }
         }
 
