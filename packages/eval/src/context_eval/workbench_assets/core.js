@@ -304,6 +304,11 @@ function cycleTheme() {
 
 const CLIENT_DIAG_RING = [];
 const _CLIENT_DIAG_LAST_SENT = {};
+const _BUG_PROMPT_COOLDOWN_MS = 10 * 60 * 1000;
+const _BUG_PROMPT_MAX_PER_SESSION = 3;
+const _BUG_PROMPT_LAST_BY_SIG = {};
+let _bugPromptShownCount = 0;
+let _bugPromptHideTimer = null;
 const _TOAST_ERROR_RE = /(?:失败|异常|错误|超时|崩溃|无法连接|未通过|not found|failed|error|denied)/i;
 const _TOAST_BENIGN_PREFIX_RE = /^(?:已|请先|请输入|请手动|正在)/;
 
@@ -314,43 +319,137 @@ function _isErrorToastMessage(msg, opts) {
   return _TOAST_ERROR_RE.test(s);
 }
 
+function _dismissSilentBugPrompt() {
+  clearTimeout(_bugPromptHideTimer);
+  _bugPromptHideTimer = null;
+  const el = typeof document !== "undefined" ? document.getElementById("rmSilentErrorPrompt") : null;
+  if (el) el.remove();
+}
+
+function _maybeShowSilentBugPrompt(sig, summary) {
+  try {
+    if (typeof document === "undefined" || !document.body) return;
+    if (typeof FEEDBACK_UI !== "undefined" && FEEDBACK_UI && FEEDBACK_UI.open) return;
+    if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE && ONBOARDING_STATE.open) return;
+    if (_bugPromptShownCount >= _BUG_PROMPT_MAX_PER_SESSION) return;
+    const now = Date.now();
+    const key = String(sig || "blocking_error").slice(0, 120);
+    if (_BUG_PROMPT_LAST_BY_SIG[key] && (now - _BUG_PROMPT_LAST_BY_SIG[key]) < _BUG_PROMPT_COOLDOWN_MS) return;
+    _BUG_PROMPT_LAST_BY_SIG[key] = now;
+    _bugPromptShownCount += 1;
+
+    _dismissSilentBugPrompt();
+    const bar = document.createElement("div");
+    bar.id = "rmSilentErrorPrompt";
+    bar.className = "rm-bug-prompt";
+    bar.setAttribute("role", "status");
+    bar.setAttribute("aria-live", "polite");
+    const shortMsg = String(summary || "页面或本地接口遇到未处理异常").slice(0, 120);
+    bar.innerHTML = `
+      <div class="rm-bug-prompt-body">
+        <div class="rm-bug-prompt-title">检测到运行异常 · 已自动脱敏记录现场</div>
+        <div class="rm-bug-prompt-sub">${esc(shortMsg)}</div>
+      </div>
+      <div class="rm-bug-prompt-acts">
+        <button type="button" class="md-btn md-btn--filled md-btn--compact" data-bug-prompt="report">查看脱敏栈并上报</button>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-bug-prompt="dismiss">忽略</button>
+      </div>
+    `;
+    bar.addEventListener("click", (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest("[data-bug-prompt]") : null;
+      if (!btn) return;
+      const act = btn.getAttribute("data-bug-prompt");
+      _dismissSilentBugPrompt();
+      if (act === "report" && typeof openFeedbackModal === "function") {
+        const tabName = (typeof STATE !== "undefined" && STATE && STATE.tab) ? STATE.tab : "today";
+        openFeedbackModal({
+          category: "bug",
+          prefill: `页面 [${tabName}] 异常：${shortMsg}`,
+        });
+      }
+    });
+    document.body.appendChild(bar);
+    _bugPromptHideTimer = setTimeout(_dismissSilentBugPrompt, 14000);
+  } catch (_) {}
+}
+
 function reportClientDiagnostic(entry) {
   try {
     const kind = String((entry && entry.kind) || "window_error");
-    const message = String((entry && entry.message) || "").trim().slice(0, 500);
+    const message = String((entry && entry.message) || "").trim().slice(0, 900);
     if (!message) return;
     const payload = {
       kind,
       message,
-      source: String((entry && entry.source) || "").slice(0, 200),
+      source: String((entry && entry.source) || "").slice(0, 220),
       lineno: typeof (entry && entry.lineno) === "number" ? entry.lineno : null,
       colno: typeof (entry && entry.colno) === "number" ? entry.colno : null,
-      stack: String((entry && entry.stack) || "").slice(0, 1000),
+      stack: String((entry && entry.stack) || "").slice(0, 3600),
       tab: String((typeof STATE !== "undefined" && STATE && STATE.tab) || ""),
-      route: String((entry && entry.route) || (typeof location !== "undefined" ? location.pathname : "")).slice(0, 200),
+      route: String((entry && entry.route) || (typeof location !== "undefined" ? location.pathname : "")).slice(0, 220),
       status: typeof (entry && entry.status) === "number" ? entry.status : null,
       dur_ms: typeof (entry && entry.dur_ms) === "number" ? entry.dur_ms : null,
     };
     CLIENT_DIAG_RING.push({ ts: new Date().toISOString(), ...payload });
     if (CLIENT_DIAG_RING.length > 30) CLIENT_DIAG_RING.shift();
 
-    const dedupKey = kind + ":" + message.slice(0, 100);
+    const dedupKey = kind + ":" + (payload.route || "") + ":" + message.slice(0, 100);
     const now = Date.now();
     if (_CLIENT_DIAG_LAST_SENT[dedupKey] && now - _CLIENT_DIAG_LAST_SENT[dedupKey] < 15000) return;
     _CLIENT_DIAG_LAST_SENT[dedupKey] = now;
 
-    if (typeof fetch === "function") {
-      fetch("/api/diagnostics/client-error", {
+    const rawFetch = (typeof window !== "undefined" && window.__rmOrigFetch) || (typeof fetch === "function" ? fetch : null);
+    if (typeof rawFetch === "function") {
+      rawFetch("/api/diagnostics/client-error", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       }).catch(() => {});
+    }
+    if (kind === "window_error" || kind === "unhandled_rejection" || (kind === "fetch_error" && (payload.status || 0) >= 500)) {
+      _maybeShowSilentBugPrompt(dedupKey, message);
     }
   } catch (_) {}
 }
 
 if (typeof window !== "undefined" && !window.__rmDiagBound) {
   window.__rmDiagBound = true;
+  if (typeof window.fetch === "function" && !window.__rmDiagFetchWrapped) {
+    window.__rmDiagFetchWrapped = true;
+    const origFetch = window.fetch.bind(window);
+    window.__rmOrigFetch = origFetch;
+    window.fetch = async function wrappedDiagFetch(input, init) {
+      const urlStr = typeof input === "string" ? input : (input && typeof input.url === "string" ? input.url : "");
+      const isLocalApi = urlStr.startsWith("/api/") && !urlStr.startsWith("/api/diagnostics/") && !urlStr.startsWith("/api/menubar/pulse");
+      const t0 = isLocalApi && typeof performance !== "undefined" ? performance.now() : 0;
+      const res = await origFetch(input, init);
+      if (isLocalApi && res && res.status >= 500) {
+        const durMs = t0 ? Math.round(performance.now() - t0) : null;
+        const routePath = urlStr.split("?")[0];
+        let detail = `HTTP ${res.status} on ${routePath}`;
+        try {
+          const text = await res.clone().text();
+          if (text) {
+            try {
+              const parsed = JSON.parse(text);
+              const d = parsed && (parsed.detail || parsed.error || parsed.message);
+              if (d) detail = `HTTP ${res.status} ${routePath}: ${String(d).slice(0, 220)}`;
+            } catch (_) {
+              detail = `HTTP ${res.status} ${routePath}: ${text.slice(0, 220)}`;
+            }
+          }
+        } catch (_) {}
+        reportClientDiagnostic({
+          kind: "fetch_error",
+          message: detail,
+          route: routePath,
+          status: res.status,
+          dur_ms: durMs,
+        });
+      }
+      return res;
+    };
+  }
   window.addEventListener("error", (ev) => {
     const err = ev && ev.error;
     reportClientDiagnostic({
@@ -2006,10 +2105,11 @@ async function submitInAppFeedback() {
   const catLabel = FEEDBACK_UI.category === "bug"
     ? "bug"
     : (FEEDBACK_UI.category === "ux" ? "ux" : "feature");
+  const resolvedVer = FEEDBACK_UI.diagVersion || (STATE && STATE.update && STATE.update.current_version) || "";
   const payload = {
     source: "in-app",
     category: catLabel,
-    releaseTag: FEEDBACK_UI.diagVersion ? `v${FEEDBACK_UI.diagVersion}` : "v0.5.0-beta.8",
+    releaseTag: resolvedVer ? (resolvedVer.startsWith("v") ? resolvedVer : `v${resolvedVer}`) : "unknown",
     lang: "zh",
     currentTab: STATE.tab || "today",
     contact: (FEEDBACK_UI.contact || "").trim(),

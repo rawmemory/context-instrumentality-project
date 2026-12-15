@@ -214,6 +214,60 @@ def measure_mcp_profile_tokens(profile: MCPProfile = "lite") -> dict[str, int]:
         tmp_store.close()
 
 
+def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = "mcp") -> None:
+    """Wrap FastMCP tool registrations to capture scrubbed exceptions & frames to ai_diagnostics.jsonl."""
+    import functools
+    import time
+
+    from .diagnostics_log import (
+        DiagnosticsLogger,
+        compact_traceback_frames,
+        make_signature,
+        scrub_diagnostic_text,
+    )
+
+    diag = DiagnosticsLogger(data_dir, component=component)
+    orig_tool = mcp.tool
+
+    def _wrapped_tool(*t_args: Any, **t_kwargs: Any):
+        reg = orig_tool(*t_args, **t_kwargs)
+
+        def _decorator(fn):
+            tool_name = str(t_kwargs.get("name") or getattr(fn, "__name__", "unknown"))
+            strict_vault = tool_name.startswith("vault_") or component == "mcp_vault"
+
+            @functools.wraps(fn)
+            def _guarded(*args: Any, **kwargs: Any):
+                t0 = time.perf_counter()
+                try:
+                    return fn(*args, **kwargs)
+                except Exception as exc:
+                    dur_ms = (time.perf_counter() - t0) * 1000.0
+                    exc_type = type(exc).__name__
+                    detail = scrub_diagnostic_text(str(exc), max_len=360)
+                    frames = compact_traceback_frames(exc, max_frames=16, scrub=True)
+                    diag.emit(
+                        "mcp_tool_exception",
+                        severity="error",
+                        signature=make_signature("mcp", tool_name, exc_type),
+                        detail=f"{tool_name}: {exc_type}: {detail}" if detail else f"{tool_name}: {exc_type}",
+                        dur_ms=dur_ms,
+                        force_strict_scrub=strict_vault,
+                        extra={
+                            "path": f"mcp://{tool_name}",
+                            "exc": exc_type,
+                            "frames": frames,
+                        },
+                    )
+                    raise
+
+            return reg(_guarded)
+
+        return _decorator
+
+    mcp.tool = _wrapped_tool
+
+
 def build_mcp_server(
     store: HubStore,
     *,
@@ -229,6 +283,7 @@ def build_mcp_server(
     # ---------------- Lite Profile (3 ultra-thin tools, <=500 tok total schema, 0 heavy resources/prompts) ----------------
     if profile == "lite":
         mcp = FastMCP("Raw Memory", instructions=MCP_INSTRUCTIONS_LITE)
+        _install_mcp_diagnostics_hook(mcp, Path(store.data_dir), component="mcp")
 
         @mcp.tool(annotations=read_only)
         def recall(query: str = "", project: str = "", budget: int = 800) -> dict[str, Any]:
@@ -272,6 +327,7 @@ def build_mcp_server(
         return mcp
 
     mcp = FastMCP("Raw Memory", instructions=MCP_INSTRUCTIONS)
+    _install_mcp_diagnostics_hook(mcp, Path(store.data_dir), component="mcp")
 
     # ---------------- MCP Resources (always privacy-filtered for agents) ----------------
     @mcp.resource("context://now")

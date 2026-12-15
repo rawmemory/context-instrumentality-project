@@ -36,6 +36,7 @@ from context_hub.diagnostics_log import (
     normalize_api_path,
     scrub_diagnostic_text,
     scrub_secrets_only,
+    scrub_stack_text,
     summarize_recent_incidents,
 )
 
@@ -58,11 +59,11 @@ def _configured_slow_ms() -> float:
 
 class ClientErrorIn(BaseModel):
     kind: Literal["window_error", "unhandled_rejection", "toast_error", "fetch_error"] = "window_error"
-    message: str = Field(min_length=1, max_length=600)
+    message: str = Field(min_length=1, max_length=1000)
     source: str = Field(default="", max_length=240)
     lineno: int | None = None
     colno: int | None = None
-    stack: str = Field(default="", max_length=1200)
+    stack: str = Field(default="", max_length=4000)
     tab: str = Field(default="", max_length=64)
     route: str = Field(default="", max_length=240)
     status: int | None = None
@@ -102,7 +103,7 @@ class WorkbenchDiagnosticsMiddleware(BaseHTTPMiddleware):
                 if verbose
                 else scrub_diagnostic_text(str(exc), max_len=300)
             )
-            frames = compact_traceback_frames(exc, max_frames=8 if verbose else 4, scrub=not verbose)
+            frames = compact_traceback_frames(exc, max_frames=24 if verbose else 16, scrub=not verbose)
             self.logger.emit(
                 "http_exception",
                 severity="error",
@@ -219,8 +220,13 @@ def build_diagnostics_router(data_dir: Path) -> APIRouter:
         msg = scrub_secrets_only(body.message, max_len=600) if verbose else scrub_diagnostic_text(body.message, max_len=360)
         norm_route = normalize_api_path(body.route) if body.route else ""
         src = scrub_secrets_only(body.source, max_len=240) if verbose else scrub_diagnostic_text(body.source, max_len=160)
-        stack_head = scrub_secrets_only(body.stack, max_len=900) if verbose else scrub_diagnostic_text(body.stack, max_len=400)
-        sev = "error" if body.kind in {"window_error", "unhandled_rejection"} else "warn"
+        stack_head = scrub_stack_text(
+            body.stack,
+            max_len=3600 if verbose else 2800,
+            max_lines=32 if verbose else 24,
+            secrets_only=verbose,
+        )
+        sev = "error" if (body.kind in {"window_error", "unhandled_rejection"} or (body.kind == "fetch_error" and (body.status or 0) >= 500)) else "warn"
         sig = make_signature(body.kind, body.tab or "ui", norm_route or scrub_diagnostic_text(body.source, max_len=80), scrub_diagnostic_text(body.message, max_len=80))
         recorded = ui_logger.emit_deduped(
             sig,

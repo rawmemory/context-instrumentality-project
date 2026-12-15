@@ -3780,11 +3780,12 @@ def build_channels_and_vault_router(
             return s
 
         from context_hub.diagnostics_log import (
+            collect_recent_macos_crash_reports,
             scrub_jsonl_line_for_export,
             summarize_recent_incidents,
         )
 
-        def _tail_scrubbed(log_name: str, max_lines: int = 12) -> list[str]:
+        def _tail_scrubbed(log_name: str, max_lines: int = 24, max_line_len: int = 480) -> list[str]:
             candidates = [root / "logs" / log_name, root / log_name]
             p = next((cand for cand in candidates if cand.is_file()), None)
             if p is None:
@@ -3794,14 +3795,14 @@ def build_channels_and_vault_router(
             except Exception:
                 return []
             if log_name.endswith(".jsonl"):
-                return [scrub_jsonl_line_for_export(ln, max_len=240) for ln in lines if ln.strip()]
-            return [_scrub(ln)[:240] for ln in lines if ln.strip()]
+                return [scrub_jsonl_line_for_export(ln, max_len=1400) for ln in lines if ln.strip()]
+            return [_scrub(ln)[:max_line_len] for ln in lines if ln.strip()]
 
         ai_diag_summary = summarize_recent_incidents(
             root,
-            since_minutes=60,
-            limit_events=40,
-            limit_incidents=10,
+            since_minutes=120,
+            limit_events=60,
+            limit_incidents=12,
             scrub_for_export=True,
         )
 
@@ -3821,8 +3822,8 @@ def build_channels_and_vault_router(
             if c.get("connected")
         ]
 
-        payload = {
-            "schema": "rawmemory-inapp-diagnostics/v1",
+        payload: dict[str, Any] = {
+            "schema": "rawmemory-inapp-diagnostics/v2",
             "generated_at_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "system": {
                 "os": platform.system(),
@@ -3851,18 +3852,30 @@ def build_channels_and_vault_router(
                 "rss_mb": res.get("total_rss_mb", 0.0),
                 "db_mb": disk.get("db_mb", 0.0),
             },
-            "error_logs_scrubbed": {
-                "workbench.err.log": _tail_scrubbed("workbench.err.log"),
-                "collectors.err.log": _tail_scrubbed("collectors.err.log"),
-                "ai_diagnostics.jsonl": _tail_scrubbed("ai_diagnostics.jsonl", max_lines=15),
-            },
             "ai_diagnostics_summary": {
                 "window_minutes": ai_diag_summary["window_minutes"],
                 "severity_counts": ai_diag_summary["severity_counts"],
                 "incidents": ai_diag_summary["incidents"],
             },
+            "error_logs_scrubbed": {
+                "workbench.err.log": _tail_scrubbed("workbench.err.log", max_lines=24),
+                "collectors.err.log": _tail_scrubbed("collectors.err.log", max_lines=24),
+                "dream.err.log": _tail_scrubbed("dream.err.log", max_lines=20),
+                "ai_diagnostics.jsonl": _tail_scrubbed("ai_diagnostics.jsonl", max_lines=15),
+                "swift_crash_reports": collect_recent_macos_crash_reports(max_reports=2),
+            },
         }
+        # Budget-aware serialization: keep structured incidents & stacks intact first, trimming raw log tails if > 24KB.
         formatted = _scrub(json.dumps(payload, ensure_ascii=False, indent=2))
+        if len(formatted) > 24000:
+            err_logs = payload["error_logs_scrubbed"]
+            for log_k in ("collectors.err.log", "workbench.err.log", "dream.err.log", "ai_diagnostics.jsonl"):
+                if len(formatted) <= 24000:
+                    break
+                cur_lines = err_logs.get(log_k)
+                if isinstance(cur_lines, list) and len(cur_lines) > 6:
+                    err_logs[log_k] = cur_lines[-6:]
+                    formatted = _scrub(json.dumps(payload, ensure_ascii=False, indent=2))
         return {
             "ok": True,
             "package_version": pkg_ver,

@@ -171,9 +171,10 @@ def make_watch_tick_logger(
 
         for r in tick_reports:
             raw_errs = (getattr(r, "errors", None) or [])[:5]
-            scrubbed_errs = [fmt_err(e, 320 if verbose else 240) for e in raw_errs]
-            first_err = scrubbed_errs[0] if scrubbed_errs else fmt_err(getattr(r, "message", ""), 260 if verbose else 200)
+            scrubbed_errs = [fmt_err(e, 520 if verbose else 420) for e in raw_errs]
+            first_err = scrubbed_errs[0] if scrubbed_errs else fmt_err(getattr(r, "message", ""), 400 if verbose else 320)
             sig_err = scrub_diagnostic_text(raw_errs[0] if raw_errs else getattr(r, "message", ""), max_len=100)
+            err_frames = getattr(r, "error_frames", None) or []
             dur = int(getattr(r, "duration_ms", 0) or 0)
             created = int(getattr(r, "created", 0) or 0)
             revoked = int(getattr(r, "revoked", 0) or 0)
@@ -205,6 +206,7 @@ def make_watch_tick_logger(
                         "skipped_errors": skipped_err,
                         "spooled": spooled,
                         "errors": scrubbed_errs[:3],
+                        "frames": err_frames[:16] if err_frames else None,
                     },
                 )
             elif dur >= slow_ms:

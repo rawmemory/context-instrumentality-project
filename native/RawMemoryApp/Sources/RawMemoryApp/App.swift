@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let appState = AppState()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        CrashAndFeedbackManager.shared.install(dataDir: appState.engine.dataDir)
         let shouldAutoOpen = appState.shouldAutoOpenWorkbenchOnLaunch()
         NSApp.setActivationPolicy(shouldAutoOpen ? .regular : .accessory)
         installStandardEditMenuIfNeeded()
@@ -90,6 +91,11 @@ struct RawMemoryDesktopApp: App {
 
         Window("系统权限", id: "permissions") {
             PermissionsWindowView(state: delegate.appState)
+        }
+        .windowResizability(.contentSize)
+
+        Window("离线诊断与反馈", id: "offline-feedback") {
+            OfflineFeedbackWindowView(state: delegate.appState)
         }
         .windowResizability(.contentSize)
     }

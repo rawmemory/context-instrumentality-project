@@ -3445,6 +3445,19 @@ def run_daily_dream(
                 if len(failed_attempts) > 1
                 else last_fail["message"]
             )
+            with contextlib.suppress(Exception):
+                from .diagnostics_log import DiagnosticsLogger, make_signature
+
+                DiagnosticsLogger(Path(store.data_dir), component="autodream").emit(
+                    "autodream_failed",
+                    severity="error",
+                    signature=make_signature("autodream", last_fail.get("runner") or "runner", final_code),
+                    detail=detail,
+                    extra={
+                        "path": f"autodream/{final_code}",
+                        "exc": final_code,
+                    },
+                )
             done = store.finish_dream_run(
                 run_id,
                 status=final_status,
@@ -3498,6 +3511,25 @@ def run_daily_dream(
     except RuntimeError as exc:
         # Never replay stale input or report an unrelated processing failure as stale.
         stale = isinstance(exc, StaleCurationError)
+        if not stale:
+            with contextlib.suppress(Exception):
+                from .diagnostics_log import (
+                    DiagnosticsLogger,
+                    compact_traceback_frames,
+                    make_signature,
+                )
+
+                DiagnosticsLogger(Path(store.data_dir), component="autodream").emit(
+                    "autodream_runtime_error",
+                    severity="error",
+                    signature=make_signature("autodream", type(exc).__name__),
+                    detail=f"{type(exc).__name__}: {exc}",
+                    extra={
+                        "path": "autodream/runtime_error",
+                        "exc": type(exc).__name__,
+                        "frames": compact_traceback_frames(exc, max_frames=16, scrub=True),
+                    },
+                )
         message = (
             "整理期间证据、记忆或自动整理设置发生变化，已放弃本次结果。"
             if stale else "整理运行失败，已终止本次任务。"
@@ -3515,9 +3547,27 @@ def run_daily_dream(
             diffs_created=len(lifecycle["dream_diffs"]),
         )
         return {"ok": False, "status": "failed", "run_key": run_key, "run": done, "message": message}
-    except Exception:
+    except Exception as exc:
         # Preserve the original exception and never log model output or
         # overwrite a completed run if a later export fails.
+        with contextlib.suppress(Exception):
+            from .diagnostics_log import (
+                DiagnosticsLogger,
+                compact_traceback_frames,
+                make_signature,
+            )
+
+            DiagnosticsLogger(Path(store.data_dir), component="autodream").emit(
+                "autodream_exception",
+                severity="error",
+                signature=make_signature("autodream", type(exc).__name__),
+                detail=f"{type(exc).__name__}: {exc}",
+                extra={
+                    "path": "autodream/exception",
+                    "exc": type(exc).__name__,
+                    "frames": compact_traceback_frames(exc, max_frames=16, scrub=True),
+                },
+            )
         if run_id is not None:
             with contextlib.suppress(Exception), store._tx(True) as conn:
                 conn.execute(

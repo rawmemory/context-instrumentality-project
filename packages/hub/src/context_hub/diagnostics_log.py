@@ -225,26 +225,197 @@ def scrub_secrets_only_value(val: Any, *, max_str: int = 600, max_items: int = 2
     return scrub_secrets_only(val, max_len=max_str)
 
 
-def compact_traceback_frames(exc: BaseException, *, max_frames: int = 4, scrub: bool = True) -> list[str]:
-    """Return compact `file:line:func` frames prioritizing repo frames."""
-    tb = traceback.extract_tb(exc.__traceback__)
-    if not tb:
+def scrub_stack_text(
+    text: Any,
+    *,
+    max_len: int = 3200,
+    max_lines: int = 24,
+    secrets_only: bool = False,
+) -> str:
+    """Scrub a multi-line stack trace while preserving frame boundaries."""
+    raw = str(text or "")
+    if not raw.strip():
+        return ""
+    scrub_line = (
+        (lambda s: scrub_secrets_only(s, max_len=280))
+        if secrets_only
+        else (lambda s: scrub_diagnostic_text(s, max_len=240))
+    )
+    cleaned_lines: list[str] = []
+    for ln in raw.replace("\r\n", "\n").replace("\r", "\n").splitlines():
+        trimmed = ln.strip()
+        if not trimmed:
+            continue
+        cleaned_lines.append(scrub_line(trimmed))
+        if len(cleaned_lines) >= max(1, int(max_lines)):
+            break
+    joined = "\n".join(cleaned_lines)
+    if max_len > 0 and len(joined) > max_len:
+        joined = joined[: max_len - 1] + "…"
+    return joined
+
+
+def compact_traceback_frames(
+    exc: BaseException,
+    *,
+    max_frames: int = 16,
+    scrub: bool = True,
+    max_chain_depth: int = 2,
+) -> list[str]:
+    """Return compact `file:line:func` frames prioritizing repo frames and exception chains."""
+    repo_pkgs = ("context_hub", "context_eval", "context_collectors", "context_vault")
+    repo_markers = ("context_hub/", "context_eval/", "context_collectors/", "context_vault/")
+
+    def _format_tb(cur_exc: BaseException, budget: int) -> list[str]:
+        tb = traceback.extract_tb(cur_exc.__traceback__)
+        if not tb:
+            return []
+        repo_frames = [f for f in tb if any(pkg in f.filename for pkg in repo_pkgs)]
+        if repo_frames and len(repo_frames) >= min(budget, len(tb)):
+            chosen = repo_frames[-budget:]
+        elif repo_frames:
+            # Keep repo frames plus immediate leaf frames so external root causes remain visible.
+            chosen_ids = {id(f) for f in repo_frames[-budget:]}
+            for leaf in tb[-min(4, budget):]:
+                chosen_ids.add(id(leaf))
+            chosen = [f for f in tb if id(f) in chosen_ids][-budget:]
+        else:
+            chosen = tb[-budget:]
+        out: list[str] = []
+        for frame in chosen:
+            fname = (
+                scrub_diagnostic_text(frame.filename, max_len=200)
+                if scrub
+                else scrub_secrets_only(frame.filename, max_len=260)
+            )
+            if scrub:
+                for marker in repo_markers:
+                    idx = fname.find(marker)
+                    if idx != -1:
+                        fname = fname[idx:]
+                        break
+            out.append(f"{fname}:{frame.lineno}:{frame.name}")
+        return out
+
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen and len(chain) <= max_chain_depth:
+        seen.add(id(cur))
+        chain.append(cur)
+        nxt = cur.__cause__ if cur.__cause__ is not None else (
+            None if cur.__suppress_context__ else cur.__context__
+        )
+        cur = nxt
+
+    cap = max(1, int(max_frames))
+    if len(chain) == 1:
+        return _format_tb(chain[0], cap)
+
+    combined: list[str] = []
+    per_budget = max(4, cap // len(chain))
+    # Present root cause first, followed by outer wrappers.
+    for idx, item in enumerate(reversed(chain)):
+        if idx > 0:
+            combined.append(f"<handled by {type(item).__name__}>")
+        combined.extend(_format_tb(item, per_budget))
+    return combined[-cap:]
+
+
+def collect_recent_macos_crash_reports(
+    *,
+    max_reports: int = 2,
+    max_age_hours: float = 48.0,
+    reports_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Extract scrubbed crash summaries from recent macOS Raw Memory `.ips` reports."""
+    if reports_dir is None:
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return []
+        reports_dir = Path.home() / "Library" / "Logs" / "DiagnosticReports"
+    if not reports_dir.is_dir():
         return []
-    repo_frames = [
-        f for f in tb if any(pkg in f.filename for pkg in ("context_hub", "context_eval", "context_collectors"))
-    ]
-    chosen = (repo_frames[-max_frames:] if repo_frames else tb[-max_frames:])
-    out: list[str] = []
-    for frame in chosen:
-        fname = scrub_diagnostic_text(frame.filename, max_len=160) if scrub else scrub_secrets_only(frame.filename, max_len=240)
-        if scrub:
-            for marker in ("context_hub/", "context_eval/", "context_collectors/"):
-                idx = fname.find(marker)
-                if idx != -1:
-                    fname = fname[idx:]
-                    break
-        out.append(f"{fname}:{frame.lineno}:{frame.name}")
-    return out
+    cutoff_s = time.time() - max(1.0, float(max_age_hours)) * 3600.0
+    candidates: list[tuple[float, Path]] = []
+    try:
+        for p in reports_dir.iterdir():
+            if not p.is_file() or p.suffix.lower() != ".ips":
+                continue
+            low = p.name.lower()
+            if not (low.startswith("rawmemory") or low.startswith("raw memory")):
+                continue
+            try:
+                mtime = p.stat().st_mtime
+            except OSError:
+                continue
+            if mtime >= cutoff_s:
+                candidates.append((mtime, p))
+    except OSError:
+        return []
+
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    summaries: list[dict[str, Any]] = []
+    for _, path in candidates[: max(1, int(max_reports))]:
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace")[:512 * 1024]
+        except OSError:
+            continue
+        lines = raw.splitlines()
+        if not lines:
+            continue
+        header: dict[str, Any] = {}
+        body: dict[str, Any] = {}
+        try:
+            header = json.loads(lines[0])
+            body_text = "\n".join(lines[1:]).strip()
+            if body_text:
+                body = json.loads(body_text)
+        except Exception:
+            continue
+        if not isinstance(body, dict):
+            continue
+        exc_info = body.get("exception") if isinstance(body.get("exception"), dict) else {}
+        term = body.get("termination") if isinstance(body.get("termination"), dict) else {}
+        faulting = body.get("faultingThread")
+        threads = body.get("threads") if isinstance(body.get("threads"), list) else []
+        used_images = body.get("usedImages") if isinstance(body.get("usedImages"), list) else []
+        frames_out: list[str] = []
+        if isinstance(faulting, int) and 0 <= faulting < len(threads):
+            t_obj = threads[faulting]
+            if isinstance(t_obj, dict) and isinstance(t_obj.get("frames"), list):
+                for fr in t_obj["frames"][:16]:
+                    if not isinstance(fr, dict):
+                        continue
+                    img_idx = fr.get("imageIndex")
+                    img_name = ""
+                    if isinstance(img_idx, int) and 0 <= img_idx < len(used_images):
+                        img_obj = used_images[img_idx]
+                        if isinstance(img_obj, dict):
+                            img_name = str(img_obj.get("name") or "")
+                    sym = str(fr.get("symbol") or fr.get("symbolLocation") or "")
+                    src_file = str(fr.get("sourceFile") or "")
+                    src_line = fr.get("sourceLine")
+                    loc = f"{src_file}:{src_line}" if src_file and src_line else ""
+                    parts = [p for p in (img_name, sym, loc) if p]
+                    if parts:
+                        frames_out.append(scrub_diagnostic_text(" · ".join(parts), max_len=200))
+        summaries.append(
+            {
+                "file": scrub_diagnostic_text(path.name, max_len=120),
+                "timestamp": scrub_diagnostic_text(header.get("timestamp") or body.get("captureTime") or "", max_len=48),
+                "app_version": scrub_diagnostic_text(header.get("app_version") or "", max_len=32),
+                "exception": scrub_diagnostic_text(
+                    f"{exc_info.get('type', '')} {exc_info.get('signal', '')}".strip(),
+                    max_len=120,
+                ),
+                "termination": scrub_diagnostic_text(
+                    f"{term.get('namespace', '')} {term.get('indicator', '')} {term.get('byProc', '')}".strip(),
+                    max_len=200,
+                ),
+                "frames": frames_out,
+            }
+        )
+    return summaries
 
 
 def make_signature(*parts: Any) -> str:
@@ -339,11 +510,32 @@ class DiagnosticsLogger:
                 else scrub_diagnostic_text(detail, max_len=360)
             )
         if extra:
-            clean_extra = scrub_secrets_only_value(extra) if verbose else scrub_diagnostic_value(extra)
+            extra_copy = dict(extra)
+            raw_stack = extra_copy.pop("stack", None)
+            raw_frames = extra_copy.pop("frames", None)
+            clean_extra = scrub_secrets_only_value(extra_copy) if verbose else scrub_diagnostic_value(extra_copy)
             if isinstance(clean_extra, dict):
                 for k, v in clean_extra.items():
                     if k not in record and v is not None and v != "" and v != [] and v != {}:
                         record[k] = v
+            if raw_stack:
+                cleaned_stack = scrub_stack_text(
+                    raw_stack,
+                    max_len=4800 if verbose else 3200,
+                    max_lines=32 if verbose else 24,
+                    secrets_only=verbose,
+                )
+                if cleaned_stack:
+                    record["stack"] = cleaned_stack
+            if isinstance(raw_frames, (list, tuple)) and raw_frames:
+                frame_cap = 28 if verbose else 20
+                cleaned_frames = [
+                    (scrub_secrets_only(f, max_len=260) if verbose else scrub_diagnostic_text(f, max_len=220))
+                    for f in list(raw_frames)[:frame_cap]
+                    if str(f or "").strip()
+                ]
+                if cleaned_frames:
+                    record["frames"] = cleaned_frames
 
         line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
         try:
@@ -455,7 +647,7 @@ def read_recent_diagnostics(
     return out
 
 
-def scrub_jsonl_line_for_export(line: str, *, max_len: int = 320) -> str:
+def scrub_jsonl_line_for_export(line: str, *, max_len: int = 1600) -> str:
     """Force-scrub a raw JSONL diagnostics line (even if recorded under local_verbose) before export."""
     raw = str(line or "").strip()
     if not raw:
@@ -479,7 +671,16 @@ def _scrub_event_for_export(ev: dict[str, Any]) -> dict[str, Any]:
     for k, v in ev.items():
         if k in {"raw_path", "q_params", "mode"}:
             continue
-        cleaned[k] = scrub_diagnostic_value(v)
+        if k == "stack" and isinstance(v, str):
+            s_clean = scrub_stack_text(v, max_len=3200, max_lines=24, secrets_only=False)
+            if s_clean:
+                cleaned[k] = s_clean
+        elif k == "frames" and isinstance(v, list):
+            f_clean = [scrub_diagnostic_text(f, max_len=220) for f in v[:20] if str(f or "").strip()]
+            if f_clean:
+                cleaned[k] = f_clean
+        else:
+            cleaned[k] = scrub_diagnostic_value(v)
     return cleaned
 
 
@@ -512,7 +713,7 @@ def summarize_recent_incidents(
         repeats = 1 + int(ev.get("suppressed_repeats") or 0)
         bucket = grouped.get(sig)
         if bucket is None:
-            grouped[sig] = {
+            entry: dict[str, Any] = {
                 "sig": sig,
                 "comp": ev.get("comp"),
                 "ev": ev.get("ev"),
@@ -525,6 +726,11 @@ def summarize_recent_incidents(
                 "path": ev.get("path"),
                 "status": ev.get("status"),
             }
+            for fk in ("exc", "frames", "stack", "source", "lineno", "colno", "tab"):
+                val = ev.get(fk)
+                if val is not None and val != "" and val != []:
+                    entry[fk] = val
+            grouped[sig] = entry
         else:
             bucket["count"] += repeats
             if dur and (bucket["max_dur_ms"] is None or dur > bucket["max_dur_ms"]):
@@ -532,6 +738,11 @@ def summarize_recent_incidents(
             bucket["first_ts"] = ev.get("ts")
             if sev == "error":
                 bucket["sev"] = "error"
+            for fk in ("exc", "frames", "stack", "source", "lineno", "colno", "tab"):
+                if fk not in bucket:
+                    val = ev.get(fk)
+                    if val is not None and val != "" and val != []:
+                        bucket[fk] = val
 
     sev_rank = {"error": 0, "warn": 1, "info": 2, "debug": 3}
     incidents = sorted(

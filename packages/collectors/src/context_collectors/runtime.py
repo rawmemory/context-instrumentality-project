@@ -149,6 +149,7 @@ class SyncReport:
     watermark: str | None = None
     message: str = ""
     errors: list[str] = field(default_factory=list)
+    error_frames: list[str] = field(default_factory=list)
     updated: int = 0
     deleted_skipped: int = 0
 
@@ -848,6 +849,8 @@ def run_collector(
             detail = f"spooled {report.spooled} events offline" if report.spooled else "offline delivery pending"
             report.message = f"{report.message}; {detail}".strip("; ")
     except (OSError, ValueError, HTTPException, HubStoreError, sqlite3.Error) as exc:
+        from context_hub.diagnostics_log import compact_traceback_frames
+
         report = SyncReport(
             collector=collector.name,
             source=collector.source,
@@ -856,6 +859,7 @@ def run_collector(
             duration_ms=round((time.perf_counter() - started) * 1000),
             message=f"{type(exc).__name__}: {exc}",
             errors=[f"{type(exc).__name__}: {exc}"],
+            error_frames=compact_traceback_frames(exc, max_frames=16, scrub=True),
         )
 
     sink.report_status(

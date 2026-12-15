@@ -200,6 +200,11 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
 
         @MainActor
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            CrashAndFeedbackManager.shared.recordEvent(
+                event: "webview_terminated",
+                severity: "error",
+                detail: "WKWebView WebContent process terminated unexpectedly"
+            )
             if isTrustedWorkbenchURL(webView.url) {
                 webView.reloadFromOrigin()
             } else if let nativeURL = URL(string: "http://127.0.0.1:\(state.engine.port)/?native=1") {
@@ -666,15 +671,22 @@ struct WorkbenchWindowView: View {
                     Text("首次启动约需 5–10 秒，就绪后自动进入新手引导（数据全部保存在本机）")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.tertiary)
-                    Button("重试连接本地引擎") {
-                        Task {
-                            let ok = await state.engine.ensureRunning(preferAppOwned: true)
-                            state.engineOnline = ok
-                            state.engineHostMode = state.engine.hostMode
-                            if ok { reloadToken += 1 }
+                    HStack(spacing: 10) {
+                        Button("重试连接本地引擎") {
+                            Task {
+                                let ok = await state.engine.ensureRunning(preferAppOwned: true)
+                                state.engineOnline = ok
+                                state.engineHostMode = state.engine.hostMode
+                                if ok { reloadToken += 1 }
+                            }
                         }
+                        .buttonStyle(.borderedProminent)
+                        Button("提交离线诊断反馈") {
+                            openWindow(id: "offline-feedback")
+                            NSApp.activate(ignoringOtherApps: true)
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.borderedProminent)
                     .padding(.top, 4)
                 }
                 .padding(24)

@@ -1070,7 +1070,14 @@ struct MenuBarView: View {
                         state.checkForUpdatesNow()
                     }
                     .disabled(state.isCheckingUpdate)
-                    Button("反馈问题或建议…") { openWorkbench(route: "feedback") }
+                    Button("反馈问题或建议…") {
+                        if state.engineOnline {
+                            openWorkbench(route: "feedback")
+                        } else {
+                            openWindow(id: "offline-feedback")
+                            NSApp.activate(ignoringOtherApps: true)
+                        }
+                    }
                     Divider()
                     if vaultApprovals.isWatching {
                         Button("Vault 审批监听：\(vaultWatcherBadgeMeta.label)") {}
@@ -1103,7 +1110,12 @@ struct MenuBarView: View {
                 }
 
                 FooterGhostButton(icon: "bubble.left", title: "反馈", destructive: false, palette: palette) {
-                    openWorkbench(route: "feedback")
+                    if state.engineOnline {
+                        openWorkbench(route: "feedback")
+                    } else {
+                        openWindow(id: "offline-feedback")
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
                 }
 
                 FooterGhostButton(icon: "power", title: "退出", destructive: true, palette: palette) {

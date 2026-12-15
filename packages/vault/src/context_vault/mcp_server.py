@@ -378,6 +378,13 @@ def build_vault_mcp_server(
     vdir = Path(vault_dir or default_vault_dir()).expanduser()
     wb = (workbench_url or default_workbench_url()).rstrip("/")
     mcp = FastMCP("Raw Memory Vault", instructions=VAULT_MCP_INSTRUCTIONS)
+    try:
+        from context_hub.mcp_server import _install_mcp_diagnostics_hook
+
+        diag_root = vdir.parent if vdir.name == "vault" else vdir
+        _install_mcp_diagnostics_hook(mcp, diag_root, component="mcp_vault")
+    except Exception:
+        pass
     read_only = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
     write_safe = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 
