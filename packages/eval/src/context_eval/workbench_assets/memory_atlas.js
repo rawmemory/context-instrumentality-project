@@ -502,6 +502,32 @@ let _maSearchTimer = null;
 let _maSearchReloading = false;
 let _maAtlasReqSeq = 0;
 let _maProvReqSeq = 0;
+let _maPendingNarrowDetailScrollKey = "";
+
+function _maConsumeNarrowDetailScrollIfReady(expectedKey) {
+  if (!_maPendingNarrowDetailScrollKey) return;
+  if (typeof window === "undefined" || window.innerWidth > 1020) {
+    _maPendingNarrowDetailScrollKey = "";
+    return;
+  }
+  if (STATE.tab !== "memory") {
+    _maPendingNarrowDetailScrollKey = "";
+    return;
+  }
+  if (STATE.maProvenanceLoading) return;
+  const curKey = String(STATE.maSelectedKey || "");
+  if (!curKey || curKey !== _maPendingNarrowDetailScrollKey) return;
+  if (expectedKey && expectedKey !== curKey) return;
+  _maPendingNarrowDetailScrollKey = "";
+  const scrollToDetail = () => {
+    const detailWrap = document.querySelector("#tab-memory .mv2-detail-wrap");
+    if (detailWrap && typeof detailWrap.scrollIntoView === "function") {
+      detailWrap.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(scrollToDetail);
+  else scrollToDetail();
+}
 let _maGraphReqSeq = 0;
 let _maGraphController = null;
 let _maGraphMountKey = "";
@@ -1529,6 +1555,7 @@ async function loadMemoryProvenance(targetKind, targetId, opts) {
     STATE.maProvenanceLoading = false;
     STATE.maProvenanceError = "";
     renderMemory();
+    _maConsumeNarrowDetailScrollIfReady(`${targetKind}:${targetId}`);
     return;
   }
   const seq = ++_maProvReqSeq;
@@ -1551,6 +1578,7 @@ async function loadMemoryProvenance(targetKind, targetId, opts) {
     STATE.maProvenanceLoading = false;
     STATE.maProvenanceError = "";
     renderMemory();
+    _maConsumeNarrowDetailScrollIfReady(`${targetKind}:${targetId}`);
   } catch (err) {
     if (seq !== _maProvReqSeq) return;
     STATE.maProvenanceLoading = false;
@@ -1559,6 +1587,7 @@ async function loadMemoryProvenance(targetKind, targetId, opts) {
       STATE.maExplicitSelection = false;
     }
     renderMemory();
+    _maConsumeNarrowDetailScrollIfReady(`${targetKind}:${targetId}`);
   }
 }
 
@@ -4200,17 +4229,14 @@ function _maBindEvents(host) {
       loadMemoryLibrary({ silent: true });
     } else if (act === "select-item") {
       const fromTree = btn.dataset.fromTree === "1";
-      _maSelectItem(btn.dataset.kind || "memory", btn.dataset.id || "", { fromTree });
-      if (fromTree && typeof window !== "undefined" && window.innerWidth <= 1020) {
-        const scrollToDetail = () => {
-          const detailWrap = document.querySelector("#tab-memory .mv2-detail-wrap");
-          if (detailWrap && typeof detailWrap.scrollIntoView === "function") {
-            detailWrap.scrollIntoView({ behavior: "smooth", block: "start" });
-          }
-        };
-        if (typeof requestAnimationFrame === "function") requestAnimationFrame(scrollToDetail);
-        else scrollToDetail();
+      const selKind = btn.dataset.kind || "memory";
+      const selId = btn.dataset.id || "";
+      if (fromTree && selId && typeof window !== "undefined" && window.innerWidth <= 1020) {
+        _maPendingNarrowDetailScrollKey = `${selKind}:${selId}`;
+      } else {
+        _maPendingNarrowDetailScrollKey = "";
       }
+      _maSelectItem(selKind, selId, { fromTree });
     } else if (act === "inspect-raw") {
       const rid = btn.dataset.rawId || "";
       if (rid) {

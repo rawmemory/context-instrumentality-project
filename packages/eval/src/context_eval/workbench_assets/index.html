@@ -90,6 +90,22 @@
   </div>
 </div>
 
+<!-- Vault Save Confirmation Dialog (REC-263) -->
+<div class="modal-bg hidden" id="vaultSaveConfirmModal" role="dialog" aria-modal="true" aria-labelledby="vaultSaveConfirmTitle" aria-describedby="vaultSaveConfirmDesc">
+  <div class="modal-box vault-confirm-box">
+    <div class="vault-confirm-body">
+      <div class="vault-confirm-icon" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11.2 14.2 15.5 9.8"/></svg>
+      </div>
+      <h3 class="vault-confirm-title" id="vaultSaveConfirmTitle">已成功保存到 Vault</h3>
+      <p class="vault-confirm-desc" id="vaultSaveConfirmDesc">内容已加密保存到本地 Vault。</p>
+    </div>
+    <div class="vault-confirm-foot">
+      <button type="button" class="md-btn md-btn--filled md-btn--compact" id="vaultSaveConfirmOkBtn" data-vault-confirm-close="1">知道了</button>
+    </div>
+  </div>
+</div>
+
 <!-- Global ⌘K Floating Command & Memory Palette -->
 <div class="cmdk-bg hidden" id="cmdkModal" onclick="if(event.target===this) closeCmdK()">
   <div class="cmdk-box">

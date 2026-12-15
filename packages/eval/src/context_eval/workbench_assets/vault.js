@@ -12,6 +12,9 @@ let _vaultPendingUploads = [];
 let _vaultPendingSeq = 0;
 let _vaultModalBlobUrl = "";
 let _vaultUrlEpoch = 0;
+let _VAULT_SAVE_CONFIRM_BOUND = false;
+let _VAULT_SAVING_FORM = false;
+let _VAULT_SAVING_ATT_META = false;
 const _vaultObjectUrls = new Set();
 const _vaultThumbCache = new Map();
 const _VAULT_BUSY_REQ = {};
@@ -123,6 +126,7 @@ function _revokeAllVaultObjectUrls() {
     if (discCard) discCard.remove();
   }
   closePreviewModal();
+  closeVaultSaveConfirmModal();
 }
 
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
@@ -1923,43 +1927,63 @@ async function saveVaultForm() {
     ...(editing && editing.id ? { record_id: editing.id } : {}),
     ...(allowed_hosts.length ? { allowed_hosts } : {}),
   };
-  const r = await fetch("/api/vault/record", {
-    method: "POST", headers: _vaultOwnerHeaders(),
-    body: JSON.stringify(reqBody),
-  });
-  if (!r.ok) {
-    const j = await r.json().catch(() => null);
-    const errDetail = (j && j.detail) || await r.text().catch(() => "");
-    showToast("保存失败：" + _localizeVaultError(errDetail, `HTTP ${r.status}`));
+  if (_VAULT_SAVING_FORM) return;
+  _VAULT_SAVING_FORM = true;
+  let r;
+  try {
+    r = await fetch("/api/vault/record", {
+      method: "POST", headers: _vaultOwnerHeaders(),
+      body: JSON.stringify(reqBody),
+    });
+  } catch (err) {
+    _VAULT_SAVING_FORM = false;
+    showToast("保存失败：" + _localizeVaultError(err && err.message, "网络异常"));
     return;
   }
-  const savedJson = await r.json().catch(() => ({}));
-  const savedRecId = (savedJson && savedJson.record && savedJson.record.id) || (editing && editing.id) || "";
-  let uploadedCount = 0;
-  let uploadFailed = 0;
-  if (savedRecId && _vaultPendingUploads.length > 0) {
-    for (const item of _vaultPendingUploads) {
-      const ok = await _uploadSingleFileToRecord(savedRecId, item.file, {
-        slot: item.slot,
-        label: item.label,
-        access_tier: item.access_tier,
-      });
-      if (ok) uploadedCount += 1;
-      else uploadFailed += 1;
+  try {
+    if (!r.ok) {
+      const j = await r.json().catch(() => null);
+      const errDetail = (j && j.detail) || await r.text().catch(() => "");
+      showToast("保存失败：" + _localizeVaultError(errDetail, `HTTP ${r.status}`));
+      return;
     }
-  }
-  _clearVaultPendingUploads();
-  const wasEditing = Boolean(editing && editing.id);
-  STATE.vaultSubject = subject_id;
-  STATE.showVaultForm = false;
-  _VAULT_EDITING_REC = null;
-  await loadVault();
-  if (uploadedCount > 0 && uploadFailed === 0) {
-    showToast(wasEditing ? `已更新「${label}」并加密保存 ${uploadedCount} 张原件` : `已加密保存「${label}」（含 ${uploadedCount} 张原件）`);
-  } else if (uploadFailed > 0) {
-    showToast(`资料已保存，${uploadedCount} 张原件成功，${uploadFailed} 张失败`);
-  } else {
-    showToast(wasEditing ? `已更新「${label}」` : `已加密保存「${label}」`);
+    const savedJson = await r.json().catch(() => ({}));
+    const savedRecId = (savedJson && savedJson.record && savedJson.record.id) || (editing && editing.id) || "";
+    if (!savedRecId) {
+      showToast("保存失败：服务端未返回有效记录");
+      return;
+    }
+    let uploadedCount = 0;
+    let uploadFailed = 0;
+    if (savedRecId && _vaultPendingUploads.length > 0) {
+      for (const item of _vaultPendingUploads) {
+        const ok = await _uploadSingleFileToRecord(savedRecId, item.file, {
+          slot: item.slot,
+          label: item.label,
+          access_tier: item.access_tier,
+        });
+        if (ok) uploadedCount += 1;
+        else uploadFailed += 1;
+      }
+    }
+    _clearVaultPendingUploads();
+    const wasEditing = Boolean(editing && editing.id);
+    STATE.vaultSubject = subject_id;
+    STATE.showVaultForm = false;
+    _VAULT_EDITING_REC = null;
+    await loadVault();
+    if (uploadedCount > 0 && uploadFailed === 0) {
+      const desc = wasEditing
+        ? `已加密更新本地记录并保存 ${uploadedCount} 份原件。`
+        : `内容与 ${uploadedCount} 份原件已加密保存到本地 Vault。`;
+      openVaultSaveConfirmModal(desc);
+    } else if (uploadFailed > 0) {
+      showToast(`资料已保存，${uploadedCount} 张原件成功，${uploadFailed} 张失败`);
+    } else {
+      openVaultSaveConfirmModal(wasEditing ? "更新后的内容已加密保存到本地 Vault。" : "内容已加密保存到本地 Vault。");
+    }
+  } finally {
+    _VAULT_SAVING_FORM = false;
   }
 }
 
@@ -2101,7 +2125,52 @@ function closePreviewModal() {
   }
 }
 
-document.addEventListener("keydown", e => { if (e.key === "Escape") closePreviewModal(); });
+function _ensureVaultSaveConfirmModalBound() {
+  if (_VAULT_SAVE_CONFIRM_BOUND || typeof document === "undefined") return;
+  const modal = document.getElementById("vaultSaveConfirmModal");
+  if (!modal) return;
+  _VAULT_SAVE_CONFIRM_BOUND = true;
+  modal.addEventListener("click", (ev) => {
+    if (ev.target === modal) {
+      closeVaultSaveConfirmModal();
+      return;
+    }
+    const closeBtn = ev.target instanceof Element ? ev.target.closest("[data-vault-confirm-close]") : null;
+    if (closeBtn && modal.contains(closeBtn)) {
+      closeVaultSaveConfirmModal();
+    }
+  });
+}
+
+function openVaultSaveConfirmModal(detailText = "内容已加密保存到本地 Vault。") {
+  if (typeof document === "undefined") return;
+  if (typeof STATE !== "undefined" && (!STATE.vault || !STATE.vault.unlocked || STATE.tab !== "vault")) return;
+  const modal = document.getElementById("vaultSaveConfirmModal");
+  if (!modal) return;
+  _ensureVaultSaveConfirmModalBound();
+  const titleEl = document.getElementById("vaultSaveConfirmTitle");
+  const descEl = document.getElementById("vaultSaveConfirmDesc");
+  if (titleEl) titleEl.textContent = "已成功保存到 Vault";
+  if (descEl) descEl.textContent = String(detailText || "内容已加密保存到本地 Vault。");
+  modal.classList.remove("hidden");
+  const okBtn = document.getElementById("vaultSaveConfirmOkBtn");
+  if (okBtn && typeof okBtn.focus === "function") {
+    try { okBtn.focus(); } catch (_) { /* ignore */ }
+  }
+}
+
+function closeVaultSaveConfirmModal() {
+  if (typeof document === "undefined") return;
+  const modal = document.getElementById("vaultSaveConfirmModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    closePreviewModal();
+    closeVaultSaveConfirmModal();
+  }
+});
 
 async function setVaultGlobalFieldTier(fieldKey, tier, label = "") {
   const r = await fetch("/api/vault/policy/field", {
@@ -2646,7 +2715,11 @@ async function importDiscoveredVaultDoc(candidateToken) {
     const cand = (_VAULT_DISCOVERY_STATE.candidates || []).find(x => x.candidate_token === candidateToken);
     if (cand) cand.already_in_vault = true;
     await loadVault();
-    showToast(j.status === "skipped_duplicate" ? "该证件照已在资料库中" : "已加密导入至资料库");
+    if (j.status === "skipped_duplicate") {
+      showToast("该证件照已在资料库中");
+    } else {
+      openVaultSaveConfirmModal("所选证件或图片已加密保存到本地 Vault。");
+    }
   } catch (err) {
     if (reqSeq === _vaultDiscoverySeq && _VAULT_DISCOVERY_STATE) {
       delete _VAULT_DISCOVERY_STATE.importingTokens[candidateToken];
@@ -2746,7 +2819,11 @@ async function uploadVaultAtt(recordId, input) {
     }
     if (okCount > 0) {
       await loadVault();
-      showToast(okCount === 1 ? `已加密保存原件 ${files[0].name}` : `已加密保存 ${okCount} 个原件`);
+      if (okCount === files.length) {
+        openVaultSaveConfirmModal(okCount === 1 ? "原件已加密保存到本地 Vault。" : `已将 ${okCount} 份原件加密保存到本地 Vault。`);
+      } else {
+        showToast(`已加密保存 ${okCount} 个原件，${files.length - okCount} 个失败`);
+      }
     }
   } finally {
     input.value = "";
@@ -2754,23 +2831,30 @@ async function uploadVaultAtt(recordId, input) {
 }
 
 async function saveVaultAttachmentMeta(attId) {
-  if (!attId) return;
+  if (!attId || _VAULT_SAVING_ATT_META) return;
   const slot = document.getElementById(`vAttSlot_${attId}`)?.value || "custom";
   const label = (document.getElementById(`vAttLabel_${attId}`)?.value || "").trim();
   const access_tier = document.getElementById(`vAttTier_${attId}`)?.value || "approval_required";
-  const r = await fetch(`/api/vault/attachment/${encodeURIComponent(attId)}`, {
-    method: "PATCH",
-    headers: _vaultOwnerHeaders(),
-    body: JSON.stringify({ slot, label, access_tier }),
-  });
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    showToast("更新标注失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
-    return;
+  _VAULT_SAVING_ATT_META = true;
+  try {
+    const r = await fetch(`/api/vault/attachment/${encodeURIComponent(attId)}`, {
+      method: "PATCH",
+      headers: _vaultOwnerHeaders(),
+      body: JSON.stringify({ slot, label, access_tier }),
+    });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      showToast("更新标注失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+      return;
+    }
+    _VAULT_EDITING_ATT_ID = null;
+    await loadVault();
+    openVaultSaveConfirmModal("原件标注已加密保存到本地 Vault。");
+  } catch (err) {
+    showToast("更新标注失败：" + _localizeVaultError(err && err.message, "网络异常"));
+  } finally {
+    _VAULT_SAVING_ATT_META = false;
   }
-  _VAULT_EDITING_ATT_ID = null;
-  await loadVault();
-  showToast("已更新证件图标注");
 }
 
 async function downloadVaultAttachment(url, filename = "attachment") {
@@ -2845,7 +2929,7 @@ async function replaceVaultAttachment(recordId, oldAttId, slot, label, input, ac
       showToast(`已上传新原件 ${file.name}，但旧原件删除失败，请手动移除`);
       return;
     }
-    showToast(`已替换为 ${file.name}`);
+    openVaultSaveConfirmModal("新原件已加密保存到本地 Vault。");
   } finally {
     input.value = "";
   }
