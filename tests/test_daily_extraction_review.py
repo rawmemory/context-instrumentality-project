@@ -221,6 +221,9 @@ def test_matching_submission_is_a_single_occurrence_bound_to_revisions(tmp_path,
         proposal = {"memories": [{"kind": "workflow", "title": "校对步骤", "body": ROUTINE,
                                    "evidence_ids": [clip, submitted]}]}
         assert not daily_signals.unverified_claim_sources(proposal, brief, {clip, submitted})
+        for group in ("memories", "decisions"):
+            orphan = {group: [{"kind": "fact", "evidence_ids": [submitted]}]}
+            assert daily_signals.unverified_claim_sources(orphan, brief, {clip, submitted}) == {submitted}
         store.delete_raw(submitted)
         with pytest.raises(runner.StaleCurationError):
             runner._apply_structured_dream_payload(
@@ -294,19 +297,30 @@ def test_weak_mixed_reference_cannot_abort_unrelated_accepted_work(tmp_path):
         store.close()
 
 
-@pytest.mark.parametrize("adopted", [False, True])
-def test_matching_copy_is_not_by_itself_a_decision(tmp_path, adopted):
+@pytest.mark.parametrize(("reply", "adopted"), [
+    ("决定采用这个步骤。", True),
+    ("请再画一个草稿。", False),
+    ("尚未决定采用这个步骤。", False),
+    ("是否决定采用这个步骤？", False),
+    ("如果没有误差，就按这个步骤执行。", False),
+    ("决定采用这个步骤吗？", False),
+    ("We decided not to use it.", False),
+])
+def test_matching_copy_is_not_by_itself_a_decision(tmp_path, reply, adopted):
     store = HubStore(tmp_path / "hub")
     try:
         text = "我认为校对应该先看纸样，避免不同设备造成误差。"
-        text += "决定采用这个步骤。" if adopted else "请再画一个草稿。"
+        text += reply
         ts = now_ms() - 1_800_000
         ids = [_seed(store, "copy", ts, text, source="clipboard"), _seed(store, "turn", ts + 1000, text)]
+        relay = _seed(store, "relay", ts + 2000, "--- From: peer --- 已完成校对。")
         brief = runner.prepare_daily_dream_brief(store, auto_triage_noise=False, dry_run=True)
         assert "Matching submission" in brief["prompt_text"]
         decision = {"decisions": [{"evidence_ids": ids}]}
         held = daily_signals.unverified_claim_sources(decision, brief, set(ids))
         assert bool(held) is not adopted
+        mixed = {"decisions": [{"evidence_ids": [*ids, relay]}]}
+        assert relay in daily_signals.unverified_claim_sources(mixed, brief, {*ids, relay})
     finally:
         store.close()
 

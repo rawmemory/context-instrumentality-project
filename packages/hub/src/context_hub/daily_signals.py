@@ -29,8 +29,12 @@ _QUOTED = re.compile(
     r"\b(?:quote[ds]?|forwarded|example|translate|disagree|refute|critique)\b", re.I,
 )
 _ADOPTION = re.compile(
-    r"(?:决定|确定|同意|正式|明确)(?:采用|使用|按|执行|选用)|就按|以后默认|定下来了|"
-    r"\b(?:I (?:choose|approve|decided)|we decided|adopt this|go ahead with)\b", re.I,
+    r"^(?:(?:我|我们)?(?:已(?:经)?)?(?:(?:决定|确定|同意|正式|明确)(?:采用|使用|按|执行|选用)|"
+    r"就按|以后默认|定下来了)|(?:I (?:choose|approve|decided)|we decided|adopt this|go ahead with)\b)", re.I,
+)
+_UNCERTAIN = re.compile(
+    r"[?？]|是否|如果|假如|要是|尚未|还未|没有|待定|暂不|取消|撤回|再议|[吗么呢吧]\s*[。！!]*$|"
+    r"\b(?:if|unless|whether|not|never|maybe|provided|pending)\b", re.I,
 )
 _MECHANISM = re.compile(
     r"负责|各自|分别|分工|各(?:做|管|承担|完成|处理)|交给|分为|拆成|分开|取代|替代|从而|以便|"
@@ -196,6 +200,13 @@ _STANDING = re.compile(
 )
 
 
+def _confirms_adoption(text: str) -> bool:
+    """Require a direct assertion. Ambiguous or retracted choices stay tentative."""
+    if _QUOTED.search(text) or _UNCERTAIN.search(text):
+        return False
+    return any(_ADOPTION.match(part.strip()) for part in re.split(r"[。！!\n.]", text))
+
+
 def unverified_claim_sources(
     parsed: dict[str, Any], brief: dict[str, Any], valid_ev: set[str],
 ) -> set[str]:
@@ -204,8 +215,15 @@ def unverified_claim_sources(
         s["id"]: s for ep in brief.get("episodes_packed") or [] for s in ep["samples"]
         if s["id"] in valid_ev
     }
-    linked = [s["submitted_turn"] for s in samples.values() if s.get("submitted_turn")]
-    samples.update({s["id"]: s for s in linked if s["id"] in valid_ev})
+    linked_only: dict[str, set[str]] = {}
+    packed_ids = set(samples)
+    for sample in list(samples.values()):
+        turn = sample.get("submitted_turn")
+        if not turn or turn["id"] not in valid_ev:
+            continue
+        if turn["id"] not in packed_ids:
+            linked_only.setdefault(turn["id"], set()).add(sample["id"])
+            samples[turn["id"]] = turn
     available = set(samples)
     held: set[str] = set()
     for group in ("decisions", "memories", "project_profiles", "user_profile"):
@@ -239,25 +257,25 @@ def unverified_claim_sources(
                 s["id"] for s in cited if s["source"] == "clipboard"
                 and (s.get("submitted_turn") or {}).get("id") not in refs
             }
-            if unmatched:
-                held.update(unmatched)
-            elif group == "decisions" and any(s["source"] == "clipboard" for s in cited):
+            held.update(unmatched)
+            held.update(r for r in refs if r in linked_only and linked_only[r].isdisjoint(refs))
+            if group == "decisions":
+                # A second source cannot validate a relayed status.
+                held.update(s["id"] for s in cited if s.get("actor") == "forwarded")
                 # Matching a submission authenticates the utterance, not an
                 # inferred choice. A request for another draft is still open.
-                if not any(_ADOPTION.search(s["snippet"]) for s in direct):
-                    held.update(refs)
-            elif any(s.get("exchange_ids") for s in cited):
+                for sample in cited:
+                    if (turn := sample.get("submitted_turn")) and not _confirms_adoption(turn["snippet"]):
+                        held.add(sample["id"])
+            if any(s.get("exchange_ids") for s in cited):
                 # A fragment of a joint proposal cannot establish the mechanism.
                 # A distinct, direct confirmation can establish adoption.
                 exchange = {eid for s in cited for eid in s.get("exchange_ids", [])}
-                adopted = any(s["id"] not in exchange and _ADOPTION.search(s["snippet"]) for s in direct)
+                adopted = any(s["id"] not in exchange and _confirms_adoption(s["snippet"]) for s in direct)
                 if not exchange.issubset(refs) or (personal and not adopted):
                     held.update(exchange.intersection(refs))
             elif not direct and personal:
                 held.update(refs)
-            elif group == "decisions" and any(s.get("actor") == "forwarded" for s in cited):
-                # Do not let an unrelated confirmation validate a relayed status.
-                held.update(s["id"] for s in cited if s.get("actor") == "forwarded")
             elif (group == "memories" and kind == "preference"
                   and scope not in {"project", "ephemeral"}
                   and direct and all(s["source"] == "ai_chat" for s in direct)):
