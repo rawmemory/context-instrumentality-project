@@ -1,6 +1,6 @@
 # 插件分发核对表 / Release record
 
-2026-12-14 · 0.1.0 公开分发与提审记录（公开多端插件仓：`https://github.com/rawmemory/raw-memory-plugins`）。
+2026-12-15 · 0.1.1 公开分发与提审记录（公开多端插件仓：`https://github.com/rawmemory/raw-memory-plugins`；统一替换为原生 Raw Memory 品牌图标）。
 
 `dist/agent-plugins/` 顶层是用户安装包。`review/` 是独立插件稿件，清单位于压缩包根目录。
 两组内容各有 `SHA256SUMS`。WorkBuddy 技能商店另用 `workbuddy-skill.zip`。
@@ -12,7 +12,7 @@
 | [OpenAI 插件](https://developers.openai.com/plugins/deploy/submission) | 方案 A：公开仓 `rawmemory/raw-memory-plugins`（含完整 `extensions.com.openai.interface` + `requires_local_executor: true`）；方案 B：OAuth 2.1 Streamable HTTP Remote MCP（`https://mcp.rawmemory.app/mcp`，源码见 `packages/remote-mcp-edge/`）+ 通用 Skill ZIP（`--openai-remote-zip`） | 2026-12-14 已完成组织企业认证提审、`mcp.rawmemory.app` 域名校验与 OAuth 2.1 连接，元数据/Skill/4 工具全项 0 告警通过，**Version 0.2.0 已提交审核（In review）** |
 | [Antigravity](https://antigravity.google/docs/marketplace/) | `review/antigravity-plugin.zip` + 公开仓 `rawmemory/raw-memory-plugins` | 2026-12-14 已提交 Antigravity Plugin Interest Form；`agy plugin validate --strict` 远端零 findings |
 | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | `rawmemory/raw-memory-plugins`（已标记 `dsh-plugin` topic）+ `deepseek-harness.zip` | 2026-12-14 已打通 `github.com/topics/dsh-plugin` 发现并发布 [Show Your Plugins! #15592](https://github.com/deepseek-ai/deepseek-harness/discussions/15592) |
-| [WorkBuddy 开放平台](https://open.workbuddy.cn/docs/onboarding) | `workbuddy-skill.zip`（`display_name: Raw Memory 本地记忆`） | 2026-12-14 已提交技能审核（资产 ID `os_01bc8f2637ce9e0c`，v0.1.0，审核中） |
+| [WorkBuddy 开放平台](https://open.workbuddy.cn/docs/onboarding) | `workbuddy-skill.zip`（`display_name: Raw Memory 本地记忆`） | 2026-12-15 `v0.1.0` 已过审公开发布；已替换原生 Raw Memory 图标并提交 `v0.1.1` 更新审核（资产 ID `os_01bc8f2637ce9e0c`，审核中） |
 | [Cursor](https://cursor.com/marketplace/publish) | `rawmemory/raw-memory-plugins`（`.cursor-plugin/plugin.json`） | 2026-12-14 已提交 Cursor Marketplace Publish 申请（审核中） |
 | [Gemini CLI](https://geminicli.com/extensions/) | `rawmemory/raw-memory-plugins`（根级 `gemini-extension.json` + `gemini-cli-extension` topic） | 2026-12-14 已满足每日自动收录条件（`gemini extensions validate` 通过） |
 | [OpenCode](https://opencode.ai/docs/skills/) 与 [Windsurf](https://docs.windsurf.com/windsurf/cascade/skills) | `opencode.zip`、`windsurf.zip` + `rawmemory.app/plugins` | 无封闭商店；已随官网与公开仓上线 |
