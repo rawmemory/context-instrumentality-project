@@ -3561,7 +3561,8 @@ def run_daily_dream(
                 "autodream_exception",
                 severity="error",
                 signature=make_signature("autodream", type(exc).__name__),
-                detail=f"{type(exc).__name__}: {exc}",
+                detail=type(exc).__name__,
+                force_strict_scrub=True,
                 extra={
                     "path": "autodream/exception",
                     "exc": type(exc).__name__,

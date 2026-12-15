@@ -223,6 +223,7 @@ def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = 
         DiagnosticsLogger,
         compact_traceback_frames,
         make_signature,
+        record_mcp_daily_counter,
         scrub_diagnostic_text,
     )
 
@@ -240,7 +241,7 @@ def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = 
             def _guarded(*args: Any, **kwargs: Any):
                 t0 = time.perf_counter()
                 try:
-                    return fn(*args, **kwargs)
+                    res = fn(*args, **kwargs)
                 except Exception as exc:
                     dur_ms = (time.perf_counter() - t0) * 1000.0
                     exc_type = type(exc).__name__
@@ -260,6 +261,11 @@ def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = 
                         },
                     )
                     raise
+                if tool_name in {"recall", "recall_memory"}:
+                    record_mcp_daily_counter(data_dir, "mcp_recalls")
+                elif tool_name == "remember":
+                    record_mcp_daily_counter(data_dir, "mcp_remembers")
+                return res
 
             return reg(_guarded)
 

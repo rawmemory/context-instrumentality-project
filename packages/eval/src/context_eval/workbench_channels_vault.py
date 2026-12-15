@@ -104,6 +104,7 @@ from .plugin_manager import (
     list_builtin_modules_state,
     set_builtin_module_config,
 )
+from .telemetry import maybe_send_daily_telemetry
 from .workbench_decision_versions import restore_version
 from .workbench_memory_atlas import fetch_derived_artifact_counts
 
@@ -3662,6 +3663,14 @@ def build_channels_and_vault_router(
                 "shareable_decisions": int(vis.get("decisions_shareable") or 0),
             }
 
+        with contextlib.suppress(Exception):
+            maybe_send_daily_telemetry(
+                root,
+                host_mode=host_mode,
+                non_blocking=True,
+                store=store,
+            )
+
         return {
             "ok": True,
             "now_ms": now,
@@ -3763,6 +3772,7 @@ def build_channels_and_vault_router(
                 s = s.replace(home_str, "/Users/<USER>")
             s = re.sub(r"/Users/[^/\s\"':,;)\]]+", "/Users/<USER>", s)
             s = re.sub(r"/home/[^/\s\"':,;)\]]+", "/home/<USER>", s)
+            s = re.sub(r"[A-Za-z]:\\Users\\[^\\\s\"':,;)\]]+", r"C:\\Users\\<USER>", s)
             if cur_user and len(cur_user) >= 3:
                 s = re.sub(rf"(?<![A-Za-z0-9]){re.escape(cur_user)}(?![A-Za-z0-9])", "<USER>", s, flags=re.IGNORECASE)
             s = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "<EMAIL>", s)
@@ -3772,6 +3782,12 @@ def build_channels_and_vault_router(
                 s,
             )
             s = re.sub(r"(authorization\s*[:=]\s*bearer\s+)[^\s\"']+", r"\1<REDACTED_TOKEN>", s, flags=re.IGNORECASE)
+            s = re.sub(
+                r"((?:password|passphrase|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|grant[_-]?token|extension[_-]?token|cookie)\s*[:=]\s*)[^\s\"',;&]+",
+                r"\1<REDACTED>",
+                s,
+                flags=re.IGNORECASE,
+            )
             s = re.sub(
                 r"\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b",
                 "<IP>",
@@ -3817,7 +3833,7 @@ def build_channels_and_vault_router(
         disk = res.get("disk") or {}
         plugins = pulse.get("plugins") or {}
         connected_clients = [
-            str(c.get("name") or c.get("id") or "")
+            _scrub(str(c.get("name") or c.get("id") or ""))[:80]
             for c in (ag.get("clients") or [])
             if c.get("connected")
         ]
@@ -3826,14 +3842,14 @@ def build_channels_and_vault_router(
             "schema": "rawmemory-inapp-diagnostics/v2",
             "generated_at_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "system": {
-                "os": platform.system(),
-                "macos_version": platform.mac_ver()[0] if platform.system() == "Darwin" else platform.release(),
-                "arch": platform.machine(),
-                "python": platform.python_version(),
-                "package_version": pkg_ver,
+                "os": _scrub(platform.system()),
+                "macos_version": _scrub(platform.mac_ver()[0] if platform.system() == "Darwin" else platform.release()),
+                "arch": _scrub(platform.machine()),
+                "python": _scrub(platform.python_version()),
+                "package_version": _scrub(pkg_ver),
             },
             "engine": {
-                "host_mode": pulse.get("engine_host_mode", "unknown"),
+                "host_mode": _scrub(str(pulse.get("engine_host_mode", "unknown")))[:48],
                 "total_events": int(pulse.get("total_events") or 0),
                 "today_total": int(pulse.get("today_total") or 0),
                 "mv3_connected": bool(pulse.get("mv3_connected")),
@@ -3847,7 +3863,7 @@ def build_channels_and_vault_router(
                 "live_sessions": int(ag.get("live_session_count") or 0),
             },
             "resources": {
-                "level": res.get("level", "normal"),
+                "level": _scrub(str(res.get("level", "normal")))[:32],
                 "cpu_pct": res.get("total_cpu_pct", 0.0),
                 "rss_mb": res.get("total_rss_mb", 0.0),
                 "db_mb": disk.get("db_mb", 0.0),
@@ -3865,17 +3881,40 @@ def build_channels_and_vault_router(
                 "swift_crash_reports": collect_recent_macos_crash_reports(max_reports=2),
             },
         }
-        # Budget-aware serialization: keep structured incidents & stacks intact first, trimming raw log tails if > 24KB.
-        formatted = _scrub(json.dumps(payload, ensure_ascii=False, indent=2))
-        if len(formatted) > 24000:
+        # Budget-aware valid-JSON serialization (<= 24000 chars): every leaf is already scrubbed
+        # above so we never run regex scrubbing over serialized JSON syntax or keys.
+        max_diag_chars = 24000
+        formatted = json.dumps(payload, ensure_ascii=False, indent=2)
+        if len(formatted) > max_diag_chars:
             err_logs = payload["error_logs_scrubbed"]
-            for log_k in ("collectors.err.log", "workbench.err.log", "dream.err.log", "ai_diagnostics.jsonl"):
-                if len(formatted) <= 24000:
+            for keep in (6, 2, 0):
+                for log_k in ("collectors.err.log", "workbench.err.log", "dream.err.log", "ai_diagnostics.jsonl"):
+                    if len(formatted) <= max_diag_chars:
+                        break
+                    cur_lines = err_logs.get(log_k)
+                    if isinstance(cur_lines, list) and len(cur_lines) > keep:
+                        err_logs[log_k] = cur_lines[-keep:] if keep > 0 else []
+                        formatted = json.dumps(payload, ensure_ascii=False, indent=2)
+                if len(formatted) <= max_diag_chars:
                     break
-                cur_lines = err_logs.get(log_k)
-                if isinstance(cur_lines, list) and len(cur_lines) > 6:
-                    err_logs[log_k] = cur_lines[-6:]
-                    formatted = _scrub(json.dumps(payload, ensure_ascii=False, indent=2))
+        if len(formatted) > max_diag_chars:
+            crashes = payload["error_logs_scrubbed"].get("swift_crash_reports")
+            if isinstance(crashes, list) and crashes:
+                payload["error_logs_scrubbed"]["swift_crash_reports"] = crashes[:1]
+                formatted = json.dumps(payload, ensure_ascii=False, indent=2)
+        if len(formatted) > max_diag_chars:
+            incs = payload["ai_diagnostics_summary"].get("incidents")
+            if isinstance(incs, list):
+                for inc in incs:
+                    if isinstance(inc, dict) and isinstance(inc.get("stack"), str) and len(inc["stack"]) > 900:
+                        inc["stack"] = inc["stack"][:900] + "…"
+                formatted = json.dumps(payload, ensure_ascii=False, indent=2)
+        if len(formatted) > max_diag_chars:
+            formatted = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            incs = payload["ai_diagnostics_summary"].get("incidents")
+            while len(formatted) > max_diag_chars and isinstance(incs, list) and len(incs) > 1:
+                incs.pop()
+                formatted = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         return {
             "ok": True,
             "package_version": pkg_ver,

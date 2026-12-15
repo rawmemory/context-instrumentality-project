@@ -20,6 +20,9 @@ const ONBOARDING_STATE = {
   introProjects: "",
   introSaving: false,
   previewMemories: [],
+  telemetryChoice: null, // null | true | false
+  telemetryPreviewJson: "",
+  telemetryShowPreview: false,
 };
 
 const _OB_TEST_PROMPT = "请先查一下 Raw Memory：你记得我目前的偏好和正在推进的项目吗？";
@@ -96,6 +99,9 @@ async function openOnboardingOverlay(startStep) {
   ONBOARDING_STATE.open = true;
   document.body.classList.toggle("has-ob-open", true);
   _refreshOnboardingNativePerms();
+  if (ONBOARDING_STATE.step === 4 && !ONBOARDING_STATE.telemetryPreviewJson) {
+    _obLoadTelemetryPreview();
+  }
   renderOnboardingOverlay();
 }
 
@@ -115,7 +121,36 @@ function closeOnboardingOverlay(markDismissed = false) {
   if (host) host.classList.add("hidden");
 }
 
+async function _obLoadTelemetryPreview() {
+  try {
+    const res = await fetch("/api/v1/telemetry/status");
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data && data.ok) {
+      ONBOARDING_STATE.telemetryPreviewJson = String(data.preview_json || "");
+      ONBOARDING_STATE.telemetryEnvDisabled = Boolean(data.env_disabled);
+      if (data.decided && ONBOARDING_STATE.telemetryChoice === null) {
+        ONBOARDING_STATE.telemetryChoice = Boolean(data.configured_enabled);
+      }
+      if (ONBOARDING_STATE.open && ONBOARDING_STATE.step === 4) renderOnboardingOverlay();
+    }
+  } catch (_) {}
+}
+
 async function finishOnboardingFlow() {
+  if (typeof ONBOARDING_STATE.telemetryChoice === "boolean") {
+    try {
+      const r = await fetch("/api/v1/telemetry/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: ONBOARDING_STATE.telemetryChoice }),
+      });
+      if (r.ok && typeof STATE !== "undefined" && STATE) {
+        const d = await r.json().catch(() => null);
+        if (d && d.ok) STATE.telemetry = d;
+      }
+    } catch (_) {}
+  }
   ONBOARDING_STATE.completed = true;
   ONBOARDING_STATE.dismissed = false;
   await _persistOnboardingState({ completed: true, dismissed: false, current_step: 4 });
@@ -143,6 +178,9 @@ function setOnboardingStep(nextStep) {
   }
   if (clamped === 4 && typeof loadSkillsLibrary === "function" && !SKILLS_CENTER_STATE.loaded) {
     loadSkillsLibrary(false);
+  }
+  if (clamped === 4 && !ONBOARDING_STATE.telemetryPreviewJson) {
+    _obLoadTelemetryPreview();
   }
   renderOnboardingOverlay();
 }
@@ -359,6 +397,15 @@ function _bindOnboardingEvents(host) {
       if (typeof _skcCopyText === "function") {
         _skcCopyText(_OB_TEST_PROMPT, "已复制测试句 · 直接粘贴到你连接的 AI 里试试看");
       }
+    } else if (act === "set-telemetry-choice") {
+      if (!ONBOARDING_STATE.telemetryEnvDisabled) {
+        ONBOARDING_STATE.telemetryChoice = btn.dataset.choice === "yes";
+        renderOnboardingOverlay();
+      }
+    } else if (act === "toggle-telemetry-preview") {
+      ONBOARDING_STATE.telemetryShowPreview = !ONBOARDING_STATE.telemetryShowPreview;
+      if (!ONBOARDING_STATE.telemetryPreviewJson) _obLoadTelemetryPreview();
+      renderOnboardingOverlay();
     }
   });
 
@@ -675,6 +722,25 @@ function renderOnboardingOverlay() {
           `).join("")}
         </div>
       ` : ""}
+
+      <div class="ob-telemetry-box" data-testid="onboarding-telemetry-card">
+        <div class="ob-tel-top">
+          <div>
+            <strong>可选 · 加入匿名用户体验改进计划</strong>
+            <div class="ob-tel-sub">帮助我们了解真实活跃与版本分布。默认关闭；开启后每天最多发送 1 条纯数字与版本心跳，绝不含记忆文本、路径或项目名，随时可在左下角「统计」关闭或重置随机 ID。</div>
+          </div>
+          <button type="button" class="skc-text-link" data-ob-action="toggle-telemetry-preview">${ONBOARDING_STATE.telemetryShowPreview ? "收起明文 JSON" : "预览完整 JSON 明文"}</button>
+        </div>
+        <div class="ob-tel-choices">
+          ${ONBOARDING_STATE.telemetryEnvDisabled ? `
+            <span class="chip">已检测到 DO_NOT_TRACK / RAWMEMORY_TELEMETRY_DISABLED 环境变量，匿名统计已强制关闭</span>
+          ` : `
+            <button type="button" class="md-btn ${ONBOARDING_STATE.telemetryChoice === true ? "md-btn--filled" : "md-btn--outlined"} md-btn--compact" data-ob-action="set-telemetry-choice" data-choice="yes">${ONBOARDING_STATE.telemetryChoice === true ? "✓ " : ""}加入匿名体验计划（推荐）</button>
+            <button type="button" class="md-btn ${ONBOARDING_STATE.telemetryChoice === false ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ob-action="set-telemetry-choice" data-choice="no">${ONBOARDING_STATE.telemetryChoice === false ? "✓ " : ""}暂不参与，保持纯离线</button>
+          `}
+        </div>
+        ${ONBOARDING_STATE.telemetryShowPreview ? `<pre class="fb-diag-pre" style="margin-top:8px;">${esc(ONBOARDING_STATE.telemetryPreviewJson || "正在生成本机明文预览…")}</pre>` : ""}
+      </div>
     `;
     footHtml = `
       <div style="display:flex;gap:8px;align-items:center;">

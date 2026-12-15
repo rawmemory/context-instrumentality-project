@@ -427,18 +427,20 @@ if (typeof window !== "undefined" && !window.__rmDiagBound) {
         const durMs = t0 ? Math.round(performance.now() - t0) : null;
         const routePath = urlStr.split("?")[0];
         let detail = `HTTP ${res.status} on ${routePath}`;
-        try {
-          const text = await res.clone().text();
-          if (text) {
-            try {
-              const parsed = JSON.parse(text);
-              const d = parsed && (parsed.detail || parsed.error || parsed.message);
-              if (d) detail = `HTTP ${res.status} ${routePath}: ${String(d).slice(0, 220)}`;
-            } catch (_) {
-              detail = `HTTP ${res.status} ${routePath}: ${text.slice(0, 220)}`;
+        if (!routePath.startsWith("/api/vault/")) {
+          try {
+            const text = await res.clone().text();
+            if (text) {
+              try {
+                const parsed = JSON.parse(text);
+                const d = parsed && (parsed.detail || parsed.error || parsed.message);
+                if (d) detail = `HTTP ${res.status} ${routePath}: ${String(d).slice(0, 220)}`;
+              } catch (_) {
+                detail = `HTTP ${res.status} ${routePath}: ${text.slice(0, 220)}`;
+              }
             }
-          }
-        } catch (_) {}
+          } catch (_) {}
+        }
         reportClientDiagnostic({
           kind: "fetch_error",
           message: detail,
@@ -1546,7 +1548,17 @@ async function reloadAll(announce) {
         }
       })
       .catch(() => {});
-    await Promise.allSettled([pTl, pKn, pMem, pAg, pPl, pWf, pCh, pVt, pBm, pOv, pUpd]);
+    const pTel = fetch("/api/v1/telemetry/status?preview=0")
+      .then(r => (r.ok ? r.json() : null))
+      .then(tel => {
+        if (tel && tel.ok) {
+          STATE.telemetry = tel;
+          scheduleSidebarRender();
+          if (TELEMETRY_UI.open) renderTelemetryModal();
+        }
+      })
+      .catch(() => {});
+    await Promise.allSettled([pTl, pKn, pMem, pAg, pPl, pWf, pCh, pVt, pBm, pOv, pUpd, pTel]);
     if (!STATE._onboardingBootChecked && typeof initOnboardingOnBoot === "function") {
       STATE._onboardingBootChecked = true;
       initOnboardingOnBoot();
@@ -1599,6 +1611,10 @@ function _bindSidebarEvents() {
       if (typeof openOnboardingOverlay === "function") openOnboardingOverlay();
     } else if (act === "open-feedback") {
       openFeedbackModal();
+    } else if (act === "open-telemetry") {
+      openTelemetryModal();
+    } else if (act === "dismiss-telemetry-invite") {
+      dismissTelemetryInviteNow();
     } else if (act === "open-update") {
       openUpdateModal();
     } else if (act === "dismiss-update") {
@@ -1879,17 +1895,35 @@ function renderSidebar() {
     </div>
   ` : "";
 
+  const tel = STATE.telemetry;
+  const showTelInvite = Boolean(!showUpdPill && tel && tel.should_show_upgrade_invite);
+  const telInviteHtml = showTelInvite ? `
+    <div class="sb-update-pill" data-testid="sidebar-telemetry-invite">
+      <button type="button" class="sb-update-main" data-sb-action="open-telemetry" title="可选：加入匿名用户体验改进计划，查看明文预览">
+        <span class="sb-update-label">体验改进计划 · 可选</span>
+      </button>
+      <button type="button" class="sb-update-act" data-sb-action="open-telemetry">查看</button>
+      <button type="button" class="sb-update-dismiss" data-sb-action="dismiss-telemetry-invite" title="暂不参与" aria-label="暂不参与">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+  ` : "";
+
   footEl.innerHTML = `
     <select id="projectSel" class="hidden" aria-hidden="true" tabindex="-1">
       <option value="" ${STATE.project === "" ? "selected" : ""}>全部项目</option>
       ${projNames.map(p => `<option value="${esc(p)}" ${STATE.project === p ? "selected" : ""}>${esc(p)}</option>`).join("")}
     </select>
     ${updPillHtml}
+    ${telInviteHtml}
     <div class="sb-foot-row">
       <button type="button" class="sb-engine-status sb-engine-btn" data-sb-action="check-update" title="${esc(curVerTag ? `本地引擎就绪 · ${curVerTag} · 点击检查更新` : "点击检查更新")}"><span class="sb-engine-dot" aria-hidden="true"></span><span>${STATE.appUpdateChecking ? "正在检查更新…" : "本地引擎就绪"}</span></button>
       <div class="sb-foot-btns">
         <button type="button" class="sb-debug-btn" data-sb-action="open-onboarding" title="打开新手引导与配置体检">
           <span>引导</span>
+        </button>
+        <button type="button" class="sb-debug-btn" data-sb-action="open-telemetry" title="用户体验改进计划（匿名统计与明文预览）">
+          <span>统计</span>
         </button>
         <button type="button" class="sb-debug-btn" data-sb-action="open-feedback" title="提交问题或建议">
           <span>反馈</span>
@@ -2272,10 +2306,161 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape" && FEEDBACK_UI.open) {
     closeFeedbackModal();
   }
+  if (ev.key === "Escape" && typeof TELEMETRY_UI !== "undefined" && TELEMETRY_UI.open) {
+    closeTelemetryModal();
+  }
   if (ev.key === "Escape" && STATE.updateModalOpen) {
     closeUpdateModal();
   }
 });
+
+// ==================== Opt-In Experience Improvement Telemetry Modal (REC-269) ====================
+const TELEMETRY_UI = {
+  open: false,
+  loading: false,
+  saving: false,
+  showPreview: true,
+};
+
+function _bindTelemetryModalEvents() {
+  const modal = document.getElementById("telemetryModal");
+  if (!modal) return;
+  _upgradeModalHeaderCloseBtn(modal, "data-tel-action", "close");
+  if (modal.dataset.telBound === "1") return;
+  modal.dataset.telBound = "1";
+  modal.addEventListener("click", (ev) => {
+    if (ev.target === modal) {
+      closeTelemetryModal();
+      return;
+    }
+    const btn = ev.target instanceof Element ? ev.target.closest("[data-tel-action]") : null;
+    if (!btn || !modal.contains(btn)) return;
+    const act = btn.dataset.telAction;
+    if (act === "close") closeTelemetryModal();
+    else if (act === "toggle") {
+      const cur = Boolean(STATE.telemetry && STATE.telemetry.configured_enabled);
+      updateTelemetryConfig({ enabled: !cur });
+    } else if (act === "reset-id") {
+      updateTelemetryConfig({ reset_id: true });
+    } else if (act === "toggle-preview") {
+      TELEMETRY_UI.showPreview = !TELEMETRY_UI.showPreview;
+      renderTelemetryModal();
+    }
+  });
+}
+
+async function openTelemetryModal() {
+  const modal = document.getElementById("telemetryModal");
+  if (!modal) return;
+  _bindTelemetryModalEvents();
+  TELEMETRY_UI.open = true;
+  TELEMETRY_UI.loading = true;
+  modal.classList.remove("hidden");
+  renderTelemetryModal();
+  try {
+    const res = await fetch("/api/v1/telemetry/status?preview=1");
+    if (res.ok) {
+      const data = await res.json();
+      if (data && data.ok) STATE.telemetry = data;
+    }
+  } catch (_) {}
+  TELEMETRY_UI.loading = false;
+  if (TELEMETRY_UI.open) renderTelemetryModal();
+}
+
+function closeTelemetryModal() {
+  TELEMETRY_UI.open = false;
+  const modal = document.getElementById("telemetryModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+async function updateTelemetryConfig(patch) {
+  if (TELEMETRY_UI.saving) return;
+  TELEMETRY_UI.saving = true;
+  if (TELEMETRY_UI.open) renderTelemetryModal();
+  try {
+    const res = await fetch("/api/v1/telemetry/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch || {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
+      STATE.telemetry = data;
+      scheduleSidebarRender();
+      if (patch && patch.reset_id) showToast("已重新生成随机匿名 ID");
+      else if (patch && patch.enabled === true) showToast("已加入匿名用户体验改进计划，感谢支持！");
+      else if (patch && patch.enabled === false) showToast("已关闭匿名统计，保持完全离线");
+    }
+  } catch (_) {
+    showToast("保存体验计划设置失败");
+  } finally {
+    TELEMETRY_UI.saving = false;
+    if (TELEMETRY_UI.open) renderTelemetryModal();
+  }
+}
+
+async function dismissTelemetryInviteNow() {
+  if (STATE.telemetry) {
+    STATE.telemetry.should_show_upgrade_invite = false;
+    STATE.telemetry.invite_dismissed = true;
+    scheduleSidebarRender();
+  }
+  try {
+    await fetch("/api/v1/telemetry/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ invite_dismissed: true }),
+    });
+  } catch (_) {}
+}
+
+function renderTelemetryModal() {
+  const body = document.getElementById("telemetryModalBody");
+  if (!body) return;
+  const tel = STATE.telemetry || {};
+  const enabled = Boolean(tel.enabled);
+  const envDisabled = Boolean(tel.env_disabled);
+  const lastDay = tel.last_sent_day || "尚未发送";
+  const previewJson = tel.preview_json || (TELEMETRY_UI.loading ? "正在生成本机明文预览…" : "{}");
+
+  body.innerHTML = `
+    <div class="fb-form">
+      <div class="fb-diag-box">
+        <div class="fb-diag-top">
+          <label class="fb-diag-chk">
+            <button
+              type="button"
+              class="md-switch ${enabled ? "on" : ""}"
+              role="switch"
+              aria-checked="${enabled ? "true" : "false"}"
+              aria-label="参与匿名用户体验改进计划"
+              ${envDisabled || TELEMETRY_UI.saving ? "disabled" : ""}
+              data-tel-action="toggle"
+            ></button>
+            <span>参与匿名用户体验改进计划（每日至多 1 次）</span>
+          </label>
+          <span class="chip ${enabled ? "ok" : ""}">${envDisabled ? "环境变量已禁发" : (enabled ? "已开启" : "已关闭")}</span>
+        </div>
+        <div class="fb-diag-note">
+          默认关闭，未同意绝不发送任何请求。开启后仅在本地生成随机 UUIDv4（绝不采集硬件序列号、Apple ID 或用户名），每天最多发送 1 条纯数字与枚举心跳（版本号、系统架构、当日计数、已连客户端类型）；<strong>绝不含任何记忆内容、路径、项目名、URL 或加密资料</strong>。服务端 90 天自动删除。
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--muted);">
+          <span>最近上报日：<code>${esc(lastDay)}</code>${tel.install_id ? ` · 匿名 ID：<code>${esc(String(tel.install_id).slice(0, 8))}…</code>` : ""}</span>
+          <div style="display:flex;gap:8px;align-items:center;">
+            ${enabled ? `<button type="button" class="fd-link-btn" data-tel-action="reset-id" ${TELEMETRY_UI.saving ? "disabled" : ""}>重置随机 ID</button>` : ""}
+            <button type="button" class="fd-link-btn" data-tel-action="toggle-preview">${TELEMETRY_UI.showPreview ? "收起 JSON 明文" : "展开 JSON 明文"}</button>
+          </div>
+        </div>
+        ${TELEMETRY_UI.showPreview ? `<pre class="fb-diag-pre" data-testid="telemetry-preview-json">${esc(previewJson)}</pre>` : ""}
+      </div>
+      <div class="fb-actions">
+        <a href="https://rawmemory.app/privacy#telemetry" target="_blank" rel="noopener" style="font-size:11.5px;color:var(--muted);text-decoration:none;">隐私政策与 90 天清理说明 ↗</a>
+        <button type="button" class="md-btn md-btn--filled" data-tel-action="close">完成</button>
+      </div>
+    </div>
+  `;
+}
 
 // ==================== Release Update Modal & Actions (REC-212) ====================
 function _copyUpdateText(val, msg) {

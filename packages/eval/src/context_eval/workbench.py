@@ -46,6 +46,7 @@ from .frozen_bench import (
 )
 from .plugin_manager import PluginManager
 from .security import LocalhostSecurityMiddleware
+from .telemetry import build_telemetry_router
 from .workbench_channels_vault import build_channels_and_vault_router
 from .workbench_daily_review import build_daily_review_router
 from .workbench_diagnostics import WorkbenchDiagnosticsMiddleware, build_diagnostics_router
@@ -324,6 +325,7 @@ def create_workbench_app(
             knowledge_store=knowledge_store,
         )
     )
+    app.include_router(build_telemetry_router(root=root, store=store))
     if build_connect_router is not None:
         app.include_router(build_connect_router(root))
     register_memory_atlas_routes(app, store=store, root=root)

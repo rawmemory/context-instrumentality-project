@@ -216,9 +216,10 @@ def build_diagnostics_router(data_dir: Path) -> APIRouter:
 
     @router.post("/api/diagnostics/client-error")
     def post_client_error(body: ClientErrorIn) -> dict[str, Any]:
-        verbose = ui_logger.is_verbose()
-        msg = scrub_secrets_only(body.message, max_len=600) if verbose else scrub_diagnostic_text(body.message, max_len=360)
         norm_route = normalize_api_path(body.route) if body.route else ""
+        is_vault_route = norm_route.startswith("/api/vault/") or str(body.route or "").strip().startswith("/api/vault/")
+        verbose = ui_logger.is_verbose() and not is_vault_route
+        msg = scrub_secrets_only(body.message, max_len=600) if verbose else scrub_diagnostic_text(body.message, max_len=360)
         src = scrub_secrets_only(body.source, max_len=240) if verbose else scrub_diagnostic_text(body.source, max_len=160)
         stack_head = scrub_stack_text(
             body.stack,
@@ -236,6 +237,7 @@ def build_diagnostics_router(data_dir: Path) -> APIRouter:
             signature=sig,
             detail=msg,
             dur_ms=body.dur_ms,
+            force_strict_scrub=is_vault_route,
             extra={
                 "tab": scrub_diagnostic_text(body.tab, max_len=48) or None,
                 "path": norm_route or None,

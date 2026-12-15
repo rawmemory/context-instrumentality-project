@@ -205,3 +205,67 @@ def test_incident_summary_backfills_frames_from_older_matching_event(tmp_path: P
     summary = summarize_recent_incidents(tmp_path, since_minutes=15)
     assert summary["incidents"][0]["frames"] == ["context_eval/workbench.py:99:handler"]
     assert summary["incidents"][0]["exc"] == "RuntimeError"
+
+
+def test_vault_client_error_forces_strict_scrub_even_when_verbose(tmp_path: Path) -> None:
+    from context_hub.diagnostics_log import DIAGNOSTICS_CONFIG_FILENAME
+
+    hub_dir = tmp_path / "hub_vault_scrub"
+    hub_dir.mkdir(parents=True)
+    (hub_dir / DIAGNOSTICS_CONFIG_FILENAME).write_text(
+        json.dumps({"local_verbose": True}), encoding="utf-8"
+    )
+    client = TestClient(create_workbench_app(hub_dir, enable_plugin_scheduler=False))
+    resp = client.post(
+        "/api/diagnostics/client-error",
+        json={
+            "kind": "fetch_error",
+            "message": "HTTP 500 on /Users/alice/vault.sqlite3 owner alice@example.com",
+            "route": "/api/vault/items/vrec_abcd1234",
+            "status": 500,
+            "stack": "Error: boom\n    at submit (/Users/alice/workbench.js:42:9)",
+        },
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert resp.status_code == 200
+    events = read_recent_diagnostics(hub_dir, since_minutes=15, component="workbench_ui")
+    assert len(events) == 1
+    dumped = json.dumps(events[0])
+    assert "/Users/alice" not in dumped
+    assert "alice@example.com" not in dumped
+    assert "vrec_abcd1234" not in dumped
+    assert events[0].get("raw_path") is None
+
+
+def test_feedback_diagnostics_valid_json_budget_and_no_key_corruption(tmp_path: Path, monkeypatch) -> None:
+    import getpass
+
+    hub_dir = tmp_path / "hub_budget"
+    logs_dir = hub_dir / "logs"
+    logs_dir.mkdir(parents=True)
+    # Write >40KB across error logs with sensitive values
+    (logs_dir / "workbench.err.log").write_text(
+        "\n".join(
+            f"2026-12-16 ERR line {i} grant_token=secret_tok_{i} /Users/true/file.py " + ("x" * 350)
+            for i in range(60)
+        ),
+        encoding="utf-8",
+    )
+    (logs_dir / "collectors.err.log").write_text(
+        "\n".join(f"2026-12-16 COL line {i} " + ("y" * 350) for i in range(60)),
+        encoding="utf-8",
+    )
+    # Simulate OS username colliding with JSON literal `true`
+    monkeypatch.setattr(getpass, "getuser", lambda: "true")
+
+    client = TestClient(create_workbench_app(hub_dir, enable_plugin_scheduler=False))
+    resp = client.get("/api/feedback/diagnostics", headers={"Origin": "http://127.0.0.1:8765"})
+    assert resp.status_code == 200
+    data = resp.json()
+    text = data["text"]
+    assert len(text) <= 24000
+    parsed = json.loads(text)  # must always remain valid JSON
+    assert parsed["schema"] == "rawmemory-inapp-diagnostics/v2"
+    assert isinstance(parsed["engine"]["mv3_connected"], bool)
+    assert "secret_tok_" not in text
+    assert "/Users/true/" not in text

@@ -3057,6 +3057,15 @@
     -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   }
   .rm-bug-prompt-acts { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+  .ob-telemetry-box {
+    margin-top: 12px; padding: 12px 14px; border-radius: 12px;
+    border: 1px solid var(--md-sys-color-card-border);
+    background: var(--md-sys-color-surface-card);
+  }
+  .ob-tel-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .ob-tel-top strong { font-size: 12.5px; color: var(--fg); }
+  .ob-tel-sub { font-size: 11.5px; color: var(--muted); line-height: 1.5; margin-top: 3px; max-width: 560px; }
+  .ob-tel-choices { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
   .sb-foot-btns { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
 
   /* ==================== Release Update Modal (REC-212) ==================== */

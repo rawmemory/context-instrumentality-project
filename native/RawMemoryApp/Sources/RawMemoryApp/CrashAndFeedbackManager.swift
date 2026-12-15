@@ -101,10 +101,11 @@ final class CrashAndFeedbackManager {
         let patterns: [(String, String)] = [
             (#"/Users/[^/\s"':,;)\]]+"#, "/Users/<USER>"),
             (#"/home/[^/\s"':,;)\]]+"#, "/home/<USER>"),
+            (#"[A-Za-z]:\\Users\\[^\\\s"':,;)\]]+"#, #"C:\Users\<USER>"#),
             (#"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, "<EMAIL>"),
             (#"\b(?:(?:sk|pk|rk|ak)[-_][A-Za-z0-9_-]{12,}|(?:ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxr|AIza|lin_api)[A-Za-z0-9_-]{10,})\b"#, "<REDACTED_TOKEN>"),
             (#"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s"']+"#, "$1<REDACTED_TOKEN>"),
-            (#"(?i)((?:password|passphrase|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|cookie)\s*[:=]\s*)[^\s"',;&]+"#, "$1<REDACTED>"),
+            (#"(?i)((?:password|passphrase|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|grant[_-]?token|extension[_-]?token|cookie)\s*[:=]\s*)[^\s"',;&]+"#, "$1<REDACTED>"),
             (#"\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"#, "<IP>"),
         ]
         for (pat, rep) in patterns {
@@ -220,32 +221,62 @@ final class CrashAndFeedbackManager {
         arch = "x86_64"
         #endif
 
-        let payload: [String: Any] = [
-            "schema": "rawmemory-macos-offline-diagnostics/v2",
-            "generated_at_utc": formatter.string(from: Date()),
-            "system": [
-                "os": "Darwin",
-                "macos_version": "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)",
-                "arch": arch,
-                "app_version": appVersionString(),
-            ],
-            "engine": [
-                "host_mode": engineHostMode,
-                "online": false,
-                "status_note": Self.scrubText(statusNote, maxLen: 200),
-            ],
-            "error_logs_scrubbed": [
-                "workbench.err.log": tailScrubbed("workbench.err.log", maxLines: 25),
-                "collectors.err.log": tailScrubbed("collectors.err.log", maxLines: 20),
-                "dream.err.log": tailScrubbed("dream.err.log", maxLines: 15),
-                "ai_diagnostics.jsonl": tailScrubbed("ai_diagnostics.jsonl", maxLines: 15, maxLineLen: 1200),
-                "swift_crash_reports": collectRecentCrashReports(maxReports: 2),
-            ],
+        var errorLogs: [String: Any] = [
+            "workbench.err.log": tailScrubbed("workbench.err.log", maxLines: 25),
+            "collectors.err.log": tailScrubbed("collectors.err.log", maxLines: 20),
+            "dream.err.log": tailScrubbed("dream.err.log", maxLines: 15),
+            "ai_diagnostics.jsonl": tailScrubbed("ai_diagnostics.jsonl", maxLines: 15, maxLineLen: 1200),
+            "swift_crash_reports": collectRecentCrashReports(maxReports: 2),
         ]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
-              let text = String(data: data, encoding: .utf8)
-        else { return "{}" }
-        return Self.scrubText(text, maxLen: 24000)
+
+        func serializePayload(pretty: Bool) -> String? {
+            let payload: [String: Any] = [
+                "schema": "rawmemory-macos-offline-diagnostics/v2",
+                "generated_at_utc": formatter.string(from: Date()),
+                "system": [
+                    "os": "Darwin",
+                    "macos_version": "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)",
+                    "arch": arch,
+                    "app_version": Self.scrubText(appVersionString(), maxLen: 64),
+                ],
+                "engine": [
+                    "host_mode": Self.scrubText(engineHostMode, maxLen: 48),
+                    "online": false,
+                    "status_note": Self.scrubText(statusNote, maxLen: 200),
+                ],
+                "error_logs_scrubbed": errorLogs,
+            ]
+            let opts: JSONSerialization.WritingOptions = pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
+            guard let data = try? JSONSerialization.data(withJSONObject: payload, options: opts),
+                  let text = String(data: data, encoding: .utf8)
+            else { return nil }
+            return text
+        }
+
+        // Every leaf value is scrubbed before serialization; enforce <= 24000 chars by trimming log arrays
+        // rather than slicing/regex-scrubbing the serialized JSON text.
+        let maxDiagChars = 24000
+        var text = serializePayload(pretty: true) ?? "{}"
+        if text.count > maxDiagChars {
+            for keep in [8, 3, 0] {
+                for key in ["collectors.err.log", "workbench.err.log", "dream.err.log", "ai_diagnostics.jsonl"] {
+                    if text.count <= maxDiagChars { break }
+                    if let lines = errorLogs[key] as? [String], lines.count > keep {
+                        errorLogs[key] = keep > 0 ? Array(lines.suffix(keep)) : []
+                        text = serializePayload(pretty: true) ?? text
+                    }
+                }
+                if text.count <= maxDiagChars { break }
+            }
+        }
+        if text.count > maxDiagChars, let crashes = errorLogs["swift_crash_reports"] as? [[String: Any]], crashes.count > 1 {
+            errorLogs["swift_crash_reports"] = Array(crashes.prefix(1))
+            text = serializePayload(pretty: true) ?? text
+        }
+        if text.count > maxDiagChars {
+            text = serializePayload(pretty: false) ?? text
+        }
+        return text
     }
 }
 
@@ -365,10 +396,17 @@ struct OfflineFeedbackWindowView: View {
     }
 
     private func reloadDiag() {
-        diagText = CrashAndFeedbackManager.shared.buildOfflineDiagnosticsText(
-            engineHostMode: state.engineHostMode,
-            statusNote: state.statusNote
-        )
+        let hostMode = state.engineHostMode
+        let statusNote = state.statusNote
+        Task.detached(priority: .userInitiated) {
+            let text = CrashAndFeedbackManager.shared.buildOfflineDiagnosticsText(
+                engineHostMode: hostMode,
+                statusNote: statusNote
+            )
+            await MainActor.run {
+                diagText = text
+            }
+        }
     }
 
     private func submitFeedback() {

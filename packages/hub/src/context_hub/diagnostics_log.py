@@ -32,7 +32,50 @@ from .atomic_io import read_json_dict_safe
 
 DEFAULT_LOG_FILENAME = "ai_diagnostics.jsonl"
 DIAGNOSTICS_CONFIG_FILENAME = "diagnostics_config.json"
+TELEMETRY_COUNTERS_FILENAME = "telemetry_daily_counters.json"
 DEFAULT_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB active file + 1 rotated backup
+
+_MCP_COUNTER_LOCK = threading.Lock()
+
+
+def record_mcp_daily_counter(data_dir: Path, metric: str) -> None:
+    """Increment a daily anonymous MCP integer counter (zero query/content recorded). Never raises."""
+    if metric not in {"mcp_recalls", "mcp_remembers"}:
+        return
+    try:
+        from .atomic_io import atomic_write_json, exclusive_file_lock
+
+        root = Path(data_dir).expanduser()
+        path = root / TELEMETRY_COUNTERS_FILENAME
+        lock_path = root / ".telemetry_daily_counters.lock"
+        today = datetime.now(UTC).strftime("%Y-%m-%d")
+        with _MCP_COUNTER_LOCK, exclusive_file_lock(lock_path):
+            cur, corrupt = read_json_dict_safe(path)
+            if corrupt or not isinstance(cur, dict) or cur.get("day") != today:
+                data: dict[str, Any] = {"day": today, "mcp_recalls": 0, "mcp_remembers": 0}
+            else:
+                data = {
+                    "day": today,
+                    "mcp_recalls": int(cur.get("mcp_recalls") or 0),
+                    "mcp_remembers": int(cur.get("mcp_remembers") or 0),
+                }
+            data[metric] = int(data.get(metric) or 0) + 1
+            atomic_write_json(path, data, mode=0o600)
+    except Exception:
+        return
+
+
+def read_mcp_daily_counters(data_dir: Path, *, day: str | None = None) -> dict[str, int]:
+    """Return today's anonymous MCP integer counters (zero on missing/corrupt/stale day)."""
+    target_day = day or datetime.now(UTC).strftime("%Y-%m-%d")
+    path = Path(data_dir).expanduser() / TELEMETRY_COUNTERS_FILENAME
+    cur, corrupt = read_json_dict_safe(path)
+    if corrupt or not isinstance(cur, dict) or cur.get("day") != target_day:
+        return {"mcp_recalls": 0, "mcp_remembers": 0}
+    return {
+        "mcp_recalls": max(0, int(cur.get("mcp_recalls") or 0)),
+        "mcp_remembers": max(0, int(cur.get("mcp_remembers") or 0)),
+    }
 
 _SECRET_KEY_RE = re.compile(
     r"(?:password|passphrase|secret|token|api[_-]?key|auth|cookie|cvv|card[_-]?num|id[_-]?num|private[_-]?key)",
