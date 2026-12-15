@@ -11513,6 +11513,283 @@
     color: var(--muted);
   }
 
+  /* ==================== Unified Just-in-Time System Permission Primer (REC-266) ==================== */
+  #permissionPrimerModal {
+    z-index: 1450;
+  }
+  .perm-modal-box {
+    width: min(560px, calc(100vw - 32px));
+    max-width: 560px;
+  }
+  .perm-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .perm-hero {
+    display: flex;
+    align-items: flex-start;
+    gap: 13px;
+  }
+  .perm-hero-ic,
+  .perm-ov-ic {
+    width: 40px;
+    height: 40px;
+    border-radius: 11px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    background: var(--md-sys-color-surface-container-high);
+    color: var(--fg-2);
+  }
+  .perm-hero-ic.is-ok,
+  .perm-ov-ic.is-ok {
+    background: var(--green-soft);
+    color: var(--green);
+  }
+  .perm-hero-ic.is-wait {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .perm-hero-copy {
+    flex: 1;
+    min-width: 0;
+  }
+  .perm-hero-title-row,
+  .perm-ov-title-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+  .perm-hero-title-row strong {
+    font-size: 14.5px;
+    font-weight: 650;
+    color: var(--fg);
+  }
+  .perm-lead {
+    margin: 5px 0 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--fg-2);
+  }
+  .perm-tag-soft {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    background: var(--md-sys-color-surface-container-high);
+    color: var(--fg-2);
+  }
+  .perm-chip-wait {
+    background: var(--accent-soft);
+    color: color-mix(in srgb, var(--accent) 72%, var(--fg));
+  }
+  .perm-privacy-pill {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: var(--green-soft);
+    color: var(--green);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .perm-privacy-pill svg {
+    flex: none;
+    margin-top: 2px;
+  }
+  .perm-steps-card {
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: var(--card-2);
+    border: 1px solid var(--line);
+  }
+  .perm-steps-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 9px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .perm-steps-path {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--fg-2);
+  }
+  .perm-steps {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .perm-steps li {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--fg);
+  }
+  .perm-step-num {
+    width: 19px;
+    height: 19px;
+    border-radius: 999px;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 650;
+    background: var(--accent-soft);
+    color: color-mix(in srgb, var(--accent) 72%, var(--fg));
+    margin-top: 1px;
+  }
+  .perm-wait-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: var(--accent-soft);
+    color: color-mix(in srgb, var(--accent) 72%, var(--fg));
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .perm-wait-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: currentColor;
+    flex: none;
+    animation: permPulse 1.4s ease-in-out infinite;
+  }
+  @keyframes permPulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.82); }
+  }
+  .perm-success-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: var(--green-soft);
+    color: var(--green);
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .perm-browser-tip {
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--amber-soft);
+    color: var(--amber);
+    font-size: 12px;
+    line-height: 1.55;
+  }
+  .perm-troubleshoot {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .perm-link-btn {
+    align-self: flex-start;
+    background: none;
+    border: none;
+    padding: 2px 0;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--fg-2);
+    cursor: pointer;
+    text-align: left;
+  }
+  .perm-link-btn:hover {
+    color: var(--fg);
+    text-decoration: underline;
+  }
+  .perm-troubleshoot-body {
+    padding: 9px 12px;
+    border-radius: 9px;
+    background: var(--card-2);
+    border: 1px solid var(--line);
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--fg-2);
+  }
+  .perm-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .perm-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+  }
+  .perm-foot-note {
+    font-size: 12px;
+    color: var(--fg-2);
+  }
+  .perm-overview-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .perm-overview-head .perm-lead {
+    margin-top: 0;
+    flex: 1;
+  }
+  .perm-overview-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .perm-overview-row {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--card-2);
+    border: 1px solid var(--line);
+  }
+  .perm-ov-ic {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+  }
+  .perm-ov-main {
+    flex: 1;
+    min-width: 0;
+  }
+  .perm-ov-title-row strong {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .perm-ov-desc {
+    margin-top: 2px;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--fg-2);
+  }
+
   @media (max-width: 1120px) {
     .skc-shell {
       grid-template-columns: 236px minmax(0, 1fr);

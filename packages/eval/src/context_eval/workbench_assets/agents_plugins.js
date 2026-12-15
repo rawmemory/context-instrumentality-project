@@ -2754,7 +2754,7 @@ function _pluginRunStatusLabel(status, ok = true) {
   return "同步异常";
 }
 
-function _renderPluginLastRunHtml(lastRun, compact) {
+function _renderPluginLastRunHtml(lastRun, compact, sourceNamespace) {
   if (!lastRun || typeof lastRun !== "object") return "";
   const ok = lastRun.ok !== false;
   const ts = lastRun.at_ms ? fmtTimeShort(lastRun.at_ms) : "";
@@ -2764,16 +2764,23 @@ function _renderPluginLastRunHtml(lastRun, compact) {
     : [];
   const note = notes[0] || "";
   const created = Number(lastRun.created || 0);
+  const nsAttr = sourceNamespace ? ` data-source="${esc(sourceNamespace)}"` : "";
   if (compact) {
     if (ok) {
       return `<div class="pl-run-meta"><span>上次同步 ${esc(ts || "刚刚")} · ${esc(statusLbl)}${created > 0 ? `（+${fmtNum(created)}）` : ""}</span></div>`;
     }
-    return `<div class="pl-run-meta is-warn"><span class="chip amber">${esc(statusLbl)}</span>${note ? `<span class="pl-run-note" title="${esc(note)}">${esc(note)}</span>` : (ts ? `<span>${esc(ts)}</span>` : "")}</div>`;
+    const permBtn = String(lastRun.status || "").toLowerCase() === "permission_denied"
+      ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" style="margin-left:auto;" data-pl-action="open-perm-primer" data-hint="${esc(note)}"${nsAttr}>开启权限</button>`
+      : "";
+    return `<div class="pl-run-meta is-warn"><span class="chip amber">${esc(statusLbl)}</span>${note ? `<span class="pl-run-note" title="${esc(note)}">${esc(note)}</span>` : (ts ? `<span>${esc(ts)}</span>` : "")}${permBtn}</div>`;
   }
   if (ok) {
     return `<span class="scope-tag">上次同步 ${esc(ts || "刚刚")} · ${esc(statusLbl)}${created > 0 ? `（+${fmtNum(created)} 条）` : ""}</span>`;
   }
-  return `<div class="pl-warn-strip" role="status"><strong>上次同步${ts ? `（${esc(ts)}）` : ""}：${esc(statusLbl)}</strong>${note ? `<div style="margin-top:3px;color:var(--fg-2);">${esc(note)}</div>` : ""}</div>`;
+  const permActionHtml = String(lastRun.status || "").toLowerCase() === "permission_denied"
+    ? `<div style="margin-top:7px;"><button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-perm-primer" data-hint="${esc(note)}"${nsAttr}>查看系统权限引导</button></div>`
+    : "";
+  return `<div class="pl-warn-strip" role="status"><strong>上次同步${ts ? `（${esc(ts)}）` : ""}：${esc(statusLbl)}</strong>${note ? `<div style="margin-top:3px;color:var(--fg-2);">${esc(note)}</div>` : ""}${permActionHtml}</div>`;
 }
 
 async function runPluginAction(pluginId, actionId, label) {
@@ -2803,6 +2810,17 @@ async function runPluginAction(pluginId, actionId, label) {
         : (detailTxt ? detailTxt.slice(0, 140) : (statusLbl || "请检查连接器设置或权限"));
       await reloadAll(false);
       showToast(`${actLabel}未完成：${reason}`);
+      if (String(data.status || "").toLowerCase() === "permission_denied" && typeof openPermissionPrimer === "function") {
+        const matchedPl = ((STATE.plugins || {}).plugins || []).find(p => p.id === pluginId);
+        const inferred = typeof inferPermissionKeyFromHint === "function"
+          ? inferPermissionKeyFromHint(detailTxt, matchedPl && matchedPl.source_namespace)
+          : "";
+        openPermissionPrimer(inferred || "all", {
+          contextReason: detailTxt || `「${(matchedPl && matchedPl.name) || pluginId}」需要对应的 macOS 系统权限才能完成同步。`,
+          continueLabel: `重新执行「${actLabel}」`,
+          onGranted: () => runPluginAction(pluginId, actionId, label),
+        });
+      }
       return;
     }
     await reloadAll(false);
@@ -3028,6 +3046,14 @@ function _bindPluginsEvents(host) {
       }
     } else if (act === "copy-sample-bus") {
       copyTextVal(document.getElementById("sampleBusPre")?.textContent || "", "已复制事件协议示例");
+    } else if (act === "open-perm-primer") {
+      ev.stopPropagation();
+      const hint = btn.dataset.hint || "";
+      const src = btn.dataset.source || "";
+      const inferred = typeof inferPermissionKeyFromHint === "function" ? inferPermissionKeyFromHint(hint, src) : "";
+      if (typeof openPermissionPrimer === "function") {
+        openPermissionPrimer(inferred || "all", { contextReason: hint });
+      }
     }
   });
   host.addEventListener("input", (ev) => {
@@ -3272,14 +3298,14 @@ function renderPlugins() {
             <span class="scope-tag">分类: ${esc(_MARKET_CATEGORY_LABELS[_marketCategoryFor(detailItem)] || "扩展连接器")}</span>
             <span class="scope-tag">当前可见范围: ${detailShareable ? "允许 AI 读取" : "仅本机"}</span>
             ${detailItem.installed && !detailFunnelHtml ? `<span class="scope-tag">已收录 ${fmtNum(detailItem.counts_total)} 条</span>` : ""}
-            ${detailItem.installed && detailItem.last_run && detailItem.last_run.ok !== false ? _renderPluginLastRunHtml(detailItem.last_run, false) : ""}
+            ${detailItem.installed && detailItem.last_run && detailItem.last_run.ok !== false ? _renderPluginLastRunHtml(detailItem.last_run, false, detailItem.source_namespace) : ""}
             ${detailItem.sha256_verified
               ? `<span class="scope-tag mono is-verified">✓ SHA-256 已校验</span>`
               : (detailItem.market_sha256 ? `<span class="scope-tag mono">含 SHA-256 摘要</span>` : "")}
             ${safeExternalUrl(detailItem.repository) ? `<a href="${esc(safeExternalUrl(detailItem.repository))}" target="_blank" rel="noopener noreferrer" class="scope-tag" style="text-decoration:none;color:var(--accent);">查看开源仓库 ↗</a>` : ""}
           </div>
           ${detailItem.source_namespace ? `<details style="font-size:11.5px;color:var(--muted);"><summary style="cursor:pointer;user-select:none;">技术标识</summary><div class="mono" style="margin-top:4px;">source_namespace: ${esc(detailItem.source_namespace)}</div></details>` : ""}
-          ${detailItem.installed && detailItem.last_run && detailItem.last_run.ok === false ? _renderPluginLastRunHtml(detailItem.last_run, false) : ""}
+          ${detailItem.installed && detailItem.last_run && detailItem.last_run.ok === false ? _renderPluginLastRunHtml(detailItem.last_run, false, detailItem.source_namespace) : ""}
           ${detailItem.disclaimer ? `<div class="hint-banner"><div><strong>社区免责与权限说明：</strong>${esc(_cleanPluginDesc(detailItem.disclaimer))}</div></div>` : ""}
         </section>
       `;
@@ -3350,7 +3376,7 @@ function renderPlugins() {
                     </div>
                     <div class="pl-card-desc">${esc(_cleanPluginDesc(item.description || ""))}</div>
                     ${_renderPluginContextFunnelHtml(item)}
-                    ${item.installed && item.last_run ? _renderPluginLastRunHtml(item.last_run, true) : ""}
+                    ${item.installed && item.last_run ? _renderPluginLastRunHtml(item.last_run, true, item.source_namespace) : ""}
                   </div>
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid var(--md-sys-color-outline-variant);flex-wrap:wrap;">
                     ${!isOff && item.installed ? `

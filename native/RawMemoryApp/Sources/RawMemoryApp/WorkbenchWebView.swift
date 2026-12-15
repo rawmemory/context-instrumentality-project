@@ -350,9 +350,12 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         private func handleNativeAction(action: String, requestId: String, body: [String: Any]) {
             switch action {
             case "getStatus":
-                var payload = state.nativeStatusPayload()
-                payload["requestId"] = requestId
-                deliverNativeResult(payload)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    var payload = await self.state.nativeStatusPayloadFresh()
+                    payload["requestId"] = requestId
+                    self.deliverNativeResult(payload)
+                }
 
             case "syncCalendar":
                 let daysBack = (body["daysBack"] as? Int)
@@ -373,25 +376,57 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                     )
                     var payload = res.toDictionary()
                     payload["requestId"] = requestId
-                    payload["permissions"] = self.state.nativeStatusPayload()["permissions"]
+                    let freshPerms = await self.state.refreshPermissionsAsync()
+                    payload["permissions"] = self.state.permissionsPayload(freshPerms)
                     self.deliverNativeResult(payload)
                 }
 
+            case "requestPermission":
+                let key = ((body["key"] as? String) ?? (body["pane"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard PermissionsManager.isKnownPermissionKey(key) else {
+                    deliverNativeResult(["requestId": requestId, "ok": false, "error": "unknown_permission_key", "key": key])
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let freshPerms = await self.state.requestPermission(key)
+                    self.deliverNativeResult([
+                        "requestId": requestId,
+                        "ok": true,
+                        "key": key,
+                        "permissions": self.state.permissionsPayload(freshPerms),
+                    ])
+                }
+
             case "openSystemSettings":
-                let pane = (body["pane"] as? String) ?? "calendars"
+                let pane = ((body["pane"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 switch pane {
-                case "calendars":
+                case "calendars", "calendar":
                     PermissionsManager.openCalendarsSettings()
                 case "reminders":
                     PermissionsManager.openRemindersSettings()
                 case "accessibility":
-                    PermissionsManager.requestAccessibility()
+                    PermissionsManager.openAccessibilitySettings()
                 case "fullDiskAccess":
                     PermissionsManager.openFullDiskAccessSettings()
+                case "screenRecording":
+                    PermissionsManager.openScreenRecordingSettings()
                 default:
-                    PermissionsManager.openCalendarsSettings()
+                    deliverNativeResult(["requestId": requestId, "ok": false, "error": "unknown_pane", "pane": pane])
+                    return
                 }
                 deliverNativeResult(["requestId": requestId, "ok": true, "pane": pane])
+
+            case "relaunchApp":
+                let canRelaunch = PermissionsManager.canScheduleBundleRelaunch()
+                deliverNativeResult(["requestId": requestId, "ok": canRelaunch])
+                if canRelaunch {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                        self?.state.relaunchSelfForPermissions()
+                    }
+                }
 
             case "openPermissionsWindow":
                 onOpenPermissions()

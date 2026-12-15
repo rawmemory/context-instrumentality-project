@@ -57,21 +57,46 @@ async function refreshNativeHostStatus() {
   const res = await callNativeAction("getStatus", {}, 6000);
   if (res && res.ok) {
     STATE.nativeStatus = res;
-    if (STATE.tab === "channels" && STATE.selectedChannel === "calendar.local" && typeof renderChannels === "function") {
+    if (
+      STATE.tab === "channels"
+      && (STATE.selectedChannel === "calendar.local" || STATE.selectedChannel === "window" || STATE.selectedChannel === "browser")
+      && typeof renderChannels === "function"
+    ) {
       renderChannels();
+    }
+    if (typeof PERM_PRIMER_STATE !== "undefined" && PERM_PRIMER_STATE.open) {
+      _syncPermissionPrimerWithFreshStatus(res.permissions || {});
+    }
+    if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE && ONBOARDING_STATE.open && res.permissions) {
+      ONBOARDING_STATE.nativePerms = res.permissions;
+      if (typeof renderOnboardingOverlay === "function") renderOnboardingOverlay();
     }
   }
   return res;
 }
 
 async function openNativeSystemSettings(pane) {
-  if (!hasNativeActionBridge()) return;
-  await callNativeAction("openSystemSettings", { pane: pane || "calendars" }, 4000);
+  if (!hasNativeActionBridge()) return { ok: false, status: "unavailable" };
+  return await callNativeAction("openSystemSettings", { pane: pane || "calendars" }, 4000);
+}
+
+async function requestNativePermission(key) {
+  if (!hasNativeActionBridge()) return { ok: false, status: "unavailable" };
+  const res = await callNativeAction("requestPermission", { key: key || "calendars" }, 35000);
+  if (res && res.permissions) {
+    STATE.nativeStatus = { ...(STATE.nativeStatus || { ok: true, nativeHost: true }), permissions: res.permissions };
+  }
+  return res;
+}
+
+async function relaunchNativeApp() {
+  if (!hasNativeActionBridge()) return { ok: false, status: "unavailable" };
+  return await callNativeAction("relaunchApp", {}, 4000);
 }
 
 async function openNativePermissionsWindow() {
-  if (!hasNativeActionBridge()) return;
-  await callNativeAction("openPermissionsWindow", {}, 4000);
+  if (!hasNativeActionBridge()) return { ok: false, status: "unavailable" };
+  return await callNativeAction("openPermissionsWindow", {}, 4000);
 }
 
 const STATE = {
@@ -2026,6 +2051,12 @@ function renderFeedbackModal() {
 }
 
 document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && typeof PERM_PRIMER_STATE !== "undefined" && PERM_PRIMER_STATE.open) {
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    closePermissionPrimer();
+    return;
+  }
   if (ev.key === "Escape" && FEEDBACK_UI.open) {
     closeFeedbackModal();
   }
@@ -2193,5 +2224,560 @@ async function dismissAppUpdateNow() {
   } catch (_) {
     showToast("忽略失败，请稍后重试");
   }
+}
+
+// ==================== Unified Just-in-Time System Permission Primer (REC-266) ====================
+const PERM_PRIMER_ORDER = ["calendars", "reminders", "accessibility", "fullDiskAccess", "screenRecording"];
+
+const PERM_PRIMER_CATALOG = {
+  calendars: {
+    key: "calendars",
+    permField: "calendar",
+    stateField: "calendarState",
+    title: "日历（只读）",
+    shortTitle: "日历",
+    headline: "需要「日历」只读权限",
+    defaultReason: "开启后，Raw Memory 可以只读同步你的近期与未来日程，帮助 AI 了解会议安排与项目节奏。",
+    privacyNote: "仅只读获取，默认仅留本机，绝不修改或删除原日历。",
+    settingsPath: "系统设置 → 隐私与安全性 → 日历",
+    requiresRestart: false,
+    directPrompt: true,
+    iconSvg: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`,
+    stepsPrompt: [
+      "点击下方「立即授权」，macOS 会弹出原生权限确认框。",
+      "在系统确认框中选择「完全访问」，授权后立即生效并继续同步。",
+    ],
+    stepsSettings: [
+      "点击下方「前往系统设置」，打开「隐私与安全性 → 日历」。",
+      "在列表中找到 Raw Memory，切换为「完全访问」。",
+      "切回本窗口后会自动识别为已开启。",
+    ],
+  },
+  reminders: {
+    key: "reminders",
+    permField: "reminders",
+    stateField: "remindersState",
+    title: "提醒事项（只读）",
+    shortTitle: "提醒事项",
+    headline: "需要「提醒事项」只读权限",
+    defaultReason: "开启后，Raw Memory 可以只读归档未完成的待办提醒，让 AI 协助你跟进重要事项。",
+    privacyNote: "仅只读获取，默认仅留本机，不会修改或勾选你的原待办。",
+    settingsPath: "系统设置 → 隐私与安全性 → 提醒事项",
+    requiresRestart: false,
+    directPrompt: true,
+    iconSvg: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>`,
+    stepsPrompt: [
+      "点击下方「立即授权」，在系统确认框中点击允许。",
+      "授权后无需重启，立即即可同步未完成提醒。",
+    ],
+    stepsSettings: [
+      "点击下方「前往系统设置」，打开「隐私与安全性 → 提醒事项」。",
+      "开启 Raw Memory 右侧开关，切回窗口后自动刷新状态。",
+    ],
+  },
+  accessibility: {
+    key: "accessibility",
+    permField: "accessibility",
+    stateField: null,
+    title: "辅助功能",
+    shortTitle: "辅助功能",
+    headline: "需要「辅助功能」权限",
+    defaultReason: "开启后，可以精准识别当前专注的窗口标题，让你的工作时间线与项目归属更准确。",
+    privacyNote: "自动跳过密码管理器与浏览器无痕窗口，数据仅保存在你的电脑本地。",
+    settingsPath: "系统设置 → 隐私与安全性 → 辅助功能",
+    requiresRestart: false,
+    directPrompt: false,
+    iconSvg: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/></svg>`,
+    stepsSettings: [
+      "点击下方「前往系统设置」，打开「隐私与安全性 → 辅助功能」。",
+      "在列表中打开 Raw Memory 开关（若列表未显示，点左下角「+」添加「应用程序 → Raw Memory」）。",
+      "开启后无需重启，切回窗口约 1 秒会自动识别为已开启。",
+    ],
+  },
+  fullDiskAccess: {
+    key: "fullDiskAccess",
+    permField: "fullDiskAccess",
+    stateField: null,
+    title: "完全磁盘访问",
+    shortTitle: "完全磁盘访问",
+    headline: "需要「完全磁盘访问」权限",
+    defaultReason: "Safari 浏览历史等本地文件受 macOS 系统保护，开启后可按需只读同步，丰富你的阅读上下文。",
+    privacyNote: "仅按你开启的来源只读扫描，绝不上传云端，随时可在系统设置关闭。",
+    settingsPath: "系统设置 → 隐私与安全性 → 完全磁盘访问权限",
+    requiresRestart: true,
+    directPrompt: false,
+    iconSvg: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>`,
+    stepsSettings: [
+      "点击下方「前往系统设置」，打开「隐私与安全性 → 完全磁盘访问权限」。",
+      "打开 Raw Memory 开关（若未列出，点左下角「+」选择「应用程序 → Raw Memory」）。",
+      "勾选后点击下方「重启 Raw Memory 使权限生效」。",
+    ],
+  },
+  screenRecording: {
+    key: "screenRecording",
+    permField: "screenRecording",
+    stateField: null,
+    title: "屏幕录制（按需）",
+    shortTitle: "屏幕录制",
+    headline: "需要「屏幕录制」权限",
+    defaultReason: "你启用的桌面采集连接器需要读取当前窗口中的可见文字内容，才能为你整理上下文。",
+    privacyNote: "默认不录屏、不保存截图，仅在你主动启用的连接器范围内本地处理。",
+    settingsPath: "系统设置 → 隐私与安全性 → 录屏与系统录音",
+    requiresRestart: true,
+    directPrompt: false,
+    iconSvg: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="18" x2="12" y2="21"/></svg>`,
+    stepsSettings: [
+      "点击下方「前往系统设置」，打开「隐私与安全性 → 录屏与系统录音」。",
+      "在列表中打开 Raw Memory 开关。",
+      "勾选后点击下方「重启 Raw Memory 使权限生效」。",
+    ],
+  },
+};
+
+const PERM_PRIMER_STATE = {
+  open: false,
+  mode: "single", // "single" | "overview"
+  key: "accessibility",
+  contextReason: "",
+  continueLabel: "",
+  onGranted: null,
+  waiting: false,
+  justGranted: false,
+  initiallyGranted: false,
+  requesting: false,
+  showTroubleshoot: false,
+  sessionSeq: 0,
+  pollTimer: null,
+  pollStartedAt: 0,
+  pollInFlight: false,
+  focusHandler: null,
+  visHandler: null,
+};
+
+function _normalizePermissionKey(raw) {
+  const k = String(raw || "").trim();
+  if (k === "calendar" || k === "calendars") return "calendars";
+  if (k === "reminder" || k === "reminders") return "reminders";
+  if (k === "accessibility" || k === "ax") return "accessibility";
+  if (k === "fullDiskAccess" || k === "full_disk_access" || k === "fda" || k === "disk") return "fullDiskAccess";
+  if (k === "screenRecording" || k === "screen_recording" || k === "screen") return "screenRecording";
+  return "";
+}
+
+function inferPermissionKeyFromHint(hintText, source) {
+  const txt = String(hintText || "").toLowerCase();
+  const src = String(source || "").toLowerCase();
+  if (/录屏|屏幕录制|screen\s*record|screen\s*capture|ocr/.test(txt)) return "screenRecording";
+  if (/完全磁盘|磁盘访问|full\s*disk|safari|history\.db|operation not permitted/.test(txt) || src === "browser") return "fullDiskAccess";
+  if (/辅助功能|accessibility|axtrusted|窗口标题/.test(txt) || src === "window" || src === "clipboard") return "accessibility";
+  if (/提醒事项|reminder/.test(txt)) return "reminders";
+  if (/日历|calendar|eventkit/.test(txt) || src === "calendar.local") return "calendars";
+  return "";
+}
+
+function _isPermissionGranted(key, permsObj) {
+  const meta = PERM_PRIMER_CATALOG[key];
+  if (!meta) return false;
+  const p = permsObj || (STATE.nativeStatus && STATE.nativeStatus.permissions) || {};
+  return Boolean(p[meta.permField]);
+}
+
+function _stopPermissionPrimerPolling() {
+  if (PERM_PRIMER_STATE.pollTimer) {
+    clearInterval(PERM_PRIMER_STATE.pollTimer);
+    PERM_PRIMER_STATE.pollTimer = null;
+  }
+  PERM_PRIMER_STATE.pollInFlight = false;
+  if (PERM_PRIMER_STATE.focusHandler) {
+    window.removeEventListener("focus", PERM_PRIMER_STATE.focusHandler);
+    PERM_PRIMER_STATE.focusHandler = null;
+  }
+  if (PERM_PRIMER_STATE.visHandler) {
+    document.removeEventListener("visibilitychange", PERM_PRIMER_STATE.visHandler);
+    PERM_PRIMER_STATE.visHandler = null;
+  }
+}
+
+function _syncPermissionPrimerWithFreshStatus(permsObj) {
+  if (!PERM_PRIMER_STATE.open) return;
+  if (PERM_PRIMER_STATE.mode === "single") {
+    const grantedNow = _isPermissionGranted(PERM_PRIMER_STATE.key, permsObj);
+    if (grantedNow && (PERM_PRIMER_STATE.waiting || !PERM_PRIMER_STATE.initiallyGranted) && !PERM_PRIMER_STATE.justGranted) {
+      PERM_PRIMER_STATE.waiting = false;
+      PERM_PRIMER_STATE.justGranted = true;
+      _stopPermissionPrimerPolling();
+      const meta = PERM_PRIMER_CATALOG[PERM_PRIMER_STATE.key];
+      showToast(`已开启「${meta ? meta.shortTitle : "系统"}」权限`);
+    }
+  }
+  renderPermissionPrimerModal();
+}
+
+function _startPermissionPrimerPolling() {
+  _stopPermissionPrimerPolling();
+  if (!hasNativeActionBridge()) return;
+  PERM_PRIMER_STATE.pollStartedAt = Date.now();
+  const MAX_POLL_MS = 180000;
+  const tick = async (force = false) => {
+    if (!PERM_PRIMER_STATE.open || !PERM_PRIMER_STATE.waiting || PERM_PRIMER_STATE.pollInFlight) return;
+    if (!force && document.hidden) return;
+    if (Date.now() - PERM_PRIMER_STATE.pollStartedAt > MAX_POLL_MS) {
+      PERM_PRIMER_STATE.waiting = false;
+      _stopPermissionPrimerPolling();
+      renderPermissionPrimerModal();
+      return;
+    }
+    PERM_PRIMER_STATE.pollInFlight = true;
+    try {
+      await refreshNativeHostStatus();
+    } finally {
+      PERM_PRIMER_STATE.pollInFlight = false;
+    }
+  };
+  PERM_PRIMER_STATE.pollTimer = setInterval(() => { tick(false); }, 1500);
+  PERM_PRIMER_STATE.focusHandler = () => { tick(true); };
+  PERM_PRIMER_STATE.visHandler = () => { if (!document.hidden) tick(true); };
+  window.addEventListener("focus", PERM_PRIMER_STATE.focusHandler);
+  document.addEventListener("visibilitychange", PERM_PRIMER_STATE.visHandler);
+}
+
+function _bindPermissionPrimerEvents() {
+  const modal = document.getElementById("permissionPrimerModal");
+  if (!modal) return;
+  _upgradeModalHeaderCloseBtn(modal, "data-perm-action", "close");
+  if (modal.dataset.permBound === "1") return;
+  modal.dataset.permBound = "1";
+  modal.addEventListener("click", async (ev) => {
+    if (ev.target === modal) {
+      closePermissionPrimer();
+      return;
+    }
+    const btn = ev.target instanceof Element ? ev.target.closest("[data-perm-action]") : null;
+    if (!btn || !modal.contains(btn)) return;
+    const act = btn.dataset.permAction;
+    if (act === "close") {
+      closePermissionPrimer();
+    } else if (act === "show-overview") {
+      _stopPermissionPrimerPolling();
+      PERM_PRIMER_STATE.sessionSeq += 1;
+      PERM_PRIMER_STATE.mode = "overview";
+      PERM_PRIMER_STATE.waiting = false;
+      PERM_PRIMER_STATE.justGranted = false;
+      PERM_PRIMER_STATE.requesting = false;
+      renderPermissionPrimerModal();
+    } else if (act === "focus-key") {
+      const k = _normalizePermissionKey(btn.dataset.permKey);
+      if (k && PERM_PRIMER_CATALOG[k]) {
+        _stopPermissionPrimerPolling();
+        PERM_PRIMER_STATE.sessionSeq += 1;
+        PERM_PRIMER_STATE.mode = "single";
+        PERM_PRIMER_STATE.key = k;
+        PERM_PRIMER_STATE.contextReason = "";
+        PERM_PRIMER_STATE.continueLabel = "";
+        PERM_PRIMER_STATE.onGranted = null;
+        PERM_PRIMER_STATE.waiting = false;
+        PERM_PRIMER_STATE.justGranted = false;
+        PERM_PRIMER_STATE.initiallyGranted = _isPermissionGranted(k);
+        PERM_PRIMER_STATE.requesting = false;
+        PERM_PRIMER_STATE.showTroubleshoot = false;
+        renderPermissionPrimerModal();
+      }
+    } else if (act === "request-now") {
+      await _triggerPermissionPrimerRequest();
+    } else if (act === "open-settings") {
+      const meta = PERM_PRIMER_CATALOG[PERM_PRIMER_STATE.key];
+      if (meta) {
+        await openNativeSystemSettings(meta.key);
+      }
+    } else if (act === "recheck") {
+      if (hasNativeActionBridge()) {
+        const wasJustGranted = PERM_PRIMER_STATE.justGranted;
+        await refreshNativeHostStatus();
+        if (!PERM_PRIMER_STATE.justGranted || wasJustGranted) {
+          showToast("已刷新系统权限状态");
+        }
+      } else {
+        showToast("请在 Raw Memory 桌面应用内检测与开启系统权限");
+      }
+    } else if (act === "continue-action") {
+      const cb = PERM_PRIMER_STATE.onGranted;
+      closePermissionPrimer();
+      if (typeof cb === "function") {
+        await cb();
+      }
+    } else if (act === "relaunch-app") {
+      if (!hasNativeActionBridge()) {
+        showToast("请在 Raw Memory 桌面应用中重启生效");
+        return;
+      }
+      const res = await relaunchNativeApp();
+      if (res && res.ok) {
+        showToast("正在重启 Raw Memory 使新权限生效…");
+        closePermissionPrimer();
+      } else {
+        showToast("请手动退出并重新打开 Raw Memory 使权限生效");
+      }
+    } else if (act === "open-native-window") {
+      await openNativePermissionsWindow();
+    } else if (act === "toggle-troubleshoot") {
+      PERM_PRIMER_STATE.showTroubleshoot = !PERM_PRIMER_STATE.showTroubleshoot;
+      renderPermissionPrimerModal();
+    }
+  });
+}
+
+async function _triggerPermissionPrimerRequest() {
+  const meta = PERM_PRIMER_CATALOG[PERM_PRIMER_STATE.key];
+  if (!meta) return;
+  if (!hasNativeActionBridge()) {
+    showToast("请打开桌面端 Raw Memory 应用，或在系统设置中勾选 Raw Memory");
+    return;
+  }
+  if (PERM_PRIMER_STATE.requesting) return;
+  const seq = PERM_PRIMER_STATE.sessionSeq;
+  PERM_PRIMER_STATE.requesting = true;
+  renderPermissionPrimerModal();
+  try {
+    const res = await requestNativePermission(meta.key);
+    if (seq !== PERM_PRIMER_STATE.sessionSeq || !PERM_PRIMER_STATE.open || PERM_PRIMER_STATE.mode !== "single") {
+      return;
+    }
+    const perms = (res && res.permissions) || (STATE.nativeStatus && STATE.nativeStatus.permissions) || {};
+    if (_isPermissionGranted(meta.key, perms)) {
+      PERM_PRIMER_STATE.waiting = false;
+      PERM_PRIMER_STATE.justGranted = true;
+      _stopPermissionPrimerPolling();
+      showToast(`已开启「${meta.shortTitle}」权限`);
+    } else {
+      PERM_PRIMER_STATE.waiting = true;
+      PERM_PRIMER_STATE.justGranted = false;
+      _startPermissionPrimerPolling();
+    }
+  } finally {
+    if (seq === PERM_PRIMER_STATE.sessionSeq) {
+      PERM_PRIMER_STATE.requesting = false;
+      if (PERM_PRIMER_STATE.open) renderPermissionPrimerModal();
+    }
+  }
+}
+
+function openPermissionPrimer(rawKey, opts = {}) {
+  const k = _normalizePermissionKey(rawKey);
+  if (!k || !PERM_PRIMER_CATALOG[k]) {
+    openPermissionCenterModal(opts);
+    return;
+  }
+  _bindPermissionPrimerEvents();
+  _stopPermissionPrimerPolling();
+  PERM_PRIMER_STATE.sessionSeq += 1;
+  PERM_PRIMER_STATE.open = true;
+  PERM_PRIMER_STATE.mode = "single";
+  PERM_PRIMER_STATE.key = k;
+  PERM_PRIMER_STATE.contextReason = String(opts.contextReason || "").trim();
+  PERM_PRIMER_STATE.continueLabel = String(opts.continueLabel || "").trim();
+  PERM_PRIMER_STATE.onGranted = typeof opts.onGranted === "function" ? opts.onGranted : null;
+  PERM_PRIMER_STATE.waiting = false;
+  PERM_PRIMER_STATE.justGranted = false;
+  PERM_PRIMER_STATE.initiallyGranted = _isPermissionGranted(k);
+  PERM_PRIMER_STATE.requesting = false;
+  PERM_PRIMER_STATE.showTroubleshoot = false;
+  const modal = document.getElementById("permissionPrimerModal");
+  if (modal) modal.classList.remove("hidden");
+  renderPermissionPrimerModal();
+  if (hasNativeActionBridge()) {
+    refreshNativeHostStatus();
+  }
+}
+
+function openPermissionCenterModal(opts = {}) {
+  _bindPermissionPrimerEvents();
+  _stopPermissionPrimerPolling();
+  PERM_PRIMER_STATE.sessionSeq += 1;
+  PERM_PRIMER_STATE.open = true;
+  PERM_PRIMER_STATE.mode = "overview";
+  PERM_PRIMER_STATE.contextReason = String(opts.contextReason || "").trim();
+  PERM_PRIMER_STATE.continueLabel = "";
+  PERM_PRIMER_STATE.onGranted = null;
+  PERM_PRIMER_STATE.waiting = false;
+  PERM_PRIMER_STATE.justGranted = false;
+  PERM_PRIMER_STATE.initiallyGranted = false;
+  PERM_PRIMER_STATE.requesting = false;
+  PERM_PRIMER_STATE.showTroubleshoot = false;
+  const modal = document.getElementById("permissionPrimerModal");
+  if (modal) modal.classList.remove("hidden");
+  renderPermissionPrimerModal();
+  if (hasNativeActionBridge()) {
+    refreshNativeHostStatus();
+  }
+}
+
+function closePermissionPrimer() {
+  _stopPermissionPrimerPolling();
+  PERM_PRIMER_STATE.sessionSeq += 1;
+  PERM_PRIMER_STATE.open = false;
+  PERM_PRIMER_STATE.waiting = false;
+  PERM_PRIMER_STATE.requesting = false;
+  PERM_PRIMER_STATE.onGranted = null;
+  const modal = document.getElementById("permissionPrimerModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+function renderPermissionPrimerModal() {
+  const body = document.getElementById("permissionPrimerBody");
+  const titleEl = document.getElementById("permPrimerTitle");
+  if (!body) return;
+  const isNative = hasNativeActionBridge();
+  const perms = (STATE.nativeStatus && STATE.nativeStatus.permissions) || {};
+
+  if (PERM_PRIMER_STATE.mode === "overview") {
+    const grantedCount = PERM_PRIMER_ORDER.filter((k) => _isPermissionGranted(k, perms)).length;
+    if (titleEl) titleEl.textContent = "系统权限管理";
+    body.innerHTML = `
+      <div class="perm-wrap">
+        <div class="perm-overview-head">
+          <p class="perm-lead">${esc(PERM_PRIMER_STATE.contextReason || "所有系统权限均为按需选配，不开也能正常使用 AI 对话记忆。数据默认只留在你的电脑本地，随时可在系统设置关闭。")}</p>
+          ${isNative ? `<span class="chip ${grantedCount === PERM_PRIMER_ORDER.length ? "ok" : ""}">已开启 ${grantedCount} / ${PERM_PRIMER_ORDER.length}</span>` : `<span class="chip">需在桌面端开启</span>`}
+        </div>
+        <div class="perm-overview-list">
+          ${PERM_PRIMER_ORDER.map((k) => {
+            const m = PERM_PRIMER_CATALOG[k];
+            const ok = isNative && _isPermissionGranted(k, perms);
+            return `
+              <div class="perm-overview-row">
+                <div class="perm-ov-ic ${ok ? "is-ok" : ""}">${m.iconSvg}</div>
+                <div class="perm-ov-main">
+                  <div class="perm-ov-title-row">
+                    <strong>${esc(m.title)}</strong>
+                    ${isNative
+                      ? `<span class="chip ${ok ? "ok" : ""}">${ok ? "已开启" : "未开启"}</span>`
+                      : `<span class="chip">选配</span>`}
+                    ${m.requiresRestart && !ok ? `<span class="perm-tag-soft">需重启生效</span>` : ""}
+                  </div>
+                  <div class="perm-ov-desc">${esc(m.defaultReason)}</div>
+                </div>
+                <button type="button" class="md-btn ${ok ? "md-btn--outlined" : "md-btn--tonal"} md-btn--compact" data-perm-action="focus-key" data-perm-key="${esc(k)}">${ok ? "管理" : "去开启"}</button>
+              </div>
+            `;
+          }).join("")}
+        </div>
+        <div class="perm-foot">
+          <span class="perm-foot-note">本地优先 · 权限随时可撤回</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            ${isNative ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-perm-action="open-native-window">原生窗口管理</button>` : ""}
+            ${isNative ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-perm-action="recheck">刷新状态</button>` : ""}
+            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-perm-action="close">完成</button>
+          </div>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  const meta = PERM_PRIMER_CATALOG[PERM_PRIMER_STATE.key] || PERM_PRIMER_CATALOG.accessibility;
+  const granted = isNative && _isPermissionGranted(meta.key, perms);
+  const stateVal = meta.stateField ? String(perms[meta.stateField] || "not_determined") : "";
+  const canPromptDirect = Boolean(isNative && meta.directPrompt && stateVal === "not_determined");
+  const steps = canPromptDirect && meta.stepsPrompt ? meta.stepsPrompt : meta.stepsSettings;
+  const reasonText = PERM_PRIMER_STATE.contextReason || meta.defaultReason;
+
+  if (titleEl) {
+    titleEl.textContent = granted ? `「${meta.shortTitle}」权限已开启` : meta.headline;
+  }
+
+  const primaryBtnLabel = PERM_PRIMER_STATE.requesting
+    ? "正在请求权限…"
+    : (canPromptDirect ? "立即授权" : (PERM_PRIMER_STATE.waiting ? "再次打开系统设置" : "前往系统设置开启"));
+
+  body.innerHTML = `
+    <div class="perm-wrap" data-perm-key="${esc(meta.key)}" data-perm-granted="${granted ? "1" : "0"}">
+      <div class="perm-hero">
+        <div class="perm-hero-ic ${granted ? "is-ok" : (PERM_PRIMER_STATE.waiting ? "is-wait" : "")}">${meta.iconSvg}</div>
+        <div class="perm-hero-copy">
+          <div class="perm-hero-title-row">
+            <strong>${esc(meta.title)}</strong>
+            ${granted
+              ? `<span class="chip ok">✓ 已开启</span>`
+              : (PERM_PRIMER_STATE.waiting
+                ? `<span class="chip perm-chip-wait">等待开启中…</span>`
+                : `<span class="chip">${isNative ? "未开启" : "需桌面端授权"}</span>`)}
+            ${meta.requiresRestart && !granted ? `<span class="perm-tag-soft">开启后需重启生效</span>` : ""}
+          </div>
+          <p class="perm-lead">${esc(reasonText)}</p>
+        </div>
+      </div>
+
+      <div class="perm-privacy-pill">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+        <span>${esc(meta.privacyNote)}</span>
+      </div>
+
+      ${granted ? `
+        <div class="perm-success-banner" role="status">
+          <strong>${PERM_PRIMER_STATE.justGranted ? `已成功开启「${esc(meta.shortTitle)}」权限` : `「${esc(meta.shortTitle)}」权限已开启`}</strong>
+          <span>${PERM_PRIMER_STATE.justGranted ? "相关本地同步能力已就绪，你可以立即继续刚才的操作。" : `随时可在「${esc(meta.settingsPath)}」中调整或撤回此权限。`}</span>
+        </div>
+      ` : `
+        <div class="perm-steps-card">
+          <div class="perm-steps-head">
+            <span>操作步骤</span>
+            <span class="perm-steps-path">${esc(meta.settingsPath)}</span>
+          </div>
+          <ol class="perm-steps">
+            ${steps.map((s, idx) => `<li><span class="perm-step-num">${idx + 1}</span><span>${esc(s)}</span></li>`).join("")}
+          </ol>
+        </div>
+      `}
+
+      ${!isNative && !granted ? `
+        <div class="perm-browser-tip" role="note">
+          当前通过浏览器访问工作台，浏览器无法直接拉起 macOS 系统设置。请打开 <strong>「应用程序 → Raw Memory」</strong> 完成授权，或按上方路径手动勾选 <strong>Raw Memory</strong>。
+        </div>
+      ` : ""}
+
+      ${PERM_PRIMER_STATE.waiting && !granted ? `
+        <div class="perm-wait-bar" role="status">
+          <span class="perm-wait-dot" aria-hidden="true"></span>
+          <span>正在自动检测「${esc(meta.shortTitle)}」权限状态，切回窗口后立即刷新…</span>
+        </div>
+      ` : ""}
+
+      ${!granted ? `
+        <div class="perm-troubleshoot">
+          <button type="button" class="perm-link-btn" data-perm-action="toggle-troubleshoot">
+            ${PERM_PRIMER_STATE.showTroubleshoot ? "▾" : "▸"} 系统设置里已勾选，但仍显示未开启？
+          </button>
+          ${PERM_PRIMER_STATE.showTroubleshoot ? `
+            <div class="perm-troubleshoot-body">
+              更新应用后，macOS 有时会缓存旧版授权条目。请在「${esc(meta.settingsPath)}」中选中 Raw Memory，点击左下角「−」移除，再点「+」重新添加「应用程序 → Raw Memory」并重启应用即可。
+            </div>
+          ` : ""}
+        </div>
+      ` : ""}
+
+      <div class="perm-actions">
+        ${granted
+          ? (PERM_PRIMER_STATE.onGranted
+              ? `<button type="button" class="md-btn md-btn--filled" data-perm-action="continue-action">${esc(PERM_PRIMER_STATE.continueLabel || "继续刚才的操作")}</button>`
+              : `<button type="button" class="md-btn md-btn--filled" data-perm-action="close">完成</button>`)
+          : (isNative
+              ? `<button type="button" class="md-btn md-btn--filled" data-perm-action="request-now" ${PERM_PRIMER_STATE.requesting ? "disabled" : ""}>${esc(primaryBtnLabel)}</button>`
+              : `<button type="button" class="md-btn md-btn--filled" data-perm-action="close">知道了</button>`)}
+        ${isNative && granted
+          ? `<button type="button" class="md-btn md-btn--outlined" data-perm-action="open-settings">在系统设置中管理</button>`
+          : ""}
+        ${isNative && !granted && meta.requiresRestart
+          ? `<button type="button" class="md-btn md-btn--tonal" data-perm-action="relaunch-app">已开启？重启 Raw Memory 生效</button>`
+          : ""}
+        ${isNative && !granted
+          ? `<button type="button" class="md-btn md-btn--outlined" data-perm-action="recheck">我已开启，立即检测</button>`
+          : ""}
+      </div>
+
+      <div class="perm-foot">
+        <button type="button" class="perm-link-btn" data-perm-action="show-overview">查看全部 ${PERM_PRIMER_ORDER.length} 项系统权限</button>
+        ${granted ? "" : `<button type="button" class="md-btn md-btn--text md-btn--compact" data-perm-action="close">暂不开启</button>`}
+      </div>
+    </div>
+  `;
 }
 

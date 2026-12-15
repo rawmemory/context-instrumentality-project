@@ -88,7 +88,7 @@ struct RawMemoryDesktopApp: App {
             }
         }
 
-        Window("系统权限与采集引导", id: "permissions") {
+        Window("系统权限", id: "permissions") {
             PermissionsWindowView(state: delegate.appState)
         }
         .windowResizability(.contentSize)

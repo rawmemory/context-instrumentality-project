@@ -336,7 +336,11 @@ function _bindOnboardingEvents(host) {
       if (typeof switchTab === "function") switchTab(tab, ch);
       if (tab === "agents" && typeof renderAgents === "function") renderAgents();
     } else if (act === "open-permissions") {
-      if (typeof openNativePermissionsWindow === "function") openNativePermissionsWindow();
+      if (typeof openPermissionCenterModal === "function") {
+        openPermissionCenterModal();
+      } else if (typeof openNativePermissionsWindow === "function") {
+        openNativePermissionsWindow();
+      }
     } else if (act === "install-agent") {
       _obInstallAgent(btn.dataset.clientId || "", btn.dataset.clientName || "");
     } else if (act === "copy-skill") {
@@ -366,6 +370,7 @@ function _bindOnboardingEvents(host) {
       if (
         (typeof STATE !== "undefined" && (STATE.cmdkOpen || STATE.updateModalOpen))
         || (typeof FEEDBACK_UI !== "undefined" && FEEDBACK_UI && FEEDBACK_UI.open)
+        || (typeof PERM_PRIMER_STATE !== "undefined" && PERM_PRIMER_STATE && PERM_PRIMER_STATE.open)
       ) {
         return;
       }
@@ -542,9 +547,7 @@ function renderOnboardingOverlay() {
 
       <div class="ob-perm-bar">
         <span><strong>macOS 系统权限体检（全部选配）：</strong>${esc(permText)}</span>
-        ${typeof hasNativeActionBridge === "function" && hasNativeActionBridge()
-          ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ob-action="open-permissions">打开权限检查</button>`
-          : `<span class="ob-src-note">在 Mac 客户端内可一键检查</span>`}
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ob-action="open-permissions">${typeof hasNativeActionBridge === "function" && hasNativeActionBridge() ? "打开权限引导" : "查看权限说明"}</button>
       </div>
     `;
     footHtml = `

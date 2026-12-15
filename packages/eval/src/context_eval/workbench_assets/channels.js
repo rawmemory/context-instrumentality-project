@@ -770,12 +770,33 @@ function _bindChannelsEvents(host) {
       const ta = document.getElementById("voiceVerifyTextarea");
       const draftVal = ta ? ta.value : (STATE.voiceEditDraft || "");
       verifyVoiceTranscript(evId, { verified: true, verifiedText: draftVal });
-    } else if (act === "open-native-settings") {
-      openNativeSystemSettings(btn.dataset.pane || "accessibility");
+    } else if (act === "open-native-settings" || act === "open-perm-primer") {
+      const pane = btn.dataset.pane || "accessibility";
+      const browserName = btn.dataset.browser || "";
+      const customReason = btn.dataset.reason
+        || (pane === "fullDiskAccess" && browserName
+          ? `读取 ${browserName} 浏览历史受 macOS 系统保护，开启「完全磁盘访问」后即可自动只读同步。`
+          : "");
+      const continueLabel = pane === "accessibility"
+        ? "刷新窗口记录"
+        : (pane === "calendars" || pane === "reminders" ? "立即同步日历与提醒" : "");
+      const onGranted = pane === "accessibility"
+        ? () => loadSourceRawStream("window")
+        : ((pane === "calendars" || pane === "reminders")
+          ? () => {
+              const calCh = ((STATE.channels || {}).channels || []).find(c => c.source === "calendar.local");
+              if (calCh) syncCalendarViaNativeEventKit(calCh.plugin_id || "", false, true);
+            }
+          : null);
+      if (typeof openPermissionPrimer === "function") {
+        openPermissionPrimer(pane, { contextReason: customReason, continueLabel, onGranted });
+      } else {
+        openNativeSystemSettings(pane);
+      }
     } else if (act === "refresh-native-status") {
       refreshNativeHostStatus();
     } else if (act === "sync-cal-native") {
-      syncCalendarViaNativeEventKit(btn.dataset.pluginId || "", true);
+      syncCalendarViaNativeEventKit(btn.dataset.pluginId || "", true, false);
     } else if (act === "toggle-plugin-bool") {
       const nextOn = !btn.classList.contains("on");
       btn.classList.toggle("on", nextOn);
@@ -2215,14 +2236,32 @@ function setRawStreamQuery(source, val) {
   _rawQTimer = setTimeout(() => loadSourceRawStream(source), 180);
 }
 
-async function syncCalendarViaNativeEventKit(pluginId, promptIfNeeded = true) {
+async function syncCalendarViaNativeEventKit(pluginId, promptIfNeeded = true, skipPrimer = false) {
   const ch = ((STATE.channels || {}).channels || []).find(c => c.source === "calendar.local" || c.plugin_id === pluginId) || {};
   const cfg = ch.config || {};
   const daysBack = Math.max(1, Math.min(365, parseInt(String(cfg.days_back || "30"), 10) || 30));
   const daysAhead = Math.max(1, Math.min(180, parseInt(String(cfg.days_ahead || "14"), 10) || 14));
   const includeReminders = cfg.include_reminders !== undefined ? Boolean(cfg.include_reminders) : true;
   const defaultPrivacyTier = cfg.default_privacy_tier || ch.default_privacy || "local_only";
-  showToast("正在通过系统日历直接同步日程与提醒…");
+
+  // Pre-permission primer: when calendar permission is not yet granted, refresh fresh native status before opening primer
+  if (!skipPrimer && promptIfNeeded && typeof hasNativeActionBridge === "function" && hasNativeActionBridge() && typeof openPermissionPrimer === "function") {
+    let perms = (STATE.nativeStatus && STATE.nativeStatus.permissions) || {};
+    if (!perms.calendar) {
+      const fresh = await refreshNativeHostStatus();
+      perms = (fresh && fresh.permissions) || perms;
+    }
+    if (!perms.calendar) {
+      openPermissionPrimer("calendars", {
+        contextReason: "同步系统日历与待办提醒需要只读访问 macOS 日历权限，默认仅留在你的电脑本地。",
+        continueLabel: "立即同步日历与提醒",
+        onGranted: () => syncCalendarViaNativeEventKit(pluginId, false, true),
+      });
+      return { ok: false, status: "primer_opened" };
+    }
+  }
+
+  showToast("正在同步系统日历与提醒…");
   const res = await callNativeAction("syncCalendar", {
     daysBack,
     daysAhead,
@@ -2236,8 +2275,16 @@ async function syncCalendarViaNativeEventKit(pluginId, promptIfNeeded = true) {
   if (!res || !res.ok) {
     showToast((res && res.note) || "系统日历同步未完成");
     if (res && res.status === "permission_denied") {
-      STATE.showChatConfig = true;
-      renderChannels();
+      if (typeof openPermissionPrimer === "function") {
+        openPermissionPrimer("calendars", {
+          contextReason: (res && res.note) || "尚未开启系统日历只读权限，开启后即可自动同步近期与未来日程。",
+          continueLabel: "重新同步日历与提醒",
+          onGranted: () => syncCalendarViaNativeEventKit(pluginId, false, true),
+        });
+      } else {
+        STATE.showChatConfig = true;
+        renderChannels();
+      }
     }
     return res;
   }
@@ -2537,7 +2584,9 @@ function renderFirstPartySettingsDrawer(ch) {
                   <div class="row-title">${esc(p.browser)} <span class="chip mono">${esc(p.profile)}</span> ${p.bookmarks_available ? `<span class="chip">含书签</span>` : ""}</div>
                   <div class="row-sub" title="${esc(p.path)}"><span class="sub-txt">${esc(p.readable ? p.path : (p.error || p.path))}</span></div>
                 </div>
-                <div class="row-right"><span class="chip ${p.readable ? "ok" : "amber"}">${p.readable ? "自动同步中" : "需磁盘权限"}</span></div>
+                <div class="row-right">${p.readable
+                  ? `<span class="chip ok">自动同步中</span>`
+                  : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="open-perm-primer" data-pane="fullDiskAccess" data-browser="${esc(p.browser)}">开启磁盘权限</button>`}</div>
               </div>
             `).join("") : `<div class="empty">未发现本地浏览器档案</div>`}
           </div>
@@ -2833,9 +2882,7 @@ function renderWindowFocusWorkspace(ch) {
           ${showAxHint ? `
             <div class="hint-banner">
               <span>当前仅记录前台应用名称与停留时长；授予 macOS「辅助功能」权限后可同时采集具体窗口标题（自动过滤密码管理器与无痕窗口）。</span>
-              ${typeof hasNativeActionBridge === "function" && hasNativeActionBridge()
-                ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-native-settings" data-pane="accessibility">前往开启辅助功能</button>`
-                : ""}
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-perm-primer" data-pane="accessibility">前往开启辅助功能</button>
             </div>
           ` : ""}
 
