@@ -36,6 +36,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from context_collectors.registry import get_builtin_module_specs, get_channel_spec_by_source
 from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.models import now_ms
 
@@ -56,6 +57,11 @@ DAEMON_HEALTHY_RESET_S = 300.0
 ACTIVE_CORE_NAMESPACES = frozenset(
     {"browser", "clipboard", "window", "ai_chat", "voice", "vault", "notes.manual"}
 )
+BUILTIN_OFFICIAL_NAMESPACES = frozenset(
+    {"calendar.local", "notes.obsidian", "dev.github"}
+)
+BUILTIN_MODULES_CONFIG_FILENAME = "builtin_modules_config.json"
+_VALID_PRIVACY_TIERS = frozenset({"local_only", "redacted", "shareable"})
 SYNC_ACTION_IDS: tuple[str, ...] = ("sync", "sync_now", "sync_once")
 # Inbox imports are manual only. Include their receipts in health without
 # turning the action into a background capture source.
@@ -309,6 +315,160 @@ def is_plugin_privacy_paused(data_dir: Path) -> bool:
             return int(until_ms) > now
         return True
     return False
+
+
+_BUILTIN_CFG_LOCK = threading.Lock()
+
+
+def builtin_modules_config_path(data_dir: Path) -> Path:
+    return Path(data_dir).expanduser() / BUILTIN_MODULES_CONFIG_FILENAME
+
+
+def load_builtin_modules_config(data_dir: Path) -> tuple[dict[str, Any], bool]:
+    """Load persisted built-in module toggle & privacy state fail-closed via `atomic_io`.
+
+    Returns `(config_dict, is_corrupt)`. Corrupt JSON is copied aside (`*.corrupt-*`)
+    and NEVER silently overwritten on read.
+    """
+    cfg_path = builtin_modules_config_path(data_dir)
+    raw, corrupt = read_json_dict_safe(cfg_path)
+    if corrupt:
+        return {"schema_version": 1, "modules": {}, "_corrupt": True}, True
+    if not isinstance(raw, dict):
+        return {"schema_version": 1, "modules": {}}, False
+    modules_raw = raw.get("modules")
+    modules: dict[str, dict[str, Any]] = {}
+    if isinstance(modules_raw, dict):
+        for src, item in modules_raw.items():
+            if not isinstance(src, str) or not isinstance(item, dict):
+                continue
+            entry: dict[str, Any] = {}
+            if "enabled" in item:
+                entry["enabled"] = bool(item["enabled"])
+            priv = item.get("privacy_tier")
+            if isinstance(priv, str) and priv in _VALID_PRIVACY_TIERS:
+                entry["privacy_tier"] = priv
+            if isinstance(item.get("updated_at_ms"), int):
+                entry["updated_at_ms"] = int(item["updated_at_ms"])
+            modules[src] = entry
+    return {"schema_version": 1, "modules": modules}, False
+
+
+def is_builtin_module_enabled(data_dir: Path, source: str) -> bool:
+    """Return True if a built-in module is enabled; fails closed on corrupt config for toggleable modules."""
+    spec = get_channel_spec_by_source(source)
+    if spec is None or spec.tier != "builtin":
+        return True
+    if not spec.toggleable:
+        return True
+    cfg, corrupt = load_builtin_modules_config(data_dir)
+    if corrupt:
+        # Fail closed on corrupt config for promoted official modules and toggleable sources
+        return False
+    mod_entry = (cfg.get("modules") or {}).get(spec.source)
+    if isinstance(mod_entry, dict) and "enabled" in mod_entry:
+        return bool(mod_entry["enabled"])
+    return bool(spec.default_enabled)
+
+
+def set_builtin_module_config(
+    data_dir: Path,
+    source: str,
+    *,
+    enabled: bool | None = None,
+    privacy_tier: str | None = None,
+) -> dict[str, Any]:
+    """Atomically persist built-in module enabled / privacy preference."""
+    spec = get_channel_spec_by_source(source)
+    if spec is None or spec.tier != "builtin":
+        raise ValueError(f"Unknown built-in module source: '{source}'")
+    if enabled is False and not spec.toggleable:
+        raise ValueError(f"Built-in core module '{source}' cannot be disabled")
+    if privacy_tier is not None and privacy_tier not in _VALID_PRIVACY_TIERS:
+        raise ValueError(f"Invalid privacy_tier: '{privacy_tier}'")
+
+    cfg_path = builtin_modules_config_path(data_dir)
+    with _BUILTIN_CFG_LOCK:
+        cfg, _corrupt = load_builtin_modules_config(data_dir)
+        modules = dict(cfg.get("modules") or {})
+        cur = dict(modules.get(spec.source) or {})
+        if enabled is not None:
+            cur["enabled"] = bool(enabled)
+        if privacy_tier is not None:
+            cur["privacy_tier"] = privacy_tier
+        cur["updated_at_ms"] = now_ms()
+        modules[spec.source] = cur
+        payload = {
+            "schema_version": 1,
+            "updated_at_ms": cur["updated_at_ms"],
+            "modules": modules,
+        }
+        atomic_write_json(cfg_path, payload, mode=0o600)
+    return {
+        "source": spec.source,
+        "enabled": bool(cur.get("enabled", spec.default_enabled)),
+        "privacy_tier": str(cur.get("privacy_tier") or spec.default_privacy),
+        "updated_at_ms": int(cur["updated_at_ms"]),
+    }
+
+
+def list_builtin_modules_state(
+    data_dir: Path,
+    *,
+    counts_map: dict[str, dict[str, Any]] | None = None,
+    installed_plugins: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Build unified status list of all official built-in modules (`tier == 'builtin'`)."""
+    cfg, corrupt = load_builtin_modules_config(data_dir)
+    modules_cfg = cfg.get("modules") or {}
+    legacy_by_source: dict[str, dict[str, Any]] = {}
+    for pl in installed_plugins or []:
+        src = str(pl.get("source_namespace") or "")
+        if src and src not in legacy_by_source:
+            legacy_by_source[src] = pl
+
+    out: list[dict[str, Any]] = []
+    for sp in get_builtin_module_specs():
+        src = str(sp["source"])
+        mod_cfg = modules_cfg.get(src) or {}
+        toggleable = bool(sp.get("toggleable", False))
+        if corrupt and toggleable:
+            enabled = False
+        elif toggleable and "enabled" in mod_cfg:
+            enabled = bool(mod_cfg["enabled"])
+        else:
+            enabled = bool(sp.get("default_enabled", True))
+        legacy_pl = legacy_by_source.get(src)
+        effective_privacy = str(
+            mod_cfg.get("privacy_tier")
+            or (legacy_pl.get("effective_privacy") if isinstance(legacy_pl, dict) else None)
+            or sp.get("default_privacy")
+            or "shareable"
+        )
+        raw_counts = (counts_map or {}).get(src) or {}
+        counts = {
+            "total": int(raw_counts.get("total") or 0),
+            "shareable": int(raw_counts.get("shareable") or 0),
+            "local_only": int(raw_counts.get("local_only") or 0),
+            "last_t_start": int(raw_counts.get("last_t_start") or 0),
+        }
+        out.append(
+            {
+                **sp,
+                "tier": "builtin",
+                "builtin_official": sp.get("category") == "builtin_official",
+                "enabled": enabled,
+                "toggleable": toggleable,
+                "effective_privacy": effective_privacy,
+                "privacy_override": mod_cfg.get("privacy_tier"),
+                "counts": counts,
+                "reconciled_legacy_plugin": legacy_pl is not None,
+                "legacy_plugin_id": legacy_pl.get("id") if isinstance(legacy_pl, dict) else None,
+                "legacy_plugin_version": legacy_pl.get("version") if isinstance(legacy_pl, dict) else None,
+                "updated_at_ms": int(mod_cfg.get("updated_at_ms") or 0),
+            }
+        )
+    return out, corrupt
 
 
 def _normalize_expected_sha256(expected_sha256: str | None) -> str | None:
@@ -965,6 +1125,13 @@ class PluginManager:
         manifest = self._load_manifest(pdir)
         if not self._is_enabled(plugin_id):
             raise PermissionError(f"Plugin '{plugin_id}' is disabled; enable it before running actions")
+        if (
+            manifest.source_namespace in BUILTIN_OFFICIAL_NAMESPACES
+            and not is_builtin_module_enabled(self.root, manifest.source_namespace)
+        ):
+            raise PermissionError(
+                f"Built-in module '{manifest.source_namespace}' is disabled; enable it before running actions"
+            )
         act = next((a for a in manifest.actions if a.id == action_id), None)
         if act is None:
             raise KeyError(f"Unknown action '{action_id}' for plugin '{plugin_id}'")
@@ -1233,6 +1400,11 @@ class PluginManager:
                     break
                 if not self._is_enabled(manifest.id, fresh_state):
                     continue
+                if (
+                    manifest.source_namespace in BUILTIN_OFFICIAL_NAMESPACES
+                    and not is_builtin_module_enabled(self.root, manifest.source_namespace)
+                ):
+                    continue
                 if not self._is_daemon_desired(manifest, fresh_state):
                     continue
                 st = self.daemon_status(manifest.id)
@@ -1387,6 +1559,12 @@ class PluginManager:
             except Exception:
                 continue
             if not self._is_enabled(manifest.id, state):
+                continue
+            if (
+                manifest.source_namespace in BUILTIN_OFFICIAL_NAMESPACES
+                and not is_builtin_module_enabled(self.root, manifest.source_namespace)
+            ):
+                skipped_plugins.append({"plugin_id": manifest.id, "reason": "builtin_module_disabled"})
                 continue
             if cur_plat not in manifest.platforms:
                 skipped_plugins.append({"plugin_id": manifest.id, "reason": "unsupported_platform"})
@@ -1590,9 +1768,12 @@ class PluginManager:
         log_tail = self._read_log_tail(lpath, max_lines=25) if lpath.is_file() else ""
         privacy_override = self.get_plugin_privacy_override(manifest.id, state=state)
         effective_privacy = privacy_override or manifest.default_privacy
+        builtin_promoted = manifest.source_namespace in BUILTIN_OFFICIAL_NAMESPACES
         return {
             **manifest.model_dump(),
             "enabled": enabled,
+            "tier": "builtin_legacy_plugin" if builtin_promoted else "community",
+            "builtin_promoted": builtin_promoted,
             "privacy_override": privacy_override,
             "effective_privacy": effective_privacy,
             "install_dir": str(pdir),

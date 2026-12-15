@@ -21,6 +21,9 @@ const CHANNEL_DESCRIPTIONS_ZH = {
   window: "低功耗记录 macOS 前台窗口切换与停留时长，自动过滤密码输入框与无痕浏览窗口。",
   voice: "同步 Apple Watch / iPhone 伴随录音库，或直接导入本地音频与转写稿，本机离线语音识别模型转写不上云。",
   vault: "本机 AES-256-GCM 加密保存个人档案、证件、银行卡与 API 密钥，默认仅向 AI 暴露脱敏索引。",
+  "calendar.local": "官方内置系统日历与提醒事项只读同步，采用系统原生权限按需增量读取日程与待办。",
+  "notes.obsidian": "官方内置本地 Markdown 与 Obsidian 知识库只读索引与挂载，统一收敛至「知识」标签页阅读与构建星图。",
+  "dev.github": "官方内置开放标准 API 与 gh CLI 集成，只读同步你的 PR、Issue 与代码提交活动。",
 };
 
 const _COLLECTOR_LABELS = {
@@ -31,6 +34,9 @@ const _COLLECTOR_LABELS = {
   audio: "语音记录",
   voice: "语音记录",
   window: "窗口焦点",
+  calendar: "日历日程",
+  obsidian: "Obsidian 知识库",
+  github: "GitHub",
 };
 
 function _collectorDisplayName(collector) {
@@ -118,7 +124,7 @@ const _CH_SVG = {
   chevDown: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-1px;margin-left:2px;"><polyline points="6 9 12 15 18 9"/></svg>`,
 };
 
-const CHANNEL_ORDER = ["browser", "ai_chat", "clipboard", "window", "voice", "vault"];
+const CHANNEL_ORDER = ["browser", "ai_chat", "clipboard", "window", "voice", "calendar.local", "dev.github", "vault"];
 
 function _channelReadinessInfo(ch) {
   const docs = (STATE.channels && STATE.channels.doctors) || {};
@@ -882,6 +888,16 @@ function _bindChannelsEvents(host) {
       STATE.pluginsSub = "market";
       switchTab("plugins");
       if (typeof renderPlugins === "function") renderPlugins();
+    } else if (act === "jump-knowledge-tab") {
+      STATE.showChatConfig = false;
+      switchTab("knowledge");
+    } else if (act === "jump-knowledge-list") {
+      STATE.showChatConfig = false;
+      if (typeof KN_STATE !== "undefined") {
+        KN_STATE.vaultViewMode = "list";
+        KN_STATE.vaultListScope = "notes";
+      }
+      switchTab("knowledge");
     } else if (act === "toggle-merge-im") {
       toggleMergeChatSession(btn.dataset.sessionId || "");
     } else if (act === "confirm-merge-im") {
@@ -965,6 +981,26 @@ function renderChannels() {
 
   const activeCh = all.find(c => c.source === STATE.selectedChannel) || all.find(c => c.source === "browser") || all[0];
   const selSrc = activeCh ? activeCh.source : "browser";
+
+  // REC-280: Obsidian human-facing browsing is unified into the Knowledge tab; direct #channels/notes.obsidian visits show a clean status bridge card.
+  if (STATE.selectedChannel === "notes.obsidian") {
+    const obsCh = all.find(c => c.source === "notes.obsidian")
+      || ((data.builtin_modules || []).find(m => m.source === "notes.obsidian"))
+      || {
+        source: "notes.obsidian",
+        product_name: "Obsidian / 本地 Markdown 知识库",
+        default_privacy: "shareable",
+        effective_privacy: "shareable",
+        enabled: true,
+        counts: { total: 0, shareable: 0, local_only: 0 },
+      };
+    if (STATE.showChatConfig) {
+      patchInnerHtmlPreservingState(el, _renderFullCanvasSettings(obsCh));
+      return;
+    }
+    patchInnerHtmlPreservingState(el, renderObsidianKnowledgeBridge(obsCh));
+    return;
+  }
 
   // Generic Manifest-Driven Workspace for ANY installed Community Connector Plugin!
   if (activeCh && activeCh.is_plugin) {
@@ -2828,6 +2864,63 @@ function _groupItemsByDay(items) {
   return groups;
 }
 
+function renderObsidianKnowledgeBridge(ch) {
+  const counts = (ch && ch.counts) || {};
+  const total = Number(counts.total || 0);
+  const shareable = Number(counts.shareable || 0);
+  const isDisabled = ch && ch.enabled === false;
+  const effPriv = (ch && (ch.effective_privacy || ch.default_privacy)) || "shareable";
+  return `
+    <div class="conn-page">
+      <div class="conn-scroll">
+        <div class="conn-inner">
+          <section class="md-surface-card ch-bridge-card" data-obsidian-bridge="1" aria-label="Obsidian 知识库入口已统一">
+            <div class="ch-bridge-head">
+              <div style="display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap;">
+                <span class="row-ic" style="width:38px;height:38px;border-radius:10px;flex:none;">${channelIconSvg("notes.obsidian")}</span>
+                <div style="min-width:0;">
+                  <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                    <strong style="font-size:16px;">Obsidian / 本地 Markdown 知识库</strong>
+                    <span class="origin-badge first-party">官方</span>
+                    <span class="chip">内置</span>
+                    <span class="chip ok">已统一至「知识」标签页</span>
+                    ${isDisabled ? `<span class="chip amber">当前已关闭</span>` : ""}
+                  </div>
+                  <div style="font-size:12.5px;color:var(--fg-2);margin-top:4px;line-height:1.6;">
+                    为了避免重复入口，Obsidian 与本地 Markdown 的阅读、目录浏览、只读全文渲染与星图关联已统一收敛到左侧「知识」标签页；后台 MCP 检索与证据链保持完全连通。
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="stat-strip" style="margin:0;">
+              <div class="stat-cell">
+                <div class="stat-num tnum">${fmtNum(total)}</div>
+                <div class="stat-lbl">历史已同步笔记事件</div>
+                <div class="stat-sub">证据链与检索保持完整</div>
+              </div>
+              <div class="stat-cell">
+                <div class="stat-num tnum">${fmtNum(shareable)}</div>
+                <div class="stat-lbl">Agent 可见条目</div>
+                <div class="stat-sub">${esc(privacyLabel(effPriv))}</div>
+              </div>
+              <div class="stat-cell">
+                <div class="stat-num" style="font-size:16px;">单库 / 双库</div>
+                <div class="stat-lbl">挂载模式</div>
+                <div class="stat-sub">支持同目录自动去重或附加只读笔记库</div>
+              </div>
+            </div>
+            <div class="ch-bridge-acts">
+              <button type="button" class="md-btn md-btn--filled" data-ch-action="jump-knowledge-tab">前往「知识」阅读与图谱 →</button>
+              <button type="button" class="md-btn md-btn--tonal" data-ch-action="jump-knowledge-list">浏览全部本地笔记</button>
+              <button type="button" class="md-btn md-btn--outlined" data-ch-action="open-plugins-market">管理内置模块开关</button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function _buildSyncButtonHtml(ch, labelOverride, variant = "filled") {
   const isPlugin = Boolean(ch.is_plugin);
   const acts = ch.actions || [];
@@ -2838,6 +2931,9 @@ function _buildSyncButtonHtml(ch, labelOverride, variant = "filled") {
     if (!primaryAct) return "";
     const txt = labelOverride || (useNativeCal ? "原生同步" : "同步");
     return `<button type="button" class="md-btn ${btnTone} md-btn--compact" data-action="plugin-action" data-plugin-id="${esc(ch.plugin_id)}" data-action-id="${esc(primaryAct.id)}" data-label="${esc(primaryAct.label)}" data-source="${esc(ch.source)}">${esc(txt)}</button>`;
+  }
+  if (useNativeCal) {
+    return `<button type="button" class="md-btn ${btnTone} md-btn--compact" data-ch-action="sync-cal-native" data-plugin-id="">${esc(labelOverride || "原生同步")}</button>`;
   }
   if (!ch.collector_name) return "";
   return `<button type="button" class="md-btn ${btnTone} md-btn--compact" data-ch-action="sync-first-party" data-collector="${esc(ch.collector_name)}" data-source="${esc(ch.source)}">${esc(labelOverride || "同步")}</button>`;
@@ -3855,7 +3951,7 @@ function renderRawStreamPluginWorkspace(ch) {
           <div class="mid-head-top">
             <div style="display:flex;align-items:center;gap:6px;min-width:0;">
               <span class="mid-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(channelDisplayName(ch))}">${esc(channelSidebarName(ch))}</span>
-              <span class="origin-badge ${isPlugin ? "community" : "first-party"}">${isPlugin ? "社区" : "官方"}</span>
+              <span class="origin-badge ${isPlugin && !ch.builtin_official ? "community" : "first-party"}">${isPlugin && !ch.builtin_official ? "社区" : "官方"}</span>
               ${ds.configured ? `<span class="dot ${ds.running ? "ok" : "amber"}" title="${ds.running ? "守护进程运行中" : "守护进程未启动"}"></span>` : ""}
             </div>
             <div style="display:flex;align-items:center;gap:5px;flex:none;">

@@ -693,7 +693,19 @@ function fmtClockOnly(tsMs) {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-function _mdInline(rawEscaped) {
+function _stripYamlFrontmatter(text) {
+  const s = String(text || "").replace(/\r\n/g, "\n");
+  if (!s.startsWith("---\n") && !s.startsWith("---\r\n")) return s;
+  const endMatch = s.slice(4).match(/^---[ \t]*(?:\n|$)/m);
+  if (!endMatch || typeof endMatch.index !== "number") return s;
+  const fmBlock = s.slice(4, 4 + endMatch.index);
+  // Require at least one YAML key: value line so a leading horizontal rule is not mistakenly stripped
+  if (!/^[A-Za-z0-9_.\u4e00-\u9fff-]+\s*:/m.test(fmBlock)) return s;
+  return s.slice(4 + endMatch.index + endMatch[0].length);
+}
+
+function _mdInline(rawEscaped, opts) {
+  const options = opts || {};
   let s = String(rawEscaped || "").replace(/\u0000/g, "");
   const tokens = [];
   const stash = (html) => {
@@ -703,6 +715,35 @@ function _mdInline(rawEscaped) {
   };
   const restoreOne = (txt) => txt.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
   s = s.replace(/`([^`\n]+)`/g, (_, inner) => stash(`<code>${inner}</code>`));
+  // Optional XSS-safe [[wiki-link]] / [[target|alias]] buttons for Knowledge read-only Markdown reader.
+  // Input is already HTML-escaped via esc(); reject dangerous URI schemes strictly.
+  if (options.enableWikiLinks) {
+    s = s.replace(/\[\[([^\[\]\n]{1,220})\]\]/g, (_, rawInner) => {
+      const pipeIdx = rawInner.indexOf("|");
+      const targetPart = (pipeIdx >= 0 ? rawInner.slice(0, pipeIdx) : rawInner).trim();
+      const aliasPart = pipeIdx >= 0 ? rawInner.slice(pipeIdx + 1).trim() : "";
+      if (!targetPart || /^(?:javascript|vbscript|data)\s*:/i.test(targetPart)) {
+        return stash(`<code>[[${rawInner}]]</code>`);
+      }
+      const cleanTarget = targetPart.split("#")[0].trim();
+      let labelHtml = aliasPart;
+      if (!labelHtml) {
+        if (typeof options.resolveWikiLabel === "function") {
+          try {
+            const resolved = options.resolveWikiLabel(cleanTarget || targetPart);
+            if (resolved) labelHtml = esc(resolved);
+          } catch (_) {}
+        }
+        if (!labelHtml) {
+          const base = (cleanTarget || targetPart).replace(/\.md$/i, "");
+          labelHtml = base.includes("/") ? base.split("/").pop() : base;
+        }
+      }
+      return stash(
+        `<button type="button" class="kn-md-wikilink" data-kn-action="vault-wikilink" data-wiki-target="${cleanTarget || targetPart}">${labelHtml}</button>`,
+      );
+    });
+  }
   // Handle file:// Markdown images/links BEFORE emitting any <a> tags and stash emitted HTML
   // so no later regex can cross tag boundaries (prevents stored XSS & `*` mangling in filenames).
   s = s.replace(_MD_FILE_IMG_RE, (_, alt) => String(alt || "").trim());
@@ -718,9 +759,14 @@ function _mdInline(rawEscaped) {
     const trail = m ? m[2] : "";
     return stash(`<code>${_mdBareFileLabel(urlPart)}</code>`) + trail;
   });
+  // Strictly allow only http:// and https:// links; neutralize javascript:/data:/vbscript: links into inert text
   s = s.replace(
     /\[([^\]\n]{1,240})\]\((https?:\/\/[^\s<>'"\)\u0000]{1,1024})\)/g,
     (_, label, url) => stash(`<a href="${url}" target="_blank" rel="noopener noreferrer">${restoreOne(label)}</a>`),
+  );
+  s = s.replace(
+    /\[([^\]\n]{1,240})\]\((?:javascript|vbscript|data)\s*:[^)\n]*\)/gi,
+    (_, label) => stash(`<span class="md-blocked-link">${restoreOne(label)}</span>`),
   );
   s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
@@ -771,8 +817,13 @@ function _isMdTableSep(line) {
   return cells.length >= 1 && cells.every(c => /^:?-{3,}:?$/.test(c));
 }
 
-function renderSafeMarkdown(text) {
-  const src = String(text || "").replace(/\r\n/g, "\n").trim();
+function renderSafeMarkdown(text, opts) {
+  const options = opts || {};
+  let rawSrc = String(text || "").replace(/\r\n/g, "\n");
+  if (options.stripFrontmatter !== false) {
+    rawSrc = _stripYamlFrontmatter(rawSrc);
+  }
+  const src = rawSrc.trim();
   if (!src) return `<p style="color:var(--muted);">（暂无正文内容）</p>`;
   const lines = src.split("\n");
   const out = [];
@@ -783,7 +834,7 @@ function renderSafeMarkdown(text) {
 
   const flushPara = () => {
     if (!paraBuf.length) return;
-    out.push(`<p>${paraBuf.map(l => _mdInline(esc(l))).join("<br />")}</p>`);
+    out.push(`<p>${paraBuf.map(l => _mdInline(esc(l), options)).join("<br />")}</p>`);
     paraBuf = [];
   };
   const closeList = () => {
@@ -835,12 +886,12 @@ function renderSafeMarkdown(text) {
       const colCount = Math.max(headers.length, sepCells.length);
       const headHtml = Array.from({ length: colCount }, (_, ci) => {
         const align = aligns[ci] ? ` style="text-align:${aligns[ci]};"` : "";
-        return `<th${align}>${_mdInline(esc(headers[ci] || ""))}</th>`;
+        return `<th${align}>${_mdInline(esc(headers[ci] || ""), options)}</th>`;
       }).join("");
       const bodyHtml = bodyRows.map(row => `<tr>${
         Array.from({ length: colCount }, (_, ci) => {
           const align = aligns[ci] ? ` style="text-align:${aligns[ci]};"` : "";
-          return `<td${align}>${_mdInline(esc(row[ci] || ""))}</td>`;
+          return `<td${align}>${_mdInline(esc(row[ci] || ""), options)}</td>`;
         }).join("")
       }</tr>`).join("");
       out.push(`<div class="md-table-wrap"><table><thead><tr>${headHtml}</tr></thead>${bodyHtml ? `<tbody>${bodyHtml}</tbody>` : ""}</table></div>`);
@@ -851,7 +902,7 @@ function renderSafeMarkdown(text) {
       flushPara();
       closeList();
       const lvl = hMatch[1].length;
-      out.push(`<h${lvl}>${_mdInline(esc(hMatch[2].trim()))}</h${lvl}>`);
+      out.push(`<h${lvl}>${_mdInline(esc(hMatch[2].trim()), options)}</h${lvl}>`);
       continue;
     }
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(ln.trim())) {
@@ -864,21 +915,27 @@ function renderSafeMarkdown(text) {
     if (bqMatch) {
       flushPara();
       closeList();
-      out.push(`<blockquote>${_mdInline(esc(bqMatch[1]))}</blockquote>`);
+      out.push(`<blockquote>${_mdInline(esc(bqMatch[1]), options)}</blockquote>`);
       continue;
     }
     const ulMatch = ln.match(/^\s*[-*+]\s+(.+)$/);
     if (ulMatch) {
       flushPara();
       if (listType !== "ul") { closeList(); out.push("<ul>"); listType = "ul"; }
-      out.push(`<li>${_mdInline(esc(ulMatch[1]))}</li>`);
+      const taskMatch = ulMatch[1].match(/^\[([ xX])\]\s+(.+)$/);
+      if (taskMatch) {
+        const checked = taskMatch[1].toLowerCase() === "x";
+        out.push(`<li class="md-task-item"><span class="md-task-box ${checked ? "is-checked" : ""}" aria-hidden="true">${checked ? "✓" : ""}</span><span>${_mdInline(esc(taskMatch[2]), options)}</span></li>`);
+      } else {
+        out.push(`<li>${_mdInline(esc(ulMatch[1]), options)}</li>`);
+      }
       continue;
     }
     const olMatch = ln.match(/^\s*\d+\.\s+(.+)$/);
     if (olMatch) {
       flushPara();
       if (listType !== "ol") { closeList(); out.push("<ol>"); listType = "ol"; }
-      out.push(`<li>${_mdInline(esc(olMatch[1]))}</li>`);
+      out.push(`<li>${_mdInline(esc(olMatch[1]), options)}</li>`);
       continue;
     }
     closeList();
@@ -912,6 +969,7 @@ function channelIconSvg(source) {
     "email.local": `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M22 7l-10 6L2 7"/></svg>`,
     "calendar.local": `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`,
     "notes.obsidian": `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`,
+    "dev.github": `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>`,
     location: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>`,
   };
   return map[source] || `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8"/></svg>`;
@@ -1429,15 +1487,23 @@ function renderSidebar() {
   const chData = STATE.channels || {};
   const all = chData.channels || [];
   const isReserved = c => c.category === "reserved" || c.category === "planned";
+  // REC-280 & REC-275: Hide Obsidian (unified into Knowledge tab), vault (primary nav), disabled built-ins, and reserved slots from sidebar Channels.
+  const isHiddenFromChannelsSidebar = c => (
+    c.source === "vault"
+    || c.source === "notes.obsidian"
+    || c.unified_into === "knowledge"
+    || c.enabled === false
+    || isReserved(c)
+  );
 
   const coreSources = all
-    .filter(c => c.source !== "vault" && !c.is_plugin && !isReserved(c))
+    .filter(c => !c.is_plugin && !isHiddenFromChannelsSidebar(c))
     .sort((a, b) => {
       const ia = CHANNEL_ORDER.indexOf(a.source);
       const ib = CHANNEL_ORDER.indexOf(b.source);
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     });
-  const pluginSources = all.filter(c => c.is_plugin);
+  const pluginSources = all.filter(c => c.is_plugin && !isHiddenFromChannelsSidebar(c));
   const unifiedConnectors = [...coreSources, ...pluginSources];
 
   const primaryItems = [

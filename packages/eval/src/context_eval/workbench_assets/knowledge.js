@@ -42,7 +42,13 @@ const KN_STATE = {
   vaultSelectedRawKeys: {},
   vaultOrganizing: null,      // { action, phase, phaseLabel, startedAt, targetPaths, rawKeys, runner }
   vaultLastResult: null,      // { ok, message, at }
-  vaultSelectedPath: "",      // currently inspected wiki page rel_path
+  vaultSelectedPath: "",      // currently inspected wiki page or local note rel_path
+  vaultReaderExpanded: false, // strictly read-only full Markdown reader expansion state
+  vaultPageCache: {},         // rel_path -> full /api/v1/knowledge/vault/page payload
+  vaultPageLoading: {},       // rel_path -> boolean
+  vaultPageError: {},         // rel_path -> string
+  vaultListScope: "structured", // structured | notes (REC-280: structured wiki pages vs all local notes / folders)
+  vaultFolderFilter: "all",   // folder filter inside notes list scope
   vaultShowInbox: false,
   vaultExpandedPages: {},
   vaultShowLintDetails: false,
@@ -348,6 +354,8 @@ async function loadKnowledgeVaultOverview(opts) {
     if (!data || typeof data.configured !== "boolean") return false;
     KN_STATE.vaultAvailable = true;
     KN_STATE.vaultOverview = data;
+    KN_STATE.vaultPageCache = {};
+    KN_STATE.vaultPageError = {};
     if (data.lint) KN_STATE.vaultLintReport = data.lint;
     else if (!data.configured) KN_STATE.vaultLintReport = null;
     if (KN_STATE.status && data.context_config) KN_STATE.status.config = data.context_config;
@@ -376,13 +384,108 @@ async function openVaultInApp(relPath, mode) {
   }
 }
 
+function _knFindAnyVaultItem(ov, relPath) {
+  const rp = String(relPath || "").trim();
+  if (!rp) return null;
+  const atlasPages = _KN_ATLAS.pages.length ? _KN_ATLAS.pages : ((ov && Array.isArray(ov.pages)) ? ov.pages : []);
+  const atlasIdx = atlasPages.findIndex((p) => p && p.rel_path === rp);
+  if (atlasIdx >= 0) {
+    return { item: atlasPages[atlasIdx], atlasIdx, isLocalOnlyNote: false };
+  }
+  const localNotes = (ov && Array.isArray(ov.local_notes)) ? ov.local_notes : [];
+  const noteHit = localNotes.find((n) => n && n.rel_path === rp);
+  if (noteHit) {
+    return { item: noteHit, atlasIdx: -1, isLocalOnlyNote: true };
+  }
+  return null;
+}
+
+function _knBuildWikiTitleIndex(ov) {
+  const map = new Map();
+  const addEntry = (item) => {
+    if (!item || !item.rel_path) return;
+    const rel = String(item.rel_path || "").trim();
+    const disp = String(item.display_path || rel).trim();
+    const slug = String(item.slug || "").trim();
+    const title = String(item.title || "").trim();
+    const catPlural = { concept: "concepts", map: "maps", connection: "connections" }[String(item.category || "")] || "";
+    const keys = [];
+    if (rel) {
+      const rcf = rel.toLowerCase();
+      keys.push(rcf);
+      if (rcf.endsWith(".md")) keys.push(rcf.slice(0, -3));
+      if (rcf.startsWith("wiki/")) {
+        const short = rcf.slice(5);
+        keys.push(short);
+        if (short.endsWith(".md")) keys.push(short.slice(0, -3));
+      }
+    }
+    if (disp && disp !== rel) {
+      const dcf = disp.toLowerCase();
+      keys.push(dcf);
+      if (dcf.endsWith(".md")) keys.push(dcf.slice(0, -3));
+    }
+    if (catPlural && slug) keys.push(`${catPlural}/${slug.toLowerCase()}`);
+    if (slug) keys.push(slug.toLowerCase());
+    if (title) keys.push(title.toLowerCase());
+    keys.forEach((k) => {
+      if (k && !map.has(k)) map.set(k, item);
+    });
+  };
+  const pages = _KN_ATLAS.pages.length ? _KN_ATLAS.pages : ((ov && Array.isArray(ov.pages)) ? ov.pages : []);
+  pages.forEach(addEntry);
+  const localNotes = (ov && Array.isArray(ov.local_notes)) ? ov.local_notes : [];
+  localNotes.forEach(addEntry);
+  return map;
+}
+
+function _knResolveWikiLinkTarget(rawTarget) {
+  const ov = KN_STATE.vaultOverview || {};
+  const clean = String(rawTarget || "").split("|")[0].split("#")[0].trim();
+  if (!clean) return null;
+  const idx = _knBuildWikiTitleIndex(ov);
+  const low = clean.toLowerCase();
+  const noExt = low.endsWith(".md") ? low.slice(0, -3) : low;
+  const base = noExt.includes("/") ? noExt.split("/").pop() : noExt;
+  return idx.get(low) || idx.get(noExt) || idx.get(base) || null;
+}
+
+async function loadVaultPageFull(relPath, opts) {
+  const rp = String(relPath || "").trim();
+  if (!rp) return null;
+  const options = opts || {};
+  if (!options.force && KN_STATE.vaultPageCache[rp] && KN_STATE.vaultPageCache[rp].full_loaded) {
+    return KN_STATE.vaultPageCache[rp];
+  }
+  KN_STATE.vaultPageLoading[rp] = true;
+  delete KN_STATE.vaultPageError[rp];
+  _knRefreshAtlasInspectorOnly();
+  try {
+    const qs = new URLSearchParams({ path: rp, full: "1" });
+    const res = await fetch("/api/v1/knowledge/vault/page?" + qs.toString());
+    const data = await res.json();
+    if (!res.ok) throw new Error((data && data.detail) || "加载全文失败");
+    KN_STATE.vaultPageCache[rp] = data;
+    return data;
+  } catch (err) {
+    KN_STATE.vaultPageError[rp] = String((err && err.message) || err);
+    return null;
+  } finally {
+    delete KN_STATE.vaultPageLoading[rp];
+    if (STATE.tab === "knowledge") _knRefreshAtlasInspectorOnly();
+  }
+}
+
 function copyVaultPageForAgent(relPath) {
   const ov = KN_STATE.vaultOverview || {};
-  const pages = Array.isArray(ov.pages) ? ov.pages : [];
-  const pg = pages.find((x) => x.rel_path === relPath);
+  const found = _knFindAnyVaultItem(ov, relPath);
+  const pg = found && found.item;
   if (!pg) return;
   const rootPath = (ov.storage && ov.storage.path) || (ov.config && ov.config.vault_path) || "";
-  const fullPath = rootPath ? `${String(rootPath).replace(/\/+$/, "")}/${pg.rel_path}` : pg.rel_path;
+  const disp = pg.display_path || pg.rel_path;
+  const fullPath = (!String(pg.rel_path || "").startsWith("@ext/") && rootPath)
+    ? `${String(rootPath).replace(/\/+$/, "")}/${disp}`
+    : disp;
   const lines = [
     `请参考我个人知识库中的这篇笔记：${pg.title}`,
     `原文件路径：${fullPath}`,
@@ -455,6 +558,7 @@ function _knCaptureVaultSettingsDraft() {
     if (el) draft[key] = Boolean(el.checked);
   };
   setVal("knVaultCfgPath", "vault_path");
+  setVal("knVaultCfgExtraPaths", "extra_note_paths_text");
   setChk("knVaultCfgMcp", "mcp_recall_enabled");
   setVal("knVaultCfgMode", "trigger_mode");
   setVal("knVaultCfgOpenMode", "open_mode");
@@ -868,6 +972,7 @@ async function runVaultAgentTrigger(action, explicitTargets) {
 
 async function saveVaultTriggerAndContextSettings() {
   const pathEl = document.getElementById("knVaultCfgPath");
+  const extraPathsEl = document.getElementById("knVaultCfgExtraPaths");
   const modeEl = document.getElementById("knVaultCfgMode");
   const hourEl = document.getElementById("knVaultCfgHour");
   const minEl = document.getElementById("knVaultCfgMin");
@@ -958,6 +1063,12 @@ async function saveVaultTriggerAndContextSettings() {
   const isUnbinding = Boolean(pathEl && !pathEl.value.trim() && String(vcfg.vault_path || "").trim());
   if (pathEl) {
     vaultPatch.vault_path = pathEl.value.trim();
+  }
+  if (extraPathsEl) {
+    vaultPatch.extra_note_paths = String(extraPathsEl.value || "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
   }
   const ctxPatch = {
     include_ai_chat: _boolOr(aiChatEl, vd.include_ai_chat, ccfg.include_ai_chat, false),
@@ -2310,34 +2421,85 @@ function _knAtlasStartLoop() {
 
 function _knAtlasRenderInspectorHtml(ov) {
   if (!KN_STATE.vaultSelectedPath) return "";
+  const found = _knFindAnyVaultItem(ov, KN_STATE.vaultSelectedPath);
+  if (!found || !found.item) return "";
+  const pg = found.item;
   const pages = _KN_ATLAS.pages.length ? _KN_ATLAS.pages : ((ov && Array.isArray(ov.pages)) ? ov.pages : []);
-  const idx = pages.findIndex((p) => p.rel_path === KN_STATE.vaultSelectedPath);
-  if (idx < 0) return "";
-  const pg = pages[idx];
-  const nbs = (_KN_ATLAS.neighbors[idx] || []).slice(0, 8).map((nbIdx) => pages[nbIdx]).filter(Boolean);
-  const deg = Number(pg._deg ?? pg.degree ?? pg.link_count ?? 0);
+  const nbs = found.atlasIdx >= 0
+    ? (_KN_ATLAS.neighbors[found.atlasIdx] || []).slice(0, 8).map((nbIdx) => pages[nbIdx]).filter(Boolean)
+    : [];
+  const deg = Number(pg._deg ?? pg.degree ?? (pg.links ? pg.links.length : 0) ?? pg.link_count ?? 0);
+  const expanded = Boolean(KN_STATE.vaultReaderExpanded);
+  const fullData = KN_STATE.vaultPageCache[pg.rel_path] || null;
+  const isLoadingFull = Boolean(KN_STATE.vaultPageLoading[pg.rel_path]);
+  const loadErr = KN_STATE.vaultPageError[pg.rel_path] || "";
+  const catLabel = pg.category_label
+    || (pg.is_daily_note ? "每日笔记" : (pg.is_structured_wiki === false ? "本地笔记" : "笔记"));
+  const wikiIdx = expanded ? _knBuildWikiTitleIndex(ov) : null;
+  const resolveWikiLabel = (rawT) => {
+    if (!wikiIdx) return "";
+    const low = String(rawT || "").trim().toLowerCase();
+    const noExt = low.endsWith(".md") ? low.slice(0, -3) : low;
+    const base = noExt.includes("/") ? noExt.split("/").pop() : noExt;
+    const hit = wikiIdx.get(low) || wikiIdx.get(noExt) || wikiIdx.get(base);
+    return hit && hit.title ? hit.title : "";
+  };
+
+  let readerBodyHtml = "";
+  if (expanded) {
+    if (isLoadingFull && !fullData) {
+      readerBodyHtml = `<div class="kn-reader-status">正在加载完整只读正文…</div>`;
+    } else if (loadErr && !fullData) {
+      readerBodyHtml = `
+        <div class="kn-reader-status is-err">
+          <span>无法读取全文：${esc(loadErr)}</span>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-reload-reader" data-rel-path="${esc(pg.rel_path)}">重试</button>
+        </div>`;
+    } else if (fullData) {
+      const mdSrc = fullData.markdown !== undefined ? fullData.markdown : (fullData.excerpt_markdown || "");
+      const rendered = typeof renderSafeMarkdown === "function"
+        ? renderSafeMarkdown(mdSrc, { stripFrontmatter: true, enableWikiLinks: true, resolveWikiLabel })
+        : `<pre>${esc(mdSrc)}</pre>`;
+      readerBodyHtml = `
+        <div class="kn-reader-bar">
+          <span class="kn-reader-ro-badge">只读 Markdown 预览</span>
+          ${fullData.vault_name ? `<span class="kn-reader-meta-chip">${esc(fullData.vault_name)}</span>` : ""}
+          ${fullData.total_chars ? `<span class="kn-reader-meta-chip tnum">${fmtNum(fullData.total_chars)} 字</span>` : ""}
+        </div>
+        ${fullData.truncated ? `
+          <div class="kn-reader-trunc-note tnum">全文共 ${fmtNum(fullData.total_chars || 0)} 字，当前已只读展示前 ${fmtNum(fullData.max_chars || 0)} 字；如需编辑或阅读超长原文，请点击下方在 Obsidian 中打开。</div>
+        ` : ""}
+        <div class="kn-reader-prose md-prose" data-readonly-reader="1">${rendered}</div>
+      `;
+    }
+  }
 
   return `
-    <aside class="kn-atlas-inspector" aria-label="知识轻预览">
+    <aside class="kn-atlas-inspector ${expanded ? "is-reader-expanded" : ""}" data-reader-mode="readonly" aria-label="知识只读预览">
       <div class="kn-atlas-inspector-body">
         <div class="kn-atlas-inspector-head">
           <div style="min-width:0">
-            <div class="kn-atlas-inspector-meta tnum">${esc(pg.category_label || "笔记")} · ${fmtNum(deg)} 条关联${pg.updated_date ? ` · ${esc(pg.updated_date)}` : ""}</div>
+            <div class="kn-atlas-inspector-meta tnum">${esc(catLabel)}${pg.folder ? ` · ${esc(pg.folder)}` : ""} · ${fmtNum(deg)} 条关联${pg.updated_date ? ` · ${esc(pg.updated_date)}` : ""}</div>
             <h2 class="kn-atlas-serif kn-atlas-inspector-title">${esc(pg.title)}</h2>
           </div>
-          <button type="button" class="md-icon-btn" data-kn-action="vault-close-inspector" aria-label="关闭预览">${_KN_SVG.close}</button>
+          <div class="kn-atlas-head-acts">
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-toggle-reader" data-rel-path="${esc(pg.rel_path)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起全文" : "展开全文阅读"}</button>
+            <button type="button" class="md-icon-btn" data-kn-action="vault-close-inspector" aria-label="关闭预览">${_KN_SVG.close}</button>
+          </div>
         </div>
 
-        ${pg.summary ? `<p class="kn-atlas-inspector-summary">${esc(pg.summary)}</p>` : ""}
+        ${expanded ? readerBodyHtml : `
+          ${pg.summary ? `<p class="kn-atlas-inspector-summary">${esc(pg.summary)}</p>` : ""}
 
-        ${(pg.bullets || []).length ? `
-          <div>
-            <div class="kn-atlas-sec-lbl">核心要点</div>
-            <ul class="kn-atlas-bullets">
-              ${(pg.bullets || []).slice(0, 4).map((b) => `<li>${esc(b)}</li>`).join("")}
-            </ul>
-          </div>
-        ` : ""}
+          ${(pg.bullets || []).length ? `
+            <div>
+              <div class="kn-atlas-sec-lbl">核心要点</div>
+              <ul class="kn-atlas-bullets">
+                ${(pg.bullets || []).slice(0, 4).map((b) => `<li>${esc(b)}</li>`).join("")}
+              </ul>
+            </div>
+          ` : ""}
+        `}
 
         ${nbs.length ? `
           <div>
@@ -2352,6 +2514,8 @@ function _knAtlasRenderInspectorHtml(ov) {
       </div>
       <div class="kn-atlas-inspector-foot">
         <button type="button" class="md-btn md-btn--filled md-btn--compact" data-kn-action="vault-open" data-rel-path="${esc(pg.rel_path)}" data-open-mode="auto">打开原文件</button>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-open" data-rel-path="${esc(pg.rel_path)}" data-open-mode="obsidian">在 Obsidian 中打开 ↗</button>
+        ${expanded ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-open" data-rel-path="${esc(pg.rel_path)}" data-open-mode="default">默认编辑器打开</button>` : ""}
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-copy-agent" data-rel-path="${esc(pg.rel_path)}">复制给 Agent</button>
       </div>
     </aside>
@@ -2506,11 +2670,13 @@ function _knAtlasBindCanvas() {
     _KN_ATLAS.panning = false;
     canvas.style.cursor = _KN_ATLAS.hoverIdx >= 0 ? "pointer" : "grab";
     if (clicked >= 0 && _KN_ATLAS.pages[clicked]) {
-      KN_STATE.vaultSelectedPath = _KN_ATLAS.pages[clicked].rel_path;
+      const nextRp = _KN_ATLAS.pages[clicked].rel_path;
+      KN_STATE.vaultSelectedPath = nextRp;
       KN_STATE.vaultShowInbox = false;
       KN_STATE.showSettings = false;
       _knAtlasFlyTo(clicked);
       _knRefreshAtlasInspectorOnly();
+      if (KN_STATE.vaultReaderExpanded) loadVaultPageFull(nextRp);
     } else if (clickedBg && KN_STATE.vaultSelectedPath) {
       KN_STATE.vaultSelectedPath = "";
       _knRefreshAtlasInspectorOnly();
@@ -2589,6 +2755,9 @@ function renderKnowledgeVaultView(el) {
 
   const vd = KN_STATE.vaultSettingsDraft || {};
   const pathValDraft = vd.vault_path !== undefined ? String(vd.vault_path) : String(vcfg.vault_path || "");
+  const extraPathsDraft = vd.extra_note_paths_text !== undefined
+    ? String(vd.extra_note_paths_text)
+    : (Array.isArray(vcfg.extra_note_paths) ? vcfg.extra_note_paths.join("\n") : "");
   const mcpDraft = vd.mcp_recall_enabled !== undefined ? Boolean(vd.mcp_recall_enabled) : (vcfg.mcp_recall_enabled !== false);
   const openModeDraft = vd.open_mode !== undefined ? String(vd.open_mode) : String(vcfg.open_mode || "default");
   const hourDraft = vd.schedule_hour !== undefined ? vd.schedule_hour : (vcfg.schedule_hour ?? 23);
@@ -2741,8 +2910,12 @@ function renderKnowledgeVaultView(el) {
               <div class="pop-menu kn-settings-pop" role="dialog" aria-label="知识库与定时整理设置">
                 <div class="kn-pop-title">知识库与定时整理设置</div>
                 <label class="kn-pop-field">
-                  <span>本地目录（支持 GitHub / iCloud / 本地文件夹）</span>
+                  <span>主知识库目录（支持 Obsidian Vault / GitHub / iCloud 本地目录）</span>
                   <input id="knVaultCfgPath" type="text" value="${esc(pathValDraft)}" title="${esc(pathValDraft)}" placeholder="/Users/.../MyKnowledge" />
+                </label>
+                <label class="kn-pop-field">
+                  <span>附加只读本地笔记目录（可选 · 双库挂载，每行一个路径；同路径自动去重）</span>
+                  <textarea id="knVaultCfgExtraPaths" class="kn-pop-textarea" rows="2" placeholder="/Users/.../MyObsidianVault">${esc(extraPathsDraft)}</textarea>
                 </label>
                 <label class="kn-pop-check">
                   <input id="knVaultCfgMcp" type="checkbox" ${mcpDraft ? "checked" : ""} />
@@ -2940,10 +3113,21 @@ function renderKnowledgeVaultView(el) {
       : _KN_ATLAS.pages.filter((p) => KN_STATE.vaultCategory === "all" || p.category === KN_STATE.vaultCategory)
           .slice()
           .sort((a, b) => (b._deg || 0) - (a._deg || 0));
+    const localNotes = Array.isArray(ov.local_notes) ? ov.local_notes : [];
+    const noteFolders = Array.isArray(ov.folders) ? ov.folders : [];
+    const mountedVaults = Array.isArray(ov.mounted_vaults) ? ov.mounted_vaults : [];
+    const vaultModeLabel = ov.vault_mode === "dual"
+      ? `双库挂载模式 · ${fmtNum(mountedVaults.length || 2)} 个目录`
+      : "单库统一模式";
+    const listScope = KN_STATE.vaultListScope === "notes" ? "notes" : "structured";
+    const activeFolder = KN_STATE.vaultFolderFilter || "all";
+    const localNotesFiltered = activeFolder === "all"
+      ? localNotes
+      : localNotes.filter((n) => String(n.folder || "根目录") === activeFolder);
 
     const hasInspector = Boolean(
       KN_STATE.vaultSelectedPath &&
-      _KN_ATLAS.pages.some((p) => p.rel_path === KN_STATE.vaultSelectedPath)
+      _knFindAnyVaultItem(ov, KN_STATE.vaultSelectedPath)
     );
     const listStageHtml = !isGraphMode ? `
       <div class="kn-atlas-list-stage ${hasInspector ? "has-inspector" : ""}" aria-label="知识列表">
@@ -2966,43 +3150,79 @@ function renderKnowledgeVaultView(el) {
               ${KN_STATE.vaultQuery ? `<button type="button" class="mv2-search-clear" data-kn-action="vault-clear-search" aria-label="清空搜索">×</button>` : ""}
             </div>
           </div>
-          <div class="kn-atlas-list-tabs" role="tablist">
-            <button type="button" class="kn-atlas-dock-btn ${KN_STATE.vaultCategory === "all" ? "on" : ""}" data-kn-action="vault-cat" data-cat="all">全部 ${fmtNum(counts.total || pages.length)}</button>
-            <button type="button" class="kn-atlas-dock-btn ${KN_STATE.vaultCategory === "map" ? "on" : ""}" data-kn-action="vault-cat" data-cat="map">主题地图 ${fmtNum(counts.maps || 0)}</button>
-            <button type="button" class="kn-atlas-dock-btn ${KN_STATE.vaultCategory === "concept" ? "on" : ""}" data-kn-action="vault-cat" data-cat="concept">概念 ${fmtNum(counts.concepts || 0)}</button>
-            <button type="button" class="kn-atlas-dock-btn ${KN_STATE.vaultCategory === "connection" ? "on" : ""}" data-kn-action="vault-cat" data-cat="connection">关联 ${fmtNum(counts.connections || 0)}</button>
-            <button type="button" class="kn-atlas-dock-btn ${KN_STATE.vaultCategory === "logs" ? "on" : ""}" data-kn-action="vault-cat" data-cat="logs">更新日志</button>
+          <div class="kn-scope-bar">
+            <div class="kn-scope-seg" role="tablist" aria-label="知识浏览范围">
+              <button type="button" class="kn-atlas-dock-btn ${listScope === "structured" ? "on" : ""}" role="tab" aria-selected="${listScope === "structured"}" data-kn-action="vault-list-scope" data-scope="structured">结构化知识页 <span class="tnum">${fmtNum(counts.structured_total ?? counts.total ?? pages.length)}</span></button>
+              <button type="button" class="kn-atlas-dock-btn ${listScope === "notes" ? "on" : ""}" role="tab" aria-selected="${listScope === "notes"}" data-kn-action="vault-list-scope" data-scope="notes">全部本地笔记 / 目录浏览 <span class="tnum">${fmtNum(counts.local_notes_total ?? localNotes.length)}</span></button>
+            </div>
+            <span class="kn-vault-mode-pill tnum" data-vault-mode="${esc(ov.vault_mode || "unified")}">${esc(vaultModeLabel)}</span>
           </div>
-          ${KN_STATE.vaultCategory === "logs" ? (
-            logs.length ? logs.map((lg) => `
-              <article class="kn-log-card">
-                <div class="kn-log-head">
-                  <strong class="kn-atlas-serif">${_knRenderInlineMd(lg.title)}</strong>
-                  <span class="kn-atlas-meta tnum">${esc(lg.date)}</span>
+          ${listScope === "structured" ? `
+            <div class="kn-atlas-list-tabs" role="tablist">
+              <button type="button" class="kn-atlas-dock-btn ${KN_STATE.vaultCategory === "all" ? "on" : ""}" data-kn-action="vault-cat" data-cat="all">全部 ${fmtNum(counts.total || pages.length)}</button>
+              <button type="button" class="kn-atlas-dock-btn ${KN_STATE.vaultCategory === "map" ? "on" : ""}" data-kn-action="vault-cat" data-cat="map">主题地图 ${fmtNum(counts.maps || 0)}</button>
+              <button type="button" class="kn-atlas-dock-btn ${KN_STATE.vaultCategory === "concept" ? "on" : ""}" data-kn-action="vault-cat" data-cat="concept">概念 ${fmtNum(counts.concepts || 0)}</button>
+              <button type="button" class="kn-atlas-dock-btn ${KN_STATE.vaultCategory === "connection" ? "on" : ""}" data-kn-action="vault-cat" data-cat="connection">关联 ${fmtNum(counts.connections || 0)}</button>
+              <button type="button" class="kn-atlas-dock-btn ${KN_STATE.vaultCategory === "logs" ? "on" : ""}" data-kn-action="vault-cat" data-cat="logs">更新日志</button>
+            </div>
+            ${KN_STATE.vaultCategory === "logs" ? (
+              logs.length ? logs.map((lg) => `
+                <article class="kn-log-card">
+                  <div class="kn-log-head">
+                    <strong class="kn-atlas-serif">${_knRenderInlineMd(lg.title)}</strong>
+                    <span class="kn-atlas-meta tnum">${esc(lg.date)}</span>
+                  </div>
+                  ${lg.finding ? `<div class="kn-stage-item-sub">${_knRenderInlineMd(lg.finding)}</div>` : ""}
+                </article>
+              `).join("") : `<div class="kn-rail-empty">暂无更新日志。</div>`
+            ) : (
+              listFiltered.length ? listFiltered.map((pg) => `
+                <div class="kn-atlas-list-row" data-kn-action="vault-select-page" data-rel-path="${esc(pg.rel_path)}">
+                  <div class="kn-atlas-list-main">
+                    <div class="kn-atlas-list-title-wrap">
+                      <span class="kn-atlas-dot ${pg.category === "map" || (pg._deg || 0) >= 13 ? "is-hub" : "is-concept"}"></span>
+                      <span class="kn-atlas-serif kn-atlas-list-title">${esc(pg.title)}</span>
+                    </div>
+                    <span class="kn-atlas-list-sum">${esc(pg.summary || "")}</span>
+                  </div>
+                  <div class="kn-atlas-list-right tnum">
+                    <button type="button" class="md-btn md-btn--outlined md-btn--compact kn-atlas-list-open" data-kn-action="vault-open" data-rel-path="${esc(pg.rel_path)}" data-open-mode="auto">打开原文件</button>
+                    <span>${fmtNum(pg._deg || 0)} 条关联</span>
+                  </div>
                 </div>
-                ${lg.finding ? `<div class="kn-stage-item-sub">${_knRenderInlineMd(lg.finding)}</div>` : ""}
-              </article>
-            `).join("") : `<div class="kn-rail-empty">暂无更新日志。</div>`
-          ) : (
-            listFiltered.length ? listFiltered.map((pg) => `
-              <div class="kn-atlas-list-row" data-kn-action="vault-select-page" data-rel-path="${esc(pg.rel_path)}">
+              `).join("") : `<div class="kn-rail-empty">
+                <div>${KN_STATE.vaultQuery ? `没有找到与「${esc(KN_STATE.vaultQuery)}」匹配的知识笔记。` : "当前分类暂无知识笔记。"}</div>
+                ${KN_STATE.vaultQuery ? `<div style="margin-top:10px;"><button type="button" class="md-btn md-btn--tonal md-btn--compact" data-kn-action="vault-clear-search">清空搜索</button></div>` : ""}
+              </div>`
+            )}
+          ` : `
+            <div class="kn-folder-strip" role="tablist" aria-label="本地目录筛选">
+              <button type="button" class="kn-atlas-dock-btn ${activeFolder === "all" ? "on" : ""}" data-kn-action="vault-folder-filter" data-folder="all">全部目录 ${fmtNum(localNotes.length)}</button>
+              ${noteFolders.map((fld) => `
+                <button type="button" class="kn-atlas-dock-btn ${activeFolder === fld.folder ? "on" : ""}" data-kn-action="vault-folder-filter" data-folder="${esc(fld.folder)}">${esc(fld.folder)} <span class="tnum">${fmtNum(fld.count || 0)}</span></button>
+              `).join("")}
+            </div>
+            ${localNotesFiltered.length ? localNotesFiltered.map((nt) => `
+              <div class="kn-atlas-list-row kn-note-list-row ${KN_STATE.vaultSelectedPath === nt.rel_path ? "is-selected" : ""}" data-kn-action="vault-select-page" data-rel-path="${esc(nt.rel_path)}">
                 <div class="kn-atlas-list-main">
                   <div class="kn-atlas-list-title-wrap">
-                    <span class="kn-atlas-dot ${pg.category === "map" || (pg._deg || 0) >= 13 ? "is-hub" : "is-concept"}"></span>
-                    <span class="kn-atlas-serif kn-atlas-list-title">${esc(pg.title)}</span>
+                    <span class="kn-atlas-dot ${nt.is_structured_wiki ? "is-hub" : "is-concept"}"></span>
+                    <span class="kn-atlas-serif kn-atlas-list-title">${esc(nt.title)}</span>
+                    <span class="kn-note-folder-chip">${esc(nt.folder || "根目录")}</span>
+                    ${nt.is_daily_note ? `<span class="kn-note-tag-chip">每日笔记</span>` : ""}
+                    ${nt.source_vault_id && nt.source_vault_id !== "primary" ? `<span class="kn-note-tag-chip">只读挂载 · ${esc(nt.source_vault_name || "")}</span>` : ""}
                   </div>
-                  <span class="kn-atlas-list-sum">${esc(pg.summary || "")}</span>
+                  <span class="kn-atlas-list-sum">${esc(nt.summary || nt.display_path || "")}</span>
                 </div>
                 <div class="kn-atlas-list-right tnum">
-                  <button type="button" class="md-btn md-btn--outlined md-btn--compact kn-atlas-list-open" data-kn-action="vault-open" data-rel-path="${esc(pg.rel_path)}" data-open-mode="auto">打开原文件</button>
-                  <span>${fmtNum(pg._deg || 0)} 条关联</span>
+                  <button type="button" class="md-btn md-btn--outlined md-btn--compact kn-atlas-list-open" data-kn-action="vault-open" data-rel-path="${esc(nt.rel_path)}" data-open-mode="obsidian">在 Obsidian 中打开 ↗</button>
+                  <span>${esc(nt.updated_date || "")}</span>
                 </div>
               </div>
             `).join("") : `<div class="kn-rail-empty">
-              <div>${KN_STATE.vaultQuery ? `没有找到与「${esc(KN_STATE.vaultQuery)}」匹配的知识笔记。` : "当前分类暂无知识笔记。"}</div>
-              ${KN_STATE.vaultQuery ? `<div style="margin-top:10px;"><button type="button" class="md-btn md-btn--tonal md-btn--compact" data-kn-action="vault-clear-search">清空搜索</button></div>` : ""}
-            </div>`
-          )}
+              <div>${KN_STATE.vaultQuery ? `没有找到与「${esc(KN_STATE.vaultQuery)}」匹配的本地笔记。` : "当前目录下暂无可读的本地 Markdown 笔记。可在右上角「设置」中挂载额外 Obsidian 笔记目录。"}</div>
+            </div>`}
+          `}
         </div>
       </div>
     ` : "";
@@ -3788,9 +4008,54 @@ function _knBindEvents(host) {
         } else {
           renderKnowledge();
         }
+        if (KN_STATE.vaultReaderExpanded) {
+          loadVaultPageFull(rp);
+        }
       }
+    } else if (act === "vault-toggle-reader") {
+      ev.stopPropagation();
+      const rp = actEl.dataset.relPath || KN_STATE.vaultSelectedPath || "";
+      KN_STATE.vaultReaderExpanded = !KN_STATE.vaultReaderExpanded;
+      _knRefreshAtlasInspectorOnly();
+      if (KN_STATE.vaultReaderExpanded && rp) {
+        loadVaultPageFull(rp);
+      }
+    } else if (act === "vault-reload-reader") {
+      ev.stopPropagation();
+      const rp = actEl.dataset.relPath || KN_STATE.vaultSelectedPath || "";
+      if (rp) loadVaultPageFull(rp, { force: true });
+    } else if (act === "vault-wikilink") {
+      ev.stopPropagation();
+      const rawTarget = actEl.dataset.wikiTarget || "";
+      const hit = _knResolveWikiLinkTarget(rawTarget);
+      if (hit && hit.rel_path) {
+        KN_STATE.vaultSelectedPath = hit.rel_path;
+        KN_STATE.vaultShowInbox = false;
+        KN_STATE.showSettings = false;
+        const idx = _KN_ATLAS.pages.findIndex((p) => p.rel_path === hit.rel_path);
+        if (KN_STATE.vaultViewMode === "graph" && idx >= 0) {
+          _knAtlasFlyTo(idx);
+          _knRefreshAtlasInspectorOnly();
+        } else {
+          renderKnowledge();
+        }
+        if (KN_STATE.vaultReaderExpanded) {
+          loadVaultPageFull(hit.rel_path);
+        }
+      } else if (rawTarget) {
+        showToast(`未在当前知识库中找到「${rawTarget}」`);
+      }
+    } else if (act === "vault-list-scope") {
+      const nextScope = actEl.dataset.scope === "notes" ? "notes" : "structured";
+      KN_STATE.vaultListScope = nextScope;
+      KN_STATE.vaultFolderFilter = "all";
+      renderKnowledge();
+    } else if (act === "vault-folder-filter") {
+      KN_STATE.vaultFolderFilter = actEl.dataset.folder || "all";
+      renderKnowledge();
     } else if (act === "vault-close-inspector") {
       KN_STATE.vaultSelectedPath = "";
+      KN_STATE.vaultReaderExpanded = false;
       if (KN_STATE.vaultViewMode === "graph") {
         _knRefreshAtlasInspectorOnly();
         _knAtlasStartLoop();
