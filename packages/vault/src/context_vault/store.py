@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
 import sqlite3
 import subprocess
+import threading
+import time
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager, suppress
@@ -42,11 +45,13 @@ from .clipboard import (
 from .crypto import (
     NONCE_LEN,
     VaultAuthError,
+    compute_secret_fingerprint,
     decrypt_payload,
     derive_master_key,
     encrypt_payload,
     generate_salt,
     make_verifier,
+    normalize_secret_value,
     verify_key,
 )
 from .entities import (
@@ -102,6 +107,7 @@ CREATE TABLE IF NOT EXISTS vault_records (
     allowed_hosts_json TEXT NOT NULL DEFAULT '[]',
     default_tier TEXT,
     field_tiers_json TEXT NOT NULL DEFAULT '{}',
+    secret_fingerprint TEXT NOT NULL DEFAULT '',
     nonce_b64 TEXT NOT NULL,
     ciphertext_b64 TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
@@ -243,6 +249,9 @@ class VaultStore:
         self.blobs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.ephemeral_deliveries_dir = self.vault_dir / "ephemeral_deliveries"
         self._lock_callbacks: list[Callable[[], Any]] = []
+        self._blind_copy_lock = threading.Lock()
+        self._blind_copy_key = os.urandom(32)
+        self._recent_blind_copies: dict[str, float] = {}
         self.db_path = self.vault_dir / "vault.sqlite3"
         conn = sqlite3.connect(str(self.db_path), timeout=15, isolation_level=None)
         try:
@@ -300,6 +309,8 @@ class VaultStore:
 
     def lock(self) -> dict[str, Any]:
         """Immediately wipe all active ephemeral deliveries (RAM callbacks + decrypted temp files)."""
+        with self._blind_copy_lock:
+            self._recent_blind_copies.clear()
         callback_results: list[Any] = []
         for cb in list(self._lock_callbacks):
             with suppress(Exception):
@@ -308,14 +319,43 @@ class VaultStore:
         merged: dict[str, Any] = {
             "cleared_deliveries": 0,
             "cleared_grants": 0,
+            "cleared_proposals": 0,
             "wiped_ephemeral_dirs": wiped_dirs,
         }
         for res in callback_results:
             if isinstance(res, dict):
                 merged["cleared_deliveries"] += int(res.get("cleared_deliveries", 0))
                 merged["cleared_grants"] += int(res.get("cleared_grants", 0))
+                merged["cleared_proposals"] += int(res.get("cleared_proposals", 0))
                 merged["wiped_ephemeral_dirs"] += int(res.get("wiped_ephemeral_dirs", 0))
         return merged
+
+    def record_blind_copy_fingerprint(self, secret_value: str, *, ttl_seconds: float = 60.0) -> None:
+        """Record an ephemeral RAM-only HMAC digest of a Vault blind_copy value to prevent clipboard loops."""
+        normalized = normalize_secret_value(secret_value)
+        if not normalized:
+            return
+        digest = hmac.new(self._blind_copy_key, normalized.encode("utf-8"), hashlib.sha256).hexdigest()
+        now_m = time.monotonic()
+        keep_sec = max(60.0, min(float(ttl_seconds) + 30.0, 600.0))
+        with self._blind_copy_lock:
+            expired = [k for k, exp in self._recent_blind_copies.items() if exp <= now_m]
+            for k in expired:
+                self._recent_blind_copies.pop(k, None)
+            self._recent_blind_copies[digest] = now_m + keep_sec
+
+    def is_recent_blind_copy(self, secret_value: str) -> bool:
+        """Return True if `secret_value` matches a recent Vault blind_copy output."""
+        normalized = normalize_secret_value(secret_value)
+        if not normalized:
+            return False
+        digest = hmac.new(self._blind_copy_key, normalized.encode("utf-8"), hashlib.sha256).hexdigest()
+        now_m = time.monotonic()
+        with self._blind_copy_lock:
+            expired = [k for k, exp in self._recent_blind_copies.items() if exp <= now_m]
+            for k in expired:
+                self._recent_blind_copies.pop(k, None)
+            return any(hmac.compare_digest(existing, digest) for existing in self._recent_blind_copies)
 
     @staticmethod
     def _migrate(conn: sqlite3.Connection) -> None:
@@ -326,6 +366,11 @@ class VaultStore:
             conn.execute("ALTER TABLE vault_records ADD COLUMN default_tier TEXT")
         if "field_tiers_json" not in cols:
             conn.execute("ALTER TABLE vault_records ADD COLUMN field_tiers_json TEXT NOT NULL DEFAULT '{}'")
+        if "secret_fingerprint" not in cols:
+            conn.execute("ALTER TABLE vault_records ADD COLUMN secret_fingerprint TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_vault_secret_fp ON vault_records(kind, secret_fingerprint, deleted)"
+        )
         req_cols = {row[1] for row in conn.execute("PRAGMA table_info(vault_access_requests)").fetchall()}
         if "request_params_json" not in req_cols:
             conn.execute("ALTER TABLE vault_access_requests ADD COLUMN request_params_json TEXT NOT NULL DEFAULT '{}'")
@@ -1058,6 +1103,9 @@ class VaultStore:
         rid = record_id or new_ulid("vault_")
         subj = (subject_id or "self").strip()
         clean_default_tier = default_tier if default_tier in VALID_ACCESS_TIERS else None
+        if kind == "api_key":
+            # REC-262 invariant: API keys are ALWAYS stored at T3 `blind_only`.
+            clean_default_tier = "blind_only"
         clean_field_tiers: dict[str, str] = {}
         for k, v in (field_tiers or {}).items():
             fk = str(k).strip()
@@ -1067,6 +1115,11 @@ class VaultStore:
                 clean_field_tiers[fk] = v
 
         clean_allowed_hosts = normalize_allowed_hosts(list(allowed_hosts)) if allowed_hosts is not None else []
+        secret_fp = ""
+        if kind == "api_key":
+            api_secret = self._extract_api_key_secret(secret_payload)
+            if api_secret:
+                secret_fp = compute_secret_fingerprint(key, api_secret)
 
         with self._tx(True) as conn:
             existing = conn.execute(
@@ -1074,7 +1127,7 @@ class VaultStore:
                 (rid,),
             ).fetchone()
             version = (int(existing["version"]) + 1) if existing else 1
-            if existing and default_tier is None:
+            if existing and default_tier is None and kind != "api_key":
                 clean_default_tier = existing["default_tier"]
             if existing and field_tiers is None:
                 clean_field_tiers = json.loads(existing["field_tiers_json"] or "{}")
@@ -1094,7 +1147,7 @@ class VaultStore:
                     """UPDATE vault_records
                        SET kind=?, subject_id=?, label=?, project=?, tags_json=?,
                            allowed_commands_json=?, allowed_hosts_json=?,
-                           default_tier=?, field_tiers_json=?,
+                           default_tier=?, field_tiers_json=?, secret_fingerprint=?,
                            nonce_b64=?, ciphertext_b64=?, version=?, updated_at=?
                        WHERE id=?""",
                     (
@@ -1107,6 +1160,7 @@ class VaultStore:
                         json.dumps(clean_allowed_hosts, ensure_ascii=False),
                         clean_default_tier,
                         json.dumps(clean_field_tiers, ensure_ascii=False),
+                        secret_fp,
                         nonce_b64,
                         ct_b64,
                         version,
@@ -1118,9 +1172,9 @@ class VaultStore:
                 conn.execute(
                     """INSERT INTO vault_records
                        (id, kind, subject_id, label, project, tags_json, allowed_commands_json,
-                        allowed_hosts_json, default_tier, field_tiers_json,
+                        allowed_hosts_json, default_tier, field_tiers_json, secret_fingerprint,
                         nonce_b64, ciphertext_b64, version, deleted, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
                     (
                         rid,
                         kind,
@@ -1132,6 +1186,7 @@ class VaultStore:
                         json.dumps(clean_allowed_hosts, ensure_ascii=False),
                         clean_default_tier,
                         json.dumps(clean_field_tiers, ensure_ascii=False),
+                        secret_fp,
                         nonce_b64,
                         ct_b64,
                         version,
@@ -1157,6 +1212,256 @@ class VaultStore:
             )
             row = conn.execute("SELECT * FROM vault_records WHERE id=?", (rid,)).fetchone()
             return self._meta_dict(conn, row)
+
+    @staticmethod
+    def _extract_api_key_secret(secret_payload: dict[str, Any]) -> str:
+        if not isinstance(secret_payload, dict):
+            return ""
+        for fk in ("value", "api_key", "token", "secret"):
+            raw = secret_payload.get(fk)
+            if isinstance(raw, str):
+                norm = normalize_secret_value(raw)
+                if norm:
+                    return norm
+        return ""
+
+    _GENERIC_SERVICE_NAMES: frozenset[str] = frozenset({"api key", "api", "key", "token", "secret"})
+
+    @staticmethod
+    def _norm_service_token(raw: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", str(raw or "").strip().lower()).strip()
+
+    @classmethod
+    def _service_tokens_match(cls, a: str, b: str) -> bool:
+        if not a or not b:
+            return False
+        if a in cls._GENERIC_SERVICE_NAMES or b in cls._GENERIC_SERVICE_NAMES:
+            return False
+        if a == b:
+            return True
+        if len(a) >= 3 and f" {a} " in f" {b} ":
+            return True
+        return len(b) >= 3 and f" {b} " in f" {a} "
+
+    def get_api_key_intake_config(self) -> dict[str, int]:
+        """Return API Key intake correlation window config (default 3000ms, clamped 1000..3000ms)."""
+        window_ms = 3000
+        env_raw = os.environ.get("RAWMEMORY_API_KEY_CORRELATION_WINDOW_MS", "").strip()
+        if env_raw:
+            with suppress(ValueError):
+                window_ms = int(env_raw)
+        with self._tx(False) as conn:
+            row = conn.execute(
+                "SELECT value FROM vault_meta WHERE key='api_key_correlation_window_ms'"
+            ).fetchone()
+            if row is not None:
+                with suppress(ValueError):
+                    window_ms = int(str(row["value"]).strip())
+        clamped = max(1000, min(int(window_ms), 3000))
+        return {"correlation_window_ms": clamped}
+
+    def update_api_key_intake_config(
+        self,
+        *,
+        correlation_window_ms: int,
+        actor: str = "owner",
+    ) -> dict[str, int]:
+        """Persist API Key correlation window (clamped strictly to 1000..3000ms)."""
+        clamped = max(1000, min(int(correlation_window_ms), 3000))
+        now = now_ms()
+        with self._tx(True) as conn:
+            conn.execute(
+                """INSERT INTO vault_meta(key, value) VALUES ('api_key_correlation_window_ms', ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                (str(clamped),),
+            )
+            self._audit(
+                conn,
+                None,
+                "api_key_intake_config",
+                actor,
+                f"Updated api_key_correlation_window_ms={clamped}",
+                now,
+            )
+        return {"correlation_window_ms": clamped}
+
+    def find_api_key_dedup(
+        self,
+        secret_value: str,
+        *,
+        passphrase: str | None = None,
+        master_key: bytes | None = None,
+        service_name: str = "",
+        allowed_hosts: Sequence[str] | None = None,
+        login_url: str = "",
+        alias: str = "",
+    ) -> dict[str, Any]:
+        """Detect exact HMAC-SHA256 value duplicates and same-service/host rotation conflicts.
+
+        Never compares plaintext in SQLite and never uses raw unsalted SHA-256.
+        """
+        key: bytes | None = master_key
+        if key is None and passphrase:
+            key = self.unlock_key(passphrase)
+
+        target_fp: str | None = None
+        if key is not None:
+            norm_sec = normalize_secret_value(secret_value)
+            if norm_sec:
+                target_fp = compute_secret_fingerprint(key, norm_sec)
+
+        cand_hosts = {
+            o for o in (canonicalize_origin(str(h)) for h in (allowed_hosts or [])) if o
+        }
+        cand_login_origin = canonicalize_origin(login_url) if login_url else ""
+        cand_svc = self._norm_service_token(service_name)
+        if cand_svc in self._GENERIC_SERVICE_NAMES:
+            cand_svc = ""
+        cand_svc_slug = cand_svc.replace(" ", "-") if cand_svc else ""
+        cand_alias = self._norm_service_token(alias)
+        if cand_alias in self._GENERIC_SERVICE_NAMES:
+            cand_alias = ""
+
+        backfills: list[tuple[str, str]] = []
+        same_service_matches: list[dict[str, Any]] = []
+        exact_match: dict[str, Any] | None = None
+
+        with self._tx(False) as conn:
+            rows = conn.execute(
+                """SELECT id, label, subject_id, project, tags_json, allowed_hosts_json,
+                          secret_fingerprint, nonce_b64, ciphertext_b64, version, updated_at
+                   FROM vault_records
+                   WHERE kind='api_key' AND deleted=0
+                   ORDER BY updated_at DESC"""
+            ).fetchall()
+            for row in rows:
+                rid = str(row["id"])
+                rlabel = str(row["label"] or "")
+                row_fp = str(row["secret_fingerprint"] or "")
+                row_hosts = [
+                    o
+                    for o in (
+                        canonicalize_origin(str(x))
+                        for x in json.loads(row["allowed_hosts_json"] or "[]")
+                    )
+                    if o
+                ]
+                row_tags = [str(t) for t in json.loads(row["tags_json"] or "[]") if str(t).strip()]
+
+                # Backfill HMAC fingerprint for legacy api_key records when key is available
+                if not row_fp and key is not None and row["nonce_b64"] and row["ciphertext_b64"]:
+                    with suppress(VaultAuthError, ValueError, json.JSONDecodeError):
+                        aad = f"{rid}:api_key:v{row['version']}"
+                        dec = decrypt_payload(
+                            key,
+                            base64.b64decode(row["nonce_b64"].encode("ascii")),
+                            base64.b64decode(row["ciphertext_b64"].encode("ascii")),
+                            aad=aad,
+                        )
+                        existing_sec = self._extract_api_key_secret(dec)
+                        if existing_sec:
+                            row_fp = compute_secret_fingerprint(key, existing_sec)
+                            backfills.append((row_fp, rid))
+
+                if target_fp and row_fp and hmac.compare_digest(row_fp, target_fp):
+                    exact_match = {
+                        "id": rid,
+                        "label": rlabel,
+                        "allowed_hosts": row_hosts,
+                        "updated_at": int(row["updated_at"]),
+                    }
+                    break
+
+                # Same-service / host / alias matching using non-secret metadata & catalog hints
+                cat = self._load_record_catalog(conn, rid)
+                cat_hints = {str(c["field_key"]): str(c["hint"] or "") for c in cat}
+                rec_svc = self._norm_service_token(cat_hints.get("service_name", ""))
+                if rec_svc in self._GENERIC_SERVICE_NAMES:
+                    rec_svc = ""
+                rec_login_origin = canonicalize_origin(cat_hints.get("login_url", ""))
+                rec_label_norm = self._norm_service_token(rlabel)
+                rec_tag_norms = {self._norm_service_token(t) for t in row_tags}
+                rec_svc_tags = {
+                    t.split(":", 1)[1].strip().lower()
+                    for t in row_tags
+                    if t.lower().startswith("service:")
+                }
+
+                host_overlap = bool(cand_hosts and set(row_hosts).intersection(cand_hosts))
+                login_overlap = bool(
+                    cand_login_origin
+                    and (cand_login_origin == rec_login_origin or cand_login_origin in row_hosts)
+                )
+                svc_overlap = bool(
+                    cand_svc
+                    and (
+                        self._service_tokens_match(cand_svc, rec_svc)
+                        or (cand_svc_slug and cand_svc_slug in rec_svc_tags)
+                        or (
+                            rec_label_norm
+                            and (
+                                rec_label_norm == cand_svc
+                                or (len(cand_svc) >= 3 and f" {cand_svc} " in f" {rec_label_norm} ")
+                            )
+                        )
+                        or cand_svc in rec_tag_norms
+                    )
+                )
+                alias_overlap = bool(
+                    cand_alias
+                    and (
+                        rec_label_norm == cand_alias
+                        or cand_alias in rec_tag_norms
+                    )
+                )
+
+                if host_overlap or login_overlap or svc_overlap or alias_overlap:
+                    same_service_matches.append(
+                        {
+                            "id": rid,
+                            "label": rlabel,
+                            "allowed_hosts": row_hosts,
+                            "updated_at": int(row["updated_at"]),
+                        }
+                    )
+
+        if backfills:
+            with self._tx(True) as conn:
+                for fp_val, rid in backfills:
+                    conn.execute(
+                        "UPDATE vault_records SET secret_fingerprint=? WHERE id=? AND secret_fingerprint=''",
+                        (fp_val, rid),
+                    )
+
+        if exact_match is not None:
+            return {
+                "dedup_status": "duplicate",
+                "conflict_mode": "duplicate",
+                "fingerprint_checked": True,
+                "existing_record_id": exact_match["id"],
+                "existing_record_label": exact_match["label"],
+                "matching_records": [exact_match],
+            }
+
+        if same_service_matches:
+            primary = same_service_matches[0]
+            return {
+                "dedup_status": "rotation_available",
+                "conflict_mode": "rotation_available",
+                "fingerprint_checked": target_fp is not None,
+                "existing_record_id": primary["id"],
+                "existing_record_label": primary["label"],
+                "matching_records": same_service_matches[:5],
+            }
+
+        return {
+            "dedup_status": "new" if target_fp is not None else "pending_unlock",
+            "conflict_mode": "none",
+            "fingerprint_checked": target_fp is not None,
+            "existing_record_id": None,
+            "existing_record_label": None,
+            "matching_records": [],
+        }
 
     # ------------------------------------------------------------------
     # Tiered Consumption Policy & T1 Materialized Projection
@@ -1204,6 +1509,14 @@ class VaultStore:
                     base64.b64decode(row["ciphertext_b64"].encode("ascii")),
                     aad=aad,
                 )
+                if str(row["kind"]) == "api_key" and not str(row["secret_fingerprint"] or ""):
+                    api_secret = self._extract_api_key_secret(payload)
+                    if api_secret:
+                        fp = compute_secret_fingerprint(key, api_secret)
+                        conn.execute(
+                            "UPDATE vault_records SET secret_fingerprint=? WHERE id=?",
+                            (fp, str(row["id"])),
+                        )
                 counts = self._sync_record_projections_tx(
                     conn,
                     record_id=str(row["id"]),
@@ -1637,6 +1950,14 @@ class VaultStore:
                     base64.b64decode(row["ciphertext_b64"].encode("ascii")),
                     aad=aad,
                 )
+                if str(row["kind"]) == "api_key" and not str(row["secret_fingerprint"] or ""):
+                    api_secret = self._extract_api_key_secret(payload)
+                    if api_secret:
+                        fp = compute_secret_fingerprint(key, api_secret)
+                        conn.execute(
+                            "UPDATE vault_records SET secret_fingerprint=? WHERE id=?",
+                            (fp, str(row["id"])),
+                        )
                 entries = extract_record_fields_with_tiers(
                     str(row["kind"]),
                     payload,
@@ -1803,7 +2124,7 @@ class VaultStore:
             conn.execute("DELETE FROM vault_agent_readable WHERE record_id=?", (record_id,))
             conn.execute("DELETE FROM vault_field_catalog WHERE record_id=?", (record_id,))
             conn.execute(
-                "UPDATE vault_records SET deleted=1, ciphertext_b64='', nonce_b64='', updated_at=? WHERE id=?",
+                "UPDATE vault_records SET deleted=1, secret_fingerprint='', ciphertext_b64='', nonce_b64='', updated_at=? WHERE id=?",
                 (now, record_id),
             )
             self._audit(conn, record_id, "delete", actor, f"Deleted {row['label']}", now)
@@ -2241,6 +2562,14 @@ class VaultStore:
                     base64.b64decode(row["ciphertext_b64"].encode("ascii")),
                     aad=aad,
                 )
+                if str(row["kind"]) == "api_key" and not str(row["secret_fingerprint"] or ""):
+                    api_secret = self._extract_api_key_secret(payload)
+                    if api_secret:
+                        fp = compute_secret_fingerprint(key, api_secret)
+                        conn.execute(
+                            "UPDATE vault_records SET secret_fingerprint=? WHERE id=?",
+                            (fp, str(row["id"])),
+                        )
                 decrypted.append({**self._meta_dict(conn, row), "secret": payload})
             self._audit(
                 conn,
@@ -2379,6 +2708,7 @@ class VaultStore:
                 field,
             )
             cb = clipboard or default_clipboard_backend()
+            self.record_blind_copy_fingerprint(secret_str, ttl_seconds=ttl)
             stamp = cb.write_concealed(secret_str)
             timer_info = schedule_clipboard_clear(
                 ttl,

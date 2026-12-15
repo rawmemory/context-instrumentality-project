@@ -27,6 +27,7 @@ from typing import Any, Protocol
 
 CONCEALED_TYPE = "org.nspasteboard.ConcealedType"
 TRANSIENT_TYPE = "org.nspasteboard.TransientType"
+VAULT_BLIND_COPY_TYPE = "app.rawmemory.vault.blind-copy"
 PLAIN_TEXT_TYPE = "public.utf8-plain-text"
 PNG_IMAGE_TYPE = "public.png"
 JPEG_IMAGE_TYPE = "public.jpeg"
@@ -65,7 +66,7 @@ class MemoryClipboardBackend:
             self.text = value
             self.image_bytes = None
             self.image_mime = None
-            self.types = [PLAIN_TEXT_TYPE, CONCEALED_TYPE, TRANSIENT_TYPE]
+            self.types = [PLAIN_TEXT_TYPE, CONCEALED_TYPE, TRANSIENT_TYPE, VAULT_BLIND_COPY_TYPE]
             return self._change_count
 
     def write_concealed_image(self, data: bytes, mime_type: str) -> int:
@@ -243,9 +244,15 @@ class MacOSConcealedClipboard:
                 empty_data,
                 b.nsstr(TRANSIENT_TYPE),
             )
+            ok_vbc = b.msg_bool_id_id(
+                item,
+                b.sel(b"setData:forType:"),
+                empty_data,
+                b.nsstr(VAULT_BLIND_COPY_TYPE),
+            )
             arr = b.msg_id_id(b.cls(b"NSArray"), b.sel(b"arrayWithObject:"), item)
             ok_write = b.msg_bool_id(pb, b.sel(b"writeObjects:"), arr)
-            if not (ok_str and ok_conc and ok_tran and ok_write):
+            if not (ok_str and ok_conc and ok_tran and ok_vbc and ok_write):
                 raise RuntimeError("Failed to write concealed item to macOS NSPasteboard")
             return int(b.msg_long(pb, b.sel(b"changeCount")))
         finally:

@@ -417,6 +417,16 @@ class CredentialPayload(BaseModel):
     notes: str = ""
 
 
+class ApiKeyPayload(BaseModel):
+    value: str = ""
+    service_name: str = ""
+    login_url: str = ""
+    key_type: str = ""
+    masked_preview: str = ""
+    correlation_source: str = ""
+    notes: str = ""
+
+
 _CN_ID_RE = re.compile(r"^[1-9]\d{5}((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{2}(\d)[0-9Xx]$")
 
 
@@ -589,8 +599,10 @@ def build_safe_field_hint(record_kind: str, field_key: str, value: Any, tier: Ac
     if fk == "login_url":
         orig = canonicalize_origin(str(value or ""))
         return orig or "已记录网址"
-    if fk in {"brand", "service_name", "doc_type"}:
+    if fk in {"brand", "service_name", "doc_type", "key_type", "correlation_source"}:
         return str(value or "")[:40]
+    if fk == "masked_preview":
+        return mask_api_key_preview(str(value or "")) if not str(value or "").count("...") else str(value or "")[:32]
     return "需审批后放行" if tier == "approval_required" else "仅盲用"
 
 
@@ -683,6 +695,16 @@ DEFAULT_COPY_FIELD_BY_KIND: dict[str, tuple[str, ...]] = {
     "address": ("full_address", "address", "value"),
     "note": ("value", "text", "notes"),
 }
+
+
+def mask_api_key_preview(value: str) -> str:
+    """Return a strict masked API key preview (e.g. `sk-p...9x2a`), never exposing middle characters."""
+    s = (value or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in {"'", '"', "`"}:
+        s = s[1:-1].strip()
+    if len(s) < 16:
+        return "••••••••"
+    return f"{s[:4]}...{s[-4:]}"
 
 
 def mask_field_preview(field_key: str, value: str) -> str:

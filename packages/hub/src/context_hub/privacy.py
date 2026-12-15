@@ -10,15 +10,119 @@ from .anchors import canonicalize_url
 from .models import PrivacyTier, RawEventIn, strictest_tier
 from .scene_location import agent_voice_record
 
+# High-confidence API key prefix detectors (ordered most-specific first so `sk-ant-`
+# never double-matches generic `sk-`). Used for both secret firewalling and Clip-to-Vault
+# in-memory API key interception (REC-262).
+API_KEY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("anthropic_key", re.compile(r"(?<![A-Za-z0-9_-])sk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")),
+    ("openai_key", re.compile(r"(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-|admin-|live-|test-)?(?!ant-)[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")),
+    ("stripe_key", re.compile(r"(?<![A-Za-z0-9_-])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])")),
+    ("github_pat", re.compile(r"(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{30,}(?![A-Za-z0-9_-])")),
+    ("github_token", re.compile(r"(?<![A-Za-z0-9_-])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])")),
+    ("aws_key", re.compile(r"(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}(?![A-Za-z0-9_-])")),
+    ("google_api_key", re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{30,}(?![A-Za-z0-9_-])")),
+    ("linear_api_key", re.compile(r"(?<![A-Za-z0-9_-])lin_api_[A-Za-z0-9]{24,}(?![A-Za-z0-9_-])")),
+    ("supabase_key", re.compile(r"(?<![A-Za-z0-9_-])(?:sbp_[A-Za-z0-9_-]{24,}|sb_secret_[A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])")),
+    ("groq_key", re.compile(r"(?<![A-Za-z0-9_-])gsk_[A-Za-z0-9]{24,}(?![A-Za-z0-9_-])")),
+    ("huggingface_token", re.compile(r"(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{24,}(?![A-Za-z0-9_-])")),
+    ("perplexity_key", re.compile(r"(?<![A-Za-z0-9_-])pplx-[A-Za-z0-9]{24,}(?![A-Za-z0-9_-])")),
+    ("xai_key", re.compile(r"(?<![A-Za-z0-9_-])xai-[A-Za-z0-9]{24,}(?![A-Za-z0-9_-])")),
+    ("slack_token", re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{20,}(?![A-Za-z0-9_-])")),
+]
+
+# Deterministic provider hints for high-confidence API key prefixes (Priority 3 fallback).
+API_KEY_PROVIDER_HINTS: dict[str, dict[str, Any]] = {
+    "anthropic_key": {
+        "service_name": "Anthropic",
+        "login_url": "https://console.anthropic.com",
+        "allowed_hosts": ["https://api.anthropic.com"],
+        "env_var": "ANTHROPIC_API_KEY",
+    },
+    "openai_key": {
+        "service_name": "OpenAI",
+        "login_url": "https://platform.openai.com",
+        "allowed_hosts": ["https://api.openai.com"],
+        "env_var": "OPENAI_API_KEY",
+    },
+    "stripe_key": {
+        "service_name": "Stripe",
+        "login_url": "https://dashboard.stripe.com",
+        "allowed_hosts": ["https://api.stripe.com"],
+        "env_var": "STRIPE_API_KEY",
+    },
+    "github_pat": {
+        "service_name": "GitHub",
+        "login_url": "https://github.com",
+        "allowed_hosts": ["https://api.github.com"],
+        "env_var": "GITHUB_TOKEN",
+    },
+    "github_token": {
+        "service_name": "GitHub",
+        "login_url": "https://github.com",
+        "allowed_hosts": ["https://api.github.com"],
+        "env_var": "GITHUB_TOKEN",
+    },
+    "aws_key": {
+        "service_name": "AWS",
+        "login_url": "https://console.aws.amazon.com",
+        "allowed_hosts": ["https://sts.amazonaws.com"],
+        "env_var": "AWS_ACCESS_KEY_ID",
+    },
+    "google_api_key": {
+        "service_name": "Google Cloud / Gemini",
+        "login_url": "https://aistudio.google.com",
+        "allowed_hosts": ["https://generativelanguage.googleapis.com"],
+        "env_var": "GEMINI_API_KEY",
+    },
+    "linear_api_key": {
+        "service_name": "Linear",
+        "login_url": "https://linear.app",
+        "allowed_hosts": ["https://api.linear.app"],
+        "env_var": "LINEAR_API_KEY",
+    },
+    "supabase_key": {
+        "service_name": "Supabase",
+        "login_url": "https://supabase.com",
+        "allowed_hosts": ["https://api.supabase.com"],
+        "env_var": "SUPABASE_ACCESS_TOKEN",
+    },
+    "groq_key": {
+        "service_name": "Groq",
+        "login_url": "https://console.groq.com",
+        "allowed_hosts": ["https://api.groq.com"],
+        "env_var": "GROQ_API_KEY",
+    },
+    "huggingface_token": {
+        "service_name": "Hugging Face",
+        "login_url": "https://huggingface.co",
+        "allowed_hosts": ["https://huggingface.co", "https://api-inference.huggingface.co"],
+        "env_var": "HF_TOKEN",
+    },
+    "perplexity_key": {
+        "service_name": "Perplexity",
+        "login_url": "https://www.perplexity.ai",
+        "allowed_hosts": ["https://api.perplexity.ai"],
+        "env_var": "PERPLEXITY_API_KEY",
+    },
+    "xai_key": {
+        "service_name": "xAI",
+        "login_url": "https://console.x.ai",
+        "allowed_hosts": ["https://api.x.ai"],
+        "env_var": "XAI_API_KEY",
+    },
+    "slack_token": {
+        "service_name": "Slack",
+        "login_url": "https://api.slack.com",
+        "allowed_hosts": ["https://slack.com"],
+        "env_var": "SLACK_BOT_TOKEN",
+    },
+}
+
 # High-confidence secret detectors: never allow raw secrets to become shareable
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("openai_key", re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b")),
-    ("anthropic_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
-    ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b")),
-    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b")),
-    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    *API_KEY_PATTERNS,
     ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("bearer_jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b")),
+    ("bearer_jwt", re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])")),
 ]
 
 # Broader structural detectors for outbound evidence redaction & Wiki-First lint hygiene.
@@ -235,6 +339,73 @@ def detect_secrets(text: str) -> list[str]:
         if pattern.search(text):
             found.append(tag)
     return found
+
+
+def extract_high_confidence_api_keys(text: str, *, max_keys: int = 5) -> list[dict[str, str]]:
+    """Extract unique high-confidence API keys from `text` in memory (most-specific prefix first).
+
+    Never logs or persists matched values. Callers MUST scrub returned dicts immediately after use.
+    """
+    if not text:
+        return []
+    cap = max(1, int(max_keys))
+    matches: list[tuple[int, int, str, str]] = []
+    for tag, pattern in API_KEY_PATTERNS:
+        for m in pattern.finditer(text):
+            val = m.group(0).strip()
+            if val:
+                matches.append((m.start(), m.end(), tag, val))
+    if not matches:
+        return []
+    # Prefer earliest start, then longest span (so overlapping specific patterns win cleanly)
+    matches.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    out: list[dict[str, str]] = []
+    seen_values: set[str] = set()
+    occupied_spans: list[tuple[int, int]] = []
+    for start, end, tag, val in matches:
+        if any(not (end <= s or start >= e) for s, e in occupied_spans):
+            continue
+        occupied_spans.append((start, end))
+        if val in seen_values:
+            continue
+        seen_values.add(val)
+        out.append({"tag": tag, "value": val})
+        if len(out) >= cap:
+            break
+    return out
+
+
+def sanitize_origin_path_url(raw_url: str) -> str:
+    """Return a clean `scheme://host[:port]/path` URL with query, fragment, userinfo & secrets stripped."""
+    stripped = (raw_url or "").strip()
+    if not stripped:
+        return ""
+    try:
+        parts = urlsplit(stripped)
+    except ValueError:
+        return ""
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower().rstrip(".")
+    if scheme not in {"http", "https"} or not host:
+        return ""
+    try:
+        port = parts.port
+    except ValueError:
+        return ""
+    host_fmt = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80
+    netloc = f"{host_fmt}:{port}" if (port and port != default_port) else host_fmt
+    raw_path = parts.path or "/"
+    clean_segments: list[str] = []
+    for seg in raw_path.split("/"):
+        if not seg:
+            continue
+        if detect_secrets(seg):
+            clean_segments.append("[REDACTED]")
+        else:
+            clean_segments.append(seg)
+    clean_path = "/" + "/".join(clean_segments) if clean_segments else "/"
+    return urlunsplit((scheme, netloc, clean_path, "", ""))
 
 
 def detect_outbound_sensitive(text: str) -> list[str]:

@@ -14,11 +14,13 @@ import {
   extractDomain,
   isDomainBlocked,
   redactInlineSecrets,
+  sanitizeActiveTabPayload,
   stableShortHash,
 } from './sanitizer';
 import { chromeLocalStorageAdapter, EventSpool } from './spool';
 import {
   DEFAULT_SETTINGS,
+  type ActiveTabReport,
   type BatchPostResult,
   type BrowserRawEvent,
   type ClipPrivacySetting,
@@ -36,9 +38,25 @@ const storageAdapter = chromeLocalStorageAdapter();
 const spool = new EventSpool(storageAdapter);
 const pairingStore = new VaultPairingStore(storageAdapter);
 
+const ACTIVE_TAB_OFFLINE_COOLDOWN_MS = 12_000;
+const ACTIVE_TAB_FETCH_TIMEOUT_MS = 1_500;
+const WORKBENCH_DEFAULT_URL = 'http://127.0.0.1:8765';
+
 let windowFocused = true;
+let lastFocusedWindowId: number | null = null;
 let userActive = true;
 let pairClaimTimer: ReturnType<typeof setTimeout> | null = null;
+let lastActiveTabReportKey = '';
+let lastActiveTabReportAt = 0;
+let activeTabOfflineUntil = 0;
+
+export function resetActiveTabStateForTest(): void {
+  lastActiveTabReportKey = '';
+  lastActiveTabReportAt = 0;
+  activeTabOfflineUntil = 0;
+  windowFocused = true;
+  lastFocusedWindowId = null;
+}
 
 function vaultExtensionHeaders(settings: ExtensionSettings): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -117,6 +135,7 @@ async function queryLiveSignalState(): Promise<{ windowFocused: boolean; userAct
     ]);
     if (win) {
       windowFocused = Boolean(win.focused);
+      lastFocusedWindowId = win.focused && typeof win.id === 'number' ? win.id : null;
     }
     userActive = idleState === 'active';
   } catch {
@@ -166,6 +185,141 @@ async function resolveActiveHubUrl(settings: ExtensionSettings): Promise<string 
     }
   }
   return null;
+}
+
+function resolveActiveTabWorkbenchUrls(settings: ExtensionSettings): string[] {
+  const configured = (settings.hubUrl || '').trim().replace(/\/$/, '');
+  const urls: string[] = [];
+  // Never fall back to standalone Hub (:8741) for active-tab telemetry; Vault Workbench owns this endpoint.
+  if (configured && !/:8741(?:\/|$)/.test(configured)) {
+    urls.push(configured);
+  }
+  urls.push(WORKBENCH_DEFAULT_URL);
+  return Array.from(new Set(urls));
+}
+
+export async function reportActiveTabToHub(
+  settings: ExtensionSettings,
+  tabInfo: { url: string; title?: string; observedAtMs?: number },
+  fetchFn: typeof fetch = fetch,
+  opts: { bypassCooldown?: boolean; nowMs?: number } = {},
+): Promise<{ ok: boolean; skipped?: boolean; reason?: string; payload?: ActiveTabReport; activeHubUrl?: string }> {
+  if (!settings.enabled) {
+    return { ok: false, skipped: true, reason: 'disabled' };
+  }
+  if (!(settings.vaultExtensionToken || '').trim()) {
+    return { ok: false, skipped: true, reason: 'unpaired' };
+  }
+  const nowVal = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  if (!opts.bypassCooldown && nowVal < activeTabOfflineUntil) {
+    return { ok: false, skipped: true, reason: 'offline_cooldown' };
+  }
+  const payload = sanitizeActiveTabPayload(tabInfo, settings.blockedDomains);
+  if (!payload) {
+    return { ok: false, skipped: true, reason: 'blocked_or_invalid' };
+  }
+  const endpoints = resolveActiveTabWorkbenchUrls(settings);
+  const timeoutSignal =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? () => AbortSignal.timeout(ACTIVE_TAB_FETCH_TIMEOUT_MS)
+      : () => undefined;
+  for (const base of endpoints) {
+    try {
+      const signal = timeoutSignal();
+      const resp = await fetchFn(`${base}/api/v2/browser/active-tab`, {
+        method: 'POST',
+        headers: vaultExtensionHeaders(settings),
+        body: JSON.stringify(payload),
+        ...(signal ? { signal } : {}),
+      });
+      if (resp.ok) {
+        activeTabOfflineUntil = 0;
+        return { ok: true, payload, activeHubUrl: base };
+      }
+      if (resp.status === 403) {
+        activeTabOfflineUntil = nowVal + ACTIVE_TAB_OFFLINE_COOLDOWN_MS;
+        return { ok: false, reason: 'pairing_rejected', payload };
+      }
+    } catch {
+      // Ephemeral telemetry: never spool active-tab reports to disk
+    }
+  }
+  activeTabOfflineUntil = nowVal + ACTIVE_TAB_OFFLINE_COOLDOWN_MS;
+  return { ok: false, reason: 'offline', payload };
+}
+
+export async function handleReportActiveTabMessage(
+  msg: Record<string, unknown> | undefined,
+  sender: {
+    tab?: { url?: string; title?: string; incognito?: boolean; active?: boolean; windowId?: number };
+  },
+  opts: {
+    settings?: ExtensionSettings;
+    fetchFn?: typeof fetch;
+    nowMs?: number;
+    focusedWindowId?: number | null;
+    isWindowFocused?: boolean;
+  } = {},
+): Promise<{ ok: boolean; skipped?: boolean; reason?: string; payload?: ActiveTabReport; activeHubUrl?: string }> {
+  if (sender.tab?.incognito || !sender.tab?.active || !sender.tab.url) {
+    return { ok: false, skipped: true, reason: 'inactive_or_incognito' };
+  }
+  const hasExplicitFocus = opts.isWindowFocused !== undefined || opts.focusedWindowId !== undefined;
+  if (!hasExplicitFocus && lastFocusedWindowId === null) {
+    await queryLiveSignalState();
+  }
+  const effFocused = opts.isWindowFocused !== undefined ? opts.isWindowFocused : windowFocused;
+  const effWinId = opts.focusedWindowId !== undefined ? opts.focusedWindowId : lastFocusedWindowId;
+  if (!effFocused || (effWinId !== null && sender.tab.windowId !== effWinId)) {
+    return { ok: false, skipped: true, reason: 'unfocused_window' };
+  }
+  // Strictly trust Chrome-owned `sender.tab.url` / `sender.tab.title` (NEVER untrusted `msg.url`),
+  // and route through the 400ms dedup gate (explicit user `copy` bypasses offline cooldown).
+  const isUserCopy = Boolean(msg?.isUserCopy);
+  return reportChromeTabIfEligible(sender.tab, {
+    force: isUserCopy,
+    bypassCooldown: isUserCopy,
+    settings: opts.settings,
+    fetchFn: opts.fetchFn,
+    nowMs: opts.nowMs,
+  });
+}
+
+export async function reportChromeTabIfEligible(
+  tab: { url?: string; title?: string; incognito?: boolean; active?: boolean; windowId?: number } | null | undefined,
+  opts: { force?: boolean; bypassCooldown?: boolean; settings?: ExtensionSettings; fetchFn?: typeof fetch; nowMs?: number } = {},
+): Promise<{ ok: boolean; skipped?: boolean; reason?: string; payload?: ActiveTabReport; activeHubUrl?: string }> {
+  if (!tab || tab.incognito || !tab.url || tab.active === false) {
+    return { ok: false, skipped: true, reason: 'inactive_or_incognito' };
+  }
+  const settings = opts.settings || (await loadSettings());
+  if (!settings.enabled || !(settings.vaultExtensionToken || '').trim()) {
+    return { ok: false, skipped: true, reason: settings.enabled ? 'unpaired' : 'disabled' };
+  }
+  const nowVal = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const payload = sanitizeActiveTabPayload(
+    { url: tab.url, title: tab.title, observedAtMs: nowVal },
+    settings.blockedDomains,
+  );
+  if (!payload) {
+    return { ok: false, skipped: true, reason: 'blocked_or_invalid' };
+  }
+  const dedupKey = `${payload.url}|${payload.title}`;
+  if (!opts.force && dedupKey === lastActiveTabReportKey && nowVal - lastActiveTabReportAt < 400) {
+    return { ok: false, skipped: true, reason: 'dedup_throttled' };
+  }
+  lastActiveTabReportKey = dedupKey;
+  lastActiveTabReportAt = nowVal;
+  return reportActiveTabToHub(
+    settings,
+    {
+      url: tab.url,
+      title: tab.title,
+      observedAtMs: payload.observed_at_ms,
+    },
+    opts.fetchFn || fetch,
+    { bypassCooldown: Boolean(opts.bypassCooldown), nowMs: nowVal },
+  );
 }
 
 export async function postBatchToHub(
@@ -525,7 +679,31 @@ if (typeof chrome !== 'undefined' && chrome.alarms?.onAlarm) {
 if (typeof chrome !== 'undefined' && chrome.windows?.onFocusChanged) {
   chrome.windows.onFocusChanged.addListener((windowId) => {
     windowFocused = windowId !== chrome.windows.WINDOW_ID_NONE;
+    lastFocusedWindowId = windowFocused ? windowId : null;
     void broadcastSignalState();
+    if (windowFocused) {
+      void chrome.tabs
+        .query({ active: true, windowId })
+        .then(([tab]) => reportChromeTabIfEligible(tab, { force: true }))
+        .catch(() => {});
+    }
+  });
+}
+
+if (typeof chrome !== 'undefined' && chrome.tabs?.onActivated) {
+  chrome.tabs.onActivated.addListener((activeInfo) => {
+    void (async () => {
+      if (lastFocusedWindowId === null) {
+        await queryLiveSignalState();
+      }
+      if (!windowFocused || (lastFocusedWindowId !== null && activeInfo.windowId !== lastFocusedWindowId)) {
+        return;
+      }
+      const tab = await chrome.tabs.get(activeInfo.tabId).catch(() => null);
+      if (tab) {
+        await reportChromeTabIfEligible(tab, { force: true });
+      }
+    })();
   });
 }
 
@@ -657,7 +835,22 @@ async function pollAndApplyPendingBlindFill(
 
 if (typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    if (changeInfo.status !== 'complete' || !tab.active || tab.incognito || !tab.url) {
+    if (!tab.active || tab.incognito || !tab.url) {
+      return;
+    }
+    if (changeInfo.url || changeInfo.status === 'complete' || changeInfo.title) {
+      void (async () => {
+        if (lastFocusedWindowId === null) {
+          await queryLiveSignalState();
+        }
+        if (windowFocused && (lastFocusedWindowId === null || tab.windowId === lastFocusedWindowId)) {
+          await reportChromeTabIfEligible(tab, {
+            force: Boolean(changeInfo.url || changeInfo.status === 'complete'),
+          });
+        }
+      })();
+    }
+    if (changeInfo.status !== 'complete') {
       return;
     }
     if (extractHttpOrigin(tab.url)) {
@@ -757,6 +950,14 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           activeHubUrl: typeof msg.activeHubUrl === 'string' ? msg.activeHubUrl : undefined,
         });
         sendResponse(result);
+        return;
+      }
+      case 'REPORT_ACTIVE_TAB': {
+        const res = await handleReportActiveTabMessage(
+          msg as Record<string, unknown>,
+          sender,
+        );
+        sendResponse(res);
         return;
       }
       case 'GET_RELATED': {

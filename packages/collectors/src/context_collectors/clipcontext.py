@@ -22,14 +22,27 @@ import html
 import json
 import os
 import re
+import urllib.request
 from collections.abc import Callable
+from contextlib import suppress
 from html.parser import HTMLParser
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from context_hub.models import Provenance, RawEventIn
+from context_hub.models import Provenance, RawEventIn, now_ms
+from context_hub.privacy import extract_high_confidence_api_keys, sanitize_origin_path_url
 
-from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
+from .runtime import (
+    CheckpointBackend,
+    HttpHubSink,
+    HubSink,
+    SyncReport,
+    default_device_id,
+    is_loopback_url,
+    open_loopback_aware,
+)
 
 _CONCEALED_UTIS = {
     "org.nspasteboard.concealedtype",
@@ -38,6 +51,7 @@ _CONCEALED_UTIS = {
     "de.petermaurer.transientpasteboardtype",
     "com.typeit4me.clipping",
     "nspasteboardtypeconcealed",
+    "app.rawmemory.vault.blind-copy",
 }
 
 _SENSITIVE_BUNDLE_PREFIXES = (
@@ -49,7 +63,41 @@ _SENSITIVE_BUNDLE_PREFIXES = (
     "com.lastpass.",
     "com.dashlane.",
     "org.keepassxc.",
+    "me.proton.pass.",
+    "in.sinew.enpass",
+    "com.nordpass.",
+    "com.keepersecurity.",
+    "com.strongboxsafe.",
+    "com.hicknhacksoftware.macpass",
 )
+
+_SENSITIVE_APP_NAME_TOKENS = (
+    "1password",
+    "bitwarden",
+    "keepass",
+    "keychain",
+    "lastpass",
+    "dashlane",
+    "proton pass",
+    "protonpass",
+    "enpass",
+    "nordpass",
+    "keepersecurity",
+    "keeper vault",
+    "strongbox",
+    "macpass",
+)
+
+_WEB_PASSWORD_MANAGER_DOMAINS = (
+    "1password.com",
+    "bitwarden.com",
+    "lastpass.com",
+    "dashlane.com",
+    "keepersecurity.com",
+    "pass.proton.me",
+)
+
+_SENSITIVE_EXACT_APP_NAMES = frozenset({"passwords", "passwords.app", "密码"})
 
 _TEXT_UTI_PRIORITY = (
     "public.utf8-plain-text",
@@ -217,16 +265,53 @@ def _withdraw(sink: HubSink, device: str, missing: set[str], report: SyncReport)
             report.revoked += int(sink.revoke("clipboard", "clipcontext", key))
 
 
+def _is_web_password_manager_url(raw_url: str | None) -> bool:
+    s = str(raw_url or "").strip()
+    if not s:
+        return False
+    try:
+        parsed = urlsplit(s if "://" in s else f"https://{s}")
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == d or host.endswith("." + d) for d in _WEB_PASSWORD_MANAGER_DOMAINS)
+
+
 def _is_blocked_item(item: dict[str, Any]) -> bool:
+    if item.get("vault_blind_copy") is True or item.get("blind_copy") is True:
+        return True
+    origin = str(item.get("origin") or "").strip().lower()
+    if origin in {"vault_blind_copy", "rawmemory_vault"}:
+        return True
     app = str(item.get("application") or "").strip().lower()
+    if app in _SENSITIVE_EXACT_APP_NAMES:
+        return True
     if any(app.startswith(prefix) for prefix in _SENSITIVE_BUNDLE_PREFIXES):
         return True
+    if any(tok in app for tok in _SENSITIVE_APP_NAME_TOKENS):
+        return True
+    win_title = str(item.get("windowTitle") or item.get("window_title") or "").strip().lower()
+    if win_title and (
+        any(tok in win_title for tok in _SENSITIVE_APP_NAME_TOKENS)
+        or any(dom in win_title for dom in _WEB_PASSWORD_MANAGER_DOMAINS)
+    ):
+        return True
+    for meta_key in ("source_url", "sourceUrl", "web_url", "webUrl"):
+        cand = item.get(meta_key)
+        if isinstance(cand, str) and _is_web_password_manager_url(cand):
+            return True
     for part in item.get("contents") or []:
         if not isinstance(part, dict):
             continue
         uti = str(part.get("type") or "").strip().lower()
         if uti in _CONCEALED_UTIS:
             return True
+        if uti == "org.chromium.source-url":
+            decoded_src = _decode_part_text(part, uti)
+            if decoded_src and _is_web_password_manager_url(decoded_src):
+                return True
     return False
 
 
@@ -373,10 +458,58 @@ def _extract_preferred_text_and_url(
     if not chosen_text and isinstance(item.get("title"), str):
         chosen_text = item["title"].strip()
 
+    if not source_url:
+        for meta_key in ("source_url", "sourceUrl", "web_url", "webUrl"):
+            cand = item.get(meta_key)
+            if isinstance(cand, str):
+                cleaned_cand = cand.strip()
+                if cleaned_cand and _HTTP_URL_RE.match(cleaned_cand):
+                    source_url = cleaned_cand
+                    break
+
     url: str | None = by_uti.get("public.url")
     if not url and chosen_text and _URL_ONLY_RE.match(chosen_text):
         url = chosen_text
     return chosen_text, url, source_url, has_image
+
+
+def _extract_api_key_candidates_from_item(
+    item: dict[str, Any],
+) -> tuple[list[dict[str, str]], str | None]:
+    """Inspect a ClipContext item in memory for high-confidence API keys (blocked sources excluded)."""
+    if _is_blocked_item(item):
+        return [], None
+    text, _, source_url, _ = _extract_preferred_text_and_url(item)
+    scan_parts: list[str] = []
+    if text:
+        scan_parts.append(text)
+    for part in item.get("contents") or []:
+        if not isinstance(part, dict):
+            continue
+        uti = str(part.get("type") or "").strip().lower()
+        if uti == "org.chromium.source-url":
+            continue
+        decoded = _decode_part_text(part, uti)
+        if decoded and decoded not in scan_parts:
+            scan_parts.append(decoded)
+    raw_title = item.get("title")
+    if isinstance(raw_title, str) and raw_title.strip() and raw_title.strip() not in scan_parts:
+        scan_parts.append(raw_title.strip())
+    if not scan_parts:
+        return [], source_url
+    combined = "\n".join(scan_parts)
+    candidates = extract_high_confidence_api_keys(combined)
+    return candidates, source_url
+
+
+def _item_contains_api_key(item: dict[str, Any]) -> bool:
+    candidates, _ = _extract_api_key_candidates_from_item(item)
+    if candidates:
+        for c in candidates:
+            c["value"] = ""
+        candidates.clear()
+        return True
+    return False
 
 
 def _classify_clipboard_content(text: str, url: str | None, has_image: bool) -> str:
@@ -396,6 +529,8 @@ def _item_to_event(
     locator_prefix: str,
 ) -> RawEventIn | None:
     if _is_blocked_item(item):
+        return None
+    if _item_contains_api_key(item):
         return None
     item_id = str(item.get("id") or "").strip()
     if not item_id:
@@ -468,12 +603,115 @@ class ClipContextCollector:
         *,
         snapshot_path: Path | None = None,
         raw_manifest_path: Path | None = None,
+        api_key_proposer: Callable[[dict[str, Any]], Any] | None = None,
+        workbench_url: str | None = None,
+        is_blind_copy_fn: Callable[[str], bool] | None = None,
+        intercept_api_keys: bool = True,
     ):
         default_snap, default_manifest = default_clipcontext_paths()
         self.snapshot_path = snapshot_path if snapshot_path is not None else default_snap
         self.raw_manifest_path = (
             raw_manifest_path if raw_manifest_path is not None else default_manifest
         )
+        self.api_key_proposer = api_key_proposer
+        self.workbench_url = workbench_url.rstrip("/") if isinstance(workbench_url, str) and workbench_url.strip() else None
+        self.is_blind_copy_fn = is_blind_copy_fn
+        self.intercept_api_keys = bool(intercept_api_keys)
+
+    def _resolve_proposal_endpoint(self, sink: HubSink | None) -> str | None:
+        base = self.workbench_url
+        if not base and isinstance(sink, HttpHubSink):
+            base = sink.hub_url.rstrip("/")
+        if not base:
+            env_url = (
+                os.environ.get("RAW_MEMORY_WORKBENCH_URL")
+                or os.environ.get("CONTEXT_HUB_WORKBENCH_URL")
+                or ""
+            ).strip().rstrip("/")
+            if env_url:
+                base = env_url
+        if not base or not is_loopback_url(base):
+            return None
+        return f"{base}/api/v2/vault/api-key/propose"
+
+    def _post_proposal_loopback(self, endpoint: str, payload: dict[str, Any]) -> Any:
+        """Fire-and-forget loopback proposal delivery (NEVER spooled to disk, NEVER logged)."""
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with open_loopback_aware(req, timeout=3.0) as resp:
+            raw = resp.read(65536).decode("utf-8", errors="replace")
+            return json.loads(raw) if raw else {}
+
+    def inspect_and_divert_item(
+        self,
+        item: dict[str, Any],
+        *,
+        device_id: str | None = None,
+        sink: HubSink | None = None,
+    ) -> tuple[bool, list[Any]]:
+        """Inspect one clipboard item in memory; divert high-confidence API keys to Vault without touching Hub.
+
+        Returns `(diverted, proposal_results)`. Blocked sources (password managers, ConcealedType,
+        TransientType, AutoGeneratedType, Vault blind_copy) return `(False, [])` and are dropped.
+        """
+        if not self.intercept_api_keys or _is_blocked_item(item):
+            return False, []
+        candidates, source_url = _extract_api_key_candidates_from_item(item)
+        if not candidates:
+            return False, []
+
+        eff_device = device_id or default_device_id()
+        item_id = str(item.get("id") or "").strip()
+        t_first = _iso_to_ms(item.get("firstCopiedAt") or item.get("lastCopiedAt"))
+        t_last = _iso_to_ms(item.get("lastCopiedAt") or item.get("firstCopiedAt"))
+        copied_ms = max(t_first, t_last) or now_ms()
+        clean_source_url = sanitize_origin_path_url(source_url) if source_url else None
+        source_app = str(item.get("application") or "").strip() or None
+        win_title = str(item.get("windowTitle") or item.get("window_title") or "").strip() or None
+
+        results: list[Any] = []
+        endpoint = self._resolve_proposal_endpoint(sink) if self.api_key_proposer is None else None
+        try:
+            for cand in candidates:
+                secret_val = cand["value"]
+                key_tag = cand["tag"]
+                if self.is_blind_copy_fn is not None:
+                    with suppress(Exception):
+                        if self.is_blind_copy_fn(secret_val):
+                            continue
+                payload: dict[str, Any] = {
+                    "secret": secret_val,
+                    "key_type": key_tag,
+                    "source_url": clean_source_url,
+                    "source_app": source_app,
+                    "source_window_title": win_title,
+                    "copied_at_ms": copied_ms,
+                    "clipboard_item_id": item_id or None,
+                    "device_id": eff_device,
+                }
+                try:
+                    if self.api_key_proposer is not None:
+                        results.append(self.api_key_proposer(dict(payload)))
+                    elif endpoint is not None:
+                        results.append(self._post_proposal_loopback(endpoint, payload))
+                except (OSError, ValueError, HTTPException, RuntimeError):
+                    # Zero-plaintext failure guarantee: never spool, retry from disk, or log secret!
+                    pass
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    payload["secret"] = ""
+                    payload.clear()
+        finally:
+            for cand in candidates:
+                cand["value"] = ""
+            candidates.clear()
+        return True, results
 
     def doctor(self) -> dict[str, Any]:
         snap_ok = bool(self.snapshot_path and self.snapshot_path.is_file())
@@ -598,16 +836,33 @@ class ClipContextCollector:
             return
 
         prior_fps: dict[str, str] = (prev_cursor.get("fingerprints") or {}) if same_device else {}
+        prior_intercepted: set[str] = (
+            {str(x) for x in (prev_cursor.get("intercepted_ids") or []) if str(x).strip()}
+            if same_device
+            else set()
+        )
         current_items: dict[str, dict[str, Any]] = {}
         current_fps: dict[str, str] = {}
+        current_intercepted: set[str] = set()
+        items_to_divert: list[dict[str, Any]] = []
+        has_proposal_target = (
+            self.api_key_proposer is not None or self._resolve_proposal_endpoint(sink) is not None
+        )
         _check_source_ids(device_id, [item["id"].strip() for item in items])
         for item in items:
             iid = item["id"].strip()
             if iid in current_items:
                 raise ValueError("Duplicate clipboard item")
             current_items[iid] = item
-            if not _is_blocked_item(item):
-                current_fps[iid] = _fingerprint(item)
+            if _is_blocked_item(item):
+                continue
+            if self.intercept_api_keys and _item_contains_api_key(item):
+                if has_proposal_target:
+                    current_intercepted.add(iid)
+                    if iid not in prior_intercepted:
+                        items_to_divert.append(item)
+                continue
+            current_fps[iid] = _fingerprint(item)
 
         events: list[RawEventIn] = []
         for iid in current_fps:
@@ -623,6 +878,9 @@ class ClipContextCollector:
 
         # Reconcile withdrawals before any outstanding offline data can be replayed.
         _check_unchanged(path, st)
+        for diverted_item in items_to_divert:
+            self.inspect_and_divert_item(diverted_item, device_id=device_id, sink=sink)
+        items_to_divert.clear()
         _withdraw(sink, device_id, set(prior_fps) - set(current_fps), report)
         if events:
             report.events_emitted += len(events)
@@ -640,6 +898,7 @@ class ClipContextCollector:
                 "device_id": device_id,
                 "revision": revision,
                 "fingerprints": current_fps,
+                "intercepted_ids": sorted(current_intercepted),
             },
         )
         report.watermark = f"device={device_id},rev={revision}"
@@ -684,6 +943,12 @@ class ClipContextCollector:
             return
 
         seen_chunks: dict[str, str] = dict(prev_cursor.get("chunk_hashes") or {}) if same_stream else {}
+        prior_intercepted_raw: set[str] = (
+            {str(x) for x in (prev_cursor.get("intercepted_ids") or []) if str(x).strip()}
+            if same_stream
+            else set()
+        )
+        current_intercepted_raw: set[str] = set()
         prev_chunk_item_ids: dict[str, list[str]] = (
             {
                 str(k): [str(i) for i in v]
@@ -730,7 +995,12 @@ class ClipContextCollector:
                 items, digest = _verified_chunk(chunk_path, declared_sha or None)
                 ids = [item["id"].strip() for item in items]
                 _check_source_ids(device_id, ids)
-                retained = [item["id"].strip() for item in items if not _is_blocked_item(item)]
+                retained = [
+                    item["id"].strip()
+                    for item in items
+                    if not _is_blocked_item(item)
+                    and not (self.intercept_api_keys and _item_contains_api_key(item))
+                ]
                 changed.append((chunk_path, digest))
                 del items
             if len(ids) != len(set(ids)) or all_ids.intersection(ids):
@@ -748,10 +1018,22 @@ class ClipContextCollector:
 
         _check_count(manifest, sum(counts.values()))
         check_archive()
+        has_proposal_target = (
+            self.api_key_proposer is not None or self._resolve_proposal_endpoint(sink) is not None
+        )
         for chunk_path, digest in changed:
             parsed_items, _ = _verified_chunk(chunk_path, digest)
             chunk_events: list[RawEventIn] = []
             for item in parsed_items:
+                if _is_blocked_item(item):
+                    continue
+                iid = item["id"].strip()
+                if self.intercept_api_keys and _item_contains_api_key(item):
+                    if has_proposal_target:
+                        current_intercepted_raw.add(iid)
+                        if iid not in prior_intercepted_raw:
+                            self.inspect_and_divert_item(item, device_id=device_id, sink=sink)
+                    continue
                 ev = _item_to_event(
                     item,
                     device_id=device_id,
@@ -789,6 +1071,7 @@ class ClipContextCollector:
                 "chunk_hashes": new_seen_chunks,
                 "chunk_item_ids": new_chunk_item_ids,
                 "chunk_counts": counts,
+                "intercepted_ids": sorted(current_intercepted_raw | (prior_intercepted_raw & all_ids)),
             },
         )
         report.watermark = f"raw_device={device_id},rev={revision},chunks={len(new_seen_chunks)}"

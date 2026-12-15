@@ -95,6 +95,7 @@ def _build_collectors(
     since_days: float | None = None,
     max_files_per_provider: int | None = None,
     data_dir: Path | None = None,
+    workbench_url: str | None = None,
 ) -> list[Collector]:
     names = _parse_collector_selection(selected)
     mapping: dict[str, Collector] = {
@@ -102,7 +103,7 @@ def _build_collectors(
             max_files_per_provider=max_files_per_provider,
             since_days=since_days,
         ),
-        "clipcontext": ClipContextCollector(),
+        "clipcontext": ClipContextCollector(workbench_url=workbench_url),
         "audio": AudioCollector(asr_mode=asr_mode),
         "browser": BrowserHistoryCollector(
             since_days=since_days if since_days is not None else 14.0,
@@ -261,6 +262,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--hub-url",
         help="Push over HTTP to a running Hub (e.g. http://127.0.0.1:8741) with offline spooling; omit for direct local SQLite mode",
+    )
+    parser.add_argument(
+        "--workbench-url",
+        default=None,
+        help="Loopback Workbench URL (e.g. http://127.0.0.1:8765) for in-memory Vault API key proposals",
     )
     parser.add_argument("--token", help="Owner bearer token when using --hub-url")
 
@@ -518,6 +524,7 @@ def main(argv: list[str] | None = None) -> int:
             since_days=args.since_days,
             max_files_per_provider=args.max_files,
             data_dir=resolved_data_dir,
+            workbench_url=args.workbench_url,
         )
         reports = [run_collector(c, sink, checkpoints).to_dict() for c in cols]
         print(json.dumps({"reports": reports}, ensure_ascii=False, indent=2))
@@ -530,6 +537,7 @@ def main(argv: list[str] | None = None) -> int:
             since_days=args.since_days,
             max_files_per_provider=args.max_files,
             data_dir=resolved_data_dir,
+            workbench_url=args.workbench_url,
         )
         log_tick = make_watch_tick_logger(resolved_data_dir, stream=sys.stderr)
 

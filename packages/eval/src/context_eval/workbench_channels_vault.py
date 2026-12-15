@@ -674,6 +674,48 @@ class VaultGrantPeekIn(BaseModel):
     passphrase: str | None = None
 
 
+class ActiveTabV2In(BaseModel):
+    url: str = Field(..., min_length=4, max_length=2048)
+    origin: str | None = Field(default=None, max_length=260)
+    title: str = Field(default="", max_length=400)
+    observed_at_ms: int | None = None
+    tab_id: int | None = None
+
+
+class VaultApiKeyProposeIn(BaseModel):
+    secret: str = Field(..., min_length=1, max_length=4096)
+    key_type: str | None = Field(default=None, max_length=64)
+    source_url: str | None = Field(default=None, max_length=2048)
+    source_app: str | None = Field(default=None, max_length=200)
+    source_window_title: str | None = Field(default=None, max_length=400)
+    copied_at_ms: int | None = None
+    clipboard_item_id: str | None = Field(default=None, max_length=200)
+    device_id: str | None = Field(default=None, max_length=160)
+    concealed: bool = False
+    vault_blind_copy: bool = False
+    ttl_seconds: int | None = None
+    correlation_window_ms: int | None = None
+    alias: str = Field(default="", max_length=160)
+
+
+class VaultApiKeyConfirmIn(BaseModel):
+    action: Literal["create_new", "rotate"] = "create_new"
+    target_record_id: str | None = Field(default=None, max_length=160)
+    label: str | None = Field(default=None, max_length=200)
+    service_name: str | None = Field(default=None, max_length=120)
+    allowed_hosts: list[str] | None = Field(default=None, max_length=32)
+    subject_id: str = Field(default="self", max_length=160)
+    project: str | None = Field(default=None, max_length=160)
+    tags: list[str] | None = Field(default=None, max_length=32)
+    notes: str = Field(default="", max_length=400)
+    passphrase: str | None = Field(default=None, max_length=256)
+
+
+class VaultApiKeyConfigIn(BaseModel):
+    correlation_window_ms: int = Field(..., ge=1000, le=3000)
+    passphrase: str | None = Field(default=None, max_length=256)
+
+
 class TimelineFeedbackIn(BaseModel):
     artifact_type: Literal["decision", "memory", "episode"]
     target_id: str = Field(..., min_length=1, max_length=256)
@@ -2776,6 +2818,84 @@ def build_channels_and_vault_router(
     def _is_blind_delegate_armed() -> bool:
         return _active_blind_delegate_passphrase() is not None
 
+    def _active_vault_master_key() -> bytes | None:
+        if not vault.is_initialized():
+            return None
+        pw = _active_blind_delegate_passphrase()
+        if not pw:
+            return None
+        with contextlib.suppress(VaultAuthError):
+            return vault.unlock_key(pw)
+        return None
+
+    def _latest_window_title_near(target_ms: int, max_age_ms: int = 120_000) -> str | None:
+        """Read latest foreground window title from `window` events (NativeFocusSensor / WindowFocusCollector)."""
+        try:
+            with store._tx(False) as wconn:
+                rows = wconn.execute(
+                    """SELECT title, t_start, t_end, event_json
+                       FROM raw_events
+                       WHERE deleted=0 AND source='window'
+                       ORDER BY COALESCE(t_end, t_start) DESC
+                       LIMIT 8"""
+                ).fetchall()
+        except Exception:
+            return None
+        best_delta: int | None = None
+        best_title: str | None = None
+        for r in rows:
+            t_s = int(r["t_start"] or 0)
+            t_e = int(r["t_end"] or t_s)
+            if t_s <= target_ms <= t_e:
+                delta = 0
+            else:
+                delta = min(abs(target_ms - t_s), abs(target_ms - t_e))
+            if delta > max_age_ms:
+                continue
+            cand_title = ""
+            with contextlib.suppress(Exception):
+                ev_obj = json.loads(r["event_json"] or "{}")
+                ctx = ev_obj.get("context") or {}
+                content = ev_obj.get("content") or {}
+                cand_title = str(
+                    ctx.get("window_title")
+                    or content.get("title")
+                    or r["title"]
+                    or ""
+                ).strip()
+            if not cand_title:
+                cand_title = str(r["title"] or "").strip()
+            if cand_title and (best_delta is None or delta < best_delta):
+                best_delta = delta
+                best_title = cand_title
+        return best_title
+
+    def _propose_api_key_local(payload: dict[str, Any]) -> dict[str, Any]:
+        """In-process API key proposal intake (strictly RAM-only, scrubs payload secret in finally)."""
+        try:
+            copied_ms = payload.get("copied_at_ms")
+            eff_copied = int(copied_ms) if copied_ms is not None and int(copied_ms) > 0 else now_ms()
+            win_title = str(payload.get("source_window_title") or "").strip() or None
+            if not win_title:
+                win_title = _latest_window_title_near(eff_copied)
+            return broker.api_key_proposals.propose(
+                secret=str(payload.get("secret") or ""),
+                key_type=payload.get("key_type"),
+                source_url=payload.get("source_url"),
+                source_app=payload.get("source_app"),
+                source_window_title=win_title,
+                copied_at_ms=eff_copied,
+                concealed=bool(payload.get("concealed", False)),
+                vault_blind_copy=bool(payload.get("vault_blind_copy", False)),
+                ttl_seconds=payload.get("ttl_seconds"),
+                correlation_window_ms=payload.get("correlation_window_ms"),
+                master_key=_active_vault_master_key(),
+                alias=str(payload.get("alias") or ""),
+            )
+        finally:
+            if isinstance(payload, dict) and "secret" in payload:
+                payload["secret"] = ""
+
     def _count_pending_vault_requests_fast() -> int:
         if not vault.db_path.is_file():
             return 0
@@ -3876,6 +3996,44 @@ def build_channels_and_vault_router(
     ) -> dict[str, Any]:
         return store.related(item_id=id, url=url, text=text, limit=limit, agent=True)
 
+    @router.post("/api/v2/browser/active-tab")
+    def v2_browser_active_tab(body: ActiveTabV2In, request: Request) -> dict[str, Any]:
+        """Record a strictly sanitized MV3 browser Active Tab observation in the RAM-only ring buffer."""
+        origin_hdr = (request.headers.get("origin") or "").strip().lower()
+        if origin_hdr.startswith(_EXT_ORIGIN_PREFIXES):
+            _verify_paired_extension(request)
+        return broker.api_key_proposals.record_active_tab(
+            url=body.url,
+            origin=body.origin,
+            title=body.title,
+            observed_at_ms=body.observed_at_ms,
+            tab_id=body.tab_id,
+        )
+
+    @router.post("/api/v2/vault/api-key/propose")
+    def v2_vault_api_key_propose(body: VaultApiKeyProposeIn) -> dict[str, Any]:
+        """Accept an in-memory intercepted API key candidate from Clip for Agent (loopback only, zero plaintext stored/returned)."""
+        payload: dict[str, Any] = {
+            "secret": body.secret,
+            "key_type": body.key_type,
+            "source_url": body.source_url,
+            "source_app": body.source_app,
+            "source_window_title": body.source_window_title,
+            "copied_at_ms": body.copied_at_ms,
+            "concealed": body.concealed,
+            "vault_blind_copy": body.vault_blind_copy,
+            "ttl_seconds": body.ttl_seconds,
+            "correlation_window_ms": body.correlation_window_ms,
+            "alias": body.alias,
+        }
+        try:
+            return _propose_api_key_local(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        finally:
+            payload["secret"] = ""
+            payload.clear()
+
     # ---------------- Channels Control ----------------
     @router.get("/api/channels/status")
     def channels_status(refresh: bool = False) -> dict[str, Any]:
@@ -4037,7 +4195,10 @@ def build_channels_and_vault_router(
         cps = HubCheckpointStore(store)
         mapping: dict[str, Any] = {
             "browser": BrowserHistoryCollector(since_days=body.since_days, data_dir=root),
-            "clipcontext": ClipContextCollector(),
+            "clipcontext": ClipContextCollector(
+                api_key_proposer=_propose_api_key_local,
+                is_blind_copy_fn=vault.is_recent_blind_copy,
+            ),
             "window": WindowFocusCollector(),
             "audio": AudioCollector(),
             "ai_chat": AIChatCollector(since_days=body.since_days),
@@ -5441,6 +5602,14 @@ def build_channels_and_vault_router(
             "policy": vault.get_tier_policy() if inited else {"overrides": {}, "effective": {}, "fields": []},
             "pending_requests_count": _count_pending_vault_requests_fast() if inited else 0,
             "pending_requests": broker.list_requests(status="pending", limit=20) if inited else [],
+            "api_key_proposals": broker.api_key_proposals.list_proposals(
+                master_key=(
+                    _active_vault_master_key()
+                    if inited and broker.api_key_proposals.has_unchecked_proposals()
+                    else None
+                )
+            ),
+            "api_key_intake_config": vault.get_api_key_intake_config(),
             "agent_readable": vault.read_agent_readable(actor="workbench_preview") if inited else {"readable_fields": {}, "by_record": [], "catalog": []},
             "attachment_presets": get_attachment_presets(),
         }
@@ -5795,6 +5964,83 @@ def build_channels_and_vault_router(
     @router.get("/api/vault/audit")
     def vault_audit(limit: int = 40) -> dict[str, Any]:
         return {"audit": vault.list_audit_log(limit=max(1, min(limit, 200)))}
+
+    # Static Vault API Key Intake routes strictly ABOVE parameterized routes (Lesson L3)
+    @router.get("/api/vault/api-key/config")
+    def vault_get_api_key_config() -> dict[str, Any]:
+        return vault.get_api_key_intake_config()
+
+    @router.post("/api/vault/api-key/config")
+    def vault_update_api_key_config(body: VaultApiKeyConfigIn, request: Request) -> dict[str, Any]:
+        if vault.is_initialized():
+            _resolve_owner_passphrase(request, body.passphrase)
+        return vault.update_api_key_intake_config(
+            correlation_window_ms=body.correlation_window_ms,
+            actor="workbench_owner",
+        )
+
+    @router.get("/api/vault/api-key/proposals")
+    def vault_list_api_key_proposals() -> dict[str, Any]:
+        master_key = (
+            _active_vault_master_key()
+            if vault.is_initialized() and broker.api_key_proposals.has_unchecked_proposals()
+            else None
+        )
+        proposals = broker.api_key_proposals.list_proposals(master_key=master_key)
+        return {
+            "proposals": proposals,
+            "count": len(proposals),
+            "vault_unlocked": _is_vault_unlocked(),
+            "correlation_window_ms": vault.get_api_key_intake_config()["correlation_window_ms"],
+        }
+
+    @router.post("/api/vault/api-key/proposals/{proposal_id}/confirm")
+    def vault_confirm_api_key_proposal(
+        proposal_id: str,
+        request: Request,
+        body: VaultApiKeyConfirmIn | None = None,
+    ) -> dict[str, Any]:
+        req_body = body or VaultApiKeyConfirmIn()
+        try:
+            pw = _resolve_owner_passphrase(request, req_body.passphrase)
+        except HTTPException:
+            # Zero-plaintext failure guarantee: immediately scrub candidate secret from RAM on locked/auth error
+            broker.api_key_proposals.scrub_proposal(proposal_id)
+            raise
+        try:
+            return broker.api_key_proposals.confirm_proposal(
+                proposal_id,
+                passphrase=pw,
+                action=req_body.action,
+                target_record_id=req_body.target_record_id,
+                label=req_body.label,
+                service_name=req_body.service_name,
+                allowed_hosts=req_body.allowed_hosts,
+                subject_id=req_body.subject_id,
+                project=req_body.project,
+                tags=req_body.tags,
+                notes=req_body.notes,
+                actor="workbench_owner",
+            )
+        except VaultAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from None
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(status_code=404, detail=detail) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from None
+
+    @router.post("/api/vault/api-key/proposals/{proposal_id}/dismiss")
+    def vault_dismiss_api_key_proposal(proposal_id: str) -> dict[str, Any]:
+        try:
+            return broker.api_key_proposals.dismiss_proposal(proposal_id)
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(status_code=404, detail=detail) from None
 
     # Static Vault Request & Grant routes strictly ABOVE parameterized routes (Lesson L3)
     @router.get("/api/vault/requests/wait")
@@ -9415,4 +9661,6 @@ def build_channels_and_vault_router(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    router.vault_store = vault  # type: ignore[attr-defined]
+    router.vault_broker = broker  # type: ignore[attr-defined]
     return router

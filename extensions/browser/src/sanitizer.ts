@@ -5,6 +5,8 @@
  * normalize identically between Browser MV3 extension and Raw Memory Hub.
  */
 
+import type { ActiveTabReport } from './types';
+
 const STRIP_PARAM_EXACT = new Set([
   'fbclid',
   'gclid',
@@ -78,6 +80,8 @@ const DEFAULT_BLOCKED_DOMAINS = [
   'vault.bitwarden.com',
   'lastpass.com',
   'dashlane.com',
+  'keepersecurity.com',
+  'pass.proton.me',
   'paypal.com',
   'alipay.com',
   'tenpay.com',
@@ -91,10 +95,14 @@ const DEFAULT_BLOCKED_DOMAINS = [
 ];
 
 const SECRET_RE =
-  /(?:sk-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g;
+  /(?:sk-(?:proj-|svcacct-|admin-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|lin_api_[A-Za-z0-9]{24,}|sbp_[A-Za-z0-9_-]{24,}|sb_secret_[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{24,}|hf_[A-Za-z0-9]{24,}|pplx-[A-Za-z0-9]{24,}|xai-[A-Za-z0-9]{24,}|xox[baprs]-[A-Za-z0-9-]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g;
 
 const SECRET_TEST_RE =
-  /(?:sk-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/;
+  /(?:sk-(?:proj-|svcacct-|admin-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|lin_api_[A-Za-z0-9]{24,}|sbp_[A-Za-z0-9_-]{24,}|sb_secret_[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{24,}|hf_[A-Za-z0-9]{24,}|pplx-[A-Za-z0-9]{24,}|xai-[A-Za-z0-9]{24,}|xox[baprs]-[A-Za-z0-9-]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/;
+
+export function containsInlineSecret(text: string): boolean {
+  return Boolean(text && SECRET_TEST_RE.test(text));
+}
 
 export function isSensitiveQueryParam(key: string, value: string): boolean {
   const kl = key.toLowerCase();
@@ -139,6 +147,35 @@ export function canonicalizeUrl(rawUrl: string): string {
   return `https://${host}${port}${pathname}${search ? `?${search}` : ''}`;
 }
 
+function isNonGlobalIpHost(rawHost: string): boolean {
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!host) return true;
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1' || host === '0:0:0:0:0:0:0:1' || host === '0:0:0:0:0:0:0:0') {
+      return true;
+    }
+    const mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(host);
+    if (mapped) {
+      return isNonGlobalIpHost(mapped[1]);
+    }
+    if (/^(?:fc|fd)[0-9a-f]{2}:/.test(host)) return true; // Unique local fc00::/7
+    if (/^fe[89ab][0-9a-f]:/.test(host)) return true; // Link-local fe80::/10
+    if (/^ff[0-9a-f]{2}:/.test(host)) return true; // Multicast
+  }
+  return false;
+}
+
 export function isDomainBlocked(rawUrl: string, userBlocked: string[] = []): boolean {
   let parsed: URL;
   try {
@@ -149,8 +186,8 @@ export function isDomainBlocked(rawUrl: string, userBlocked: string[] = []): boo
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return true;
   }
-  const host = parsed.hostname.toLowerCase();
-  if (!host || host.endsWith('.local')) {
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host.endsWith('.local') || isNonGlobalIpHost(host)) {
     return true;
   }
   if (/(?:^|\.)(?:bank|ebank|onlinebanking|sso|oauth|auth|signin|login)\./.test(host)) {
@@ -159,7 +196,8 @@ export function isDomainBlocked(rawUrl: string, userBlocked: string[] = []): boo
   const combined = [...DEFAULT_BLOCKED_DOMAINS, ...userBlocked.map((d) => d.trim().toLowerCase())];
   for (const rule of combined) {
     if (!rule) continue;
-    if (host === rule || host.endsWith(`.${rule}`)) {
+    const cleanRule = rule.replace(/^\[|\]$/g, '');
+    if (host === cleanRule || host.endsWith(`.${cleanRule}`)) {
       return true;
     }
   }
@@ -168,6 +206,58 @@ export function isDomainBlocked(rawUrl: string, userBlocked: string[] = []): boo
 
 export function redactInlineSecrets(text: string): string {
   return text.replace(SECRET_RE, '[REDACTED_SECRET]');
+}
+
+/**
+ * Build a strictly sanitized Active Tab payload for `/api/v2/browser/active-tab` (REC-262).
+ * Strips ALL query strings, fragments, userinfo, and inline secrets in paths/titles, and
+ * drops blocked/sensitive/localhost/non-HTTP(S) URLs fail-closed.
+ */
+export function sanitizeActiveTabPayload(
+  params: {
+    url: string;
+    title?: string;
+    observedAtMs?: number;
+  },
+  userBlocked: string[] = [],
+): ActiveTabReport | null {
+  const rawUrl = String(params.url || '').trim();
+  if (!rawUrl || isDomainBlocked(rawUrl, userBlocked)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host) {
+    return null;
+  }
+  const port =
+    parsed.port &&
+    !((parsed.protocol === 'https:' && parsed.port === '443') || (parsed.protocol === 'http:' && parsed.port === '80'))
+      ? `:${parsed.port}`
+      : '';
+  const origin = `${parsed.protocol}//${host}${port}`;
+  const rawSegments = (parsed.pathname || '/').split('/').filter(Boolean);
+  const safeSegments = rawSegments.map((seg) => (SECRET_TEST_RE.test(seg) ? '[REDACTED]' : seg));
+  const safePath = safeSegments.length > 0 ? `/${safeSegments.join('/')}` : '/';
+  const cleanTitle = redactInlineSecrets(String(params.title || '').trim()).slice(0, 200);
+  const observedAtMs =
+    typeof params.observedAtMs === 'number' && Number.isFinite(params.observedAtMs) && params.observedAtMs > 0
+      ? Math.round(params.observedAtMs)
+      : Date.now();
+  return {
+    origin,
+    url: `${origin}${safePath}`,
+    title: cleanTitle,
+    observed_at_ms: observedAtMs,
+  };
 }
 
 export function stableShortHash(input: string): string {

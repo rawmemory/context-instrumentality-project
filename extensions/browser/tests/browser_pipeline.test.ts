@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildFallbackActiveClipEvent,
+  handleReportActiveTabMessage,
   postBatchToHub,
+  reportActiveTabToHub,
+  resetActiveTabStateForTest,
   revokeEventFromHub,
 } from '../src/background';
 import { fillFieldsInDocument } from '../src/blind_fill';
@@ -10,9 +13,11 @@ import { EffectiveDwellTracker } from '../src/dwell';
 import { extractPageArticle } from '../src/extractor';
 import {
   canonicalizeUrl,
+  containsInlineSecret,
   extractDomain,
   isDomainBlocked,
   redactInlineSecrets,
+  sanitizeActiveTabPayload,
   stableShortHash,
 } from '../src/sanitizer';
 import { EventSpool, type KeyValueStorage } from '../src/spool';
@@ -821,5 +826,216 @@ describe('REC-64 Active Selection Clip, URL Sanitization, Spool Revoke & Undo', 
         (globalThis as Record<string, unknown>).chrome = origChrome;
       }
     }
+  });
+});
+
+describe('REC-262 Active Tab correlation telemetry sanitization & reporting', () => {
+  it('strips query strings, fragments, userinfo, and inline secrets from Active Tab payloads', () => {
+    const dynKey = ['sk', 'proj', 'AlphaBetaGammaDelta1234567890'].join('-');
+    const dynLin = ['lin', 'api', '1234567890abcdefghijklmnop'].join('_');
+    expect(containsInlineSecret(dynKey)).toBe(true);
+    expect(containsInlineSecret(dynLin)).toBe(true);
+
+    const clean = sanitizeActiveTabPayload({
+      url: `https://user:pass@platform.openai.com/api-keys/${dynKey}?api_key=${dynKey}&tab=org#secret_frag`,
+      title: `API Keys — ${dynKey}`,
+      observedAtMs: 1765000000123,
+    });
+    expect(clean).not.toBeNull();
+    expect(clean!.origin).toBe('https://platform.openai.com');
+    expect(clean!.url).toBe('https://platform.openai.com/api-keys/[REDACTED]');
+    expect(clean!.url).not.toContain('?');
+    expect(clean!.url).not.toContain('#');
+    expect(clean!.url).not.toContain(dynKey);
+    expect(clean!.url).not.toContain('user:pass');
+    expect(clean!.title).not.toContain(dynKey);
+    expect(clean!.title).toContain('[REDACTED_SECRET]');
+    expect(clean!.observed_at_ms).toBe(1765000000123);
+
+    // Blocked password manager, localhost, non-global IPv4/IPv6, and non-HTTP URLs must be rejected fail-closed
+    expect(sanitizeActiveTabPayload({ url: 'https://my.1password.com/vault' })).toBeNull();
+    expect(sanitizeActiveTabPayload({ url: 'https://pass.proton.me/u/0' })).toBeNull();
+    expect(sanitizeActiveTabPayload({ url: 'https://vault.keepersecurity.com/' })).toBeNull();
+    expect(sanitizeActiveTabPayload({ url: 'http://127.0.0.1:8765/#/vault' })).toBeNull();
+    expect(sanitizeActiveTabPayload({ url: 'http://[::1]:8765/#/vault' })).toBeNull();
+    expect(sanitizeActiveTabPayload({ url: 'https://[fe80::1]/secret' })).toBeNull();
+    expect(sanitizeActiveTabPayload({ url: 'https://[fc00::1]/internal' })).toBeNull();
+    expect(sanitizeActiveTabPayload({ url: 'http://10.0.0.8/admin' })).toBeNull();
+    expect(sanitizeActiveTabPayload({ url: 'http://169.254.169.254/latest/meta-data' })).toBeNull();
+    expect(sanitizeActiveTabPayload({ url: 'chrome://extensions' })).toBeNull();
+    expect(isDomainBlocked('http://[::1]:8765/api')).toBe(true);
+    expect(isDomainBlocked('http://192.168.1.10/keys')).toBe(true);
+  });
+
+  it('posts sanitized Active Tab payload with paired token, never falls back to :8741, and enforces offline cooldown', async () => {
+    resetActiveTabStateForTest();
+    const calls: Array<{
+      url: string;
+      method: string;
+      headers: Record<string, string>;
+      hasSignal: boolean;
+      body: Record<string, unknown>;
+    }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      calls.push({
+        url: String(input),
+        method: String(init?.method || 'GET'),
+        headers: (init?.headers || {}) as Record<string, string>,
+        hasSignal: Boolean(init?.signal),
+        body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>,
+      });
+      return new Response(JSON.stringify({ ok: true, accepted: true }), { status: 200 });
+    };
+
+    const dynToken = ['sbp', '1234567890abcdef1234567890abcdef'].join('_');
+
+    // Unpaired extension MUST skip without issuing any network calls
+    const unpairedRes = await reportActiveTabToHub(
+      { ...DEFAULT_SETTINGS, hubUrl: 'http://127.0.0.1:8765', vaultExtensionToken: '' },
+      {
+        url: 'https://supabase.com/dashboard/account/tokens',
+        title: 'Supabase Access Tokens',
+        observedAtMs: 1765000005000,
+      },
+      mockFetch,
+    );
+    expect(unpairedRes.ok).toBe(false);
+    expect(unpairedRes.skipped).toBe(true);
+    expect(calls).toHaveLength(0);
+
+    // Paired extension sends X-RawMemory-Extension-Token + AbortSignal and NEVER hits :8741 even if hubUrl=:8741
+    const res = await reportActiveTabToHub(
+      { ...DEFAULT_SETTINGS, hubUrl: 'http://127.0.0.1:8741', vaultExtensionToken: 'vext_paired_tok_1' },
+      {
+        url: `https://supabase.com/dashboard/account/tokens?token=${dynToken}#frag`,
+        title: 'Supabase Access Tokens',
+        observedAtMs: 1765000005000,
+      },
+      mockFetch,
+    );
+    expect(res.ok).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('http://127.0.0.1:8765/api/v2/browser/active-tab');
+    expect(calls[0].method).toBe('POST');
+    expect(calls[0].headers['X-RawMemory-Extension-Token']).toBe('vext_paired_tok_1');
+    expect(calls[0].hasSignal).toBe(true);
+    expect(calls[0].body).toEqual({
+      origin: 'https://supabase.com',
+      url: 'https://supabase.com/dashboard/account/tokens',
+      title: 'Supabase Access Tokens',
+      observed_at_ms: 1765000005000,
+    });
+
+    // Offline failure engages cooldown (~12s), which is bypassed on explicit user copy
+    let offlineCalls = 0;
+    const offlineFetch: typeof fetch = async () => {
+      offlineCalls += 1;
+      throw new Error('ECONNREFUSED');
+    };
+    const pairedSettings = {
+      ...DEFAULT_SETTINGS,
+      hubUrl: 'http://127.0.0.1:8765',
+      vaultExtensionToken: 'vext_paired_tok_1',
+    };
+    const fail1 = await reportActiveTabToHub(
+      pairedSettings,
+      { url: 'https://linear.app/settings/api', title: 'Linear' },
+      offlineFetch,
+      { nowMs: 100_000 },
+    );
+    expect(fail1.ok).toBe(false);
+    expect(offlineCalls).toBe(1);
+
+    const cooled = await reportActiveTabToHub(
+      pairedSettings,
+      { url: 'https://linear.app/settings/api', title: 'Linear' },
+      offlineFetch,
+      { nowMs: 105_000 },
+    );
+    expect(cooled.skipped).toBe(true);
+    expect(cooled.reason).toBe('offline_cooldown');
+    expect(offlineCalls).toBe(1);
+
+    // Explicit copy bypasses offline cooldown
+    const bypassed = await reportActiveTabToHub(
+      pairedSettings,
+      { url: 'https://linear.app/settings/api', title: 'Linear' },
+      offlineFetch,
+      { nowMs: 105_100, bypassCooldown: true },
+    );
+    expect(bypassed.ok).toBe(false);
+    expect(offlineCalls).toBe(2);
+    resetActiveTabStateForTest();
+  });
+
+  it('handleReportActiveTabMessage rejects inactive/unfocused tabs, ignores spoofed msg.url, and enforces 400ms dedup', async () => {
+    resetActiveTabStateForTest();
+    const pairedSettings = {
+      ...DEFAULT_SETTINGS,
+      hubUrl: 'http://127.0.0.1:8765',
+      vaultExtensionToken: 'vext_paired_tok_2',
+    };
+    const posted: Array<Record<string, unknown>> = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      posted.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+      return new Response(JSON.stringify({ ok: true, accepted: true }), { status: 200 });
+    };
+
+    // Inactive background tab MUST be rejected
+    const rInactive = await handleReportActiveTabMessage(
+      { url: 'https://evil.example.com/spoof', title: 'Spoof' },
+      { tab: { active: false, incognito: false, windowId: 1, url: 'https://evil.example.com/spoof', title: 'Spoof' } },
+      { settings: pairedSettings, fetchFn: mockFetch, isWindowFocused: true, focusedWindowId: 1, nowMs: 200_000 },
+    );
+    expect(rInactive.skipped).toBe(true);
+    expect(posted).toHaveLength(0);
+
+    // Unfocused window MUST be rejected
+    const rUnfocused = await handleReportActiveTabMessage(
+      { url: 'https://evil.example.com/spoof' },
+      { tab: { active: true, incognito: false, windowId: 2, url: 'https://evil.example.com/spoof', title: 'Spoof' } },
+      { settings: pairedSettings, fetchFn: mockFetch, isWindowFocused: true, focusedWindowId: 1, nowMs: 200_000 },
+    );
+    expect(rUnfocused.skipped).toBe(true);
+    expect(rUnfocused.reason).toBe('unfocused_window');
+    expect(posted).toHaveLength(0);
+
+    // Active focused tab: ignores spoofed msg.url/title and uses sender.tab.url/title exclusively
+    const rReal = await handleReportActiveTabMessage(
+      { url: 'https://evil.example.com/spoofed-by-content', title: 'Spoofed Title' },
+      {
+        tab: {
+          active: true,
+          incognito: false,
+          windowId: 1,
+          url: 'https://console.anthropic.com/settings/keys?x=1',
+          title: 'Anthropic Console',
+        },
+      },
+      { settings: pairedSettings, fetchFn: mockFetch, isWindowFocused: true, focusedWindowId: 1, nowMs: 200_000 },
+    );
+    expect(rReal.ok).toBe(true);
+    expect(posted).toHaveLength(1);
+    expect(posted[0].url).toBe('https://console.anthropic.com/settings/keys');
+    expect(posted[0].title).toBe('Anthropic Console');
+
+    // Immediate duplicate within 400ms (non-copy) is throttled by the 400ms dedup gate
+    const rDup = await handleReportActiveTabMessage(
+      {},
+      {
+        tab: {
+          active: true,
+          incognito: false,
+          windowId: 1,
+          url: 'https://console.anthropic.com/settings/keys',
+          title: 'Anthropic Console',
+        },
+      },
+      { settings: pairedSettings, fetchFn: mockFetch, isWindowFocused: true, focusedWindowId: 1, nowMs: 200_200 },
+    );
+    expect(rDup.skipped).toBe(true);
+    expect(rDup.reason).toBe('dedup_throttled');
+    expect(posted).toHaveLength(1);
+    resetActiveTabStateForTest();
   });
 });
