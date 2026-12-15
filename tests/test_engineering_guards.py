@@ -724,3 +724,43 @@ def test_window_dedupe_blob_full_text_ai_mixed_pause_and_plugin_hardening(tmp_pa
     assert "db_mb" in pulse["resources"]["disk"]
     masked_recent = [r for r in pulse["recent"] if r["privacy_tier"] == "local_only"]
     assert masked_recent and all(r["masked"] is True and "memo" not in r["title"] for r in masked_recent)
+
+
+def test_argparse_help_strings_have_no_unescaped_percent(capsys) -> None:
+    """Prevent Python 3.14 eager argparse startup crashes & 3.12 --help ValueErrors from unescaped `%`."""
+    import ast
+    import re
+
+    import pytest
+
+    from context_eval.cli import main as eval_cli_main
+
+    repo_root = Path(__file__).resolve().parents[1]
+    valid_fmt_re = re.compile(
+        r"%%|%\([A-Za-z0-9_]+\)[#0\- +]?(?:\d+|\*)?(?:\.(?:\d+|\*))?[diouxXeEfFgGcrsab]"
+    )
+    offenders: list[str] = []
+    for sub in ("packages", "scripts"):
+        base = repo_root / sub
+        if not base.is_dir():
+            continue
+        for py_file in sorted(base.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), str(py_file))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                for kw in node.keywords:
+                    if (
+                        kw.arg in ("help", "description", "epilog")
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                        and "%" in valid_fmt_re.sub("", kw.value.value)
+                    ):
+                        offenders.append(f"{py_file.relative_to(repo_root)}:{kw.value.lineno}")
+    assert offenders == [], f"Unescaped % in argparse help/description/epilog: {offenders}"
+
+    with pytest.raises(SystemExit) as exc_info:
+        eval_cli_main(["bench-personal", "--help"])
+    assert exc_info.value.code == 0
+    captured = capsys.readouterr()
+    assert "75% baseline" in captured.out
