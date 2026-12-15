@@ -26,7 +26,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
@@ -267,6 +268,22 @@ def create_workbench_app(
             plugin_mgr.stop_background_scheduler()
 
     app = FastAPI(title="Raw Memory — Human-in-the-Loop Debug Workbench", lifespan=_lifespan)
+
+    @app.exception_handler(RequestValidationError)
+    async def _sanitized_validation_exception_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        # Strip `input` and `ctx` so malformed Vault payloads never echo raw secrets/passphrases in 422 responses.
+        safe_errors = [
+            {
+                "type": str(err.get("type") or "value_error"),
+                "loc": list(err.get("loc") or ()),
+                "msg": str(err.get("msg") or "Invalid input"),
+            }
+            for err in exc.errors()
+        ]
+        return JSONResponse(status_code=422, content={"detail": safe_errors})
+
     app.state.plugin_mgr = plugin_mgr
     app.state.knowledge_store = knowledge_store
     app.add_middleware(WorkbenchDiagnosticsMiddleware, data_dir=root)

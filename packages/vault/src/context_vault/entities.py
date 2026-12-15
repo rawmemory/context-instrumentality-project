@@ -702,7 +702,7 @@ def mask_api_key_preview(value: str) -> str:
     s = (value or "").strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in {"'", '"', "`"}:
         s = s[1:-1].strip()
-    if len(s) <= 10:
+    if len(s) < 16:
         return "••••••••"
     return f"{s[:4]}...{s[-4:]}"
 

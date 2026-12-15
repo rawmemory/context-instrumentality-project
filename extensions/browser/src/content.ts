@@ -774,16 +774,15 @@ async function refreshSidebarForCurrentUrl(): Promise<void> {
   }
 }
 
-function reportActiveTabPresence(urlOverride?: string): void {
+function reportActiveTabPresence(opts?: { isUserCopy?: boolean }): void {
   if (incognito || !settings || !settings.enabled) return;
-  const targetUrl = urlOverride || window.location.href;
+  if (document.visibilityState !== 'visible' || !lastWindowFocused) return;
+  const targetUrl = window.location.href;
   if (!targetUrl || isDomainBlocked(targetUrl, settings.blockedDomains)) return;
   void chrome.runtime
     .sendMessage({
       type: 'REPORT_ACTIVE_TAB',
-      url: targetUrl,
-      title: document.title || '',
-      observedAtMs: Date.now(),
+      isUserCopy: Boolean(opts?.isUserCopy),
     })
     .catch(() => {});
 }
@@ -823,7 +822,7 @@ function handleRouteChange(nextUrl: string, flushCurrent = true): void {
   removeSidebar();
   installHydrationObserver();
   void refreshSidebarForCurrentUrl();
-  reportActiveTabPresence(nextUrl);
+  reportActiveTabPresence();
 }
 
 function resolveNextHistoryUrl(urlArg: string | URL | null | undefined): string {
@@ -945,8 +944,10 @@ async function init(): Promise<void> {
     }, 1200);
   });
 
-  document.addEventListener('copy', () => {
-    reportActiveTabPresence();
+  document.addEventListener('copy', (event) => {
+    if (event.isTrusted) {
+      reportActiveTabPresence({ isUserCopy: true });
+    }
     const sel = window.getSelection()?.toString().trim() || '';
     if (sel && !containsInlineSecret(sel)) {
       captureExcerpt(sel, 'copy');

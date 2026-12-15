@@ -1225,9 +1225,23 @@ class VaultStore:
                     return norm
         return ""
 
+    _GENERIC_SERVICE_NAMES: frozenset[str] = frozenset({"api key", "api", "key", "token", "secret"})
+
     @staticmethod
     def _norm_service_token(raw: str) -> str:
         return re.sub(r"[^a-z0-9]+", " ", str(raw or "").strip().lower()).strip()
+
+    @classmethod
+    def _service_tokens_match(cls, a: str, b: str) -> bool:
+        if not a or not b:
+            return False
+        if a in cls._GENERIC_SERVICE_NAMES or b in cls._GENERIC_SERVICE_NAMES:
+            return False
+        if a == b:
+            return True
+        if len(a) >= 3 and f" {a} " in f" {b} ":
+            return True
+        return len(b) >= 3 and f" {b} " in f" {a} "
 
     def get_api_key_intake_config(self) -> dict[str, int]:
         """Return API Key intake correlation window config (default 3000ms, clamped 1000..3000ms)."""
@@ -1301,8 +1315,12 @@ class VaultStore:
         }
         cand_login_origin = canonicalize_origin(login_url) if login_url else ""
         cand_svc = self._norm_service_token(service_name)
+        if cand_svc in self._GENERIC_SERVICE_NAMES:
+            cand_svc = ""
         cand_svc_slug = cand_svc.replace(" ", "-") if cand_svc else ""
         cand_alias = self._norm_service_token(alias)
+        if cand_alias in self._GENERIC_SERVICE_NAMES:
+            cand_alias = ""
 
         backfills: list[tuple[str, str]] = []
         same_service_matches: list[dict[str, Any]] = []
@@ -1358,6 +1376,8 @@ class VaultStore:
                 cat = self._load_record_catalog(conn, rid)
                 cat_hints = {str(c["field_key"]): str(c["hint"] or "") for c in cat}
                 rec_svc = self._norm_service_token(cat_hints.get("service_name", ""))
+                if rec_svc in self._GENERIC_SERVICE_NAMES:
+                    rec_svc = ""
                 rec_login_origin = canonicalize_origin(cat_hints.get("login_url", ""))
                 rec_label_norm = self._norm_service_token(rlabel)
                 rec_tag_norms = {self._norm_service_token(t) for t in row_tags}
@@ -1375,13 +1395,13 @@ class VaultStore:
                 svc_overlap = bool(
                     cand_svc
                     and (
-                        (rec_svc and (rec_svc == cand_svc or cand_svc in rec_svc or rec_svc in cand_svc))
+                        self._service_tokens_match(cand_svc, rec_svc)
                         or (cand_svc_slug and cand_svc_slug in rec_svc_tags)
                         or (
                             rec_label_norm
                             and (
                                 rec_label_norm == cand_svc
-                                or f" {cand_svc} " in f" {rec_label_norm} "
+                                or (len(cand_svc) >= 3 and f" {cand_svc} " in f" {rec_label_norm} ")
                             )
                         )
                         or cand_svc in rec_tag_norms

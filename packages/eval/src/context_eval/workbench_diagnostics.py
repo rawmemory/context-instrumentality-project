@@ -141,7 +141,7 @@ class WorkbenchDiagnosticsMiddleware(BaseHTTPMiddleware):
 
         err_detail = ""
         content_type = (response.headers.get("content-type") or "").lower()
-        if is_error and "application/json" in content_type:
+        if is_error and not is_vault_endpoint and "application/json" in content_type:
             body_chunks: list[bytes] = []
             total = 0
             overflow = False

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import os
 import re
 import threading
@@ -63,6 +64,12 @@ _PASSWORD_MANAGER_BUNDLE_PREFIXES: tuple[str, ...] = (
     "com.lastpass.",
     "com.dashlane.",
     "org.keepassxc.",
+    "me.proton.pass.",
+    "in.sinew.enpass",
+    "com.nordpass.",
+    "com.keepersecurity.",
+    "com.strongboxsafe.",
+    "com.hicknhacksoftware.macpass",
 )
 _PASSWORD_MANAGER_NAME_TOKENS: tuple[str, ...] = (
     "1password",
@@ -71,13 +78,31 @@ _PASSWORD_MANAGER_NAME_TOKENS: tuple[str, ...] = (
     "keychain",
     "lastpass",
     "dashlane",
+    "proton pass",
+    "protonpass",
+    "enpass",
+    "nordpass",
+    "keepersecurity",
+    "keeper vault",
+    "strongbox",
+    "macpass",
 )
 _PASSWORD_MANAGER_EXACT_NAMES: frozenset[str] = frozenset(
     {"passwords", "passwords.app", "密码"}
 )
 
+_WEB_PASSWORD_MANAGER_DOMAINS: tuple[str, ...] = (
+    "1password.com",
+    "bitwarden.com",
+    "lastpass.com",
+    "dashlane.com",
+    "keepersecurity.com",
+    "pass.proton.me",
+)
+
 _BLOCKED_TAB_DOMAINS: tuple[str, ...] = (
     *SENSITIVE_DOMAINS,
+    *_WEB_PASSWORD_MANAGER_DOMAINS,
     "localhost",
     "127.0.0.1",
     "::1",
@@ -86,9 +111,8 @@ _BLOCKED_TAB_DOMAINS: tuple[str, ...] = (
     "login.live.com",
     "appleid.apple.com",
     "idmsa.apple.com",
-    "lastpass.com",
-    "dashlane.com",
 )
+_GENERIC_API_KEY_TYPES: frozenset[str] = frozenset({"openai_key", "api_key", ""})
 _BLOCKED_TAB_HOST_RE = re.compile(
     r"(?:^|\.)(?:bank|ebank|onlinebanking|sso|oauth|auth|signin|login)\.",
     re.IGNORECASE,
@@ -290,7 +314,6 @@ _GENERIC_SUBDOMAINS: frozenset[str] = frozenset(
         "my",
     }
 )
-_WINDOW_DOMAIN_RE = re.compile(r"\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{2,})+)\b", re.I)
 
 
 def clamp_correlation_window_ms(raw_ms: int | None) -> int:
@@ -305,14 +328,51 @@ def clamp_proposal_ttl_seconds(raw_sec: int | None) -> int:
     return max(MIN_PROPOSAL_TTL_SEC, min(int(raw_sec), MAX_PROPOSAL_TTL_SEC))
 
 
+def _is_blocked_ip(host: str) -> bool:
+    clean = (host or "").strip().strip("[]").split("%", 1)[0]
+    if not clean:
+        return True
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return not addr.ipv4_mapped.is_global
+    return not addr.is_global
+
+
+def _is_web_password_manager_url(raw_url: str | None) -> bool:
+    s = (raw_url or "").strip()
+    if not s:
+        return False
+    try:
+        parsed = urlsplit(s if "://" in s else f"https://{s}")
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == d or host.endswith("." + d) for d in _WEB_PASSWORD_MANAGER_DOMAINS)
+
+
 def is_blocked_secret_source(
     *,
     source_app: str | None = None,
+    source_url: str | None = None,
+    source_window_title: str | None = None,
     concealed: bool = False,
     vault_blind_copy: bool = False,
 ) -> bool:
     """Return True if a clipboard capture originates from a password manager, concealed pasteboard, or Vault blind_copy."""
     if concealed or vault_blind_copy:
+        return True
+    if _is_web_password_manager_url(source_url):
+        return True
+    title = str(source_window_title or "").strip().lower()
+    if title and (
+        any(tok in title for tok in _PASSWORD_MANAGER_NAME_TOKENS)
+        or any(dom in title for dom in _WEB_PASSWORD_MANAGER_DOMAINS)
+    ):
         return True
     app = str(source_app or "").strip().lower()
     if not app:
@@ -325,7 +385,7 @@ def is_blocked_secret_source(
 
 
 def is_blocked_tab_url(raw_url: str) -> bool:
-    """Return True for non-HTTP(S), localhost, password manager, banking, or auth URLs."""
+    """Return True for non-HTTP(S), localhost, non-global IP, password manager, banking, or auth URLs."""
     s = (raw_url or "").strip()
     if not s:
         return True
@@ -338,9 +398,39 @@ def is_blocked_tab_url(raw_url: str) -> bool:
     host = (parsed.hostname or "").lower().rstrip(".")
     if not host or host.endswith(".local"):
         return True
+    if _is_blocked_ip(host):
+        return True
     if _BLOCKED_TAB_HOST_RE.search(host):
         return True
     return any(host == d or host.endswith("." + d) for d in _BLOCKED_TAB_DOMAINS)
+
+
+def _sanitize_auto_allowed_hosts(hosts: Sequence[str] | None) -> list[str]:
+    """Restrict auto-derived `allowed_hosts` strictly to canonical `https://` public hosts."""
+    if not hosts:
+        return []
+    try:
+        normalized = normalize_allowed_hosts(list(hosts))
+    except ValueError:
+        normalized = []
+        for raw in hosts:
+            norm = canonicalize_origin(str(raw or ""))
+            if norm and norm not in normalized:
+                normalized.append(norm)
+    safe: list[str] = []
+    for origin in normalized:
+        try:
+            parsed = urlsplit(origin)
+        except ValueError:
+            continue
+        if (parsed.scheme or "").lower() != "https":
+            continue
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host or host.endswith(".local") or _is_blocked_ip(host) or is_blocked_tab_url(origin):
+            continue
+        if origin not in safe:
+            safe.append(origin)
+    return sorted(safe)
 
 
 def _lookup_domain_hint(hostname: str) -> dict[str, Any] | None:
@@ -382,15 +472,20 @@ def _resolve_metadata_from_url(raw_url: str, *, page_title: str = "") -> dict[st
     domain_hint = _lookup_domain_hint(host)
     if domain_hint is not None:
         service_name = str(domain_hint["service_name"])
-        allowed_hosts = normalize_allowed_hosts(list(domain_hint["allowed_hosts"]))
+        allowed_hosts = _sanitize_auto_allowed_hosts(list(domain_hint["allowed_hosts"]))
+        known_domain = True
     else:
+        # Fail-closed: unknown domains keep source_origin strictly for display provenance;
+        # never auto-bind `allowed_hosts` until the owner explicitly confirms/enters a host.
         service_name = _friendly_service_from_host(host)
-        allowed_hosts = normalize_allowed_hosts([origin])
+        allowed_hosts = []
+        known_domain = False
     return {
         "service_name": service_name,
         "login_url": clean_url,
         "source_origin": origin,
         "allowed_hosts": allowed_hosts,
+        "known_domain": known_domain,
         "page_title": page_title,
     }
 
@@ -405,16 +500,8 @@ def _match_window_title_hint(window_title: str) -> dict[str, Any] | None:
                 "service_name": str(hint["service_name"]),
                 "login_url": str(hint["login_url"]),
                 "source_origin": canonicalize_origin(str(hint["login_url"])),
-                "allowed_hosts": normalize_allowed_hosts(list(hint["allowed_hosts"])),
+                "allowed_hosts": _sanitize_auto_allowed_hosts(list(hint["allowed_hosts"])),
             }
-    # Check if window title embeds a valid public domain (e.g. "API Keys — api.acme.dev")
-    for m in _WINDOW_DOMAIN_RE.finditer(title):
-        cand_host = m.group(1).lower().rstrip(".")
-        if cand_host.endswith((".py", ".ts", ".js", ".json", ".md", ".txt", ".swift", ".yml", ".yaml", ".env")):
-            continue
-        resolved = _resolve_metadata_from_url(f"https://{cand_host}")
-        if resolved is not None:
-            return resolved
     return None
 
 
@@ -467,9 +554,10 @@ class ActiveTabRingBuffer:
         clean_title, _ = redact_sensitive_text(str(title or "").strip())
         clean_title = clean_title[:200]
         now_val = int(self._clock_ms())
-        obs_ms = int(observed_at_ms) if observed_at_ms is not None and int(observed_at_ms) > 0 else now_val
-        # Guard against wildly future client timestamps (> 10s ahead)
-        if obs_ms > now_val + 10_000:
+        if observed_at_ms is not None and int(observed_at_ms) > 0:
+            # Clamp client timestamps to <= server now_val so future timestamps can never poison matching
+            obs_ms = min(int(observed_at_ms), now_val)
+        else:
             obs_ms = now_val
         obs = ActiveTabObservation(
             origin=clean_origin,
@@ -535,18 +623,54 @@ def correlate_api_key_source(
       2. MV3 browser extension Active Tab ring buffer within `±1..3s` (`active_tab`)
       3. Key prefix + foreground window title (`prefix_window_fallback` / `prefix_fallback`)
     """
+    norm_key_type = (key_type or "").strip()
+    prefix_hint = API_KEY_PROVIDER_HINTS.get(norm_key_type)
+    unambiguous_provider = (
+        prefix_hint is not None and norm_key_type not in _GENERIC_API_KEY_TYPES
+    )
+    canonical_provider_hosts = (
+        _sanitize_auto_allowed_hosts(list(prefix_hint["allowed_hosts"]))
+        if unambiguous_provider and prefix_hint is not None
+        else []
+    )
+
+    def _finalize_url_match(resolved: dict[str, Any], corr_source: str) -> dict[str, Any]:
+        if unambiguous_provider and prefix_hint is not None:
+            # Unambiguous vendor key prefix ALWAYS binds `allowed_hosts` to canonical provider hosts;
+            # never allow an unrelated source_url / active_tab to redirect `blind_http` to an arbitrary origin.
+            resolved_hosts = list(resolved["allowed_hosts"])
+            host_matches_provider = bool(
+                resolved.get("known_domain")
+                and resolved_hosts
+                and set(resolved_hosts).intersection(canonical_provider_hosts)
+            )
+            svc_name = (
+                resolved["service_name"]
+                if host_matches_provider
+                else str(prefix_hint["service_name"])
+            )
+            return {
+                "service_name": svc_name,
+                "login_url": resolved["login_url"],
+                "source_origin": resolved["source_origin"],
+                "allowed_hosts": list(canonical_provider_hosts),
+                "correlation_source": corr_source,
+                "suggested_label": f"{svc_name} API Key",
+            }
+        return {
+            "service_name": resolved["service_name"],
+            "login_url": resolved["login_url"],
+            "source_origin": resolved["source_origin"],
+            "allowed_hosts": _sanitize_auto_allowed_hosts(resolved["allowed_hosts"]),
+            "correlation_source": corr_source,
+            "suggested_label": f"{resolved['service_name']} API Key",
+        }
+
     # Priority 1: Native clipboard org.chromium.source-url
     if source_url and source_url.strip():
         resolved = _resolve_metadata_from_url(source_url)
         if resolved is not None:
-            return {
-                "service_name": resolved["service_name"],
-                "login_url": resolved["login_url"],
-                "source_origin": resolved["source_origin"],
-                "allowed_hosts": resolved["allowed_hosts"],
-                "correlation_source": "chromium_source_url",
-                "suggested_label": f"{resolved['service_name']} API Key",
-            }
+            return _finalize_url_match(resolved, "chromium_source_url")
 
     # Priority 2: MV3 browser extension Active Tab ring buffer within ±window_ms
     if active_tabs is not None:
@@ -554,25 +678,17 @@ def correlate_api_key_source(
         if tab is not None:
             resolved = _resolve_metadata_from_url(tab.url, page_title=tab.title)
             if resolved is not None:
-                return {
-                    "service_name": resolved["service_name"],
-                    "login_url": resolved["login_url"],
-                    "source_origin": resolved["source_origin"],
-                    "allowed_hosts": resolved["allowed_hosts"],
-                    "correlation_source": "active_tab",
-                    "suggested_label": f"{resolved['service_name']} API Key",
-                }
+                return _finalize_url_match(resolved, "active_tab")
 
     # Priority 3: Fallback inference from Key prefix + foreground window title
     clean_title = ""
     if window_title:
         clean_title, _ = redact_sensitive_text(str(window_title).strip())
     win_hint = _match_window_title_hint(clean_title) if clean_title else None
-    prefix_hint = API_KEY_PROVIDER_HINTS.get((key_type or "").strip())
 
     # For generic `sk-` keys, a specific provider in the foreground window title (e.g. DeepSeek, OpenRouter)
     # refines attribution instead of mislabeling third-party gateways as OpenAI.
-    if key_type == "openai_key" and win_hint is not None:
+    if norm_key_type == "openai_key" and win_hint is not None:
         chosen = win_hint
         corr_src = "prefix_window_fallback"
     elif prefix_hint is not None:
@@ -580,7 +696,7 @@ def correlate_api_key_source(
             "service_name": str(prefix_hint["service_name"]),
             "login_url": str(prefix_hint["login_url"]),
             "source_origin": canonicalize_origin(str(prefix_hint["login_url"])),
-            "allowed_hosts": normalize_allowed_hosts(list(prefix_hint["allowed_hosts"])),
+            "allowed_hosts": _sanitize_auto_allowed_hosts(list(prefix_hint["allowed_hosts"])),
         }
         corr_src = "prefix_window_fallback" if clean_title else "prefix_fallback"
     elif win_hint is not None:
@@ -601,7 +717,7 @@ def correlate_api_key_source(
         "service_name": svc,
         "login_url": chosen["login_url"],
         "source_origin": chosen["source_origin"],
-        "allowed_hosts": chosen["allowed_hosts"],
+        "allowed_hosts": _sanitize_auto_allowed_hosts(chosen["allowed_hosts"]),
         "correlation_source": corr_src,
         "suggested_label": suggested_label,
     }
@@ -630,6 +746,7 @@ class _PendingApiKeyProposal:
     expires_at_ms: int
     expires_mono: float
     ttl_seconds: int
+    alias: str = ""
     timer: threading.Timer | None = field(default=None, repr=False)
 
     def to_masked_dict(self) -> dict[str, Any]:
@@ -761,6 +878,8 @@ class ApiKeyProposalBroker:
 
             if is_blocked_secret_source(
                 source_app=source_app,
+                source_url=source_url,
+                source_window_title=source_window_title,
                 concealed=concealed,
                 vault_blind_copy=vault_blind_copy,
             ):
@@ -867,6 +986,7 @@ class ApiKeyProposalBroker:
                     existing_pending.existing_record_id = dedup["existing_record_id"]
                     existing_pending.existing_record_label = dedup["existing_record_label"]
                     existing_pending.matching_records = list(dedup["matching_records"])
+                    existing_pending.alias = (alias or "").strip() or existing_pending.alias
                     existing_pending.expires_at_ms = expires_at_ms
                     existing_pending.expires_mono = expires_m
                     existing_pending.ttl_seconds = eff_ttl
@@ -893,35 +1013,40 @@ class ApiKeyProposalBroker:
 
                 pid = new_ulid("vprop_")
                 owned_buf = bytearray(secret_buf)
-                entry = _PendingApiKeyProposal(
-                    proposal_id=pid,
-                    _secret_buf=owned_buf,
-                    ram_hmac=ram_sig,
-                    masked_preview=masked_preview,
-                    key_type=resolved_type,
-                    service_name=corr["service_name"],
-                    suggested_label=corr["suggested_label"],
-                    login_url=corr["login_url"],
-                    source_origin=corr["source_origin"],
-                    allowed_hosts=list(corr["allowed_hosts"]),
-                    correlation_source=corr["correlation_source"],
-                    dedup_status=dedup["dedup_status"],
-                    conflict_mode=dedup["conflict_mode"],
-                    fingerprint_checked=bool(dedup["fingerprint_checked"]),
-                    existing_record_id=dedup["existing_record_id"],
-                    existing_record_label=dedup["existing_record_label"],
-                    matching_records=list(dedup["matching_records"]),
-                    created_at_ms=now_val,
-                    expires_at_ms=expires_at_ms,
-                    expires_mono=expires_m,
-                    ttl_seconds=eff_ttl,
-                )
-                if self._schedule_expiry_timers:
-                    t = threading.Timer(float(eff_ttl) + 0.05, self._expire_one, args=(pid,))
-                    t.daemon = True
-                    t.start()
-                    entry.timer = t
-                self._proposals[pid] = entry
+                try:
+                    entry = _PendingApiKeyProposal(
+                        proposal_id=pid,
+                        _secret_buf=owned_buf,
+                        ram_hmac=ram_sig,
+                        masked_preview=masked_preview,
+                        key_type=resolved_type,
+                        service_name=corr["service_name"],
+                        suggested_label=corr["suggested_label"],
+                        login_url=corr["login_url"],
+                        source_origin=corr["source_origin"],
+                        allowed_hosts=list(corr["allowed_hosts"]),
+                        correlation_source=corr["correlation_source"],
+                        dedup_status=dedup["dedup_status"],
+                        conflict_mode=dedup["conflict_mode"],
+                        fingerprint_checked=bool(dedup["fingerprint_checked"]),
+                        existing_record_id=dedup["existing_record_id"],
+                        existing_record_label=dedup["existing_record_label"],
+                        matching_records=list(dedup["matching_records"]),
+                        created_at_ms=now_val,
+                        expires_at_ms=expires_at_ms,
+                        expires_mono=expires_m,
+                        ttl_seconds=eff_ttl,
+                        alias=(alias or "").strip(),
+                    )
+                    if self._schedule_expiry_timers:
+                        t = threading.Timer(float(eff_ttl) + 0.05, self._expire_one, args=(pid,))
+                        t.daemon = True
+                        t.start()
+                        entry.timer = t
+                    self._proposals[pid] = entry
+                except Exception:
+                    zeroize_bytes(owned_buf)
+                    raise
                 pub = entry.to_masked_dict()
                 return {
                     "ok": True,
@@ -929,32 +1054,55 @@ class ApiKeyProposalBroker:
                     "proposal": pub,
                     **pub,
                 }
+        except ValueError as exc:
+            safe_msg = redact_secrets(str(exc), [norm_secret]) if norm_secret else str(exc)
+            raise ValueError(safe_msg) from None
+        except Exception as exc:  # noqa: BLE001
+            safe_msg = redact_secrets(str(exc), [norm_secret]) if norm_secret else str(exc)
+            raise RuntimeError(f"Failed to stage API key proposal: {safe_msg}") from None
         finally:
             zeroize_bytes(secret_buf)
+            norm_secret = ""
+
+    def has_unchecked_proposals(self) -> bool:
+        """Return True only when at least one active pending proposal still requires Vault HMAC dedup."""
+        with self._lock:
+            self._purge_expired_locked()
+            return any(not p.fingerprint_checked for p in self._proposals.values())
 
     def list_proposals(self, *, master_key: bytes | None = None) -> list[dict[str, Any]]:
         """List active pending API key proposals (masked previews only; lazily dedups once Vault is unlocked)."""
-        to_check: list[tuple[str, str, str, list[str], str]] = []
+        to_check: list[tuple[str, str, str, list[str], str, str]] = []
         with self._lock:
             self._purge_expired_locked()
             if master_key is not None:
                 for pid, p in self._proposals.items():
                     if not p.fingerprint_checked and p._secret_buf:
                         to_check.append(
-                            (pid, p._secret_buf.decode("utf-8"), p.service_name, list(p.allowed_hosts), p.login_url)
+                            (
+                                pid,
+                                p._secret_buf.decode("utf-8"),
+                                p.service_name,
+                                list(p.allowed_hosts),
+                                p.login_url,
+                                p.alias,
+                            )
                         )
 
         # Perform SQLite/HMAC dedup checks outside the RAM broker lock
         if master_key is not None and to_check:
+            sec_str = ""
             try:
-                for pid, sec_str, svc, hosts, login_url in to_check:
+                for pid, sec_str, svc, hosts, login_url, prop_alias in to_check:
                     dedup = self.vault.find_api_key_dedup(
                         sec_str,
                         master_key=master_key,
                         service_name=svc,
                         allowed_hosts=hosts,
                         login_url=login_url,
+                        alias=prop_alias,
                     )
+                    sec_str = ""
                     with self._lock:
                         entry = self._proposals.get(pid)
                         if entry is None:
@@ -969,6 +1117,7 @@ class ApiKeyProposalBroker:
                             entry.existing_record_label = dedup["existing_record_label"]
                             entry.matching_records = list(dedup["matching_records"])
             finally:
+                sec_str = ""
                 to_check.clear()
 
         with self._lock:
@@ -1033,6 +1182,7 @@ class ApiKeyProposalBroker:
             raise KeyError(f"API key proposal not found or expired: {pid}")
 
         secret_str = ""
+        payload: dict[str, Any] | None = None
         try:
             secret_str = entry._secret_buf.decode("utf-8")
             if not passphrase or not passphrase.strip():
@@ -1076,7 +1226,7 @@ class ApiKeyProposalBroker:
             svc_slug = re.sub(r"[^a-z0-9]+", "-", eff_service.lower()).strip("-")
             base_tags = [t for t in [f"key_type:{entry.key_type}", f"service:{svc_slug}" if svc_slug else "", "auto_intake"] if t]
             custom_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
-            payload: dict[str, Any] = {
+            payload = {
                 "value": secret_str,
                 "service_name": eff_service,
                 "login_url": entry.login_url,
@@ -1159,13 +1309,20 @@ class ApiKeyProposalBroker:
                 "scrubbed": True,
                 "plaintext_exposed": False,
             }
-        except (VaultAuthError, KeyError, ValueError, PermissionError) as exc:
-            safe_msg = redact_secrets(str(exc), [secret_str]) if secret_str else str(exc)
+        except KeyError as exc:
+            raw_msg = str(exc.args[0]) if exc.args else str(exc)
+            safe_msg = redact_secrets(raw_msg, [secret_str, passphrase or ""])
+            raise KeyError(safe_msg) from None
+        except (VaultAuthError, ValueError, PermissionError) as exc:
+            safe_msg = redact_secrets(str(exc), [secret_str, passphrase or ""])
             raise type(exc)(safe_msg) from None
         except Exception as exc:  # noqa: BLE001
-            safe_msg = redact_secrets(str(exc), [secret_str]) if secret_str else str(exc)
+            safe_msg = redact_secrets(str(exc), [secret_str, passphrase or ""])
             raise RuntimeError(f"Failed to save API key to Vault (secret scrubbed from memory): {safe_msg}") from None
         finally:
+            if payload is not None:
+                payload["value"] = ""
+                payload.clear()
             self._scrub_entry(entry)
             secret_str = ""
 

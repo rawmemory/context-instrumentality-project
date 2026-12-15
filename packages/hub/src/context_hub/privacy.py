@@ -14,20 +14,20 @@ from .scene_location import agent_voice_record
 # never double-matches generic `sk-`). Used for both secret firewalling and Clip-to-Vault
 # in-memory API key interception (REC-262).
 API_KEY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("anthropic_key", re.compile(r"\bsk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}\b")),
-    ("openai_key", re.compile(r"\bsk-(?:proj-|svcacct-|admin-|live-|test-)?(?!ant-)[A-Za-z0-9_-]{20,}\b")),
-    ("stripe_key", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}\b")),
-    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b")),
-    ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b")),
-    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
-    ("linear_api_key", re.compile(r"\blin_api_[A-Za-z0-9]{24,}\b")),
-    ("supabase_key", re.compile(r"\b(?:sbp_[A-Za-z0-9_-]{24,}|sb_secret_[A-Za-z0-9_-]{20,})\b")),
-    ("groq_key", re.compile(r"\bgsk_[A-Za-z0-9]{24,}\b")),
-    ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{24,}\b")),
-    ("perplexity_key", re.compile(r"\bpplx-[A-Za-z0-9]{24,}\b")),
-    ("xai_key", re.compile(r"\bxai-[A-Za-z0-9]{24,}\b")),
-    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b")),
+    ("anthropic_key", re.compile(r"(?<![A-Za-z0-9_-])sk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")),
+    ("openai_key", re.compile(r"(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-|admin-|live-|test-)?(?!ant-)[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")),
+    ("stripe_key", re.compile(r"(?<![A-Za-z0-9_-])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])")),
+    ("github_pat", re.compile(r"(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{30,}(?![A-Za-z0-9_-])")),
+    ("github_token", re.compile(r"(?<![A-Za-z0-9_-])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])")),
+    ("aws_key", re.compile(r"(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}(?![A-Za-z0-9_-])")),
+    ("google_api_key", re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{30,}(?![A-Za-z0-9_-])")),
+    ("linear_api_key", re.compile(r"(?<![A-Za-z0-9_-])lin_api_[A-Za-z0-9]{24,}(?![A-Za-z0-9_-])")),
+    ("supabase_key", re.compile(r"(?<![A-Za-z0-9_-])(?:sbp_[A-Za-z0-9_-]{24,}|sb_secret_[A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])")),
+    ("groq_key", re.compile(r"(?<![A-Za-z0-9_-])gsk_[A-Za-z0-9]{24,}(?![A-Za-z0-9_-])")),
+    ("huggingface_token", re.compile(r"(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{24,}(?![A-Za-z0-9_-])")),
+    ("perplexity_key", re.compile(r"(?<![A-Za-z0-9_-])pplx-[A-Za-z0-9]{24,}(?![A-Za-z0-9_-])")),
+    ("xai_key", re.compile(r"(?<![A-Za-z0-9_-])xai-[A-Za-z0-9]{24,}(?![A-Za-z0-9_-])")),
+    ("slack_token", re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{20,}(?![A-Za-z0-9_-])")),
 ]
 
 # Deterministic provider hints for high-confidence API key prefixes (Priority 3 fallback).
@@ -122,7 +122,7 @@ API_KEY_PROVIDER_HINTS: dict[str, dict[str, Any]] = {
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     *API_KEY_PATTERNS,
     ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("bearer_jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b")),
+    ("bearer_jwt", re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])")),
 ]
 
 # Broader structural detectors for outbound evidence redaction & Wiki-First lint hygiene.

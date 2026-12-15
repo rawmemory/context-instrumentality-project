@@ -703,17 +703,17 @@ class VaultApiKeyConfirmIn(BaseModel):
     target_record_id: str | None = Field(default=None, max_length=160)
     label: str | None = Field(default=None, max_length=200)
     service_name: str | None = Field(default=None, max_length=120)
-    allowed_hosts: list[str] | None = None
+    allowed_hosts: list[str] | None = Field(default=None, max_length=32)
     subject_id: str = Field(default="self", max_length=160)
     project: str | None = Field(default=None, max_length=160)
-    tags: list[str] | None = None
+    tags: list[str] | None = Field(default=None, max_length=32)
     notes: str = Field(default="", max_length=400)
-    passphrase: str | None = None
+    passphrase: str | None = Field(default=None, max_length=256)
 
 
 class VaultApiKeyConfigIn(BaseModel):
     correlation_window_ms: int = Field(..., ge=1000, le=3000)
-    passphrase: str | None = None
+    passphrase: str | None = Field(default=None, max_length=256)
 
 
 class TimelineFeedbackIn(BaseModel):
@@ -3997,8 +3997,11 @@ def build_channels_and_vault_router(
         return store.related(item_id=id, url=url, text=text, limit=limit, agent=True)
 
     @router.post("/api/v2/browser/active-tab")
-    def v2_browser_active_tab(body: ActiveTabV2In) -> dict[str, Any]:
+    def v2_browser_active_tab(body: ActiveTabV2In, request: Request) -> dict[str, Any]:
         """Record a strictly sanitized MV3 browser Active Tab observation in the RAM-only ring buffer."""
+        origin_hdr = (request.headers.get("origin") or "").strip().lower()
+        if origin_hdr.startswith(_EXT_ORIGIN_PREFIXES):
+            _verify_paired_extension(request)
         return broker.api_key_proposals.record_active_tab(
             url=body.url,
             origin=body.origin,
@@ -5600,7 +5603,11 @@ def build_channels_and_vault_router(
             "pending_requests_count": _count_pending_vault_requests_fast() if inited else 0,
             "pending_requests": broker.list_requests(status="pending", limit=20) if inited else [],
             "api_key_proposals": broker.api_key_proposals.list_proposals(
-                master_key=_active_vault_master_key() if inited else None
+                master_key=(
+                    _active_vault_master_key()
+                    if inited and broker.api_key_proposals.has_unchecked_proposals()
+                    else None
+                )
             ),
             "api_key_intake_config": vault.get_api_key_intake_config(),
             "agent_readable": vault.read_agent_readable(actor="workbench_preview") if inited else {"readable_fields": {}, "by_record": [], "catalog": []},
@@ -5974,7 +5981,12 @@ def build_channels_and_vault_router(
 
     @router.get("/api/vault/api-key/proposals")
     def vault_list_api_key_proposals() -> dict[str, Any]:
-        proposals = broker.api_key_proposals.list_proposals(master_key=_active_vault_master_key())
+        master_key = (
+            _active_vault_master_key()
+            if vault.is_initialized() and broker.api_key_proposals.has_unchecked_proposals()
+            else None
+        )
+        proposals = broker.api_key_proposals.list_proposals(master_key=master_key)
         return {
             "proposals": proposals,
             "count": len(proposals),
@@ -6015,7 +6027,8 @@ def build_channels_and_vault_router(
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from None
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from None
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(status_code=404, detail=detail) from None
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         except RuntimeError as exc:
@@ -6026,7 +6039,8 @@ def build_channels_and_vault_router(
         try:
             return broker.api_key_proposals.dismiss_proposal(proposal_id)
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from None
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(status_code=404, detail=detail) from None
 
     # Static Vault Request & Grant routes strictly ABOVE parameterized routes (Lesson L3)
     @router.get("/api/vault/requests/wait")

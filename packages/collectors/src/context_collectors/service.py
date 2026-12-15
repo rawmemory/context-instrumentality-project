@@ -226,6 +226,7 @@ def build_launchagent_plist(
     working_directory: Path | None = None,
     runtime_bin_dir: Path | None = None,
     ext_dist_dir: str | None = None,
+    workbench_url: str | None = None,
 ) -> dict[str, Any]:
     """Construct a macOS LaunchAgent plist dictionary."""
     env: dict[str, str] = {
@@ -235,6 +236,8 @@ def build_launchagent_plist(
     }
     if ext_dist_dir:
         env["CONTEXT_BROWSER_EXT_DIST"] = ext_dist_dir
+    if workbench_url and workbench_url.strip():
+        env["RAW_MEMORY_WORKBENCH_URL"] = workbench_url.strip().rstrip("/")
     return {
         "Label": label,
         "ProgramArguments": program_arguments,
@@ -470,6 +473,7 @@ def install_macos_services(
                 data_dir=resolved_data,
                 runtime_bin_dir=runtime_bin_dir,
                 ext_dist_dir=ext_dist_dir,
+                workbench_url=f"http://127.0.0.1:{workbench_port}",
             ),
         ),
     ]

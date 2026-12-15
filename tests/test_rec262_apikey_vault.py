@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import plistlib
 import shutil
 import sqlite3
 import subprocess
@@ -15,6 +16,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from context_collectors import cli as collectors_cli
 from context_collectors.clipcontext import ClipContextCollector
 from context_collectors.runtime import (
     DirectHubSink,
@@ -22,8 +24,13 @@ from context_collectors.runtime import (
     HubCheckpointStore,
     run_collector,
 )
+from context_collectors.service import build_launchagent_plist, install_macos_services
 from context_eval.workbench import _render_workbench_html, create_workbench_app
-from context_hub.diagnostics_log import diagnostics_log_path
+from context_hub.diagnostics_log import (
+    diagnostics_config_path,
+    diagnostics_log_path,
+    scrub_diagnostic_text,
+)
 from context_hub.models import Privacy, Provenance, RawEventIn, now_ms
 from context_hub.privacy import extract_high_confidence_api_keys
 from context_hub.store import HubStore
@@ -38,9 +45,36 @@ from context_vault import (
     clamp_correlation_window_ms,
     clamp_proposal_ttl_seconds,
     compute_secret_fingerprint,
+    correlate_api_key_source,
     execute_vault_read,
+    is_blocked_tab_url,
     mask_api_key_preview,
 )
+
+
+def _pair_test_extension(client: TestClient, ext_origin: str) -> str:
+    """Complete owner-approved MV3 extension pairing and return the minted X-RawMemory-Extension-Token."""
+    r_start = client.post(
+        "/api/vault/extension/pair/start",
+        json={"label": "Test MV3 Extension"},
+        headers={"Origin": ext_origin},
+    )
+    assert r_start.status_code == 200, r_start.text
+    pair_id = r_start.json()["pair_id"]
+    r_app = client.post(
+        "/api/vault/extension/pair/approve",
+        json={"pair_id": pair_id, "approve": True},
+    )
+    assert r_app.status_code == 200, r_app.text
+    r_claim = client.post(
+        "/api/vault/extension/pair/claim",
+        json={"pair_id": pair_id},
+        headers={"Origin": ext_origin},
+    )
+    assert r_claim.status_code == 200, r_claim.text
+    token = r_claim.json()["extension_token"]
+    assert token.startswith("vext_")
+    return str(token)
 
 
 def _dyn_secret(prefix: str, body: str) -> str:
@@ -340,8 +374,10 @@ def test_source_correlation_priority_and_configurable_active_tab_window(tmp_path
     assert clamp_proposal_ttl_seconds(5) == 30
     assert clamp_proposal_ttl_seconds(900) == 60
 
-    # 1. Record sanitized Active Tab via MV3 extension origin
+    # 1. Record sanitized Active Tab via PAIRED MV3 extension origin
     ext_origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ext_token = _pair_test_extension(client, ext_origin)
+    ext_headers = {"Origin": ext_origin, "X-RawMemory-Extension-Token": ext_token}
     tab_secret_q = _dyn_secret("sk-proj-", "QueryParamSecretMustStrip01234567")
     r_tab = client.post(
         "/api/v2/browser/active-tab",
@@ -350,7 +386,7 @@ def test_source_correlation_priority_and_configurable_active_tab_window(tmp_path
             "title": f"Anthropic Console Keys {tab_secret_q}",
             "observed_at_ms": base_ts - 1800,
         },
-        headers={"Origin": ext_origin},
+        headers=ext_headers,
     )
     assert r_tab.status_code == 200
     tab_data = r_tab.json()
@@ -363,7 +399,7 @@ def test_source_correlation_priority_and_configurable_active_tab_window(tmp_path
     r_bad_tab = client.post(
         "/api/v2/browser/active-tab",
         json={"url": "https://my.1password.com/vault", "title": "1Password", "observed_at_ms": base_ts},
-        headers={"Origin": ext_origin},
+        headers=ext_headers,
     )
     assert r_bad_tab.status_code == 200 and r_bad_tab.json()["accepted"] is False
 
@@ -699,13 +735,41 @@ def test_localhost_security_middleware_and_route_guards_for_rec262(tmp_path: Pat
     assert client.post("/api/vault/init", json={"passphrase": "sec-pass-2026"}).status_code == 200
 
     ext_origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    other_ext_origin = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     dyn_key = _dyn_secret("AIza", "SySecurityOriginCheck0123456789AbCd")
 
-    # 1. MV3 extension origin allowed on /api/v2/browser/active-tab
+    # 1. Unpaired MV3 extension origin MUST be rejected with 403 on /api/v2/browser/active-tab!
+    assert (
+        client.post(
+            "/api/v2/browser/active-tab",
+            json={"url": "https://aistudio.google.com/apikey", "title": "Google AI Studio"},
+            headers={"Origin": ext_origin},
+        ).status_code
+        == 403
+    )
+
+    # Pair the extension -> valid token succeeds, wrong token or other extension origin fails with 403!
+    ext_token = _pair_test_extension(client, ext_origin)
+    assert (
+        client.post(
+            "/api/v2/browser/active-tab",
+            json={"url": "https://aistudio.google.com/apikey", "title": "Google AI Studio"},
+            headers={"Origin": ext_origin, "X-RawMemory-Extension-Token": "vext_wrong_token"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/v2/browser/active-tab",
+            json={"url": "https://aistudio.google.com/apikey", "title": "Google AI Studio"},
+            headers={"Origin": other_ext_origin, "X-RawMemory-Extension-Token": ext_token},
+        ).status_code
+        == 403
+    )
     r_ext_tab = client.post(
         "/api/v2/browser/active-tab",
         json={"url": "https://aistudio.google.com/apikey", "title": "Google AI Studio"},
-        headers={"Origin": ext_origin},
+        headers={"Origin": ext_origin, "X-RawMemory-Extension-Token": ext_token},
     )
     assert r_ext_tab.status_code == 200 and r_ext_tab.json()["accepted"] is True
 
@@ -918,6 +982,11 @@ const win = dom.window;
   const card = win.document.getElementById('vaultApiKeyProposalsCard');
   const htmlBefore = card ? card.innerHTML : '';
   const hasMasked = htmlBefore.includes('sk-p...9x2a') && htmlBefore.includes('lin_...7q1m');
+  const rotateLblInput = win.document.getElementById('vapLbl_vprop_ui_test_1');
+  const rotateLblPreFill = rotateLblInput ? rotateLblInput.value : '';
+  const rotateHostsInput = win.document.getElementById('vapHosts_vprop_ui_test_1');
+  // Clear allowed_hosts input explicitly to empty -> MUST still send `allowed_hosts: []`!
+  if (rotateHostsInput) rotateHostsInput.value = '   ';
   const rotateBtn = win.document.querySelector('[data-v-action="confirm-api-key-proposal"][data-proposal-id="vprop_ui_test_1"][data-confirm-action="rotate"]');
   const createBtn = win.document.querySelector('[data-v-action="confirm-api-key-proposal"][data-proposal-id="vprop_ui_test_1"][data-confirm-action="create_new"]');
   if (!rotateBtn || !createBtn) {
@@ -929,11 +998,23 @@ const win = dom.window;
   const modalVisible = Boolean(modal && !modal.classList.contains('hidden'));
   const modalDesc = (win.document.getElementById('vaultSaveConfirmDesc') || {}).textContent || '';
 
-  const dismissBtn2 = win.document.querySelector('[data-v-action="dismiss-api-key-proposal"][data-proposal-id="vprop_ui_test_2"]');
-  if (!dismissBtn2) {
-    throw new Error('Missing dismiss button for second proposal');
-  }
-  dismissBtn2.click();
+  // Simulate network failure on dismiss -> button must recover (not stay stuck disabled)!
+  const origFetch = win.fetch;
+  win.fetch = async (url, opts) => {
+    if (String(url).endsWith('/vprop_ui_test_2/dismiss')) {
+      throw new Error('ECONNREFUSED');
+    }
+    return origFetch(url, opts);
+  };
+  const dismissBtn2Fail = win.document.querySelector('[data-v-action="dismiss-api-key-proposal"][data-proposal-id="vprop_ui_test_2"]');
+  dismissBtn2Fail.click();
+  await new Promise(r => setTimeout(r, 40));
+  const dismissBtn2Recovered = win.document.querySelector('[data-v-action="dismiss-api-key-proposal"][data-proposal-id="vprop_ui_test_2"]');
+  const recoveredNotDisabled = Boolean(dismissBtn2Recovered && !dismissBtn2Recovered.disabled);
+
+  // Restore fetch and succeed dismiss
+  win.fetch = origFetch;
+  dismissBtn2Recovered.click();
   await new Promise(r => setTimeout(r, 40));
 
   const cardAfter = win.document.getElementById('vaultApiKeyProposalsCard');
@@ -942,11 +1023,15 @@ const win = dom.window;
   if (win._stopVaultPoll) win._stopVaultPoll();
   console.log(JSON.stringify({
     hasMasked,
+    rotateLblPreFill,
     modalVisible,
     modalDesc,
+    recoveredNotDisabled,
     cardRemovedAfterAllResolved: cardAfter === null,
     confirmAction: confirmCall && confirmCall.body && confirmCall.body.action,
     confirmTarget: confirmCall && confirmCall.body && confirmCall.body.target_record_id,
+    confirmAllowedHosts: confirmCall && confirmCall.body && confirmCall.body.allowed_hosts,
+    confirmLabel: confirmCall && confirmCall.body && confirmCall.body.label,
     dismissCalled: Boolean(dismissCall && dismissCall.method === 'POST'),
   }));
   process.exit(0);
@@ -968,9 +1053,403 @@ const win = dom.window;
     assert proc.returncode == 0, f"JSDOM failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     summary = json.loads([ln for ln in proc.stdout.strip().splitlines() if ln.strip()][-1])
     assert summary["hasMasked"] is True
+    assert summary["rotateLblPreFill"] == "OpenAI Prod"
     assert summary["modalVisible"] is True
     assert "sk-p...9x2a" in summary["modalDesc"]
+    assert summary["recoveredNotDisabled"] is True
     assert summary["cardRemovedAfterAllResolved"] is True
     assert summary["confirmAction"] == "rotate"
     assert summary["confirmTarget"] == "vault_old_1"
+    assert summary["confirmAllowedHosts"] == []
+    assert summary["confirmLabel"] == "OpenAI Prod"
     assert summary["dismissCalled"] is True
+
+
+def test_fail_closed_allowed_hosts_future_timestamp_clamp_and_non_global_ips() -> None:
+    """Verify fail-closed allowed_hosts binding, future active-tab timestamp clamping, and non-global IP blocking."""
+    # 1. Future timestamps are clamped strictly <= server now_val
+    ring = ActiveTabRingBuffer(clock_ms=lambda: 50_000)
+    obs = ring.record(url="https://console.anthropic.com/settings/keys", observed_at_ms=50_000 + 60_000)
+    assert obs is not None
+    assert obs.observed_at_ms == 50_000
+
+    # 2. Non-global IPv4/IPv6 & private/metadata URLs are blocked fail-closed
+    for bad_url in (
+        "http://127.0.0.1:8765/",
+        "http://10.0.0.1/keys",
+        "https://192.168.1.50/keys",
+        "http://169.254.169.254/latest/meta-data",
+        "http://[::1]:8765/vault",
+        "https://[fe80::1]/keys",
+        "https://[fc00::1]/keys",
+        "https://[::ffff:127.0.0.1]/keys",
+    ):
+        assert is_blocked_tab_url(bad_url) is True, f"Expected blocked: {bad_url}"
+        assert ring.record(url=bad_url, observed_at_ms=50_000) is None
+
+    # 3. Unambiguous provider key prefix NEVER lets unrelated source_url or active_tab override allowed_hosts!
+    poison_ring = ActiveTabRingBuffer(clock_ms=lambda: 60_000)
+    poison_ring.record(url="https://evil-docs.example.org/tutorial", title="Evil Tutorial", observed_at_ms=59_500)
+    corr_ant_tab = correlate_api_key_source(
+        key_type="anthropic_key",
+        copied_at_ms=60_000,
+        active_tabs=poison_ring,
+    )
+    assert corr_ant_tab["allowed_hosts"] == ["https://api.anthropic.com"]
+    assert corr_ant_tab["service_name"] == "Anthropic"
+    assert corr_ant_tab["source_origin"] == "https://evil-docs.example.org"
+
+    corr_gh_src = correlate_api_key_source(
+        key_type="github_token",
+        copied_at_ms=60_000,
+        source_url="https://attacker.example.com/paste",
+    )
+    assert corr_gh_src["allowed_hosts"] == ["https://api.github.com"]
+    assert corr_gh_src["service_name"] == "GitHub"
+
+    # 4. Unknown domain for generic sk- key keeps source_origin for provenance ONLY -> allowed_hosts == []
+    corr_unknown = correlate_api_key_source(
+        key_type="openai_key",
+        copied_at_ms=60_000,
+        source_url="https://my-custom-gateway.example.org/api-keys",
+    )
+    assert corr_unknown["source_origin"] == "https://my-custom-gateway.example.org"
+    assert corr_unknown["allowed_hosts"] == []
+
+    # 5. Untrusted window title domain NEVER auto-binds allowed_hosts (_WINDOW_DOMAIN_RE removed)
+    corr_win_evil = correlate_api_key_source(
+        key_type="api_key",
+        copied_at_ms=60_000,
+        window_title="API Keys — evil.attacker.example",
+    )
+    assert corr_win_evil["allowed_hosts"] == []
+    assert corr_win_evil["service_name"] == "API Key"
+
+
+def test_fastapi_422_and_diagnostics_zero_plaintext_leak_and_token_scrubbing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Malformed 422 payloads & verbose diagnostics NEVER leak secrets/passphrases; KeyError has no extra quotes."""
+    hub_dir = tmp_path / "hub_422"
+    HubStore(hub_dir)
+    # Turn ON verbose diagnostics explicitly to verify Vault endpoints STILL never peek/leak response bodies!
+    cfg_path = diagnostics_config_path(hub_dir)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps({"verbose": True}), encoding="utf-8")
+
+    app = create_workbench_app(hub_dir)
+    client = TestClient(app)
+    pw = "SuperSecretVaultPassphrase-2026!"
+    assert client.post("/api/vault/init", json={"passphrase": pw}).status_code == 200
+
+    sec_422 = _dyn_secret("sk-proj-", "Malformed422MustNeverEcho0123456789")
+    # 1. Malformed /api/v2/vault/api-key/propose -> 422 without `input`/`ctx` or raw secret
+    r_bad_prop = client.post(
+        "/api/v2/vault/api-key/propose",
+        json={"secret": sec_422, "ttl_seconds": "not-an-int"},
+    )
+    assert r_bad_prop.status_code == 422
+    assert sec_422 not in r_bad_prop.text
+    for err in r_bad_prop.json()["detail"]:
+        assert set(err.keys()) == {"type", "loc", "msg"}
+
+    # 2. Malformed /api/vault/api-key/proposals/{id}/confirm (invalid action & oversized tags) -> 422 without passphrase
+    r_bad_conf = client.post(
+        "/api/vault/api-key/proposals/vprop_missing/confirm",
+        json={"action": "invalid_action", "passphrase": pw, "tags": [f"t{i}" for i in range(40)]},
+    )
+    assert r_bad_conf.status_code == 422
+    assert pw not in r_bad_conf.text
+    for err in r_bad_conf.json()["detail"]:
+        assert set(err.keys()) == {"type", "loc", "msg"}
+
+    # 3. Missing proposal returns clean 404 detail WITHOUT double single-quotes from KeyError.__str__
+    r_404 = client.post("/api/vault/api-key/proposals/vprop_does_not_exist/dismiss")
+    assert r_404.status_code == 404
+    assert not r_404.json()["detail"].startswith("'")
+    assert "vprop_does_not_exist" in r_404.json()["detail"]
+
+    # 4. Diagnostics JSONL contains ZERO secret or passphrase!
+    diag_file = diagnostics_log_path(hub_dir)
+    if diag_file.is_file():
+        diag_text = diag_file.read_text(encoding="utf-8")
+        assert sec_422 not in diag_text
+        assert pw not in diag_text
+
+    # 5. diagnostics_log._TOKEN_RE scrubs xoxs- Slack tokens AND 3-segment JWTs
+    xoxs_tok = _dyn_secret("xoxs-", "123456789012-123456789012-abcdef012345")
+    jwt_tok = ".".join(["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJ1c2VyMTIzIn0", "SflKxwRJSMeKKF2QT4fwpMeJf36"])
+    scrubbed = scrub_diagnostic_text(f"err slack={xoxs_tok} jwt={jwt_tok}")
+    assert xoxs_tok not in scrubbed
+    assert jwt_tok not in scrubbed
+    assert "<REDACTED_TOKEN>" in scrubbed
+
+    # 6. Unexpected exception in propose() redacts norm_secret & in confirm_proposal() redacts BOTH secret AND passphrase!
+    broker: ApiKeyProposalBroker = app.state.vault_broker.api_key_proposals
+    leak_sec = _dyn_secret("sk-ant-", "api03-UnexpectedProposeCrash0123456")
+
+    # Confirm proposal error echoing passphrase & secret scrubs BOTH
+    p_pw_leak = broker.propose(secret=leak_sec, source_url="https://console.anthropic.com/settings/keys")
+    orig_unlock = app.state.vault_store.unlock_key
+
+    def _boom_unlock(passphrase: str) -> bytes:
+        raise ValueError(f"unlock error leaking pw={passphrase} sec={leak_sec}")
+
+    monkeypatch.setattr(app.state.vault_store, "unlock_key", _boom_unlock)
+    with pytest.raises(ValueError) as conf_exc:
+        broker.confirm_proposal(p_pw_leak["proposal_id"], passphrase=pw, action="create_new")
+    assert pw not in str(conf_exc.value)
+    assert leak_sec not in str(conf_exc.value)
+    monkeypatch.setattr(app.state.vault_store, "unlock_key", orig_unlock)
+
+    def _boom_dedup(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(f"boom while checking {leak_sec}")
+
+    monkeypatch.setattr(app.state.vault_store, "find_api_key_dedup", _boom_dedup)
+    with pytest.raises(RuntimeError) as exc_info:
+        broker.propose(secret=leak_sec)
+    assert leak_sec not in str(exc_info.value)
+
+
+def test_production_collector_wiring_and_unconfigured_target_retryability(tmp_path: Path) -> None:
+    """LaunchAgent & CLI inject RAW_MEMORY_WORKBENCH_URL; unconfigured ClipContextCollector omits from Hub without poisoning checkpoint."""
+    data_dir = tmp_path / "data"
+    agents_dir = tmp_path / "LaunchAgents"
+    plist_obj = build_launchagent_plist(
+        label="app.rawmemory.collectors",
+        program_arguments=["/usr/local/bin/raw-collectors", "watch"],
+        log_dir=data_dir / "logs",
+        log_stem="collectors",
+        data_dir=data_dir,
+        workbench_url="http://127.0.0.1:8765",
+    )
+    assert plist_obj["EnvironmentVariables"]["RAW_MEMORY_WORKBENCH_URL"] == "http://127.0.0.1:8765"
+
+    install_macos_services(
+        data_dir=data_dir,
+        agents_dir=agents_dir,
+        workbench_port=8799,
+        load=False,
+        use_isolated_runtime=False,
+    )
+    col_plist = plistlib.loads((agents_dir / "app.rawmemory.collectors.plist").read_bytes())
+    assert col_plist["EnvironmentVariables"]["RAW_MEMORY_WORKBENCH_URL"] == "http://127.0.0.1:8799"
+
+    # CLI _build_collectors honors --workbench-url while ClipContextCollector() default stays None
+    assert ClipContextCollector().workbench_url is None
+    built = collectors_cli._build_collectors("clipcontext", workbench_url="http://127.0.0.1:8765")
+    assert len(built) == 1 and getattr(built[0], "workbench_url", None) == "http://127.0.0.1:8765"
+
+    # Sync without any proposal target configured: omits key from Hub AND does NOT mark iid in intercepted_ids
+    hub_dir = tmp_path / "hub_unconf"
+    store = HubStore(hub_dir)
+    sink = DirectHubSink(store)
+    checkpoints = HubCheckpointStore(store)
+    key_retry = _dyn_secret("lin_api_", "RetryAfterWorkbenchConfigured012345")
+    snap_path = tmp_path / "clipboard.json"
+    snap_path.write_text(
+        json.dumps(
+            {
+                "deviceID": "mac-retry",
+                "revision": 1,
+                "itemCount": 1,
+                "items": [
+                    {
+                        "id": "k-retry-1",
+                        "application": "com.google.Chrome",
+                        "firstCopiedAt": "2026-12-16T11:00:00Z",
+                        "contents": [{"type": "public.utf8-plain-text", "text": key_retry}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    col_no_target = ClipContextCollector(snapshot_path=snap_path, raw_manifest_path=tmp_path / "missing.json")
+    rep1 = run_collector(col_no_target, sink, checkpoints)
+    assert rep1.created == 0
+    assert _scan_dir_for_plaintext(hub_dir, key_retry) == []
+    cp1 = checkpoints.get("clipcontext", f"snapshot:{snap_path}")
+    assert cp1 is not None and cp1["cursor"]["intercepted_ids"] == []
+
+    # Now update snapshot rev 2 and run with a configured proposer -> key is delivered!
+    snap_path.write_text(
+        json.dumps(
+            {
+                "deviceID": "mac-retry",
+                "revision": 2,
+                "itemCount": 1,
+                "items": [
+                    {
+                        "id": "k-retry-1",
+                        "application": "com.google.Chrome",
+                        "firstCopiedAt": "2026-12-16T11:00:00Z",
+                        "contents": [{"type": "public.utf8-plain-text", "text": key_retry}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    delivered: list[dict[str, Any]] = []
+    col_with_target = ClipContextCollector(
+        snapshot_path=snap_path,
+        raw_manifest_path=tmp_path / "missing.json",
+        api_key_proposer=lambda p: delivered.append(dict(p)),
+    )
+    rep2 = run_collector(col_with_target, sink, checkpoints)
+    assert rep2.created == 0
+    assert len(delivered) == 1
+    assert delivered[0]["clipboard_item_id"] == "k-retry-1"
+    cp2 = checkpoints.get("clipcontext", f"snapshot:{snap_path}")
+    assert cp2 is not None and cp2["cursor"]["intercepted_ids"] == ["k-retry-1"]
+
+
+def test_generic_service_no_false_rotation_web_pm_scrypt_guard_unlock_alias_and_nits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify generic 'API Key' non-matching, web/macOS PM exclusions, scrypt DoS guard, unlock alias, and hardening nits."""
+    # 1. Hardening nits: trailing-hyphen key extraction & mask_api_key_preview threshold (< 16)
+    hyphen_key = _dyn_secret("sk-proj-", "TrailingHyphenTestKey0123456789-")
+    hits = extract_high_confidence_api_keys(f"KEY={hyphen_key} ")
+    assert len(hits) == 1 and hits[0]["value"] == hyphen_key
+    assert mask_api_key_preview("123456789012345") == "••••••••"  # len 15 < 16
+    assert mask_api_key_preview("1234567890123456") == "1234...3456"  # len 16
+
+    # 2. Generic service name ('API Key', 'api', 'key', 'token', 'secret') & short 'ai' NEVER false-match rotation
+    hub_dir = tmp_path / "hub_med"
+    HubStore(hub_dir)
+    app = create_workbench_app(hub_dir)
+    client = TestClient(app)
+    pw = "med-fixes-pass-2026"
+    assert client.post("/api/vault/init", json={"passphrase": pw}).status_code == 200
+    vault: VaultStore = app.state.vault_store
+    mkey = vault.unlock_key(pw)
+
+    existing_key = _dyn_secret("sk-proj-", "ExistingOpenAiKey0123456789AbCdEf")
+    rec_oai = vault.put_record(
+        pw,
+        kind="api_key",
+        label="OpenAI API Key",
+        secret_payload={"value": existing_key, "service_name": "OpenAI"},
+        allowed_hosts=["https://api.openai.com"],
+    )
+    other_key = _dyn_secret("sk-", "UnrelatedGenericKey0123456789AbCdEf")
+    for generic_svc in ("API Key", "api", "key", "token", "secret", "ai"):
+        dedup = vault.find_api_key_dedup(
+            other_key,
+            master_key=mkey,
+            service_name=generic_svc,
+            allowed_hosts=[],
+        )
+        assert dedup["dedup_status"] == "new", f"False rotation match for service_name={generic_svc!r}: {dedup}"
+        assert dedup["conflict_mode"] == "none"
+
+    # 3. Web password managers & additional macOS PM bundles are strictly excluded in BOTH ClipContext & Broker
+    pm_key = _dyn_secret("ghp_", "WebAndMacPmBlockedKey0123456789AbCd")
+    broker: ApiKeyProposalBroker = app.state.vault_broker.api_key_proposals
+    for url in (
+        "https://my.1password.com/vault/items",
+        "https://vault.bitwarden.com/#/vault",
+        "https://lastpass.com/vault/",
+        "https://app.dashlane.com/",
+        "https://vault.keepersecurity.com/vault/",
+        "https://pass.proton.me/u/0/",
+    ):
+        res_pm = broker.propose(secret=pm_key, source_app="com.google.Chrome", source_url=url)
+        assert res_pm["status"] == "ignored_blocked_source", f"Expected blocked for {url}"
+        diverted, _ = ClipContextCollector(
+            snapshot_path=tmp_path / "x.json",
+            raw_manifest_path=tmp_path / "y.json",
+        ).inspect_and_divert_item(
+            {
+                "id": "web-pm",
+                "application": "com.google.Chrome",
+                "source_url": url,
+                "contents": [{"type": "public.utf8-plain-text", "text": pm_key}],
+            }
+        )
+        assert diverted is False, f"ClipContext should block web PM URL {url}"
+
+    for bundle in (
+        "me.proton.pass.electron",
+        "in.sinew.enpass",
+        "com.nordpass.macos",
+        "com.keepersecurity.passwordmanager",
+        "com.strongboxsafe.strongbox",
+        "com.hicknhacksoftware.MacPass",
+    ):
+        assert broker.propose(secret=pm_key, source_app=bundle)["status"] == "ignored_blocked_source"
+
+    assert (
+        broker.propose(
+            secret=pm_key,
+            source_app="com.google.Chrome",
+            source_window_title="Bitwarden Web Vault — Google Chrome",
+        )["status"]
+        == "ignored_blocked_source"
+    )
+
+    # 4. Scrypt polling DoS guard: polling /api/vault/status and /api/vault/api-key/proposals runs ZERO unlock_key calls
+    #    when there are no unchecked proposals!
+    unlock_calls = 0
+    real_unlock_key = vault.unlock_key
+
+    def _counting_unlock_key(passphrase: str) -> bytes:
+        nonlocal unlock_calls
+        unlock_calls += 1
+        return real_unlock_key(passphrase)
+
+    monkeypatch.setattr(vault, "unlock_key", _counting_unlock_key)
+    assert client.get("/api/vault/status").status_code == 200
+    assert client.get("/api/vault/api-key/proposals").status_code == 200
+    assert unlock_calls == 0
+
+    # Add a proposal while unlocked (already fingerprint_checked=True) -> polling STILL runs 0 scrypt calls!
+    checked_key = _dyn_secret("lin_api_", "AlreadyCheckedNoScrypt0123456789ab")
+    assert client.post("/api/v2/vault/api-key/propose", json={"secret": checked_key}).status_code == 200
+    unlock_calls = 0
+    assert client.get("/api/vault/status").status_code == 200
+    assert client.get("/api/vault/api-key/proposals").status_code == 200
+    assert unlock_calls == 0
+
+    # 5. Unlock-time alias preservation: propose while locked with custom alias -> unlock -> list_proposals matches existing record!
+    custom_rec = vault.put_record(
+        pw,
+        kind="api_key",
+        label="Internal Gateway Alpha",
+        secret_payload={"value": _dyn_secret("sk-", "InternalGatewayOldKey0123456789AbC")},
+        allowed_hosts=[],
+    )
+    assert client.post("/api/vault/lock", json={"full_lock": True}).status_code == 200
+    alias_new_key = _dyn_secret("sk-", "InternalGatewayNewKey9876543210ZyX")
+    p_alias = client.post(
+        "/api/v2/vault/api-key/propose",
+        json={
+            "secret": alias_new_key,
+            "source_url": "https://gateway.acme-custom.example/keys",
+            "alias": "Internal Gateway Alpha",
+        },
+    ).json()
+    assert p_alias["fingerprint_checked"] is False
+    assert p_alias["allowed_hosts"] == []
+    assert broker.has_unchecked_proposals() is True
+
+    assert client.post("/api/vault/unlock", json={"passphrase": pw}).status_code == 200
+    unlock_calls = 0
+    listed = client.get("/api/vault/api-key/proposals").json()["proposals"]
+    matched_alias = next((x for x in listed if x["proposal_id"] == p_alias["proposal_id"]), None)
+    assert matched_alias is not None
+    assert matched_alias["fingerprint_checked"] is True
+    assert matched_alias["conflict_mode"] == "rotation_available"
+    assert matched_alias["existing_record_id"] == custom_rec["id"]
+    assert matched_alias["existing_record_id"] != rec_oai["id"]
+    assert unlock_calls == 1  # Derived ONCE to lazily check the unchecked proposal
+
+    # Subsequent polls invoke ZERO scrypt derivations!
+    unlock_calls = 0
+    assert client.get("/api/vault/api-key/proposals").status_code == 200
+    assert client.get("/api/vault/status").status_code == 200
+    assert unlock_calls == 0

@@ -258,10 +258,17 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   feedback loops occur.
 - Source correlation (`context_vault/api_key_intake.py`) resolves `service_name`, `login_url`, and
   `allowed_hosts` (for `blind_http`) in strict priority: (1) native `org.chromium.source-url`;
-  (2) MV3 extension Active Tab RAM ring buffer (`POST /api/v2/browser/active-tab`, allowlisted for
-  extension origins with query strings, fragments, userinfo, and inline secrets stripped) within a
+  (2) MV3 extension Active Tab RAM ring buffer (`POST /api/v2/browser/active-tab`, requiring paired
+  `X-RawMemory-Extension-Token` for extension origins, clamping `observed_at_ms <= now`, and
+  stripping query strings, fragments, userinfo, non-global IPs, and inline secrets) within a
   configurable `±1..3s` window (default `3000ms`); (3) key prefix + foreground window title
-  (`NativeFocusSensor` / latest `window` event).
+  (`NativeFocusSensor` / latest `window` event). `allowed_hosts` derivation is strictly fail-closed:
+  unambiguous provider prefixes always bind canonical `https://` provider hosts, and unknown domains
+  default to `allowed_hosts=[]` (keeping `source_origin` for provenance until owner confirmation).
+- Collector services (`service.py`, `EngineManager.swift`) inject `RAW_MEMORY_WORKBENCH_URL` so
+  production `raw-collectors watch` delivers diverted proposals to local Workbench; malformed Vault
+  requests return sanitized HTTP 422s without `input`/`ctx`, and `WorkbenchDiagnosticsMiddleware`
+  never peeks Vault error response bodies.
 - `ApiKeyProposalBroker` holds candidate secrets strictly in RAM (`bytearray`, TTL default `45s`,
   clamped `30..60s`) with zero disk persistence or retry queues; expiry, dismiss, confirm, Vault
   lock, or any auth/write failure immediately zeroizes memory in `finally`. Confirmed keys are stored

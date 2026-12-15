@@ -29,6 +29,7 @@ from html.parser import HTMLParser
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from context_hub.models import Provenance, RawEventIn, now_ms
 from context_hub.privacy import extract_high_confidence_api_keys, sanitize_origin_path_url
@@ -62,6 +63,12 @@ _SENSITIVE_BUNDLE_PREFIXES = (
     "com.lastpass.",
     "com.dashlane.",
     "org.keepassxc.",
+    "me.proton.pass.",
+    "in.sinew.enpass",
+    "com.nordpass.",
+    "com.keepersecurity.",
+    "com.strongboxsafe.",
+    "com.hicknhacksoftware.macpass",
 )
 
 _SENSITIVE_APP_NAME_TOKENS = (
@@ -71,6 +78,23 @@ _SENSITIVE_APP_NAME_TOKENS = (
     "keychain",
     "lastpass",
     "dashlane",
+    "proton pass",
+    "protonpass",
+    "enpass",
+    "nordpass",
+    "keepersecurity",
+    "keeper vault",
+    "strongbox",
+    "macpass",
+)
+
+_WEB_PASSWORD_MANAGER_DOMAINS = (
+    "1password.com",
+    "bitwarden.com",
+    "lastpass.com",
+    "dashlane.com",
+    "keepersecurity.com",
+    "pass.proton.me",
 )
 
 _SENSITIVE_EXACT_APP_NAMES = frozenset({"passwords", "passwords.app", "密码"})
@@ -241,6 +265,20 @@ def _withdraw(sink: HubSink, device: str, missing: set[str], report: SyncReport)
             report.revoked += int(sink.revoke("clipboard", "clipcontext", key))
 
 
+def _is_web_password_manager_url(raw_url: str | None) -> bool:
+    s = str(raw_url or "").strip()
+    if not s:
+        return False
+    try:
+        parsed = urlsplit(s if "://" in s else f"https://{s}")
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == d or host.endswith("." + d) for d in _WEB_PASSWORD_MANAGER_DOMAINS)
+
+
 def _is_blocked_item(item: dict[str, Any]) -> bool:
     if item.get("vault_blind_copy") is True or item.get("blind_copy") is True:
         return True
@@ -254,12 +292,26 @@ def _is_blocked_item(item: dict[str, Any]) -> bool:
         return True
     if any(tok in app for tok in _SENSITIVE_APP_NAME_TOKENS):
         return True
+    win_title = str(item.get("windowTitle") or item.get("window_title") or "").strip().lower()
+    if win_title and (
+        any(tok in win_title for tok in _SENSITIVE_APP_NAME_TOKENS)
+        or any(dom in win_title for dom in _WEB_PASSWORD_MANAGER_DOMAINS)
+    ):
+        return True
+    for meta_key in ("source_url", "sourceUrl", "web_url", "webUrl"):
+        cand = item.get(meta_key)
+        if isinstance(cand, str) and _is_web_password_manager_url(cand):
+            return True
     for part in item.get("contents") or []:
         if not isinstance(part, dict):
             continue
         uti = str(part.get("type") or "").strip().lower()
         if uti in _CONCEALED_UTIS:
             return True
+        if uti == "org.chromium.source-url":
+            decoded_src = _decode_part_text(part, uti)
+            if decoded_src and _is_web_password_manager_url(decoded_src):
+                return True
     return False
 
 
@@ -793,6 +845,9 @@ class ClipContextCollector:
         current_fps: dict[str, str] = {}
         current_intercepted: set[str] = set()
         items_to_divert: list[dict[str, Any]] = []
+        has_proposal_target = (
+            self.api_key_proposer is not None or self._resolve_proposal_endpoint(sink) is not None
+        )
         _check_source_ids(device_id, [item["id"].strip() for item in items])
         for item in items:
             iid = item["id"].strip()
@@ -802,9 +857,10 @@ class ClipContextCollector:
             if _is_blocked_item(item):
                 continue
             if self.intercept_api_keys and _item_contains_api_key(item):
-                current_intercepted.add(iid)
-                if iid not in prior_intercepted:
-                    items_to_divert.append(item)
+                if has_proposal_target:
+                    current_intercepted.add(iid)
+                    if iid not in prior_intercepted:
+                        items_to_divert.append(item)
                 continue
             current_fps[iid] = _fingerprint(item)
 
@@ -962,6 +1018,9 @@ class ClipContextCollector:
 
         _check_count(manifest, sum(counts.values()))
         check_archive()
+        has_proposal_target = (
+            self.api_key_proposer is not None or self._resolve_proposal_endpoint(sink) is not None
+        )
         for chunk_path, digest in changed:
             parsed_items, _ = _verified_chunk(chunk_path, digest)
             chunk_events: list[RawEventIn] = []
@@ -970,9 +1029,10 @@ class ClipContextCollector:
                     continue
                 iid = item["id"].strip()
                 if self.intercept_api_keys and _item_contains_api_key(item):
-                    current_intercepted_raw.add(iid)
-                    if iid not in prior_intercepted_raw:
-                        self.inspect_and_divert_item(item, device_id=device_id, sink=sink)
+                    if has_proposal_target:
+                        current_intercepted_raw.add(iid)
+                        if iid not in prior_intercepted_raw:
+                            self.inspect_and_divert_item(item, device_id=device_id, sink=sink)
                     continue
                 ev = _item_to_event(
                     item,

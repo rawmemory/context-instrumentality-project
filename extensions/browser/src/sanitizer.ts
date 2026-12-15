@@ -80,6 +80,8 @@ const DEFAULT_BLOCKED_DOMAINS = [
   'vault.bitwarden.com',
   'lastpass.com',
   'dashlane.com',
+  'keepersecurity.com',
+  'pass.proton.me',
   'paypal.com',
   'alipay.com',
   'tenpay.com',
@@ -145,6 +147,35 @@ export function canonicalizeUrl(rawUrl: string): string {
   return `https://${host}${port}${pathname}${search ? `?${search}` : ''}`;
 }
 
+function isNonGlobalIpHost(rawHost: string): boolean {
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!host) return true;
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1' || host === '0:0:0:0:0:0:0:1' || host === '0:0:0:0:0:0:0:0') {
+      return true;
+    }
+    const mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(host);
+    if (mapped) {
+      return isNonGlobalIpHost(mapped[1]);
+    }
+    if (/^(?:fc|fd)[0-9a-f]{2}:/.test(host)) return true; // Unique local fc00::/7
+    if (/^fe[89ab][0-9a-f]:/.test(host)) return true; // Link-local fe80::/10
+    if (/^ff[0-9a-f]{2}:/.test(host)) return true; // Multicast
+  }
+  return false;
+}
+
 export function isDomainBlocked(rawUrl: string, userBlocked: string[] = []): boolean {
   let parsed: URL;
   try {
@@ -155,8 +186,8 @@ export function isDomainBlocked(rawUrl: string, userBlocked: string[] = []): boo
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return true;
   }
-  const host = parsed.hostname.toLowerCase();
-  if (!host || host.endsWith('.local')) {
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host.endsWith('.local') || isNonGlobalIpHost(host)) {
     return true;
   }
   if (/(?:^|\.)(?:bank|ebank|onlinebanking|sso|oauth|auth|signin|login)\./.test(host)) {
@@ -165,7 +196,8 @@ export function isDomainBlocked(rawUrl: string, userBlocked: string[] = []): boo
   const combined = [...DEFAULT_BLOCKED_DOMAINS, ...userBlocked.map((d) => d.trim().toLowerCase())];
   for (const rule of combined) {
     if (!rule) continue;
-    if (host === rule || host.endsWith(`.${rule}`)) {
+    const cleanRule = rule.replace(/^\[|\]$/g, '');
+    if (host === cleanRule || host.endsWith(`.${cleanRule}`)) {
       return true;
     }
   }

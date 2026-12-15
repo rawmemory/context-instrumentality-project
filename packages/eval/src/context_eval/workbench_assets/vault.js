@@ -994,11 +994,14 @@ function _renderApiKeyProposalsBanner(v) {
     const remSec = Math.max(1, Math.round((Number(p.expires_at_ms || 0) - nowVal) / 1000));
     const hostsArr = Array.isArray(p.allowed_hosts) ? p.allowed_hosts : [];
     const hostsStr = hostsArr.join(", ");
+    const defaultLbl = isRotation
+      ? (p.existing_record_label || p.suggested_label || `${p.service_name || "API"} Key`)
+      : (p.suggested_label || `${p.service_name || "API"} Key`);
     const editFieldsHtml = hasOwnerSession
       ? `<div class="v-form-grid" style="margin-top:8px;">
           <div class="v-field">
             <label class="v-field-lbl" for="vapLbl_${esc(pid)}">密钥名称</label>
-            <input id="vapLbl_${esc(pid)}" type="text" value="${esc(p.suggested_label || `${p.service_name || "API"} Key`)}" placeholder="例如：OpenAI API Key" ${isBusy ? "disabled" : ""} />
+            <input id="vapLbl_${esc(pid)}" type="text" value="${esc(defaultLbl)}" placeholder="例如：OpenAI API Key" ${isBusy ? "disabled" : ""} />
           </div>
           <div class="v-field">
             <label class="v-field-lbl" for="vapHosts_${esc(pid)}">允许盲用域名（逗号分隔）</label>
@@ -3094,29 +3097,31 @@ async function confirmVaultApiKeyProposal(proposalId, action = "create_new", tar
   const lblEl = document.getElementById(`vapLbl_${proposalId}`);
   const hostsEl = document.getElementById(`vapHosts_${proposalId}`);
   const label = lblEl ? String(lblEl.value || "").trim() : "";
+  const hasHostsInput = Boolean(hostsEl);
   const hostsRaw = hostsEl ? String(hostsEl.value || "").trim() : "";
   const allowedHosts = hostsRaw
     ? hostsRaw.split(/[,\n]+/).map(x => x.trim()).filter(Boolean)
-    : null;
+    : [];
   _VAULT_BUSY_API_KEY_PROP[proposalId] = action || "create_new";
   renderVault();
   try {
     const body = { action: action === "rotate" ? "rotate" : "create_new" };
     if (targetRecordId) body.target_record_id = targetRecordId;
     if (label) body.label = label;
-    if (allowedHosts && allowedHosts.length) body.allowed_hosts = allowedHosts;
+    if (hasHostsInput) body.allowed_hosts = allowedHosts;
     const r = await fetch(`/api/vault/api-key/proposals/${encodeURIComponent(proposalId)}/confirm`, {
       method: "POST",
       headers: _vaultOwnerHeaders(),
       body: JSON.stringify(body),
     });
     const j = await r.json().catch(() => ({}));
+    delete _VAULT_BUSY_API_KEY_PROP[proposalId];
     if (!r.ok) {
       showToast("存入失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
-      await loadVault();
+      await loadVault().catch(() => renderVault());
       return;
     }
-    await loadVault();
+    await loadVault().catch(() => renderVault());
     if (j.status === "duplicate") {
       showToast(`该 API Key 已存在于「${j.existing_record_label || "Vault"}」，已跳过重复写入`);
       return;
@@ -3127,8 +3132,15 @@ async function confirmVaultApiKeyProposal(proposalId, action = "create_new", tar
       ? `已原地轮换更新「${recLabel}」${preview}，按 T3 仅盲用加密保存，原内存候选已擦除。`
       : `已将「${recLabel}」${preview}按 T3 仅盲用加密存入 Vault，明文永不向 AI 暴露。`;
     openVaultSaveConfirmModal(detail);
-  } finally {
+  } catch (_err) {
     delete _VAULT_BUSY_API_KEY_PROP[proposalId];
+    renderVault();
+    showToast("存入失败：无法连接本地 Raw Memory 服务");
+  } finally {
+    if (_VAULT_BUSY_API_KEY_PROP[proposalId]) {
+      delete _VAULT_BUSY_API_KEY_PROP[proposalId];
+      renderVault();
+    }
   }
 }
 
@@ -3141,14 +3153,22 @@ async function dismissVaultApiKeyProposal(proposalId) {
       method: "POST",
       headers: _vaultOwnerHeaders(),
     });
-    await loadVault();
+    delete _VAULT_BUSY_API_KEY_PROP[proposalId];
+    await loadVault().catch(() => renderVault());
     if (r.ok) {
       showToast("已忽略并从内存擦除候选 API Key");
     } else {
       showToast("候选 API Key 已过期并清除");
     }
-  } finally {
+  } catch (_err) {
     delete _VAULT_BUSY_API_KEY_PROP[proposalId];
+    renderVault();
+    showToast("操作失败：无法连接本地 Raw Memory 服务");
+  } finally {
+    if (_VAULT_BUSY_API_KEY_PROP[proposalId]) {
+      delete _VAULT_BUSY_API_KEY_PROP[proposalId];
+      renderVault();
+    }
   }
 }
 

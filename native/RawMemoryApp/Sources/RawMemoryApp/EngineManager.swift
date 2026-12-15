@@ -497,6 +497,7 @@ final class EngineManager {
         env["CONTEXT_HUB_DATA_DIR"] = dataDir.path
         env["PYTHONUNBUFFERED"] = "1"
         env["RAW_MEMORY_NATIVE_HOST"] = "1"
+        env["RAW_MEMORY_WORKBENCH_URL"] = baseURL.absoluteString
 
         let stagedExt = dataDir.appendingPathComponent("extensions/browser/dist")
         if FileManager.default.fileExists(atPath: stagedExt.path) {
