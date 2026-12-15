@@ -58,6 +58,23 @@ def _check_packaged_skills(wheel: Path) -> None:
                 raise RuntimeError(f"{wheel.name} differs from source or is missing {member}")
 
 
+def _check_packaged_benchmarks(wheel: Path) -> None:
+    """Validate frozen benchmark suite and manifest bytes inside the release wheel."""
+    expected = {
+        "context_eval/bundled_benchmarks/rawmemory_bench_v1.json": (
+            REPO_ROOT / "benchmarks/suites/rawmemory_bench_v1.json"
+        ),
+        "context_eval/bundled_benchmarks/manifest.json": (
+            REPO_ROOT / "benchmarks/manifest.json"
+        ),
+    }
+    with zipfile.ZipFile(wheel) as archive:
+        entries = archive.namelist()
+        for member, source in expected.items():
+            if entries.count(member) != 1 or archive.read(member) != source.read_bytes():
+                raise RuntimeError(f"{wheel.name} differs from source or is missing {member}")
+
+
 def build_python_packages() -> list[dict[str, Any]]:
     py_dir = OUT_ROOT / "python"
     if py_dir.exists():
@@ -74,6 +91,7 @@ def build_python_packages() -> list[dict[str, Any]]:
         if not wheel.name.startswith(f"context_instrumentality-{pep440}-"):
             raise RuntimeError(f"Wheel {wheel.name} does not match release {RELEASE_VERSION}")
         _check_packaged_skills(wheel)
+        _check_packaged_benchmarks(wheel)
 
     artifacts: list[dict[str, Any]] = []
     for f in sorted(py_dir.iterdir()):

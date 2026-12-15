@@ -466,3 +466,101 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["closedByEsc"] is True
     assert out["drawerHasExternalChip"] is True
     assert out["drawerMarksVerified"] is False
+
+
+def test_rec265_single_bullet_and_markdown_formatted_secrets_blocked(tmp_path: Path) -> None:
+    """Single Markdown bullet, bold/tilde/code/table/CRLF/indented/heading-bullet secrets are blocked with zero preview leaks, zero ReDoS, and zero false positives."""
+    import time
+
+    from context_hub.privacy import detect_outbound_sensitive, redact_sensitive_text
+
+    home = tmp_path / "home"
+    hub_dir = tmp_path / "hub"
+    store = HubStore(hub_dir)
+
+    # Exact Codex real-device Layout A reproducer + all Markdown/JSON/table/indented/truncation/label variants
+    codex_file = home / ".codex" / "memories" / "workflow.md"
+    _write_file(
+        codex_file,
+        "## 提交前检查\n每次发布前必须验证构建产物签名与校验和。\n\n"
+        "## 列表凭据\n- **api_key**: SYNTHTESTVAL99887766554433221100AABB\n\n"
+        "## 粗体内冒号凭据\n- **api_key:** SYNTHTESTVAL11223344556677889900CCDD\n\n"
+        "## 代码块凭据\n- `access_token` = `SYNTHTESTVALAABBCCDDEEFF001122334455`\n\n"
+        "## JSON 凭据\n{\"client_secret\": \"SYNTHTESTVAL554433221100FFEEDDCCBBAA\"}\n\n"
+        "## 表格凭据\n| 字段 | 值 | 环境 |\n|---|---|---|\n| **secret_key** | SYNTHTESTVAL0102030405060708090A0B0C | prod |\n\n"
+        "## api_key\n>SYNTHTESTVALHEADINGBULLET1234567890\n\n"
+        "## 删除线与下划线\n- ~~api_key~~: SYNTHTEST_A_B_C_D_E_F_G_H_I_J_K_L\n\n"
+        "## 破折号凭据\n- **MY_API_KEY** — SYNTHTESTVALEMDASH1234567890ABCDEF\n\n"
+        "## 围栏凭据\napi_key:\n```\nSYNTHTESTVALFENCED1234567890ABCDEF\n```\n\n"
+        "## 缩进子项凭据\n- **api_key**:\n  - SYNTHTESTVALINDENT1234567890ABCDEF\n\n"
+        "## 常见凭据标签\n"
+        "- Remember for staging deployment to always pass api_key: SYNTHTESTVALTRUNC1234567890ABCDEF\n"
+        "- AWS_SECRET_ACCESS_KEY: SYNTHTESTVALAWS1234567890ABCDEFGHIJ\n"
+        "- Authorization: Bearer SYNTHTESTVALBEARER1234567890ABCDEF\n"
+        "- **db_password**: SYNTHTESTVALPass9988\n"
+        "- REDIS_PASSWORD=SYNTHTESTVALRedis9988\n",
+    )
+
+    disc = discover_agent_memories(store, home_dir=home)
+    assert len(disc["sources"]) == 1
+    src = disc["sources"][0]
+    # Discovery previews must NEVER leak full or truncated synthetic credentials
+    assert all("SYNTHTEST" not in t for t in src["sample_titles"])
+
+    res = import_agent_memories(
+        store,
+        source_keys=[src["source_key"]],
+        authorized=True,
+        home_dir=home,
+    )
+    assert res["summary"]["added"] == 1
+    assert res["summary"]["failed"] == 15
+    assert res["summary"]["conflict"] == 0
+    assert res["summary"]["skipped"] == 0
+    # Blocked result titles must NEVER leak raw or truncated secret prefixes
+    assert all("SYNTHTEST" not in str(r.get("title") or "") for r in res["results"])
+
+    # Zero marker leakage anywhere in SQLite, L0 raw JSONL, or Markdown exports
+    with store._tx(False) as conn:
+        mem_leak = conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE title LIKE '%SYNTHTEST%' OR body LIKE '%SYNTHTEST%'"
+        ).fetchone()[0]
+        raw_leak = conn.execute(
+            "SELECT COUNT(*) FROM raw_events WHERE title LIKE '%SYNTHTEST%' OR body_text LIKE '%SYNTHTEST%'"
+        ).fetchone()[0]
+    assert mem_leak == 0
+    assert raw_leak == 0
+    for fpath in hub_dir.rglob("*"):
+        if fpath.is_file():
+            assert b"SYNTHTEST" not in fpath.read_bytes(), f"Leaked secret in {fpath}"
+
+    # Direct privacy.py detector, redactor, CRLF, non-false-positive, and ReDoS verification
+    sample = "- **api_key**: SYNTHTESTVAL99887766554433221100AABB"
+    assert "labeled_api_key" in detect_outbound_sensitive(sample)
+    redacted, tags = redact_sensitive_text(sample)
+    assert "SYNTHTESTVAL" not in redacted
+    assert "labeled_api_key" in tags
+    assert "labeled_api_key" in detect_outbound_sensitive("api_key:\r\nSYNTHTESTVAL99887766554433221100AABB")
+    assert "unlock_passcode" in detect_outbound_sensitive("解锁口令:\r\ndemoPass99")
+    assert "labeled_api_key" in detect_outbound_sensitive("- ~~api_key~~: SYNTHTESTVAL99887766554433221100AABB")
+    assert "labeled_password" in detect_outbound_sensitive("password: SYNTHTESTVALPass9988")
+
+    # False-positive guards: normal prose, Markdown HR, union types, snake_case code assignments
+    assert detect_outbound_sensitive("Keep api_key inside encrypted Vault, not plain text.") == []
+    assert detect_outbound_sensitive("api_key: [REDACTED:labeled_api_key]") == []
+    assert detect_outbound_sensitive("## Vault Secret:\n--------------------------") == []
+    assert detect_outbound_sensitive("| secret | authentication_method |") == []
+    assert detect_outbound_sensitive('"api_key" | "oauth_client_credentials_flow"') == []
+    assert detect_outbound_sensitive("access_token | refresh_token_expiration_ms") == []
+    assert detect_outbound_sensitive("client_secret = resolved_client_secret") == []
+
+    # ReDoS guard: pathological whitespace/pipe/quote inputs must complete in milliseconds
+    from context_hub.agent_memory_import import _strip_md_for_secret_scan
+
+    t0 = time.perf_counter()
+    assert detect_outbound_sensitive("api_key:" + (" " * 50_000) + "!") == []
+    assert detect_outbound_sensitive("解锁口令:" + (" " * 50_000) + "!") == []
+    assert detect_outbound_sensitive("password:" + (" " * 50_000) + "!") == []
+    _strip_md_for_secret_scan("|" + (" " * 50_000) + "\n")
+    _strip_md_for_secret_scan((">" * 50_000) + "hello")
+    assert (time.perf_counter() - t0) < 0.25
