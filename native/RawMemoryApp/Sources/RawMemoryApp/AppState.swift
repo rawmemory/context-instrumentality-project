@@ -995,16 +995,6 @@ final class AppState: ObservableObject {
     }
 
     func nativeStatusPayload() -> [String: Any] {
-        refreshPermissions()
-        return _buildNativeStatusPayload(permissions)
-    }
-
-    func nativeStatusPayloadFresh() async -> [String: Any] {
-        let fresh = await refreshPermissionsAsync()
-        return _buildNativeStatusPayload(fresh)
-    }
-
-    private func _buildNativeStatusPayload(_ perms: PermissionStatus) -> [String: Any] {
         return [
             "ok": true,
             "nativeHost": true,
@@ -1017,7 +1007,12 @@ final class AppState: ObservableObject {
                 "watching": vaultApprovals.isWatching,
                 "status": vaultApprovals.watcherStatus,
             ],
-            "permissions": permissionsPayload(perms),
+            "permissions": permissionsPayload(permissions),
         ]
+    }
+
+    func nativeStatusPayloadFresh() async -> [String: Any] {
+        _ = await refreshPermissionsAsync()
+        return nativeStatusPayload()
     }
 }
