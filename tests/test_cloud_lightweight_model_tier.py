@@ -644,9 +644,14 @@ def test_workbench_dream_skill_api_and_jsdom_goal_ui(tmp_path: Path) -> None:
 
     # JSDOM check of Goal input, Skill constraint bar, Skill editor toggle, and cloud presets
     repo_root = Path(__file__).resolve().parents[1]
-    jsdom_dir = repo_root / "packages" / "browser-extension" / "node_modules"
+    jsdom_dir = repo_root / "extensions" / "browser" / "node_modules"
     if not (jsdom_dir / "jsdom").is_dir():
-        return
+        common = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=repo_root, text=True, capture_output=True, check=True, timeout=5,
+        )
+        jsdom_dir = Path(common.stdout.strip()).parent / "extensions" / "browser" / "node_modules"
+    assert (jsdom_dir / "jsdom").is_dir(), "Install jsdom with npm ci in extensions/browser"
     html = _render_workbench_html()
     html_path = tmp_path / "wb.html"
     html_path.write_text(html, encoding="utf-8")
@@ -654,33 +659,43 @@ def test_workbench_dream_skill_api_and_jsdom_goal_ui(tmp_path: Path) -> None:
 const fs = require('fs');
 const { JSDOM } = require('jsdom');
 const html = fs.readFileSync(process.argv[1], 'utf8');
-const dom = new JSDOM(html, { url: 'http://127.0.0.1:8765/#today', runScripts: 'dangerously', pretendToBeVisual: true });
-const w = dom.window;
 const errs = [];
-w.addEventListener('error', (e) => errs.push(String(e.message || e)));
-w.fetch = async (url) => {
+const dom = new JSDOM(html, {
+  url: 'http://127.0.0.1:8765/#today',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.localStorage.setItem('rawmemory_quickstart_dismissed_v1', '1');
+    win.addEventListener('error', (e) => errs.push(String(e.message || e)));
+    win.addEventListener('unhandledrejection', (e) => errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.fetch = mockFetch;
+  },
+});
+const w = dom.window;
+async function mockFetch(url) {
   if (String(url).includes('/api/v1/dream/skill')) {
     return { ok: true, status: 200, json: async () => ({ ok: true, skill: { raw_markdown: '---\nname: context-curator\n---\n# Skill Body', is_user_override: false, model_policy: { default_route: 'cloud_lightweight' } } }) };
   }
   return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
-};
+}
 setTimeout(async () => {
-  w.DREAM_CTRL_STATE.showSettings = true;
-  w.DREAM_CTRL_STATE.data = {
+  const ctrl = w.eval('DREAM_CTRL_STATE');
+  ctrl.showSettings = true;
+  ctrl.data = {
     config: { enabled: true, runner_mode: 'openai_compat', model_tier: 'skill_auto', extraction_goal: '聚焦产品与架构决策', schedule_hour: 23, schedule_minute: 30, auto_triage_noise: true, openai_compat: {} },
     curator_skill: { name: 'context-curator', version: '3.0', is_user_override: false, default_goal: '默认目标', model_policy: { default_route: 'cloud_lightweight', escalation_policy: { allow_strong_escalation: true } } },
     runners: { active_runner: 'agy', recommended_runner: 'agy', has_automated_runner: true, runners: [{ kind: 'agy', label: 'Antigravity CLI', ready: true, lightweight_model: 'gemini-4-carbon-low' }] },
     scheduler: { schedule_label: '23:30', launchagent_installed: true },
   };
-  w.DREAM_CTRL_STATE.runs = [{
+  ctrl.runs = [{
     started_at: Date.now() - 60000, status: 'succeeded', runner_kind: 'agy',
     memories_added: 2, decisions_added: 1, model_tier: 'skill_auto',
     model_used: 'gemini-4-carbon-low', plan_summary: '[single_lightweight] 聚焦架构决策',
     input_tokens: 4200, output_tokens: 300,
   }];
-  const host = w.document.getElementById('dream-status-host') || (() => {
-    const d = w.document.createElement('div'); d.id = 'dream-status-host'; w.document.body.appendChild(d); return d;
-  })();
+  const host = w.document.querySelector('#tab-today #dream-status-host');
+  if (!host) throw new Error('Missing daily settings host');
   w.renderDreamStatusSlot();
   const goalInput = w.document.getElementById('dc_extraction_goal');
   const toggleBtn = host.querySelector('[data-dc-action="toggle-skill-editor"]');
@@ -694,6 +709,7 @@ setTimeout(async () => {
     goalVal: goalInput ? goalInput.value : null,
     skillTaVal: ta ? ta.value : null,
     text: host.textContent,
+    runText: host.querySelector('.dc-run-row').textContent,
     urlVal: (w.document.getElementById('dc_oai_url') || {}).value || '',
     mdlVal: (w.document.getElementById('dc_oai_model') || {}).value || '',
     envVal: (w.document.getElementById('dc_oai_env') || {}).value || '',
@@ -709,8 +725,8 @@ setTimeout(async () => {
     assert out["goalVal"] == "聚焦产品与架构决策"
     assert "# Skill Body" in (out["skillTaVal"] or "")
     assert "模型与提取约束由整理 Skill 管理" in out["text"]
-    assert "gemini-4-carbon-low" in out["text"]
-    assert "4.5k 词元" in out["text"]
+    assert "Gemini 轻量档 · 约 4.5 千字" in out["runText"]
+    assert "gemini-4-carbon-low" not in out["text"]
     assert out["urlVal"] == "https://generativelanguage.googleapis.com/v1beta/openai"
     assert out["mdlVal"] == "gemini-2.5-flash"
     assert out["envVal"] == "GEMINI_API_KEY"

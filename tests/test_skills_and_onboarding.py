@@ -154,9 +154,14 @@ def test_onboarding_state_existing_user_guard_and_quick_intro(tmp_path: Path, mo
 
 def test_skills_tab_structure_map_and_onboarding_ui_jsdom(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    jsdom_dir = repo_root / "packages" / "browser-extension" / "node_modules"
+    jsdom_dir = repo_root / "extensions" / "browser" / "node_modules"
     if not (jsdom_dir / "jsdom").is_dir():
-        return
+        common = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=repo_root, text=True, capture_output=True, check=True, timeout=5,
+        )
+        jsdom_dir = Path(common.stdout.strip()).parent / "extensions" / "browser" / "node_modules"
+    assert (jsdom_dir / "jsdom").is_dir(), "Install jsdom with npm ci in extensions/browser"
 
     html = _render_workbench_html()
     html_path = tmp_path / "wb_skills_ob.html"
@@ -166,11 +171,21 @@ def test_skills_tab_structure_map_and_onboarding_ui_jsdom(tmp_path: Path) -> Non
 const fs = require('fs');
 const { JSDOM } = require('jsdom');
 const html = fs.readFileSync(process.argv[1], 'utf8');
-const dom = new JSDOM(html, { url: 'http://127.0.0.1:8765/#agents', runScripts: 'dangerously', pretendToBeVisual: true });
-const w = dom.window;
 const errs = [];
-w.addEventListener('error', (e) => errs.push(String(e.message || e)));
-w.fetch = async (url) => {
+const dom = new JSDOM(html, {
+  url: 'http://127.0.0.1:8765/#agents',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.localStorage.setItem('rawmemory_quickstart_dismissed_v1', '1');
+    win.addEventListener('error', (e) => errs.push(String(e.message || e)));
+    win.addEventListener('unhandledrejection', (e) => errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.fetch = mockFetch;
+  },
+});
+const w = dom.window;
+async function mockFetch(url) {
   const u = String(url);
   if (u.includes('/api/v1/skills')) {
     return {
@@ -214,11 +229,11 @@ w.fetch = async (url) => {
     };
   }
   return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
-};
+}
 
 setTimeout(async () => {
   // 1. Verify Connect Agents hides 3-node structure diagram by default (REC-258), reveals it inside `? 工作原理`, and renders Skills tab cleanly
-  w.STATE.agents = { connected_count: 1, installed_count: 1, clients: [{ id: 'antigravity', name: 'Antigravity', installed: true, connected: true }], tools: [], visibility: {}, dream_status: {} };
+  w.eval('STATE').agents = { connected_count: 1, installed_count: 1, clients: [{ id: 'antigravity', name: 'Antigravity', installed: true, connected: true }], tools: [], visibility: {}, dream_status: {} };
   await w.loadSkillsLibrary(true);
   w._getChubState().tab = 'skills';
   w.renderAgents();
