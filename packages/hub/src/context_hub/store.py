@@ -86,7 +86,12 @@ from .privacy import (
     redact_sensitive_text,
     resolve_privacy_tier,
 )
-from .project_resolver import ProjectResolver, is_noise_project_slug, project_from_path
+from .project_resolver import (
+    ProjectResolver,
+    is_noise_project_slug,
+    normalize_project_slug,
+    project_from_path,
+)
 from .project_search import current_anchors, refresh_headers
 from .raw_log import RawLog
 from .scene_location import agent_voice_record
@@ -103,6 +108,29 @@ from .voice_calendar import date_conflicts
 from .voice_quality import RECORDING_TRANSPORTS, capture_score, coverage_by_windows, covered
 
 _current_now_ms = now_ms
+
+
+def _is_calendar_name_project(
+    project_val: Any,
+    cal_name: Any,
+    list_name: Any,
+) -> bool:
+    """Return True when a calendar.local event's `project` merely echoes its calendar/list name."""
+    raw = str(project_val or "").strip()
+    if not raw:
+        return False
+    raw_low = raw.lower()
+    raw_slug = normalize_project_slug(raw) or raw_low
+    for cand in (cal_name, list_name):
+        c_raw = str(cand or "").strip()
+        if not c_raw:
+            continue
+        if raw_low == c_raw.lower():
+            return True
+        c_slug = normalize_project_slug(c_raw)
+        if c_slug and raw_slug == c_slug:
+            return True
+    return False
 
 _SECRET_PII_TAGS: tuple[str, ...] = (
     "openai_key",
@@ -1269,11 +1297,34 @@ class HubStore:
         elif content.get("url_norm"):
             content["url_norm"] = canonicalize_url(str(content["url_norm"]))
 
-        # Extract deterministic anchors early so ProjectResolver can use repo/path/url signals
-        anchors = extract_anchors(event)
-
         # Normalize / resolve human-readable project slug
         context = event.setdefault("context", {})
+        if event["source"] == "calendar.local":
+            # Prevent calendar / reminder list names (e.g. "US Holidays") from polluting
+            # anchors or global projects (even when sent by older calendar connector plugins).
+            if _is_calendar_name_project(
+                event.get("project"), context.get("calendar"), context.get("list")
+            ):
+                event.pop("project", None)
+            if _is_calendar_name_project(
+                context.get("project"), context.get("calendar"), context.get("list")
+            ):
+                context.pop("project", None)
+
+        # Extract deterministic anchors early so ProjectResolver can use repo/path/url signals
+        anchors = extract_anchors(event)
+        if event["source"] == "calendar.local" and anchors:
+            anchors = [
+                a
+                for a in anchors
+                if not (
+                    a.startswith("project:")
+                    and _is_calendar_name_project(
+                        a[len("project:") :], context.get("calendar"), context.get("list")
+                    )
+                )
+            ]
+
         if event["source"] == "voice":
             # A transport cannot decide that a review happened on this Hub.
             context.pop("speaker_assessment", None)
@@ -1291,7 +1342,8 @@ class HubStore:
         with self._tx(True) as conn:
             # Cross-channel project attribution fallback: if unattributed (e.g. clipboard / voice),
             # inherit project from a strongly attributed event within ±10 min on the same device.
-            if not project and event.get("device_id"):
+            # Exclude scheduled `calendar.local` events whose `t_start` reflects meeting time, not active coding.
+            if not project and event.get("device_id") and event.get("source") != "calendar.local":
                 nearby_proj = conn.execute(
                     """SELECT project FROM raw_events
                        WHERE deleted=0 AND project IS NOT NULL AND device_id=?
@@ -6984,13 +7036,39 @@ class HubStore:
                 if dp in shareable_proj_names:
                     decisions_by_project[dp].append(d)
 
+            local_only_raw_counts: dict[str, int] = {
+                str(r[0]): int(r[1] or 0)
+                for r in conn.execute(
+                    """SELECT project, COUNT(*)
+                       FROM raw_events
+                       WHERE deleted=0 AND project IS NOT NULL AND privacy_tier='local_only'
+                       GROUP BY project"""
+                ).fetchall()
+            }
+            polluted_local_cal: dict[str, int] = defaultdict(int)
+            for r in conn.execute(
+                """SELECT project,
+                          json_extract(event_json, '$.context.calendar'),
+                          json_extract(event_json, '$.context.list'),
+                          COUNT(*)
+                   FROM raw_events
+                   WHERE deleted=0 AND source='calendar.local'
+                     AND project IS NOT NULL AND privacy_tier='local_only'
+                   GROUP BY project,
+                            json_extract(event_json, '$.context.calendar'),
+                            json_extract(event_json, '$.context.list')"""
+            ).fetchall():
+                pname = str(r[0])
+                if _is_calendar_name_project(pname, r[1], r[2]):
+                    polluted_local_cal[pname] += int(r[3] or 0)
+            polluted_only_local_cal_projects: set[str] = set()
+            for pname, p_cnt in polluted_local_cal.items():
+                if local_only_raw_counts.get(pname, 0) <= p_cnt:
+                    local_only_raw_counts.pop(pname, None)
+                    polluted_only_local_cal_projects.add(pname)
+
             local_only_projects = (
-                {
-                    str(r[0])
-                    for r in conn.execute(
-                        "SELECT DISTINCT project FROM raw_events WHERE deleted=0 AND project IS NOT NULL AND privacy_tier='local_only'"
-                    ).fetchall()
-                }
+                set(local_only_raw_counts.keys())
                 | {
                     str(r[0])
                     for r in conn.execute(
@@ -7006,8 +7084,12 @@ class HubStore:
                 | {
                     str(r[0])
                     for r in conn.execute(
-                        "SELECT DISTINCT project FROM episodes WHERE project IS NOT NULL AND privacy_tier='local_only'"
+                        "SELECT DISTINCT project, primary_source FROM episodes WHERE project IS NOT NULL AND privacy_tier='local_only'"
                     ).fetchall()
+                    if not (
+                        str(r[1] or "") == "calendar.local"
+                        and str(r[0]) in polluted_only_local_cal_projects
+                    )
                 }
             )
             private_only_projects = local_only_projects - shareable_proj_names
@@ -11296,6 +11378,45 @@ class HubStore:
             ).fetchall():
                 raw_stats[str(r[0])] = (int(r[1] or 0), int(r[2] or 0))
 
+            # Exclude legacy `calendar.local` rows whose `project` was auto-populated from
+            # `context.calendar` / `context.list` (e.g. "US Holidays") so they never pollute Projects.
+            polluted_cal_counts: dict[str, int] = defaultdict(int)
+            clean_cal_last: dict[str, int] = {}
+            for r in conn.execute(
+                f"""SELECT project,
+                           json_extract(event_json, '$.context.calendar'),
+                           json_extract(event_json, '$.context.list'),
+                           COUNT(*),
+                           COALESCE(MAX(t_start), 0)
+                    FROM raw_events
+                    WHERE deleted = 0 AND source = 'calendar.local' AND project IS NOT NULL {raw_scope}
+                    GROUP BY project,
+                             json_extract(event_json, '$.context.calendar'),
+                             json_extract(event_json, '$.context.list')"""
+            ).fetchall():
+                pname = str(r[0])
+                if _is_calendar_name_project(pname, r[1], r[2]):
+                    polluted_cal_counts[pname] += int(r[3] or 0)
+                else:
+                    clean_cal_last[pname] = max(clean_cal_last.get(pname, 0), int(r[4] or 0))
+            for pname, p_cnt in polluted_cal_counts.items():
+                if pname not in raw_stats:
+                    continue
+                total_cnt, _ = raw_stats[pname]
+                remaining = total_cnt - p_cnt
+                if remaining <= 0:
+                    raw_stats.pop(pname, None)
+                else:
+                    clean_row = conn.execute(
+                        f"""SELECT COALESCE(MAX(t_start), 0)
+                            FROM raw_events
+                            WHERE deleted = 0 AND project = ? AND source != 'calendar.local' {raw_scope}""",
+                        (pname,),
+                    ).fetchone()
+                    non_cal_last = int(clean_row[0] or 0) if clean_row else 0
+                    clean_last = max(non_cal_last, clean_cal_last.get(pname, 0))
+                    raw_stats[pname] = (remaining, clean_last)
+
             ep_stats: dict[str, tuple[int, int]] = {}
             for r in conn.execute(
                 f"""SELECT project, COUNT(*),
@@ -11556,6 +11677,7 @@ class HubStore:
                     yield from rows
 
             new_proj_by_raw: dict[str, str | None] = {}
+            cleared_cal_raw: set[str] = set()
             for r in pages():
                 ev_id = r["id"]
                 old_proj = r["project"]
@@ -11563,9 +11685,34 @@ class HubStore:
                     ev_obj = json.loads(r["event_json"] or "{}")
                 except ValueError:
                     ev_obj = {}
+                hints = json.loads(r["hints"])
+                cal_polluted = False
+                if isinstance(ev_obj, dict) and ev_obj.get("source") == "calendar.local":
+                    ev_ctx = ev_obj.get("context") if isinstance(ev_obj.get("context"), dict) else {}
+                    cal_name = ev_ctx.get("calendar")
+                    list_name = ev_ctx.get("list")
+                    if _is_calendar_name_project(old_proj, cal_name, list_name):
+                        cal_polluted = True
+                    if _is_calendar_name_project(ev_obj.get("project"), cal_name, list_name):
+                        ev_obj.pop("project", None)
+                        cal_polluted = True
+                    if _is_calendar_name_project(ev_ctx.get("project"), cal_name, list_name):
+                        ev_ctx.pop("project", None)
+                        cal_polluted = True
+                    hints = [
+                        h
+                        for h in hints
+                        if not (
+                            isinstance(h, str)
+                            and h.startswith("project:")
+                            and _is_calendar_name_project(h[len("project:") :], cal_name, list_name)
+                        )
+                    ]
                 new_proj = self.project_resolver.resolve(
-                    ev_obj, json.loads(r["hints"]), prefer_path=True, resolve_path=path_lookup
+                    ev_obj, hints, prefer_path=True, resolve_path=path_lookup
                 )
+                if cal_polluted and new_proj is None:
+                    cleared_cal_raw.add(ev_id)
                 new_proj_by_raw[ev_id] = new_proj
                 if new_proj != old_proj:
                     conn.execute(
@@ -11596,9 +11743,11 @@ class HubStore:
             ).fetchall()
             for ep in ep_rows:
                 old_ep_proj = ep["project"]
+                member_ids = ep_members.get(ep["id"], [])
+                seen_members = [rid for rid in member_ids if rid in new_proj_by_raw]
                 member_projs = [
                     p
-                    for rid in ep_members.get(ep["id"], [])
+                    for rid in seen_members
                     if (p := new_proj_by_raw.get(rid))
                 ]
                 if ep["status"] in ("curated", "manual") and old_ep_proj:
@@ -11608,6 +11757,12 @@ class HubStore:
                     )
                 elif member_projs:
                     new_ep_proj = Counter(member_projs).most_common(1)[0][0]
+                elif (
+                    seen_members
+                    and len(seen_members) == len(member_ids)
+                    and any(rid in cleared_cal_raw for rid in seen_members)
+                ):
+                    new_ep_proj = None
                 else:
                     new_ep_proj = self.project_resolver.apply_alias(old_ep_proj) if old_ep_proj else None
 
