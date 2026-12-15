@@ -36,6 +36,20 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from context_collectors.registry import (
+    BUILTIN_MODULES_CONFIG_FILENAME as BUILTIN_MODULES_CONFIG_FILENAME,
+)
+from context_collectors.registry import (
+    builtin_modules_config_path as builtin_modules_config_path,
+)
+from context_collectors.registry import (
+    get_builtin_module_specs,
+    is_builtin_module_enabled,
+    load_builtin_modules_config,
+)
+from context_collectors.registry import (
+    set_builtin_module_config as set_builtin_module_config,
+)
 from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.models import now_ms
 
@@ -55,6 +69,9 @@ DAEMON_HEALTHY_RESET_S = 300.0
 
 ACTIVE_CORE_NAMESPACES = frozenset(
     {"browser", "clipboard", "window", "ai_chat", "voice", "vault", "notes.manual"}
+)
+BUILTIN_OFFICIAL_NAMESPACES = frozenset(
+    {"calendar.local", "notes.obsidian", "dev.github"}
 )
 SYNC_ACTION_IDS: tuple[str, ...] = ("sync", "sync_now", "sync_once")
 # Inbox imports are manual only. Include their receipts in health without
@@ -309,6 +326,74 @@ def is_plugin_privacy_paused(data_dir: Path) -> bool:
             return int(until_ms) > now
         return True
     return False
+
+
+def list_builtin_modules_state(
+    data_dir: Path,
+    *,
+    counts_map: dict[str, dict[str, Any]] | None = None,
+    installed_plugins: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Build unified status list of all official built-in modules (`tier == 'builtin'`)."""
+    cfg, corrupt = load_builtin_modules_config(data_dir)
+    modules_cfg = cfg.get("modules") or {}
+    legacy_by_source: dict[str, dict[str, Any]] = {}
+    for pl in installed_plugins or []:
+        src = str(pl.get("source_namespace") or "")
+        if src and src not in legacy_by_source:
+            legacy_by_source[src] = pl
+
+    out: list[dict[str, Any]] = []
+    for sp in get_builtin_module_specs():
+        src = str(sp["source"])
+        mod_cfg = modules_cfg.get(src) or {}
+        toggleable = bool(sp.get("toggleable", False))
+        if corrupt and toggleable:
+            enabled = False
+        elif toggleable and "enabled" in mod_cfg:
+            enabled = bool(mod_cfg["enabled"])
+        else:
+            enabled = bool(sp.get("default_enabled", True))
+        legacy_pl = legacy_by_source.get(src)
+        legacy_sync_act: dict[str, Any] | None = None
+        if isinstance(legacy_pl, dict):
+            acts = legacy_pl.get("actions") or []
+            for aid in SYNC_ACTION_IDS:
+                legacy_sync_act = next((a for a in acts if isinstance(a, dict) and a.get("id") == aid), None)
+                if legacy_sync_act is not None:
+                    break
+        effective_privacy = str(
+            mod_cfg.get("privacy_tier")
+            or (legacy_pl.get("effective_privacy") if isinstance(legacy_pl, dict) else None)
+            or sp.get("default_privacy")
+            or "shareable"
+        )
+        raw_counts = (counts_map or {}).get(src) or {}
+        counts = {
+            "total": int(raw_counts.get("total") or 0),
+            "shareable": int(raw_counts.get("shareable") or 0),
+            "local_only": int(raw_counts.get("local_only") or 0),
+            "last_t_start": int(raw_counts.get("last_t_start") or 0),
+        }
+        out.append(
+            {
+                **sp,
+                "tier": "builtin",
+                "builtin_official": sp.get("category") == "builtin_official",
+                "enabled": enabled,
+                "toggleable": toggleable,
+                "effective_privacy": effective_privacy,
+                "privacy_override": mod_cfg.get("privacy_tier"),
+                "counts": counts,
+                "reconciled_legacy_plugin": legacy_pl is not None,
+                "legacy_plugin_id": legacy_pl.get("id") if isinstance(legacy_pl, dict) else None,
+                "legacy_plugin_version": legacy_pl.get("version") if isinstance(legacy_pl, dict) else None,
+                "legacy_sync_action_id": legacy_sync_act.get("id") if isinstance(legacy_sync_act, dict) else None,
+                "legacy_sync_action_label": legacy_sync_act.get("label") if isinstance(legacy_sync_act, dict) else None,
+                "updated_at_ms": int(mod_cfg.get("updated_at_ms") or 0),
+            }
+        )
+    return out, corrupt
 
 
 def _normalize_expected_sha256(expected_sha256: str | None) -> str | None:
@@ -965,6 +1050,13 @@ class PluginManager:
         manifest = self._load_manifest(pdir)
         if not self._is_enabled(plugin_id):
             raise PermissionError(f"Plugin '{plugin_id}' is disabled; enable it before running actions")
+        if (
+            manifest.source_namespace in BUILTIN_OFFICIAL_NAMESPACES
+            and not is_builtin_module_enabled(self.root, manifest.source_namespace)
+        ):
+            raise PermissionError(
+                f"Built-in module '{manifest.source_namespace}' is disabled; enable it before running actions"
+            )
         act = next((a for a in manifest.actions if a.id == action_id), None)
         if act is None:
             raise KeyError(f"Unknown action '{action_id}' for plugin '{plugin_id}'")
@@ -1233,6 +1325,11 @@ class PluginManager:
                     break
                 if not self._is_enabled(manifest.id, fresh_state):
                     continue
+                if (
+                    manifest.source_namespace in BUILTIN_OFFICIAL_NAMESPACES
+                    and not is_builtin_module_enabled(self.root, manifest.source_namespace)
+                ):
+                    continue
                 if not self._is_daemon_desired(manifest, fresh_state):
                     continue
                 st = self.daemon_status(manifest.id)
@@ -1387,6 +1484,12 @@ class PluginManager:
             except Exception:
                 continue
             if not self._is_enabled(manifest.id, state):
+                continue
+            if (
+                manifest.source_namespace in BUILTIN_OFFICIAL_NAMESPACES
+                and not is_builtin_module_enabled(self.root, manifest.source_namespace)
+            ):
+                skipped_plugins.append({"plugin_id": manifest.id, "reason": "builtin_module_disabled"})
                 continue
             if cur_plat not in manifest.platforms:
                 skipped_plugins.append({"plugin_id": manifest.id, "reason": "unsupported_platform"})
@@ -1590,9 +1693,12 @@ class PluginManager:
         log_tail = self._read_log_tail(lpath, max_lines=25) if lpath.is_file() else ""
         privacy_override = self.get_plugin_privacy_override(manifest.id, state=state)
         effective_privacy = privacy_override or manifest.default_privacy
+        builtin_promoted = manifest.source_namespace in BUILTIN_OFFICIAL_NAMESPACES
         return {
             **manifest.model_dump(),
             "enabled": enabled,
+            "tier": "builtin_legacy_plugin" if builtin_promoted else "community",
+            "builtin_promoted": builtin_promoted,
             "privacy_override": privacy_override,
             "effective_privacy": effective_privacy,
             "install_dir": str(pdir),

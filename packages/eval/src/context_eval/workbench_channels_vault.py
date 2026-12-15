@@ -48,7 +48,7 @@ from context_collectors.chat import (
     save_chat_allowlist,
 )
 from context_collectors.clipcontext import ClipContextCollector
-from context_collectors.registry import list_channel_specs
+from context_collectors.registry import get_channel_spec_by_source, list_channel_specs
 from context_collectors.runtime import DirectHubSink, HubCheckpointStore, run_collector
 from context_collectors.window import WindowFocusCollector
 from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
@@ -97,7 +97,13 @@ from .agent_connect import (
 )
 from .app_update import check_app_update, dismiss_app_update
 from .plugin_conformance import verify_plugin_conformance
-from .plugin_manager import PluginManager
+from .plugin_manager import (
+    BUILTIN_OFFICIAL_NAMESPACES,
+    PluginManager,
+    is_builtin_module_enabled,
+    list_builtin_modules_state,
+    set_builtin_module_config,
+)
 from .workbench_decision_versions import restore_version
 from .workbench_memory_atlas import fetch_derived_artifact_counts
 
@@ -107,6 +113,12 @@ _UPLOAD_ALLOWED_SUFFIXES = (".json", ".jsonl", ".csv", ".txt", ".md", ".html", "
 class SyncChannelIn(BaseModel):
     collector: str
     since_days: float = 14.0
+
+
+class BuiltinModuleToggleIn(BaseModel):
+    source: str = Field(..., min_length=1, max_length=100)
+    enabled: bool | None = None
+    privacy_tier: Literal["local_only", "redacted", "shareable"] | None = None
 
 
 class BrowserConfigIn(BaseModel):
@@ -4035,6 +4047,98 @@ def build_channels_and_vault_router(
             payload.clear()
 
     # ---------------- Channels Control ----------------
+    # Static built-in module routes MUST stay registered above all parameterized /api/channels/... routes.
+    @router.get("/api/channels/builtin-modules")
+    def channels_builtin_modules_list() -> dict[str, Any]:
+        db_path = root / "hub.sqlite3"
+        inv: dict[str, dict[str, Any]] = {}
+        with channels_ro_db["lock"]:
+            conn, _db_sig = _get_ro_conn_locked(channels_ro_db, db_path)
+            if conn is not None:
+                inv = _inventory_by_source(db_path, conn=conn)
+        plugin_counts_map = {
+            src: {
+                "total": int(c.get("total") or 0),
+                "shareable": int(c.get("shareable") or 0),
+                "local_only": int(c.get("local_only") or 0),
+            }
+            for src, c in inv.items()
+        }
+        installed_plugins = plugin_mgr.list_plugins(counts_map=plugin_counts_map)
+        modules, cfg_corrupt = list_builtin_modules_state(
+            root,
+            counts_map=inv,
+            installed_plugins=installed_plugins,
+        )
+        return {
+            "ok": True,
+            "builtin_modules": modules,
+            "config_corrupt": cfg_corrupt,
+        }
+
+    @router.post("/api/channels/builtin-modules")
+    def channels_builtin_modules_update(body: BuiltinModuleToggleIn) -> dict[str, Any]:
+        try:
+            updated = set_builtin_module_config(
+                root,
+                body.source,
+                enabled=body.enabled,
+                privacy_tier=body.privacy_tier,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        reconciled_plugins: list[str] = []
+        if body.source in BUILTIN_OFFICIAL_NAMESPACES:
+            for pl in plugin_mgr.list_plugins():
+                if pl.get("source_namespace") != body.source:
+                    continue
+                pid = str(pl["id"])
+                if body.enabled is False:
+                    # Stop any running daemon immediately without mutating plugins_state `enabled=False`,
+                    # so toggling OFF -> ON recovers seamlessly while PluginManager gates sync/daemons/actions.
+                    with contextlib.suppress(Exception):
+                        plugin_mgr.stop_daemon(pid, clear_desired=False)
+                        reconciled_plugins.append(pid)
+                elif body.enabled is True and not pl.get("enabled"):
+                    with contextlib.suppress(Exception):
+                        plugin_mgr.set_enabled(pid, True)
+                        reconciled_plugins.append(pid)
+                if body.privacy_tier is not None:
+                    with contextlib.suppress(Exception):
+                        plugin_mgr.set_plugin_privacy_override(pid, body.privacy_tier)
+
+        if body.privacy_tier is not None:
+            store.upsert_privacy_rule(
+                PrivacyRuleIn(
+                    scope="source",
+                    match_value=body.source,
+                    default_tier=body.privacy_tier,
+                    priority=10,
+                    description=f"Built-in module privacy override for {body.source}",
+                )
+            )
+
+        _invalidate_plugin_caches(invalidate_procs=True)
+        _invalidate_doctors()
+        with channels_ro_db["state_lock"]:
+            channels_ro_db["cache_key"] = None
+            channels_ro_db["im_by_key_sig"] = None
+
+        installed_plugins = plugin_mgr.list_plugins()
+        modules, cfg_corrupt = list_builtin_modules_state(
+            root,
+            installed_plugins=installed_plugins,
+        )
+        cur_mod = next((m for m in modules if m["source"] == body.source), updated)
+        return {
+            "ok": True,
+            "module": cur_mod,
+            "builtin_modules": modules,
+            "reconciled_legacy_plugins": reconciled_plugins,
+            "config_corrupt": cfg_corrupt,
+        }
+
     @router.get("/api/channels/status")
     def channels_status(refresh: bool = False) -> dict[str, Any]:
         db_path = root / "hub.sqlite3"
@@ -4112,14 +4216,7 @@ def build_channels_and_vault_router(
         ]
 
         specs = list_channel_specs()
-        enriched: list[dict[str, Any]] = []
-        seen_sources: set[str] = set()
-        for sp in specs:
-            counts = inv.get(sp["source"], {"total": 0, "shareable": 0, "local_only": 0, "last_t_start": 0})
-            entry = {**sp, "is_plugin": False, "counts": counts}
-            enriched.append(entry)
-            seen_sources.add(sp["source"])
-
+        spec_by_source = {str(sp["source"]): sp for sp in specs}
         plugin_counts_map = {
             src: {
                 "total": int(c.get("total") or 0),
@@ -4129,8 +4226,42 @@ def build_channels_and_vault_router(
             for src, c in inv.items()
         }
         installed_plugins = plugin_mgr.list_plugins(counts_map=plugin_counts_map)
+        builtin_modules, builtin_cfg_corrupt = list_builtin_modules_state(
+            root,
+            counts_map=inv,
+            installed_plugins=installed_plugins,
+        )
+        builtin_by_source = {str(m["source"]): m for m in builtin_modules}
+
+        enriched: list[dict[str, Any]] = []
+        seen_sources: set[str] = set()
+        for sp in specs:
+            src = str(sp["source"])
+            bm = builtin_by_source.get(src)
+            if bm is not None and not bm.get("enabled", True):
+                continue
+            counts = inv.get(src, {"total": 0, "shareable": 0, "local_only": 0, "last_t_start": 0})
+            eff_priv = (
+                str(bm.get("effective_privacy"))
+                if (bm is not None and bm.get("effective_privacy"))
+                else str(sp.get("default_privacy") or "shareable")
+            )
+            entry = {
+                **sp,
+                "is_plugin": False,
+                "enabled": True,
+                "builtin_official": sp.get("category") == "builtin_official",
+                "default_privacy": eff_priv,
+                "effective_privacy": eff_priv,
+                "counts": counts,
+            }
+            enriched.append(entry)
+            seen_sources.add(src)
+
         active_core_sources = {
-            sp["source"] for sp in specs if sp.get("category") not in {"reserved", "planned"}
+            sp["source"]
+            for sp in specs
+            if sp.get("category") not in {"reserved", "planned", "builtin_official"}
         }
         for pl in installed_plugins:
             if not pl.get("enabled"):
@@ -4138,20 +4269,32 @@ def build_channels_and_vault_router(
             src = str(pl["source_namespace"])
             if src in active_core_sources:
                 continue
-            # If an installed plugin fulfills a reserved/planned core slot (e.g. notes.obsidian, calendar.local),
-            # replace that placeholder slot with the live plugin entry.
+            bm = builtin_by_source.get(src)
+            if bm is not None and not bm.get("enabled", True):
+                continue
+            # If an installed legacy plugin fulfills a reserved/planned/promoted built-in slot
+            # (e.g. notes.obsidian, calendar.local, dev.github), reconcile it cleanly without duplicates.
             enriched = [
-                c for c in enriched
-                if not (c["source"] == src and c.get("category") in {"reserved", "planned"})
+                c
+                for c in enriched
+                if not (c["source"] == src and c.get("category") in {"reserved", "planned", "builtin_official"})
             ]
             if any(c["source"] == src for c in enriched):
                 continue
             counts = inv.get(src, {"total": 0, "shareable": 0, "local_only": 0, "last_t_start": 0})
+            is_builtin_promoted = src in BUILTIN_OFFICIAL_NAMESPACES
+            spec_meta = spec_by_source.get(src) or {}
             enriched.append(
                 {
                     "channel_id": f"plugin:{pl['id']}",
                     "plugin_id": pl["id"],
                     "is_plugin": True,
+                    "tier": "builtin" if is_builtin_promoted else "community",
+                    "builtin_official": is_builtin_promoted,
+                    "legacy_plugin_reconciled": is_builtin_promoted,
+                    "toggleable": is_builtin_promoted,
+                    "enabled": True,
+                    "unified_into": spec_meta.get("unified_into"),
                     "product_name": pl["name"],
                     "source": src,
                     "icon": pl.get("icon", "plug"),
@@ -4160,7 +4303,7 @@ def build_channels_and_vault_router(
                     "effective_privacy": pl.get("effective_privacy") or pl.get("default_privacy", "local_only"),
                     "privacy_override": pl.get("privacy_override"),
                     "consumption_mode": pl.get("consumption_mode", "narrative"),
-                    "collector_name": None,
+                    "collector_name": spec_meta.get("collector_name"),
                     "description": pl.get("description", ""),
                     "disclaimer": pl.get("disclaimer", ""),
                     "ui_views": pl.get("ui_views", ["raw_stream"]),
@@ -4179,6 +4322,8 @@ def build_channels_and_vault_router(
         doctors = _get_doctors(force_refresh=refresh)
         return {
             "channels": enriched,
+            "builtin_modules": builtin_modules,
+            "builtin_modules_corrupt": builtin_cfg_corrupt,
             "plugins": installed_plugins,
             "doctors": doctors,
             "browser_config": load_browser_config(browser_cfg_path),
@@ -4191,6 +4336,40 @@ def build_channels_and_vault_router(
 
     @router.post("/api/channels/sync")
     def channels_sync(body: SyncChannelIn) -> dict[str, Any]:
+        collector_to_source = {
+            "browser": "browser",
+            "clipcontext": "clipboard",
+            "window": "window",
+            "audio": "voice",
+            "ai_chat": "ai_chat",
+            "calendar": "calendar.local",
+            "obsidian": "notes.obsidian",
+            "github": "dev.github",
+        }
+        mapped_source = collector_to_source.get(body.collector)
+        if mapped_source and not is_builtin_module_enabled(root, mapped_source):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Built-in module '{mapped_source}' is disabled; enable it in Connectors to sync.",
+            )
+        if body.collector in {"calendar", "obsidian", "github"}:
+            spec = get_channel_spec_by_source(mapped_source or "")
+            note_map = {
+                "calendar": "Apple 日历与提醒事项内置模块已启用；在 macOS 客户端内自动调用系统原生权限按需增量同步。",
+                "obsidian": "Obsidian / 本地 Markdown 知识库已统一接入「知识」标签页只读索引与挂载。",
+                "github": "GitHub 开发活动内置模块已启用，可通过开放标准 API 或本地 gh CLI 按需增量同步。",
+            }
+            return {
+                "report": {
+                    "collector": body.collector,
+                    "source": mapped_source,
+                    "product_name": spec.product_name if spec else body.collector,
+                    "status": "ok",
+                    "created": 0,
+                    "updated": 0,
+                    "notes": [note_map[body.collector]],
+                }
+            }
         sink = DirectHubSink(store)
         cps = HubCheckpointStore(store)
         mapping: dict[str, Any] = {
@@ -8541,10 +8720,17 @@ def build_channels_and_vault_router(
             }
         detailed = plugin_mgr.list_plugins_detailed(counts_map=counts_map)
         plugins = detailed["plugins"]
+        builtin_modules, builtin_cfg_corrupt = list_builtin_modules_state(
+            root,
+            counts_map=cached_inv or counts_map,
+            installed_plugins=plugins,
+        )
         return {
             "plugins_dir": str(plugin_mgr.plugins_dir),
             "workbench_url": _resolve_workbench_url(request),
             "ingest_endpoint": f"{_resolve_workbench_url(request)}/api/v2/events/batch",
+            "builtin_modules": builtin_modules,
+            "builtin_modules_corrupt": builtin_cfg_corrupt,
             "plugins": plugins,
             "broken_plugins": detailed["broken_plugins"],
             "scheduler": plugin_mgr.scheduler_status(),

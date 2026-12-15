@@ -72,6 +72,7 @@ class KnowledgePruneIn(BaseModel):
 
 class VaultConfigPatchIn(BaseModel):
     vault_path: str | None = None
+    extra_note_paths: list[str] | None = None
     trigger_mode: Literal["manual", "daily", "weekly", "idle"] | None = None
     schedule_hour: int | None = Field(default=None, ge=0, le=23)
     schedule_minute: int | None = Field(default=None, ge=0, le=59)
@@ -383,14 +384,17 @@ def build_knowledge_router(
     @router.get("/api/v1/knowledge/vault/overview")
     def get_knowledge_vault_overview(
         q: str = Query(default=""),
-        category: Literal["all", "concept", "map", "connection"] = Query(default="all"),
+        category: Literal["all", "concept", "map", "connection", "note"] = Query(default="all"),
     ) -> dict[str, Any]:
         return vault_mgr.get_overview(query=q, category=category)
 
     @router.get("/api/v1/knowledge/vault/page")
-    def get_knowledge_vault_page(path: str = Query(min_length=1)) -> dict[str, Any]:
+    def get_knowledge_vault_page(
+        path: str = Query(min_length=1),
+        full: bool = Query(default=False),
+    ) -> dict[str, Any]:
         try:
-            return vault_mgr.get_page_summary(path)
+            return vault_mgr.get_page_summary(path, full=full)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         except FileNotFoundError as exc:

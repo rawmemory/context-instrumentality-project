@@ -526,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
             data_dir=resolved_data_dir,
             workbench_url=args.workbench_url,
         )
-        reports = [run_collector(c, sink, checkpoints).to_dict() for c in cols]
+        reports = [run_collector(c, sink, checkpoints, data_dir=resolved_data_dir).to_dict() for c in cols]
         print(json.dumps({"reports": reports}, ensure_ascii=False, indent=2))
         return 0
 
@@ -558,6 +558,7 @@ def main(argv: list[str] | None = None) -> int:
             max_ticks=args.max_ticks,
             on_tick=_on_tick,
             pause_check=lambda: is_privacy_paused(resolved_data_dir),
+            data_dir=resolved_data_dir,
         )
         return 0
 

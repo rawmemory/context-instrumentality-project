@@ -2450,6 +2450,9 @@ const _OFFICIAL_DESC_ZH = {
   clipboard: "实时同步本机剪贴板文本、代码片段、链接与图片元信息，内置密码管理器与敏感剪贴板防火墙。",
   window: "原生 macOS 前台窗口焦点与停留时长感知，自动合并连续聚焦片段并屏蔽密码框与无痕窗口。",
   voice: "同步 Apple Watch / iPhone 伴随录音库与本地音频收件箱，支持离线语音模型转写与逐句时间轴。",
+  "calendar.local": "基于系统原生权限只读同步 Apple 日历日程与提醒事项，随开关启停，关闭后零后台同步开销。",
+  "notes.obsidian": "统一收敛至「知识」标签页的本地 Markdown / Obsidian 只读阅读、目录浏览与星图索引（支持单库统一与双库只读挂载）。",
+  "dev.github": "基于开放标准接口与本机 gh CLI 只读同步 PR、Issue 与提交记录，零第三方逆向依赖，关闭后零后台轮询。",
 };
 
 const _MARKET_CATEGORY_LABELS = {
@@ -2505,6 +2508,9 @@ function _renderPluginContextFunnelHtml(item) {
 function _collectUnifiedConnectors() {
   const allChannels = ((STATE.channels || {}).channels || []);
   const installedPlugins = ((STATE.plugins || {}).plugins || []);
+  const serverBuiltins = Array.isArray((STATE.plugins || {}).builtin_modules)
+    ? STATE.plugins.builtin_modules
+    : (Array.isArray((STATE.channels || {}).builtin_modules) ? STATE.channels.builtin_modules : null);
   const healthBySrc = (STATE.contextHealth && STATE.contextHealth.by_source && typeof STATE.contextHealth.by_source === "object")
     ? STATE.contextHealth.by_source
     : {};
@@ -2514,47 +2520,105 @@ function _collectUnifiedConnectors() {
   _collectMarketplaceItems().forEach(cp => { marketById[cp.id] = cp; });
 
   const out = [];
+  const builtinOfficialSources = new Set();
 
-  // 1. Official built-in first-party connectors
-  allChannels
-    .filter(c => !c.is_plugin && c.source !== "vault" && c.category !== "reserved" && c.category !== "planned")
-    .sort((a, b) => {
-      const ia = CHANNEL_ORDER.indexOf(a.source);
-      const ib = CHANNEL_ORDER.indexOf(b.source);
-      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-    })
-    .forEach(ch => {
-      const mode = ch.consumption_mode || _defaultConsumptionModeFor(ch.source);
-      out.push({
-        id: `official:${ch.source}`,
-        origin: "official",
-        name: channelDisplayName(ch),
-        version: "内置",
-        author: "Raw Memory 官方",
-        description: _OFFICIAL_DESC_ZH[ch.source] || ch.description || "",
-        disclaimer: "",
-        source_namespace: ch.source,
-        icon: ch.source,
-        default_privacy: ch.default_privacy || "shareable",
-        effective_privacy: ch.effective_privacy || ch.default_privacy || "shareable",
-        privacy_override: null,
-        consumption_mode: mode,
-        health: healthBySrc[ch.source] || null,
-        installed: true,
-        enabled: true,
-        counts_total: (ch.counts || {}).total || 0,
-        collector_name: ch.collector_name || null,
-        has_update: false,
-        latest_version: null,
-        download_url: "",
-        repository: "",
-        sha256: "",
-        daemon_status: {},
-        actions: [],
+  // 1. Official built-in core & promoted official modules
+  if (Array.isArray(serverBuiltins)) {
+    serverBuiltins
+      .filter(m => m && m.source && m.source !== "vault")
+      .sort((a, b) => {
+        const ia = CHANNEL_ORDER.indexOf(a.source);
+        const ib = CHANNEL_ORDER.indexOf(b.source);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      })
+      .forEach(mod => {
+        const src = String(mod.source);
+        if (mod.builtin_official || mod.category === "builtin_official") {
+          builtinOfficialSources.add(src);
+        }
+        const mode = mod.consumption_mode || _defaultConsumptionModeFor(src);
+        const effPriv = mod.effective_privacy || mod.default_privacy || "shareable";
+        out.push({
+          id: `official:${src}`,
+          origin: "official",
+          tier: "builtin",
+          builtin_official: Boolean(mod.builtin_official || mod.category === "builtin_official"),
+          toggleable: Boolean(mod.toggleable),
+          unified_into: mod.unified_into || null,
+          reconciled_legacy_plugin: Boolean(mod.reconciled_legacy_plugin),
+          legacy_plugin_id: mod.legacy_plugin_id || null,
+          legacy_sync_action_id: mod.legacy_sync_action_id || null,
+          legacy_sync_action_label: mod.legacy_sync_action_label || null,
+          name: channelDisplayName({ ...mod, is_plugin: false }),
+          version: "内置",
+          author: "Raw Memory 官方",
+          description: _OFFICIAL_DESC_ZH[src] || mod.description || "",
+          disclaimer: "",
+          source_namespace: src,
+          icon: mod.icon || src,
+          default_privacy: mod.default_privacy || "shareable",
+          effective_privacy: effPriv,
+          privacy_override: mod.privacy_override || null,
+          consumption_mode: mode,
+          health: healthBySrc[src] || null,
+          installed: true,
+          enabled: mod.enabled !== false,
+          counts_total: (mod.counts || {}).total || 0,
+          collector_name: mod.collector_name || null,
+          has_update: false,
+          latest_version: null,
+          download_url: "",
+          repository: "",
+          sha256: "",
+          daemon_status: {},
+          actions: [],
+        });
       });
-    });
+  } else {
+    allChannels
+      .filter(c => !c.is_plugin && c.source !== "vault" && c.category !== "reserved" && c.category !== "planned")
+      .sort((a, b) => {
+        const ia = CHANNEL_ORDER.indexOf(a.source);
+        const ib = CHANNEL_ORDER.indexOf(b.source);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      })
+      .forEach(ch => {
+        const mode = ch.consumption_mode || _defaultConsumptionModeFor(ch.source);
+        out.push({
+          id: `official:${ch.source}`,
+          origin: "official",
+          tier: "builtin",
+          builtin_official: Boolean(ch.builtin_official || ch.category === "builtin_official"),
+          toggleable: Boolean(ch.toggleable),
+          unified_into: ch.unified_into || null,
+          name: channelDisplayName(ch),
+          version: "内置",
+          author: "Raw Memory 官方",
+          description: _OFFICIAL_DESC_ZH[ch.source] || ch.description || "",
+          disclaimer: "",
+          source_namespace: ch.source,
+          icon: ch.icon || ch.source,
+          default_privacy: ch.default_privacy || "shareable",
+          effective_privacy: ch.effective_privacy || ch.default_privacy || "shareable",
+          privacy_override: null,
+          consumption_mode: mode,
+          health: healthBySrc[ch.source] || null,
+          installed: true,
+          enabled: ch.enabled !== false,
+          counts_total: (ch.counts || {}).total || 0,
+          collector_name: ch.collector_name || null,
+          has_update: false,
+          latest_version: null,
+          download_url: "",
+          repository: "",
+          sha256: "",
+          daemon_status: {},
+          actions: [],
+        });
+      });
+  }
 
-  // 2. Community connectors (merged view of installed + subscribed marketplace catalogs)
+  // 2. Community connectors (external .rmplugin isolated ecosystem; deduplicate namespaces already promoted to active built-ins)
   const communityIds = Array.from(new Set([...Object.keys(installedById), ...Object.keys(marketById)]));
   communityIds.forEach(pid => {
     const inst = installedById[pid] || null;
@@ -2562,6 +2626,7 @@ function _collectUnifiedConnectors() {
     const base = inst || mkt;
     if (!base) return;
     const ns = (inst && inst.source_namespace) || (mkt && mkt.source_namespace) || "";
+    if (ns && builtinOfficialSources.has(ns)) return;
     const hasUpdate = Boolean(inst && mkt && _cmpSemver(mkt.version, inst.version) > 0);
     const instSha = String((inst && inst.sha256) || "").trim().toLowerCase();
     const mktSha = String((mkt && mkt.sha256) || "").trim().toLowerCase();
@@ -2574,6 +2639,7 @@ function _collectUnifiedConnectors() {
     out.push({
       id: pid,
       origin: "community",
+      tier: "community",
       name: (inst && inst.name) || (mkt && mkt.name) || pid,
       version: (inst && inst.version) || (mkt && mkt.version) || "0.1.0",
       latest_version: mkt ? mkt.version : null,
@@ -2607,6 +2673,30 @@ function _collectUnifiedConnectors() {
   });
 
   return out;
+}
+
+async function toggleBuiltinModule(source, enabled) {
+  const src = String(source || "").trim();
+  if (!src) return;
+  try {
+    const res = await fetch("/api/channels/builtin-modules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: src, enabled: Boolean(enabled) }),
+    });
+    const data = await _safePluginJson(res);
+    if (!res.ok) throw new Error(_pluginErrorDetail(data, `切换内置模块失败 (${res.status})`));
+    if (Array.isArray(data.builtin_modules)) {
+      if (STATE.plugins) STATE.plugins.builtin_modules = data.builtin_modules;
+      if (STATE.channels) STATE.channels.builtin_modules = data.builtin_modules;
+    }
+    if (typeof loadChannels === "function") await loadChannels();
+    await loadPlugins();
+    renderSidebar();
+    showToast(enabled ? "已开启内置官方模块" : "已关闭内置官方模块（零后台轮询开销，已从侧栏隐藏）");
+  } catch (err) {
+    showToast("切换失败：" + String((err && err.message) || err));
+  }
 }
 
 async function verifyPluginDirUi() {
@@ -3022,6 +3112,15 @@ function _bindPluginsEvents(host) {
         STATE.showChatConfig = true;
         if (typeof renderChannels === "function") renderChannels();
       }
+    } else if (act === "open-knowledge") {
+      switchTab("knowledge");
+    } else if (act === "toggle-builtin") {
+      ev.stopPropagation();
+      toggleBuiltinModule(btn.dataset.source || "", btn.dataset.enabled === "1");
+    } else if (act === "sync-cal-native") {
+      if (typeof syncCalendarViaNativeEventKit === "function") {
+        syncCalendarViaNativeEventKit(btn.dataset.pluginId || "", true, false);
+      }
     } else if (act === "sync-first-party") {
       triggerFirstPartyChannelSync(btn.dataset.collector || "", btn.dataset.namespace || "", btn);
     } else if (act === "toggle-enabled") {
@@ -3256,9 +3355,31 @@ function renderPlugins() {
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="close-detail">← 返回连接器列表</button>
             <div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center;">
               ${isOff ? `
-                <button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">打开视图 →</button>
-                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置</button>
-                ${detailItem.collector_name ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="sync-first-party" data-collector="${esc(detailItem.collector_name)}" data-namespace="${esc(detailItem.source_namespace)}">立即同步</button>` : ""}
+                ${detailItem.toggleable ? `
+                  <label class="md-switch-wrap" title="一键开启或关闭该内置官方模块">
+                    <span>${detailItem.enabled ? "已开启" : "已关闭"}</span>
+                    <button type="button" class="md-switch ${detailItem.enabled ? "on" : ""}" role="switch" aria-checked="${detailItem.enabled ? "true" : "false"}" data-pl-action="toggle-builtin" data-source="${esc(detailItem.source_namespace)}" data-enabled="${detailItem.enabled ? "0" : "1"}"></button>
+                  </label>
+                ` : ""}
+                ${detailItem.enabled ? (detailItem.unified_into === "knowledge" ? `
+                  <button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-knowledge">前往知识库 →</button>
+                ` : `
+                  <button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">打开视图 →</button>
+                  <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置</button>
+                  ${(() => {
+                    const useNativeCal = detailItem.source_namespace === "calendar.local" && typeof hasNativeActionBridge === "function" && hasNativeActionBridge();
+                    if (useNativeCal) {
+                      return `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="sync-cal-native" data-plugin-id="${esc(detailItem.legacy_plugin_id || "")}">原生同步</button>`;
+                    }
+                    if (detailItem.reconciled_legacy_plugin && detailItem.legacy_plugin_id && detailItem.legacy_sync_action_id) {
+                      return `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="plugin-action" data-plugin-id="${esc(detailItem.legacy_plugin_id)}" data-action-id="${esc(detailItem.legacy_sync_action_id)}" data-label="${esc(detailItem.legacy_sync_action_label || "立即同步")}">立即同步</button>`;
+                    }
+                    if (detailItem.collector_name) {
+                      return `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="sync-first-party" data-collector="${esc(detailItem.collector_name)}" data-namespace="${esc(detailItem.source_namespace)}">立即同步</button>`;
+                    }
+                    return "";
+                  })()}
+                `) : `<span class="chip">已关闭 · 零后台开销</span>`}
               ` : (detailItem.installed ? `
                 <label class="md-switch-wrap" title="启用或停用该连接器">
                   <span>${detailItem.enabled ? "已启用" : "已停用"}</span>
@@ -3342,66 +3463,110 @@ function renderPlugins() {
         ${manualDrawerHtml}
         ${alertsHtml}
 
-        ${filtered.length ? `
-          <div class="agent-grid">
-            ${filtered.map(item => {
-              const isOff = item.origin === "official";
-              const effPriv = item.effective_privacy || item.default_privacy || "local_only";
-              const isLocalOnly = effPriv === "local_only";
-              const isShareable = !isLocalOnly;
-              const ds = item.daemon_status || {};
-              const hasLastRunErr = Boolean(item.installed && item.last_run && item.last_run.ok === false);
-              const cardStateCls = hasLastRunErr ? "is-warn" : (item.enabled ? "connected" : "");
-              const cardBorderStyle = hasLastRunErr ? ' style="border-color:color-mix(in srgb, var(--md-sys-color-warn) 38%, var(--md-sys-color-card-border));"' : "";
-              const catLbl = _MARKET_CATEGORY_LABELS[_marketCategoryFor(item)] || "扩展连接器";
-              const modeLbl = _consumptionModeLabel(item.consumption_mode);
-              const displayName = _formatPluginDisplayName(item);
-              return `
-                <article class="agent-card market-card ${cardStateCls}"${cardBorderStyle}>
-                  <div style="cursor:pointer;" data-pl-action="select-detail" data-plugin-id="${esc(item.id)}">
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                      <div style="display:flex;align-items:center;gap:7px;min-width:0;">
-                        <span class="sb-ic">${channelIconSvg(item.icon || "plug")}</span>
-                        <strong style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(displayName)}">${esc(displayName)}</strong>
-                        <span class="origin-badge ${isOff ? "first-party" : "community"}">${isOff ? "官方" : "社区"}</span>
-                        <span class="chip pl-mode-chip">${esc(modeLbl)}</span>
-                      </div>
-                      <div style="display:flex;align-items:center;gap:6px;flex:none;">
-                        ${!isOff && item.installed ? `<button type="button" class="md-switch ${item.enabled ? "on" : ""}" role="switch" aria-checked="${item.enabled}" data-pl-action="toggle-enabled" data-plugin-id="${esc(item.id)}" data-enabled="${item.enabled ? "0" : "1"}" title="启用或停用连接器"></button>` : `<span class="chip mono">${isOff ? "内置" : `v${esc(item.version)}`}</span>`}
-                      </div>
+        ${(() => {
+          const officialItems = filtered.filter(x => x.origin === "official");
+          const communityItems = filtered.filter(x => x.origin === "community");
+          const renderCard = (item) => {
+            const isOff = item.origin === "official";
+            const effPriv = item.effective_privacy || item.default_privacy || "local_only";
+            const isLocalOnly = effPriv === "local_only";
+            const isShareable = !isLocalOnly;
+            const ds = item.daemon_status || {};
+            const hasLastRunErr = Boolean(item.installed && item.last_run && item.last_run.ok === false);
+            const cardStateCls = hasLastRunErr ? "is-warn" : (item.enabled ? "connected" : "");
+            const cardBorderStyle = hasLastRunErr ? ' style="border-color:color-mix(in srgb, var(--md-sys-color-warn) 38%, var(--md-sys-color-card-border));"' : "";
+            const catLbl = _MARKET_CATEGORY_LABELS[_marketCategoryFor(item)] || "扩展连接器";
+            const modeLbl = _consumptionModeLabel(item.consumption_mode);
+            const displayName = _formatPluginDisplayName(item);
+            return `
+              <article class="agent-card market-card ${cardStateCls}" data-connector-origin="${isOff ? "official" : "community"}" data-connector-source="${esc(item.source_namespace || "")}"${cardBorderStyle}>
+                <div style="cursor:pointer;" data-pl-action="select-detail" data-plugin-id="${esc(item.id)}">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                    <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+                      <span class="sb-ic">${channelIconSvg(item.icon || "plug")}</span>
+                      <strong style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(displayName)}">${esc(displayName)}</strong>
+                      <span class="origin-badge ${isOff ? "first-party" : "community"}">${isOff ? "官方" : "社区"}</span>
+                      ${isOff ? `<span class="chip">内置</span>` : `<span class="chip pl-mode-chip">${esc(modeLbl)}</span>`}
                     </div>
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted);margin-top:4px;" title="${esc(item.source_namespace || "")}">
-                      <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(item.author)} · ${esc(catLbl)}${item.installed && item.counts_total ? ` · ${fmtNum(item.counts_total)} 条` : ""}${ds.configured ? (ds.running ? ` · 运行中` : ` · 进程已停`) : ""}</span>
-                      <span class="pl-detail-cue" style="flex:none;color:var(--muted);white-space:nowrap;">详情 →</span>
-                    </div>
-                    <div class="pl-card-desc">${esc(_cleanPluginDesc(item.description || ""))}</div>
-                    ${_renderPluginContextFunnelHtml(item)}
-                    ${item.installed && item.last_run ? _renderPluginLastRunHtml(item.last_run, true, item.source_namespace) : ""}
-                  </div>
-                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid var(--md-sys-color-outline-variant);flex-wrap:wrap;">
-                    ${!isOff && item.installed ? `
-                      <label class="md-switch-wrap pl-priv-switch" title="开启后该连接器采集的内容可供 AI 助手读取">
-                        <span>允许 AI 读取</span>
-                        <button type="button" class="md-switch ${isShareable ? "on" : ""}" role="switch" aria-checked="${isShareable ? "true" : "false"}" data-pl-action="toggle-privacy" data-plugin-id="${esc(item.id)}" data-next-tier="${isShareable ? "local_only" : "shareable"}"></button>
-                      </label>
-                    ` : `<span class="chip ${isLocalOnly ? "amber" : "ok"}">${isLocalOnly ? "仅本机" : "允许 AI 读取"}</span>`}
-                    <div style="display:flex;gap:6px;align-items:center;">
-                      ${isOff ? `
-                        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}" data-open-config="1">设置</button>
-                        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>
-                      ` : (item.installed ? `
-                        ${item.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}" data-sha256="${esc(item.market_sha256 || "")}">升级 ↑</button>` : ""}
-                        ${item.enabled ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}" data-open-config="1">设置</button><button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>` : `<span class="chip">已停用</span>`}
-                      ` : `
-                        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}" data-sha256="${esc(item.market_sha256 || "")}">一键安装</button>
-                      `)}
+                    <div style="display:flex;align-items:center;gap:6px;flex:none;">
+                      ${isOff
+                        ? (item.toggleable
+                            ? `<button type="button" class="md-switch ${item.enabled ? "on" : ""}" role="switch" aria-checked="${item.enabled ? "true" : "false"}" data-pl-action="toggle-builtin" data-source="${esc(item.source_namespace)}" data-enabled="${item.enabled ? "0" : "1"}" title="一键开启或关闭该内置官方模块"></button>`
+                            : `<span class="chip mono">内置</span>`)
+                        : (item.installed
+                            ? `<button type="button" class="md-switch ${item.enabled ? "on" : ""}" role="switch" aria-checked="${item.enabled}" data-pl-action="toggle-enabled" data-plugin-id="${esc(item.id)}" data-enabled="${item.enabled ? "0" : "1"}" title="启用或停用连接器"></button>`
+                            : `<span class="chip mono">v${esc(item.version)}</span>`)}
                     </div>
                   </div>
-                </article>
-              `;
-            }).join("")}
-          </div>
-        ` : `<div class="empty md-surface-card"><div>${originFlt === "community" && !regs.length ? "当前尚未订阅社区连接器目录源。" : "没有找到匹配的连接器，试试切换「全部 / 官方 / 社区」筛选或清空关键词。"}</div>${originFlt === "community" && !regs.length && suggestedBtnsHtml ? `<div style="display:flex;justify-content:center;margin-top:8px;">${suggestedBtnsHtml}</div>` : ""}</div>`}
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted);margin-top:4px;" title="${esc(item.source_namespace || "")}">
+                    <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(item.author)} · ${esc(catLbl)}${item.installed && item.counts_total ? ` · ${fmtNum(item.counts_total)} 条` : ""}${!isOff && ds.configured ? (ds.running ? ` · 运行中` : ` · 进程已停`) : ""}${isOff && item.unified_into === "knowledge" ? " · 统一至「知识」" : ""}</span>
+                    <span class="pl-detail-cue" style="flex:none;color:var(--muted);white-space:nowrap;">详情 →</span>
+                  </div>
+                  <div class="pl-card-desc">${esc(_cleanPluginDesc(item.description || ""))}</div>
+                  ${_renderPluginContextFunnelHtml(item)}
+                  ${!isOff && item.installed && item.last_run ? _renderPluginLastRunHtml(item.last_run, true, item.source_namespace) : ""}
+                </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid var(--md-sys-color-outline-variant);flex-wrap:wrap;">
+                  ${!isOff && item.installed ? `
+                    <label class="md-switch-wrap pl-priv-switch" title="开启后该连接器采集的内容可供 AI 助手读取">
+                      <span>允许 AI 读取</span>
+                      <button type="button" class="md-switch ${isShareable ? "on" : ""}" role="switch" aria-checked="${isShareable ? "true" : "false"}" data-pl-action="toggle-privacy" data-plugin-id="${esc(item.id)}" data-next-tier="${isShareable ? "local_only" : "shareable"}"></button>
+                    </label>
+                  ` : `<span class="chip ${isLocalOnly ? "amber" : "ok"}">${isLocalOnly ? "仅本机" : "允许 AI 读取"}</span>`}
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    ${isOff ? (item.enabled ? (item.unified_into === "knowledge" ? `
+                      <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-knowledge">前往知识库 →</button>
+                    ` : `
+                      <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}" data-open-config="1">设置</button>
+                      <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>
+                    `) : `<span class="chip">已关闭 · 零后台开销</span>`) : (item.installed ? `
+                      ${item.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}" data-sha256="${esc(item.market_sha256 || "")}">升级 ↑</button>` : ""}
+                      ${item.enabled ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}" data-open-config="1">设置</button><button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>` : `<span class="chip">已停用</span>`}
+                    ` : `
+                      <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}" data-sha256="${esc(item.market_sha256 || "")}">一键安装</button>
+                    `)}
+                  </div>
+                </div>
+              </article>
+            `;
+          };
+
+          if (!filtered.length) {
+            return `<div class="empty md-surface-card"><div>${originFlt === "community" && !regs.length ? "当前尚未订阅社区连接器目录源。" : "没有找到匹配的连接器，试试切换「全部 / 官方 / 社区」筛选或清空关键词。"}</div>${originFlt === "community" && !regs.length && suggestedBtnsHtml ? `<div style="display:flex;justify-content:center;margin-top:8px;">${suggestedBtnsHtml}</div>` : ""}</div>`;
+          }
+          const sections = [];
+          if (officialItems.length) {
+            sections.push(`
+              <section class="pl-tier-section" data-pl-section="builtin" aria-label="内置官方模块">
+                <div class="pl-section-head">
+                  <div class="pl-section-title-row">
+                    <h2 class="pl-section-title">内置官方模块（一键开关）</h2>
+                    <span class="origin-badge first-party">官方</span>
+                    <span class="chip tnum">${fmtNum(officialItems.length)}</span>
+                  </div>
+                  <div class="pl-section-sub">基于系统原生接口、开放标准与本地文件直读，开箱即用、无需安装卸载；关闭后零后台同步开销。</div>
+                </div>
+                <div class="agent-grid">${officialItems.map(renderCard).join("")}</div>
+              </section>
+            `);
+          }
+          if (communityItems.length) {
+            sections.push(`
+              <section class="pl-tier-section" data-pl-section="community" aria-label="社区连接器外置隔离生态">
+                <div class="pl-section-head">
+                  <div class="pl-section-title-row">
+                    <h2 class="pl-section-title">社区连接器（外置 .rmplugin 隔离生态）</h2>
+                    <span class="origin-badge community">社区</span>
+                    <span class="chip tnum">${fmtNum(communityItems.length)}</span>
+                  </div>
+                  <div class="pl-section-sub">由开源社区独立维护的外置扩展包，保持 SHA-256 完整性校验与默认仅本机私密隔离边界。</div>
+                </div>
+                <div class="agent-grid">${communityItems.map(renderCard).join("")}</div>
+              </section>
+            `);
+          }
+          return sections.join("");
+        })()}
       `;
     }
   } else {

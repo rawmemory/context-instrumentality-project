@@ -71,6 +71,31 @@ VALID_TRIGGER_ACTIONS = frozenset({"ingest", "compile", "lint"})
 VALID_VAULT_RUNNERS = frozenset({"auto", *CLI_RUNNER_ORDER})
 VALID_OPEN_MODES = frozenset({"default", "obsidian", "reveal"})
 
+SELF_MAINTAINED_WIKI_FILES = frozenset(
+    {"wiki/_index.md", "wiki/_summaries.md", "wiki/log.md"}
+)
+_DAILY_DIR_NAMES_CF = frozenset(
+    {
+        "daily",
+        "daily notes",
+        "daily-notes",
+        "dailies",
+        "journal",
+        "journals",
+        "diary",
+        "日记",
+        "每日笔记",
+        "日志",
+    }
+)
+_DAILY_DATE_STEM_RE = re.compile(r"^\d{4}[-_/.]\d{2}[-_/.]\d{2}(?:\b|[-_\s].*)?$")
+_FULL_MARKDOWN_MAX_CHARS = 200_000
+_PREVIEW_MARKDOWN_MAX_CHARS = 4000
+_LOCAL_NOTE_PREFIX_BYTES = 4096
+_READABLE_MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
+_MAX_EXTRA_NOTE_PATHS = 8
+_MAX_LOCAL_NOTES = 2500
+
 _MAX_INDEXED_VAULT_PAGES = 2500
 _VAULT_PAGES_CACHE_MAX = 16
 _VAULT_PAGES_CACHE_LOCK = threading.Lock()
@@ -83,9 +108,22 @@ _VAULT_PAGES_CACHE: dict[
         list[dict[str, Any]],
     ],
 ] = {}
+_LOCAL_NOTES_CACHE_MAX = 16
+_LOCAL_NOTES_CACHE_LOCK = threading.Lock()
+# roots_key -> (sig_tuple, per_file_map[(rel_id, mtime_ns, size)] -> note_dict, notes, folders)
+_LOCAL_NOTES_CACHE: dict[
+    tuple[str, ...],
+    tuple[
+        tuple[tuple[str, int, int, bool], ...],
+        dict[tuple[str, int, int], dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+    ],
+] = {}
 
 DEFAULT_VAULT_CONFIG: dict[str, Any] = {
     "vault_path": "",
+    "extra_note_paths": [],
     "trigger_mode": "manual",  # manual | daily | weekly | idle
     "schedule_hour": 23,
     "schedule_minute": 30,
@@ -193,6 +231,23 @@ def _sanitize_vault_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         return cfg
     if "vault_path" in raw:
         cfg["vault_path"] = str(raw.get("vault_path") or "").strip()
+    if "extra_note_paths" in raw:
+        raw_extra = raw.get("extra_note_paths")
+        extra_list: list[str] = []
+        if isinstance(raw_extra, list):
+            extra_list = [str(x or "").strip() for x in raw_extra]
+        elif isinstance(raw_extra, str):
+            extra_list = [ln.strip() for ln in raw_extra.splitlines()]
+        clean_extra: list[str] = []
+        seen_extra: set[str] = set()
+        for item in extra_list:
+            if not item or item in seen_extra:
+                continue
+            seen_extra.add(item)
+            clean_extra.append(item)
+            if len(clean_extra) >= _MAX_EXTRA_NOTE_PATHS:
+                break
+        cfg["extra_note_paths"] = clean_extra
     mode = str(raw.get("trigger_mode") or cfg["trigger_mode"]).strip().lower()
     if mode in VALID_TRIGGER_MODES:
         cfg["trigger_mode"] = mode
@@ -251,6 +306,210 @@ def _resolve_vault_subpath(vault_root: Path, rel_path: str) -> Path:
     if not target.is_relative_to(root_res):
         raise ValueError("Path escapes configured vault directory")
     return target
+
+
+def is_excluded_self_maintained_path(rel_path: str) -> bool:
+    """Strictly exclude Raw Memory / LLM self-maintained wiki index/summary/log files to prevent feedback loops."""
+    norm = (rel_path or "").replace("\\", "/").strip().lstrip("/").casefold()
+    if not norm:
+        return False
+    if norm in SELF_MAINTAINED_WIKI_FILES:
+        return True
+    return any(norm.endswith(f"/{fn}") for fn in SELF_MAINTAINED_WIKI_FILES)
+
+
+def _is_daily_journal_note(rel_path: str, stem: str = "") -> bool:
+    """Detect daily journal / periodic notes so they stay browsable in List view without exploding the Star Graph."""
+    norm = (rel_path or "").replace("\\", "/").strip().lstrip("/")
+    norm_cf = norm.casefold()
+    if norm_cf.startswith(("wiki/concepts/", "wiki/maps/", "wiki/connections/")):
+        return False
+    parts = [p for p in norm.split("/") if p]
+    dir_parts = parts[:-1]
+    if any(p.casefold() in _DAILY_DIR_NAMES_CF for p in dir_parts):
+        return True
+    note_stem = (stem or (Path(parts[-1]).stem if parts else "")).strip()
+    return bool(_DAILY_DATE_STEM_RE.match(note_stem))
+
+
+def _path_identity_key(p: Path) -> tuple[int, int] | str:
+    """Return filesystem `(st_dev, st_ino)` identity (handles case-insensitive APFS), falling back to normcase."""
+    try:
+        st = p.stat()
+        return (int(st.st_dev), int(st.st_ino))
+    except OSError:
+        return os.path.normcase(str(p))
+
+
+def _is_covered_by_seen_roots(
+    cand_res: Path,
+    seen_root_keys: set[tuple[int, int] | str],
+    seen_roots_norm: list[str],
+) -> bool:
+    """Return True if `cand_res` is identical to or nested inside any already-mounted root (APFS case-insensitive safe)."""
+    if _path_identity_key(cand_res) in seen_root_keys:
+        return True
+    for anc in cand_res.parents:
+        if _path_identity_key(anc) in seen_root_keys:
+            return True
+    cand_norm = os.path.normcase(str(cand_res)).rstrip(os.sep)
+    return any(cand_norm == existing or cand_norm.startswith(existing + os.sep) for existing in seen_roots_norm)
+
+
+def _assert_readable_markdown_path(target: Path, owning_root: Path) -> None:
+    """Strictly allow reading only non-hidden Markdown (`.md` / `.markdown`) files inside `owning_root`."""
+    root_res = owning_root.resolve()
+    target_res = target.resolve()
+    if not target_res.is_relative_to(root_res):
+        raise ValueError("Path escapes configured vault directory")
+    rel_parts = target_res.relative_to(root_res).parts
+    if not rel_parts or any(part.startswith(".") for part in rel_parts):
+        raise ValueError("Refusing to read hidden file or hidden directory")
+    if target_res.suffix.lower() not in _READABLE_MARKDOWN_SUFFIXES:
+        raise ValueError("Only Markdown (.md / .markdown) files can be read")
+
+
+def _resolve_mounted_extra_vaults(
+    vault_root: Path,
+    extra_note_paths: list[str] | None,
+) -> tuple[list[tuple[str, Path]], list[str]]:
+    """Canonicalize extra read-only Obsidian note directories and auto-deduplicate against primary vault (inode/APFS safe)."""
+    primary_res = vault_root.resolve()
+    seen_root_keys: set[tuple[int, int] | str] = {_path_identity_key(primary_res)}
+    seen_roots_norm: list[str] = [os.path.normcase(str(primary_res)).rstrip(os.sep)]
+    extra_roots: list[tuple[str, Path]] = []
+    deduplicated: list[str] = []
+    for raw_p in extra_note_paths or []:
+        s = str(raw_p or "").strip()
+        if not s:
+            continue
+        cand = Path(s).expanduser()
+        if not cand.is_dir():
+            continue
+        cand_res = cand.resolve()
+        # Deduplicate exact canonical/inode matches and subdirs already covered by an existing mounted vault root
+        if _is_covered_by_seen_roots(cand_res, seen_root_keys, seen_roots_norm):
+            deduplicated.append(str(cand_res))
+            continue
+        seen_root_keys.add(_path_identity_key(cand_res))
+        seen_roots_norm.append(os.path.normcase(str(cand_res)).rstrip(os.sep))
+        extra_roots.append((f"ext-{len(extra_roots)}", cand_res))
+    return extra_roots, deduplicated
+
+
+def _resolve_any_vault_subpath(
+    vault_root: Path,
+    rel_path: str,
+    extra_roots: list[tuple[str, Path]],
+) -> tuple[Path, Path, str, str, bool]:
+    """Resolve either a primary vault path or a read-only attached `@ext/<mount_id>/<subpath>`.
+
+    Returns `(resolved_target, owning_root, normalized_rel_id, display_rel_path, is_external_vault)`.
+    """
+    raw = (rel_path or "").strip()
+    if "\x00" in raw:
+        raise ValueError("Invalid null byte in vault path")
+    if raw.startswith("@ext/"):
+        rest = raw[5:]
+        parts = rest.split("/", 1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ValueError("Invalid attached vault path format")
+        mount_id, sub_rel = parts[0], parts[1]
+        mount_map = dict(extra_roots)
+        ext_root = mount_map.get(mount_id)
+        if ext_root is None:
+            raise ValueError(f"Unknown attached vault mount: {mount_id}")
+        target = _resolve_vault_subpath(ext_root, sub_rel)
+        disp = target.relative_to(ext_root).as_posix() if target != ext_root else ""
+        rel_id = f"@ext/{mount_id}/{disp}" if disp else f"@ext/{mount_id}"
+        return target, ext_root, rel_id, disp, True
+
+    target = _resolve_vault_subpath(vault_root, raw)
+    root_res = vault_root.resolve()
+    disp = target.relative_to(root_res).as_posix() if target != root_res else ""
+    return target, root_res, disp, disp, False
+
+
+def _parse_local_note_lightweight(
+    fp: Path,
+    *,
+    rel_id: str,
+    display_rel: str,
+    vault_id: str,
+    vault_name: str,
+    is_structured_wiki: bool,
+    is_daily_note: bool,
+    stat_res: os.stat_result | None = None,
+) -> dict[str, Any]:
+    """Fast read-only metadata extractor using a bounded prefix read (never perturbs wiki page cache)."""
+    try:
+        st = stat_res if stat_res is not None else fp.stat()
+        mtime_ms = int(st.st_mtime * 1000)
+        byte_size = int(st.st_size)
+        with fp.open("r", encoding="utf-8", errors="replace") as fh:
+            body = fh.read(_LOCAL_NOTE_PREFIX_BYTES)
+    except OSError:
+        mtime_ms = 0
+        byte_size = 0
+        body = ""
+    char_count = max(len(body), byte_size)
+    lines = body[:3200].splitlines()
+    idx = 0
+    if lines and lines[0].strip() == "---":
+        idx = 1
+        while idx < len(lines) and lines[idx].strip() != "---":
+            idx += 1
+        if idx < len(lines):
+            idx += 1
+    title = fp.stem
+    summary = ""
+    bullets: list[str] = []
+    for ln in lines[idx:]:
+        s = ln.strip()
+        if not s:
+            continue
+        m1 = _HEADING1_RE.match(s)
+        if m1 and title == fp.stem:
+            title = m1.group(1).strip()
+            continue
+        if s.startswith("#"):
+            continue
+        mb = _BULLET_RE.match(s)
+        if mb and len(bullets) < 3:
+            b_clean = _clean_plain(_humanize_wikilinks(mb.group(1)), 140)
+            if b_clean:
+                bullets.append(b_clean)
+            continue
+        if not summary and not s.startswith(("|", "```", "---")):
+            summary = _clean_plain(_humanize_wikilinks(s.lstrip("> ").strip()), 220)
+    if not summary and bullets:
+        summary = bullets[0]
+    links = list(dict.fromkeys(m.group(1).strip() for m in _WIKILINK_RE.finditer(body)))[:20]
+    parent_rel = Path(display_rel).parent.as_posix()
+    folder_part = "" if parent_rel in {"", "."} else parent_rel
+    folder_lbl = f"[{vault_name}]/{folder_part}" if (vault_id != "primary" and folder_part) else (
+        f"[{vault_name}]" if vault_id != "primary" else (folder_part or "根目录")
+    )
+    cat = "daily" if is_daily_note else "note"
+    return {
+        "rel_path": rel_id,
+        "display_path": display_rel,
+        "folder": folder_lbl,
+        "title": title,
+        "slug": fp.stem,
+        "category": cat,
+        "summary": summary,
+        "bullets": bullets,
+        "links": links,
+        "updated_date": _fmt_local_date(mtime_ms) if mtime_ms else "",
+        "mtime_ms": mtime_ms,
+        "char_count": char_count,
+        "source_vault_id": vault_id,
+        "source_vault_name": vault_name,
+        "is_structured_wiki": is_structured_wiki,
+        "is_daily_note": is_daily_note,
+        "read_only": True,
+    }
 
 
 def _humanize_slug(raw_target: str) -> str:
@@ -904,12 +1163,32 @@ class KnowledgeVaultManager:
         return load_vault_config(self.root)
 
     def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
-        if "vault_path" in patch and str(patch.get("vault_path") or "").strip():
-            cand = Path(str(patch["vault_path"])).expanduser()
+        patch_copy = dict(patch or {})
+        if "vault_path" in patch_copy and str(patch_copy.get("vault_path") or "").strip():
+            cand = Path(str(patch_copy["vault_path"])).expanduser()
             if not cand.is_dir():
                 raise ValueError(f"目录不存在：{cand}")
-            patch = {**patch, "vault_path": str(cand.resolve())}
-        return save_vault_config(self.root, patch)
+            patch_copy["vault_path"] = str(cand.resolve())
+        if "extra_note_paths" in patch_copy and patch_copy["extra_note_paths"] is not None:
+            raw_extras = patch_copy["extra_note_paths"]
+            if isinstance(raw_extras, str):
+                raw_extras = [ln.strip() for ln in raw_extras.splitlines()]
+            resolved_extras: list[str] = []
+            seen_extra_keys: set[tuple[int, int] | str] = set()
+            for ep in raw_extras:
+                s = str(ep or "").strip()
+                if not s:
+                    continue
+                cand = Path(s).expanduser()
+                if not cand.is_dir():
+                    raise ValueError(f"附加只读笔记目录不存在：{cand}")
+                cand_res = cand.resolve()
+                id_key = _path_identity_key(cand_res)
+                if id_key not in seen_extra_keys:
+                    seen_extra_keys.add(id_key)
+                    resolved_extras.append(str(cand_res))
+            patch_copy["extra_note_paths"] = resolved_extras[:_MAX_EXTRA_NOTE_PATHS]
+        return save_vault_config(self.root, patch_copy)
 
     def init_vault_skeleton(self, target_dir: str) -> dict[str, Any]:
         """Initialize a clean 3-layer Karpathy Wiki skeleton at any user-chosen local / iCloud / Git directory."""
@@ -1073,10 +1352,11 @@ class KnowledgeVaultManager:
         """Discover Karpathy Wiki pages (`wiki/{concepts,maps,connections}/`) AND standard Markdown/Obsidian notes."""
         entries: list[tuple[str, Path, str, int, int]] = []
         seen_rel: set[str] = set()
+        root_res = vault_root.resolve()
 
         # 1. Canonical Karpathy Wiki subdirectories first
         for cat, sub in (("concept", "wiki/concepts"), ("map", "wiki/maps"), ("connection", "wiki/connections")):
-            d = vault_root / sub
+            d = root_res / sub
             if not d.is_dir():
                 continue
             for root_dir, dirs, files in os.walk(d):
@@ -1087,18 +1367,24 @@ class KnowledgeVaultManager:
                     if fn.casefold() in _SKIP_KNOWLEDGE_FILENAMES_CF:
                         continue
                     fp = Path(root_dir) / fn
-                    rel = fp.relative_to(vault_root).as_posix()
-                    if rel in seen_rel:
+                    try:
+                        real_fp = fp.resolve()
+                        if not real_fp.is_relative_to(root_res):
+                            continue
+                        if any(p.startswith(".") for p in real_fp.relative_to(root_res).parts):
+                            continue
+                        st = real_fp.stat()
+                    except OSError:
                         continue
-                    with contextlib.suppress(OSError):
-                        st = fp.stat()
-                        seen_rel.add(rel)
-                        entries.append((rel, fp, cat, st.st_mtime_ns, st.st_size))
+                    rel = fp.relative_to(root_res).as_posix()
+                    if is_excluded_self_maintained_path(rel) or rel in seen_rel:
+                        continue
+                    seen_rel.add(rel)
+                    entries.append((rel, fp, cat, st.st_mtime_ns, st.st_size))
                     if len(entries) >= _MAX_INDEXED_VAULT_PAGES:
                         return entries
 
         # 2. General top-level & nested Markdown/Obsidian knowledge notes outside raw/Clippings/output/templates
-        root_res = vault_root.resolve()
         for root_dir, dirs, files in os.walk(root_res):
             cur_p = Path(root_dir)
             is_top = cur_p == root_res
@@ -1120,13 +1406,22 @@ class KnowledgeVaultManager:
                 if fn.casefold() in _SKIP_KNOWLEDGE_FILENAMES_CF:
                     continue
                 fp = cur_p / fn
-                rel = fp.relative_to(root_res).as_posix()
-                if rel in seen_rel:
+                try:
+                    real_fp = fp.resolve()
+                    if not real_fp.is_relative_to(root_res):
+                        continue
+                    if any(p.startswith(".") for p in real_fp.relative_to(root_res).parts):
+                        continue
+                    st = real_fp.stat()
+                except OSError:
                     continue
-                with contextlib.suppress(OSError):
-                    st = fp.stat()
-                    seen_rel.add(rel)
-                    entries.append((rel, fp, "concept", st.st_mtime_ns, st.st_size))
+                rel = fp.relative_to(root_res).as_posix()
+                if is_excluded_self_maintained_path(rel) or rel in seen_rel:
+                    continue
+                if _is_daily_journal_note(rel, fp.stem):
+                    continue
+                seen_rel.add(rel)
+                entries.append((rel, fp, "concept", st.st_mtime_ns, st.st_size))
                 if len(entries) >= _MAX_INDEXED_VAULT_PAGES:
                     return entries
 
@@ -1163,6 +1458,157 @@ class KnowledgeVaultManager:
                 _VAULT_PAGES_CACHE.pop(oldest_key, None)
             _VAULT_PAGES_CACHE[cache_key] = (sig, new_file_map, pages)
         return [dict(p) for p in pages]
+
+    def _scan_local_notes(
+        self,
+        vault_root: Path,
+        extra_roots: list[tuple[str, Path]],
+        structured_pages: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Scan all readable local Markdown notes across primary vault + attached read-only vaults.
+
+        - Blocks symlinks escaping each vault root (`real_fp.is_relative_to(base_res)`).
+        - Strictly excludes self-maintained files (`wiki/_index.md`, `wiki/_summaries.md`, `wiki/log.md`)
+          to prevent single-vault feedback loops.
+        - Deduplicates strictly by filesystem inode `(st_dev, st_ino)` (APFS case-insensitive safe).
+        - Caches parsed note summaries keyed by `(roots_key, rel_id, mtime_ns, size)` with bounded prefix reads.
+        """
+        root_res = vault_root.resolve()
+        structured_by_rel = {str(p["rel_path"]): p for p in structured_pages}
+        roots_cache_key = (str(root_res), *(f"{mid}:{er.resolve()}" for mid, er in extra_roots))
+        seen_file_keys: set[tuple[int, int] | str] = set()
+        raw_entries: list[tuple[str, str, Path, str, str, bool, bool, os.stat_result]] = []
+
+        def _walk_one_root(base_root: Path, vault_id: str, vault_name: str, is_primary: bool) -> None:
+            base_res = base_root.resolve()
+            for root_dir, dirs, files in os.walk(base_res):
+                cur_p = Path(root_dir)
+                is_top = cur_p == base_res
+                next_dirs: list[str] = []
+                for dname in sorted(dirs):
+                    if dname in _SKIP_DIR_NAMES or dname.startswith((".", "_")):
+                        continue
+                    dcf = dname.casefold()
+                    if dcf in _SKIP_GENERAL_NESTED_DIRS_CF:
+                        continue
+                    if is_primary and is_top and dcf in {"raw", "output", "templates", "_templates", "attachments", "assets"}:
+                        continue
+                    next_dirs.append(dname)
+                dirs[:] = next_dirs
+
+                for fn in sorted(files):
+                    if not fn.lower().endswith(".md") or fn.startswith((".", "_")):
+                        continue
+                    if fn.casefold() in _SKIP_KNOWLEDGE_FILENAMES_CF:
+                        continue
+                    fp = cur_p / fn
+                    try:
+                        real_fp = fp.resolve()
+                        if not real_fp.is_relative_to(base_res):
+                            continue
+                        if any(p.startswith(".") for p in real_fp.relative_to(base_res).parts):
+                            continue
+                        st = real_fp.stat()
+                    except OSError:
+                        continue
+                    file_key: tuple[int, int] | str = (int(st.st_dev), int(st.st_ino))
+                    if file_key in seen_file_keys:
+                        continue
+                    display_rel = fp.relative_to(base_res).as_posix()
+                    if is_excluded_self_maintained_path(display_rel):
+                        continue
+                    seen_file_keys.add(file_key)
+                    rel_id = display_rel if is_primary else f"@ext/{vault_id}/{display_rel}"
+                    is_structured = is_primary and display_rel in structured_by_rel
+                    raw_entries.append((rel_id, display_rel, fp, vault_id, vault_name, is_primary, is_structured, st))
+                    if len(raw_entries) >= _MAX_LOCAL_NOTES:
+                        return
+
+        _walk_one_root(root_res, "primary", root_res.name, True)
+        for mount_id, ext_root in extra_roots:
+            if len(raw_entries) >= _MAX_LOCAL_NOTES:
+                break
+            _walk_one_root(ext_root, mount_id, ext_root.name, False)
+
+        sig = tuple((rel_id, st.st_mtime_ns, st.st_size, is_structured) for rel_id, _d, _fp, _vid, _vn, _ip, is_structured, st in raw_entries)
+        with _LOCAL_NOTES_CACHE_LOCK:
+            cached = _LOCAL_NOTES_CACHE.get(roots_cache_key)
+            if cached is not None and cached[0] == sig:
+                return [dict(n) for n in cached[2]], [dict(f) for f in cached[3]]
+            prev_file_map = cached[1] if cached is not None else {}
+
+        new_file_map: dict[tuple[str, int, int], dict[str, Any]] = {}
+        notes: list[dict[str, Any]] = []
+        for rel_id, display_rel, fp, vault_id, vault_name, _is_primary, is_structured, st in raw_entries:
+            fkey = (rel_id, st.st_mtime_ns, st.st_size)
+            if is_structured:
+                sp = structured_by_rel[display_rel]
+                parent_rel = Path(display_rel).parent.as_posix()
+                folder_lbl = "根目录" if parent_rel in {"", "."} else parent_rel
+                note_obj = {
+                    "rel_path": rel_id,
+                    "display_path": display_rel,
+                    "folder": folder_lbl,
+                    "title": sp["title"],
+                    "slug": sp["slug"],
+                    "category": sp["category"],
+                    "summary": sp["summary"],
+                    "bullets": list(sp.get("bullets") or []),
+                    "links": list(sp.get("links") or []),
+                    "updated_date": sp["updated_date"],
+                    "mtime_ms": sp["mtime_ms"],
+                    "char_count": int(sp.get("char_count") or st.st_size),
+                    "source_vault_id": vault_id,
+                    "source_vault_name": vault_name,
+                    "is_structured_wiki": True,
+                    "is_daily_note": False,
+                    "read_only": True,
+                }
+            else:
+                cached_note = prev_file_map.get(fkey)
+                if cached_note is not None:
+                    note_obj = cached_note
+                else:
+                    is_daily = _is_daily_journal_note(display_rel, fp.stem)
+                    note_obj = _parse_local_note_lightweight(
+                        fp,
+                        rel_id=rel_id,
+                        display_rel=display_rel,
+                        vault_id=vault_id,
+                        vault_name=vault_name,
+                        is_structured_wiki=False,
+                        is_daily_note=is_daily,
+                        stat_res=st,
+                    )
+            new_file_map[fkey] = note_obj
+            notes.append(note_obj)
+
+        notes.sort(key=lambda n: (-int(n.get("mtime_ms") or 0), str(n.get("title") or "")))
+
+        folder_map: dict[str, dict[str, Any]] = {}
+        for n in notes:
+            fld = str(n.get("folder") or "根目录")
+            entry = folder_map.get(fld)
+            if entry is None:
+                entry = {
+                    "folder": fld,
+                    "count": 0,
+                    "source_vault_id": n["source_vault_id"],
+                    "source_vault_name": n["source_vault_name"],
+                    "has_daily": False,
+                }
+                folder_map[fld] = entry
+            entry["count"] += 1
+            if n.get("is_daily_note"):
+                entry["has_daily"] = True
+        folders = sorted(folder_map.values(), key=lambda f: (-int(f["count"]), str(f["folder"])))
+
+        with _LOCAL_NOTES_CACHE_LOCK:
+            if len(_LOCAL_NOTES_CACHE) >= _LOCAL_NOTES_CACHE_MAX and roots_cache_key not in _LOCAL_NOTES_CACHE:
+                oldest_key = next(iter(_LOCAL_NOTES_CACHE))
+                _LOCAL_NOTES_CACHE.pop(oldest_key, None)
+            _LOCAL_NOTES_CACHE[roots_cache_key] = (sig, new_file_map, notes, folders)
+        return [dict(n) for n in notes], [dict(f) for f in folders]
 
     def get_lightweight_counts(self, vault_root: Path) -> dict[str, int]:
         """Fast 0-token page & pending counts for `#today` pillar hydration."""
@@ -1212,10 +1658,23 @@ class KnowledgeVaultManager:
                     "active_runner": runners.get("active_runner"),
                 },
                 "storage": None,
-                "counts": {"concepts": 0, "maps": 0, "connections": 0, "total": 0},
+                "vault_mode": "unified",
+                "mounted_vaults": [],
+                "deduplicated_paths": [],
+                "counts": {
+                    "concepts": 0,
+                    "maps": 0,
+                    "connections": 0,
+                    "total": 0,
+                    "structured_total": 0,
+                    "local_notes_total": 0,
+                    "daily_notes_count": 0,
+                },
                 "last_updated_date": "",
                 "days_since_update": None,
                 "pages": [],
+                "local_notes": [],
+                "folders": [],
                 "graph": {"edges": []},
                 "logs": [],
                 "pending_vault_total": 0,
@@ -1227,7 +1686,34 @@ class KnowledgeVaultManager:
             }
 
         storage = _inspect_storage(vault_root)
+        extra_roots, deduplicated_paths = _resolve_mounted_extra_vaults(
+            vault_root,
+            cfg.get("extra_note_paths") or [],
+        )
+        vault_mode = "dual" if extra_roots else "unified"
+        mounted_vaults: list[dict[str, Any]] = [
+            {
+                "id": "primary",
+                "name": vault_root.name,
+                "path": str(vault_root),
+                "role": "primary",
+                "read_only": False,
+            }
+        ]
+        for mount_id, ext_root in extra_roots:
+            mounted_vaults.append(
+                {
+                    "id": mount_id,
+                    "name": ext_root.name,
+                    "path": str(ext_root),
+                    "role": "attached_notes",
+                    "read_only": True,
+                }
+            )
+
         all_pages = self._scan_all_wiki_pages(vault_root)
+        all_local_notes, all_folders = self._scan_local_notes(vault_root, extra_roots, all_pages)
+        daily_notes_count = sum(1 for n in all_local_notes if n.get("is_daily_note"))
         concepts = [p for p in all_pages if p["category"] == "concept"]
         maps = [p for p in all_pages if p["category"] == "map"]
         connections = [p for p in all_pages if p["category"] == "connection"]
@@ -1297,6 +1783,18 @@ class KnowledgeVaultManager:
                 or any(q_clean in lk.casefold() for lk in p["links"])
             ]
 
+        filtered_local_notes = all_local_notes
+        if q_clean:
+            filtered_local_notes = [
+                n
+                for n in filtered_local_notes
+                if q_clean in str(n.get("title") or "").casefold()
+                or q_clean in str(n.get("summary") or "").casefold()
+                or q_clean in str(n.get("display_path") or "").casefold()
+                or q_clean in str(n.get("folder") or "").casefold()
+                or any(q_clean in str(b).casefold() for b in (n.get("bullets") or []))
+            ]
+
         # Build deduplicated undirected internal [[wiki-link]] graph edges among filtered pages
         slug_to_idx: dict[str, int] = {}
         for idx, p in enumerate(filtered):
@@ -1344,15 +1842,23 @@ class KnowledgeVaultManager:
                 "active_runner": runners.get("active_runner"),
             },
             "storage": storage,
+            "vault_mode": vault_mode,
+            "mounted_vaults": mounted_vaults,
+            "deduplicated_paths": deduplicated_paths,
             "counts": {
                 "concepts": len(concepts),
                 "maps": len(maps),
                 "connections": len(connections),
                 "total": len(all_pages),
+                "structured_total": len(all_pages),
+                "local_notes_total": len(all_local_notes),
+                "daily_notes_count": daily_notes_count,
             },
             "last_updated_date": last_updated,
             "days_since_update": days_since,
             "pages": pages_with_degree,
+            "local_notes": filtered_local_notes,
+            "folders": all_folders,
             "graph": {"edges": graph_edges},
             "logs": logs,
             "pending_vault_total": pending_total,
@@ -1469,26 +1975,53 @@ class KnowledgeVaultManager:
             "hits": hits,
         }
 
-    def get_page_summary(self, rel_path: str) -> dict[str, Any]:
+    def get_page_summary(self, rel_path: str, *, full: bool = False) -> dict[str, Any]:
         cfg = self.get_config()
         vault_root = _resolve_vault_root(cfg.get("vault_path") or "")
         if vault_root is None:
             raise ValueError("尚未绑定 Vault 目录")
-        target = _resolve_vault_subpath(vault_root, rel_path)
+        extra_roots, _dedup = _resolve_mounted_extra_vaults(
+            vault_root,
+            cfg.get("extra_note_paths") or [],
+        )
+        target, owning_root, rel_id, display_rel, is_extra = _resolve_any_vault_subpath(
+            vault_root,
+            rel_path,
+            extra_roots,
+        )
+        _assert_readable_markdown_path(target, owning_root)
         if not target.is_file():
             raise FileNotFoundError(f"文件不存在：{rel_path}")
         cat = "note"
-        rel_norm = target.relative_to(vault_root).as_posix()
-        if rel_norm.startswith("wiki/concepts/"):
-            cat = "concept"
-        elif rel_norm.startswith("wiki/maps/"):
-            cat = "map"
-        elif rel_norm.startswith("wiki/connections/"):
-            cat = "connection"
+        if not is_extra:
+            if display_rel.startswith("wiki/concepts/"):
+                cat = "concept"
+            elif display_rel.startswith("wiki/maps/"):
+                cat = "map"
+            elif display_rel.startswith("wiki/connections/"):
+                cat = "connection"
+            elif _is_daily_journal_note(display_rel, target.stem):
+                cat = "daily"
+        elif _is_daily_journal_note(display_rel, target.stem):
+            cat = "daily"
         title_lookup = _build_wiki_title_lookup(self._scan_all_wiki_pages(vault_root))
-        ov = _resolve_page_wikilinks(_parse_markdown_overview(target, vault_root, cat), title_lookup)
+        ov = _resolve_page_wikilinks(_parse_markdown_overview(target, owning_root, cat), title_lookup)
         raw_text = target.read_text(encoding="utf-8", errors="replace")
-        ov["excerpt_markdown"] = raw_text[:4000]
+        total_chars = len(raw_text)
+        max_chars = _FULL_MARKDOWN_MAX_CHARS if full else _PREVIEW_MARKDOWN_MAX_CHARS
+        truncated = total_chars > max_chars
+        ov["rel_path"] = rel_id
+        ov["display_path"] = display_rel
+        ov["excerpt_markdown"] = raw_text[:_PREVIEW_MARKDOWN_MAX_CHARS]
+        ov["markdown"] = raw_text[:max_chars]
+        ov["full_loaded"] = bool(full)
+        ov["total_chars"] = total_chars
+        ov["max_chars"] = max_chars
+        ov["truncated"] = truncated
+        ov["read_only"] = True
+        ov["is_external_vault"] = is_extra
+        ov["vault_name"] = owning_root.name
+        ov["obsidian_uri"] = f"obsidian://open?path={urllib.parse.quote(str(target), safe='/')}"
         return ov
 
     def stage_context_to_vault(
@@ -1832,7 +2365,15 @@ class KnowledgeVaultManager:
         vault_root = _resolve_vault_root(cfg.get("vault_path") or "")
         if vault_root is None:
             raise ValueError("尚未绑定 Vault 目录")
-        target = _resolve_vault_subpath(vault_root, rel_path)
+        extra_roots, _dedup = _resolve_mounted_extra_vaults(
+            vault_root,
+            cfg.get("extra_note_paths") or [],
+        )
+        target, _owning_root, rel_id, _display_rel, _is_extra = _resolve_any_vault_subpath(
+            vault_root,
+            rel_path,
+            extra_roots,
+        )
         if not target.exists():
             raise FileNotFoundError(f"文件不存在：{rel_path or str(vault_root)}")
 
@@ -1865,5 +2406,5 @@ class KnowledgeVaultManager:
             "ok": True,
             "mode": eff_mode,
             "path": str(target),
-            "rel_path": target.relative_to(vault_root).as_posix() if target != vault_root else "",
+            "rel_path": rel_id if target != vault_root else "",
         }
