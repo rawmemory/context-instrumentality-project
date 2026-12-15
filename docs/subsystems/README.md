@@ -119,6 +119,23 @@ Verify with `uv run pytest tests/test_collector_delivery_integrity.py tests/test
 
 ### Daily synthesis while collection continues
 
+- In daily runs only, `daily_signals.py` reserves up to three existing slots per
+  episode for screened copies of routines or criteria and up to three for one
+  design exchange. The latter preserves the speakers and the user's substantive
+  contribution. Record the idea as a fact about a discussion. Adoption, authorship
+  of the entire proposal and standing instructions each need separate support.
+  A light summary keeps the candidates. A skipped episode contributes only those
+  excerpts unless it also requires voice review. Stage two receives them even
+  after a low score. Historical rebuilds keep the original sampling policy.
+- Look for a single active, visible user submission within one minute containing
+  the entire copied text, inside the same time window. Match before redaction.
+  Only a screened excerpt enters the prompt. Keep the original episode membership,
+  check both revisions, and cite both IDs together for one observation. A changed
+  premise blocks commit. Deferring either packed episode blocks the pair.
+- Copied text, research notes and relayed status messages can supply leads. They
+  cannot independently confirm personal rules or decisions. Temporary reactions
+  need evidence of lasting intent before becoming global preferences. Held evidence
+  uses the existing tentative review path and blocks unscoped removals.
 - `context_hub/dream_runner.py` rechecks the input before sending a prompt, including model
   retries, then checks again under the writer lock. Dry runs simulate low-signal triage and
   leave the run ledger, brief and manifest untouched. Real triage compares the original
@@ -135,7 +152,7 @@ Verify with `uv run pytest tests/test_collector_delivery_integrity.py tests/test
   The exclusive lock protects live owners. On the next real daily run, abandoned daily rows
   close as `interrupted`. Counters cover only writes attributable to that run.
 
-Verify with `uv run pytest tests/test_context_flow_integrity.py tests/test_daily_autodream.py tests/test_cloud_lightweight_model_tier.py tests/test_voice_dream_pipeline.py`.
+Verify with `uv run pytest tests/test_context_flow_integrity.py tests/test_daily_autodream.py tests/test_cloud_lightweight_model_tier.py tests/test_voice_dream_pipeline.py tests/test_daily_extraction_review.py`.
 
 ### Daily review recovery
 

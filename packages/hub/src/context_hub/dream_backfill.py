@@ -363,6 +363,7 @@ def pack_episode_samples(
     *,
     max_samples: int = 10,
     max_snippet_len: int = 340,
+    reserve_for_review: Callable[[list[dict[str, Any]]], set[str]] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Smart head + mid-correction/preference + tail episode sampler (REC-201 + REC-202).
 
@@ -418,6 +419,9 @@ def pack_episode_samples(
     if not filtered:
         return [], "UNKNOWN"
 
+    # Daily review can reserve a few slots *after* screening. Historical
+    # rebuilds keep the original sampler and receive no extra annotations.
+    reserved = reserve_for_review(filtered) if reserve_for_review else set()
     user_turns = [item for item in filtered if item["actor"] in {"self", "user", "owner", "me"}]
     outcome = "UNKNOWN"
     if user_turns:
@@ -433,6 +437,11 @@ def pack_episode_samples(
             chosen_indices.add(idx)
         for idx in range(max(0, n - 2), n):
             chosen_indices.add(idx)
+        for idx, item in enumerate(filtered):
+            if len(chosen_indices) >= cap:
+                break
+            if item["id"] in reserved:
+                chosen_indices.add(idx)
         mid_candidates: list[tuple[int, int]] = []
         for idx in range(2, max(2, n - 2)):
             item = filtered[idx]
@@ -472,6 +481,9 @@ def pack_episode_samples(
         {k: v for k, v in item.items() if k != "_raw_for_cls"}
         for item in selected
     ]
+    for sample in cleaned_samples:
+        if sample["id"] in reserved:
+            sample["review_candidate"] = True
     return cleaned_samples, outcome
 
 
