@@ -61,7 +61,7 @@ def reply(*rows):
     }
 
 
-def run_cli(store, monkeypatch, generate):
+def run_cli(store, monkeypatch, generate, *, force: bool = False):
     monkeypatch.setattr(dream, "_which_cli", lambda name: "/fake/agy" if name == "agy" else None)
     monkeypatch.setattr(dream, "resolve_cli_model_for_stage", lambda *a, **kw: ("fixture", None))
 
@@ -72,7 +72,8 @@ def run_cli(store, monkeypatch, generate):
     return dream.run_daily_dream(
         store,
         trigger="scheduled",
-        if_due=True,
+        if_due=not force,
+        force=force,
         config_override={"runner_mode": "agy", "model_tier": "standard"},
     )
 
@@ -502,3 +503,333 @@ def test_daily_replay_preserves_citations_across_append_recall_and_withdrawal(hu
     assert stable_refs[0] not in json.dumps(after)
     assert (hub.markdown.root / "MEMORY.md").is_file()
     assert "QuasarReceipt5" not in (hub.markdown.root / "MEMORY.md").read_text()
+
+
+def _seed_prior_withdrawn_episode(hub: HubStore, *, count: int = 2) -> list[dict]:
+    """Create a pending episode whose boundary_reason is already 'evidence_withdrawn' before Dream starts."""
+    rows = [event(hub, f"prior-{idx}") for idx in range(count)]
+    # In-place update on an existing event triggers correct_evidence -> reset_episode(boundary_reason='evidence_withdrawn')
+    hub.ingest_event(
+        {
+            "source": "ai_chat",
+            "kind": "chat_turn",
+            "actor": "self",
+            "t_start": now_ms() - 1_800_000,
+            "project": "amber-lab",
+            "content": {"title": "prior-0", "text": "Updated release plan wording before curation starts."},
+            "privacy": {"tier": "shareable"},
+            "context": {"session_id": "amber-lab"},
+            "provenance": {"connector": "fixture", "source_id": "prior-0"},
+        }
+    )
+    ep = hub.get_episode(rows[0]["episode_id"])
+    assert ep["status"] == "pending_curation"
+    assert ep["boundary_reason"] == "evidence_withdrawn"
+    return rows
+
+
+def test_prior_evidence_withdrawn_episode_defers_cleanly_on_safe_live_append(hub, monkeypatch):
+    rows = _seed_prior_withdrawn_episode(hub, count=2)
+    active = rows[0]
+    stable = event(hub, "settled", "cobalt-lab")
+
+    def generate():
+        later1 = event(hub, "live-append-after-start-1")
+        later2 = event(hub, "live-append-after-start-2")
+        assert later1["episode_id"] == later2["episode_id"] == active["episode_id"] != stable["episode_id"]
+        return reply(active, stable)
+
+    result = run_cli(hub, monkeypatch, generate)
+    assert result["status"] == "succeeded"
+    assert result["episodes_deferred"] == 1
+    assert result["run"]["episodes_curated"] == result["run"]["memories_added"] == 1
+    assert hub.get_episode(active["episode_id"])["status"] == "pending_curation"
+    assert hub.get_episode(stable["episode_id"])["status"] == "curated"
+    assert [m["title"] for m in hub.list_memories()] == ["settled"]
+    assert dream.prepare_daily_dream_brief(hub, dry_run=True)["episode_ids"] == [active["episode_id"]]
+
+
+@pytest.mark.parametrize("prior_withdrawn", [False, True])
+def test_rec184_session_project_inheritance_append_defers_cleanly(hub, monkeypatch, prior_withdrawn):
+    """REC-184 session-matched project=None appends inherit episode project (raw revision=2) and must still defer."""
+    if prior_withdrawn:
+        active = _seed_prior_withdrawn_episode(hub, count=2)[0]
+    else:
+        active = event(hub, "seed-with-project", project="amber-lab")
+    stable = event(hub, "settled", "cobalt-lab")
+
+    def generate():
+        inherited = hub.ingest_event(
+            {
+                "source": "ai_chat",
+                "kind": "chat_turn",
+                "actor": "self",
+                "t_start": now_ms() - 1_700_000,
+                "project": None,
+                "content": {"title": "followup-no-project", "text": "Follow-up turn from generic directory."},
+                "privacy": {"tier": "shareable"},
+                "context": {"session_id": "amber-lab"},
+                "provenance": {"connector": "fixture", "source_id": "followup-no-project"},
+            }
+        )
+        assert inherited["episode_id"] == active["episode_id"]
+        assert inherited["event"]["project"] == "amber-lab"
+        return reply(active, stable)
+
+    result = run_cli(hub, monkeypatch, generate)
+    assert result["status"] == "succeeded"
+    assert result["episodes_deferred"] == 1
+    assert result["run"]["episodes_curated"] == result["run"]["memories_added"] == 1
+    assert hub.get_episode(active["episode_id"])["status"] == "pending_curation"
+    assert hub.get_episode(stable["episode_id"])["status"] == "curated"
+    assert [m["title"] for m in hub.list_memories()] == ["settled"]
+
+
+def test_mixed_tier_prior_evidence_withdrawn_episode_append_vs_mutations(hub, monkeypatch):
+    """On a mixed local_only + shareable episode with prior evidence_withdrawn, safe shareable append defers while private append or unsampled downgrade fails closed."""
+    rows = _seed_prior_withdrawn_episode(hub, count=14)
+    active_ep = rows[0]["episode_id"]
+    # Seed a pre-snapshot local_only turn inside the same episode so episodes.privacy_tier is ALREADY 'local_only'
+    pre_priv = hub.ingest_event(
+        {
+            "source": "ai_chat",
+            "kind": "chat_turn",
+            "actor": "self",
+            "t_start": now_ms() - 1_795_000,
+            "project": "amber-lab",
+            "episode_id": active_ep,
+            "content": {"title": "pre-private", "text": "Pre-existing local_only note."},
+            "privacy": {"tier": "local_only"},
+            "context": {"session_id": "amber-lab"},
+            "provenance": {"connector": "fixture", "source_id": "pre-private"},
+        }
+    )
+    assert pre_priv["episode_id"] == active_ep
+    assert hub.get_episode(active_ep)["privacy_tier"] == "local_only"
+    assert hub.get_episode(active_ep)["boundary_reason"] == "evidence_withdrawn"
+    stable = event(hub, "settled", "cobalt-lab")
+
+    # 1. Safe shareable append onto the already-local_only prior-withdrawn episode defers cleanly
+    def generate_safe():
+        appended = hub.ingest_event(
+            {
+                "source": "ai_chat",
+                "kind": "chat_turn",
+                "actor": "self",
+                "t_start": now_ms() - 1_700_000,
+                "project": "amber-lab",
+                "episode_id": active_ep,
+                "content": {"title": "safe-on-mixed", "text": "Safe shareable turn on mixed episode."},
+                "privacy": {"tier": "shareable"},
+                "context": {"session_id": "amber-lab"},
+                "provenance": {"connector": "fixture", "source_id": "safe-on-mixed"},
+            }
+        )
+        assert appended["episode_id"] == active_ep
+        return reply(rows[0], stable)
+
+    ok_res = run_cli(hub, monkeypatch, generate_safe)
+    assert ok_res["status"] == "succeeded"
+    assert ok_res["episodes_deferred"] == 1
+    assert hub.get_episode(active_ep)["status"] == "pending_curation"
+    assert hub.get_episode(stable["episode_id"])["status"] == "curated"
+
+    # 2. Concurrent local_only append onto already-local_only episode fails closed directly via safe/tainted predicates
+    stable2 = event(hub, "settled-2", "cobalt-lab-2")
+    called_priv = []
+
+    def generate_priv():
+        called_priv.append(True)
+        priv = hub.ingest_event(
+            {
+                "source": "ai_chat",
+                "kind": "chat_turn",
+                "actor": "self",
+                "t_start": now_ms() - 1_650_000,
+                "project": "amber-lab",
+                "episode_id": active_ep,
+                "content": {"title": "mid-run-private", "text": "Private turn appended mid-run."},
+                "privacy": {"tier": "local_only"},
+                "context": {"session_id": "amber-lab"},
+                "provenance": {"connector": "fixture", "source_id": "mid-run-private"},
+            }
+        )
+        assert priv["episode_id"] == active_ep
+        return reply(stable2)
+
+    priv_res = run_cli(hub, monkeypatch, generate_priv, force=True)
+    assert called_priv and not priv_res["ok"] and priv_res["run"]["error_code"] == "stale_inventory"
+    assert hub.get_episode(stable2["episode_id"])["status"] == "pending_curation"
+
+    # 3. Unsampled shareable -> local_only downgrade + masking shareable append fails closed
+    called_down = []
+
+    def generate_downgrade():
+        called_down.append(True)
+        run = hub.get_latest_dream_run()
+        manifest = hub.data_dir / "dream_runs" / run["run_key"] / "manifest.json"
+        sampled = set(json.loads(manifest.read_text())["valid_evidence_ids"])
+        unsampled = next(r["event"]["id"] for r in rows if r["event"]["id"] not in sampled)
+        hub.update_raw_privacy(unsampled, "local_only")
+        hub.ingest_event(
+            {
+                "source": "ai_chat",
+                "kind": "chat_turn",
+                "actor": "self",
+                "t_start": now_ms() - 1_600_000,
+                "project": "amber-lab",
+                "episode_id": active_ep,
+                "content": {"title": "mask-after-downgrade", "text": "Shareable append after downgrade."},
+                "privacy": {"tier": "shareable"},
+                "context": {"session_id": "amber-lab"},
+                "provenance": {"connector": "fixture", "source_id": "mask-after-downgrade"},
+            }
+        )
+        return reply(stable2)
+
+    down_res = run_cli(hub, monkeypatch, generate_downgrade, force=True)
+    assert called_down and not down_res["ok"] and down_res["run"]["error_code"] == "stale_inventory"
+    assert hub.get_episode(stable2["episode_id"])["status"] == "pending_curation"
+
+
+def test_prior_tail_deletion_evidence_withdrawn_defers_cleanly_on_safe_live_append(hub, monkeypatch):
+    """Pre-snapshot tail deletion leaves raw_events.MAX(rowid) > episode_events.MAX(rowid); safe live append must still defer."""
+    kept = event(hub, "kept-first")
+    tail = event(hub, "deleted-tail")
+    assert tail["episode_id"] == kept["episode_id"]
+    hub.delete_raw(tail["event"]["id"])
+    ep = hub.get_episode(kept["episode_id"])
+    assert ep["status"] == "pending_curation" and ep["boundary_reason"] == "evidence_withdrawn"
+    stable = event(hub, "settled", "cobalt-lab")
+
+    def generate():
+        later = event(hub, "live-append-after-tail-delete")
+        assert later["episode_id"] == kept["episode_id"] != stable["episode_id"]
+        return reply(kept, stable)
+
+    result = run_cli(hub, monkeypatch, generate)
+    assert result["status"] == "succeeded"
+    assert result["episodes_deferred"] == 1
+    assert result["run"]["episodes_curated"] == result["run"]["memories_added"] == 1
+    assert hub.get_episode(kept["episode_id"])["status"] == "pending_curation"
+    assert hub.get_episode(stable["episode_id"])["status"] == "curated"
+    assert [m["title"] for m in hub.list_memories()] == ["settled"]
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "unsampled_pre_withdraw",
+        "pre_edit",
+        "post_append_then_delete",
+        "post_append_then_edit",
+        "post_append_expired",
+        "post_append_cross_ref",
+        "post_append_cross_ref_then_delete",
+        "hidden_revision_bump",
+    ],
+)
+def test_prior_evidence_withdrawn_episode_still_fails_closed_on_concurrent_mutation(
+    hub, monkeypatch, mutation
+):
+    rows = _seed_prior_withdrawn_episode(hub, count=14)
+    active_ep = rows[0]["episode_id"]
+    stable = event(hub, "independent", "cobalt-lab")
+
+    def generate():
+        run = hub.get_latest_dream_run()
+        manifest = hub.data_dir / "dream_runs" / run["run_key"] / "manifest.json"
+        sampled = set(json.loads(manifest.read_text())["valid_evidence_ids"])
+        unsampled = next(r["event"]["id"] for r in rows if r["event"]["id"] not in sampled)
+        if mutation == "unsampled_pre_withdraw":
+            hub.delete_raw(unsampled)
+            event(hub, "masking-append")
+        elif mutation == "pre_edit":
+            target = next(r for r in rows if r["event"]["id"] == unsampled)
+            hub.ingest_event(
+                {
+                    "source": "ai_chat",
+                    "kind": "chat_turn",
+                    "actor": "self",
+                    "t_start": now_ms() - 1_800_000,
+                    "project": "amber-lab",
+                    "content": {"title": target["event"]["content"]["title"], "text": "Changed mid-run."},
+                    "privacy": {"tier": "shareable"},
+                    "context": {"session_id": "amber-lab"},
+                    "provenance": {
+                        "connector": "fixture",
+                        "source_id": target["event"]["provenance"]["source_id"],
+                    },
+                }
+            )
+            event(hub, "masking-append")
+        elif mutation == "post_append_then_delete":
+            transient = event(hub, "transient-post")
+            assert transient["episode_id"] == active_ep
+            hub.delete_raw(transient["event"]["id"])
+            event(hub, "later-post")
+        elif mutation == "post_append_then_edit":
+            transient = event(hub, "transient-edit")
+            assert transient["episode_id"] == active_ep
+            hub.ingest_event(
+                {
+                    "source": "ai_chat",
+                    "kind": "chat_turn",
+                    "actor": "self",
+                    "t_start": now_ms() - 1_790_000,
+                    "project": "amber-lab",
+                    "content": {"title": "transient-edit", "text": "Edited post-snapshot turn."},
+                    "privacy": {"tier": "shareable"},
+                    "context": {"session_id": "amber-lab"},
+                    "provenance": {"connector": "fixture", "source_id": "transient-edit"},
+                }
+            )
+        elif mutation == "post_append_expired":
+            exp = hub.ingest_event(
+                {
+                    "source": "ai_chat",
+                    "kind": "chat_turn",
+                    "actor": "self",
+                    "t_start": now_ms() - 1_780_000,
+                    "project": "amber-lab",
+                    "episode_id": active_ep,
+                    "content": {"title": "expired-post", "text": "Already expired turn."},
+                    "privacy": {"tier": "shareable"},
+                    "context": {"session_id": "amber-lab"},
+                    "provenance": {"connector": "fixture", "source_id": "expired-post"},
+                }
+            )
+            assert exp["episode_id"] == active_ep
+            with hub._tx(True) as db:
+                db.execute("UPDATE raw_events SET valid_until=? WHERE id=?", (now_ms() - 1_000, exp["event"]["id"]))
+        elif mutation == "post_append_cross_ref":
+            foreign = event(hub, "foreign-post", project="other-lab")
+            assert foreign["episode_id"] != active_ep
+            with hub._tx(True) as db:
+                db.execute(
+                    "INSERT INTO episode_events(episode_id, raw_id) VALUES (?, ?)",
+                    (active_ep, foreign["event"]["id"]),
+                )
+                db.execute("UPDATE episodes SET revision=revision+1 WHERE id=?", (active_ep,))
+        elif mutation == "post_append_cross_ref_then_delete":
+            foreign = event(hub, "foreign-deleted", project="other-lab")
+            assert foreign["episode_id"] != active_ep
+            with hub._tx(True) as db:
+                db.execute(
+                    "INSERT INTO episode_events(episode_id, raw_id) VALUES (?, ?)",
+                    (active_ep, foreign["event"]["id"]),
+                )
+            hub.delete_raw(foreign["event"]["id"])
+            event(hub, "mask-after-cross-ref-delete")
+        elif mutation == "hidden_revision_bump":
+            event(hub, "safe-post")
+            with hub._tx(True) as db:
+                db.execute("UPDATE episodes SET revision=revision+1 WHERE id=?", (active_ep,))
+        return reply(stable)
+
+    result = run_cli(hub, monkeypatch, generate)
+    assert not result["ok"] and result["status"] == "failed"
+    assert result["run"]["error_code"] == "stale_inventory"
+    assert not hub.list_memories()
+    assert hub.get_episode(stable["episode_id"])["status"] == "pending_curation"
+

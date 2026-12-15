@@ -242,28 +242,64 @@ def episode_snapshot(
         "id", "project", "primary_source", "status", "privacy_tier", "title", "summary",
         "overview", "boundary_reason", "entities_json", "curated_by", "created_at",
     )]
-    return (rows[-1][0] if rows else 0, digest([stable, rows]))
+    if through is None:
+        if not rows:
+            watermark = 0
+        else:
+            # Include any already-tombstoned raw_events on this episode so pre-snapshot
+            # tail deletions never fall above the post-snapshot watermark.
+            max_raw = conn.execute(
+                "SELECT COALESCE(MAX(rowid), 0) FROM raw_events WHERE episode_id=?",
+                (episode["id"],),
+            ).fetchone()[0]
+            watermark = max(rows[-1][0], int(max_raw or 0))
+    else:
+        watermark = through if rows else 0
+    return (watermark, digest([stable, rows]))
 
 
 def _only_appended(
-    conn: sqlite3.Connection, key: str, snapshot: tuple[int, str],
+    conn: sqlite3.Connection,
+    key: str,
+    snapshot: tuple[int, str],
+    *,
+    expected_rev: int,
+    actual_rev: int,
 ) -> bool:
     episode = conn.execute("SELECT * FROM episodes WHERE id=?", (key,)).fetchone()
-    if not episode or episode["status"] != "pending_curation" or episode["boundary_reason"] == "evidence_withdrawn":
+    if not episode or episode["status"] != "pending_curation":
         return False
     through, _ = snapshot
     if not through or episode_snapshot(conn, episode, through=through) != snapshot:
         return False
-    # A new cross-reference, tombstone or private input is not a normal append.
+    now = now_ms()
+    # A new cross-reference, tombstone, expired or private input is not a normal append.
+    # Do not require r.revision=1 here because REC-184 session project inheritance
+    # legitimately updates a brand-new row's project during the same ingest_event call;
+    # real post-snapshot edits/withdrawals always bump episodes.revision beyond count.
     count, safe = conn.execute(
         """SELECT COUNT(*), MIN(r.episode_id IS ee.episode_id AND r.deleted=0
                   AND r.privacy_tier IN ('shareable','redacted')
                   AND (r.valid_until IS NULL OR r.valid_until>?))
            FROM episode_events ee CROSS JOIN raw_events r ON r.id=ee.raw_id
            WHERE ee.episode_id=? AND r.rowid>?""",
-        (now_ms(), key, through),
+        (now, key, through),
     ).fetchone()
-    return count > 0 and safe == 1
+    if count <= 0 or safe != 1 or (actual_rev - expected_rev) != count:
+        return False
+    # Catch any post-snapshot deletion, expiry or private event on this episode even
+    # when boundary_reason was already 'evidence_withdrawn' before the run and soft-delete
+    # removed the event from episode_events.
+    tainted = conn.execute(
+        """SELECT 1 FROM raw_events r
+           WHERE r.episode_id=? AND r.rowid>?
+             AND (r.deleted!=0
+                  OR r.privacy_tier NOT IN ('shareable','redacted')
+                  OR (r.valid_until IS NOT NULL AND r.valid_until<=?))
+           LIMIT 1""",
+        (key, through, now),
+    ).fetchone()
+    return tainted is None
 
 
 def check_curation_inputs(
@@ -292,8 +328,15 @@ def check_curation_inputs(
             continue
         changed = {key for key, rev in expected.items() if actual.get(key) != rev}
         if table == "episodes" and append_guards and len(changed) < len(expected) and all(
-            key in append_guards and actual.get(key, -1) > expected[key]
-            and _only_appended(conn, key, append_guards[key]) for key in changed
+            key in append_guards and key in actual and actual[key] > expected[key]
+            and _only_appended(
+                conn,
+                key,
+                append_guards[key],
+                expected_rev=expected[key],
+                actual_rev=actual[key],
+            )
+            for key in changed
         ):
             deferred = changed
             continue

@@ -140,9 +140,12 @@ Verify with `uv run pytest tests/test_collector_delivery_integrity.py tests/test
   retries, then checks again under the writer lock. Dry runs simulate low-signal triage and
   leave the run ledger, brief and manifest untouched. Real triage compares the original
   revision and timestamp so newly arrived turns remain eligible.
-- `curation_safety.py` binds each pending episode to its stable fields and the ordered revisions
-  and visibility of all members, including unsampled ones. Only a proven append of eligible
-  events to a subset of episodes permits a partial daily commit. Changed episodes stay pending.
+- `curation_safety.py` binds each pending episode to its stable fields, its `raw_events` rowid
+  high-water mark, and the ordered revisions and visibility of all members, including unsampled
+  ones. Only a proven append of eligible same-episode events (`actual_rev - expected_rev == count`
+  and zero post-snapshot deletions, expiries, or private inserts in `raw_events`) to a subset of
+  episodes permits a partial daily commit — including episodes that already carried
+  `boundary_reason='evidence_withdrawn'` prior to snapshot time. Changed episodes stay pending.
   Only additions supported entirely by unchanged evidence can proceed. Profile rewrites,
   supersession, deletion and annotation acknowledgements wait. Historical rebuilds remain strict.
 - A revoked, expired or changed premise stops retries and closes the run with `stale_inventory`.
