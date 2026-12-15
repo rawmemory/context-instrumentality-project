@@ -907,6 +907,16 @@ async function run() {
   const nestedCodeHtml = w.renderSafeMarkdown(
     '[`cgo/SOUL.md`](file:///Users/demo/cgo/SOUL.md) [a*b*c](file:///Users/demo/a*b*c) [see `SOUL.md` here](file:///Users/demo/SOUL.md) [see `foo.md` docs](https://example.com/docs)'
   );
+  const bareFileMdHtml = w.renderSafeMarkdown(
+    '请看 file:///tmp/demo/notes.txt，以及 file:///tmp/demo/spec.md. 与 file:///tmp/%3Cimg%20onerror=1%3E.txt'
+  );
+  const bareFileHost = doc.createElement('div');
+  bareFileHost.innerHTML = bareFileMdHtml;
+  const bareFileSafeAndClean =
+    !bareFileMdHtml.includes('file://')
+    && bareFileMdHtml.includes('<code>notes.txt</code>，')
+    && bareFileMdHtml.includes('<code>spec.md</code>.')
+    && bareFileHost.querySelectorAll('img').length === 0;
   const noNestedCodeOrMangledStar =
     !nestedCodeHtml.includes('<code><code>')
     && !nestedCodeHtml.includes('\u0000')
@@ -958,7 +968,8 @@ async function run() {
   const rec258NoDreamCard = !(agTab.textContent || '').includes('记忆整理状态');
   const rec258NoDefaultArchOrHow = !agTab.querySelector('.chub-arch-map') && !agTab.querySelector('.ag-how-card');
   const rec258NoAmberChipOnClients = agTab.querySelectorAll('.agent-card .chip.amber').length === 0;
-  const rec258HasCalmSlimTip = Boolean(agTab.querySelector('.chub-slim-tip'));
+  const rec258HasCalmSlimTip = Boolean(agTab.querySelector('.chub-tab-bar--unified .chub-slim-tip'));
+  const agChildrenBeforeGrid = Array.from(agTab.children).slice(0, Array.from(agTab.children).findIndex((c) => c.classList.contains('agent-grid'))).length;
   agTab.querySelector('[data-ag-action="dismiss-slim-tip"]')?.click();
   const rec258SlimTipDismissed = !agTab.querySelector('.chub-slim-tip');
   agTab.querySelector('[data-ag-action="toggle-how"]')?.click();
@@ -981,6 +992,7 @@ async function run() {
     atlasCleanHtml,
     xssHasOnAttr,
     noNestedCodeOrMangledStar,
+    bareFileSafeAndClean,
     cleanCnHttp,
     cleanCnFile,
     cleanCodeCall,
@@ -1002,6 +1014,7 @@ async function run() {
     rec258NoDefaultArchOrHow,
     rec258NoAmberChipOnClients,
     rec258HasCalmSlimTip,
+    agChildrenBeforeGrid,
     rec258SlimTipDismissed,
     rec258HowOpensOnDemand,
   }));
@@ -1025,6 +1038,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert "file:///" not in out["atlasCleanHtml"] and "cgo/SOUL.md" in out["atlasCleanHtml"]
     assert out["xssHasOnAttr"] is False
     assert out["noNestedCodeOrMangledStar"] is True
+    assert out["bareFileSafeAndClean"] is True
     assert out["cleanCnHttp"].endswith("，然后再修改配置")
     assert out["cleanCnFile"] == "参考 notes.md，对比A/B测试结果"
     assert out["cleanCodeCall"] == "调用 handlers[key](payload) 处理请求"
@@ -1046,8 +1060,21 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["rec258NoDefaultArchOrHow"] is True
     assert out["rec258NoAmberChipOnClients"] is True
     assert out["rec258HasCalmSlimTip"] is True
+    assert out["agChildrenBeforeGrid"] == 2
     assert out["rec258SlimTipDismissed"] is True
     assert out["rec258HowOpensOnDemand"] is True
+
+    # Static CSS guards for REC-256 desktop flex-shrink / overflow / equal-height / narrow toolbar wrap
+    css = _CSS_PATH.read_text(encoding="utf-8")
+    rail_list_m = re.search(r"\.mv2-rail-list,\s*\.mv2-rail-list\.ma-leaf-list\s*\{([^}]*)\}", css)
+    assert rail_list_m is not None
+    assert "overflow: visible" in rail_list_m.group(1) and "flex: 0 0 auto" in rail_list_m.group(1)
+    rail_item_m = re.search(r"\.mv2-rail-item,\s*\.mv2-rail-item\.ma-leaf\s*\{([^}]*)\}", css)
+    assert rail_item_m is not None and "flex: 0 0 auto" in rail_item_m.group(1)
+    sheet_m = re.search(r"\.mv2-sheet\.ma-sheet\s*\{([^}]*)\}", css)
+    assert sheet_m is not None and "flex: 1 1 auto" in sheet_m.group(1)
+    util_acts_blocks = re.findall(r"(?m)^\s*\.mv2-sheet-util \.ma-detail-actions\s*\{([^}]*)\}", css)
+    assert any("flex: 0 1 auto" in blk for blk in util_acts_blocks)
 
 
 

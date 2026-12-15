@@ -1747,15 +1747,11 @@ function renderAgents() {
     </section>
   `;
 
+  const slimTipTitle = `有 ${fmtNum(legacy4LayerCount)} 款客户端使用旧版多文件配置（合计约 ~${_fmtTokShort(totalStartupTokens)} tokens${totalStartupTokens > afterSlimTotal && legacyBeforeSum > targetSlimSum ? `，可降至 ~${_fmtTokShort(afterSlimTotal)} tokens` : ""}），点击一键切换轻量模式`;
   const slimTipHtml = (!isLocalPaused && legacy4LayerCount > 0 && !STATE.agentsSlimTipDismissed) ? `
-    <div class="chub-slim-tip" role="note" aria-label="轻量模式优化建议">
-      <div class="chub-slim-tip-copy">
-        <span>有 <strong class="tnum">${fmtNum(legacy4LayerCount)}</strong> 款客户端使用旧版多文件配置（合计约 <span class="tnum">~${_fmtTokShort(totalStartupTokens)}</span> tokens），可一键切换轻量模式${totalStartupTokens > afterSlimTotal && legacyBeforeSum > targetSlimSum ? `（降至 <span class="tnum">~${_fmtTokShort(afterSlimTotal)}</span> tokens）` : ""}。</span>
-      </div>
-      <div class="chub-slim-tip-acts">
-        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="slim-down-all" ${chub.hygieneBusy ? "disabled" : ""}>${chub.hygieneBusy ? "切换中…" : "一键切轻量"}</button>
-        <button type="button" class="md-icon-btn chub-slim-tip-close" data-ag-action="dismiss-slim-tip" aria-label="关闭提示" title="暂不提醒">×</button>
-      </div>
+    <div class="chub-slim-tip chub-slim-tip--inline" role="note" aria-label="轻量模式优化建议" title="${esc(slimTipTitle)}">
+      <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="slim-down-all" ${chub.hygieneBusy ? "disabled" : ""}>${chub.hygieneBusy ? "切换中…" : `一键切轻量 (${fmtNum(legacy4LayerCount)})`}</button>
+      <button type="button" class="md-icon-btn chub-slim-tip-close" data-ag-action="dismiss-slim-tip" aria-label="关闭提示" title="暂不提醒">×</button>
     </div>
   ` : "";
 
@@ -1827,6 +1823,7 @@ function renderAgents() {
       ${activeSubTab === "local" ? `
         <div class="chub-local-acts">
           <span class="chub-local-summary tnum">已接入 ${fmtNum(ag.connected_count || 0)} / ${fmtNum(detectedCount)}</span>
+          ${slimTipHtml}
           <button type="button" class="md-btn ${allDetectedConnected || isLocalPaused ? "md-btn--outlined" : "md-btn--tonal"} md-btn--compact" data-chub-action="install-all-local" ${bulkBtnDisabled ? "disabled" : ""}>
             ${bulkBtnLabel}
           </button>
@@ -1837,7 +1834,6 @@ function renderAgents() {
 
   const localTabBodyHtml = `
     ${pausedNoticeHtml}
-    ${slimTipHtml}
 
     <div class="agent-grid">
       ${effectiveClients.map(c => {
