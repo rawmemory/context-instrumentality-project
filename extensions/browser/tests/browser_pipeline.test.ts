@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildFallbackActiveClipEvent,
   postBatchToHub,
+  reportActiveTabToHub,
   revokeEventFromHub,
 } from '../src/background';
 import { fillFieldsInDocument } from '../src/blind_fill';
@@ -10,9 +11,11 @@ import { EffectiveDwellTracker } from '../src/dwell';
 import { extractPageArticle } from '../src/extractor';
 import {
   canonicalizeUrl,
+  containsInlineSecret,
   extractDomain,
   isDomainBlocked,
   redactInlineSecrets,
+  sanitizeActiveTabPayload,
   stableShortHash,
 } from '../src/sanitizer';
 import { EventSpool, type KeyValueStorage } from '../src/spool';
@@ -821,5 +824,68 @@ describe('REC-64 Active Selection Clip, URL Sanitization, Spool Revoke & Undo', 
         (globalThis as Record<string, unknown>).chrome = origChrome;
       }
     }
+  });
+});
+
+describe('REC-262 Active Tab correlation telemetry sanitization & reporting', () => {
+  it('strips query strings, fragments, userinfo, and inline secrets from Active Tab payloads', () => {
+    const dynKey = ['sk', 'proj', 'AlphaBetaGammaDelta1234567890'].join('-');
+    const dynLin = ['lin', 'api', '1234567890abcdefghijklmnop'].join('_');
+    expect(containsInlineSecret(dynKey)).toBe(true);
+    expect(containsInlineSecret(dynLin)).toBe(true);
+
+    const clean = sanitizeActiveTabPayload({
+      url: `https://user:pass@platform.openai.com/api-keys/${dynKey}?api_key=${dynKey}&tab=org#secret_frag`,
+      title: `API Keys — ${dynKey}`,
+      observedAtMs: 1765000000123,
+    });
+    expect(clean).not.toBeNull();
+    expect(clean!.origin).toBe('https://platform.openai.com');
+    expect(clean!.url).toBe('https://platform.openai.com/api-keys/[REDACTED]');
+    expect(clean!.url).not.toContain('?');
+    expect(clean!.url).not.toContain('#');
+    expect(clean!.url).not.toContain(dynKey);
+    expect(clean!.url).not.toContain('user:pass');
+    expect(clean!.title).not.toContain(dynKey);
+    expect(clean!.title).toContain('[REDACTED_SECRET]');
+    expect(clean!.observed_at_ms).toBe(1765000000123);
+
+    // Blocked password manager, localhost, and non-HTTP URLs must be rejected fail-closed
+    expect(sanitizeActiveTabPayload({ url: 'https://my.1password.com/vault' })).toBeNull();
+    expect(sanitizeActiveTabPayload({ url: 'http://127.0.0.1:8765/#/vault' })).toBeNull();
+    expect(sanitizeActiveTabPayload({ url: 'chrome://extensions' })).toBeNull();
+  });
+
+  it('posts sanitized Active Tab payload to /api/v2/browser/active-tab', async () => {
+    const calls: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      calls.push({
+        url: String(input),
+        method: String(init?.method || 'GET'),
+        body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>,
+      });
+      return new Response(JSON.stringify({ ok: true, accepted: true }), { status: 200 });
+    };
+
+    const dynToken = ['sbp', '1234567890abcdef1234567890abcdef'].join('_');
+    const res = await reportActiveTabToHub(
+      { ...DEFAULT_SETTINGS, hubUrl: 'http://127.0.0.1:8765' },
+      {
+        url: `https://supabase.com/dashboard/account/tokens?token=${dynToken}#frag`,
+        title: 'Supabase Access Tokens',
+        observedAtMs: 1765000005000,
+      },
+      mockFetch,
+    );
+    expect(res.ok).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('http://127.0.0.1:8765/api/v2/browser/active-tab');
+    expect(calls[0].method).toBe('POST');
+    expect(calls[0].body).toEqual({
+      origin: 'https://supabase.com',
+      url: 'https://supabase.com/dashboard/account/tokens',
+      title: 'Supabase Access Tokens',
+      observed_at_ms: 1765000005000,
+    });
   });
 });

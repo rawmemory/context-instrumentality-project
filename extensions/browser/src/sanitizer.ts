@@ -5,6 +5,8 @@
  * normalize identically between Browser MV3 extension and Raw Memory Hub.
  */
 
+import type { ActiveTabReport } from './types';
+
 const STRIP_PARAM_EXACT = new Set([
   'fbclid',
   'gclid',
@@ -91,10 +93,14 @@ const DEFAULT_BLOCKED_DOMAINS = [
 ];
 
 const SECRET_RE =
-  /(?:sk-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g;
+  /(?:sk-(?:proj-|svcacct-|admin-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|lin_api_[A-Za-z0-9]{24,}|sbp_[A-Za-z0-9_-]{24,}|sb_secret_[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{24,}|hf_[A-Za-z0-9]{24,}|pplx-[A-Za-z0-9]{24,}|xai-[A-Za-z0-9]{24,}|xox[baprs]-[A-Za-z0-9-]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g;
 
 const SECRET_TEST_RE =
-  /(?:sk-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/;
+  /(?:sk-(?:proj-|svcacct-|admin-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|lin_api_[A-Za-z0-9]{24,}|sbp_[A-Za-z0-9_-]{24,}|sb_secret_[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{24,}|hf_[A-Za-z0-9]{24,}|pplx-[A-Za-z0-9]{24,}|xai-[A-Za-z0-9]{24,}|xox[baprs]-[A-Za-z0-9-]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/;
+
+export function containsInlineSecret(text: string): boolean {
+  return Boolean(text && SECRET_TEST_RE.test(text));
+}
 
 export function isSensitiveQueryParam(key: string, value: string): boolean {
   const kl = key.toLowerCase();
@@ -168,6 +174,58 @@ export function isDomainBlocked(rawUrl: string, userBlocked: string[] = []): boo
 
 export function redactInlineSecrets(text: string): string {
   return text.replace(SECRET_RE, '[REDACTED_SECRET]');
+}
+
+/**
+ * Build a strictly sanitized Active Tab payload for `/api/v2/browser/active-tab` (REC-262).
+ * Strips ALL query strings, fragments, userinfo, and inline secrets in paths/titles, and
+ * drops blocked/sensitive/localhost/non-HTTP(S) URLs fail-closed.
+ */
+export function sanitizeActiveTabPayload(
+  params: {
+    url: string;
+    title?: string;
+    observedAtMs?: number;
+  },
+  userBlocked: string[] = [],
+): ActiveTabReport | null {
+  const rawUrl = String(params.url || '').trim();
+  if (!rawUrl || isDomainBlocked(rawUrl, userBlocked)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host) {
+    return null;
+  }
+  const port =
+    parsed.port &&
+    !((parsed.protocol === 'https:' && parsed.port === '443') || (parsed.protocol === 'http:' && parsed.port === '80'))
+      ? `:${parsed.port}`
+      : '';
+  const origin = `${parsed.protocol}//${host}${port}`;
+  const rawSegments = (parsed.pathname || '/').split('/').filter(Boolean);
+  const safeSegments = rawSegments.map((seg) => (SECRET_TEST_RE.test(seg) ? '[REDACTED]' : seg));
+  const safePath = safeSegments.length > 0 ? `/${safeSegments.join('/')}` : '/';
+  const cleanTitle = redactInlineSecrets(String(params.title || '').trim()).slice(0, 200);
+  const observedAtMs =
+    typeof params.observedAtMs === 'number' && Number.isFinite(params.observedAtMs) && params.observedAtMs > 0
+      ? Math.round(params.observedAtMs)
+      : Date.now();
+  return {
+    origin,
+    url: `${origin}${safePath}`,
+    title: cleanTitle,
+    observed_at_ms: observedAtMs,
+  };
 }
 
 export function stableShortHash(input: string): string {

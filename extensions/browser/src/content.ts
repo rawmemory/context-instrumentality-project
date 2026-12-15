@@ -16,6 +16,7 @@ import { EffectiveDwellTracker } from './dwell';
 import { extractPageArticle } from './extractor';
 import {
   canonicalizeUrl,
+  containsInlineSecret,
   extractDomain,
   isDomainBlocked,
   redactInlineSecrets,
@@ -773,6 +774,20 @@ async function refreshSidebarForCurrentUrl(): Promise<void> {
   }
 }
 
+function reportActiveTabPresence(urlOverride?: string): void {
+  if (incognito || !settings || !settings.enabled) return;
+  const targetUrl = urlOverride || window.location.href;
+  if (!targetUrl || isDomainBlocked(targetUrl, settings.blockedDomains)) return;
+  void chrome.runtime
+    .sendMessage({
+      type: 'REPORT_ACTIVE_TAB',
+      url: targetUrl,
+      title: document.title || '',
+      observedAtMs: Date.now(),
+    })
+    .catch(() => {});
+}
+
 function handleRouteChange(nextUrl: string, flushCurrent = true): void {
   if (nextUrl === currentUrl) return;
   if (hydrationTimer !== null) {
@@ -808,6 +823,7 @@ function handleRouteChange(nextUrl: string, flushCurrent = true): void {
   removeSidebar();
   installHydrationObserver();
   void refreshSidebarForCurrentUrl();
+  reportActiveTabPresence(nextUrl);
 }
 
 function resolveNextHistoryUrl(urlArg: string | URL | null | undefined): string {
@@ -908,7 +924,9 @@ async function init(): Promise<void> {
 
   document.addEventListener('visibilitychange', () => {
     tracker.update({ pageVisible: document.visibilityState === 'visible' });
-    if (document.visibilityState === 'hidden' && (!captured || capturedCharCount < 350)) {
+    if (document.visibilityState === 'visible') {
+      reportActiveTabPresence();
+    } else if (!captured || capturedCharCount < 350) {
       void emitPageEvent({ force: false, allowUpgrade: captured });
     }
   });
@@ -920,7 +938,7 @@ async function init(): Promise<void> {
     if (selectionTimer !== null) window.clearTimeout(selectionTimer);
     selectionTimer = window.setTimeout(() => {
       const sel = window.getSelection()?.toString().trim() || '';
-      if (sel && sel !== lastSelectionText) {
+      if (sel && sel !== lastSelectionText && !containsInlineSecret(sel)) {
         lastSelectionText = sel;
         captureExcerpt(sel, 'selection');
       }
@@ -928,8 +946,9 @@ async function init(): Promise<void> {
   });
 
   document.addEventListener('copy', () => {
+    reportActiveTabPresence();
     const sel = window.getSelection()?.toString().trim() || '';
-    if (sel) {
+    if (sel && !containsInlineSecret(sel)) {
       captureExcerpt(sel, 'copy');
     }
   });
@@ -957,6 +976,9 @@ async function init(): Promise<void> {
   }, 5000);
 
   void refreshSidebarForCurrentUrl();
+  if (document.visibilityState === 'visible') {
+    reportActiveTabPresence();
+  }
 }
 
 if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {

@@ -283,17 +283,18 @@ def create_workbench_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.include_router(
-        build_channels_and_vault_router(
-            root,
-            store,
-            plugin_mgr=plugin_mgr,
-            vault_clipboard_backend=vault_clipboard_backend,
-            vault_http_transport=vault_http_transport,
-            vault_allow_insecure_http_for_test=vault_allow_insecure_http_for_test,
-            vault_allow_private_network_for_test=vault_allow_private_network_for_test,
-        )
+    ch_vault_router = build_channels_and_vault_router(
+        root,
+        store,
+        plugin_mgr=plugin_mgr,
+        vault_clipboard_backend=vault_clipboard_backend,
+        vault_http_transport=vault_http_transport,
+        vault_allow_insecure_http_for_test=vault_allow_insecure_http_for_test,
+        vault_allow_private_network_for_test=vault_allow_private_network_for_test,
     )
+    app.state.vault_store = getattr(ch_vault_router, "vault_store", None)
+    app.state.vault_broker = getattr(ch_vault_router, "vault_broker", None)
+    app.include_router(ch_vault_router)
     app.include_router(build_feed_diffs_router(store))
     app.include_router(build_daily_review_router(root, store))
     app.include_router(build_diagnostics_router(root))

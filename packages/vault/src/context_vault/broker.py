@@ -26,6 +26,7 @@ from typing import Any
 
 from context_hub.models import new_ulid, now_ms
 
+from .api_key_intake import ApiKeyProposalBroker
 from .attachments import (
     apply_text_watermark,
     extension_for_mime,
@@ -143,6 +144,7 @@ class VaultApprovalBroker:
         self._grant_receipts: dict[str, _GrantReceipt] = {}
         # Startup stale-directory sweep for orphaned ephemeral decrypted files
         self.vault.sweep_ephemeral_deliveries()
+        self.api_key_proposals = ApiKeyProposalBroker(self.vault)
         self.vault.register_lock_callback(self.revoke_all_ephemeral)
 
     def _wipe_ephemeral_file_delivery(self, request_id: str) -> bool:
@@ -1712,8 +1714,10 @@ class VaultApprovalBroker:
                 with suppress(Exception):
                     fe.timer.cancel()
         wiped = self.vault.sweep_ephemeral_deliveries()
+        cleared_props = self.api_key_proposals.clear_all()
         return {
             "cleared_deliveries": n_del,
             "cleared_grants": n_gr,
+            "cleared_proposals": cleared_props,
             "wiped_ephemeral_dirs": wiped,
         }

@@ -109,6 +109,13 @@ export interface RelatedResponse {
   hubOnline: boolean;
 }
 
+export interface ActiveTabReport {
+  origin: string;
+  url: string;
+  title: string;
+  observed_at_ms: number;
+}
+
 export interface PageLiveStatus {
   url: string;
   domain: string;

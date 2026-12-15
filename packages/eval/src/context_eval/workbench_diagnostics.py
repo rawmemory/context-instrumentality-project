@@ -84,7 +84,7 @@ class WorkbenchDiagnosticsMiddleware(BaseHTTPMiddleware):
 
         # Avoid self-amplification when the UI posts client errors or queries recent diagnostics.
         is_diag_endpoint = path.startswith("/api/diagnostics/")
-        is_vault_endpoint = path.startswith("/api/vault/")
+        is_vault_endpoint = path.startswith("/api/vault/") or path.startswith("/api/v2/vault/")
         verbose = (not is_vault_endpoint) and self.logger.is_verbose()
         t0 = time.perf_counter()
         method = request.method.upper()

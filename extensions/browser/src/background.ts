@@ -14,11 +14,13 @@ import {
   extractDomain,
   isDomainBlocked,
   redactInlineSecrets,
+  sanitizeActiveTabPayload,
   stableShortHash,
 } from './sanitizer';
 import { chromeLocalStorageAdapter, EventSpool } from './spool';
 import {
   DEFAULT_SETTINGS,
+  type ActiveTabReport,
   type BatchPostResult,
   type BrowserRawEvent,
   type ClipPrivacySetting,
@@ -39,6 +41,8 @@ const pairingStore = new VaultPairingStore(storageAdapter);
 let windowFocused = true;
 let userActive = true;
 let pairClaimTimer: ReturnType<typeof setTimeout> | null = null;
+let lastActiveTabReportKey = '';
+let lastActiveTabReportAt = 0;
 
 function vaultExtensionHeaders(settings: ExtensionSettings): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -166,6 +170,63 @@ async function resolveActiveHubUrl(settings: ExtensionSettings): Promise<string 
     }
   }
   return null;
+}
+
+export async function reportActiveTabToHub(
+  settings: ExtensionSettings,
+  tabInfo: { url: string; title?: string; observedAtMs?: number },
+  fetchFn: typeof fetch = fetch,
+): Promise<{ ok: boolean; skipped?: boolean; payload?: ActiveTabReport; activeHubUrl?: string }> {
+  if (!settings.enabled) {
+    return { ok: false, skipped: true };
+  }
+  const payload = sanitizeActiveTabPayload(tabInfo, settings.blockedDomains);
+  if (!payload) {
+    return { ok: false, skipped: true };
+  }
+  const endpoints = Array.from(
+    new Set([settings.hubUrl.replace(/\/$/, ''), ...FALLBACK_URLS].filter(Boolean)),
+  );
+  for (const base of endpoints) {
+    try {
+      const resp = await fetchFn(`${base}/api/v2/browser/active-tab`, {
+        method: 'POST',
+        headers: authHeaders(settings),
+        body: JSON.stringify(payload),
+      });
+      if (resp.ok) {
+        return { ok: true, payload, activeHubUrl: base };
+      }
+    } catch {
+      // Ephemeral telemetry: never spool active-tab reports to disk
+    }
+  }
+  return { ok: false, payload };
+}
+
+async function reportChromeTabIfEligible(
+  tab: { url?: string; title?: string; incognito?: boolean } | null | undefined,
+  force = false,
+): Promise<void> {
+  if (!tab || tab.incognito || !tab.url) return;
+  const settings = await loadSettings();
+  const payload = sanitizeActiveTabPayload(
+    { url: tab.url, title: tab.title, observedAtMs: Date.now() },
+    settings.blockedDomains,
+  );
+  if (!payload) return;
+  const dedupKey = `${payload.url}|${payload.title}`;
+  const now = Date.now();
+  if (!force && dedupKey === lastActiveTabReportKey && now - lastActiveTabReportAt < 400) {
+    return;
+  }
+  lastActiveTabReportKey = dedupKey;
+  lastActiveTabReportAt = now;
+  await reportActiveTabToHub(settings, {
+    url: tab.url,
+    title: tab.title,
+    observedAtMs: payload.observed_at_ms,
+  });
 }
 
 export async function postBatchToHub(
@@ -526,6 +587,21 @@ if (typeof chrome !== 'undefined' && chrome.windows?.onFocusChanged) {
   chrome.windows.onFocusChanged.addListener((windowId) => {
     windowFocused = windowId !== chrome.windows.WINDOW_ID_NONE;
     void broadcastSignalState();
+    if (windowFocused) {
+      void chrome.tabs
+        .query({ active: true, windowId })
+        .then(([tab]) => reportChromeTabIfEligible(tab, true))
+        .catch(() => {});
+    }
+  });
+}
+
+if (typeof chrome !== 'undefined' && chrome.tabs?.onActivated) {
+  chrome.tabs.onActivated.addListener((activeInfo) => {
+    void chrome.tabs
+      .get(activeInfo.tabId)
+      .then((tab) => reportChromeTabIfEligible(tab, true))
+      .catch(() => {});
   });
 }
 
@@ -657,7 +733,13 @@ async function pollAndApplyPendingBlindFill(
 
 if (typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    if (changeInfo.status !== 'complete' || !tab.active || tab.incognito || !tab.url) {
+    if (!tab.active || tab.incognito || !tab.url) {
+      return;
+    }
+    if (changeInfo.url || changeInfo.status === 'complete' || changeInfo.title) {
+      void reportChromeTabIfEligible(tab, Boolean(changeInfo.url || changeInfo.status === 'complete'));
+    }
+    if (changeInfo.status !== 'complete') {
       return;
     }
     if (extractHttpOrigin(tab.url)) {
@@ -757,6 +839,23 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           activeHubUrl: typeof msg.activeHubUrl === 'string' ? msg.activeHubUrl : undefined,
         });
         sendResponse(result);
+        return;
+      }
+      case 'REPORT_ACTIVE_TAB': {
+        if (isIncognito) {
+          sendResponse({ ok: false, skipped: true });
+          return;
+        }
+        const settings = await loadSettings();
+        const urlStr = String(msg.url || sender.tab?.url || '');
+        const titleStr = String(msg.title || sender.tab?.title || '');
+        const obsMs = typeof msg.observedAtMs === 'number' ? msg.observedAtMs : Date.now();
+        const res = await reportActiveTabToHub(settings, {
+          url: urlStr,
+          title: titleStr,
+          observedAtMs: obsMs,
+        });
+        sendResponse(res);
         return;
       }
       case 'GET_RELATED': {

@@ -245,3 +245,28 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   suggested_slot)` and auto-cleared on `vault.lock()`; import accepts ONLY valid server-minted tokens
   (never arbitrary client paths) and re-verifies `O_NOFOLLOW` + `file_sha256` before encryption.
 - Verify with `uv run pytest tests/test_vault_doc_discovery.py tests/test_vault_attachments_e2e.py tests/test_vault_tiered_consumption.py tests/test_m3_sidebar_today_vault_ui.py tests/test_engineering_guards.py`.
+
+### Clip-to-Vault API key interception & T3 intake (REC-262)
+
+- `context_hub/privacy.py` (`API_KEY_PATTERNS`, `extract_high_confidence_api_keys`) and
+  `context_collectors/clipcontext.py` intercept high-confidence API keys (`sk-`, `sk-proj-`,
+  `sk-ant-`, `ghp_`, `github_pat_`, `AKIA`, `AIza`, `lin_api_`, `sbp_`, Stripe `sk_live_`/`rk_live_`,
+  etc.) strictly in memory BEFORE creating `RawEventIn` rows or writing to `hub.sqlite3`, normal
+  snapshots, disk spools, or logs. Password managers (1Password, Apple Keychain/Passwords, Bitwarden,
+  KeePassXC), concealed/transient/auto-generated pasteboard UTIs, and Vault's own `blind_copy`
+  (`app.rawmemory.vault.blind-copy` UTI + ephemeral RAM HMAC ring) are strictly excluded so zero
+  feedback loops occur.
+- Source correlation (`context_vault/api_key_intake.py`) resolves `service_name`, `login_url`, and
+  `allowed_hosts` (for `blind_http`) in strict priority: (1) native `org.chromium.source-url`;
+  (2) MV3 extension Active Tab RAM ring buffer (`POST /api/v2/browser/active-tab`, allowlisted for
+  extension origins with query strings, fragments, userinfo, and inline secrets stripped) within a
+  configurable `±1..3s` window (default `3000ms`); (3) key prefix + foreground window title
+  (`NativeFocusSensor` / latest `window` event).
+- `ApiKeyProposalBroker` holds candidate secrets strictly in RAM (`bytearray`, TTL default `45s`,
+  clamped `30..60s`) with zero disk persistence or retry queues; expiry, dismiss, confirm, Vault
+  lock, or any auth/write failure immediately zeroizes memory in `finally`. Confirmed keys are stored
+  exclusively as T3 `blind_only` (`kind="api_key"`), deduplicated via keyed HKDF-derived
+  `HMAC-SHA256(vault_subkey, normalized_secret)` (`secret_fingerprint`), and surface same-service
+  `rotation_available` conflicts (`action="rotate"` vs `action="create_new"`). All proposal APIs and
+  Vault Workbench UI banners expose masked previews only (e.g. `sk-p...9x2a`).
+- Verify with `uv run pytest tests/test_rec262_apikey_vault.py tests/test_vault*.py tests/test_new_channels_and_vault.py tests/test_phase2_collectors.py tests/test_collector_delivery_integrity.py tests/test_engineering_guards.py` and `cd extensions/browser && npm test && npm run build`.

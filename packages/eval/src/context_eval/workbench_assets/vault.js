@@ -18,6 +18,7 @@ let _VAULT_SAVING_ATT_META = false;
 const _vaultObjectUrls = new Set();
 const _vaultThumbCache = new Map();
 const _VAULT_BUSY_REQ = {};
+const _VAULT_BUSY_API_KEY_PROP = {};
 let _VAULT_NATIVE_CAPS = { checked: false, hasKeychainPassphrase: false };
 
 const _VAULT_DEFAULT_SLOTS = {
@@ -163,9 +164,10 @@ function _ensureVaultPoll() {
       return;
     }
     try {
-      const [r, pairSt] = await Promise.all([
+      const [r, pairSt, apiKeyRes] = await Promise.all([
         fetch("/api/vault/requests?status=pending&limit=20").then(x => x.json()),
         fetch("/api/vault/extension/pair/status").then(x => x.json()).catch(() => null),
+        fetch("/api/vault/api-key/proposals").then(x => x.json()).catch(() => null),
       ]);
       if (!STATE.vault) return;
       const prevIds = (STATE.vault.pending_requests || []).map(x => x.id).join(",");
@@ -173,10 +175,16 @@ function _ensureVaultPoll() {
       const nextIds = nextList.map(x => x.id).join(",");
       const prevPairs = ((STATE.vault.extension_pairing && STATE.vault.extension_pairing.pending) || []).map(x => x.pair_id).join(",");
       const nextPairs = ((pairSt && pairSt.pending) || []).map(x => x.pair_id).join(",");
-      if (prevIds !== nextIds || prevPairs !== nextPairs) {
+      const prevProps = (STATE.vault.api_key_proposals || []).map(x => `${x.proposal_id}:${x.dedup_status}`).join(",");
+      const nextPropList = (apiKeyRes && Array.isArray(apiKeyRes.proposals)) ? apiKeyRes.proposals : (STATE.vault.api_key_proposals || []);
+      const nextProps = nextPropList.map(x => `${x.proposal_id}:${x.dedup_status}`).join(",");
+      if (prevIds !== nextIds || prevPairs !== nextPairs || prevProps !== nextProps) {
         STATE.vault.pending_requests = nextList;
         STATE.vault.pending_requests_count = nextList.length;
         if (pairSt) STATE.vault.extension_pairing = pairSt;
+        if (apiKeyRes && Array.isArray(apiKeyRes.proposals)) {
+          STATE.vault.api_key_proposals = nextPropList;
+        }
         renderVault();
         if (STATE.vault.unlocked && !_needsVaultOwnerReauth(STATE.vault)) await loadAutofillPreview();
       }
@@ -269,6 +277,14 @@ function _bindVaultEvents(host) {
       approveExtensionPairing(btn.dataset.pairId || "", btn.dataset.approve === "1");
     } else if (act === "decide-request") {
       decideVaultRequest(btn.dataset.reqId || "", btn.dataset.approve === "1");
+    } else if (act === "confirm-api-key-proposal") {
+      confirmVaultApiKeyProposal(
+        btn.dataset.proposalId || "",
+        btn.dataset.confirmAction || "create_new",
+        btn.dataset.targetRecordId || "",
+      );
+    } else if (act === "dismiss-api-key-proposal") {
+      dismissVaultApiKeyProposal(btn.dataset.proposalId || "");
     } else if (act === "set-record-field-tier") {
       setVaultRecordFieldTier(
         btn.dataset.recordId || "",
@@ -565,6 +581,9 @@ const _VAULT_AUDIT_ACTION_LABELS = {
   autofill_grant_enqueued: "下发自动填表",
   grant_redeemed: "完成自动填表",
   extension_pair: "浏览器插件配对",
+  api_key_captured: "安全存入 API Key",
+  api_key_rotated: "轮换更新 API Key",
+  api_key_intake_config: "调整 API Key 关联窗口",
 };
 
 const _VAULT_AUDIT_KIND_LABELS = {
@@ -952,6 +971,79 @@ function _renderPendingRequestsCard(v) {
   `;
 }
 
+function _renderApiKeyProposalsBanner(v) {
+  const props = Array.isArray(v.api_key_proposals) ? v.api_key_proposals : [];
+  if (!props.length) return "";
+  const hasOwnerSession = _hasVaultOwnerSession(v);
+  const corrLabels = {
+    chromium_source_url: "浏览器源网址",
+    active_tab: "当前标签页关联",
+    prefix_window_fallback: "前缀与窗口推断",
+    prefix_fallback: "前缀推断",
+  };
+  const nowVal = Date.now();
+  const rows = props.map(p => {
+    const pid = String(p.proposal_id || "");
+    const busyMode = _VAULT_BUSY_API_KEY_PROP[pid] || "";
+    const isBusy = Boolean(busyMode);
+    const isRotation = p.conflict_mode === "rotation_available" && Boolean(p.existing_record_id);
+    const badgeHtml = isRotation
+      ? `<span class="chip amber">可轮换更新</span>`
+      : `<span class="chip accent">新 API Key · T3 仅盲用</span>`;
+    const corrTxt = corrLabels[p.correlation_source] || p.correlation_source || "来源推断";
+    const remSec = Math.max(1, Math.round((Number(p.expires_at_ms || 0) - nowVal) / 1000));
+    const hostsArr = Array.isArray(p.allowed_hosts) ? p.allowed_hosts : [];
+    const hostsStr = hostsArr.join(", ");
+    const editFieldsHtml = hasOwnerSession
+      ? `<div class="v-form-grid" style="margin-top:8px;">
+          <div class="v-field">
+            <label class="v-field-lbl" for="vapLbl_${esc(pid)}">密钥名称</label>
+            <input id="vapLbl_${esc(pid)}" type="text" value="${esc(p.suggested_label || `${p.service_name || "API"} Key`)}" placeholder="例如：OpenAI API Key" ${isBusy ? "disabled" : ""} />
+          </div>
+          <div class="v-field">
+            <label class="v-field-lbl" for="vapHosts_${esc(pid)}">允许盲用域名（逗号分隔）</label>
+            <input id="vapHosts_${esc(pid)}" type="text" value="${esc(hostsStr)}" placeholder="https://api.example.com" ${isBusy ? "disabled" : ""} />
+          </div>
+        </div>`
+      : `<div style="margin-top:6px;font-size:12px;color:var(--muted);">
+          ${hostsStr ? `允许域名：<code>${esc(hostsStr)}</code> · ` : ""}请先在上方解锁资料库，即可一键按 T3 仅盲用加密保存。
+        </div>`;
+    const rotateHint = isRotation
+      ? `<div style="margin-top:5px;font-size:12px;color:var(--amber, #d97706);">
+          检测到同服务已有密钥「${esc(p.existing_record_label || p.existing_record_id)}」，可直接原地覆盖轮换，或另存为新密钥。
+        </div>`
+      : "";
+    const actionBtnsHtml = hasOwnerSession
+      ? (isRotation
+        ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-v-action="confirm-api-key-proposal" data-proposal-id="${esc(pid)}" data-confirm-action="create_new" ${isBusy ? "disabled" : ""}>${busyMode === "create_new" ? "保存中…" : "另存为新密钥"}</button>
+           <button type="button" class="md-btn md-btn--filled md-btn--compact" data-v-action="confirm-api-key-proposal" data-proposal-id="${esc(pid)}" data-confirm-action="rotate" data-target-record-id="${esc(p.existing_record_id || "")}" ${isBusy ? "disabled" : ""}>${busyMode === "rotate" ? "轮换中…" : `覆盖更新「${esc(p.existing_record_label || "已有密钥")}」`}</button>`
+        : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-v-action="confirm-api-key-proposal" data-proposal-id="${esc(pid)}" data-confirm-action="create_new" ${isBusy ? "disabled" : ""}>${busyMode === "create_new" ? "加密存入中…" : "加密存入 Vault"}</button>`)
+      : "";
+    return `<div class="vault-card-item" data-api-key-proposal-id="${esc(pid)}">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        ${badgeHtml}
+        <strong style="font-size:13px;">${esc(p.service_name || p.suggested_label || "API Key")}</strong>
+        <code class="chip mono">${esc(p.masked_preview || "••••")}</code>
+        ${p.source_origin ? `<span class="chip mono">${esc(p.source_origin)}</span>` : ""}
+        <span style="margin-left:auto;font-size:11px;color:var(--muted);">${esc(corrTxt)} · 约 ${esc(String(remSec))} 秒后自动清除</span>
+      </div>
+      ${rotateHint}
+      ${editFieldsHtml}
+      <div style="margin-top:10px;display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="md-btn md-btn--danger md-btn--compact" data-v-action="dismiss-api-key-proposal" data-proposal-id="${esc(pid)}" ${isBusy ? "disabled" : ""}>${busyMode === "dismiss" ? "清除中…" : "忽略"}</button>
+        ${actionBtnsHtml}
+      </div>
+    </div>`;
+  }).join("");
+  return `
+    <div class="sec-head" id="vaultApiKeyProposalsHead">
+      <span class="sec-title">待存入的 API Key（${props.length}）</span>
+      <span style="font-size:11.5px;color:var(--muted);">仅暂存内存，不落盘不进记忆库，超时或忽略立即擦除</span>
+    </div>
+    <div class="vault-card vault-card--accent" id="vaultApiKeyProposalsCard">${rows}</div>
+  `;
+}
+
 function _renderExtensionPairingBanner(v) {
   const ep = v.extension_pairing || {};
   const pending = ep.pending || [];
@@ -1210,6 +1302,7 @@ function renderVault() {
   if (!v) { el.innerHTML = `<div class="empty md-surface-card">加载资料库中…</div>`; return; }
 
   const pendingHtml = _renderPendingRequestsCard(v);
+  const apiKeyProposalsHtml = _renderApiKeyProposalsBanner(v);
   const pairingBannerHtml = _renderExtensionPairingBanner(v);
 
   const needsReauth = _needsVaultOwnerReauth(v);
@@ -1262,6 +1355,7 @@ function renderVault() {
         ` : ""}
         <div id="vaultAuthErr" class="vault-auth-err"></div>
       </section>
+      ${apiKeyProposalsHtml}
       ${pairingBannerHtml}
       ${pendingHtml}
       ${_renderLockedDirectPreview(v)}
@@ -1484,6 +1578,7 @@ function renderVault() {
     </div>
 
     ${_renderVaultDiscoveryCard()}
+    ${apiKeyProposalsHtml}
     ${formHtml}
     ${pairingBannerHtml}
     ${pendingHtml}
@@ -2992,6 +3087,69 @@ async function deleteVaultRec(recordId) {
   await fetch(`/api/vault/record/${encodeURIComponent(recordId)}`, { method: "DELETE", headers: _vaultOwnerHeaders() });
   await loadVault();
   showToast("已删除加密记录");
+}
+
+async function confirmVaultApiKeyProposal(proposalId, action = "create_new", targetRecordId = "") {
+  if (!proposalId || _VAULT_BUSY_API_KEY_PROP[proposalId]) return;
+  const lblEl = document.getElementById(`vapLbl_${proposalId}`);
+  const hostsEl = document.getElementById(`vapHosts_${proposalId}`);
+  const label = lblEl ? String(lblEl.value || "").trim() : "";
+  const hostsRaw = hostsEl ? String(hostsEl.value || "").trim() : "";
+  const allowedHosts = hostsRaw
+    ? hostsRaw.split(/[,\n]+/).map(x => x.trim()).filter(Boolean)
+    : null;
+  _VAULT_BUSY_API_KEY_PROP[proposalId] = action || "create_new";
+  renderVault();
+  try {
+    const body = { action: action === "rotate" ? "rotate" : "create_new" };
+    if (targetRecordId) body.target_record_id = targetRecordId;
+    if (label) body.label = label;
+    if (allowedHosts && allowedHosts.length) body.allowed_hosts = allowedHosts;
+    const r = await fetch(`/api/vault/api-key/proposals/${encodeURIComponent(proposalId)}/confirm`, {
+      method: "POST",
+      headers: _vaultOwnerHeaders(),
+      body: JSON.stringify(body),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      showToast("存入失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+      await loadVault();
+      return;
+    }
+    await loadVault();
+    if (j.status === "duplicate") {
+      showToast(`该 API Key 已存在于「${j.existing_record_label || "Vault"}」，已跳过重复写入`);
+      return;
+    }
+    const recLabel = (j.record && j.record.label) || label || "API Key";
+    const preview = j.masked_preview ? `（${j.masked_preview}）` : "";
+    const detail = j.status === "rotated"
+      ? `已原地轮换更新「${recLabel}」${preview}，按 T3 仅盲用加密保存，原内存候选已擦除。`
+      : `已将「${recLabel}」${preview}按 T3 仅盲用加密存入 Vault，明文永不向 AI 暴露。`;
+    openVaultSaveConfirmModal(detail);
+  } finally {
+    delete _VAULT_BUSY_API_KEY_PROP[proposalId];
+  }
+}
+
+async function dismissVaultApiKeyProposal(proposalId) {
+  if (!proposalId || _VAULT_BUSY_API_KEY_PROP[proposalId]) return;
+  _VAULT_BUSY_API_KEY_PROP[proposalId] = "dismiss";
+  renderVault();
+  try {
+    const r = await fetch(`/api/vault/api-key/proposals/${encodeURIComponent(proposalId)}/dismiss`, {
+      method: "POST",
+      headers: _vaultOwnerHeaders(),
+    });
+    await loadVault();
+    if (r.ok) {
+      showToast("已忽略并从内存擦除候选 API Key");
+    } else {
+      showToast("候选 API Key 已过期并清除");
+    }
+  } finally {
+    delete _VAULT_BUSY_API_KEY_PROP[proposalId];
+  }
 }
 
 async function syncVaultReceipts() {
