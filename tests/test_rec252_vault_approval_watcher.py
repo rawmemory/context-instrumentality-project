@@ -348,3 +348,41 @@ def test_rec261_vault_approval_panel_nonactivating_focus_restore_and_ui_refactor
     assert '"改用主口令输入"' in src
     assert ".keyboardShortcut(.escape, modifiers: [])" in src
     assert ".keyboardShortcut(.return, modifiers: .command)" in src
+
+
+def test_rec281_vault_approval_panel_plan_a_eye_icon_trust_origin_and_multicontent() -> None:
+    """REC-281: Quiet macOS Glass (Plan A) native panel with eye-slash blind icon,
+    permanent website trust option, text-only attachment summary, and multi-content scroll cap.
+    """
+    src = _VAULT_SWIFT.read_text(encoding="utf-8")
+
+    # Plan A Quiet macOS Glass adaptive palette + continuous 18pt shell + frosted material
+    assert "private struct VaultPanelPalette" in src
+    assert "private struct VaultQuietActionStyle: ButtonStyle" in src
+    assert ".background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))" in src
+
+    # Blind mode expressed via eye.slash SF Symbol (concise visual signal without verbose badge clutter)
+    assert 'if req.isBlindMode { return "eye.slash.fill" }' in src
+    assert 'Image(systemName: "eye.slash")' in src
+
+    # Permanent website trust option strictly gated to non-attachment blind website modes
+    assert "var supportsPermanentTrust: Bool" in src
+    assert 'if req.supportsPermanentTrust {' in src
+    assert 'title: "以后永远信任该网站"' in src
+    assert "trustOrigin: trustOrigin" in src
+
+    # Text-only attachment rows (zero image preview / zero thumbnail rendering in approval popup)
+    att_row_fn = _extract_swift_function(
+        src, r"private\s+func\s+attachmentSummaryRow\s*\([^)]*\)\s*->\s*some\s+View\s*\{"
+    )
+    assert "NSImage" not in att_row_fn
+    assert "AsyncImage" not in att_row_fn
+    assert "att.displaySlotTitle" in att_row_fn
+    assert "att.filename" in att_row_fn
+
+    # Multi-content compatibility: bounded ScrollView when many items or multi-line/long purpose/command
+    assert "private func shouldScrollDetails(for req: VaultPendingRequest) -> Bool" in src
+    assert "components(separatedBy: .newlines).count > 4" in src
+    assert ".frame(minHeight: estimatedScrollMinHeight(for: req), maxHeight: 272)" in src
+    assert ".frame(minHeight: 156, maxHeight: 200)" in src
+

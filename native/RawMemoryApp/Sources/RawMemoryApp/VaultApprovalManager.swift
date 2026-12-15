@@ -152,6 +152,83 @@ struct VaultPendingRequest: Identifiable, Equatable, Sendable {
         default: return "隐私字段单次确认"
         }
     }
+
+    var displayOriginHost: String {
+        let trimmedTarget = targetOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = !trimmedTarget.isEmpty ? trimmedTarget : (mode == "blind_http" ? httpUrl.trimmingCharacters(in: .whitespacesAndNewlines) : "")
+        guard !candidate.isEmpty else { return "" }
+        if let comps = URLComponents(string: candidate), let host = comps.host, !host.isEmpty {
+            let hostPort = comps.port.map { "\(host):\($0)" } ?? host
+            if comps.scheme?.lowercased() == "http" {
+                return "http://\(hostPort)"
+            }
+            return hostPort
+        }
+        return candidate
+            .replacingOccurrences(of: "https://", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+
+    var hasWebsiteOrigin: Bool {
+        !targetOrigin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Strict security boundary: permanent website trust is ONLY offered for non-attachment blind
+    /// website modes (`blind_grant`, `blind_http`) so T2 plaintext/document prompts cannot silently
+    /// elevate an origin into global T3 `trusted_hosts`.
+    var supportsPermanentTrust: Bool {
+        hasWebsiteOrigin && (mode == "blind_grant" || (mode == "blind_http" && attachmentSummaries.isEmpty))
+    }
+
+    var compactHeaderTitle: String {
+        switch mode {
+        case "blind_grant":
+            return "\(formattedAgentName) 请求自动填表"
+        case "blind_exec":
+            return "\(formattedAgentName) 请求注入凭据"
+        case "blind_copy":
+            return attachmentSummaries.isEmpty
+                ? "\(formattedAgentName) 请求安全复制"
+                : "\(formattedAgentName) 请求复制证件"
+        case "blind_http":
+            return attachmentSummaries.isEmpty
+                ? "\(formattedAgentName) 请求代理调用"
+                : "\(formattedAgentName) 请求上传证件"
+        case "scoped_file":
+            return "\(formattedAgentName) 请求使用证件"
+        default:
+            return "\(formattedAgentName) 请求读取信息"
+        }
+    }
+
+    var compactHeaderSubtitle: String {
+        switch mode {
+        case "scoped_file":
+            return watermark ? "\(ttlSeconds)s 自动擦除 · 动态水印" : "\(ttlSeconds)s 自动擦除 · 只读副本"
+        case "blind_copy":
+            return "防采集剪贴板 · \(copyTtlSeconds)s 清空"
+        case "blind_exec":
+            return "本地命令注入 · 输出脱敏"
+        case "blind_http":
+            return attachmentSummaries.isEmpty ? "受控代理 · 零密钥暴露" : "受控代理 · 零原图暴露"
+        case "blind_grant":
+            return "明文不经过 AI"
+        default:
+            return "单次确认放行"
+        }
+    }
+
+    var targetSummaryText: String {
+        if !displayOriginHost.isEmpty {
+            return displayOriginHost
+        }
+        switch mode {
+        case "blind_exec": return "本地命令执行"
+        case "blind_copy": return "安全剪贴板"
+        case "scoped_file": return "受限临时目录"
+        default: return "本次会话"
+        }
+    }
 }
 
 struct VaultConcealedField: Identifiable, Sendable {
@@ -820,7 +897,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         host.sizingOptions = [.intrinsicContentSize, .preferredContentSize]
         host.safeAreaRegions = []
         let p = VaultApprovalPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 392, height: 220),
+            contentRect: NSRect(x: 0, y: 0, width: 388, height: 220),
             styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -841,7 +918,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         p.standardWindowButton(.miniaturizeButton)?.isHidden = true
         p.standardWindowButton(.zoomButton)?.isHidden = true
         p.contentViewController = host
-        let fit = host.sizeThatFits(in: NSSize(width: 392, height: CGFloat.greatestFiniteMagnitude))
+        let fit = host.sizeThatFits(in: NSSize(width: 388, height: CGFloat.greatestFiniteMagnitude))
         if fit.width > 0 && fit.height > 0 {
             p.setContentSize(fit)
         }
@@ -1194,8 +1271,175 @@ private final class VaultApprovalPanelDelegate: NSObject, NSWindowDelegate {
     }
 }
 
+// MARK: - Quiet macOS Glass Palette (REC-281 · Plan A)
+
+private struct VaultPanelPalette {
+    let isDark: Bool
+
+    var glassTint: Color {
+        isDark
+            ? Color(red: 0.125, green: 0.129, blue: 0.145).opacity(0.62)
+            : Color(red: 0.992, green: 0.992, blue: 0.996).opacity(0.68)
+    }
+
+    var outerStroke: Color {
+        isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.09)
+    }
+
+    var topHighlight: Color {
+        isDark ? Color.white.opacity(0.11) : Color.white.opacity(0.92)
+    }
+
+    var groupFill: Color {
+        isDark ? Color.white.opacity(0.05) : Color.white.opacity(0.76)
+    }
+
+    var groupStroke: Color {
+        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.065)
+    }
+
+    var divider: Color {
+        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.065)
+    }
+
+    var iconTileFill: Color {
+        isDark ? Color.white.opacity(0.09) : Color.white.opacity(0.92)
+    }
+
+    var iconTileStroke: Color {
+        isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08)
+    }
+
+    var ink: Color {
+        isDark
+            ? Color(red: 0.949, green: 0.949, blue: 0.961) // #F2F2F5
+            : Color(red: 0.094, green: 0.094, blue: 0.106) // #18181B
+    }
+
+    var inkSecondary: Color {
+        isDark
+            ? Color(red: 0.627, green: 0.631, blue: 0.663) // #A0A1A9
+            : Color(red: 0.392, green: 0.392, blue: 0.424) // #64646C
+    }
+
+    var inkMuted: Color {
+        isDark
+            ? Color(red: 0.486, green: 0.494, blue: 0.525) // #7C7E86
+            : Color(red: 0.545, green: 0.545, blue: 0.580) // #8B8B94
+    }
+
+    var ctaFill: Color {
+        isDark
+            ? Color(red: 0.949, green: 0.949, blue: 0.961)
+            : Color(red: 0.094, green: 0.094, blue: 0.106)
+    }
+
+    var ctaInk: Color {
+        isDark
+            ? Color(red: 0.078, green: 0.078, blue: 0.090)
+            : Color.white
+    }
+
+    var secondaryBtnFill: Color {
+        isDark ? Color.white.opacity(0.085) : Color.black.opacity(0.055)
+    }
+
+    var secondaryBtnStroke: Color {
+        isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.06)
+    }
+
+    var closeFill: Color {
+        isDark ? Color.white.opacity(0.085) : Color.black.opacity(0.055)
+    }
+
+    var inputFill: Color {
+        isDark ? Color.black.opacity(0.28) : Color.white.opacity(0.92)
+    }
+
+    var inputStroke: Color {
+        isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.13)
+    }
+
+    var originPillFill: Color {
+        isDark ? Color(red: 0.541, green: 0.706, blue: 0.973).opacity(0.14) : Color(red: 0.114, green: 0.306, blue: 0.847).opacity(0.085)
+    }
+
+    var originPillInk: Color {
+        isDark ? Color(red: 0.541, green: 0.706, blue: 0.973) : Color(red: 0.114, green: 0.306, blue: 0.847)
+    }
+
+    var blindPillFill: Color {
+        isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.055)
+    }
+
+    var blindPillInk: Color {
+        isDark ? Color(red: 0.82, green: 0.84, blue: 0.90) : Color(red: 0.25, green: 0.26, blue: 0.30)
+    }
+
+    var okFill: Color {
+        isDark ? Color(red: 0.204, green: 0.827, blue: 0.541).opacity(0.15) : Color(red: 0.094, green: 0.475, blue: 0.306).opacity(0.10)
+    }
+
+    var okInk: Color {
+        isDark ? Color(red: 0.431, green: 0.906, blue: 0.659) : Color(red: 0.094, green: 0.475, blue: 0.306)
+    }
+
+    var warnFill: Color {
+        isDark ? Color(red: 0.961, green: 0.690, blue: 0.255).opacity(0.15) : Color(red: 0.631, green: 0.384, blue: 0.027).opacity(0.10)
+    }
+
+    var warnInk: Color {
+        isDark ? Color(red: 0.988, green: 0.827, blue: 0.302) : Color(red: 0.573, green: 0.251, blue: 0.055)
+    }
+
+    var dangerFill: Color {
+        isDark ? Color(red: 0.949, green: 0.545, blue: 0.510).opacity(0.14) : Color(red: 0.706, green: 0.137, blue: 0.094).opacity(0.08)
+    }
+
+    var dangerInk: Color {
+        isDark ? Color(red: 0.949, green: 0.545, blue: 0.510) : Color(red: 0.706, green: 0.137, blue: 0.094)
+    }
+}
+
+private struct VaultQuietActionStyle: ButtonStyle {
+    let fill: Color
+    let foreground: Color
+    let stroke: Color?
+    let height: CGFloat
+
+    init(fill: Color, foreground: Color, stroke: Color? = nil, height: CGFloat = 36) {
+        self.fill = fill
+        self.foreground = foreground
+        self.stroke = stroke
+        self.height = height
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(foreground)
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(fill.opacity(configuration.isPressed ? 0.82 : 1.0))
+            )
+            .overlay(
+                Group {
+                    if let stroke {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(stroke, lineWidth: 1)
+                    }
+                }
+            )
+            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
+            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+    }
+}
+
 private struct VaultApprovalPanelView: View {
     @ObservedObject var coordinator: VaultApprovalCoordinator
+    @Environment(\.colorScheme) private var colorScheme
     @State private var checkedFields: Set<String> = []
     @State private var checkedAttachments: Set<String> = []
     @State private var currentReqId: String = ""
@@ -1204,6 +1448,10 @@ private struct VaultApprovalPanelView: View {
     @State private var trustOrigin: Bool = false
     @State private var showManualPassphrase: Bool = false
     @FocusState private var passphraseFocused: Bool
+
+    private var palette: VaultPanelPalette {
+        VaultPanelPalette(isDark: colorScheme == .dark)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1220,12 +1468,20 @@ private struct VaultApprovalPanelView: View {
                 emptyStateView
             }
         }
-        .padding(18)
-        .frame(width: 392)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(16)
+        .frame(width: 388)
+        .background(palette.glassTint, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [palette.topHighlight, palette.outerStroke, palette.outerStroke],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1
+                )
         )
         .fixedSize(horizontal: true, vertical: true)
     }
@@ -1251,150 +1507,172 @@ private struct VaultApprovalPanelView: View {
     }
 
     private var emptyStateView: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "checkmark.shield")
-                .font(.system(size: 24, weight: .medium))
-                .foregroundStyle(.secondary)
+        VStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(palette.okFill)
+                    .frame(width: 44, height: 44)
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(palette.okInk)
+            }
             Text("当前没有待审批的 Vault 请求")
                 .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(palette.ink)
             Button("关闭") { coordinator.dismissPanel() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
+                .buttonStyle(VaultQuietActionStyle(fill: palette.ctaFill, foreground: palette.ctaInk, height: 34))
+                .frame(width: 128)
                 .keyboardShortcut(.escape, modifiers: [])
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
+    }
+
+    private func headerIconName(for req: VaultPendingRequest) -> String {
+        if req.isBlindMode { return "eye.slash.fill" }
+        if req.isScopedFileMode { return "doc.text.fill" }
+        return "key.fill"
+    }
+
+    private func shouldScrollDetails(for req: VaultPendingRequest) -> Bool {
+        let itemCount = req.requestedFields.count + req.attachmentSummaries.count
+        if itemCount > 4 { return true }
+        if req.purpose.count > 96 || req.purpose.components(separatedBy: .newlines).count > 4 { return true }
+        if !req.command.isEmpty && req.command.joined(separator: " ").count > 72 { return true }
+        if req.mode == "blind_http" && !req.httpUrl.isEmpty && itemCount > 2 { return true }
+        return false
+    }
+
+    private func estimatedScrollMinHeight(for req: VaultPendingRequest) -> CGFloat {
+        let itemCount = req.requestedFields.count + req.attachmentSummaries.count
+        let purposeLines = max(
+            req.purpose.components(separatedBy: .newlines).count,
+            Int(ceil(Double(max(1, req.purpose.count)) / 24.0))
+        )
+        let codeExtra: CGFloat = (!req.command.isEmpty || (req.mode == "blind_http" && !req.httpUrl.isEmpty)) ? 44 : 0
+        let est = CGFloat(60 + min(purposeLines, 8) * 18 + itemCount * 30) + codeExtra
+        return min(272, max(112, est))
     }
 
     @ViewBuilder
     private func pendingRequestView(_ req: VaultPendingRequest) -> some View {
         let usingManualMode = !coordinator.hasKeychainPassphrase || showManualPassphrase
-        let queueSuffix = coordinator.pendingRequests.count > 1 ? " · 队列共 \(coordinator.pendingRequests.count) 项" : ""
+        let queueCount = coordinator.pendingRequests.count
 
-        HStack(alignment: .center, spacing: 10) {
+        // 1. Quiet macOS Header: Who + Action + Eye icon (blind) + Circular Close
+        HStack(alignment: .center, spacing: 11) {
             ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.primary.opacity(0.07))
-                    .frame(width: 32, height: 32)
-                Image(systemName: req.isScopedFileMode ? "doc.viewfinder" : (req.isBlindMode ? "lock.shield" : "key.fill"))
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.primary.opacity(0.85))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(palette.iconTileFill)
+                    .frame(width: 36, height: 36)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(palette.iconTileStroke, lineWidth: 1)
+                    )
+                Image(systemName: headerIconName(for: req))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(palette.ink)
             }
+            .help(req.isBlindMode ? "盲填保护：明文永不给 AI" : req.modeBadgeTitle)
+
             VStack(alignment: .leading, spacing: 2) {
-                Text(req.modeBadgeTitle)
+                Text(req.compactHeaderTitle)
                     .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(palette.ink)
                     .lineLimit(1)
-                Text("\(req.formattedAgentName) 请求访问\(queueSuffix)")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                HStack(spacing: 5) {
+                    Text(req.compactHeaderSubtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.inkSecondary)
+                        .lineLimit(1)
+                    if queueCount > 1 {
+                        Text("· 队列 1/\(queueCount)")
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.inkMuted)
+                    }
+                }
             }
-            Spacer(minLength: 6)
+
+            Spacer(minLength: 4)
+
             Button {
                 coordinator.dismissPanel()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-                    .background(Color.primary.opacity(0.06), in: Circle())
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.inkSecondary)
+                    .frame(width: 24, height: 24)
+                    .background(palette.closeFill, in: Circle())
             }
             .buttonStyle(.plain)
             .help("稍后处理")
             .accessibilityLabel("关闭")
         }
 
-        // Purpose & bound origin summary card
-        VStack(alignment: .leading, spacing: 8) {
-            Text(req.purpose.isEmpty ? "申请单次访问本地加密资料" : req.purpose)
-                .font(.system(size: 12.5))
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if !req.targetOrigin.isEmpty {
-                HStack(spacing: 5) {
-                    Image(systemName: "globe")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                    Text(req.targetOrigin)
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Color.accentColor)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+        // 2. Single Unified Inset Grouped Card (Target website + Purpose + Requested items, multi-content safe)
+        Group {
+            if shouldScrollDetails(for: req) {
+                ScrollView(.vertical, showsIndicators: true) {
+                    unifiedDetailGroup(req)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.accentColor.opacity(0.10), in: Capsule())
+                .frame(minHeight: estimatedScrollMinHeight(for: req), maxHeight: 272)
+            } else {
+                unifiedDetailGroup(req)
             }
+        }
+        .background(palette.groupFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(palette.groupStroke, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-            if req.mode == "blind_exec" && !req.command.isEmpty {
-                Text(req.command.joined(separator: " "))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(3)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
-            } else if req.mode == "blind_http" && !req.httpUrl.isEmpty {
-                Text("\(req.httpMethod.isEmpty ? "GET" : req.httpMethod) \(req.httpUrl)")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
-            } else if req.mode == "blind_copy" {
-                Text("批准后仅写入防采集剪贴板（\(req.copyTtlSeconds)s 后自动清空，明文永不给 AI）")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+        // 3. Permanent website trust option ("以后永远信任该网站") strictly for non-attachment blind website modes
+        if req.supportsPermanentTrust {
+            quietCheckToggleRow(
+                isOn: $trustOrigin,
+                title: "以后永远信任该网站",
+                trailingText: req.displayOriginHost,
+                subtitle: "加入信任网站列表，可在资料库随时撤销"
+            )
+        }
+
+        // 4. Error banner (if biometric or passphrase failed)
+        if !coordinator.errorMessage.isEmpty {
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.dangerInk)
+                    .padding(.top, 1.5)
+                Text(coordinator.errorMessage)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.dangerInk)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        }
-        .padding(11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
-        )
-
-        // Human-readable requested fields & attachments (capped height with scroll when tall)
-        if !req.requestedFields.isEmpty || req.isScopedFileMode || !req.attachmentSummaries.isEmpty {
-            let needsScroll = req.requestedFields.count + req.attachmentSummaries.count > 5
-            Group {
-                if needsScroll {
-                    ScrollView {
-                        requestedItemsContent(req)
-                    }
-                    .frame(maxHeight: 196)
-                } else {
-                    requestedItemsContent(req)
-                }
-            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.dangerFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
 
-        if req.mode == "blind_grant" && !req.targetOrigin.isEmpty {
-            Toggle("以后信任 \(req.targetOrigin)（下次对话声明可直接盲用）", isOn: $trustOrigin)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-        }
-
-        if !coordinator.errorMessage.isEmpty {
-            Text(coordinator.errorMessage)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.red)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-
-        // Primary actions: Touch ID-first when Keychain passphrase is stored; manual passphrase collapsed on demand
+        // 5. Primary actions: Touch ID-first when Keychain passphrase is stored; manual passphrase collapsed on demand
         VStack(alignment: .leading, spacing: 8) {
             if usingManualMode {
                 HStack(spacing: 8) {
                     SecureField("输入 Vault 主口令", text: $passphrase)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(palette.ink)
+                        .padding(.horizontal, 10)
+                        .frame(height: 34)
+                        .background(palette.inputFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(passphraseFocused ? palette.originPillInk.opacity(0.65) : palette.inputStroke, lineWidth: 1)
+                        )
                         .focused($passphraseFocused)
                         .onSubmit {
                             guard canApprove(req, requirePassphrase: true) else { return }
@@ -1411,7 +1689,7 @@ private struct VaultApprovalPanelView: View {
                             }
                         }
 
-                    Button(req.isBlindMode ? "口令批准" : "批准") {
+                    Button {
                         Task {
                             await coordinator.approveRequest(
                                 req,
@@ -1423,24 +1701,35 @@ private struct VaultApprovalPanelView: View {
                                 trustOrigin: trustOrigin
                             )
                         }
+                    } label: {
+                        Text(coordinator.isDeciding ? "处理中…" : "口令批准")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(VaultQuietActionStyle(fill: palette.ctaFill, foreground: palette.ctaInk, height: 34))
+                    .frame(width: 96)
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!canApprove(req, requirePassphrase: true))
+                    .opacity(canApprove(req, requirePassphrase: true) ? 1.0 : 0.42)
                 }
 
                 if !coordinator.hasKeychainPassphrase {
-                    Toggle("存入本机钥匙串，下次直接 Touch ID 一键审批", isOn: $saveToKeychain)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                    quietCheckToggleRow(
+                        isOn: $saveToKeychain,
+                        title: "存入本机钥匙串，下次直接 Touch ID 一键审批",
+                        trailingText: nil,
+                        subtitle: nil,
+                        compact: true
+                    )
                 }
 
-                HStack {
-                    Button("拒绝") {
+                HStack(spacing: 12) {
+                    Button {
                         Task { await coordinator.denyRequest(req) }
+                    } label: {
+                        Text("拒绝")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(palette.dangerInk)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                     .keyboardShortcut(.escape, modifiers: [])
                     .disabled(coordinator.isDeciding)
 
@@ -1453,24 +1742,37 @@ private struct VaultApprovalPanelView: View {
                         }
                         .buttonStyle(.plain)
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.inkSecondary)
                     }
 
                     Button("稍后处理") { coordinator.dismissPanel() }
                         .buttonStyle(.plain)
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.inkSecondary)
                 }
-                .padding(.top, 2)
+                .padding(.top, 4)
+                .overlay(alignment: .top) {
+                    Rectangle().fill(palette.divider).frame(height: 1)
+                }
             } else {
                 HStack(spacing: 8) {
-                    Button("拒绝") {
+                    Button {
                         Task { await coordinator.denyRequest(req) }
+                    } label: {
+                        Text("拒绝")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+                    .buttonStyle(
+                        VaultQuietActionStyle(
+                            fill: palette.secondaryBtnFill,
+                            foreground: palette.ink,
+                            stroke: palette.secondaryBtnStroke,
+                            height: 36
+                        )
+                    )
+                    .frame(width: 102)
                     .keyboardShortcut(.escape, modifiers: [])
                     .disabled(coordinator.isDeciding)
+                    .opacity(coordinator.isDeciding ? 0.5 : 1.0)
 
                     Button {
                         Task {
@@ -1487,15 +1789,14 @@ private struct VaultApprovalPanelView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "touchid")
-                            Text(req.isBlindMode ? "Touch ID 批准盲用" : "Touch ID 批准")
-                                .fontWeight(.semibold)
+                                .font(.system(size: 14, weight: .medium))
+                            Text(coordinator.isDeciding ? "验证中…" : "Touch ID 批准")
                         }
-                        .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
+                    .buttonStyle(VaultQuietActionStyle(fill: palette.ctaFill, foreground: palette.ctaInk, height: 36))
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!canApprove(req, requirePassphrase: false))
+                    .opacity(canApprove(req, requirePassphrase: false) ? 1.0 : 0.42)
                 }
 
                 HStack {
@@ -1507,166 +1808,386 @@ private struct VaultApprovalPanelView: View {
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.inkSecondary)
 
                     Spacer()
 
                     Button("稍后处理") { coordinator.dismissPanel() }
                         .buttonStyle(.plain)
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.inkSecondary)
                 }
-                .padding(.top, 2)
+                .padding(.top, 6)
+                .overlay(alignment: .top) {
+                    Rectangle().fill(palette.divider).frame(height: 1)
+                }
             }
         }
     }
 
     @ViewBuilder
-    private func requestedItemsContent(_ req: VaultPendingRequest) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !req.requestedFields.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("允许本次放行的信息")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    ForEach(req.requestedFields, id: \.self) { fk in
-                        Toggle(isOn: Binding(
-                            get: { checkedFields.contains(fk) },
-                            set: { on in
-                                if on { checkedFields.insert(fk) } else { checkedFields.remove(fk) }
-                            }
-                        )) {
-                            Text(req.displayFieldLabel(for: fk))
-                                .font(.system(size: 12.5, weight: .medium))
-                        }
-                        .toggleStyle(.checkbox)
+    private func unifiedDetailGroup(_ req: VaultPendingRequest) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Section A: What website / target + Blind eye icon + Purpose
+            VStack(alignment: .leading, spacing: 7) {
+                let hasSite = !req.displayOriginHost.isEmpty
+                HStack(alignment: .center, spacing: 6) {
+                    HStack(spacing: 5) {
+                        Image(systemName: hasSite ? "globe" : (req.mode == "blind_exec" ? "terminal" : (req.mode == "blind_copy" ? "doc.on.clipboard" : "folder")))
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text(req.targetSummaryText)
+                            .font(.system(size: 11.5, weight: .medium, design: hasSite ? .monospaced : .default))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .foregroundStyle(hasSite ? palette.originPillInk : palette.inkSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(hasSite ? palette.originPillFill : palette.blindPillFill, in: Capsule())
+                    .help(req.hasWebsiteOrigin ? req.targetOrigin : (req.mode == "blind_http" && !req.httpUrl.isEmpty ? req.httpUrl : req.targetSummaryText))
+
+                    Spacer(minLength: 4)
+
+                    if req.isBlindMode {
+                        Image(systemName: "eye.slash")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.blindPillInk)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(palette.blindPillFill, in: Capsule())
+                            .help("盲填保护：明文永不给 AI")
+                            .accessibilityLabel("盲填模式")
+                    } else if req.isScopedFileMode {
+                        Text("\(req.ttlSeconds)s 擦除")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.warnInk)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(palette.warnFill, in: Capsule())
                     }
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                Text(req.purpose.isEmpty ? "申请单次使用本地加密资料" : req.purpose)
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineSpacing(2)
+
+                if req.mode == "blind_exec" && !req.command.isEmpty {
+                    Text(req.command.joined(separator: " "))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(palette.inkSecondary)
+                        .lineLimit(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(palette.blindPillFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                } else if req.mode == "blind_http" && !req.httpUrl.isEmpty {
+                    Text("\(req.httpMethod.isEmpty ? "GET" : req.httpMethod) \(req.httpUrl)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(palette.inkSecondary)
+                        .lineLimit(3)
+                        .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(palette.blindPillFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            // Section B: Requested fields (hairline divider inside same Inset Group)
+            if !req.requestedFields.isEmpty {
+                Rectangle().fill(palette.divider).frame(height: 1)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("请求使用的信息")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.inkMuted)
+                        .padding(.bottom, 2)
+
+                    ForEach(req.requestedFields, id: \.self) { fk in
+                        let isChecked = checkedFields.contains(fk)
+                        Button {
+                            if isChecked { checkedFields.remove(fk) } else { checkedFields.insert(fk) }
+                        } label: {
+                            HStack(spacing: 8) {
+                                quietCheckmarkBox(checked: isChecked)
+                                Text(req.displayFieldLabel(for: fk))
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(palette.ink)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if req.isBlindMode {
+                                    Image(systemName: "eye.slash")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(palette.inkMuted)
+                                        .help("盲填 · 明文不给 AI")
+                                }
+                            }
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
             }
 
+            // Section C: Requested document/image attachments (text-only: NO image thumbnails or zoom)
             if req.isScopedFileMode || !req.attachmentSummaries.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(req.isScopedFileMode ? "允许本次临时交付的证件原件" : "涉及的加密证件原件")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
+                Rectangle().fill(palette.divider).frame(height: 1)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(req.isScopedFileMode ? "请求使用的证件 / 文件" : "涉及的证件 / 文件")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(palette.inkMuted)
+                        Spacer(minLength: 4)
+                        if req.watermark {
+                            Text("含水印")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(palette.originPillInk)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(palette.originPillFill, in: Capsule())
+                        }
+                    }
+                    .padding(.bottom, 1)
+
                     ForEach(req.attachmentSummaries) { att in
                         if req.isScopedFileMode {
-                            Toggle(isOn: Binding(
-                                get: { checkedAttachments.contains(att.attachmentId) },
-                                set: { on in
-                                    if on { checkedAttachments.insert(att.attachmentId) } else { checkedAttachments.remove(att.attachmentId) }
+                            let isChecked = checkedAttachments.contains(att.attachmentId)
+                            Button {
+                                if isChecked {
+                                    checkedAttachments.remove(att.attachmentId)
+                                } else {
+                                    checkedAttachments.insert(att.attachmentId)
                                 }
-                            )) {
-                                attachmentSummaryRow(att)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    quietCheckmarkBox(checked: isChecked)
+                                    attachmentSummaryRow(att)
+                                }
+                                .padding(.vertical, 2.5)
+                                .contentShape(Rectangle())
                             }
-                            .toggleStyle(.checkbox)
+                            .buttonStyle(.plain)
                         } else {
                             attachmentSummaryRow(att)
+                                .padding(.vertical, 2.5)
                         }
                     }
-                    HStack(spacing: 6) {
-                        if req.isScopedFileMode {
-                            Text("\(req.ttlSeconds)s 后自动擦除")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.primary.opacity(0.07), in: Capsule())
-                        }
-                        if req.watermark {
-                            Text("含动态水印")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(Color.accentColor)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.12), in: Capsule())
-                        }
-                    }
+
                     if req.isScopedFileMode {
-                        Text("仅在本地受限临时目录生成只读副本，到期或锁定资料库立即擦除")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                        Text("仅生成只读临时副本，\(req.ttlSeconds)s 后或锁定资料库即刻擦除")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.inkMuted)
+                            .padding(.top, 2)
                     }
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
             }
         }
+    }
+
+    @ViewBuilder
+    private func quietCheckmarkBox(checked: Bool) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(checked ? palette.ctaFill : Color.clear)
+                .frame(width: 16, height: 16)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(checked ? palette.ctaFill : palette.inputStroke, lineWidth: 1.2)
+                )
+            if checked {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(palette.ctaInk)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func quietCheckToggleRow(
+        isOn: Binding<Bool>,
+        title: String,
+        trailingText: String?,
+        subtitle: String?,
+        compact: Bool = false
+    ) -> some View {
+        Button {
+            isOn.wrappedValue.toggle()
+        } label: {
+            HStack(alignment: subtitle == nil ? .center : .top, spacing: 8) {
+                quietCheckmarkBox(checked: isOn.wrappedValue)
+                    .padding(.top, subtitle == nil ? 0 : 1)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    HStack(spacing: 5) {
+                        Text(title)
+                            .font(.system(size: compact ? 11.5 : 12, weight: .medium))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(trailingText == nil ? 2 : 1)
+                            .layoutPriority(1)
+                        if let trailingText, !trailingText.isEmpty {
+                            Text(trailingText)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(palette.inkSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.inkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, compact ? 2 : 10)
+            .padding(.vertical, compact ? 2 : 8)
+            .background(
+                Group {
+                    if !compact {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(palette.groupFill)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(isOn.wrappedValue ? palette.ink.opacity(0.22) : palette.groupStroke, lineWidth: 1)
+                            )
+                    }
+                }
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
     private func attachmentSummaryRow(_ att: VaultAttachmentSummary) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: att.mimeType == "application/pdf" ? "doc.richtext" : "photo")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(att.displaySlotTitle)
-                    .font(.system(size: 12.5, weight: .medium))
-                Text(att.formattedByteSize.isEmpty ? att.filename : "\(att.filename) · \(att.formattedByteSize)")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+        HStack(spacing: 7) {
+            Text(att.displaySlotTitle)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+            Spacer(minLength: 6)
+            Text(att.formattedByteSize.isEmpty ? att.filename : "\(att.filename) · \(att.formattedByteSize)")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(palette.inkMuted)
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
     }
 
     private var approvedGrantSuccessView: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
+            HStack(alignment: .center, spacing: 11) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.green.opacity(0.14))
-                        .frame(width: 30, height: 30)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(palette.okFill)
+                        .frame(width: 36, height: 36)
                     Image(systemName: "checkmark.shield.fill")
-                        .font(.system(size: 15))
-                        .foregroundStyle(.green)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(palette.okInk)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("已签发单次绑定域名盲填令牌")
+                    Text("已签发单次绑定盲填令牌")
                         .font(.system(size: 13.5, weight: .semibold))
-                    Text("明文从未发送给 AI · 绑定 \(coordinator.approvedGrantOrigin)")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-
-            Text("若目标浏览器已安装 MV3 扩展将自动盲填；否则可点下方按钮做防采集安全粘贴（20 秒自动清空）：")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            VStack(spacing: 4) {
-                ForEach(coordinator.approvedGrantFields) { f in
-                    HStack {
-                        Text(f.label)
-                            .font(.system(size: 12.5, weight: .medium))
-                        Spacer()
-                        Button(coordinator.copiedFieldKey == f.key ? "已安全复制 (20s)" : "安全复制") {
-                            coordinator.copyConcealedField(f)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .foregroundStyle(palette.ink)
+                    HStack(spacing: 4) {
+                        Image(systemName: "eye.slash")
+                            .font(.system(size: 10))
+                        Text(coordinator.approvedGrantOrigin)
+                            .font(.system(size: 11, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
-                    .padding(.vertical, 3)
+                    .foregroundStyle(palette.inkSecondary)
                 }
-            }
-            .padding(10)
-            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-
-            HStack {
-                Spacer()
-                Button("完成并关闭") {
+                Spacer(minLength: 4)
+                Button {
                     coordinator.dismissPanel()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.inkSecondary)
+                        .frame(width: 24, height: 24)
+                        .background(palette.closeFill, in: Circle())
                 }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.escape, modifiers: [])
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                Text("浏览器已装扩展将自动盲填；如需手动粘贴，点击下方安全复制（20s 后自动清空）：")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+
+                Rectangle().fill(palette.divider).frame(height: 1)
+
+                Group {
+                    if coordinator.approvedGrantFields.count > 5 {
+                        ScrollView(.vertical, showsIndicators: true) {
+                            concealedFieldsList
+                        }
+                        .frame(minHeight: 156, maxHeight: 200)
+                    } else {
+                        concealedFieldsList
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            }
+            .background(palette.groupFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(palette.groupStroke, lineWidth: 1)
+            )
+
+            Button("完成并关闭") {
+                coordinator.dismissPanel()
+            }
+            .buttonStyle(VaultQuietActionStyle(fill: palette.ctaFill, foreground: palette.ctaInk, height: 36))
+            .keyboardShortcut(.escape, modifiers: [])
+        }
+    }
+
+    private var concealedFieldsList: some View {
+        VStack(spacing: 6) {
+            ForEach(coordinator.approvedGrantFields) { f in
+                let copied = coordinator.copiedFieldKey == f.key
+                HStack {
+                    Text(f.label)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button {
+                        coordinator.copyConcealedField(f)
+                    } label: {
+                        Text(copied ? "已复制 (20s)" : "安全复制")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(copied ? palette.okInk : palette.ink)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(copied ? palette.okFill : palette.secondaryBtnFill)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 2)
             }
         }
     }

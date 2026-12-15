@@ -76,32 +76,48 @@
 
 <div class="toast" id="toast"></div>
 
-<!-- Encrypted Vault Attachment Preview Modal -->
-<div class="modal-bg hidden" id="previewModal" onclick="if(event.target===this) closePreviewModal()">
-  <div class="modal-box">
-    <div class="modal-head">
-      <strong id="previewTitle" style="font-size:13px;">加密附件预览</strong>
-      <div style="display:flex;gap:6px;align-items:center;">
+<!-- Encrypted Vault Attachment Preview Modal (REC-281 Plan A) -->
+<div class="modal-bg hidden" id="previewModal" role="dialog" aria-modal="true" aria-labelledby="previewTitle" onclick="if(event.target===this) closePreviewModal()">
+  <div class="modal-box vault-preview-box">
+    <div class="modal-head vault-preview-head">
+      <div class="vault-preview-title-wrap">
+        <span id="previewSlotBadge" class="vault-preview-slot hidden"></span>
+        <strong id="previewTitle" class="vault-preview-title">加密附件预览</strong>
+      </div>
+      <button type="button" class="vault-modal-close-btn" onclick="closePreviewModal()" title="关闭 (ESC)" aria-label="关闭">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="modal-body vault-preview-body" id="previewBody"></div>
+    <div class="vault-preview-foot">
+      <span class="vault-preview-sec-badge">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span>仅内存解密 · 锁定即擦除</span>
+      </span>
+      <div class="vault-preview-actions">
         <a id="previewOpenLink" href="#" target="_blank" class="md-btn md-btn--outlined md-btn--compact" style="text-decoration:none;">新标签打开</a>
         <button type="button" class="md-btn md-btn--tonal md-btn--compact" onclick="closePreviewModal()">关闭</button>
       </div>
     </div>
-    <div class="modal-body" id="previewBody"></div>
   </div>
 </div>
 
-<!-- Vault Save Confirmation Dialog (REC-263) -->
+<!-- Vault Save Confirmation Dialog (REC-263 / REC-281 Plan A) -->
 <div class="modal-bg hidden" id="vaultSaveConfirmModal" role="dialog" aria-modal="true" aria-labelledby="vaultSaveConfirmTitle" aria-describedby="vaultSaveConfirmDesc">
   <div class="modal-box vault-confirm-box">
     <div class="vault-confirm-body">
       <div class="vault-confirm-icon" aria-hidden="true">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11.2 14.2 15.5 9.8"/></svg>
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11.2 14.2 15.5 9.8"/></svg>
       </div>
       <h3 class="vault-confirm-title" id="vaultSaveConfirmTitle">已成功保存到 Vault</h3>
       <p class="vault-confirm-desc" id="vaultSaveConfirmDesc">内容已加密保存到本地 Vault。</p>
+      <div class="vault-confirm-meta mono" aria-hidden="true">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <span>AES-256-GCM · 仅存本机</span>
+      </div>
     </div>
     <div class="vault-confirm-foot">
-      <button type="button" class="md-btn md-btn--filled md-btn--compact" id="vaultSaveConfirmOkBtn" data-vault-confirm-close="1">知道了</button>
+      <button type="button" class="md-btn md-btn--filled" id="vaultSaveConfirmOkBtn" data-vault-confirm-close="1">知道了</button>
     </div>
   </div>
 </div>

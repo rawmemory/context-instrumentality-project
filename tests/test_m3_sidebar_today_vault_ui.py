@@ -2240,3 +2240,253 @@ def test_rec264_about_rail_title_webkit_flex_and_no_store_cache_guards(tmp_path:
     assert "webView.reload()" not in swift_src
     assert "URLRequest(url: url)" not in swift_src
 
+
+def test_rec281_vault_modals_plan_a_no_zoom_eye_icon_and_permanent_trust(tmp_path: Path) -> None:
+    """REC-281: Plan A workbench Vault modals:
+    - #previewModal fixes flex-direction: column, removes click-to-zoom, displays zero-cache badge, and revokes ObjectURLs on close/lock
+    - #vaultSaveConfirmModal displays Plan A encryption reassurance without leaking secrets
+    - Pending request cards use eye-slash icon for blind modes and support permanent website trust on website origins
+    """
+    css = (
+        Path(__file__).resolve().parents[1]
+        / "packages"
+        / "eval"
+        / "src"
+        / "context_eval"
+        / "workbench_assets"
+        / "workbench.css"
+    ).read_text(encoding="utf-8")
+    assert "flex-direction: column;" in css
+    assert ".vault-preview-img.is-zoomed" not in css
+
+    script = """
+const { JSDOM } = require('jsdom');
+const fs = require('fs');
+const { html } = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+
+const dom = new JSDOM(html, {
+  url: 'http://127.0.0.1:8765/#vault',
+  runScripts: 'dangerously',
+  beforeParse(win) {
+    win.__errs = [];
+    win.__revoked = [];
+    win.__created = [];
+    win.__decidePayloads = [];
+    win.__blindSettingsPosts = [];
+    win.__trustedHosts = ['https://github.com', 'https://vercel.com'];
+    win.__unlocked = true;
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
+    win.scrollTo = () => {};
+    win.URL.createObjectURL = () => {
+      const u = `blob:http://127.0.0.1:8765/mock-${win.__created.length + 1}`;
+      win.__created.push(u);
+      return u;
+    };
+    win.URL.revokeObjectURL = (u) => { win.__revoked.push(u); };
+    const ok = (obj) => Promise.resolve({ ok: true, status: 200, json: async () => obj, text: async () => JSON.stringify(obj) });
+    win.fetch = (url, opts) => {
+      const u = String(url);
+      if (u.startsWith('/api/vault/status')) {
+        return ok({
+          initialized: true,
+          unlocked: win.__unlocked,
+          owner_session_valid: win.__unlocked,
+          subjects: [{ subject_id: 'self' }],
+          records: [{
+            id: 'rec_id1',
+            kind: 'identity_doc',
+            subject_id: 'self',
+            label: '本人身份证',
+            field_catalog: [],
+            attachments: [{
+              attachment_id: 'att_front_1',
+              slot: 'id_front',
+              slot_label: '身份证人像面',
+              label: '身份证正面',
+              filename: 'id_front_sample.webp',
+              mime_type: 'image/webp',
+              byte_size: 120000,
+              width: 1920,
+              height: 1210,
+              access_tier: 'approval_required',
+            }],
+          }],
+          pending_requests: [
+            {
+              id: 'req_bg_1',
+              mode: 'blind_grant',
+              agent_name: 'antigravity',
+              purpose: '登录 GitHub 检查发布',
+              target_origin: 'https://github.com',
+              requested_fields: ['username', 'password'],
+              requested_field_labels: { username: '登录账号', password: '登录密码' },
+            },
+            {
+              id: 'req_http_1',
+              mode: 'blind_http',
+              agent_name: 'codex',
+              purpose: '调用部署状态接口',
+              target_origin: 'https://api.vercel.com',
+              http_method: 'GET',
+              http_url: 'https://api.vercel.com/v6/deployments',
+              requested_fields: [],
+              attachment_summaries: [],
+            },
+            {
+              id: 'req_exec_1',
+              mode: 'blind_exec',
+              agent_name: 'codex',
+              purpose: '本地执行发布脚本',
+              command: ['python3', 'release.py'],
+              requested_fields: [],
+            },
+            {
+              id: 'req_t2_1',
+              mode: 'scoped_fields',
+              agent_name: 'antigravity',
+              purpose: '填写联系手机',
+              target_origin: 'https://vendor.example.com',
+              requested_fields: ['phone'],
+            },
+          ],
+          pending_requests_count: 4,
+          blind_settings: { blind_approval_mode: 'natural_language', trusted_hosts: win.__trustedHosts },
+          extension_pairing: { paired: false, pending: [] },
+        });
+      }
+      if (u.startsWith('/api/vault/blind-settings') && opts && opts.method === 'POST') {
+        const body = JSON.parse(opts.body || '{}');
+        win.__blindSettingsPosts.push(body);
+        if (Array.isArray(body.trusted_hosts)) win.__trustedHosts = body.trusted_hosts;
+        return ok({ blind_approval_mode: 'natural_language', trusted_hosts: win.__trustedHosts });
+      }
+      if (u.startsWith('/api/vault/requests/')) {
+        if (opts && opts.method === 'POST') {
+          win.__decidePayloads.push({ url: u, body: JSON.parse(opts.body || '{}') });
+          return ok({ ok: true });
+        }
+        return ok({ requests: [] });
+      }
+      if (u.startsWith('/api/vault/attachment/')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          blob: async () => new win.Blob(['fake-img'], { type: 'image/webp' }),
+        });
+      }
+      if (u.startsWith('/api/vault/autofill/')) {
+        return ok({ basic_fields: {}, phones: [], emails: [], addresses: [], documents: [], bank_accounts: [], payment_cards: [], credentials: [], api_keys: [], custom_fields: {}, tier_policy: {} });
+      }
+      if (u.startsWith('/api/vault/lock')) {
+        win.__unlocked = false;
+        return ok({ ok: true });
+      }
+      if (u.startsWith('/api/vault/extension/pair/status')) return ok({ paired: false, pending: [] });
+      if (u.startsWith('/api/v1/today/pulse')) return ok({ recall: {}, rhythm: { active_sources_count: 1, days: [] }, echoes: [], recent_memories: [] });
+      if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
+      if (u.startsWith('/api/agents/status')) return ok({ clients: [], connected_count: 0, installed_count: 0 });
+      if (u.startsWith('/api/v1/connect/overview')) return ok({ ok: true, sources: { active_count: 0, items: [] }, local: { connected_count: 0, detected_count: 0, clients: [] }, remote: { running: false, grants: [], recent_audit: [] } });
+      if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
+      if (u.startsWith('/api/plugins')) return ok({ plugins: [] });
+      if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
+      if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
+      return ok({});
+    };
+  },
+});
+
+async function run() {
+  const w = dom.window;
+  const doc = w.document;
+  const tick = (ms = 90) => new Promise((r) => setTimeout(r, ms));
+  await tick(260);
+  const tab = doc.getElementById('tab-vault');
+
+  // 1. Eye-slash blind icon chip, blind_exec label, strict permanent trust gating, & revoke UI
+  const blindChips = tab.querySelectorAll('.vault-blind-chip').length;
+  const trustBg = doc.getElementById('vreqTrust_req_bg_1');
+  const trustHttp = doc.getElementById('vreqTrust_req_http_1');
+  const trustT2 = doc.getElementById('vreqTrust_req_t2_1');
+  const execLabeledCorrectly = (tab.textContent || '').includes('命令注入');
+  const trustLabelText = trustBg?.parentElement?.textContent || '';
+  if (trustHttp) trustHttp.checked = true;
+  tab.querySelector('[data-v-action="decide-request"][data-req-id="req_http_1"][data-approve="1"]')?.click();
+  await tick(90);
+  const httpTrustPayload = w.__decidePayloads.find((p) => p.url.includes('req_http_1'))?.body || null;
+
+  // Revoke a permanently trusted host via Vault UI
+  tab.querySelector('[data-v-action="remove-trusted-host"][data-host="https://github.com"]')?.click();
+  await tick(90);
+  const revokedTrustedHostOk = w.__blindSettingsPosts.some(
+    (b) => Array.isArray(b.trusted_hosts) && !b.trusted_hosts.includes('https://github.com') && b.trusted_hosts.includes('https://vercel.com')
+  );
+
+  // 2. Preview modal: slot badge split, no click-to-zoom, security badge visible, close scrubs DOM & lock revokes ObjectURLs
+  tab.querySelector('[data-v-action="preview-att"]')?.click();
+  await tick(90);
+  const previewModal = doc.getElementById('previewModal');
+  const slotBadgeText = doc.getElementById('previewSlotBadge')?.textContent?.trim() || '';
+  const previewTitleText = doc.getElementById('previewTitle')?.textContent?.trim() || '';
+  const previewSecText = previewModal?.querySelector('.vault-preview-sec-badge')?.textContent?.trim() || '';
+  const img = doc.getElementById('previewModalImg');
+  img?.click();
+  const zoomedAfterClick = Boolean(img && img.classList.contains('is-zoomed'));
+  w.closePreviewModal();
+  const closedTitleScrubbed = doc.getElementById('previewTitle')?.textContent?.trim() === '加密附件预览'
+    && !doc.getElementById('previewTitle')?.hasAttribute('title')
+    && doc.getElementById('previewSlotBadge')?.classList.contains('hidden')
+    && doc.getElementById('previewDownloadLink')?.classList.contains('hidden');
+
+  // 3. Save confirm modal reassurance pill
+  w.openVaultSaveConfirmModal('测试加密落盘确认');
+  const confirmMetaText = doc.querySelector('#vaultSaveConfirmModal .vault-confirm-meta')?.textContent?.trim() || '';
+  w.closeVaultSaveConfirmModal();
+
+  // 4. Locking revokes all tracked blob URLs
+  tab.querySelector('[data-v-action="vault-lock"]')?.click();
+  await tick(90);
+  const allRevoked = w.__created.length > 0 && w.__created.every((u) => w.__revoked.includes(u));
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    blindChips,
+    hasTrustBg: Boolean(trustBg),
+    hasTrustHttp: Boolean(trustHttp),
+    hasTrustT2: Boolean(trustT2),
+    execLabeledCorrectly,
+    trustLabelHasPermanent: trustLabelText.includes('以后永远信任该网站'),
+    httpTrustSent: Boolean(httpTrustPayload && httpTrustPayload.trust_origin === true),
+    revokedTrustedHostOk,
+    slotBadgeText,
+    previewTitleText,
+    previewSecText,
+    zoomedAfterClick,
+    closedTitleScrubbed,
+    confirmMetaText,
+    allRevoked,
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+    out = _run_jsdom_script(tmp_path, "rec281_vault_modals_plan_a", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert out["blindChips"] >= 3
+    assert out["hasTrustBg"] is True
+    assert out["hasTrustHttp"] is True
+    assert out["hasTrustT2"] is False, "T2 scoped_fields must not expose global T3 trusted_hosts toggle"
+    assert out["execLabeledCorrectly"] is True
+    assert out["trustLabelHasPermanent"] is True
+    assert out["httpTrustSent"] is True
+    assert out["revokedTrustedHostOk"] is True
+    assert out["slotBadgeText"] == "身份证人像面"
+    assert "id_front_sample.webp" in out["previewTitleText"]
+    assert "锁定即擦除" in out["previewSecText"]
+    assert out["zoomedAfterClick"] is False
+    assert out["closedTitleScrubbed"] is True
+    assert "AES-256-GCM" in out["confirmMetaText"]
+    assert out["allRevoked"] is True
+
+
