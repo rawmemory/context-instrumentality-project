@@ -50,6 +50,9 @@ final class AppState: ObservableObject {
     private var lastPeriodicCalendarSyncAt: Date? = nil
     private var isPeriodicCalendarSyncInFlight: Bool = false
     private var periodicCalendarSyncTask: Task<Void, Never>? = nil
+    private var activeCalendarSyncTask: Task<CalendarSyncResult, Never>? = nil
+    private var activeCalendarSyncInteractive: Bool = false
+    private var activeCalendarSyncSeq: Int = 0
     private var bootstrapTask: Task<Void, Never>? = nil
     private var restartEngineTask: Task<Void, Never>? = nil
     private var didBootstrap: Bool = false
@@ -771,15 +774,59 @@ final class AppState: ObservableObject {
         daysAhead: Int = 14,
         includeReminders: Bool = true,
         promptIfNeeded: Bool = true,
-        defaultPrivacyTier: String = "local_only"
+        defaultPrivacyTier: String = "local_only",
+        includeSubscriptions: Bool = false
     ) async -> CalendarSyncResult {
-        let res = await calendarSensor.syncNow(
-            daysBack: daysBack,
-            daysAhead: daysAhead,
-            includeReminders: includeReminders,
-            promptIfNeeded: promptIfNeeded,
-            defaultPrivacyTier: defaultPrivacyTier
-        )
+        // Serialize EventKit access so overlapping periodic/manual syncs never race on EKEventStore.reset().
+        while let pending = activeCalendarSyncTask {
+            if !promptIfNeeded || activeCalendarSyncInteractive {
+                return await pending.value
+            }
+            _ = await pending.value
+        }
+
+        guard let sensor = calendarSensor else {
+            return CalendarSyncResult(
+                ok: false,
+                status: "unavailable",
+                calendarCount: 0,
+                reminderCount: 0,
+                calendarTruncated: 0,
+                reminderTruncated: 0,
+                created: 0,
+                existing: 0,
+                calendarAuthorized: permissions.calendar,
+                remindersAuthorized: permissions.reminders,
+                privacyTier: defaultPrivacyTier,
+                note: "系统日历同步组件尚未初始化",
+                calendarsScanned: [],
+                reminderListsScanned: [],
+                skippedSubscriptionCalendars: 0,
+                syncedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0)
+            )
+        }
+        activeCalendarSyncSeq += 1
+        let mySeq = activeCalendarSyncSeq
+        let task = Task<CalendarSyncResult, Never> { @MainActor [weak self] in
+            defer {
+                if self?.activeCalendarSyncSeq == mySeq {
+                    self?.activeCalendarSyncTask = nil
+                    self?.activeCalendarSyncInteractive = false
+                }
+            }
+            return await sensor.syncNow(
+                daysBack: daysBack,
+                daysAhead: daysAhead,
+                includeReminders: includeReminders,
+                promptIfNeeded: promptIfNeeded,
+                defaultPrivacyTier: defaultPrivacyTier,
+                includeSubscriptions: includeSubscriptions
+            )
+        }
+        activeCalendarSyncTask = task
+        activeCalendarSyncInteractive = promptIfNeeded
+
+        let res = await task.value
         _ = await refreshPermissionsAsync()
         if res.created > 0 {
             sessionCapturedCount += res.created

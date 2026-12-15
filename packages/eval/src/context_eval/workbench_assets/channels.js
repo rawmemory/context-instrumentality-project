@@ -350,11 +350,43 @@ function setSessionQuery(q) {
   }
 }
 
+function _cleanInlineDisplayText(raw) {
+  return String(raw || "")
+    .replace(/\\r\\n|\\n|\\r|\\t/g, " ")
+    .replace(/[\r\n\t\u21a9]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function _cleanVoiceDisplayTitle(raw) {
+  const cleaned = _cleanInlineDisplayText(raw);
+  const stripped = cleaned
+    .replace(/^\[语音\s+\d{2,4}[-/]\d{1,2}(?:[-/]\d{1,2})?\s+\d{1,2}:\d{2}(?::\d{2})?\]\s*/, "")
+    .trim();
+  return stripped || cleaned;
+}
+
+function _isAllDayCalendarEvent(it) {
+  if (!it || it.kind === "reminder") return false;
+  const ctx = it.context || {};
+  if (ctx.all_day === true || String(ctx.all_day || "").toLowerCase() === "true") return true;
+  const s = Number(it.t_start || 0);
+  const e = Number(it.t_end || 0);
+  if (!s || !e) return false;
+  if (fmtClockOnly(s) !== "00:00") return false;
+  const endClk = fmtClockOnly(e);
+  const spanMs = e - s;
+  if (e === s) return true;
+  if (endClk === "00:00" && spanMs >= 23 * 3600 * 1000) return true;
+  if (endClk === "23:59" && spanMs >= 22 * 3600 * 1000) return true;
+  return false;
+}
+
 function sessionAvatarLabel(s) {
   if (s.is_group) {
     return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
   }
-  const ch = Array.from(String(s.session_name || "聊").trim())[0] || "聊";
+  const ch = Array.from(_cleanInlineDisplayText(s.session_name) || "聊")[0] || "聊";
   return esc(ch.toUpperCase());
 }
 
@@ -370,7 +402,7 @@ function buildConnectorMidListHtml(data, sourceFilter) {
     if (STATE.sessionFilter === "local_only" && allowed) return false;
     if (STATE.sessionFilter === "shareable" && !allowed) return false;
     if (q) {
-      const hay = `${s.session_name || ""} ${pmap[s.session_id] || s.project || ""}`.toLowerCase();
+      const hay = `${_cleanInlineDisplayText(s.session_name)} ${s.session_name || ""} ${pmap[s.session_id] || s.project || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -386,6 +418,7 @@ function buildConnectorMidListHtml(data, sourceFilter) {
       ? Boolean((STATE.batchSelectedIds || {})[s.session_id])
       : (STATE.previewSessionId === s.session_id && !STATE.showChatConfig && !STATE.showChatPaste && !STATE.showChatDistill);
     const projVal = pmap[s.session_id] || s.project || "";
+    const dispName = _cleanInlineDisplayText(s.session_name) || s.session_id || "未命名会话";
     return `
       <button type="button" class="mid-item ${isSel ? "on" : ""}" data-ch-action="${STATE.batchMode ? "toggle-batch-session" : "open-im-session"}" data-session-id="${esc(s.session_id)}">
         ${STATE.batchMode
@@ -393,7 +426,7 @@ function buildConnectorMidListHtml(data, sourceFilter) {
           : `<div class="sess-av ${allowed ? "ok" : "amber"}" style="width:32px;height:32px;border-radius:9px;font-size:12px;">${sessionAvatarLabel(s)}</div>`}
         <div class="row-who">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-            <span style="font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.session_name)}</span>
+            <span style="font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(dispName)}">${esc(dispName)}</span>
             <span class="mono" style="font-size:11px;color:var(--muted);flex:none;">${fmtNum(s.message_count)}</span>
           </div>
           <div style="display:flex;align-items:center;gap:6px;margin-top:2px;font-size:11.5px;color:var(--muted);">
@@ -413,7 +446,7 @@ function renderConnectorDistillDrawer(pluginCh, curSession) {
   const checkedMap = STATE.distillChecked || {};
   const selectedCount = items.filter(it => Boolean(checkedMap[it.raw_id])).length;
   const scopeIsAll = STATE.distillScope === "all" || !curSession;
-  const scopeTitle = scopeIsAll ? `${pluginCh.product_name} · 全部会话` : curSession.session_name;
+  const scopeTitle = scopeIsAll ? `${pluginCh.product_name} · 全部会话` : (_cleanInlineDisplayText(curSession.session_name) || curSession.session_id);
   const kindOpts = [
     ["decision", "决策"],
     ["commitment", "承诺 / 待办"],
@@ -439,7 +472,7 @@ function renderConnectorDistillDrawer(pluginCh, curSession) {
                       <label style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:12px;font-weight:600;">
                         <input type="checkbox" ${isCk ? "checked" : ""} data-ch-distill-toggle="${esc(it.raw_id)}" />
                         <span class="kind-pill ${tone}">${esc(it.signal_reason || it.kind_label)}</span>
-                        <span style="color:var(--fg-2);">${esc(it.session_name || "")}</span>
+                        <span style="color:var(--fg-2);">${esc(_cleanInlineDisplayText(it.session_name || ""))}</span>
                         <span style="color:var(--muted);font-weight:400;">· ${esc(_chActorLabel(it.actor) || "")} · ${esc(fmtTimeShort(it.t_start))}</span>
                       </label>
                       <select id="${cid}_kind" style="height:28px;font-size:11.5px;">
@@ -1004,13 +1037,14 @@ function renderChannels() {
       `;
     } else if (cur) {
       const isMerging = STATE.mergeSessionId === cur.session_id;
+      const curDisplayName = _cleanInlineDisplayText(cur.session_name) || cur.session_id;
       const msgs = STATE.previewSessionId === cur.session_id ? (STATE.previewMessages || []) : [];
       const lastMsgTs = msgs.length ? msgs[msgs.length - 1].t_start : (cur.last_t_start || 0);
       rightHtml = `
         <div class="detail-head">
           <div style="min-width:0;">
             <div style="font-size:15px;font-weight:650;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
-              <span>${esc(cur.session_name)}</span>
+              <span>${esc(curDisplayName)}</span>
               ${cur.is_group ? `<span class="chip">群聊</span>` : ""}
               ${curProj ? `<span class="chip accent">${esc(curProj)}</span>` : ""}
             </div>
@@ -1023,15 +1057,15 @@ function renderChannels() {
               <span>${curAllowed ? "已放行" : "仅本机"}</span>
               <button type="button" class="md-switch ${curAllowed ? "on" : ""}" role="switch" aria-checked="${curAllowed}" data-ch-action="toggle-im-allow" data-session-id="${esc(cur.session_id)}" data-allow="${curAllowed ? "0" : "1"}" data-proj-id="${curPid}"></button>
             </label>
-            <button type="button" class="md-btn md-btn--danger md-btn--compact" data-action="delete-im-session" data-session-id="${esc(cur.session_id)}" data-session-name="${esc(cur.session_name)}">删除</button>
+            <button type="button" class="md-btn md-btn--danger md-btn--compact" data-action="delete-im-session" data-session-id="${esc(cur.session_id)}" data-session-name="${esc(curDisplayName)}">删除</button>
           </div>
         </div>
 
         ${isMerging ? `
           <div style="padding:10px 22px;background:var(--card-2);border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:none;">
-            <span style="font-size:12px;color:var(--fg-2);">将「<strong>${esc(cur.session_name)}</strong>」永久合并到：</span>
+            <span style="font-size:12px;color:var(--fg-2);">将「<strong>${esc(curDisplayName)}</strong>」永久合并到：</span>
             <select id="${curMid}" style="height:30px;font-size:12px;max-width:240px;">
-              ${others.map(o => `<option value="${esc(o.session_id)}">${esc(o.session_name)}（${fmtNum(o.message_count)} 条）</option>`).join("")}
+              ${others.map(o => `<option value="${esc(o.session_id)}">${esc(_cleanInlineDisplayText(o.session_name) || o.session_id)}（${fmtNum(o.message_count)} 条）</option>`).join("")}
             </select>
             <input id="${curMname}" type="text" style="width:170px;height:30px;font-size:12px;" placeholder="合并后显示名（可选）" />
             <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ch-action="confirm-merge-im" data-session-id="${esc(cur.session_id)}" data-select-id="${curMid}" data-name-id="${curMname}">确认合并</button>
@@ -1536,7 +1570,7 @@ function batchSelectPreset(source, preset) {
     if (STATE.sessionFilter === "local_only" && allowed) return false;
     if (STATE.sessionFilter === "shareable" && !allowed) return false;
     if (q) {
-      const hay = `${s.session_name || ""} ${pmap[s.session_id] || s.project || ""}`.toLowerCase();
+      const hay = `${_cleanInlineDisplayText(s.session_name)} ${s.session_name || ""} ${pmap[s.session_id] || s.project || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -2242,6 +2276,7 @@ async function syncCalendarViaNativeEventKit(pluginId, promptIfNeeded = true, sk
   const daysBack = Math.max(1, Math.min(365, parseInt(String(cfg.days_back || "30"), 10) || 30));
   const daysAhead = Math.max(1, Math.min(180, parseInt(String(cfg.days_ahead || "14"), 10) || 14));
   const includeReminders = cfg.include_reminders !== undefined ? Boolean(cfg.include_reminders) : true;
+  const includeSubscriptions = Boolean(cfg.include_subscriptions);
   const defaultPrivacyTier = cfg.default_privacy_tier || ch.default_privacy || "local_only";
 
   // Pre-permission primer: when calendar permission is not yet granted, refresh fresh native status before opening primer
@@ -2266,9 +2301,13 @@ async function syncCalendarViaNativeEventKit(pluginId, promptIfNeeded = true, sk
     daysBack,
     daysAhead,
     includeReminders,
+    includeSubscriptions,
     defaultPrivacyTier,
     promptIfNeeded: Boolean(promptIfNeeded),
   });
+  if (res) {
+    STATE.lastCalendarSyncResult = res;
+  }
   if (res && res.permissions) {
     STATE.nativeStatus = { ...(STATE.nativeStatus || { ok: true }), permissions: res.permissions };
   }
@@ -3269,6 +3308,13 @@ function renderCalendarWorkspace(ch) {
   const perms = (STATE.nativeStatus && STATE.nativeStatus.permissions) || {};
   const calOk = Boolean(perms.calendar);
   const remOk = Boolean(perms.reminders);
+  const calState = String(perms.calendarState || "not_determined");
+  const lastCalSync = STATE.lastCalendarSyncResult || null;
+  const nativeBadgeHtml = isNative
+    ? (calOk
+        ? `<span class="chip ok">${remOk ? "✓ 日历与提醒已授权" : "✓ 系统日历已授权"}</span>`
+        : `<span class="chip amber">${calState === "write_only" ? "需改为完全访问" : "日历权限待开启"}</span>`)
+    : "";
 
   return `
     <div class="conn-page">
@@ -3276,7 +3322,7 @@ function renderCalendarWorkspace(ch) {
         <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
           <span class="mid-title" title="${esc(channelDisplayName(ch))}">${esc(channelSidebarName(ch))}</span>
           <span class="origin-badge ${ch.is_plugin ? "community" : "first-party"}">${ch.is_plugin ? "社区" : "官方"}</span>
-          ${isNative ? `<span class="chip ${calOk ? "ok" : "accent"}">${calOk ? "✓ 系统日历已授权" : "系统日历直接同步"}</span>` : ""}
+          ${nativeBadgeHtml}
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <div class="md-seg" role="tablist" aria-label="记录类型">
@@ -3298,6 +3344,10 @@ function renderCalendarWorkspace(ch) {
               || (STATE.rawStreamSub && STATE.rawStreamSub !== "all")
               || (STATE.rawStreamPrivacy && STATE.rawStreamPrivacy !== "all")
             );
+            const calSyncReceiptHtml = isNative && lastCalSync && lastCalSync.ok ? `
+              <div class="cal-sync-receipt">
+                <span>最近同步${lastCalSync.syncedAtMs ? `（${esc(fmtTimeShort(lastCalSync.syncedAtMs))}）` : ""}：${esc(lastCalSync.note || "")}</span>
+              </div>` : "";
             const showOnboarding = (data.total || 0) === 0 && !items.length && !hasCalFilters;
             if (showOnboarding) {
               return `
@@ -3317,9 +3367,10 @@ function renderCalendarWorkspace(ch) {
                     </div>
                     ${isNative ? `
                       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                        <span class="chip ${calOk ? "ok" : "amber"}">日历权限：${calOk ? "已授权" : "待开启"}</span>
+                        <span class="chip ${calOk ? "ok" : "amber"}">日历权限：${calOk ? "已授权" : (calState === "write_only" ? "需完全访问" : "待开启")}</span>
                         <span class="chip ${remOk ? "ok" : ""}">提醒事项：${remOk ? "已授权" : "可选"}</span>
                       </div>
+                      ${calSyncReceiptHtml}
                       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
                         <button type="button" class="md-btn md-btn--tonal" data-ch-action="sync-cal-native" data-plugin-id="${esc(ch.plugin_id || "")}">立即授权并同步</button>
                         <button type="button" class="md-btn md-btn--outlined" data-ch-action="open-native-settings" data-pane="calendars">系统日历权限</button>
@@ -3335,7 +3386,25 @@ function renderCalendarWorkspace(ch) {
                   </div>
                 </div>`;
             }
+            const calPermBannerHtml = isNative && (!calOk || !remOk) ? `
+              <div class="cal-perm-banner" role="status">
+                <div class="cal-perm-banner__copy">
+                  <strong>${!calOk
+                    ? (calState === "write_only" ? "日历权限仅为「仅添加日程」，无法读取个人日程" : "尚未授予系统日历权限")
+                    : "提醒事项权限尚未开启"}</strong>
+                  <span>${!calOk
+                    ? "当前列表仅展示历史或文件导入记录，授权后即可只读同步你的个人 Apple 日历与提醒事项。"
+                    : "系统日历已正常授权；开启提醒事项权限后，待办提醒也会一并同步。"}</span>
+                </div>
+                <div class="cal-perm-banner__acts">
+                  ${!calOk ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="open-native-settings" data-pane="calendars">开启日历权限</button>` : ""}
+                  ${!remOk ? `<button type="button" class="md-btn ${calOk ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="open-native-settings" data-pane="reminders">开启提醒权限</button>` : ""}
+                  <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="sync-cal-native" data-plugin-id="${esc(ch.plugin_id || "")}">重新同步</button>
+                </div>
+              </div>` : "";
             return `
+              ${calPermBannerHtml}
+              ${calSyncReceiptHtml}
               <div class="conn-toolbar">
                 <div class="conn-toolbar-left">
                   <input id="rawStreamSearchInput" data-source="calendar.local" type="text" style="width:240px;height:32px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索日程标题、地点或备注…" />
@@ -3363,12 +3432,12 @@ function renderCalendarWorkspace(ch) {
                     const ctx = it.context || {};
                     const isRem = it.kind === "reminder";
                     const hasDueDate = ctx.has_due_date !== undefined ? Boolean(ctx.has_due_date) : Boolean(it.t_start);
-                    const tRange = ctx.all_day
+                    const tRange = _isAllDayCalendarEvent(it)
                       ? "全天"
                       : (isRem
                           ? (hasDueDate && it.t_start ? fmtClockOnly(it.t_start) : "无截止日")
                           : (it.t_end && it.t_end > it.t_start ? `${fmtClockOnly(it.t_start)}–${fmtClockOnly(it.t_end)}` : fmtClockOnly(it.t_start)));
-                    const calName = ctx.calendar || ctx.list || it.project || (isRem ? "提醒事项" : "日历");
+                    const calName = ctx.calendar || ctx.list || (isRem ? "提醒事项" : "日历");
                     const loc = (ctx.location || "").trim();
                     const hasNotes = Boolean(it.body_text && it.body_text.trim() !== it.title.trim());
                     const isExp = Boolean(expMap[it.id]);
@@ -3596,13 +3665,16 @@ function renderRawStreamPluginWorkspace(ch) {
           <button type="button" class="md-btn md-btn--danger md-btn--compact" data-ch-action="delete-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">删除</button>
         `;
 
+    const curDisplayTitle = cur.source === "voice"
+      ? _cleanVoiceDisplayTitle(cur.title)
+      : _cleanInlineDisplayText(cur.title);
     rightHtml = `
       <div class="detail-head">
         <div style="min-width:0;flex:1 1 220px;">
           <div style="font-size:15px;font-weight:650;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
             <span class="kind-pill sky">${esc(kindTag)}</span>
             ${voiceMeta ? `<span class="chip ${voiceMeta.chipCls}" data-voice-status="${esc(voiceMeta.status)}">${esc(voiceMeta.pillText)}</span>` : ""}
-            <span style="word-break:break-word;">${esc(cur.title)}</span>
+            <span class="raw-detail-title" title="${esc(curDisplayTitle)}">${esc(curDisplayTitle)}</span>
           </div>
           <div style="font-size:11.5px;color:var(--muted);margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             ${detailActorLbl ? `<span>${esc(detailActorLbl)}</span><span>·</span>` : ""}
@@ -3731,10 +3803,13 @@ function renderRawStreamPluginWorkspace(ch) {
             const rowVoiceMeta = it.source === "voice" ? _voiceVerificationMeta(it) : null;
             const rowDerivedHtml = _renderDerivedMemoryBadge(it, { compact: true });
             const isJumpFocus = Boolean(STATE.rawJumpFocusEventId && STATE.rawJumpFocusEventId === it.id);
+            const rowTitle = it.source === "voice"
+              ? _cleanVoiceDisplayTitle(it.title)
+              : _cleanInlineDisplayText(it.title);
             return `
               <div class="mid-item ${on ? "on" : ""} ${isJumpFocus ? "is-jump-focus" : ""}" role="button" tabindex="0" style="flex-direction:column;align-items:flex-start;gap:4px;" data-action="select-raw-item" data-event-id="${esc(it.id)}">
                 <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                  <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${esc(it.title)}</span>
+                  <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;" title="${esc(rowTitle)}">${esc(rowTitle)}</span>
                   <div style="display:flex;align-items:center;gap:5px;flex:none;">
                     ${it.source === "clipboard" ? `<button type="button" class="mid-copy-btn" data-action="copy-raw-body" data-event-id="${esc(it.id)}">复制</button>` : ""}
                     <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
@@ -3789,8 +3864,8 @@ function renderRawStreamPluginWorkspace(ch) {
               ${syncBtnHtml}
             </div>
           </div>
-          ${voiceSummaryLine ? `<div style="font-size:11px;color:var(--muted);">${esc(voiceSummaryLine)}</div>` : ""}
-          ${voiceReadiness?.waiting && items.length ? `<div role="status" style="font-size:12px;color:var(--fg-2);">${esc(voiceReadiness.hint)}</div>` : ""}
+          ${voiceSummaryLine ? `<div class="mid-head-meta" title="${esc(voiceSummaryLine)}">${esc(voiceSummaryLine)}</div>` : ""}
+          ${voiceReadiness?.waiting && items.length ? `<div class="mid-head-status" role="status" title="${esc(voiceReadiness.hint)}">${esc(voiceReadiness.hint)}</div>` : ""}
           <input id="rawStreamSearchInput" data-source="${esc(ch.source)}" type="text" style="width:100%;height:30px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索标题、正文、项目或来源…" />
           <div class="md-seg" role="tablist" aria-label="隐私边界" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
             <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "all" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="all">全部 ${fmtCompact(data.total || 0)}</button>
