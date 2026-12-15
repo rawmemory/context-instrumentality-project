@@ -2092,16 +2092,19 @@ async function loadSourceRawStream(source) {
     const resp = await fetch(`/api/channels/source/${encodeURIComponent(source)}/events?` + params.toString());
     const res = await resp.json().catch(() => null);
     if (reqSeq === _rawStreamReqSeq && STATE.rawStreamSource === source) {
-      if (!resp || !resp.ok || !res || !Array.isArray(res.items)) {
+      const invalidPayload = !res || typeof res !== "object" || res.ok === false || Boolean(res.error);
+      if (!resp || !resp.ok || invalidPayload) {
         const detail = (res && (res.detail || res.error || res.message)) ? String(res.detail || res.error || res.message) : "";
         const statusTxt = resp && resp.status ? `HTTP ${resp.status}` : "请求异常";
-        STATE.rawStreamError = detail ? `${statusTxt} · ${detail}` : `服务返回 ${statusTxt}，请稍后重试。`;
+        STATE.rawStreamError = detail
+          ? `${statusTxt} · ${detail}`
+          : (resp && resp.ok ? "响应格式异常，请稍后重试。" : `服务返回 ${statusTxt}，请稍后重试。`);
         STATE.rawStreamData = { items: [], total: 0, stats: {} };
         STATE.rawStreamSelectedId = null;
       } else {
         STATE.rawStreamError = "";
-        STATE.rawStreamData = res;
-        const items = res.items || [];
+        const items = Array.isArray(res.items) ? res.items : [];
+        STATE.rawStreamData = Array.isArray(res.items) ? res : { ...res, items };
         if (isJump && jumpEvId && items.some(x => x.id === jumpEvId)) {
           STATE.rawStreamSelectedId = jumpEvId;
           STATE.rawJumpFocusEventId = jumpEvId;
