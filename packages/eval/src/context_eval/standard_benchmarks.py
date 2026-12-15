@@ -51,13 +51,26 @@ LOCOMO_CATEGORIES: dict[int, str] = {
 DEFAULT_BENCH_CACHE = Path.home() / ".local" / "share" / "context-hub-v2" / "benchmarks"
 
 
+def _eval_source_checkout() -> Path | None:
+    """Only resolve repository benchmarks when running directly from a source checkout."""
+    package = Path(__file__).resolve().parent
+    if package.parts[-4:] == ("packages", "eval", "src", "context_eval"):
+        root = package.parents[3]
+        if (root / "pyproject.toml").is_file():
+            return root
+    return None
+
+
 def default_manifest_path() -> Path:
-    """Locate `benchmarks/manifest.json` in the repository root."""
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        cand = parent / "benchmarks" / "manifest.json"
+    """Locate `benchmarks/manifest.json` from source checkout or wheel-bundled resources."""
+    checkout = _eval_source_checkout()
+    if checkout is not None:
+        cand = checkout / "benchmarks" / "manifest.json"
         if cand.is_file():
             return cand
+    bundled = Path(__file__).resolve().parent / "bundled_benchmarks" / "manifest.json"
+    if bundled.is_file():
+        return bundled
     return Path("benchmarks/manifest.json")
 
 

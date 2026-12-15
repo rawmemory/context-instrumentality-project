@@ -514,3 +514,77 @@ def test_personal_golden_set_readonly_error_layers_and_orthogonal_audits(tmp_pat
     assert "Error-Layer Stratification" in md
     assert "L1_snippet_head_truncation" in md
     assert "expand_evidence" in md
+
+
+def test_frozen_suite_wheel_packaging_and_missing_suite_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wheel force-include bundles suite & manifest, ignores ancestor hijacks, verifies SHA-256, and returns structured errors."""
+    import runpy
+    import tomllib
+    import zipfile
+
+    from context_eval import frozen_bench as fb
+    from context_eval import standard_benchmarks as sb
+    from context_eval import workbench as wb
+
+    repo_root = Path(__file__).resolve().parents[1]
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    force_include = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+    assert (
+        force_include.get("benchmarks/suites/rawmemory_bench_v1.json")
+        == "context_eval/bundled_benchmarks/rawmemory_bench_v1.json"
+    )
+    assert (
+        force_include.get("benchmarks/manifest.json")
+        == "context_eval/bundled_benchmarks/manifest.json"
+    )
+
+    # Simulate an installed wheel under <data_dir>/runtime/lib/... with hostile ancestor files under <data_dir>/benchmarks/
+    data_root = tmp_path / "context-hub-v2"
+    hijack_suite = data_root / "benchmarks" / "suites" / "rawmemory_bench_v1.json"
+    hijack_suite.parent.mkdir(parents=True)
+    hijack_suite.write_text('{"hijacked": true}\n', encoding="utf-8")
+    hijack_manifest = data_root / "benchmarks" / "manifest.json"
+    hijack_manifest.write_text('{"suites": {}}\n', encoding="utf-8")
+
+    fake_pkg = data_root / "runtime" / "lib" / "python3.12" / "site-packages" / "context_eval"
+    bundled_suite = fake_pkg / "bundled_benchmarks" / "rawmemory_bench_v1.json"
+    bundled_manifest = fake_pkg / "bundled_benchmarks" / "manifest.json"
+    bundled_suite.parent.mkdir(parents=True)
+    shutil.copyfile(repo_root / "benchmarks" / "suites" / "rawmemory_bench_v1.json", bundled_suite)
+    shutil.copyfile(repo_root / "benchmarks" / "manifest.json", bundled_manifest)
+    fake_fb = fake_pkg / "frozen_bench.py"
+    fake_sb = fake_pkg / "standard_benchmarks.py"
+    fake_fb.write_text("# stub\n", encoding="utf-8")
+    fake_sb.write_text("# stub\n", encoding="utf-8")
+
+    monkeypatch.setattr(fb, "__file__", str(fake_fb))
+    monkeypatch.setattr(sb, "__file__", str(fake_sb))
+    assert fb.default_frozen_suite_path() == bundled_suite
+    assert sb.default_manifest_path() == bundled_manifest
+
+    # Verify _check_packaged_benchmarks release gate catches missing/modified benchmark files
+    validate_bench = runpy.run_path(str(repo_root / "scripts/build_deliverables.py"))["_check_packaged_benchmarks"]
+    good_whl = tmp_path / "good.whl"
+    with zipfile.ZipFile(good_whl, "w") as zf:
+        zf.write(repo_root / "benchmarks/suites/rawmemory_bench_v1.json", "context_eval/bundled_benchmarks/rawmemory_bench_v1.json")
+        zf.write(repo_root / "benchmarks/manifest.json", "context_eval/bundled_benchmarks/manifest.json")
+    validate_bench(good_whl)
+    bad_whl = tmp_path / "bad.whl"
+    with zipfile.ZipFile(bad_whl, "w") as zf:
+        zf.write(repo_root / "benchmarks/suites/rawmemory_bench_v1.json", "context_eval/bundled_benchmarks/rawmemory_bench_v1.json")
+    with pytest.raises(RuntimeError, match="manifest.json"):
+        validate_bench(bad_whl)
+
+    # Missing suite path on /api/debug/benchmarks/run-frozen returns structured error JSON (not 500 traceback)
+    missing = tmp_path / "nonexistent" / "rawmemory_bench_v1.json"
+    monkeypatch.setattr(wb, "default_frozen_suite_path", lambda: missing)
+    app = create_workbench_app(tmp_path / "hub")
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    resp = client.post("/api/debug/benchmarks/run-frozen")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body.get("configured") is False
+    assert "error" in body and "未找到" in body["error"]
+    assert str(missing.parent) not in body["error"]

@@ -45,7 +45,7 @@ from context_hub.privacy import (
 from context_hub.store import HubStore, HubStoreError
 from context_hub.wiki_v6 import is_pseudo_self_turn
 
-from .standard_benchmarks import load_manifest
+from .standard_benchmarks import _eval_source_checkout, load_manifest
 
 
 def sha256_file(path: Path) -> str:
@@ -57,11 +57,14 @@ def sha256_file(path: Path) -> str:
 
 
 def default_frozen_suite_path() -> Path:
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        cand = parent / "benchmarks" / "suites" / "rawmemory_bench_v1.json"
+    checkout = _eval_source_checkout()
+    if checkout is not None:
+        cand = checkout / "benchmarks" / "suites" / "rawmemory_bench_v1.json"
         if cand.is_file():
             return cand
+    bundled = Path(__file__).resolve().parent / "bundled_benchmarks" / "rawmemory_bench_v1.json"
+    if bundled.is_file():
+        return bundled
     return Path("benchmarks/suites/rawmemory_bench_v1.json")
 
 

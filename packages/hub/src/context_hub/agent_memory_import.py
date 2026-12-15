@@ -350,7 +350,53 @@ def _sanitize_project_name(raw: str | None) -> str | None:
     return s[:120]
 
 
+_MD_DASH_SECRET_SEP_RE = re.compile(
+    r"(?i)((?:\b|(?<=_))(?:api[\s_-]?(?:key|token)|(?:aws[\s_-]?)?(?:client[\s_-]?)?secret(?:[\s_-]?(?:access[\s_-]?)?key)?|"
+    r"(?:access|refresh|auth|bearer|id)[\s_-]?token|(?:access|private)[\s_-]?key|pass(?:word|wd)))"
+    r"[ \t]*+(?:—|–|->|=>|-(?=[ \t]+))[ \t]*+"
+)
+
+
+def _normalize_md_table_rows(text: str) -> str:
+    """Strictly O(n) Markdown table normalizer converting 2+ column rows into adjacent `col_i: col_{i+1}` pairs."""
+    out: list[str] = []
+    for ln in text.splitlines():
+        stripped = ln.strip()
+        if stripped.startswith("|") and stripped.count("|") >= 2:
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            pairs = [
+                f"{cells[i]}: {cells[i + 1]}"
+                for i in range(len(cells) - 1)
+                if cells[i] and cells[i + 1]
+            ]
+            if pairs:
+                out.extend(pairs)
+                continue
+        out.append(ln)
+    return "\n".join(out)
+
+
+def _strip_md_for_secret_scan(text: str) -> str:
+    cleaned = text or ""
+    # Remove Markdown code-fence lines without destroying inner tokens
+    cleaned = re.sub(r"(?m)^[ \t]*+```[^\r\n]*+\r?\n?", "", cleaned)
+    # Strip emphasis/backticks/strikethrough and ONLY boundary underscores (preserve internal token underscores like ghp_...)
+    cleaned = re.sub(r"[*`~]+", "", cleaned)
+    cleaned = re.sub(r"(?<!\w)_+|_+(?!\w)", "", cleaned)
+    # Strip chained blockquote (with or without space) & list markers cleanly in O(n)
+    cleaned = re.sub(r"(?m)^[ \t]*+(?:>++[ \t]*+|[-*+][ \t]++)++", "", cleaned)
+    # Normalize 2+ column Markdown table rows "| key | value | ..." -> "key: value"
+    cleaned = _normalize_md_table_rows(cleaned)
+    # Collapse blank lines so "api_key:\n\n<secret>" and fenced blocks stay adjacent for scanning
+    cleaned = re.sub(r"\r?\n(?:[ \t]*+\r?\n)+", "\n", cleaned)
+    # Normalize dash/arrow separators after credential labels ("api_key — <val>" -> "api_key: <val>")
+    cleaned = _MD_DASH_SECRET_SEP_RE.sub(r"\1: ", cleaned)
+    return cleaned
+
+
 def _entry_has_sensitive_secret(entry: ParsedMemoryEntry) -> bool:
+    norm_title = _strip_md_for_secret_scan(entry.title).strip()
+    norm_body = _strip_md_for_secret_scan(entry.body).strip()
     probes = (
         entry.title,
         entry.body,
@@ -358,8 +404,25 @@ def _entry_has_sensitive_secret(entry: ParsedMemoryEntry) -> bool:
         f"{entry.title}: {entry.body}",
         entry.project or "",
         entry.section or "",
+        f"{norm_title}: {norm_body}" if (norm_title or norm_body) else "",
     )
-    return any(detect_outbound_sensitive(p) for p in probes if p)
+    for p in probes:
+        if not p:
+            continue
+        if detect_outbound_sensitive(p):
+            return True
+        norm = _strip_md_for_secret_scan(p)
+        if norm != p and detect_outbound_sensitive(norm):
+            return True
+    return False
+
+
+def _safe_blocked_title(entry: ParsedMemoryEntry) -> str:
+    """Return a strictly secret-free label for blocked entries (never leak truncated raw entry titles)."""
+    sec = (entry.section or "").strip()
+    if sec and not detect_outbound_sensitive(sec) and not detect_outbound_sensitive(_strip_md_for_secret_scan(sec)):
+        return _redact_preview_str(sec, max_len=100)
+    return "[已拦截敏感条目]"
 
 
 def _redact_preview_str(text: str, *, max_len: int = 100) -> str:
@@ -460,11 +523,13 @@ def _parse_markdown_entries(
             continue
         # If a single section is a flat list of distinct memory bullets (e.g. "## Preferences"),
         # emit individual bullets when there are multiple substantive bullets without code fences.
-        bullet_lines = [ln.strip() for ln in lines if ln.strip()]
+        raw_non_empty = [ln for ln in lines if ln.strip()]
+        bullet_lines = [ln.strip() for ln in raw_non_empty]
         is_pure_bullets = (
             len(bullet_lines) >= 2
             and len(bullet_lines) <= 25
             and "```" not in block
+            and not any(ln[:1].isspace() for ln in raw_non_empty)
             and all(re.match(r"^[-*+]\s+", ln) for ln in bullet_lines)
         )
         if is_pure_bullets:
@@ -1232,7 +1297,7 @@ def discover_agent_memories(
             ekey = ((entry.project or "").strip().lower(), _norm_compare(entry.title), _norm_compare(entry.body))
             if sid in handled_sids or ekey in exact_keys:
                 already_cnt += 1
-            if len(sample_titles) < 3:
+            if len(sample_titles) < 3 and not _entry_has_sensitive_secret(entry):
                 sample_titles.append(_redact_preview_str(entry.title, max_len=100))
         entry_cnt = len(src.entries)
         new_cnt = max(0, entry_cnt - already_cnt)
@@ -1375,7 +1440,7 @@ def import_agent_memories(
                         "agent_name": src.agent_name,
                         "display_path": src.display_path,
                         "project": entry.project,
-                        "title": _redact_preview_str(entry.title, max_len=100),
+                        "title": _safe_blocked_title(entry),
                         "kind": entry.kind,
                         "memory_id": None,
                         "evidence_id": None,

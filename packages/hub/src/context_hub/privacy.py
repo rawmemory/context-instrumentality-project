@@ -29,12 +29,38 @@ OUTBOUND_SENSITIVE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "labeled_api_key",
         re.compile(
-            r"(?:(?:api[\s_-]?key|secret|access_token)\s*[:=：]\s*[A-Za-z0-9+/=_-]{20,}|"
-            r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{28,}\s*(?:这是我的|是我的).{0,20}(?:api[\s_-]?key|token|secret))",
+            r"(?:(?:"
+            r"(?:api[\s_-]?(?:key|token)|(?:aws[\s_-]?)?(?:client[\s_-]?)?secret(?:[\s_-]?(?:access[\s_-]?)?key)?|"
+            r"(?:access|refresh|auth|bearer|id)[\s_-]?token|(?:access|private)[\s_-]?key)"
+            r"[*_`~\"']{0,4}[ \t]*+[:=：][ \t]*+"
+            r"(?:[*_`~\"']{1,4}[ \t]*+)?(?:\r?\n[ \t]*+)?(?:[*_`~\"']{1,4}[ \t]*+)?"
+            r"(?!(?-i:[a-z]+(?:_[a-z]+){2,})(?![A-Za-z0-9+/=-]))"
+            r"(?=[-_=/+]*+[A-Za-z0-9])[A-Za-z0-9+/=_-]{20,}|"
+            r"authorization[*_`~\"']{0,4}[ \t]*+[:=：][ \t]*+"
+            r"(?:[*_`~\"']{1,4}[ \t]*+)?bearer[ \t]++[*_`~\"']{0,4}"
+            r"(?=[-_=/+.]*+[A-Za-z0-9])[A-Za-z0-9+/=_.-]{20,}|"
+            r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{28,}[ \t]*+(?:这是我的|是我的)[^\r\n]{0,20}(?:api[\s_-]?key|token|secret)))",
             re.I,
         ),
     ),
-    ("unlock_passcode", re.compile(r"解锁口令\s*[:：]\s*`?[A-Za-z0-9_-]{6,}", re.I)),
+    (
+        "labeled_password",
+        re.compile(
+            r"(?:\b|(?<=_))pass(?:word|wd)[*_`~\"']{0,4}[ \t]*+[:=：][ \t]*+"
+            r"(?:[*_`~\"']{1,4}[ \t]*+)?(?:\r?\n[ \t]*+)?(?:[*_`~\"']{1,4}[ \t]*+)?"
+            r"(?=[0-9!@#$%^&*+=._-]*+[A-Za-z])(?=[A-Za-z!@#$%^&*+=._-]*+[0-9])"
+            r"[A-Za-z0-9!@#$%^&*+=._-]{10,}",
+            re.I,
+        ),
+    ),
+    (
+        "unlock_passcode",
+        re.compile(
+            r"解锁口令[*_`~\"']{0,4}[ \t]*+[:：][ \t]*+(?:[*_`~\"']{1,4}[ \t]*+)?"
+            r"(?:\r?\n[ \t]*+)?[*_`~\"']{0,4}[A-Za-z0-9_-]{6,}",
+            re.I,
+        ),
+    ),
     ("cn_uscc", re.compile(r"\b9[1239][0-9A-HJ-NPQRTUWXY]{16}\b")),
     (
         "private_ip",

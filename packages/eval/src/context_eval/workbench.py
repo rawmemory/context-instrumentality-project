@@ -38,6 +38,7 @@ from context_hub.tokenizer import fts_match_query
 from .fidelity import inspect_compression_fidelity
 from .frozen_bench import (
     compute_benchmark_diff,
+    default_frozen_suite_path,
     default_personal_bench_path,
     evaluate_personal_golden_set,
     evaluate_rawmemory_bench,
@@ -429,7 +430,22 @@ def create_workbench_app(
             (r for r in all_reports if r.get("_filename") == "rawmemory_bench_v1.json"),
             None,
         )
-        report = evaluate_rawmemory_bench(engine_label="raw-memory-v0.5.0-live")
+        suite_path = default_frozen_suite_path()
+        if not suite_path.is_file():
+            return {
+                "error": f"固定回归基准文件未找到：{suite_path.name}",
+                "configured": False,
+            }
+        try:
+            report = evaluate_rawmemory_bench(
+                suite_path=suite_path,
+                engine_label="raw-memory-v0.5.0-live",
+            )
+        except json.JSONDecodeError:
+            return {
+                "error": f"固定回归基准文件格式损坏：{suite_path.name}",
+                "configured": False,
+            }
         data = report.model_dump()
         diff = compute_benchmark_diff(data, baseline)
         return {"report": data, "diff": diff}

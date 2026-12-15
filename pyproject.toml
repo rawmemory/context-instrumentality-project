@@ -61,6 +61,8 @@ packages = [
 
 [tool.hatch.build.targets.wheel.force-include]
 "plugins/context-hub/skills/context-recall/SKILL.md" = "context_hub/agent_assets/context-recall/SKILL.md"
+"benchmarks/suites/rawmemory_bench_v1.json" = "context_eval/bundled_benchmarks/rawmemory_bench_v1.json"
+"benchmarks/manifest.json" = "context_eval/bundled_benchmarks/manifest.json"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
