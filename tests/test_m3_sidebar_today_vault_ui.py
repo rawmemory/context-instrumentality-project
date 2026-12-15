@@ -944,6 +944,21 @@ async function run() {
   const rec256CjkLatinSpace = pendingStripText.includes('复核 Record for Agent');
   const rec256ScannableRail = Boolean(memTab.querySelector('.mv2-rail-item .mv2-rail-kind'));
   const rec256CleanDetail = !((memTab.querySelector('.mv2-sheet')?.textContent || '').includes('file:///'));
+  // REC-256 narrow uncached provenance scroll: scrollIntoView MUST fire after async provenance finishes rendering
+  let narrowDetailScrolls = 0;
+  let scrollFiredWhileLoading = false;
+  w.eval('STATE.maProvenanceCache = {}');
+  Object.defineProperty(w, 'innerWidth', { value: 980, configurable: true });
+  w.HTMLElement.prototype.scrollIntoView = function () {
+    if (this.classList && this.classList.contains('mv2-detail-wrap')) {
+      narrowDetailScrolls += 1;
+      if (w.eval('STATE.maProvenanceLoading')) scrollFiredWhileLoading = true;
+    }
+  };
+  memTab.querySelector('.mv2-rail-item[data-ma-action="select-item"]')?.click();
+  await new Promise((r) => setTimeout(r, 120));
+  const rec256NarrowUncachedScrolledAfterLoad = narrowDetailScrolls >= 1 && !scrollFiredWhileLoading;
+  Object.defineProperty(w, 'innerWidth', { value: 1440, configurable: true });
 
   // 4. REC-257 on Connector Market tab
   w.switchTab('plugins');
@@ -1005,6 +1020,7 @@ async function run() {
     rec256CjkLatinSpace,
     rec256ScannableRail,
     rec256CleanDetail,
+    rec256NarrowUncachedScrolledAfterLoad,
     rec257ChipHasCount,
     rec257FilterBarShown,
     rec257ToggleReset,
@@ -1051,6 +1067,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["rec256CjkLatinSpace"] is True
     assert out["rec256ScannableRail"] is True
     assert out["rec256CleanDetail"] is True
+    assert out["rec256NarrowUncachedScrolledAfterLoad"] is True
     assert out["rec257ChipHasCount"] is True
     assert out["rec257FilterBarShown"] is True
     assert out["rec257ToggleReset"] is True
@@ -1904,4 +1921,254 @@ const dom = new JSDOM(data.html, {
     assert out["chAfterJump"] == "ai_chat"
     assert out["sessAfterJump"] == "sess_today_01"
     assert out["focusedTurn"] is True
+
+
+def test_rec263_vault_save_confirmation_modal_jsdom(tmp_path: Path) -> None:
+    """REC-263: Show confirmation modal once after successful Vault write, never on cancel/failure, never leaking secrets."""
+    css_src = _CSS_PATH.read_text(encoding="utf-8")
+    confirm_css_start = css_src.find(".vault-confirm-box")
+    confirm_css_end = css_src.find(".modal-body img", confirm_css_start)
+    assert confirm_css_start != -1 and confirm_css_end != -1, "Missing .vault-confirm-box CSS section"
+    confirm_css = css_src[confirm_css_start:confirm_css_end]
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", confirm_css), "Vault confirmation modal CSS must use tokens, not hex"
+
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#vault',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.__unlocked = true;
+    win.__saveMode = 'ok';
+    win.__importStatus = 'imported';
+    win.__recordSaveCount = 0;
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    win.HTMLElement.prototype.scrollIntoView = function () {};
+    win.fetch = async (url, init = {}) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj, text: async () => JSON.stringify(obj) });
+      if (u.startsWith('/api/vault/status')) {
+        return ok({
+          initialized: true,
+          unlocked: win.__unlocked,
+          owner_token: win.__unlocked ? 'tok_demo' : '',
+          subjects: [{ subject_id: 'self', label: '本人', record_count: 0 }],
+          records: [],
+          pending_requests: [],
+        });
+      }
+      if (u.startsWith('/api/vault/requests')) return ok({ requests: [] });
+      if (u.startsWith('/api/vault/extension/pair/status')) return ok({ paired: false, pending: [] });
+      if (u.startsWith('/api/vault/autofill/')) return ok({ subject_id: 'self', fields: [] });
+      if (u.startsWith('/api/vault/record') && init.method === 'POST') {
+        win.__recordSaveCount += 1;
+        if (win.__saveMode === 'missing_id') {
+          return ok({ ok: true, record: {} });
+        }
+        if (win.__saveMode === 'slow_ok') {
+          await new Promise((r) => setTimeout(r, 60));
+          return ok({ ok: true, record: { id: 'vrec_slow_1' } });
+        }
+        if (win.__saveMode === '422') {
+          return { ok: false, status: 422, json: async () => ({ detail: 'missing required field' }), text: async () => 'missing required field' };
+        }
+        if (win.__saveMode === 'fail') {
+          return { ok: false, status: 500, json: async () => ({ detail: 'disk full' }), text: async () => 'disk full' };
+        }
+        if (win.__saveMode === 'network') {
+          throw new Error('offline');
+        }
+        return ok({ ok: true, record: { id: 'vrec_new_1' } });
+      }
+      if (u.startsWith('/api/vault/discover-docs/import') && init.method === 'POST') {
+        return ok({ ok: true, status: win.__importStatus, record_id: 'vrec_doc_1' });
+      }
+      if (u.startsWith('/api/vault/discover-docs') && init.method === 'POST') {
+        return ok({
+          ok: true,
+          candidates: [
+            {
+              candidate_token: 'cand_tok_1',
+              doc_family: 'id_card',
+              suggested_slot: 'id_front',
+              slot_label: '身份证人像面',
+              filename: 'sample_doc.png',
+              source_label: '本地扫描',
+              already_in_vault: false,
+            },
+          ],
+          total_candidates: 1,
+        });
+      }
+      if (u.startsWith('/api/vault/lock')) {
+        win.__unlocked = false;
+        return ok({ ok: true });
+      }
+      if (u.startsWith('/api/v1/today/pulse')) return ok({ recall: {}, rhythm: { active_sources_count: 1, days: [] }, echoes: [], recent_memories: [] });
+      if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
+      if (u.startsWith('/api/agents/status')) return ok({ clients: [], connected_count: 0, installed_count: 0 });
+      if (u.startsWith('/api/v1/connect/overview')) return ok({ ok: true, sources: { active_count: 0, items: [] }, local: { connected_count: 0, detected_count: 0, clients: [] }, remote: { running: false, grants: [], recent_audit: [] } });
+      if (u.startsWith('/api/channels/status')) return ok({ channels: [], im_sessions: [], doctors: {} });
+      if (u.startsWith('/api/plugins')) return ok({ plugins: [] });
+      if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
+      if (u.startsWith('/api/debug/overview')) return ok({ projects: [] });
+      return ok({});
+    };
+  },
+});
+
+async function run() {
+  const w = dom.window;
+  const doc = w.document;
+  const tick = (ms = 80) => new Promise((r) => setTimeout(r, ms));
+  await tick(260);
+  const tab = doc.getElementById('tab-vault');
+  const modal = doc.getElementById('vaultSaveConfirmModal');
+  const isOpen = () => Boolean(modal && !modal.classList.contains('hidden'));
+
+  // 1. Open form and cancel -> modal MUST stay hidden
+  tab.querySelector('[data-v-action="toggle-form"]')?.click();
+  await tick(30);
+  tab.querySelector('[data-v-action="toggle-form"]')?.click();
+  await tick(30);
+  const openAfterCancel = isOpen();
+
+  // 2. Open form, backend 422 validation fail -> modal MUST stay hidden
+  tab.querySelector('[data-v-action="toggle-form"]')?.click();
+  await tick(30);
+  doc.getElementById('vFormKind').value = 'api_key';
+  doc.getElementById('vFormKind').dispatchEvent(new w.Event('change', { bubbles: true }));
+  await tick(20);
+  w.__saveMode = '422';
+  doc.getElementById('vLabel').value = 'Prod API Key Label';
+  doc.getElementById('vf_secret_val').value = 'sk-live-secret-99999';
+  tab.querySelector('[data-v-action="save-form"]')?.click();
+  await tick(80);
+  const openAfterValidationFail = isOpen();
+
+  // 3. HTTP 500 failure -> modal MUST stay hidden
+  w.__saveMode = 'fail';
+  doc.getElementById('vLabel').value = 'Prod API Key Label';
+  tab.querySelector('[data-v-action="save-form"]')?.click();
+  await tick(80);
+  const openAfterHttpFail = isOpen();
+
+  // 4. Network error -> modal MUST stay hidden
+  w.__saveMode = 'network';
+  tab.querySelector('[data-v-action="save-form"]')?.click();
+  await tick(80);
+  const openAfterNetworkFail = isOpen();
+
+  // 4b. Malformed 200 lacking record.id -> modal MUST stay hidden
+  w.__saveMode = 'missing_id';
+  tab.querySelector('[data-v-action="save-form"]')?.click();
+  await tick(80);
+  const openAfterMissingId = isOpen();
+
+  // 5. Real write success with double-click in-flight dedup -> fires ONCE, modal opens with ZERO secret/label exposure
+  const savesBeforeDoubleClick = w.__recordSaveCount;
+  w.__saveMode = 'slow_ok';
+  const saveBtn = tab.querySelector('[data-v-action="save-form"]');
+  saveBtn?.click();
+  saveBtn?.click();
+  await tick(160);
+  const savesDuringDoubleClick = w.__recordSaveCount - savesBeforeDoubleClick;
+  const openAfterSuccess = isOpen();
+  const modalTitle = doc.getElementById('vaultSaveConfirmTitle')?.textContent?.trim() || '';
+  const modalText = modal?.textContent || '';
+  const leaksSecretOrLabel = modalText.includes('sk-live-secret-99999') || modalText.includes('Prod API Key Label');
+
+  // 6. Click '知道了' -> closes cleanly; reopen & verify backdrop click closes cleanly
+  doc.getElementById('vaultSaveConfirmOkBtn')?.click();
+  await tick(20);
+  const closedAfterOk = !isOpen();
+
+  w.openVaultSaveConfirmModal('测试背景点击关闭');
+  const reopenedForBackdrop = isOpen();
+  modal.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+  await tick(20);
+  const closedAfterBackdrop = !isOpen();
+
+  // 7. Doc discovery import: skipped_duplicate must NOT open modal; real import DOES open modal and Escape closes it
+  tab.querySelector('[data-v-action="discover-docs"]')?.click();
+  await tick(100);
+  w.__importStatus = 'skipped_duplicate';
+  tab.querySelector('[data-v-action="import-discovered-doc"]')?.click();
+  await tick(100);
+  const openAfterDupImport = isOpen();
+
+  w.__importStatus = 'imported';
+  tab.querySelector('[data-v-action="run-discover-docs"]')?.click();
+  await tick(100);
+  tab.querySelector('[data-v-action="import-discovered-doc"]')?.click();
+  await tick(100);
+  const openAfterRealImport = isOpen();
+  doc.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await tick(20);
+  const closedAfterEsc = !isOpen();
+
+  // 8. Locking Vault closes open modal AND prevents openVaultSaveConfirmModal over locked state
+  w.openVaultSaveConfirmModal('锁定前已打开');
+  const openBeforeLock = isOpen();
+  tab.querySelector('[data-v-action="vault-lock"]')?.click();
+  await tick(100);
+  const closedAfterLock = !isOpen();
+  w.openVaultSaveConfirmModal('锁定后不应弹出');
+  const blockedWhileLocked = !isOpen();
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    openAfterCancel,
+    openAfterValidationFail,
+    openAfterHttpFail,
+    openAfterNetworkFail,
+    openAfterMissingId,
+    savesDuringDoubleClick,
+    openAfterSuccess,
+    modalTitle,
+    leaksSecretOrLabel,
+    closedAfterOk,
+    reopenedForBackdrop,
+    closedAfterBackdrop,
+    openAfterDupImport,
+    openAfterRealImport,
+    closedAfterEsc,
+    openBeforeLock,
+    closedAfterLock,
+    blockedWhileLocked,
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+    out = _run_jsdom_script(tmp_path, "rec263_vault_save_confirm", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert out["openAfterCancel"] is False
+    assert out["openAfterValidationFail"] is False
+    assert out["openAfterHttpFail"] is False
+    assert out["openAfterNetworkFail"] is False
+    assert out["openAfterMissingId"] is False
+    assert out["savesDuringDoubleClick"] == 1
+    assert out["openAfterSuccess"] is True
+    assert out["modalTitle"] == "已成功保存到 Vault"
+    assert out["leaksSecretOrLabel"] is False
+    assert out["closedAfterOk"] is True
+    assert out["reopenedForBackdrop"] is True
+    assert out["closedAfterBackdrop"] is True
+    assert out["openAfterDupImport"] is False
+    assert out["openAfterRealImport"] is True
+    assert out["closedAfterEsc"] is True
+    assert out["openBeforeLock"] is True
+    assert out["closedAfterLock"] is True
+    assert out["blockedWhileLocked"] is True
 

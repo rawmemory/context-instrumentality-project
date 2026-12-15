@@ -288,3 +288,63 @@ def test_vault_requests_wait_supports_zero_timeout_probe_for_fast_reconnect(tmp_
         assert "vault_unlocked" in body
         assert "blind_delegate_armed" in body
         assert "blind_delegate_disarmed_by_owner" in body
+
+
+def test_rec261_vault_approval_panel_nonactivating_focus_restore_and_ui_refactor() -> None:
+    """REC-261: Approval panel must never hijack focus to RawMemoryApp's main window and must keep UI compact."""
+    src = _VAULT_SWIFT.read_text(encoding="utf-8")
+
+    # 1. Focus hijacking eliminated in showApprovalPanel() + restored on dismiss/close
+    show_fn = _extract_swift_function(src, r"func\s+showApprovalPanel\s*\(\s*\)\s*\{")
+    assert "NSApp.activate" not in show_fn, "showApprovalPanel() must never activate RawMemoryApp's main window"
+    assert ".nonactivatingPanel" in show_fn
+    assert "capturePreviousFrontmostAppIfNeeded()" in show_fn
+    assert "orderFrontRegardless()" in show_fn
+    assert "sizingOptions = [.intrinsicContentSize, .preferredContentSize]" in show_fn
+    assert "host.safeAreaRegions = []" in show_fn
+    assert "host.sizeThatFits(" in show_fn
+    assert "p.setContentSize(fit)" in show_fn
+    assert "VaultApprovalPanel(" in show_fn
+
+    loop_fn = _extract_swift_function(
+        src, r"private\s+func\s+runWatchLoop\s*\(\s*taskToken\s*:\s*UUID\s*\)\s*async\s*\{"
+    )
+    assert "res.pending.isEmpty && approvedGrantFields.isEmpty && panel != nil" in loop_fn
+
+    capture_fn = _extract_swift_function(
+        src, r"private\s+func\s+capturePreviousFrontmostAppIfNeeded\s*\([^)]*\)\s*\{"
+    )
+    assert "NSWorkspace.shared.frontmostApplication" in capture_fn
+    assert "ProcessInfo.processInfo.processIdentifier" in capture_fn
+
+    dismiss_fn = _extract_swift_function(src, r"func\s+dismissPanel\s*\(\s*\)\s*\{")
+    assert "closingPanel?.orderOut(nil)" in dismiss_fn
+    assert "if let appToRestore {" in dismiss_fn
+    assert "restorePreviousAppFocusIfNeeded(appToRestore)" in dismiss_fn
+
+    restore_fn = _extract_swift_function(
+        src, r"private\s+func\s+restorePreviousAppFocusIfNeeded\s*\([^)]*\)\s*\{"
+    )
+    assert "yieldAndActivate(app)" in restore_fn
+    assert "self.pendingFocusRestoreWorkItem = nil" in restore_fn
+    assert "self.panel == nil" in restore_fn
+
+    yield_fn = _extract_swift_function(src, r"private\s+func\s+yieldAndActivate\s*\([^)]*\)\s*\{")
+    assert "NSApp.yieldActivation(to: app)" in yield_fn
+    assert "app.activate()" in yield_fn
+    assert "yieldMainAppFocusWhileKeepingPanelFloating()" in src
+
+    assert "final class VaultApprovalPanel: NSPanel" in src
+    assert "override var canBecomeMain: Bool { false }" in src
+    assert "override var canBecomeKey: Bool { true }" in src
+    assert "func windowWillClose(" in src
+
+    # 2. Compact calm UI: frosted material, hidden raw field keys, collapsible manual passphrase, Esc & Cmd+Return
+    assert ".background(.regularMaterial" in src
+    assert "static func humanizedFieldLabel(for key: String" in src
+    assert "VaultPendingRequest.humanizedFieldLabel(for: k, labels: labels)" in src
+    assert "Text(req.displayFieldLabel(for: fk))" in src
+    assert "Text(fk)" not in src, "Raw technical field keys must not be exposed in approval panel"
+    assert '"改用主口令输入"' in src
+    assert ".keyboardShortcut(.escape, modifiers: [])" in src
+    assert ".keyboardShortcut(.return, modifiers: .command)" in src

@@ -783,6 +783,51 @@
   #feedbackModal .modal-body {
     background: var(--md-sys-color-surface-container);
   }
+  .vault-confirm-box {
+    width: min(360px, 90vw);
+    max-width: 90vw;
+  }
+  .vault-confirm-body {
+    padding: 22px 22px 14px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 10px;
+    background: var(--md-sys-color-surface-overlay);
+  }
+  .vault-confirm-icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--green-soft);
+    color: var(--green);
+  }
+  .vault-confirm-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 620;
+    letter-spacing: -0.01em;
+    color: var(--fg);
+  }
+  .vault-confirm-desc {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+  .vault-confirm-foot {
+    padding: 12px 20px 18px;
+    display: flex;
+    justify-content: center;
+    background: var(--md-sys-color-surface-overlay);
+  }
+  .vault-confirm-foot .md-btn {
+    min-width: 104px;
+  }
   .modal-body img { max-width: 100%; max-height: 76vh; border-radius: 8px; display: block; }
   .modal-body iframe { width: min(820px, 86vw); height: 74vh; border: 0; border-radius: 8px; background: #fff; }
   .dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex: none; background: var(--faint); }

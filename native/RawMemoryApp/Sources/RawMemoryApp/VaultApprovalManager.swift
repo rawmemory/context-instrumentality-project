@@ -72,6 +72,70 @@ struct VaultPendingRequest: Identifiable, Equatable, Sendable {
         mode == "scoped_file"
     }
 
+    var formattedAgentName: String {
+        let raw = agentName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "AI 助手" }
+        switch raw.lowercased() {
+        case "antigravity": return "Antigravity"
+        case "codex": return "Codex"
+        case "claude", "claude_desktop", "claude-desktop": return "Claude"
+        case "claude_code", "claude-code": return "Claude Code"
+        case "cursor": return "Cursor"
+        case "windsurf": return "Windsurf"
+        case "gemini", "gemini_cli", "gemini-cli": return "Gemini CLI"
+        case "opencode": return "OpenCode"
+        case "zed": return "Zed"
+        case "agent": return "AI 助手"
+        default: return raw
+        }
+    }
+
+    static func humanizedFieldLabel(for key: String, labels: [String: String] = [:]) -> String {
+        if let mapped = labels[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !mapped.isEmpty,
+           mapped != key
+        {
+            return mapped
+        }
+        switch key.lowercased() {
+        case "full_name": return "姓名"
+        case "legal_name_en": return "英文法定名"
+        case "holder_name": return "持有人姓名"
+        case "birth_date": return "出生日期"
+        case "role_relation": return "身份关系"
+        case "phone", "phones": return "联系电话"
+        case "email", "emails": return "电子邮箱"
+        case "address", "addresses", "billing_address", "registered_address": return "地址"
+        case "postal_code": return "邮政编码"
+        case "doc_type": return "证件类型"
+        case "doc_number": return "证件号码"
+        case "issue_date": return "签发日期"
+        case "expiry_date": return "有效期"
+        case "expiry_month": return "有效期（月）"
+        case "expiry_year": return "有效期（年）"
+        case "issuing_authority": return "签发机关"
+        case "company_name": return "公司名称"
+        case "legal_representative": return "法定代表人"
+        case "credit_code", "tax_id", "unified_social_credit_code": return "统一社会信用代码 / 税号"
+        case "bank_name": return "开户银行"
+        case "bank_account", "bank_accounts": return "银行账号"
+        case "card_number": return "银行卡号"
+        case "cardholder_name": return "持卡人姓名"
+        case "cvv": return "安全码"
+        case "username": return "账号"
+        case "password": return "密码"
+        case "totp_secret": return "动态验证码密钥"
+        case "api_key", "token", "secret", "value": return "加密凭据"
+        default:
+            let words = key.split(whereSeparator: { $0 == "_" || $0 == "-" }).map { $0.capitalized }
+            return words.isEmpty ? key : words.joined(separator: " ")
+        }
+    }
+
+    func displayFieldLabel(for key: String) -> String {
+        Self.humanizedFieldLabel(for: key, labels: requestedFieldLabels)
+    }
+
     var modeBadgeTitle: String {
         switch mode {
         case "scoped_file": return "证件图片临时授权（到期自动擦除）"
@@ -327,6 +391,9 @@ final class VaultApprovalCoordinator: ObservableObject {
     private var autoArmAuthRejected: Bool = false
     private var lastAutoArmAttemptAt: Date = .distantPast
     private var panel: NSPanel?
+    private var previousFrontmostApp: NSRunningApplication?
+    private var panelCloseDelegate: VaultApprovalPanelDelegate?
+    private var pendingFocusRestoreWorkItem: DispatchWorkItem?
 
     var keychainAccount: String {
         VaultKeychainHelper.accountKey(for: engine.dataDir)
@@ -624,7 +691,7 @@ final class VaultApprovalCoordinator: ObservableObject {
                 if !newIds.isEmpty {
                     for nid in newIds { seenPopupIds.insert(nid) }
                     showApprovalPanel()
-                } else if res.pending.isEmpty && approvedGrantFields.isEmpty {
+                } else if res.pending.isEmpty && approvedGrantFields.isEmpty && panel != nil {
                     dismissPanel()
                 }
             } else {
@@ -663,44 +730,170 @@ final class VaultApprovalCoordinator: ObservableObject {
         }
     }
 
+    private func capturePreviousFrontmostAppIfNeeded(refresh: Bool = false) {
+        guard refresh || previousFrontmostApp == nil else { return }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return }
+        if front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousFrontmostApp = front
+        }
+    }
+
+    private func yieldAndActivate(_ app: NSRunningApplication) {
+        if NSApp.isActive {
+            NSApp.yieldActivation(to: app)
+        }
+        app.activate()
+    }
+
+    private func yieldMainAppFocusWhileKeepingPanelFloating() {
+        guard let app = previousFrontmostApp, !app.isTerminated else { return }
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if NSApp.isActive || frontPid == selfPid {
+            yieldAndActivate(app)
+            panel?.orderFrontRegardless()
+        }
+        // Also guard against delayed LocalAuthentication sheet dismissal bouncing focus back to RawMemoryApp.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [weak self] in
+            guard let self, let activePanel = self.panel, !app.isTerminated else { return }
+            let delayedFrontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if NSApp.isActive || delayedFrontPid == selfPid {
+                self.yieldAndActivate(app)
+                activePanel.orderFrontRegardless()
+            }
+        }
+    }
+
+    private func restorePreviousAppFocusIfNeeded(_ app: NSRunningApplication?) {
+        guard let app, !app.isTerminated else { return }
+        pendingFocusRestoreWorkItem?.cancel()
+        pendingFocusRestoreWorkItem = nil
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if NSApp.isActive || frontPid == nil || frontPid == selfPid {
+            yieldAndActivate(app)
+        }
+        // Handle asynchronous LocalAuthentication (Touch ID) sheet dismissal which can briefly bounce focus back.
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingFocusRestoreWorkItem = nil
+            guard self.panel == nil, !app.isTerminated else { return }
+            let delayedFrontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if NSApp.isActive || delayedFrontPid == selfPid {
+                self.yieldAndActivate(app)
+            }
+        }
+        pendingFocusRestoreWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10, execute: workItem)
+    }
+
+    private func positionPanelOnActiveScreen(_ p: NSPanel) {
+        p.layoutIfNeeded()
+        let mouseLoc = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? NSScreen.main
+        if let vf = screen?.visibleFrame {
+            let size = p.frame.size
+            let x = vf.midX - size.width / 2.0
+            let y = vf.midY - size.height / 2.0 + min(48.0, vf.height * 0.06)
+            p.setFrameOrigin(NSPoint(x: round(x), y: round(y)))
+        } else {
+            p.center()
+        }
+    }
+
     func showApprovalPanel() {
+        pendingFocusRestoreWorkItem?.cancel()
+        pendingFocusRestoreWorkItem = nil
         hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
         errorMessage = ""
         if pendingRequests.isEmpty && approvedGrantFields.isEmpty {
             refreshPendingNow()
         }
         if let existing = panel {
-            existing.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            existing.orderFrontRegardless()
+            existing.makeKey()
             return
         }
+        capturePreviousFrontmostAppIfNeeded()
         let view = VaultApprovalPanelView(coordinator: self)
-        let host = NSHostingView(rootView: view)
-        let p = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 440, height: 420),
+        let host = NSHostingController(rootView: view)
+        host.sizingOptions = [.intrinsicContentSize, .preferredContentSize]
+        host.safeAreaRegions = []
+        let p = VaultApprovalPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 392, height: 220),
             styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         p.title = "Raw Memory Vault · 安全审批"
+        p.titleVisibility = .hidden
         p.titlebarAppearsTransparent = true
         p.isMovableByWindowBackground = true
+        p.isFloatingPanel = true
+        p.hidesOnDeactivate = false
+        p.becomesKeyOnlyIfNeeded = false
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
         p.level = .floating
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        p.contentView = host
-        p.center()
-        p.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        p.standardWindowButton(.closeButton)?.isHidden = true
+        p.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        p.standardWindowButton(.zoomButton)?.isHidden = true
+        p.contentViewController = host
+        let fit = host.sizeThatFits(in: NSSize(width: 392, height: CGFloat.greatestFiniteMagnitude))
+        if fit.width > 0 && fit.height > 0 {
+            p.setContentSize(fit)
+        }
+        let closeDelegate = VaultApprovalPanelDelegate { [weak self] in
+            self?.handlePanelDidCloseExternally()
+        }
+        p.delegate = closeDelegate
+        self.panelCloseDelegate = closeDelegate
         self.panel = p
+        positionPanelOnActiveScreen(p)
+        // Non-activating floating panel: brings ONLY the approval sheet forward without activating RawMemoryApp's main window.
+        p.orderFrontRegardless()
+        p.makeKey()
     }
 
-    func dismissPanel() {
+    private func handlePanelDidCloseExternally() {
+        let appToRestore = previousFrontmostApp
+        previousFrontmostApp = nil
+        panelCloseDelegate = nil
+        panel = nil
         approvedGrantOrigin = ""
         approvedGrantFields = []
         copiedFieldKey = ""
         errorMessage = ""
-        panel?.close()
+        if let appToRestore {
+            restorePreviousAppFocusIfNeeded(appToRestore)
+        }
+    }
+
+    func dismissPanel() {
+        guard panel != nil
+            || previousFrontmostApp != nil
+            || !approvedGrantFields.isEmpty
+            || !approvedGrantOrigin.isEmpty
+            || !copiedFieldKey.isEmpty
+            || !errorMessage.isEmpty
+        else { return }
+        let appToRestore = previousFrontmostApp
+        previousFrontmostApp = nil
+        let closingPanel = panel
         panel = nil
+        panelCloseDelegate = nil
+        approvedGrantOrigin = ""
+        approvedGrantFields = []
+        copiedFieldKey = ""
+        errorMessage = ""
+        closingPanel?.delegate = nil
+        closingPanel?.orderOut(nil)
+        closingPanel?.close()
+        if let appToRestore {
+            restorePreviousAppFocusIfNeeded(appToRestore)
+        }
     }
 
     func approveRequest(
@@ -719,10 +912,15 @@ final class VaultApprovalCoordinator: ObservableObject {
 
         var passphraseToSend: String? = manualPassphrase.isEmpty ? nil : manualPassphrase
         if useTouchID {
-            let reason = "批准 \(req.agentName) 使用本地加密资料（\(req.purpose)）"
+            capturePreviousFrontmostAppIfNeeded(refresh: true)
+            let trimmedPurpose = req.purpose.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reason = trimmedPurpose.isEmpty
+                ? "批准 \(req.formattedAgentName) 使用本地加密资料"
+                : "批准 \(req.formattedAgentName) 使用本地加密资料（\(trimmedPurpose)）"
             let res = await VaultKeychainHelper.retrieveWithBiometrics(account: keychainAccount, reason: reason)
             guard let pw = res.passphrase else {
                 errorMessage = res.error ?? "Touch ID 验证失败"
+                yieldMainAppFocusWhileKeepingPanelFloating()
                 return
             }
             passphraseToSend = pw
@@ -743,6 +941,9 @@ final class VaultApprovalCoordinator: ObservableObject {
         )
         if !res.ok {
             errorMessage = res.error.isEmpty ? "审批失败（请确认主口令是否正确）" : res.error
+            if useTouchID {
+                yieldMainAppFocusWhileKeepingPanelFloating()
+            }
             return
         }
 
@@ -758,12 +959,17 @@ final class VaultApprovalCoordinator: ObservableObject {
             if let peek = await fetchOwnerGrantPeek(grantId: gid, passphrase: pw) {
                 approvedGrantOrigin = peek.boundOrigin
                 approvedGrantFields = peek.fields
+                if useTouchID {
+                    yieldMainAppFocusWhileKeepingPanelFloating()
+                }
                 return
             }
         }
 
         if pendingRequests.isEmpty {
             dismissPanel()
+        } else if useTouchID {
+            yieldMainAppFocusWhileKeepingPanelFloating()
         }
     }
 
@@ -957,12 +1163,34 @@ final class VaultApprovalCoordinator: ObservableObject {
                 } else {
                     strVal = "\(rawVal ?? "")"
                 }
-                return VaultConcealedField(key: k, label: labels[k] ?? k, value: strVal)
+                return VaultConcealedField(
+                    key: k,
+                    label: VaultPendingRequest.humanizedFieldLabel(for: k, labels: labels),
+                    value: strVal
+                )
             }
             return (origin, items)
         } catch {
             return nil
         }
+    }
+}
+
+private final class VaultApprovalPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+private final class VaultApprovalPanelDelegate: NSObject, NSWindowDelegate {
+    private let onClose: () -> Void
+
+    init(onClose: @escaping () -> Void) {
+        self.onClose = onClose
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        onClose()
     }
 }
 
@@ -974,31 +1202,32 @@ private struct VaultApprovalPanelView: View {
     @State private var passphrase: String = ""
     @State private var saveToKeychain: Bool = true
     @State private var trustOrigin: Bool = false
+    @State private var showManualPassphrase: Bool = false
+    @FocusState private var passphraseFocused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             if !coordinator.approvedGrantFields.isEmpty {
                 approvedGrantSuccessView
             } else if let req = coordinator.pendingRequests.first {
                 pendingRequestView(req)
                     .onAppear { syncSelection(for: req) }
                     .onChange(of: req.id) { _, _ in syncSelection(for: req) }
+                    .onChange(of: coordinator.hasKeychainPassphrase) { _, hasKeychain in
+                        if !hasKeychain { showManualPassphrase = true }
+                    }
             } else {
-                VStack(spacing: 10) {
-                    Image(systemName: "checkmark.shield.fill")
-                        .font(.system(size: 28))
-                        .foregroundStyle(.green)
-                    Text("当前没有待审批的 Vault 请求")
-                        .font(.headline)
-                    Button("关闭") { coordinator.dismissPanel() }
-                        .buttonStyle(.borderedProminent)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                emptyStateView
             }
         }
         .padding(18)
-        .frame(width: 440)
-        .fixedSize(horizontal: true, vertical: false)
+        .frame(width: 392)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+        )
+        .fixedSize(horizontal: true, vertical: true)
     }
 
     private func syncSelection(for req: VaultPendingRequest) {
@@ -1008,241 +1237,365 @@ private struct VaultApprovalPanelView: View {
             checkedAttachments = Set(req.attachmentSummaries.map(\.attachmentId))
             passphrase = ""
             trustOrigin = false
+            showManualPassphrase = !coordinator.hasKeychainPassphrase
+            passphraseFocused = !coordinator.hasKeychainPassphrase
         }
+    }
+
+    private func canApprove(_ req: VaultPendingRequest, requirePassphrase: Bool) -> Bool {
+        if coordinator.isDeciding { return false }
+        if !req.requestedFields.isEmpty && checkedFields.isEmpty { return false }
+        if req.isScopedFileMode && !req.attachmentSummaries.isEmpty && checkedAttachments.isEmpty { return false }
+        if requirePassphrase && passphrase.isEmpty { return false }
+        return true
+    }
+
+    private var emptyStateView: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "checkmark.shield")
+                .font(.system(size: 24, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text("当前没有待审批的 Vault 请求")
+                .font(.system(size: 13.5, weight: .semibold))
+            Button("关闭") { coordinator.dismissPanel() }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .keyboardShortcut(.escape, modifiers: [])
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
     }
 
     @ViewBuilder
     private func pendingRequestView(_ req: VaultPendingRequest) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: req.isScopedFileMode ? "doc.viewfinder.fill" : (req.isBlindMode ? "lock.shield.fill" : "key.viewfinder"))
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(req.isBlindMode ? Color.red : Color.orange)
+        let usingManualMode = !coordinator.hasKeychainPassphrase || showManualPassphrase
+        let queueSuffix = coordinator.pendingRequests.count > 1 ? " · 队列共 \(coordinator.pendingRequests.count) 项" : ""
+
+        HStack(alignment: .center, spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.primary.opacity(0.07))
+                    .frame(width: 32, height: 32)
+                Image(systemName: req.isScopedFileMode ? "doc.viewfinder" : (req.isBlindMode ? "lock.shield" : "key.fill"))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.primary.opacity(0.85))
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(req.modeBadgeTitle)
                     .font(.system(size: 13.5, weight: .semibold))
-                Text("请求方：\(req.agentName) · 待处理 \(coordinator.pendingRequests.count) 项")
+                    .lineLimit(1)
+                Text("\(req.formattedAgentName) 请求访问\(queueSuffix)")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            Spacer()
+            Spacer(minLength: 6)
+            Button {
+                coordinator.dismissPanel()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+                    .background(Color.primary.opacity(0.06), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("稍后处理")
+            .accessibilityLabel("关闭")
         }
 
-        VStack(alignment: .leading, spacing: 6) {
-            Text("申请用途")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-            Text(req.purpose)
-                .font(.system(size: 13))
+        // Purpose & bound origin summary card
+        VStack(alignment: .leading, spacing: 8) {
+            Text(req.purpose.isEmpty ? "申请单次访问本地加密资料" : req.purpose)
+                .font(.system(size: 12.5))
+                .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
 
             if !req.targetOrigin.isEmpty {
-                HStack(spacing: 6) {
-                    Text("绑定站点")
-                        .font(.system(size: 11, weight: .medium))
+                HStack(spacing: 5) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                     Text(req.targetOrigin)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Color.accentColor)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
-                .padding(.top, 2)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.accentColor.opacity(0.10), in: Capsule())
+            }
+
+            if req.mode == "blind_exec" && !req.command.isEmpty {
+                Text(req.command.joined(separator: " "))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
+            } else if req.mode == "blind_http" && !req.httpUrl.isEmpty {
+                Text("\(req.httpMethod.isEmpty ? "GET" : req.httpMethod) \(req.httpUrl)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
+            } else if req.mode == "blind_copy" {
+                Text("批准后仅写入防采集剪贴板（\(req.copyTtlSeconds)s 后自动清空，明文永不给 AI）")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+        )
 
-        if !req.requestedFields.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("勾选允许本次放行的字段")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                ForEach(req.requestedFields, id: \.self) { fk in
-                    Toggle(isOn: Binding(
-                        get: { checkedFields.contains(fk) },
-                        set: { on in
-                            if on { checkedFields.insert(fk) } else { checkedFields.remove(fk) }
-                        }
-                    )) {
-                        HStack(spacing: 6) {
-                            Text(req.requestedFieldLabels[fk] ?? fk)
-                                .font(.system(size: 12.5, weight: .medium))
-                            Text(fk)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
+        // Human-readable requested fields & attachments (capped height with scroll when tall)
+        if !req.requestedFields.isEmpty || req.isScopedFileMode || !req.attachmentSummaries.isEmpty {
+            let needsScroll = req.requestedFields.count + req.attachmentSummaries.count > 5
+            Group {
+                if needsScroll {
+                    ScrollView {
+                        requestedItemsContent(req)
                     }
-                    .toggleStyle(.checkbox)
+                    .frame(maxHeight: 196)
+                } else {
+                    requestedItemsContent(req)
                 }
             }
         }
 
-        if req.isScopedFileMode || !req.attachmentSummaries.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(req.isScopedFileMode ? "勾选允许本次临时交付的证件图片" : "涉及的加密证件原件")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                ForEach(req.attachmentSummaries) { att in
-                    if req.isScopedFileMode {
-                        Toggle(isOn: Binding(
-                            get: { checkedAttachments.contains(att.attachmentId) },
-                            set: { on in
-                                if on { checkedAttachments.insert(att.attachmentId) } else { checkedAttachments.remove(att.attachmentId) }
-                            }
-                        )) {
-                            attachmentSummaryRow(att)
-                        }
-                        .toggleStyle(.checkbox)
-                    } else {
-                        attachmentSummaryRow(att)
-                    }
-                }
-                HStack(spacing: 6) {
-                    if req.isScopedFileMode {
-                        Text("\(req.ttlSeconds)s 后自动擦除")
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.16), in: Capsule())
-                    }
-                    if req.watermark {
-                        Text("含动态水印")
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.16), in: Capsule())
-                    }
-                }
-                if req.isScopedFileMode {
-                    Text("仅在本地受限临时目录生成只读副本，到期或锁定资料库立即擦除")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-        }
-
-        if req.mode == "blind_exec" && !req.command.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("执行命令（环境变量盲注入，输出自动脱敏）")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Text(req.command.joined(separator: " "))
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-            }
-        } else if req.mode == "blind_http" && !req.httpUrl.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("受控 HTTP 白名单请求（响应自动脱敏）")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Text("\(req.httpMethod.isEmpty ? "GET" : req.httpMethod) \(req.httpUrl)")
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-            }
-        } else if req.mode == "blind_copy" {
-            Text("批准后将仅写入本机防采集剪贴板（\(req.copyTtlSeconds) 秒自动清空，明文永不给 AI）")
+        if req.mode == "blind_grant" && !req.targetOrigin.isEmpty {
+            Toggle("以后信任 \(req.targetOrigin)（下次对话声明可直接盲用）", isOn: $trustOrigin)
+                .toggleStyle(.checkbox)
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
-        }
-
-        VStack(alignment: .leading, spacing: 8) {
-            if req.mode == "blind_grant" && !req.targetOrigin.isEmpty {
-                Toggle("以后信任 \(req.targetOrigin)（下次对话声明可直接盲用）", isOn: $trustOrigin)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-            }
-
-            if coordinator.hasKeychainPassphrase {
-                Button {
-                    Task {
-                        await coordinator.approveRequest(
-                            req,
-                            selectedFields: Array(checkedFields),
-                            selectedAttachmentIds: req.isScopedFileMode ? Array(checkedAttachments) : nil,
-                            manualPassphrase: "",
-                            saveToKeychain: false,
-                            useTouchID: true,
-                            trustOrigin: trustOrigin
-                        )
-                    }
-                } label: {
-                    HStack {
-                        Image(systemName: "touchid")
-                        Text(req.isBlindMode ? "Touch ID 批准盲用" : "Touch ID 批准本次放行")
-                            .fontWeight(.semibold)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(
-                    coordinator.isDeciding
-                        || (!req.requestedFields.isEmpty && checkedFields.isEmpty)
-                        || (req.isScopedFileMode && !req.attachmentSummaries.isEmpty && checkedAttachments.isEmpty)
-                )
-            }
-
-            HStack(spacing: 8) {
-                SecureField(
-                    coordinator.hasKeychainPassphrase ? "或手动输入主口令…" : "输入 Vault 主口令以批准",
-                    text: $passphrase
-                )
-                .textFieldStyle(.roundedBorder)
-
-                Button(req.isBlindMode ? "口令批准" : "批准") {
-                    Task {
-                        await coordinator.approveRequest(
-                            req,
-                            selectedFields: Array(checkedFields),
-                            selectedAttachmentIds: req.isScopedFileMode ? Array(checkedAttachments) : nil,
-                            manualPassphrase: passphrase,
-                            saveToKeychain: saveToKeychain,
-                            useTouchID: false,
-                            trustOrigin: trustOrigin
-                        )
-                    }
-                }
-                .buttonStyle(.bordered)
-                .disabled(
-                    coordinator.isDeciding
-                        || passphrase.isEmpty
-                        || (!req.requestedFields.isEmpty && checkedFields.isEmpty)
-                        || (req.isScopedFileMode && !req.attachmentSummaries.isEmpty && checkedAttachments.isEmpty)
-                )
-            }
-
-            if !coordinator.hasKeychainPassphrase {
-                Toggle("将主口令加密存入本机 macOS 钥匙串（下次直接 Touch ID 一键审批）", isOn: $saveToKeychain)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
         }
 
         if !coordinator.errorMessage.isEmpty {
             Text(coordinator.errorMessage)
                 .font(.system(size: 11.5))
                 .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
         }
 
-        HStack {
-            Button("拒绝本次请求", role: .destructive) {
-                Task { await coordinator.denyRequest(req) }
+        // Primary actions: Touch ID-first when Keychain passphrase is stored; manual passphrase collapsed on demand
+        VStack(alignment: .leading, spacing: 8) {
+            if usingManualMode {
+                HStack(spacing: 8) {
+                    SecureField("输入 Vault 主口令", text: $passphrase)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($passphraseFocused)
+                        .onSubmit {
+                            guard canApprove(req, requirePassphrase: true) else { return }
+                            Task {
+                                await coordinator.approveRequest(
+                                    req,
+                                    selectedFields: Array(checkedFields),
+                                    selectedAttachmentIds: req.isScopedFileMode ? Array(checkedAttachments) : nil,
+                                    manualPassphrase: passphrase,
+                                    saveToKeychain: saveToKeychain,
+                                    useTouchID: false,
+                                    trustOrigin: trustOrigin
+                                )
+                            }
+                        }
+
+                    Button(req.isBlindMode ? "口令批准" : "批准") {
+                        Task {
+                            await coordinator.approveRequest(
+                                req,
+                                selectedFields: Array(checkedFields),
+                                selectedAttachmentIds: req.isScopedFileMode ? Array(checkedAttachments) : nil,
+                                manualPassphrase: passphrase,
+                                saveToKeychain: saveToKeychain,
+                                useTouchID: false,
+                                trustOrigin: trustOrigin
+                            )
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!canApprove(req, requirePassphrase: true))
+                }
+
+                if !coordinator.hasKeychainPassphrase {
+                    Toggle("存入本机钥匙串，下次直接 Touch ID 一键审批", isOn: $saveToKeychain)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack {
+                    Button("拒绝") {
+                        Task { await coordinator.denyRequest(req) }
+                    }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.escape, modifiers: [])
+                    .disabled(coordinator.isDeciding)
+
+                    Spacer()
+
+                    if coordinator.hasKeychainPassphrase {
+                        Button("改用 Touch ID") {
+                            showManualPassphrase = false
+                            passphrase = ""
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    }
+
+                    Button("稍后处理") { coordinator.dismissPanel() }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 2)
+            } else {
+                HStack(spacing: 8) {
+                    Button("拒绝") {
+                        Task { await coordinator.denyRequest(req) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .keyboardShortcut(.escape, modifiers: [])
+                    .disabled(coordinator.isDeciding)
+
+                    Button {
+                        Task {
+                            await coordinator.approveRequest(
+                                req,
+                                selectedFields: Array(checkedFields),
+                                selectedAttachmentIds: req.isScopedFileMode ? Array(checkedAttachments) : nil,
+                                manualPassphrase: "",
+                                saveToKeychain: false,
+                                useTouchID: true,
+                                trustOrigin: trustOrigin
+                            )
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "touchid")
+                            Text(req.isBlindMode ? "Touch ID 批准盲用" : "Touch ID 批准")
+                                .fontWeight(.semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!canApprove(req, requirePassphrase: false))
+                }
+
+                HStack {
+                    Button("改用主口令输入") {
+                        showManualPassphrase = true
+                        DispatchQueue.main.async {
+                            passphraseFocused = true
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+
+                    Spacer()
+
+                    Button("稍后处理") { coordinator.dismissPanel() }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 2)
             }
-            .disabled(coordinator.isDeciding)
-            Spacer()
-            Button("稍后处理") { coordinator.dismissPanel() }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
         }
-        .padding(.top, 2)
+    }
+
+    @ViewBuilder
+    private func requestedItemsContent(_ req: VaultPendingRequest) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !req.requestedFields.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("允许本次放行的信息")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    ForEach(req.requestedFields, id: \.self) { fk in
+                        Toggle(isOn: Binding(
+                            get: { checkedFields.contains(fk) },
+                            set: { on in
+                                if on { checkedFields.insert(fk) } else { checkedFields.remove(fk) }
+                            }
+                        )) {
+                            Text(req.displayFieldLabel(for: fk))
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .toggleStyle(.checkbox)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+
+            if req.isScopedFileMode || !req.attachmentSummaries.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(req.isScopedFileMode ? "允许本次临时交付的证件原件" : "涉及的加密证件原件")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    ForEach(req.attachmentSummaries) { att in
+                        if req.isScopedFileMode {
+                            Toggle(isOn: Binding(
+                                get: { checkedAttachments.contains(att.attachmentId) },
+                                set: { on in
+                                    if on { checkedAttachments.insert(att.attachmentId) } else { checkedAttachments.remove(att.attachmentId) }
+                                }
+                            )) {
+                                attachmentSummaryRow(att)
+                            }
+                            .toggleStyle(.checkbox)
+                        } else {
+                            attachmentSummaryRow(att)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        if req.isScopedFileMode {
+                            Text("\(req.ttlSeconds)s 后自动擦除")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.primary.opacity(0.07), in: Capsule())
+                        }
+                        if req.watermark {
+                            Text("含动态水印")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        }
+                    }
+                    if req.isScopedFileMode {
+                        Text("仅在本地受限临时目录生成只读副本，到期或锁定资料库立即擦除")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+        }
     }
 
     @ViewBuilder
@@ -1253,7 +1606,7 @@ private struct VaultApprovalPanelView: View {
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 1) {
                 Text(att.displaySlotTitle)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .medium))
                 Text(att.formattedByteSize.isEmpty ? att.filename : "\(att.filename) · \(att.formattedByteSize)")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -1264,36 +1617,48 @@ private struct VaultApprovalPanelView: View {
 
     private var approvedGrantSuccessView: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark.shield.fill")
-                    .font(.system(size: 20))
-                    .foregroundStyle(.green)
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.green.opacity(0.14))
+                        .frame(width: 30, height: 30)
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.green)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("已签发单次绑定域名盲填令牌")
                         .font(.system(size: 13.5, weight: .semibold))
                     Text("明文从未发送给 AI · 绑定 \(coordinator.approvedGrantOrigin)")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
 
-            Text("若目标浏览器已安装 MV3 扩展将自动盲填；否则可直接点下方按钮做防剪贴板记录的单次安全粘贴（20 秒自动清空）：")
+            Text("若目标浏览器已安装 MV3 扩展将自动盲填；否则可点下方按钮做防采集安全粘贴（20 秒自动清空）：")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
-            ForEach(coordinator.approvedGrantFields) { f in
-                HStack {
-                    Text(f.label)
-                        .font(.system(size: 12.5, weight: .medium))
-                    Spacer()
-                    Button(coordinator.copiedFieldKey == f.key ? "已安全复制 (20s清空)" : "安全复制") {
-                        coordinator.copyConcealedField(f)
+            VStack(spacing: 4) {
+                ForEach(coordinator.approvedGrantFields) { f in
+                    HStack {
+                        Text(f.label)
+                            .font(.system(size: 12.5, weight: .medium))
+                        Spacer()
+                        Button(coordinator.copiedFieldKey == f.key ? "已安全复制 (20s)" : "安全复制") {
+                            coordinator.copyConcealedField(f)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .padding(.vertical, 3)
                 }
-                .padding(.vertical, 3)
             }
+            .padding(10)
+            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
             HStack {
                 Spacer()
@@ -1301,6 +1666,7 @@ private struct VaultApprovalPanelView: View {
                     coordinator.dismissPanel()
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.escape, modifiers: [])
             }
         }
     }
