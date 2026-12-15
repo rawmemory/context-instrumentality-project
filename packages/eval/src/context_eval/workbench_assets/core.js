@@ -684,6 +684,12 @@ function _mdInline(rawEscaped) {
     const unwrapped = trimmed.replace(/\u0000T(\d+)\u0000/g, (_, idx) => (tokens[Number(idx)] || "").replace(/^<code>|<\/code>$/g, ""));
     return stash(`<code>${unwrapped}</code>`);
   });
+  s = s.replace(_MD_BARE_FILE_URL_RE, (rawMatch) => {
+    const m = rawMatch.match(/^(.*?)([.,;:!?]+)$/);
+    const urlPart = m ? m[1] : rawMatch;
+    const trail = m ? m[2] : "";
+    return stash(`<code>${_mdBareFileLabel(urlPart)}</code>`) + trail;
+  });
   s = s.replace(
     /\[([^\]\n]{1,240})\]\((https?:\/\/[^\s<>'"\)\u0000]{1,1024})\)/g,
     (_, label, url) => stash(`<a href="${url}" target="_blank" rel="noopener noreferrer">${restoreOne(label)}</a>`),
@@ -697,6 +703,17 @@ const _MD_FILE_URL_TARGET =
   "file:\\/\\/[^()\\r\\n<>\"'\\u0000]{1,512}(?:\\([^()\\r\\n<>\"'\\u0000]{0,120}\\)[^()\\r\\n<>\"'\\u0000]{0,512}){0,4}";
 const _MD_FILE_IMG_RE = new RegExp(`!\\[([^\\]\\n]{0,240})\\]\\(${_MD_FILE_URL_TARGET}\\)`, "gi");
 const _MD_FILE_LINK_RE = new RegExp(`\\[([^\\]\\n]{1,240})\\]\\(${_MD_FILE_URL_TARGET}\\)`, "gi");
+const _MD_BARE_FILE_URL_RE = /file:\/\/[^\s<>'"\)\]\u0000\u3000-\u303F\uFF00-\uFFEF]{1,1024}/gi;
+
+function _mdBareFileLabel(escapedUrl) {
+  const stripped = String(escapedUrl || "").replace(/[?#].*$/, "").replace(/\/+$/, "");
+  const seg = stripped.split("/").pop() || "";
+  if (!seg) return "本地文件";
+  if (!seg.includes("%")) return seg;
+  return seg.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+    try { return esc(decodeURIComponent(seq)); } catch (_) { return seq; }
+  });
+}
 
 function _splitMdTableCells(line) {
   let s = String(line || "").trim();

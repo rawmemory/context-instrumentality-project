@@ -4199,7 +4199,18 @@ function _maBindEvents(host) {
       }
       loadMemoryLibrary({ silent: true });
     } else if (act === "select-item") {
-      _maSelectItem(btn.dataset.kind || "memory", btn.dataset.id || "", { fromTree: btn.dataset.fromTree === "1" });
+      const fromTree = btn.dataset.fromTree === "1";
+      _maSelectItem(btn.dataset.kind || "memory", btn.dataset.id || "", { fromTree });
+      if (fromTree && typeof window !== "undefined" && window.innerWidth <= 1020) {
+        const scrollToDetail = () => {
+          const detailWrap = document.querySelector("#tab-memory .mv2-detail-wrap");
+          if (detailWrap && typeof detailWrap.scrollIntoView === "function") {
+            detailWrap.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        };
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(scrollToDetail);
+        else scrollToDetail();
+      }
     } else if (act === "inspect-raw") {
       const rid = btn.dataset.rawId || "";
       if (rid) {
