@@ -78,9 +78,15 @@ enum PermissionsManager {
         return false
     }
 
+    private static let cachedSigningStatus: SigningStatus = _probeSigningStatus()
+
     /// Inspects the running app bundle's code signature to distinguish Team-backed certificate
-    /// signing, ad-hoc signing, and unreadable/unknown signature state.
+    /// signing, ad-hoc signing, and unreadable/unknown signature state. Cached once per process.
     static func signingStatus() -> SigningStatus {
+        cachedSigningStatus
+    }
+
+    private static func _probeSigningStatus() -> SigningStatus {
         var code: SecCode?
         guard SecCodeCopySelf([], &code) == errSecSuccess, let selfCode = code else {
             return .unknown
@@ -116,9 +122,17 @@ enum PermissionsManager {
         NSWorkspace.shared.open(screenCaptureURL)
     }
 
+    static func openScreenRecordingSettings() {
+        NSWorkspace.shared.open(screenCaptureURL)
+    }
+
     static func requestAccessibility() {
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
+        NSWorkspace.shared.open(accessibilityURL)
+    }
+
+    static func openAccessibilitySettings() {
         NSWorkspace.shared.open(accessibilityURL)
     }
 
@@ -132,5 +146,46 @@ enum PermissionsManager {
 
     static func openRemindersSettings() {
         NSWorkspace.shared.open(remindersURL)
+    }
+
+    static func isKnownPermissionKey(_ rawKey: String) -> Bool {
+        switch rawKey.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "calendars", "calendar", "reminders", "accessibility", "fullDiskAccess", "screenRecording":
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func canScheduleBundleRelaunch() -> Bool {
+        let bundlePath = Bundle.main.bundleURL.path
+        return bundlePath.hasSuffix(".app") && FileManager.default.fileExists(atPath: bundlePath)
+    }
+
+    /// Spawns a detached relauncher that waits until the current process exits cleanly
+    /// before relaunching the `.app` bundle with `--open-workbench`.
+    @discardableResult
+    static func scheduleBundleRelaunch() -> Bool {
+        let bundlePath = Bundle.main.bundleURL.path
+        guard canScheduleBundleRelaunch() else { return false }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = [
+            "-c",
+            "pid=\"$1\"; bundle=\"$2\"; i=0; while /bin/kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do /bin/sleep 0.1; i=$((i + 1)); done; /bin/sleep 0.25; /usr/bin/open \"$bundle\" --args --open-workbench",
+            "_",
+            String(pid),
+            bundlePath,
+        ]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            return true
+        } catch {
+            return false
+        }
     }
 }

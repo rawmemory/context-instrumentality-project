@@ -1021,8 +1021,8 @@ struct MenuBarView: View {
             } else if missingPermissionCount > 0 {
                 NoticeBannerRow(
                     dotColor: palette.amber,
-                    message: "\(missingPermissionCount) 项系统权限未开启（辅助功能 / 全盘 / 日历）",
-                    actionLabel: "配置",
+                    message: "有 \(missingPermissionCount) 项可选系统权限待开启",
+                    actionLabel: "查看",
                     palette: palette
                 ) {
                     openWindow(id: "permissions")
@@ -1061,7 +1061,7 @@ struct MenuBarView: View {
                     Button("接入 Agent (MCP)") { openWorkbench(route: "agents") }
                     Button("加密资料库 (Vault)") { openWorkbench(route: "vault") }
                     Button("连接器市场") { openWorkbench(route: "plugins") }
-                    Button("系统权限向导") {
+                    Button("系统权限…") {
                         openWindow(id: "permissions")
                         NSApp.activate(ignoringOtherApps: true)
                     }
@@ -1746,156 +1746,350 @@ private struct FooterGhostButton: View {
     }
 }
 
-// MARK: - Permissions Guide Window
+// MARK: - Permissions Center Window
+
+private struct PermissionGuideItem: Identifiable {
+    let id: String
+    let icon: String
+    let title: String
+    let benefit: String
+    let privacyNote: String
+    let granted: Bool
+    let buttonTitle: String
+    let requiresRestart: Bool
+    let steps: [String]
+}
 
 struct PermissionsWindowView: View {
     @ObservedObject var state: AppState
     @Environment(\.colorScheme) private var colorScheme
-    private let signingStatus = PermissionsManager.signingStatus()
+    @State private var expandedKey: String? = nil
+    @State private var waitingKey: String? = nil
+    @State private var justGrantedTitle: String? = nil
+    @State private var relaunchError: String? = nil
+    @State private var showTroubleshooting: Bool = false
 
     private var palette: MenuBarPalette {
         MenuBarPalette(isDark: colorScheme == .dark)
     }
 
-    private var signingBadgeText: String {
-        switch signingStatus {
-        case .teamSigned: return "证书签名"
-        case .adHoc: return "临时签名"
-        case .unknown: return "签名未知"
+    private var items: [PermissionGuideItem] {
+        let p = state.permissions
+        return [
+            PermissionGuideItem(
+                id: "calendars",
+                icon: "calendar",
+                title: "日历（只读）",
+                benefit: "同步近期与未来日程，帮助 AI 了解你的会议与安排。",
+                privacyNote: "仅只读获取，默认仅留本机，绝不修改原日历。",
+                granted: p.calendar,
+                buttonTitle: p.calendarState == "not_determined" ? "立即授权" : "打开设置",
+                requiresRestart: false,
+                steps: p.calendarState == "not_determined"
+                    ? [
+                        "点击右侧「立即授权」，系统将弹出原生权限确认框。",
+                        "在弹窗中选择「完全访问」即可立即同步近期与未来日程。",
+                    ]
+                    : [
+                        "点击右侧「打开设置」，跳转至「隐私与安全性 → 日历」。",
+                        "在列表中找到 Raw Memory，选择「完全访问」。",
+                        "切回本窗口后会自动识别为已开启。",
+                    ]
+            ),
+            PermissionGuideItem(
+                id: "reminders",
+                icon: "checklist",
+                title: "提醒事项（只读）",
+                benefit: "归档未完成的待办提醒，让 AI 记住你需要跟进的事。",
+                privacyNote: "仅只读获取，默认仅留本机，不会改动你的待办清单。",
+                granted: p.reminders,
+                buttonTitle: p.remindersState == "not_determined" ? "立即授权" : "打开设置",
+                requiresRestart: false,
+                steps: p.remindersState == "not_determined"
+                    ? [
+                        "点击右侧「立即授权」，在系统确认框中点击允许。",
+                        "开启后即可在工作台按需同步提醒事项。",
+                    ]
+                    : [
+                        "点击右侧「打开设置」，跳转至「隐私与安全性 → 提醒事项」。",
+                        "打开 Raw Memory 右侧开关，切回应用后将自动刷新。",
+                    ]
+            ),
+            PermissionGuideItem(
+                id: "accessibility",
+                icon: "macwindow",
+                title: "辅助功能",
+                benefit: "识别当前专注的窗口标题，让工作时间线更准确。",
+                privacyNote: "自动跳过密码管理器与无痕窗口，数据仅保存在本机。",
+                granted: p.accessibility,
+                buttonTitle: "去开启",
+                requiresRestart: false,
+                steps: [
+                    "点击右侧「去开启」，打开「隐私与安全性 → 辅助功能」。",
+                    "在列表中打开 Raw Memory 开关（如列表未出现，点左下角「+」添加应用程序中的 Raw Memory）。",
+                    "开启后无需重启，切回窗口约 1 秒即自动生效。",
+                ]
+            ),
+            PermissionGuideItem(
+                id: "fullDiskAccess",
+                icon: "externaldrive.badge.checkmark",
+                title: "完全磁盘访问",
+                benefit: "读取 Safari 浏览历史等受系统保护的本地记录。",
+                privacyNote: "仅按你启用的来源只读扫描，不上传云端，随时可关闭。",
+                granted: p.fullDiskAccess,
+                buttonTitle: "去开启",
+                requiresRestart: true,
+                steps: [
+                    "点击右侧「去开启」，打开「隐私与安全性 → 完全磁盘访问权限」。",
+                    "打开 Raw Memory 开关（若未列出，点左下角「+」选择「应用程序 → Raw Memory」）。",
+                    "勾选后点击下方「重启 Raw Memory 使权限生效」。",
+                ]
+            ),
+            PermissionGuideItem(
+                id: "screenRecording",
+                icon: "rectangle.dashed.badge.record",
+                title: "屏幕录制（按需）",
+                benefit: "仅在你主动启用桌面视觉采集类连接器时用于识别前台文本。",
+                privacyNote: "默认不录屏、不存截图；仅在你手动开启对应连接器后工作。",
+                granted: p.screenRecording,
+                buttonTitle: "去开启",
+                requiresRestart: true,
+                steps: [
+                    "点击右侧「去开启」，打开「隐私与安全性 → 录屏与系统录音」。",
+                    "在列表中打开 Raw Memory 开关。",
+                    "勾选后点击下方「重启 Raw Memory 使权限生效」。",
+                ]
+            ),
+        ]
+    }
+
+    private var grantedCount: Int {
+        items.filter(\.granted).count
+    }
+
+    private func isGranted(_ key: String, in status: PermissionStatus) -> Bool {
+        switch key {
+        case "calendars": return status.calendar
+        case "reminders": return status.reminders
+        case "accessibility": return status.accessibility
+        case "fullDiskAccess": return status.fullDiskAccess
+        case "screenRecording": return status.screenRecording
+        default: return false
         }
     }
 
-    private var signingBadgeColor: Color {
-        switch signingStatus {
-        case .teamSigned: return palette.emerald
-        case .adHoc: return palette.amber
-        case .unknown: return palette.inkSecondary
-        }
+    private func titleForKey(_ key: String) -> String {
+        items.first(where: { $0.id == key })?.title ?? "系统权限"
     }
 
-    private var signingBadgeHelp: String {
-        switch signingStatus {
-        case .teamSigned: return "已使用开发证书签名，后续使用同一签名身份重编时可保留系统权限"
-        case .adHoc: return "当前为临时签名（ad-hoc），每次重新编译后 macOS 会要求重新授权"
-        case .unknown: return "暂无法读取当前应用签名信息，若更新后权限失效请在系统设置中重新勾选"
+    private func triggerPermission(_ item: PermissionGuideItem) {
+        justGrantedTitle = nil
+        relaunchError = nil
+        if !item.granted {
+            expandedKey = item.id
+            waitingKey = item.id
         }
-    }
-
-    private var signingHintText: String {
-        switch signingStatus {
-        case .teamSigned:
-            return "若系统设置中已开启但此处仍显示未开启，说明系统缓存了旧签名的授权条目：请在系统设置里选中 Raw Memory，点左下角「-」移除后重新勾选一次；此后使用同一证书重编将保留授权。"
-        case .adHoc:
-            return "当前为临时签名构建，每次重编后旧授权都会失效。建议使用同一开发证书重新安装（make app-install），或在系统设置中移除旧条目后重新勾选。"
-        case .unknown:
-            return "若系统设置中已开启但此处仍显示未开启，请在系统设置里选中 Raw Memory 点左下角「-」移除后重新勾选一次。"
+        Task {
+            let fresh = await state.requestPermission(item.id)
+            if isGranted(item.id, in: fresh), waitingKey == item.id {
+                waitingKey = nil
+                justGrantedTitle = item.title
+            }
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
-                    Text("系统权限与采集引导")
-                        .font(.system(size: 16.5, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                    Text(state.isAppOwnedEngine ? "应用托管" : "外部服务")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(
-                            (state.isAppOwnedEngine ? palette.emerald : palette.inkSecondary).opacity(0.14),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(state.isAppOwnedEngine ? palette.emerald : palette.inkSecondary)
-                    Text(signingBadgeText)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(signingBadgeColor.opacity(0.13), in: Capsule())
-                        .foregroundStyle(signingBadgeColor)
-                        .help(signingBadgeHelp)
-                }
-                Text("本地工作台与采集器均作为 Raw Memory 子进程运行，系统权限授权统一归属 Raw Memory。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(palette.inkSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+        VStack(alignment: .leading, spacing: 14) {
+            // Header
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: grantedCount == items.count ? "checkmark.shield.fill" : "hand.raised.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(grantedCount == items.count ? palette.emerald : palette.accent)
+                    .frame(width: 38, height: 38)
+                    .background(
+                        (grantedCount == items.count ? palette.emerald : palette.accent).opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
 
-            VStack(spacing: 8) {
-                PermissionCard(
-                    icon: "calendar",
-                    title: "日历（只读）",
-                    subtitle: "通过原生 EventKit 只读同步近期与未来日程至本地 calendar.local（默认仅本机私密）。",
-                    granted: state.permissions.calendar,
-                    buttonTitle: state.permissions.calendarState == "not_determined" ? "立即授权" : "打开设置",
-                    palette: palette
-                ) {
-                    state.requestOrOpenCalendarPermission()
-                }
-
-                PermissionCard(
-                    icon: "checklist",
-                    title: "提醒事项（只读）",
-                    subtitle: "通过原生 EventKit 只读归档未完成待办提醒至本地上下文。",
-                    granted: state.permissions.reminders,
-                    buttonTitle: state.permissions.remindersState == "not_determined" ? "立即授权" : "打开设置",
-                    palette: palette
-                ) {
-                    state.requestOrOpenRemindersPermission()
-                }
-
-                PermissionCard(
-                    icon: "macwindow",
-                    title: "辅助功能（可选）",
-                    subtitle: "用于精准识别前台窗口标题，自动过滤密码管理器与无痕窗口。",
-                    granted: state.permissions.accessibility,
-                    buttonTitle: "前往授权",
-                    palette: palette
-                ) {
-                    PermissionsManager.requestAccessibility()
-                }
-
-                PermissionCard(
-                    icon: "externaldrive.badge.checkmark",
-                    title: "完全磁盘访问（可选）",
-                    subtitle: "解锁 Safari 浏览历史只读同步及本地导出目录扫描。",
-                    granted: state.permissions.fullDiskAccess,
-                    buttonTitle: "打开设置",
-                    palette: palette
-                ) {
-                    PermissionsManager.openFullDiskAccessSettings()
-                }
-            }
-
-            if !state.permissions.accessibility || !state.permissions.fullDiskAccess {
-                HStack(alignment: .top, spacing: 7) {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(palette.inkMuted)
-                        .padding(.top, 1)
-                    Text(signingHintText)
-                        .font(.system(size: 11))
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text("系统权限")
+                            .font(.system(size: 16.5, weight: .semibold))
+                            .foregroundStyle(palette.ink)
+                        Text("已开启 \(grantedCount) / \(items.count)")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 2)
+                            .background(
+                                (grantedCount == items.count ? palette.emerald : palette.surfaceSubtle)
+                                    .opacity(grantedCount == items.count ? 0.14 : 1.0),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(grantedCount == items.count ? palette.emerald : palette.inkSecondary)
+                    }
+                    Text("所有权限均为按需选配，不开也能正常使用 AI 对话记忆。数据默认只留在你的电脑本地，随时可在系统设置中关闭。")
+                        .font(.system(size: 12))
                         .foregroundStyle(palette.inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8.5)
-                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
             }
 
-            HStack {
-                Text("app.rawmemory.desktop · 127.0.0.1:\(String(state.engine.port))")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(palette.inkMuted)
-                Spacer()
-                PrimaryPillButton(title: "重新检测权限", palette: palette) {
-                    state.refreshPermissions()
+            if let grantedName = justGrantedTitle {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(palette.emerald)
+                    Text("已成功开启「\(grantedName)」权限，相关能力已就绪。")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                    Spacer(minLength: 4)
+                    Button {
+                        justGrantedTitle = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.inkMuted)
+                    }
+                    .buttonStyle(.plain)
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(palette.emerald.opacity(0.11), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(palette.emerald.opacity(0.28), lineWidth: 0.75)
+                )
+            }
+
+            if let errMsg = relaunchError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.amber)
+                    Text(errMsg)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        relaunchError = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.inkMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(palette.amber.opacity(0.11), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(palette.amber.opacity(0.28), lineWidth: 0.75)
+                )
+            }
+
+            // 5 Permission Cards (scrollable if expanded on compact 13" screens)
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(items) { item in
+                        PermissionCard(
+                            item: item,
+                            isExpanded: expandedKey == item.id,
+                            isWaiting: waitingKey == item.id && !item.granted,
+                            palette: palette,
+                            onToggleExpand: {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    expandedKey = (expandedKey == item.id) ? nil : item.id
+                                }
+                            },
+                            onAction: { triggerPermission(item) },
+                            onRelaunch: {
+                                if !state.relaunchSelfForPermissions() {
+                                    relaunchError = "当前无法自动重启，请手动退出并重新打开 Raw Memory 使权限生效。"
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+            .frame(maxHeight: 460)
+
+            // Collapsible Plain-Language Troubleshooting
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        showTroubleshooting.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: showTroubleshooting ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("系统设置里已勾选，但此处仍显示「未开启」？")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(palette.inkSecondary)
+                }
+                .buttonStyle(.plain)
+
+                if showTroubleshooting {
+                    Text("更新应用后，macOS 有时会缓存旧版授权记录。请在对应系统设置页选中 Raw Memory，点击左下角「−」移除，再点「+」重新添加「应用程序 → Raw Memory」并重启应用即可。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8.5)
+                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+                }
+            }
+
+            // Footer
+            HStack(spacing: 8) {
+                if let wait = waitingKey {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("正在等待「\(titleForKey(wait))」开启，切回后自动刷新…")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.inkSecondary)
+                            .lineLimit(1)
+                    }
+                } else {
+                    HStack(spacing: 5) {
+                        Image(systemName: "lock.shield")
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.inkMuted)
+                        Text("本地优先 · 权限随时可撤回")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.inkMuted)
+                    }
+                }
+                Spacer()
+                Button {
+                    Task {
+                        let fresh = await state.refreshPermissionsAsync()
+                        if let wait = waitingKey, isGranted(wait, in: fresh) {
+                            waitingKey = nil
+                            justGrantedTitle = titleForKey(wait)
+                        }
+                    }
+                } label: {
+                    Text("刷新状态")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5.5)
+                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                .stroke(palette.hairline, lineWidth: 0.75)
+                        )
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(20)
-        .frame(width: 520)
+        .frame(width: 540)
         .background(palette.canvas)
         .onAppear {
             NSApp.setActivationPolicy(.regular)
@@ -1903,9 +2097,43 @@ struct PermissionsWindowView: View {
             state.refreshPermissions()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            state.refreshPermissions()
+            Task {
+                let fresh = await state.refreshPermissionsAsync()
+                if let wait = waitingKey, isGranted(wait, in: fresh) {
+                    waitingKey = nil
+                    justGrantedTitle = titleForKey(wait)
+                }
+            }
+        }
+        .task(id: waitingKey) {
+            guard let wait = waitingKey else { return }
+            let maxTicks = 120 // bounded ~3 min auto-poll;切回窗口时 didBecomeActive 仍会立即刷新
+            for _ in 0..<maxTicks {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if Task.isCancelled { break }
+                let fresh = await state.refreshPermissionsAsync()
+                if Task.isCancelled { break }
+                let done = await MainActor.run { () -> Bool in
+                    guard waitingKey == wait else { return true }
+                    if isGranted(wait, in: fresh) {
+                        waitingKey = nil
+                        justGrantedTitle = titleForKey(wait)
+                        return true
+                    }
+                    return false
+                }
+                if done { break }
+            }
+            if !Task.isCancelled {
+                await MainActor.run {
+                    if waitingKey == wait {
+                        waitingKey = nil
+                    }
+                }
+            }
         }
         .onDisappear {
+            waitingKey = nil
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 let hasVisible = NSApp.windows.contains { $0.isVisible && $0.level == .normal && !$0.title.isEmpty }
                 if !hasVisible {
@@ -1917,72 +2145,146 @@ struct PermissionsWindowView: View {
 }
 
 private struct PermissionCard: View {
-    let icon: String
-    let title: String
-    let subtitle: String
-    let granted: Bool
-    let buttonTitle: String
+    let item: PermissionGuideItem
+    let isExpanded: Bool
+    let isWaiting: Bool
     let palette: MenuBarPalette
-    let action: () -> Void
+    let onToggleExpand: () -> Void
+    let onAction: () -> Void
+    let onRelaunch: () -> Void
     @State private var hovered = false
 
+    private var badgeText: String {
+        if item.granted { return "已开启" }
+        if isWaiting { return "等待开启中…" }
+        return "未开启"
+    }
+
+    private var badgeColor: Color {
+        if item.granted { return palette.emerald }
+        if isWaiting { return palette.accent }
+        return palette.inkSecondary
+    }
+
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(granted ? palette.emerald : palette.inkSecondary)
-                .frame(width: 34, height: 34)
-                .background(
-                    (granted ? palette.emerald.opacity(0.12) : palette.surfaceSubtle),
-                    in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                )
-
-            VStack(alignment: .leading, spacing: 2.5) {
-                HStack(spacing: 6) {
-                    Text(title)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                    Text(granted ? "已授权" : "未开启")
-                        .font(.system(size: 10, weight: .medium))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            (granted ? palette.emerald : palette.amber).opacity(0.13),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(granted ? palette.emerald : palette.amber)
-                }
-                Text(subtitle)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(palette.inkSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: 8)
-
-            Button(action: action) {
-                Text(granted ? "设置" : buttonTitle)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(palette.ink)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: item.icon)
+                    .font(.system(size: 15.5, weight: .medium))
+                    .foregroundStyle(item.granted ? palette.emerald : (isWaiting ? palette.accent : palette.inkSecondary))
+                    .frame(width: 34, height: 34)
                     .background(
-                        hovered ? palette.hover : palette.surfaceSubtle,
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        (item.granted ? palette.emerald.opacity(0.12) : (isWaiting ? palette.accent.opacity(0.12) : palette.surfaceSubtle)),
+                        in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .stroke(palette.hairline, lineWidth: 0.75)
-                    )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(item.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(palette.ink)
+                        Text(badgeText)
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 1.5)
+                            .background(badgeColor.opacity(0.13), in: Capsule())
+                            .foregroundStyle(badgeColor)
+                        if item.requiresRestart && !item.granted {
+                            Text("需重启生效")
+                                .font(.system(size: 10, weight: .medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(palette.surfaceSubtle, in: Capsule())
+                                .foregroundStyle(palette.inkMuted)
+                        }
+                    }
+                    Text(item.benefit)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { onToggleExpand() }
+
+                Spacer(minLength: 8)
+
+                Button(action: onAction) {
+                    Text(item.granted ? "管理" : item.buttonTitle)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(item.granted ? palette.ink : palette.ctaInk)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            item.granted
+                                ? (hovered ? palette.hover : palette.surfaceSubtle)
+                                : (hovered ? palette.ctaFill.opacity(0.88) : palette.ctaFill),
+                            in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                .stroke(item.granted ? palette.hairline : Color.clear, lineWidth: 0.75)
+                        )
+                }
+                .buttonStyle(.plain)
+                .onHover { hovered = $0 }
             }
-            .buttonStyle(.plain)
-            .onHover { hovered = $0 }
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.shield")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.emerald)
+                        Text(item.privacyNote)
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.inkSecondary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4.5) {
+                        ForEach(Array(item.steps.enumerated()), id: \.offset) { idx, step in
+                            HStack(alignment: .top, spacing: 7) {
+                                Text("\(idx + 1)")
+                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(palette.accent)
+                                    .frame(width: 16, height: 16)
+                                    .background(palette.accent.opacity(0.12), in: Circle())
+                                Text(step)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(palette.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+
+                    if item.requiresRestart && !item.granted {
+                        HStack {
+                            Spacer()
+                            Button(action: onRelaunch) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text("已开启？重启 Raw Memory 使权限生效")
+                                        .font(.system(size: 11, weight: .medium))
+                                }
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(palette.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(.top, 2)
+                .padding(.leading, 46)
+            }
         }
         .padding(12)
         .background(palette.surface, in: RoundedRectangle(cornerRadius: 10.5, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10.5, style: .continuous)
-                .stroke(palette.hairline, lineWidth: 0.75)
+                .stroke(isWaiting ? palette.accent.opacity(0.45) : palette.hairline, lineWidth: isWaiting ? 1.1 : 0.75)
         )
     }
 }

@@ -45,6 +45,8 @@ final class AppState: ObservableObject {
     private var pendingFullRefresh: Bool = false
     private var refreshEpoch: Int = 0
     private var isPermissionCheckInFlight: Bool = false
+    private var permissionCheckSeq: Int = 0
+    private var appliedPermissionSeq: Int = 0
     private var lastPeriodicCalendarSyncAt: Date? = nil
     private var isPeriodicCalendarSyncInFlight: Bool = false
     private var periodicCalendarSyncTask: Task<Void, Never>? = nil
@@ -368,13 +370,32 @@ final class AppState: ObservableObject {
     func refreshPermissions() {
         guard !isPermissionCheckInFlight else { return }
         isPermissionCheckInFlight = true
+        permissionCheckSeq += 1
+        let seq = permissionCheckSeq
         Task {
             let status = await Task.detached(priority: .utility) {
                 PermissionsManager.checkAll()
             }.value
-            self.permissions = status
+            if seq > self.appliedPermissionSeq {
+                self.appliedPermissionSeq = seq
+                self.permissions = status
+            }
             self.isPermissionCheckInFlight = false
         }
+    }
+
+    @discardableResult
+    func refreshPermissionsAsync() async -> PermissionStatus {
+        permissionCheckSeq += 1
+        let seq = permissionCheckSeq
+        let status = await Task.detached(priority: .utility) {
+            PermissionsManager.checkAll()
+        }.value
+        if seq > self.appliedPermissionSeq {
+            self.appliedPermissionSeq = seq
+            self.permissions = status
+        }
+        return self.permissions
     }
 
     func refreshLoginState() {
@@ -759,7 +780,7 @@ final class AppState: ObservableObject {
             promptIfNeeded: promptIfNeeded,
             defaultPrivacyTier: defaultPrivacyTier
         )
-        refreshPermissions()
+        _ = await refreshPermissionsAsync()
         if res.created > 0 {
             sessionCapturedCount += res.created
         }
@@ -775,33 +796,82 @@ final class AppState: ObservableObject {
     }
 
     func requestOrOpenCalendarPermission() {
-        refreshPermissions()
-        if permissions.calendarState == "not_determined" {
-            Task {
-                _ = await calendarSensor.requestCalendarAccess(promptIfNeeded: true)
-                refreshPermissions()
-                self.statusNote = self.permissions.calendar
-                    ? "已授予 Raw Memory 日历只读权限，可在工作台按需同步"
-                    : "未开启日历只读权限"
-            }
-        } else {
-            PermissionsManager.openCalendarsSettings()
+        Task {
+            _ = await requestPermission("calendars")
         }
     }
 
     func requestOrOpenRemindersPermission() {
-        refreshPermissions()
-        if permissions.remindersState == "not_determined" {
-            Task {
-                _ = await calendarSensor.requestRemindersAccess(promptIfNeeded: true)
-                refreshPermissions()
-                self.statusNote = self.permissions.reminders
-                    ? "已授予 Raw Memory 提醒事项只读权限，可在工作台按需同步"
-                    : "未开启提醒事项只读权限"
-            }
-        } else {
-            PermissionsManager.openRemindersSettings()
+        Task {
+            _ = await requestPermission("reminders")
         }
+    }
+
+    @discardableResult
+    func requestPermission(_ rawKey: String) async -> PermissionStatus {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let current = await refreshPermissionsAsync()
+        switch key {
+        case "calendars", "calendar":
+            if current.calendarState == "not_determined" {
+                _ = await calendarSensor.requestCalendarAccess(promptIfNeeded: true)
+                let after = await refreshPermissionsAsync()
+                self.statusNote = after.calendar
+                    ? "已开启日历只读权限"
+                    : "尚未开启日历权限，可在系统设置中随时开启"
+                return after
+            } else {
+                PermissionsManager.openCalendarsSettings()
+                return current
+            }
+        case "reminders":
+            if current.remindersState == "not_determined" {
+                _ = await calendarSensor.requestRemindersAccess(promptIfNeeded: true)
+                let after = await refreshPermissionsAsync()
+                self.statusNote = after.reminders
+                    ? "已开启提醒事项只读权限"
+                    : "尚未开启提醒事项权限，可在系统设置中随时开启"
+                return after
+            } else {
+                PermissionsManager.openRemindersSettings()
+                return current
+            }
+        case "accessibility":
+            if current.accessibility {
+                PermissionsManager.openAccessibilitySettings()
+            } else {
+                PermissionsManager.requestAccessibility()
+            }
+            return await refreshPermissionsAsync()
+        case "fullDiskAccess":
+            PermissionsManager.openFullDiskAccessSettings()
+            return await refreshPermissionsAsync()
+        case "screenRecording":
+            if current.screenRecording {
+                PermissionsManager.openScreenRecordingSettings()
+            } else {
+                PermissionsManager.requestScreenRecording()
+            }
+            return await refreshPermissionsAsync()
+        default:
+            return current
+        }
+    }
+
+    @discardableResult
+    func relaunchSelfForPermissions() -> Bool {
+        guard !isShuttingDown, PermissionsManager.canScheduleBundleRelaunch() else {
+            statusNote = "请手动退出并重新打开 Raw Memory 使权限生效"
+            return false
+        }
+        statusNote = "正在重启 Raw Memory 以使新权限生效…"
+        shutdown()
+        guard PermissionsManager.scheduleBundleRelaunch() else {
+            statusNote = "未能自动重启，请手动重新打开 Raw Memory"
+            return false
+        }
+        NSApp.terminate(nil)
+        return true
     }
 
     func setPrivacyPause(minutes: Int?) {
@@ -911,8 +981,30 @@ final class AppState: ObservableObject {
         NSWorkspace.shared.open(engine.baseURL)
     }
 
+    func permissionsPayload(_ status: PermissionStatus) -> [String: Any] {
+        [
+            "accessibility": status.accessibility,
+            "fullDiskAccess": status.fullDiskAccess,
+            "screenRecording": status.screenRecording,
+            "calendar": status.calendar,
+            "reminders": status.reminders,
+            "calendarState": status.calendarState,
+            "remindersState": status.remindersState,
+            "signingStable": PermissionsManager.hasStableSigningIdentity(),
+        ]
+    }
+
     func nativeStatusPayload() -> [String: Any] {
         refreshPermissions()
+        return _buildNativeStatusPayload(permissions)
+    }
+
+    func nativeStatusPayloadFresh() async -> [String: Any] {
+        let fresh = await refreshPermissionsAsync()
+        return _buildNativeStatusPayload(fresh)
+    }
+
+    private func _buildNativeStatusPayload(_ perms: PermissionStatus) -> [String: Any] {
         return [
             "ok": true,
             "nativeHost": true,
@@ -925,14 +1017,7 @@ final class AppState: ObservableObject {
                 "watching": vaultApprovals.isWatching,
                 "status": vaultApprovals.watcherStatus,
             ],
-            "permissions": [
-                "accessibility": permissions.accessibility,
-                "fullDiskAccess": permissions.fullDiskAccess,
-                "calendar": permissions.calendar,
-                "reminders": permissions.reminders,
-                "calendarState": permissions.calendarState,
-                "remindersState": permissions.remindersState,
-            ],
+            "permissions": permissionsPayload(perms),
         ]
     }
 }
