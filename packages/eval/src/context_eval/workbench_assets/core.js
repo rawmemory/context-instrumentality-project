@@ -192,14 +192,38 @@ const STATE = {
   memLibrary: null,
   memAtlas: null,
   maLoading: false,
-  maGroupBy: "project",
+  maGroupBy: (() => {
+    try {
+      const v = localStorage.getItem("rm_atlas_group_by");
+      return v === "time" || v === "kind" || v === "heat" ? v : "time";
+    } catch (_) {
+      return "time";
+    }
+  })(),
+  maSortBy: (() => {
+    try {
+      const v = localStorage.getItem("rm_atlas_sort_by");
+      return v === "recent" || v === "heat" ? v : "recent";
+    } catch (_) {
+      return "recent";
+    }
+  })(),
   maPrivacy: "all",
   maRedactPreview: false,
   maIncludeInactive: false,
   maKind: "all",
   maQuery: "",
   maProfileCollapsed: false,
-  maCollapsedGroups: {},
+  maAboutProfileOpen: null,
+  maCollapsedGroups: (() => {
+    try {
+      const raw = localStorage.getItem("rm_atlas_collapsed_groups");
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  })(),
   maSelectedKey: null,
   maReverseRawId: null,
   maHistory: [],
@@ -239,7 +263,13 @@ const STATE = {
   lastQuery: null,
   queryDraft: "",
   nativeStatus: null,
-  theme: localStorage.getItem("rm_theme") || "system",
+  theme: (() => {
+    try {
+      return localStorage.getItem("rm_theme") || "system";
+    } catch (_) {
+      return "system";
+    }
+  })(),
 };
 
 function applyTheme() {
@@ -950,6 +980,8 @@ function patchInnerHtmlPreservingState(el, html) {
     ".sb-scroll",
     ".conn-scroll",
     ".ma-tree-scroll",
+    ".mv2-rail",
+    ".mv2-sheet.ma-sheet",
     ".kn-rail-scroll",
     ".kn-main-scroll",
     ".kn-svg-viewport",

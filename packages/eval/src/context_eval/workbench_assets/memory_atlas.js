@@ -13,6 +13,29 @@ const ATLAS_KIND_CATALOG = [
 ];
 
 const ATLAS_KIND_MAP = Object.fromEntries(ATLAS_KIND_CATALOG.map((k) => [k.key, k]));
+const MA_GROUP_BY_OPTIONS = [
+  { key: "time", label: "按时间" },
+  { key: "kind", label: "按类型" },
+  { key: "heat", label: "按 AI 热度" },
+];
+const MA_TIME_BUCKETS = [
+  { key: "today", label: "今天" },
+  { key: "week", label: "近 7 天" },
+  { key: "month", label: "近 30 天" },
+  { key: "older", label: "更早" },
+];
+const MA_KIND_BUCKETS = [
+  { key: "principles", label: "原则与偏好" },
+  { key: "decisions", label: "重要决策" },
+  { key: "workflows", label: "工作流与承诺" },
+  { key: "facts", label: "事实与人物" },
+];
+const MA_HEAT_BUCKETS = [
+  { key: "hot", label: "高频生效" },
+  { key: "recalled", label: "近期被召回" },
+  { key: "unused", label: "尚未被 AI 用到" },
+];
+const MA_HIGH_HEAT_USAGE_THRESHOLD = 3;
 const MA_GROUP_BATCH_SIZE = 50;
 const MA_WINDOWING_TOTAL_THRESHOLD = 200;
 const MA_VISIBLE_EVIDENCE_CAP = 3;
@@ -47,7 +70,11 @@ function _maStateInit() {
   if (STATE.maSelectedProfileKey === undefined) STATE.maSelectedProfileKey = null;
   if (typeof STATE.maWakingId !== "string") STATE.maWakingId = "";
 
-  if (!STATE.maGroupBy) STATE.maGroupBy = "project";
+  if (!["time", "kind", "heat"].includes(STATE.maGroupBy)) STATE.maGroupBy = "time";
+  if (!["recent", "heat"].includes(STATE.maSortBy)) STATE.maSortBy = "recent";
+  if (STATE.maAboutProfileOpen !== null && typeof STATE.maAboutProfileOpen !== "boolean") {
+    STATE.maAboutProfileOpen = null;
+  }
   if (!STATE.maPrivacy) STATE.maPrivacy = "all";
   if (typeof STATE.maRedactPreview !== "boolean") STATE.maRedactPreview = false;
   if (typeof STATE.maIncludeInactive !== "boolean") STATE.maIncludeInactive = false;
@@ -343,6 +370,17 @@ function _maIsDuplicateTitleBody(title, body) {
   return prefix.length >= 12 && nb.startsWith(prefix);
 }
 
+function _maParseTsMs(v) {
+  if (v === null || v === undefined || v === "" || typeof v === "boolean") return 0;
+  if (typeof v === "number") return Number.isFinite(v) && v > 0 ? v : 0;
+  const s = String(v).trim();
+  if (!s) return 0;
+  const num = Number(s);
+  if (Number.isFinite(num)) return num > 0 ? num : 0;
+  const parsed = Date.parse(s);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
 function _maNormalizeArtifact(raw, artifactType) {
   const isDec = artifactType === "decision" || raw.artifact_type === "decision" || raw.target_kind === "decision";
   const type = isDec ? "decision" : "memory";
@@ -384,9 +422,9 @@ function _maNormalizeArtifact(raw, artifactType) {
   const rawTitle = String(isDec ? (raw.topic || raw.title || "决策记录") : (raw.title || "记忆条目"));
   const bodyStr = String(isDec ? (raw.statement || raw.body || "") : (raw.body || ""));
 
-  const createdAt = Number(raw.created_at || raw.valid_at || raw.t_ms || raw.updated_at || 0);
-  const updatedAt = Number(raw.updated_at || raw.created_at || raw.valid_at || raw.t_ms || 0);
-  const lastUsedAt = raw.last_used_at ? Number(raw.last_used_at) : null;
+  const createdAt = _maParseTsMs(raw.created_at) || _maParseTsMs(raw.valid_at) || _maParseTsMs(raw.t_ms) || _maParseTsMs(raw.updated_at);
+  const updatedAt = _maParseTsMs(raw.updated_at) || _maParseTsMs(raw.created_at) || _maParseTsMs(raw.valid_at) || _maParseTsMs(raw.t_ms);
+  const lastUsedAt = _maParseTsMs(raw.last_used_at) || null;
   const isProcedural = Boolean(raw.procedural || kind === "procedure");
   const refTs = Math.max(lastUsedAt || 0, updatedAt || 0, createdAt || 0);
   const fallbackDaysUnused = refTs > 0 ? Math.max(0, Math.floor((Date.now() - refTs) / 86400000)) : 0;
@@ -416,7 +454,7 @@ function _maNormalizeArtifact(raw, artifactType) {
     invalid_at: raw.invalid_at || null,
     expires_at: expiresAt,
     is_expired: isExpired,
-    usage_count: Number(raw.usage_count || 0),
+    usage_count: Math.max(0, Number(raw.usage_count || 0) || 0),
     last_used_at: lastUsedAt,
     days_unused: daysUnused,
     is_dormant: isDormant,
@@ -429,7 +467,7 @@ function _maNormalizeArtifact(raw, artifactType) {
     inactive: isInactive,
     redacted: Boolean(raw.redacted),
     tags,
-    evidence_count: Number(raw.evidence_count || 0),
+    evidence_count: Math.max(0, Number(raw.evidence_count || 0) || 0),
     evidence_sources: uniqSources,
     shared_evidence_count: Number(raw.shared_evidence_count || 0),
     shared_artifact_count: Number(raw.shared_artifact_count || 0),
@@ -465,6 +503,147 @@ function _maProjectDisplayName(slug, projectProfiles) {
   return (prof && prof.display_name) ? String(prof.display_name) : clean;
 }
 
+function _maPersistRailPrefs() {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (["time", "kind", "heat"].includes(STATE.maGroupBy)) {
+      localStorage.setItem("rm_atlas_group_by", STATE.maGroupBy);
+    }
+    if (["recent", "heat"].includes(STATE.maSortBy)) {
+      localStorage.setItem("rm_atlas_sort_by", STATE.maSortBy);
+    }
+    if (STATE.maCollapsedGroups && typeof STATE.maCollapsedGroups === "object") {
+      localStorage.setItem("rm_atlas_collapsed_groups", JSON.stringify(STATE.maCollapsedGroups));
+    }
+  } catch (_) {}
+}
+
+function _maCompareByHeat(a, b, opts) {
+  const aProc = Boolean(a && (a.procedural || a.kind === "procedure")) ? 1 : 0;
+  const bProc = Boolean(b && (b.procedural || b.kind === "procedure")) ? 1 : 0;
+  if (bProc !== aProc) return bProc - aProc;
+  const aUse = Math.max(0, Number(a && a.usage_count) || 0);
+  const bUse = Math.max(0, Number(b && b.usage_count) || 0);
+  if (bUse !== aUse) return bUse - aUse;
+  if (opts && opts.includeLastUsed) {
+    const luDiff = _maParseTsMs(b && b.last_used_at) - _maParseTsMs(a && a.last_used_at);
+    if (luDiff !== 0) return luDiff;
+  }
+  const aUpd = _maParseTsMs(a && a.updated_at) || _maParseTsMs(a && a.created_at);
+  const bUpd = _maParseTsMs(b && b.updated_at) || _maParseTsMs(b && b.created_at);
+  if (bUpd !== aUpd) return bUpd - aUpd;
+  return String((a && a.id) || "").localeCompare(String((b && b.id) || ""));
+}
+
+function _maCompareByRecent(a, b) {
+  const aUpd = _maParseTsMs(a && a.updated_at) || _maParseTsMs(a && a.created_at);
+  const bUpd = _maParseTsMs(b && b.updated_at) || _maParseTsMs(b && b.created_at);
+  if (bUpd !== aUpd) return bUpd - aUpd;
+  return _maCompareByHeat(a, b, { includeLastUsed: false });
+}
+
+function _maClassifyTimeBucket(item, nowMs) {
+  const ts = _maParseTsMs(item && item.updated_at) || _maParseTsMs(item && item.created_at) || _maParseTsMs(item && item.valid_at);
+  if (!ts) return "older";
+  const refNow = _maParseTsMs(nowMs) || Date.now();
+  const dNow = new Date(refNow);
+  const todayStart = new Date(dNow.getFullYear(), dNow.getMonth(), dNow.getDate()).getTime();
+  if (ts >= todayStart) return "today";
+  const ageMs = refNow - ts;
+  if (ageMs <= 7 * 86400000) return "week";
+  if (ageMs <= 30 * 86400000) return "month";
+  return "older";
+}
+
+function _maClassifyKindBucket(item) {
+  const kind = String((item && (item.artifact_type === "decision" ? "decision" : item.kind)) || "").toLowerCase();
+  if (kind === "procedure" || kind === "preference" || kind === "manual") return "principles";
+  if (kind === "decision") return "decisions";
+  if (kind === "workflow" || kind === "commitment") return "workflows";
+  return "facts";
+}
+
+function _maClassifyHeatBucket(item) {
+  const isProc = Boolean(item && (item.procedural || item.kind === "procedure"));
+  const usage = Math.max(0, Number((item && item.usage_count) || 0) || 0);
+  const lastUsed = _maParseTsMs(item && item.last_used_at);
+  if (isProc || usage >= MA_HIGH_HEAT_USAGE_THRESHOLD) return "hot";
+  if (usage >= 1 || lastUsed > 0) return "recalled";
+  return "unused";
+}
+
+function _maUncollapseBucketForItem(item) {
+  if (!item || item.inactive || item.is_dormant) return false;
+  const scopeKey = item.project ? `project:${item.project}` : "about";
+  const gb = ["time", "kind", "heat"].includes(STATE.maGroupBy) ? STATE.maGroupBy : "time";
+  const bk = gb === "kind"
+    ? _maClassifyKindBucket(item)
+    : (gb === "heat" ? _maClassifyHeatBucket(item) : _maClassifyTimeBucket(item));
+  const bid = `${scopeKey}:${gb}:${bk}`;
+  if (STATE.maCollapsedGroups && STATE.maCollapsedGroups[bid]) {
+    const nextCollapsed = { ...STATE.maCollapsedGroups };
+    delete nextCollapsed[bid];
+    STATE.maCollapsedGroups = nextCollapsed;
+    _maPersistRailPrefs();
+    return true;
+  }
+  return false;
+}
+
+function _maBuildRailGroups(items, scopeKey, opts) {
+  const list = Array.isArray(items) ? items : [];
+  const rawGroupBy = (opts && opts.groupBy) || STATE.maGroupBy;
+  const groupBy = ["time", "kind", "heat"].includes(rawGroupBy) ? rawGroupBy : "time";
+  const rawSortBy = (opts && opts.sortBy) || STATE.maSortBy;
+  const sortBy = ["recent", "heat"].includes(rawSortBy) ? rawSortBy : "recent";
+  const nowMs = (opts && opts.nowMs) || Date.now();
+
+  const bucketDefs = groupBy === "kind"
+    ? MA_KIND_BUCKETS
+    : (groupBy === "heat" ? MA_HEAT_BUCKETS : MA_TIME_BUCKETS);
+
+  const map = new Map(bucketDefs.map((b) => [b.key, []]));
+  list.forEach((it) => {
+    const bKey = groupBy === "kind"
+      ? _maClassifyKindBucket(it)
+      : (groupBy === "heat" ? _maClassifyHeatBucket(it) : _maClassifyTimeBucket(it, nowMs));
+    if (!map.has(bKey)) map.set(bKey, []);
+    map.get(bKey).push(it);
+  });
+
+  const effectiveSort = groupBy === "heat" ? "heat" : sortBy;
+  const cmp = effectiveSort === "heat"
+    ? (a, b) => _maCompareByHeat(a, b, { includeLastUsed: groupBy === "heat" })
+    : _maCompareByRecent;
+
+  const groups = [];
+  bucketDefs.forEach((def) => {
+    const arr = map.get(def.key) || [];
+    if (!arr.length) return;
+    groups.push({
+      key: def.key,
+      bucketId: `${scopeKey}:${groupBy}:${def.key}`,
+      label: def.label,
+      groupBy,
+      items: [...arr].sort(cmp),
+    });
+  });
+  return groups;
+}
+
+function _maOrderedLensItems(effectiveLens, part, activeProj) {
+  if (effectiveLens === "about") {
+    const aboutItems = [...part.aboutHabits, ...part.aboutEphemeral];
+    return _maBuildRailGroups(aboutItems, "about").flatMap((g) => g.items);
+  }
+  if (effectiveLens === "projects") {
+    const projItems = activeProj ? activeProj.items : [];
+    const scopeKey = activeProj ? `project:${activeProj.slug}` : "project";
+    return _maBuildRailGroups(projItems, scopeKey).flatMap((g) => g.items);
+  }
+  return part.historyFiltered;
+}
+
 function _maAllItemsFromAtlas(atlas) {
   if (!atlas || typeof atlas !== "object") return [];
   const mems = Array.isArray(atlas.memories) ? atlas.memories.map((m) => _maNormalizeArtifact(m, "memory")) : [];
@@ -474,7 +653,7 @@ function _maAllItemsFromAtlas(atlas) {
       .filter((x) => x && (x.artifact_type === "memory" || x.artifact_type === "decision"))
       .map((x) => _maNormalizeArtifact(x, x.artifact_type));
   }
-  return [...decs, ...mems].sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+  return [...mems, ...decs].sort((a, b) => _maCompareByHeat(a, b, { includeLastUsed: false }));
 }
 
 function _maScopeLabel(item, projectProfiles) {
@@ -1134,9 +1313,11 @@ function _maApplySelectedTargetFromAtlas(target) {
     STATE.maLens = "projects";
     STATE.maLensExplicit = true;
     STATE.maActiveProject = found.project;
+    _maUncollapseBucketForItem(found);
   } else {
     STATE.maLens = "about";
     STATE.maLensExplicit = true;
+    _maUncollapseBucketForItem(found);
   }
 
   if (target.expandEvidence) {
@@ -1472,15 +1653,8 @@ async function loadMemoryLibrary(opts) {
     const effectiveLens = _maResolveEffectiveLens(part);
 
     // Determine visible items in the active lens for default selection
-    let lensItems = [];
-    if (effectiveLens === "about") {
-      lensItems = [...part.aboutHabits, ...part.aboutEphemeral];
-    } else if (effectiveLens === "projects") {
-      const activeProj = _maResolveActiveProject(part.projects);
-      lensItems = activeProj ? activeProj.items : [];
-    } else {
-      lensItems = part.historyFiltered;
-    }
+    const activeProjForSel = effectiveLens === "projects" ? _maResolveActiveProject(part.projects) : null;
+    const lensItems = _maOrderedLensItems(effectiveLens, part, activeProjForSel);
 
     const keepExplicit = Boolean(
       STATE.maExplicitSelection
@@ -1737,35 +1911,43 @@ function _maRailPreview(it) {
 }
 
 function _maRenderRailRow(it, isSelected, opts) {
+  const showHeatMeta = Boolean(opts && opts.showHeatMeta);
   const rightMeta = (opts && opts.rightMeta != null)
     ? opts.rightMeta
     : _maFmtShortDate(it.updated_at);
   const isPrivate = it.privacy_tier === "local_only";
   const kindLbl = String(it.kind_label || (it.artifact_type === "decision" ? "决策" : "记忆"));
+  const isProc = Boolean(it.procedural || it.kind === "procedure");
+  const showProcMarker = Boolean(it.procedural && it.kind !== "procedure");
   const preview = _maRailPreview(it);
   const needsRev = Boolean(it.needs_review);
+  const usageCnt = Math.max(0, Number(it.usage_count || 0) || 0);
+  const isHeatZero = Boolean(showHeatMeta && usageCnt === 0 && !(_maParseTsMs(it.last_used_at) > 0));
 
   return `
     <button
       type="button"
-      class="mv2-rail-item ma-leaf ${isSelected ? "on is-selected" : ""}"
+      class="mv2-rail-item ma-leaf ${isSelected ? "on is-selected" : ""}${isProc ? " is-procedural" : ""}"
       role="treeitem"
       aria-selected="${isSelected ? "true" : "false"}"
       data-ma-action="select-item"
       data-from-tree="1"
       data-kind="${esc(it.artifact_type)}"
       data-id="${esc(it.id)}"
+      data-usage-count="${usageCnt}"
+      data-procedural="${isProc ? "1" : "0"}"
       title="${esc(it.title)}"
     >
       <span class="mv2-rail-title ma-leaf-title">${esc(it.title)}</span>
       ${preview ? `<span class="mv2-rail-excerpt">${esc(preview)}</span>` : ""}
       <span class="mv2-rail-foot">
         <span class="mv2-rail-foot-l">
-          <span class="mv2-rail-kind">${esc(kindLbl)}</span>
+          <span class="mv2-rail-kind${it.kind === "procedure" ? " is-proc" : ""}">${esc(kindLbl)}</span>
+          ${showProcMarker ? `<span class="mv2-rail-proc">常驻原则</span>` : ""}
           ${isPrivate ? `<span class="ma-ev-priv-amber">仅本机</span>` : ""}
           ${needsRev ? `<span class="mv2-rail-review">待核对</span>` : ""}
         </span>
-        ${rightMeta ? `<span class="mv2-rail-meta tnum">${esc(rightMeta)}</span>` : ""}
+        ${rightMeta ? `<span class="mv2-rail-meta${showHeatMeta ? " is-heat" : ""}${isHeatZero ? " is-zero" : ""} tnum">${esc(rightMeta)}</span>` : ""}
       </span>
     </button>
   `;
@@ -1790,6 +1972,7 @@ function _maRenderBatchedRailList(bucketId, items, selectedKey, opts) {
     <div class="mv2-rail-list ma-leaf-list">
       ${slice.map((it) => _maRenderRailRow(it, isActive(it), {
         showKind: Boolean(opts && opts.showKind),
+        showHeatMeta: Boolean(opts && opts.showHeatMeta),
         rightMeta: opts && opts.getMeta ? opts.getMeta(it) : undefined,
       })).join("")}
       ${remaining > 0 ? `
@@ -1798,10 +1981,194 @@ function _maRenderBatchedRailList(bucketId, items, selectedKey, opts) {
           class="md-btn md-btn--outlined md-btn--compact ma-show-more-btn"
           data-ma-action="show-more-group"
           data-bucket-id="${esc(bucketId)}"
+          data-rendered-count="${slice.length}"
           data-total="${list.length}"
         >显示更多 (剩余 ${fmtNum(remaining)} 条)</button>
       ` : ""}
     </div>
+  `;
+}
+
+function _maRenderRailToolbar() {
+  const groupBy = ["time", "kind", "heat"].includes(STATE.maGroupBy) ? STATE.maGroupBy : "time";
+  const sortBy = STATE.maSortBy === "heat" ? "heat" : "recent";
+  const showSortToggle = groupBy !== "heat";
+  const nextSort = sortBy === "heat" ? "recent" : "heat";
+  const sortLabel = sortBy === "heat" ? "组内：高频" : "组内：最新";
+
+  return `
+    <div class="mv2-rail-toolbar" role="toolbar" aria-label="记忆分组与排序">
+      <div class="mv2-rail-seg" role="tablist" aria-label="分组维度">
+        ${MA_GROUP_BY_OPTIONS.map((opt) => `
+          <button
+            type="button"
+            class="mv2-rail-seg-btn ${groupBy === opt.key ? "on" : ""}"
+            role="tab"
+            aria-selected="${groupBy === opt.key ? "true" : "false"}"
+            data-ma-action="set-group-by"
+            data-value="${esc(opt.key)}"
+          >${esc(opt.label)}</button>
+        `).join("")}
+      </div>
+      ${showSortToggle ? `
+        <button
+          type="button"
+          class="mv2-rail-sort-btn ${sortBy === "heat" ? "is-heat" : ""}"
+          data-ma-action="toggle-sort-by"
+          data-value="${esc(nextSort)}"
+          aria-pressed="${sortBy === "heat" ? "true" : "false"}"
+          title="${sortBy === "heat" ? "当前按常驻原则与 AI 调用频次排序，点击切回最新更新" : "当前按最新更新时间排序，点击切换为按高频使用排序"}"
+        >${esc(sortLabel)}</button>
+      ` : ""}
+    </div>
+  `;
+}
+
+function _maRenderAboutProfileStrip(part, memoryCount) {
+  const traits = part.profileTraits || [];
+  const focus = part.profileFocus || [];
+  const total = traits.length + focus.length;
+  if (!total) return "";
+
+  const isOpen = typeof STATE.maAboutProfileOpen === "boolean"
+    ? STATE.maAboutProfileOpen
+    : (memoryCount === 0);
+
+  let titleText = "长期画像 / 近期焦点";
+  let metaText = `画像 ${fmtNum(traits.length)} · 焦点 ${fmtNum(focus.length)}`;
+  if (traits.length > 0 && focus.length === 0) {
+    titleText = "长期画像";
+    metaText = `${fmtNum(traits.length)} 条`;
+  } else if (traits.length === 0 && focus.length > 0) {
+    titleText = "近期焦点";
+    metaText = `${fmtNum(focus.length)} 条`;
+  }
+
+  return `
+    <div class="mv2-prof-strip ${isOpen ? "is-open" : ""}" data-ma-profile-strip="1">
+      <button
+        type="button"
+        class="mv2-prof-strip-head"
+        data-ma-action="toggle-about-profile"
+        aria-expanded="${isOpen ? "true" : "false"}"
+      >
+        <span class="mv2-prof-strip-lead">
+          <span class="mv2-grp-chev ${isOpen ? "is-open" : ""}">${_MA_SVG.chevronRight}</span>
+          <span class="mv2-prof-strip-title">${esc(titleText)}</span>
+        </span>
+        <span class="mv2-prof-strip-meta tnum">${esc(metaText)}</span>
+      </button>
+      ${isOpen ? `
+        <div class="mv2-prof-strip-body">
+          <div class="mv2-rail-list">
+            ${traits.map((tr) => `
+              <button
+                type="button"
+                class="mv2-rail-item mv2-prof-item ${!STATE.maShowCompose && STATE.maSelectedProfileKey === tr.key ? "on is-selected" : ""}"
+                role="treeitem"
+                aria-selected="${!STATE.maShowCompose && STATE.maSelectedProfileKey === tr.key ? "true" : "false"}"
+                data-ma-action="select-profile-item"
+                data-profile-key="${esc(tr.key)}"
+                title="${esc(tr.title)}"
+              >
+                <span class="mv2-rail-title">${esc(tr.title)}</span>
+                <span class="mv2-rail-foot">
+                  <span class="mv2-rail-foot-l"><span class="mv2-rail-kind">${esc(tr.kind_label || "长期画像")}</span></span>
+                </span>
+              </button>
+            `).join("")}
+            ${focus.map((fc) => `
+              <button
+                type="button"
+                class="mv2-rail-item mv2-prof-item ${!STATE.maShowCompose && STATE.maSelectedProfileKey === fc.key ? "on is-selected" : ""}"
+                role="treeitem"
+                aria-selected="${!STATE.maShowCompose && STATE.maSelectedProfileKey === fc.key ? "true" : "false"}"
+                data-ma-action="select-profile-item"
+                data-profile-key="${esc(fc.key)}"
+                title="${esc(fc.title)}"
+              >
+                <span class="mv2-rail-title">${esc(fc.title)}</span>
+                <span class="mv2-rail-foot">
+                  <span class="mv2-rail-foot-l"><span class="mv2-rail-kind">${esc(fc.project_display || "近期焦点")}</span></span>
+                  ${fc.remain ? `<span class="mv2-rail-meta tnum">${esc(fc.remain)}</span>` : ""}
+                </span>
+              </button>
+            `).join("")}
+          </div>
+        </div>
+      ` : ""}
+    </div>
+  `;
+}
+
+function _maRenderGroupedRail(groups, selectedKey, opts) {
+  const totalCount = Number((opts && opts.totalCount) || 0);
+  const groupBy = (opts && opts.groupBy) || STATE.maGroupBy || "time";
+  const sortBy = (opts && opts.sortBy) || STATE.maSortBy || "recent";
+  const isHeatDisplay = groupBy === "heat" || sortBy === "heat";
+
+  return groups.map((grp, idx) => {
+    const collapsed = Boolean(STATE.maCollapsedGroups && STATE.maCollapsedGroups[grp.bucketId]);
+    return `
+      <section class="mv2-rail-group ${collapsed ? "is-collapsed" : ""}" data-group-bucket="${esc(grp.bucketId)}" data-group-key="${esc(grp.key)}">
+        ${idx > 0 ? `<div class="mv2-rail-sep"></div>` : ""}
+        <button
+          type="button"
+          class="mv2-rail-head mv2-rail-group-toggle"
+          data-ma-action="toggle-group"
+          data-bucket-id="${esc(grp.bucketId)}"
+          aria-expanded="${collapsed ? "false" : "true"}"
+        >
+          <span class="mv2-rail-head-l">
+            <span class="mv2-grp-chev ${collapsed ? "" : "is-open"}">${_MA_SVG.chevronRight}</span>
+            <span>${esc(grp.label)}</span>
+          </span>
+          <span class="mv2-rail-cnt tnum">${fmtNum(grp.items.length)}</span>
+        </button>
+        ${collapsed ? "" : _maRenderBatchedRailList(grp.bucketId, grp.items, selectedKey, {
+          totalCount: totalCount || grp.items.length,
+          showHeatMeta: isHeatDisplay,
+          getMeta: (it) => {
+            if (isHeatDisplay) {
+              const cnt = Math.max(0, Number(it.usage_count || 0) || 0);
+              if (cnt > 0) return `用过 ${fmtNum(cnt)} 次`;
+              if (_maParseTsMs(it.last_used_at) > 0) return "近期召回";
+              return "0 次";
+            }
+            if (it.scope === "ephemeral" || it.expires_at) {
+              const exp = _maExpiryLabel(it.expires_at);
+              if (exp) return exp;
+            }
+            return _maFmtShortDate(it.updated_at);
+          },
+        })}
+      </section>
+    `;
+  }).join("");
+}
+
+function _maRenderSharedGroupedRailPane(opts) {
+  const items = Array.isArray(opts.items) ? opts.items : [];
+  const scopeKey = String(opts.scopeKey || "about");
+  const ariaLabel = String(opts.ariaLabel || "记忆列表");
+  const topStripHtml = String(opts.topStripHtml || "");
+  const emptyHtml = String(opts.emptyHtml || "");
+  const selectedKey = opts.selectedKey || null;
+  const totalCount = Number(opts.totalCount || items.length);
+  const atlas = opts.atlas || null;
+  const groupBy = ["time", "kind", "heat"].includes(STATE.maGroupBy) ? STATE.maGroupBy : "time";
+  const sortBy = STATE.maSortBy === "heat" ? "heat" : "recent";
+  const groups = items.length ? _maBuildRailGroups(items, scopeKey, { groupBy, sortBy }) : [];
+
+  return `
+    <nav class="mv2-rail" role="tree" aria-label="${esc(ariaLabel)}">
+      ${topStripHtml}
+      ${items.length > 0 ? `
+        ${_maRenderRailToolbar()}
+        ${_maRenderGroupedRail(groups, selectedKey, { totalCount, groupBy, sortBy })}
+      ` : (topStripHtml ? "" : emptyHtml)}
+      ${_maRenderPaginationFooter(atlas, totalCount)}
+    </nav>
   `;
 }
 
@@ -2667,86 +3034,31 @@ function _maRenderGraphPane() {
 // ==================== Lens 1 / 2 / 3 Views ====================
 
 function _maRenderAboutView(atlas, part, allItems, projectProfiles, rightHtml, selectedKey) {
-  const habitsTotal = part.aboutHabits.length + part.profileTraits.length;
-  const focusTotal = part.profileFocus.length + part.aboutEphemeral.length;
-  const isEmpty = habitsTotal === 0 && focusTotal === 0;
+  const aboutItems = [...part.aboutHabits, ...part.aboutEphemeral];
+  const profileStripHtml = _maRenderAboutProfileStrip(part, aboutItems.length);
+  const emptyHtml = `
+    <div class="mv2-rail-empty">
+      <div class="mv2-rail-empty-title">${STATE.maQuery ? "没有找到匹配的个人记忆" : "还没有个人全局记忆"}</div>
+      <div class="mv2-rail-empty-sub">${STATE.maQuery ? "试试换个关键词，或切到「活跃项目」或「历史」查看。" : "点击右上角「+ 记一条」，或先去「活跃项目」看看。"}</div>
+      ${STATE.maQuery
+        ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="clear-search">清空搜索</button>`
+        : (part.projects.length ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="set-lens" data-value="projects">查看活跃项目 →</button>` : "")}
+    </div>
+  `;
 
   return `
     <div class="mv2-stage">
       <div class="mv2-split">
-        <nav class="mv2-rail" role="tree" aria-label="关于我记忆列表">
-          ${isEmpty ? `
-            <div class="mv2-rail-empty">
-              <div class="mv2-rail-empty-title">${STATE.maQuery ? "没有找到匹配的个人记忆" : "还没有个人全局记忆"}</div>
-              <div class="mv2-rail-empty-sub">${STATE.maQuery ? "试试换个关键词，或切到「活跃项目」或「历史」查看。" : "点击右上角「+ 记一条」，或先去「活跃项目」看看。"}</div>
-              ${STATE.maQuery
-                ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="clear-search">清空搜索</button>`
-                : (part.projects.length ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="set-lens" data-value="projects">查看活跃项目 →</button>` : "")}
-            </div>
-          ` : `
-            ${habitsTotal > 0 ? `
-              <div class="mv2-rail-head">
-                <span>长期习惯与偏好</span>
-                <span class="mv2-rail-cnt tnum">${fmtNum(habitsTotal)}</span>
-              </div>
-              ${part.aboutHabits.length ? _maRenderBatchedRailList("about:habits", part.aboutHabits, selectedKey, { totalCount: allItems.length }) : ""}
-              ${part.profileTraits.length ? `
-                <div class="mv2-rail-list">
-                  ${part.profileTraits.map((tr) => `
-                    <button
-                      type="button"
-                      class="mv2-rail-item ${!STATE.maShowCompose && STATE.maSelectedProfileKey === tr.key ? "on is-selected" : ""}"
-                      role="treeitem"
-                      aria-selected="${!STATE.maShowCompose && STATE.maSelectedProfileKey === tr.key ? "true" : "false"}"
-                      data-ma-action="select-profile-item"
-                      data-profile-key="${esc(tr.key)}"
-                      title="${esc(tr.title)}"
-                    >
-                      <span class="mv2-rail-title">${esc(tr.title)}</span>
-                      <span class="mv2-rail-foot">
-                        <span class="mv2-rail-foot-l"><span class="mv2-rail-kind">${esc(tr.kind_label || "画像")}</span></span>
-                      </span>
-                    </button>
-                  `).join("")}
-                </div>
-              ` : ""}
-            ` : ""}
-
-            ${habitsTotal > 0 && focusTotal > 0 ? `<div class="mv2-rail-sep"></div>` : ""}
-
-            ${focusTotal > 0 ? `
-              <div class="mv2-rail-head">
-                <span>近期焦点</span>
-                <span class="mv2-rail-cnt tnum">${fmtNum(focusTotal)}</span>
-              </div>
-              <div class="mv2-rail-list">
-                ${part.profileFocus.map((fc) => `
-                  <button
-                    type="button"
-                    class="mv2-rail-item ${!STATE.maShowCompose && STATE.maSelectedProfileKey === fc.key ? "on is-selected" : ""}"
-                    role="treeitem"
-                    aria-selected="${!STATE.maShowCompose && STATE.maSelectedProfileKey === fc.key ? "true" : "false"}"
-                    data-ma-action="select-profile-item"
-                    data-profile-key="${esc(fc.key)}"
-                    title="${esc(fc.title)}"
-                  >
-                    <span class="mv2-rail-title">${esc(fc.title)}</span>
-                    <span class="mv2-rail-foot">
-                      <span class="mv2-rail-foot-l"><span class="mv2-rail-kind">${esc(fc.project_display || "近期焦点")}</span></span>
-                      ${fc.remain ? `<span class="mv2-rail-meta tnum">${esc(fc.remain)}</span>` : ""}
-                    </span>
-                  </button>
-                `).join("")}
-              </div>
-              ${part.aboutEphemeral.length ? _maRenderBatchedRailList("about:focus", part.aboutEphemeral, selectedKey, {
-                totalCount: allItems.length,
-                getMeta: (it) => _maExpiryLabel(it.expires_at),
-              }) : ""}
-            ` : ""}
-          `}
-          ${_maRenderPaginationFooter(atlas, allItems.length)}
-        </nav>
-
+        ${_maRenderSharedGroupedRailPane({
+          items: aboutItems,
+          scopeKey: "about",
+          ariaLabel: "关于我记忆列表",
+          topStripHtml: profileStripHtml,
+          emptyHtml,
+          selectedKey,
+          totalCount: allItems.length,
+          atlas,
+        })}
         <div class="mv2-detail-wrap ma-detail-col">${rightHtml}</div>
       </div>
     </div>
@@ -2781,6 +3093,13 @@ function _maRenderProjectsView(atlas, part, allItems, rightHtml, selectedKey) {
   }
   const popOpen = Boolean(STATE.maProjectPopOpen);
   const items = activeProj ? activeProj.items : [];
+  const projEmptyHtml = `
+    <div class="mv2-rail-empty">
+      <div class="mv2-rail-empty-title">当前项目下没有匹配记忆</div>
+      <div class="mv2-rail-empty-sub">试试清空搜索关键词，或切换到其他项目查看。</div>
+      ${STATE.maQuery ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="clear-search">清空搜索</button>` : ""}
+    </div>
+  `;
 
   return `
     <div class="mv2-stage">
@@ -2843,20 +3162,15 @@ function _maRenderProjectsView(atlas, part, allItems, rightHtml, selectedKey) {
       </div>
 
       <div class="mv2-split is-proj">
-        <nav class="mv2-rail" role="tree" aria-label="${esc(activeProj ? activeProj.displayName : "项目")} 记忆列表">
-          ${items.length
-            ? _maRenderBatchedRailList(`project:${activeProj.slug}`, items, selectedKey, {
-                showKind: true,
-                totalCount: allItems.length,
-              })
-            : `<div class="mv2-rail-empty">
-                 <div class="mv2-rail-empty-title">当前项目下没有匹配记忆</div>
-                 <div class="mv2-rail-empty-sub">试试清空搜索关键词，或切换到其他项目查看。</div>
-                 ${STATE.maQuery ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="clear-search">清空搜索</button>` : ""}
-               </div>`}
-          ${_maRenderPaginationFooter(atlas, allItems.length)}
-        </nav>
-
+        ${_maRenderSharedGroupedRailPane({
+          items,
+          scopeKey: `project:${activeProj ? activeProj.slug : ""}`,
+          ariaLabel: `${activeProj ? activeProj.displayName : "项目"} 记忆列表`,
+          emptyHtml: projEmptyHtml,
+          selectedKey,
+          totalCount: allItems.length,
+          atlas,
+        })}
         <div class="mv2-detail-wrap ma-detail-col">${rightHtml}</div>
       </div>
     </div>
@@ -3032,16 +3346,9 @@ function renderMemory() {
 
   // Determine lens-visible items & active selection
   const activeProj = effectiveLens === "projects" ? _maResolveActiveProject(part.projects) : null;
-  let visibleItems = [];
-  if (isGraph) {
-    visibleItems = _maFilterItems(allItems);
-  } else if (effectiveLens === "about") {
-    visibleItems = [...part.aboutHabits, ...part.aboutEphemeral];
-  } else if (effectiveLens === "projects") {
-    visibleItems = activeProj ? activeProj.items : [];
-  } else {
-    visibleItems = part.historyFiltered;
-  }
+  const visibleItems = isGraph
+    ? _maFilterItems(allItems)
+    : _maOrderedLensItems(effectiveLens, part, activeProj);
 
   // Resolve selected profile item (Lens 1 only)
   const allProfileItems = [...part.profileTraits, ...part.profileFocus];
@@ -3475,10 +3782,11 @@ async function _maCreateStudioItem() {
     STATE.maComposeDraft = null;
     STATE.maSelectedProfileKey = null;
     STATE.maProvenanceCache = {};
-    if (scope !== "global" && project) {
+    const createdProj = (scope !== "global" && project) ? project : "";
+    if (createdProj) {
       STATE.maLens = "projects";
       STATE.maLensExplicit = true;
-      STATE.maActiveProject = project;
+      STATE.maActiveProject = createdProj;
     } else {
       STATE.maLens = "about";
       STATE.maLensExplicit = true;
@@ -3488,9 +3796,24 @@ async function _maCreateStudioItem() {
       STATE.maSelectedKey = `${createdKind}:${d.id}`;
       STATE.memSelectedId = d.id;
       STATE.maExplicitSelection = true;
+      const nowCreate = Date.now();
+      _maUncollapseBucketForItem({
+        artifact_type: createdKind,
+        kind: targetType,
+        project: createdProj,
+        procedural: targetType === "procedure",
+        usage_count: 0,
+        last_used_at: null,
+        created_at: nowCreate,
+        updated_at: nowCreate,
+      });
     }
     showToast("已记住并即时生效");
     await loadMemoryLibrary({ silent: true });
+    if (d.id && STATE.memAtlas) {
+      const createdLoaded = _maAllItemsFromAtlas(STATE.memAtlas).find((x) => x.id === String(d.id));
+      if (createdLoaded) _maUncollapseBucketForItem(createdLoaded);
+    }
     _maSyncTodayAfterMutation();
   } finally {
     STATE.maBusyAction = "";
@@ -4224,13 +4547,50 @@ function _maBindEvents(host) {
       STATE.maSelectedEpisodeNode = null;
       _maSyncFocusHash();
       loadMemoryLibrary({ silent: true });
+    } else if (act === "set-group-by") {
+      const nextGroup = btn.dataset.value || "time";
+      if (["time", "kind", "heat"].includes(nextGroup) && STATE.maGroupBy !== nextGroup) {
+        STATE.maGroupBy = nextGroup;
+        STATE.maGroupVisibleLimits = {};
+        _maPersistRailPrefs();
+        renderMemory();
+      }
+    } else if (act === "toggle-sort-by") {
+      const explicit = btn.dataset.value;
+      const nextSort = (explicit === "heat" || explicit === "recent")
+        ? explicit
+        : (STATE.maSortBy === "heat" ? "recent" : "heat");
+      if (STATE.maSortBy !== nextSort) {
+        STATE.maSortBy = nextSort;
+        STATE.maGroupVisibleLimits = {};
+        _maPersistRailPrefs();
+        renderMemory();
+      }
+    } else if (act === "toggle-group") {
+      const bid = btn.dataset.bucketId || "";
+      if (bid) {
+        const nextCollapsed = { ...(STATE.maCollapsedGroups || {}) };
+        if (nextCollapsed[bid]) delete nextCollapsed[bid];
+        else nextCollapsed[bid] = true;
+        STATE.maCollapsedGroups = nextCollapsed;
+        _maPersistRailPrefs();
+        renderMemory();
+      }
+    } else if (act === "toggle-about-profile") {
+      const curOpen = btn.getAttribute("aria-expanded") === "true";
+      STATE.maAboutProfileOpen = !curOpen;
+      renderMemory();
     } else if (act === "show-more-group") {
       const bid = btn.dataset.bucketId || "";
       if (bid) {
         const curLim = Number((STATE.maGroupVisibleLimits || {})[bid] || MA_GROUP_BATCH_SIZE);
+        const renderedAttr = Number(btn.dataset.renderedCount || 0);
+        const listEl = btn.closest ? btn.closest(".mv2-rail-list") : null;
+        const renderedDom = listEl ? listEl.querySelectorAll(".mv2-rail-item").length : 0;
+        const baseCount = Math.max(curLim, renderedAttr, renderedDom, MA_GROUP_BATCH_SIZE);
         STATE.maGroupVisibleLimits = {
           ...(STATE.maGroupVisibleLimits || {}),
-          [bid]: curLim + MA_GROUP_BATCH_SIZE,
+          [bid]: baseCount + MA_GROUP_BATCH_SIZE,
         };
         renderMemory();
       }
