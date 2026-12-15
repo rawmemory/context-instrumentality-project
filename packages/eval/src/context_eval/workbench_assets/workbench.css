@@ -10284,6 +10284,159 @@
     overflow: auto;
     margin: 0;
   }
+  .ag-imp-note {
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--fg-2);
+    padding: 9px 12px;
+    border-radius: var(--md-sys-shape-corner-sm);
+    background: var(--md-sys-color-surface-container);
+    border: 1px solid var(--md-sys-color-outline-variant);
+  }
+  .ag-imp-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .ag-imp-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ag-imp-src-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: var(--md-sys-shape-corner-sm);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    background: var(--md-sys-color-surface-container);
+    cursor: pointer;
+    transition: border-color 0.14s var(--ease), background-color 0.14s var(--ease);
+  }
+  .ag-imp-src-row.is-checked {
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--md-sys-color-outline-variant));
+    background: color-mix(in srgb, var(--accent) 6%, var(--md-sys-color-surface-container));
+  }
+  .ag-imp-src-row input[type="checkbox"] {
+    margin-top: 3px;
+    flex: none;
+  }
+  .ag-imp-src-main {
+    min-width: 0;
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .ag-imp-src-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+    color: var(--fg);
+  }
+  .ag-imp-src-cnt {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .ag-imp-src-path {
+    font-size: 11px;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .ag-imp-src-samples {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 2px;
+  }
+  .ag-imp-sample {
+    font-size: 11px;
+    color: var(--fg-2);
+    background: var(--md-sys-color-surface-card);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    border-radius: 6px;
+    padding: 1px 7px;
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ag-imp-auth-bar {
+    padding: 10px 12px;
+    border-radius: var(--md-sys-shape-corner-sm);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    background: var(--md-sys-color-surface-card);
+  }
+  .ag-imp-auth-cb {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--fg);
+    cursor: pointer;
+  }
+  .ag-imp-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--md-sys-color-outline-variant);
+  }
+  .ag-imp-kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .ag-imp-kpi {
+    padding: 10px 12px;
+    border-radius: var(--md-sys-shape-corner-sm);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    background: var(--md-sys-color-surface-container);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .ag-imp-kpi strong {
+    font-size: 18px;
+    line-height: 1.2;
+    color: var(--fg);
+  }
+  .ag-imp-kpi span {
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .ag-imp-kpi.is-ok strong { color: var(--green); }
+  .ag-imp-kpi.is-amber strong { color: var(--amber); }
+  .ag-imp-kpi.is-bad strong { color: var(--red); }
+  .ag-imp-res-row {
+    padding: 9px 11px;
+    border-radius: var(--md-sys-shape-corner-sm);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    background: var(--md-sys-color-surface-container);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .ag-imp-res-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+    color: var(--fg);
+  }
+  .ag-imp-res-sub {
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.45;
+  }
 
   @media (max-width: 960px) {
     .chub-strip-arrow {

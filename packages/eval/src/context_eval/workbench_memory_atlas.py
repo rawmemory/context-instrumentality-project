@@ -124,6 +124,7 @@ _SOURCE_LABELS: dict[str, str] = {
     "vault": "加密资料库",
     "notes.obsidian": "Obsidian",
     "notes.manual": "手动记录",
+    "agent.memory": "外部 Agent 记忆",
     "calendar.local": "日历",
     "email.local": "邮件",
     "location": "位置",

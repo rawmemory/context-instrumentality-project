@@ -1791,6 +1791,7 @@ const _HOME_SOURCE_LABELS = {
   notes: "本地笔记",
   "notes.obsidian": "Obsidian",
   "notes.manual": "手动记录",
+  "agent.memory": "外部 Agent 记忆",
   "dev.github": "GitHub",
   "dev.git": "Git",
   "email.local": "邮件",

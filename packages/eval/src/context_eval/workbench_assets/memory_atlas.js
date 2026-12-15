@@ -406,6 +406,7 @@ function _maNormalizeArtifact(raw, artifactType) {
     scope: scopeType,
     privacy_tier: privacyTier,
     trust_level: String(raw.trust_level || (raw.effective_scope && raw.effective_scope.trust_level) || ""),
+    curated_by: String(raw.curated_by || ""),
     status,
     status_label: String(raw.status_label || ""),
     authority: String(raw.authority || ""),
@@ -2141,6 +2142,37 @@ function _maRenderSupersessionSection(cur, prov) {
   `;
 }
 
+const _MA_EXT_AGENT_LABELS = {
+  claude_code: "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  cursor: "Cursor",
+  windsurf: "Windsurf",
+  gemini_cli: "Gemini CLI",
+  opencode: "OpenCode",
+  workbuddy: "WorkBuddy",
+  deepseek_harness: "DeepSeek Harness",
+};
+
+function _maExternalAgentChipHtml(cur, isVerified) {
+  if (!cur) return "";
+  let aid = "";
+  const cb = String(cur.curated_by || "");
+  if (cb.startsWith("agent-import:")) {
+    aid = cb.slice("agent-import:".length).trim();
+  }
+  if (!aid && Array.isArray(cur.tags)) {
+    const tag = cur.tags.find((t) => String(t || "").startsWith("agent:"));
+    if (tag) aid = String(tag).slice("agent:".length).trim();
+  }
+  if (!aid) return "";
+  const lbl = _MA_EXT_AGENT_LABELS[aid] || aid;
+  if (isVerified) {
+    return `<span class="chip" data-ma-external-agent="${esc(aid)}" title="导入自其他 Agent，已由本人核验">来自 ${esc(lbl)}</span>`;
+  }
+  return `<span class="chip amber" data-ma-external-agent="${esc(aid)}" title="来自其他 Agent 的历史推断，未自动视为本人确认">来自 ${esc(lbl)} · 未核验</span>`;
+}
+
 function _maRenderArtifactDrawer(cur, projectProfiles) {
   const priv = _maPrivacyMeta(cur.privacy_tier);
   const isAllow = cur.privacy_tier !== "local_only";
@@ -2166,6 +2198,7 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
           <span class="mv2-kind-pill">${esc(cur.kind_label)}</span>
           ${cur.usage_count > 0 ? `<span class="mv2-util-muted tnum">用过 ${fmtNum(cur.usage_count)} 次</span>` : ""}
           ${isVerified ? `<span class="chip ok">✓ 已核验</span>` : ""}
+          ${_maExternalAgentChipHtml(cur, isVerified)}
           ${cur.procedural && cur.kind !== "procedure" ? `<span class="chip accent">常驻记忆</span>` : ""}
           ${cur.needs_review ? `<span class="chip amber">⚠ 待复核</span>` : ""}
           ${cur.status === "superseded" ? `<span class="ma-leaf-kind">已被新版取代</span>` : ""}

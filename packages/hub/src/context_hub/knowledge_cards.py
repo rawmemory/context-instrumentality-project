@@ -106,8 +106,8 @@ _LAST_GOOD_RUNNER: str | None = None
 
 VALID_KNOWLEDGE_RUNNER_MODES = frozenset({"auto", "deterministic", *CLI_RUNNER_ORDER, "openai_compat"})
 
-_EXCLUDED_SOURCES = frozenset({"window", "vault", "notes.manual"})
-_AUTO_SCAN_EXCLUDED_SOURCES = frozenset({"window", "vault", "notes.manual"})
+_EXCLUDED_SOURCES = frozenset({"window", "vault", "notes.manual", "agent.memory"})
+_AUTO_SCAN_EXCLUDED_SOURCES = frozenset({"window", "vault", "notes.manual", "agent.memory"})
 
 _SOURCE_LABELS: dict[str, str] = {
     "ai_chat": "AI 对话",

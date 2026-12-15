@@ -2352,7 +2352,7 @@ def run_historical_dream_backfill(
         )
         where_parts = [
             status_clause,
-            "primary_source NOT IN ('notes.manual', 'vault')",
+            "primary_source NOT IN ('notes.manual', 'vault', 'agent.memory')",
             priv_clause,
         ]
         params: list[Any] = []

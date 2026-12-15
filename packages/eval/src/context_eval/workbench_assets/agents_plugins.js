@@ -31,6 +31,7 @@ function _getChubState() {
       hygieneBusy: false,
       layerBusyKey: "",
       injectionPreview: null,
+      memoryImport: null,
     };
   }
   return window.__RM_CONNECT_HUB_STATE;
@@ -353,6 +354,256 @@ function closeClientInjectionPreview() {
   if (!chub.injectionPreview) return;
   chub.injectionPreview = null;
   renderAgents();
+}
+
+async function openAgentMemoryImportModal() {
+  const chub = _getChubState();
+  chub.memoryImport = {
+    loading: true,
+    importing: false,
+    data: null,
+    selected: {},
+    authorized: false,
+    result: null,
+    error: "",
+  };
+  renderAgents();
+  await discoverAgentMemories();
+}
+
+function closeAgentMemoryImportModal() {
+  const chub = _getChubState();
+  if (!chub.memoryImport) return;
+  chub.memoryImport = null;
+  renderAgents();
+}
+
+async function discoverAgentMemories() {
+  const chub = _getChubState();
+  const mi = chub.memoryImport || {
+    loading: true,
+    importing: false,
+    data: null,
+    selected: {},
+    authorized: false,
+    result: null,
+    error: "",
+  };
+  mi.loading = true;
+  mi.error = "";
+  mi.result = null;
+  mi.authorized = false;
+  chub.memoryImport = mi;
+  renderAgents();
+  try {
+    const res = await fetch("/api/v1/connect/agent-memories/discover");
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.detail || data.error || "扫描其他 Agent 记忆失败");
+    }
+    const sel = {};
+    const sources = Array.isArray(data.sources) ? data.sources : [];
+    for (const s of sources) {
+      if (s && s.source_key && Number(s.new_entry_count || 0) > 0) {
+        sel[s.source_key] = true;
+      }
+    }
+    mi.data = data;
+    mi.selected = sel;
+    mi.loading = false;
+  } catch (err) {
+    mi.loading = false;
+    mi.error = String((err && err.message) || err || "扫描失败");
+  }
+  renderAgents();
+}
+
+async function runAuthorizedAgentMemoryImport() {
+  const chub = _getChubState();
+  const mi = chub.memoryImport;
+  if (!mi || mi.importing) return;
+  const keys = Object.entries(mi.selected || {})
+    .filter(([, checked]) => Boolean(checked))
+    .map(([k]) => k);
+  if (!keys.length) {
+    showToast("请先勾选至少一个记忆来源");
+    return;
+  }
+  if (!mi.authorized) {
+    showToast("请先勾选授权确认后再导入");
+    return;
+  }
+  mi.importing = true;
+  mi.error = "";
+  renderAgents();
+  try {
+    const res = await fetch("/api/v1/connect/agent-memories/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ authorized: true, source_keys: keys }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.detail || data.error || "导入失败");
+    }
+    mi.result = data;
+    mi.importing = false;
+    const sum = data.summary || {};
+    showToast(`导入完成：新增 ${Number(sum.added || 0)}，跳过 ${Number(sum.skipped || 0)}，冲突待核 ${Number(sum.conflict || 0)}，失败 ${Number(sum.failed || 0)}`);
+    if (typeof loadMemoryLibrary === "function") loadMemoryLibrary({ silent: true });
+    if (typeof loadTodayPulse === "function") loadTodayPulse(true);
+    if (typeof loadTimeline === "function") loadTimeline();
+  } catch (err) {
+    mi.importing = false;
+    mi.error = String((err && err.message) || err || "导入失败");
+    showToast("导入失败：" + mi.error);
+  }
+  renderAgents();
+}
+
+function _renderAgentMemoryImportModalHtml(chub) {
+  const mi = chub && chub.memoryImport;
+  if (!mi) return "";
+  const data = mi.data || null;
+  const sources = (data && Array.isArray(data.sources)) ? data.sources : [];
+  const agents = (data && Array.isArray(data.agents)) ? data.agents : [];
+  const totals = (data && data.totals) || {};
+  const selectedKeys = Object.entries(mi.selected || {})
+    .filter(([, checked]) => Boolean(checked))
+    .map(([k]) => k);
+
+  let bodyHtml = "";
+  if (mi.loading) {
+    bodyHtml = `<div class="chub-empty-note">正在只读扫描本机已接入 Agent 的长期记忆与项目记忆（不含原始聊天记录）…</div>`;
+  } else if (mi.result) {
+    const sum = mi.result.summary || {};
+    const rows = Array.isArray(mi.result.results) ? mi.result.results : [];
+    const statusMap = {
+      added: { label: "新增", cls: "ok" },
+      skipped: { label: "跳过", cls: "" },
+      conflict: { label: "冲突待核", cls: "amber" },
+      failed: { label: "失败", cls: "bad" },
+    };
+    bodyHtml = `
+      <div class="ag-imp-kpis tnum">
+        <div class="ag-imp-kpi is-ok"><strong>${fmtNum(sum.added || 0)}</strong><span>新增</span></div>
+        <div class="ag-imp-kpi"><strong>${fmtNum(sum.skipped || 0)}</strong><span>跳过</span></div>
+        <div class="ag-imp-kpi is-amber"><strong>${fmtNum(sum.conflict || 0)}</strong><span>冲突待核</span></div>
+        <div class="ag-imp-kpi is-bad"><strong>${fmtNum(sum.failed || 0)}</strong><span>失败</span></div>
+      </div>
+      <div class="ag-imp-note">
+        原始 Agent 记忆文件未被改动；外部 Agent 的推断保留来源标记且未自动视为本人确认。存在冲突的条目已标为「待核对」，未覆盖你已确认的记忆。
+      </div>
+      <div class="ag-imp-list">
+        ${rows.map((r) => {
+          const st = statusMap[r.status] || { label: r.status || "未知", cls: "" };
+          return `
+            <div class="ag-imp-res-row">
+              <div class="ag-imp-res-head">
+                <span class="chip ${st.cls}">${esc(st.label)}</span>
+                <strong>${esc(r.title || "未命名记忆")}</strong>
+                ${r.agent_name ? `<span class="chip">${esc(r.agent_name)}</span>` : ""}
+                ${r.project ? `<span class="chip accent">${esc(r.project)}</span>` : ""}
+              </div>
+              <div class="ag-imp-res-sub">${esc(r.detail || r.reason || "")}${r.display_path ? ` · <span class="mono">${esc(r.display_path)}</span>` : ""}</div>
+            </div>
+          `;
+        }).join("") || `<div class="chub-empty-note">本次未产生可展示的条目。</div>`}
+      </div>
+      <div class="ag-imp-foot">
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="rescan-memory-import">重新扫描</button>
+        <div style="display:flex;gap:8px;margin-left:auto;">
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="jump-imported-memories">前往记忆全景查看</button>
+          <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ag-action="close-memory-import">完成</button>
+        </div>
+      </div>
+    `;
+  } else {
+    const agentPills = agents
+      .filter((a) => Number(a.source_count || 0) > 0)
+      .map((a) => `<span class="chub-scope-pill">${esc(a.agent_name)} · ${fmtNum(a.source_count)} 份 / ${fmtNum(a.entry_count)} 条</span>`)
+      .join("");
+    bodyHtml = `
+      ${mi.error ? `<div class="chub-err-note">${esc(mi.error)}</div>` : ""}
+      <div class="ag-imp-note">
+        优先发现各 Agent 已保存的<strong>长期记忆</strong>与<strong>项目记忆</strong>（严格区分原始聊天记录），只读读取且绝不修改原文件。重复导入会自动跳过，冲突条目将标为待核且不覆盖已确认内容。
+      </div>
+      ${agentPills ? `<div class="chub-preview-summary tnum">${agentPills}</div>` : ""}
+      ${sources.length ? `
+        <div class="ag-imp-toolbar">
+          <span class="tnum" style="font-size:12px;color:var(--muted);">已发现 ${fmtNum(totals.sources || sources.length)} 份记忆来源（共 ${fmtNum(totals.entries || 0)} 条，待新增 ${fmtNum(totals.new_entries || 0)} 条）</span>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="md-btn md-btn--text md-btn--compact" data-ag-action="imp-select-all">全选</button>
+            <button type="button" class="md-btn md-btn--text md-btn--compact" data-ag-action="imp-select-none">清空</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="rescan-memory-import">重新扫描</button>
+          </div>
+        </div>
+        <div class="ag-imp-list">
+          ${sources.map((s) => {
+            const checked = Boolean((mi.selected || {})[s.source_key]);
+            const samples = Array.isArray(s.sample_titles) ? s.sample_titles : [];
+            const tsTxt = s.updated_at_ms && typeof fmtTimeShort === "function" ? fmtTimeShort(s.updated_at_ms) : "";
+            return `
+              <label class="ag-imp-src-row ${checked ? "is-checked" : ""}">
+                <input type="checkbox" data-ag-imp-source="${esc(s.source_key)}" ${checked ? "checked" : ""} />
+                <div class="ag-imp-src-main">
+                  <div class="ag-imp-src-head">
+                    <strong>${esc(s.title || s.display_path)}</strong>
+                    <span class="chip">${esc(s.agent_name)}</span>
+                    <span class="chip ${s.memory_tier === "long_term" ? "ok" : (s.memory_tier === "project" ? "accent" : "")}">${esc(s.tier_label || s.memory_tier)}</span>
+                    ${s.project ? `<span class="chip">${esc(s.project)}</span>` : ""}
+                    <span class="ag-imp-src-cnt tnum">${Number(s.new_entry_count || 0) > 0 ? `新增 ${fmtNum(s.new_entry_count)} / 共 ${fmtNum(s.entry_count)} 条` : `已导入 (${fmtNum(s.entry_count)} 条)`}</span>
+                  </div>
+                  <div class="ag-imp-src-path mono">${esc(s.display_path)}${tsTxt ? ` · 更新于 ${esc(tsTxt)}` : ""}</div>
+                  ${samples.length ? `<div class="ag-imp-src-samples">${samples.map((t) => `<span class="ag-imp-sample">${esc(t)}</span>`).join("")}</div>` : ""}
+                </div>
+              </label>
+            `;
+          }).join("")}
+        </div>
+        <div class="ag-imp-auth-bar">
+          <label class="ag-imp-auth-cb">
+            <input type="checkbox" id="agImpAuthorizeCb" data-ag-imp-auth="1" ${mi.authorized ? "checked" : ""} />
+            <span>我已确认上述导入范围，授权 Raw Memory 只读导入所选记忆（不修改原文件）</span>
+          </label>
+        </div>
+        <div class="ag-imp-foot">
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="close-memory-import">取消</button>
+          <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ag-action="run-memory-import" ${(!mi.authorized || !selectedKeys.length || mi.importing) ? "disabled" : ""}>
+            ${mi.importing ? "正在导入…" : `授权并导入所选记忆 (${fmtNum(selectedKeys.length)} 份)`}
+          </button>
+        </div>
+      ` : (mi.error ? `
+        <div class="ag-imp-foot">
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="rescan-memory-import">重新扫描</button>
+          <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ag-action="close-memory-import">关闭</button>
+        </div>
+      ` : `
+        <div class="chub-empty-note">当前本机未发现其他 Agent 已保存的长期记忆或项目记忆文件。可在使用其他 Agent 积累记忆后点击「重新扫描」。</div>
+        <div class="ag-imp-foot">
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="rescan-memory-import">重新扫描</button>
+          <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ag-action="close-memory-import">关闭</button>
+        </div>
+      `)}
+    `;
+  }
+
+  return `
+    <div id="agentMemoryImportModal" class="chub-preview-backdrop" role="dialog" aria-modal="true" aria-label="从其他 Agent 导入已有记忆" data-ag-action="close-memory-import">
+      <div class="chub-preview-modal ag-imp-modal" data-ag-stop="1">
+        <div class="chub-preview-head">
+          <div>
+            <strong class="chub-card-title">从其他 Agent 导入已有记忆</strong>
+            <div class="chub-preview-sub">自动识别本机 Agent 积累的个人偏好、项目决策与工作习惯，迁移到 Raw Memory 统一管理</div>
+          </div>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="close-memory-import">关闭</button>
+        </div>
+        <div class="chub-preview-body">
+          ${bodyHtml}
+        </div>
+      </div>
+    </div>
+  `;
 }
 
 async function startRemoteMcpServer() {
@@ -1110,6 +1361,42 @@ function _bindAgentsEvents(host) {
       closeClientInjectionPreview();
       return;
     }
+    if (act === "open-memory-import") {
+      openAgentMemoryImportModal();
+      return;
+    }
+    if (act === "close-memory-import") {
+      if (btn.classList.contains("chub-preview-backdrop") && ev.target !== btn) return;
+      closeAgentMemoryImportModal();
+      return;
+    }
+    if (act === "rescan-memory-import") {
+      discoverAgentMemories();
+      return;
+    }
+    if (act === "imp-select-all" || act === "imp-select-none") {
+      const chub = _getChubState();
+      if (chub.memoryImport && chub.memoryImport.data) {
+        const nextSel = {};
+        if (act === "imp-select-all") {
+          for (const s of (chub.memoryImport.data.sources || [])) {
+            if (s && s.source_key) nextSel[s.source_key] = true;
+          }
+        }
+        chub.memoryImport.selected = nextSel;
+        renderAgents();
+      }
+      return;
+    }
+    if (act === "run-memory-import") {
+      runAuthorizedAgentMemoryImport();
+      return;
+    }
+    if (act === "jump-imported-memories") {
+      closeAgentMemoryImportModal();
+      if (typeof switchTab === "function") switchTab("memory");
+      return;
+    }
     if (act === "toggle-how") {
       const connCnt = Number((STATE.agents && STATE.agents.connected_count) || 0);
       _setAgentsHowCollapsed(!_isAgentsHowCollapsed(connCnt));
@@ -1163,6 +1450,25 @@ function _bindAgentsEvents(host) {
       return;
     }
     const chub = _getChubState();
+    const impKey = t.getAttribute("data-ag-imp-source");
+    if (impKey && chub.memoryImport) {
+      const prevBody = document.querySelector("#agentMemoryImportModal .chub-preview-body");
+      const prevScroll = prevBody ? prevBody.scrollTop : 0;
+      chub.memoryImport.selected = { ...(chub.memoryImport.selected || {}), [impKey]: Boolean(t.checked) };
+      renderAgents();
+      const nextBody = document.querySelector("#agentMemoryImportModal .chub-preview-body");
+      if (nextBody) nextBody.scrollTop = prevScroll;
+      return;
+    }
+    if (t.getAttribute("data-ag-imp-auth") === "1" && chub.memoryImport) {
+      const prevBody = document.querySelector("#agentMemoryImportModal .chub-preview-body");
+      const prevScroll = prevBody ? prevBody.scrollTop : 0;
+      chub.memoryImport.authorized = Boolean(t.checked);
+      renderAgents();
+      const nextBody = document.querySelector("#agentMemoryImportModal .chub-preview-body");
+      if (nextBody) nextBody.scrollTop = prevScroll;
+      return;
+    }
     const kind = t.getAttribute("data-chub-change");
     if (kind === "tunnel-mode") {
       chub.tunnelMode = t.value || "cloudflared";
@@ -1210,7 +1516,9 @@ function _bindAgentsEvents(host) {
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
       const chub = _getChubState();
-      if (chub && chub.injectionPreview) {
+      if (chub && chub.memoryImport) {
+        closeAgentMemoryImportModal();
+      } else if (chub && chub.injectionPreview) {
         closeClientInjectionPreview();
       }
     }
@@ -1824,6 +2132,7 @@ function renderAgents() {
         <div class="chub-local-acts">
           <span class="chub-local-summary tnum">已接入 ${fmtNum(ag.connected_count || 0)} / ${fmtNum(detectedCount)}</span>
           ${slimTipHtml}
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="open-memory-import">导入已有记忆</button>
           <button type="button" class="md-btn ${allDetectedConnected || isLocalPaused ? "md-btn--outlined" : "md-btn--tonal"} md-btn--compact" data-chub-action="install-all-local" ${bulkBtnDisabled ? "disabled" : ""}>
             ${bulkBtnLabel}
           </button>
@@ -1958,6 +2267,7 @@ function renderAgents() {
     ${tabBodyHtml}
 
     ${_renderInjectionPreviewModalHtml(chub)}
+    ${_renderAgentMemoryImportModalHtml(chub)}
   `;
 }
 
