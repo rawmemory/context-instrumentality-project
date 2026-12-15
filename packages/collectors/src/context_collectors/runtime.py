@@ -33,6 +33,8 @@ from context_hub.atomic_io import atomic_write_text, exclusive_file_lock
 from context_hub.models import CollectorStatusIn, RawEventIn, now_ms
 from context_hub.store import HubStore, HubStoreError
 
+from .registry import is_builtin_module_enabled
+
 
 def _url_origin_tuple(url: str) -> tuple[str, str, int] | None:
     try:
@@ -810,8 +812,18 @@ def run_collector(
     collector: Collector,
     sink: HubSink,
     checkpoints: CheckpointBackend,
+    *,
+    data_dir: Path | None = None,
 ) -> SyncReport:
-    """Execute one collector pass with error isolation, spool drain, and health telemetry."""
+    """Execute one collector pass with error isolation, built-in toggle gating, spool drain, and health telemetry."""
+    eff_data_dir = data_dir if data_dir is not None else (getattr(sink.store, "data_dir", None) if isinstance(sink, DirectHubSink) else None)
+    if eff_data_dir is not None and not is_builtin_module_enabled(eff_data_dir, collector.source):
+        return SyncReport(
+            collector=collector.name,
+            source=collector.source,
+            status="skipped",
+            message="builtin_module_disabled",
+        )
     started = time.perf_counter()
     drained = 0
     try:
@@ -877,6 +889,7 @@ def watch_collectors(
     fast_tick_fn: Any = None,
     fast_interval_seconds: float = 3.0,
     pause_check: Any = None,
+    data_dir: Path | None = None,
 ) -> list[list[SyncReport]]:
     """Run collectors in a resilient daemon loop with clean SIGINT/SIGTERM handling."""
     stop = False
@@ -914,7 +927,20 @@ def watch_collectors(
                     for col in collectors
                 ]
             else:
-                tick_reports = [run_collector(col, sink, checkpoints) for col in collectors]
+                eff_data_dir = data_dir if data_dir is not None else (getattr(sink.store, "data_dir", None) if isinstance(sink, DirectHubSink) else None)
+                tick_reports = []
+                for col in collectors:
+                    if eff_data_dir is not None and not is_builtin_module_enabled(eff_data_dir, col.source):
+                        tick_reports.append(
+                            SyncReport(
+                                collector=col.name,
+                                source=col.source,
+                                status="skipped",
+                                message="builtin_module_disabled",
+                            )
+                        )
+                    else:
+                        tick_reports.append(run_collector(col, sink, checkpoints, data_dir=eff_data_dir))
             history.append(tick_reports)
             ticks += 1
             if on_tick is not None:

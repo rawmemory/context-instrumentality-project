@@ -3935,13 +3935,20 @@ def build_channels_and_vault_router(
             for pl in plugin_mgr.list_plugins():
                 if pl.get("source_namespace") != body.source:
                     continue
-                if body.enabled is False and pl.get("enabled"):
+                pid = str(pl["id"])
+                if body.enabled is False:
+                    # Stop any running daemon immediately without mutating plugins_state `enabled=False`,
+                    # so toggling OFF -> ON recovers seamlessly while PluginManager gates sync/daemons/actions.
                     with contextlib.suppress(Exception):
-                        plugin_mgr.set_enabled(str(pl["id"]), False)
-                        reconciled_plugins.append(str(pl["id"]))
+                        plugin_mgr.stop_daemon(pid, clear_desired=False)
+                        reconciled_plugins.append(pid)
+                elif body.enabled is True and not pl.get("enabled"):
+                    with contextlib.suppress(Exception):
+                        plugin_mgr.set_enabled(pid, True)
+                        reconciled_plugins.append(pid)
                 if body.privacy_tier is not None:
                     with contextlib.suppress(Exception):
-                        plugin_mgr.set_plugin_privacy_override(str(pl["id"]), body.privacy_tier)
+                        plugin_mgr.set_plugin_privacy_override(pid, body.privacy_tier)
 
         if body.privacy_tier is not None:
             store.upsert_privacy_rule(

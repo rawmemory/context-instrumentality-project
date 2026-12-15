@@ -982,24 +982,32 @@ function renderChannels() {
   const activeCh = all.find(c => c.source === STATE.selectedChannel) || all.find(c => c.source === "browser") || all[0];
   const selSrc = activeCh ? activeCh.source : "browser";
 
-  // REC-280: Obsidian human-facing browsing is unified into the Knowledge tab; direct #channels/notes.obsidian visits show a clean status bridge card.
+  // REC-280: Obsidian human-facing browsing is unified into the Knowledge tab; direct #channels/notes.obsidian visits
+  // show a compact bridge card unless inspecting a provenance deep-link or loaded raw event stream.
   if (STATE.selectedChannel === "notes.obsidian") {
-    const obsCh = all.find(c => c.source === "notes.obsidian")
-      || ((data.builtin_modules || []).find(m => m.source === "notes.obsidian"))
-      || {
-        source: "notes.obsidian",
-        product_name: "Obsidian / 本地 Markdown 知识库",
-        default_privacy: "shareable",
-        effective_privacy: "shareable",
-        enabled: true,
-        counts: { total: 0, shareable: 0, local_only: 0 },
-      };
-    if (STATE.showChatConfig) {
-      patchInnerHtmlPreservingState(el, _renderFullCanvasSettings(obsCh));
+    const hasObsidianRawSelection = Boolean(
+      STATE.rawJumpFocusEventId
+      || (STATE.pendingJumpSource === "notes.obsidian" && STATE.pendingJumpEventId)
+      || (STATE.rawStreamSource === "notes.obsidian" && STATE.rawStreamSelectedId)
+    );
+    if (!hasObsidianRawSelection) {
+      const obsCh = all.find(c => c.source === "notes.obsidian")
+        || ((data.builtin_modules || []).find(m => m.source === "notes.obsidian"))
+        || {
+          source: "notes.obsidian",
+          product_name: "Obsidian / 本地 Markdown 知识库",
+          default_privacy: "shareable",
+          effective_privacy: "shareable",
+          enabled: true,
+          counts: { total: 0, shareable: 0, local_only: 0 },
+        };
+      if (STATE.showChatConfig) {
+        patchInnerHtmlPreservingState(el, _renderFullCanvasSettings(obsCh));
+        return;
+      }
+      patchInnerHtmlPreservingState(el, renderObsidianKnowledgeBridge(obsCh));
       return;
     }
-    patchInnerHtmlPreservingState(el, renderObsidianKnowledgeBridge(obsCh));
-    return;
   }
 
   // Generic Manifest-Driven Workspace for ANY installed Community Connector Plugin!
@@ -3961,6 +3969,12 @@ function renderRawStreamPluginWorkspace(ch) {
             </div>
           </div>
           ${voiceSummaryLine ? `<div class="mid-head-meta" title="${esc(voiceSummaryLine)}">${esc(voiceSummaryLine)}</div>` : ""}
+          ${ch.source === "notes.obsidian" ? `
+            <div class="ch-obs-top-banner" data-obsidian-deep-banner="1">
+              <span>Obsidian 阅读与星图已统一至「知识」</span>
+              <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="jump-knowledge-tab">前往知识库 →</button>
+            </div>
+          ` : ""}
           ${voiceReadiness?.waiting && items.length ? `<div class="mid-head-status" role="status" title="${esc(voiceReadiness.hint)}">${esc(voiceReadiness.hint)}</div>` : ""}
           <input id="rawStreamSearchInput" data-source="${esc(ch.source)}" type="text" style="width:100%;height:30px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索标题、正文、项目或来源…" />
           <div class="md-seg" role="tablist" aria-label="隐私边界" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">

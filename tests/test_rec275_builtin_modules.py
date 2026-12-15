@@ -454,3 +454,197 @@ const dom = new JSDOM(payload.html, {
     assert "dev.github" not in res["sidebarAfter"]
     assert res["togglePosts"] == [{"source": "dev.github", "enabled": False}]
     assert res["ghOffShowsZeroOverhead"] is True
+
+
+def test_rec275_legacy_plugin_off_on_recovery_and_watch_collectors_enforcement(tmp_path: Path) -> None:
+    """Verify legacy plugin OFF->ON recovery without lockout AND watch_collectors/run_collector disabled-module skip."""
+    from context_collectors.registry import set_builtin_module_config
+    from context_collectors.runtime import (
+        DirectHubSink,
+        HubCheckpointStore,
+        SyncReport,
+        run_collector,
+        watch_collectors,
+    )
+
+    hub_dir = tmp_path / "hub_off_on"
+    store = HubStore(hub_dir)
+    client = TestClient(create_workbench_app(hub_dir))
+
+    # 1. Legacy plugin OFF -> ON recovery without locking out plugins_state.json
+    gh_dir = tmp_path / "legacy-gh-plugin"
+    (gh_dir / "scripts").mkdir(parents=True)
+    (gh_dir / "scripts" / "sync.py").write_text(
+        'print(\'{"status": "ok", "created": 0, "notes": ["synced"]}\')\n',
+        encoding="utf-8",
+    )
+    (gh_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "id": "legacy-github-connector",
+                "name": "Legacy GitHub Connector",
+                "version": "1.0.0",
+                "source_namespace": "dev.github",
+                "default_privacy": "shareable",
+                "consumption_mode": "hybrid",
+                "actions": [
+                    {"id": "sync", "label": "Sync GitHub", "command": ["python3", "{plugin_dir}/scripts/sync.py"], "args": []}
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    assert client.post("/api/plugins/install/url", json={"url": str(gh_dir)}).status_code == 200
+
+    # Toggle built-in dev.github OFF -> hidden from status & run_action blocked, but plugins_state enabled preserved
+    assert client.post("/api/channels/builtin-modules", json={"source": "dev.github", "enabled": False}).status_code == 200
+    assert "dev.github" not in {c["source"] for c in client.get("/api/channels/status").json()["channels"]}
+    pm = PluginManager(hub_dir)
+    assert pm.get_plugin("legacy-github-connector")["enabled"] is True
+
+    # Toggle built-in dev.github back ON -> legacy plugin recovers immediately & exposes legacy_sync_action_id
+    r_on = client.post("/api/channels/builtin-modules", json={"source": "dev.github", "enabled": True})
+    assert r_on.status_code == 200
+    assert r_on.json()["module"]["legacy_sync_action_id"] == "sync"
+    gh_ch = [c for c in client.get("/api/channels/status").json()["channels"] if c["source"] == "dev.github"]
+    assert len(gh_ch) == 1
+    assert gh_ch[0]["legacy_plugin_reconciled"] is True
+    assert gh_ch[0]["plugin_id"] == "legacy-github-connector"
+    act_res = pm.run_action("legacy-github-connector", "sync")
+    assert act_res["ok"] is True
+
+    # 2. Enforce builtin_modules_config.json inside run_collector & watch_collectors (zero sync() call when OFF!)
+    class _StubWindowCollector:
+        name = "window"
+        source = "window"
+
+        def __init__(self) -> None:
+            self.sync_calls = 0
+
+        def doctor(self) -> dict[str, Any]:
+            return {"available": True}
+
+        def sync(self, sink: Any, checkpoints: Any) -> SyncReport:
+            self.sync_calls += 1
+            return SyncReport(collector=self.name, source=self.source, status="ok")
+
+    col = _StubWindowCollector()
+    sink = DirectHubSink(store)
+    cps = HubCheckpointStore(store)
+
+    set_builtin_module_config(hub_dir, "window", enabled=False)
+    rep_direct = run_collector(col, sink, cps, data_dir=hub_dir)
+    assert rep_direct.status == "skipped"
+    assert rep_direct.message == "builtin_module_disabled"
+    assert col.sync_calls == 0
+
+    ticks_off = watch_collectors([col], sink, cps, max_ticks=1, data_dir=hub_dir)
+    assert len(ticks_off) == 1
+    assert ticks_off[0][0].status == "skipped"
+    assert ticks_off[0][0].message == "builtin_module_disabled"
+    assert col.sync_calls == 0
+
+    # Re-enable -> watch_collectors invokes sync() cleanly
+    set_builtin_module_config(hub_dir, "window", enabled=True)
+    ticks_on = watch_collectors([col], sink, cps, max_ticks=1, data_dir=hub_dir)
+    assert ticks_on[0][0].status == "ok"
+    assert col.sync_calls == 1
+
+
+def test_rec275_detail_view_sync_dispatch_for_native_calendar_and_legacy_plugin_jsdom(tmp_path: Path) -> None:
+    """Verify official detail view routes calendar.local to native EventKit bridge and reconciled legacy plugins to plugin-action."""
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const payload = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const builtinModules = [
+  {
+    source: 'calendar.local',
+    product_name: 'Apple 日历与提醒事项',
+    category: 'builtin_official',
+    tier: 'builtin',
+    builtin_official: true,
+    toggleable: true,
+    enabled: true,
+    default_privacy: 'shareable',
+    effective_privacy: 'shareable',
+    counts: { total: 2 },
+    collector_name: 'calendar',
+    icon: 'calendar',
+  },
+  {
+    source: 'dev.github',
+    product_name: 'GitHub 开发活动',
+    category: 'builtin_official',
+    tier: 'builtin',
+    builtin_official: true,
+    toggleable: true,
+    enabled: true,
+    reconciled_legacy_plugin: true,
+    legacy_plugin_id: 'legacy-github-connector',
+    legacy_sync_action_id: 'sync',
+    legacy_sync_action_label: 'Sync GitHub',
+    default_privacy: 'shareable',
+    effective_privacy: 'shareable',
+    counts: { total: 5 },
+    collector_name: 'github',
+    icon: 'code',
+  },
+];
+
+const dom = new JSDOM(payload.html, {
+  url: 'http://127.0.0.1:8765/#plugins',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.webkit = { messageHandlers: { nativeAction: { postMessage() {} } } };
+    win.fetch = async (url) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/channels/status')) return ok({ channels: [], builtin_modules: builtinModules, plugins: [], doctors: {} });
+      if (u.startsWith('/api/plugins')) return ok({ builtin_modules: builtinModules, plugins: [], broken_plugins: [], registries: [], suggested_registries: [] });
+      if (u.startsWith('/api/onboarding/status')) return ok({ should_show: false, completed: true, step: 2, summary: {}, clients: [] });
+      return ok({ items: [], total: 0, stats: {} });
+    };
+  },
+});
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 150));
+  const w = dom.window;
+  const doc = w.document;
+
+  // 1. Open calendar.local detail view -> sync button uses native bridge action
+  doc.querySelector('#tab-plugins [data-pl-action="select-detail"][data-plugin-id="official:calendar.local"]').click();
+  await new Promise((r) => setTimeout(r, 30));
+  const hasNativeCalSync = Boolean(doc.querySelector('#tab-plugins [data-pl-action="sync-cal-native"]'));
+
+  // 2. Open dev.github detail view -> sync button routes to reconciled legacy plugin's real plugin-action
+  doc.querySelector('#tab-plugins [data-pl-action="close-detail"]').click();
+  await new Promise((r) => setTimeout(r, 20));
+  doc.querySelector('#tab-plugins [data-pl-action="select-detail"][data-plugin-id="official:dev.github"]').click();
+  await new Promise((r) => setTimeout(r, 30));
+  const legacySyncBtn = doc.querySelector('#tab-plugins [data-action="plugin-action"][data-plugin-id="legacy-github-connector"][data-action-id="sync"]');
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    hasNativeCalSync,
+    hasLegacyPluginSyncDispatch: Boolean(legacySyncBtn),
+  }));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    res = _run_jsdom(tmp_path, "rec275_detail_sync", script)
+    assert res["errs"] == []
+    assert res["hasNativeCalSync"] is True
+    assert res["hasLegacyPluginSyncDispatch"] is True

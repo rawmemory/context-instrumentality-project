@@ -693,17 +693,6 @@ function fmtClockOnly(tsMs) {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-function _stripYamlFrontmatter(text) {
-  const s = String(text || "").replace(/\r\n/g, "\n");
-  if (!s.startsWith("---\n") && !s.startsWith("---\r\n")) return s;
-  const endMatch = s.slice(4).match(/^---[ \t]*(?:\n|$)/m);
-  if (!endMatch || typeof endMatch.index !== "number") return s;
-  const fmBlock = s.slice(4, 4 + endMatch.index);
-  // Require at least one YAML key: value line so a leading horizontal rule is not mistakenly stripped
-  if (!/^[A-Za-z0-9_.\u4e00-\u9fff-]+\s*:/m.test(fmBlock)) return s;
-  return s.slice(4 + endMatch.index + endMatch[0].length);
-}
-
 function _mdInline(rawEscaped, opts) {
   const options = opts || {};
   let s = String(rawEscaped || "").replace(/\u0000/g, "");
@@ -716,31 +705,36 @@ function _mdInline(rawEscaped, opts) {
   const restoreOne = (txt) => txt.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
   s = s.replace(/`([^`\n]+)`/g, (_, inner) => stash(`<code>${inner}</code>`));
   // Optional XSS-safe [[wiki-link]] / [[target|alias]] buttons for Knowledge read-only Markdown reader.
-  // Input is already HTML-escaped via esc(); reject dangerous URI schemes strictly.
+  // Input is already HTML-escaped via esc(); unescape entities for target resolution & reject dangerous schemes strictly.
   if (options.enableWikiLinks) {
     s = s.replace(/\[\[([^\[\]\n]{1,220})\]\]/g, (_, rawInner) => {
       const pipeIdx = rawInner.indexOf("|");
       const targetPart = (pipeIdx >= 0 ? rawInner.slice(0, pipeIdx) : rawInner).trim();
       const aliasPart = pipeIdx >= 0 ? rawInner.slice(pipeIdx + 1).trim() : "";
-      if (!targetPart || /^(?:javascript|vbscript|data)\s*:/i.test(targetPart)) {
-        return stash(`<code>[[${rawInner}]]</code>`);
+      const unwrappedTargetEsc = targetPart.replace(
+        /\u0000T(\d+)\u0000/g,
+        (_, idx) => (tokens[Number(idx)] || "").replace(/^<code>|<\/code>$/g, ""),
+      );
+      const rawTarget = _unescapeHtmlEntities(unwrappedTargetEsc).trim();
+      if (!rawTarget || /^(?:javascript|vbscript|data)\s*:/i.test(rawTarget)) {
+        return stash(`<code>[[${restoreOne(rawInner)}]]</code>`);
       }
-      const cleanTarget = targetPart.split("#")[0].trim();
-      let labelHtml = aliasPart;
+      const cleanRawTarget = (rawTarget.split("#")[0] || "").trim() || rawTarget;
+      let labelHtml = aliasPart ? restoreOne(aliasPart) : "";
       if (!labelHtml) {
         if (typeof options.resolveWikiLabel === "function") {
           try {
-            const resolved = options.resolveWikiLabel(cleanTarget || targetPart);
+            const resolved = options.resolveWikiLabel(cleanRawTarget);
             if (resolved) labelHtml = esc(resolved);
           } catch (_) {}
         }
         if (!labelHtml) {
-          const base = (cleanTarget || targetPart).replace(/\.md$/i, "");
-          labelHtml = base.includes("/") ? base.split("/").pop() : base;
+          const base = cleanRawTarget.replace(/\.md$/i, "");
+          labelHtml = esc(base.includes("/") ? base.split("/").pop() : base);
         }
       }
       return stash(
-        `<button type="button" class="kn-md-wikilink" data-kn-action="vault-wikilink" data-wiki-target="${cleanTarget || targetPart}">${labelHtml}</button>`,
+        `<button type="button" class="kn-md-wikilink" data-kn-action="vault-wikilink" data-wiki-target="${esc(cleanRawTarget)}">${labelHtml}</button>`,
       );
     });
   }
@@ -815,6 +809,26 @@ function _isMdTableSep(line) {
   if (!s.includes("-") || !s.includes("|")) return false;
   const cells = _splitMdTableCells(s);
   return cells.length >= 1 && cells.every(c => /^:?-{3,}:?$/.test(c));
+}
+
+function _unescapeHtmlEntities(s) {
+  return String(s || "")
+    .replace(/&quot;/g, "\"")
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function _stripYamlFrontmatter(text) {
+  const s = String(text || "").replace(/\r\n/g, "\n");
+  if (!s.startsWith("---\n") && !s.startsWith("---\r\n")) return s;
+  const endMatch = s.slice(4).match(/^---[ \t]*(?:\n|$)/m);
+  if (!endMatch || typeof endMatch.index !== "number") return s;
+  const fmBlock = s.slice(4, 4 + endMatch.index);
+  // Require at least one YAML key: value line so a leading horizontal rule is not mistakenly stripped
+  if (!/^[A-Za-z0-9_.\u4e00-\u9fff-]+\s*:/m.test(fmBlock)) return s;
+  return s.slice(4 + endMatch.index + endMatch[0].length);
 }
 
 function renderSafeMarkdown(text, opts) {

@@ -2547,6 +2547,8 @@ function _collectUnifiedConnectors() {
           unified_into: mod.unified_into || null,
           reconciled_legacy_plugin: Boolean(mod.reconciled_legacy_plugin),
           legacy_plugin_id: mod.legacy_plugin_id || null,
+          legacy_sync_action_id: mod.legacy_sync_action_id || null,
+          legacy_sync_action_label: mod.legacy_sync_action_label || null,
           name: channelDisplayName({ ...mod, is_plugin: false }),
           version: "内置",
           author: "Raw Memory 官方",
@@ -3115,6 +3117,10 @@ function _bindPluginsEvents(host) {
     } else if (act === "toggle-builtin") {
       ev.stopPropagation();
       toggleBuiltinModule(btn.dataset.source || "", btn.dataset.enabled === "1");
+    } else if (act === "sync-cal-native") {
+      if (typeof syncCalendarViaNativeEventKit === "function") {
+        syncCalendarViaNativeEventKit(btn.dataset.pluginId || "", true, false);
+      }
     } else if (act === "sync-first-party") {
       triggerFirstPartyChannelSync(btn.dataset.collector || "", btn.dataset.namespace || "", btn);
     } else if (act === "toggle-enabled") {
@@ -3360,7 +3366,19 @@ function renderPlugins() {
                 ` : `
                   <button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">打开视图 →</button>
                   <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置</button>
-                  ${detailItem.collector_name ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="sync-first-party" data-collector="${esc(detailItem.collector_name)}" data-namespace="${esc(detailItem.source_namespace)}">立即同步</button>` : ""}
+                  ${(() => {
+                    const useNativeCal = detailItem.source_namespace === "calendar.local" && typeof hasNativeActionBridge === "function" && hasNativeActionBridge();
+                    if (useNativeCal) {
+                      return `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="sync-cal-native" data-plugin-id="${esc(detailItem.legacy_plugin_id || "")}">原生同步</button>`;
+                    }
+                    if (detailItem.reconciled_legacy_plugin && detailItem.legacy_plugin_id && detailItem.legacy_sync_action_id) {
+                      return `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="plugin-action" data-plugin-id="${esc(detailItem.legacy_plugin_id)}" data-action-id="${esc(detailItem.legacy_sync_action_id)}" data-label="${esc(detailItem.legacy_sync_action_label || "立即同步")}">立即同步</button>`;
+                    }
+                    if (detailItem.collector_name) {
+                      return `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="sync-first-party" data-collector="${esc(detailItem.collector_name)}" data-namespace="${esc(detailItem.source_namespace)}">立即同步</button>`;
+                    }
+                    return "";
+                  })()}
                 `) : `<span class="chip">已关闭 · 零后台开销</span>`}
               ` : (detailItem.installed ? `
                 <label class="md-switch-wrap" title="启用或停用该连接器">

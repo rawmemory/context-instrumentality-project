@@ -596,3 +596,248 @@ const dom = new JSDOM(payload.html, {
     assert res["navigatedBodyHasBeta"] is True
     assert res["allNotesRows"] == 3
     assert res["extFilteredTitles"] == ["Book Notes"]
+
+
+def test_rec280_security_symlink_escape_hidden_files_apfs_inode_dedup_and_local_notes_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify symlink escape blocking, .env/hidden/non-md rejection, inode-based APFS dedup, and _scan_local_notes cache."""
+    import context_hub.knowledge_vault as kv_mod
+
+    hub_dir = tmp_path / "hub_sec"
+    HubStore(hub_dir)
+
+    outside_dir = tmp_path / "outside_secrets"
+    outside_dir.mkdir()
+    outside_md = outside_dir / "leak.md"
+    outside_md.write_text("# Top Secret\nSHOULD_NEVER_BE_INDEXED\n", encoding="utf-8")
+
+    primary = tmp_path / "CaseVault"
+    (primary / "wiki" / "concepts").mkdir(parents=True)
+    (primary / "Daily").mkdir(parents=True)
+    (primary / ".obsidian").mkdir(parents=True)
+    (primary / "wiki" / "concepts" / "legit.md").write_text("# Legit\n\nSafe wiki page.\n", encoding="utf-8")
+    (primary / "Daily" / "2026-12-15.md").write_text("# Daily Note\n\n" + ("X" * 20_000), encoding="utf-8")
+    (primary / ".env").write_text("SECRET_KEY=topsecret\n", encoding="utf-8")
+    (primary / ".hidden.md").write_text("# Hidden Note\nsecret\n", encoding="utf-8")
+    (primary / ".obsidian" / "workspace.json").write_text('{"open": true}\n', encoding="utf-8")
+    (primary / ".obsidian" / "plugin-note.md").write_text("# Internal Obsidian\n", encoding="utf-8")
+    (primary / "wiki" / "concepts" / "config.json").write_text('{"token": "no"}\n', encoding="utf-8")
+
+    # Symlinks pointing outside primary vault (MUST be ignored by both scanners and rejected by page endpoint)
+    (primary / "wiki" / "concepts" / "escape-wiki.md").symlink_to(outside_md)
+    (primary / "Daily" / "escape-daily.md").symlink_to(outside_md)
+
+    # Alias symlink to primary vault + case-variant path (APFS case-insensitive test)
+    alias_link = tmp_path / "vault_symlink_alias"
+    alias_link.symlink_to(primary)
+    extra_candidates = [str(alias_link)]
+    case_variant = tmp_path / "casevault"
+    if case_variant.is_dir():  # True on macOS case-insensitive APFS
+        extra_candidates.append(str(case_variant))
+
+    client = TestClient(create_workbench_app(hub_dir))
+    r_cfg = client.post(
+        "/api/v1/knowledge/vault/config",
+        json={"vault_path": str(primary), "extra_note_paths": extra_candidates},
+    )
+    assert r_cfg.status_code == 200
+    # Inode deduplication collapsed alias_link + case_variant into 1 unique entry
+    assert len(r_cfg.json()["config"]["extra_note_paths"]) == 1
+
+    # Spy on _parse_local_note_lightweight to verify _scan_local_notes caching
+    parse_calls: list[str] = []
+    orig_parse_local = kv_mod._parse_local_note_lightweight
+
+    def _spy_parse_local(fp: Path, **kw: Any) -> dict[str, Any]:
+        parse_calls.append(str(kw.get("rel_id") or fp.name))
+        return orig_parse_local(fp, **kw)
+
+    monkeypatch.setattr(kv_mod, "_parse_local_note_lightweight", _spy_parse_local)
+
+    ov1 = client.get("/api/v1/knowledge/vault/overview").json()
+    assert ov1["vault_mode"] == "unified"
+    assert len(ov1["mounted_vaults"]) == 1
+    assert len(ov1["deduplicated_paths"]) >= 1
+
+    # Symlink escapes NEVER appear in Star Graph or local_notes
+    page_rels = {p["rel_path"] for p in ov1["pages"]}
+    note_rels = {n["rel_path"] for n in ov1["local_notes"]}
+    assert "wiki/concepts/escape-wiki.md" not in page_rels
+    assert "wiki/concepts/escape-wiki.md" not in note_rels
+    assert "Daily/escape-daily.md" not in note_rels
+    assert page_rels == {"wiki/concepts/legit.md"}
+    assert "Daily/2026-12-15.md" in note_rels
+
+    # Second overview call hits _LOCAL_NOTES_CACHE -> 0 additional lightweight parses!
+    assert len(parse_calls) == 1
+    ov2 = client.get("/api/v1/knowledge/vault/overview").json()
+    assert len(parse_calls) == 1
+    assert len(ov2["local_notes"]) == len(ov1["local_notes"])
+
+    # Hidden files, dot-dirs, non-markdown files, and symlink escapes ALL return HTTP 400 on full=1
+    for forbidden_path in (
+        ".env",
+        ".hidden.md",
+        ".obsidian/workspace.json",
+        ".obsidian/plugin-note.md",
+        "wiki/concepts/config.json",
+        "wiki/concepts/escape-wiki.md",
+    ):
+        r_forbid = client.get("/api/v1/knowledge/vault/page", params={"path": forbidden_path, "full": "1"})
+        assert r_forbid.status_code == 400, f"Expected 400 for {forbidden_path}, got {r_forbid.status_code}"
+
+
+def test_rec280_wikilink_entities_code_alias_deep_link_banner_and_refresh_reload_jsdom(
+    tmp_path: Path,
+) -> None:
+    """Verify [[Bob's Notes]], [[R&D]], [[target|`code`]], provenance deep-link preservation, and expanded reader auto-reload."""
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const payload = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const pageFetches = [];
+const OVERVIEW = {
+  configured: true,
+  vault_mode: 'unified',
+  mounted_vaults: [{ id: 'primary', name: 'Vault', path: '/tmp/Vault', role: 'primary', read_only: false }],
+  deduplicated_paths: [],
+  config: { vault_path: '/tmp/Vault', extra_note_paths: [], trigger_mode: 'manual', open_mode: 'obsidian', mcp_recall_enabled: true },
+  context_config: {},
+  storage: { name: 'Vault', path: '/tmp/Vault' },
+  counts: { concepts: 3, maps: 0, connections: 0, total: 3, structured_total: 3, local_notes_total: 3, daily_notes_count: 0 },
+  pages: [
+    { rel_path: 'wiki/concepts/hub.md', title: 'Hub Note', slug: 'hub', category: 'concept', summary: 'Hub', bullets: ['B1'], links: [], updated_date: '2026-12-15', degree: 0 },
+    { rel_path: "wiki/concepts/Bob's Notes.md", title: "Bob's Notes", slug: "Bob's Notes", category: 'concept', summary: 'Bob notes', bullets: [], links: [], updated_date: '2026-12-15', degree: 0 },
+    { rel_path: 'wiki/concepts/R&D.md', title: 'R&D Roadmap', slug: 'R&D', category: 'concept', summary: 'R&D', bullets: [], links: [], updated_date: '2026-12-15', degree: 0 },
+  ],
+  local_notes: [],
+  folders: [],
+  graph: { edges: [] },
+  logs: [],
+  pending_vault_total: 0,
+  pending_vault_files: [],
+  raw_candidates: [],
+  trigger_runs: [],
+};
+
+const dom = new JSDOM(payload.html, {
+  url: 'http://127.0.0.1:8765/#knowledge',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.HTMLCanvasElement.prototype.getContext = () => ({
+      setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+      stroke() {}, arc() {}, fill() {}, fillText() {}, measureText: () => ({ width: 40 }),
+      save() {}, restore() {},
+    });
+    win.fetch = async (url) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/v1/knowledge/status')) return ok({ vault: { configured: true, page_count: 3 }, config: {} });
+      if (u.startsWith('/api/v1/knowledge/vault/overview')) return ok(OVERVIEW);
+      if (u.startsWith('/api/v1/knowledge/vault/page')) {
+        pageFetches.push(u);
+        return ok({
+          rel_path: 'wiki/concepts/hub.md',
+          title: 'Hub Note',
+          markdown: "See [[Bob's Notes#Section 1]], [[R&D]], and [[hub|`inline_code`]].",
+          excerpt_markdown: '',
+          full_loaded: true,
+          total_chars: 64,
+          max_chars: 200000,
+          truncated: false,
+          read_only: true,
+        });
+      }
+      if (u.startsWith('/api/channels/status')) {
+        return ok({
+          channels: [{ source: 'notes.obsidian', product_name: 'Obsidian', is_plugin: false, category: 'builtin_official', counts: { total: 1 } }],
+          builtin_modules: [{ source: 'notes.obsidian', enabled: true }],
+          doctors: {},
+        });
+      }
+      if (u.startsWith('/api/channels/source/notes.obsidian/events')) {
+        return ok({
+          total: 1,
+          shareable: 1,
+          local_only: 0,
+          by_kind: { note: 1 },
+          by_sub: {},
+          items: [{ id: 'ev_obs_deep', source: 'notes.obsidian', kind: 'note', title: 'Deep Linked Note', body_text: 'Provenance body', t_start: 1765800000000, privacy_tier: 'shareable', derived_count: 1, context: {} }],
+        });
+      }
+      if (u.startsWith('/api/onboarding/status')) return ok({ should_show: false, completed: true, step: 2, summary: {}, clients: [] });
+      return ok({ items: [], total: 0, stats: {}, plugins: [] });
+    };
+  },
+});
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 150));
+  const w = dom.window;
+  const doc = w.document;
+
+  // 1. Test renderSafeMarkdown wiki-link entity / apostrophe / code-alias handling directly
+  const html = w.renderSafeMarkdown(
+    "Links: [[Bob's Notes#Intro]], [[R&D]], [[hub|`code_alias`]], [[`code_target`|Alias]].",
+    {
+      enableWikiLinks: true,
+      resolveWikiLabel: (t) => (t === 'R&D' ? 'R&D Roadmap' : (t === "Bob's Notes" ? "Bob's Resolved" : '')),
+    },
+  );
+  const box = doc.createElement('div');
+  box.innerHTML = html;
+  const btns = Array.from(box.querySelectorAll('.kn-md-wikilink')).map((b) => ({
+    target: b.dataset.wikiTarget,
+    text: b.textContent,
+    hasCodeChild: Boolean(b.querySelector('code')),
+  }));
+  const hasNullTokenLeak = html.includes('\u0000');
+
+  // 2. Expand reader on hub.md, then trigger loadKnowledgeVaultOverview() -> must auto-reload full=1!
+  w.eval(`KN_STATE.vaultViewMode = 'list'; KN_STATE.vaultSelectedPath = 'wiki/concepts/hub.md'; KN_STATE.vaultReaderExpanded = true; renderKnowledge();`);
+  const beforeReloadCount = pageFetches.length;
+  await w.eval(`loadKnowledgeVaultOverview()`);
+  await new Promise((r) => setTimeout(r, 80));
+  const afterReloadCount = pageFetches.length;
+  const proseAfterReload = doc.querySelector('#tab-knowledge .kn-reader-prose')?.textContent || '';
+
+  // 3. Deep-link into #channels/notes.obsidian -> preserves raw event view + shows compact top banner to Knowledge
+  w.eval(`STATE.pendingJumpSource = 'notes.obsidian'; STATE.pendingJumpEventId = 'ev_obs_deep'; switchTab('channels', 'notes.obsidian');`);
+  await new Promise((r) => setTimeout(r, 120));
+  const hasDeepBanner = Boolean(doc.querySelector('#tab-channels [data-obsidian-deep-banner="1"]'));
+  const hasDerivedPill = Boolean(doc.querySelector('#tab-channels .ch-derived-pill[data-event-id="ev_obs_deep"]'));
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    btns,
+    hasNullTokenLeak,
+    reloadedFullOnOverviewRefresh: afterReloadCount > beforeReloadCount,
+    proseAfterReloadHasLinks: proseAfterReload.includes("Bob's Notes") || proseAfterReload.includes('R&D'),
+    hasDeepBanner,
+    hasDerivedPill,
+  }));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    res = _run_jsdom(tmp_path, "rec280_review_fixes", script)
+    assert res["errs"] == []
+    assert res["hasNullTokenLeak"] is False
+    assert res["btns"][0] == {"target": "Bob's Notes", "text": "Bob's Resolved", "hasCodeChild": False}
+    assert res["btns"][1] == {"target": "R&D", "text": "R&D Roadmap", "hasCodeChild": False}
+    assert res["btns"][2] == {"target": "hub", "text": "code_alias", "hasCodeChild": True}
+    assert res["btns"][3] == {"target": "code_target", "text": "Alias", "hasCodeChild": False}
+    assert res["reloadedFullOnOverviewRefresh"] is True
+    assert res["proseAfterReloadHasLinks"] is True
+    assert res["hasDeepBanner"] is True
+    assert res["hasDerivedPill"] is True

@@ -360,6 +360,9 @@ async function loadKnowledgeVaultOverview(opts) {
     else if (!data.configured) KN_STATE.vaultLintReport = null;
     if (KN_STATE.status && data.context_config) KN_STATE.status.config = data.context_config;
     if (!options.skipRender && STATE.tab === "knowledge") renderKnowledge();
+    if (KN_STATE.vaultReaderExpanded && KN_STATE.vaultSelectedPath) {
+      loadVaultPageFull(KN_STATE.vaultSelectedPath, { force: true });
+    }
     return true;
   } catch (_) {
     return false;
@@ -2471,6 +2474,12 @@ function _knAtlasRenderInspectorHtml(ov) {
         ` : ""}
         <div class="kn-reader-prose md-prose" data-readonly-reader="1">${rendered}</div>
       `;
+    } else {
+      readerBodyHtml = `
+        <div class="kn-reader-status">
+          <span>正在准备只读全文…</span>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-reload-reader" data-rel-path="${esc(pg.rel_path)}">加载全文</button>
+        </div>`;
     }
   }
 
@@ -3208,11 +3217,13 @@ function renderKnowledgeVaultView(el) {
                   <div class="kn-atlas-list-title-wrap">
                     <span class="kn-atlas-dot ${nt.is_structured_wiki ? "is-hub" : "is-concept"}"></span>
                     <span class="kn-atlas-serif kn-atlas-list-title">${esc(nt.title)}</span>
+                  </div>
+                  <div class="kn-note-meta-line">
                     <span class="kn-note-folder-chip">${esc(nt.folder || "根目录")}</span>
                     ${nt.is_daily_note ? `<span class="kn-note-tag-chip">每日笔记</span>` : ""}
                     ${nt.source_vault_id && nt.source_vault_id !== "primary" ? `<span class="kn-note-tag-chip">只读挂载 · ${esc(nt.source_vault_name || "")}</span>` : ""}
+                    <span class="kn-atlas-list-sum">${esc(nt.summary || nt.display_path || "")}</span>
                   </div>
-                  <span class="kn-atlas-list-sum">${esc(nt.summary || nt.display_path || "")}</span>
                 </div>
                 <div class="kn-atlas-list-right tnum">
                   <button type="button" class="md-btn md-btn--outlined md-btn--compact kn-atlas-list-open" data-kn-action="vault-open" data-rel-path="${esc(nt.rel_path)}" data-open-mode="obsidian">在 Obsidian 中打开 ↗</button>
