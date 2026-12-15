@@ -146,6 +146,7 @@ const STATE = {
   rawStreamPrivacy: "all",
   rawStreamDays: 7,
   rawStreamLoading: false,
+  rawStreamError: "",
   rawStreamExpandedIds: {},
   rawFullTextCache: {},
   rawFullTextLoading: {},
@@ -605,6 +606,8 @@ document.addEventListener("click", (ev) => {
     if (typeof copyRawStreamEventForAgent === "function") copyRawStreamEventForAgent(el.dataset.eventId || "");
   } else if (act === "clear-raw-filters") {
     if (typeof clearRawStreamFilters === "function") clearRawStreamFilters(el.dataset.source || "");
+  } else if (act === "retry-raw-stream") {
+    if (typeof loadSourceRawStream === "function") loadSourceRawStream(el.dataset.source || STATE.rawStreamSource || "");
   } else if (act === "clear-ai-filters") {
     if (typeof clearAIChatFilters === "function") clearAIChatFilters();
   } else if (act === "expand-voice-spans") {

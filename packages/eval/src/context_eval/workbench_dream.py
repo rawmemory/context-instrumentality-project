@@ -309,7 +309,8 @@ def compute_today_pulse(
                        {last_used_expr} AS last_used_at,
                        {created_expr} AS created_at,
                        {updated_expr} AS updated_at,
-                       {project_expr} AS project
+                       {project_expr} AS project,
+                       {"COALESCE(revision, 1)" if "revision" in m_cols else "1"} AS revision
                 FROM memories
                 WHERE {where_sql}
                 ORDER BY {created_expr} DESC, {updated_expr} DESC, id DESC
@@ -330,7 +331,8 @@ def compute_today_pulse(
                        {last_used_expr} AS last_used_at,
                        {created_expr} AS created_at,
                        {updated_expr} AS updated_at,
-                       {project_expr} AS project
+                       {project_expr} AS project,
+                       {"COALESCE(revision, 1)" if "revision" in m_cols else "1"} AS revision
                 FROM memories
                 WHERE {where_sql}
                 ORDER BY COALESCE(NULLIF({updated_expr}, 0), {created_expr}) DESC, {created_expr} DESC, id DESC
@@ -378,7 +380,8 @@ def compute_today_pulse(
                        {d_auth_expr} AS authority,
                        {d_trust_expr} AS trust_level,
                        {d_created_expr} AS created_at,
-                       {d_updated_expr} AS updated_at
+                       {d_updated_expr} AS updated_at,
+                       {"COALESCE(revision, 1)" if "revision" in d_cols else "1"} AS revision
                 FROM decisions
                 WHERE {d_where_sql}
                 ORDER BY COALESCE(NULLIF({d_updated_expr}, 0), {d_created_expr}) DESC, {d_created_expr} DESC, id DESC
@@ -484,6 +487,7 @@ def compute_today_pulse(
             "last_used_at": int(r["last_used_at"]) if r["last_used_at"] is not None else None,
             "created_at": int(r["created_at"] or 0),
             "updated_at": int(r["updated_at"] or 0),
+            "revision": int(r["revision"] or 1),
             "project": str(r["project"]) if r["project"] is not None else None,
             "evidence_count": ev_counts.get(str(r["id"]), 0),
             "is_manual_only": bool(
@@ -513,6 +517,7 @@ def compute_today_pulse(
                 "last_used_at": int(r["last_used_at"]) if r["last_used_at"] is not None else None,
                 "created_at": int(r["created_at"] or 0),
                 "updated_at": int(r["updated_at"] or 0),
+                "revision": int(r["revision"] or 1),
                 "evidence_count": ev_counts.get(mid, 0),
                 "is_manual_only": bool(ev_counts.get(mid, 0) > 0 and ev_non_manual_counts.get(mid, 0) == 0),
             }
@@ -537,6 +542,7 @@ def compute_today_pulse(
                 "last_used_at": None,
                 "created_at": int(r["created_at"] or 0),
                 "updated_at": int(r["updated_at"] or 0),
+                "revision": int(r["revision"] or 1),
                 "evidence_count": dec_ev_counts.get(did, 0),
                 "is_manual_only": False,
             }

@@ -768,10 +768,12 @@ function renderBenchmarks() {
           </div>
           ${diffChips}
         </div>
-        <table class="clean">
-          <thead><tr><th>能力维度</th><th>通过数</th><th>通过率</th></tr></thead>
-          <tbody>${pillarRows}</tbody>
-        </table>
+        <div class="table-scroll">
+          <table class="clean">
+            <thead><tr><th>能力维度</th><th>通过数</th><th>通过率</th></tr></thead>
+            <tbody>${pillarRows}</tbody>
+          </table>
+        </div>
       </div>
     `;
   } else {
@@ -806,10 +808,12 @@ function renderBenchmarks() {
           </div>
           ${failCases ? `<div class="exchange" style="margin-top:10px;">${failCases}</div>` : ""}
         </div>
-        <table class="clean">
-          <thead><tr><th>个人记忆维度</th><th>通过数</th><th>通过率</th></tr></thead>
-          <tbody>${catRows}</tbody>
-        </table>
+        <div class="table-scroll">
+          <table class="clean">
+            <thead><tr><th>个人记忆维度</th><th>通过数</th><th>通过率</th></tr></thead>
+            <tbody>${catRows}</tbody>
+          </table>
+        </div>
       </div>
     `;
   } else if (personal.configured) {
@@ -845,10 +849,12 @@ function renderBenchmarks() {
             <span class="chip mono">${r.total_cases || 0} 项用例 · v${esc(r.dataset_version || "1.0")}</span>
           </div>
         </div>
-        <table class="clean">
-          <thead><tr><th>基线方案</th><th>事实召回</th><th>现行真相准确</th><th>过时泄露</th><th>平均 Tokens</th><th>p50 延迟</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table>
+        <div class="table-scroll">
+          <table class="clean">
+            <thead><tr><th>基线方案</th><th>事实召回</th><th>现行真相准确</th><th>过时泄露</th><th>平均 Tokens</th><th>p50 延迟</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
       </div>`;
     }
     // Shape B: Baseline Summary (`suites` dict)
@@ -872,10 +878,12 @@ function renderBenchmarks() {
           </div>
           ${r.description ? `<div style="font-size:12px;color:var(--muted);margin-top:6px;">${esc(r.description)}</div>` : ""}
         </div>
-        <table class="clean">
-          <thead><tr><th>评测集</th><th>评测题数</th><th>指标</th><th>p50 延迟</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table>
+        <div class="table-scroll">
+          <table class="clean">
+            <thead><tr><th>评测集</th><th>评测题数</th><th>指标</th><th>p50 延迟</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
       </div>`;
     }
     // Shape C: Standard LoCoMo / LongMemEval / ConvoMem Report
@@ -896,7 +904,7 @@ function renderBenchmarks() {
         </div>
         <div class="pill-row">${metrics}</div>
       </div>
-      ${failures ? `<table class="clean"><thead><tr><th>类别</th><th>问题</th><th>标准答案</th><th>标准证据</th><th>Top-3 命中</th></tr></thead><tbody>${failures}</tbody></table>` : ""}
+      ${failures ? `<div class="table-scroll"><table class="clean"><thead><tr><th>类别</th><th>问题</th><th>标准答案</th><th>标准证据</th><th>Top-3 命中</th></tr></thead><tbody>${failures}</tbody></table></div>` : ""}
     </div>`;
   }).join("");
 

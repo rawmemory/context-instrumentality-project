@@ -178,7 +178,7 @@ function _ensureVaultPoll() {
         STATE.vault.pending_requests_count = nextList.length;
         if (pairSt) STATE.vault.extension_pairing = pairSt;
         renderVault();
-        if (STATE.vault.unlocked) await loadAutofillPreview();
+        if (STATE.vault.unlocked && !_needsVaultOwnerReauth(STATE.vault)) await loadAutofillPreview();
       }
     } catch (_) {
       // Quiet poll failure
@@ -188,17 +188,20 @@ function _ensureVaultPoll() {
 
 async function loadVault() {
   const [statusData] = await Promise.all([
-    fetch("/api/vault/status").then(r => r.json()),
+    fetch("/api/vault/status", { headers: _vaultOwnerAuthHeaders() }).then(r => r.json()),
     _refreshVaultNativeCaps(),
   ]);
+  if (statusData && statusData.owner_session_valid === false) {
+    _VAULT_OWNER_TOKEN = "";
+  }
   STATE.vault = statusData;
-  if (!STATE.vault || !STATE.vault.unlocked) {
+  if (!STATE.vault || !STATE.vault.unlocked || _needsVaultOwnerReauth(STATE.vault)) {
     _VAULT_DISCOVERY_STATE = null;
     _vaultDiscoverySeq += 1;
   }
   if (typeof renderNav === "function") renderNav();
   renderVault();
-  if (STATE.vault.unlocked) await loadAutofillPreview();
+  if (STATE.vault.unlocked && !_needsVaultOwnerReauth(STATE.vault)) await loadAutofillPreview();
   if (STATE.tab === "vault") _ensureVaultPoll();
 }
 
@@ -843,6 +846,10 @@ function _hasVaultOwnerSession(v) {
   return Boolean(v && v.unlocked && (v.owner_session_valid || _VAULT_OWNER_TOKEN));
 }
 
+function _needsVaultOwnerReauth(v) {
+  return Boolean(v && v.initialized && v.unlocked && v.owner_session_valid === false && !_VAULT_OWNER_TOKEN);
+}
+
 function _renderPendingRequestsCard(v) {
   const reqs = v.pending_requests || [];
   if (!reqs.length) return "";
@@ -1205,11 +1212,23 @@ function renderVault() {
   const pendingHtml = _renderPendingRequestsCard(v);
   const pairingBannerHtml = _renderExtensionPairingBanner(v);
 
-  if (!v.initialized || !v.unlocked) {
+  const needsReauth = _needsVaultOwnerReauth(v);
+  if (!v.initialized || !v.unlocked || needsReauth) {
     _revokeAllVaultObjectUrls();
     const mode = v.initialized ? "unlock" : "init";
     const isNative = typeof hasNativeActionBridge === "function" && hasNativeActionBridge();
     const canTouchID = v.initialized && isNative && _VAULT_NATIVE_CAPS.hasKeychainPassphrase;
+    const authTitle = !v.initialized
+      ? "初始化加密资料库"
+      : (needsReauth ? "重新验证本窗口主人身份" : "解锁资料库");
+    const authSub = !v.initialized
+      ? "设置本地主口令，用于加密存储账号、证件与支付信息"
+      : (needsReauth
+        ? (canTouchID
+          ? "资料库已在其他窗口解锁；请在本窗口输入主口令或使用 Touch ID 验证后再查看附件与资料"
+          : "资料库已在其他窗口解锁；请在本窗口输入主口令验证后再查看附件与资料")
+        : (canTouchID ? "输入主口令或使用 Touch ID 查看与管理全部敏感资料" : "输入主口令查看与管理全部敏感资料"));
+    const authBtnLabel = !v.initialized ? "初始化" : (needsReauth ? "验证" : "解锁");
 
     el.innerHTML = `
       <div class="tl-head">
@@ -1222,18 +1241,18 @@ function renderVault() {
         <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;">
           <div class="row-ic accent">${channelIconSvg("vault")}</div>
           <div>
-            <div class="row-title">${v.initialized ? "解锁资料库" : "初始化加密资料库"}</div>
-            <div class="row-sub">${v.initialized ? (canTouchID ? "输入主口令或使用 Touch ID 查看与管理全部敏感资料" : "输入主口令查看与管理全部敏感资料") : "设置本地主口令，用于加密存储账号、证件与支付信息"}</div>
+            <div class="row-title">${authTitle}</div>
+            <div class="row-sub">${authSub}</div>
           </div>
         </div>
         ${canTouchID ? `
           <button type="button" class="md-btn md-btn--filled" style="width:100%;height:36px;margin-bottom:10px;" data-v-action="touch-id-unlock">
-            使用 Touch ID 解锁
+            ${needsReauth ? "使用 Touch ID 验证" : "使用 Touch ID 解锁"}
           </button>
         ` : ""}
         <div class="vault-auth-row" style="display:flex;gap:8px;align-items:center;">
           <input id="vaultPw" type="password" data-auth-mode="${esc(mode)}" style="flex:1;height:32px;" placeholder="${canTouchID ? "或输入主口令" : (v.initialized ? "输入主口令" : "设置主口令")}" />
-          <button type="button" class="md-btn ${canTouchID ? "md-btn--outlined" : "md-btn--filled"}" data-v-action="vault-auth" data-mode="${esc(mode)}">${v.initialized ? "解锁" : "初始化"}</button>
+          <button type="button" class="md-btn ${canTouchID ? "md-btn--outlined" : "md-btn--filled"}" data-v-action="vault-auth" data-mode="${esc(mode)}">${authBtnLabel}</button>
         </div>
         ${isNative ? `
           <label style="display:inline-flex;align-items:center;gap:6px;margin-top:10px;font-size:11.5px;color:var(--muted);cursor:pointer;">
@@ -1501,7 +1520,7 @@ function renderVault() {
 }
 
 function _hydrateVaultThumbnails() {
-  if (!STATE.vault?.unlocked || typeof document === "undefined") return;
+  if (!STATE.vault?.unlocked || _needsVaultOwnerReauth(STATE.vault) || typeof document === "undefined") return;
   const imgs = Array.from(document.querySelectorAll(".vault-att-thumb-img[data-v-thumb-id]"));
   for (const img of imgs) {
     const attId = img.dataset.vThumbId || "";
@@ -2015,12 +2034,19 @@ function copyFieldIdx(idx, btn) {
   }).catch(() => showToast("浏览器阻止了剪贴板写入"));
 }
 
+let _vaultPreviewSeq = 0;
+
 function openPreviewModal(url, filename, mimeType, downloadUrl, meta = {}) {
   const modal = document.getElementById("previewModal");
   const title = document.getElementById("previewTitle");
   const link = document.getElementById("previewOpenLink");
   const body = document.getElementById("previewBody");
   if (!modal || !body) return;
+  if (_needsVaultOwnerReauth(STATE.vault)) {
+    showToast("请先在本窗口验证主人身份后再预览附件");
+    return;
+  }
+  const previewSeq = ++_vaultPreviewSeq;
   if (_vaultModalBlobUrl && !_vaultThumbCache.has(meta.attId || "")) {
     _revokeTrackedObjectUrl(_vaultModalBlobUrl);
     _vaultModalBlobUrl = "";
@@ -2065,19 +2091,29 @@ function openPreviewModal(url, filename, mimeType, downloadUrl, meta = {}) {
   const isImage = String(mimeType || "").startsWith("image/");
   if (isImage) {
     const cached = meta.attId ? _vaultThumbCache.get(meta.attId) : "";
-    const imgSrc = cached || url;
-    body.innerHTML = `<img id="previewModalImg" class="vault-preview-img" src="${esc(imgSrc)}" alt="${esc(filename)}" title="点击放大 / 还原" />${meta.dims ? `<div class="vault-preview-meta">${esc(meta.dims)} · ${esc(filename)}</div>` : ""}`;
-    const imgEl = document.getElementById("previewModalImg");
-    if (imgEl && !imgEl.dataset.zoomBound) {
-      imgEl.dataset.zoomBound = "1";
-      imgEl.addEventListener("click", () => imgEl.classList.toggle("is-zoomed"));
+    const metaLine = meta.dims ? `<div class="vault-preview-meta">${esc(meta.dims)} · ${esc(filename)}</div>` : "";
+    if (cached) {
+      body.innerHTML = `<img id="previewModalImg" class="vault-preview-img" src="${esc(cached)}" alt="${esc(filename)}" title="点击放大 / 还原" />${metaLine}`;
+      const imgEl = document.getElementById("previewModalImg");
+      if (imgEl && !imgEl.dataset.zoomBound) {
+        imgEl.dataset.zoomBound = "1";
+        imgEl.addEventListener("click", () => imgEl.classList.toggle("is-zoomed"));
+      }
+    } else {
+      body.innerHTML = `<div id="previewModalStatus" class="empty" style="padding:36px 20px;">正在解密加载预览…</div>${metaLine}`;
     }
     if (!cached && url && typeof fetch === "function") {
       const epoch = _vaultUrlEpoch;
       fetch(url, { headers: _vaultOwnerAuthHeaders() })
-        .then(r => (r && r.ok && typeof r.blob === "function" ? r.blob() : null))
+        .then(r => {
+          if (!r || !r.ok || typeof r.blob !== "function") {
+            const st = r ? r.status : 0;
+            throw new Error(st === 403 ? "当前窗口未通过主人身份验证，请重新解锁后查看。" : `无法加载预览（HTTP ${st || "网络错误"}）`);
+          }
+          return r.blob();
+        })
         .then(blob => {
-          if (!blob || epoch !== _vaultUrlEpoch || !STATE.vault?.unlocked || modal.classList.contains("hidden")) return;
+          if (!blob || previewSeq !== _vaultPreviewSeq || epoch !== _vaultUrlEpoch || !STATE.vault?.unlocked || _needsVaultOwnerReauth(STATE.vault) || modal.classList.contains("hidden")) return;
           const objUrl = _createTrackedObjectUrl(blob);
           if (!objUrl) return;
           if (meta.attId) {
@@ -2088,33 +2124,49 @@ function openPreviewModal(url, filename, mimeType, downloadUrl, meta = {}) {
             if (_vaultModalBlobUrl && _vaultModalBlobUrl !== objUrl) _revokeTrackedObjectUrl(_vaultModalBlobUrl);
             _vaultModalBlobUrl = objUrl;
           }
+          body.innerHTML = `<img id="previewModalImg" class="vault-preview-img" src="${esc(objUrl)}" alt="${esc(filename)}" title="点击放大 / 还原" />${metaLine}`;
           const liveImg = document.getElementById("previewModalImg");
-          if (liveImg && liveImg.isConnected) liveImg.setAttribute("src", objUrl);
+          if (liveImg && !liveImg.dataset.zoomBound) {
+            liveImg.dataset.zoomBound = "1";
+            liveImg.addEventListener("click", () => liveImg.classList.toggle("is-zoomed"));
+          }
         })
-        .catch(() => { /* fallback keeps direct src */ });
+        .catch((err) => {
+          if (previewSeq !== _vaultPreviewSeq || epoch !== _vaultUrlEpoch || modal.classList.contains("hidden")) return;
+          body.innerHTML = `<div class="empty" style="padding:36px 20px;">${esc(String((err && err.message) || "附件预览加载失败"))}</div>${metaLine}`;
+        });
     }
   } else {
-    body.innerHTML = `<iframe id="previewModalFrame" src="${esc(url)}" title="${esc(filename)}"></iframe>`;
+    body.innerHTML = `<div id="previewModalStatus" class="empty" style="padding:36px 20px;">正在解密加载文档预览…</div>`;
     if (url && typeof fetch === "function") {
       const epoch = _vaultUrlEpoch;
       fetch(url, { headers: _vaultOwnerAuthHeaders() })
-        .then(r => (r && r.ok && typeof r.blob === "function" ? r.blob() : null))
+        .then(r => {
+          if (!r || !r.ok || typeof r.blob !== "function") {
+            const st = r ? r.status : 0;
+            throw new Error(st === 403 ? "当前窗口未通过主人身份验证，请重新解锁后查看。" : `无法加载预览（HTTP ${st || "网络错误"}）`);
+          }
+          return r.blob();
+        })
         .then(blob => {
-          if (!blob || epoch !== _vaultUrlEpoch || !STATE.vault?.unlocked || modal.classList.contains("hidden")) return;
+          if (!blob || previewSeq !== _vaultPreviewSeq || epoch !== _vaultUrlEpoch || !STATE.vault?.unlocked || _needsVaultOwnerReauth(STATE.vault) || modal.classList.contains("hidden")) return;
           const objUrl = _createTrackedObjectUrl(blob);
           if (!objUrl) return;
           if (_vaultModalBlobUrl && _vaultModalBlobUrl !== objUrl) _revokeTrackedObjectUrl(_vaultModalBlobUrl);
           _vaultModalBlobUrl = objUrl;
-          const frame = document.getElementById("previewModalFrame");
-          if (frame && frame.isConnected) frame.setAttribute("src", objUrl);
+          body.innerHTML = `<iframe id="previewModalFrame" src="${esc(objUrl)}" title="${esc(filename)}"></iframe>`;
         })
-        .catch(() => { /* fallback keeps direct src */ });
+        .catch((err) => {
+          if (previewSeq !== _vaultPreviewSeq || epoch !== _vaultUrlEpoch || modal.classList.contains("hidden")) return;
+          body.innerHTML = `<div class="empty" style="padding:36px 20px;">${esc(String((err && err.message) || "附件预览加载失败"))}</div>`;
+        });
     }
   }
   modal.classList.remove("hidden");
 }
 
 function closePreviewModal() {
+  _vaultPreviewSeq += 1;
   const modal = document.getElementById("previewModal");
   const body = document.getElementById("previewBody");
   if (modal) modal.classList.add("hidden");
