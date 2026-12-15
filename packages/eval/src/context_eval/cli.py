@@ -256,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     pers_cmd.add_argument("--engine-label", type=str, default="raw-memory-v0.5.0-live")
     pers_cmd.add_argument("--format", choices=("markdown", "json"), default="markdown")
     pers_cmd.add_argument("--aggregate-only", action="store_true", help="Only numeric JSON and fixed gate names, including for --out and --json-out")
-    pers_cmd.add_argument("--release-gate", action="store_true", help="Check nine channels, Vault, complete sensitive expansions and the 75% baseline")
+    pers_cmd.add_argument("--release-gate", action="store_true", help="Check nine channels, Vault, complete sensitive expansions and the 75%% baseline")
     pers_cmd.add_argument("--min-pass-rate", type=float, help="Override the minimum pass rate (0..1)")
     pers_cmd.add_argument("--out", type=Path, default=None)
     pers_cmd.add_argument("--json-out", type=Path, default=None)
