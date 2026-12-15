@@ -785,6 +785,9 @@ async function run() {
   });
   await new Promise((r) => setTimeout(r, 260));
   const agTab = domAg.window.document.getElementById('tab-agents');
+  // REC-258: `? 工作原理` drawer starts collapsed and opens on demand
+  agTab.querySelector('[data-ag-action="toggle-how"]')?.click();
+  await new Promise((r) => setTimeout(r, 40));
   const howStep1Desc = agTab.querySelector('.ag-how-step-desc')?.textContent?.trim() || '';
   agTab.querySelector('[data-chub-action="set-tab"][data-chub-tab="remote"]')?.click();
   await new Promise((r) => setTimeout(r, 50));

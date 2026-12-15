@@ -431,7 +431,7 @@ async function run() {
   const localFilled = Array.from(tab.querySelectorAll('.md-btn--filled')).map((b) => b.textContent.trim());
   const clientIds = Array.from(tab.querySelectorAll('.agent-card')).map((c) => c.dataset.clientId);
   const tab1Text = tab.textContent || '';
-  const hasAllBadges = ['已安装', '未安装', '已接入', '可升级', '记忆 · 知识库 · Vault T1'].every((s) => tab1Text.includes(s));
+  const hasAllBadges = ['已安装', '未安装', '已接入', '有新版', '记忆 · 知识库 · Vault T1'].every((s) => tab1Text.includes(s));
 
   tab.querySelector('[data-chub-action="install-all-local"]')?.click();
   await new Promise((r) => setTimeout(r, 80));
@@ -533,7 +533,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["xssTriggered"] is False
     assert len(out["segLabels"]) == 4
     assert "本机 Agent" in out["segLabels"][0]
-    assert "云端 Agent (Remote MCP)" in out["segLabels"][1]
+    assert "云端 Agent" in out["segLabels"][1]
     assert "便携投喂" in out["segLabels"][2]
     assert "Skills" in out["segLabels"][3]
     assert out["localFilled"] == ["测试连接"]

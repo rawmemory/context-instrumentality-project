@@ -1011,7 +1011,7 @@ function _isAgentsHowCollapsed(connectedCount) {
       return false;
     }
   } catch (_) {}
-  return Number(connectedCount || 0) > 0;
+  return true;
 }
 
 function _setAgentsHowCollapsed(collapsed) {
@@ -1113,6 +1113,9 @@ function _bindAgentsEvents(host) {
     if (act === "toggle-how") {
       const connCnt = Number((STATE.agents && STATE.agents.connected_count) || 0);
       _setAgentsHowCollapsed(!_isAgentsHowCollapsed(connCnt));
+      renderAgents();
+    } else if (act === "dismiss-slim-tip") {
+      STATE.agentsSlimTipDismissed = true;
       renderAgents();
     } else if (act === "toggle-clean-room") {
       toggleCleanRoomPause();
@@ -1568,8 +1571,6 @@ function renderAgents() {
     el.innerHTML = `<div class="empty md-surface-card">正在扫描本机 AI Agent 客户端与四层记忆接入状态…</div>`;
     return;
   }
-  const vis = ag.visibility || {};
-  const dream = ag.dream_status || {};
   const clients = ag.clients || [];
   const tools = ag.tools || [];
   const readTools = tools.filter(t => t.group === "read");
@@ -1590,27 +1591,6 @@ function renderAgents() {
     prompt: ag.curator_prompt || "",
   };
   const snippetText = snippetMap[snippetTab] || "";
-
-  const dreamReasons = dream.reasons || [];
-  const dupCount = (dream.duplicate_memory_candidates || []).length;
-  const relCount = (dream.stale_relative_time_memories || []).length;
-  const mdLines = dream.memory_index_lines || 0;
-  const mdMax = dream.memory_index_max_lines || 200;
-  const hasLastDream = Boolean(dream.last_consolidated_at_ms);
-  const newPending = dream.new_pending_episodes !== undefined
-    ? Number(dream.new_pending_episodes || 0)
-    : Number(dream.pending_episodes || 0);
-  const histPending = dream.historical_pending_episodes !== undefined
-    ? Number(dream.historical_pending_episodes || 0)
-    : Math.max(0, Number(dream.pending_episodes || 0) - newPending);
-  const hoursSinceDream = dream.hours_since_last_consolidation;
-  let lastDreamLabel = "";
-  if (hasLastDream && typeof hoursSinceDream === "number" && Number.isFinite(hoursSinceDream)) {
-    if (hoursSinceDream < 0.1) lastDreamLabel = "刚刚";
-    else if (hoursSinceDream < 1) lastDreamLabel = `${Math.max(1, Math.round(hoursSinceDream * 60))} 分钟前`;
-    else if (hoursSinceDream < 48) lastDreamLabel = `${hoursSinceDream.toFixed(1).replace(/\.0$/, "")} 小时前`;
-    else lastDreamLabel = `${Math.floor(hoursSinceDream / 24)} 天前`;
-  }
 
   const testResultHtml = hs ? `
     <div style="margin-top:12px;display:flex;flex-direction:column;gap:10px;">
@@ -1670,47 +1650,7 @@ function renderAgents() {
 
   const connectedCount = Number(ag.connected_count || 0);
   const howCollapsed = _isAgentsHowCollapsed(connectedCount);
-  const dreamReasonLabels = _humanizeDreamReasons(dreamReasons, newPending);
   const detailOpenMap = STATE.agentsClientDetailOpen || {};
-  const howCardHtml = `
-    <section class="md-surface-card ap-card ag-how-card ${howCollapsed ? "is-collapsed" : ""}" aria-label="AI 如何按需使用你的记忆">
-      <div class="ag-how-head">
-        <div class="ag-how-title-wrap">
-          <span class="ag-how-title">AI 如何按需使用你的记忆</span>
-          <span class="ag-how-sub">不塞爆上下文，仅按需读取并严守私密边界</span>
-        </div>
-        <button type="button" class="ag-how-toggle" data-ag-action="toggle-how" aria-expanded="${howCollapsed ? "false" : "true"}">
-          ${howCollapsed ? "展开 ▾" : "收起 ▴"}
-        </button>
-      </div>
-      ${howCollapsed ? "" : `
-        <div class="ag-how-grid">
-          <div class="ag-how-step">
-            <div class="ag-how-step-head">
-              <span class="ag-how-num" aria-hidden="true">1</span>
-              <span class="ag-how-step-title">开场先带轻量目录</span>
-            </div>
-            <div class="ag-how-step-desc">默认仅装 1 个极简本地技能（约 50 tokens，不写常驻规则、不挂重型工具清单）；无终端桌面端仅开 3 个极简按需能力，也可按项目自选轻量开场摘要。</div>
-          </div>
-          <div class="ag-how-step">
-            <div class="ag-how-step-head">
-              <span class="ag-how-num" aria-hidden="true">2</span>
-              <span class="ag-how-step-title">聊到相关再按需深查</span>
-            </div>
-            <div class="ag-how-step-desc">提到过去的项目、偏好或原话时，AI 会自动检索对应记忆，需要精确措辞时再调出原始出处。</div>
-          </div>
-          <div class="ag-how-step">
-            <div class="ag-how-step-head">
-              <span class="ag-how-num" aria-hidden="true">3</span>
-              <span class="ag-how-step-title">边聊边记，严守私密边界</span>
-            </div>
-            <div class="ag-how-step-desc">对话里说一句「记住这个」即可即时沉淀；标为「仅本机」的内容绝不传给 AI，敏感凭据仅在授权后盲用。</div>
-          </div>
-        </div>
-      `}
-    </section>
-  `;
-
   const chub = _getChubState();
   const activeSubTab = chub.tab || "local";
   const ovLocal = (chub.overview && chub.overview.local) || null;
@@ -1741,61 +1681,9 @@ function renderAgents() {
   const legacyBeforeSum = legacyClients.reduce((acc, c) => acc + Number((c.token_bill && c.token_bill.startup_tokens) || 0), 0);
   const targetSlimSum = legacyClients.reduce((acc, c) => acc + Number((c.token_bill && c.token_bill.target_slim_tokens) || 50), 0);
   const afterSlimTotal = Math.max(0, totalStartupTokens - legacyBeforeSum + targetSlimSum);
-  const maxClientTokens = effectiveClients.reduce((mx, c) => Math.max(mx, Number((c && c.token_bill && c.token_bill.startup_tokens) || 0)), 0);
   const remoteRunning = Boolean(ovRemote && ovRemote.running);
   const remoteGrantsCnt = Number((ovRemote && ovRemote.active_grants_count) || 0);
-
   const connectedClientsCount = effectiveClients.filter(c => c && c.connected).length;
-  const isHeavyStartup = !isLocalPaused && (legacy4LayerCount > 0 || maxClientTokens > 600);
-  const tokenBillPillCls = isLocalPaused
-    ? "is-paused"
-    : (isHeavyStartup ? "is-heavy" : "is-light");
-  const tokenBillPillTxt = isLocalPaused
-    ? "每次新会话常驻：0 tokens（已暂停）"
-    : (connectedClientsCount > 1 && maxClientTokens > 0 && totalStartupTokens > maxClientTokens
-      ? `多端常驻合计 ~${fmtNum(totalStartupTokens)} tokens（最高单端 ~${_fmtTokShort(maxClientTokens)}）${isHeavyStartup ? " · 偏重" : ""}`
-      : `每次新会话常驻：~${fmtNum(totalStartupTokens)} tokens${isHeavyStartup ? " · 偏重" : ""}`);
-  const slimAllLabel = totalStartupTokens > afterSlimTotal && legacyBeforeSum > targetSlimSum
-    ? `切换轻量模式 (~${_fmtTokShort(totalStartupTokens)} → ~${_fmtTokShort(afterSlimTotal)} tokens)`
-    : "切换轻量模式";
-
-  const hygieneBarHtml = `
-    <section class="chub-hygiene-bar ${isLocalPaused ? "is-paused" : ""}" aria-label="暂停向 Agent 提供记忆开关">
-      <div class="chub-hygiene-row">
-        <div class="chub-hygiene-left">
-          <button
-            type="button"
-            class="md-switch ${isLocalPaused ? "on" : ""}"
-            role="switch"
-            aria-checked="${isLocalPaused ? "true" : "false"}"
-            aria-label="暂停向 Agent 提供记忆"
-            data-ag-action="toggle-clean-room"
-            ${chub.hygieneBusy ? "disabled" : ""}
-          ></button>
-          <div class="chub-hygiene-copy">
-            <strong class="chub-hygiene-title">暂停向 Agent 提供记忆</strong>
-            <div class="chub-hygiene-sub">${isLocalPaused
-              ? "已暂停向所有本机客户端提供记忆；后台原始数据采集与每日自动整理继续正常运行。"
-              : "开启后一键暂停向所有本机客户端提供记忆并保存快照，随时无损恢复，不影响采集与整理。"}</div>
-          </div>
-        </div>
-        <div class="chub-hygiene-right">
-          <span class="chub-tok-pill ${tokenBillPillCls} tnum">${esc(tokenBillPillTxt)}</span>
-          ${isLocalPaused
-            ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="toggle-clean-room" ${chub.hygieneBusy ? "disabled" : ""}>${chub.hygieneBusy ? "恢复中…" : "恢复记忆接入"}</button>`
-            : (legacy4LayerCount > 0
-              ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="slim-down-all" ${chub.hygieneBusy ? "disabled" : ""}>${chub.hygieneBusy ? "切换中…" : esc(slimAllLabel)}</button>`
-              : "")}
-        </div>
-      </div>
-    </section>
-  `;
-
-  const headActionHtml = activeSubTab === "local"
-    ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" ${STATE.agentsTesting ? "disabled" : ""} data-ag-action="run-handshake" data-scroll-preview="1">
-         ${STATE.agentsTesting ? "测试中…" : "测试连接"}
-       </button>`
-    : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="refresh-overview">刷新状态</button>`;
 
   const skillsCount = (typeof SKILLS_CENTER_STATE !== "undefined" && SKILLS_CENTER_STATE && SKILLS_CENTER_STATE.loaded)
     ? (SKILLS_CENTER_STATE.items || []).length
@@ -1803,111 +1691,153 @@ function renderAgents() {
   const activeChannelsCount = ((STATE.channels && Array.isArray(STATE.channels.channels)) ? STATE.channels.channels : [])
     .filter((c) => c && Number((c.counts && c.counts.total) || 0) > 0)
     .length;
-  const archMapHtml = `
-    <section class="chub-arch-map" aria-label="系统结构与 Skill 位置">
-      <button type="button" class="chub-arch-node" data-chub-action="jump-sources">
-        <span class="chub-arch-step">01 · 数据来源</span>
-        <strong class="chub-arch-title">你的本地上下文</strong>
-        <span class="chub-arch-meta">${activeChannelsCount > 0 ? `${fmtNum(activeChannelsCount)} 个活跃来源` : "对话 / 网页 / 笔记 / 插件"}</span>
-      </button>
-      <span class="chub-arch-arrow" aria-hidden="true">→</span>
-      <button type="button" class="chub-arch-node is-center ${activeSubTab === "skills" ? "is-active" : ""}" data-chub-action="set-tab" data-chub-tab="skills">
-        <span class="chub-arch-step">02 · 开放规则层（Skill 所在位置）</span>
-        <strong class="chub-arch-title">Raw Memory · Skills (${fmtNum(skillsCount)})</strong>
-        <span class="chub-arch-meta">标准 SKILL.md · 可看可改 · 一键复制给任意 AI</span>
-      </button>
-      <span class="chub-arch-arrow" aria-hidden="true">→</span>
-      <button type="button" class="chub-arch-node ${activeSubTab !== "skills" ? "is-active" : ""}" data-chub-action="set-tab" data-chub-tab="local">
-        <span class="chub-arch-step">03 · 消费端</span>
-        <strong class="chub-arch-title">本机与云端 AI 助手</strong>
-        <span class="chub-arch-meta">已接入 ${fmtNum(connectedClientsCount)} 本机${remoteGrantsCnt > 0 ? ` · ${fmtNum(remoteGrantsCnt)} 云端` : ""}</span>
-      </button>
+
+  // On-demand help panel (closed by default; triggered from header `? 工作原理` · REC-258)
+  const howDrawerHtml = howCollapsed ? "" : `
+    <section class="md-surface-card ap-card ag-how-card" aria-label="AI 如何按需使用你的记忆">
+      <div class="ag-how-head">
+        <div class="ag-how-title-wrap">
+          <span class="ag-how-title">AI 如何按需使用你的记忆</span>
+          <span class="ag-how-sub">不塞爆上下文，仅按需读取并严守私密边界</span>
+        </div>
+        <button type="button" class="ag-how-toggle" data-ag-action="toggle-how" aria-expanded="true">收起 ▴</button>
+      </div>
+      <div class="ag-how-grid">
+        <div class="ag-how-step">
+          <div class="ag-how-step-head">
+            <span class="ag-how-num" aria-hidden="true">1</span>
+            <span class="ag-how-step-title">开场先带轻量目录</span>
+          </div>
+          <div class="ag-how-step-desc">默认仅装 1 个极简本地技能（约 50 tokens，不写常驻规则、不挂重型工具清单）；无终端桌面端仅开 3 个极简按需能力，也可按项目自选轻量开场摘要。</div>
+        </div>
+        <div class="ag-how-step">
+          <div class="ag-how-step-head">
+            <span class="ag-how-num" aria-hidden="true">2</span>
+            <span class="ag-how-step-title">聊到相关再按需深查</span>
+          </div>
+          <div class="ag-how-step-desc">提到过去的项目、偏好或原话时，AI 会自动检索对应记忆，需要精确措辞时再调出原始出处。</div>
+        </div>
+        <div class="ag-how-step">
+          <div class="ag-how-step-head">
+            <span class="ag-how-num" aria-hidden="true">3</span>
+            <span class="ag-how-step-title">边聊边记，严守私密边界</span>
+          </div>
+          <div class="ag-how-step-desc">对话里说一句「记住这个」即可即时沉淀；标为「仅本机」的内容绝不传给 AI，敏感凭据仅在授权后盲用。</div>
+        </div>
+      </div>
+      <div class="chub-arch-map chub-arch-map--compact" aria-label="系统结构与 Skill 位置">
+        <button type="button" class="chub-arch-node" data-chub-action="jump-sources">
+          <span class="chub-arch-step">01 · 数据来源</span>
+          <strong class="chub-arch-title">你的本地上下文</strong>
+          <span class="chub-arch-meta">${activeChannelsCount > 0 ? `${fmtNum(activeChannelsCount)} 个活跃来源` : "对话 / 网页 / 笔记 / 插件"}</span>
+        </button>
+        <span class="chub-arch-arrow" aria-hidden="true">→</span>
+        <button type="button" class="chub-arch-node is-center ${activeSubTab === "skills" ? "is-active" : ""}" data-chub-action="set-tab" data-chub-tab="skills">
+          <span class="chub-arch-step">02 · 开放规则层</span>
+          <strong class="chub-arch-title">Raw Memory · Skills (${fmtNum(skillsCount)})</strong>
+          <span class="chub-arch-meta">标准 SKILL.md · 可看可改</span>
+        </button>
+        <span class="chub-arch-arrow" aria-hidden="true">→</span>
+        <button type="button" class="chub-arch-node ${activeSubTab !== "skills" ? "is-active" : ""}" data-chub-action="set-tab" data-chub-tab="local">
+          <span class="chub-arch-step">03 · 消费端</span>
+          <strong class="chub-arch-title">本机与云端 AI 助手</strong>
+          <span class="chub-arch-meta">已接入 ${fmtNum(connectedClientsCount)} 本机${remoteGrantsCnt > 0 ? ` · ${fmtNum(remoteGrantsCnt)} 云端` : ""}</span>
+        </button>
+      </div>
     </section>
   `;
 
+  const slimTipHtml = (!isLocalPaused && legacy4LayerCount > 0 && !STATE.agentsSlimTipDismissed) ? `
+    <div class="chub-slim-tip" role="note" aria-label="轻量模式优化建议">
+      <div class="chub-slim-tip-copy">
+        <span>有 <strong class="tnum">${fmtNum(legacy4LayerCount)}</strong> 款客户端使用旧版多文件配置（合计约 <span class="tnum">~${_fmtTokShort(totalStartupTokens)}</span> tokens），可一键切换轻量模式${totalStartupTokens > afterSlimTotal && legacyBeforeSum > targetSlimSum ? `（降至 <span class="tnum">~${_fmtTokShort(afterSlimTotal)}</span> tokens）` : ""}。</span>
+      </div>
+      <div class="chub-slim-tip-acts">
+        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="slim-down-all" ${chub.hygieneBusy ? "disabled" : ""}>${chub.hygieneBusy ? "切换中…" : "一键切轻量"}</button>
+        <button type="button" class="md-icon-btn chub-slim-tip-close" data-ag-action="dismiss-slim-tip" aria-label="关闭提示" title="暂不提醒">×</button>
+      </div>
+    </div>
+  ` : "";
+
+  const pausedNoticeHtml = isLocalPaused ? `
+    <div class="chub-paused-banner" role="status">
+      <span>已暂停向所有本机客户端提供记忆（后台原始数据采集与整理继续正常运行）。</span>
+      <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="toggle-clean-room" ${chub.hygieneBusy ? "disabled" : ""}>${chub.hygieneBusy ? "恢复中…" : "恢复记忆接入"}</button>
+    </div>
+  ` : "";
+
+  const pauseSwitchHtml = activeSubTab === "local" ? `
+    <label class="md-switch-wrap chub-head-pause" title="开启后一键暂停向所有本机客户端提供记忆，随时无损恢复">
+      <span class="chub-head-pause-lbl">${isLocalPaused ? "已暂停接入" : "暂停接入"}</span>
+      <button
+        type="button"
+        class="md-switch ${isLocalPaused ? "on" : ""}"
+        role="switch"
+        aria-checked="${isLocalPaused ? "true" : "false"}"
+        aria-label="暂停向 Agent 提供记忆"
+        data-ag-action="toggle-clean-room"
+        ${chub.hygieneBusy ? "disabled" : ""}
+      ></button>
+    </label>
+  ` : "";
+
+  const headActionHtml = `
+    <button
+      type="button"
+      class="md-btn md-btn--text md-btn--compact chub-how-trigger ${howCollapsed ? "" : "is-open"}"
+      data-ag-action="toggle-how"
+      aria-expanded="${howCollapsed ? "false" : "true"}"
+      title="查看 AI 如何按需读取你的记忆"
+    >? 工作原理</button>
+    ${pauseSwitchHtml}
+    ${activeSubTab === "local"
+      ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" ${STATE.agentsTesting ? "disabled" : ""} data-ag-action="run-handshake" data-scroll-preview="1">
+           ${STATE.agentsTesting ? "测试中…" : "测试连接"}
+         </button>`
+      : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="refresh-overview">刷新状态</button>`}
+  `;
+
+  const pendingDetectedCount = effectiveClients.filter(
+    (c) => c && (c.installed || c.detected) && !c.connected && !(isLocalPaused && c.paused),
+  ).length;
+  const allDetectedConnected = !isLocalPaused && detectedCount > 0 && pendingDetectedCount === 0;
+  const bulkBtnDisabled = Boolean(chub.installingAll || isLocalPaused || allDetectedConnected);
+  const bulkBtnLabel = chub.installingAll
+    ? "批量接入中…"
+    : (isLocalPaused
+      ? "已暂停接入"
+      : (allDetectedConnected ? "全部已接入 ✓" : "一键接入全部"));
+
   const tabBarHtml = `
-    <div class="chub-tab-bar">
+    <div class="chub-tab-bar chub-tab-bar--unified">
       <div class="md-seg" role="tablist" aria-label="Agent 接入通道">
         <button type="button" class="md-seg-btn ${activeSubTab === "local" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "local" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="local">
           本机 Agent
         </button>
         <button type="button" class="md-seg-btn ${activeSubTab === "remote" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "remote" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="remote">
-          云端 Agent (Remote MCP)${remoteRunning ? ` · ${fmtNum(remoteGrantsCnt)}` : ""}
+          云端 Agent${remoteRunning ? ` · ${fmtNum(remoteGrantsCnt)}` : ""}
         </button>
         <button type="button" class="md-seg-btn ${activeSubTab === "portable" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "portable" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="portable">
-          便携投喂 (Instinct / 无 MCP)
+          便携投喂
         </button>
         <button type="button" class="md-seg-btn ${activeSubTab === "skills" ? "on" : ""}" role="tab" aria-selected="${activeSubTab === "skills" ? "true" : "false"}" data-chub-action="set-tab" data-chub-tab="skills">
           Skills (${fmtNum(skillsCount)})
         </button>
       </div>
+      ${activeSubTab === "local" ? `
+        <div class="chub-local-acts">
+          <span class="chub-local-summary tnum">已接入 ${fmtNum(ag.connected_count || 0)} / ${fmtNum(detectedCount)}</span>
+          <button type="button" class="md-btn ${allDetectedConnected || isLocalPaused ? "md-btn--outlined" : "md-btn--tonal"} md-btn--compact" data-chub-action="install-all-local" ${bulkBtnDisabled ? "disabled" : ""}>
+            ${bulkBtnLabel}
+          </button>
+        </div>
+      ` : ""}
     </div>
   `;
 
   const localTabBodyHtml = `
-    ${howCardHtml}
-
-    <div class="agent-stat-grid">
-      <div class="agent-stat">
-        <div class="agent-stat-num">${fmtNum(vis.decisions_shareable || 0)}</div>
-        <div class="agent-stat-lbl">生效决策</div>
-      </div>
-      <div class="agent-stat">
-        <div class="agent-stat-num">${fmtNum(vis.memories_shareable || 0)}</div>
-        <div class="agent-stat-lbl">生效记忆</div>
-      </div>
-      <div class="agent-stat">
-        <div class="agent-stat-num">${fmtNum(vis.raw_shareable || 0)}</div>
-        <div class="agent-stat-lbl">共享记录</div>
-      </div>
-      <div class="agent-stat">
-        <div class="agent-stat-num">${fmtNum(vis.raw_local_only || 0)}</div>
-        <div class="agent-stat-lbl">仅本机私密</div>
-      </div>
-    </div>
-
-    <section class="md-surface-card ap-card">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-        <div>
-          <div style="font-size:13.5px;font-weight:650;display:flex;align-items:center;gap:8px;">
-            <span>记忆整理状态</span>
-            <span class="chip ${dream.due ? "amber" : "ok"}">${dream.due ? "建议整理" : "✓ 正常"}</span>
-          </div>
-          <div style="font-size:11.5px;color:var(--muted);margin-top:3px;">
-            快速记忆目录 <strong>${fmtNum(mdLines)} / ${fmtNum(mdMax)}</strong> 行 · ${hasLastDream ? "新增待整理" : "待整理"} <strong>${fmtNum(newPending)}</strong> 条${histPending ? ` · 历史未整理 <strong>${fmtNum(histPending)}</strong> 条` : ""}${lastDreamLabel ? ` · 上次整理 ${esc(lastDreamLabel)}` : ""}${dupCount ? ` · 重复候选 <strong>${fmtNum(dupCount)}</strong>` : ""}${relCount ? ` · 相对时间 <strong>${fmtNum(relCount)}</strong>` : ""}
-          </div>
-          ${dreamReasonLabels.length ? `<div style="font-size:11.5px;color:var(--amber);margin-top:4px;">${dreamReasonLabels.map(r => esc(r)).join(" · ")}</div>` : ""}
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="dream-reindex">重建快速目录</button>
-          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="copy-snippet" data-kind="dream">复制整理指令</button>
-        </div>
-      </div>
-    </section>
-
-    ${hygieneBarHtml}
-
-    ${(() => {
-      const pendingDetectedCount = effectiveClients.filter(
-        (c) => c && (c.installed || c.detected) && !c.connected && !(isLocalPaused && c.paused),
-      ).length;
-      const allDetectedConnected = !isLocalPaused && detectedCount > 0 && pendingDetectedCount === 0;
-      const bulkBtnDisabled = Boolean(chub.installingAll || isLocalPaused || allDetectedConnected);
-      const bulkBtnLabel = chub.installingAll
-        ? "批量接入中…"
-        : (isLocalPaused
-          ? "已暂停接入"
-          : (allDetectedConnected ? "全部已接入 ✓" : "一键接入全部已检测 Agent"));
-      return `
-    <div class="chub-local-bar">
-      <div class="tl-group-lbl chub-local-lbl">本机 AI 客户端（已接入 ${fmtNum(ag.connected_count || 0)} / ${fmtNum(detectedCount)}${effectiveClients.length ? ` · 共 ${fmtNum(effectiveClients.length)} 款` : ""}）</div>
-      <div class="chub-local-acts">
-        <button type="button" class="md-btn ${allDetectedConnected || isLocalPaused ? "md-btn--outlined" : "md-btn--tonal"} md-btn--compact" data-chub-action="install-all-local" ${bulkBtnDisabled ? "disabled" : ""}>
-          ${bulkBtnLabel}
-        </button>
-      </div>
-    </div>`;
-    })()}
+    ${pausedNoticeHtml}
+    ${slimTipHtml}
 
     <div class="agent-grid">
       ${effectiveClients.map(c => {
@@ -1923,16 +1853,19 @@ function renderAgents() {
         const stPill = isClientPaused
           ? `<span class="chip amber">已暂停</span>`
           : (c.connected
-            ? (!needsUp ? `<span class="chip ok">已接入</span>` : `<span class="chip amber">可升级</span>`)
+            ? (!needsUp ? `<span class="chip ok">已接入</span>` : `<span class="chip accent">有新版</span>`)
             : `<span class="chip"${isDetected ? "" : ' style="opacity:.68;"'}>未接入</span>`);
         const scopeLabel = _formatScopeSummary(c.scope_summary);
-        const compactBtns = Boolean(c.connected && isLegacy && !isLocalPaused && needsUp);
+        const primaryConnectedAct = isLegacy && !isLocalPaused
+          ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="slim-down-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" ${chub.hygieneBusy ? "disabled" : ""}>切换轻量</button>`
+          : (needsUp
+            ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">升级配置</button>`
+            : "");
         const btnHtml = isClientPaused
           ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" disabled title="当前已暂停提供记忆，请先点击上方「恢复记忆接入」">已暂停</button>`
           : (c.connected
             ? `
-              ${isLegacy && !isLocalPaused ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="slim-down-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" ${chub.hygieneBusy ? "disabled" : ""}>${compactBtns ? "轻量模式" : "切换轻量模式"}</button>` : ""}
-              ${needsUp ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">${compactBtns ? "升级" : "升级配置"}</button>` : ""}
+              ${primaryConnectedAct}
               <button type="button" class="md-btn md-btn--danger md-btn--compact" data-ag-action="uninstall-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">断开</button>
             `
             : `<button type="button" class="md-btn ${isDetected ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" ${isLocalPaused ? "disabled" : ""}>${isLocalPaused ? "已暂停" : "一键接入"}</button>`);
@@ -1947,7 +1880,6 @@ function renderAgents() {
                 </div>
                 <div class="chub-client-badges">${detectPill}${stPill}</div>
               </div>
-              <div class="ag-client-desc" title="${esc(c.desc || "")}">${esc(c.desc || "")}</div>
               <div class="chub-scope-row">
                 <span class="chub-scope-pill">${esc(scopeLabel)}</span>
                 ${modeBadge ? `<span class="chub-tok-pill ${modeBadge.cls} tnum">${esc(modeBadge.label)}</span>` : ""}
@@ -1958,7 +1890,7 @@ function renderAgents() {
             <div class="ag-client-foot">
               <div class="ag-client-foot-meta" style="flex-wrap:nowrap;overflow:hidden;">
                 ${c.restart_hint ? `<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(c.restart_hint)}">${esc(c.restart_hint)}</span>` : ""}
-                ${hasDetail ? `<button type="button" class="ag-detail-toggle" style="flex:none;white-space:nowrap;" data-ag-action="toggle-client-detail" data-client-id="${esc(c.id)}" aria-expanded="${isDetailOpen ? "true" : "false"}">${isDetailOpen ? "收起详情 ▴" : "查看详情 ▾"}</button>` : ""}
+                ${hasDetail ? `<button type="button" class="ag-detail-toggle" style="flex:none;white-space:nowrap;" data-ag-action="toggle-client-detail" data-client-id="${esc(c.id)}" aria-expanded="${isDetailOpen ? "true" : "false"}">${isDetailOpen ? "收起详情 ▴" : "详情 ▾"}</button>` : ""}
               </div>
               <div style="display:flex;gap:6px;flex:none;">${btnHtml}</div>
             </div>
@@ -2016,14 +1948,14 @@ function renderAgents() {
     <div class="tl-head">
       <div>
         <h1 class="tl-title">接入 Agent</h1>
-        <div class="tl-sub">把本地记忆和资料库接到本机客户端、云端 Remote MCP 或任意支持 SKILL.md 的 AI 助手，私密数据始终留在你的电脑。</div>
+        <div class="tl-sub">把本地记忆接到本机客户端、云端或任意支持 SKILL.md 的 AI 助手，私密数据始终留在你的电脑。</div>
       </div>
       <div class="tl-head-actions">
         ${headActionHtml}
       </div>
     </div>
 
-    ${archMapHtml}
+    ${howDrawerHtml}
 
     ${tabBarHtml}
 
@@ -2710,10 +2642,30 @@ function _bindPluginsEvents(host) {
       }
       renderPlugins();
     } else if (act === "set-origin") {
-      STATE.pluginOriginFilter = btn.dataset.origin || "all";
+      const nextOrigin = btn.dataset.origin || "all";
+      const prevOrigin = STATE.pluginOriginFilter || "all";
+      STATE.pluginOriginFilter = nextOrigin;
+      if (nextOrigin === "all" && prevOrigin === "all" && ((STATE.pluginMarketCategory && STATE.pluginMarketCategory !== "all") || (STATE.pluginMarketQuery || "").trim())) {
+        STATE.pluginMarketCategory = "all";
+        STATE.pluginMarketQuery = "";
+      } else if (nextOrigin !== prevOrigin && STATE.pluginMarketCategory && STATE.pluginMarketCategory !== "all" && !STATE.pluginCatalogLoading) {
+        const matched = _collectUnifiedConnectors().filter((item) => {
+          if (nextOrigin === "official" && item.origin !== "official") return false;
+          if (nextOrigin === "community" && item.origin !== "community") return false;
+          if (nextOrigin === "enabled" && !item.enabled) return false;
+          return _marketCategoryFor(item) === STATE.pluginMarketCategory;
+        });
+        if (matched.length === 0) STATE.pluginMarketCategory = "all";
+      }
       renderPlugins();
     } else if (act === "set-category") {
-      STATE.pluginMarketCategory = btn.dataset.category || "all";
+      const nextCat = btn.dataset.category || "all";
+      const curCat = STATE.pluginMarketCategory || "all";
+      STATE.pluginMarketCategory = (nextCat !== "all" && curCat === nextCat) ? "all" : nextCat;
+      renderPlugins();
+    } else if (act === "clear-market-filters") {
+      STATE.pluginMarketCategory = "all";
+      STATE.pluginMarketQuery = "";
       renderPlugins();
     } else if (act === "refresh-registries") {
       prefetchSubscribedRegistries(true);
@@ -2828,7 +2780,19 @@ function renderPlugins() {
   let bodyHtml = "";
   if (sub === "market") {
     const originFlt = STATE.pluginOriginFilter || "all";
-    const mq = (STATE.pluginMarketQuery || "").trim().toLowerCase();
+    const mqRaw = (STATE.pluginMarketQuery || "").trim();
+    const mq = mqRaw.toLowerCase();
+    const originMatched = unified.filter(item => {
+      if (originFlt === "official" && item.origin !== "official") return false;
+      if (originFlt === "community" && item.origin !== "community") return false;
+      if (originFlt === "enabled" && !item.enabled) return false;
+      return true;
+    });
+    const catCounts = { all: originMatched.length };
+    for (const item of originMatched) {
+      const ck = _marketCategoryFor(item);
+      catCounts[ck] = (catCounts[ck] || 0) + 1;
+    }
     const mcat = STATE.pluginMarketCategory || "all";
     const originTabs = [
       { key: "all", label: `全部 (${cntAll})` },
@@ -2844,14 +2808,22 @@ function renderPlugins() {
       { key: "schedule", label: "日程与邮件" },
       { key: "im", label: "即时通讯" },
     ];
-    const filtered = unified.filter(item => {
-      if (originFlt === "official" && item.origin !== "official") return false;
-      if (originFlt === "community" && item.origin !== "community") return false;
-      if (originFlt === "enabled" && !item.enabled) return false;
+    const activeCatObj = cats.find(c => c.key === mcat) || cats[0];
+    const filtered = originMatched.filter(item => {
       if (mcat !== "all" && _marketCategoryFor(item) !== mcat) return false;
       if (!mq) return true;
       return `${item.name || ""} ${item.id || ""} ${item.description || ""} ${item.source_namespace || ""} ${item.author || ""}`.toLowerCase().includes(mq);
     });
+    const hasSecondaryFilter = mcat !== "all" || Boolean(mqRaw);
+    const activeFilterDescParts = [];
+    if (mcat !== "all") activeFilterDescParts.push(activeCatObj.label);
+    if (mqRaw) activeFilterDescParts.push(`关键词「${mqRaw}」`);
+    const activeFilterBarHtml = hasSecondaryFilter ? `
+      <div class="pl-active-filter-bar" role="status">
+        <span>已筛选：<strong>${esc(activeFilterDescParts.join(" · "))}</strong> · 显示 <strong class="tnum">${fmtNum(filtered.length)}</strong> / <span class="tnum">${fmtNum(originMatched.length)}</span> 个连接器</span>
+        <button type="button" class="md-btn md-btn--text md-btn--compact pl-clear-filter-btn" data-pl-action="clear-market-filters">清空筛选</button>
+      </div>
+    ` : "";
 
     const detailItem = STATE.pluginMarketSelected ? unified.find(x => x.id === STATE.pluginMarketSelected) : null;
     const brokenPlugins = Array.isArray(data.broken_plugins) ? data.broken_plugins : [];
@@ -3020,13 +2992,20 @@ function renderPlugins() {
           </div>
         </div>
 
-        <div class="kind-ribbon" style="margin-bottom:14px;">
-          ${cats.map(c => `
-            <button type="button" class="md-chip kind-flt ${mcat === c.key ? "on" : ""}" data-pl-action="set-category" data-category="${esc(c.key)}">
-              <span>${c.label}</span>
-            </button>
-          `).join("")}
+        <div class="kind-ribbon" style="margin-bottom:${hasSecondaryFilter ? "8px" : "14px"};" role="group" aria-label="连接器分类筛选">
+          ${cats.map(c => {
+            const cnt = Number(catCounts[c.key] || 0);
+            const isOn = mcat === c.key;
+            const isDisabled = c.key !== "all" && !isOn && cnt === 0 && !STATE.pluginCatalogLoading;
+            return `
+              <button type="button" class="md-chip kind-flt ${isOn ? "on" : ""}" aria-pressed="${isOn ? "true" : "false"}" data-pl-action="set-category" data-category="${esc(c.key)}"${isDisabled ? " disabled" : ""}>
+                <span>${c.label}</span>
+                <span class="kcnt tnum">${fmtNum(cnt)}</span>
+              </button>
+            `;
+          }).join("")}
         </div>
+        ${activeFilterBarHtml}
 
         ${manualDrawerHtml}
         ${alertsHtml}

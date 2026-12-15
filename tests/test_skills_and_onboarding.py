@@ -217,13 +217,15 @@ w.fetch = async (url) => {
 };
 
 setTimeout(async () => {
-  // 1. Verify Connect Agents shows 3-node structure diagram + Skills tab with rendered Markdown & escaped XSS
+  // 1. Verify Connect Agents hides 3-node structure diagram by default (REC-258), reveals it inside `? 工作原理`, and renders Skills tab cleanly
   w.STATE.agents = { connected_count: 1, installed_count: 1, clients: [{ id: 'antigravity', name: 'Antigravity', installed: true, connected: true }], tools: [], visibility: {}, dream_status: {} };
   await w.loadSkillsLibrary(true);
   w._getChubState().tab = 'skills';
   w.renderAgents();
   const agEl = w.document.getElementById('tab-agents');
-  const hasArchMap = Boolean(agEl.querySelector('.chub-arch-map'));
+  const archHiddenAtRest = !agEl.querySelector('.chub-arch-map');
+  agEl.querySelector('[data-ag-action="toggle-how"]')?.click();
+  const hasArchMap = archHiddenAtRest && Boolean(agEl.querySelector('.chub-arch-map'));
   const hasCopyBtn = agEl.textContent.includes('复制 Markdown');
   const hasCreateBtn = agEl.textContent.includes('+ 新建 / 导入');
   const hasLocalizedFmKey = agEl.textContent.includes('标识') && agEl.textContent.includes('用途说明');

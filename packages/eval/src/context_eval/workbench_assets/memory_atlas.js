@@ -96,6 +96,25 @@ function _maSourceLabel(src) {
   return s;
 }
 
+const _MA_PROVIDER_LABELS = {
+  antigravity: "Antigravity",
+  codex: "Codex",
+  claude: "Claude",
+  claude_code: "Claude",
+  "claude-code": "Claude",
+  cursor: "Cursor",
+  opencode: "OpenCode",
+  gemini: "Gemini",
+  gemini_cli: "Gemini",
+  "gemini-cli": "Gemini",
+  deepseek: "DeepSeek",
+  openai: "ChatGPT",
+  chatgpt: "ChatGPT",
+  copilot: "Copilot",
+  windsurf: "Windsurf",
+  workbuddy: "WorkBuddy",
+};
+
 function _maActorLabel(actor) {
   const raw = String(actor || "").trim();
   if (!raw) return "";
@@ -103,6 +122,14 @@ function _maActorLabel(actor) {
   if (low === "self" || low === "owner" || low === "user" || low === "me") return "我";
   if (low === "assistant" || low === "ai" || low === "model" || low === "agent" || low === "bot") return "AI";
   if (low === "system") return "系统";
+  if (_MA_PROVIDER_LABELS[low]) return _MA_PROVIDER_LABELS[low];
+  if (/^[a-z][a-z0-9_-]*$/.test(raw)) {
+    return raw
+      .split(/[_-]+/)
+      .filter(Boolean)
+      .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+      .join(" ");
+  }
   return raw;
 }
 
@@ -156,11 +183,11 @@ function _maHumanizeGraphSublabel(node, projectProfiles) {
       return (ATLAS_KIND_MAP.procedure && ATLAS_KIND_MAP.procedure.label) || "常驻原则";
     }
     if (projSlug && s === projSlug) return projDisplay;
-    const mappedActor = _maActorLabel(s);
-    if (mappedActor !== s) return mappedActor;
     if (projectProfiles && projectProfiles[s] && projectProfiles[s].display_name) {
       return String(projectProfiles[s].display_name);
     }
+    const mappedActor = _maActorLabel(s);
+    if (mappedActor !== s) return mappedActor;
     return s;
   }).filter(Boolean);
   return parts.join(" · ");
@@ -204,9 +231,76 @@ function _maReadableTitle(rawTitle, body) {
   return s;
 }
 
-function _maCleanMarkdownPlain(text) {
-  return String(text || "")
+function _maCompactUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return "";
+  if (/^file:\/\//i.test(s)) {
+    const noHash = s.replace(/^file:\/\//i, "").split(/[?#]/)[0];
+    let decoded = noHash;
+    try { decoded = decodeURIComponent(noHash); } catch (_) {}
+    const parts = decoded.split("/").filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : "本地文件";
+  }
+  if (/^https?:\/\//i.test(s)) {
+    if (s.length <= 44) return s;
+    try {
+      const u = new URL(s);
+      const segs = (u.pathname || "").split("/").filter(Boolean);
+      const tail = segs.length ? `/${segs[0]}${segs.length > 1 ? "/…" : ""}` : "";
+      return `${u.hostname}${tail}`;
+    } catch (_) {
+      return s.slice(0, 38) + "…";
+    }
+  }
+  return s;
+}
+
+const _MA_CJK_STOP = "\\u3000-\\u303F\\uFF00-\\uFFEF";
+const _MA_FILE_TARGET =
+  "file:\\/\\/[^()\\r\\n]{1,512}(?:\\([^()\\r\\n]{0,120}\\)[^()\\r\\n]{0,512}){0,4}";
+const _MA_HTTP_TARGET =
+  "https?:\\/\\/[^\\s()\\r\\n]{1,512}(?:\\([^\\s()\\r\\n]{0,120}\\)[^\\s()\\r\\n]{0,512}){0,4}";
+const _MA_REL_TARGET =
+  "(?:mailto:|obsidian:|vscode:|\\.{1,2}\\/|\\/(?!\\/)|[A-Za-z0-9_.-]+\\/)[^\\s()\\r\\n]{1,512}(?:\\([^\\s()\\r\\n]{0,120}\\)[^\\s()\\r\\n]{0,512}){0,2}";
+const _MA_MD_IMG_RE = new RegExp(
+  `!\\[([^\\]\\n]{0,240})\\]\\((?:${_MA_FILE_TARGET}|${_MA_HTTP_TARGET}|${_MA_REL_TARGET})\\)`,
+  "gi",
+);
+const _MA_MD_LINK_RE = new RegExp(
+  `(^|[^A-Za-z0-9_$])\\[([^\\]\\n]{1,240})\\]\\((?:${_MA_FILE_TARGET}|${_MA_HTTP_TARGET}|${_MA_REL_TARGET})\\)`,
+  "gi",
+);
+const _MA_BARE_FILE_RE = new RegExp(`file:\\/\\/[^\\s<>'"\\)\\]${_MA_CJK_STOP}]+`, "gi");
+const _MA_BARE_HTTP_RE = new RegExp(`https?:\\/\\/[^\\s<>'"\\)\\]${_MA_CJK_STOP}]+`, "gi");
+const _MA_BARE_LOCAL_PATH_RE = new RegExp(
+  `(^|[\\s（(「【:：])\\/(?:Users|home|private\\/var|Volumes)\\/[^\\s<>'"\\)\\]${_MA_CJK_STOP}]{24,}`,
+  "g",
+);
+
+function _maStripMarkdownLinks(rawText) {
+  return String(rawText || "")
     .replace(/\r\n?/g, "\n")
+    // Images ![alt](url) -> alt
+    .replace(_MA_MD_IMG_RE, (_, alt) => String(alt || "").trim())
+    // Links [label](url) -> label (preserves code `handlers[k](x)` and bracketed prose `[tag](注)`)
+    .replace(_MA_MD_LINK_RE, (_, pre, label) => `${pre}${String(label || "").trim()}`)
+    // Autolinks <file://...> / <https://...>
+    .replace(/<((?:file|https?):\/\/[^>\s]+)>/gi, (_, url) => _maCompactUrl(url))
+    // Bare file:// URLs -> basename (stops cleanly before CJK punctuation)
+    .replace(_MA_BARE_FILE_RE, (m) => _maCompactUrl(m))
+    // Bare long https?:// URLs -> compact host/… (stops cleanly before CJK punctuation)
+    .replace(_MA_BARE_HTTP_RE, (m) => _maCompactUrl(m))
+    // Long bare absolute local paths (/Users/.../file.ext) -> basename
+    .replace(_MA_BARE_LOCAL_PATH_RE, (m, pre) => {
+      const rawPath = m.slice(pre.length);
+      const segs = rawPath.split("/").filter(Boolean);
+      const leaf = segs.length ? segs[segs.length - 1] : rawPath;
+      return `${pre}${leaf}`;
+    });
+}
+
+function _maCleanMarkdownPlain(text) {
+  return _maStripMarkdownLinks(text)
     .replace(/^#{1,6}\s+/gm, "")
     .replace(/\s+(?:-{3,}|\*{3,})\s+(?:#{1,6}\s+)?/g, " · ")
     .replace(/(?:^|\s)#{1,6}\s+/g, " ")
@@ -220,7 +314,7 @@ function _maCleanMarkdownPlain(text) {
 }
 
 function _maCleanMarkdownHtml(text) {
-  const escaped = esc(String(text || "").replace(/\r\n?/g, "\n"));
+  const escaped = esc(_maStripMarkdownLinks(text));
   return escaped
     .replace(/^#{1,6}\s+/gm, "")
     .replace(/\s+(?:-{3,}|\*{3,})\s+(?:#{1,6}\s+)?/g, " · ")
@@ -1604,14 +1698,22 @@ function _maNormalizeSupersessionChain(provData, currentId) {
   })).filter((x) => x.id);
 }
 
-// ==================== Left Calm 1-Line Rail Renderers ====================
+// ==================== Left Scannable Editorial Rail Renderers (REC-256) ====================
+
+function _maRailPreview(it) {
+  const raw = _maCleanMarkdownPlain(it && it.body ? it.body : "").replace(/\s+/g, " ").trim();
+  if (!raw || _maIsDuplicateTitleBody(it && it.title, raw)) return "";
+  return raw.length > 68 ? `${raw.slice(0, 66)}…` : raw;
+}
 
 function _maRenderRailRow(it, isSelected, opts) {
-  const showKind = Boolean(opts && opts.showKind);
   const rightMeta = (opts && opts.rightMeta != null)
     ? opts.rightMeta
-    : (showKind ? it.kind_label : "");
+    : _maFmtShortDate(it.updated_at);
   const isPrivate = it.privacy_tier === "local_only";
+  const kindLbl = String(it.kind_label || (it.artifact_type === "decision" ? "决策" : "记忆"));
+  const preview = _maRailPreview(it);
+  const needsRev = Boolean(it.needs_review);
 
   return `
     <button
@@ -1626,9 +1728,14 @@ function _maRenderRailRow(it, isSelected, opts) {
       title="${esc(it.title)}"
     >
       <span class="mv2-rail-title ma-leaf-title">${esc(it.title)}</span>
-      <span class="mv2-rail-right">
-        ${isPrivate ? `<span class="ma-ev-priv-amber">仅本机</span>` : ""}
-        ${rightMeta ? `<span class="mv2-rail-meta">${esc(rightMeta)}</span>` : ""}
+      ${preview ? `<span class="mv2-rail-excerpt">${esc(preview)}</span>` : ""}
+      <span class="mv2-rail-foot">
+        <span class="mv2-rail-foot-l">
+          <span class="mv2-rail-kind">${esc(kindLbl)}</span>
+          ${isPrivate ? `<span class="ma-ev-priv-amber">仅本机</span>` : ""}
+          ${needsRev ? `<span class="mv2-rail-review">待核对</span>` : ""}
+        </span>
+        ${rightMeta ? `<span class="mv2-rail-meta tnum">${esc(rightMeta)}</span>` : ""}
       </span>
     </button>
   `;
@@ -2534,6 +2641,9 @@ function _maRenderAboutView(atlas, part, allItems, projectProfiles, rightHtml, s
                       title="${esc(tr.title)}"
                     >
                       <span class="mv2-rail-title">${esc(tr.title)}</span>
+                      <span class="mv2-rail-foot">
+                        <span class="mv2-rail-foot-l"><span class="mv2-rail-kind">${esc(tr.kind_label || "画像")}</span></span>
+                      </span>
                     </button>
                   `).join("")}
                 </div>
@@ -2559,7 +2669,10 @@ function _maRenderAboutView(atlas, part, allItems, projectProfiles, rightHtml, s
                     title="${esc(fc.title)}"
                   >
                     <span class="mv2-rail-title">${esc(fc.title)}</span>
-                    ${fc.remain ? `<span class="mv2-rail-meta tnum">${esc(fc.remain)}</span>` : ""}
+                    <span class="mv2-rail-foot">
+                      <span class="mv2-rail-foot-l"><span class="mv2-rail-kind">${esc(fc.project_display || "近期焦点")}</span></span>
+                      ${fc.remain ? `<span class="mv2-rail-meta tnum">${esc(fc.remain)}</span>` : ""}
+                    </span>
                   </button>
                 `).join("")}
               </div>
@@ -3082,6 +3195,7 @@ function renderMemory() {
     }
   }
 
+  const pendingStripHtml = isGraph ? "" : _maRenderPendingReviewStrip(atlas, projectProfiles);
   let bodyHtml = "";
   if (isGraph) {
     bodyHtml = `
@@ -3095,6 +3209,7 @@ function renderMemory() {
   } else if (effectiveLens === "history") {
     bodyHtml = `
       <div class="mv2-canvas-scroll">
+        ${pendingStripHtml}
         ${STATE.maShowCompose
           ? `<div class="mv2-stage"><div class="mv2-history-wrap">${rightHtml}</div></div>`
           : _maRenderHistoryView(atlas, part, projectProfiles)}
@@ -3103,12 +3218,14 @@ function renderMemory() {
   } else if (effectiveLens === "projects") {
     bodyHtml = `
       <div class="mv2-canvas-scroll">
+        ${pendingStripHtml}
         ${_maRenderProjectsView(atlas, part, allItems, rightHtml, STATE.maSelectedKey)}
       </div>
     `;
   } else {
     bodyHtml = `
       <div class="mv2-canvas-scroll">
+        ${pendingStripHtml}
         ${_maRenderAboutView(atlas, part, allItems, projectProfiles, rightHtml, STATE.maSelectedKey)}
       </div>
     `;
@@ -3117,8 +3234,6 @@ function renderMemory() {
   const html = `
     <div class="ma-shell mv2-shell ${isGraph ? "is-graph" : ""}">
       ${headerHtml}
-      ${isGraph ? "" : _maProposalNotice(atlas)}
-      ${isGraph ? "" : _maReviewNotice(atlas, projectProfiles)}
       ${bodyHtml}
     </div>
   `;
@@ -3431,10 +3546,19 @@ async function _maLoadRawFullText(rawId) {
 }
 
 
-function _maReviewProposalBtn(key) {
+function _maCjkLatinSpace(label) {
+  return /^[A-Za-z0-9]/.test(String(label || "").trim()) ? " " : "";
+}
+
+function _maFmtNum(n) {
+  return typeof fmtNum === "function" ? fmtNum(n) : String(Number(n || 0));
+}
+
+function _maReviewProposalBtn(key, count) {
   if (STATE.maRedactPreview || STATE.maPrivacy === "agent") return "";
-  return `<button type="button" class="md-btn md-btn--tonal md-btn--compact"
-    data-ma-action="review-proposal" data-kind="memory" data-key="${esc(key)}">核对记忆</button>`;
+  const label = Number(count || 0) > 0 ? `核对记忆 (${_maFmtNum(count)})` : "核对记忆";
+  return `<button type="button" class="mv2-pending-pill"
+    data-ma-action="review-proposal" data-kind="memory" data-key="${esc(key)}">${esc(label)}</button>`;
 }
 
 function _maProposalNotice(atlas) {
@@ -3442,27 +3566,69 @@ function _maProposalNotice(atlas) {
   if (!proposal || !proposal.ids?.length || STATE.maRedactPreview || STATE.maPrivacy === "agent") return "";
   return `<aside class="ma-review-notice" aria-label="待核对的记忆">
     <span>${Number(proposal.count)} 条记忆待核对，确认前 Agent 不会使用</span>
-    <div>${_maReviewProposalBtn(proposal.ids[0])}</div>
+    <div>${_maReviewProposalBtn(proposal.ids[0], proposal.count)}</div>
   </aside>`;
 }
 
 // A withheld profile is only available to the owner in this dedicated review.
-function _maReviewNotice(atlas, profiles) {
-  if (STATE.maRedactPreview || STATE.maPrivacy === "agent") return "";
+function _maCollectPendingProfiles(atlas, profiles) {
   const items = [];
-  if (atlas.user_profile && atlas.user_profile.needs_review && !STATE.project) {
+  if (atlas && atlas.user_profile && atlas.user_profile.needs_review && !STATE.project) {
     items.push({ kind: "self", key: "self", label: "个人画像" });
   }
-  Object.entries(profiles).forEach(([key, p]) => {
-    if (p.needs_review) items.push({ kind: "project", key, label: p.display_name || key });
+  Object.entries(profiles || {}).forEach(([key, p]) => {
+    if (p && p.needs_review) items.push({ kind: "project", key, label: p.display_name || key });
   });
+  return items;
+}
+
+function _maReviewNotice(atlas, profiles) {
+  if (STATE.maRedactPreview || STATE.maPrivacy === "agent") return "";
+  const items = _maCollectPendingProfiles(atlas, profiles);
   if (!items.length) return "";
   return `<aside class="ma-review-notice" aria-label="待复核档案">
     <span>原文有更新，${items.length} 份档案已暂停给 Agent 使用</span>
-    <div>${items.map((item) => `<button type="button" class="md-btn md-btn--tonal md-btn--compact"
-      data-ma-action="review-profile" data-kind="${item.kind}" data-key="${esc(item.key)}"
-      title="复核${esc(item.label)}">复核${esc(item.label)}</button>`).join("")}</div>
+    <div>${items.map((item) => {
+      const sp = _maCjkLatinSpace(item.label);
+      const txt = `复核${sp}${item.label}`;
+      return `<button type="button" class="mv2-pending-pill"
+        data-ma-action="review-profile" data-kind="${item.kind}" data-key="${esc(item.key)}"
+        title="${esc(txt)}">${esc(txt)}</button>`;
+    }).join("")}</div>
   </aside>`;
+}
+
+// Single-row compact pending review strip (replaces stacked dual full-width banners · REC-256)
+function _maRenderPendingReviewStrip(atlas, profiles) {
+  if (!atlas || STATE.maRedactPreview || STATE.maPrivacy === "agent") return "";
+  const proposal = atlas.proposal_review;
+  const hasProposal = Boolean(proposal && proposal.ids && proposal.ids.length);
+  const pendingProfiles = _maCollectPendingProfiles(atlas, profiles);
+  if (!hasProposal && !pendingProfiles.length) return "";
+  const summaryParts = [];
+  if (hasProposal) summaryParts.push(`${_maFmtNum(Number(proposal.count || proposal.ids.length))} 条待核对记忆`);
+  if (pendingProfiles.length) summaryParts.push(`${_maFmtNum(pendingProfiles.length)} 份待复核档案`);
+  return `
+    <div class="mv2-pending-wrap">
+      <div class="mv2-pending-strip" role="region" aria-label="待核对与复核事项">
+        <span class="mv2-pending-lead">
+          <span class="mv2-pending-dot" aria-hidden="true"></span>
+          <span>待确认：${esc(summaryParts.join(" · "))}</span>
+          <span class="mv2-pending-hint">确认前暂不提供给 Agent</span>
+        </span>
+        <div class="mv2-pending-acts">
+          ${hasProposal ? _maReviewProposalBtn(proposal.ids[0], proposal.count) : ""}
+          ${pendingProfiles.map((item) => {
+            const sp = _maCjkLatinSpace(item.label);
+            const txt = `复核${sp}${item.label}`;
+            return `<button type="button" class="mv2-pending-pill"
+              data-ma-action="review-profile" data-kind="${esc(item.kind)}" data-key="${esc(item.key)}"
+              title="${esc(txt)}">${esc(txt)}</button>`;
+          }).join("")}
+        </div>
+      </div>
+    </div>
+  `;
 }
 
 async function _maOpenProfileReview(btn, nextKey) {
