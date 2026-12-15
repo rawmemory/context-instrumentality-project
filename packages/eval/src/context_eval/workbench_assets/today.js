@@ -1888,19 +1888,63 @@ function _homeProvSourceLabel(rawSource, serverLabel) {
   return lbl || "原始记录";
 }
 
-function _homeActorLabel(actor, turnRole) {
+const _HOME_PROVIDER_LABELS = {
+  antigravity: "Antigravity",
+  codex: "Codex",
+  claude: "Claude",
+  claude_code: "Claude",
+  "claude-code": "Claude",
+  cursor: "Cursor",
+  opencode: "OpenCode",
+  gemini: "Gemini",
+  gemini_cli: "Gemini",
+  "gemini-cli": "Gemini",
+  deepseek: "DeepSeek",
+  openai: "ChatGPT",
+  chatgpt: "ChatGPT",
+  copilot: "Copilot",
+  windsurf: "Windsurf",
+  workbuddy: "WorkBuddy",
+};
+
+function _homeActorMeta(actor, turnRole) {
+  const roleHint = String(turnRole || "").trim().toLowerCase();
   const candidates = [actor, turnRole];
   for (const cand of candidates) {
     const raw = String(cand || "").trim();
     if (!raw) continue;
     const low = raw.toLowerCase();
     if (low === "unknown") continue;
-    if (low === "self" || low === "owner" || low === "user" || low === "me") return "我";
-    if (low === "assistant" || low === "ai" || low === "model" || low === "agent" || low === "bot") return "AI";
-    if (low === "system") return "系统";
-    return raw;
+    if (low === "self" || low === "owner" || low === "user" || low === "me") {
+      return { label: "我", role: "self" };
+    }
+    if (low === "assistant" || low === "ai" || low === "model" || low === "agent" || low === "bot") {
+      return { label: "AI", role: "ai" };
+    }
+    if (low === "system") {
+      return { label: "系统", role: "system" };
+    }
+    if (_HOME_PROVIDER_LABELS[low]) {
+      return { label: _HOME_PROVIDER_LABELS[low], role: "ai" };
+    }
+    if (/^[a-z][a-z0-9_-]*$/.test(raw)) {
+      const formatted = raw
+        .split(/[_-]+/)
+        .filter(Boolean)
+        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+        .join(" ");
+      return {
+        label: formatted || raw,
+        role: roleHint === "user" ? "self" : (roleHint === "assistant" ? "ai" : "other"),
+      };
+    }
+    return { label: raw, role: roleHint === "user" ? "self" : (roleHint === "assistant" ? "ai" : "other") };
   }
-  return "";
+  return { label: "", role: "other" };
+}
+
+function _homeActorLabel(actor, turnRole) {
+  return _homeActorMeta(actor, turnRole).label;
 }
 
 function _homeProvCacheKey(artifactKind, memoryId) {
@@ -1929,7 +1973,7 @@ function _homeNormalizeProvEvents(provData) {
       const evId = String(ev.raw_id || ev.id || "").trim();
       const src = String(ev.source || epSrc || "").trim();
       const srcLbl = _homeProvSourceLabel(src, ev.source_label || epSrcLbl);
-      const actorLbl = _homeActorLabel(ev.actor, ev.turn_role);
+      const actorMeta = _homeActorMeta(ev.actor, ev.turn_role);
       const rawText = String(ev.body_preview || ev.snippet || ev.quote || ev.body_text || ev.text || "").trim();
       const cleanText = _homeCleanBody(rawText);
       out.push({
@@ -1938,7 +1982,8 @@ function _homeNormalizeProvEvents(provData) {
         sourceLabel: srcLbl,
         sessionId: String(ev.session_id || "").trim(),
         episodeTitle: epTitle,
-        actorLabel: actorLbl,
+        actorLabel: actorMeta.label,
+        actorRole: actorMeta.role,
         tStart: Number(ev.t_start || ep.t_start || 0),
         privacyTier: String(ev.privacy_tier || "shareable"),
         text: cleanText || "（无正文摘录）",
@@ -1983,7 +2028,7 @@ async function toggleHomeCardProvenance(rowKey, memoryId, artifactKind) {
     const params = new URLSearchParams({
       target_kind: kind,
       context_window: "1",
-      evidence_limit: "6",
+      evidence_limit: "10",
     });
     const res = await fetch(`/api/memory/provenance/${encodeURIComponent(mid)}?${params.toString()}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -2016,33 +2061,67 @@ function _renderHomeProvenanceDrawer(row) {
     const events = (!provErr && provData) ? _homeNormalizeProvEvents(provData) : [];
     const totalEv = Math.max(events.length, Number((provData && provData.evidence_total) || 0));
     if (events.length > 0) {
-      const visibleQuotes = events.slice(0, 3);
+      const showAllMap = TODAY_PULSE_STATE.expandedProvAll || {};
+      const quoteExpMap = TODAY_PULSE_STATE.expandedProvQuotes || {};
+      const showAll = Boolean(showAllMap[row.rowKey]);
+      const visibleQuotes = showAll ? events : events.slice(0, 3);
+      const distinctSources = Array.from(new Set(visibleQuotes.map((q) => q.sourceLabel).filter(Boolean)));
+      const sharedSourceLabel = distinctSources.length === 1 ? distinctSources[0] : "";
       const firstEpTitle = String(visibleQuotes[0].episodeTitle || "").trim();
-      const showEpHead = Boolean(
-        (firstEpTitle && firstEpTitle !== "未归属情景的原文" && firstEpTitle !== row.title)
-        || totalEv > visibleQuotes.length,
-      );
+      const hasDistinctEpTitle = Boolean(firstEpTitle && firstEpTitle !== "未归属情景的原文" && firstEpTitle !== row.title);
+      const canToggleMore = events.length > 3;
+      const showEpHead = Boolean(hasDistinctEpTitle || sharedSourceLabel || totalEv > 3 || canToggleMore);
+      const headRightHtml = canToggleMore
+        ? `<button
+             type="button"
+             class="hb-prov-more-btn tnum"
+             data-home-action="toggle-prov-all"
+             data-row-key="${esc(row.rowKey)}"
+             aria-expanded="${showAll ? "true" : "false"}"
+           >${showAll ? "收起至 3 条" : `展开全部 ${fmtNum(events.length)} 条${totalEv > events.length ? `（共 ${fmtNum(totalEv)} 条）` : ""}`}</button>`
+        : (totalEv > visibleQuotes.length
+          ? `<span class="hb-prov-ep-count tnum">共 ${fmtNum(totalEv)} 条原话</span>`
+          : "");
       const epHeadHtml = showEpHead
         ? `<div class="hb-prov-ep-head">
-             ${(firstEpTitle && firstEpTitle !== "未归属情景的原文" && firstEpTitle !== row.title)
-               ? `<span class="hb-prov-ep-title">${esc(firstEpTitle)}</span>`
-               : `<span class="hb-prov-ep-title">原始对话摘录</span>`}
-             ${totalEv > visibleQuotes.length ? `<span class="hb-prov-ep-count tnum">共 ${fmtNum(totalEv)} 条原话</span>` : ""}
+             <div class="hb-prov-ep-head-l">
+               <span class="hb-prov-ep-title">${esc(hasDistinctEpTitle ? firstEpTitle : "原始对话摘录")}</span>
+               ${sharedSourceLabel ? `<span class="hb-prov-ep-src">${esc(sharedSourceLabel)}</span>` : ""}
+             </div>
+             ${headRightHtml}
            </div>`
         : "";
 
-      const quotesHtml = visibleQuotes.map((q) => {
+      const quotesHtml = visibleQuotes.map((q, idx) => {
         const timeTxt = _homeCardRelTime(q.tStart);
         const metaChunks = [];
-        if (q.actorLabel) metaChunks.push(`<span class="hb-prov-quote-speaker">${esc(q.actorLabel)}</span>`);
-        if (q.sourceLabel) metaChunks.push(`<span>${esc(q.sourceLabel)}</span>`);
+        if (q.actorLabel) {
+          const roleCls = q.actorRole === "self" ? "is-self" : (q.actorRole === "ai" ? "is-ai" : "");
+          metaChunks.push(`<span class="hb-prov-quote-speaker ${roleCls}">${esc(q.actorLabel)}</span>`);
+        }
+        if (q.sourceLabel && !sharedSourceLabel) {
+          metaChunks.push(`<span>${esc(q.sourceLabel)}</span>`);
+        }
         if (timeTxt) metaChunks.push(`<span class="tnum">${esc(timeTxt)}</span>`);
         const metaSepHtml = metaChunks.join(`<span aria-hidden="true">·</span>`);
         const localTag = q.privacyTier === "local_only" ? `<span class="hb-prov-priv-local">仅本机</span>` : "";
+        const qKey = `${row.rowKey}::${q.id || idx}`;
+        const isLong = q.text.length > 150 || q.text.split("\n").length > 3;
+        const isQuoteOpen = Boolean(quoteExpMap[qKey]);
+        const quoteRoleCls = q.actorRole === "self" ? "is-self" : (q.actorRole === "ai" ? "is-ai" : "");
         return `
-          <div class="hb-prov-quote">
+          <div class="hb-prov-quote ${quoteRoleCls}">
             <div class="hb-prov-quote-meta">${metaSepHtml}${localTag}</div>
-            <div class="hb-prov-quote-text">${esc(q.text)}</div>
+            <div class="hb-prov-quote-text ${isQuoteOpen ? "is-expanded" : ""}">${esc(q.text)}</div>
+            ${isLong ? `
+              <button
+                type="button"
+                class="hb-prov-quote-more"
+                data-home-action="toggle-prov-quote"
+                data-quote-key="${esc(qKey)}"
+                aria-expanded="${isQuoteOpen ? "true" : "false"}"
+              >${isQuoteOpen ? "收起全文" : "展开全文"}</button>
+            ` : ""}
           </div>
         `;
       }).join("");
@@ -2083,15 +2162,79 @@ function _renderHomeProvenanceDrawer(row) {
   `;
 }
 
+function _compactUrlForDisplay(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return "";
+  if (/^file:\/\//i.test(s)) {
+    const noHash = s.replace(/^file:\/\//i, "").split(/[?#]/)[0];
+    let decoded = noHash;
+    try { decoded = decodeURIComponent(noHash); } catch (_) {}
+    const parts = decoded.split("/").filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : "本地文件";
+  }
+  if (/^https?:\/\//i.test(s)) {
+    if (s.length <= 44) return s;
+    try {
+      const u = new URL(s);
+      const segs = (u.pathname || "").split("/").filter(Boolean);
+      const tail = segs.length ? `/${segs[0]}${segs.length > 1 ? "/…" : ""}` : "";
+      return `${u.hostname}${tail}`;
+    } catch (_) {
+      return s.slice(0, 38) + "…";
+    }
+  }
+  return s;
+}
+
+const _HOME_CJK_STOP = "\\u3000-\\u303F\\uFF00-\\uFFEF";
+const _HOME_FILE_TARGET =
+  "file:\\/\\/[^()\\r\\n]{1,512}(?:\\([^()\\r\\n]{0,120}\\)[^()\\r\\n]{0,512}){0,4}";
+const _HOME_HTTP_TARGET =
+  "https?:\\/\\/[^\\s()\\r\\n]{1,512}(?:\\([^\\s()\\r\\n]{0,120}\\)[^\\s()\\r\\n]{0,512}){0,4}";
+const _HOME_REL_TARGET =
+  "(?:mailto:|obsidian:|vscode:|\\.{1,2}\\/|\\/(?!\\/)|[A-Za-z0-9_.-]+\\/)[^\\s()\\r\\n]{1,512}(?:\\([^\\s()\\r\\n]{0,120}\\)[^\\s()\\r\\n]{0,512}){0,2}";
+const _HOME_MD_IMG_RE = new RegExp(
+  `!\\[([^\\]\\n]{0,240})\\]\\((?:${_HOME_FILE_TARGET}|${_HOME_HTTP_TARGET}|${_HOME_REL_TARGET})\\)`,
+  "gi",
+);
+const _HOME_MD_LINK_RE = new RegExp(
+  `(^|[^A-Za-z0-9_$])\\[([^\\]\\n]{1,240})\\]\\((?:${_HOME_FILE_TARGET}|${_HOME_HTTP_TARGET}|${_HOME_REL_TARGET})\\)`,
+  "gi",
+);
+const _HOME_BARE_FILE_RE = new RegExp(`file:\\/\\/[^\\s<>'"\\)\\]${_HOME_CJK_STOP}]+`, "gi");
+const _HOME_BARE_HTTP_RE = new RegExp(`https?:\\/\\/[^\\s<>'"\\)\\]${_HOME_CJK_STOP}]+`, "gi");
+const _HOME_BARE_LOCAL_PATH_RE = new RegExp(
+  `(^|[\\s（(「【:：])\\/(?:Users|home|private\\/var|Volumes)\\/[^\\s<>'"\\)\\]${_HOME_CJK_STOP}]{24,}`,
+  "g",
+);
+
 function _homeCleanBody(rawBody) {
   return String(rawBody || "")
     .replace(/\r\n?/g, "\n")
     .replace(/```[\s\S]*?```/g, " ")
+    // Markdown images ![alt](url) -> alt (handles spaces & bounded balanced parens, O(N) linear)
+    .replace(_HOME_MD_IMG_RE, (_, alt) => String(alt || "").trim())
+    // Markdown links [label](url) -> label (preserves code `handlers[k](x)` and bracketed prose `[tag](注)`)
+    .replace(_HOME_MD_LINK_RE, (_, pre, label) => `${pre}${String(label || "").trim()}`)
+    // Angle-bracket autolinks <file://...> / <https://...>
+    .replace(/<((?:file|https?):\/\/[^>\s]+)>/gi, (_, url) => _compactUrlForDisplay(url))
+    // Bare file:// URLs -> basename only (stops cleanly before CJK punctuation)
+    .replace(_HOME_BARE_FILE_RE, (m) => _compactUrlForDisplay(m))
+    // Bare long https?:// URLs -> compact host/… (stops cleanly before CJK punctuation)
+    .replace(_HOME_BARE_HTTP_RE, (m) => _compactUrlForDisplay(m))
+    // Long bare absolute local paths (/Users/.../file.ext) -> basename only
+    .replace(_HOME_BARE_LOCAL_PATH_RE, (m, pre) => {
+      const rawPath = m.slice(pre.length);
+      const segs = rawPath.split("/").filter(Boolean);
+      const leaf = segs.length ? segs[segs.length - 1] : rawPath;
+      return `${pre}${leaf}`;
+    })
     .replace(/^#{1,6}\s+/gm, "")
     .replace(/^\s*(?:[-*•>]|(?:\d+\.))\s+/gm, "")
     .replace(/\*\*(.+?)\*\*/g, "$1")
     .replace(/__(.+?)__/g, "$1")
     .replace(/`([^`]+)`/g, "$1")
+    .replace(/[ \t]{2,}/g, " ")
     .replace(/\n{2,}/g, "\n")
     .trim();
 }
@@ -2524,6 +2667,14 @@ function _renderHomeFeedCard(row, topoModel) {
           <div class="hb-fcard-acts">
             <button
               type="button"
+              class="md-btn md-btn--text md-btn--compact hb-act-forget"
+              data-home-action="forget-row"
+              data-row-key="${esc(row.rowKey)}"
+              ${isBusy ? "disabled" : ""}
+              title="${row.source === "diff" ? "忘掉这条记忆" : "归档这条记忆"}"
+            >${esc(dangerLabel)}</button>
+            <button
+              type="button"
               class="md-btn md-btn--text md-btn--compact hb-act-edit"
               data-home-action="start-edit"
               data-row-key="${esc(row.rowKey)}"
@@ -2538,28 +2689,26 @@ function _renderHomeFeedCard(row, topoModel) {
                 ${isBusy ? "disabled" : ""}
               >没问题 ✓</button>
             ` : ""}
-            <div class="pop-wrap">
-              <button
-                type="button"
-                class="md-icon-btn hb-act-more"
-                data-home-action="toggle-card-menu"
-                data-row-key="${esc(row.rowKey)}"
-                aria-haspopup="menu"
-                aria-expanded="${menuOpen ? "true" : "false"}"
-                aria-label="更多操作"
-                title="更多操作"
-              >${_HB_MORE_DOTS_SVG}</button>
-              ${menuOpen ? `
-                <div class="pop-menu hb-card-pop${TODAY_PULSE_STATE.openMenuDropup ? " is-dropup" : ""}" role="menu">
-                  ${row.memoryId ? `
+            ${row.memoryId ? `
+              <div class="pop-wrap">
+                <button
+                  type="button"
+                  class="md-icon-btn hb-act-more"
+                  data-home-action="toggle-card-menu"
+                  data-row-key="${esc(row.rowKey)}"
+                  aria-haspopup="menu"
+                  aria-expanded="${menuOpen ? "true" : "false"}"
+                  aria-label="更多操作"
+                  title="更多操作"
+                >${_HB_MORE_DOTS_SVG}</button>
+                ${menuOpen ? `
+                  <div class="pop-menu hb-card-pop${TODAY_PULSE_STATE.openMenuDropup ? " is-dropup" : ""}" role="menu">
                     <button type="button" class="pop-item" role="menuitem" data-home-action="toggle-row-privacy" data-row-key="${esc(row.rowKey)}">${row.privacy === "local_only" ? "允许 AI 读取" : "切换为仅本机"}</button>
                     <button type="button" class="pop-item" role="menuitem" data-home-action="open-memory" data-id="${esc(row.memoryId)}" data-kind="${esc(row.artifactType)}" data-title="${esc(row.title)}">在记忆全景查看</button>
-                    <div class="pop-sep" role="separator"></div>
-                  ` : ""}
-                  <button type="button" class="pop-item md-btn--danger hb-pop-danger" role="menuitem" data-home-action="forget-row" data-row-key="${esc(row.rowKey)}">${esc(dangerLabel)}</button>
-                </div>
-              ` : ""}
-            </div>
+                  </div>
+                ` : ""}
+              </div>
+            ` : ""}
           </div>
         </div>
         ${provOpen ? _renderHomeProvenanceDrawer(row) : ""}
@@ -2949,8 +3098,8 @@ function renderTodayRailHtml() {
           <div class="hb-kv-chips">${agentChips.join("")}</div>
         </div>
 
-        <div class="hb-rail-foot-row">
-          <span class="hb-rail-meta">${topo.localPaused ? "Agent 注入已暂停" : "私密记录仅留本机"}</span>
+        <div class="hb-rail-foot-row ${topo.localPaused ? "" : "is-clean"}">
+          ${topo.localPaused ? `<span class="hb-rail-meta is-paused">Agent 注入已暂停</span>` : ""}
           <button type="button" class="md-btn md-btn--outlined md-btn--compact hb-connect-cta" data-home-action="chub-open-agents" data-chub-tab="local">+ 连接 Agent</button>
         </div>
       </div>
@@ -3623,6 +3772,20 @@ function _bindTodayActions(host) {
           homeBtn.dataset.id || "",
           homeBtn.dataset.kind || "memory",
         );
+      } else if (hAct === "toggle-prov-all") {
+        const rk = homeBtn.dataset.rowKey || "";
+        if (rk) {
+          const map = TODAY_PULSE_STATE.expandedProvAll || (TODAY_PULSE_STATE.expandedProvAll = {});
+          map[rk] = !map[rk];
+          renderTodayFeedSlot();
+        }
+      } else if (hAct === "toggle-prov-quote") {
+        const qk = homeBtn.dataset.quoteKey || "";
+        if (qk) {
+          const map = TODAY_PULSE_STATE.expandedProvQuotes || (TODAY_PULSE_STATE.expandedProvQuotes = {});
+          map[qk] = !map[qk];
+          renderTodayFeedSlot();
+        }
       } else if (hAct === "open-memory") {
         TODAY_PULSE_STATE.openMenuKey = "";
         const mid = homeBtn.dataset.id || "";

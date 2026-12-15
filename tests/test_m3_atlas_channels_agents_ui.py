@@ -673,16 +673,13 @@ async function run() {
   await new Promise((r) => setTimeout(r, 220));
 
   const tab = doc.getElementById('tab-agents');
-  const howCard = tab.querySelector('.ag-how-card');
-  const statGrid = tab.querySelector('.agent-stat-grid');
-  const placedAboveKpis = Boolean(
-    howCard && statGrid && (howCard.compareDocumentPosition(statGrid) & w.Node.DOCUMENT_POSITION_FOLLOWING)
-  );
+  // REC-258: out-of-scope memory KPIs removed & help drawer collapsed behind header `? 工作原理` by default
+  const noOutOfScopeKpis = !tab.querySelector('.agent-stat-grid');
   const toggleBtn0 = tab.querySelector('[data-ag-action="toggle-how"]');
   const exp0 = toggleBtn0?.getAttribute('aria-expanded');
   const initialHasGrid = Boolean(tab.querySelector('.ag-how-grid'));
 
-  // Connected users see collapsed card by default; 1 click expands it and persists '0' in localStorage
+  // 1 click on header `? 工作原理` expands `.ag-how-card` and persists '0' in localStorage
   toggleBtn0?.click();
   const expandedHasGrid = Boolean(tab.querySelector('.ag-how-grid'));
   const exp1 = tab.querySelector('[data-ag-action="toggle-how"]')?.getAttribute('aria-expanded');
@@ -699,7 +696,7 @@ async function run() {
 
   console.log(JSON.stringify({
     errs: w.__errs,
-    placedAboveKpis,
+    noOutOfScopeKpis,
     stepTitles,
     howText,
     hasInlineHandlers: /\bon(?:click|change|input|keydown)\s*=/i.test(howHtml),
@@ -718,7 +715,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
 """
     out = _run_jsdom_script(tmp_path, "agents_how_guide", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
-    assert out["placedAboveKpis"] is True
+    assert out["noOutOfScopeKpis"] is True
     assert out["stepTitles"] == ["开场先带轻量目录", "聊到相关再按需深查", "边聊边记，严守私密边界"]
     assert "AI 如何按需使用你的记忆" in out["howText"]
     assert "不塞爆上下文，仅按需读取并严守私密边界" in out["howText"]
@@ -1243,11 +1240,10 @@ async function run() {
   const doc = w.document;
   await new Promise((r) => setTimeout(r, 240));
 
-  // 1. Agents checks: de-jargoned memory status, default-collapsed client details, expandable details
+  // 1. Agents checks (REC-258): out-of-scope dream card removed from hero, default-collapsed client details, expandable details
   const agTab = doc.getElementById('tab-agents');
   const agText = agTab.textContent || '';
-  const agHasFastDir = agText.includes('快速记忆目录') && !agText.includes('热目录');
-  const agHasPlainReason = agText.includes('有 7 段新对话待整理') && !agText.includes('巩固阈值');
+  const agNoOutOfScopeDream = !agText.includes('记忆整理状态') && !agText.includes('巩固阈值');
   const agInitialClientDetails = agTab.querySelectorAll('.ag-client-detail').length;
   const agInitialHasTechPills = agText.includes('MCP · compact') || agText.includes('SessionStart Hook') || agText.includes('待装 Hook');
   agTab.querySelector('[data-ag-action="toggle-client-detail"][data-client-id="cli_a"]')?.click();
@@ -1320,8 +1316,7 @@ async function run() {
 
   console.log(JSON.stringify({
     errs: w.__errs,
-    agHasFastDir,
-    agHasPlainReason,
+    agNoOutOfScopeDream,
     agInitialClientDetails,
     agInitialHasTechPills,
     agExpandedClientDetails,
@@ -1352,8 +1347,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
 """
     out = _run_jsdom_script(tmp_path, "ui_walkthrough_issue2", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
-    assert out["agHasFastDir"] is True
-    assert out["agHasPlainReason"] is True
+    assert out["agNoOutOfScopeDream"] is True
     assert out["agInitialClientDetails"] == 0
     assert out["agInitialHasTechPills"] is False
     assert out["agExpandedClientDetails"] == 1
@@ -1587,13 +1581,13 @@ async function run() {
   const origToast = w.showToast;
   w.showToast = (m) => { w.__toasts.push(String(m || '')); if (typeof origToast === 'function') origToast(m); };
 
-  // 1. Agents Local: deduplicated actions, hygiene sum wording, tooltip, bulk CTA '全部已接入 ✓', handshake humanization
+  // 1. Agents Local (REC-258): deduplicated actions, zero amber/legacy noise when no legacy clients, bulk CTA '全部已接入 ✓', handshake humanization
   const agTab = doc.getElementById('tab-agents');
   const agLocalActsText = agTab.querySelector('.chub-local-acts')?.textContent || '';
   const bulkBtn = agTab.querySelector('[data-chub-action="install-all-local"]');
   const bulkAllDone = Boolean(bulkBtn?.disabled && bulkBtn.textContent.includes('全部已接入 ✓'));
-  const hygieneText = agTab.querySelector('.chub-hygiene-bar')?.textContent || '';
-  const descTitleAttr = agTab.querySelector('.ag-client-desc')?.getAttribute('title') || '';
+  const noHygieneClutter = !agTab.querySelector('.chub-hygiene-bar') && !agTab.querySelector('.chub-slim-tip');
+  const cardHasNoVerboseDesc = !agTab.querySelector('.ag-client-desc');
   await w.runAgentHandshakeTest(false);
   const hsText = agTab.textContent || '';
 
@@ -1714,8 +1708,8 @@ async function run() {
     errs: w.__errs,
     agLocalActsNoDup: !agLocalActsText.includes('测试 MCP 握手') && !agLocalActsText.includes('重建目录'),
     bulkAllDone,
-    hygieneHasMultiSum: hygieneText.includes('多端常驻合计') && hygieneText.includes('最高单端'),
-    descTitleAttr,
+    noHygieneClutter,
+    cardHasNoVerboseDesc,
     hsHumanized: hsText.includes('默认采用本地存储引擎') && !hsText.includes('storage_engine_policy') && hsText.includes('偏好'),
     pausedCardBtnTexts,
     remoteAuditLocalized: remoteAuditText.includes('召回记忆') && remoteAuditText.includes('成功') && remoteAuditText.includes('权限不足'),
@@ -1753,8 +1747,8 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
     assert out["agLocalActsNoDup"] is True
     assert out["bulkAllDone"] is True
-    assert out["hygieneHasMultiSum"] is True
-    assert out["descTitleAttr"].startswith("Long client description")
+    assert out["noHygieneClutter"] is True
+    assert out["cardHasNoVerboseDesc"] is True
     assert out["hsHumanized"] is True
     assert out["pausedCardBtnTexts"] == ["已暂停", "已暂停"]
     assert out["remoteAuditLocalized"] is True

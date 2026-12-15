@@ -594,9 +594,9 @@ async function run() {
   const undoAckPost = w.__posts.find((p) => p.url === '/api/v1/feed/memory-diffs/ack' && p.body && p.body.reset === true);
   const restoredUnreadCount = tab.querySelectorAll('.hb-feed-list .hb-fcard').length;
 
-  // 7. Forget row via ⋯ menu -> revert POST
-  tab.querySelector('.hb-fcard[data-row-key="diff:diff_add"] [data-home-action="toggle-card-menu"]')?.click();
-  tab.querySelector('.hb-card-pop [data-home-action="forget-row"]')?.click();
+  // 7. REC-260: Forget row directly from outermost .hb-fcard-acts (no longer buried in ⋯ menu) -> revert POST
+  const outerForgetBtn = tab.querySelector('.hb-fcard[data-row-key="diff:diff_add"] .hb-fcard-acts [data-home-action="forget-row"]');
+  outerForgetBtn?.click();
   await new Promise((r) => setTimeout(r, 80));
   const revertPost = w.__posts.find((p) => p.url.includes('/api/v1/feed/memory-diffs/diff_add/revert'));
 
@@ -685,7 +685,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["leakedRawPrivacy"] is False, "Raw privacy enum must not leak on Today feed cards"
     assert out["decCardsCount"] == 1
     assert out["menuOpen"] is True
-    assert out["menuItems"] == ["切换为仅本机", "在记忆全景查看", "忘掉"]
+    assert out["menuItems"] == ["切换为仅本机", "在记忆全景查看"]
     assert out["privacyPostCalled"] is True
     assert out["filledWhileEditing"] == ["保存"]
     assert out["annotateNote"] == "已确认，长期生效"
@@ -697,6 +697,358 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["restoredUnreadCount"] == 1
     assert out["revertCalled"] is True
     assert out["tabAfterJump"] == "memory"
+
+
+def test_rec255_to_rec260_workbench_ui_polish_jsdom(tmp_path: Path) -> None:
+    """End-to-end JSDOM + CSS regressions for REC-255, REC-256, REC-257, REC-258, REC-259, and REC-260."""
+    css_src = _CSS_PATH.read_text(encoding="utf-8")
+
+    # REC-257 CSS guard: high-contrast accent selected state on .kind-flt.on
+    kind_flt_on = re.search(r"\.kind-flt\.on\s*\{([^}]*)\}", css_src)
+    assert kind_flt_on and "var(--accent)" in kind_flt_on.group(1)
+
+    # REC-258 CSS guard: .chub-tok-pill.is-heavy must NOT use amber warning color
+    tok_heavy = re.search(r"\.chub-tok-pill\.is-heavy\s*\{([^}]*)\}", css_src)
+    assert tok_heavy and "--md-sys-color-warn" not in tok_heavy.group(1)
+
+    # REC-256 CSS guard: .mv2-split stretches equal-height framed panels (no half-screen void)
+    mv2_split = re.search(r"\.mv2-split\s*\{([^}]*)\}", css_src)
+    assert mv2_split and "align-items: stretch" in mv2_split.group(1)
+
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#today',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.localStorage.setItem('rawmemory_quickstart_dismissed_v1', '1');
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    win.HTMLElement.prototype.scrollIntoView = function () {};
+    const now = Date.now();
+    win.fetch = async (url) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/v1/today/pulse')) {
+        return ok({
+          recall: { total_recalls: 10, active_memories: 2, used_this_week_memories: 1, new_this_week_memories: 1 },
+          rhythm: { streak_days: 3, days: [], links_total: 10, active_sources_count: 2 },
+          echoes: [],
+          recent_memories: [],
+          recent_feed: [
+            {
+              id: 'mem_md_1',
+              target_type: 'memory',
+              kind: 'preference',
+              title: '偏好先审校文档结构',
+              body: '修改前先读 [cgo/SOUL.md](file:///Users/demo/Context 补全计划/cgo/SOUL.md) 再动手。',
+              privacy: 'shareable',
+              verified: true,
+              project: 'raw-memory',
+              primary_source: 'ai_chat',
+              usage_count: 2,
+              created_at: now - 3600000,
+              updated_at: now - 1800000,
+              evidence_count: 4,
+            },
+          ],
+        });
+      }
+      if (u.startsWith('/api/memory/provenance/mem_md_1')) {
+        const longText = '请先检查 [cgo/SOUL.md](file:///Users/demo/Context 补全计划/cgo/SOUL.md) 与 [设计文档](https://example.com/docs/very/long/path/with/many/segments?token=abc) 里的核心原则，确保不要裸露冗长本地路径或破坏阅读排版。' + '补充说明内容。'.repeat(20);
+        return ok({
+          target_kind: 'memory',
+          target_id: 'mem_md_1',
+          evidence_total: 4,
+          evidence_groups: [
+            {
+              episode_id: 'ep_md_1',
+              title: '工作流复盘',
+              primary_source: 'ai_chat',
+              primary_source_label: 'AI 对话',
+              events: [
+                { raw_id: 'r1', source: 'ai_chat', source_label: 'AI 对话', actor: 'user', t_start: now - 4000000, body_preview: '帮我看一下 [cgo/SOUL.md](file:///Users/demo/Context 补全计划/cgo/SOUL.md)' },
+                { raw_id: 'r2', source: 'ai_chat', source_label: 'AI 对话', actor: 'antigravity', t_start: now - 3900000, body_preview: longText },
+                { raw_id: 'r3', source: 'ai_chat', source_label: 'AI 对话', actor: 'codex', t_start: now - 3800000, body_preview: '已同步检查 file:///Users/demo/Context/notes.md' },
+                { raw_id: 'r4', source: 'ai_chat', source_label: 'AI 对话', actor: 'claude_code', t_start: now - 3700000, body_preview: '第四条原话确认完成。' },
+              ],
+            },
+          ],
+        });
+      }
+      if (u.startsWith('/api/memory/atlas')) {
+        return ok({
+          summary: { active_total: 2, memories_count: 2, decisions_count: 0, global_count: 2, project_count: 0, ephemeral_count: 0, dormant_count: 0, archived_count: 0 },
+          user_profile: { needs_review: false, traits: [] },
+          project_profiles: {
+            rfa: { display_name: 'Record for Agent', needs_review: true, summary: 'test' },
+          },
+          proposal_review: { ids: ['mem_prop_1'], count: 9 },
+          memories: [
+            {
+              id: 'mem_md_1',
+              title: '偏好先审校文档结构',
+              body: '请参考 [cgo/SOUL.md](file:///Users/demo/Context 补全计划/cgo/SOUL.md) 保持结构清晰。',
+              kind: 'preference',
+              scope: 'global',
+              privacy_tier: 'shareable',
+              updated_at: now - 1800000,
+              created_at: now - 3600000,
+            },
+          ],
+          decisions: [],
+        });
+      }
+      if (u.startsWith('/api/v1/feed/memory-diffs')) return ok({ batches: [] });
+      if (u.startsWith('/api/v1/dream/config')) return ok({ config: { enabled: true }, scheduler: {}, runners: {} });
+      if (u.startsWith('/api/v1/dream/runs')) return ok({ runs: [] });
+      if (u.startsWith('/api/v2/context/health')) return ok({ sources: [] });
+      if (u.startsWith('/api/v1/connect-hub/overview')) {
+        return ok({
+          local: {
+            paused: false,
+            detected_count: 2,
+            total_startup_tokens: 12500,
+            legacy_4layer_count: 1,
+            clients: [
+              { id: 'antigravity', name: 'Antigravity', vendor: 'Google', installed: true, connected: true, up_to_date: false, needs_upgrade: true, channel_mode: 'legacy_4layer', token_bill: { startup_tokens: 8100, is_legacy_4layer: true, target_slim_tokens: 50 }, desc: 'Long repetitive boilerplate' },
+              { id: 'codex', name: 'Codex', vendor: 'OpenAI', installed: true, connected: true, up_to_date: true, needs_upgrade: false, channel_mode: 'cli', token_bill: { startup_tokens: 50, is_legacy_4layer: false }, desc: 'Long repetitive boilerplate' },
+            ],
+          },
+          remote: { running: false, active_grants_count: 0 },
+        });
+      }
+      if (u.startsWith('/api/agents/status')) {
+        return ok({
+          connected_count: 2,
+          installed_count: 2,
+          paused: false,
+          visibility: { decisions_shareable: 29, memories_shareable: 42, raw_shareable: 2000, raw_local_only: 100 },
+          dream_status: { due: true, new_episodes: 25, reasons: ['25 new episodes'] },
+          clients: [
+            { id: 'antigravity', name: 'Antigravity', vendor: 'Google', installed: true, connected: true, up_to_date: false, needs_upgrade: true, channel_mode: 'legacy_4layer', token_bill: { startup_tokens: 8100, is_legacy_4layer: true, target_slim_tokens: 50 }, desc: 'Long repetitive boilerplate' },
+            { id: 'codex', name: 'Codex', vendor: 'OpenAI', installed: true, connected: true, up_to_date: true, needs_upgrade: false, channel_mode: 'cli', token_bill: { startup_tokens: 50, is_legacy_4layer: false }, desc: 'Long repetitive boilerplate' },
+          ],
+          tools: [],
+        });
+      }
+      if (u.startsWith('/api/plugins')) {
+        return ok({
+          registries: [],
+          plugins: [
+            { id: 'p_notes', name: 'Notes Sync', author: 'Community', version: '1.0.0', installed: true, enabled: true, source_namespace: 'notes.sample', category: 'notes', description: 'Notes connector' },
+            { id: 'p_im', name: 'Chat Connector', author: 'Community', version: '1.0.0', installed: true, enabled: true, source_namespace: 'im.sample', category: 'im', description: 'IM connector' },
+          ],
+        });
+      }
+      if (u.startsWith('/api/channels/status')) {
+        return ok({
+          channels: [
+            { source: 'browser', label: '浏览器', kind: 'first_party', counts: { total: 10 } },
+            { source: 'ai_chat', label: 'AI 对话', kind: 'first_party', counts: { total: 20 } },
+          ],
+        });
+      }
+      if (u.startsWith('/api/summary')) return ok({ counts: {}, projects: [], engine: { ok: true } });
+      return ok({});
+    };
+  },
+});
+
+async function run() {
+  const w = dom.window;
+  const doc = w.document;
+  await new Promise((r) => setTimeout(r, 260));
+
+  // 1. REC-259 & REC-260 on Today tab
+  const todayTab = doc.getElementById('tab-today');
+  const railStatusText = todayTab.querySelector('[data-rail-card="status"]')?.textContent || '';
+  const rec259NoRedundantCopy = !railStatusText.includes('私密记录仅留本机');
+  const outerForget = todayTab.querySelector('.hb-fcard .hb-fcard-acts [data-home-action="forget-row"]');
+  const rec260OuterForgetVisible = Boolean(outerForget && outerForget.textContent.trim().length > 0);
+  todayTab.querySelector('.hb-fcard [data-home-action="toggle-card-menu"]')?.click();
+  const rec260NoDupInMenu = !todayTab.querySelector('.hb-card-pop [data-home-action="forget-row"]');
+
+  // 2. REC-255 on Today provenance drawer + Memory Atlas markdown cleaner
+  todayTab.querySelector('.hb-fcard [data-home-action="toggle-card-provenance"]')?.click();
+  await new Promise((r) => setTimeout(r, 140));
+  const drawer = todayTab.querySelector('.hb-prov-drawer');
+  const drawerText = drawer ? drawer.textContent : '';
+  const rec255NoFileUrl = !drawerText.includes('file:///') && !drawerText.includes('](');
+  const rec255KeepsLabel = drawerText.includes('cgo/SOUL.md');
+  const rec255SpeakersFormatted = drawerText.includes('Antigravity') && drawerText.includes('Codex') && !/\bantigravity\b/.test(drawerText);
+  const rec255SourceDeduped = Boolean(drawer?.querySelector('.hb-prov-ep-src')) && (drawerText.match(/AI 对话/g) || []).length === 1;
+  const rec255HasSelfRole = Boolean(drawer?.querySelector('.hb-prov-quote.is-self'));
+  const quotesBeforeAll = drawer ? drawer.querySelectorAll('.hb-prov-quote').length : 0;
+  drawer?.querySelector('[data-home-action="toggle-prov-all"]')?.click();
+  const quotesAfterAll = todayTab.querySelectorAll('.hb-prov-drawer .hb-prov-quote').length;
+  const quoteExpandBtn = todayTab.querySelector('.hb-prov-drawer [data-home-action="toggle-prov-quote"]');
+  quoteExpandBtn?.click();
+  const rec255QuoteExpanded = Boolean(todayTab.querySelector('.hb-prov-drawer .hb-prov-quote-text.is-expanded'));
+  const atlasCleanPlain = w._maCleanMarkdownPlain('看 [cgo/SOUL.md](file:///Users/demo/Context 补全计划/cgo/SOUL.md)');
+  const atlasCleanHtml = w._maCleanMarkdownHtml('看 [cgo/SOUL.md](file:///Users/demo/Context 补全计划/cgo/SOUL.md)');
+
+  // 2b. P0 XSS + P1 Markdown/URL cleaner + P1 Graph sublabel priority regressions
+  const xssPayload = '[a](https://example.com/[x](file:///foo) ) [b](https://x.com/onmouseover=window.__XSS=1//)';
+  const xssHost = doc.createElement('div');
+  xssHost.innerHTML = w.renderSafeMarkdown(xssPayload);
+  const xssHasOnAttr = Array.from(xssHost.querySelectorAll('*')).some((el) =>
+    Array.from(el.attributes).some((a) => /^on/i.test(a.name))
+  );
+  const nestedCodeHtml = w.renderSafeMarkdown(
+    '[`cgo/SOUL.md`](file:///Users/demo/cgo/SOUL.md) [a*b*c](file:///Users/demo/a*b*c) [see `SOUL.md` here](file:///Users/demo/SOUL.md) [see `foo.md` docs](https://example.com/docs)'
+  );
+  const noNestedCodeOrMangledStar =
+    !nestedCodeHtml.includes('<code><code>')
+    && !nestedCodeHtml.includes('\u0000')
+    && nestedCodeHtml.includes('<code>a*b*c</code>')
+    && nestedCodeHtml.includes('<code>see SOUL.md here</code>')
+    && nestedCodeHtml.includes('>see <code>foo.md</code> docs</a>');
+  const cleanCnHttp = w._homeCleanBody('参考 https://example.com/a/b/c/d/e/f/g/h/i/j/k，然后再修改配置');
+  const cleanCnFile = w._homeCleanBody('参考 file:///Users/demo/notes.md，对比A/B测试结果');
+  const cleanCodeCall = w._homeCleanBody('调用 handlers[key](payload) 处理请求');
+  const cleanBracketNote = w._homeCleanBody('[raw-memory](核心引擎) 默认本地优先');
+  const cleanBalancedFile = w._homeCleanBody('[cgo/SOUL.md](file:///Users/demo/My (2026) Notes/SOUL.md)');
+  const cleanBalancedWiki = w._homeCleanBody('[Wiki](https://en.wikipedia.org/wiki/Foo_(bar))');
+  const graphSublabelProj = w._maHumanizeGraphSublabel(
+    { node_kind: 'memory', sublabel: 'demo_proj · 2条' },
+    { demo_proj: { display_name: '核心项目' } },
+  );
+
+  // 3. REC-256 on Memory Atlas tab
+  w.switchTab('memory');
+  await new Promise((r) => setTimeout(r, 220));
+  const memTab = doc.getElementById('tab-memory');
+  const rec256NoDualBanners = memTab.querySelectorAll('.ma-review-notice').length === 0;
+  const rec256SingleStrip = memTab.querySelectorAll('.mv2-pending-strip').length === 1;
+  const pendingStripText = memTab.querySelector('.mv2-pending-strip')?.textContent || '';
+  const rec256CjkLatinSpace = pendingStripText.includes('复核 Record for Agent');
+  const rec256ScannableRail = Boolean(memTab.querySelector('.mv2-rail-item .mv2-rail-kind'));
+  const rec256CleanDetail = !((memTab.querySelector('.mv2-sheet')?.textContent || '').includes('file:///'));
+
+  // 4. REC-257 on Connector Market tab
+  w.switchTab('plugins');
+  await new Promise((r) => setTimeout(r, 220));
+  const plTab = doc.getElementById('tab-plugins');
+  const imChip = plTab.querySelector('[data-pl-action="set-category"][data-category="im"]');
+  const rec257ChipHasCount = Boolean(imChip && imChip.querySelector('.kcnt') && imChip.textContent.includes('1'));
+  imChip?.click();
+  const filterBar = plTab.querySelector('.pl-active-filter-bar');
+  const rec257FilterBarShown = Boolean(filterBar && filterBar.textContent.includes('即时通讯') && filterBar.textContent.includes('清空筛选'));
+  // Re-click active category -> toggles back to all
+  plTab.querySelector('[data-pl-action="set-category"][data-category="im"]')?.click();
+  const rec257ToggleReset = !plTab.querySelector('.pl-active-filter-bar');
+  const zeroCountChip = plTab.querySelector('[data-pl-action="set-category"][data-category="dev"]');
+  const rec257ZeroChipDisabled = Boolean(zeroCountChip && zeroCountChip.disabled);
+
+  // 5. REC-258 on Connect Agents tab
+  w.switchTab('agents');
+  await new Promise((r) => setTimeout(r, 220));
+  const agTab = doc.getElementById('tab-agents');
+  const rec258NoStatGrid = !agTab.querySelector('.agent-stat-grid');
+  const rec258NoDreamCard = !(agTab.textContent || '').includes('记忆整理状态');
+  const rec258NoDefaultArchOrHow = !agTab.querySelector('.chub-arch-map') && !agTab.querySelector('.ag-how-card');
+  const rec258NoAmberChipOnClients = agTab.querySelectorAll('.agent-card .chip.amber').length === 0;
+  const rec258HasCalmSlimTip = Boolean(agTab.querySelector('.chub-slim-tip'));
+  agTab.querySelector('[data-ag-action="dismiss-slim-tip"]')?.click();
+  const rec258SlimTipDismissed = !agTab.querySelector('.chub-slim-tip');
+  agTab.querySelector('[data-ag-action="toggle-how"]')?.click();
+  const rec258HowOpensOnDemand = Boolean(agTab.querySelector('.ag-how-card') && agTab.querySelector('.chub-arch-map'));
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    rec259NoRedundantCopy,
+    rec260OuterForgetVisible,
+    rec260NoDupInMenu,
+    rec255NoFileUrl,
+    rec255KeepsLabel,
+    rec255SpeakersFormatted,
+    rec255SourceDeduped,
+    rec255HasSelfRole,
+    quotesBeforeAll,
+    quotesAfterAll,
+    rec255QuoteExpanded,
+    atlasCleanPlain,
+    atlasCleanHtml,
+    xssHasOnAttr,
+    noNestedCodeOrMangledStar,
+    cleanCnHttp,
+    cleanCnFile,
+    cleanCodeCall,
+    cleanBracketNote,
+    cleanBalancedFile,
+    cleanBalancedWiki,
+    graphSublabelProj,
+    rec256NoDualBanners,
+    rec256SingleStrip,
+    rec256CjkLatinSpace,
+    rec256ScannableRail,
+    rec256CleanDetail,
+    rec257ChipHasCount,
+    rec257FilterBarShown,
+    rec257ToggleReset,
+    rec257ZeroChipDisabled,
+    rec258NoStatGrid,
+    rec258NoDreamCard,
+    rec258NoDefaultArchOrHow,
+    rec258NoAmberChipOnClients,
+    rec258HasCalmSlimTip,
+    rec258SlimTipDismissed,
+    rec258HowOpensOnDemand,
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+    out = _run_jsdom_script(tmp_path, "rec255_to_rec260_polish", script)
+    assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
+    assert out["rec259NoRedundantCopy"] is True
+    assert out["rec260OuterForgetVisible"] is True
+    assert out["rec260NoDupInMenu"] is True
+    assert out["rec255NoFileUrl"] is True
+    assert out["rec255KeepsLabel"] is True
+    assert out["rec255SpeakersFormatted"] is True
+    assert out["rec255SourceDeduped"] is True
+    assert out["rec255HasSelfRole"] is True
+    assert out["quotesBeforeAll"] == 3 and out["quotesAfterAll"] == 4
+    assert out["rec255QuoteExpanded"] is True
+    assert out["atlasCleanPlain"] == "看 cgo/SOUL.md"
+    assert "file:///" not in out["atlasCleanHtml"] and "cgo/SOUL.md" in out["atlasCleanHtml"]
+    assert out["xssHasOnAttr"] is False
+    assert out["noNestedCodeOrMangledStar"] is True
+    assert out["cleanCnHttp"].endswith("，然后再修改配置")
+    assert out["cleanCnFile"] == "参考 notes.md，对比A/B测试结果"
+    assert out["cleanCodeCall"] == "调用 handlers[key](payload) 处理请求"
+    assert out["cleanBracketNote"] == "[raw-memory](核心引擎) 默认本地优先"
+    assert out["cleanBalancedFile"] == "cgo/SOUL.md"
+    assert out["cleanBalancedWiki"] == "Wiki"
+    assert out["graphSublabelProj"] == "核心项目 · 2条"
+    assert out["rec256NoDualBanners"] is True
+    assert out["rec256SingleStrip"] is True
+    assert out["rec256CjkLatinSpace"] is True
+    assert out["rec256ScannableRail"] is True
+    assert out["rec256CleanDetail"] is True
+    assert out["rec257ChipHasCount"] is True
+    assert out["rec257FilterBarShown"] is True
+    assert out["rec257ToggleReset"] is True
+    assert out["rec257ZeroChipDisabled"] is True
+    assert out["rec258NoStatGrid"] is True
+    assert out["rec258NoDreamCard"] is True
+    assert out["rec258NoDefaultArchOrHow"] is True
+    assert out["rec258NoAmberChipOnClients"] is True
+    assert out["rec258HasCalmSlimTip"] is True
+    assert out["rec258SlimTipDismissed"] is True
+    assert out["rec258HowOpensOnDemand"] is True
+
 
 
 def test_rec146_vault_single_layer_m3_buttons_and_delegated_flows_jsdom(tmp_path: Path) -> None:

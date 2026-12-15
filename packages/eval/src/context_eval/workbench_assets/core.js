@@ -665,19 +665,37 @@ function fmtClockOnly(tsMs) {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+const _MD_FILE_URL_TARGET =
+  "file:\\/\\/[^()\\r\\n<>\"'\\u0000]{1,512}(?:\\([^()\\r\\n<>\"'\\u0000]{0,120}\\)[^()\\r\\n<>\"'\\u0000]{0,512}){0,4}";
+const _MD_FILE_IMG_RE = new RegExp(`!\\[([^\\]\\n]{0,240})\\]\\(${_MD_FILE_URL_TARGET}\\)`, "gi");
+const _MD_FILE_LINK_RE = new RegExp(`\\[([^\\]\\n]{1,240})\\]\\(${_MD_FILE_URL_TARGET}\\)`, "gi");
+
 function _mdInline(rawEscaped) {
-  let s = rawEscaped;
-  const codeSpans = [];
-  s = s.replace(/`([^`\n]+)`/g, (_, inner) => {
-    const idx = codeSpans.length;
-    codeSpans.push(`<code>${inner}</code>`);
-    return `\u0000C${idx}\u0000`;
+  let s = String(rawEscaped || "").replace(/\u0000/g, "");
+  const tokens = [];
+  const stash = (html) => {
+    const idx = tokens.length;
+    tokens.push(html);
+    return `\u0000T${idx}\u0000`;
+  };
+  const restoreOne = (txt) => txt.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
+  s = s.replace(/`([^`\n]+)`/g, (_, inner) => stash(`<code>${inner}</code>`));
+  // Handle file:// Markdown images/links BEFORE emitting any <a> tags and stash emitted HTML
+  // so no later regex can cross tag boundaries (prevents stored XSS & `*` mangling in filenames).
+  s = s.replace(_MD_FILE_IMG_RE, (_, alt) => String(alt || "").trim());
+  s = s.replace(_MD_FILE_LINK_RE, (_, label) => {
+    const trimmed = String(label || "").trim();
+    if (/^\u0000T\d+\u0000$/.test(trimmed)) return trimmed;
+    const unwrapped = trimmed.replace(/\u0000T(\d+)\u0000/g, (_, idx) => (tokens[Number(idx)] || "").replace(/^<code>|<\/code>$/g, ""));
+    return stash(`<code>${unwrapped}</code>`);
   });
-  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  s = s.replace(
+    /\[([^\]\n]{1,240})\]\((https?:\/\/[^\s<>'"\)\u0000]{1,1024})\)/g,
+    (_, label, url) => stash(`<a href="${url}" target="_blank" rel="noopener noreferrer">${restoreOne(label)}</a>`),
+  );
   s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
-  s = s.replace(/\u0000C(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)] || "");
-  return s;
+  return restoreOne(s);
 }
 
 function _splitMdTableCells(line) {
