@@ -25,6 +25,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import threading
 from collections import defaultdict
 from pathlib import Path
@@ -32,6 +33,7 @@ from typing import Any
 
 from context_hub.atomic_io import (
     atomic_write_json,
+    backup_corrupt_file,
     exclusive_file_lock,
     read_json_dict_safe,
 )
@@ -96,9 +98,13 @@ _HUMAN_ACTORS = frozenset({"self", "user", "owner", "me"})
 
 
 def _ensure_private_dir(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
+    if path.is_symlink():
+        raise ValueError("评阅目录不能使用符号链接。")
+    try:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(path, 0o700)
+    except OSError as exc:
+        raise ValueError("无法确认评阅目录的访问权限。") from exc
     return path
 
 
@@ -152,18 +158,30 @@ def _open_hub_ro(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _check_private_file(path: Path) -> None:
+    """Avoid backing up, chmodding or appending to a redirected private file."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ValueError("无法检查评阅文件。") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("评阅文件必须是独立的普通文件。")
+
+
 def _append_jsonl_atomic(path: Path, record: dict[str, Any]) -> None:
     _ensure_private_dir(path.parent)
+    _check_private_file(path)
     line = json.dumps(record, ensure_ascii=False) + "\n"
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        with os.fdopen(fd, "a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
-            os.fsync(fh.fileno())
-    finally:
-        with contextlib.suppress(OSError):
-            os.chmod(path, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def validate_review_date(date_str: str) -> str:
@@ -278,9 +296,100 @@ def _safe_load_json_file(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _load_day_review_unlocked(data_dir: Path, date_str: str) -> dict[str, Any]:
+def _valid_review_item(item: Any, key: str, date_str: str) -> bool:
+    if not isinstance(item, dict) or item.get("date") != date_str or item.get("item_key") != key:
+        return False
+    kind, _, target_id = key.partition(":")
+    if not target_id or item.get("item_kind") != kind or item.get("target_id") != target_id:
+        return False
+    if item.get("privacy_tier") not in ("shareable", "redacted", "local_only"):
+        return False
+    if kind in ("decision", "memory"):
+        return item.get("verdict") in EXTRACTED_VERDICTS
+    return kind in ("skipped_episode", "omitted_turn") and item.get("verdict") in RECALL_VERDICTS
+
+
+def _valid_review_state(data: dict[str, Any], date_str: str) -> bool:
+    """Validate persisted fields before the display fallback can discard any labels."""
+    version = data.get("schema_version")
+    if data.get("date") != date_str or not _is_real_int(version) or version != 1:
+        return False
+    items = data.get("items")
+    if not isinstance(items, dict) or not all(
+        _valid_review_item(item, key, date_str) for key, item in items.items()
+    ):
+        return False
+    tags = data.get("day_tags", [])
+    rating = data.get("day_rating")
+    return (
+        isinstance(tags, list)
+        and all(isinstance(tag, str) for tag in tags)
+        and isinstance(data.get("day_note", ""), str)
+        and (rating is None or (_is_real_int(rating) and 1 <= rating <= 5))
+    )
+
+
+def _recovery_path(data_dir: Path, date_str: str) -> Path:
+    return _ensure_private_dir(_daily_root(data_dir) / "recovery") / f"{date_str}.json"
+
+
+def _read_review_copy(
+    path: Path, date_str: str, *, for_write: bool,
+) -> tuple[dict[str, Any] | None, bool]:
+    _check_private_file(path)
+    try:
+        raw, corrupt = read_json_dict_safe(path)
+    except RecursionError:
+        backup_corrupt_file(path)
+        return None, True
+    if for_write and raw is not None and not _valid_review_state(raw, date_str):
+        backup_corrupt_file(path)
+        return None, True
+    return raw, corrupt or (raw is None and path.exists())
+
+
+def _check_review_history(data_dir: Path, date_str: str, state: dict[str, Any] | None) -> None:
+    """Under the writer lock, detect rollbacks before replacing either daily copy."""
+    mirror, corrupt = _read_review_copy(_recovery_path(data_dir, date_str), date_str, for_write=True)
+    if corrupt or (mirror is not None and mirror != state):
+        raise ValueError(f"{date_str} 的评阅文件与恢复副本不一致，已停止保存，请先核对两份记录。")
+    log_path = _reviews_log_path(data_dir)
+    _check_private_file(log_path)
+    expected = (state or {}).get("items") or {}
+    latest = {}
+    # A complete-line truncation preserves the last newline. Check the latest
+    # entry per item even if the two daily copies still agree.
+    try:
+        with log_path.open("rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    raise ValueError("Truncated daily review log")
+                record = json.loads(line.decode("utf-8"))
+                if not isinstance(record, dict):
+                    raise ValueError("Invalid daily review log entry")
+                key = record.get("item_key")
+                day = validate_review_date(record.get("date"))
+                if not isinstance(key, str) or not _valid_review_item(record, key, day):
+                    raise ValueError("Invalid daily review item")
+                if day == date_str:
+                    latest[key] = record
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("无法核对评阅日志，已停止保存，请先检查 daily_reviews.jsonl。") from None
+    if latest != expected:
+        raise ValueError(f"{date_str} 的评阅日志与日文件不一致，请先核对并恢复备份。")
+
+
+def _load_day_review_unlocked(
+    data_dir: Path, date_str: str, *, for_write: bool = False
+) -> dict[str, Any]:
     path = _reviews_dir(data_dir) / f"{date_str}.json"
-    raw, corrupt = read_json_dict_safe(path)
+    raw, corrupt = _read_review_copy(path, date_str, for_write=for_write)
+    if for_write:
+        if corrupt:
+            raise ValueError(f"{date_str} 的评阅文件无法核验，已停止保存，请先检查并恢复备份。")
+        _check_review_history(data_dir, date_str, raw)
     data = raw if isinstance(raw, dict) else {}
     items = data.get("items") if isinstance(data.get("items"), dict) else {}
     tags = data.get("day_tags") if isinstance(data.get("day_tags"), list) else []
@@ -1272,6 +1381,14 @@ def save_item_review(
     if sync_mode != "none" and kind not in {"decision", "memory"}:
         raise ValueError("sync_live is only supported for extracted decisions and memories")
 
+    adj_path = Path(data_dir).expanduser() / "eval" / "human_adjudications.jsonl"
+    _check_private_file(adj_path)
+    # Reject an unsafe ledger before touching the live Hub. Reload under the
+    # write lock below so intervening edits to the same day survive.
+    if sync_mode != "none":
+        with _IO_LOCK, exclusive_file_lock(_lock_path(data_dir)):
+            _load_day_review_unlocked(data_dir, valid_date, for_write=True)
+
     item_key = f"{kind}:{tid}"
     snapshot = prepare_daily_review_snapshot(data_dir, date=valid_date, force_refresh=False, persist=True)
     snap_item = next(
@@ -1370,11 +1487,12 @@ def save_item_review(
     }
 
     with _IO_LOCK, exclusive_file_lock(_lock_path(data_dir)):
-        day_state = _load_day_review_unlocked(data_dir, valid_date)
+        day_state = _load_day_review_unlocked(data_dir, valid_date, for_write=True)
         day_state["items"][item_key] = record
         day_state["updated_at_ms"] = ts
         atomic_write_json(_reviews_dir(data_dir) / f"{valid_date}.json", day_state)
         _append_jsonl_atomic(_reviews_log_path(data_dir), record)
+        atomic_write_json(_recovery_path(data_dir, valid_date), day_state)
 
         # Keep cached snapshot item status in sync after live revert/annotate
         if live_result["applied"] and snap_item is not None:
@@ -1393,7 +1511,6 @@ def save_item_review(
 
         # Dual-write backward-compatible record into human_adjudications.jsonl
         adj_kind = "episode" if kind == "skipped_episode" else kind
-        adj_path = Path(data_dir).expanduser() / "eval" / "human_adjudications.jsonl"
         _append_jsonl_atomic(
             adj_path,
             {
@@ -1436,7 +1553,7 @@ def save_day_summary(
     clean_tags = [str(t).strip() for t in (day_tags or []) if str(t).strip() in allowed_tags]
     ts = now_ms()
     with _IO_LOCK, exclusive_file_lock(_lock_path(data_dir)):
-        state = _load_day_review_unlocked(data_dir, valid_date)
+        state = _load_day_review_unlocked(data_dir, valid_date, for_write=True)
         if day_rating is not None:
             state["day_rating"] = int(day_rating)
         if day_tags is not None:
@@ -1446,6 +1563,7 @@ def save_day_summary(
             state["completed_at_ms"] = ts
         state["updated_at_ms"] = ts
         atomic_write_json(_reviews_dir(data_dir) / f"{valid_date}.json", state)
+        atomic_write_json(_recovery_path(data_dir, valid_date), state)
         return state
 
 

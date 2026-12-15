@@ -137,6 +137,24 @@ Verify with `uv run pytest tests/test_collector_delivery_integrity.py tests/test
 
 Verify with `uv run pytest tests/test_context_flow_integrity.py tests/test_daily_autodream.py tests/test_cloud_lightweight_model_tier.py tests/test_voice_dream_pipeline.py`.
 
+### Daily review recovery
+
+- Under `eval/daily_reviews`, the dated `reviews` file contains final verdicts and day notes.
+  `daily_reviews.jsonl` preserves successive item ratings. `snapshots` holds the review
+  context. Golden exports omit safe-to-skip controls and cannot restore the ledger.
+- Item and day saves keep a private, atomic `recovery/YYYY-MM-DD.json` copy under the
+  same lock. Before each save, verify both copies where present and check the
+  latest logged rating for every item on the date against the day file. A rollback
+  by even a complete line can lose an edit. Reject redirected ledger files.
+  These writes span multiple files. An interrupted write can require reconciliation.
+- On a mismatch, stop writes. Preserve both files, the ledger, snapshots, index and
+  `eval/human_adjudications.jsonl` before recovery. Compare the latest rating for each
+  date and item key with each copy, including edits. Check day notes separately.
+  Restore matching copies from verified data while writers are stopped. Never replay
+  the live annotate or revert action. Keep independent backups outside the data directory.
+
+Verify with `uv run pytest tests/test_daily_memory_review.py`.
+
 ### Project recall and memory corrections
 
 - `project_resolver.py` preserves explicit filters. A project miss cannot substitute global

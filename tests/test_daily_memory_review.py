@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from context_eval.cli import main as eval_cli_main
@@ -682,6 +683,135 @@ def test_daily_review_precision_recall_sync_and_optimization_loop(tmp_path: Path
     assert list(rev_file.parent.glob(f"{rev_file.name}.corrupt-*"))
     recovered = load_day_review(hub_dir, target_date)
     assert recovered["items"] == {}
+
+
+def test_daily_review_protects_existing_labels_before_save_or_live_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub, store, date, ids = _seed_day_fixture(tmp_path)
+    root = hub / "eval" / "daily_reviews"
+    path = root / "reviews" / f"{date}.json"
+    recovery = root / "recovery" / f"{date}.json"
+    logs = [root / "daily_reviews.jsonl", hub / "eval" / "human_adjudications.jsonl"]
+    rate = {"date": date, "item_kind": "decision", "target_id": ids["dec_id"], "verdict": "accurate"}
+    summary = {"date": date, "day_note": "retain this note"}
+    with TestClient(create_workbench_app(hub)) as client:
+        assert client.post("/api/v1/daily-review/rate", json=rate).status_code == 200
+        assert client.post("/api/v1/daily-review/day-summary", json=summary).status_code == 200
+        original = path.read_bytes()
+        assert recovery.read_bytes() == original
+        assert recovery.stat().st_mode & 0o077 == 0
+        state = json.loads(original)
+        logged = [log.read_bytes() for log in logs]
+
+        def unexpected_sync(*args, **kwargs):
+            pytest.fail("Live mutation attempted before validating the review state")
+
+        monkeypatch.setattr(HubStore, "annotate_dream_diff", unexpected_sync)
+        monkeypatch.setattr(HubStore, "revert_dream_diff", unexpected_sync)
+        for damaged in (
+            b"{invalid",
+            b"[" * 2000 + b"]" * 2000,
+            json.dumps({**state, "schema_version": True}).encode(),
+            json.dumps({**state, "items": []}).encode(),
+            json.dumps({**state, "date": "2001-01-01"}).encode(),
+            json.dumps({**state, "items": {"memory:test": None}}).encode(),
+            json.dumps({**state, "items": {}}).encode(),
+            json.dumps({**state, "day_note": "silently rolled back"}).encode(),
+            None,
+        ):
+            if damaged is None:
+                path.unlink()
+            else:
+                path.write_bytes(damaged)
+            for mode in ("none", "annotate", "revert"):
+                result = client.post("/api/v1/daily-review/rate", json={**rate, "sync_live": mode})
+                assert result.status_code == 400
+            assert client.post("/api/v1/daily-review/day-summary", json=summary).status_code == 400
+            assert (path.read_bytes() if path.exists() else None) == damaged
+            assert recovery.read_bytes() == original
+            assert [log.read_bytes() for log in logs] == logged
+
+        # A torn log cannot establish that this date is new.
+        other = {**summary, "date": "2001-01-02"}
+        logs[0].write_bytes(logged[0] + b'{"date":')
+        assert client.post("/api/v1/daily-review/day-summary", json=other).status_code == 400
+        assert not (root / "reviews" / "2001-01-02.json").exists()
+        logs[0].write_bytes(logged[0])
+        assert client.post("/api/v1/daily-review/day-summary", json=other).status_code == 200
+
+        # A restored state allows same-day edits without losing the summary.
+        path.write_bytes(original)
+        recovery.write_bytes(b"{")
+        assert client.post("/api/v1/daily-review/rate", json=rate).status_code == 400
+        assert path.read_bytes() == original
+        assert list(recovery.parent.glob("*.corrupt-*"))
+        recovery.unlink()
+        # An old installation without a mirror must first match the last logged verdict.
+        path.write_bytes(json.dumps({**state, "items": {}}).encode())
+        assert client.post("/api/v1/daily-review/rate", json=rate).status_code == 400
+        path.write_bytes(original)
+        assert client.post("/api/v1/daily-review/rate", json={**rate, "verdict": "noise"}).status_code == 200
+        assert path.read_bytes() == recovery.read_bytes()
+        latest = load_day_review(hub, date)
+        assert latest["day_note"] == summary["day_note"]
+        assert latest["items"][f"decision:{ids['dec_id']}"]["verdict"] == "noise"
+    store.close()
+
+
+def test_daily_review_rechecks_ledger_and_private_paths_after_mirroring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub, store, date, ids = _seed_day_fixture(tmp_path)
+    root = hub / "eval" / "daily_reviews"
+    day = root / "reviews" / f"{date}.json"
+    mirror = root / "recovery" / day.name
+    log = root / "daily_reviews.jsonl"
+    adjudications = root.parent / "human_adjudications.jsonl"
+    rate = {"date": date, "item_kind": "decision", "target_id": ids["dec_id"], "verdict": "accurate"}
+    endpoint = "/api/v1/daily-review/rate"
+
+    def unexpected_sync(*args, **kwargs):
+        pytest.fail("A rejected save reached the live store")
+
+    monkeypatch.setattr(HubStore, "annotate_dream_diff", unexpected_sync)
+    try:
+        with TestClient(create_workbench_app(hub)) as client:
+            assert client.post(endpoint, json=rate).status_code == 200
+            before_edit = log.read_bytes()
+            assert client.post(endpoint, json={**rate, "verdict": "noise"}).status_code == 200
+            current, original, adj = log.read_bytes(), day.read_bytes(), adjudications.read_bytes()
+            assert original == mirror.read_bytes()
+            for damaged in (
+                before_edit,  # rollback at a complete line boundary
+                current[:-1],
+                b"\xff\n" + current,
+                b"[" * 2000 + b"]" * 2000 + b"\n" + current,
+                b'{"date":"private-marker"}\n' + current,
+                b"",
+            ):
+                log.write_bytes(damaged)
+                resp = client.post(endpoint, json={**rate, "sync_live": "annotate"})
+                assert resp.status_code == 400 and "private-marker" not in resp.text
+                assert client.post("/api/v1/daily-review/day-summary", json={"date": date}).status_code == 400
+                assert original == day.read_bytes() == mirror.read_bytes()
+                assert log.read_bytes() == damaged and adjudications.read_bytes() == adj
+            log.write_bytes(current)
+
+            # Even an exact copy elsewhere must not receive new private reviews.
+            for path in (mirror, mirror.parent, day, log, adjudications):
+                target = tmp_path / path.name
+                path.rename(target)
+                path.symlink_to(target, target_is_directory=target.is_dir())
+                resp = client.post(endpoint, json={**rate, "sync_live": "annotate"})
+                assert resp.status_code == 400 and path.is_symlink()
+                path.unlink()
+                target.rename(path)
+                assert original == day.read_bytes() == mirror.read_bytes()
+                assert log.read_bytes() == current and adjudications.read_bytes() == adj
+            assert client.post(endpoint, json=rate).status_code == 200
+    finally:
+        store.close()
 
 
 def test_daily_review_cli_fresh_hub_and_multiday_window(tmp_path: Path, capsys) -> None:
